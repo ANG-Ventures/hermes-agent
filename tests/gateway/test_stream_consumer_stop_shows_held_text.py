@@ -4,6 +4,7 @@ Every number here is made up.
 """
 
 import asyncio
+import contextlib
 import re
 
 import pytest
@@ -51,6 +52,22 @@ async def _ends_with_all_of(leave, reply, transport):
 _AT_ONCE = 24  # a batch has to end within the 60 s one test may take
 
 
+async def _side_by_side(rows: list, limit: float) -> list:
+    """What each row raised, or None. A row still running at ``limit`` has failed, whatever its cancel then does: a
+    cancelled stream publishes its held text and ends normally, so ``asyncio.wait_for`` would pass that row."""
+    before = asyncio.all_tasks()
+    tasks = [asyncio.create_task(row) for row in rows]
+    try:
+        _, late = await asyncio.wait(tasks, timeout=limit)
+    finally:  # the late rows, and any stream a failed row left running
+        if left := asyncio.all_tasks() - before:
+            for task in left:
+                task.cancel()
+            await asyncio.wait(left, timeout=5)
+    ended = await asyncio.gather(*(task for task in tasks if task not in late), return_exceptions=True)
+    return [TimeoutError(f"still running after {limit} s") if task in late else ended.pop(0) for task in tasks]
+
+
 @pytest.fixture(scope="module")
 def outcomes() -> dict:
     """What each row raised, or None, by node id. A row whose batch was broken off has no entry."""
@@ -79,11 +96,43 @@ async def test_a_stopped_stream_ends_with_all_of_a_reply_that_holds_no_card(
             batch |= dict([item for item in waiting.items() if item[0] != row][:_AT_ONCE - 1])
         for nodeid in batch:
             waiting.pop(nodeid, None)
-        ended = await asyncio.gather(*(asyncio.wait_for(_ends_with_all_of(**params), 45) for params in batch.values()),
-                                     return_exceptions=True)
+        ended = await _side_by_side([_ends_with_all_of(**params) for params in batch.values()], 45)
         outcomes.update(zip(batch, ended, strict=True))
     if outcomes[row] is not None:
         raise outcomes[row]
+
+
+async def _ends_normally_when_cancelled(ended: list):
+    with contextlib.suppress(asyncio.CancelledError):
+        await asyncio.Event().wait()
+    ended.append("cancelled")
+
+
+@pytest.mark.asyncio
+async def test_a_row_that_hangs_fails_though_its_cancel_ends_normally():
+    async def finishes():
+        pass
+
+    async def fails():
+        asyncio.create_task(asyncio.Event().wait(), name="left running")
+        raise AssertionError("text missing")
+
+    before, ended = asyncio.all_tasks(), []
+    hung, normal, failed = await _side_by_side([_ends_normally_when_cancelled(ended), finishes(), fails()], 0.01)
+    assert isinstance(hung, TimeoutError) and normal is None and str(failed) == "text missing"
+    assert ended == ["cancelled"] and asyncio.all_tasks() == before
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_batch_ends_its_rows_and_stays_cancelled():
+    before, ended = asyncio.all_tasks(), []
+    batch = asyncio.create_task(_side_by_side([_ends_normally_when_cancelled(ended)], 45))
+    await async_wait_until(lambda: len(asyncio.all_tasks() - before) == 2, what="row started")
+    await asyncio.sleep(0)  # the row reaches its wait
+    batch.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await batch
+    assert ended == ["cancelled"] and asyncio.all_tasks() == before
 
 
 async def _reset_edits_refused(consumer, task):
