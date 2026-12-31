@@ -11,7 +11,7 @@ import asyncio
 import logging
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Optional
 
 from agent.i18n import t
 from gateway import ask_store
@@ -190,6 +190,8 @@ async def deliver(adapter, event, record: dict, q: int, tap: ask_store.Tap) -> O
     who tapped: the claim is given back then, so the question can be tapped again."""
     # This answers its own question only, never a newer prompt the session is waiting on.
     event.allow_gateway_control = False
+    # Intake refuses it when this chat's messages now open another session, e.g. after ``group_sessions_per_user`` changed.
+    event.metadata = {**(event.metadata or {}), "gateway_session_key": record["session_key"]}
     ask_id = record["id"]
     try:
         key = adapter._event_session_key(event)

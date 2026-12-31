@@ -203,6 +203,29 @@ async def test_an_undelivered_tap_is_told_and_can_be_tapped_again():
 
 
 @pytest.mark.asyncio
+async def test_a_tap_is_refused_while_the_chat_opens_another_session_than_the_one_that_asked():
+    """Through the adapter's own intake, after a restart with other session rules."""
+    asked = _adapter(group_sessions_per_user=True)
+    await _ask(asked, _question(), source=_source(chat_id=GROUP, chat_type="group"))
+    button = _buttons(_posts(asked)[0])[0]
+
+    async def press(per_user):
+        adapter = _adapter(group_sessions_per_user=per_user)
+        del adapter.handle_message
+        adapter._message_handler = AsyncMock()
+        adapter._start_session_processing = MagicMock(return_value=True)
+        return adapter, _toast(await _press(adapter, _tap(button)))
+
+    shared, toast = await press(per_user=False)
+    shared._start_session_processing.assert_not_called()
+    assert "not delivered" in toast and _open(shared) == 1
+
+    same, toast = await press(per_user=True)
+    same._start_session_processing.assert_called_once()
+    assert "answered" in toast and _open(same) == 0
+
+
+@pytest.mark.asyncio
 async def test_a_failed_toast_or_redraw_does_not_undo_a_delivered_answer():
     adapter = _adapter()
     await _ask(adapter, _question())
