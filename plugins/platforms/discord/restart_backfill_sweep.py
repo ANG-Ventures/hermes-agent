@@ -402,3 +402,6 @@ async def run(adapter: Any, *, now: float) -> None:
         )
         state.mark_outage_swept(losses, floor=now - adapter._discord_restart_backfill_lookback_seconds(),
                                 recovered=sweep.recovered)
+        # On disk now, not at the writer's next turn (10 s): a process killed sooner than that after every start
+        # read the same messages again at each one, 60 more per start in a kill run (786 at the 13th).
+        await asyncio.to_thread(state.flush)

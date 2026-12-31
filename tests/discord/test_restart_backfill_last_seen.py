@@ -404,6 +404,26 @@ async def test_a_message_merged_into_one_that_waited_is_finished_with_it(home):
     assert _texts(adapter)[2:] == [] and state.open_chats()[2] == []
 
 
+@pytest.mark.asyncio
+async def test_what_a_sweep_read_is_on_disk_when_it_ends(home):
+    """The state is written at most every 10 s. A gateway killed sooner than that after each start read the same
+    messages again at every start: 786 given again at the 13th start of a kill run, 60 more each time."""
+    adapter, _store, _db = _build_adapter_with_store(home)
+    chat = _Chat(987163)
+    _admits(adapter)
+    await adapter._heard_message(chat.say(_id(700), "heard before the kill"))
+    adapter._restart_recovery.flush()
+    state = adapter._restart_recovery = _DiscordRestartRecoveryState(persist_interval_s=3600.0)
+    state.flush()  # the writer's interval starts here
+    chat.say(_id(600), "typed while the gateway was down")
+    _client(adapter, [chat])
+
+    await adapter._backfill_missed_messages()
+
+    on_disk = _DiscordRestartRecoveryState(persist_interval_s=0.0)  # the next process, after a kill right now
+    assert on_disk.open_chats()[2][0][1]["c"] == chat.last_message_id
+
+
 @pytest.mark.parametrize("row_written", [True, False])
 @pytest.mark.asyncio
 async def test_a_kill_during_a_joined_turn_runs_its_messages_again_only_when_the_turn_left_no_row(home, row_written):
