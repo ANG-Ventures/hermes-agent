@@ -3,6 +3,7 @@ helper, the gateway or the card's state in between. The helper's process is a re
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import signal
 import sys
@@ -57,7 +58,6 @@ def rig(env, tmp_path, monkeypatch):  # noqa: F811
     class Runner(type(env["runner"])):
         @staticmethod
         def _async_profile_scope_for_source(_source):
-            import contextlib
             return contextlib.AsyncExitStack()
     env["runner"].__class__ = Runner
 
@@ -220,9 +220,47 @@ def test_the_helper_gets_its_own_profiles_home_not_the_chats(rig, tmp_path, monk
     assert not [k for k, v in env.items() if str(chat) in v]
 
 
-def _comment(tid, author):
+def _comment(tid, author, body="I took this one"):
     with kb.connect_closing() as conn:
-        kb.add_comment(conn, tid, author, "I took this one")
+        kb.add_comment(conn, tid, author, body)
+
+
+def test_both_settings_are_the_gateways_own_also_for_a_chat_of_another_profile(rig, tmp_path):
+    from hermes_constants import get_hermes_home_override, reset_hermes_home_override, set_hermes_home_override
+    own = {"placement": {"main_train": "pool"}, "pool_profile": "default"}
+    rig["mp"].setattr("gateway.kanban_wake_child_route.wake_child_cfg", lambda *_a: {} if get_hermes_home_override() else own)
+
+    class Runner(type(rig["runner"])):
+        @staticmethod
+        @contextlib.asynccontextmanager
+        async def _async_profile_scope_for_source(_source):
+            token = set_hermes_home_override(str(ah.state_path().parents[1]))
+            try:
+                yield
+            finally:
+                reset_hermes_home_override(token)
+    rig["runner"].__class__ = Runner
+    _go(rig, "answer('acknowledge', 'nothing to do')")
+    assert _claim()["outcome"] == "acknowledge"
+
+
+def test_an_owners_release_line_does_not_drop_a_wake_that_got_no_answer(rig):
+    rig["helper"]("(path.parent / 'read').touch(); wait('go'); write(ok=False, why='lost')")
+    tid, eid = _start(rig)
+    with kb.connect_closing() as conn:
+        owner = kb.get_task(conn, tid).assignee
+
+    async def go():
+        await _dispatch(rig, tid, eid)
+        await async_wait_until(lambda: (rig["files"] / "read").exists())
+        _comment(tid, owner, "release: deployed")
+        with kb.connect_closing() as conn, kb.write_txn(conn):
+            conn.execute("UPDATE task_comments SET created_at = created_at + 60 WHERE task_id = ?", (tid,))
+        (rig["files"] / "go").touch()
+        await _settle()
+    asyncio.run(go())
+    (turn,) = _turns(rig)
+    assert "no helper answer: lost" in turn and "MAIN IS RED" in turn
 
 
 @pytest.mark.parametrize("change, moved", [

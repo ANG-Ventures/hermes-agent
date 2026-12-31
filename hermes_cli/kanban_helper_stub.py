@@ -33,7 +33,7 @@ from types import SimpleNamespace
 from typing import Any, Optional
 
 from hermes_cli import kanban_loop_stub as loop
-from hermes_cli.kanban_helper_record import ask
+from hermes_cli.kanban_helper_record import TOOLS, ask
 from utils import atomic_json_write
 
 logger = logging.getLogger(__name__)
@@ -117,15 +117,12 @@ class HelperStub(loop.Stub):
         return {**self.card, "text": text}
 
     def on_tool(self, msg: dict) -> str:
-        """The four reads, behind the gate of this side. Every other board tool is refused HERE, whatever the helper's
+        """:data:`TOOLS`, behind the gate of this side. Every other board tool is refused HERE, whatever the helper's
         own list says; the board argument is always the event's."""
-        from hermes_cli.kanban_coordinator import READ_TOOLS
         from tools.registry import tool_error
-        if msg.get("name") not in READ_TOOLS:
+        if msg.get("name") not in TOOLS:
             return tool_error(f"{msg.get('name')} refused: a card-event helper only reads the board")
-        args = {**dict(msg.get("args") or {}), "board": self.req["board"] or "default"}
-        if msg["name"] != "kanban_list":
-            args.setdefault("task_id", self.task)
+        args = {"task_id": self.task, **dict(msg.get("args") or {}), "board": self.req["board"] or "default"}
         return super().on_tool({"name": msg["name"], "args": args})
 
     def on_tick(self, msg: dict) -> list[str]:

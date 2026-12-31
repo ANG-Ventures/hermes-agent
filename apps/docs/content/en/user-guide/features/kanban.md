@@ -1359,7 +1359,9 @@ delegation:
       pool_profile: helper   # required for pool: the worker profile whose settings and logins the host is sent
 ```
 
-A pool child reads the card first, in code. It has the board's read tools only, and its answer
+Both settings are read from the gateway's own `config.yaml`, also for a chat of another profile.
+A pool child reads the card first, in code. Its only board tools are `kanban_show`,
+`kanban_attachments` and `kanban_attachment_read`, and its answer
 is one record on the card (`boomerang_helper_answer`) that names the newest card event it saw.
 The gateway applies the answer once, and only if nothing that matters has happened to the card
 since: a status change, a send-back, a new PR head, or a comment by a person or a worker. An

@@ -16,9 +16,12 @@ from __future__ import annotations
 
 from typing import Any, Iterable, Optional
 
+from hermes_cli.kanban_coordinator import READ_TOOLS
 from hermes_cli.kanban_event_status import STATUS_CHANGING_KINDS
 
 KIND = "boomerang_helper_answer"
+#: The board tools a helper has. Not ``kanban_list``: it promotes cards whose parents are done before it lists.
+TOOLS = READ_TOOLS - {"kanban_list"}
 FINAL_MAX = 60_000          # characters of a final message kept, from its end: the verdict block is last
 #: Status-event kinds that say where or when a card runs, not what it is: the card stays in the status it had.
 _PLACEMENT = frozenset({"placement_reroute", "door_held", "door_fault", "workspace_refused", "assigned"})

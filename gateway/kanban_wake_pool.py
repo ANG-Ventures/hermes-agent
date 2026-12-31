@@ -54,25 +54,31 @@ def event_type(kind: Any, payload: Any) -> Optional[str]:
     return "main_train" if kind == "mechanical_wake" and source == "main-train" else None
 
 
-def pool_types() -> frozenset[str]:
-    """The types the setting sends to the pool. An unreadable or unknown value is ``studio``, with one warning."""
+def _settings() -> tuple[frozenset[str], str]:
+    """The types the gateway's own setting sends to the pool, and the worker profile they run as. An unreadable or
+    unknown placement is ``studio``, with one warning."""
     from gateway.kanban_wake_child_route import wake_child_cfg
+    from gateway.kanban_watchers_common import _run_in_fresh_context
     try:
-        places = wake_child_cfg().get("placement") or {}
+        cfg = _run_in_fresh_context(wake_child_cfg)
+        places = cfg.get("placement") or {}
         asked = {str(name) for name, place in places.items() if place == POOL}
         wrong = sorted(f"{name}: {place}" for name, place in places.items()
                        if place not in (POOL, "studio") or (place == POOL and name not in TYPES))
     except Exception as exc:  # health: allow BLE001 -- an unreadable setting is today's path
         logger.warning("kanban boomerang-wake: wake_child.placement not read (%s); helpers run here", exc)
-        return frozenset()
+        return frozenset(), ""
     if wrong:
         logger.warning("kanban boomerang-wake: wake_child.placement cannot be used, those run here: %s", "; ".join(wrong))
-    return frozenset(asked & TYPES)
+    return frozenset(asked & TYPES), str(cfg.get("pool_profile") or "").strip()
 
 
 def claim_fields(board: Optional[str], task_id: str, event_id: int, kind: str) -> dict:
-    """``{"runs_on": "pool", ...}`` for an event whose helper runs on the pool, else ``{}`` (blocking)."""
-    types = pool_types() if kind == "mechanical_wake" else frozenset()
+    """``{"runs_on": "pool", "pool_profile": ...}`` for an event whose helper runs on the pool, else ``{}`` (blocking).
+    The profile goes on the claim: the helper starts under the chat's profile, which may have a config of its own."""
+    if kind != "mechanical_wake":
+        return {}
+    types, profile = _settings()
     if not types:
         return {}
     from hermes_cli.kanban_helper_record import ask
@@ -82,7 +88,7 @@ def claim_fields(board: Optional[str], task_id: str, event_id: int, kind: str) -
         logger.warning("kanban boomerang-wake: type of event %s not read (%s); its helper runs here", event_id, exc)
         return {}
     name = event_type(*found) if found else None
-    return {"runs_on": POOL, "event_type": name} if name in types else {}
+    return {"runs_on": POOL, "pool_profile": profile} if name in types else {}
 
 
 def _routes(entry: dict, routing: Any) -> list[dict]:
@@ -181,11 +187,10 @@ def _start(entry: dict, state: Any, routing: Any) -> None:
     lives, whatever becomes of this process."""
     import fcntl    # here, not at the top: the gateway also runs on Windows, which has none
     from gateway import kanban_boomerang_wake as ah
-    from gateway.kanban_wake_child_route import wake_child_cfg
     from gateway.systemd_scope import restart_safe_gateway_child_argv
     from hermes_cli import kanban_db as kb
     from hermes_cli.profiles import resolve_profile_env
-    profile = str(wake_child_cfg().get("pool_profile") or "").strip()
+    profile = entry.get("pool_profile")
     if not profile:
         raise NoAnswer("wake_child.pool_profile names no worker profile")
     goal = f"{ah.FRESH_BRIEF}\n\n{ah.build_goal(entry)}"
@@ -333,8 +338,9 @@ async def _to_chat(runner: Any, live: dict, state: Any, *, turn: str, line: str,
 async def _no_answer(runner: Any, live: dict, state: Any, reason: str) -> None:
     said = f"no helper answer: {reason}"
     logger.warning("kanban boomerang-wake: %s %s delegation=%s", live["task_id"], said, live["delegation_id"])
+    # ``resurface``, not ``surface``: this is the wake itself, not a reading of it, and no stale rule may drop it.
     await _to_chat(runner, live, state, turn=f"{said}\n---\n{live.get('wake_text') or ''}", line=f"{live['task_id']}: {said}",
-                   action="surface", reason=said, outcome="failed")
+                   action="resurface", reason=said, outcome="failed")
 
 
 async def _apply(runner: Any, live: dict, state: Any, final: str) -> None:

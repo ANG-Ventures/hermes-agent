@@ -16,7 +16,7 @@ from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_helper_remote as remote
 from hermes_cli import kanban_helper_stub as hs
 from hermes_cli import kanban_loop_attach as attach
-from hermes_cli.kanban_coordinator import READ_TOOLS
+from hermes_cli.kanban_helper_record import TOOLS
 from tests.hermes_cli.test_kanban_loop_host import COMMIT, REPO, _FAKE_LOOP, attach_argv
 from tests.hermes_cli.test_kanban_pause_hold import _no_real_spawn, home  # noqa: F401
 
@@ -39,21 +39,22 @@ def _count(tid):
         return len(kb.list_events(conn, tid)), len(kb.list_comments(conn, tid))
 
 
-def test_every_board_tool_but_the_four_reads_is_refused_on_this_side(req, monkeypatch):
+def test_every_board_tool_but_the_three_reads_is_refused_on_this_side(req, monkeypatch):
+    """``kanban_list`` is refused too: it promotes cards."""
     import tools.kanban_tools  # noqa: F401  (registers the toolset)
     from tools.registry import registry
     names = {e.name for e in registry.get_all_entries() if e.toolset == "kanban"}
-    assert len(names) >= 16 and READ_TOOLS < names
+    assert len(names) >= 16 and TOOLS < names and "kanban_list" not in TOOLS
     called = []
     for name in names:
         monkeypatch.setattr(registry.get_entry(name), "handler", lambda args, _n=name, **kw: called.append((_n, args)) or "{}")
     stub = hs.HelperStub(COMMIT, req)
     for name in sorted(names | {"terminal"}):
         answer = stub.on_tool({"name": name, "args": {"board": "other"}})
-        assert ("refused" in answer) is (name not in READ_TOOLS)
-    assert {n for n, _ in called} == READ_TOOLS
+        assert ("refused" in answer) is (name not in TOOLS)
+    assert {n for n, _ in called} == TOOLS
     assert all(args["board"] == "default" for _n, args in called)      # never another board
-    assert all(args.get("task_id") == req["task_id"] for n, args in called if n != "kanban_list")
+    assert all(args.get("task_id") == req["task_id"] for _n, args in called)
 
 
 @pytest.mark.parametrize("said, why", [

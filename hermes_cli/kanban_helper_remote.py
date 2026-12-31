@@ -1,7 +1,7 @@
 """Pool-host side of a card-event helper (``hermes_cli.kanban_loop_remote.main`` hands over to :func:`run`).
 
 A helper is one ``hermes chat -Q`` turn in a process of its own. It owns no card: it is given no grant, no run id and
-no task id, its board tools are the four reads, and the home side refuses every other one whatever this side asks
+no task id, its board tools are three reads, and the home side refuses every other one whatever this side asks
 (``kanban_helper_stub.HelperStub.on_tool``). Its first act, in code and before the first model call, is to have the
 card read. Its last is to hand its final message back.
 
@@ -60,7 +60,7 @@ def forward_reads(link: Any) -> None:
     """The board's read tools, answered by the home side; no other board tool is offered."""
     from tools import kanban_tools  # noqa: F401  (registers the toolset)
     from tools.registry import registry, tool_error
-    from hermes_cli.kanban_coordinator import READ_TOOLS
+    from hermes_cli.kanban_helper_record import TOOLS
     from hermes_cli.kanban_loop_remote import LinkClosed, _board_call_floor, hold_tool_calls
 
     def forwarder(name: str):
@@ -73,7 +73,7 @@ def forward_reads(link: Any) -> None:
 
     for entry in registry.get_all_entries():
         if entry.toolset == "kanban":
-            reads = entry.name in READ_TOOLS
+            reads = entry.name in TOOLS
             entry.handler = forwarder(entry.name)
             entry.check_fn = (lambda: True) if reads else (lambda: False)
             entry.deadline_floor = _board_call_floor
