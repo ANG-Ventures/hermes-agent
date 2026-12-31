@@ -76,6 +76,9 @@ def _make_msg(msg_id, author, channel, content="hi", mtype=None):
 @pytest.fixture()
 def _tmp_home(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    # The message ids here (70001) carry no real time: read as Discord's they are from 2015, too old to run.
+    import tests.e2e.conftest  # noqa: F401  # its discord.py double has to be in place before the plugin is imported
+    monkeypatch.setattr("plugins.platforms.discord.restart_backfill_sweep.RUN_WITHIN_S", 1e12)
     return tmp_path
 
 
@@ -668,6 +671,7 @@ async def test_backfill_thread_scoped_to_thread(_tmp_home):
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("_tmp_home")
 async def test_straggler_write_from_prior_owner_does_not_double_dispatch(tmp_path, monkeypatch):
     """t_3d510cad regression: CI flaked with ``[70012, 70012] == [70012]`` and
     ``[70080, 70080] == [70080]``. Cause: a restart-recovery state owned by an
