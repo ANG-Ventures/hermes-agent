@@ -329,26 +329,6 @@ def _steer_buffer_empty(agent: Any) -> bool:
     return not getattr(agent, "_pending_steer", None)
 
 
-def _take_drained_entries(attrs: dict, text: str) -> tuple[list, tuple]:
-    """``(entries, parts)`` of the drain that just returned *text*; the caller holds the provenance lock. A turn's
-    last drain leaves ticketed transfers buffered, so their entries stay live. A part an earlier drain already held
-    was taken back unread (``take_back_undispatched_steers``): its entry comes out of that drain's snapshot."""
-    live = attrs.pop(_STEER_ENTRIES_ATTR, None) or []
-    drained, parts = attrs.get("_steer_last_drain") or (None, None)
-    if drained != text or not parts:   # a stand-in agent
-        return live, ()
-    tickets = {part.ticket for part in parts}
-    ours = lambda entry: entry[4] is None or entry[4] in tickets
-    taken_back, snapshots = [], attrs.get(_STEER_DRAINED_ATTR) or []
-    for i, (old_text, entries, words, shared, old_parts) in enumerate(snapshots):
-        if any(part is old for part in parts for old in old_parts):
-            taken_back += filter(ours, entries)
-            snapshots[i] = (old_text, [e for e in entries if not ours(e)], words, shared, old_parts)
-    if held := [e for e in live if not ours(e)]:
-        attrs[_STEER_ENTRIES_ATTR] = held
-    return taken_back + [e for e in live if ours(e)], tuple(parts)
-
-
 def _provenance_lock(agent: Any) -> Optional[threading.Lock]:
     """The agent's provenance lock, installing the drain snapshot wrapper on first use; None when the
     agent has no instance dict or no drain to wrap (its leftovers then always read human)."""
@@ -372,8 +352,9 @@ def _provenance_lock(agent: Any) -> Optional[threading.Lock]:
             with _lock:
                 text = _orig()
                 if text:
-                    entries, parts = _take_drained_entries(_attrs, text)
                     drained = _attrs.setdefault(_STEER_DRAINED_ATTR, [])
+                    entries, _attrs[_STEER_ENTRIES_ATTR], parts = inbound_record.drained_entries(
+                        _attrs, text, _attrs.get(_STEER_ENTRIES_ATTR) or [], drained)
                     drained.append((text, entries, inbound_record.drained_words(_attrs, text),
                                     inbound_record.drained_shared(_attrs, text), parts))
                     del drained[:-_STEER_ENTRIES_MAX]
@@ -397,8 +378,7 @@ def _provenance_lock(agent: Any) -> Optional[threading.Lock]:
                 fresh = _steer_buffer_empty(agent)
                 accepted = _orig(text, **kwargs)   # a client's queued steer has a ticket, a spoken one its voice
                 if accepted:   # a redirect the turn could not apply comes back with its record
-                    _record_steer_entry(agent, text, internal=False, fresh=fresh, record=inbound_record.steered_record(),
-                                        ticket=kwargs.get("ticket"))
+                    _record_steer_entry(agent, text, internal=False, fresh=fresh, record=inbound_record.steered_record(), ticket=kwargs.get("ticket"))
             return accepted
 
         prev_requeue = attrs.get("_steer_requeue_sink")
@@ -545,8 +525,7 @@ def take_unread_person_steer(agent: Any) -> tuple:
 
 def _record_steer_entry(agent: Any, text: str, *, internal: bool, fresh: bool, record: Any = None,
                         consent: Optional[tuple] = None, ticket: Any = None) -> None:
-    cleaned = (text or "").strip()
-    if not cleaned:
+    if not (cleaned := (text or "").strip()):
         return
     attrs = agent.__dict__
     if fresh or not isinstance(attrs.get(_STEER_ENTRIES_ATTR), list):

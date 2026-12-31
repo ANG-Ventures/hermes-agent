@@ -278,6 +278,26 @@ def drained_shared(attrs: dict, text: str) -> bool:
     return drained == text and any(part.shared for part in parts or ())
 
 
+def drained_entries(attrs: dict, text: str, live: list, snapshots: list) -> tuple[list, list, tuple]:
+    """``(entries, still live, parts)`` of *text*, the agent's last steer drain; the caller holds the provenance lock.
+    A turn's last drain leaves ticketed transfers buffered, so their entries stay live. A part an earlier drain already
+    held was taken back unread (``take_back_undispatched_steers``): its entry comes out of that drain's snapshot."""
+    drained, parts = attrs.get("_steer_last_drain") or (None, None)
+    if drained != text or not parts:   # a stand-in agent
+        return live, [], ()
+    tickets = {part.ticket for part in parts}
+
+    def ours(entry: tuple) -> bool:
+        return entry[4] is None or entry[4] in tickets
+
+    taken_back: list = []
+    for i, (old_text, entries, words, shared, old_parts) in enumerate(snapshots):
+        if any(part is old for part in parts for old in old_parts):
+            taken_back += filter(ours, entries)
+            snapshots[i] = (old_text, [e for e in entries if not ours(e)], words, shared, old_parts)
+    return taken_back + [e for e in live if ours(e)], [e for e in live if not ours(e)], tuple(parts)
+
+
 def leftover_source(meta: Any, source: Any) -> Any:
     """*source* for the turn an unread steer becomes. It is the running turn's: when the steer's own chat was shared, or
     its members could not be counted, that holds for the new turn too."""
