@@ -595,21 +595,28 @@ async def test_follow_up_answers_the_sessions_command_privately(held, host):
 
 
 @pytest.mark.asyncio
-async def test_a_follow_up_answers_the_last_command_that_had_a_private_reply(held, host):
-    """Not a later one Discord let expire: its token never worked, and the one before it still does."""
+@pytest.mark.parametrize("same_user", [True, False], ids=["same user", "another user of the thread"])
+async def test_a_follow_up_after_an_expired_command_goes_to_its_user_or_nowhere(held, host, same_user):
+    """The expired command's token never worked. The one before it still does, but shows the answer to its own user."""
     events = []
     host.handle_message = AsyncMock(side_effect=events.append)
     usable, expired = slash(held._client.channels[13]), slash(held._client.channels[13])
     expired.id = 5556
+    if not same_user:
+        expired.user = SimpleNamespace(**{**vars(usable.user), "id": usable.user.id + 1})
     expired.response.defer.side_effect = type("NotFound", (Exception,), {"code": 10062, "status": 404})()
     first = asyncio.create_task(held._run_simple_slash(usable, "/usage"))
     await async_wait_until(lambda: len(events) == 1, what="the first command at the gateway")
     await held._run_simple_slash(expired, "/usage")
     await async_wait_until(lambda: len(events) == 2, what="the expired command at the gateway")
-    sent = await host.send_follow_up(host._event_session_key(events[0]), "discord.interaction_token", "42 %")
+    assert host._event_session_key(events[0]) == host._event_session_key(events[1])
+    sent = await host.send_follow_up(host._event_session_key(events[1]), "discord.interaction_token", "42 %")
+    assert sent.success is same_user, sent.error
+    if not same_user:  # the first user's reply is still open, for their own answer
+        await host.send("13", "41 %", reply_to="5555")
     await first
-    assert sent.success, sent.error
-    usable.edit_original_response.assert_awaited_once_with(content="42 %")
+    usable.edit_original_response.assert_awaited_once_with(content="42 %" if same_user else "41 %")
+    usable.followup.send.assert_not_awaited()
     expired.followup.send.assert_not_awaited()
 
 
