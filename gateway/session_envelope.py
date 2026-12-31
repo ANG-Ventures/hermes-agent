@@ -203,7 +203,9 @@ def _validate_native(runner, event, provenance=None, fresh_roles=False):
 def snapshot_native(runner, event):
     from gateway.session_ingress_context import capture_provenance
     provenance = capture_provenance(runner, event)
-    return _snapshot_native(runner, _adapter_event(event), provenance)
+    event = _adapter_event(event)
+    encoded_source = _validate_native(runner, event, provenance)
+    return _snapshot_native(runner, inbound_record.admitted(runner, event), provenance, encoded_source)
 
 
 def _prefetched_authorization_scopes(runner, source, provenance, *, fresh: bool = False):
@@ -244,6 +246,8 @@ async def prepare_native(runner, event):
     frozen = _adapter_event(event, source=copy(event.source))
     async with _role_checked_scopes(runner, frozen.source, provenance) as fresh_roles:
         encoded_source = _validate_native(runner, frozen, provenance, fresh_roles)
+    if inbound_record.may_hold_card(frozen):
+        frozen = await asyncio.to_thread(inbound_record.admitted, runner, frozen)
     # Copy + SHA-256 + fsyncs of up to max_inbound_media_bytes stay off the owner loop; the
     # copied context carries the admission's capture lease.
     media = None
@@ -270,12 +274,10 @@ async def prepare_native(runner, event):
         except BaseException:
             await abandon_capture(scope)
             raise
-    return _snapshot_native(runner, frozen, provenance, fresh_roles, encoded_source, media)
+    return _snapshot_native(runner, frozen, provenance, encoded_source, media)
 
 
-def _snapshot_native(runner, event, provenance, fresh_roles=False, encoded_source=None, media=None):
-    if encoded_source is None:
-        encoded_source = _validate_native(runner, event, provenance, fresh_roles)
+def _snapshot_native(runner, event, provenance, encoded_source, media=None):
     envelope = {'source': encoded_source,
                 'route': runner.session_store._generate_session_key(event.source),
                 'event': deepcopy({name: getattr(event, name) for name in _EVENT_FIELDS}),

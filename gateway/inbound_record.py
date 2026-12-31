@@ -28,6 +28,7 @@ import os
 import re
 from contextlib import nullcontext
 from contextvars import copy_context
+from copy import copy
 from functools import partial
 from types import SimpleNamespace
 from typing import Any, Callable, NamedTuple, TypeVar
@@ -129,9 +130,11 @@ def seal_normalized(rec: Any, turn_text: Any) -> Any:
     from agent.redact_cards import mask_card_numbers
     if mask_card_numbers(turn_text, json_quoting=False) == turn_text:
         return rec
-    out = {k: v for k, v in rec.items() if k not in _SAID}
-    out["redacted"] = out["edited"] = True
-    return out
+    return _without_words(rec)
+
+
+def _without_words(rec: dict) -> dict:
+    return {**{k: v for k, v in rec.items() if k not in _SAID}, "redacted": True, "edited": True}
 
 
 def _turn_words(*words: Any) -> str:
@@ -139,15 +142,23 @@ def _turn_words(*words: Any) -> str:
     return "\n\n".join(w for w in words if isinstance(w, str) and w)
 
 
-def _masked(rec: dict, turn_text: str) -> dict:
+def _hides(words: str, numbers: set[str], masked_before: bool) -> bool:
+    """Whether *words*, masked, show no card number. ``masked_before``: the queued text went through the mask already
+    (``/queue``, a steer), so it no longer tells which number to look for, and *words* may show none at all."""
+    from agent.redact_cards import holds_only_masked, shown_numbers
+    return holds_only_masked(words, numbers) and not (masked_before and shown_numbers(words))
+
+
+def _masked(rec: dict, turn_text: str, numbers: set[str], masked_before: bool) -> dict:
     """*rec* with no card number, CVC or expiry the turn text masks; *rec* itself when it holds none. A masked record
     keeps its other words: a purchase gate still reads "stop" in them. Only a number the record's own text hides (glued
-    to a letter) drops them, also when another number in it was masked."""
-    from agent.redact_cards import card_numbers, holds_only_masked, mask_alike
+    to a letter) drops them, also when another number in it was masked, or when only another copy of the words shows it
+    (*numbers*)."""
+    from agent.redact_cards import card_numbers, mask_alike
     said = {k: rec[k] for k in _SAID if isinstance(rec.get(k), str)}
-    masked = {k: mask_alike(v, turn_text) for k, v in said.items()}
-    if not holds_only_masked("\n".join(masked.values()), card_numbers(turn_text)):
-        return seal_normalized(rec, turn_text)
+    masked = {k: mask_alike(v, turn_text, all_values=masked_before) for k, v in said.items()}
+    if not _hides("\n".join(masked.values()), numbers | card_numbers(turn_text), masked_before):
+        return _without_words(rec)
     return rec if masked == said else {**rec, **masked, "redacted": True, "edited": True}
 
 
@@ -163,78 +174,139 @@ def _masking_on(runner: Any = None, source: Any = None) -> bool:
         return True
 
 
-def _stored(rec: dict, text: Any, runner: Any = None, source: Any = None, around: tuple = ()) -> dict:
+def _stored(rec: dict, text: Any, runner: Any = None, source: Any = None, around: tuple = (),
+            numbers: frozenset = frozenset(), masked_before: bool = False) -> dict:
     """A copy of *rec* as a row may hold it: a Matrix record always masked (t_d3f783da), any one when its profile masks
-    the turn text (t_aeb0267c): *text*, behind the words *around* it (a quoted message, channel context)."""
+    the turn text (t_aeb0267c): *text*, behind the words *around* it (a quoted message, channel context). *numbers*,
+    ``masked_before``: as in ``_hides``."""
     if rec.get("platform") == "matrix":
         rec = seal_normalized(rec, text)
-    masked = _masked(rec, _turn_words(*around, rec.get("transcript"), text))
+    masked = _masked(rec, _turn_words(*around, rec.get("transcript"), text), set(numbers), masked_before)
     return dict(rec if masked is rec or not _masking_on(runner, source) else masked)
 
 
 def _masked_said(said: Any, turn_text: str, numbers: set[str], masked_before: bool) -> tuple:
     """``MessageEvent._said`` as ``_masked`` keeps a record; a message whose number cannot be masked counts as
-    unreadable (``WITHDRAWN``). ``masked_before``: the queued text went through the mask already (``/queue``, a steer),
-    so it no longer tells which number or CVC to look for, and any that his words show is hidden."""
-    from agent.redact_cards import holds_only_masked, mask_alike, shown_numbers
+    unreadable (``WITHDRAWN``). ``masked_before``: any number or CVC his words show is hidden (``_hides``). A number that
+    begins in one message and ends in the next is masked in both."""
+    from agent.redact_cards import hide_numbers, mask_alike
     out = []
     for typed, clips, spoken in said:
         one = Said(mask_alike(typed, turn_text, all_values=masked_before), tuple(clips),
                    tuple(mask_alike(s, turn_text, all_values=masked_before) for s in spoken))
-        words = "\n".join([one.typed, *one.heard])
-        clean = holds_only_masked(words, numbers) and not (masked_before and shown_numbers(words))
-        out.append(one if clean else Said(WITHDRAWN))
-    return tuple(out)
+        out.append(one if _hides("\n".join([one.typed, *one.heard]), numbers, masked_before) else Said(WITHDRAWN))
+    pieces = iter(_cut(hide_numbers("\n\n".join(w for one in out for w in (one.typed, *one.heard)), numbers),
+                       [w for one in out for w in (one.typed, *one.heard)]))
+    return tuple(Said(next(pieces), one.clips, tuple(next(pieces) for _ in one.heard)) for one in out)
+
+
+def _cut(joined: str, words: list[str]) -> list[str]:
+    """The pieces of *joined* where *words*, joined by blank lines, stood before the mask."""
+    out, at = [], 0
+    for one in words:
+        out.append(joined[at:at + len(one)])
+        at += len(one) + 2
+    return out
+
+
+def _each(value: Any, hide: Callable[[str], Any]) -> Any:
+    """*value* (JSON) with *hide* over every string in it, keys aside."""
+    if isinstance(value, str):
+        return hide(value)
+    if isinstance(value, dict):
+        return {key: _each(one, hide) for key, one in value.items()}
+    return [_each(one, hide) for one in value] if isinstance(value, list) else value
 
 
 def spooled(runner: Any, fields: Any, source: Any, text: str) -> tuple:
-    """``(text, event fields)`` as a restart spools them: with the owning profile's mask on, no copy of the words holds a
-    card number that any of them shows, nor a CVC or expiry the turn on *text* would hide (t_264969f2). The text reads as
-    the live mask leaves it. Reads the config: off the loop."""
+    """``(text, event fields)`` as a restart spools them, and a durable admission commits them (``admitted``): with the
+    owning profile's mask on, no copy of the words holds a card number that any of them shows, nor a CVC or expiry the
+    turn on *text* would hide (t_264969f2, t_ed967b30). The text reads as the live mask leaves it. Reads the config: off
+    the loop."""
     from agent.redact_cards import card_numbers, holds_masked_card, mask_alike, shown_numbers
     held = fields or {}
     around = (held.get("channel_context"), held.get("reply_to_text"))
-    said = _turn_words(*(words for one in held.get("_said") or () for words in (one[0], *one[2])))
+    said = [words for one in held.get("_said") or () for words in (one[0], *one[2])]
     prompt, parts = held.get("_goal_prompt"), held.get("_parts") or ()
     steers = "\n\n".join(words for _who, words in parts)
     writers = [written.Part(*part) for part in held.get("_written") or ()]
     out = dict(held)
-    meta = held.get("metadata")
-    if isinstance(meta, dict) and isinstance(rec := meta.get(KEY), dict):
-        out["metadata"] = {**meta, KEY: _stored(rec, text, runner, source, around)}
-    turn_text = _turn_words(said, *around, text)   # his words may hold a number the queued text lost to the mask
-    copies = _turn_words(said, prompt, steers)
+    meta = held["metadata"] if isinstance(held.get("metadata"), dict) else {}
+    rec = meta[KEY] if isinstance(meta.get(KEY), dict) else {}
+    # What the platform says of the message beside its text: a poll's question, a contact, a file's name.
+    beside = {name: value for name, value in (("whatsapp_native", meta.get("whatsapp_native")),
+                                              ("media_filenames", held.get("media_filenames"))) if value}
+    names: list[str] = []
+    _each(beside, names.append)
+    turn_text = _turn_words(*said, *around, text)   # his words may hold a number the queued text lost to the mask
+    copies = _turn_words(*said, prompt, steers, *(rec.get(k) for k in _SAID), *names)
     numbers = card_numbers(_turn_words(turn_text, copies, written.join_parts(writers)))
     masked_before = holds_masked_card(text)
+    if masked_before:
+        numbers |= shown_numbers(_turn_words(copies, *around, " ".join(said)))
+    if rec:
+        meta = {**meta, KEY: _stored(rec, text, runner, source, (*said, *around), frozenset(numbers), masked_before)}
+        out["metadata"] = meta
     if not (numbers or masked_before) or not _masking_on(runner, source):
         return text, None if fields is None else out
     masked = mask_alike(text, turn_text, numbers=numbers, json_quoting=True)
-    if masked_before:
-        numbers |= shown_numbers(copies)
     hide = partial(mask_alike, turn=turn_text, numbers=numbers, all_values=masked_before)
     out.update({name: hide(held[name], json_quoting=True) for name in ("channel_context", "reply_to_text")
                 if isinstance(held.get(name), str)})
+    if "whatsapp_native" in beside:
+        out["metadata"] = {**meta, "whatsapp_native": _each(beside["whatsapp_native"], hide)}
+    if "media_filenames" in beside:
+        out["media_filenames"] = _each(beside["media_filenames"], hide)
     if held.get("_said"):
         out["_said"] = _masked_said(held["_said"], turn_text, numbers, masked_before)
     if prompt:   # it stays the start of the text, so an ended goal can still cut it
         starts = text.startswith(prompt) and len(masked) == len(text)
         out["_goal_prompt"] = masked[:len(prompt)] if starts else hide(prompt, json_quoting=True)
     if parts:   # masked as one text: a number may begin in one and end in the next
-        steers, at, cut = hide(steers), 0, []
-        for who, words in parts:
-            cut.append((who, steers[at:at + len(words)]))
-            at += len(words) + 2
-        out["_parts"] = tuple(cut)
+        cut = _cut(hide(steers), [words for _who, words in parts])
+        out["_parts"] = tuple((who, words) for (who, _words), words in zip(parts, cut))
     if writers:
         out["_written"] = written.masked(writers, text, masked)
     return masked, None if fields is None else out
 
 
-def row_content(content: Any, runner: Any = None, source: Any = None) -> Any:
-    """The *content* of a user row the gateway writes itself, masked as the agent masks the one it writes."""
-    from agent.redact_cards import mask_card_numbers_in_content
-    masked = mask_card_numbers_in_content(content)
+# The event fields a durable admission commits beside the text (``session_envelope``), and the two that tell of a number.
+_ADMITTED = ("reply_to_text", "channel_context", "media_filenames", "metadata", "_said", "_written")
+
+
+def may_hold_card(event: Any) -> bool:
+    """Whether ``admitted`` could change *event*: a cheap look, so a message without a number costs no thread."""
+    words = repr([event.text, *(getattr(event, name) for name in _ADMITTED)])
+    return sum(ch == "X" or ch.isdecimal() for ch in words) >= 15   # the shortest card number, masked or not
+
+
+def admitted(runner: Any, event: Any) -> Any:
+    """*event* as a durable admission may hold it (``spooled``); *event* itself when nothing in it is masked."""
+    fields = {name: getattr(event, name) for name in _ADMITTED}
+    text, masked = spooled(runner, fields, event.source, event.text)
+    if text == event.text and masked == fields:
+        return event
+    out = copy(event)
+    for name, value in {"text": text, **masked}.items():
+        setattr(out, name, value)
+    return out
+
+
+def row_content(content: Any, runner: Any = None, source: Any = None, turn: Any = "") -> Any:
+    """The *content* of a user row the gateway writes itself, masked as the agent masks the one it writes. *turn*: the
+    text the turn runs with. A number it or *content* shows is hidden in *content* also where it is glued to a letter,
+    and marks a CVC or expiry there."""
+    from agent.redact_cards import card_numbers, mask_alike, mask_card_numbers_in_content
+    turn = _turn_words(turn, content)
+    masked = mask_card_numbers_in_content(
+        content, partial(mask_alike, turn=turn, numbers=card_numbers(turn), json_quoting=True))
     return masked if masked != content and _masking_on(runner, source) else content
+
+
+def event_words(words: Any, event: Any, runner: Any = None, turn: Any = "") -> Any:
+    """``row_content`` of *words* a row keeps of *event*: *turn* is behind its text, what it quotes and its context."""
+    around = (getattr(event, name, None) for name in ("channel_context", "reply_to_text", "text"))
+    return row_content(words, runner, getattr(event, "source", None), _turn_words(*around, turn))
 
 
 def mark_merged(target: Any, *others: Any) -> None:
