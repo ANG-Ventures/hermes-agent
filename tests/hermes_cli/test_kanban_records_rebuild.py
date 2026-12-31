@@ -1326,8 +1326,9 @@ def test_rebuild_keeps_an_explicit_line_after_it_ended_the_inferred_link(board):
         assert [tuple(r) for r in c.execute('SELECT to_number,to_head FROM pr_links WHERE ended_at IS NULL')] == [(12, None)]
 
 
-def test_undo_leaves_a_link_declared_after_the_rebuild(board):
+def test_undo_leaves_a_link_declared_after_the_rebuild(board, tmp_path):
     c, tid = board
+    boards.switch(tmp_path / '.hermes', links='on', prs='on')
     _explicit(c, tid)
     before = [tuple(r) for r in c.execute('SELECT * FROM pr_links')]
     assert rebuild('--apply') == 0
