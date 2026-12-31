@@ -51,8 +51,9 @@ def without_read_only_python_bodies(command: str) -> str:
 
 
 def _terminal_python_bodies(command: str) -> Iterator[tuple[int, int, str]]:
-    """Span and text, as python gets it, of each quoted heredoc body that is the program of a plain ``python3`` command whose output reaches only
-    the terminal, /dev/null or text filters. None when the command has a group, a compound or an ``exec``."""
+    """Span and text (as python gets it) of each quoted heredoc body that is the program of a plain ``python3`` command
+    whose output reaches only the terminal, /dev/null or text filters. None when the command has a group, a compound or
+    a word that can move later output (``exec``)."""
     openers: list[tuple[int, int]] = []
     tokens = _lex_shell(command, openers)
     if any(token in {("op", "("), ("op", ")")} for token in tokens):
