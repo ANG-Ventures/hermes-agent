@@ -11,6 +11,7 @@ import logging
 import os
 import shlex
 import shutil
+import socket
 import sqlite3
 import stat
 import subprocess
@@ -314,13 +315,137 @@ def test_a_lost_answer_never_leaves_two_homes_writing(hosts, monkeypatch, acts, 
     else:
         with pytest.raises(kco.MoveRefused, match="did not say" if deaf else "rc 255") as refused:
             kco.move(plan)
-        if deaf:        # the command it prints for the old home names the hermes command of the new one
-            assert f"--ssh <how to reach it> --remote-cmd {shlex.quote(REMOTE_CMD)} --epoch" in str(refused.value)
+        if deaf:        # one command ends it, and until then `status` names the move and that its process is gone
+            assert "`hermes kanban coordinator recover`" in str(refused.value)
+            assert kco.status(a)["move"]["to"] == socket.gethostname()
     assert kco.read_pointer(a).state == state
+    if deaf:            # reader H3: the old home is pointed to the new one with the route and the first home's name
+        monkeypatch.setattr(_LostReply, "deaf", False)
+        monkeypatch.setattr(kco, "_runs", lambda mover: False)      # the move's process: this test's own, gone
+        assert kco.recover(a)["taken"] is True
+        there = kco.read_pointer(a)
+        assert (there.state, there.ssh, there.remote_cmd, there.origin) == ("away", "b", REMOTE_CMD, socket.gethostname())
+        assert "move" not in kco.status(a)
     b = hosts("b")
     assert (b / "kanban.db").exists() is acts
     if not acts:
         assert list((b / "kanban" / kco.STAGING).glob("in-*")) == []       # an unpack still on its way finds nothing
+
+
+def _given(a: Path, b: Path, token: str, hosts) -> None:
+    """``a`` closes for the move ``token`` and ``b`` takes its board, as the move's steps do it."""
+    hosts("a")
+    kco.pack(a, final=True, token=token, to_home="b-host", route={"ssh": "b", "remote_cmd": REMOTE_CMD})
+    kco.asking(a, token)
+    hosts("b")
+    shutil.copytree(a / "kanban" / "attachments", b / "kanban" / "attachments", dirs_exist_ok=True)
+    shutil.copytree(a / "kanban" / kco.STAGING / "out", b / "kanban" / kco.STAGING / f"in-{token}" / "db")
+    kco.unpack(b, token)
+    hosts("a")
+
+
+def test_a_home_that_gave_its_board_is_no_home_again_by_a_hand_command(hosts, monkeypatch):
+    """Reader H2: the mover died after the new home took the board. Removing ``reserved`` and pointing the old
+    home back made two homes that started the same cards. The old home now needs the new home's own answer."""
+    from gateway import kanban_pointer_fault
+    monkeypatch.setattr(kanban_pointer_fault, "_note", lambda fault: None)      # no page from a test
+    a = hosts("a")
+    task = _card_with_file()
+    b = hosts("b")
+    _given(a, b, "tok", hosts)
+    with pytest.raises(kco.MoveRefused, match="coordinator recover"):
+        kco.point(a, state=kco.HERE, epoch=0)
+    kco._reservation(a).unlink()                # what the old text told the operator to do
+    with pytest.raises(kco.MoveRefused, match="gave the board"):
+        kco.point(a, state=kco.HERE, epoch=0)
+    with pytest.raises(kco.MoveRefused, match="took the board"):         # with the token: it asks the new home itself
+        kco.point(a, state=kco.HERE, epoch=0, home="a", token="tok")
+    kco.write_pointer(a, kco.Pointer())         # the pointer file edited by hand
+    with pytest.raises(ValueError, match="gave the board"):
+        kco.read_pointer(a)
+    assert kanban_pointer_fault.board_is_here() is False
+    with pytest.raises(ValueError, match="gave the board"):
+        with kbc.connect_closing() as conn:
+            kb.add_comment(conn, task, "late", "a second writer")
+    assert kco.status(a)["stale"]
+    assert kco.recover(a) == {"move": "tok", "taken": True, "home": "b-host", "repointed": []}
+    there = kco.read_pointer(a)
+    assert (there.state, there.ssh, there.origin) == (kco.AWAY, "b", socket.gethostname())
+
+
+def test_a_home_whose_board_was_not_taken_is_the_home_again_by_recover_and_the_copies_are_never_taken_late(hosts):
+    """Reader H2, the other half: the mover died before the new home was asked. ``recover`` asks the new home under
+    its lock; its no is for good, so an unpack that arrives later takes nothing."""
+    a = hosts("a")
+    _card_with_file()
+    kco.pack(a, final=True, token="tok", to_home="b-host", route={"ssh": "b", "remote_cmd": REMOTE_CMD})
+    b = hosts("b")
+    shutil.copytree(a / "kanban" / "attachments", b / "kanban" / "attachments")
+    hosts("a")
+    assert kco.read_pointer(a).state == kco.MOVING
+    assert kco.recover(a) == {"move": "tok", "taken": False, "home": socket.gethostname(), "repointed": []}
+    assert kco.read_pointer(a).state == kco.HERE and kco.status(a)["gave"] is None
+    hosts("b")
+    shutil.copytree(a / "kanban" / kco.STAGING / "out", b / "kanban" / kco.STAGING / "in-tok" / "db")
+    with pytest.raises(kco.MoveRefused, match="already answered"):
+        kco.unpack(b, "tok")
+    assert not (b / "kanban.db").exists()
+    hosts("a")
+    with pytest.raises(kco.MoveRefused, match="no move of this board stopped"):
+        kco.recover(a)
+
+
+@needs_rsync
+@pytest.mark.parametrize("tries", (1, 2))
+def test_a_first_home_that_dies_while_it_takes_the_board_back_follows_and_feeds_the_other_again(hosts, monkeypatch, tries):
+    """The kill sweep, 17 states of a pull back: its pointer stayed `moving` after the no, so it sent the board's
+    home nothing and that home placed no card 300 s later."""
+    from hermes_cli import kanban_home_files as khf
+    a = hosts("a")
+    _card_with_file()
+    assert kco.move(kco.MovePlan(to="b", remote_cmd=REMOTE_CMD))["epoch"] == 1
+    hosts("a")
+    before = kco.read_pointer(a)
+    assert khf.feeds(before, a)
+    b = hosts("b")
+    kco.pack(b, final=True, token="tok", to_home="a-host")
+    hosts("a")
+    shutil.copytree(b / "kanban" / kco.STAGING / "out", a / "kanban" / kco.STAGING / "in-tok" / "db")
+
+    class Killed(BaseException):
+        pass
+
+    def die(*a, **kw):
+        raise Killed
+    monkeypatch.setattr(kco, "_check_copies", lambda *a, **kw: {})
+    monkeypatch.setattr(kco, "_publish", die)
+    for _ in range(tries):
+        with pytest.raises(Killed):
+            kco.unpack(a, "tok")
+    assert kco.read_pointer(a).state == kco.MOVING
+    assert kco.settle(a, "tok") == {"taken": False}
+    assert kco.read_pointer(a) == before and khf.feeds(kco.read_pointer(a), a)
+
+
+@needs_rsync
+def test_a_move_typed_on_a_computer_that_only_follows_the_board_changes_nothing(hosts, monkeypatch):
+    """Reader H1: after a -> b, ``move --to a`` typed on a third computer sent its own (absent) files to a before
+    any check, and a's three files were deleted under "nothing was changed"."""
+    from hermes_cli import kanban_home_files as khf
+    a = hosts("a")
+    _card_with_file()
+    for rel in khf.FILES:
+        (a / rel).parent.mkdir(parents=True, exist_ok=True)
+        (a / rel).write_text("a's own\n")
+    assert kco.move(kco.MovePlan(to="b", remote_cmd=REMOTE_CMD))["epoch"] == 1
+    c = hosts("c")
+    (c / "fleet").mkdir()
+    (c / "fleet" / "fleet-roles.json").write_text('{"schema": 1, "hosts": {}}')
+    monkeypatch.setattr(kco, "same_host", lambda one, other, root=None: False)     # c is another computer than a
+    with pytest.raises(kco.MoveRefused, match="has no card to give"):
+        kco.move(kco.MovePlan(to="a", remote_cmd=REMOTE_CMD))
+    assert [(a / rel).read_text() for rel in khf.FILES] == ["a's own\n"] * 3
+    assert not (a / "kanban" / kco.STAGING / kco.MOVER).exists() and not list((a / "kanban" / kco.STAGING).glob("in-*"))
 
 
 @needs_rsync
