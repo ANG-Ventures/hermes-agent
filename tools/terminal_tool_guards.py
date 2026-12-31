@@ -682,12 +682,14 @@ def gateway_lifecycle_block(
     # Keep the specific launchctl diagnostic when this optional pre-scan fits the
     # budget. The full fail-closed guard below still runs when it does not, so
     # oversized roots never reach shlex here.
+    local_backend = env_type == "local"
     if finds(contains_launchctl_submit_command):
-        return _blocked_json(launchctl_refusal(command), "error", blocked_by=_GATEWAY_LIFECYCLE_BLOCK_MARKER)
+        return _blocked_json(
+            launchctl_refusal(command, local_backend=local_backend), "error", blocked_by=_GATEWAY_LIFECYCLE_BLOCK_MARKER,
+        )
     # ``cwd`` is the call's cwd resolved once by terminal_tool (workdir already applied), the directory the
     # launch uses; never re-apply ``workdir`` or read the shared ``env.cwd`` (t_09df9eb7).
     guard_cwd = cwd
-    local_backend = env_type == "local"
     unsafe, refusal, hit = scan_gateway_lifecycle_detail(
         command,
         cwd=guard_cwd,
@@ -719,7 +721,7 @@ def gateway_lifecycle_block(
         # diagnosable from the refusal alone (card t_4fded0bd).
         where = f" Tripped by {hit}." if hit else ""
         if hit and LAUNCHCTL_CALL_HIT in hit:
-            where += " " + launchctl_in_script_hint(hit)
+            where += " " + launchctl_in_script_hint(hit, local_backend=local_backend)
         return _blocked_json(
             "Blocked: command or referenced script cannot restart, stop, or "
             "uninstall the gateway from inside the gateway process. The gateway would "

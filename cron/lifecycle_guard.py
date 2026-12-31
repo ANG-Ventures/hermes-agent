@@ -3181,16 +3181,19 @@ def _lifecycle_command_scan_with_data_exemption(text: str) -> bool:
     return _describe_lifecycle_command_with_data_exemption(text) is not None
 
 
-def _describe_direct_lifecycle_scan(command: str) -> Optional[str]:
-    """Pure-string direct scans: lifecycle regex (data-exempted) + submit. Names the hit."""
+def _describe_direct_lifecycle_scan(command: str, quote_call: bool = True) -> Optional[str]:
+    """Pure-string direct scans: lifecycle regex (data-exempted) + submit. Names the hit.
+
+    ``quote_call=False`` leaves a launchctl call's arguments out: *command* is the text of a file the
+    model's backend may not be able to read."""
     hit = _describe_lifecycle_command_with_data_exemption(command)
     if hit is not None:
         return hit
     arguments = next(refused_launchctl_arguments(command), None)
     if arguments is None:
         return None
-    call = shlex.join(["launchctl", *arguments])
-    return f"`{call if len(call) <= 1000 else 'launchctl submit|bootstrap'}`{LAUNCHCTL_CALL_HIT}"
+    call = shlex.join(["launchctl", *arguments]) if quote_call else ""
+    return f"`{call if 0 < len(call) <= 1000 else 'launchctl submit|bootstrap'}`{LAUNCHCTL_CALL_HIT}"
 
 
 def _direct_lifecycle_scan(command: str) -> bool:
@@ -4381,7 +4384,9 @@ def _contains_unsafe_gateway_action(
             charge=charge, gateway_pid=gateway_pid, soft_refs=soft_refs, rescan=rescan,
         )
 
-    hit = _describe_direct_lifecycle_scan(command)
+    # Scripts are read from this host first, also for a remote backend whose model cannot see them.
+    quote_call = depth == 0 or budget.local_reads
+    hit = _describe_direct_lifecycle_scan(command, quote_call)
     if hit is not None:
         budget.hit = budget.hit or hit + ("" if depth == 0 else f" (in a referenced script, depth {depth})")
         return True
@@ -4405,7 +4410,7 @@ def _contains_unsafe_gateway_action(
         # strings going into it are not data (write-then-run class, R6)
         if masked_body != body and _python_write_may_run(body, shell_only):
             masked_body = body
-        hit = _describe_direct_lifecycle_scan(masked_body)
+        hit = _describe_direct_lifecycle_scan(masked_body, quote_call)
         if hit is not None:
             budget.hit = budget.hit or hit + " (inside a python heredoc body)"
             return True

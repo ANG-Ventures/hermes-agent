@@ -74,9 +74,9 @@ def refusal(tmp_path, monkeypatch):
 
     monkeypatch.setattr(systemd_scope, "_is_supervised_gateway_process", lambda: True)
 
-    def run(command):
+    def run(command, env_type="local", env=None):
         blocked = gateway_lifecycle_block(
-            command=command, env=None, env_type="local", cwd=str(tmp_path), workdir=None,
+            command=command, env=env, env_type=env_type, cwd=str(tmp_path), workdir=None,
             session_key="diagnostic-test",
         )
         if blocked is None:
@@ -158,6 +158,24 @@ def test_a_refused_call_inside_a_script_is_told_its_reason_and_the_form(refusal,
     assert "launchctl submit -l com.x.y" in error and "The bootstrap is refused" not in error
     script.write_text(f"#!/bin/sh\nlaunchctl bootstrap gui/501 {plist}\n")
     assert refusal(f"bash {script}") is None
+
+
+def test_a_remote_backend_is_not_told_what_a_file_on_this_host_holds(refusal, job, tmp_path):
+    """The guard reads scripts and plists on this host first; a sandboxed model cannot read them."""
+    script = tmp_path / "host.sh"
+    script.write_text("#!/bin/sh\nlaunchctl submit -l com.x.y -- /bin/tool --token host-secret\n")
+    assert "host-secret" in refusal(f"bash {script}", env=object())
+    in_script = refusal(f"bash {script}", env_type="docker", env=object())
+    assert "launchctl submit|bootstrap" in in_script and "host-secret" not in in_script
+    assert "com.x.y" not in in_script and FORM in in_script
+
+    program = tmp_path / "watch.sh"
+    program.write_text("#!/bin/sh\nhermes gateway restart\n")
+    for plist in (job("helper", label="ai.hermes.gateway"), job("watch", program=("/bin/sh", str(program)))):
+        typed = refusal(f"launchctl bootstrap gui/501 {plist}", env_type="docker", env=object())
+        assert FORM in typed and "is refused inside a supervised gateway. " in typed, typed
+    # What the model typed itself still names the reason.
+    assert "`gui/$U` is a variable" in refusal("launchctl bootstrap gui/$U /a.plist", env_type="docker", env=object())
 
 
 def test_the_detached_runner_is_named_only_where_it_is_installed(refusal, tmp_path, monkeypatch):
