@@ -302,7 +302,8 @@ def let_go(conn: sqlite3.Connection, transport: Any, outs: dict) -> dict[str, st
     in Linear leaves the scope (``cap.linear_leave_out``), as a card closed before the enrollment does; another card that
     only waited to send links to such a one has no line (''): those links are out of scope too. A card that waits for one
     still in scope keeps its pending line, which names the link. So does a card whose refusal does not stand now
-    (:func:`_refused_now`): the next sync tries it again."""
+    (:func:`_refused_now`): the next sync tries it again. And so does one with an issue in Linear and a comment that did
+    not get there (t_6ad89d5c), unless the send filter withholds it; with no issue, comments wait for the refused text."""
     from hermes_cli import kanban_db_capture as cap, kanban_linear_out as lo, kanban_linear_secret_release as sr
     lines, gone = {}, set()
     for card, out in outs.items():
@@ -313,6 +314,9 @@ def let_go(conn: sqlite3.Connection, transport: Any, outs: dict) -> dict[str, st
             if not _refused_now(conn, transport, card, refused[1].rpartition(":")[2]):
                 continue
             no_issue = bool(lo._unsent_refusal(conn, transport, card))
+            if not no_issue and any(kind == "comment" and not comment_withheld(conn, key, transport.real_text)
+                                    for kind, key, _ in lo.unconfirmed(conn, card)):
+                continue
             with lo._txn(conn):
                 left_out = no_issue and not claim_waits(conn, card) and cap.linear_leave_out(conn, card)
         if left_out:
