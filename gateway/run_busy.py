@@ -29,7 +29,7 @@ from gateway.run_compression_hold import CompressionLockRead, compression_active
 from gateway.platforms.base import EphemeralReply
 from gateway.platforms.base_asks import reply_reached_turn
 from gateway.platforms.event import MessageEvent, MessageType
-from gateway.platforms.helpers import note_inbound_settled
+from gateway.platforms.helpers import note_inbound_settled, note_joined
 from gateway.queue_mgmt import _refusal_log_reset, _refusal_log_suffix
 from gateway.session import SessionSource
 from gateway.session_authorities import all_authorities
@@ -2602,6 +2602,7 @@ class GatewayBusySessionMixin:
         ):
             return False
 
+        await note_joined(adapter, event)  # a steer's row names one message id
         _busy_state = self._peek_session_state(session_key)
         running_agent = _busy_state.turn.agent if _busy_state else None
         _steer_asked = effective_mode == "steer"

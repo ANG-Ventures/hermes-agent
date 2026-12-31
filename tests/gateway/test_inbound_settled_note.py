@@ -91,3 +91,90 @@ def test_a_message_the_emergency_stop_blocks_is_reported_settled(monkeypatch):
 
     assert GatewayRunner._hm_estop_gate(runner, event, event.source, False) == "paused"
     assert adapter.settled == [event]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text, noted", [
+    ("/status", True), ("/reasoning high", True), ("/no-such-command", False), ("hello", False)])
+async def test_a_command_typed_mid_turn_is_written_down_before_it_acts(text, noted):
+    """One that only gets queued behind the turn has not begun: written down there, a kill lost it. A setting kept
+    until the turn ends is written down: its reply says that a restart loses it and to type it again."""
+    order, event = [], _event(text)
+
+    async def starts(event):
+        order.append("noted")
+
+    async def status(event, *_rest):
+        order.append("acted")
+        return "ok"
+    adapter = SimpleNamespace(note_command_starts=starts)
+    runner = SimpleNamespace(
+        _delivery_adapter_for=lambda source: adapter, _handle_status_command=status,
+        _slash_access_reply=AsyncMock(return_value=None),
+        _hm_busy_plugin_command=AsyncMock(return_value=(False, None)), _dispatch_busy_slash_command=status)
+
+    await GatewayRunner._hm_busy_slash_or_photo(runner, event, event.source, "key")
+
+    assert order == (["noted", "acted"] if noted else [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text, expected", [
+    ("/status", ["noted", "resolved"]),
+    ("/a-skill do it", ["resolved"]),  # becomes a turn, whose row says that it ran
+])
+async def test_an_idle_command_is_written_down_only_when_it_acts_itself(monkeypatch, text, expected):
+    order, event = [], _event(text)
+
+    async def starts(event):
+        order.append("noted")
+
+    async def resolve(event, source, key):
+        order.append("resolved")
+        command = event.get_command()
+        return False, None, command, command
+    monkeypatch.setattr("hermes_cli.plugins.registered_plugin_command", lambda name: None)
+    adapter = SimpleNamespace(note_command_starts=starts)
+    runner = SimpleNamespace(
+        _delivery_adapter_for=lambda source: adapter, _route_stop_epoch=lambda key: 0, _hm_resolve_command=resolve,
+        _hm_quick_command=lambda name: (name, None), _is_deferred_setting=lambda *args: False,
+        _hm_dispatch_canonical_command=AsyncMock(return_value=(False, None)),
+        _hm_dispatch_quick_and_plugin_commands=AsyncMock(return_value=(False, None, event.get_command())),
+        _run_in_executor_with_context=AsyncMock(return_value=None), _hm_skill_slash_rewrite=None,
+        _admit_command_turn=AsyncMock(return_value=(False, None)))
+    runner._hm_command_acts = GatewayRunner._hm_command_acts.__get__(runner)
+
+    await GatewayRunner._hm_dispatch_idle_commands(runner, event, event.source, "key")
+
+    assert order == expected
+
+
+@pytest.mark.asyncio
+async def test_a_message_refused_while_the_gateway_drains_stays_unfinished():
+    """The refusal comes from the command step, which sees plain text too. Settled there, no later start ran the
+    message (16 of 649 in a kill run)."""
+    settled, event = [], _event("hello")
+    adapter = SimpleNamespace(note_inbound_settled=settled.append)
+    runner = SimpleNamespace(
+        _delivery_adapter_for=lambda source: adapter, _route_stop_epoch=lambda key: 0,
+        _hm_command_acts=lambda command: False, _is_deferred_setting=lambda *args: False,
+        _hm_resolve_command=AsyncMock(return_value=(False, None, None, None)),
+        _hm_dispatch_canonical_command=AsyncMock(return_value=(False, None)),
+        _hm_dispatch_quick_and_plugin_commands=AsyncMock(return_value=(True, "restarting", None)))
+
+    handled, _reply = await GatewayRunner._hm_dispatch_idle_commands(runner, event, event.source, "key")
+
+    assert handled and settled == []
+
+
+@pytest.mark.parametrize("text, key, noted", [
+    ("/status", "drain_rejected", True), ("/status", "drain_queued", False), ("hello", "drain_rejected", False)])
+def test_a_command_a_drain_refused_is_reported_settled(text, key, noted):
+    """Its sender is told that it does not run, so the next start must not run it."""
+    from gateway.drain_notice import drain_notice
+
+    adapter, event = _adapter(), _event(text)
+    runner = SimpleNamespace(_delivery_adapter_for=lambda source: adapter, _status_action_gerund=lambda: "restarting")
+
+    assert drain_notice(runner, event, key) is not None
+    assert adapter.settled == ([event] if noted else [])

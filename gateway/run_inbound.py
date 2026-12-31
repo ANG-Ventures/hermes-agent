@@ -27,7 +27,7 @@ from gateway.inbound_reply_context import with_reply_pointer
 from gateway.platforms.base import EphemeralReply
 from gateway.platforms.base_delivery_ledger import reply_is_private
 from gateway.platforms.event import MessageEvent, MessageType, clean_attachment_filename
-from gateway.platforms.helpers import note_inbound_settled
+from gateway.platforms.helpers import note_command_starts, note_inbound_settled
 from session_rules.fork_markers import defuse_steer_origin
 from gateway.drain_notice import (
     carry_silently, chat_cleared, drain_notice, park_during_start, question_stays_open, queues_in_drain, replay_busy_mode, replied)
@@ -692,7 +692,10 @@ class GatewayInboundMixin(
         from hermes_cli.commands import resolve_command as _resolve_cmd_inner, retired_command_notice
         _evt_cmd = event.get_command()
         _cmd_def_inner = _resolve_cmd_inner(_evt_cmd) if _evt_cmd else None
-        if _cmd_def_inner is None and (retired := retired_command_notice(_evt_cmd)):
+        retired = retired_command_notice(_evt_cmd) if _cmd_def_inner is None else None
+        if retired or _cmd_def_inner:  # a setting kept until the turn ends too: its reply says a restart loses it
+            await note_command_starts(self._delivery_adapter_for(source), event)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+        if retired:
             return True, retired  # renamed: answered mid-run, never queued as the next turn
         if _cmd_def_inner:
             # /status and /context are intentionally pre-gate so users always see session state.
@@ -1488,6 +1491,8 @@ class GatewayInboundMixin(
         A command rewritten into a turn keeps the /stop and /new epoch it arrived under, read before
         the (slow, off-loop) rewrite, so a reset during it drops the command, as on the busy path."""
         stop_epoch = self._route_stop_epoch(_quick_key)
+        if self._hm_command_acts(event.get_command()):
+            await note_command_starts(self._delivery_adapter_for(source), event)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
         _handled, _result, command, canonical = await self._hm_resolve_command(event, source, _quick_key)
         if not _handled and self._is_deferred_setting(canonical, event) and (   # settings pending:
                 (_state := self._peek_session_state(_quick_key)) and _state.conversation.deferred_settings):
@@ -1507,6 +1512,16 @@ class GatewayInboundMixin(
         if not _handled and command:  # rewritten into a turn: the authority's FIFO, like text
             _handled, _result = await self._admit_command_turn(event, source, _quick_key, stop_epoch)
         return _handled, _result
+
+    def _hm_command_acts(self, command: Optional[str]) -> bool:
+        """Whether a typed command acts by itself. A skill or a bundle does not: it becomes a turn after a slow
+        rewrite, and the turn's row says that it ran."""
+        from hermes_cli.commands import resolve_command, retired_command
+        from hermes_cli.plugins import registered_plugin_command
+        return bool(command) and bool(
+            resolve_command(command) or retired_command(command)
+            or self._hm_quick_command(command)[1] is not None  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+            or registered_plugin_command(command))
 
     def _hm_rescue_orphaned_fifo(
         self, event: MessageEvent, source: SessionSource, is_internal: bool, _quick_key: str

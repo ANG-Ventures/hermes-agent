@@ -5922,6 +5922,9 @@ class GatewayRunner(
         eventless ``pending``: ``source`` names only the turn's opener.
         """
         from gateway.fork_ext import restart_followups
+        from gateway.platforms.helpers import note_joined
+        if (origin := getattr(pending_event, "source", None)) is not None:
+            await note_joined(self._delivery_adapter_for(origin), pending_event)
         call = self._followup_to_spool(session_key, pending_event, pending, source, reason=reason, writers=writers)
         path = None
         if call is not None:
