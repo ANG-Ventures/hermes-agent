@@ -660,11 +660,11 @@ def _change(c, args, who, proof):
                       int(time.time()))).rowcount
 
 
-def _lands_after(c, args, who, proof):
+def _linker(source, proof):
+    """Refuse a caller that is neither an operator nor the run that implements the PR ``source``."""
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_records_prs import implementer_card
 
-    source = _pr_key(args.pr)
     if proof != 'operator':
         card = implementer_card(*source)
         if not card or proof != 'worker_run':
@@ -672,11 +672,28 @@ def _lands_after(c, args, who, proof):
         with kb.connect_closing(board=card.board, readonly=True) as board:
             if not _implementing_run(board, card.task_id):
                 raise ValueError('not the implementing run')
+
+
+def _lands_after(c, args, who, proof):
+    source = _pr_key(args.pr)
+    _linker(source, proof)
     changed = []
     made = _link(c, source, _pr_key(args.target), who, proof, changed=changed)
     if made is None and not changed:
         print(f'{args.pr} is already declared to land after {args.target}')
     return int(made is not None or bool(changed))
+
+
+def _link_end(c, args, who, proof):
+    """End one wait by hand. The row then names who ended it, so an undo of a rebuild leaves it, and has no head, so an
+    explicit line from before counts as answered too: no replay or rebuild opens the wait again. A later line does."""
+    source, target = _pr_key(args.pr), _pr_key(args.target)
+    _linker(source, proof)
+    where = '1' if proof == 'operator' else "proof='worker_run'"
+    if not _alter(c, links_db(c), source, target, None, where, ended_at=int(time.time()), to_head=None, set_by=who, proof=proof):
+        only = '' if proof == 'operator' else ' that a worker declared; only an operator ends another'
+        raise ValueError(f'{args.pr} has no live link to {args.target}{only}')
+    return 1
 
 
 def _default_board(args):
@@ -725,6 +742,7 @@ def setup_parser(sub):
     p.add_argument('--proof', required=True, choices=_PROOFS)
     p.add_argument('--from-head')
     p.add_argument('--patch-id')
-    p = verb(sub, 'lands-after', 'links', _lands_after)
-    p.add_argument('pr')
-    p.add_argument('target')
+    for name, fn in ('lands-after', _lands_after), ('link-end', _link_end):   # the second takes back the first
+        p = verb(sub, name, 'links', fn)
+        p.add_argument('pr')
+        p.add_argument('target')

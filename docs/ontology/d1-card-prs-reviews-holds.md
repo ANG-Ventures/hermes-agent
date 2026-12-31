@@ -566,7 +566,8 @@ implementer or an operator. The line workers write, `stacked-on: <repo>#<parent>
 without a repo is about the one repo the card had PRs in when the line was written, or first got one in. With more than one it makes no link and ends none.
 The line is often posted before the PR exists, so a card's earlier lines are read again when it is given a PR. That gives no live link to a parent GitHub
 reports closed unmerged. A parent can still close later: a reader asks GitHub for the parent of each live link. Merged: met. Open, unanswered or
-closed unmerged: the PR waits, and for a closed parent the reader reports it, since the branch may hold the parent's commits. Prose such as "depends on #12" in a handoff stops being a dependency. The handback refuses such prose
+closed unmerged: the PR waits, and for a closed parent the reader reports it, since the branch may hold the parent's commits. `records link-end <pr> <pr>` ends one
+link by hand: an operator any, the PR's implementing run one that a worker declared. Prose such as "depends on #12" in a handoff stops being a dependency. The handback refuses such prose
 in a PR body and names the verb, so a dependency is not lost silently.
 
 **Readers to convert.** `kanban-review-merge-pass.py`, `lib/landable.py`, `restack-onto-main.py`.

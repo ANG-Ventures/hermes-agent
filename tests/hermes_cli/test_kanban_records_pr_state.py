@@ -939,3 +939,49 @@ def test_a_restored_cron_line_is_not_the_operators(home, monkeypatch):
         c.commit()
         _give(tid, 11)
         assert not _live(c)
+
+
+@pytest.mark.parametrize('rebuilt', [False, True])
+def test_a_wait_ended_by_hand_stays_ended_until_it_is_said_again(home, monkeypatch, rebuilt):
+    boards.switch(home, links='off' if rebuilt else 'on', prs='on')
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c, 11)
+        line = f'stacked-on: {REPO}#7@{SHA}'
+        kb.add_comment(c, tid, 'builder', line, run_id=run)
+        _said(c, tid, run, 100, f'lands-after: {REPO}#7')   # never read: the links were off
+        c.commit()
+        if rebuilt:
+            c.execute("DELETE FROM task_comments WHERE body LIKE 'lands%'")
+            c.commit()
+            assert prs._cli('--board', 'default', 'records', 'rebuild', '--apply') == 0
+            boards.switch(home, links='on', prs='on')
+        monkeypatch.setattr(rec, 'caller_proof', lambda: ('apollo', 'operator'))
+        assert _live(c) == [(11, 7)]
+        assert cli('link-end', PR, f'{REPO}#8') != 0
+        assert _live(c) == [(11, 7)]
+        assert cli('link-end', PR, f'{REPO}#7') == 0
+        assert not _live(c)
+        if rebuilt:
+            assert prs._cli('--board', 'default', 'records', 'rebuild', '--undo', '--apply') == 0
+        assert prs._cli('--board', 'default', 'records', 'rebuild', '--apply') == 0
+        _give(tid, 20)
+        assert not _live(c)
+        assert [tuple(r) for r in c.execute('SELECT set_by, proof FROM pr_links')] == [('apollo', 'operator')]
+        assert cli('lands-after', PR, f'{REPO}#7') == 0
+        assert _live(c) == [(11, 7)]
+
+
+@pytest.mark.parametrize('declared, ender, ends', [
+    ('worker_run', 'worker_run', True), ('operator', 'worker_run', False), ('rebuilt', 'worker_run', False),
+    ('worker_run', 'machine', False), ('worker_run', 'other_run', False)])
+def test_who_may_end_a_wait(home, monkeypatch, declared, ender, ends):
+    with kb.connect_closing() as c:
+        _builder(home, monkeypatch, c, 11)
+        c.execute("INSERT INTO pr_links(repo,number,kind,to_repo,to_number,set_by,proof,created_at) "
+                  "VALUES(?,11,'lands_after',?,7,'x',?,100)", (REPO.lower(), REPO.lower(), declared))
+        c.commit()
+        if ender == 'other_run':
+            monkeypatch.setattr(rec, 'own_run', lambda c, tid: None)
+        monkeypatch.setattr(rec, 'caller_proof', lambda: ('builder', 'worker_run' if ender == 'other_run' else ender))
+        assert (cli('link-end', PR, f'{REPO}#7') == 0) is ends
+        assert _live(c) == ([] if ends else [(11, 7)])
