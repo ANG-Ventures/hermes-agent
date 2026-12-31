@@ -23473,9 +23473,7 @@ def card_declared_scope(body: Optional[str]) -> tuple[list[str], str]:
     behaviour). An empty list means unrestricted.
     """
     text = body or ""
-    # A declaration counts only at the top level of the text, not inside a list item, comment, quote or code block.
-    declares = any(_SCOPE_ANY_RE.match(ln) or _SCOPE_HEADING_RE.match(ln) for ln in text.splitlines())
-    lines = _attrs.card_lines(text) if declares else []
+    lines = _attrs.card_lines(text, _SCOPE_ANY_RE, _SCOPE_HEADING_RE)   # only a line at the top level declares
     if any(top and _SCOPE_ANY_RE.match(ln) for ln, top in lines):
         return [], "any"
     start = next((i for i, (ln, top) in enumerate(lines) if top and _SCOPE_HEADING_RE.match(ln)), None)

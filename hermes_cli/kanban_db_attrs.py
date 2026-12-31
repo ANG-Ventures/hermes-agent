@@ -101,13 +101,15 @@ def is_repo(value: str) -> bool:
     return bool(_VALIDATORS["repo"](value))
 
 
-def card_lines(body: Optional[str]) -> list[tuple[str, bool]]:
+def card_lines(body: Optional[str], *declarations: re.Pattern) -> list[tuple[str, bool]]:
     """``(line, top)`` for each line of a card that can declare something: not one in a fenced code block, an HTML
     comment or a block quote. ``top``: it stands in no list item and is not indented like code. CommonMark says where a
-    block ends, so nothing begun inside a container reaches past it."""
+    block ends, so nothing begun inside a container reaches past it. Empty if no line reads as one of ``declarations``."""
+    lines = (body or "").splitlines()
+    if not any(rule.match(line) for line in lines for rule in declarations):
+        return []
     from markdown_it import MarkdownIt   # slow to import, and few bodies get here
 
-    lines = (body or "").splitlines()
     indent = [len(text) - len(text.lstrip()) for text in (line.expandtabs(4) for line in lines)]
     markdown, tokens = MarkdownIt("commonmark"), []
     markdown.block.parse("\n".join(lines).replace("\0", " "), markdown, {}, tokens)
@@ -126,9 +128,7 @@ def card_lines(body: Optional[str]) -> list[tuple[str, bool]]:
 
 def declared_no_pr(body: Optional[str]) -> Optional[str]:
     """The reason of the card's own ``no-pr`` line, or None. A line in a code block, fenced or indented, is an example."""
-    if not any(map(_NO_PR.fullmatch, (body or "").splitlines())):
-        return None
-    for line, _top in card_lines(body):
+    for line, _top in card_lines(body, _NO_PR):
         if not line.expandtabs(4).startswith("    ") and (m := _NO_PR.fullmatch(line)):
             return (m[1] or "").strip() or "no-pr"
     return None
