@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any, AsyncIterator, Awaitable, Callable
 
-from gateway.kanban_home_link import held_wakes
+from gateway.kanban_home_link import ROUTES, held_wakes
 from gateway.kanban_watchers_common import _to_thread_process_service, logger
 from gateway.kanban_watchers_notifier import MAX_SEND_FAILURES, finish_wakes, rewind_together, unwritten_settles
 from gateway.wake import StoredRouteUnread, WakeRefused
@@ -110,7 +110,7 @@ async def put_back(runner: Any, d: dict) -> None:
 async def refund_wake(runner: Any, d: dict, refused: Exception) -> None:
     """The chat is alive and did not take the wake: give its recorded claims back, no attempt counted."""
     if isinstance(refused, StoredRouteUnread):
-        held_wakes(runner).hold()       # said once for all of them
+        held_wakes(runner, ROUTES).hold()       # said once for all of them
     else:
         logger.info("kanban notifier: wake for %s not taken, kept: %s", d["sub"]["task_id"], refused)
     held = d.get("held")

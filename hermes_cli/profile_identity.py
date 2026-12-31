@@ -45,7 +45,8 @@ def migrate_profile_identity(old_name: str, new_name: str) -> bool:
     with no live multiplexer, session identity are durable-only and safe to rewrite here.
     Idempotent: re-running a completed migration succeeds with nothing left to rekey. Where that same
     rename is on record as completed (``conversations.rename_to_repeat``) and a profile has the old name again, the
-    session identity is not touched at all: what has the old name by now belongs to that later profile. A damaged record refuses the whole retry.
+    session identity is not touched at all: what has the old name by now belongs to that later profile. A damaged record refuses the whole retry,
+    and so does a sign that the profile had the old name once more after that record.
     Returns True when all applicable identity was migrated, False when any durable migration failed or a live
     gateway would not accept the routing migration.
     """

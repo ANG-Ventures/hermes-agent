@@ -24,8 +24,8 @@ from hermes_cli import kanban_db_notify as kbn
 from hermes_constants import get_hermes_home, reset_hermes_home_override, set_hermes_home_override
 from tests.waiting import async_wait_until
 from tests.gateway.test_kanban_boomerang_wake_dispatch import (  # noqa: F401
-    _REAL_ALIVE, _REAL_RUN_ENTRY, HUMAN, _card, _claimed_entry, _claims, _config, _green, _human_handback, _kill,
-    _mechanical_card, _reconcile, _resolved, _sub, _tick, _verdict, _worker_close, ah, env as wake_env,
+    _REAL_ALIVE, _REAL_RUN_ENTRY, HANDED_OVER, HUMAN, _card, _claimed_entry, _claims, _config, _green, _human_handback,
+    _kill, _mechanical_card, _reconcile, _resolved, _sub, _tick, _verdict, _worker_close, ah, env as wake_env,
 )
 from tests.gateway.test_kanban_boomerang_merge_hold import _comment
 
@@ -405,7 +405,7 @@ def test_retry_child_cut_again_is_lost_once_with_per_wake_budget(request):
     assert _reconcile(env) == 0
     assert env["dispatched"][-1] is redo and len(env["dispatched"]) == 2
     assert [s for s in env["adapter"].sent if "boomerang-wake" in s] == [
-        f"boomerang-wake {tid}: helper cut by a gateway restart (retry spent); the wake was delivered to this session"]
+        f"boomerang-wake {tid}: helper cut by a gateway restart (retry spent); {HANDED_OVER}"]
     assert [t.text for t in env["adapter"].handled] == [f"Task {tid} wake"]
     state = ah.BoomerangWakeState()
     assert state.get_claim(redo["key"])["outcome"] == "lost"

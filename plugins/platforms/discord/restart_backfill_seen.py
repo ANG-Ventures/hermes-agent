@@ -1,0 +1,401 @@
+"""What this gateway heard and read in each chat, and what it heard and has not finished, in the restart-recovery
+state file.
+
+The reconnect sweep (``restart_backfill_sweep``) reads only what lies outside the ranges of message ids this gateway
+heard live or an earlier sweep read, so how long the process was away and how much was said meanwhile do not decide
+what is recovered. A message heard live is known by id, not by age or by where a read stands: one this gateway took
+and did not finish is run by the next process however long it waited, and one it finished without a transcript row
+(a command, a typed answer or approval, one a gate refused) never is, also when a read of its chat failed or was cut
+before it.
+"""
+from __future__ import annotations
+
+import logging
+from collections import OrderedDict
+from typing import Any, Iterable
+
+logger = logging.getLogger(__name__)
+
+_DISCORD_EPOCH_MS = 1420070400000
+
+
+def snowflake_at(epoch_s: float) -> int:
+    return max(int(epoch_s * 1000) - _DISCORD_EPOCH_MS, 0) << 22
+
+
+def epoch_of(message_id: int) -> float:
+    return ((message_id >> 22) + _DISCORD_EPOCH_MS) / 1000
+
+
+def _as_id(raw: Any) -> int:
+    try:
+        return max(int(raw), 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _entry(newest: int, *, tail: bool = False) -> dict[str, Any]:
+    return {"c": newest, "r": [[newest, newest]], "g": tail, "o": set()}
+
+
+def _ranges(raw: Any, newest: int, limit: int) -> list[list[int]]:
+    """The stored ranges when they are in order and end at ``newest``; else the chat counts as heard up to
+    ``newest`` and no further back: a damaged record never sends a read back over what was heard live."""
+    whole = [[newest, newest]]
+    if not isinstance(raw, list):
+        return whole
+    ranges: list[list[int]] = []
+    for pair in raw:
+        if not (isinstance(pair, list) and len(pair) == 2):
+            return whole
+        first, last = min(_as_id(pair[0]), limit), min(_as_id(pair[1]), limit)
+        if not first or first > last or (ranges and first <= ranges[-1][1]):
+            return whole
+        ranges.append([first, last])
+    return ranges if ranges and ranges[-1][1] == newest else whole
+
+
+def _who(message: Any) -> tuple[Any, Any]:
+    """``(the person whose DM it is, the guild id)`` of a message's chat; one of them is None."""
+    channel = message.channel
+    guild = getattr(message, "guild", None) or getattr(channel, "guild", None)
+    if guild is not None:
+        return None, getattr(guild, "id", None)
+    author = getattr(message, "author", None)
+    person = getattr(channel, "recipient", None) or (None if getattr(author, "bot", False) else author)
+    return getattr(person, "id", None), None
+
+
+class SeenChatsState:
+    """Per chat: the newest message id heard or read (``c``); the ranges of ids this gateway heard live or a sweep
+    read (``r``, in order, the last one ending at ``c``; what lies between two of them was typed while nobody
+    listened and is unread; stored only when there is more than one); whether what comes after ``c`` is unread
+    (``g``, set for every chat when a gap opens, so never stored); and the ids an earlier process heard and did not
+    finish (``o``, stored as ``h`` together with the ones this process holds).
+
+    A base for the state class that owns ``_lock`` and the ``_writer`` persisting ``_seen_snapshot()``. A gap opens
+    for every chat when the process starts and on every new Discord session. Stores chat, user and guild ids and
+    message ids: no content.
+    """
+
+    _MAX_SEEN = 500
+    _MAX_HELD = 2000    # ids heard and not finished, over all chats; past it the oldest is forgotten
+    _MAX_TAKEN = 20000  # ids this process remembers having heard or run
+    _MAX_RANGES = 16    # per chat; past it the oldest unread span is given up
+    _lock: Any
+    _writer: Any
+
+    def _init_seen(self) -> None:
+        self._seen: dict[str, dict[str, Any]] = {}
+        self._seen_max = 0   # the newest message id heard in any chat; before any, when Discord first connected
+        self._first = 0      # when Discord first connected: nothing from before it is read
+        self._floor = 0      # where to read a chat with no entry from; 0 when no gap is open
+        self._gap_gen = 0    # counts gap openings, so a sweep can tell that a session began while it ran
+        self._known: set[str] = set()         # the chats with an entry when the newest gap opened
+        self._held: dict[int, str] = {}       # message id -> chat: heard or run by this process, not finished
+        self._taken: OrderedDict[int, None] = OrderedDict()  # every id this process heard live or ran
+        self._joined: dict[int, int] = {}     # an unfinished message id -> the id its turn's row carries
+
+    def _load_seen(self, raw: Any, now: float) -> None:
+        if not isinstance(raw, dict):
+            return
+        # An id later than now was stored under a wrong clock: read as now, or nothing is recovered until then.
+        limit = snowflake_at(now)
+        chats = raw.get("chats")
+        for cid, rec in (chats.items() if isinstance(chats, dict) else ()):
+            if not isinstance(rec, dict) or not _as_id(rec.get("c")):
+                continue
+            entry = _entry(min(_as_id(rec.get("c")), limit))
+            entry["r"] = _ranges(rec.get("r"), entry["c"], limit)
+            unfinished = rec.get("h")
+            entry["o"] = {_as_id(mid) for mid in (unfinished if isinstance(unfinished, list) else ())} - {0}
+            for key in ("u", "gid"):
+                if rec.get(key):
+                    entry[key] = str(rec[key])
+            self._seen[str(cid)] = entry
+        joined = raw.get("joined")
+        self._joined = {_as_id(mid): _as_id(turn) for mid, turn in (joined.items() if isinstance(joined, dict) else ())
+                        if _as_id(mid) and _as_id(turn)}
+        self._seen_max = min(_as_id(raw.get("max")), limit)
+        self._floor = min(_as_id(raw.get("floor")), limit)
+        self._first = min(_as_id(raw.get("first")), limit)
+        self._open_gaps_locked()  # the process was away
+
+    def _seen_snapshot(self) -> dict[str, Any]:
+        """Caller holds the lock."""
+        if not self._seen and not self._seen_max:
+            return {}
+        chats: dict[str, dict[str, Any]] = {}
+        for cid, rec in self._seen.items():
+            chats[cid] = {key: value for key, value in rec.items() if key not in ("o", "g", "r")}
+            if len(rec["r"]) > 1:
+                chats[cid]["r"] = [list(pair) for pair in rec["r"]]
+            if rec["o"]:
+                chats[cid]["h"] = sorted(rec["o"])
+        for mid, cid in self._held.items():
+            if cid in chats:
+                chats[cid]["h"] = sorted({*chats[cid].get("h", ()), mid})
+        seen = {"chats": chats, "max": self._seen_max, "floor": self._floor, "first": self._first}
+        open_ids = {mid for rec in chats.values() for mid in rec.get("h", ())}
+        if joined := {str(mid): turn for mid, turn in self._joined.items() if mid in open_ids}:
+            seen["joined"] = joined
+        return {"seen": seen}
+
+    def _open_gaps_locked(self) -> None:
+        self._gap_gen += 1
+        self._known = set(self._seen)
+        for rec in self._seen.values():
+            rec["g"] = True
+        if not self._floor and self._seen_max:
+            self._floor = max(self._seen_max, self._first)
+
+    def _bound_seen_locked(self) -> None:
+        over = len(self._seen) - self._MAX_SEEN
+        if over <= 0:
+            return
+
+        # A chat with something unread or unfinished is kept before a settled one; among equals the one heard
+        # longest ago goes.
+        def rank(item: tuple[str, dict[str, Any]]) -> tuple[bool, int]:
+            return bool(item[1]["g"] or item[1]["o"] or len(item[1]["r"]) > 1), item[1]["c"]
+        for cid, _rec in sorted(self._seen.items(), key=rank)[:over]:
+            del self._seen[cid]
+
+    def _cover_locked(self, rec: dict[str, Any], first: int, last: int) -> None:
+        """Ids ``first`` to ``last`` are heard or read."""
+        if first > last:
+            return
+        ranges: list[list[int]] = []
+        for pair in sorted([*rec["r"], [first, last]]):
+            if ranges and pair[0] <= ranges[-1][1]:
+                ranges[-1][1] = max(ranges[-1][1], pair[1])
+            else:
+                ranges.append(list(pair))
+        if len(ranges) > self._MAX_RANGES:
+            logger.warning("restart recovery: more than %d unread spans in one chat; the oldest is given up",
+                           self._MAX_RANGES - 1)
+            ranges[:2] = [[ranges[0][0], ranges[1][1]]]
+        rec["r"], rec["c"] = ranges, ranges[-1][1]
+
+    def _named_locked(self, rec: dict[str, Any], dm_user: Any, guild_id: Any) -> None:
+        if dm_user:
+            rec["u"] = str(dm_user)
+        if guild_id:
+            rec["gid"] = str(guild_id)
+
+    def adopt(self, earlier: "SeenChatsState") -> None:
+        """``earlier`` belonged to the adapter instance this one replaces in the same process (the gateway builds
+        a new one to reconnect): what that one heard, ran and still holds is not unfinished work of a dead process."""
+        with earlier._lock:
+            taken, held = list(earlier._taken), dict(earlier._held)
+        with self._lock:
+            self._taken.update(dict.fromkeys(taken))
+            self._held.update(held)
+            for rec in self._seen.values():
+                rec["o"] -= held.keys()
+
+    def open_gaps(self, now: float) -> None:
+        """A new Discord session began: whatever was typed since each chat's last heard message may be unread."""
+        with self._lock:
+            if self._seen_max:
+                self._open_gaps_locked()
+            else:
+                # The first connection ever: a start after it has a floor even when no message came in between.
+                self._seen_max = self._first = snowflake_at(now)
+                self._known = set(self._seen)
+        self._writer.schedule()
+
+    def note_message(self, message: Any, *, hold: bool = True) -> bool:
+        """Record a message Discord delivered, before any gate; with ``hold``, as not finished until ``settled``.
+        True when this process now holds it and did not before. Loop-safe; never raises into the inbound path."""
+        try:
+            dm_user, guild_id = _who(message)
+            return self.note_seen(message.channel.id, message.id, dm_user=dm_user, guild_id=guild_id, hold=hold)
+        except Exception:
+            logger.debug("could not record the last message heard", exc_info=True)
+            return False
+
+    def note_seen(self, channel_id: Any, message_id: Any, *, dm_user: Any = None, guild_id: Any = None,
+                  hold: bool = False) -> bool:
+        cid, mid = str(channel_id), _as_id(message_id)
+        if not mid:
+            return False
+        with self._lock:
+            rec = self._seen.get(cid)
+            if rec is None:
+                # First heard while the floor is open: what was typed there before this message is unread.
+                rec = self._seen[cid] = _entry(self._floor, tail=True) if self._floor else _entry(mid)
+            if mid > rec["c"]:
+                # The first message heard since a gap opened leaves what lies before it unread; from it on this
+                # session hears the chat.
+                self._cover_locked(rec, mid if rec["g"] else rec["c"], mid)
+                rec["g"] = False
+            self._named_locked(rec, dm_user, guild_id)
+            self._seen_max = max(self._seen_max, mid)
+            held = hold and mid not in self._taken
+            self._take_locked(cid, mid, hold=held)
+            self._bound_seen_locked()
+        self._writer.schedule()
+        return held
+
+    def note_dm_user(self, channel_id: Any, dm_user: Any) -> None:
+        """The chat's entry learns whose DM it is, so no sweep opens that person's DM to find it."""
+        with self._lock:
+            rec = self._seen.get(str(channel_id))
+            if rec is not None:
+                self._named_locked(rec, dm_user, None)
+        self._writer.schedule()
+
+    def _take_locked(self, cid: str, mid: int, *, hold: bool) -> None:
+        self._taken[mid] = None
+        while len(self._taken) > self._MAX_TAKEN:
+            self._taken.popitem(last=False)
+        rec = self._seen.get(cid)
+        if rec is not None:
+            rec["o"].discard(mid)
+        if hold:
+            self._held[mid] = cid
+            while len(self._held) > self._MAX_HELD:
+                del self._held[min(self._held)]
+
+    def read(self, channel_id: Any, after: int, through: int, *, dm_user: Any = None, guild_id: Any = None) -> None:
+        """A sweep read the chat from ``after`` up to and with ``through``: no later read goes over that again,
+        whatever becomes of this sweep."""
+        cid = str(channel_id)
+        with self._lock:
+            rec = self._seen.get(cid)
+            if rec is None:
+                rec = self._seen[cid] = _entry(after, tail=True)
+            self._cover_locked(rec, after, through)
+            self._named_locked(rec, dm_user, guild_id)
+            self._bound_seen_locked()
+        self._writer.schedule()
+
+    def note_read(self, message: Any, after: int = 0) -> None:
+        """A sweep that read the chat from ``after`` is about to run this command: the chat is read up to it,
+        whatever the command does. With no ``after`` only the command itself is."""
+        mid = int(message.id)
+        dm_user, guild_id = _who(message)
+        self.read(message.channel.id, after or mid, mid, dm_user=dm_user, guild_id=guild_id)
+        with self._lock:
+            self._take_locked(str(message.channel.id), mid, hold=False)
+
+    def take(self, channel_id: Any, message_id: Any) -> None:
+        """A sweep is about to run this message: this process holds it from now on."""
+        with self._lock:
+            self._take_locked(str(channel_id), _as_id(message_id), hold=True)
+        self._writer.schedule()
+
+    def taken(self, message_id: Any) -> bool:
+        """This process heard the message live or ran it: no sweep of this process gives it again."""
+        with self._lock:
+            return _as_id(message_id) in self._taken
+
+    def unfinished_of(self, message_ids: Iterable[Any]) -> list[int]:
+        """Those of ``message_ids`` that are heard and not finished."""
+        ids = {_as_id(mid) for mid in message_ids} - {0}
+        with self._lock:
+            return sorted(mid for mid in ids
+                          if mid in self._held or any(mid in rec["o"] for rec in self._seen.values()))
+
+    def held_in(self, channel_ids: Iterable[Any]) -> list[int]:
+        """The messages this process heard or ran in these chats and has not finished."""
+        chats = {str(cid) for cid in channel_ids if cid}
+        with self._lock:
+            return sorted(mid for mid, cid in self._held.items() if cid in chats)
+
+    def joined(self, turn_id: Any, message_ids: Iterable[Any]) -> bool:
+        """These unfinished messages run as one turn whose transcript row will carry ``turn_id`` only. True when
+        that is news: the caller writes it to disk before the row can exist."""
+        turn, new = _as_id(turn_id), False
+        for mid in self.unfinished_of(message_ids):
+            with self._lock:
+                if turn and mid != turn and self._joined.get(mid) != turn:
+                    self._joined[mid], new = turn, True
+        return new
+
+    def turn_of(self, message_id: Any) -> int:
+        """The id of the turn's row an unfinished message was joined into; 0 when it ran by itself."""
+        with self._lock:
+            return self._joined.get(_as_id(message_id), 0)
+
+    def settled(self, message_ids: Iterable[Any]) -> bool:
+        """These messages are finished (a transcript row, an answer intake consumed, a gate's refusal): no later
+        start runs them. True when one of them was open."""
+        ids = {_as_id(mid) for mid in message_ids} - {0}
+        with self._lock:
+            found = False
+            for mid in ids:
+                found = self._held.pop(mid, None) is not None or found
+                self._joined.pop(mid, None)
+            for rec in self._seen.values():
+                if rec["o"] & ids:
+                    rec["o"] -= ids
+                    found = True
+        if found:
+            self._writer.schedule()
+        return found
+
+    def unfinished(self, channel_id: Any, message_id: Any) -> None:
+        """A sweep's run of this message raised: the next sweep tries it again."""
+        cid, mid = str(channel_id), _as_id(message_id)
+        with self._lock:
+            self._held.pop(mid, None)
+            self._taken.pop(mid, None)
+            if cid in self._seen:
+                self._seen[cid]["o"].add(mid)
+        self._writer.schedule()
+
+    def open_chats(self) -> tuple[int, int, list[tuple[str, dict[str, Any]]]]:
+        """``(generation, floor, chats with something unread or unfinished)``, the chat heard most recently first.
+        A chat's ``holes`` are its unread spans in order, each ``(after, up to)``; up to 0 is to the present."""
+        with self._lock:
+            chats = []
+            for cid, rec in self._seen.items():
+                ranges = rec["r"]
+                holes = [(ranges[n][1], ranges[n + 1][0]) for n in range(len(ranges) - 1)]
+                if rec["g"]:
+                    holes.append((rec["c"], 0))
+                if holes or rec["o"]:
+                    chats.append((cid, {**rec, "o": set(rec["o"]), "holes": holes}))
+            chats.sort(key=lambda kv: kv[1]["c"], reverse=True)
+            return self._gap_gen, self._floor, chats
+
+    def known_chat_ids(self) -> set[str]:
+        """The chats that had an entry when the newest gap opened: one first heard since still has its earlier
+        messages unread."""
+        with self._lock:
+            return set(self._known)
+
+    def dm_user_ids(self) -> set[str]:
+        with self._lock:
+            return {rec["u"] for cid, rec in self._seen.items() if rec.get("u") and cid in self._known}
+
+    def read_to_present(self, channel_id: Any, generation: int, after: int = 0, *,
+                        dm_user: Any = None, guild_id: Any = None) -> None:
+        """A sweep read the chat from ``after`` to the present; or, with no ``after``, found that the chat holds
+        nothing unread. A session that began after the sweep took ``generation`` keeps what follows unread."""
+        cid = str(channel_id)
+        with self._lock:
+            rec = self._seen.get(cid)
+            if rec is None:
+                if not after:
+                    return
+                rec = self._seen[cid] = _entry(after, tail=True)
+            if generation == self._gap_gen:
+                # To the present, in the session that is still on: it hears whatever comes from here.
+                self._cover_locked(rec, after or rec["r"][0][0], rec["c"])
+                rec["g"] = False
+            elif not after:
+                rec["r"] = [[rec["c"], rec["c"]]]
+            self._named_locked(rec, dm_user, guild_id)
+            self._bound_seen_locked()
+        self._writer.schedule()
+
+    def close_floor(self, generation: int) -> None:
+        """Every chat without an entry was looked at since the gap opened."""
+        with self._lock:
+            if generation != self._gap_gen:
+                return
+            self._floor = 0
+        self._writer.schedule()

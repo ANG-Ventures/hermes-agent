@@ -93,6 +93,23 @@ def line_text(event: Any) -> str:
     return meta.get(DIGEST_LINE_KEY) or _clip(_first_line(event.text), _LINE_MAX)
 
 
+def whole_first_line(event: Any) -> dict:
+    """Metadata: *event*'s first line at an action line's length. A wake's event stands behind its card's title."""
+    return {DIGEST_LINE_KEY: _clip(_first_line(event.text), _ACTION_LINE_MAX)}
+
+
+def set_line(line: dict, event: Any, *, keep_older: Any) -> None:
+    """*event* becomes the card's *line*. *keep_older*: the one it replaces is listed after it, newest first."""
+    if keep_older and line["text"]:
+        line["also"] = [line["text"], *line.get("also", ())]
+    line["text"] = line_text(event)
+
+
+def why_combined(state: dict) -> str:
+    return ("These wakes waited a short time to reach you as one message" if state.get("waited")
+            else "These wakes arrived past the session's wake budget")
+
+
 def as_reads(stored: Any) -> list:
     """Stored reads as a list. A saved row or digest line from before t_649f0706 holds them as one text: one read."""
     return [stored] if stored and isinstance(stored, str) else list(stored or [])
@@ -218,6 +235,8 @@ def merge_card_line(cards: dict, card: str, line: dict) -> None:
     copies: the merge never replaces one (Prism 4fbb1ac36284)."""
     mine = cards.setdefault(card, {"text": line["text"], "kinds": []})
     mine["kinds"].extend(line["kinds"])
+    if line.get("also"):
+        mine["also"] = [*line["also"], *mine.get("also", ())]
     if line.get("full"):
         if not mine.get("full"):
             mine["text"] = line["text"]

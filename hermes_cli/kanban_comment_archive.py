@@ -42,12 +42,12 @@ from hermes_cli.sqlite_util import is_busy_error
 
 _log = logging.getLogger(__name__)
 BOARD_NAME = "kanban.db"
-MIN_DAYS = 14
+MIN_DAYS = 7             # the retention job's own age on every other board (Ace, Discord 1572486016990838885)
 BATCH = 25               # cards in one write transaction
 ARCHIVE_WAIT_S = 5       # to read moved comments back; the board's write lock is held meanwhile
 TRY_S = 0.5              # one attempt of a move at the archive. While its commit waits, no new reader gets in
 PAUSE_S = 0.25           # with no lock held, after each batch and attempt: a waiting writer looks every 0.1 s
-GIVE_UP_S = 300          # for one batch
+GIVE_UP_S = 300          # for one batch, and for the drop before them
 BUSY = "comment_archive_busy"
 
 
@@ -347,7 +347,7 @@ def _move_batch(conn: sqlite3.Connection, arch: sqlite3.Connection, cards: list[
             "bytes": sum(len(str(r["body"]).encode()) for r in rows)}
 
 
-def _patiently(attempt: Callable[[], dict], so_far: dict) -> dict:
+def _patiently(attempt: Callable[[], Any], so_far: dict) -> Any:
     """``attempt()``, again after a pause while a file is locked; refused by name after ``GIVE_UP_S``. A failed attempt
     has rolled back, so no lock is held in the pause."""
     until = time.monotonic() + GIVE_UP_S
@@ -365,13 +365,21 @@ def _patiently(attempt: Callable[[], dict], so_far: dict) -> dict:
 
 
 def move(conn: sqlite3.Connection, before: int, *, batch: int = BATCH, now: Optional[int] = None) -> dict[str, Any]:
-    """Move the comments of every eligible card closed before ``before``, ``batch`` cards in one write transaction."""
-    from hermes_cli import kanban_db as kb
+    """Move the comments of every eligible card closed before ``before``, ``batch`` cards in one write transaction. First
+    drop the tables of earlier enrollments that nothing reads any more (:func:`kanban_linear_checkpoint.drop_spent`)."""
+    from hermes_cli import kanban_db as kb, kanban_linear_checkpoint as cp
 
     now = int(time.time()) if now is None else now
     _checked(conn, before, now)
+    out: dict[str, Any] = {"eligible": 0, "cards": 0, "comments": 0, "bytes": 0, "skipped": {}, "dropped": []}
+
+    def drop() -> list[str]:
+        with kb.write_txn(conn):
+            return cp.drop_spent(conn)
+
+    out["dropped"] = _patiently(drop, out)
     todo = eligible(conn, before)
-    out: dict[str, Any] = {"eligible": len(todo), "cards": 0, "comments": 0, "bytes": 0, "skipped": {}}
+    out["eligible"] = len(todo)
     if todo:
         with _archive(_path(conn).with_name(ARCHIVE_NAME), write=True) as arch:
             for i in range(0, len(todo), batch):

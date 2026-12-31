@@ -250,6 +250,7 @@ def perform_api_call(
             api_call_count=api_call_count, middleware_trace=list(_llm_middleware_trace),
         )
         note_model_dispatch(agent)  # a middleware's own reply (no dispatch above) answers the steer rows too
+        agent._model_call_started = True  # ... and the child has its answer: it is not stuck before its first call
     finally:
         agent._inflight_request_route = None
         with _bracket:

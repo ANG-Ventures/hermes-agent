@@ -311,7 +311,7 @@ def test_genuine_worker_reclaim_task_signalled(conn):
 def test_genuine_worker_ttl_extended_not_signalled(conn):
     tid, holder, _ = _card(conn, recycled=False)
     with kb.write_txn(conn):
-        conn.execute("UPDATE tasks SET claim_expires=? WHERE id=?",
+        conn.execute("UPDATE task_runs SET claim_expires=? WHERE task_id=? AND ended_at IS NULL",
                      (int(time.time()) - 10, tid))
     rec = _Recorder()
     kb.release_stale_claims(conn, signal_fn=rec)

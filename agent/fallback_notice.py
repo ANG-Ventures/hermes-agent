@@ -11,66 +11,16 @@ from __future__ import annotations
 import logging
 
 from agent.error_classifier import FailoverReason
+from agent.route_reasons import CONNECT_FAILED, UNEXPLAINED, failover_phrase
 
 logger = logging.getLogger(__name__)
-
-_FALLBACK_REASON_LABELS = {
-    FailoverReason.auth: "authentication failed",
-    FailoverReason.auth_permanent: "authentication permanently failed",
-    FailoverReason.billing: "billing or quota exhausted",
-    FailoverReason.rate_limit: "rate limit",
-    FailoverReason.upstream_rate_limit: "upstream model rate limit",
-    FailoverReason.overloaded: "provider overloaded",
-    FailoverReason.server_error: "provider server error",
-    FailoverReason.timeout: "request timeout",
-    FailoverReason.ssl_cert_verification: "TLS certificate verification failed",
-    FailoverReason.context_overflow: "context window exceeded",
-    FailoverReason.payload_too_large: "request payload too large",
-    FailoverReason.image_too_large: "image payload too large",
-    FailoverReason.model_not_found: "model not found",
-    FailoverReason.endpoint_not_found: "API route not found at base_url",
-    FailoverReason.provider_policy_blocked: "provider policy blocked the request",
-    FailoverReason.content_policy_blocked: "content policy blocked the request",
-    FailoverReason.region_blocked: "provider does not serve this region",
-    FailoverReason.format_error: "request format rejected",
-    FailoverReason.lane_incapable: "lane cannot serve the request shape",
-    FailoverReason.pin_refused: "pinned seat unavailable (the relay never re-routes a pinned request)",
-    FailoverReason.session_busy: "bridge session busy with this session's previous turn",
-    FailoverReason.relay_door_down: "relays down: lane door 503, no relay behind the door (ours, not Anthropic)",
-    FailoverReason.role_alternation: "adjacent same-role messages rejected",
-    FailoverReason.invalid_encrypted_content: "encrypted reasoning state rejected",
-    FailoverReason.multimodal_tool_content_unsupported: "multimodal tool content unsupported",
-    FailoverReason.thinking_signature: "thinking signature rejected",
-    FailoverReason.long_context_tier: "long-context tier unavailable",
-    FailoverReason.oauth_long_context_beta_forbidden: "OAuth long-context beta unavailable",
-    FailoverReason.llama_cpp_grammar_pattern: "grammar pattern rejected",
-    FailoverReason.account_blocked: "the account may not use this provider",
-    FailoverReason.extra_usage_only: "the plan does not cover this request",
-    FailoverReason.upstream_blocked: "a network filter blocked the request",
-    FailoverReason.pool_exhausted: "every account is out of quota",
-    FailoverReason.pool_stalled: "the provider stopped answering partway",
-    FailoverReason.relay_draining: "our own servers were restarting",
-    FailoverReason.stream_parse: "the provider sent a garbled reply",
-    FailoverReason.decode_error: "the provider sent an unreadable reply",
-    FailoverReason.body_too_large: "request too large",
-    FailoverReason.image_corrupt: "the provider could not read an image",
-    FailoverReason.data_policy_denied: "the data may only go to a provider that does not train on it",
-    FailoverReason.guardrail_blocked: "a provider safety rule blocked the request",
-    FailoverReason.model_entitlement: "the account may not use this model",
-    FailoverReason.incomplete_response: "the model gave no answer",
-    FailoverReason.malformed_conversation: "the provider rejected the conversation's format",
-    FailoverReason.reasoning_mandatory: "the model does not allow reasoning to be off",
-    FailoverReason.reasoning_configuration: "the model rejected the reasoning setting",
-    FailoverReason.unknown: "provider failure",
-}
 
 _FALLBACK_DETAIL_MAX_CHARS = 200
 
 
 def fallback_reason_text(reason: FailoverReason | None) -> str:
-    """Return a concise operator-facing explanation for a fallback switch."""
-    label = _FALLBACK_REASON_LABELS.get(reason)
-    return label or str(getattr(reason, "value", None) or reason or "provider failure").replace("_", " ")
+    """Why a fallback switch happened, in plain words (``agent/route_reasons.py``)."""
+    return failover_phrase(reason) or UNEXPLAINED
 
 
 def shown_failure(reason: FailoverReason | None, ledger_row: dict | None) -> FailoverReason | None:
@@ -82,6 +32,18 @@ def shown_failure(reason: FailoverReason | None, ledger_row: dict | None) -> Fai
         except ValueError:
             return ledger_row["reason"]
     return reason
+
+
+def recorded_cause(reason: FailoverReason | None, shown: FailoverReason | None, ledger_row: dict | None) -> str | None:
+    """What a kanban worker records beside ``reason`` when the chat line names another failure, else None."""
+    from agent.fallback_policy import head_label_override
+    try:
+        if ledger_row and head_label_override(ledger_row) == CONNECT_FAILED:
+            return "connect_failed"
+    except Exception:  # health: allow BLE001 -- a label failure must not cost the chat its switch line
+        logger.debug("no head label for the recorded cause", exc_info=True)
+    shown = shown_failure(shown if shown is not None else reason, ledger_row)
+    return None if shown == reason else str(getattr(shown, "value", shown))
 
 
 def record_fallback_trigger(agent, reason: FailoverReason | None, error_text: str) -> None:

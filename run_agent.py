@@ -1051,6 +1051,8 @@ class AIAgent(
                 "current_tool": self._current_tool,
                 "last_progress_event_ts": getattr(self, "_last_progress_event_ts", None),
                 "api_call_count": self._api_call_count,
+                # The count moves before the request is built; this moves when it goes out.
+                "model_call_started": getattr(self, "_model_call_started", False),
                 "max_iterations": self.max_iterations, "budget_used": self.iteration_budget.used,
                 "budget_max": self.iteration_budget.max_total,
             },

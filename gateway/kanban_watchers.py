@@ -2433,8 +2433,7 @@ class GatewayKanbanWatchersMixin:
                         _alerts_entry = await asyncio.to_thread(
                             _alh.live_alerts_home, getattr(self, "session_store", None),
                             _alerts_home_sid, _hr.read_session_row,
-                            **({"board": board_slug, "task_id": sub["task_id"]}
-                               if recorded else {}),
+                            runner=self, board=board_slug, task_id=sub["task_id"],
                         )
                         if _alerts_entry is not None:
                             _alerts_ids, _alerts_own_ids = _alh.redirect_ids(

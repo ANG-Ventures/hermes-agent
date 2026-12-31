@@ -748,7 +748,7 @@ def test_recovery_notice_renders_d6_branch_seat_dwell(store, key):
     d = fp.Decision(True, "warm_seat", "", None)
     row = fp.recovery_row(st, d, T0 + 60)
     assert fp.format_recovery_rider(row) == (
-        "primary eligible on sub-vps-6, last call 12m ago (expected warm), "
+        "primary eligible on sub-vps-6, last call 12m ago (saved context likely still cached), "
         "after 19m / 7 turns on Opus")
 
 

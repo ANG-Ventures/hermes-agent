@@ -138,7 +138,7 @@ def test_leave_stay_return_is_exactly_two_lines(chat):
 
 def test_a_drain_without_a_time_promises_none(chat):
     chat.down["primary/model"] = drained()
-    assert chat.turn() == [f"⚠️ replying on {B}, not {A} — pinned seat drained; back when it is available"]
+    assert chat.turn() == [f"⚠️ replying on {B}, not {A} — pinned seat is set aside for maintenance; back when it is available"]
 
 
 def test_a_reserved_seat_states_the_relays_own_reset(chat):
@@ -151,7 +151,7 @@ def test_a_reserved_seat_states_the_relays_own_reset(chat):
 def test_two_hops_keep_the_first_reason(chat):
     chat.down.update({"primary/model": drained(), "fallback/one": weekly_limit()})
     [left] = chat.turn()
-    assert left.startswith(f"⚠️ replying on {C}, not {A} — pinned seat drained; "), left
+    assert left.startswith(f"⚠️ replying on {C}, not {A} — pinned seat is set aside for maintenance; "), left
 
 
 def test_the_episode_survives_an_agent_rebuild(chat):
@@ -173,7 +173,7 @@ def test_a_departure_during_a_wake_is_told_on_the_next_human_turn(chat):
     chat.down["primary/model"] = drained()
     assert chat.turn(kind="internal_notification") == []
     [left] = chat.turn()
-    assert "pinned seat drained" in left
+    assert "pinned seat is set aside for maintenance" in left
 
 
 class DownAdapter(RecordingAdapter):
@@ -235,7 +235,7 @@ def test_one_more_line_only_when_the_return_moves_later(chat, shown, later, line
     extra = chat.turn()
     assert len(extra) == lines, extra
     if lines:
-        assert re.fullmatch(rf"⚠️ still replying on {B}, not {A} — pinned seat drained; next try after {CLOCK}", extra[0])
+        assert re.fullmatch(rf"⚠️ still replying on {B}, not {A} — pinned seat is set aside for maintenance; next try after {CLOCK}", extra[0])
     assert chat.turn() == []
     chat.reopen()
     assert chat.turn() == [f"✅ back on {A}"]
@@ -414,6 +414,6 @@ def test_an_identical_refusal_after_a_return_tells_the_twenty_minute_bench(chat)
     chat.down["primary/model"] = drained()
     assert len(chat.turn()) == 1
     [still] = chat.turn()
-    assert still.startswith(f"⚠️ still replying on {B}, not {A} — pinned seat drained; next try after ")
+    assert still.startswith(f"⚠️ still replying on {B}, not {A} — pinned seat is set aside for maintenance; next try after ")
     back_at = chat.store.get_session_metadata(KEY, route_episode.METADATA_KEY)["back_at"]
     assert back_at - time.time() == pytest.approx(1200, abs=30)

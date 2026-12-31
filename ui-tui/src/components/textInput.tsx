@@ -798,6 +798,7 @@ export function TextInput({
   onChange,
   onPaste,
   onSubmit,
+  onUndoReset,
   mask,
   mouseApiRef,
   cursorSnapshotRef,
@@ -865,9 +866,11 @@ export function TextInput({
   const cbChange = useRef(onChange)
   const cbSubmit = useRef(onSubmit)
   const cbPaste = useRef(onPaste)
+  const cbUndoReset = useRef(onUndoReset)
   cbChange.current = onChange
   cbSubmit.current = onSubmit
   cbPaste.current = onPaste
+  cbUndoReset.current = onUndoReset
 
   const raw = self.current ? vRef.current : value
   const display = mask ? raw.replace(/[^\n]/g, mask[0] ?? '*') : raw
@@ -994,6 +997,7 @@ export function TextInput({
     lineWidthRef.current = stringWidth(value.includes('\n') ? value.slice(value.lastIndexOf('\n') + 1) : value)
     undo.current = []
     redo.current = []
+    cbUndoReset.current?.()
   }, [value, submitSeq])
 
   // Declared after the value sync so it runs once the parent's answer to a submit is applied.
@@ -1909,6 +1913,8 @@ interface TextInputProps {
   onChange: (v: string, undone?: boolean) => void
   onPaste?: (e: PasteEvent) => PasteInsert | Promise<PasteResult> | null
   onSubmit?: (v: string) => void
+  /** The parent replaced the text, so nothing from before can be undone any more. */
+  onUndoReset?: () => void
   placeholder?: string
   /** Hex color for placeholder text (theme muted); SGR dim when omitted. */
   placeholderColor?: string

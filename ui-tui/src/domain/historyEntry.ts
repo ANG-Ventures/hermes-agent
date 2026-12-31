@@ -17,7 +17,7 @@ export function historyEntry(draft: string, tokens: ComposerToken[], typed: bool
   const chips = tokenChips(display, tokens)
 
   if (!typed || chips.some(({ token }) => token.kind !== 'paste')) {
-    return { text: expandTokens(tokens)(draft) }
+    return { text: draft.slice(0, draft.length - draft.trimStart().length) + expandTokens(tokens)(draft) }
   }
 
   const pastes: Array<[number, number]> = []

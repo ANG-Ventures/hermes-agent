@@ -47,11 +47,12 @@ from agent.chat_completion_headers import _chat_completion_capturing_headers
 from agent.dispatch_route import live_route, recorded_provider
 from agent.chat_completion_stream_monitor import ProbeReceiptKey, ReceiptKey, StreamingWaitMonitor, StreamLifetimeExceeded
 from agent.transports.chat_completions import is_router_timeout_shim, router_timeout_shim_may_follow
-from agent.fallback_notice import shown_failure
+from agent.fallback_notice import recorded_cause, shown_failure
 from agent.fast_mode import effective_request_overrides
 from agent.lane_facts import pool_capabilities
 from agent.refused_routes import note_other_failure
 from agent.relay_lanes import is_relay_backed
+from agent.route_reasons import MODEL_OUT, UNEXPLAINED, USAGE_OUT, failover_phrase
 from agent.reasoning_effort import clamp_config_to_levels
 from agent.turn_context import substitute_api_content
 from agent.wire_projection import project_tool_calls
@@ -1613,9 +1614,8 @@ def _dispatch_nonstreaming_api_request(agent, api_kwargs: dict, *, make_client, 
     """Run one non-streaming LLM request for the active api_mode and return it.
 
     Shared by ``interruptible_api_call`` and ``direct_api_call``. ``make_client(reason,
-    kind=...)`` builds the per-request client (``"openai"`` / ``"anthropic_messages"``)
-    so callers can register it with their abort/close machinery; bedrock / MoA
-    manage their own clients. Interrupt/abort/close semantics stay in callers.
+    kind=...)`` builds the per-request client (``"openai"`` / ``"anthropic_messages"``) so callers can register
+    it with their abort/close machinery, which stays theirs; bedrock / MoA manage their own clients.
     """
     hooks = _NONSTREAM_DISPATCH_HOOKS.get()
     if check_retired is not None:
@@ -1628,6 +1628,7 @@ def _dispatch_nonstreaming_api_request(agent, api_kwargs: dict, *, make_client, 
             check_retired()
         if hooks is not None:
             hooks[0](True)
+        agent._model_call_started = True
 
     if agent.api_mode == "codex_responses":
         request_client = make_client("codex_stream_request")
@@ -2920,53 +2921,8 @@ def _append_route_change(
         pass  # telemetry never breaks a turn
 
 
-# Friendly, user-facing labels for WHY a failover fired — rendered as a suffix in
-# the fallback announce (``🔄 Model fallback (safety refusal): fable → opus``) so a
-# content-policy refusal is distinguishable from a rate-limit blip in-session.
-# EVERY classifiable FailoverReason maps to a short, human-readable label so the
-# announce always says WHY a route changed. Reasons that are structurally
-# invisible to the user (context_overflow → compressed in place, never a
-# route-change announce; malformed_conversation → aborts, never fails over) are
-# intentionally omitted and resolve to the generic "connection issue" bucket via
-# ``_GENERIC_FALLBACK_LABEL`` rather than a bare, reason-less line.
-_FALLBACK_ANNOUNCE_LABELS = {
-    "content_policy_blocked": "safety refusal",
-    "provider_policy_blocked": "provider policy",
-    "rate_limit": "rate limit",
-    "upstream_rate_limit": "rate limit",
-    "pool_exhausted": "sub pool capped",
-    "pool_stalled": "pool sub stalled mid-turn",
-    "relay_draining": "relay deploying",
-    "relay_door_down": "relays down",
-    "session_busy": "session busy",
-    "pin_refused": "pinned seat unavailable",
-    "billing": "credit exhausted",
-    "overloaded": "provider overloaded",
-    "server_error": "provider error",
-    "timeout": "connection dropped",
-    "stream_parse": "malformed stream",
-    "decode_error": "corrupt response",
-    "ssl_cert_verification": "TLS error",
-    "auth": "auth refresh",
-    "auth_permanent": "auth failed",
-    "account_blocked": "account blocked",
-    "extra_usage_only": "sub refused plan billing",
-    "model_not_found": "model unavailable",
-    "endpoint_not_found": "endpoint not found, check base_url",
-    "body_too_large": "request body too large",
-    "payload_too_large": "payload too large",
-    "image_too_large": "image too large",
-    "format_error": "bad request",
-    "lane_incapable": "lane cannot serve this request",
-}
-
-
-# Any classified-but-unmapped reason (or a reason we couldn't classify) still
-# gets a rider so the announce is never silent about WHY — a bare
-# "Model fallback: A → B" left the user guessing (the 2026-07-10 peer-closed
-# stream-drop that failed over with no reason). "connection issue" is the honest
-# floor: a transport/stream fault we routed around but can't name precisely.
-_GENERIC_FALLBACK_LABEL = "connection issue"
+# A reason outside ``FailoverReason`` still gets a label, so the announce is never silent about WHY.
+_GENERIC_FALLBACK_LABEL = UNEXPLAINED
 
 
 def _quota_window_suffix(agent) -> str:
@@ -3023,7 +2979,7 @@ def _quota_window_suffix(agent) -> str:
 def _pool_scope_label(agent, old_model: str) -> str | None:
     """Narrow the pool-exhaustion label to the MODEL when the pool said so.
 
-    ``sub pool capped`` names neither the model nor the fact that caps are
+    ``every account is out of quota`` names neither the model nor the fact that caps are
     per-(sub x model), so the only inference available to a reader is "the whole
     pool is out" — which is false whenever a single model's budget is the thing
     that ran out, and is exactly the wrong mental model to hand an operator.
@@ -3042,35 +2998,22 @@ def _pool_scope_label(agent, old_model: str) -> str | None:
     model = (old_model or "").strip()
     if not model:
         # Scope known, model not — still better than implying a fleet outage.
-        return "this model capped pool-wide, other models unaffected"
-    return f"{model} capped pool-wide, other models unaffected"
+        return f"this model {MODEL_OUT}"
+    return f"{model} {MODEL_OUT}"
 
 
 def _fallback_reason_label(reason: Any | None) -> str | None:
-    """Map a FailoverReason (enum or its .value string) to a short user-facing
-    label. A known reason maps to its specific label; an unknown/unclassifiable
-    reason resolves to the generic ``connection issue`` floor so a failover
-    announce is NEVER reason-less. Returns None only when there is genuinely no
-    reason object at all (a no-op call)."""
+    """The plain phrase of a FailoverReason (enum or its .value string), from ``agent/route_reasons.py``.
+    A value outside the enum gets the generic floor, so a failover announce is NEVER reason-less. None
+    only when there is no reason object at all (a no-op call)."""
     if reason is None:
         return None
-    val = getattr(reason, "value", reason)
-    try:
-        val = str(val).strip().lower()
-    except Exception:
-        return _GENERIC_FALLBACK_LABEL
-    return _FALLBACK_ANNOUNCE_LABELS.get(val, _GENERIC_FALLBACK_LABEL)
+    return failover_phrase(reason) or _GENERIC_FALLBACK_LABEL
 
 
 def _fallback_reason_label_is_floor(reason: Any | None) -> bool:
-    """True when ``_fallback_reason_label`` renders the generic floor because
-    the reason has no mapping (not because a mapping says so). t_a716610d."""
-    if reason is None:
-        return False
-    try:
-        return str(getattr(reason, "value", reason)).strip().lower() not in _FALLBACK_ANNOUNCE_LABELS
-    except Exception:
-        return True
+    """True when the label names no cause: ``unknown``, or a value outside the enum. t_a716610d."""
+    return reason is not None and _fallback_reason_label(reason) == _GENERIC_FALLBACK_LABEL
 
 
 def _resolve_failover_reason(agent, reason: Any | None) -> Any | None:
@@ -3226,7 +3169,7 @@ def _emit_fallback_announce(
                 # "really confusing"). Pool-scoped labels already name it.
                 if reason in {FailoverReason.rate_limit, FailoverReason.upstream_rate_limit}:
                     _who = (old_model or "").strip()
-                    _reason_label = f"{_who} usage exhausted" if _who else "usage exhausted"
+                    _reason_label = f"{_who} {USAGE_OUT}" if _who else USAGE_OUT
                 _reason_label = f"{_reason_label} · {_window}"
         _reason_suffix = f" ({_reason_label})" if _reason_label else ""
     msg = f"{icon} {verb}{_reason_suffix}: {old_label} → {new_label}"
@@ -3302,7 +3245,7 @@ def _emit_fallback_announce(
                                             old_model, _fallback_reason_label(reason)),
                 # The head label the 🔄 line rendered (head override included).
                 "head_label": _reason_label if kind != "recovery" else None,
-                # Why the expected route was left, for gateway/route_episode.py.
+                # Why the expected route was left, for gateway/route_episode.py and the note the model reads.
                 "away": (_fbc.away_fields(agent, ledger_row, _reason_label, (old_provider, old_model))
                          if kind != "recovery" else None),
                 "reason": (str(getattr(reason, "value", reason))
@@ -4461,12 +4404,11 @@ def _announce_fallback_switch(
         # Kanban worker: put the swap on the card's run (t_4fe0700a) so
         # a pinned route that ended up elsewhere is visible on the board.
         from hermes_cli.kanban_worker_route import record_worker_route_substitution
-        _shown = shown_failure(display_reason if display_reason is not None else reason, _ledger_row)
         record_worker_route_substitution(
             stage="runtime", from_provider=old_provider, from_model=old_model,
             to_provider=fb_provider, to_model=fb_model,
             reason=getattr(reason, "value", reason),
-            cause=None if _shown == reason else str(getattr(_shown, "value", _shown)),  # what the banner says
+            cause=recorded_cause(reason, display_reason, _ledger_row),  # what the banner says
         )
         # Chat announce — gated on model.announce_route_change (default on).
         _announce_on = True

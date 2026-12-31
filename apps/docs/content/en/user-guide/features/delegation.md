@@ -510,9 +510,12 @@ This fork additionally keys hang detection on **progress events** (#1599): a chi
 ```yaml
 delegation:
   hung_child_seconds: 900      # default; 0 or negative disables hang detection (floor 60s)
+  first_call_seconds: 600      # default; 0 or negative disables (floor 60s)
   child_max_wall_seconds: 0    # default: 0 = 4x child_timeout_seconds
   # child_max_wall_seconds: 7200  # explicit ceiling (floor: child_timeout_seconds)
 ```
+
+`first_call_seconds` limits the time before the child sends its first model request. Such a child ends with status `error`, `timeout_phase: before_first_llm_call`, and an error that names the last step it reached. The clock starts at the child's turn, so time spent queued or waiting for a pool host does not count. Wait notices and retries before the first request do not restart it. Once a call has started, only `hung_child_seconds` applies.
 
 The `hung_child_seconds` default comes from measured subagent turns: the longest legitimate progress-free stretch observed was about 10 minutes (a non-streaming call returning ~37k tokens), and none reached 15 minutes. When a configured `child_timeout_seconds` cap fires on a child that is still working, the call returns `timed_out_running` and the child keeps going; its result is recorded when it finishes. That late phase is bounded by the shorter of `child_timeout_seconds` / `hung_child_seconds` without progress, and by `child_max_wall_seconds` in total, progress or not — a ceiling that cannot be disabled (negative or invalid values fall back to the default).
 

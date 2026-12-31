@@ -351,6 +351,57 @@ def test_own_operator_name_without_proof_is_not_an_operator_label(board, monkeyp
     _refused_as(monkeypatch, capsys, profile, board, profile)
 
 
+SLASH_NAMES = ["apollo/operator", "aegis/operator", " Apollo/Operator", "apollo/media-library", "apollo/default", "human"]
+
+
+@pytest.mark.parametrize("profile", SLASH_NAMES)
+def test_operator_name_with_a_slash_needs_the_token(board, monkeypatch, capsys, operator_gateway, profile):
+    """t_023b87f7: HERMES_PROFILE=apollo/operator with no token was stored as written, and the landing gates count
+    that author as the operator. The gateway's own tree proves only that gateway's profile, never one of these."""
+    from hermes_cli.kanban_records import caller_proof
+
+    bare = profile.strip()
+    monkeypatch.setenv("OPERATOR_APPROVE_WRITER", "1")   # any process can set it: it does not prove the caller
+    stamp = 'review_coverage: {"verdict": "APPROVE", "head_sha": "%s", "by": "apollo/operator"}' % ("a" * 40)
+    assert _bare_comment(monkeypatch, profile, board, body=stamp) == f"unverified:{bare}"
+    assert caller_proof() == (bare, "unverified")
+    _refused_as(monkeypatch, capsys, profile, board, bare)
+    _refused_as(monkeypatch, capsys, "default", board, bare)
+    assert _bare_comment(monkeypatch, profile, board, TOKEN) == bare
+
+
+def test_worker_with_a_slash_name_writes_as_itself(board, monkeypatch):
+    import os
+
+    _seed_worker_run(board, os.getpid())
+    assert _bare_comment(monkeypatch, "apollo/operator", board) == "daedalus"
+
+
+def test_registered_automation_with_a_slash_keeps_its_name(board, monkeypatch, operator_gateway):
+    """``cron/ci-job-overrun`` is in the actor registry as automation: no gate reads it as an operator."""
+    row = {"id": "ci-job-overrun", "kind": "automation", "operator": False, "spawnable": False,
+           "aliases": ["cron/ci-job-overrun"], "assignee_label": None}
+    config = kb.kanban_home() / "config"
+    config.mkdir(exist_ok=True)
+    (config / "actors.json").write_text(json.dumps({"schema": 1, "external_prefixes": [], "actors": [row]}))
+    assert _bare_comment(monkeypatch, "cron/ci-job-overrun", board) == "cron/ci-job-overrun"
+    author, payload = _comment_as(monkeypatch, "default", board, "cron/ci-job-overrun")
+    assert author == "cron/ci-job-overrun"
+    assert "claimed_author" not in payload
+
+
+def test_block_does_not_store_an_unproven_slash_name(board, monkeypatch):
+    """``block`` writes its reason as a comment under the same name."""
+    monkeypatch.setenv("HERMES_PROFILE", "apollo/operator")
+    monkeypatch.delenv(kb.OPERATOR_TOKEN_ENV, raising=False)
+    top = argparse.ArgumentParser(prog="hermes")
+    kc.build_parser(top.add_subparsers(dest="command"))
+    reason = "Need: a\nWhy: b\nHow to reply: A\nunblock_when: after:+6h"
+    assert kc.kanban_command(top.parse_args(
+        ["kanban", "--board", "default", "block", board, "--kind", "needs_input", reason])) == 0
+    assert _last_author(board)[0] == "unverified:apollo/operator"
+
+
 def test_token_carrying_operator_script_still_writes_apollo(board, monkeypatch):
     assert _bare_comment(monkeypatch, "apollo", board, TOKEN) == "apollo"
     author, payload = _comment_as(monkeypatch, "apollo", board, "apollo", TOKEN)

@@ -62,7 +62,7 @@ from hermes_cli.kanban_open_pr import ClosedUnmergedPrError, RoutedPrOpenError
 from hermes_cli.kanban_supersede_content import SupersededContentError
 from hermes_cli.kanban_receipt import EXIT_NO_RECEIPT, ReceiptRequiredError
 from hermes_cli.kanban_handback_head import StaleHandbackHeadError
-from hermes_cli.kanban_identity import ask_once, is_operator_label, safe_comment_provenance
+from hermes_cli.kanban_identity import ask_once, needs_operator_proof, safe_comment_provenance
 from hermes_constants import get_default_hermes_root
 
 
@@ -3542,7 +3542,7 @@ def _cmd_comment(args: argparse.Namespace) -> int:
     if grant_id is not None:
         return _granted_comment(args, body, grant_id)
     author, claimed = _comment_author(args.author)
-    if claimed is not None and is_operator_label(claimed):
+    if claimed is not None and needs_operator_proof(claimed):
         # A silent downgrade exited 0 while every operator-trust reader
         # ignored the row (182 in 24 h, t_6572add1): refuse, write nothing.
         token_file = str(kb.operator_token_path()).replace(str(Path.home()), "~", 1)
@@ -3612,8 +3612,8 @@ def _comment_author(requested: Optional[str]) -> tuple[str, Optional[str]]:
     wrote an operator-labelled comment from any worker shell (Prism gate spec
     §8b). ``--author`` may never raise a caller above its own identity:
 
-    * an OPERATOR label (``is_operator_label``: ruling authors, operator
-      profiles, ``human:*``) other than the caller's own name needs the
+    * an OPERATOR label (``needs_operator_proof``: ruling authors, operator
+      profiles, ``human:*``, ``apollo/operator``) other than the caller's own name needs the
       operator token from EVERY caller. The caller's profile is env-derived and
       its worker ancestry cannot be proven in every topology (a reparented,
       setsid'd helper), so missing ancestry never grants it (Prism
@@ -3632,14 +3632,14 @@ def _comment_author(requested: Optional[str]) -> tuple[str, Optional[str]]:
     Otherwise the caller writes as itself; the requested label survives only
     as ``claimed_author`` on the ``commented`` event, for forensics.
     """
-    from hermes_cli.kanban_identity import is_operator_label, worker_ancestor_profile
+    from hermes_cli.kanban_identity import worker_ancestor_profile
     from hermes_cli.kanban_worker_policy import RULING_AUTHORS
 
     caller = _profile_author()
     want = (requested or "").strip()
     if not want or want == caller or kb._operator_token_state() == "ok":
         return want or caller, None
-    if (caller.strip().lower() in RULING_AUTHORS and not is_operator_label(want)
+    if (caller.strip().lower() in RULING_AUTHORS and not needs_operator_proof(want)
             and worker_ancestor_profile() is None):
         return want, None
     return caller, want

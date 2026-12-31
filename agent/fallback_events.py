@@ -38,6 +38,8 @@ import re
 import time
 from typing import Any, Dict, NamedTuple, Optional, Tuple
 
+from agent.route_reasons import credit_pin_state
+
 logger = logging.getLogger(__name__)
 
 TRIGGER_CLASSES = (
@@ -252,11 +254,11 @@ CREDIT_LANE_ERROR_CODES: Dict[str, CreditLaneCode] = {
         "no eligible credit key at the relay{why}"),
     # credit-lane.json enabled:false (operator switch).
     "credit_lane_off": CreditLaneCode(
-        "pool_pressure", "credit lane off", "relay",
+        "pool_pressure", "credits switched off", "relay",
         "credit lane disabled at the relay (credit-lane.json)"),
     # body_refusal: credits do not cover Claude Code requests.
     "credit_lane_cc_body": CreditLaneCode(
-        "lane_incapable", "lane refused request", "relay",
+        "lane_incapable", "credits refused request", "relay",
         f"credit lane does not serve Claude Code requests {_NOT_ANTHROPIC}"),
     # body_refusal: Fable while the lane's fable toggle is off.
     "credit_lane_fable_off": CreditLaneCode(
@@ -308,7 +310,7 @@ CREDIT_LANE_ERROR_CODES: Dict[str, CreditLaneCode] = {
         "lane_incapable", "route not served", "relay",
         f"credit relay does not serve this path {_NOT_VENDOR}"),
     "credit_payload_invalid": CreditLaneCode(
-        "lane_incapable", "lane refused request", "relay",
+        "lane_incapable", "credits refused request", "relay",
         f"credit relay could not read the request {_NOT_VENDOR}"),
     "credit_model_denied": CreditLaneCode(
         "lane_incapable", "model not allowed", "relay",
@@ -491,10 +493,10 @@ DUET_ERROR_CODES: Dict[str, DuetCode] = {
 # never "unclassified".
 DUET_TYPE_ROWS: Dict[str, DuetCode] = {
     _DUET_REFUSED: DuetCode(
-        _DUET_REFUSED, "pool_pressure", "Duet lane refused", "relay→bridge",
+        _DUET_REFUSED, "pool_pressure", "Duet send refused", "relay→bridge",
         f"duet lane refused the send ({{name}}) {_NOT_ANTHROPIC}, nothing sent"),
     _DUET_ERROR: DuetCode(
-        _DUET_ERROR, "conn", "Duet lane error", "relay→bridge",
+        _DUET_ERROR, "conn", "Duet send failed", "relay→bridge",
         f"duet lane error {{name}}, {_DUET_SENT}"),
     _DUET_TIMEOUT: DUET_ERROR_CODES["TIMEOUT"],
     _DUET_BAD_REQUEST: DuetCode(
@@ -2049,7 +2051,8 @@ def build_row(agent: Any, kind: str, *, from_provider: Any, from_model: Any,
             if c_seat and (not row.get("seat") or row.get("seat") == "unknown"):
                 row["seat"] = c_seat
             for key, val in (("credit_exc", credit_lane_exc(body, text)),
-                             ("credit_why", credit_lane_why(body, text))):
+                             ("credit_why", credit_lane_why(body, text)),
+                             ("credit_pin_state", credit_pin_state(_credit_message(body, text)))):
                 if val:
                     row[key] = val
             if ccode == "credit_upstream_write_failed":
