@@ -94,7 +94,8 @@ def test_custody_is_answered_after_the_carry_event_is_gone(home, conn, tmp_path)
     _run(conn, tid, POOL)
     other, _ = _card(conn, tmp_path, "beta")
     _forget(conn, kwh.CARRIED_EVENT, "worker_allocated")
-    assert tid in kwh.carried_ids(conn, [tid])
+    row = conn.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone()
+    assert kbd._unplanned_routes(conn, [row], {})[tid] == ("wait", "pool_unavailable")
     assert kwh.carried_host(conn, tid, path) == POOL
     assert kwh.carried_host(conn, tid, "/somewhere/else") is None
     assert kwh.carry_path_shared(conn, other, path)
