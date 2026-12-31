@@ -59,7 +59,9 @@ def _key(path: Path | str) -> str:
     """Canonicalise a *filesystem* path for use as a registry key."""
     try:
         return str(Path(path).resolve())
-    except OSError:
+    except RecursionError:
+        raise  # also a RuntimeError, but it says nothing about the path
+    except (OSError, RuntimeError):  # RuntimeError: a symlink loop, Python 3.12 and older
         return str(path)
 
 

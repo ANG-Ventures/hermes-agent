@@ -1682,6 +1682,23 @@ Configure the response timeout via `agent.clarify_timeout` in `~/.hermes/config.
 
 If Telegram cannot render the button card (the Bot API rejects it, or the send fails after its 15-second acknowledgement window), Hermes re-asks the same question as a plain lettered-list message and your typed reply (a letter, a number or the option text) is taken as the answer. When even that cannot be delivered, the agent is released at once with `[clarify prompt could not be delivered]` instead of waiting out the timeout and mistaking the silence for you not answering.
 
+### Questions nobody waits for
+
+With `wait=false` the agent posts 1 to 5 questions right under its final message and ends its turn. Each question is its own message: the problem, the options lettered A to D, the recommendation, and one button per option under it. Your tap arrives in the same chat as a message from you, with the question quoted and your pick below it, and starts the next turn like anything you type.
+
+- The buttons never expire and keep working after a gateway restart. After your tap the message shows the pick and its buttons are gone. While Hermes is paused, restarting or at its session limit, or the chat is muted, a tap that would start a turn is refused and the question stays open.
+- You can also answer in words, typed or by voice. A reply to the question's message removes its buttons as soon as a turn takes the reply; after an answer in any other message, the agent closes the question itself.
+- Only one person's tap counts: `ask_owner_id` when set, otherwise the person the turn was answering. Who tapped is kept for at least two days in `~/.hermes/gateway/ask-answers/`.
+- A question marked `irreversible` (it spends money or starts something that cannot be undone) has no buttons on Telegram: you type the answer.
+
+```yaml
+telegram:
+  ask_buttons: true     # false = no buttons, every such question is answered by typing
+  ask_owner_id: ""      # your user ID; needed for buttons in turns started by cron or another bot
+```
+
+Changes to these two keys apply after a gateway restart.
+
 ## Push notification volume
 
 Telegram fires a push notification on every message the bot sends. For long agent turns that emit tool-progress bubbles, streaming updates, and status callbacks, this gets noisy fast. The Telegram adapter has two notification modes:

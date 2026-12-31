@@ -53,6 +53,7 @@ def _drain_all():
 
 def _parent():
     parent = MagicMock()
+    parent._spawn_fallback_reason = parent._init_fallback_reason = None
     parent._delegate_depth = 0
     parent.session_id = "parent-sess"
     parent.model = parent._dispatched_model = MODEL
@@ -70,6 +71,7 @@ def _patch(monkeypatch, body, *, detached=False):
     import agent.subagents.spawn as dt
 
     child = MagicMock()
+    child._spawn_fallback_reason = child._init_fallback_reason = None
     child.model = MODEL
     child.session_id = "child-sid"
     child._subagent_id = "sa-0-bg"

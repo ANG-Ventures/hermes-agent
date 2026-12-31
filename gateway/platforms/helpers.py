@@ -88,6 +88,9 @@ def carry_inbound_dedup(predecessor: Any, adapter: Any) -> None:
         current = getattr(adapter, name, None)
         if isinstance(previous, MessageDeduplicator) and isinstance(current, MessageDeduplicator) and current is not previous:
             current.absorb(previous)
+    adopt = getattr(adapter, "adopt_inbound_memory", None)  # what the adapter itself keeps of inbound it took
+    if callable(adopt):
+        adopt(predecessor)
 
 
 def hand_over_held_inbound(source: Any, target: Any) -> None:
@@ -348,6 +351,14 @@ def sender_may_see_activity(adapter: Any, event: Any) -> bool:
         verdict = True
     event._activity_authorized = verdict
     return verdict
+
+
+def note_inbound_settled(adapter: Any, event: Any) -> None:
+    """The gateway acted on ``event`` and no transcript row will say so (a typed answer to a question, a typed
+    approval). An adapter that reads its chats again after a restart takes this to not run the message again."""
+    note = getattr(adapter, "note_inbound_settled", None)
+    if callable(note):
+        note(event)
 
 
 def typing_pause_key(chat_id: Any, metadata: Optional[dict]) -> tuple:
