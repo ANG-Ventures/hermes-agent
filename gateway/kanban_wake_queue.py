@@ -1053,6 +1053,24 @@ def _page_unreadable(path: Path, exc: OSError) -> None:
         logger.error("kanban boomerang-wake: the unreadable state file %s was not paged", path)
 
 
+def append_records(path: Path, records: list) -> None:
+    """Append ``records`` as JSON lines, fsynced. A torn tail (crash mid-append) is closed with a
+    newline first, so a new record never joins the fragment (Prism e9d482d1e7d6 / 12cc7535efb9)."""
+    if not records:
+        return
+    payload = "".join(json.dumps(r, sort_keys=True) + "\n" for r in records).encode("utf-8")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a+b") as fh:
+        fh.seek(0, os.SEEK_END)
+        if fh.tell():
+            fh.seek(-1, os.SEEK_END)
+            if fh.read(1) != b"\n":
+                payload = b"\n" + payload
+        fh.write(payload)
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
 def read_state(path: Path) -> tuple[dict, Optional[str]]:
     """``(wake state, sha256 of the bytes read)`` of the file ``path``; ``({}, None)`` when there is no such file. One
     that is there and cannot be read is paged once and raises: read as empty, the next write would erase the waiting

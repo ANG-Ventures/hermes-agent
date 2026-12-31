@@ -182,8 +182,8 @@ class BoomerangWakeState:
 
     def _read_archive(self, *, shared: bool = False) -> dict:
         """key -> archived record; later lines win, a torn line (crash mid-append) is skipped. The records are the
-        caller's own copies (13k on the Studio, most of a read's time), or with ``shared`` the cached ones."""
-        try:  # a wake tick reads the state a dozen times; the archive changes only when a claim ends
+        caller's own copies (13k on the Studio, most of a read's time), or with ``shared`` the ones all states share."""
+        try:
             self._archived = read_keyed_jsonl(self.archive_path, "key")
         except (OSError, ValueError):
             self._archived = {}
@@ -205,21 +205,7 @@ class BoomerangWakeState:
         return {**data, "claims": hot}, cold
 
     def _append_archive(self, records: list) -> None:
-        """Append ``records`` as JSON lines, fsynced. A torn tail (crash mid-append) is closed with a
-        newline first, so a new record never joins the fragment (Prism e9d482d1e7d6 / 12cc7535efb9)."""
-        if not records:
-            return
-        payload = "".join(json.dumps(r, sort_keys=True) + "\n" for r in records).encode("utf-8")
-        self.archive_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(self.archive_path, "a+b") as fh:
-            fh.seek(0, os.SEEK_END)
-            if fh.tell():
-                fh.seek(-1, os.SEEK_END)
-                if fh.read(1) != b"\n":
-                    payload = b"\n" + payload
-            fh.write(payload)
-            fh.flush()
-            os.fsync(fh.fileno())
+        wake_queue.append_records(self.archive_path, records)
 
     def _atomic_write(self, path: Path, blob: bytes) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
