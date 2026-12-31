@@ -49,6 +49,7 @@ fallback:
 | Key | Default | Effect |
 |-----|---------|--------|
 | `fallback.min_switch_reset_seconds` | `0` (off) | A rate-limited primary whose declared reset is sooner than this many seconds is not swapped for a fallback; the retry backoff waits out the window instead. |
+| `fallback.context_rejection_fallback` | `true` | When a provider refuses a request as too large although it is under half of the model's known window, and one compression did not help, the turn moves to the next fallback. The conversation stays off that provider and model until it is compacted or you pick a model with `/model`. With `false`, the turn ends with the refusal. |
 
 Gemini fallback entries accept `gemini`, `google`, `google-gemini`, and
 `google-ai-studio` (provided by the official `google` plugin, which new installs
