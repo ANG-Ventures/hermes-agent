@@ -4481,9 +4481,7 @@ def _announce_fallback_switch(
             logger.warning("fallback ledger row build failed", exc_info=True)
         # Kanban worker: put the swap on the card's run (t_4fe0700a) so
         # a pinned route that ended up elsewhere is visible on the board.
-        from hermes_cli.kanban_worker_route import (
-            record_worker_route_substitution,
-        )
+        from hermes_cli.kanban_worker_route import record_worker_route_substitution
         record_worker_route_substitution(
             stage="runtime", from_provider=old_provider, from_model=old_model,
             to_provider=fb_provider, to_model=fb_model,
