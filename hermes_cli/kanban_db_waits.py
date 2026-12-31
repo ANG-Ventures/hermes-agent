@@ -383,7 +383,7 @@ def _markers(text):
     from hermes_cli.kanban_pr_gate import _LINE_LEAD, _PREDICATE_RE, _UNBLOCK_WHEN_RE
 
     fence, item, opens = None, 0, True   # item: where the text of the open list item starts; opens: code may start here
-    for line in (text or '').expandtabs(4).splitlines():
+    for line in textwrap.dedent((text or '').expandtabs(4)).splitlines():
         mark = _FENCE.match(line)
         if fence:
             if mark and mark[1].startswith(fence) and not line.strip().strip(fence[0]):
