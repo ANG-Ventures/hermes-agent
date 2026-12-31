@@ -595,6 +595,31 @@ def test_script_mirrors_a_ledger_hold_but_no_lift(home, monkeypatch):
         assert [tuple(r) for r in c.execute('SELECT number, lifted_at FROM pr_holds')] == [(11, None)]
 
 
+def test_a_ledger_hold_keeps_its_session_event_and_head(home, monkeypatch):
+    """None = the row does not know, '' = the setter gave none. A replay fills in only what a row does not know."""
+    path = home / 'batch.json'
+    old = dict(repo=REPO, number=11, reason='why', set_at=123, set_by='apollo')
+    row = dict(old, session='own', until='+6h', set_head=B.upper())
+
+    def replay(*rows):
+        path.write_text(json.dumps(rows))
+        assert cli('hold', 'set', '--batch', str(path)) == 0
+        return [(h.session, h.until, h.set_head) for h in held()]
+    assert replay(old) == [(None, None, None)]
+    monkeypatch.setattr(rec, 'caller_proof', lambda: ('default', 'unverified'))
+    assert replay(row) == [(None, None, None)]   # a script cannot make the operator's hold its own, or end it
+    monkeypatch.setattr(rec, 'caller_proof', lambda: ('apollo', 'operator'))
+    assert replay(dict(old, session='', until='+6h')) == [('', '+6h', None)]
+    assert replay(dict(old, session='', until='+6h', set_head='')) == [('', '+6h', '')]
+    assert replay(old) == [('', '+6h', '')]
+    assert replay(row, row) == [('', '+6h', ''), ('own', '+6h', B)]   # another hold of the same second
+    assert cli('hold', 'lift', PR, '--head', A) == 0
+    assert replay(row) == []   # held() asks at A: the replay did not reopen it
+    for bad in (dict(session=5), dict(set_head='abc')):
+        path.write_text(json.dumps([dict(old, number=12, **bad)]))
+        assert cli('hold', 'set', '--batch', str(path)) != 0
+
+
 @pytest.mark.parametrize('lifted_before', [False, True])
 def test_lift_for_every_head(home, lifted_before):
     assert cli('hold', 'set', PR, '--reason', 'until x/y#1 merges') == 0

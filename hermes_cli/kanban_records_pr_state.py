@@ -33,6 +33,9 @@ class Hold:
     held_head: Optional[str]
     board: str
     operator_heads: Optional[str] = None  # a board no writer has opened since the upgrade lacks the column
+    session: Optional[str] = None   # these three: None = unknown, '' = the setter gave none
+    until: Optional[str] = None
+    set_head: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -451,6 +454,34 @@ def _text(value):
     return value.strip()
 
 
+_SAID = ('session', 'until', 'set_head')
+
+
+def _said(row):
+    """What the setter said beside the reason, per :data:`_SAID`: None when the caller does not know it, '' for none."""
+    values = [row.get(name) for name in _SAID]
+    if not all(v is None or isinstance(v, str) for v in values):
+        raise ValueError('expected text in session, until and set_head')
+    session, until, head = (v.strip() if v else v for v in values)
+    return session, until, _sha(head) if head else head
+
+
+def _replayed(c, fields, said, proof):
+    """The rows a replayed hold filled in (0 or 1), or None when no row is that hold. A value the row does not know is
+    no mismatch; only an operator's import may fill it in, since a session or an event decides who lifts the hold."""
+    unknown = ' + '.join(f'({name} IS NULL)' for name in _SAID)
+    for row_id, *had in c.execute(f'''SELECT id, {', '.join(_SAID)} FROM pr_holds WHERE repo=? AND number=? AND task_id IS NULL
+            AND cause=? AND reason=? AND set_by=? AND set_at=? AND reads IS ? ORDER BY {unknown}, id''', fields).fetchall():
+        if any(None not in pair and pair[0] != pair[1] for pair in zip(had, said)):
+            continue
+        filled = [old if old is not None else new for old, new in zip(had, said)]
+        if proof != 'operator' or filled == had:
+            return 0
+        c.execute(f"UPDATE pr_holds SET {', '.join(name + '=?' for name in _SAID)} WHERE id=?", (*filled, row_id))
+        return 1
+    return None
+
+
 def _set(c, key, row, proof, *, importing=False):
     cause = row.get('cause', 'operator')
     reads = row.get('reads')
@@ -467,12 +498,14 @@ def _set(c, key, row, proof, *, importing=False):
         raise ValueError('a batch lift needs lifted_at, lifted_head, lifted_by')
     fields = (*key, cause, _text(row.get('reason')), _text(row.get('set_by')), at,
               json.dumps(reads) if reads is not None else None)
-    if importing and c.execute('''SELECT 1 FROM pr_holds WHERE repo=? AND number=? AND task_id IS NULL
-                                  AND cause=? AND reason=? AND set_by=? AND set_at=? AND reads IS ?''', fields).fetchone():
-        return 0   # replay must not reopen a hold lifted since the import
+    said = _said(row)
+    replayed = _replayed(c, fields, said, proof) if importing else None
+    if replayed is not None:
+        return replayed   # replay must not reopen a hold lifted since the import
     return c.execute("""INSERT INTO pr_holds(repo,number,cause,reason,set_by,set_at,reads,blocks,set_proof,
-                        lifted_at,lifted_by,lifted_head,lift_reason) VALUES (?,?,?,?,?,?,?,'all',?,?,?,?,?)""",
-                     (*fields, proof, lifted, by, head, row.get('lift_reason'))).rowcount
+                        lifted_at,lifted_by,lifted_head,lift_reason,session,until,set_head)
+                        VALUES (?,?,?,?,?,?,?,'all',?,?,?,?,?,?,?,?)""",
+                     (*fields, proof, lifted, by, head, row.get('lift_reason'), *said)).rowcount
 
 
 def _set_many(c, args, who, proof):
