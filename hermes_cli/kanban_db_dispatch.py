@@ -8077,6 +8077,8 @@ def _dispatch_once_locked(
                  "to_model": model, "reason": capped.get("reason", "unknown")}
         if event["reason"] == "pool_shed":
             event.update({k: capped[k] for k in ("pool", "eligible", "max_priority")})
+        elif event["reason"] == _duet.REASON:
+            event.update({k: capped[k] for k in ("lapsing_24h_usd", "min_lapse_usd", "on_duet", "cap")})
         if capped.get("fallback_skipped"):
             event["skipped"] = capped["fallback_skipped"]
         with _kbc.write_txn(conn):
@@ -8821,6 +8823,11 @@ def _dispatch_once_locked(
                     _per_profile_running.get(row_assignee, 0) + 1
                 )
             continue
+        if fallback_selection is None:
+            fallback_selection = _duet.selection(conn, row["id"], row_assignee, placed_host, cache=health_cache,
+                                                 lane=_lane_override_for(row_assignee), now=time.time())
+            if fallback_selection is not None:
+                admitted_routes.pop(row["id"], None)    # it spends nothing of the pool it was admitted on
         _exempt = _host_loop(row, placed_host, row_assignee, fallback_selection)     # no start here
         _start_held = (None if _exempt else _klh.start_hold(force_host is not None, studio_loop, _pause_cache, book=True))
         if _start_held is not None:
@@ -10732,6 +10739,7 @@ from hermes_cli import kanban_delegations_board as _kdb
 from hermes_cli.kanban_dispatch_turn import TICK_LOCK_WAIT_S, skipped_tick, tick_is_waiting, tick_lock
 from hermes_cli.kanban_tick_steps import scope as _tick_scope, timed as _timed
 from hermes_cli import kanban_dispatch_start as _kds
+from hermes_cli import kanban_duet_credit as _duet
 from hermes_cli import kanban_dispatcher_gone as _kdg
 from hermes_cli.kanban_ready_turns import ReadyTurns, card_facts, claim_refusal, fallback_route_source, note_lane_route
 # Sibling import is last too: ``kanban_db_respawn_guard`` defers its own
