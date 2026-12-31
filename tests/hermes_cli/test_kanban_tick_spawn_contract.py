@@ -136,7 +136,6 @@ def board(kanban_home, monkeypatch, anchor):
     kbd._ORPHAN_SWEEP_LAST.clear()
     # the real oracle (the batched path is real-oracle only); its gh answers come from the counter
     monkeypatch.setattr(kam, "_default_query", lambda: prg.query_pr)
-    monkeypatch.setattr(prg, "repo_exists", lambda slug: True, raising=False)
 
     def make(conn, n: int):
         _make(conn, n)

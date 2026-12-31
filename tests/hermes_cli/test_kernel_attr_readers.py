@@ -37,6 +37,14 @@ def test_handback_uses_only_active_rows(board, monkeypatch):
     assert len(seen) == 3
 
 
+def test_a_guard_that_crashes_does_not_end_the_handback(board, monkeypatch, caplog):
+    def broken(*args, **kwargs):
+        raise RuntimeError("cannot measure")
+    monkeypatch.setattr(base, "enforce_handoff", broken)
+    kb._enforce_branch_base(board, kb.get_task(board, kb.create_task(board, title="scope", assignee="builder")), {})
+    assert "branch-base guard skipped" in caplog.text
+
+
 def test_factory_reads_attributes_before_insert(board, monkeypatch):
     monkeypatch.setattr(kb, "factory_intake", lambda: "open")
     monkeypatch.setattr(kb, "_factory_first_cfg", lambda: (True, {"org/project"}))

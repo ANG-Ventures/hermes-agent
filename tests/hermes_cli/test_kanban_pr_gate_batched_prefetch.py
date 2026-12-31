@@ -47,9 +47,8 @@ def kanban_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 @pytest.fixture(autouse=True)
-def _clear_pr_cache(monkeypatch: pytest.MonkeyPatch):
+def _clear_pr_cache():
     prg.clear_cache()
-    monkeypatch.setattr(prg, "repo_exists", lambda slug: True, raising=False)
     yield
     prg.clear_cache()
 
