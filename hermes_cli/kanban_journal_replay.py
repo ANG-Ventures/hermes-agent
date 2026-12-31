@@ -135,12 +135,6 @@ def _event_payload(kind: str, payload: dict) -> dict:
     return {**payload, "replayed": True} if kind == "commented" else payload
 
 
-def _insert_event(conn: sqlite3.Connection, line_id: Optional[str], *row: object) -> None:
-    cols = ["task_id", "run_id", "kind", "payload", "created_at"] + ["line_id"] * bool(line_id)
-    conn.execute(f"INSERT INTO task_events ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
-                 [*row, line_id][:len(cols)])
-
-
 def replay_into(
     board: Optional[str],
     snapshot: Path,
@@ -186,7 +180,7 @@ def replay_into(
         for record in kanban_journal.read_entries(board):
             result.entries_read += 1
             ts = kanban_journal.stamp(record)
-            if ts <= watermark and (since is not None or not closes.after_snapshot(record)):
+            if ts <= watermark and not closes.after_snapshot(record, since):
                 continue
             kind = str(record.get("kind") or "")
             task_id = record.get("task_id")
@@ -329,7 +323,7 @@ def replay_into(
 
             payload = _event_payload(kind, payload)
             pl = _json.dumps(payload, ensure_ascii=False) if payload else None
-            run_id, line_id = record.get("run_id"), closes.line_id(record)
+            run_id = record.get("run_id")
             if kind in ("placement", "allocation") and run_id is not None:
                 # One placement row per run, as ``_write_placement`` keeps it (t_4b313c15, Prism 12234d70b060):
                 # a full record replaces an ``unrecorded`` placeholder in place, any other prior record stands,
@@ -345,17 +339,21 @@ def replay_into(
                         conn.execute("UPDATE task_events SET payload = ? WHERE id = ?", (pl, prior[0]))
                         result.events_restored += 1
                     continue
-                _insert_event(conn, line_id, task_id, run_id, kind, pl, int(ts))
-                result.events_restored += 1
-                continue
-            dupe = conn.execute(
+            elif closes.known_by_line(record):
+                if closes.had_event(record):
+                    continue
+            elif conn.execute(
                 "SELECT 1 FROM task_events WHERE task_id = ? AND kind = ? "
                 "AND created_at = ?",
                 (task_id, kind, int(ts)),
-            ).fetchone() if kind != kanban_records_close.EVENT_KIND or not line_id else line_id in closes.had_events
-            if dupe:
+            ).fetchone():
                 continue
-            _insert_event(conn, line_id, task_id, run_id, kind, pl, int(ts))
+            cur = conn.execute(
+                "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (task_id, run_id, kind, pl, int(ts)),
+            )
+            closes.keep_line(record, cur.lastrowid)
             result.events_restored += 1
 
         result.closes_restored, result.closes_dropped = closes.finish()

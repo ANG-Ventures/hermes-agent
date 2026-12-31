@@ -1745,9 +1745,6 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
         _add_column_if_missing(conn, "task_events", "boottime", "boottime REAL")
     if ev_cols and "boot_id" not in ev_cols:
         _add_column_if_missing(conn, "task_events", "boot_id", "boot_id TEXT")
-    # The event's line in the journal (kanban_journal). NULL: an older build wrote it, or not _append_event.
-    if ev_cols and "line_id" not in ev_cols:
-        _add_column_if_missing(conn, "task_events", "line_id", "line_id TEXT")
 
     # task_comments gained per-run / per-session provenance. Two concurrent
     # sessions on the SAME profile used to be indistinguishable on the board

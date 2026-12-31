@@ -2703,9 +2703,7 @@ CREATE TABLE IF NOT EXISTS task_events (
     created_at INTEGER NOT NULL,
     actor_profile    TEXT,
     actor_session_id TEXT,
-    boottime   REAL,
-    boot_id    TEXT,
-    line_id    TEXT
+    boottime   REAL, boot_id TEXT, line_id TEXT
 );
 
 -- Historical attempt record. Each time the dispatcher claims a task, a

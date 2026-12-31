@@ -194,7 +194,7 @@ class Replay:
         closed = conn.execute("SELECT line_id FROM task_events WHERE kind=? OR id=(SELECT max(id) FROM task_events) "
                               "ORDER BY id", (EVENT_KIND,)).fetchall() if self._keeps_lines else []
         self._newest = closed[-1][0] if closed else None
-        self.had_events = {r[0] for r in closed}   # the close events, by line
+        self._had_events = {r[0] for r in closed}   # the close events, by line
         self._posted = {(r[0], r[1]) for r in conn.execute(
             "SELECT task_id, json_extract(payload, '$.comment_id') FROM task_events "
             "WHERE kind='commented' AND json_valid(payload)")}
@@ -217,17 +217,25 @@ class Replay:
                       and tid in self._had and payload.get("seq") == self._had[tid]):
             self._end = max(self._end, record.get("pos", -1))
 
-    def after_snapshot(self, record: dict) -> bool:
+    def after_snapshot(self, record: dict, since: float | None = None) -> bool:
         """Was the line written after the last one the snapshot has? By its place in the file, so a clock that was set
         back does not hide it. A write that a restore without the journal took away stands before the lines of what the
         board did next, so it stays away. No answer (False) when the snapshot's newest event has no line: the journal
-        was off, or an older build wrote it, and then only the time is left to go by."""
-        return self._anchored and record.get("pos", -1) > self._end
+        was off, or an older build wrote it, and then only the time is left to go by. A caller that gave a time,
+        ``since``, goes by it alone."""
+        return since is None and self._anchored and record.get("pos", -1) > self._end
 
-    def line_id(self, record: dict) -> str | None:
-        """The ``line_id`` to restore an event with. None on a snapshot from before the column."""
-        value = record.get("line_id")
-        return value if self._keeps_lines and isinstance(value, str) else None
+    def known_by_line(self, record: dict) -> bool:
+        """Two closes of a card in one second are two events, so ``line_id`` tells them apart where there is one."""
+        return self._keeps_lines and record.get("kind") == EVENT_KIND and isinstance(record.get("line_id"), str)
+
+    def had_event(self, record: dict) -> bool:
+        return record["line_id"] in self._had_events
+
+    def keep_line(self, record: dict, event_id: int | None) -> None:
+        """Give a restored event its ``line_id``, so the recovered board can be a snapshot too."""
+        if self._keeps_lines and isinstance(record.get("line_id"), str):
+            self._conn.execute("UPDATE task_events SET line_id=? WHERE id=?", (record["line_id"], event_id))
 
     @staticmethod
     def _named_id(record: dict) -> int:
