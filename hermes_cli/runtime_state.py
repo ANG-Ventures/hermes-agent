@@ -324,7 +324,7 @@ def held_generations() -> list[Path]:
 
 def collect_generations(
     project: Path, *, min_age_seconds: float = 86400, leased_generations: list[Path] | None = None,
-    dry_run: bool = False,
+    dry_run: bool = False, only=None, left: list[Path] | None = None,
 ) -> list[Path]:
     """Remove unselected lease-managed generations after their readers exit.
 
@@ -333,6 +333,8 @@ def collect_generations(
     instead of printing a bare zero that reads as "nothing to reclaim".
     An interrupted build is eligible immediately once the install lock is free.
     ``dry_run`` returns what would be removed and leaves it, the leases and any journal alone.
+    ``only`` limits the collection to those generation paths. ``left`` gets an interrupted build that
+    could not be removed.
 
     A process whose launcher named its state folder collects nothing: no generation of the install is
     its to reclaim, and the journal the collector replays first would come from a folder the process
@@ -354,6 +356,8 @@ def collect_generations(
         for generation in generations.iterdir():
             if generation.is_symlink() or not generation.is_dir() or generation.resolve() == selected:
                 continue
+            if only is not None and generation not in only:
+                continue
             marker = generation / ".lease-managed"
             if not marker.is_file():
                 continue
@@ -368,6 +372,8 @@ def collect_generations(
                         _remove_interrupted_build(generation)
                 except OSError as exc:
                     LOG.warning("interrupted dependency build kept for the next collection: %s", exc)
+                    if left is not None:
+                        left.append(generation)
                     continue
                 removed.append(generation)
             elif time.time() - marker.stat().st_mtime >= min_age_seconds:

@@ -92,11 +92,11 @@ def test_gc_reclaims_pins_no_live_checkout_holds(tmp_path, monkeypatch):
         (tmp_path / "installs" / owner).mkdir(parents=True)
 
     monkeypatch.setattr(pm_lock, "install_owner", lambda: "A")
-    old, _ = _publish(root, "uv", "1.0", "1" * 64, target)
-    new, _ = _publish(root, "uv", "1.1", "2" * 64, target)
+    old, _ = _publish(root, "uv", "1.0", "1" * 64, target, digest=True)
+    new, _ = _publish(root, "uv", "1.1", "2" * 64, target, digest=True)
     monkeypatch.setattr(pm_lock, "install_owner", lambda: "B")
-    other, _ = _publish(root, "uv", "2.0", "3" * 64, target)
-    solo, _ = _publish(root, "python", "3.0", "4" * 64, target)
+    other, _ = _publish(root, "uv", "2.0", "3" * 64, target, digest=True)
+    solo, _ = _publish(root, "python", "3.0", "4" * 64, target, digest=True)
 
     # A's own upgrade superseded 1.0: nothing pins it any more, so gc reclaims it.
     cli._gc_store(store, Facts(root / "facts.json"))

@@ -65,7 +65,11 @@ def writable_copy(name: str, *, realize: bool = True, explicit: bool = False,
     # bundled Windows build replaces it with its signed copy instead of reusing it.
     source_digest = (location[0].get(name) or {}).get("digest")
     if copied is not None and source_digest and (copied[0].get(name) or {}).get("digest") != source_digest:
-        copied = None
+        # An earlier release may have recorded the same bytes in its own digest form. A new copy records
+        # today's; where none may be made, the bytes decide.
+        may_copy = realize and (explicit or lazy_installs_allowed())
+        if may_copy or not digest_matches(copied[1].entry(copied[0].get(name)["entry"]), source_digest):
+            copied = None
     if copied is not None and name == "ripgrep":
         # The writable files can change independently of facts.json. Check
         # against the sealed digest before handing an external shell the path.
