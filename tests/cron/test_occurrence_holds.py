@@ -125,15 +125,16 @@ def test_requeue_at_natural_slot_has_one_linked_fire(home, clock):
     assert _sql(home, "SELECT state FROM occurrences WHERE cause='requeue' AND retry_of IS NOT NULL") == [('done',)]
 
 
-def _fires_after_edits(home, clock, monkeypatch, edits, *, tool=False):
+def _fires_after_edits(home, clock, monkeypatch, edits, *, tool=False, hold=7200, at='11:01:00', scans=None):
     """The 09:00 run ends on a quota hold with its deadline at 11:01. Then each (HH:MM, expression) edit, with a new
-    process after it, and a scan every quarter of an hour until 21:00. Returns when the job fired."""
+    process after it, and a scan every quarter of an hour until 21:00 (or only the *scans*). Returns when the job
+    fired."""
     jid = _job()
     clock['now'] += timedelta(hours=1)
     assert _dispatch() == [jid]
-    assert jobs.mark_job_run(jid, False, expected_fire_owner=_claim(jid), quota_hold_seconds=7200,
+    assert jobs.mark_job_run(jid, False, expected_fire_owner=_claim(jid), quota_hold_seconds=hold,
                              recover_consumed_fire=True)
-    assert jobs.get_job(jid)['next_run_at'] == '2026-12-28T11:01:00+00:00'
+    assert jobs.get_job(jid)['next_run_at'] == f'2026-12-28T{at}+00:00'
     edits, path, fired = dict(edits), home / 'cron' / 'jobs.json', []
     clock['now'] += timedelta(minutes=1)
     while clock['now'].hour < 21:
@@ -142,12 +143,13 @@ def _fires_after_edits(home, clock, monkeypatch, edits, *, tool=False):
                 jobs.update_job(jid, {'schedule': expr})
             else:
                 path.write_text(path.read_text().replace(jobs.get_job(jid)['schedule']['expr'], expr))
-            _dispatch()
+            if scans is None:
+                _dispatch()
             monkeypatch.setattr(jobs, '_occ_brought_up', set())
-        if _dispatch():
+        if (scans is None or f"{clock['now']:%H:%M}" in scans) and _dispatch():
             fired.append(f"{clock['now']:%H:%M}")
             assert jobs.mark_job_run(jid, True, expected_fire_owner=_claim(jid))
-        clock['now'] += timedelta(minutes=15)
+        clock['now'] += timedelta(minutes=15 if scans is None else 1)
     assert not edits
     assert not (fired and jobs.get_job(jid).get('quota_hold_until'))
     return fired
@@ -168,9 +170,29 @@ def test_an_edit_during_a_recovery_hold_loses_no_run_and_fires_none_early(home, 
     assert _fires_after_edits(home, clock, monkeypatch, edits) == fires
 
 
-def test_a_tool_edit_during_a_recovery_hold_loses_no_run(home, clock, monkeypatch):
+@pytest.mark.parametrize('edits, fires', [
+    ([('09:01', '30 10 * * *')], ['11:01']),
+    ([('09:01', '0 20 * * *')], ['20:01']),
+    ([('09:01', '0 20 * * *'), ('09:31', '30 10 * * *')], ['11:01']),
+])
+def test_a_tool_edit_during_a_recovery_hold_loses_no_run(home, clock, monkeypatch, edits, fires):
     _switch(home, 'on')
-    assert _fires_after_edits(home, clock, monkeypatch, [('09:01', '30 10 * * *')], tool=True) == ['11:01']
+    assert _fires_after_edits(home, clock, monkeypatch, edits, tool=True) == fires
+
+
+@pytest.mark.parametrize('mode', ['off', 'shadow', 'on'])
+@pytest.mark.parametrize('expr, hold, at, scans, fires', [
+    # first seen after its slot in the closed window went by
+    ('30 10 * * *', 7200, '11:01:00', ['10:45', '11:01'], ['11:01']),
+    # the first scan after the deadline comes after the new schedule's slot
+    ('2 11 * * *', 7230, '11:01:30', ['10:45', '11:01', '11:03', '11:04'], ['11:04']),
+    # a slot half a second before the deadline is inside the window
+    ('1 11 * * *', 7200.5, '11:01:00.500000', ['10:45', '11:01', '11:02'], ['11:02']),
+])
+def test_when_the_scans_come_does_not_decide_what_an_edit_owes(
+        home, clock, monkeypatch, mode, expr, hold, at, scans, fires):
+    _switch(home, mode)
+    assert _fires_after_edits(home, clock, monkeypatch, [('10:00', expr)], hold=hold, at=at, scans=scans) == fires
 
 
 @pytest.mark.parametrize('before, after', [('shadow', 'on'), ('on', 'shadow'), ('off', 'on')])

@@ -216,7 +216,7 @@ def test_a_start_that_dies_on_every_boot_is_handed_out_twice(home, clock, monkey
     for _ in range(6):
         if _dispatch() == [jid]:
             handed += 1
-            _die_after_claim(monkeypatch, jid, instant=clock['now'].isoformat())
+            _die_after_claim(monkeypatch, jid)
         monkeypatch.setattr(jobs, '_occ_brought_up', set())
         shutdown_replay.release_orphaned_claims()
         clock['now'] += timedelta(minutes=2)

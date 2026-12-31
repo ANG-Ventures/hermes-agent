@@ -3976,7 +3976,7 @@ def _follow_slots(conn, jid: str, slots: _Slots, said: dict[str, Any], job: dict
                             rerun=finished and not said["finished"])
         if taken and at == slots.next_at:
             if quota:
-                occurrence_store.set_hold(conn, taken, "quota", max(quota, at), retry_key=job.get("quota_hold_cron_expr"))
+                occurrence_store.set_hold(conn, taken, "quota", max(quota, at))
             elif cause == "retry":
                 occurrence_store.set_hold(conn, taken, "unreachable", at)
             else:
@@ -7709,7 +7709,7 @@ def _check_cron_schedule(d: _DueJob, stamped: Optional[str]) -> bool:
     expr = d.schedule.get("expr")
     if not expr or stamped == expr:
         return False
-    from cron.quota_hold import is_recovery_fire
+    from cron.quota_hold import edited_hold, is_recovery_fire, preserve_on_edit
     from cron.unreachable_retry import is_retry_fire
 
     def adopt() -> bool:
@@ -7726,11 +7726,16 @@ def _check_cron_schedule(d: _DueJob, stamped: Optional[str]) -> bool:
         return True
     if is_recovery_fire(d.job, d.next_run) or is_retry_fire(d.job, d.next_run):
         return adopt()
-    on_lattice = _classify_stale_cron_next_run(
-        d.schedule, d.raw_next_run_dt, d.next_run_dt) != STALE_CRON_EXPR_EDIT
-    if on_lattice and (stamped is None or not _instant_after(d.next_run_dt, d.scan.now)):
-        return adopt()
-    new_next = d.recompute_next()
+    if held := edited_hold(d.job, d.next_run):
+        until, new_next = held
+        if _instant_after(until, d.scan.now):
+            return True
+    else:
+        on_lattice = _classify_stale_cron_next_run(
+            d.schedule, d.raw_next_run_dt, d.next_run_dt) != STALE_CRON_EXPR_EDIT
+        if on_lattice and (stamped is None or not _instant_after(d.next_run_dt, d.scan.now)):
+            return adopt()
+        new_next = d.recompute_next()
     if not new_next:
         return False
     if new_next == d.next_run:
@@ -7739,12 +7744,12 @@ def _check_cron_schedule(d: _DueJob, stamped: Optional[str]) -> bool:
         "Job '%s' cron expression changed (%r -> %r); next_run_at %s belongs to the old "
         "schedule; re-anchoring to %s without firing.",
         d.label, stamped, expr, d.next_run, new_next)
-    from cron.quota_hold import preserve_on_edit
-
     replacement = dict(d.job, next_run_at=new_next)
-    if preserve_on_edit(d.job, replacement, by_fields=True):
+    if held:
+        d.scan.persist(d.job["id"], quota_hold_until=None, quota_hold_cron_expr=None)
+    elif preserve_on_edit(d.job, replacement):
         new_next = replacement["next_run_at"]
-        d.scan.persist(d.job["id"], **{k: replacement.get(k) for k in ("quota_hold_until", "quota_hold_cron_expr")})
+        d.scan.persist(d.job["id"], quota_hold_until=new_next, quota_hold_cron_expr=None)
     d.job.update({"next_run_at": new_next, NEXT_RUN_EXPR_KEY: expr})
     d.scan.persist(d.job["id"], **{"next_run_at": new_next, NEXT_RUN_EXPR_KEY: expr})
     return True
@@ -8097,7 +8102,6 @@ def _get_due_jobs_locked(lane: str = "all", hold_recurring_agents: Optional[str]
     """Inner implementation of get_due_jobs(); must be called with _jobs_lock held."""
     from cron.agent_hold import drop_held
     from cron.lanes import job_lane
-    from cron.quota_hold import edit_owes_slot
     from cron.runs_on import rows_for_this_host
 
     raw_jobs = load_jobs()
@@ -8157,7 +8161,7 @@ def _get_due_jobs_locked(lane: str = "all", hold_recurring_agents: Optional[str]
                 scan.needs_save = True
             skew_cuts.note_lost(job, scan)
             decision = done.get(str(job["id"]))
-            if decision and decision.blocked and not edit_owes_slot(job, deciding_rows(str(job["id"]))):
+            if decision and decision.blocked:
                 continue
             if _evaluate_due_job(job, scan, run_claim_ttl, decision.latest if decision else None):
                 due.append(job)
