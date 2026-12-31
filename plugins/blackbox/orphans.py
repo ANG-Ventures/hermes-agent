@@ -219,7 +219,7 @@ def repair_record(path: str, turn_id: str):
     if cfg is None:
         return None, None
     record = blackbox._build_record(
-        session_id=turn_id.split(":", 1)[0],
+        session_id=turn_id.split(":", 1)[0] if ":" in turn_id else "",  # else the store reads it off the calls
         interrupted=True,
         model=model,
         platform="",
