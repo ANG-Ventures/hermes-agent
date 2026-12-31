@@ -381,6 +381,18 @@ def test_a_lane_before_one_slash_of_a_row_key_is_not_a_vendor(home, monkeypatch,
     assert mp.flagship_model_match("gpt-9-sol", {}, "openai-codex") is None
 
 
+@pytest.mark.parametrize("lane", ["claude-apr", "cpa"])
+def test_a_lane_without_its_plugin_is_stripped_before_a_vendor_too(home, monkeypatch, lane):
+    """The ban of ``cpa/anthropic/x`` is the ban of ``anthropic/x``, and a standard row there lifts it."""
+    from hermes_cli import models
+
+    monkeypatch.setattr(models, "_KNOWN_PROVIDER_NAMES", models._KNOWN_PROVIDER_NAMES - {lane})
+    _rows(home, {f"{lane}/anthropic/claude-nova-9-1": {"tier": "flagship"}})
+    assert mp.flagship_model_match("anthropic/claude-nova-9-1", {}) == "tier: flagship"
+    _rows(home, {"anthropic/claude-nova-9-1": {"tier": "standard"}})
+    assert mp.flagship_model_match("anthropic/claude-nova-9-1", {}) is None
+
+
 @pytest.mark.parametrize("key", ["custom:spark", "openai-codex:auto", "openai-codex/auto", "openrouter/auto", "auto",
                                  "openai-codex:", "openai-codex/"])
 def test_a_row_key_without_a_model_bans_nothing(home, key):

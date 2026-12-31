@@ -735,6 +735,14 @@ def _is_provider_name(name: str) -> bool:
     return name in _KNOWN_PROVIDER_NAMES or name in _VENDOR_PREFIXES.values()
 
 
+def _is_slash_provider(name: str) -> bool:
+    """``name`` before a slash is a provider: a registered one, or a fleet lane (``cpa``, ``claude-apr``) also in a
+    home without that lane's plugin, where the row must ban all the same."""
+    from hermes_cli.model_ref import _split_lane
+
+    return _is_provider_name(name) or _split_lane(f"{name}/", None)[0] is not None
+
+
 def _is_lane_prefix(name: str, base: str) -> bool:
     """``name/`` before the bare id ``base`` is the provider that serves it, not its vendor. ``anthropic/`` and the like
     are both, and stay the vendor. ``nvidia/`` serves other vendors' models too: it is the vendor of its own only,
@@ -743,7 +751,7 @@ def _is_lane_prefix(name: str, base: str) -> bool:
 
     if name == "nvidia":
         return "nemotron" not in base
-    return _is_provider_name(name) and name not in _VENDOR_PREFIXES.values()
+    return _is_slash_provider(name) and name not in _VENDOR_PREFIXES.values()
 
 
 def _undotted(name: str) -> str:
@@ -782,7 +790,7 @@ def _row_model(key: str) -> tuple[str, frozenset[str]]:
         key = parse_model_input(key, "")[1]
     vendor, slash, base = key.rpartition("/")
     vendor = vendor.rpartition(":")[2]
-    while "/" in vendor and _is_provider_name(vendor.partition("/")[0]):
+    while "/" in vendor and _is_slash_provider(vendor.partition("/")[0]):
         vendor = vendor.partition("/")[2]
     while not slash and ":" in base and (base.count(":") > 1 or _is_provider_name(base.partition(":")[0])):
         base = base.partition(":")[2]
