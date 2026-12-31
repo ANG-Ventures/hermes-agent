@@ -770,6 +770,19 @@ _VERDICT_RE = re.compile(
 # reconciler knows a claimed child is dead.
 _INFLIGHT: dict = {}
 
+
+def track(key: str, run: Any) -> None:
+    """Start ``run`` as the task of ``key``, held here only until it ends. A done task keeps its context, and with it
+    the wake's route and state: one parsed claim archive (20 MB) per finished wake (t_be1b2f25)."""
+    task = _INFLIGHT[key] = asyncio.ensure_future(run)
+
+    def ended(_task: Any) -> None:
+        if _INFLIGHT.get(key) is task:   # else a later run of the key has the place
+            del _INFLIGHT[key]
+
+    task.add_done_callback(ended)
+
+
 #: Wake children run on their own threads, not the loop's default executor (32): the Studio agent pause can hold them for
 #: hours, and every ``asyncio.to_thread`` of the gateway would then wait behind them (t_5cacdb6f).
 _CHILD_THREADS = ThreadPoolExecutor(max_workers=256, thread_name_prefix="boomerang-child")
@@ -4353,7 +4366,7 @@ async def dispatch(runner: Any, *, board: Optional[str], task: Any, event_id: in
             "expected_artifacts": [], "max_minutes": MAX_MINUTES, "pgrep_pattern": None})
         if disposition.row == "crash_first_occurrence" and not redispatch:
             await asyncio.to_thread(state.bump_retry, task_id)   # D-13: one automatic retry
-        _INFLIGHT[key] = asyncio.ensure_future(wake_queue.run_queued(runner, entry, state, run_entry))
+        track(key, wake_queue.run_queued(runner, entry, state, run_entry))
         logger.info("kanban notifier: boomerang-wake %s disposition=auto row=%s path=%s delegation=%s",
                     task_id, disposition.row, path, entry["delegation_id"])
     except Exception:
@@ -4618,8 +4631,8 @@ async def reconcile(runner: Any, *, now: Optional[float] = None, state: Optional
             if not wake_queue.over_budget(entry, now, MAX_MINUTES, unclaimed=now):
                 continue
             await asyncio.to_thread(state.update_claim, key, state=STATE_CANCELLED)
-            _INFLIGHT[key + "#cancel"] = asyncio.ensure_future(
-                _cancel_then_resurface(runner, dict(entry, state=STATE_CANCELLED), state, cancel_wait_s))
+            track(key + "#cancel",
+                  _cancel_then_resurface(runner, dict(entry, state=STATE_CANCELLED), state, cancel_wait_s))
             handled += 1
             continue
         if wake_queue.never_started(entry):
