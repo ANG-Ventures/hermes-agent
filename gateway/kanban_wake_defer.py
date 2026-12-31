@@ -740,17 +740,14 @@ async def _send_failed(runner, state, key, row, exc) -> bool:
     return True
 
 
-def _ended_in_rows(state, key, row, on, drop) -> bool:
+def _ended_in_rows(state, key, row, on) -> bool:
     """None of the payload's rows could be taken. True: in *on* that ends the wake."""
-    if row.get("has_legacy_wake"):
+    if row.get("has_legacy_wake") or not on:
         return False
-    if on:
-        logger.info("kanban wake deferred dropped for %s on %s/%s: its rows have ended or belong to another delivery",
-                    row["task_id"], row["platform"], row["chat_id"])
-        state.rows.pop(key, None)
-    elif not drop:    # off and shadow go by the file: what the rows lack is reported and still sent
-        _report_lost(key, row, {})
-    return on
+    logger.info("kanban wake deferred dropped for %s on %s/%s: its rows have ended or belong to another delivery",
+                row["task_id"], row["platform"], row["chat_id"])
+    state.rows.pop(key, None)
+    return True
 
 
 def _report_lost(key, filed, held) -> None:
@@ -826,7 +823,7 @@ async def tick(runner: Any, *, now: Optional[float] = None,
                                                refs=row["wake_refs"], boot_id=claimant_id())
                 if held is None:
                     continue
-                if not held and _ended_in_rows(state, key, row, on, drop):
+                if not held and _ended_in_rows(state, key, row, on):
                     dirty = True
                     continue
                 # Keep the durable deferral receipt intact until admission succeeds.
@@ -841,7 +838,7 @@ async def tick(runner: Any, *, now: Optional[float] = None,
             state.rows.pop(key, None)
             dirty = True
             continue
-        if not on and (held or not recorded):   # nothing taken: _ended_in_rows has said so
+        if not on:      # off and shadow go by the file: what the rows lack is reported and still sent
             _report_lost(key, state.rows[key], row)
         why = (f"gate cleared (was: {row.get('reason')})" if not reason
                else f"ceiling {ceiling}s reached (still: {reason})")
