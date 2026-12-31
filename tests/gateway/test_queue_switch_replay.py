@@ -21,6 +21,14 @@ def test_day(capsys):
     assert 'secret-body' not in capsys.readouterr().out
 
 
+def test_steer_waits_for_older_queue_entry():
+    day = [[f'2026-12-24T01:00:0{i}', '1', str(i), action]
+           for i, action in enumerate(('start', 'busy', 'steer'))]
+    left, right = replay.compare(day)
+    assert left['held'] == right['held'] == [['2', 'held']]
+    assert left['turns'] == right['turns'] == [['0'], ['1'], ['2']]
+
+
 @pytest.mark.platforms('posix')
 def test_restart(tmp_path):
     result, original = replay.drill(tmp_path)

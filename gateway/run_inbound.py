@@ -878,7 +878,7 @@ class GatewayInboundMixin(
             # The turn ended during the lookup: nothing is left to redirect or interrupt.
             self._queue_or_replace_pending_event(_quick_key, event)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
             return
-        if _redirectable and self._has_queued_human_followup(_quick_key, self._delivery_adapter_for(source)):
+        if _redirectable and self._has_queued_human_followup(_quick_key, self._delivery_adapter_for(source), source):
             # t_086da8be: a redirect would overtake the earlier queued message. Queue this one
             # behind it, then interrupt: with a pending event the turn runner drains the queue
             # and ignores the bare interrupt text, so queueing is what keeps the text.

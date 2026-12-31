@@ -78,11 +78,14 @@ async def test_busy_stop(monkeypatch, in_process):
             assert authority.persistence.admissions.queue_hold(session_id=owner) == {'B'}
         from agent.i18n import t
         assert str(reply) == (t('gateway.stop.stopped') +
-                              '\nAutomatic work is paused. Send a message or /queue run to resume.')
+                              '\nAutomatic work is paused. Send a message or /queue run to resume.' +
+                              ('' if in_process else '\n' + t('gateway.stop.queue_held', count=1)))
+        if not in_process:
+            assert (await send('/queue list')).startswith(t('gateway.queue.held_header', count=1))
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('end', ['completed', 'failed', 'interrupted', 'partial', 'stop'])
+@pytest.mark.parametrize('end', ['completed', 'failed', 'interrupted', 'partial', 'stop', 'mixed'])
 async def test_fresh_turn_precedes_stopped_person(monkeypatch, end):
     from gateway.platforms.event import MessageEvent
     from gateway.session_contract import SessionRef
@@ -91,7 +94,11 @@ async def test_fresh_turn_precedes_stopped_person(monkeypatch, end):
 
     async with chat(monkeypatch, False) as (runner, _, authority, owner, _, send):
         live = authority.sessions[owner]
+        if end == 'mixed':
+            await wake(send, 'saved', 't_00000001')
         await send('/stop')
+        held = authority.persistence.admissions.queue_hold(session_id=owner)
+        assert 'B' in held and len(held) == (2 if end == 'mixed' else 1)
         event = MessageEvent(text='hello', source=live.source, message_id='hello')
         with native_callback(runner, event, get_hermes_home()):
             await authority.admit_native(event)
@@ -99,7 +106,7 @@ async def test_fresh_turn_precedes_stopped_person(monkeypatch, end):
         row, _ = await authority._claim_next(ref, live)
         assert row['payload']['text'] == 'hello'
         store = authority.persistence.admissions
-        assert store.queue_hold(session_id=owner) == {'B'}
+        assert store.queue_hold(session_id=owner) == held
 
         async def answer(event):
             from gateway.session_results import execution_result
@@ -109,9 +116,10 @@ async def test_fresh_turn_precedes_stopped_person(monkeypatch, end):
 
         monkeypatch.setattr(runner, '_handle_message', answer)
         await authority._run_claimed(ref, live, row)
-        assert store.queue_hold(session_id=owner) == (set() if end == 'completed' else {'B'})
+        success = end in ('completed', 'mixed')
+        assert store.queue_hold(session_id=owner) == (set() if success else held)
         following, _ = await authority._claim_next(ref, live)
-        if end == 'completed':
+        if success:
             assert following['request_id'] == 'B'
         else:
             assert following == 'held'

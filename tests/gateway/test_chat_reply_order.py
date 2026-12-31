@@ -136,6 +136,46 @@ def _ledger_states():
 
 
 @pytest.mark.asyncio
+async def test_delayed_final_stream_edit_keeps_followers_behind_it(monkeypatch, queue):
+    from gateway.stream_consumer import GatewayStreamConsumer, StreamConsumerConfig
+    chat = await _chat(monkeypatch)
+    entered, release = asyncio.Event(), asyncio.Event()
+    edit = chat.adapter.edit_message
+    turn = chat.runner._handle_message_with_agent
+
+    async def delayed(chat_id, message_id, content, **kwargs):
+        if content == 'finished answer':
+            entered.set()
+            await release.wait()
+            chat.adapter.sent.append('reply to streamed')
+        return await edit(chat_id, message_id, content, **kwargs)
+
+    async def stream(event, source, quick_key, run_generation):
+        if event.text != 'streamed':
+            return await turn(event, source, quick_key, run_generation)
+        await turn(event, source, quick_key, run_generation)
+        consumer = GatewayStreamConsumer(chat.adapter, source.chat_id,
+                                         StreamConsumerConfig(edit_interval=0, buffer_threshold=1))
+        task = asyncio.create_task(consumer.run())
+        consumer.on_delta('preview of the answer')
+        await async_wait_until(lambda: any('preview' in s for s in chat.adapter.sent))
+        consumer.finish('finished answer')
+        await task
+
+    monkeypatch.setattr(chat.adapter, 'edit_message', delayed)
+    monkeypatch.setattr(chat.runner, '_handle_message_with_agent', stream)
+    try:
+        await chat.say('streamed')
+        await asyncio.wait_for(entered.wait(), 15)
+        await chat.say('two')
+        await _another_chat_is_answered(chat)
+        assert 'two' not in chat.ran
+    finally:
+        release.set()
+    await _answered(chat, 'streamed', 'two')
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('mark', [True, False], ids=['crash-marker', 'no-crash-marker'])
 async def test_a_held_first_reply_is_not_overtaken(monkeypatch, queue, mark):
     chat = await _chat(monkeypatch, mark=mark)

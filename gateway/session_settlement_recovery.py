@@ -355,9 +355,13 @@ async def release_after_chat(authority, live, ref, stops, result):
     if (result.get('completed') is not True or result.get('partial') or result.get('failed')
             or result.get('interrupted') or live.hold_stops != stops or authority.runner._draining):
         return
-    await tracked_write(authority, lambda: authority_persistence(authority).admissions.release_queue_hold(
-        epoch=authority.epoch, session_id=ref.session_id),
-        lambda stored: session_queue_hold.release(authority, ref, stops=stops, stored=stored), ordered=True)
+    try:
+        await tracked_write(authority, lambda: authority_persistence(authority).admissions.release_queue_hold(
+            epoch=authority.epoch, session_id=ref.session_id),
+            lambda stored: session_queue_hold.release(authority, ref, stops=stops, stored=stored), ordered=True)
+    except (AuthorityRefusal, *STORE_FAILURES):
+        # The answer already committed. Do not strand its sender on a failed release.
+        logger.warning('Could not release stopped chat %s', ref.session_id, exc_info=True)
 
 
 async def settle_and_deliver(authority, live, ref, row, response, outcome):

@@ -948,11 +948,6 @@ class SessionAuthority:
         try:
             payload = reconcile_native_retry(store, principal_id=principal_id, session_id=session_id,
                                              request_id=request_id, payload=payload, raw=raw)
-            # A held human must wait for successful completion, not just admission.
-            # A wake-only hold retains its existing new-input release semantics.
-            if resume and (held := store.admissions.queue_hold(session_id=session_id)):
-                resume = not any(r.request_id in held and r.principal_id.startswith('messaging:')
-                                 for r in store.admissions.list(session_id=session_id))
             # A /retry re-send's rewrite runs inside the admission's own write; an exact replay runs no rewrite.
             row, created = store.admissions.admit(epoch=self.epoch, principal_id=principal_id, session_id=session_id,
                                                   request_id=request_id, payload=payload, gate=self.gate_refusal(fence),

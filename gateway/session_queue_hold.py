@@ -14,10 +14,11 @@ waits behind the held rows in FIFO order. Cancelling a held row leaves every oth
 The hold and the claim are one decision on the owner loop: the drain checks the head before its
 preflight, and the claim's loop-side stamp checks it again, returning a row a Stop held while that
 claim was in flight to the queue unstarted (``SessionAuthority._claim_next``). The release is one
-decision too: new input lifts the hold in its admission's commit step, only when that write created
+decision too: for desktop, new input lifts the hold in its admission's commit step, only when that write created
 the row (a duplicate's receipt never does) and no ``unknown`` turn fences the FIFO, and a drain exits
 on a hold only if the hold still names the head in the step it exits in, so a Resume that lands
-mid-claim is never lost.
+mid-claim is never lost. In messaging, fresh human input passes stopped people without lifting
+their hold; only successful settlement of that turn releases them.
 
 The hold is durable (``AdmissionRepository.hold_queue``): it outlives the owner, so a restart keeps
 the queue paused until that Resume or new input. ``held_requests`` is this owner's view of it. The
@@ -181,14 +182,16 @@ async def drain_holds_head(authority, ref, live, first):
 def fresh_chat_input(authority, live, pending):
     """Only a fresh human chat turn may pass a stopped chat. Never a desktop/API input or wake."""
     from gateway.run_busy import chat_queue_in_process
-    if chat_queue_in_process(authority.runner, live.source):
+    from gateway.config import Platform
+    if (live.source.platform in (Platform.LOCAL, Platform.API_SERVER, Platform.WEBHOOK, Platform.MSGRAPH_WEBHOOK)
+            or chat_queue_in_process(authority.runner, live.source)):
         return None
     for row in sorted(pending, key=queue_order):
         if row['status'] != 'queued' or is_held(live, row['request_id']):
             continue
         native = row['payload'].get('native_text_v1') or {}
         if (row['principal_id'].startswith('messaging:') and native.get('route') == live.route
-                and row.get('author_kind') in (None, 'person') and not native['source'].get('is_bot')):
+                and row.get('author_kind') in (None, 'person') and not native.get('source', {}).get('is_bot')):
             return dict(row, past_hold=live.hold_stops)
         break
     return None

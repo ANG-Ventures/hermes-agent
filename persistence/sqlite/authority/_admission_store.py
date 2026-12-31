@@ -161,7 +161,13 @@ def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: st
         if moves is not None and request_id in held_requests(
                 conn, _leave_queue(conn, moves, principal_id, session_id, request_id)):
             add_held(conn, session_id, (request_id,))
-        kept = resumes_hold and resume_hold(conn, session_id)
+        # Fresh chat input passes stopped people without releasing them. Decide in
+        # this write, including whether a held wake would otherwise hold it too.
+        held = held_requests(conn, session_id)
+        past_hold = resumes_hold and principal_id.startswith('messaging:') and any(
+            r.request_id in held and _admission(conn, r.admission_id)['principal_id'].startswith('messaging:')
+            for r in queue)
+        kept = past_hold or (resumes_hold and resume_hold(conn, session_id))
         admission_id = uuid.uuid4().hex
         # Decided here, not by the caller: another producer can queue its input until this write holds the store.
         behind = conn.execute("SELECT 1 FROM session_admissions WHERE target_session_id=? "
@@ -179,7 +185,8 @@ def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: st
                 conn, admission_id=admission_id, author_kind=facts.author_kind, wake_kind=facts.wake_kind,
                 coalesce_key=facts.coalesce_key, rank=same_key[0].order[2] if same_key else None))
         new = QueuedRow(admission_id, request_id, intent, 0, facts and facts.author_kind)
-        hold_overtaking(conn, session_id, before_admission(queue, (*named, *coalesced), new, held_requests(conn, session_id)))
+        if not past_hold:
+            hold_overtaking(conn, session_id, before_admission(queue, (*named, *coalesced), new, held_requests(conn, session_id)))
         if hold_result is not None:  # ``kept`` is the fence's decision: an empty stored hold says nothing of it
             hold_result.held, hold_result.kept = request_id in held_requests(conn, session_id), kept
             hold_result.coalesced = coalesced

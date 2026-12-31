@@ -49,10 +49,11 @@ def child(home, phase, events=(), memory=False):
     (home / 'schedule').write_text(json.dumps(events))
     env = {'HOME': str(home), 'HERMES_HOME': str(home), 'PATH': os.environ['PATH'],
            'HERMES_DISABLE_LAZY_INSTALLS': '1', 'TELEGRAM_ALLOWED_USERS': 'fixture-user',
+           'HERMES_GATEWAY_BUSY_ACK_ENABLED': 'false',  # compare commands, not unsolicited steer notices
            'PYTHONPATH': str(Path(__file__).resolve().parents[2])}
     run = subprocess.run([sys.executable, '-m', 'evals.gateway_queue_switch.replay', '--worker', phase],
-                         env=env, cwd=home, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, timeout=300)
-    assert run.returncode == (-signal.SIGKILL if phase in ('cut', 'stop') else 0), (phase, run.returncode)
+                         env=env, cwd=home, stdin=subprocess.DEVNULL, stdout=None if phase == 'reconnect' else subprocess.DEVNULL, timeout=330)
+    assert run.returncode == (-signal.SIGKILL if phase in ('cut', 'stop', 'send-cut') else 0), (phase, run.returncode)
     print(phase, (home / 'pid').read_text(), 'exit', run.returncode, flush=True)
     if run.returncode == 0:
         return json.loads((home / 'result').read_text())
@@ -83,6 +84,45 @@ def differences(left, right):
     return dict(diff)
 
 
+async def reconnect(chat, patch):
+    from tests.gateway.test_chat_resend_order import failed
+    from tests.gateway.test_chat_reply_order import _stored
+    from tests.waiting import async_wait_until
+    from gateway.config import Platform
+    from gateway.obligation_resend import LINE_DEADLINE_SECONDS
+
+    runner, wire = chat.runner, chat.adapter
+    runner._running = wire._running = True
+    send = wire.send
+    blocked = asyncio.Event()
+    release = asyncio.Event()
+
+    async def transport(chat_id, content, **kwargs):
+        if content.endswith('old-X') and not blocked.is_set():
+            blocked.set()
+            await release.wait()
+        return await send(chat_id, content, **kwargs)
+
+    patch.setattr(wire, 'send', transport)
+    for key in ('X', 'Y'):
+        failed('old-' + key, key)
+    await runner._redeliver_failed_obligations_for_platform(Platform.TELEGRAM)
+    await asyncio.wait_for(blocked.wait(), 15)
+    await async_wait_until(lambda: any(s.endswith('old-Y') for s in wire.sent), timeout=15)
+    await chat.say('new-X', chat='X')
+    await chat.say('new-Y', chat='Y')
+    await async_wait_until(lambda: 'new-Y' in wire.replies and 'new-X' in chat.ran, timeout=15)
+    assert 'new-X' not in wire.replies
+    print('Y recovered and answered while X blocked', flush=True)
+    await async_wait_until(lambda: 'resend timed out' in _stored('delivery_obligations', 'last_error'),
+                           timeout=LINE_DEADLINE_SECONDS + 15, what='resend timeout', interval=0.5)
+    assert 'failed' in _stored('delivery_obligations', 'state')
+    release.set()
+    await async_wait_until(lambda: any('Recovered reply' in s and s.endswith('old-X') for s in wire.sent),
+                           timeout=140, what='marked retry', interval=0.5)
+    print('timeout and marked retry', flush=True)
+
+
 async def worker(home, phase):
     from pytest import MonkeyPatch
     from tests.gateway.test_chat_reply_order import _chat
@@ -99,6 +139,27 @@ async def worker(home, phase):
     patch = MonkeyPatch()
     chat = await _chat(patch)
     runner, owner, adapter = chat.runner, chat.authority, chat.adapter
+    if phase == 'send-cut':
+        from tests.gateway.test_chat_reply_order import _sending, _another_chat_is_answered
+        await _sending(chat, 'one', texts=('one',))
+        await _another_chat_is_answered(chat)
+        from tests.gateway.test_chat_reply_order import _ledger_states
+        await async_wait_until(lambda: _ledger_states() == ['attempting', 'delivered'], timeout=15)
+        os.kill(os.getpid(), signal.SIGKILL)
+    if phase == 'send-back':
+        runner._running = adapter._running = True
+        from tests.gateway.test_chat_reply_order import _ledger_states
+        before = _ledger_states()
+        count = await runner._redeliver_pending_obligations()
+        assert count == 1, (before, count, _ledger_states())
+        assert await runner._redeliver_pending_obligations() == 0
+        assert len(adapter.sent) == 1 and adapter.sent[0].endswith('reply to one') and not chat.ran
+        (home / 'result').write_text('{}')
+        return
+    if phase == 'reconnect':
+        await reconnect(chat, patch)
+        (home / 'result').write_text('{}')
+        return
     db = owner.persistence
     events = json.loads((home / 'schedule').read_text())
     ids = {f'item{i}x': row[2] for i, row in enumerate(events)}
@@ -120,6 +181,8 @@ async def worker(home, phase):
     async def turn(event, source, quick_key, run_generation):
         await runner._mark_durable_active_turn(event, quick_key)
         runner._session_state(quick_key).turn.agent = Agent()
+        if phase == 'day':
+            runner._session_state(quick_key).turn.started_ts = clock[0]
         trace['lanes'].append(source.chat_id)
         trace['turns'].append([ids.get(token, token) for token in re.findall(r'item\d+x', event.text)])
         if claimed_turn.get():
@@ -148,9 +211,10 @@ async def worker(home, phase):
         source = adapter.build_source(chat_id=key, chat_type='dm', user_id='fixture-user')
         await asyncio.wait_for(adapter.handle_message(MessageEvent(text=text, source=source, message_id=mid)), 15)
 
+    def done():
+        return not adapter._active_sessions and not any(s.task and not s.task.done() for s in owner.sessions.values())
+
     async def settle(key):
-        def done():
-            return not adapter._active_sessions and not any(s.task and not s.task.done() for s in owner.sessions.values())
         while True:
             if key in gates:
                 gates.pop(key).set()
@@ -174,7 +238,7 @@ async def worker(home, phase):
                 if action == 'advance':
                     if key in gates:
                         gates.pop(key).set()
-                        await async_wait_until(lambda: key in gates or not adapter._active_sessions,
+                        await async_wait_until(lambda: key in gates or done(),
                                                timeout=20, what='follow-up')
                     continue
                 if action == 'start' or key not in gates:
@@ -187,7 +251,9 @@ async def worker(home, phase):
                     await say(key, mid, text)
                     if action != 'steer':
                         await async_wait_until(lambda: len(adapter.sent) > before, timeout=10, what='queue ack')
+                        listed = len(adapter.sent)
                         await say(key, 'list-' + str(i), '/queue list')
+                        await async_wait_until(lambda: len(adapter.sent) > listed, timeout=10, what='queue list')
                         trace['verbs'].append([mid, adapter.sent[before:]])
             await settle(key)
     elif phase in ('cut', 'stop'):
@@ -248,11 +314,20 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--worker', help=argparse.SUPPRESS)
     parser.add_argument('--drill', action='store_true')
+    parser.add_argument('--transport', action='store_true')
     parser.add_argument('--day', type=lambda s: datetime.strptime(s, '%Y-%m-%d').date().isoformat())
     parser.add_argument('logs', nargs='*', type=Path)
     args = parser.parse_args()
     if args.worker:
         asyncio.run(worker(Path.cwd(), args.worker))
+    elif args.transport:
+        for memory in (True, False):
+            print('chat_queue_in_process', memory, flush=True)
+            with tempfile.TemporaryDirectory() as tmp:
+                child(Path(tmp), 'send-cut', memory=memory)
+                child(Path(tmp), 'send-back', memory=memory)
+            with tempfile.TemporaryDirectory() as tmp:
+                child(Path(tmp), 'reconnect', memory=memory)
     elif args.drill:
         with tempfile.TemporaryDirectory() as tmp:
             drill(Path(tmp))
