@@ -393,7 +393,9 @@ def _profile_db(params: dict | None = None, *, writer: bool = False):
 
     Foreign-profile handles are read-only unless ``writer=True``: that store belongs to ITS
     gateway/dashboard, and a writer here would take its write lock per RPC. Mirrors
-    hermes_cli.web_routers.profiles._read_profile_db."""
+    hermes_cli.web_routers.profiles._read_profile_db. Its readers follow that profile's
+    ``records.message_origin``."""
+    from session_rules.origin import reader_batch
     profile = (params.get("profile") or "").strip() or None if isinstance(params, dict) else None
     # Launch/own profile → the shared _get_db() handle (left open); another profile → a dedicated
     # handle closed below (app-global remote mode). db is None when unavailable.
@@ -418,7 +420,8 @@ def _profile_db(params: dict | None = None, *, writer: bool = False):
             logger.warning("TUI profile session store unavailable for %s: %s", profile, exc)
             db, owns = None, False
     try:
-        yield db
+        with reader_batch(profile_home):
+            yield db
     finally:
         if owns and db is not None:
             with contextlib.suppress(Exception):

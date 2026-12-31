@@ -847,8 +847,10 @@ def _lock_in_submit_turn(
                 "confirm_truncate requires truncate_before_user_ordinal, truncate_before_message_id, or truncate_before_row_id",
             ), fields
         if has_truncation:
-            err, fields = _truncate_history_for_submit(
-                rid, sid, session, params, requested_rebind_ids)
+            from session_rules.origin import reader_batch
+            with reader_batch(session.get("profile_home")):  # one count of the user turns, by the chat's own profile
+                err, fields = _truncate_history_for_submit(
+                    rid, sid, session, params, requested_rebind_ids)
             if err is not None:
                 return err, {}
         session["running"] = True

@@ -1274,7 +1274,7 @@ def _(rid, params: dict, session) -> dict:
                              safe=not file_path and params.get("all") is not True)
         if result.get("success") and not file_path:
             removed = 0
-            with session["history_lock"]:
+            with session["history_lock"], _tools_mod("session_rules.origin").reader_batch(session.get("profile_home")):
                 history, user_indices = _user_turn_indices(session)
                 # Not a turn /undo kept: only one that made or followed this checkpoint.
                 if _tools_mod("agent.checkpoints.undo_hint").rollback_rewinds_newest_turn(history, user_indices, taken):

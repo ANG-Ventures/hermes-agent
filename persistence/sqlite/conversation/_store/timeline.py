@@ -7,12 +7,13 @@ from contextlib import contextmanager
 from functools import partial
 from itertools import takewhile
 from session_rules.turns import (
-    HOOK_WAKE_PREFIX, STEER_DISPLAY_KIND, flatten_message_text, project_compaction_message_for_display, steer_marker_text,
+    HOOK_WAKE_PREFIX, ORIGIN, STEER_DISPLAY_KIND, flatten_message_text, project_compaction_message_for_display, steer_marker_text,
     user_originated_turn_view,
 )
 from persistence.sqlite.conversation._store.compaction_display import (
     display_copy_order_sql, legacy_copy_filter, not_a_later_copy_sql,
 )
+from persistence.sqlite.conversation._store.core import _readable_columns
 from persistence.sqlite.conversation._store.messages import (
     _decode_content, _decode_display_metadata, _dedupe_display_generations, _display_set, _encode_content,
     _resume_lineage_ids, _row_to_message_dict,
@@ -42,11 +43,18 @@ def _steer_without_marker(content, display_kind) -> bool:
         flatten_message_text(_decode_content(content))) is None
 
 
-def _prompt_preview(db, content, display_kind, summary, display_metadata):
+def _preview_columns(db) -> str:
+    """The columns :func:`_prompt_preview` takes, in its order. Read before a snapshot opens: it is a read of its own."""
+    return _readable_columns(
+        db, "content, display_kind, _compressed_summary, display_metadata, origin").replace("NULL AS origin", "NULL")
+
+
+def _prompt_preview(db, content, display_kind, summary, display_metadata, origin):
     message = project_compaction_message_for_display({
         "role": "user", "content": _decode_content(content),
         "display_kind": display_kind, "_compressed_summary": bool(summary),
         "display_metadata": _decode_display_metadata(display_metadata),  # names a re-stated request (#131104)
+        ORIGIN: origin,
     })
     if message is None or user_originated_turn_view(message) is None:
         return ""
@@ -129,7 +137,7 @@ def _display_rows_sql(conn, session_id, *, users_only=False):
 # on a steer row, which is keyed on the words in that sidecar (#132165).
 _DEDUPE_COLUMNS = ("id, session_id, role, content, timestamp, tool_call_id, tool_calls, tool_name, display_kind, "
                    "display_metadata, display_identity, display_order, active, compacted, message_uid, "
-                   "absorbed_message_uids, _compressed_summary, "
+                   "absorbed_message_uids, _compressed_summary, origin, "
                    f"CASE WHEN display_kind = '{STEER_DISPLAY_KIND}' THEN api_content END AS api_content")
 
 
@@ -138,13 +146,14 @@ def _lineage_display_rows(db, lineage, *, users_only=False):
     its message's first durable row id (the cursor no compaction or rotation moves). Per-segment
     ``display_order`` is not comparable across segments, so the single-segment SQL cannot serve a lineage."""
     first_ids = {}
-    sql = _lineage_rows_sql(_DEDUPE_COLUMNS, lineage, _DISPLAY_ACTIVE_CLAUSE + (" AND role = 'user'" if users_only else ""))
+    sql = _lineage_rows_sql(_readable_columns(db, _DEDUPE_COLUMNS), lineage, _DISPLAY_ACTIVE_CLAUSE + (" AND role = 'user'" if users_only else ""))
     rows = _dedupe_display_generations(db, _display_set(db, sql, lineage), drop_removed=True, first_ids=first_ids)
     return [(row, first_ids.get(row["id"], row["id"])) for row in rows]
 
 
 def _row_preview(db, row):
-    return _prompt_preview(db, row["content"], row["display_kind"], row["_compressed_summary"], row["display_metadata"])
+    return _prompt_preview(db, row["content"], row["display_kind"], row["_compressed_summary"], row["display_metadata"],
+                           row["origin"])
 
 
 # Jump reads tried while a rewrite keeps removing listed rows between the list and the payload read.
@@ -202,9 +211,7 @@ def _register_functions(db, conn):
 
     conn.create_function("timeline_identity_content", 2, identity_content, deterministic=True)
     conn.create_function("timeline_steer_without_marker", 2, _steer_without_marker, deterministic=True)
-    conn.create_function("timeline_preview", 4,
-                         lambda content, kind, summary, metadata: _prompt_preview(db, content, kind, summary, metadata),
-                         deterministic=True)
+    conn.create_function("timeline_preview", 5, partial(_prompt_preview, db), deterministic=True)
 
 
 def get_session_messages_around(
@@ -237,10 +244,11 @@ def get_session_messages_around(
 
 
 def _segment_prompt_page(db, session_id, row_id, limit, tool_preview_chars, extra_whole_tool_names):
+    columns = _preview_columns(db)
     with _snapshot(db) as conn:
         _register_functions(db, conn)
         anchor = conn.execute(
-            "SELECT content, display_kind, _compressed_summary, display_metadata FROM messages "
+            f"SELECT {columns} FROM messages "
             "WHERE session_id = ? AND id = ? AND role = 'user' AND (active = 1 OR compacted = 1)",
             (session_id, row_id),
         ).fetchone()
@@ -307,12 +315,13 @@ def _lineage_resume_at(prompts, after_row_id):
 
 
 def _segment_timeline(db, session_id, *, limit, after_row_id):
+    columns = _preview_columns(db)
     with _snapshot(db) as conn:
         _register_functions(db, conn)
-        sql = _display_rows_sql(conn, session_id, users_only=True) + """,
+        sql = _display_rows_sql(conn, session_id, users_only=True) + f""",
             prompts AS MATERIALIZED (
                 SELECT row_id, sort_id, m.timestamp,
-                       timeline_preview(m.content, m.display_kind, m._compressed_summary, m.display_metadata) AS preview
+                       timeline_preview({columns}) AS preview
                 FROM display_rows JOIN messages m ON m.id = row_id
             ), eligible AS MATERIALIZED (SELECT * FROM prompts WHERE preview <> '')
         """

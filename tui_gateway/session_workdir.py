@@ -938,8 +938,10 @@ def _workdir_owner_db(session: dict, fail_log: str):
 @contextlib.contextmanager
 def _session_db(session: dict):
     """Yield the store that owns this session's row (profile-aware): a remote/profile session persists into its own
-    profile's ``state.db`` (fresh handle, closed on exit); else the shared ``_get_db()`` handle (left open). None if unavailable."""
-    with _workdir_owner_db(session, "failed to open profile db for session") as db:
+    profile's ``state.db`` (fresh handle, closed on exit); else the shared ``_get_db()`` handle (left open). None if unavailable.
+    Its readers follow that profile's ``records.message_origin``."""
+    from session_rules.origin import reader_batch
+    with _workdir_owner_db(session, "failed to open profile db for session") as db, reader_batch(session.get("profile_home")):
         yield None if db is _WORKDIR_DB_OPEN_FAILED else db
 
 

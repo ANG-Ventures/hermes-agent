@@ -3,6 +3,7 @@ import ast
 import os
 import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -262,7 +263,9 @@ def _store_chat(home, sid, *rows):
     return store
 
 
-def _resume(monkeypatch, tmp_path, store, sid, **params):
+@contextmanager
+def _open_chat(monkeypatch, tmp_path, store, sid, **params):
+    """``session.resume`` through the server; the chat stays live inside the block."""
     from tui_gateway import server
     monkeypatch.setattr(server, "_get_db", lambda: store)
     for name in ("_enable_gateway_prompts", "_schedule_session_cap_enforcement", "_maybe_schedule_auto_continue",
@@ -272,8 +275,15 @@ def _resume(monkeypatch, tmp_path, store, sid, **params):
     reply = server.handle_request({"id": "1", "method": "session.resume",
                                    "params": {"session_id": sid, "source": "desktop", **params}})
     assert "error" not in reply, reply
-    server._sessions.pop(reply["result"]["session_id"], None)
-    return reply["result"]["messages"]
+    try:
+        yield reply["result"]
+    finally:
+        server._sessions.pop(reply["result"]["session_id"], None)
+
+
+def _resume(*args, **params):
+    with _open_chat(*args, **params) as result:
+        return result["messages"]
 
 
 def test_session_resume_lookups_do_not_grow_with_the_chat(switch, lookups, monkeypatch, tmp_path):
@@ -325,16 +335,23 @@ def test_a_scan_inside_a_named_profiles_read_keeps_its_switch(switch, tmp_path):
     assert user_indices(rows) == [0]
 
 
-@pytest.mark.parametrize("server_mode, work_mode", [("on", "off"), ("off", "on")])
-def test_named_profile_transcript_follows_its_own_switch(switch, monkeypatch, tmp_path, server_mode, work_mode):
+@pytest.fixture(params=[("on", "off"), ("off", "on")], ids="-".join)
+def work(request, switch, monkeypatch, tmp_path):
+    """The home of profile ``work``, whose switch is the opposite of the server's, and whether it is on."""
+    server_mode, work_mode = request.param
+    monkeypatch.setattr(Path, "home", lambda: tmp_path.parent)
+    home = tmp_path / "profiles" / "work"
+    home.mkdir(parents=True)
+    switch(server_mode)
+    (home / "config.yaml").write_text(f"records: {{message_origin: '{work_mode}'}}\n")
+    return home, work_mode == "on"
+
+
+def test_named_profile_transcript_follows_its_own_switch(work, monkeypatch, tmp_path):
     from fastapi.testclient import TestClient
     from hermes_cli import web_server
 
-    monkeypatch.setattr(Path, "home", lambda: tmp_path.parent)
-    work = tmp_path / "profiles" / "work"
-    work.mkdir(parents=True)
-    switch(server_mode)
-    (work / "config.yaml").write_text(f"records: {{message_origin: '{work_mode}'}}\n")
+    work, hidden = work
     # A nudge alone, and a joined row whose parts only the stored layout tells apart.
     joined = dict(role="user", content="nudge\n\nmore", origin="continuation",
                   display_metadata={"origin_spans": [["continuation", None, 5], ["wake", None, 4]]})
@@ -349,12 +366,84 @@ def test_named_profile_transcript_follows_its_own_switch(switch, monkeypatch, tm
             assert reply.status_code == 200, reply.text
             return reply.json()
 
-        hidden = work_mode == "on"
         rows = get("messages")["messages"]
         assert [m.get("display_kind") == "hidden" for m in rows] == [hidden, False, hidden]
         assert (get(f"messages/{rows[0]['id']}")["message"].get("display_kind") == "hidden") is hidden
-        assert any("nudge more" == e["preview"] for e in get("timeline")["entries"]) is not hidden
+        # The timeline offers a jump to the rows the transcript shows, and to no other.
+        assert [e["preview"] for e in get("timeline")["entries"]] == ([] if hidden else ["a new nudge", "nudge more"])
+        around = client.get(f"/api/sessions/wk/messages/around?profile=work&row_id={rows[0]['id']}")
+        assert around.status_code == (404 if hidden else 200)
         shown = _resume(monkeypatch, tmp_path, store, "wk", profile="work")
         assert [m["text"] for m in shown] == (["ok"] if hidden else ["a new nudge", "ok", "nudge\n\nmore"])
+    finally:
+        store.close()
+
+
+def _call(method, **params):
+    from tui_gateway import server
+    reply = server.handle_request({"id": "2", "method": method, "params": params})
+    assert "error" not in reply, reply
+    return reply["result"]
+
+
+def test_named_profile_warm_chat_follows_its_own_switch(work, monkeypatch, tmp_path):
+    """Reopening a chat that is still live, and its history, read the store as the first open did."""
+    work, on = work
+    store = _store_chat(work, "wk", dict(role="user", content="question", origin="human"),
+                        dict(role="assistant", content="answer"),
+                        dict(role="user", content="look back", origin="review"), dict(role="assistant", content="noted"))
+    expected = ["question", "answer"] + ([] if on else ["look back", "noted"])
+    try:
+        with _open_chat(monkeypatch, tmp_path, store, "wk", profile="work") as first:
+            sid = first["session_id"]
+            again = _call("session.resume", session_id="wk", profile="work", source="desktop")
+            assert again["session_id"] == sid
+            for reply in (first, again, _call("session.history", session_id=sid)):
+                assert [m["text"] for m in reply["messages"]] == expected
+    finally:
+        store.close()
+
+
+def _nudged(work):
+    return _store_chat(work, "wk", dict(role="user", content="question", origin="human"),
+                       dict(role="assistant", content="answer"),
+                       dict(role="user", content="a new nudge", origin="continuation"),
+                       dict(role="assistant", content="more"))
+
+
+def test_named_profile_edit_targets_a_turn_of_its_own_switch(work, monkeypatch, tmp_path):
+    from tui_gateway import server
+    work, on = work
+    store = _nudged(work)
+    try:
+        with _open_chat(monkeypatch, tmp_path, store, "wk", profile="work") as chat:
+            sid = chat["session_id"]
+            session = server._sessions[sid]
+            nudge = session["history"][2]["_row_id"]
+            refused, _ = server._lock_in_submit_turn(
+                "3", sid, session, "edited", {"truncate_before_row_id": nudge, "confirm_truncate": True},
+                True, None, None, None)
+            assert bool(refused) is on, refused  # with the switch on the nudge is no turn to edit
+            assert len(session["history"]) == (4 if on else 2)
+    finally:
+        store.close()
+
+
+def test_named_profile_rollback_rewinds_a_turn_of_its_own_switch(work, monkeypatch, tmp_path):
+    from unittest.mock import Mock
+    from tui_gateway import server
+    work, on = work
+    store = _nudged(work)
+    manager = Mock(**{"restore.return_value": {"success": True}})
+    monkeypatch.setattr(server, "_with_checkpoints", lambda session, go: go(manager, str(tmp_path)))
+    monkeypatch.setattr(server, "_container_checkpoint_refusal", lambda *a: None)
+    monkeypatch.setattr(server, "_resolve_checkpoint_hash", lambda mgr, cwd, target: target)
+    monkeypatch.setattr("agent.checkpoints.undo_hint.checkpoint_taken_at", lambda *a: None)
+    monkeypatch.setattr("agent.checkpoints.undo_hint.rollback_rewinds_newest_turn", lambda *a: True)
+    try:
+        with _open_chat(monkeypatch, tmp_path, store, "wk", profile="work") as chat:
+            monkeypatch.setattr(server, "_wait_agent", lambda *a, **k: None)
+            result = _call("rollback.restore", session_id=chat["session_id"], hash="abc")
+            assert result["history_removed"] == (4 if on else 2)
     finally:
         store.close()
