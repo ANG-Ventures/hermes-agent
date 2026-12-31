@@ -312,7 +312,7 @@ def test_a_board_that_was_already_stamped_keeps_its_boundary_on_upgrade(home, st
         assert bool(policy.find_ruled_parent(conn, [during])) is not stamped
 
 
-@pytest.mark.parametrize("outage", ["gone", "records: [", "records: []", "- records", "[]", "records", "0", "one failed read"])
+@pytest.mark.parametrize("outage", ["gone", "records: [", "records: []", "- records", "[]", "records", "0", "null", "", "one failed read"])
 def test_an_unproven_answer_written_while_the_config_is_out_never_counts(home, monkeypatch, outage):
     """Prism 4ec11789ed44, c24022210441, 3944fed65729: the switch reads off then, and with no stamp the comment read as
     one from before it."""
@@ -350,6 +350,37 @@ def test_an_unproven_answer_written_while_the_config_is_out_never_counts(home, m
         config.write_text(written)
         assert not kb._ruled_since_block(conn, during) and policy.find_ruled_parent(conn, [during]) is None
         assert kb._ruled_since_block(conn, before)
+
+
+@pytest.mark.parametrize("surface", ["gateway slash", "browser"])
+def test_a_ruling_typed_in_a_chat_while_the_config_is_out_never_counts(home, monkeypatch, surface):
+    """Prism b7f93d688455: a chat names its process's profile as the author and does not say that it is unproven."""
+    monkeypatch.setattr(ident, "worker_ancestor_profile", lambda: None)
+    kb.init_db()
+    config = home / "config.yaml"
+    written = config.read_text()
+    with kb.connect_closing() as conn:
+        def typed(chat):
+            tid = kb.create_task(conn, title="ask", triage=True)
+            with monkeypatch.context() as patch:
+                if chat and surface == "browser":
+                    patch.setenv(kanban_actors.WEB_CHAT_ENV, "1")
+                elif chat:
+                    patch.setattr(kb, "_process_is_gateway", lambda: True)
+                hand_typed = kb.HAND_TYPED_SLASH.set(chat and surface != "browser")
+                try:
+                    kb.add_comment(conn, tid, "default", "go")
+                finally:
+                    kb.HAND_TYPED_SLASH.reset(hand_typed)
+            return tid
+
+        config.write_text("[]")
+        during, terminal = typed(chat=True), typed(chat=False)
+        rec.switch(home, actors="off")
+        switched_off = typed(chat=True)
+        config.write_text(written)
+        assert not policy.find_ruled_parent(conn, [during])
+        assert policy.find_ruled_parent(conn, [terminal]) and policy.find_ruled_parent(conn, [switched_off])
 
 
 def test_an_imported_board_brings_no_ruling(home):

@@ -278,9 +278,12 @@ def test_send_back_of_a_run_no_worker_had(board, monkeypatch, author):
     assert last(c) == (author, 'none', run)
 
 
-def test_send_back_by_nobody_identified(board, monkeypatch):
+@pytest.mark.parametrize('config_out', [False, True])
+def test_send_back_by_nobody_identified(home, board, monkeypatch, config_out):
     """The dashboard's route: a display name, no session, inside a process that holds every operator proof."""
     c, _ = board
+    if config_out:
+        (home / 'config.yaml').write_text('[]')
     monkeypatch.setattr(ident, '_runs_under_operator_gateway', lambda name: True)
     monkeypatch.setattr(kb, '_operator_token_state', lambda: 'ok')
     for name in ('default', 'Ace', 'human:ace'):
