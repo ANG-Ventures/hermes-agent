@@ -17,15 +17,15 @@ class MaskWire:
     def _wire(self: LinearTransport, card: str, title: Any, body: Any) -> tuple:
         """The Linear form of a card's local title and body: its recorded masked one (t_1e895c38), else of a card taken
         in from Linear the receipt's text (only the exact receipt-bound staged values, not strings that resemble the
-        encoding), else as they are."""
+        encoding), else as they are. The title always as Linear stores one (``lo.title_form``)."""
         bound = self._native_text(card)
         if bound is None:
             head, rest = lo.split_body(body)
             form = km.sent_form(self.conn, "card", card, "body", rest)
-            return km.sent_form(self.conn, "card", card, "title", title), body if form == rest else head + form
+            return lo.title_form(km.sent_form(self.conn, "card", card, "title", title)), body if form == rest else head + form
         (staged_title, staged_body), (plain_title, plain_body) = bound
         head, rest = lo.split_body(body)
-        return (plain_title if title == staged_title else title,
+        return (lo.title_form(plain_title if title == staged_title else title),
                 head + plain_body if rest == staged_body else body)
 
     def _unwire(self: LinearTransport, card: str, local: dict, field: str, value: Any) -> Any:

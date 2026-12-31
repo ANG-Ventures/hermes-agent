@@ -32,6 +32,11 @@ LONG_TITLE = {"message": "Argument Validation Error", "extensions": {
     "code": "INVALID_INPUT", "userPresentableMessage": f"title must be shorter than or equal to {MAX_TITLE} characters."}}
 
 
+def linear_title(title: str) -> str:
+    """Measured live 2026-12-31 (t_a56ff25e): a title sent with two spaces in a row is stored with one."""
+    return " ".join(title.split())
+
+
 class Clock:
     """Time that only passes when somebody sleeps: the fake's comment budget and the transport's waits."""
 
@@ -458,7 +463,7 @@ class FakeLinear:
         parent = {"parent": inp["parentId"]} if "parentId" in inp else {}
         if parent and self.auto_close_parents and inp["stateId"] == "state-done":
             self.issues[inp["parentId"]]["state"] = "state-done"
-        self.issues[inp["id"]] = {"id": inp["id"], "title": inp["title"], "description": inp["description"],
+        self.issues[inp["id"]] = {"id": inp["id"], "title": linear_title(inp["title"]), "description": inp["description"],
                                   "priority": inp["priority"], "state": inp["stateId"], "team": inp["teamId"],
                                   "creator": ME, "attachments": {}, "history": [], "updatedAt": "", **parent}
         self._touch(inp["id"])
@@ -469,7 +474,8 @@ class FakeLinear:
             return {"issueUpdate": None}, LONG_TITLE
         if v["input"].get("stateId", self.issues[v["id"]]["state"]) != self.issues[v["id"]]["state"]:
             self._moved(v["id"], v["input"]["stateId"], ME)
-        self.issues[v["id"]].update({{"stateId": "state", "teamId": "team"}.get(k, k): x for k, x in v["input"].items()})
+        self.issues[v["id"]].update({{"stateId": "state", "teamId": "team"}.get(k, k): linear_title(x) if k == "title" else x
+                                     for k, x in v["input"].items()})
         self._touch(v["id"])
         self._edited(v["id"], ME, v["input"])
         return {"issueUpdate": {"success": True, "issue": self._stored(v["id"])}}, None
