@@ -14,6 +14,7 @@ import hashlib
 import json
 import threading
 import time
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any, Mapping, Optional, Sequence
 
@@ -441,6 +442,10 @@ class InMemorySessionRepository(SessionTitlesConfigMixin, SessionDeleteMixin, Se
     def create_with_transcript(self, spec: NewSession, messages: Sequence[NewMessage]) -> SessionId:
         if spec.session_id in self._table(self._backend.scope):
             raise Conflict("session", spec.session_id)
+        parent = spec.parent_session_id
+        if parent not in self._table(self._backend.scope) and parent in authority_state(self._backend, self._backend.scope).snapshot["retired"]:
+            marker = {name: parent for name in [_MARKER_BY_KIND.get(spec.lineage_kind)] if name}
+            spec = replace(spec, parent_session_id=None, lineage_kind=SessionLineageKind.NONE, model_config={**(spec.model_config or {}), **marker})
         self.create(spec)
         self._backend.messages.replace_transcript(spec.session_id, messages, ReplaceMode.DESTRUCTIVE)
         return SessionId(spec.session_id)

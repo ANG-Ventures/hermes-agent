@@ -962,7 +962,7 @@ class SessionRepository(Protocol):
         ...
 
     def create_with_transcript(self, spec: NewSession, messages: Sequence[NewMessage]) -> SessionId:
-        """Create a new session that holds ``messages``, its counters set to them; returns its id. A long transcript is written in several short writes and other writers get in between them, but no read finds the session or its messages before the last one, and a writer that dies leaves no session. An id that has a row, or whose messages are still being written or removed, raises ``Conflict`` with nothing written; a retired id ``RetiredSessionError('not_found')``."""
+        """Create a new session that holds ``messages``, its counters set to them; returns its id. A long transcript is written in several short writes and other writers get in between them, but no read finds the session or its messages before the last one, and a writer that dies leaves no session. A parent that was deleted, before the call or during it, is left out as its delete does for a child that is there; one that never was is refused as by ``create``. An id that has a row, or whose messages are still being written or removed, raises ``Conflict`` with nothing written; a retired id ``RetiredSessionError('not_found')``."""
         ...
 
     def create_exclusive(

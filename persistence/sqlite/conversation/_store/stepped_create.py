@@ -26,7 +26,7 @@ from session_rules.turns import stamp_message_uid
 from .deleted_rows import COPY_CLAIM_PREFIX, STEP_S, drop_rows_set_aside, trigram_needs_session
 from .messages import _execute_transcript_write, _insert_message_rows, _stamp_tool_call_uids
 from .messages_sql import _SET_COUNTERS_SQL, _TIMESTAMP_EPS, _coerce_timestamp, _parse_tool_calls, _tool_calls_count
-from .retirement import create_conflict
+from .retirement import create_conflict, retired_in
 from .uid_carry import _new_occurrence_slot
 from .worker_lifecycle import insert_session_row_in_transaction
 
@@ -112,11 +112,14 @@ class _Copy:
             raise StoreContention(f"the messages of the new session {self.session_id} were taken out while they were written")
 
     def _publish(self, conn) -> None:
+        row = self.row
         # The write runs without SQLite's own check of references.
-        if (parent := self.row.get("parent_session_id")) is not None and conn.execute("SELECT 1 FROM sessions WHERE id=?", (parent,)).fetchone() is None:
-            raise sqlite3.IntegrityError("FOREIGN KEY constraint failed")
+        if (parent := row.get("parent_session_id")) is not None and conn.execute("SELECT 1 FROM sessions WHERE id=?", (parent,)).fetchone() is None:
+            if not retired_in(conn, parent):
+                raise sqlite3.IntegrityError("FOREIGN KEY constraint failed")
+            row = {**row, "parent_session_id": None}  # deleted meanwhile: what that delete does to a child that is there
         conn.execute("DELETE FROM state_meta WHERE key IN (?,?)", (DELETED_ROWS_PREFIX + self.session_id, COPY_CLAIM_PREFIX + self.session_id))
-        insert_session_row_in_transaction(self.holder, conn, **self.row)
+        insert_session_row_in_transaction(self.holder, conn, **row)
         conn.execute(f"{_SET_COUNTERS_SQL} WHERE id = ?", (len(self.messages), self.tool_calls, self.session_id))
         _recompute_effective_last_active_for_session(conn, self.session_id)
         if self.claim is not None:  # an index rebuilt between two steps has left the rows out: they had no session
