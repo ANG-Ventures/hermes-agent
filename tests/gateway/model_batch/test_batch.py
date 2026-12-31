@@ -12,7 +12,7 @@ from gateway.model_batch.engine import ModelBatches, engine_of
 from gateway.model_batch.records import BatchFiles
 from gateway.model_batch.request import BatchRefused, parse_tokens, parse_until
 from gateway.model_batch.selection import Actor
-from gateway.model_batch.surfaces import table, view
+from gateway.model_batch.surfaces import perform, table, view
 from tests.gateway.test_session_model_target_chat import OWNER, _Rig, _drained, _event, _src, _wait_for
 
 A, B = "-100777", "-100888"
@@ -41,7 +41,7 @@ class _Batch(_Rig):
         return batch
 
     async def revert(self, *tokens):
-        batch = await self.engine.revert(parse_tokens(["--revert", *tokens]), ACTOR)
+        batch, _ = await self.engine.revert(parse_tokens(["--revert", *tokens]), ACTOR)
         await self.settled(batch)
         return batch
 
@@ -89,7 +89,7 @@ async def test_a_dry_run_lists_the_chats_and_changes_nothing(rig):
     rig.assert_nothing_written(a, b)
     assert not rig.adapter.sent
     with pytest.raises(BatchRefused, match="no batch"):
-        await rig.engine.find(ACTOR)
+        await rig.engine.find()
 
 
 @pytest.mark.asyncio
@@ -155,6 +155,13 @@ async def test_a_revert_leaves_a_chat_alone_whose_model_was_changed_since(rig):
     await rig.revert()
     assert _states(batch) == {a: "kept"} and rig.pinned(a) == "later-pick"
 
+    # An alias can name another endpoint of the same lane and model.
+    store = rig.runner.session_store
+    batch = await rig.run(a, *TO)
+    store.set_model_override(a, {**store.get_model_override(a), "alias": "spare"})
+    await rig.revert()
+    assert _states(batch) == {a: "kept"} and store.get_model_override(a)["alias"] == "spare"
+
 
 @pytest.mark.asyncio
 async def test_until_reverts_by_itself_also_after_a_restart(rig):
@@ -166,7 +173,7 @@ async def test_until_reverts_by_itself_also_after_a_restart(rig):
     restarted = ModelBatches(rig.runner, files)
     await restarted.tick()
     await _wait_for(lambda: rig.pinned(a) is None, "the automatic revert")
-    await restarted.settled(await restarted.find(ACTOR, batch.id))
+    await restarted.settled(await restarted.find(batch.id))
     assert _states(BatchFiles(files._dir.parent.parent).load()[batch.id]) == {a: "reverted"}
 
 
@@ -239,7 +246,7 @@ async def test_the_slash_command_lists_first_and_moves_only_after_the_answer(rig
     monkeypatch.setattr("gateway.owner_reach.configured_owner_ids", lambda: {"telegram": frozenset({OWNER})})
     line = '/model-batch \u2014all-active --model gpt-5.5 --provider openrouter --reason "credit lapses"'
     await rig.runner._handle_model_batch_command(_event(line, _src()))
-    assert "2 to move" in asked["message"] and "Move these chats?" in asked["message"]
+    assert rig.sent_with("2 to move") and "Move these 2 chats?" in asked["message"]
     rig.assert_nothing_written(a, b)
     assert "Cancelled" in await asked["handler"]("cancel")
     rig.assert_nothing_written(a, b)
@@ -285,29 +292,62 @@ async def test_a_yes_moves_only_the_chats_and_the_batch_that_were_listed(rig, mo
 
 
 @pytest.mark.asyncio
-async def test_an_admin_neither_sees_nor_reverts_chats_they_cannot_move(rig, monkeypatch):
-    monkeypatch.setenv("TELEGRAM_ALLOWED_USERS", f"{OWNER},u2")
+async def test_a_platform_admin_who_is_not_the_owner_is_refused(rig, monkeypatch):
     rig.admins([OWNER, "u2"], dm=[OWNER, "u2"])
-    private = await rig.chat(_src("555", chat_type="dm"))
-    theirs = await rig.chat(_src("999", chat_type="dm", user_id="u2"))
-    sid = rig.runner.session_store.entry_for(private).session_id
-    batch = await rig.run("--all-active", *TO)
-    assert _states(batch) == {private: "switched", theirs: "skipped"}
-    call, _ = _slash(rig, monkeypatch, f"/model-batch --status --batch {batch.id}", "u2")
-    answer = await call
-    assert "1 chats: 1 skipped" in answer and sid not in answer
-    call, asked = _slash(rig, monkeypatch, f"/model-batch --revert --batch {batch.id}", "u2")
-    assert "nothing to revert" in await call and not asked
-    batch.rows = [row for row in batch.rows if row.session_key == private]  # none of theirs: it does not exist
-    for args in ("--status", f"--status --batch {batch.id}", "--revert", f"--revert --batch {batch.id}",
-                 f"{sid} --model gpt-5.5 --provider openrouter --reason x"):
+    a = await rig.chat(_src(A))
+    batch = await rig.run(a, *TO)
+    for args in ("--all-active --model gpt-5.5 --provider openrouter --dry-run", f"--status --batch {batch.id}", "--revert"):
         call, asked = _slash(rig, monkeypatch, f"/model-batch {args}", "u2")
         answer = await call
-        assert answer.startswith("❌") and not asked and private not in answer, args
-    call, _ = _slash(rig, monkeypatch, "/model-batch --all-active --model gpt-5.5 --provider openrouter --dry-run", "u2")
-    answer = await call
-    assert rig.runner.session_store.entry_for(theirs).session_id in answer and sid not in answer and "1 chats" in answer
-    assert rig.pinned(private) == "gpt-5.5"
+        assert "only this gateway's owner" in answer and batch.id not in answer and not asked, args
+    assert rig.pinned(a) == "gpt-5.5"
+
+
+@pytest.mark.asyncio
+async def test_every_chat_a_yes_moves_is_posted_before_the_question(rig, monkeypatch):
+    chats = [await rig.chat(_src(f"-100{n}")) for n in range(35)]
+    ids = [rig.runner.session_store.entry_for(key).session_id for key in chats]
+    line = "/model-batch --all-active --model gpt-5.5 --provider openrouter --reason x"
+    call, asked = _slash(rig, monkeypatch, line)
+    await call
+    posted = "\n".join(rig.adapter.sent)
+    assert "35 to move" in posted and all(sid in posted for sid in ids)
+    assert "Move these 35 chats?" in asked["message"] and len(asked["message"]) < 500  # a prompt is cut to one message
+
+    async def down(*_a, **_kw):
+        return SimpleNamespace(success=False)
+
+    monkeypatch.setattr(rig.adapter, "send", down)
+    call, asked = _slash(rig, monkeypatch, line)
+    assert "could not be posted" in await call and not asked
+
+
+@pytest.mark.asyncio
+async def test_a_list_posted_where_others_read_names_no_direct_chat(rig, monkeypatch):
+    direct, group = await rig.chat(_src("555", chat_type="dm")), await rig.chat(_src(A))
+    store = rig.runner.session_store
+    rig.titles.update({store.entry_for(direct).session_id: "Lab results", store.entry_for(group).session_id: "Looper"})
+    monkeypatch.setattr("gateway.owner_reach.configured_owner_ids", lambda: {"telegram": frozenset({OWNER})})
+    line = "/model-batch --all-active --model gpt-5.5 --provider openrouter --dry-run"
+    in_group = await rig.runner._handle_model_batch_command(_event(line, _src(A)))
+    assert "Lab results" not in in_group and "Looper" in in_group and "2 to move" in in_group
+    in_direct = await rig.runner._handle_model_batch_command(_event(line, _src()))
+    assert "Lab results" in in_direct and "Looper" in in_direct
+
+
+@pytest.mark.asyncio
+async def test_status_and_revert_answer_only_for_the_chats_they_name(rig):
+    a, b = await rig.two_chats()
+    batch = await rig.run("--all-active", *TO)
+    sid = rig.runner.session_store.entry_for(a).session_id
+    status = await perform(rig.runner, parse_tokens([sid, "--status"]), ACTOR)
+    assert [row["session_key"] for row in status["rows"]] == [a]
+    with pytest.raises(BatchRefused, match="has no chat nope"):
+        await perform(rig.runner, parse_tokens(["nope", "--status"]), ACTOR)
+    reverted = await perform(rig.runner, parse_tokens([sid, "--revert"]), ACTOR)
+    await rig.settled(batch)
+    assert [row["session_key"] for row in reverted["rows"]] == [a]
+    assert _states(batch) == {a: "reverted", b: "switched"}
 
 
 @pytest.mark.asyncio
@@ -355,6 +395,27 @@ async def test_a_lane_move_asks_about_the_model_each_chat_keeps(rig, monkeypatch
     with pytest.raises(BatchRefused, match="trains on old-model(.|\n)*--yes"):
         await rig.run(a, "--provider", "trains", "--reason", "x")
     rig.assert_nothing_written(a)
+
+
+@pytest.mark.asyncio
+async def test_a_lane_move_checks_the_model_each_chat_keeps(rig, monkeypatch):
+    from hermes_cli.model_switch import switch_model
+
+    a, b = await rig.two_chats()
+    await rig.runner._handle_model_command(_event("/model big", _src(B)))
+    monkeypatch.setattr("hermes_cli.model_switch.switch_model", lambda **kw: _on(switch_model(**kw), "lane2"))
+    monkeypatch.setattr("hermes_cli.model_registry.catalog_for", lambda *_a, **_k: ("old-model", "big"))
+    monkeypatch.setattr("hermes_cli.model_policy.is_firepower_model", lambda model, *_a: model == "big")
+    lane = ("--all-active", "--provider", "lane2", "--reason", "x")
+    batch = await rig.run(*lane, "--dry-run")
+    assert _states(batch) == {a: "planned", b: "skipped"}
+    assert "needs --allow-flagship" in next(row for row in batch.rows if row.session_key == b).note
+    assert set(_states(await rig.run(*lane, "--allow-flagship", "y", "--dry-run")).values()) == {"planned"}
+
+    monkeypatch.setattr("hermes_cli.model_registry.catalog_for", lambda *_a, **_k: ("big",))
+    batch = await rig.run(*lane, "--allow-flagship", "y")
+    assert _states(batch) == {a: "skipped", b: "switched"} and rig.pinned(a) is None
+    assert next(row for row in batch.rows if row.session_key == a).note.startswith("lane2 does not serve old-model")
 
 
 def _named(result, model):

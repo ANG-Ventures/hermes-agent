@@ -40,6 +40,7 @@ class Row:
     from_provider: str = ""
     to_model: str = ""
     to_provider: str = ""
+    to_alias: str = ""  # the alias /model saved with the switch: it can name another endpoint of the same lane
     command: str = ""  # the /model line that moves the chat; ``to_*`` is what that line resolves to
     state: State = "planned"
     note: str = ""
@@ -56,6 +57,11 @@ class Row:
     @property
     def move(self) -> tuple[str, ...]:
         return self.session_key, self.from_model, self.from_provider, self.to_model, self.to_provider
+
+    @property
+    def stuck(self) -> bool:
+        """A revert did not put the chat back; ``note`` says why, and it can be reverted again."""
+        return self.state == "switched" and bool(self.note)
 
     @property
     def in_hand(self) -> bool:

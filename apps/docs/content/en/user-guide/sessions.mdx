@@ -840,8 +840,9 @@ hermes sessions set-model --status
 hermes sessions set-model --revert
 ```
 
-In a chat, `/model-batch` takes the same flags. It shows the list and asks first; a yes moves only the chats in that
-list. A platform admin who is not the owner sees and moves only their own chats.
+In a chat, `/model-batch` takes the same flags. It posts the list and asks first; a yes moves only the chats in that
+list. Only the gateway's owner can use it. In a chat that others can read, direct chats and chats of another server are
+listed without their titles.
 
 - **Which chats:** session ids, `--all-active` (active in the last 24 hours), or `--where` with `platform`,
   `profile`, `provider`, `model` (what the chat runs now), `title` (text in it) and `active` (hours, or `30m`, `2d`).
@@ -850,13 +851,17 @@ list. A platform admin who is not the owner sees and moves only their own chats.
 - **Where to:** `--model`, `--provider` or both. With only `--provider` each chat keeps its model. `--effort` also sets
   the reasoning effort. A model the lane does not list is refused with the list. A provider that is one seat needs
   `--pin-sub REASON`, a flagship model `--allow-flagship REASON`, and a model with a cost or data-use warning `--yes`.
+  With only `--provider`, a chat whose own model the lane does not list, or is a flagship without that flag, is
+  skipped and the others move.
 - **When:** each chat is switched through its own `/model`, between turns. A chat in mid-turn is switched when that
   turn ends. `--reason` is posted in every chat that moves.
 - **Back:** `--revert` restores the model, lane and effort each chat had. A chat whose model somebody changed in the
   meantime is left alone. `--until` does it at a time (`+6h`, epoch seconds or ISO-8601), also after a restart;
-  if that fails five times over 20 minutes, the chat is told.
+  if that fails five times over 20 minutes, the chat is told. The command ends with an error code when a chat could not
+  be moved or put back; run `--revert` again to retry.
 - **Skipped, with the reason:** another person's chat, a channel with a pinned model, a chat whose profile excludes the
-  provider (`model_catalog.excluded_providers`) or cannot run the model, and a chat that already runs there. Yours are
+  provider (`model_catalog.excluded_providers`) or cannot run the model, a chat that already runs there, and a chat on a
+  platform that cannot be switched from outside (only Discord and Telegram can). Yours are
   the chats of the ids in `gateway.owner_reach.owner_ids`.
 
 ### Repair Stranded Gateway Sessions

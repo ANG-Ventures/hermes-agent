@@ -14,7 +14,7 @@ from typing import Any, Optional
 
 from gateway.model_batch.records import OPEN_STATES, Batch, BatchFiles, Row, new_id
 from gateway.model_batch.request import BatchRefused, BatchRequest
-from gateway.model_batch.selection import Actor, Selection, in_view, route_line, same_route, saved_choice
+from gateway.model_batch.selection import Actor, Selection, route_line, same_route, saved_choice
 from gateway.model_batch.turns import BUSY, run_after_turn, run_when_idle, turn_mark
 from hermes_constants import canonical_reasoning_word
 
@@ -72,35 +72,25 @@ class ModelBatches:
         self._start(batch)
         return batch, selection.warnings
 
-    async def revert(self, request: BatchRequest, actor: Actor) -> Batch:
-        batch = await self.find(actor, request.batch, revertable=True)
-        chosen = self.rows_for(actor, batch.revertable)
-        if wanted := set(request.session_ids):
-            chosen = [row for row in chosen if {row.session_id, row.session_key} & wanted]
-            if missing := wanted - {name for row in chosen for name in (row.session_id, row.session_key)}:
-                raise BatchRefused(f"batch {batch.id} has nothing to revert for {', '.join(sorted(missing))}")
+    async def revert(self, request: BatchRequest, actor: Actor) -> tuple[Batch, list[Row]]:
+        """The batch and those of its rows that are put back."""
+        batch = await self.find(request.batch, revertable=True)
+        chosen = named_rows(batch.revertable, request.session_ids, f"batch {batch.id} has nothing to revert for")
         if not chosen:
             raise BatchRefused(f"batch {batch.id} has nothing to revert")
         if not request.dry_run:
             await self._revert_rows(batch, chosen, actor.name, request.reason.strip() or f"revert of {batch.id}")
-        return batch
+        return batch, chosen
 
-    def rows_for(self, actor: Actor, rows: list[Row]) -> list[Row]:
-        """Those of *rows* whose chat *actor* may see."""
-        entry_for = self._runner.session_store.entry_for
-        return [row for row in rows if in_view(self._runner, entry_for(row.session_key), actor)]
-
-    async def find(self, actor: Actor, batch_id: str = "", *, revertable: bool = False) -> Batch:
-        """The named batch, else the newest one (``revertable``: the newest with something to put back). A batch
-        without a chat *actor* may see does not exist for them."""
+    async def find(self, batch_id: str = "", *, revertable: bool = False) -> Batch:
+        """The named batch, else the newest one (``revertable``: the newest with something to put back)."""
         batches = await self._loaded()
         if batch_id:
-            batch = batches.get(batch_id)
-            if batch is None or (actor.admin_only and not self.rows_for(actor, batch.rows)):
+            if (batch := batches.get(batch_id)) is None:
                 raise BatchRefused(f"there is no batch {batch_id}")
             return batch
         for batch in sorted(batches.values(), key=lambda b: b.created_at, reverse=True):
-            if self.rows_for(actor, batch.revertable if revertable else batch.rows) or not (revertable or actor.admin_only):
+            if batch.revertable or not revertable:
                 return batch
         raise BatchRefused("there is no batch to revert" if revertable else "no batch was run here yet")
 
@@ -277,6 +267,7 @@ class ModelBatches:
             await self._settle(batch, row, "failed", _first_line(done["replies"]))
             return
         row.to_model, row.to_provider = now["model"], now["provider"]
+        row.to_alias = now.get("alias", "")
         row.landed_effort = self._effort(key) if batch.effort else ""
         await self._settle(batch, row, "reverting" if row.state == "reverting" else "switched")
         await self._runner._send_model_switch_followup(
@@ -286,7 +277,8 @@ class ModelBatches:
     async def _put_back(self, batch: Batch, row: Row, source: Any) -> None:
         key = row.session_key
         now = await asyncio.to_thread(saved_choice, self._runner, key)
-        if not same_route(now, {"model": row.to_model, "provider": row.to_provider}):
+        landed = same_route(now, {"model": row.to_model, "provider": row.to_provider})
+        if not landed or (now or {}).get("alias", "") != row.to_alias:
             back = same_route(now, row.prior)
             await self._settle(batch, row, "reverted" if back else "kept",
                                "" if back else "its model was changed after the batch; left as it is")
@@ -349,6 +341,14 @@ class ModelBatches:
         row.compressed = "yes" if outcome.status == "compressed" else f"no: {why}"
         if (entry := self._runner.session_store.entry_for(row.session_key)) is not None:
             row.session_id = entry.session_id  # a compaction can continue the chat under a new id
+
+
+def named_rows(rows: list[Row], names: tuple[str, ...], why_not: str) -> list[Row]:
+    """Those of *rows* that *names* (session ids or keys) ask for; all of them without names."""
+    chosen = [row for row in rows if not names or row.session_id in names or row.session_key in names]
+    if missing := set(names) - {name for row in chosen for name in (row.session_id, row.session_key)}:
+        raise BatchRefused(f"{why_not} {', '.join(sorted(missing))}")
+    return chosen
 
 
 def _restore_command(prior: Optional[dict[str, Any]]) -> str:

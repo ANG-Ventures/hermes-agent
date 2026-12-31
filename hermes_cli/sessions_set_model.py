@@ -27,6 +27,7 @@ def add_set_model_parser(sessions_subparsers: Any) -> None:
 
 
 def cmd_set_model(args: Any) -> int:
+    from gateway.model_batch.records import Row
     from gateway.model_batch.request import BatchRefused, from_namespace
 
     try:
@@ -37,7 +38,8 @@ def cmd_set_model(args: Any) -> int:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
     _print(answer, as_json=args.json)
-    return 1 if any(row["state"] == "failed" for row in answer["rows"]) else 0
+    rows = [Row(**row) for row in answer["rows"]]
+    return 1 if any(row.state == "failed" or row.stuck for row in rows) else 0
 
 
 def _ask(request: dict[str, Any]) -> dict[str, Any]:
@@ -65,7 +67,8 @@ def _finished(answer: dict[str, Any], *, quiet: bool) -> dict[str, Any]:
     """Follow the batch until every chat that is idle was moved. Stopping this does not stop the batch."""
     from gateway.model_batch.request import BatchRequest
 
-    status = BatchRequest(status=True, batch=answer["batch"]).to_params()
+    status = BatchRequest(status=True, batch=answer["batch"],
+                          session_ids=tuple(row["session_key"] for row in answer["rows"])).to_params()
     if answer["in_hand"] and not quiet:
         print(f"Batch {answer['batch']} runs in the gateway ...", file=sys.stderr)
     while answer["in_hand"]:

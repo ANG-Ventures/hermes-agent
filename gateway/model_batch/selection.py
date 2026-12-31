@@ -19,11 +19,10 @@ _CHECKS_AT_ONCE = 8  # each may ask the chat platform and the lane
 
 @dataclass(frozen=True)
 class Actor:
-    """Who asked. ``ids``: per platform, the user ids whose own chats this actor may move."""
+    """The owner, who asked. ``ids``: their user ids per platform; only their own chats are moved."""
 
     name: str
     ids: Mapping[str, frozenset[str]]
-    admin_only: bool = False  # not the owner: must be a listed slash-command admin of every chat, and sees no other
 
 
 def same_route(a: Optional[Mapping[str, Any]], b: Optional[Mapping[str, Any]]) -> bool:
@@ -55,26 +54,16 @@ def profile_of(session_key: str) -> str:
 
 def acting_source(runner: Any, entry: Any, actor: Actor) -> tuple[Any, str]:
     """``(source, "")`` to run commands in *entry*'s chat as the actor, else ``(None, why not)``."""
-    from gateway.slash_access import policy_for_runner_source
-
     if entry.origin is None:
         return None, "it has no chat to post in"
     platform = entry.origin.platform.value
     ids = actor.ids.get(platform)
     if not ids:
         return None, f"no owner id is known for {platform} (gateway.owner_reach.owner_ids)"
-    if actor.admin_only:
-        policy = policy_for_runner_source(runner, runner._restored_source(entry))
-        ids = frozenset(uid for uid in ids if policy.enabled and policy.is_admin(uid))
     for user_id in sorted(ids):
         if (source := runner._source_as_user(entry, user_id)) is not None:
             return source, ""
     return None, "it is another person's chat"
-
-
-def in_view(runner: Any, entry: Any, actor: Actor) -> bool:
-    """Whether *actor* may learn that the chat exists: the owner sees all, an admin only what they can move."""
-    return not actor.admin_only or (entry is not None and acting_source(runner, entry, actor)[0] is not None)
 
 
 def route_line(model: str, provider: str) -> str:
@@ -139,8 +128,7 @@ class Selection:
     # -- the chats --------------------------------------------------------------------------------
 
     def _entries(self) -> list[Any]:
-        entries = [entry for entry in self._runner.session_store.snapshot_entries()
-                   if in_view(self._runner, entry, self._actor)]
+        entries = self._runner.session_store.snapshot_entries()
         wanted = self._request.session_ids
         if wanted:
             named = {name: entry for entry in entries for name in (entry.session_id, entry.session_key)}
@@ -207,12 +195,13 @@ class Selection:
         if asked not in self._verdicts:
             self._verdicts[asked] = asyncio.ensure_future(asyncio.to_thread(self._profile_verdict, row))
         verdict = await self._verdicts[asked]
+        if verdict.model:
+            row.to_model, row.to_provider = verdict.model, verdict.provider
+            if same_route({"model": row.from_model, "provider": row.from_provider},
+                          {"model": row.to_model, "provider": row.to_provider}):
+                return "it already runs there"
         if verdict.refusal:
             return verdict.refusal
-        row.to_model, row.to_provider = verdict.model, verdict.provider
-        if same_route({"model": row.from_model, "provider": row.from_provider},
-                      {"model": row.to_model, "provider": row.to_provider}):
-            return "it already runs there"
         self.warnings += [text for text in verdict.warnings if text not in self.warnings]
         return ""
 
@@ -229,11 +218,26 @@ class Selection:
                                     "(model_catalog.excluded_providers)")
         if result is None:
             return _Verdict(refusal=(error or "").removeprefix("❌ "))
+        if not self._target[0] and (refusal := self._kept_model_refusal(row.to_model, result)):
+            return _Verdict(result.new_model, result.target_provider, refusal)
         # The third guard, a large context read again without cache, is what a batch move is.
         warnings = selection_warnings(result.new_model, provider=result.target_provider, base_url=result.base_url,
                                       api_key=result.api_key, model_info=result.model_info,
                                       include_kinds=("cost", "data_policy"))
         return _Verdict(result.new_model, result.target_provider, warnings=tuple(w.message for w in warnings))
+
+    def _kept_model_refusal(self, kept: str, result: Any) -> str:
+        """A move of the lane alone: the checks ``_checked_target`` makes of a named model, for the one the chat keeps."""
+        from hermes_cli.model_policy import is_firepower_model
+        from hermes_cli.model_registry import UnknownModel, require
+
+        if not self._request.allow_flagship.strip() and (is_firepower_model(kept) or is_firepower_model(result.new_model)):
+            return f"it keeps the flagship model {kept}; that needs --allow-flagship REASON"
+        try:
+            require(result.target_provider, result.new_model)
+        except UnknownModel as exc:
+            return f"{exc.provider} does not serve {exc.model}; name a --model that it serves"
+        return ""
 
     @staticmethod
     def _skipped(row: Row, why: str) -> Row:
