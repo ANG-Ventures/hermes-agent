@@ -6815,7 +6815,7 @@ def apply_card_flags(conn, task_id, flags, *, remove=False, creator_task_id=None
         if name == 'host':
             for old in attrs.read_attrs(conn, task_id, name):
                 if old.source == 'flag':
-                    attrs.remove_attr(conn, task_id, name, old.value)
+                    attrs._close(conn, task_id, name, old.value)
         attrs.set_attr(conn, task_id, name, value, reason=reason, source='flag')
     rows = attrs.read_attrs(conn, task_id)
     req = attrs.from_attrs(rows)

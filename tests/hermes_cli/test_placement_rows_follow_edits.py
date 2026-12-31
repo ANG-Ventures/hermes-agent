@@ -312,7 +312,7 @@ def test_the_edit_check_reads_the_pin_the_edit_saves(board, monkeypatch, old, ro
     attrs.remove_attr(conn, tid, "host")
     if row:
         attrs.set_attr(conn, tid, "host", row[0], source=row[1])
-    said = guard.edit_refusal(attrs.read_attrs(conn, tid), new, text(conn, tid))
+    said = guard.edit_refusal(attrs.read_attrs(conn, tid), new, text(conn, tid), attrs.removed_by_hand(conn, tid))
     kb.edit_task(conn, tid, body=new)
     assert (need(conn, tid).host == "studio") == refused == bool(said)
 

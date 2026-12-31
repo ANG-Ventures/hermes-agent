@@ -12,7 +12,6 @@ from pathlib import Path
 from hermes_cli import kanban_db as kb, kanban_db_attrs as attrs, kanban_host_capabilities as caps
 from hermes_cli import kanban_worker_pool as pool, record_switch
 from hermes_cli.config_backend import config_exists
-from hermes_cli.kanban_archive_read import ARCHIVE_NAME
 
 
 def _wrong_home(db):
@@ -29,7 +28,7 @@ def _wrong_home(db):
 
 def _whole(conn, tid, body):
     """The card's text, or None: retention moved it to the archive and it cannot be read there."""
-    if f" chars moved to {ARCHIVE_NAME}" not in (body or ""):
+    if not attrs.archive_stub(body):
         return body or ""
     task = kb.get_task(conn, tid)
     return task.body if task and task.body != body else None
@@ -178,7 +177,9 @@ def _differences(conn):
         wanted = batch[tid]
         if wanted.host:   # by the name the router resolves: a pin given by alias is the same pin
             wanted = replace(wanted, host=pool.effective_pin(None, hosts, aliases, requirements=wanted)[0] or wanted.host)
-        if (_answer(attrs.from_attrs(attrs.board_attrs(body))) != _answer(wanted)
+        # The router reads the stored text, every other reader the whole one: neither may say anything else.
+        texts = {body or "", _whole(conn, tid, body)} - {None}
+        if (any(_answer(attrs.from_attrs(attrs.board_attrs(text))) != _answer(wanted) for text in texts)
                 or _only_rows_hold(wanted, hosts, aliases)):
             yield tid, body, wanted
 
@@ -222,6 +223,7 @@ def _to_body(paths, apply):
         with closing(kb.connect(path) if apply else kb.connect_readonly(path)) as conn:
             with kb.write_txn(conn) if apply else conn:
                 if not apply:
+                    conn.row_factory = sqlite3.Row   # as in main(): get_task reads by name
                     conn.execute("BEGIN")
                 changes = list(_differences(conn))
                 for tid, body, wanted in changes:
@@ -230,7 +232,7 @@ def _to_body(paths, apply):
                         continue
                     task = kb.get_task(conn, tid)
                     whole = task.body if task else body
-                    if whole == body and f" chars moved to {ARCHIVE_NAME}" in (body or ""):
+                    if whole == body and attrs.archive_stub(body):
                         print(tid, "archived text not readable; keep dispatch paused")
                         continue
                     ever = {tuple(row) for row in conn.execute(
