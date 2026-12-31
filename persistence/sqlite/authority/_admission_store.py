@@ -128,12 +128,11 @@ def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: st
             return _row(old), False
         queue = queued_rows(conn, session_id)
         if select is not None:
-            def lookup(key):
-                for row in queue:
-                    if row.coalesce_key == key:
-                        return json.loads(_admission(conn, row.admission_id)['payload_json'])
-                return None
-            facts = select(lookup)
+            saved = {}
+            for row in queue:
+                if row.coalesce_key is not None and row.coalesce_key not in saved:
+                    saved[row.coalesce_key] = json.loads(_admission(conn, row.admission_id)['payload_json'])
+            facts = select(saved)
             check_facts(facts)
         queued = budget_depth(((row.author_kind, row.coalesce_key) for row in queue), facts)
         cap = ADMISSION_WAKE_MAX if facts is not None and facts.is_wake else ADMISSION_QUEUE_MAX

@@ -104,6 +104,11 @@ def _wake_binding(event: Any) -> tuple:
     return where + tuple(str(meta.get(k) or "") for k in _BINDING_META_KEYS)
 
 
+def _is_pinned(event: Any) -> bool:
+    """The wake names the conversation it is for: it follows a compression, never a /new."""
+    return bool((getattr(event, "metadata", None) or {}).get("gateway_session_id"))
+
+
 def _new_wake_digest(event: Any) -> MessageEvent:
     """An empty ``[wake digest]`` item under *event*'s source and destination binding."""
     from gateway.wake_kind import DIGEST
@@ -112,7 +117,7 @@ def _new_wake_digest(event: Any) -> MessageEvent:
                           allow_gateway_control=False, wake_kind=DIGEST,
                           metadata={"notification_category": "result",
                                     **{k: meta[k] for k in _BINDING_META_KEYS if k in meta}})
-    digest._wake_digest = {"cards": {}, "other": [], "binding": _wake_binding(event)}
+    digest._wake_digest = {"cards": {}, "other": [], "binding": _wake_binding(event), "pinned": _is_pinned(event)}
     return digest
 
 
@@ -126,8 +131,10 @@ def _add_to_wake_digest(digest: MessageEvent, event: Any) -> Optional[str]:
         line = state["cards"].setdefault(card, {"text": "", "kinds": []})
         line["kinds"].append(_wake_notice_kind(event))
         if not line["text"] or not _is_deadman_wake(event):
+            # Of this card: a saved digest can hold other bindings' cards. Newer text never unpins the line.
+            line["pinned"] = line.get("pinned", False) or _is_pinned(event)
             line["text"] = wake_digest.line_text(event)
-            line["full"] = (event.text or "") if _keeps_full_text(event) else ""
+            line["full"] = wake_digest.join_reads(line.get("full", ""), (event.text or "") if _keeps_full_text(event) else "")
     else:
         state["other"].append(getattr(event, "text", None) or "")
     digest.text = _render_wake_digest(state)
@@ -187,93 +194,6 @@ def _keeps_full_text(event: Any) -> bool:
 def _with_folded_note(text: str, kinds: list[str]) -> str:
     n = len(kinds)
     return f"{text}\n\n[{n} earlier notice{'s' if n != 1 else ''} for this card: {', '.join(kinds)}]"
-
-
-def _merge_wake(event, payload, previous, *, digest):
-    # The store calls this under its writer lock with ONLY a still-queued predecessor.
-    if digest:
-        payload.pop('wake_freshness', None)  # a digest is not the incoming card's text
-        item = _new_wake_digest(event)
-        if previous:
-            item._wake_digest = previous['wake_digest']
-        _add_to_wake_digest(item, event)
-        payload.update(text=item.text, wake_digest=item._wake_digest)
-    else:
-        kind = _wake_notice_kind(event)
-        payload.update(wake_kinds=[], notice_kind=kind, wake_base_text=event.text)
-        if previous:
-            old = previous['notice_kind']
-            page = _is_deadman_wake(event)
-            kinds = [*previous['wake_kinds'], kind if page else old]
-            if page and not (old == 'review deadman' or (old == 'review deadman FAILSAFE' and _is_failsafe(event))):
-                payload.update(notice_kind=old, wake_base_text=previous.get('wake_base_text', previous['text']),
-                               wake_freshness=previous.get('wake_freshness', {}))
-            payload.update(wake_kinds=kinds, text=_with_folded_note(payload['wake_base_text'], kinds))
-    return payload
-
-
-async def admit_busy_wake(authority, key, event, adapter):
-    from agent.redact_cards import mask_card_numbers_deep, mask_user_message_content
-    from gateway import session_queue_hold
-    from gateway.session_automation import route_wake_identity, snapshot_automation, _settle_coalesced
-    from gateway.session_authority import admission_row
-    from gateway.session_contract import SessionRef
-    from gateway.session_runtime_workers import tracked_write
-    from persistence.authority.admissions import AdmissionFacts, AdmissionHold
-    from persistence.core.errors import AuthorityRefusal
-
-    runner = authority.runner
-    authority._require_admission_open()
-    meta = event.metadata or {}
-    identity = route_wake_identity(runner, event.source, 'kanban-wake')
-    event.text = mask_user_message_content(event.text)
-    route = {k: meta[k] for k in ('gateway_session_key', 'gateway_session_id', 'notification_category',
-                                 'requester_user_id') if k in meta}
-    route.setdefault('gateway_session_id', runner.session_store.peek_session_id(key))
-    snapshot = dataclasses.replace(event, metadata=route)
-    payload, entry = snapshot_automation(authority, adapter, snapshot, identity)
-    markers = {k: meta[k] for k in ('kanban_wake_cards', 'kanban_wake_obligations') if k in meta}
-    if markers:
-        payload['wake_freshness'] = mask_card_numbers_deep(markers)
-    ref = SessionRef(authority.profile_id, payload['native_text_v1']['automation']['owner'])
-    if (entry.session_key != key or ref.session_id not in authority.sessions
-            or (meta.get('gateway_session_strict') and meta.get('gateway_session_id') != entry.session_id)):
-        raise AuthorityRefusal('admission_conflict')
-    decision = AdmissionHold()
-    import hashlib
-    binding = hashlib.sha256(json.dumps(_wake_binding(event)).encode()).hexdigest()
-    card = meta.get('card_id')
-
-    def write():
-        def admit(digest):
-            name = 'digest:' + binding if digest else (f'card:{binding}:{card}' if card else None)
-            facts = AdmissionFacts('wake', 'digest' if digest else event.wake_kind, name)
-            def select(lookup):
-                nonlocal digest
-                saved = lookup('digest:' + binding) if card else None
-                digest = bool(saved and card in saved['wake_digest']['cards'])
-                return AdmissionFacts('wake', 'digest', 'digest:' + binding) if digest else facts
-
-            row, _ = authority.persistence.admissions.admit_wake(
-                epoch=authority.epoch, principal_id='automation:' + key, session_id=ref.session_id,
-                request_id=identity, payload=payload, facts=facts, gate=authority.gate_refusal,
-                hold_result=decision, select=None if digest else select,
-                merge=lambda incoming, old: _merge_wake(event, incoming, old, digest=digest))
-            return admission_row(row)
-        try:
-            return admit(False)
-        except AuthorityRefusal as exc:
-            if exc.reason != 'queue_full':
-                raise
-            return admit(True)
-
-    async def committed(row):
-        session_queue_hold.inherit_stored(authority, ref, identity, decision.held)
-        await _settle_coalesced(authority, ref, decision.coalesced)
-        return authority._admitted(ref, event, row)
-
-    await tracked_write(authority, write, then=committed, ordered=True,
-                        after=functools.partial(authority._schedule_admitted, ref))
 
 
 def _render_wake_digest(state: dict) -> str:

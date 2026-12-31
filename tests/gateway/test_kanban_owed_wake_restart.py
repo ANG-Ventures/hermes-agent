@@ -211,6 +211,27 @@ def test_alerts_redirect_owns_home_event(rig, monkeypatch):
     assert rig.sql(f"SELECT state FROM owed_wakes WHERE recipient='{ids[0]}'") == [("delivered",)]
 
 
+def test_alerts_home_that_refuses_costs_no_attempt(rig, monkeypatch):
+    """t_2ee46d84: the home's saved queue refuses the turn; its own claim is given back at once."""
+    from gateway import kanban_alerts_home as alerts
+    from gateway.wake import WakeRefused
+    from persistence.core.errors import AuthorityRefusal
+
+    block(rig)
+    runner = rig.runner()
+    runner._adapter_for_source = lambda source: rig.adapter
+
+    async def refuse(event):
+        raise AuthorityRefusal("stale_epoch")
+
+    monkeypatch.setattr(rig.adapter, "handle_message", refuse)
+    (event_id,), = rig.sql("SELECT id FROM task_events WHERE kind='blocked'")
+    with pytest.raises(WakeRefused):
+        asyncio.run(alerts.wake_home(runner, rig.entry, "blocked", board=None, task_id=rig.tid, title="t",
+                                     kinds={"blocked"}, event_ts=None, events=[(event_id, "blocked")]))
+    assert rig.sql("SELECT state, attempts FROM owed_wakes") == [("owed", 0)]
+
+
 def test_legacy_commit_failure_and_replay(rig):
     rec.switch(rig.home, owed_wakes="off")
     rig.tick(paused=True)
