@@ -4192,7 +4192,8 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
         elif status == _NO_FORK:
             reason = f"no fork ({_first_line(final, 80)}); the original wake went to the parent"
             if live.get("wake_model_fallback"):   # t_5f9a53d4: it says "ran on parent", and nothing ran there
-                note = no_helper_note(live["wake_model_fallback"], bool(live.get("wake_model_fallback_ran")))
+                note = no_helper_note(live["wake_model_fallback"], bool(live.get("wake_model_fallback_ran")),
+                                      bool(live.get("interrupt_reason")))
                 logger.warning("kanban boomerang-wake: %s %s", live["task_id"], note)
                 live = {**live, "wake_model_fallback": note}
         elif status == HOOK_REFUSED:
