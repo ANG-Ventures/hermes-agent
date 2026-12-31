@@ -70,6 +70,7 @@ from itertools import pairwise
 from pathlib import Path
 from typing import Callable, Iterator, Optional
 
+from agent.redact import redact_terminal_output
 from approval.detection.bounded_scan import parse_python, scan_clock, scan_within_limit  # scan_clock: for a guards module loaded before an in-place update
 from approval.detection.parser_budget import ScanTimeExceeded, check_time
 from approval.detection.scan_limits import refuse_without_room
@@ -1075,7 +1076,7 @@ def describe_gateway_lifecycle_command(text: str) -> Optional[str]:
                 _seg_match.group(0)
             ) and _lifecycle_targets_only_sibling_gateways(joined):
                 continue
-            return f"`{_seg_match.group(0).strip()}` at command position (tokenized segment `{joined[:80]}`)"
+            return f"`{_seg_match.group(0).strip()}` at command position (tokenized segment `{redact_terminal_output(joined)[:80]}`)"
     # Order-independent launchctl pass (#77083): a shell loop can build the
     # gateway label from a variable defined in an earlier `;`-separated
     # segment (`label=${item%%:*}; launchctl bootout "gui/$uid/$label"`), so
@@ -1110,7 +1111,7 @@ def describe_gateway_lifecycle_command(text: str) -> Optional[str]:
         # lifecycle segment is not (it could expand to our own label).
         if _lifecycle_targets_only_sibling_gateways(_line):
             continue
-        return f"`{_line.strip()[:120]}` (launchctl verb and a gateway label on one line)"
+        return f"`{redact_terminal_output(_line.strip())[:120]}` (launchctl verb and a gateway label on one line)"
     # Branch E (#113667): killers aimed at the interpreter image itself carry no hermes/gateway token.
     if contains_host_interpreter_kill(normalized):
         return "a process killer aimed at the interpreter image hosting this gateway"
@@ -1118,10 +1119,9 @@ def describe_gateway_lifecycle_command(text: str) -> Optional[str]:
 
 
 def _describe_hit(text: str, start: int, matched: str) -> str:
-    """Name the tripping token and where it sits (line/column in the command text)."""
-    line_no = text.count("\n", 0, start) + 1
-    col = start - (text.rfind("\n", 0, start) + 1) + 1
-    return f"`{matched.strip()[:120]}` at line {line_no}, column {col}"
+    """The tripping token and its line/column. Masked before the cut: a URL password cut off before its ``@`` has no shape to mask."""
+    line_no, col = text.count("\n", 0, start) + 1, start - text.rfind("\n", 0, start)
+    return f"`{redact_terminal_output(matched.strip())[:120]}` at line {line_no}, column {col}"
 
 
 def contains_gateway_lifecycle_command(text: str) -> bool:
