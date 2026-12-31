@@ -164,7 +164,7 @@ def newer_release_comment(conn, task_id: str, comment_id: int, new_body: str = "
     :func:`gate_setter_from` (Prism 70d6e09af5e2: the ONE trust rule, shared with the coverage-gate check). Order is
     the closer's: ``(created_at, id)``. Fails closed: an unknown id, one on another card, or an anchor that is not
     itself release-bearing (Prism 1a7315c3ea79) is a refusal, and so is a newer operator ``review_coverage`` gate
-    (Prism 2918b8f9f46e, :func:`_newer_coverage_gate`) unless the whole appended body restates it (Prism
+    (Prism 2918b8f9f46e, :func:`_coverage_gate`) unless the whole appended body restates it (Prism
     85d133b843df). Called inside the comment insert's write transaction (Prism 3406ba8bbfd9 / f3498875f176)."""
     row = conn.execute("SELECT task_id, created_at, author, body FROM task_comments WHERE id = ?",
                        (int(comment_id),)).fetchone()
@@ -193,8 +193,29 @@ def newer_release_comment(conn, task_id: str, comment_id: int, new_body: str = "
             (task_id, int(comment_id), at, at, int(comment_id))):
         if release_bearing(author_, body):
             return f"comment {cid} ({author_}) is a newer release-bearing comment than {comment_id}"
-    return _newer_coverage_gate(conn, task_id, int(comment_id), lib, authors, line_re, gate_setter,
-                                new_body, author, now)
+    if not getattr(lib, "LINE_RE", None):
+        return "close_on.LINE_RE cannot be loaded; refusing the conditional append"
+    try:
+        grants = _load("sign_grant").grant_view(conn, task_id)
+        for cid, by, text, ts in conn.execute(
+                "SELECT id, author, body, created_at FROM task_comments WHERE task_id=? "
+                "AND (created_at > ? OR (created_at = ? AND id > ?)) ORDER BY created_at DESC, id DESC",
+                (task_id, at, at, int(comment_id))):
+            signer, live = grants.get(cid, (by, True))
+            if live and not gate_setter(signer, text):
+                continue
+            gate = _coverage_gate(text)
+            if gate is None:
+                continue
+            gates = _body_gates(new_body, line_re)
+            if (gate and gates and all(g == gate for g in gates) and gate_setter(author, new_body)
+                    and (now is None or now >= ts) and (_coverage_gate(new_body) == gate or
+                    line_re.search(without_followup_answers(conn, task_id, new_body)))):
+                return None
+            return f"comment {cid} is a newer operator review_coverage gate `{gate[:120]}` than {comment_id}"
+    except Exception as exc:  # unreadable classification must never permit an append
+        return f"the card's latest close gate cannot be read ({exc}); refusing the conditional append"
+    return None
 
 
 def gate_setter_from(authors, ops):
@@ -218,7 +239,6 @@ def gate_setter_from(authors, ops):
 
 
 _GATE_TRUSTED = ("argus", "close-on-convert")
-_COVERAGE_SRC_RE = re.compile(r"review_coverage comment (\d+) ")
 
 
 def _body_gates(body, line_re) -> list[str]:
@@ -238,56 +258,23 @@ def _body_gates(body, line_re) -> list[str]:
     return out
 
 
-def _restates(conn, task_id, gate_raw, latest, authors, gate_setter, line_re, new_body, author, now) -> bool:
-    """Prism 85d133b843df: the appended body restates ``gate_raw`` only when (a) its author may set a gate and every
-    gate it states, close-on lines and review_coverage records alike, is that gate, and (b) with the comment inserted,
-    the card's effective gate by ``close_on.latest()`` is still that gate. (b) runs the closer's own reader on a
-    tentative insert under a savepoint, rolled back before returning, so the whole body is judged, not one line."""
-    gates = _body_gates(new_body, line_re)
-    want = " ".join(str(gate_raw or "").split())
-    if not gates or any(g != want for g in gates) or not gate_setter(author, new_body):
-        return False
-    sp = "hermes_if_latest_release_probe"
-    conn.execute(f"SAVEPOINT {sp}")
-    try:
-        from hermes_cli.kanban_actors import stamp_comment
-
-        cur = conn.execute("INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
-                           (task_id, str(author or "").strip(), str(new_body or "").strip(), now))
-        stamp_comment(conn, cur.lastrowid, author=str(author or "").strip())
-        st = latest(conn, task_id, trusted=lambda a: gate_setter(a, ""), is_machine=authors.is_machine)
-    finally:
-        conn.execute(f"ROLLBACK TO {sp}")
-        conn.execute(f"RELEASE {sp}")
-    return bool(st) and " ".join(str(st.get("raw") or "").split()) == want
-
-
-def _newer_coverage_gate(conn, task_id, comment_id, lib, authors, line_re, gate_setter, new_body, author,
-                         now) -> Optional[str]:
-    """Prism 2918b8f9f46e: an operator ``review_coverage`` record carrying ``close_on`` (or a HOLD verdict without
-    one) is a gate ``close_on.release()`` never reads. When ``close_on.latest()``, read with :func:`gate_setter_from`,
-    names such a record as the card's current gate (newest wins, so it is not older than the anchor), the append
-    would supersede it: refuse, unless the appended body restates that gate (:func:`_restates`). Fails closed when
-    ``close_on.latest`` is unavailable or raises."""
-    latest = getattr(lib, "latest", None)
-    if latest is None:
-        return "close_on.latest cannot be loaded; refusing the conditional append"
-    trusted = lambda a: gate_setter(a, "")  # noqa: E731 -- the author half; latest() applies is_machine itself
-    try:
-        st = latest(conn, task_id, trusted=trusted, is_machine=authors.is_machine)
-    except Exception as exc:  # noqa: BLE001 -- an unreadable gate is a refusal, never a pass
-        return f"the card's latest close gate cannot be read ({exc}); refusing the conditional append"
-    m = _COVERAGE_SRC_RE.match(str((st or {}).get("source") or ""))
-    if not m or int(m.group(1)) == comment_id:
-        return None
-    cid = int(m.group(1))
-    try:
-        if _restates(conn, task_id, st.get("raw"), latest, authors, gate_setter, line_re, new_body, author,
-                     int(now if now is not None else (st.get("at") or 0))):
-            return None
-    except Exception as exc:  # noqa: BLE001 -- an unverifiable restate is a refusal
-        return f"the appended body's effective gate cannot be read ({exc}); refusing the conditional append"
-    return (f"comment {cid} is a newer operator review_coverage gate `{str(st.get('raw'))[:120]}` than {comment_id}")
+def _coverage_gate(body):
+    """First coverage gate in a comment. An unqualified hold cannot be restated."""
+    for line in str(body or "").splitlines():
+        if not line.strip().startswith("review_coverage:"):
+            continue
+        try:
+            rec = json.loads(line.split(":", 1)[1])
+        except ValueError:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        if rec.get("close_on"):
+            return " ".join(str(rec["close_on"]).split())
+        verdict = re.sub(r"[-\s]+", "_", str(rec.get("verdict") or "").strip().upper())
+        if verdict in ("CHANGES_REQUESTED", "REQUEST_CHANGES", "CHANGES_NEEDED", "BLOCK", "BLOCKED", "REJECT", "REJECTED"):
+            return ""
+    return None
 
 
 class ApproveStampRefused(ValueError):
