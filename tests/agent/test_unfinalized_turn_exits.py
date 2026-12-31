@@ -1,0 +1,267 @@
+"""A turn that ends without ``finalize_turn`` keeps an unread steer (t_1f84a824).
+
+The finalizer takes a staged steer back before the last save and names a leftover plain one in the result. An
+exit that skips it has to do both, or the steer is saved as sent, or stays in the buffer with no surface told.
+``agent.turn_interrupt_exit`` owns the two halves (``save_unfinalized_turn``, ``unfinalized_result``).
+
+The last tests read the source on purpose: they refuse the NEXT exit that skips the helpers, which no behaviour
+test can name. A turn result is a dict with a ``final_response`` key. One that is not built inside the helper's
+call carries ``# steer-exit: <kind> -- <reason>`` on its statement's first line: ``builder`` (every call of the
+function it is in must then be inside the helper's call) or ``exempt``. The codex app-server's own results
+(``agent/codex_runtime.py``) are not scanned: they all leave through ``_codex_app_server_turn``.
+"""
+
+from __future__ import annotations
+
+import ast
+import re
+import time
+from collections import Counter
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+
+from agent.conversation_loop import _close_durable_failed_turn, _codex_app_server_turn
+from agent.interrupt_control import reconcile_steer_tickets
+from agent.voice_turn_route import spoken_steer_row
+from tests.agent.test_run_agent import _mock_response
+from tests.agent.test_steer_interrupted_tool_drain import _DURING_TOOL, _PROBE, TRANSFER, _agent
+from hermes_state import SessionDB
+
+PLAIN = "plain correction"
+
+
+def _nous_rate_limit(agent, messages):
+    from agent.nous_rate_guard import NousCooldown
+    from agent.turn_api_call import nous_rate_limit_guard
+
+    agent.provider = "nous"
+    with (patch("agent.nous_rate_guard.active_nous_cooldown", return_value=NousCooldown(time.time() + 600)),
+          patch("hermes_cli.anon_auth.apply_model_switch"),
+          patch("hermes_cli.anon_auth.is_anonymous_agent", return_value=False)):
+        return nous_rate_limit_guard(
+            agent, _retry=SimpleNamespace(), api_messages=[], messages=messages, conversation_history=[],
+            active_system_prompt="sys", retry_count=0, compression_attempts=0, api_call_count=1).result
+
+
+def _refusal_breaker(agent, messages):
+    from agent import refusal_breaker
+    from agent.turn_api_call import refusal_breaker_guard
+
+    with patch.object(refusal_breaker, "check", return_value=refusal_breaker.BLOCK):
+        return refusal_breaker_guard(agent, conversation_history=[], messages=messages, api_call_count=1).result
+
+
+def _body_budget(agent, messages):
+    from agent.turn_body_budget import body_budget_failure
+
+    return body_budget_failure(agent, "body too large", messages=messages, conversation_history=[], api_call_count=1)
+
+
+def _interpreter_shutdown(agent, messages):
+    from agent.turn_api_error import handle_api_error
+
+    with patch("agent.interpreter_shutdown.interpreter_shutting_down", return_value=True):
+        return handle_api_error(
+            agent, api_error=RuntimeError("cannot schedule new futures"), thinking_spinner=None, messages=messages,
+            _retry=SimpleNamespace(invalid_response_retry_floor=None), api_messages=[], api_kwargs={},
+            system_message="sys", active_system_prompt="sys", conversation_history=[], approx_tokens=1, retry_count=0,
+            max_retries=1, compression_attempts=0, max_compression_attempts=3, api_call_count=1, api_request_id="r",
+            api_start_time=time.time(), effective_task_id="t", turn_id="turn").result
+
+
+EXITS = {
+    "nous-rate-limit": _nous_rate_limit, "refusal-breaker": _refusal_breaker, "body-budget": _body_budget,
+    "interpreter-shutdown": _interpreter_shutdown,
+}
+
+
+@pytest.fixture
+def db(tmp_path):
+    store = SessionDB(tmp_path / "state.db")
+    yield store
+    store.close()
+
+
+@pytest.mark.parametrize("end", EXITS)
+def test_an_exit_before_dispatch_hands_the_unread_steer_back(db, end):
+    agent = _agent(db)
+    messages = [{"role": "user", "content": "start"}]
+    agent._persist_session(messages, [])  # the turn's own row is durable before the loop starts
+    agent.steer(PLAIN)
+    agent.steer(TRANSFER, ticket="adm-1")
+    messages.append(spoken_steer_row(agent, agent._drain_pending_steer()))
+
+    result = EXITS[end](agent, messages)
+    _close_durable_failed_turn(agent, result)  # run_conversation's next save, on every failed result
+
+    saved = [row["content"] or "" for row in db.get_messages(agent.session_id)]
+    assert not any(TRANSFER in text or PLAIN in text for text in saved), saved
+    assert not any(TRANSFER in m["content"] for m in result["messages"])
+    assert result.get("pending_steer") == PLAIN
+    assert reconcile_steer_tickets(agent) == {"adm-1": "pending"}
+    assert agent.withdraw_steer("adm-1") is True
+
+
+def test_a_steer_drained_before_a_blocked_second_call_survives_the_whole_turn(db):
+    """The refusal breaker through ``run_conversation``: a tool runs, the user steers, the next call is refused."""
+    from agent import refusal_breaker
+
+    agent = _agent(db)
+    calls = []
+
+    def model_call(_api_kwargs):
+        calls.append(1)
+        call = SimpleNamespace(id="c1", type="function", function=SimpleNamespace(name=_PROBE, arguments="{}"))
+        return _mock_response(content=None, finish_reason="tool_calls", tool_calls=[call])
+
+    agent._interruptible_api_call = model_call
+    _DURING_TOOL.extend([lambda: agent.steer(PLAIN), lambda: agent.steer(TRANSFER, ticket="adm-1")])
+    try:
+        with patch.object(refusal_breaker, "check", side_effect=[refusal_breaker.OPEN, refusal_breaker.BLOCK]):
+            result = agent.run_conversation("do the task")
+    finally:
+        _DURING_TOOL.clear()
+    assert len(calls) == 1 and result["refusal_breaker"] is True
+    assert not any(TRANSFER in (row["content"] or "") for row in db.get_messages(agent.session_id))
+    assert result.get("pending_steer") == PLAIN
+    assert agent.withdraw_steer("adm-1") is True
+
+
+@pytest.mark.parametrize("end", EXITS)
+def test_an_exit_with_no_steer_leaves_the_interrupt_and_the_result_alone(db, end):
+    agent = _agent(db)
+    agent.interrupt("next message")
+    result = EXITS[end](agent, [{"role": "user", "content": "start"}])
+    assert "pending_steer" not in result
+    assert agent._interrupt_requested is True and agent._interrupt_message == "next message"
+
+
+@pytest.mark.parametrize("interrupted, handed_back", [(False, PLAIN), (True, None)])
+def test_a_codex_app_server_turn_hands_a_buffered_steer_back_unless_stopped(db, interrupted, handed_back):
+    """That runtime has no tool tail to drain into. Its own exit already cleared the stop, so the result says it."""
+    agent = _agent(db)
+    agent.steer(PLAIN)
+    state = SimpleNamespace(user_message="start", _spoken_reply_note=None, original_user_message="start", messages=[],
+                            effective_task_id="t", _should_review_memory=False, turn_id="turn")
+    codex_result = {"final_response": "x", "messages": [], "completed": not interrupted, "interrupted": interrupted}
+    with (patch.object(agent, "_run_codex_app_server_turn", return_value=codex_result),
+          patch("agent.turn_recovery.activate_codex_app_server_fallback", return_value=False)):
+        assert _codex_app_server_turn(agent, state).get("pending_steer") == handed_back
+
+
+AGENT = Path(__file__).resolve().parents[2] / "agent"
+_SETTLERS = {"unfinalized_result", "_settle_leftover_steer"}
+_SAVES = {"_persist_session", "_flush_messages_to_session_db"}
+_MARK = re.compile(r"# steer-exit: (builder|exempt) -- \S.*$")
+
+
+def _callee(node) -> str:
+    func = node.func if isinstance(node, ast.Call) else None
+    return getattr(func, "id", None) or getattr(func, "attr", "")
+
+
+class _Module:
+    """The turn results, saves and markers of one module's source."""
+
+    def __init__(self, name: str, source: str):
+        self.name, self.lines, tree = name, source.splitlines(), ast.parse(source)
+        self.parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+        self.nodes = list(ast.walk(tree))
+        # A local closure that settles the result it is given (the preflight gate's ``_done``) counts as the helper.
+        self.settlers = _SETTLERS | {
+            self.function(node) for node in self.nodes if _callee(node) in _SETTLERS
+            and node.args and isinstance(node.args[-1], ast.Name) and node.args[-1].id in self.parameters(node)}
+
+    def chain(self, node):
+        while node := self.parents.get(node):
+            yield node
+
+    def parameters(self, node) -> set:
+        owner = next((n for n in self.chain(node) if isinstance(n, ast.FunctionDef)), None)
+        return {a.arg for a in owner.args.args} if owner else set()
+
+    def function(self, node) -> str:
+        return next((n.name for n in self.chain(node) if isinstance(n, ast.FunctionDef)), "<module>")
+
+    def mark(self, node):
+        """The marker kind on the first line of the statement *node* is in."""
+        stmt = next(n for n in (node, *self.chain(node)) if isinstance(n, ast.stmt))
+        found = _MARK.search(self.lines[stmt.lineno - 1])
+        return found and found[1]
+
+    def results(self, builders: set) -> list:
+        def is_result(node) -> bool:
+            if isinstance(node, ast.Dict):
+                return any(isinstance(k, ast.Constant) and k.value == "final_response" for k in node.keys)
+            return _callee(node) in builders or (
+                _callee(node) == "dict" and any(k.arg == "final_response" for k in node.keywords))
+        return [node for node in self.nodes if is_result(node)]
+
+    def settled(self, node) -> bool:
+        return any(_callee(outer) in self.settlers for outer in self.chain(node))
+
+
+def _check(sources: dict) -> tuple[list, Counter]:
+    """``(offences, markers)`` for ``{module name: source}``."""
+    modules = [_Module(name, source) for name, source in sources.items()]
+    builders: set = set()
+    while True:  # a builder may be built from another one
+        found = {m.function(node) for m in modules for node in m.results(builders) if m.mark(node) == "builder"}
+        if found <= builders:
+            break
+        builders |= found
+    offences, marks = [], Counter()
+    for m in modules:
+        ends: dict = {}  # function -> line of its last turn result
+        for node in m.results(builders):
+            ends[m.function(node)] = max(node.lineno, ends.get(m.function(node), 0))
+            if kind := m.mark(node):
+                marks[m.name, m.function(node), kind] += 1
+            elif not m.settled(node):
+                offences.append(f"{m.name}:{node.lineno} {m.function(node)}: a turn result outside unfinalized_result()")
+        offences += [f"{m.name}:{node.lineno} {m.function(node)}: saves the turn without save_unfinalized_turn()"
+                     for node in m.nodes if _callee(node) in _SAVES and node.lineno < ends.get(m.function(node), 0)
+                     and m.function(node) != "finalize_turn"]
+        written = sum(1 for line in m.lines if "# steer-exit:" in line)
+        if written != sum(n for (name, _f, _k), n in marks.items() if name == m.name):
+            offences.append(f"{m.name}: a steer-exit marker with no reason, or on no turn result")
+    return offences, marks
+
+
+def _turn_sources() -> dict:
+    paths = [*sorted(AGENT.glob("turn_*.py")), AGENT / "conversation_loop.py"]
+    return {path.stem: path.read_text(encoding="utf-8") for path in paths}
+
+
+def test_every_exit_that_skips_the_finalizer_settles_the_steer():
+    """Adding a row to the second assertion is a claim about that exit: read its reason."""
+    offences, marks = _check(_turn_sources())
+    assert offences == []
+    assert {where: n for where, n in marks.items() if where[2] == "exempt"} == {
+        ("turn_finalizer", "finalize_turn", "exempt"): 1,
+        ("turn_interrupt_exit", "abort_turn_on_interrupt", "exempt"): 1,
+        ("turn_facade_lease", "admit_durable_turn_lease", "exempt"): 1,
+        ("turn_facade_lease", "_lease_not_acquired_result", "exempt"): 2,
+        ("turn_overflow", "fail_turn", "exempt"): 1,
+        ("turn_overflow", "compress", "exempt"): 2,
+    }
+
+
+_EXIT = "def new_exit(agent, messages, history):\n"
+_RESULT = '{"final_response": "x", "messages": messages}'
+
+
+@pytest.mark.parametrize("planted, offence", [
+    (f"    return {_RESULT}\n", "new_exit: a turn result outside"),
+    ("    return dict(final_response='x', messages=messages)\n", "new_exit: a turn result outside"),
+    ("    return Verdict('return', kept_unsent_result(agent, messages, 1))\n", "new_exit: a turn result outside"),
+    (f"    agent._persist_session(messages, history)\n    return unfinalized_result(agent, messages, {_RESULT})\n",
+     "new_exit: saves the turn without"),
+    (f"    return unfinalized_result(agent, messages, {_RESULT})  # steer-exit: exempt\n", "marker with no reason"),
+], ids=["dict", "dict-call", "builder-call", "saved-first", "no-reason"])
+def test_a_planted_exit_that_skips_the_helper_is_refused(planted, offence):
+    offences, _marks = _check({**_turn_sources(), "turn_planted": _EXIT + planted})
+    assert len(offences) == 1 and offence in offences[0], offences

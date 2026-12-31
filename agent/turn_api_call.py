@@ -21,6 +21,7 @@ from agent.message_metadata import append_message
 from agent.repetition_guard import REPETITION_LOOP_INTERRUPTED, is_runaway_repetition
 from agent.stream_diag import bind_turn_trace
 from agent.turn_failure_copy import site_copy, stamp_failure
+from agent.turn_interrupt_exit import save_unfinalized_turn, unfinalized_result
 from agent.turn_usage import flush_pending_moa_usage, record_response_usage
 
 logger = logging.getLogger("agent.conversation_loop")
@@ -410,13 +411,11 @@ def nous_rate_limit_guard(
                     compression_attempts = 0
                     return _verdict("break")
                 # No fallback — surface the buffered rate-limit context that led here.
-                from agent.interrupt_control import take_back_undispatched_steers
-                take_back_undispatched_steers(agent, messages)
                 agent._flush_status_buffer()
-                agent._persist_session(messages, conversation_history)
+                save_unfinalized_turn(agent, messages, conversation_history)
                 # The free tier's sentence already says what to do (wait, or sign in); the
                 # fallback-provider advice is for an install that runs its own providers.
-                return _verdict("return", stamp_failure({
+                return _verdict("return", unfinalized_result(agent, messages, stamp_failure({
                     "final_response": (f"⏳ {_nous_msg}" if _anonymous
                                        else f"⏳ {_nous_msg}\n\n{site_copy('nous_rate_limit')}"),
                     "messages": messages,
@@ -426,7 +425,7 @@ def nous_rate_limit_guard(
                     "error": _nous_msg,
                     # The free tier's card body and its sign-in door (agent/error_surface.py).
                     **({"free_tier": _free_tier} if _anonymous else cooldown.free_plan_fields(agent)),
-                }, FailoverReason.rate_limit.value, True))
+                }, FailoverReason.rate_limit.value, True)))
         except Exception:
             pass  # Never let rate guard break the agent loop
     return _verdict("fallthrough")
@@ -466,7 +465,7 @@ def refusal_breaker_guard(
         )
         # Own code (not content_policy_blocked): no request was sent, so a client must not show
         # the provider-declined copy. The notice rides ``error``, the field every surface prints.
-        result = stamp_failure({
+        result = unfinalized_result(agent, messages, stamp_failure({
             "final_response": refusal_breaker.NOTICE,
             "messages": messages,
             "api_calls": api_call_count,
@@ -476,7 +475,7 @@ def refusal_breaker_guard(
             "error_code": refusal_breaker.ERROR_CODE,
             "refusal_breaker": True,
             "context_overflow": False,
-        }, refusal_breaker.ERROR_CODE, False)
+        }, refusal_breaker.ERROR_CODE, False))
         return RefusalBreakerVerdict("return", result)
     except Exception:
         logger.debug("refusal breaker guard failed", exc_info=True)

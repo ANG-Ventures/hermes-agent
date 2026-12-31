@@ -35,6 +35,7 @@ from agent.process_transport import is_local_server
 from agent.turn_failure_copy import site_copy, stamp_failure
 from agent.turn_interrupt_exit import (
     end_turn_on_compression_interrupt, is_interrupt_requested, restart_after_compression,
+    save_unfinalized_turn, unfinalized_result,
 )
 from agent.turn_retry_state import TurnRetryState
 
@@ -159,8 +160,8 @@ class _Recovery(OverflowVerdict):
                 agent._vprint(f"{agent.log_prefix}{line}", force=True, diagnostic=True)
         if log:
             logger.error(*log)
-        agent._persist_session(self.messages, self.conversation_history)
-        result = stamp_failure({
+        save_unfinalized_turn(agent, self.messages, self.conversation_history)
+        result = stamp_failure({  # steer-exit: exempt -- recovery may drop this verdict; _settled takes the final one
             "final_response": final_response,
             "messages": self.messages,
             "completed": False,
@@ -227,16 +228,16 @@ class _Recovery(OverflowVerdict):
         # Rotation may abort with an adopted (grown, fully durable) parent: only correlated 5xx telemetry defers it.
         same, deferred = self.messages is before, None
         if same and compression_skipped_due_to_lock(agent):
-            deferred = _compression_deferred_result(agent, self.messages, self.api_call_count)
+            deferred = _compression_deferred_result(agent, self.messages, self.api_call_count)  # steer-exit: exempt -- as in fail_turn
         elif (same and compression_blocked_transiently(agent)) or _summary_server_failure_aborted(
             agent, correlated_only=not same,
         ):
-            deferred = _compression_deferred_result(
+            deferred = _compression_deferred_result(  # steer-exit: exempt -- as in fail_turn
                 agent, self.messages, self.api_call_count, reason="transient_block",
             )
         if deferred is not None:
             self.compression_attempts -= 1
-            agent._persist_session(self.messages, self.conversation_history if same else self.messages)
+            save_unfinalized_turn(agent, self.messages, self.conversation_history if same else self.messages)
             return self.done("return", deferred)
         if fail_on_timeout and context_compression_timed_out(agent):
             return self.fail_turn(
@@ -752,7 +753,7 @@ def kept_unsent_result(agent: Any, messages: list[dict[str, Any]], api_call_coun
     ``refusal_keeps_session``: worded and stamped like ``_unexplained_rejection_kept``."""
     text = site_copy("context_overflow", model=agent.model)
     logger.error("%sNo fallback can take this conversation; keeping the session", agent.log_prefix)
-    return stamp_failure({
+    return stamp_failure({  # steer-exit: builder -- the preflight gate's _done settles its own results
         "final_response": text, "messages": messages, "completed": False, "api_calls": api_call_count,
         "error": text, "partial": True, "failed": True, "context_overflow": False,
     }, FailoverReason.server_error.value, True)
@@ -771,14 +772,14 @@ def preflight_timeout_result(agent: Any, exc: Exception, conversation_history: A
     # funnel). The user row is deliberately NOT persisted (#7100).
     note_turn_persisted(agent)
     if refusal_keeps_session(agent):
-        return kept_unsent_result(agent, list(conversation_history or []), 0)
+        return unfinalized_result(agent, [], kept_unsent_result(agent, list(conversation_history or []), 0))
     # Not _COMPRESSION_TIMEOUT_FINAL_RESPONSE — that describes a different state
     # (compression ran, could not reduce); the exception text carries the guidance.
-    return _partial_turn_result(
+    return unfinalized_result(agent, [], _partial_turn_result(
         str(exc), list(conversation_history or []), 0,
         failed=True, compression_exhausted=True, turn_exit_reason="context_compression_timeout",
         failure_reason="context_overflow", failure_retryable=False,
-    )
+    ))
 
 
 def _leave_refusing_route(st: _Recovery, _retry: TurnRetryState, request_tokens: int) -> Optional[OverflowVerdict]:
@@ -951,6 +952,14 @@ def _request_rejection_hint(status_code: Optional[int], base_url: str) -> tuple[
                  for line in profile.request_rejection_hint(status_code=status_code, base_url=base_url))
 
 
+def _settled(st: _Recovery, verdict: OverflowVerdict) -> OverflowVerdict:
+    """Hand an unread steer back on the verdict that ends the turn. Not where a result is built:
+    ``_recover_context_length`` drops one it can still avoid, and the steer would go with it."""
+    if verdict.action == "return" and verdict.result is not None:
+        unfinalized_result(st.agent, verdict.messages, verdict.result)
+    return verdict
+
+
 def recover_from_overflow(
     agent: Any, api_error: Exception, classified: Any, _retry: TurnRetryState, *,
     status_code: Optional[int], error_msg: str, wrapped_output_cap_budget: Optional[int],
@@ -981,7 +990,7 @@ def recover_from_overflow(
             agent._vprint(f"{agent.log_prefix}{line}", force=True, diagnostic=True)
 
     if classified.reason == FailoverReason.payload_too_large:
-        return _recover_payload_too_large(st, _retry, error_msg, current_turn_user_idx=current_turn_user_idx)
+        return _settled(st, _recover_payload_too_large(st, _retry, error_msg, current_turn_user_idx=current_turn_user_idx))
 
     # Relay-wrapped output-cap 429s (parsed by the caller) go to the clamp, not
     # failover or generic retries. The classifier also covers 400/disconnect +
@@ -994,5 +1003,5 @@ def recover_from_overflow(
         or wrapped_output_cap_budget is not None
     )
     if st.is_context_length_error:
-        return _recover_context_length(st, _retry, error_msg)
+        return _settled(st, _recover_context_length(st, _retry, error_msg))
     return st.done("fallthrough")

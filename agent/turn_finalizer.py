@@ -979,7 +979,7 @@ def finalize_turn(
     if isinstance(final_response, str):
         final_response = _sanitize_surrogates(final_response)
 
-    result = {
+    result = {  # steer-exit: exempt -- this is the finalizer
         "final_response": final_response,
         "last_reasoning": _last_turn_reasoning(messages),
         "messages": messages,

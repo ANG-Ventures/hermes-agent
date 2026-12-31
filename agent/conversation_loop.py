@@ -65,6 +65,7 @@ from agent.usage_pricing import (
     normalize_usage,
     resolve_billing_route,
 )
+from agent.turn_interrupt_exit import save_unfinalized_turn, unfinalized_result
 from agent.turn_iteration_prep import announce_api_call, apply_retry_restarts, begin_iteration, prepare_iteration
 from agent.turn_loop_errors import handle_outer_loop_error
 from agent.turn_recovery import _SAFEGUARD_REFUSAL_RECOVERY_HINT
@@ -712,7 +713,7 @@ def _billing_failure_result(
             # Structured: the CLI and the messaging gateway read it off the result; the error surface
             # carries it to the TUI and the desktop card.
             extra["usage_limit"] = usage_limit
-    return {
+    return {  # steer-exit: builder -- no agent here
         **extra,
         "final_response": final, "messages": messages, "api_calls": api_call_count,
         "completed": False, "failed": True, "error": summary,
@@ -1260,7 +1261,7 @@ def _content_policy_blocked_result(
     prompt, so no retry); shared by the HTTP-200 and exception paths. ``messages`` is the
     CLEAN pre-refusal history (the refused turn is dropped from it). ``boundary_row_id`` is
     the durable row that started the refused run, so the owner drops the exact turn."""
-    result = {
+    result = {  # steer-exit: builder -- no agent here
         "final_response": final_response, "messages": messages, "api_calls": api_call_count,
         "completed": False, "failed": True, "error": f"content_policy_blocked: {error_detail}",
         "failure_reason": "content_policy_blocked", "failure_retryable": False,
@@ -1275,7 +1276,7 @@ def _partial_turn_result(
 ) -> dict[str, Any]:
     """Incomplete-turn result whose ``error`` mirrors ``final_response``; ``flags`` add the
     recovery-contract keys (``failed``, ``compression_deferred``, ...)."""
-    return {
+    return {  # steer-exit: builder -- no agent here
         "final_response": final_response, "messages": messages, "completed": False,
         "api_calls": api_call_count, "error": final_response, "partial": True, **flags,
     }
@@ -1310,7 +1311,7 @@ def _compression_deferred_result(agent, messages: list[dict], api_call_count: in
         agent._flush_status_buffer()
     except Exception:
         pass
-    return _partial_turn_result(
+    return _partial_turn_result(  # steer-exit: builder -- overflow recovery may drop this one
         _final, messages, api_call_count,
         failed=False, compression_deferred=True, session_id=agent.session_id,
     )
@@ -1335,8 +1336,8 @@ def _provider_overflow_exhausted_result(
     # Prior <3 retries (or an earlier successful tool batch) leave a tool-result tail. Closing it here
     # matches interrupt aborts (#48879 / #52592) so the next user turn is not tool→user for strict
     # providers.
-    agent._persist_session(messages, conversation_history)
-    return _partial_turn_result(
+    save_unfinalized_turn(agent, messages, conversation_history)
+    return _partial_turn_result(  # steer-exit: builder -- the preflight gate's _done settles its own results
         site_copy("context_overflow", model=agent.model),
         messages, api_call_count, failed=True, compression_exhausted=True,
         turn_exit_reason="context_compression_exhausted",
@@ -2301,15 +2302,13 @@ def _return_interrupted(
             agent._cleanup_task_resources(effective_task_id)
         except Exception:
             logger.debug("interrupt cleanup: _cleanup_task_resources failed", exc_info=True)
-    agent._persist_session(messages, conversation_history)
+    save_unfinalized_turn(agent, messages, conversation_history)
+    result = unfinalized_result(agent, messages, {
+        "final_response": interrupt_text, "messages": messages, "api_calls": api_call_count,
+        "completed": False, "interrupted": True,
+    })
     agent.clear_interrupt()
-    return {
-        "final_response": interrupt_text,
-        "messages": messages,
-        "api_calls": api_call_count,
-        "completed": False,
-        "interrupted": True,
-    }
+    return result
 
 
 def _run_phase(fn, agent, state: _LoopState, **extra):
@@ -2431,7 +2430,8 @@ def _codex_app_server_turn(agent: Any, s: Any) -> Optional[dict[str, Any]]:
     )
     from agent.turn_recovery import activate_codex_app_server_fallback
     if not activate_codex_app_server_fallback(agent, codex_result):
-        return codex_result
+        # A stop was cleared inside that runtime: handing a steer back would start the turn it ended.
+        return codex_result if codex_result.get("interrupted") else unfinalized_result(agent, s.messages, codex_result)
     # Fallback activation rewrote provider/model/api_mode: retry this same user turn on the generic
     # loop below, keeping codex's projected rows and its failed API call in the turn's accounting.
     s.api_call_count = int(codex_result.get("api_calls") or 0)
