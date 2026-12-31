@@ -544,6 +544,16 @@ def _prune_unlocked(conn: sqlite3.Connection) -> None:
     )
 
 
+# ``hermes cron run --wait``: runs in the CLI, holds no fire claim and takes no scheduled slot. Its own source, because
+# a ``direct`` row can be a claimed fire that recovery must still book.
+HAND_RUN_SOURCE = "hand"
+
+
+def is_hand_run(record: Optional[dict[str, Any]]) -> bool:
+    """A hand run that did not finish keeps its ledger row and changes nothing on the job: the schedule is still owed."""
+    return record is not None and record.get("source") == HAND_RUN_SOURCE
+
+
 def create_execution(
     job_id: str, *, source: str, scheduled_instant: Optional[str] = None,
 ) -> dict[str, Any]:

@@ -353,7 +353,7 @@ def _record_outcome(meta: Dict[str, Any], base: Path, rc: int) -> str:
     """Grade the job by the script's real exit code.
 
     APPLIED: ``jobs.json`` was written. SKIPPED: the outcome must never be applied (a newer
-    attempt, the job deleted, or another settler already consumed the record). RETRY: the job's
+    attempt, a hand run, the job deleted, or another settler already consumed the record). RETRY: the job's
     fire fence could not be taken, or ``_store_settled`` asks for another pass; keep the record.
 
     The whole consumption happens under one fire fence: the record is re-read (``rc`` passed in
@@ -361,7 +361,7 @@ def _record_outcome(meta: Dict[str, Any], base: Path, rc: int) -> str:
     released. A second settler that read the same record earlier then finds it gone and applies
     nothing (Prism e9387d975af3), and an attempt that finishes meanwhile cannot be overwritten.
     """
-    from cron.executions import latest_execution
+    from cron.executions import get_execution, is_hand_run, latest_execution
     from cron.jobs import _fire_job_lock, correct_counted_run_outcome, get_job, mark_job_run
 
     job_id = str(meta["job_id"])
@@ -441,6 +441,11 @@ def _record_outcome(meta: Dict[str, Any], base: Path, rc: int) -> str:
         stem = f"{finished_at.strftime('%Y-%m-%d_%H-%M-%S')}_{execution_id}"
         if not _store_settled(job_id, execution_id, base, doc, stem, outcome):
             return RETRY
+        if is_hand_run(get_execution(execution_id)):
+            logger.info("Job '%s': hand run %s outlived its CLI and exited %d; the job is left as it was",
+                        job_id, execution_id, rc)
+            discard(base)
+            return SKIPPED
         # The fence is held (re-entrant), so a False below means the job vanished: SKIPPED.
         with run_outcome.scope(job_id, execution_id):
             run_outcome.note(outcome)

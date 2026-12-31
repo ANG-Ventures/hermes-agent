@@ -221,6 +221,33 @@ def run_job_unless_cancelled(run_job, job, run_kwargs, teardown, fence, executio
     return None
 
 
+class HandRunCancelled(Exception):
+    """An operator cancel stopped a hand run; its ledger row is already booked."""
+
+
+def run_hand_job(run_job, job: dict[str, Any], execution_id: str):
+    """``run_job``'s result for a hand run (``cron run --wait``); ``HandRunCancelled`` once a cancel stopped it.
+
+    Only the ledger row is booked: a hand run holds no claim and takes no slot, so stopping it must not
+    spend the job's repeat or move its next run."""
+    from cron import scheduler
+
+    request = CancelRequest(execution_id)
+    try:
+        try:
+            result = run_job(job, cancel_event=request)
+        except Exception:
+            if not request.is_set():
+                raise
+            result = None
+        if not request.is_set():
+            return result
+        scheduler.finish_execution(execution_id, success=False, error=request.reason, cancelled=True)
+        raise HandRunCancelled(f"Cancelled: {request.reason}")
+    finally:
+        clear_cancel(execution_id)
+
+
 def cancel_run(job_id: str, *, reason: Optional[str] = None) -> dict[str, Any]:
     """Request cancellation of the job's live run. A job with nothing in flight is a no-op."""
     record = cancellable_execution(job_id)
