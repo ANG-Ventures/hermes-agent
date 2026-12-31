@@ -17,6 +17,14 @@ status since the older one was claimed (its verdict would be refused as ``state 
 takes the older one's place in line and carries its text; the older claim closes with outcome ``merged``
 and ``merged_into``, in the same write. A ``mechanical_wake`` never merges either way: each one reports its
 own job. A wake whose child has started is never merged.
+
+The line of a lost wake ends with "; a later wake for this card ..." when :func:`_later_wake` finds one. That read
+chooses words only, so a slow one never holds the line: when it takes over ``WORDING_WAIT_S``, or is skipped because
+an earlier one has not ended, the line goes out without the suffix. A line without it does not say that there is no
+later wake. The read waits for ``kanban_boomerang_wake._LOCK``, which every read and write of the wake state holds.
+With ``records.owed_wakes`` on **or in shadow** that includes asking the cards' boards, over ssh when they are on
+another computer: one hold may then last ``kanban_coordinator.CALL_S`` (see ``kanban_wake_rows``). So nothing on the
+event loop may take that lock, and building a ``BoomerangWakeState`` takes it.
 """
 from __future__ import annotations
 
@@ -766,7 +774,7 @@ def done_parts(row: dict, delegation_id: str) -> Optional[set]:
 LOST_PREFIX = "⚠️ boomerang-wake lost "
 HANDED_OVER = "the wake was handed over"   # the session accepted it; a busy queue, a stop or a crash can still lose it
 TO_HERE = " to this session"
-# limit-reason: two local reads take ms; the same reads of a board on another computer may take 600 s each (CALL_S)
+# limit-reason: two local reads take ms; each may wait for a board on another computer for 600 s (CALL_S)
 WORDING_WAIT_S = 10.0
 _WORDING_READS = DaemonThreadPoolExecutor(max_workers=1, thread_name_prefix="wake-line-read")
 _unanswered: Optional[Future] = None   # the read that outlived its wait; until it ends, lines go out without a read
