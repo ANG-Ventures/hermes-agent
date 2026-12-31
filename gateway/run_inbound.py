@@ -28,6 +28,7 @@ from gateway.platforms.base import EphemeralReply
 from gateway.platforms.base_delivery_ledger import reply_is_private
 from gateway.platforms.event import MessageEvent, MessageType, clean_attachment_filename
 from gateway.platforms.helpers import note_command_starts, note_inbound_settled
+from gateway.queue_mgmt import waits_as_prompt
 from session_rules.fork_markers import defuse_steer_origin
 from gateway.drain_notice import (
     carry_silently, chat_cleared, drain_notice, park_during_start, question_stays_open, queues_in_drain, replay_busy_mode, replied)
@@ -693,7 +694,8 @@ class GatewayInboundMixin(
         _evt_cmd = event.get_command()
         _cmd_def_inner = _resolve_cmd_inner(_evt_cmd) if _evt_cmd else None
         retired = retired_command_notice(_evt_cmd) if _cmd_def_inner is None else None
-        if retired or _cmd_def_inner:  # a setting kept until the turn ends too: its reply says a restart loses it
+        waits = _cmd_def_inner is not None and waits_as_prompt(_cmd_def_inner.name, event)
+        if (retired or _cmd_def_inner) and not waits:  # a kept setting too: its reply says a restart loses it
             await note_command_starts(self._delivery_adapter_for(source), event)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
         if retired:
             return True, retired  # renamed: answered mid-run, never queued as the next turn
@@ -707,6 +709,8 @@ class GatewayInboundMixin(
             # just because an agent is busy. /help and /whoami are the always-allowed floor.
             _denied = await self._slash_access_reply(source, _cmd_def_inner.name, event.get_command_args() or "")
             if _denied is not None:
+                if waits:
+                    note_inbound_settled(self._delivery_adapter_for(source), event)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
                 return True, _denied
             if _cmd_def_inner.name == "stop":
                 self._revoke_slash_confirm_for_stop(event, _quick_key)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
@@ -716,7 +720,10 @@ class GatewayInboundMixin(
                                                cause='user_reset' if _cmd_def_inner.name == "new" else 'user_stop')
             # Any recognized slash command dispatches per its declared busy_policy (dispatch /
             # interrupt_then_dispatch / reject). Unrecognized commands and plain text fall through.
-            return True, await self._dispatch_busy_slash_command(event, _cmd_def_inner, _quick_key, source)
+            reply = await self._dispatch_busy_slash_command(event, _cmd_def_inner, _quick_key, source)
+            if waits and not getattr(event, "_prompt_waits", False):  # refused, or a row in the durable queue
+                note_inbound_settled(self._delivery_adapter_for(source), event)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+            return True, reply
         _handled, _result = await self._hm_busy_plugin_command(event, source, _evt_cmd)
         if _handled:  # a plugin command registered to run mid-turn (register_command busy_policy)
             return True, _result
@@ -1491,7 +1498,7 @@ class GatewayInboundMixin(
         A command rewritten into a turn keeps the /stop and /new epoch it arrived under, read before
         the (slow, off-loop) rewrite, so a reset during it drops the command, as on the busy path."""
         stop_epoch = self._route_stop_epoch(_quick_key)
-        if self._hm_command_acts(event.get_command()):
+        if self._hm_command_acts(event, event.get_command()):
             await note_command_starts(self._delivery_adapter_for(source), event)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
         _handled, _result, command, canonical = await self._hm_resolve_command(event, source, _quick_key)
         if not _handled and self._is_deferred_setting(canonical, event) and (   # settings pending:
@@ -1513,13 +1520,15 @@ class GatewayInboundMixin(
             _handled, _result = await self._admit_command_turn(event, source, _quick_key, stop_epoch)
         return _handled, _result
 
-    def _hm_command_acts(self, command: Optional[str]) -> bool:
-        """Whether a typed command acts by itself. A skill or a bundle does not: it becomes a turn after a slow
-        rewrite, and the turn's row says that it ran."""
+    def _hm_command_acts(self, event: MessageEvent, command: Optional[str]) -> bool:
+        """Whether a typed command acts by itself. A skill, a bundle or a queued prompt does not: it becomes a
+        turn, and the turn's row says that it ran."""
         from hermes_cli.commands import resolve_command, retired_command
         from hermes_cli.plugins import registered_plugin_command
+        if builtin := resolve_command(command) if command else None:
+            return not waits_as_prompt(builtin.name, event)
         return bool(command) and bool(
-            resolve_command(command) or retired_command(command)
+            retired_command(command)
             or self._hm_quick_command(command)[1] is not None  # ty: ignore[missing-attribute]  # GatewayRunner mixin
             or registered_plugin_command(command))
 

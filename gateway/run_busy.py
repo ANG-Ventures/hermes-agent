@@ -2931,6 +2931,7 @@ class GatewayBusySessionMixin:
                     logger.warning('Queue write failed for %s', quick_key, exc_info=True)
                     return ALREADY_ADMITTED_REPLY
                 return None
+            event._prompt_waits = True  # in memory: a kill loses it, so the command stays unfinished until its turn
             await self._queue_command_turn(quick_key, event, _queued_event, adapter, t("gateway.queue.queued"))
             queue_mgmt.log_items(self, "add", quick_key, [_queued_event])
         depth = self._queue_depth(quick_key, adapter=adapter)

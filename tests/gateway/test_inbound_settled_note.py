@@ -157,7 +157,7 @@ async def test_a_message_refused_while_the_gateway_drains_stays_unfinished():
     adapter = SimpleNamespace(note_inbound_settled=settled.append)
     runner = SimpleNamespace(
         _delivery_adapter_for=lambda source: adapter, _route_stop_epoch=lambda key: 0,
-        _hm_command_acts=lambda command: False, _is_deferred_setting=lambda *args: False,
+        _hm_command_acts=lambda event, command: False, _is_deferred_setting=lambda *args: False,
         _hm_resolve_command=AsyncMock(return_value=(False, None, None, None)),
         _hm_dispatch_canonical_command=AsyncMock(return_value=(False, None)),
         _hm_dispatch_quick_and_plugin_commands=AsyncMock(return_value=(True, "restarting", None)))
@@ -178,3 +178,35 @@ def test_a_command_a_drain_refused_is_reported_settled(text, key, noted):
 
     assert drain_notice(runner, event, key) is not None
     assert adapter.settled == ([event] if noted else [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text, expected", [
+    ("/queue look at the log", []),              # waits in memory behind the turn: unfinished until its own
+    ("/boomerang look at the log", []),
+    ("/queue", ["noted"]),                       # the list
+    ("/queue clear", ["noted"]),
+    ("/queue /status", ["settled"]),             # refused with a reply
+    ("/boomerang", ["settled"]),
+])
+async def test_a_prompt_queued_mid_turn_is_unfinished_until_its_turn(text, expected):
+    import gateway.run as gateway_run
+    from tests.gateway.test_gateway_queue_mgmt import KEY, _Adapter
+
+    order, event, adapter = [], _event(text), _Adapter()
+
+    async def starts(event):
+        order.append("noted")
+    adapter.note_command_starts = starts
+    adapter.note_inbound_settled = lambda event: order.append("settled")
+    runner = object.__new__(gateway_run.GatewayRunner)
+    runner.adapters = {adapter.platform: adapter}
+    runner._running_agents, runner._session_run_generation = {}, {}
+    runner.config = SimpleNamespace(thread_sessions_per_user=False, group_sessions_per_user=False)
+    runner._delivery_adapter_for = lambda source: adapter
+    runner._slash_access_reply = AsyncMock(return_value=None)
+
+    handled, _reply = await runner._hm_busy_slash_or_photo(event, event.source, KEY)
+
+    assert handled and order == expected
+    assert runner._hm_command_acts(event, event.get_command()) is (expected == ["noted"])

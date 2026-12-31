@@ -1093,6 +1093,15 @@ def before_scope_clear(runner: Any, key: str, reason: str) -> Optional[list[Any]
     return None
 
 
+def waits_as_prompt(name: str, event: Any) -> bool:
+    """Whether the command ``name`` only hands in a prompt that may wait for its turn: ``/queue <text>`` and
+    ``/boomerang``. Until then it has not run."""
+    if name != "queue":
+        return name == "boomerang"
+    op = classify(event)
+    return not op.is_management and op.kind != "run"
+
+
 def classify(event: Any) -> QueueOp:
     """Parse ``/queue <args>``. A media-carrying event with no text is a prompt, not a list (I6b)."""
     args = event.get_command_args().strip()
