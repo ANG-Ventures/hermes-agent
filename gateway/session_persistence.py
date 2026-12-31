@@ -370,8 +370,8 @@ class ConversationWriter:
             self._find_rows()
         now = conversations.renamed_keys(self._recorded, first, routes, self._asked)
         # The gateway that made the rename saved the chat's route under its new key: that one says what the chat runs.
-        theirs = self._saved_keys() if now else set()
-        stale = {new for new in now.values() if new not in routes and new in theirs}
+        theirs = self._saved_routes() if now else {}
+        stale = {new: theirs[new] for new in now.values() if new not in routes and new in theirs}
         if now:
             routes, self._written = conversations.rekeyed(routes, now), conversations.rekeyed(self._written, now)
             saved = {now.get(key, key) for key in saved}
@@ -381,11 +381,11 @@ class ConversationWriter:
         due = [(key, route) for key, route in routes.items()
                if key in saved and key not in skip and route is not None and self._written.get(key) != route.row()]
         for key, route in sorted(due, key=lambda item: item[1].used_at, reverse=True):  # as in _list_sessions
-            self._attempt(self._record, key, route, routes, key in stale)
+            self._attempt(self._record, key, route, routes, stale.get(key))
         self._file = conversations.same_file(path)
         gone = self._written.keys() - routes.keys()
         if found := gone & self._found:  # what another process, or a save still running, has in state.db is not gone
-            in_db = self._saved_keys()
+            in_db = self._saved_routes()
             gone -= {key for key in found if key in in_db or self._in_another_scope(key)}
         for key in gone:
             self._attempt(self._release, key)
@@ -407,11 +407,11 @@ class ConversationWriter:
             and (serves_all or self._store._profile_from_session_key(key) in (None, "default"))}
         self._found = set(self._written)
 
-    def _saved_keys(self) -> set[str]:
+    def _saved_routes(self) -> dict[str, str]:
         persistence = self._store._routing_persistence
         if persistence is None:
-            return self._found  # not known
-        return set(persistence.routing.load_routing_entries(routing_scope=self._store._routing_scope()))
+            return dict.fromkeys(self._found, "")  # not known
+        return persistence.routing.load_routing_entries(routing_scope=self._store._routing_scope())
 
     def _in_another_scope(self, key: str) -> bool:
         """Whether a gateway with another sessions directory has this route in the same state.db."""
@@ -432,7 +432,7 @@ class ConversationWriter:
         return self._preflight.skips(home, ((self._profile_of(k), k, r) for k, r in candidates))
 
     def _write_list(self, waiting: list[tuple[Transition, Transition]], routes: dict[str, Optional[Route]],
-                    skip: set[str], theirs: set[str]) -> None:
+                    skip: set[str], theirs: dict[str, str]) -> None:
         """Each of *waiting* is the item on the list, and how it reads now. *theirs*: see :meth:`_sync`."""
         for listed, item in waiting:
             with self._cv:
@@ -442,11 +442,11 @@ class ConversationWriter:
             if isinstance(item, Moved):
                 if item.new_key in skip:
                     continue  # it waits: no later pass can tell from the routes which rows are one conversation
-                self._attempt(self._fold, item, routes, stale and item.new_key in theirs)
+                self._attempt(self._fold, item, routes, theirs.get(item.new_key) if stale else None)
             elif isinstance(item, Renamed):
                 self._attempt(self._rename, item.rename, True)
             elif isinstance(item, Installed) and item.key not in skip and self._written.get(item.key) != item.route.row():
-                self._attempt(self._record, item.key, item.route, routes, stale and item.key in theirs)
+                self._attempt(self._record, item.key, item.route, routes, theirs.get(item.key) if stale else None)
             with self._cv, contextlib.suppress(ValueError):  # gone meanwhile, as above
                 self._waiting.remove(listed)
 
@@ -473,7 +473,7 @@ class ConversationWriter:
         conversation has it either."""
         conversations.release(key, profile=self._profile_of(key), session_id=self._written[key][0])
 
-    def _fold(self, move: Moved, routes: dict[str, Optional[Route]], stale: bool) -> None:
+    def _fold(self, move: Moved, routes: dict[str, Optional[Route]], saved: Optional[str]) -> None:
         new_key = move.new_key
         self._written.pop(new_key, None)
         profile = self._profile_of(new_key)
@@ -488,7 +488,7 @@ class ConversationWriter:
             conversations.rekey(survivor, new_key)
         for _, route in reversed(move.old):  # the newest last: that is the one the chat runs now
             if route is not None:
-                self._record(new_key, route, routes, stale)
+                self._record(new_key, route, routes, saved)
 
     def _rename(self, rename: conversations.Rename, own: bool = False,
                 first: Mapping[str, tuple[str, float]] = MappingProxyType({})) -> None:
@@ -516,21 +516,23 @@ class ConversationWriter:
                 self._attempt(self._rename, rename, False, first)
         self._renames_read = read
 
-    def _record(self, key: str, route: Route, routes: dict[str, Optional[Route]], stale: bool = False) -> None:
-        """A *stale* route is one that another gateway's rename has passed by: its session is one the chat has run."""
+    def _record(self, key: str, route: Route, routes: dict[str, Optional[Route]], saved: Optional[str] = None) -> None:
+        """*saved* is the route that another gateway's rename left under *key*: the chat runs that one's session, and
+        has run the one of *route*."""
         profile = self._profile_of(key)
-        if stale and conversations.also_ran(key, route.session_id, profile=profile):
-            if (live := routes.get(key)) and live.row() == route.row():
-                self._written[key] = route.row()
-            return
-        upsert = functools.partial(conversations.upsert, route.origin, profile=profile, session_key=key,
-                                   session_id=route.session_id, transport_profile=route.transport_profile)
-        try:
-            upsert()
-        except conversations.ConversationConflict as exc:
-            self._settle_conflict(key, exc, upsert, routes)
-        self._written[key] = route.row()
-        self._found.discard(key)
+        if saved is None or not conversations.also_ran(key, route.session_id, profile=profile):
+            session = route.session_id if saved is None else json.loads(saved)["session_id"]
+            upsert = functools.partial(conversations.upsert, route.origin, profile=profile, session_key=key,
+                                       session_id=session, transport_profile=route.transport_profile)
+            try:
+                upsert()
+            except conversations.ConversationConflict as exc:
+                self._settle_conflict(key, exc, upsert, routes)
+            if saved is not None:
+                conversations.also_ran(key, route.session_id, profile=profile)
+            self._found.discard(key)
+        if saved is None or (live := routes.get(key)) and live.row() == route.row():
+            self._written[key] = route.row()
 
     def _settle_conflict(self, key: str, exc: conversations.ConversationConflict, upsert: Callable[..., str],
                          routes: dict[str, Optional[Route]]) -> None:

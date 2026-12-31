@@ -226,6 +226,21 @@ def test_a_retry_that_no_mark_ties_to_a_record_leaves_a_later_profile_alone(home
     assert profile_identity.migrate_profile_identity("red", "blue")
 
 
+@pytest.mark.parametrize("stopped", ["before the record", "before the routes moved"])
+def test_a_retry_of_an_unfinished_rename_leaves_a_later_profile_alone(home, capsys, stopped):
+    _profile(home, "red").rename(home / "profiles" / "blue")
+    if stopped == "before the routes moved":
+        conversations.record_rename(conversations.new_rename("red", "blue"), home / "profiles" / "blue")
+    _profile(home, "red")
+    key, session, cid = _chat(home, "C2", "red")
+
+    assert not profile_identity.migrate_profile_identity("red", "blue")
+
+    assert "Nothing was moved" in capsys.readouterr().err
+    assert _restart(home) == {key: session}
+    assert conversations.get(cid).profile == "red"
+
+
 def test_a_copy_of_the_renamed_profile_does_not_inherit_its_rename(home):
     """red is cloned from blue, blue is deleted, and red takes the name again: that rename was not migrated yet."""
     _finished_rename(home)
@@ -422,6 +437,58 @@ def test_a_gateway_that_missed_the_rename_does_not_replace_the_current_session(h
 
     assert conversations.get(cid).current_session_id == current
     assert conversations.of_session(theirs) == cid
+
+
+def test_a_gateway_that_missed_the_rename_records_the_session_the_other_one_saved_and_never_wrote(home):
+    rec.switch(home, conversations="off")
+    one = _open(home, ALL)
+    key = one.get_or_create_session(_discord(profile="red")).session_key
+    rec.switch(home, conversations="shadow")
+    two = _open(home, ALL)
+    release = _paused(two)
+    _loaded(two)
+    _paused(one)  # and never released: its process ends
+    assert one.rekey_profile_routing("red", "blue") == 1
+    current = one.reset_session(_blue(key)).session_id
+    theirs = two.peek_session_id(key)
+    release.set()
+    two._conversations.went()
+    _settled(two)
+
+    cid = conversations.of_key(_blue(key), profile="blue")
+    assert conversations.get(cid).current_session_id == current
+    assert conversations.of_session(theirs) == cid
+    assert _rows("SELECT count(*) FROM conversations WHERE state = 'live'") == [(1,)]
+
+
+@pytest.mark.parametrize("known", [True, False], ids=["loaded before", "after a restart"])
+def test_a_missed_rename_is_the_last_one_of_that_name_and_not_an_older_one(home, known):
+    """red became blue, and a second red became green: a reset still saved under red is green's."""
+    one = _open(home, ALL)
+    key = one.get_or_create_session(_discord(profile="red")).session_key
+    first = _id(one, key, "red")
+    assert one.rekey_profile_routing("red", "blue") == 1
+    _settled(one)
+    again = _profile(home, "red")
+    assert one.get_or_create_session(_discord(profile="red")).session_key == key
+    second = _id(one, key, "red")
+    two = _settled(_loaded(_open(home, ALL)))
+    again.rename(home / "profiles" / "green")
+    assert one.rekey_profile_routing("red", "green") == 1
+    _settled(one)
+    release = _paused(two)
+    late = two.reset_session(key).session_id
+    if known:
+        release.set()
+        _settled(two)
+    else:
+        one.close_all_db_handles()
+        _settled(_loaded(_open(home, ALL)))
+
+    assert first != second
+    assert conversations.of_session(late) == second
+    assert _rows("SELECT conversation_id, profile FROM conversations WHERE state = 'live' ORDER BY profile") == [
+        (first, "blue"), (second, "green")]
 
 
 def test_a_new_profile_with_the_old_name_is_not_taken_for_the_renamed_one(home):

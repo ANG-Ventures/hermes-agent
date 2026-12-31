@@ -579,8 +579,8 @@ def last_rename(old: str, new: str) -> Optional[Rename]:
 def rename_to_repeat(old: str, new: str, home: Path) -> Optional[Rename]:
     """The recorded rename *old* -> *new* that a repeated migration repeats: one that moved the profile now at *home*.
     None when no record can be tied to it (an older rename of the same two names may have one), and with the switch
-    off. Raises ``OSError`` when a record that may be of these two names cannot be read, and when a finished one cannot
-    be tied while a profile has the name *old* again: a migration would take that one's routes."""
+    off. Raises ``OSError`` when a record that may be of these two names cannot be read, and when none that is finished
+    can be tied while a profile has the name *old* again: a migration would take that one's routes."""
     if _off():
         return None
     renames, damaged = _renames()
@@ -600,9 +600,9 @@ def rename_to_repeat(old: str, new: str, home: Path) -> Optional[Rename]:
         name = rename and rename.new
     if name != new:  # a later rename gave the profile its name, and was not recorded
         found = None
-    if found is None and home.with_name(old).is_dir() and any(r.moved and (r.old, r.new) == (old, new) for r in renames):
-        raise OSError(f"{renames_path()} has a finished rename of these names, {home / _HOME_RENAMES} does not say that "
-                      f"it was this one, and there is a profile {old} again, whose routes would move too")
+    if not (found and found.moved) and home.with_name(old).is_dir():
+        raise OSError(f"{renames_path()} and {home / _HOME_RENAMES} do not say that this rename was finished, and there "
+                      f"is a profile {old} again, whose routes would move too")
     return found
 
 
@@ -976,14 +976,15 @@ def renamed_keys(renames: Iterable[Rename], first: Mapping[str, tuple[str, float
     *first* has the first session the index had for each key, and since when. A later profile of the old name has the
     same keys: its routes are younger than the rename, and none began with a session of the renamed chat. Where the
     index (*routes*) has the chat under both keys, a session in common does not tell, and an existing profile of the
-    old name keeps its own. While no profile has the old name, a route there without a row is the renamed chat's: a
-    gateway that had not heard of the rename saved it, and ended before it wrote the row. *asked* keeps the store's
-    answers.
+    old name keeps its own. When none of the renames can be told so, and no profile has the old name, a route there
+    without a row is the chat of the last one: a gateway that had not heard of the rename saved it, and ended before it
+    wrote the row. *asked* keeps the store's answers.
     """
     from gateway.session import named_profile_key_prefix
     profiles = conversations_db_path().parent.parent / "profiles"
     steps = [(r.at, r.old, r.new, named_profile_key_prefix(r.old), named_profile_key_prefix(r.new)) for r in renames]
     found: dict[str, str] = {}
+    unwritten: dict[str, str] = {}
     for start, (at, former, _, lost, _) in enumerate(steps):
         for key, (session, since) in first.items():
             if not key.startswith(lost) or key in found:
@@ -999,6 +1000,8 @@ def renamed_keys(renames: Iterable[Rename], first: Mapping[str, tuple[str, float
                 continue
             if since >= at and (now, session) not in asked:
                 asked[now, session] = has_run(now, session, profile=owner)
-            if since < at or asked[now, session] or not (reused or of_key(key, profile=former)):
+            if since < at or asked[now, session]:
                 found[key] = now
-    return found
+            elif not (reused or of_key(key, profile=former)):
+                unwritten[key] = now
+    return {**unwritten, **found}
