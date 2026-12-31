@@ -441,7 +441,7 @@ def test_rollback_of_a_reopened_card_whose_text_was_archived(board, capsys, monk
     conn, _ = board
     tid = card(conn, "requires: docker\nthe original")
     full = text(conn, tid)
-    stub = f"the orig... 900 chars moved to {archive.ARCHIVE_NAME}"
+    stub = f"the orig\n[retention-stub: 900 chars moved to {archive.ARCHIVE_NAME} (ghij); more]"
     conn.execute("UPDATE tasks SET body=? WHERE id=?", (stub, tid))
 
     def whole_text(conn, task):

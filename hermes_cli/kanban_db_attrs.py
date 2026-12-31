@@ -363,10 +363,12 @@ def replace_body(conn, task_id, wanted):
 
 
 def archive_stub(body) -> bool:
-    """Whether ``body`` is the stub retention leaves; ``get_task`` returns one only when the original cannot be read."""
+    """Whether ``body`` is the stub retention leaves, not a text that quotes one; ``get_task`` returns one only when the
+    original cannot be read."""
     from hermes_cli.kanban_archive_read import ARCHIVE_NAME
 
-    return f" chars moved to {ARCHIVE_NAME}" in (body or "")
+    return re.search(rf"^\[retention-stub: \d+ chars moved to {re.escape(ARCHIVE_NAME)} \([a-z]+\); [^\n]*\]"
+                     r"(?:\nrefs: [^\n]*)?\Z", body or "", re.M) is not None
 
 
 def body_before(conn, task_id) -> Optional[str]:

@@ -177,9 +177,10 @@ def _differences(conn):
         wanted = batch[tid]
         if wanted.host:   # by the name the router resolves: a pin given by alias is the same pin
             wanted = replace(wanted, host=pool.effective_pin(None, hosts, aliases, requirements=wanted)[0] or wanted.host)
-        # The router reads the stored text, every other reader the whole one: neither may say anything else.
-        texts = {body or "", _whole(conn, tid, body)} - {None}
-        if (any(_answer(attrs.from_attrs(attrs.board_attrs(text))) != _answer(wanted) for text in texts)
+        # The router reads the stored text, every other reader the whole one: neither may say anything else, and nobody
+        # can tell for one that cannot be read.
+        texts = {body or "", _whole(conn, tid, body)}
+        if (None in texts or any(_answer(attrs.from_attrs(attrs.board_attrs(text))) != _answer(wanted) for text in texts)
                 or _only_rows_hold(wanted, hosts, aliases)):
             yield tid, body, wanted
 

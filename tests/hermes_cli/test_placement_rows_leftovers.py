@@ -67,7 +67,7 @@ def test_a_refreshed_reason_removed_by_hand_stays_removed(studio_card, changed):
 
 def archived(conn, tid, monkeypatch, readable):
     from hermes_cli import kanban_archive_read as archive
-    full, stub = text(conn, tid), f"the orig... 900 chars moved to {archive.ARCHIVE_NAME}"
+    full, stub = text(conn, tid), f"the orig\n[retention-stub: 900 chars moved to {archive.ARCHIVE_NAME} (ghij); more]"
     conn.execute("UPDATE tasks SET body=?, status='done' WHERE id=?", (stub, tid))
 
     def whole_text(conn, task):
@@ -104,15 +104,40 @@ def test_rollback_compares_the_whole_text(board, capsys, monkeypatch):
     assert "requires: docker" not in stored and stored.endswith("the original")
 
 
+def test_rollback_counts_a_text_it_cannot_read(board, capsys, monkeypatch):
+    """Prism 4a194ef5c9d1: the stub agrees with the rows, the original may not."""
+    conn, _ = board
+    tid = card(conn, "requires: docker\nthe original")
+    archived(conn, tid, monkeypatch, False)
+    conn.execute("UPDATE tasks SET status='ready' WHERE id=?", (tid,))
+    attrs.remove_attr(conn, tid, "requires")
+    assert to_body(capsys).endswith("different=1\n")
+    out = to_body(capsys, "--apply")
+    assert "archived text not readable" in out and out.endswith("different=1\n")
+
+
+def test_a_card_that_quotes_a_stub_is_no_stub(board, capsys):
+    """Prism d8f742812217."""
+    conn, modes = board
+    modes.update(attrs="off", placement="off")
+    tid = card(conn, "requires: docker\nIt says [retention-stub: 9 chars moved to kanban-archive.db (ghij); more]\nwhy?")
+    conn.execute("UPDATE tasks SET status='done' WHERE id=?", (tid,))
+    modes.update(attrs="shadow", placement="on")
+    assert kb.reopen_task(conn, tid, actor="operator", reason="premature completion") == (True, None)
+    assert need(conn, tid).hard == ("docker",)
+    assert to_body(capsys).endswith("different=0\n")
+
+
 # --- 5: a pin by alias ----------------------------------------------------------------------------
 
-def test_deleting_the_line_retires_a_pin_by_alias(board, monkeypatch):
+@pytest.mark.parametrize("said", ["ci-a", "runner-alias"])   # the second: Prism e2972be1b24f
+def test_deleting_the_line_retires_a_pin_by_alias(board, monkeypatch, said):
     """Prism b653d9006ea5."""
     conn, _ = board
     monkeypatch.setattr(pool, "pin_aliases", lambda *_, **kw: {"runner-alias": "ci-a"})
-    tid = card(conn, "host: ci-a\nwork")
+    tid = card(conn, f"host: {said}\nwork")
     attrs.set_attr(conn, tid, "host", "runner-alias", source="reroute")
-    kb.edit_task(conn, tid, body="host: ci-a\nother work")
+    kb.edit_task(conn, tid, body=f"host: {said}\nother work")
     assert "runner-alias" in [r.value for r in attrs.read_attrs(conn, tid, "host")]
     rows = attrs.read_attrs(conn, tid)
     assert attrs.from_attrs(attrs.after_edit(rows, text(conn, tid), "work")).host is None
@@ -162,6 +187,19 @@ def test_the_undo_a_reroute_names_works(board, cfg, capsys):
     kanban_parser.build_parser(parser.add_subparsers())
     assert kanban.kanban_command(parser.parse_args(undo.split())) == 0
     assert need(conn, tid).host is None
+
+
+@pytest.mark.parametrize("source,taken_out", [("reroute", True), ("flag", False)])
+def test_a_generated_reason_can_be_undone_on_a_bare_studio_pin(studio_card, source, taken_out):
+    """Prism df5f61c849fa: the undo gives back the pin as it stood; a reason somebody gave still holds its pin."""
+    conn, tid = studio_card
+    attrs.set_attr(conn, tid, "requires", "studio-state", source=source)
+    if taken_out:
+        kb.card_records("attr", ["rm", tid, "requires", "studio-state"])
+    else:
+        with pytest.raises(ValueError, match="Studio-served reason"):
+            kb.card_records("attr", ["rm", tid, "requires", "studio-state"])
+    assert need(conn, tid).host == "studio" and need(conn, tid).hard == (() if taken_out else ("studio-state",))
 
 
 def test_a_reroute_that_changed_no_row_names_no_undo(board, cfg, monkeypatch):
