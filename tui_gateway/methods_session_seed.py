@@ -9,6 +9,12 @@ import contextlib
 from .method_ctx import bind_module
 
 
+def _typed_title(title):
+    """A title a person typed, as the store may keep it (``redact_cards.mask_title``)."""
+    from agent.redact_cards import mask_title
+    return mask_title(title)
+
+
 def _persist_branch(db, new_key: str, parent_key: str, title: str, history: list, *, source, cwd, profile_name,
                     model: str, copy_fields=(), compensate: bool = False, title_source: str = "user",
                     user_id: str | None = None) -> None:
@@ -51,7 +57,7 @@ def _persist_branch(db, new_key: str, parent_key: str, title: str, history: list
             for row, outcome in zip(rows, copied.outcomes):  # the row state the write gave each copied row
                 row.update({k: v for k, v in outcome.as_row_annotation().items() if v is not None})
             if title_source == "user":
-                persistence.sessions.set_title(new_key, title)
+                persistence.sessions.set_title(new_key, _typed_title(title))
             else:
                 persistence.sessions.set_auto_title(new_key, title, source=TitleSource(title_source))
             sync_flushed_message_markers(durable, rows)

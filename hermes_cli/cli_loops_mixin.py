@@ -10,6 +10,7 @@ import threading
 import time
 
 from agent.i18n import t
+from agent.redact_cards import mask_title
 from hermes_cli.gateway_client import GatewayClientError
 from rich.markup import escape as _escape
 from session_rules.automation import DEFAULT_MAX_TURNS
@@ -251,7 +252,7 @@ class CLILoopsMixin:
         # "empty after cleanup" error (SC-05).
         try:
             from persistence.conversation.sessions import sanitize_title
-            new_title = sanitize_title(raw_title)
+            new_title = sanitize_title(mask_title(raw_title))
         except ValueError as e:
             _cprint(f"  {e}")
             return True

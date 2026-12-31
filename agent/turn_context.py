@@ -1814,11 +1814,10 @@ def build_turn_context(
     persist_user_message = relabel_route_note_content(persist_user_message)
     # t_90c8b36c: card numbers in inbound user text, only when security.mask_card_numbers_user_messages
     # is on (default off: it changes what the owner typed). After the raw capture, like the relabel.
-    from agent.redact_cards import mask_user_message_content
-    user_message = mask_user_message_content(user_message)
-    persist_user_message = mask_user_message_content(persist_user_message)
-    if isinstance(title_user_message, str):
-        title_user_message = mask_user_message_content(title_user_message)
+    from agent.redact_cards import mask_user_message_content, said_words
+    said = said_words(user_message, persist_user_message, title_user_message)   # each copy hides what any of them shows
+    user_message, persist_user_message, title_user_message = (
+        mask_user_message_content(copy, said) for copy in (user_message, persist_user_message, title_user_message))
 
     # Bound BEFORE the primary restore: its recovery / restore_refused ledger rows belong to THIS turn (C7 k73).
     effective_task_id, turn_id = _bind_turn_identity(

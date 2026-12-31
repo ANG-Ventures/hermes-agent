@@ -91,9 +91,9 @@ def resolve_latest_session(authority, actor, family, workspace=None):
 
 
 def validate_title(title):
-    from persistence.conversation.sessions import sanitize_title
+    from gateway.inbound_record import titled
     try:
-        cleaned = sanitize_title(title) if isinstance(title, str) else None
+        cleaned = titled(title) if isinstance(title, str) else None
     except ValueError:
         cleaned = None
     if cleaned is None:

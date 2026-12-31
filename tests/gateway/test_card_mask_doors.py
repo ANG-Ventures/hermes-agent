@@ -26,6 +26,13 @@ from tests.gateway.test_inbound_record_card_mask import HALVES
 from tests.gateway.test_session_authority_cancel_settlement import ACTOR, REF, _authority
 from tests.gateway.test_steer_inbound_record import _runner
 
+
+
+def _holds(payload, sent):
+    from gateway.session_hosted_attachments import committed_as
+    return committed_as(payload, sent) is not None
+
+
 HIDDEN = f"XXXXXXXXXXXX{LAST}"
 CARD = f"Card: {VISA}"
 
@@ -189,9 +196,9 @@ def test_a_masked_hosted_input_is_still_the_one_its_room_sent(tmp_path, monkeypa
                                    recipient_member_id="two").attachment["sha256"]]
         assert (VISA in kept["text"]) is not masking
         assert Path(kept["text"].split("file: ")[1].split("\n")[0]).read_bytes() == b"the bill"
-        assert hosted.is_committed(kept, hosted.committed_submission_payload(rpc, prompt, task.bound))
-        assert hosted.is_committed(kept, hosted.attested_submission_payload(prompt, task.bound, digests))
-        assert not hosted.is_committed(kept, hosted.attested_submission_payload(f"{prompt}, twice", task.bound, digests))
+        assert _holds(kept, lambda: hosted.committed_submission_payload(rpc, prompt, task.bound))
+        assert _holds(kept, lambda: hosted.attested_submission_payload(prompt, task.bound, digests))
+        assert not _holds(kept, lambda: hosted.attested_submission_payload(f"{prompt}, twice", task.bound, digests))
         hosted.verify_attested_documents(prompt, task.bound, digests)
 
 
@@ -288,6 +295,247 @@ def test_the_response_store_keeps_no_number_a_client_sent(tmp_path):
             assert (VISA in json.dumps(store.get("resp_1"))) is not masking
     finally:
         store.close()
+
+
+# -- one number, however it was typed: every door, every author (t_867b410c) ------------------------------------------
+
+_FOUR = [VISA[at:at + 4] for at in range(0, 16, 4)]
+#: How a number is typed that the mask of tool results and replies leaves alone.
+SHAPES = {
+    "against a letter": f"receipt{VISA}", "before a letter": f"{VISA}x", "groups on lines": "\n".join(_FOUR),
+    "halves on lines": f"{' '.join(_FOUR[:2])}\r\n{' '.join(_FOUR[2:])}", "a group cut": f"{VISA[:5]}\n{VISA[5:]}",
+    "a dash at the line's end": f"{'-'.join(_FOUR[:2])}-\n{'-'.join(_FOUR[2:])}", "blank lines": "\n\n".join(_FOUR),
+    "no-break spaces": "\u00a0".join(_FOUR), "dots": ".".join(_FOUR), "zero-width": "\u200b".join(_FOUR),
+    "grouped, against letters": f"no{' '.join(_FOUR)}x",
+}
+
+
+def _digits(value):
+    """The digits of every text in *value* (JSON), in the order they are read: a number split over two parts shows."""
+    if isinstance(value, str):
+        return "".join(ch for ch in value if ch.isdecimal())
+    return "".join(_digits(one) for one in (value.values() if isinstance(value, dict) else value or ()))
+
+
+_SHAPED = pytest.mark.parametrize("words", [
+    *SHAPES.values(), [{"type": "text", "text": f"pay {VISA[:9]}"}, {"type": "text", "text": f"{VISA[9:]} now"}],
+    [{"type": "text", "text": group} for group in _FOUR]], ids=[*SHAPES, "two parts", "four parts"])
+
+
+@_SHAPED
+def test_no_shape_of_a_number_gets_past_the_mask_of_a_persons_words(words):
+    from agent.redact_cards import mask_user_message_content
+    with _setting(True):
+        for kept in (mask_user_message_content(words), inbound_record.row_content(words)):
+            assert VISA not in _digits(kept) and _digits(kept).endswith(LAST)
+            assert mask_user_message_content(kept) == kept   # a second mask on the way changes nothing
+    with _setting(False):
+        assert mask_user_message_content(words) is words and inbound_record.row_content(words) is words
+
+
+@pytest.mark.parametrize("text", [
+    "\n".join(["1200"] * 5 + _FOUR + ["1200"] * 5), f"commit {'a' * 12}{VISA}{'b' * 12}", f"12{VISA}", ", ".join(_FOUR)],
+    ids=["a column of figures", "a hash", "a longer number", "a list"])
+def test_figures_that_are_no_card_number_stay(text):
+    with _setting(True):
+        assert inbound_record.row_content(text) == text
+
+
+@_SHAPED
+@pytest.mark.parametrize("role", ["user", "system", "developer", "assistant", "instructions", "message"])
+def test_an_api_admission_and_the_response_store_keep_no_shape_of_a_number(api, owner, tmp_path, role, words):
+    """Prism 7373df56a5b6, 4ea1a6cc2428."""
+    from gateway.platforms.api_server import _normalize_chat_content
+    from gateway.platforms.api_server_response_store import ResponseStore
+    from gateway.session_api_turn import admit_api_turn, api_settings
+    history = [{"role": role, "content": _normalize_chat_content(words)}] if role not in ("instructions", "message") else []
+    system = _normalize_chat_content(words) if role == "instructions" else None
+    message = _normalize_chat_content(words) if role == "message" else "Continue"
+    store = ResponseStore(db_path=str(tmp_path / "r.db"))
+    try:
+        with _setting(True):
+            _, ref, row = admit_api_turn(api, session_id="s", request_id="r", user_message=message,
+                                         conversation_history=history, ephemeral_system_prompt=system)
+            store.put("resp_1", {"response": {}, "conversation_history": history, "instructions": system})
+            for kept in ([row["payload"]["text"], row["payload"]["api_turn_v1"]["history"]],
+                         api_settings(owner, ref)["ephemeral_system_prompt"], store.get("resp_1")):
+                assert VISA not in _digits(kept)
+    finally:
+        store.close()
+
+
+def test_a_number_one_message_of_a_request_shows_is_hidden_in_all():
+    split = f"{_FOUR[0]} @bot {' '.join(_FOUR[1:])}"
+    calls = [{"id": "c", "function": {"name": "pay", "arguments": json.dumps({"card": VISA})}}]
+    with _setting(True):
+        text, history, system = inbound_record.client_request(
+            CARD, [{"role": "assistant", "content": None, "tool_calls": calls}, {"role": "tool", "content": split}], split)
+        assert VISA not in _digits([text, history, system])
+        assert json.loads(history[0]["tool_calls"][0]["function"]["arguments"]) == {"card": HIDDEN}
+        assert inbound_record.client_request("a", None, None) == ("a", None, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sidecar", [*SHAPES.values(), f"{_FOUR[0]} @bot {' '.join(_FOUR[1:])}"], ids=[*SHAPES, "a mention"])
+async def test_the_remote_server_gets_no_shape_of_a_number_out_of_a_sidecar(monkeypatch, sidecar):
+    """Prism bb695690e83a: the text sent earlier shows it otherwise than the stored one. The context's row is masked too."""
+    monkeypatch.setenv("GATEWAY_PROXY_URL", "http://host:8642")
+    session = proxy._FakeSession(proxy._FakeSSEResponse(sse_chunks=["data: [DONE]\n\n"]))
+    history = [{"role": "user", "content": CARD, "api_content": sidecar}, {"role": "assistant", "content": f"used {sidecar}"}]
+    with patch("gateway.run._load_gateway_config", return_value={}), proxy._patch_aiohttp(session), _setting(True):
+        await proxy._make_runner()._run_agent_via_proxy(
+            message="continue", context_prompt=f"topic: {sidecar}", history=history, source=proxy._make_source(), session_id="s")
+    assert [m["role"] for m in session.captured_json["messages"]] == ["system", "user", "assistant", "user"]
+    assert VISA not in _digits([m["content"] for m in session.captured_json["messages"]])
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_while_a_proxied_message_is_masked_keeps_the_notes_owed(monkeypatch):
+    """Prism 06e1dacca915."""
+    import asyncio
+    monkeypatch.setenv("GATEWAY_PROXY_URL", "http://host:8642")
+    runner, taken = proxy._make_runner(), []
+    monkeypatch.setattr(runner, "_consume_pending_turn_sidecar_notes", lambda key: taken.append(key) or ["note"])
+    monkeypatch.setattr(inbound_record, "off_loop_if_long", AsyncMock(side_effect=asyncio.CancelledError))
+    with patch("gateway.run._load_gateway_config", return_value={}), _setting(True), pytest.raises(asyncio.CancelledError):
+        await runner._run_agent_via_proxy(message=CARD, context_prompt="", history=[], source=proxy._make_source(),
+                                          session_id="s", session_key="k")
+    assert not taken
+
+
+@pytest.mark.parametrize("masking", [True, False])
+@pytest.mark.parametrize("prepared", [CARD, " ".join(_FOUR)], ids=["whole", "groups"])
+@pytest.mark.parametrize("raw", [f"Reference: x{VISA}", f"{_FOUR[0]} @bot {' '.join(_FOUR[1:])}"], ids=["glued", "mention"])
+def test_the_record_of_a_row_hides_a_number_only_the_prepared_turn_shows(masking, prepared, raw):
+    """Prism 85fed48a127a."""
+    runner = _runner()
+    runner._profile_scope_for_source = lambda _source: nullcontext()
+    event = MessageEvent(text=raw, message_id="a1", source=SessionSource(platform=Platform.TELEGRAM, chat_id="1", user_id="1"),
+                         metadata={inbound_record.KEY: {"platform": "telegram", "text": raw}})
+    turn = runner._PreparedTurn([], "", prepared, None, None, None, "s", "owner")
+    with _setting(masking):
+        row = runner._hmwa_user_transcript_entry(event, turn, 1.0, runner)
+    kept = row["display_metadata"][inbound_record.KEY]
+    assert (VISA in _digits([row["content"], kept.get("text")])) is not masking
+    assert bool(kept.get("redacted") and kept.get("edited")) is masking
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("masking", [True, False])
+@pytest.mark.parametrize("typed", [*SHAPES.values(), "      ".join(_FOUR)], ids=[*SHAPES, "wide gaps"])
+async def test_a_title_is_masked_as_it_is_stored(tmp_path, monkeypatch, masking, typed):
+    """Prism 38005118cdb2, 95671e4e3073: the store joins the lines of a title. ``/title``, ``/new``; the doors of clients."""
+    from gateway.session_local_title import validate_title
+    from agent.redact_cards import mask_title
+    from persistence.conversation.sessions import sanitize_title
+    runner = _runner()
+    scopes = []
+    runner._profile_scope_for_source = lambda source: scopes.append(source) or nullcontext()
+    stored = AsyncMock(return_value=True)
+    sessions = SimpleNamespace(set_title=stored, get_title=AsyncMock(return_value="t"))
+    monkeypatch.setattr(type(runner), "persistence", SimpleNamespace(aio=SimpleNamespace(sessions=sessions)))
+    chats = SimpleNamespace(get_or_create_session=AsyncMock(return_value=SimpleNamespace(session_id="s")))
+    monkeypatch.setattr(type(runner), "async_session_store", chats)
+    monkeypatch.setattr(runner, "_schedule_telegram_topic_title_rename", lambda *_a: None, raising=False)
+    source = SessionSource(platform=Platform.TELEGRAM, chat_id="1", user_id="1")
+    with _setting(masking):
+        await runner._reset_titled_header("h", "s", f"Invoice {typed}", source)
+        await runner._handle_title_command(MessageEvent(text=f"/title Invoice {typed}", source=source))
+        titles = [call.args[1] for call in stored.await_args_list]
+        titles += [validate_title(f"Invoice {typed}"), sanitize_title(mask_title(f"Invoice {typed}"))]
+    assert len(titles) == 4 and scopes.count(source) >= 2 * masking
+    for title in titles:
+        assert (VISA in _digits(title)) is not masking
+        assert masking or title == sanitize_title(f"Invoice {typed}")
+
+
+@_SHAPED
+def test_no_log_line_shows_a_number(words):
+    """The ``inbound message:`` line and the queue's: gateway.log kept the first 80 characters of every message."""
+    from gateway import queue_mgmt
+    text = inbound_record.said_words(words)
+    event = SimpleNamespace(text=text, media_urls=[])
+    with _setting(True):
+        assert not [line for line in (inbound_record.log_preview(text), queue_mgmt.preview(event)) if VISA in _digits(line)]
+        assert VISA[:9] not in _digits(inbound_record.log_preview("x" * 68 + text))   # nor the part before the cut
+    with _setting(False):
+        assert inbound_record.log_preview(text) == text[:80].replace("\n", " ") and inbound_record.log_preview(None) == ""
+
+
+# -- whose setting, which file, which admission -------------------------------------------------------------------------
+
+@pytest.mark.parametrize("default_masks", [True, False])
+def test_the_words_of_a_call_are_masked_when_the_default_profile_asked(tmp_path, monkeypatch, default_masks):
+    """Prism 6708ba263709: the gateway is another profile's."""
+    from gateway import owner_reach, shutdown_flush
+    root = tmp_path / ".hermes"
+    named = root / "profiles" / "work"
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+    monkeypatch.setenv("HERMES_HOME", str(named))
+    for home, masks in ((root, default_masks), (named, not default_masks)):
+        home.mkdir(parents=True, exist_ok=True)
+        (home / "config.yaml").write_text(f"security:\n  mask_card_numbers_user_messages: {str(masks).lower()}\n")
+    assert VISA not in owner_reach._call_words_masked(f"HE SAID: {CARD}", ["default"])
+    assert inbound_record.masking_on(shutdown_flush.owner_named("default")) is default_masks
+    # ``agent:main:`` is the key of whichever profile runs the gateway, so it says nothing of the default one.
+    assert shutdown_flush._owner_of("agent:main:telegram:dm:1", "text") is None
+
+
+def test_a_spooled_file_that_is_gone_is_not_replaced_by_another(tmp_path):
+    """Prism d793d37aa33d: both ways another file can have the masked name."""
+    from pathlib import Path
+    hide = inbound_record.row_content
+    other = f"{VISA[:4]}111111110366"[:12] + LAST
+    with _setting(True):
+        one = tmp_path / f"{VISA}.pdf"
+        one.write_bytes(b"one")
+        kept = inbound_record._renamed(str(one), hide)
+        assert Path(kept).read_bytes() == b"one" and VISA not in kept
+        assert inbound_record._renamed(str(one), hide) == kept   # the same file again is the same copy
+        one.unlink()
+        lost = inbound_record._renamed(str(one), hide)
+        assert VISA not in lost and not Path(inbound_record.spooled_file(lost)).exists()
+
+        folder = tmp_path / "full"
+        folder.mkdir()
+        first = folder / f"{VISA}.pdf"
+        first.write_bytes(b"first")
+        with patch.object(inbound_record.shutil, "copy2", side_effect=OSError("no space")):
+            failed = inbound_record._renamed(str(first), hide)
+        assert VISA not in failed and inbound_record.spooled_file(failed) == str(first)
+        first.unlink()
+        (folder / f"{other}.pdf").write_bytes(b"another")
+        assert inbound_record.spooled_file(failed) == failed and not Path(failed).exists()
+
+
+@pytest.mark.parametrize("then, now", [(True, False), (False, True), (True, True), (False, False)])
+@pytest.mark.parametrize("prompt, name, mime", [
+    (CARD, "note.txt", "text/plain"), ("read", f"{VISA}.txt", "text/plain"), ("see", f"receipt.{VISA}", "image/png")],
+    ids=["prompt", "document", "image"])
+def test_a_hosted_turn_is_claimed_whatever_the_setting_was(tmp_path, monkeypatch, then, now, prompt, name, mime):
+    """Prism 487bd51dc8e7, be1f70e240d5: also with an image whose ending holds the number."""
+    from gateway import session_hosted_attachments as hosted
+    from tests.gateway.test_session_hosted_transport import _SourceTask
+    data = b"\x89PNG\r\n\x1a\n" + b"\0" * 32 if mime == "image/png" else b"the bill"
+    task = _SourceTask(tmp_path, monkeypatch, data, name=name, mime=mime, prompt=prompt,
+                       kind="image" if mime == "image/png" else "file")
+    rpc = SimpleNamespace(authority=task.authority, room_id="room", member_id="two")
+    with task.db:
+        with _setting(then):
+            kept = inbound_record.submitted(hosted.committed_submission_payload(rpc, prompt, task.bound))
+            digests = [task.store.read(room_id="room", attachment_id=task.bound[0]["attachment_id"], event_id="event",
+                                       recipient_member_id="two").attachment["sha256"]]
+        assert (VISA in json.dumps(kept)) is not then
+        assert not then or not [path for path in tmp_path.rglob(f"*{VISA}*")]
+        with _setting(now):
+            for sent in (lambda: hosted.committed_submission_payload(rpc, prompt, task.bound),
+                         lambda: hosted.attested_submission_payload(prompt, task.bound, digests)):
+                masked = hosted.committed_as(kept, sent)
+                assert masked is not None
+                with inbound_record.masked_as(masked):
+                    hosted.verify_attested_documents(prompt, task.bound, digests)
+            assert hosted.committed_as(kept, lambda: hosted.attested_submission_payload("other", task.bound, digests)) is None
+            assert hosted.committed_as(kept, lambda: hosted.attested_submission_payload(prompt, task.bound, ["0" * 64])) is None
 
 
 # -- cost -----------------------------------------------------------------------------------------------------------
