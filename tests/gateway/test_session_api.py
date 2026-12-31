@@ -171,7 +171,7 @@ async def test_forked_session_stays_listable_and_parent_survives_failed_fork(ada
 
         seed_session(session_db, "solo", "api_server")
         sessions = api_server_store.adapter_persistence(adapter).sessions
-        with patch.object(sessions, "create", side_effect=RuntimeError("boom")):
+        with patch.object(sessions, "create_with_transcript", side_effect=RuntimeError("boom")):
             resp = await cli.post("/api/sessions/solo/fork", json={"id": "never"})
         assert resp.status >= 500
     assert session_row(session_db, "solo")["end_reason"] is None
@@ -299,6 +299,20 @@ async def test_fork_session_writes_branched_from_marker(adapter, session_db):
     if isinstance(cfg, str):
         cfg = json.loads(cfg)
     assert cfg["_branched_from"] == source_id
+
+
+@pytest.mark.asyncio
+async def test_a_fork_to_an_id_that_is_being_written_is_refused(adapter, session_db):
+    """Two forks to one id: the second finds no session yet, and must not end or change anything."""
+    seed_session(session_db, "first", "api_server")
+    seed_session(session_db, "second", "api_server")
+    raw_holder(session_db)._execute_write(lambda conn: conn.execute(
+        "INSERT INTO state_meta(key, value) VALUES('delete.rows.v1:child', '4000')"))
+    async with TestClient(TestServer(_create_session_app(adapter))) as cli:
+        resp = await cli.post("/api/sessions/first/fork", json={"id": "child"})
+        assert (resp.status, (await resp.json())["error"]["code"]) == (409, "session_exists")
+    assert session_row(session_db, "first")["end_reason"] is None
+
 
 @pytest.mark.asyncio
 async def test_run_agent_binds_api_session_context_for_tool_env(adapter, monkeypatch):

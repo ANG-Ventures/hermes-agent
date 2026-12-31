@@ -132,8 +132,8 @@ from gateway.parked_route_refusal import ParkedRouteRefused
 from gateway.platforms._shared import bearer_token, coerce_port as _coerce_port, get_scoped_secret as _get_scoped_secret, secrets_match
 from gateway.platforms.plugin import install_plugin_route_dispatcher
 from gateway.platforms.tcp_site import start_tcp_site
-from persistence import AuthorityRefusal, RetiredSessionError, SessionWriteGuarded
-from persistence.conversation.messages import ConversationRequest, NewMessage, ReplaceMode, TranscriptRead, TranscriptView
+from persistence import AuthorityRefusal, Conflict, RetiredSessionError, SessionWriteGuarded
+from persistence.conversation.messages import ConversationRequest, NewMessage, TranscriptRead, TranscriptView
 from persistence.conversation.sessions import CanonicalTitleLocked, NewSession, RuntimeLock, SessionExists, \
     SessionLineageKind, SessionOrder, SessionQuery, SessionWindow, TitleConflict
 
@@ -2781,17 +2781,17 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
 
         # CLI /branch semantics: create the child, then end the original as branched (child first, so
         # a failed create never leaves the source ended with no fork, #11030).
-        # ``_branched_from`` is the durable branch marker (same as CLI /branch): with the child created
-        # first, the timestamp fallback in _BRANCH_CHILD_SQL (child.started_at >= parent.ended_at) no
-        # longer holds, and an unmarked child would vanish from default session listings.
-        await sessions.create(NewSession(
-            session_id=fork_id, source="api_server", model=source.get("model"),
-            system_prompt=source.get("system_prompt"), parent_session_id=source_id,
-            lineage_kind=SessionLineageKind.BRANCH))
-        await sessions.end(source_id, "branched")
+        # ``_branched_from`` is the durable branch marker (same as CLI /branch): with the child created first, the timestamp
+        # fallback in _BRANCH_CHILD_SQL no longer holds, and an unmarked child would vanish from default session listings.
         rows = await store.aio.messages.read_transcript(source_id)
-        await store.aio.messages.replace_transcript(
-            fork_id, [NewMessage.from_live(row.as_wire_row()) for row in rows], ReplaceMode.DESTRUCTIVE)
+        try:
+            await sessions.create_with_transcript(NewSession(
+                session_id=fork_id, source="api_server", model=source.get("model"),
+                system_prompt=source.get("system_prompt"), parent_session_id=source_id,
+                lineage_kind=SessionLineageKind.BRANCH), [NewMessage.from_live(row.as_wire_row()) for row in rows])
+        except Conflict:  # a second fork to this id got in first, or is still being written
+            return _error_response(f"Session already exists: {fork_id}", 409, code="session_exists")
+        await sessions.end(source_id, "branched")
         title = body.get("title")
         if title is None:
             base = source.get("title") or "fork"
