@@ -145,7 +145,8 @@ def _gateway_job_reason(arguments: list[str]) -> Optional[str]:
             unsafe, refusal, hit = scan_gateway_lifecycle_detail(text, read_remote_script_is_local=True)
             if unsafe and hit:
                 # One argument is read at a time: the secret's mark can be in another one, or elsewhere in the plist.
-                hit = quotable_hit(hit, f"{payload}\n{' '.join(tokens)}")
+                # The quoted form keeps a password of several words in one piece.
+                hit = quotable_hit(hit, f"{payload}\n{' '.join(tokens)}\n{shlex.join(tokens)}")
                 return f"the program of `{plist}` holds a gateway lifecycle command, {hit}"
             if unsafe and refusal:
                 return f"the program of `{plist}` could not be scanned: {refusal}"

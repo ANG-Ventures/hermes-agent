@@ -216,8 +216,8 @@ NOT_QUOTED = "a lifecycle command, not quoted because its text may hold a secret
 @pytest.fixture
 def ways_to_run(job, tmp_path):
     """The three ways a refused line reaches the guard from a file."""
-    def commands(line):
-        script = tmp_path / "sync.sh"
+    def commands(line, name="sync.sh"):
+        script = tmp_path / name
         script.write_text(f"#!/bin/sh\n{line}\n")
         return (
             f"bash {script}",
@@ -248,6 +248,8 @@ def test_a_script_that_holds_a_secret_anywhere_is_not_quoted(refusal, ways_to_ru
 @pytest.mark.parametrize("program", [
     ("/usr/bin/env", "host=db", "sh", "-c", CALL),
     ("/bin/sh", "-c", CALL, "host=db"),
+    # A password of several words: joined with plain spaces, its first word reads like a help text.
+    ("launchctl", "submit", "-l", "com.example.sync", "--", "/bin/sync", "--password", "orbit {} cedar"),
 ])
 def test_a_plist_whose_other_argument_marks_the_secret_is_not_quoted(refusal, job, monkeypatch, program):
     monkeypatch.setattr("agent.redact._redact_enabled", lambda: True)
@@ -265,17 +267,11 @@ def test_a_script_without_a_secret_is_quoted_in_full(refusal, ways_to_run, monke
 
 
 @pytest.mark.parametrize("name", [".bashrc", ".env", "sync.sh"])
-def test_a_password_assignment_is_not_quoted_whatever_the_file_is_called(refusal, job, tmp_path, monkeypatch, name):
+def test_a_password_assignment_is_not_quoted_whatever_the_file_is_called(refusal, ways_to_run, monkeypatch, name):
     """`cat .bashrc` masks an assignment that `cat sync.sh` prints: the refusal follows the stricter one."""
     monkeypatch.setattr("agent.redact._redact_enabled", lambda: True)
-    script = tmp_path / name
     line = f"launchctl submit -l com.example.sync -- /usr/bin/env DB_PASSWORD={UPPERCASE_PASSWORD} /bin/sync"
-    script.write_text(f"{line}\n")
-    for command in (
-        f"bash {script}",
-        f"launchctl bootstrap gui/501 {job('inline', program=('/bin/sh', '-c', line))}",
-        f"launchctl bootstrap gui/501 {job('by-script', program=('/bin/sh', str(script)))}",
-    ):
+    for command in ways_to_run(line, name):
         error = refusal(command)
         assert UPPERCASE_PASSWORD not in error and NOT_QUOTED in error, command
 
