@@ -227,6 +227,11 @@ class MessageEvent:
     # An internal item that absorbed a person's message (goal_chain.note_absorbed_person_input):
     # a person item for pick, hold and release (queue_mgmt.is_person_item). Carried like _leftover_steer.
     _absorbed_person_input: bool = field(default=False, init=False, repr=False, compare=False)
+    # A process that died had this message in work (``gateway.drain_notice``): the model is told so. Carried too.
+    _maybe_answered: bool = field(default=False, init=False, repr=False, compare=False)
+    # The restart follow-up files whose messages this event holds: its own, and those of messages merged into it.
+    # Not annotated, so not a field: the paths mean nothing to the next process and are never stored.
+    _followup_files = ()
     # Set when ``admit_internal_event`` hands its producer a receipt before any drain began. The
     # producer will not retry, so a restart drain runs this event instead of refusing it at the
     # drain gate or discarding it as a queued follow-up (#138123).

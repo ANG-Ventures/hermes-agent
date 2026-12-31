@@ -80,7 +80,7 @@ import json, os, sys, time
 ws, until = sys.argv[1], float(sys.argv[2])
 keep = ws + "%s"
 tmp = keep + "." + os.urandom(6).hex()
-with open(tmp, "x") as fh:  # exclusive: never writes through a link somebody left there
+with open(tmp, "x", encoding="utf-8") as fh:  # exclusive: never writes through a link somebody left there
     json.dump({"delete_after": until}, fh)
 os.replace(tmp, keep)
 files = size = 0

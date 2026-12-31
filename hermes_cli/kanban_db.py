@@ -4403,20 +4403,23 @@ def session_owner_profile(session_id: Optional[str]) -> Optional[str]:
         if not path.is_file():
             continue
         try:
-            conn = sqlite3.connect(
-                f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=1.0
-            )
-            try:
-                hit = conn.execute(
-                    "SELECT 1 FROM sessions WHERE id = ? LIMIT 1", (sid,)
-                ).fetchone()
-            finally:
-                conn.close()
+            hit = peek_session(path, sid, "1")
         except Exception:
             continue
         if hit is not None:
             return name
     return None
+
+
+def peek_session(path: Path, session_id: str, columns: str) -> Optional[tuple]:
+    """*columns* of one session of the ``state.db`` at *path*, None when it has no such session; raises when it cannot
+    be read. For a question to every profile: with 31 of them this takes 25 ms, and persistence readers, which probe
+    the search tables first, 60 ms and their import."""
+    conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=1.0)
+    try:
+        return conn.execute(f"SELECT {columns} FROM sessions WHERE id = ? LIMIT 1", (session_id,)).fetchone()
+    finally:
+        conn.close()
 
 
 def _actor_profiles(actor: MutationActor) -> frozenset[str]:
@@ -9606,16 +9609,18 @@ def delegated_child_write(conn: sqlite3.Connection):
 
     The capability token is reset on EVERY exit, including a PRAGMA that raises on a
     closed connection (Prism 87255cd0399f): it is set inside the outer try and reset
-    in the outermost finally, after the fence is restored.
+    in the outermost finally, after the fence is restored. A connection that had no fence (a spawned descendant on a
+    board outside its fenced root, or an outer lift) gets none: its later writes would fail as "readonly database".
     """
     lift = None
     try:
         lift = _DELEGATED_CHILD_COMMENT_GRANT.set(True)
+        fence = conn.execute("PRAGMA query_only").fetchone()[0]
         conn.execute("PRAGMA query_only=OFF")
         try:
             yield
         finally:
-            conn.execute("PRAGMA query_only=ON")
+            conn.execute(f"PRAGMA query_only={fence}")
     finally:
         if lift is not None:
             _DELEGATED_CHILD_COMMENT_GRANT.reset(lift)
@@ -12062,7 +12067,7 @@ def release_stale_claims(
             _record_task_failure(
                 conn, row["id"], error,
                 outcome="reclaimed", failure_limit=failure_limit,
-                release_claim=False, end_run=False,
+                release_claim=False, end_run=False, closed_run_id=run_id,
                 event_payload_extra={"worker_pid": _opt_int(row["worker_pid"]), "retry_status": retry_status},
             )
         # Post-commit observer; every non-reclaim branch ``continue``d above.

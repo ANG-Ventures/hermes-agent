@@ -576,7 +576,7 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
         # The user's /stop or /new ends the wait this way (the run is no longer current): the message they
         # stopped is not kept for a later turn. A gateway that stops keeps it: its restart sends it.
         if own is not None and not still_current() and not getattr(runner, "_draining", False):
-            release(home, session_id, {own["owner"]})
+            await asyncio.shield(refused_own())     # a second stop does not end it
         raise
     reply = result["final_response"]
     if reply:

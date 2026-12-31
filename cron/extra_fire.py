@@ -10,6 +10,8 @@ reads that stamp, so a crash between claim and completion leaves ``next_run_at``
 from datetime import datetime, timedelta
 from typing import Any, Optional
 
+from cron import skew_cuts
+
 RESTORE_KEY = "manual_run_restore_at"  # trigger_job's overwritten next_run_at
 _CLAIM_KEY = "extra_slot"
 
@@ -20,6 +22,13 @@ def queued(job: dict[str, Any]) -> bool:
     pre-run advance leaves such a job alone (the claim restores the slot and owns the advance)."""
     marker = job.get("manual_run_at")
     return marker is not None and marker == job.get("next_run_at") and RESTORE_KEY in job
+
+
+def refire(job: dict[str, Any]) -> bool:
+    """A restart re-fire the due scan queued with ``records.cron_occurrences`` on: a run-now with no slot under it
+    (``cron.jobs._apply_restart_requeue``). A run cut by a deploy leaves its cut on the job, not a count."""
+    return queued(job) and job[RESTORE_KEY] is None and (
+        bool(job.get("restart_requeue_count")) or skew_cuts.open_cut(job) is not None)
 
 
 def restore_target(job: dict[str, Any]) -> Optional[str]:
@@ -92,7 +101,8 @@ def claim_slot(job: dict[str, Any], now: datetime, manual_fire: bool, *, save_ma
     elif job.get("schedule", {}).get("kind") in {"cron", "interval"}:
         nxt = compute_next_run(job["schedule"], now.isoformat(), timezone=job.get("timezone"))
         if nxt:
-            _record_interval_fire(job, now)
+            if not (refire(job) and job.get("interval_fire_tick")):  # the tick that dispatched it left its stamp
+                _record_interval_fire(job, now)
             job["next_run_at"] = nxt
             _stamp_next_run_expr(job)
     return undo
