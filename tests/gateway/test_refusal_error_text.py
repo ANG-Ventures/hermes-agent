@@ -75,6 +75,7 @@ async def test_turn_failure_notice():
 
     class _Adapter:
         name = "fake"
+        gateway_runner = None  # BasePlatformAdapter's default
 
         def _media_delivery_scope(self, _source):
             return contextlib.nullcontext()

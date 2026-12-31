@@ -106,3 +106,23 @@ def test_mutant_classification_off_takes_crashed_path(kanban_home, monkeypatch):
         crashed = _die_with_exit_1(conn, tid, "Codex credential is in cooldown.", monkeypatch)
         assert crashed == [tid]
         assert "crashed" in _kinds(conn, tid)
+
+
+@pytest.mark.parametrize("slug", ["rate-limit", "http404"])
+def test_a_board_pin_refusal_is_a_crash_whatever_its_board_is_called(kanban_home, monkeypatch, slug):
+    from hermes_cli.kanban_board_ref import resolve, start_refusal
+
+    (kanban_home / "config.yaml").write_text("records: {board_refs: 'on'}\n")
+    kb.create_board(slug)
+    with monkeypatch.context() as worker:
+        worker.delenv("HERMES_KANBAN_SANDBOX")  # kanban-sandbox: off — the pin under test, a board in tmp_path
+        worker.setenv("HERMES_KANBAN_DB", str(resolve(slug).db_path))
+        worker.setenv("HERMES_KANBAN_BOARD_ID", "brd_claimed")
+        refusal = start_refusal()
+    assert "expected board brd_claimed" in refusal and f"holds {resolve(slug).board_id}" in refusal
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="x", assignee="worker", max_retries=1)
+        assert _die_with_exit_1(conn, tid, f"{refusal}\n\n[kanban-worker-exit] rc=1", monkeypatch) == [tid]
+        assert "rate_limited" not in _kinds(conn, tid)
+        run = conn.execute("SELECT outcome, error FROM task_runs WHERE task_id = ?", (tid,)).fetchone()
+        assert run["outcome"] == "crashed" and "expected board brd_claimed" in run["error"]

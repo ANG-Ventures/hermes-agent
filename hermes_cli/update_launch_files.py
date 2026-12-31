@@ -76,13 +76,23 @@ def _unit_state(path: Path) -> str:
     return props.get("ActiveState", "") if props.get("LoadState") == "loaded" else ""
 
 
+def _job_state(path: Path) -> str:
+    """``active`` while launchd runs a process for the job, else ``inactive``; ``""`` where launchd cannot manage
+    the gateway, which then runs detached."""
+    from hermes_cli import gateway
+
+    if gateway._launchctl_supervised_pid(path.stem) is not None:
+        return "active"
+    return "" if gateway._launchd_unsupported_marker_exists() else "inactive"
+
+
 def _service_outcome(path: Path, restart, down_profiles) -> str | None:
     """``_RUNS``, ``_DOWN``, or None when the update left this service alone.
 
     The user and the system manager can each have a unit of one name, so a unit is judged by what the restart phase
-    did in its own scope, then by what systemd says of it now: it can start and then exit, and a gateway that died
-    at startup has no row in the fleet check. A ``down`` row names only the profile: it decides, except when the
-    restart phase handled a unit of this name in both scopes and systemd says how this one is."""
+    did in its own scope, then by what systemd (launchd for a job) says of it now: it can start and then exit, and a
+    gateway that died at startup has no row in the fleet check. A ``down`` row names only the profile: it decides,
+    except when the restart phase handled a unit of this name in both scopes and systemd says how this one is."""
     restarted = {name.removesuffix(".service") for name in restart.restarted_services}
     failed = {name.removesuffix(".service") for name in restart.failed_or_stale_units}
     down, twins = _profiles.get(path) in down_profiles, False
@@ -98,6 +108,8 @@ def _service_outcome(path: Path, restart, down_profiles) -> str | None:
             down = down and ran
         state = _unit_state(path) if ran else ""
         down = down and not (twins and state)
+    elif ran and path.suffix == ".plist":
+        state = _job_state(path)
     if ran and not broke and not down and state in ("", "active", "reloading"):
         return _RUNS
     return _DOWN if ran or broke or down or restart.phase_errors else None

@@ -486,7 +486,8 @@ Single-agent gateways never emit the key — frames stay byte-identical.
 **`send_media` (Phase 2 media egress).** Media crosses the wire BY REFERENCE:
 `source_url` is either (a) a **connector re-host** the gateway previously
 uploaded via `POST {connector}/relay/media` (raw bytes body, `Content-Type` +
-optional `X-Media-Filename` headers, per-gateway HMAC bearer — the same token
+optional `X-Media-Filename` headers (a name latin-1 can carry is sent as latin-1
+bytes, any other as UTF-8), per-gateway HMAC bearer — the same token
 scheme as the WS upgrade; response `{id, size}` → reference
 `{connector}/relay/media/{id}`), or (b) a **public http(s) URL** (e.g. a
 fal.media generation) the connector downloads directly. `media_kind` is one of

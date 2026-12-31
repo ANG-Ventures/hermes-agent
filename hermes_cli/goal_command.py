@@ -9,7 +9,7 @@ from dataclasses import dataclass, replace
 import hashlib
 import logging
 import re
-from typing import Callable
+from typing import Callable, NamedTuple
 
 from hermes_cli import goals
 
@@ -31,21 +31,30 @@ def resume_token(state, prompt: str) -> str:
     return f"{state.created_at}:{state.resumed_at}:{len(prompt)}:{digest}"
 
 
-def refresh_resume(mgr, text: str, token: str, *, media: bool = False) -> str | None:
-    """None cancels only a verified generated prompt with no remaining user content."""
+class Resumed(NamedTuple):
+    """``writer``: ``(origin,)`` of a *text* the host wrote, None when it is what the client sent (all or a part of it)."""
+
+    text: str | None
+    writer: tuple[str | None] | None = None
+
+
+def refresh_resume(mgr, text: str, token: str, *, media: bool = False) -> Resumed:
+    """A None text cancels only a verified generated prompt with no remaining user content."""
     match = re.fullmatch(r"(\d+(?:\.\d+)?):(\d+(?:\.\d+)?):([1-9][0-9]{0,8}):([a-f0-9]{64})", token)
     if not match:
-        return text
+        return Resumed(text)
     size = int(match[3])
     prefix, generated = text[:-size], text[-size:]
     if len(generated) != size or hashlib.sha256(generated.encode()).hexdigest() != match[4]:
-        return text
+        return Resumed(text)
     # Desktop prepends context references. Any other prefix is an edit, not a generated send.
     if prefix and not re.fullmatch(r"(?:@\w+:[^\n]+\n)+\n", prefix):
-        return text
+        return Resumed(text)
     if mgr.state and resume_token(mgr.state, generated) == token and (prompt := mgr.next_continuation_prompt()):
-        return prefix + prompt
-    return prefix.removesuffix("\n\n") or ("What's in this attachment?" if media else None)
+        return Resumed(prefix + prompt, ("continuation",))
+    if refs := prefix.removesuffix("\n\n"):
+        return Resumed(refs)
+    return Resumed("What's in this attachment?", (None,)) if media else Resumed(None)
 
 
 def _english(key, default, **values):

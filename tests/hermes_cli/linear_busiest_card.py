@@ -1,6 +1,7 @@
 """Helpers of the compact comment index tests, and the busiest-card enrollment each of three test files runs once.
 
-Not a test file: CI's test selection (scripts/ci/test_impact.py) follows imports of a helper, not of a test file.
+Not a test file: it holds no tests. CI's test selection (scripts/ci/test_impact.py) follows the imports at the top of
+helpers and of test files alike.
 """
 from __future__ import annotations
 

@@ -17,6 +17,7 @@ from collections.abc import Collection
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from hermes_cli import update_launchd_guard
 from hermes_cli.update_cmd_common import _best_effort
 from hermes_cli.update_host_obligation import PROFILE_MARKER_NAME
 from hermes_cli.update_inventory import _gateway_service_matches_profile
@@ -843,6 +844,15 @@ def _warn_incomplete_gateway_fleet_restart(failed_units: list, left_running: Col
         print("    launchctl kickstart -k gui/$UID/<label>   # macOS (or user/$UID)")
 
 
+def _guard_launchd_reload(label: str) -> None:
+    """The restart below reloads a stale definition with a bootout: a kill in between must not leave the job unloaded."""
+    from hermes_cli.gateway import _locate_launchd_gateway_service, get_launchd_plist_path
+    from hermes_cli.gateway_launchd import _launchd_reload_needed
+    with _best_effort("The gateway is restarted without a guard job: %s"):  # e.g. an unreadable plist
+        if _launchd_reload_needed() and (domain := _locate_launchd_gateway_service(label)[0]) not in (None, "system"):
+            update_launchd_guard.arm(label, domain, get_launchd_plist_path())
+
+
 def _restart_launchd_gateway_after_update(
     *, supervision_verify: bool = True, self_restart_pending: set | None = None,
 ) -> tuple[list, list]:
@@ -883,8 +893,10 @@ def _restart_launchd_gateway_after_update(
         # actually changed distinguishes a restart from a no-op (the sibling loop's contract). Read-only
         # and verification-only — the restart itself is never gated on `launchctl list` (#74973).
         old_pid = _launchctl_supervised_pid(current_label) if supervision_verify else None
+        _guard_launchd_reload(current_label)
         try:
             if (pending_pid := launchd_restart()) is not None:
+                update_launchd_guard.disarm(current_label)
                 if self_restart_pending is not None:
                     self_restart_pending.add(pending_pid)  # the fleet matrix: restart pending, not stale
                 return [], []
@@ -913,6 +925,7 @@ def _restart_launchd_gateway_after_update(
         return [], [current_label]
 
     if not supervision_verify:
+        update_launchd_guard.disarm(current_label)
         return [current_label], []
     if old_pid is not None and _is_pid_ancestor_of_current_process(old_pid):
         # launchd_restart() handed the restart to the gateway this updater runs INSIDE (cron job in
@@ -920,6 +933,7 @@ def _restart_launchd_gateway_after_update(
         # pid can appear while we wait. Record it as pending for the fleet matrix (#119597).
         if self_restart_pending is not None:
             self_restart_pending.add(old_pid)
+        update_launchd_guard.disarm(current_label)
         return [current_label], []
 
     # launchd_restart() returning only means "restart REQUESTED" (async). A helper dying
@@ -929,6 +943,7 @@ def _restart_launchd_gateway_after_update(
     # launchd_restart() returning is only "restart REQUESTED" — the self-restart branch hands work to the
     # running gateway, a plist reload to a detached helper; both asynchronous. See #88848.
     if wait_for_launchd_gateway_supervision(label=current_label, old_pid=old_pid):
+        update_launchd_guard.disarm(current_label)
         return [current_label], []
     print(
         f"  ✗ {current_label} restarted but launchd is not supervising a new process for it.\n"

@@ -9,8 +9,9 @@ import json
 import logging
 import os
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import Any, Collection, Iterator, Mapping, Optional, Sequence
 
@@ -42,6 +43,9 @@ CONTEXT_FORGET_BUDGET_S = 2.0
 #: clean too. The job that moves old messages to ``lcm-archive.db`` reads up to 2,000, then writes them there 0.5 s later,
 #: or after the 30 s it waits for a lock: a chat deleted in between is written back after the delete looked.
 CONTEXT_FORGET_CONFIRM_S = 120.0
+
+#: Delegation snapshots removed in one write of ``state.db``, which other chats wait for.
+_SNAPSHOTS_A_WRITE = 50
 
 #: ``state_meta`` key: for each token of ``context_forget_due``, when the engine first held nothing of the chat, or why it still does.
 CONTEXT_FORGET_PROGRESS = "context.forget.progress.v1"
@@ -101,7 +105,9 @@ def _forget_in_context_engine(store, ids: Sequence[str] = (), *, budget_s: float
         if store is not None:
             due = store.maintenance.context_forget_due()
 
-        def still_deleted(session_ids: Collection[str]) -> set[str]:
+        def still_deleted(session_ids: Collection[str], home: Optional[str] = None) -> set[str]:
+            if home is not None:
+                return set(session_ids) - _chats_of(home, session_ids)
             return {sid for sid in session_ids if store is None or store.sessions.list_row(SessionId(sid)) is None}
 
         if owed := sorted({*ids, *due}):
@@ -120,6 +126,19 @@ def _forget_in_context_engine(store, ids: Sequence[str] = (), *, budget_s: float
     except Exception as exc:  # health: allow BLE001 -- cleanup after a committed delete never fails it
         logger.log(logging.WARNING if ids else logging.INFO,
                    "the context engine still holds the text of %d deleted session(s): %s", len({*ids, *due}), exc)
+
+
+def _chats_of(home: str, session_ids: Collection[str]) -> set[str]:
+    """Which of *session_ids* another home has a chat of. None when it is not there any more, or never had a chat."""
+    from persistence_assembly import open_persistence_reader, profile_scope, store_location
+    path = store_location(profile_scope(home=Path(home)))
+    if not session_ids or path is None or not path.exists():
+        return set()
+    try:
+        with open_persistence_reader(Path(home), patience_s=1.0, record_init_error=False) as other:
+            return {sid for sid in session_ids if other.sessions.list_row(SessionId(sid)) is not None}
+    except Exception as exc:
+        raise RuntimeError(f"the chats of {home}, which uses the same file, could not be read ({exc})") from exc
 
 
 def _progress(store) -> dict[str, float | str]:
@@ -237,15 +256,17 @@ def spawn_tree_folder(session_id: str) -> str:
     return "".join(c if c.isalnum() or c in "-_" else "_" for c in session_id) or "unknown"
 
 
-def _remove_spawn_trees(store_home: str | Path, session_ids: Sequence[str]) -> None:
+def _remove_spawn_trees(store, store_home: str | Path, session_ids: Sequence[SessionId]) -> None:
     """The snapshots hold what the chat's subagents were asked and answered. Two ids can share a folder (``a.b`` and
     ``a_b``), so each snapshot says itself whose it is, and only the deleted chat's own go: one that cannot be read
     stays, and so does the folder while anything is in it. A symlink on the way may lead to another profile's snapshots,
-    of a chat with the same id: nothing behind one is touched."""
+    of a chat with the same id: nothing behind one is touched. Reading them can take seconds, so that is done before the
+    write that keeps the id free while files go."""
     for session_id in session_ids:
         folder = Path(store_home) / "spawn-trees" / spawn_tree_folder(session_id)
         if not folder.is_dir():
             continue
+        theirs: list[Path] = []
         try:
             if folder.resolve() != Path(store_home).resolve() / "spawn-trees" / folder.name:
                 logger.warning("the delegation snapshots of the deleted session %s stay: %s is behind a symbolic link",
@@ -254,15 +275,26 @@ def _remove_spawn_trees(store_home: str | Path, session_ids: Sequence[str]) -> N
             for snapshot in folder.glob("*.json"):
                 try:
                     if json.loads(snapshot.read_text(encoding="utf-8"))["session_id"] == session_id:
-                        snapshot.unlink(missing_ok=True)
+                        theirs.append(snapshot)
                 except (OSError, ValueError, KeyError, TypeError) as exc:
-                    logger.warning("%s stays: it could not be read or removed, and may be of the deleted session %s: %s",
+                    logger.warning("%s stays: it could not be read, and may be of the deleted session %s: %s",
                                    snapshot, session_id, exc)
-            (folder / "_index.jsonl").unlink(missing_ok=True)  # it quotes the goals; the list reads what it no longer names
-            if not any(folder.iterdir()):
-                folder.rmdir()
         except OSError as exc:
             logger.warning("the delegation snapshots of the deleted session %s were not all removed: %s", session_id, exc)
+            continue
+        theirs.append(folder / "_index.jsonl")  # it quotes the goals; the list reads what it no longer names
+        for at in range(0, len(theirs), _SNAPSHOTS_A_WRITE):
+            store.maintenance.while_gone([session_id], partial(_unlink_snapshots, folder, theirs[at:at + _SNAPSHOTS_A_WRITE]))
+
+
+def _unlink_snapshots(folder: Path, files: Sequence[Path], gone: Sequence[SessionId]) -> None:
+    for file in files:
+        try:
+            file.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning("%s of the deleted session %s could not be removed: %s", file, gone[0], exc)
+    with suppress(OSError):  # not empty: another chat's are in it too, or the next write takes the rest
+        folder.rmdir()
 
 
 def remove_session_files(sessions_dir: Optional[Path], session_ids: Sequence[str]) -> None:
@@ -303,13 +335,18 @@ def _tell(store, store_home, ids: Sequence[str], *, reason: str, primary: Option
           sessions_dir: Optional[Path] = None, settles: Optional[Sequence[str]] = None) -> bool:
     """All that is outside the store and still holds a deleted chat, before the chat's rows go, which can take minutes:
     the plugin hook and the context engine, the transcript files under *sessions_dir*, the chat's own SQLite file and
-    its delegation snapshots. Then the store is told that it is done -> ``emit_session_deleted``."""
+    its delegation snapshots. The id may be in use again by now, so files go only while the store keeps it free. Then the store is told that it is done -> ``emit_session_deleted``."""
     forgotten = emit_session_deleted(store_home, ids, reason=reason, primary=primary, sessions_dir=sessions_dir, store=store)
+
     if ids:
-        remove_session_files(sessions_dir, ids)
         remove_session_stores(store, ids)
-        if reason == "delete":
-            _remove_spawn_trees(store_home, ids)
+        try:
+            store.maintenance.while_gone(ids, lambda gone: remove_session_files(sessions_dir, gone))
+            if reason == "delete":
+                _remove_spawn_trees(store, store_home, [SessionId(sid) for sid in ids])
+        except Exception as exc:  # health: allow BLE001 -- the delete has committed, and its note stays for the next tick
+            logger.warning("the files of %d deleted session(s) were not all removed: %s", len(ids), exc)
+            return forgotten
     if (settles := ids if settles is None else settles):
         try:
             store.maintenance.settle_deletes(settles)

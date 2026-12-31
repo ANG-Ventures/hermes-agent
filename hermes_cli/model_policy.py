@@ -718,7 +718,8 @@ def pinned_job_route_error(
 ) -> Optional[str]:
     """Why a scheduled job may not be stored on its routes (its own and its ``fallback`` chain).
 
-    Only a route this write adds is judged, so a stored job keeps the one it has. A
+    Only a route this write adds is judged, so a stored job keeps the one it has. But a new
+    ``reason`` replaces the stored one, so it must fit the owner's seat on a kept route too. A
     fallback seat made the job's own route is an added one: every run then tries it.
     A script job runs on no route.
 
@@ -739,13 +740,18 @@ def pinned_job_route_error(
         return [(e.get("model"), e.get("provider")) for e in entries if isinstance(e, Mapping)]
 
     stored = [_route_provider_names(*route) for route in routes(before or {})]
+    reworded = reason != (before or {}).get("model_repin_reason")
     own, held = set(stored[0] if stored else ()), {n for names in stored for n in names}
     for i, (model, provider) in enumerate(routes(job)):
         if (held if i else own).issuperset(_route_provider_names(model, provider)):
+            error = personal_seat_pin_reason_error(model, provider, reason) if reworded else None
+            if error:
+                return error
             continue
         error = pinned_sub_provider_error(
             model, provider, pin_sub_reason=reason,
             reason_arg='pin_sub_reason="<why>" on the cronjob_manage call or --pin-sub "<reason>" on hermes cron')
+        error = error or personal_seat_pin_reason_error(model, provider, reason)
         error = error or next(filter(None, map(_seatless_pin_error, _route_provider_names(model, provider))), None)
         if error:
             return error

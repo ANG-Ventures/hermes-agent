@@ -302,3 +302,17 @@ def test_a_move_to_a_home_without_a_pool_is_refused_unless_it_is_the_boards_firs
     kco._refuse_unfit(pooled, bare, "linux-2")                      # and the first home's only pool entry is itself
     with pytest.raises(kco.MoveRefused, match="name none there"):
         kco._refuse_unfit(pooled, bare, "the-studio")
+
+
+def test_a_moved_home_that_waits_for_the_first_homes_files_blocks_no_card_for_its_origin(moved, monkeypatch):
+    """Prism 1e218084ec7a. Such a home reads its pool as refused, so the tick has no plan; under ``continuation:
+    enforce`` a tick without a plan refuses an origin its registry does not name, and this home's registry is
+    empty only until the first home answers again."""
+    monkeypatch.setattr(kbd, "_root_kanban_cfg", lambda: {"placement": {"continuation": "enforce"}})
+    with kb.connect_closing() as conn:
+        card = kb.create_task(conn, title="c", assignee="alpha", body=HOSTED)
+        _set(conn, card, origin_host="ci-box")
+        spawned = []
+        kbd.dispatch_once(conn, spawn_fn=lambda task, workspace, **kw: spawned.append(task.id) or 4242,
+                          reconcile_orphans=False, max_spawn=64)
+        assert spawned == [] and kb.get_task(conn, card).status == "ready"

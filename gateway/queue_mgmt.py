@@ -351,9 +351,7 @@ def _restore_freshness(runner, event):
     claim = authority.claimed.get(live.event_stream.execution.get('admission_id'))
     if claim and claim.request_id == event.message_id:
         markers = claim.payload.get('wake_freshness', {})
-        for name in ('kanban_wake_cards', 'kanban_wake_obligations'):
-            if name in markers:
-                event.metadata[name] = markers[name]
+        event.metadata.update(markers)
         # Only the claimed row can identify the exact suffix added by the durable fold.
         obligation = markers.get('kanban_wake_obligations')
         kinds = claim.payload.get('wake_kinds')
@@ -376,15 +374,16 @@ async def gate_stopped_event(runner: Any, key: str, event: Any, adapter: Any) ->
             # A concurrent /stop wins over this read.
             if state.automatic_turns_paused is None:
                 state.automatic_turns_paused = bool(entry and entry.user_stopped_at is not None)
+    meta = event.metadata or {}
     if (state.automatic_turns_paused is not True and getattr(event, 'internal', False)
-            and (event.metadata or {}).get('hermes_gateway_wake') and not event.media_urls
+            and (meta.get('hermes_gateway_wake') or meta.get('kanban_owner_wake')) and not event.media_urls
             and runner._session_state(key).turn.event is not event and runner._is_session_running(key)):
-        from gateway.run_busy import _is_plugin_wake, admit_busy_wake
+        from gateway.run_busy import _is_plugin_wake
+        from gateway.saved_wakes import admit_busy_wake
         from gateway.session_ingress import executing_admission
         authority = chat_authority(runner, event.source)
         if (authority is not None and not executing_admission.get() and not _is_plugin_wake(event)
-                and event.wake_kind != 'plugin'):
-            await admit_busy_wake(authority, key, event, adapter)
+                and event.wake_kind != 'plugin' and await admit_busy_wake(authority, key, event, adapter)):
             return True
     if state.automatic_turns_paused is not True:
         return False
@@ -532,15 +531,12 @@ def chat_authority(runner, source):
 
 def _chat_rows(runner, authority, key):
     from gateway.session_contract import SessionRef
-    from persistence.authority.admissions import claim_order
+    from gateway.session_queue_hold import in_claim_order
     owner = authority.logical_owner(runner.session_store.peek_session_id(key))
     ref = SessionRef(authority.profile_id, owner)
     rows = authority.persistence.admissions.list(session_id=owner) if owner else []
-    queued = [row for row in rows if row.status == 'queued' and
-              (row.payload.get('native_text_v1') or {}).get('route') == key]
-    queued.sort(key=lambda row: claim_order(intent=row.intent, author_kind=row.author_kind,
-                                            rank=row.rank, seq=row.seq))
-    return ref, queued
+    return ref, in_claim_order(row for row in rows if row.status == 'queued' and
+                               (row.payload.get('native_text_v1') or {}).get('route') == key)
 
 
 def _chat_item(row, source):
@@ -552,16 +548,21 @@ def _chat_item(row, source):
                            or row.author_kind not in (None, 'person'), metadata={})
 
 
-def _manage_chat(runner, authority, op, key, by):
+def _manage_chat(runner, authority, op, key, by, adapter):
+    """The verbs over the whole queue of a chat with a saved one: first what this process holds (/stop's
+    held steers, wakes with no saved sender), then the saved rows. One numbering; ``apply_management``
+    itself edits, removes and moves the in-process items."""
     from gateway.session_contract import SessionActor
     from gateway.session_ingress_media import release_admission_media
     from gateway.session_runtime_workers import track_mutation
     from agent.redact_cards import mask_user_message_content
     import asyncio
     ref, rows = _chat_rows(runner, authority, key)
-    items = [_chat_item(row, by.source) for row in rows]
+    which, local = _store_for_verbs(runner, key, adapter)
+    items = local + [_chat_item(row, by.source) for row in rows]
+    rows = [None] * len(local) + rows
     if op.kind == 'list' or (op.kind == 'rm' and op.index is None):
-        listing = _format_items(runner, key, None, 'active', items)
+        listing = _format_items(runner, key, None, 'active', items) + held_note(runner, key)
         return listing + ('\n' + t('gateway.queue.rm_pick') if items and op.kind == 'rm' else '')
     if not rows and op.kind == 'clear':
         return t('gateway.queue.empty')
@@ -575,7 +576,7 @@ def _manage_chat(runner, authority, op, key, by):
         if op.kind == 'rm' and items[idx - 1].internal:
             return t('gateway.queue.refused_system', index=idx)
         targets = [row for i, (row, item) in enumerate(zip(rows, items), 1)
-                   if not item.internal and (op.kind == 'clear' or i == idx)]
+                   if row is not None and not item.internal and (op.kind == 'clear' or i == idx)]
         for row in targets:
             saved = store.admissions.cancel(epoch=authority.epoch, admission_id=row.admission_id)
             if saved.outcome != 'cancelled':
@@ -584,9 +585,15 @@ def _manage_chat(runner, authority, op, key, by):
             track_mutation(authority, asyncio.to_thread(release_admission_media, store, row.admission_id))
         if op.kind == 'rm':
             return t('gateway.queue.removed', index=idx, preview=preview(items[idx - 1]))
-        if not targets:
+        kept = [e for e in local if is_system_event(runner, e)]
+        dropped = [e for e in local if not is_system_event(runner, e)]
+        if dropped and not _write_store(runner, key, adapter, which, kept):
+            return t('gateway.queue.unavailable')
+        log_items(runner, 'clear', key, dropped)
+        count = len(targets) + len(dropped)
+        if not count:
             return t('gateway.queue.empty')
-        return t('gateway.queue.cleared_one' if len(targets) == 1 else 'gateway.queue.cleared_other', count=len(targets))
+        return t('gateway.queue.cleared_one' if count == 1 else 'gateway.queue.cleared_other', count=count)
     row = rows[idx - 1]
     if op.kind == 'edit':
         if not op.text:
@@ -610,7 +617,7 @@ def _manage_chat(runner, authority, op, key, by):
             t('gateway.queue.attachment_kept') if item.media_urls else '')
     if op.to is None:
         return t('gateway.queue.usage_move')
-    if not 1 <= op.to <= len(rows):
+    if not len(local) < op.to <= len(rows):  # an item never changes store
         return t('gateway.queue.move_out_of_range', size=len(rows))
     if refused := _refuse_system(runner, items, idx, op.to):
         return refused
@@ -654,9 +661,10 @@ def apply_management(runner: Any, op: QueueOp, key: str, adapter: Any, by: Any =
     """list / rm / edit / move / clear / help. Returns the reply (always non-empty, I4). *by* is the message that
     carried the verb: whose words an edit is (``inbound_record.retyped``)."""
     authority = chat_authority(runner, getattr(by, 'source', None))
-    if authority is not None and op.kind in ('list', 'clear', 'rm', 'edit', 'move'):
+    in_process = op.index is not None and 1 <= op.index <= len(_store_for_verbs(runner, key, adapter)[1])
+    if authority is not None and op.kind in ('list', 'clear', 'rm', 'edit', 'move') and not in_process:
         try:
-            return _manage_chat(runner, authority, op, key, by)
+            return _manage_chat(runner, authority, op, key, by, adapter)
         except Exception:
             logger.warning('Durable queue command failed for %s', key, exc_info=True)
             return t('gateway.queue.unavailable')

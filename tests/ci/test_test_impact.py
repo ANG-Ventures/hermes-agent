@@ -205,6 +205,21 @@ def test_test_of_a_source_parsing_helper_is_a_repo_scanner(repo: Path, link: str
     assert _select(repo, "pkg/core.py") == ["tests/test_core.py", "tests/test_graph.py", "tests/test_leaf.py"]
 
 
+def test_a_source_parsing_helper_reached_through_other_test_files_is_a_repo_scanner(repo: Path) -> None:
+    _write(repo, "tests/source_graph.py", _PARSING_HELPER)
+    _write(repo, "tests/test_bridge.py", "from tests.source_graph import tree\nimport tests.test_loop\n")
+    _write(repo, "tests/test_loop.py", "import tests.test_bridge\n")
+    _write(repo, "tests/test_consumer.py", "from tests.test_bridge import tree\n")
+    _write(repo, "tests/facade.py", "from tests.test_consumer import tree\n")
+    _write(repo, "tests/test_far_consumer.py", "from tests.facade import tree\n")
+    # Negative control: the link imports the helper inside a function only.
+    _write(repo, "tests/test_lazy_bridge.py", "def make():\n    from tests.source_graph import tree\n")
+    _write(repo, "tests/test_past_lazy_bridge.py", "from tests.test_lazy_bridge import make\n")
+    scanners = {f"tests/test_{name}.py" for name in ("bridge", "loop", "consumer", "far_consumer", "lazy_bridge")}
+    assert _select(repo, "pkg/core.py") == sorted(scanners | {"tests/test_core.py", "tests/test_leaf.py"})
+    assert _select(repo, "pkg/orphan.py") is None  # they are no proof that a change is covered
+
+
 @pytest.fixture
 def chain(repo: Path) -> Path:
     """test_far -> test_middle -> helper -> test_near -> pkg.core, and test_near <-> test_ring."""

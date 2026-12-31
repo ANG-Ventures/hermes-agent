@@ -751,6 +751,19 @@ def _reconstruct_missing_sessions(destination: sqlite3.Connection) -> dict[str, 
     return result
 
 
+_MAY_BE_DELETED = ("a session rebuilt from its messages may be one you deleted, or messages that /retry or a cleared chat had "
+                   "taken out: the list of deletes that were not finished could not be read")
+
+
+def _names_state_meta(source: sqlite3.Connection) -> bool:
+    """Whether a store without a readable ``state_meta`` had one: its indexes and triggers still name it."""
+    try:
+        return source.execute("SELECT 1 FROM sqlite_master WHERE name = 'state_meta' OR tbl_name = 'state_meta' "
+                              "OR sql LIKE '%state_meta%' LIMIT 1").fetchone() is not None
+    except sqlite3.DatabaseError:
+        return True
+
+
 def _reconcile(destination: sqlite3.Connection, table: str, where: str, mutation: str) -> int:
     """Count rows of ``table`` matching ``where``; run ``mutation WHERE where`` only when there are any."""
     count = int(destination.execute(f'SELECT COUNT(*) FROM "{table}" WHERE {where}').fetchone()[0])
@@ -1149,6 +1162,8 @@ def _recover_via_lost_and_found(
         "BEST-EFFORT page-level salvage: the source table schemas were unreadable, so rows were rebuilt from raw "
         "pages and mapped heuristically. Review every count before trusting this output."
     )
+    if stubbing["sessions_stubbed"]:
+        verification["warnings"].append(_MAY_BE_DELETED)
     if cli_report.get("header_zeroed"):
         verification["warnings"].append(
             "header salvage: SQLite refused the source outright (page-1 header damaged, 'file is not a "
@@ -1283,6 +1298,8 @@ def _recover_session_database_output(
             for table in (*_CANONICAL_TABLES, "state_meta", *_TOPIC_TABLES, *_AUXILIARY_TABLES, *_OPTIONAL_TABLES):
                 if table not in _CANONICAL_TABLES and not inspection["tables"][table].get("available"):
                     copy_report[table] = {"status": "missing", "copied_rows": 0}
+                    if table == "state_meta" and _names_state_meta(source_conn):
+                        copy_report[table].update(status="failed", error="the definition of state_meta cannot be read")
                     continue
                 if table in _AUXILIARY_TABLES:  # lazy gateway table: create it or the copy reports "missing"
                     _AUXILIARY_TABLE_SCHEMAS[table](destination_conn)
@@ -1292,7 +1309,7 @@ def _recover_session_database_output(
                 )
             with _immediate_transaction(destination_conn):  # else the cleanup below would bring a deleted chat back
                 copied = _count_rows(destination_conn, "messages")
-                drop_all_deleted_rows(destination_conn)
+                drop_all_deleted_rows(destination_conn)  # only what a mark names: any other may be all that is left of a chat
                 doomed_messages = copied - _count_rows(destination_conn, "messages")
             orphan_cleanup = _cleanup_partial_orphans(destination_conn) if allow_partial else None
             # Before the guards: its timestamp repair rewrites rows, those of a session in a file among them.
@@ -1316,6 +1333,11 @@ def _recover_session_database_output(
             output, expected_counts=expected_counts, copy_report=copy_report, allow_partial=allow_partial,
             orphan_cleanup=orphan_cleanup,
         )
+        # Missing: a store from before there were marks.
+        marks_unknown = copy_report["state_meta"]["status"] not in ("complete", "missing")
+        if marks_unknown and orphan_cleanup and orphan_cleanup["sessions_reconstructed"]:
+            verification["loss_detected"] = True
+            verification["warnings"].append(_MAY_BE_DELETED)
         return _recovery_report(
             source, output, inspection, disk_space, verification, on_source_change="complete",
             allow_partial=allow_partial, copy=copy_report, orphan_cleanup=orphan_cleanup,

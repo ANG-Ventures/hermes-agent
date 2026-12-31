@@ -198,7 +198,7 @@ def test_an_admitted_input_is_stamped():
     unnamed = row("same", native_text_v1={})
     goal = dict(row("same", local_automation_v1={"identity": "x"}), request_id='["goal-continuation", 1]')
     bot = dict(row("same", local_automation_v1={"identity": "x"}), request_id="bot:1")
-    resumed = dict(row("same"), resumed_goal="same")
+    resumed = dict(row("same"), resumed_writer=("continuation",))
     assert [_admitted(r).get("origin") for r in (typed, native, unnamed, goal, bot, resumed)] == [
         "human", "human", None, "continuation", None, "continuation"]
     assert [_admitted(row("same", **flag)).get("origin") for flag in (
@@ -373,8 +373,78 @@ def test_tui_stamps_only_what_a_person_sent():
     for origin in ("wake", "continuation", None):
         note_host_prompt(prompts, "same", origin)
         assert _submitted_origin(session, "same", None) == origin
-    take_host_prompt(prompts, " same ")
-    assert _submitted_origin(session, "same", None) == "human"
+        take_host_prompt(prompts, " same ")
+        assert _submitted_origin(session, "same", None) == "human"
+
+
+def test_each_command_names_one_input():
+    """Two commands can hand out the same text before the client sends either."""
+    from gateway.written import client_origin, note_directive, note_host_prompt, take_host_prompt
+
+    prompts = {}
+    for resumed in ({"goal_resume": True}, {"goal_resume": True}, {}):
+        note_directive(prompts, {"type": "send", "message": "ship it", **resumed}, "")
+    seen = []
+    for _ in range(4):
+        seen.append(client_origin(prompts, "ship it"))
+        take_host_prompt(prompts, "ship it")
+    assert seen == [None, None, None, "human"]  # which command's text it is cannot be told while they differ
+    for _ in range(2):
+        note_directive(prompts, {"type": "send", "message": "ship it", "goal_resume": True}, "")
+    for origin in ("continuation", "continuation", "human"):
+        assert client_origin(prompts, "ship it") == origin
+        take_host_prompt(prompts, "ship it")
+    assert not prompts
+    for origin in ("wake", "continuation"):  # sent in either order: the first one sent does not name the second
+        note_host_prompt(prompts, "go", origin)
+    for origin in (None, None, "human"):
+        assert client_origin(prompts, "go") == origin
+        take_host_prompt(prompts, "go")
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("authority_cwd_in_tmp")
+async def test_a_forwarded_peers_words_are_not_a_persons(tmp_path, monkeypatch):
+    """The A2A forward commits only the text; the session's policy names the peer."""
+    from gateway.session_contract import SessionRef
+    from gateway.session_controls import AuthorityConnection
+    from tests.gateway.test_automation_notification_category import _native_owner
+
+    runner, authority, _adapter, _source, _metadata = await _native_owner(tmp_path, monkeypatch, "human-1")
+    monkeypatch.setattr(authority, "_schedule", lambda _ref: None)
+    connection = AuthorityConnection(authority, SimpleNamespace(write=lambda _frame: None), {"user_id": "producer"})
+    try:
+        reply = await connection.dispatch({"id": 1, "method": "a2a.forward", "params": dict(
+            agent="dev", tenant="", peer="peer-bot", context_id="c", input_id="i1", text="do X")})
+        ref = SessionRef("default", reply["result"]["session_id"])
+        event = await _executed(authority, ref, reply["result"]["admission_id"], monkeypatch)
+        assert event.text == "do X" and "origin" not in _gateway(event)
+    finally:
+        await connection.close()
+        runner.session_store.close_all_db_handles()
+
+
+@pytest.mark.parametrize("sent, text, origin", [
+    ("{goal}", "{goal}", "continuation"), ("fix the parser", "fix the parser", "human"),
+    ("{goal} mine", "{goal} mine", "human"), ("@file:a\n\n{goal}", "@file:a\n\n{goal}", "continuation")])
+def test_a_resume_token_vouches_only_for_the_goal_text(tmp_path, monkeypatch, sent, text, origin):
+    from hermes_cli.goal_command import resume_token
+    from hermes_cli.goals import GoalManager
+    from gateway import session_ancillary
+    from gateway.session_queue_batch import _refresh_resumes
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(session_ancillary, "physical_target", lambda _authority, _ref: "goal-chat")
+    manager = GoalManager("goal-chat")
+    manager.set("ship it")
+    goal = manager.next_continuation_prompt()
+    authority = SimpleNamespace(profile_id=str(tmp_path))
+    store = SimpleNamespace(lineage=SimpleNamespace(tip=lambda key: key))
+    row = dict(request_id="r", admission_id="a", principal_id="ace", seq=1, payload={
+        "text": sent.format(goal=goal), "cli_turn_v1": {"goal_resume": resume_token(manager.state, goal)}})
+    claimed = _refresh_resumes(authority, store, None, [row])
+    stored = _admitted(claimed)
+    assert (stored["content"], stored["origin"]) == (text.format(goal=goal), origin)
 
 
 @pytest.mark.parametrize("retired", [False, True])

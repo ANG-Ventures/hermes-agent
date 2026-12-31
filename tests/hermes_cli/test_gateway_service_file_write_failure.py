@@ -18,7 +18,7 @@ import pytest
 from hermes_cli import gateway as gw
 from hermes_cli import (
     gateway_launchd, gateway_service_file, gateway_service_owner, uninstall, update_cmd_fleet, update_cmd_posix_pause,
-    update_launch_files,
+    update_launch_files, update_launchd_guard,
 )
 
 posix = pytest.mark.platforms("posix")
@@ -348,6 +348,7 @@ def launchd(tmp_path, monkeypatch):
     monkeypatch.setattr(gw, "_launchctl_label_supervising_process", lambda label: False)
     monkeypatch.setattr(gw, "_launchctl_supervised_pid", lambda label: None)
     monkeypatch.setattr(gw, "_spawn_detached_gateway", lambda *a, **k: pytest.fail("a detached gateway was started"))
+    monkeypatch.setattr(update_launchd_guard, "arm", lambda *a: None)  # tests/hermes_cli/test_update_launchd_guard.py
     return job
 
 
@@ -770,6 +771,7 @@ def test_a_gateway_the_fleet_check_found_down_is_not_reported_as_running(
     with pytest.raises(gateway_service_file.ServiceFileWriteError):
         gateway_service_file.publish_service_definition(plist, NEW, lambda: None)
     rows = [{"profile": down_profile, "pid": 7, "state": "down"}]
+    monkeypatch.setattr(gw, "_launchctl_supervised_pid", lambda label: 8)  # KeepAlive started it once more
     update_launch_files.settle_not_updated(_restart_phase([plist.stem]), rows)
     assert update_launch_files.report_not_updated() is down
     assert "then run `hermes -p coder gateway restart`." in capsys.readouterr().out.splitlines()[-1]
@@ -787,6 +789,7 @@ def test_an_update_over_a_loaded_job_ends_with_the_definition_it_did_not_update(
     update_receipt.begin_update_receipt()
     assert gateway_launchd.refresh_unloaded_launchd_plist() is False, "premise: this step skips a loaded job"
     restarted, failed = update_cmd_fleet._restart_launchd_gateway_after_update()
+    monkeypatch.setattr(gw, "_launchctl_supervised_pid", lambda label: 8)
 
     update_launch_files.settle_not_updated(_restart_phase(restarted, failed))
     receipt = json.loads(update_receipt.finalize_update_receipt("success", fleet=[]).read_text(encoding="utf-8"))
@@ -799,6 +802,17 @@ def test_an_update_over_a_loaded_job_ends_with_the_definition_it_did_not_update(
     last = out.splitlines()[-1]
     assert f"{launchd.plist} was NOT updated (Operation not permitted)" in last and "Unlock it (`" in last
     assert "runs on the old definition, so this does not fail the update" in last
+
+
+@posix
+def test_a_launchd_gateway_that_started_and_died_is_not_reported_as_running(launchd, break_writes, monkeypatch, capsys):
+    """The restart phase saw a fresh pid; the gateway then exited and left no row in the fleet check."""
+    monkeypatch.setattr(update_launch_files, "_definition_profiles", lambda: {launchd.plist: "default"})
+    break_writes(launchd.plist, "locked")
+    assert gw.refresh_launchd_plist_if_needed() is None
+    update_launch_files.settle_not_updated(_restart_phase([LABEL]), [])
+    assert update_launch_files.report_not_updated() is True
+    assert "not confirmed running on the old definition" in capsys.readouterr().out.splitlines()[-1]
 
 
 @posix

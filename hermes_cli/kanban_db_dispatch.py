@@ -458,7 +458,7 @@ class DispatchResult:
     pinned to ``host`` and returned to the queue (:mod:`kanban_placement_block`)."""
     placement_unroutable: list[str] = field(default_factory=list)
     """Placement blocks this tick could not re-route; kanban-placement-watch pages them."""
-    unwoken_scheduled: list[tuple[str, int]] = field(default_factory=list)
+    unwoken_scheduled: list[tuple] = field(default_factory=list)
     """``(task_id, parked_seconds)`` for ``scheduled`` cards with NO timed wake
     parked past ``SCHEDULED_UNWOKEN_THRESHOLD_SECONDS`` — nothing will ever
     move them; see ``find_unwoken_scheduled``."""
@@ -4859,7 +4859,7 @@ def _run_reclaim_phase(
     result.auto_blocked.extend(getattr(detect_crashed_workers, "_last_auto_blocked", []))
     result.rate_limited.extend(getattr(detect_crashed_workers, "_last_rate_limited", []))
     result.timed_out = enforce_max_runtime(conn)
-    result.promoted = _kb.recompute_ready(conn, failure_limit=failure_limit)
+    result.promoted = _kb.recompute_ready(conn, failure_limit=failure_limit, repair_waits=True)
 
 
 def _reroute_placement_blocks(conn, result) -> None:
@@ -7188,7 +7188,7 @@ def _dispatch_once_locked(
         if not dry_run:
             result.woken_scheduled = _kb.wake_due_scheduled(conn)
             _reroute_placement_blocks(conn, result)
-        result.promoted = _kb.recompute_ready(conn, failure_limit=failure_limit)
+        result.promoted = _kb.recompute_ready(conn, failure_limit=failure_limit, repair_waits=True)
         # Explicit human holds whose graph dependencies are already satisfied.
         # Computed after promotion so creation-source dependency holds have left
         # ``blocked`` and only intentionally sticky worker/operator blocks remain.
@@ -7541,7 +7541,8 @@ def _dispatch_once_locked(
         _kha.log_unplanned_pins(row_route)
     # An absent pool plan must not send a sticky continuation to Studio.
     from hermes_cli import kanban_continuation as _kcont_unplanned
-    if spillover is None and _kcont_unplanned.mode(_root_kanban_cfg()) == "enforce":
+    _resolves_unplanned = spillover is None and _kcont_unplanned.resolves_unplanned(_root_kanban_cfg(), _kb.kanban_home())
+    if _resolves_unplanned:
         # Resolve every origin even without a pool plan: registry failures
         # refuse immediately and absent-host waits retain their timeout.
         from hermes_cli import kanban_worker_pool as _kwp_origin
@@ -7568,8 +7569,7 @@ def _dispatch_once_locked(
             other = _unplanned_routes(conn, _typed, {r["id"]: _kha.unplanned_pin(r, _fleet, {}) for r in _typed})
             for candidate in _typed:
                 tid = candidate["id"]
-                if (tid not in _shadow_held and candidate["origin_host"]
-                        and _kcont_unplanned.mode(_root_kanban_cfg()) == "enforce"):
+                if tid not in _shadow_held and candidate["origin_host"] and _resolves_unplanned:
                     other[tid] = _kcont_unplanned.origin_route(
                         conn, candidate, _unplanned_pool, config=_root_kanban_cfg(), states={}, dry_run=True,
                         caps=_capability_tick(_unplanned_pool)) or ("local", None)
