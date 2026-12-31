@@ -272,7 +272,9 @@ def _tail(text: str) -> str:
 _RECOVERY_ERROR_PREFIXES = ("Interrupted", "Gateway shutdown (")
 
 
-def _is_recovery_stamp(job: Dict[str, Any]) -> bool:
+def is_recovery_stamp(job: Dict[str, Any]) -> bool:
+    """True while *job*'s last recorded outcome is provisional: ``settle`` may still replace it. ``jobs`` keeps
+    the older ``last_failure`` by the same rule, so every record that can be corrected can give it back."""
     if job.get("last_status") == "unknown":
         return True
     return job.get("last_status") == "error" and str(job.get("last_error") or "").startswith(
@@ -402,7 +404,7 @@ def _record_outcome(meta: Dict[str, Any], base: Path, rc: int) -> str:
         # counted this run via mark_job_run. With the attempt still the newest, that write is
         # about THIS run.
         already_counted = _newer_run_recorded(job, meta)
-        if already_counted and not _is_recovery_stamp(job):
+        if already_counted and not is_recovery_stamp(job):
             # The run was recorded by its owner (it finished after the reap had marked its row
             # unknown, or died between mark_job_run and finish_execution) or by a newer run: that
             # outcome is what was observed and must not be replaced (Prism f917ad4f14b8).
@@ -456,7 +458,7 @@ def _record_outcome(meta: Dict[str, Any], base: Path, rc: int) -> str:
         discard(base)
     logger.warning(
         "Job '%s': run %s outlived a scheduler restart and exited %d; recorded as %s from its "
-        "own exit status (t_854cd586)", name, execution_id, rc, "ok" if success else "error")
+        "own exit status (t_854cd586)", name, execution_id, rc, outcome.kind)
     return APPLIED
 
 

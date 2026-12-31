@@ -209,7 +209,7 @@ export function useSubmission(opts: UseSubmissionOptions) {
       showUserMessage = true,
       displayText?: string,
       expandOverride?: (value: string) => string,
-      submitOpts: { attachments?: Array<{ path: string; mime: string }>; skipDetectDrop?: boolean; destination?: SubmissionDestination; queueItem?: QueueItem; behindTurn?: boolean; typed?: TypedInput; goalResume?: string } = {}
+      submitOpts: { attachments?: Array<{ path: string; mime: string }>; skipDetectDrop?: boolean; destination?: SubmissionDestination; queueItem?: QueueItem; behindTurn?: boolean; typed?: TypedInput; goalResume?: string; saved?: () => void } = {}
     ) => {
       // Read tokens off the ref, not render state: a paste immediately followed
       // by Enter submits before React has re-rendered with the new token.
@@ -219,6 +219,8 @@ export function useSubmission(opts: UseSubmissionOptions) {
 
       const item =
         submitOpts.queueItem ?? (destination.sid ? composerActions.stage?.(text, displayText, destination, submitOpts.attachments, submitOpts.typed) : undefined)
+
+      submitOpts.saved?.()
 
       submitPrompt(
         text,
@@ -381,7 +383,7 @@ export function useSubmission(opts: UseSubmissionOptions) {
   // `opts.fallbackToFront` re-inserts at the queue head (queue-edit picks keep
   // their position); the mainline submit path appends.
   const handleBusyInput = useCallback(
-    (item: QueueItem, opts: { fallbackToFront?: boolean; control?: BusyControl } = {}) => {
+    (item: QueueItem, opts: { fallbackToFront?: boolean; control?: BusyControl; saved?: () => void } = {}) => {
       const { destination, mode, executionGeneration } = opts.control ?? captureBusyControl()
       const chips = typedChips(item)
       const typed = chips && typedInput(chips)
@@ -431,7 +433,7 @@ export function useSubmission(opts: UseSubmissionOptions) {
       // the agent is in model generation, tool execution, or an older runtime.
       // Reuse the normal submit pipeline so the correction gets its user bubble
       // and file-drop interpolation exactly once.
-      send(item.text, true, item.display, value => value, { destination, queueItem: item.settle ? item : undefined, attachments: item.attachments, typed })
+      send(item.text, true, item.display, value => value, { destination, queueItem: item.settle ? item : undefined, attachments: item.attachments, typed, saved: opts.saved })
     },
     [composerActions, gw, sayNotRun, send]
   )
@@ -470,11 +472,22 @@ export function useSubmission(opts: UseSubmissionOptions) {
 
       // The composer is the only copy of a draft until the pending-input
       // journal holds it, so it is cleared after that first durable write and
-      // kept — text and image tokens — when the write fails.
-      const journaled = <T,>(write: () => T): { value: T } | undefined => {
+      // kept — text and image tokens — when the write fails. A legacy gateway takes images by path: a
+      // write that also sends calls `saved` in between, so an image cleared here is detached before the
+      // send can attach the same file again.
+      const journaled = <T,>(write: (saved: () => void) => T): { value: T } | undefined => {
+        let cleared = false
+
+        const clear = () => {
+          if (!cleared) {
+            cleared = true
+            composerActions.clearIn()
+          }
+        }
+
         try {
-          const value = write()
-          composerActions.clearIn()
+          const value = write(() => gw.isCanonical || clear())
+          clear()
 
           return { value }
         } catch (error) {
@@ -617,9 +630,9 @@ export function useSubmission(opts: UseSubmissionOptions) {
       composerActions.pushHistory(full)
 
       if (getUiState().busy) {
-        return void journaled(() =>
+        return void journaled(saved =>
           handleBusyInput({
-            ...queueItem(submission.text, submission.display), attachments: submission.attachments, ...typed }))
+            ...queueItem(submission.text, submission.display), attachments: submission.attachments, ...typed }, { saved }))
       }
 
       sayNotRun(full, chips)
@@ -646,8 +659,8 @@ export function useSubmission(opts: UseSubmissionOptions) {
         )
       }
 
-      journaled(() => send(submission.text, true, submission.display, value => value, {
-        attachments: submission.attachments, typed }))
+      journaled(saved => send(submission.text, true, submission.display, value => value, {
+        attachments: submission.attachments, saved, typed }))
     },
     [
       appendMessage,
@@ -685,7 +698,7 @@ export function useSubmission(opts: UseSubmissionOptions) {
         }
       }
 
-      if (!value.trim() && !composerState.inputBuf.length) {
+      if (!value.trim() && !composerRefs.inputBufRef.current.length) {
         // An image-only rewind has no text until its first chip lands.
         if (composerRefs.deferRestoreSubmit?.current?.(value)) {
           return
@@ -731,7 +744,8 @@ export function useSubmission(opts: UseSubmissionOptions) {
         return composerActions.setInput('')
       }
 
-      const full = [...composerState.inputBuf, value].join('\n')
+      // Live, not rendered: the editor empties the buffer just before it submits the whole draft.
+      const full = [...composerRefs.inputBufRef.current, value].join('\n')
 
       if (!disarmsRewind(full, composerActions.isRowData(full)) && composerRefs.deferRestoreSubmit?.current?.(value)) {
         return

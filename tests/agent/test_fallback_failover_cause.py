@@ -198,7 +198,7 @@ def test_absent_seat_says_why_in_words():
                         503, None)
     row = _row(a, reason="overloaded")
     rider = fp.format_cause_rider(row, tz=UTC)
-    assert rider == "seat drained at the relay (relay sent no seat), 22:45:20", rider
+    assert rider == "seat set aside for maintenance at the relay (relay sent no seat), 22:45:20", rider
     assert row["route_id"] == "cbd714f7413c433aabde725aadc00df3"
 
 
@@ -217,7 +217,7 @@ def test_rate_limit_label_names_the_window_the_response_named():
                                        "x-relay-seat": "sub-vps-4"}), 503, None)
     rb = _row(b, reason="rate_limit")
     assert rb["quota_window"] == "7d_oi"
-    assert fp.head_label_override(rb) == "Fable weekly (7d_oi) limit"
+    assert fp.head_label_override(rb) == "Fable weekly limit"
 
 
 @pytest.mark.parametrize("window,word", [("five_hour", "5h limit"), ("seven_day", "weekly limit")])
@@ -247,7 +247,7 @@ def test_genuine_rate_upstream_with_no_window_keeps_rate_limit():
 @pytest.mark.parametrize("cls,body,headers,label,cause", [
     ("pool_pressure", {"error": "seat drained"},
      {"x-relay-error-class": "pool_pressure", "x-relay-error-hop": "relay"},
-     "seat drained", "seat drained"),
+     "seat set aside for maintenance", "seat set aside for maintenance"),
     ("conn", {"type": "error", "error": {"code": "tui_capacity", "message": "no slot"}},
      {"x-relay-error-class": "conn", "x-relay-error-hop": "bridge->upstream",
       "x-relay-seat": "sub-vps-8"},

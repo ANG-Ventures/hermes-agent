@@ -1,6 +1,6 @@
 """On-mode scans take dispatch slots and expression identity from occurrences."""
 import json
-from datetime import timedelta
+from datetime import timedelta, timezone
 
 import pytest
 
@@ -47,12 +47,20 @@ def test_dispatch_gap(home, clock, monkeypatch):
     clean(home)
 
 
+@pytest.mark.parametrize('quota', [False, True])
 @pytest.mark.parametrize('started', [False, True])
-def test_boot_after_claim(home, clock, monkeypatch, started):
+@pytest.mark.parametrize('offset', [0, -8])
+def test_boot_after_claim(home, clock, monkeypatch, started, offset, quota):
     _switch(home, 'on')
+    clock['now'] = clock['now'].replace(tzinfo=timezone(timedelta(hours=offset)))
     jid = _job()
     clock['now'] += timedelta(hours=1)
     assert _dispatch() == [jid]
+    if quota:
+        assert jobs.mark_job_run(jid, False, expected_fire_owner=_claim(jid), quota_hold_seconds=25 * 3600)
+        clock['now'] += timedelta(days=2)
+        assert jobs.get_job(jid)['quota_hold_until'] == clock['now'].isoformat()
+        assert _dispatch() == [jid]
     attempt = executions.create_execution(jid, source='builtin', scheduled_instant=clock['now'].isoformat())
     from cron import scheduler
 
@@ -67,8 +75,15 @@ def test_boot_after_claim(home, clock, monkeypatch, started):
     monkeypatch.setattr(jobs, '_claim_owner_is_dead', lambda *_: True)
     monkeypatch.setattr(executions, '_owner_is_live', lambda *_: False)
     monkeypatch.setattr(shutdown_replay, 'page_alerts', lambda *_: None)
-    assert shutdown_replay.release_orphaned_claims() == [jid]
-    assert shutdown_replay.release_orphaned_claims() == []
+    from cron.scheduler_provider import InProcessCronScheduler
+
+    monkeypatch.setattr(executions, '_PROCESS_ID', 'new-gateway')
+    provider = InProcessCronScheduler()
+    assert provider.recover_interrupted() == 1
+    assert executions.get_execution(attempt['id'])['status'] == 'unknown'
+    assert provider.recover_interrupted() == 0
+    if not started:
+        assert jobs.get_job(jid)['next_run_at'] == clock['now'].isoformat()
     assert _dispatch() == ([] if started else [jid])
     if not started:
         assert jobs.mark_job_run(jid, True, expected_fire_owner=_claim(jid))

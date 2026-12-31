@@ -25,7 +25,7 @@ import threading
 import time
 import uuid
 
-from hermes_cli.gateway_client import GatewayClientError
+from hermes_cli.gateway_client import BRANCH_RPC_TIMEOUT, FINITE_CREATE_RPC_TIMEOUT, GatewayClientError
 from hermes_cli.gateway_connection import RESUME_REFUSALS, GatewayConnection
 
 logger = logging.getLogger(__name__)
@@ -45,7 +45,7 @@ _READS = frozenset({
 # The CLI's GatewayAgent has only a compressor view; /compress runs on the gateway.
 # Summary-model probe deadlines are written by the gateway worker's store, never here.
 _GATEWAY_OWNED = frozenset({
-    "create_session", "reopen_session", "append_messages_batch", "flush_token_counts",
+    "create_session", "create_session_with_transcript", "reopen_session", "append_messages_batch", "flush_token_counts",
     "update_session_model", "patch_session_model_config", "maybe_auto_archive",
     "maybe_auto_prune_and_vacuum", "set_meta", "update_token_counts", "close",
 })
@@ -55,6 +55,12 @@ _COUNTED_REPAIRS = frozenset({"prune_empty_ghost_sessions", "finalize_orphaned_c
 # Launch options main's ``cli.main`` takes that are creation policy on the gateway session.
 _LAUNCH_POLICY = ("model", "provider", "toolsets", "reasoning", "api_key", "base_url", "max_turns",
                   "ignore_rules", "checkpoints", "pass_session_id", "skills")
+
+
+def _finite_run():
+    """This process answers one ``-q``/``-Q`` prompt and exits (``cli_single_query`` sets the marker first)."""
+    from gateway.session_context import get_session_env
+    return get_session_env("HERMES_SINGLE_QUERY_SESSION", "") == "1"
 
 
 def _noop(*_a, **_k):
@@ -237,7 +243,8 @@ class GatewaySessionStore:
             params = self._create_params(launch, title, record_cwd)
             if prepared is not None:
                 prepared["params"] = params
-        snapshot = self._call("session.create", abandon, **params)
+        timeout = FINITE_CREATE_RPC_TIMEOUT if _finite_run() else None
+        snapshot = self._call("session.create", abandon, timeout=timeout, **params)
         warning = (snapshot.get("info") or {}).get("config_warning")
         if warning:
             print(f"Warning: {warning}", file=sys.stderr)
@@ -282,8 +289,7 @@ class GatewaySessionStore:
         if get_session_env("HERMES_SESSION_SOURCE_EXPLICIT", "") == "1":
             from hermes_cli.gateway_chat import served_source
             return served_source(source, sources)
-        finite = get_session_env("HERMES_SINGLE_QUERY_SESSION", "") == "1"
-        return ONESHOT_SOURCE if finite and ONESHOT_SOURCE in sources else "cli"
+        return ONESHOT_SOURCE if _finite_run() and ONESHOT_SOURCE in sources else "cli"
 
     def client_env(self):
         """This shell's ``client_env`` when the gateway takes it."""
@@ -307,7 +313,7 @@ class GatewaySessionStore:
                     "expected_revision": snapshot["revision"],
                     "expected_generation": snapshot["execution_generation"],
                     "operation": "branch", "payload": {"title": title} if title else {}}
-            receipt = self._call("session.mutate", abandon, **mutate) or {}
+            receipt = self._call("session.mutate", abandon, timeout=BRANCH_RPC_TIMEOUT, **mutate) or {}
             child = receipt.get("branched_session_id")
             if not child:
                 raise GatewayClientError("branch_failed")

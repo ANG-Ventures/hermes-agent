@@ -3,7 +3,7 @@ the parent forever (#109749: sync delegation in a -Q one-shot kept the Bot Chat 
 
 Fork contract (R07 ruling: the fork ``_run_single_child`` is the hot path): the parent's
 heartbeat thread only stops touching the parent on a stale child; what ENDS the wait is the
-hang ceiling ``delegation.hung_child_seconds`` (#1599, ``_ChildHung``) — no progress anywhere
+hang ceiling ``delegation.hung_child_seconds`` (#1599, ``ChildHung``) — no progress anywhere
 in the child's subtree for that long is a ``timeout`` verdict with ``timeout_phase=no_progress``,
 independent of (and pre-empting) the configured wait budget.
 """

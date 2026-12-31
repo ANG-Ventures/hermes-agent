@@ -111,6 +111,7 @@ except ImportError:
 
 from gateway.config import Platform, PlatformConfig
 from gateway.display_config import resolve_display_setting
+from gateway.inbound_record import titled
 from gateway.owner_reach import reports_admitted
 from gateway.platforms import (
     api_server_room_dispatch as _room_dispatch, api_server_room_grants as _room_grants, api_server_runs as _api_runs)
@@ -2691,7 +2692,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         sessions = store.aio.sessions
         if "title" in body:
             try:
-                await sessions.set_title(session_id, "" if body["title"] is None else str(body["title"]))
+                await sessions.set_title(session_id, "" if body["title"] is None else titled(str(body["title"])) or "")
             except ValueError as exc:
                 return _error_response(str(exc), 400, code="invalid_title")
         # Pinned last: set_pinned clears hidden, so a pin in the same request
@@ -2787,19 +2788,18 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         try:
             await sessions.create_with_transcript(NewSession(
                 session_id=fork_id, source="api_server", parent_session_id=source_id, lineage_kind=SessionLineageKind.BRANCH,
-                model=source.get("model"), system_prompt=source.get("system_prompt"), cwd=source.get("cwd"), git_repo_root=source.get("git_repo_root"),  # ty: ignore[missing-union-attribute]
-            ), [NewMessage.from_live(row.as_wire_row()) for row in rows])
+                model=source.get("model"), system_prompt=source.get("system_prompt"),  # ty: ignore[missing-union-attribute]
+            ), [NewMessage.from_live(row.as_wire_row()) for row in rows], parent_place=(source.get("cwd"), source.get("git_repo_root")))  # ty: ignore[missing-union-attribute]
         except Conflict:  # a second fork to this id got in first, or is still being written
             return _error_response(f"Session already exists: {fork_id}", 409, code="session_exists")
         await sessions.end(source_id, "branched")
-        title = body.get("title")
-        if title is None:
+        if (title := body.get("title")) is None:
             base = source.get("title") or "fork"
             title = f"{base} fork"
             with suppress(Exception):
                 title = await sessions.next_title_in_lineage(base)
         try:
-            await sessions.set_title(fork_id, str(title))
+            await sessions.set_title(fork_id, titled(str(title)) or "")
         except ValueError as exc:
             return _error_response(str(exc), 400, code="invalid_title")
         fork = _session_row(f) if (f := await sessions.get(fork_id)) else {"id": fork_id, "parent_session_id": source_id}

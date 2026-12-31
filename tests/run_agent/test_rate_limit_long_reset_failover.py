@@ -263,7 +263,7 @@ def test_rider_names_the_limit_and_its_reset_not_no_headers():
     _run(agent, [err, _response("via fallback")], [], [])
     trace = " || ".join(m for _k, m in statuses)
     line = next((m for _k, m in statuses if "Model fallback" in m), "")
-    assert "weekly (7d_oi) limit" in line, trace
+    assert "weekly limit" in line, trace
     assert "upstream reset " in line, trace
     assert "relay sent no headers" not in trace, trace
     assert "retried after" not in line, trace

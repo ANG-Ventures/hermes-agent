@@ -28,16 +28,18 @@ import zlib
 from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Iterable, Iterator, Literal, Mapping, NamedTuple, Optional, TypeVar, Union
+from typing import TYPE_CHECKING, Callable, Iterable, Iterator, Literal, Mapping, NamedTuple, Optional, TypeVar, Union
 
+from persistence.core.errors import PersistenceError
 from sqlite_support import open_db, read_only_db_uri, secure_db_files
 from hermes_cli.sqlite_safe_read import connect_tracked
 from hermes_cli.sqlite_util import write_txn
-from hermes_constants import fleet_home_for, get_process_hermes_home, profile_name_for_home
+from hermes_constants import fleet_home_for, get_process_hermes_home, named_profile_is_live, profile_name_for_home
 from hermes_cli import record_switch
 
 if TYPE_CHECKING:
     from gateway.session import SessionEntry, SessionSource
+    from persistence import Persistence
 
 _BUSY_TIMEOUT_S = 5.0
 _USER_VERSION = 1  # a release that changes the schema raises it; an older one then leaves the file alone
@@ -580,7 +582,9 @@ def rename_to_repeat(old: str, new: str, home: Path) -> Optional[Rename]:
     """The recorded rename *old* -> *new* that a repeated migration repeats: one that moved the profile now at *home*.
     None when no record can be tied to it (an older rename of the same two names may have one), and with the switch
     off. Raises ``OSError`` when a record that may be of these two names cannot be read, and when none that is finished
-    can be tied while a profile has the name *old* again: a migration would take that one's routes."""
+    can be tied while a profile has the name *old* again: a migration would take that one's routes. A finished one is
+    not tied when the profile went back to *old* after it (:func:`_went_back`).
+    """
     if _off():
         return None
     renames, damaged = _renames()
@@ -600,10 +604,33 @@ def rename_to_repeat(old: str, new: str, home: Path) -> Optional[Rename]:
         name = rename and rename.new
     if name != new:  # a later rename gave the profile its name, and was not recorded
         found = None
-    if not (found and found.moved) and home.with_name(old).is_dir():
-        raise OSError(f"{renames_path()} and {home / _HOME_RENAMES} do not say that this rename was finished, and there "
-                      f"is a profile {old} again, whose routes would move too")
+    if named_profile_is_live(home.with_name(old)):
+        why = (f"{renames_path()} and {home / _HOME_RENAMES} do not say that this rename was finished"
+               if not (found and found.moved) else _went_back(old, new, home, known))
+        if why:
+            raise OSError(f"{why}, and there is a profile {old} again, whose routes would move too")
     return found
+
+
+def _went_back(old: str, new: str, home: Path, known: Mapping[str, Rename]) -> str:
+    """What says that the profile at *home* had the name *old* once more after its last recorded rename to *new*; ''
+    when nothing does. With the switch off a rename leaves no record, but it does list the name it took away in
+    ``profile.yaml``, once however often, and it does rename the profile's own sessions."""
+    from persistence.core.admin import AdminUnsupported
+    from persistence_assembly import open_profile_repair, profile_scope
+    from hermes_cli.profiles import read_profile_meta  # here: it needs yaml, as in record_rename
+    been = [known[rename_id] for rename_id in _renames_of(home) if rename_id in known]
+    left = {rename.old for rename in been} | {rename.new for rename in been[:-1]}
+    if new in read_profile_meta(home)["previous_names"] and new not in left:
+        return f"{home / 'profile.yaml'} lists {new} as a former name, and no record says when the profile left it"
+    repair = open_profile_repair(profile_scope(home=home), read_only=True)
+    if isinstance(repair, AdminUnsupported):
+        return ""
+    try:
+        foreign = repair.find_crossed_profile_sessions(new)["foreign"]
+    except PersistenceError as exc:
+        raise OSError(f"the sessions of {new}: {exc}") from exc
+    return f"sessions of {new} still have the name {old}" if any(row["key_profile"] == old for row in foreign) else ""
 
 
 def _off() -> bool:
@@ -675,8 +702,9 @@ def _renames() -> tuple[list[Rename], list[tuple[int, bytes]]]:
             row = json.loads(line.decode("utf-8"))  # strict: a replaced byte in an id would make it another rename
             if not isinstance(row, dict):
                 raise ValueError("not an object")
-            # The release before this one wrote these five and no crc: anything else has a damaged one.
-            if row.keys() != {f.name for f in fields(Rename)} and row.pop("crc") != _crc(row):
+            # A line without one is of the release before: nothing says that its id is not damaged, and a rename with
+            # a new id moves every row that a later profile of the old name has by now.
+            if row.pop("crc") != _crc(row):
                 raise ValueError("crc")
             rename = Rename(str(row["rename_id"]), str(row["old"]), str(row["new"]), row["moved"] is True, float(row["at"]))
         except (ValueError, KeyError, TypeError):
@@ -844,15 +872,25 @@ def has_run(session_key: str, session_id: str, *, profile: str) -> bool:
             (profile, session_key, session_id)).fetchone() is not None
 
 
-def also_ran(session_key: str, session_id: str, *, profile: str) -> bool:
-    """Record that the conversation of *session_key* has run *session_id*, and leave what it runs now; False without
-    such a conversation."""
+def also_ran(session_key: str, session_id: str, *, profile: str, current: Callable[[], Optional[str]]) -> bool:
+    """Record that the conversation of *session_key* has run *session_id*, and that it runs *current* now ('': no
+    route, None: not known, left as it is); False without such a conversation.
+
+    *current* is asked in the transaction. A gateway saves a route before it writes the row, so an answer read earlier
+    could replace what that gateway wrote in between.
+    """
     with _write() as conn:
-        row = conn.execute("SELECT conversation_id FROM conversations WHERE profile = ? AND session_key = ?",
-                           (profile, session_key)).fetchone()
-        if row:
-            _list_session(conn, profile, session_id, row[0])
-        return row is not None
+        row = conn.execute("SELECT conversation_id, current_session_id FROM conversations "
+                           "WHERE profile = ? AND session_key = ?", (profile, session_key)).fetchone()
+        if row is None:
+            return False
+        _list_session(conn, profile, session_id, row[0])
+        runs = current()
+        if runs is not None and runs != row[1]:
+            _update(conn, row[0], current_session_id=runs)
+            if runs:
+                _list_session(conn, profile, runs, row[0])
+        return True
 
 
 def live(profile: Optional[str] = None) -> list[Conversation]:
@@ -969,6 +1007,34 @@ def rekeyed(keyed: Mapping[str, _T], now: Mapping[str, str]) -> dict[str, _T]:
             **{key: value for key, value in keyed.items() if key not in now}}
 
 
+def _session_in(raw: str) -> Optional[str]:
+    """The session a saved route names; None when it cannot be read."""
+    try:
+        return json.loads(raw)["session_id"]
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def saved_session(persistence: Optional[Persistence], scope: str, key: str, was: str) -> Optional[str]:
+    """What state.db says that the chat *key* runs, for a gateway of *scope* that missed the rename of *was* to it: the
+    route there, else the one that gateway saved under *was*. '' when it has neither, None when that is not known."""
+    if persistence is None:
+        return None
+    try:
+        routes, before = (persistence.routing.routes_of_key(name) for name in (key, was))
+    except PersistenceError as exc:
+        raise ConversationStoreUnavailable(f"the saved routes: {exc}") from exc
+    if raw := routes.get(scope) or before.get(scope):
+        return _session_in(raw)
+    return None if any(routes) else ""  # any: a gateway with another scope has it
+
+
+def has_route(persistence: Persistence, key: str, session_id: str) -> bool:
+    """Whether a gateway of any scope has the route *key*, whatever it runs. The scope '' is no gateway's: it has the
+    local chats and keeps them after their route has gone, so there the session must be *session_id*."""
+    return any(scope or _session_in(raw) == session_id for scope, raw in persistence.routing.routes_of_key(key).items())
+
+
 def renamed_keys(renames: Iterable[Rename], first: Mapping[str, tuple[str, float]], routes: Iterable[str],
                  asked: dict[tuple[str, str], bool]) -> dict[str, str]:
     """The keys of an index that another process's *renames* have passed by, each with the key of its conversation now.
@@ -976,7 +1042,8 @@ def renamed_keys(renames: Iterable[Rename], first: Mapping[str, tuple[str, float
     *first* has the first session the index had for each key, and since when. A later profile of the old name has the
     same keys: its routes are younger than the rename, and none began with a session of the renamed chat. Where the
     index (*routes*) has the chat under both keys, a session in common does not tell, and an existing profile of the
-    old name keeps its own. When none of the renames can be told so, and no profile has the old name, a route there
+    old name keeps its own. A profile that has its first name back keeps the key, which is given too: its route is as
+    old as the rename. When none of the renames can be told so, and no profile has the old name, a route there
     without a row is the chat of the last one: a gateway that had not heard of the rename saved it, and ended before it
     wrote the row. *asked* keeps the store's answers.
     """
@@ -985,17 +1052,22 @@ def renamed_keys(renames: Iterable[Rename], first: Mapping[str, tuple[str, float
     steps = [(r.at, r.old, r.new, named_profile_key_prefix(r.old), named_profile_key_prefix(r.new)) for r in renames]
     found: dict[str, str] = {}
     unwritten: dict[str, str] = {}
+    back: set[str] = set()
     for start, (at, former, _, lost, _) in enumerate(steps):
         for key, (session, since) in first.items():
-            if not key.startswith(lost) or key in found:
+            if not key.startswith(lost) or key in found or key in back:
                 continue
             now, owner = key, ""
             for _, _, name, old, new in steps[start:]:
                 if now.startswith(old):
                     now, owner = new + now[len(old):], name
-            if now == key:
+            if now == key:  # it came back: no later rename of that name is this chat's
+                if since < at:
+                    found[key] = key
+                elif has_run(key, session, profile=former):
+                    back.add(key)
                 continue
-            reused = (profiles / former).is_dir()
+            reused = named_profile_is_live(profiles / former)  # a gateway can leave an empty folder of the old name
             if since >= at and now in routes and reused:
                 continue
             if since >= at and (now, session) not in asked:

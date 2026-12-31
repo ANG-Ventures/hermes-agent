@@ -193,6 +193,17 @@ def test_claimed_task_arrives_unclaimed_and_queued(kanban_root, tmp_path):
     _claim(ids["scratch"])
     archive = kt.export_board("alpha", str(tmp_path / "alpha"))["archive"]
 
+    # A legacy claim has no open run to trigger cleanup. Inspect the shipped
+    # database itself: the importing board also filters local columns.
+    with tarfile.open(archive, "r:gz") as tf:
+        snapshot = tmp_path / "snapshot.db"
+        snapshot.write_bytes(tf.extractfile("alpha/kanban.db").read())
+    with contextlib.closing(sqlite3.connect(snapshot)) as db:
+        assert db.execute(
+            "SELECT claim_lock, claim_expires, worker_pid, last_heartbeat_at FROM tasks WHERE id=?",
+            (ids["scratch"],),
+        ).fetchone() == (None, None, None, None)
+
     kanban_root("target")
     result = kt.import_board(archive)
 

@@ -23,6 +23,22 @@ class WorkerSessionStore(_SessionDB):
                 self._leave()
         return read
 
+    def create_session_with_transcript(self, messages, *, live, session_id, source, **fields):
+        """Create the session holding *messages* (live message dicts), there whole or not at all. *live*: the messages
+        they were made from, which the caller goes on with; one whose files were gone loses their paths as its copy did."""
+        from agent.transcript_repair import adopt_content
+        from persistence.conversation.messages import NewMessage
+        from persistence.conversation.sessions import NewSession
+        self._enter()
+        try:
+            copied = self._store.sessions.create_with_transcript(
+                NewSession(session_id=session_id, source=source, **fields), [NewMessage.from_live(m) for m in messages])
+            for message, outcome in zip(live, copied.outcomes):
+                if outcome.canonical_row:
+                    adopt_content(message, outcome.canonical_row)
+        finally:
+            self._leave()
+
     def delete_session_if_empty(self, session_id, sessions_dir=None):
         self._enter()
         try:

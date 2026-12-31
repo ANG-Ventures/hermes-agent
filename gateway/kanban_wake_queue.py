@@ -29,12 +29,14 @@ import logging
 import os
 import re
 import time
+from concurrent.futures import Future
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Awaitable, Callable, Literal, Optional
 
+from agent.daemon_pool import DaemonThreadPoolExecutor
 from gateway.kanban_watchers_common import _run_in_fresh_context, _tick_step_failed
 from hermes_cli.kanban_identity import actor_evaluation
 from hermes_cli.sqlite_util import is_busy_error
@@ -51,6 +53,15 @@ _SETTING = "delegation.boomerang.wake_child.max_concurrent"
 _PASSABLE = frozenset({"commented", "edited", "attached", "mechanical_wake", "review_deadman",
                        "boomerang_wake_executed",   # another wake child's receipt, beside the event of its write
                        "session_restamped", "home_moved"})   # a new home: start_check reads it
+#: Board events the moved check never counts, whichever session wrote them (t_18dd13a8): each says how the board or a
+#: host runs the card, never what the card is, asks or got. A kind that could bear on a verdict stays out.
+HOUSEKEEPING_KINDS = frozenset({
+    "heartbeat", "claim_extended",                                  # the worker that held the card still lives
+    "loop_host_ended", "orphans_reaped", "worker_leftovers_reaped",  # processes of a run that is over
+    "continuation_observed", "placement_affinity_warn", "retention_shadow",   # a log of what a switched-off rule would do
+    "allocation_wait",                                              # no host is free yet: the card stays ready
+    "dispatch_scope_partial", "dispatch_scope_unknown", "dispatch_collision_warning",   # the file overlap check's notes
+    "notify_suppressed"})                                           # a chat line was withheld
 #: An unreadable board is tried this often before the wake goes to the home its claim names.
 _CHECK_TRIES, _CHECK_RETRY_S = 3, 2.0
 #: A chat that takes one send no faster than this has failed it: the send is retried and the slot is given up.
@@ -592,18 +603,27 @@ def done_parts(row: dict, delegation_id: str) -> Optional[set]:
         return set()
 
 
+LOST_PREFIX = "⚠️ boomerang-wake lost "
+HANDED_OVER = "the wake was handed over"   # the session accepted it; a busy queue, a stop or a crash can still lose it
+TO_HERE = " to this session"
+# limit-reason: two local reads take ms; the same reads of a board on another computer may take 600 s each (CALL_S)
+WORDING_WAIT_S = 10.0
+_WORDING_READS = DaemonThreadPoolExecutor(max_workers=1, thread_name_prefix="wake-line-read")
+_unanswered: Optional[Future] = None   # the read that outlived its wait; until it ends, lines go out without a read
+
+
 def lost_lines(task_id: str, reason: str) -> dict:
     """The chat line of a wake whose helper gave no result, for each end of its re-surface: ``send_part`` posts
-    ``delivered_line`` once the owner session has the wake (nothing is lost then), else ``line``. The line goes to the
+    ``delivered_line`` once the owner session accepted the wake, else ``line``. The line goes to the
     claim's ``route``; ``delivered_away_line`` is for a route that is not the owner session's chat."""
     why = reason.removeprefix("gateway restart, ")
     cut = why != reason
-    delivered = (f"boomerang-wake {task_id}: {'helper cut by a gateway restart' if cut else 'no helper result'} "
-                 f"({why}); the wake was delivered to ")
+    accepted = (f"boomerang-wake {task_id}: {'helper cut by a gateway restart' if cut else 'no helper result'} "
+                f"({why}); {HANDED_OVER}")
     return {
-        "line": f"⚠️ boomerang-wake lost {task_id} (reason: {reason})" + ("; the wake was NOT delivered" if cut else ""),
-        "delivered_line": delivered + "this session",
-        "delivered_away_line": delivered + "the card's owner session, not to this chat"}
+        "line": f"{LOST_PREFIX}{task_id} (reason: {reason})" + ("; the wake was NOT delivered" if cut else ""),
+        "delivered_line": accepted + TO_HERE,
+        "delivered_away_line": accepted + " to the card's owner session, not to this chat"}
 
 
 def _route_is_home(runner: Any, handback: dict) -> bool:
@@ -626,8 +646,44 @@ def _route_is_home(runner: Any, handback: dict) -> bool:
     return hr.same_chat(target, getattr(origin.platform, "value", origin.platform), origin.chat_id, origin.thread_id)
 
 
-async def send_part(runner: Any, handback: dict, part: str, failure: dict, *, handled: bool, arrived: bool,
-                    turn_failed: bool) -> bool:
+async def _for_wording(read: Callable[..., Any], *args: Any, unread: Any) -> Any:
+    """``read(*args)`` off the loop, or ``unread`` when it fails or takes over ``WORDING_WAIT_S``. Only the wording of
+    an owed line depends on it, so it must not hold the line. The wait ends, the read does not: all of them share one
+    thread, and none is tried while an unanswered one still has it."""
+    global _unanswered
+    try:
+        if _unanswered is not None and not _unanswered.done():
+            raise TimeoutError("an earlier read has not ended")
+        job = _WORDING_READS.submit(read, *args)
+        try:
+            return await asyncio.wait_for(asyncio.wrap_future(job), WORDING_WAIT_S)
+        finally:
+            if not job.cancel():   # running or done; one that still waited for the thread is dropped
+                _unanswered = job
+    except Exception as exc:  # health: allow BLE001 -- the line is owed whatever this read says
+        logger.warning("kanban boomerang-wake: %s for the line of %s not read: %r", read.__name__,
+                       args[-1].get("task_id"), exc)
+        return unread
+
+
+def _later_wake(state: Any, handback: dict) -> str:
+    """What a lost line adds when a later wake of its card is open (blocking), else "". It never replaces the line: the
+    later wake does not carry this one's text."""
+    from gateway import kanban_boomerang_wake as ah
+
+    key = handback.get("claim_key") or ""
+    mine, card = state.get_claim(key), key.rpartition("|")[0] + "|"
+    if not mine:
+        return ""
+    later = {c.get("state") for k, c in state.claims().items()
+             if k.startswith(card) and ah._claimed_at(c) > ah._claimed_at(mine)}
+    if later & {ah.STATE_RUNNING, ah.STATE_EXECUTING}:
+        return "; a later wake for this card has started"
+    return "; a later wake for this card is queued" if ah.STATE_CLAIMED in later else ""
+
+
+async def send_part(runner: Any, state: Any, handback: dict, part: str, failure: dict, *, handled: bool,
+                    arrived: bool, turn_failed: bool) -> bool:
     """One part of a pending handback; ``failure`` says why it was not taken."""
     from gateway import kanban_boomerang_wake as ah
 
@@ -637,13 +693,18 @@ async def send_part(runner: Any, handback: dict, part: str, failure: dict, *, ha
             return await ah.resurface(runner, handback, handback.get("turn"))
         if handled:
             return await ah._deliver_handled_line(runner, handback, handback, turn_failed=turn_failed)
-        # ``delivered_line`` says the wake arrived: only on the turn part's receipt (``arrived``), never for a turn
-        # that is still owed or was dead-lettered.
-        line = (handback.get("delivered_line") if arrived else None) or handback.get("line")
+        # ``delivered_line``: only on the turn part's receipt (``arrived``), never for a turn that is still owed or
+        # was dead-lettered. That receipt is the session's acceptance, not a turn, so the line never says delivered.
+        accepted = handback.get("delivered_line") if arrived else None
         away = handback.get("delivered_away_line") if arrived else None
-        if away and not await asyncio.to_thread(_route_is_home, runner, handback):
-            line = away
-        return await ah.post_line(runner, handback, str(line or ""))
+        if away and not (here := await _for_wording(_route_is_home, runner, handback, unread=None)):
+            accepted = away if here is False else accepted.removesuffix(TO_HERE)   # unread: names no session
+        later = ""
+        if str(handback.get("line") or "").startswith(LOST_PREFIX):
+            later = await _for_wording(_later_wake, state, handback, unread="")
+        if accepted:   # the replace: a line stored by a gateway from before t_b43bcc62
+            accepted = accepted.replace("the wake was delivered", HANDED_OVER) + "; whether a turn ran on it is not known"
+        return await ah.post_line(runner, handback, str(accepted or handback.get("line") or "") + later)
     finally:
         ah._SEND_FAILURE.reset(token)
 

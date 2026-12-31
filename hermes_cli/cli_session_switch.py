@@ -8,19 +8,24 @@ from __future__ import annotations
 from contextlib import suppress
 
 
-def _end_current_session(cli, reason: str) -> None:
+def _end_current_session(cli, reason: str, *, flushed: bool = False) -> None:
     """Flush un-persisted messages, then end the current session row with ``reason``.
     Best-effort on both steps (the switch proceeds even if the DB write fails). A switch fires no
     ``on_session_finalize``, so the session's background (``async_rewake``) hooks are stopped here:
     left running they would take what they wait on and wake a session nobody looks at."""
     from agent.shell_hooks import cancel_session
     cancel_session((cli.session_id,))
+    if not flushed:
+        _flush_current_session(cli)
+    with suppress(Exception):
+        cli._session_db.end_session(cli.session_id, reason)
+
+
+def _flush_current_session(cli) -> None:
     if cli.agent:
         with suppress(Exception):
             cli.agent._flush_messages_to_session_db(
                 cli.conversation_history, conversation_history=cli.conversation_history)
-    with suppress(Exception):
-        cli._session_db.end_session(cli.session_id, reason)
 
 
 def _sync_agent_to_session(cli, session_id: str, *, parent_session_id: str, reason: str) -> None:

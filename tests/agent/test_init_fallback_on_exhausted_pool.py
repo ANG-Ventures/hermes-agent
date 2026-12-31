@@ -50,6 +50,7 @@ def test_init_tries_fallback_when_primary_returns_none():
         assert agent.provider == "tencent-token-plan"
         assert agent.model == "kimi2.5"
         assert agent._fallback_activated is True
+        assert "alibaba-coding-plan/qwen3.6-plus unavailable (no working API key or login)" in agent._pending_fallback_notice
 
 
 def test_init_raises_when_no_fallback_configured():
@@ -330,3 +331,37 @@ def test_bind_init_fallback_runtime_keeps_only_a_pool_that_holds_the_key(caplog,
     assert (agent._credential_pool is pool) is kept
     warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
     assert [m for m in warnings if remedy and remedy in m] if remedy else not warnings
+
+
+def _row(**fields):
+    import time
+    return {"id": "row-1", "label": "row-1", "auth_type": "api_key", "priority": 0, "source": "manual",
+            "access_token": "sk-pooled-" + "2" * 24, "last_status": "exhausted", "last_status_at": time.time(), **fields}
+
+
+_REVOKED = {"last_status": "dead", "last_error_code": 401, "last_error_reason": "token_invalidated"}
+_SPENT = "usage limit reached or out of credits"
+
+
+@pytest.mark.parametrize("rows, why", [
+    ([_REVOKED], "its login expired or was revoked"),
+    ([{"last_error_code": 401, "failure_reason": "auth"}], "login failed"),
+    ([{"last_error_code": 402, "failure_reason": "billing"}], _SPENT),
+    ([{"last_error_code": 403, "failure_reason": "billing"}], _SPENT),
+    ([{"last_error_code": 429}], _SPENT),
+    ([{"last_status": "ok", "model_cooldowns": {"m": 4102444800.0}, "model_cooldown_kinds": {"m": "window"}}], _SPENT),
+    # The plan lacks the model: neither a limit that resets nor a login to repair.
+    ([{"last_status": "ok", "model_cooldowns": {"m": 4102444800.0}, "model_cooldown_kinds": {"m": "entitlement"}}],
+     "its plan does not include this model"),
+    ([{"last_error_code": 503, "failure_reason": "overloaded", "cooldown_kind": "transient"}], "temporarily unavailable"),
+    # One revoked login beside one that is only out of quota: waiting or paying brings the provider back.
+    ([_REVOKED, {"last_error_code": 429}], _SPENT),
+])
+def test_the_switch_notice_says_what_the_pool_recorded(rows, why):
+    from types import SimpleNamespace
+    from agent.agent_init_fallback import init_primary_unusable_reason
+    from agent.credential_pool import CredentialPool, PooledCredential
+    pool = CredentialPool("deepseek", [
+        PooledCredential.from_dict("deepseek", _row(id=f"row-{i}", **row)) for i, row in enumerate(rows)])
+    with patch("agent.credential_pool.load_pool", return_value=pool):
+        assert init_primary_unusable_reason(SimpleNamespace(provider="deepseek", model="m")) == why

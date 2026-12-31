@@ -103,6 +103,26 @@ def resume_evidence_history(store, entry, ctx, agent_history, *, separate_observ
     return ResumeEvidence(rows, _dispatched_call_uids(store, ctx.session_id, rows))
 
 
+def continue_stored_question(runner, ctx, agent_history, agent) -> bool:
+    """True when this turn is a durable recovery whose question the transcript already holds
+    (``session_results.stored_question``): the model then gets only the continue note a boot resume gets,
+    never the question again as a new request. The caller stores an empty user row, as for that resume: the
+    note is API-only. A follow-up chained to the recovered turn brings a new message of its own."""
+    from gateway.session_results import stored_question
+    if not stored_question.get() or ctx._interrupt_depth:
+        return False
+    from gateway.auto_resume import _resume_reason_phrase
+    from gateway.run import (
+        _build_resume_pending_message, _describe_inflight_tool_calls, _uses_telegram_observed_group_context)
+    store = runner.session_store
+    rows = resume_evidence_history(store, store._entries.get(ctx.session_key), ctx, agent_history,
+                                   separate_observed=_uses_telegram_observed_group_context(ctx.channel_prompt)).history
+    ctx.message, agent._resume_summary_only = _build_resume_pending_message(
+        agent_history=agent_history, message="", reason_phrase=_resume_reason_phrase("restart_timeout"),
+        resume_mode="auto", inflight_note=_describe_inflight_tool_calls(rows))
+    return True
+
+
 def _call_line(tc: Any) -> str:
     fn = tc.get("function") if isinstance(tc, dict) else None
     fn = fn if isinstance(fn, dict) else {}

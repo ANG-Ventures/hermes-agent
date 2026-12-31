@@ -1562,9 +1562,7 @@ def init_db(
 # Nullable/defaulted columns of the v1 ``tasks`` CREATE TABLE that external
 # harnesses seeding a board with a reduced schema have omitted. Hermes's own
 # DBs always carry them, so this is a no-op there; without it a board that
-# also has ``task_runs`` fails every ``connect()`` inside
-# ``_backfill_legacy_inflight_runs`` ("no such column: claim_lock") — before
-# ``_INITIALIZED_PATHS`` caches, so the dispatcher re-raises each tick (#112953).
+# also has ``task_runs`` can fail during claim migration before initialization is cached (#112953).
 # DDL must match SCHEMA_SQL exactly.
 _BASE_TASK_COLUMNS = (
     ("body", "body TEXT"),
@@ -1847,9 +1845,7 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
 
     if "origin_host" not in cols:
         # After no_worker: a migrated legacy table keeps the fresh column order.
-        if _add_column_if_missing(conn, "tasks", "origin_host", "origin_host TEXT"):
-            from hermes_cli import kanban_continuation as _kcont
-            _kcont.backfill_origin_hosts(conn)
+        _add_column_if_missing(conn, "tasks", "origin_host", "origin_host TEXT")
 
     if "workspace_of" not in cols:
         # After origin_host (fresh column order). Phase 2b-i, t_6d5bc652.
@@ -1966,46 +1962,26 @@ def _settle_open_runs(conn: sqlite3.Connection) -> None:
     if _table_exists(conn, "task_runs"):   # not on a partial board
         from hermes_cli import kanban_records_schema as _krs
         _krs.end_finished_runs(conn)
-        _backfill_legacy_inflight_runs(conn)
+        # A restored board may have lost a run without losing its worker. Preserve
+        # ownership until the normal process checks prove it safe to reclaim.
+        conn.execute("""INSERT INTO task_runs (task_id, profile, status, started_at, max_runtime_seconds,
+                                              claim_lock, claim_expires, worker_pid, worker_started_at, last_heartbeat_at)
+                        SELECT id, assignee, status, COALESCE(started_at, ?), max_runtime_seconds,
+                               claim_lock, claim_expires, worker_pid, worker_started_at, last_heartbeat_at
+                        FROM tasks WHERE status = 'running' AND claim_lock IS NOT NULL
+                        AND NOT EXISTS (SELECT 1 FROM task_runs WHERE task_id = tasks.id AND ended_at IS NULL)""",
+                     (int(time.time()),))
+        conn.execute("UPDATE tasks SET current_run_id = (SELECT MAX(id) FROM task_runs "
+                     "WHERE task_id = tasks.id AND ended_at IS NULL) "
+                     "WHERE status IN ('running') AND NOT EXISTS "
+                     "(SELECT 1 FROM task_runs WHERE id = tasks.current_run_id AND task_id = tasks.id AND ended_at IS NULL) "
+                     "AND id IN (SELECT task_id FROM task_runs WHERE ended_at IS NULL)")
         _krs.enforce_one_open_run(conn, _kb._stamp_no_worker_class)
-
-
-def _backfill_legacy_inflight_runs(conn: sqlite3.Connection) -> None:
-    """One-shot backfill: tasks 'running' before runs existed carried
-    claim_lock / claim_expires / worker_pid on the task row; synthesize a
-    matching task_runs row so end-run / heartbeat have something to write.
-    write_txn serializes against concurrent dispatchers."""
-    with write_txn(conn, allow_nested=True):
-        inflight = conn.execute(
-            "SELECT id, assignee, claim_lock, claim_expires, worker_pid, worker_started_at, "
-            "       max_runtime_seconds, last_heartbeat_at, started_at "
-            "FROM tasks "
-            "WHERE status = 'running' AND current_run_id IS NULL"
-        ).fetchall()
-        for row in inflight:
-            unlinked = conn.execute("SELECT MAX(id) FROM task_runs WHERE task_id = ? AND ended_at IS NULL",
-                                    (row["id"],)).fetchone()[0]
-            if unlinked is not None:   # a second open run is refused: the card gets its pointer back
-                conn.execute("UPDATE tasks SET current_run_id = ? WHERE id = ?", (unlinked, row["id"]))
-                continue
-            started = row["started_at"] or int(time.time())
-            cur = conn.execute(
-                """
-                INSERT INTO task_runs (
-                    task_id, profile, status,
-                    claim_lock, claim_expires, worker_pid, worker_started_at,
-                    max_runtime_seconds, last_heartbeat_at,
-                    started_at
-                ) VALUES (?, ?, 'running', ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    row["id"], row["assignee"], row["claim_lock"],
-                    row["claim_expires"], row["worker_pid"], row["worker_started_at"],
-                    row["max_runtime_seconds"], row["last_heartbeat_at"],
-                    started,
-                ),
-            )
-            conn.execute("UPDATE tasks SET current_run_id = ? WHERE id = ?", (cur.lastrowid, row["id"]))
+        # No end-run trigger fires for an orphan. Reclaim can also write ready -> ready.
+        conn.execute(f"""CREATE TRIGGER IF NOT EXISTS trg_tasks_orphan_claim AFTER UPDATE OF status ON tasks
+                         WHEN NEW.status <> 'running' AND NEW.claim_lock IS NOT NULL
+                         AND NOT EXISTS (SELECT 1 FROM task_runs WHERE task_id = NEW.id AND ended_at IS NULL)
+                         BEGIN {_krs._CLEAR_CLAIM} WHERE id = NEW.id; END""")
 
 # Legacy DBs used a ``TEXT PRIMARY KEY`` id (nullable ``TEXT last_event_id``
 # for ``kanban_notify_subs``); the additive migrations can't change a column
@@ -2109,6 +2085,9 @@ def _rebuild_drifted_tables(conn: sqlite3.Connection) -> None:
     # savepoint also remains atomic when this helper is called standalone.
     conn.execute("SAVEPOINT rebuild_drifted_tables")
     try:
+        if "task_runs" in drifted:
+            # Otherwise SQLite retargets the card trigger to task_runs_legacy on rename.
+            conn.execute("DROP TRIGGER IF EXISTS trg_tasks_orphan_claim")
         for table in drifted:
             create_sql, index_sqls = _REBUILD_SPECS[table]
             old_cols = [c["name"] for c in conn.execute(f"PRAGMA table_info({table})")]

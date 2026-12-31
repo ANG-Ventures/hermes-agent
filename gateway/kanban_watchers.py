@@ -1905,15 +1905,8 @@ class GatewayKanbanWatchersMixin:
         from gateway.session import SessionSource
 
         if "_wake_key" in sub:
-            from dataclasses import replace
-            from gateway.routing_identity import StoredRouteGone
-            key = sub["_wake_key"]
-            entry = self.session_store.lookup_by_session_key(key)
-            if not entry or not entry.origin or entry.origin.platform != plat:
-                raise StoredRouteGone("stored wake route unavailable")
-            source = replace(entry.origin)
-            if self.session_store._generate_session_key(source) != key:
-                raise StoredRouteGone("stored wake route changed")
+            from gateway.routing_identity import stored_wake_source
+            source = stored_wake_source(self.session_store, sub["_wake_key"], plat)
             return source, _WakeRoutingIdentity(source.user_id or "", source.user_id_alt or "", source.scope_id or "")
 
         if not profile:
@@ -2440,8 +2433,7 @@ class GatewayKanbanWatchersMixin:
                         _alerts_entry = await asyncio.to_thread(
                             _alh.live_alerts_home, getattr(self, "session_store", None),
                             _alerts_home_sid, _hr.read_session_row,
-                            **({"board": board_slug, "task_id": sub["task_id"]}
-                               if recorded else {}),
+                            runner=self, board=board_slug, task_id=sub["task_id"],
                         )
                         if _alerts_entry is not None:
                             _alerts_ids, _alerts_own_ids = _alh.redirect_ids(
@@ -2473,6 +2465,7 @@ class GatewayKanbanWatchersMixin:
                         # chat subscribes to many tasks) legible at a glance.
                         who = (task.assignee if task and task.assignee else None)
                         tag = f"@{who} " if who else ""
+                        ran_on = f"\n{ev.payload['ran_on']}" if ev.payload and ev.payload.get("ran_on") else ""
                         if kind == "completed":
                             # Prefer the run's summary (the worker's
                             # intentional human-facing handoff, carried
@@ -2480,9 +2473,7 @@ class GatewayKanbanWatchersMixin:
                             # task.result for legacy rows written before
                             # runs shipped.
                             handoff = ""
-                            payload_summary = None
-                            if ev.payload and ev.payload.get("summary"):
-                                payload_summary = str(ev.payload["summary"])
+                            payload_summary = str((ev.payload or {}).get("summary") or "")
                             if payload_summary:
                                 lines = payload_summary.strip().splitlines()
                                 h = lines[0][:200] if lines else payload_summary[:200]
@@ -2506,12 +2497,12 @@ class GatewayKanbanWatchersMixin:
                                 msg = (
                                     f"↩️ {board_tag}{tag}Kanban {sub['task_id']} closed"
                                     f" — premise superseded by "
-                                    f"{str(superseded_by)[:160]} — {title}{handoff}"
+                                    f"{str(superseded_by)[:160]} — {title}{handoff}{ran_on}"
                                 )
                             else:
                                 msg = (
                                     f"✔ {board_tag}{tag}Kanban {sub['task_id']} done"
-                                    f" — {title}{handoff}"
+                                    f" — {title}{handoff}{ran_on}"
                                 )
                         elif kind == "blocked":
                             reason = ""
@@ -2590,7 +2581,7 @@ class GatewayKanbanWatchersMixin:
                                 )
                             msg = (
                                 f"👀 {board_tag}{tag}Kanban {sub['task_id']} ready for review"
-                                f" — {title}{handoff}"
+                                f" — {title}{handoff}{ran_on}"
                             )
                         elif kind == "changes_requested":
                             payload = ev.payload or {}
@@ -3381,7 +3372,7 @@ class GatewayKanbanWatchersMixin:
                             except (_alh.HomeLeased, WakeRefused) as _refused:
                                 # Nothing was sent and the chat is alive (another delivery owns its home, its
                                 # queue refused the wake): the next tick asks again, no strike on the subscription.
-                                await _settle.refund_wake(d, _refused)
+                                await _settle.refund_wake(self, d, _refused)
                                 await _settle.put_back(self, d)
                                 continue
                             except Exception as _wk_err:

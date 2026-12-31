@@ -1083,10 +1083,10 @@ class GatewayStartupMixin:
                 continue  # no final reply to deliver: the turn resumes
             if text:
                 await asyncio.to_thread(
-                    record_crash_left_reply,
-                    obligation_id=compute_obligation_id(key, f"crash:{token}", text), session_key=key,
-                    platform=str(getattr(origin.platform, "value", origin.platform)), chat_id=origin.chat_id,
-                    thread_id=origin.thread_id, content=text, since=started, adapter_profile=profile)
+                    record_crash_left_reply, obligation_id=compute_obligation_id(key, f"crash:{token}", text),
+                    session_key=key, platform=str(getattr(origin.platform, "value", origin.platform)),
+                    chat_id=origin.chat_id, thread_id=origin.thread_id, content=text, since=started, adapter_profile=profile,
+                    routing_metadata={k: getattr(origin, k) for k in ("scope_id", "user_id", "profile")})  # a relay needs them
             if await self.async_session_store.clear_turn_active(key, token) and text:
                 ledgered += 1
         return ledgered
@@ -1951,7 +1951,7 @@ class GatewayStartupMixin:
     )
     _POST_RECONNECT_WATCHERS = ("_handoff_watcher", "_async_delegation_watcher", "_loop_wakeup_watcher",
         "_goal_idle_wake_watcher", "_profile_reconcile_watcher", "_delegation_auto_resume_watcher",
-        "_owner_reach_watcher", "_thread_archive_watcher")
+        "_owner_reach_watcher", "_thread_archive_watcher", "_model_batch_watcher")
 
     _status_reporter: Optional[StatusReporter] = None
 

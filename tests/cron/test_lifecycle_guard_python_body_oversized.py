@@ -42,7 +42,7 @@ def _heredoc(path: Path, imports: str = "json, os", extra: str = "") -> str:
 
 def test_probe1_147kb_line_in_non_read_only_body_is_refused_on_line_cap(tmp_path):
     data = _json_line(tmp_path / "small.json", SMALL)
-    unsafe, refusal = scan_gateway_lifecycle(_heredoc(data), cwd=str(tmp_path))
+    unsafe, refusal = scan_gateway_lifecycle(_heredoc(data, extra=RUNS), cwd=str(tmp_path))
     assert unsafe
     assert str(data) in refusal and "longest-line cap" in refusal
 

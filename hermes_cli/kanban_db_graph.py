@@ -326,11 +326,26 @@ def unsettled_run_events(conn: sqlite3.Connection, kind: str, settled_by: str, s
         (kind, since, settled_by))]
 
 
+def running_rerouted(conn: sqlite3.Connection, reason: str) -> int:
+    """Runs of this board now that the dispatcher started on another route for ``reason``. Its event is written with the
+    claim, so a start still on its way counts."""
+    return conn.execute(
+        "SELECT COUNT(DISTINCT t.id) FROM tasks t JOIN task_events e ON e.run_id = t.current_run_id WHERE t.status = "
+        "'running' AND e.task_id = t.id AND e.kind = 'dispatch_provider_fallback' "
+        "AND json_extract(e.payload, '$.reason') = ?", (reason,)).fetchone()[0]
+
+
 def running_host_loops(conn: sqlite3.Connection) -> int:
     """Runs of this board whose loop is on a pool host now. ``loop_host_started`` counts a stub from before BOOKED."""
     return conn.execute(
         "SELECT COUNT(DISTINCT t.id) FROM tasks t JOIN task_events e ON e.run_id = t.current_run_id WHERE t.status = "
         "'running' AND e.task_id = t.id AND e.kind IN (?, 'loop_host_started')", (BOOKED,)).fetchone()[0]
+
+
+def run_events(conn: sqlite3.Connection, run_id: int, kind: str) -> "list[_kb.Event]":
+    """One run's events of one ``kind``, oldest first (``idx_events_run``: the card's other runs are not read)."""
+    return [_kb.Event.from_row(r) for r in conn.execute(
+        "SELECT * FROM task_events WHERE run_id = ? AND kind = ? ORDER BY id", (run_id, kind))]
 
 
 def run_has_event(conn: sqlite3.Connection, run_id: int, kind: str) -> bool:

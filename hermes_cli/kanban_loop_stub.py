@@ -153,7 +153,7 @@ def login_url(task: Any) -> Optional[str]:
     and ``.env``. The worker's own resolver answers from those two (so ``model.base_url`` counts), and the key it finds
     has to be a value of that ``.env``. None for a provider with any login in ``auth.json``, which the worker could pick
     and which is never sent, for OAuth, a key command or a cloud SDK, and for a provider that does not resolve: that
-    loop runs here."""
+    loop runs here. A ``keyless_door`` provider needs no login: its own address."""
     from agent.credential_pool import custom_provider_pool_key_candidates
     from agent.credential_pool.seeding import has_stored_login, without_pools
     from hermes_cli.auth_plugin_providers import registry_lookup
@@ -165,6 +165,7 @@ def login_url(task: Any) -> Optional[str]:
     from hermes_cli.kanban_tick_steps import route_memo
     from hermes_cli.profiles import normalize_profile_name, resolve_profile_env
     from hermes_cli.runtime_provider import resolve_runtime_provider
+    from providers import get_provider_profile
     provider = (effective_provider(task) or "").strip().lower()
     if not provider:
         return None
@@ -174,6 +175,9 @@ def login_url(task: Any) -> Optional[str]:
 
         def resolve() -> Optional[str]:
             with _worker_profile_scope(home):
+                door = get_provider_profile(provider)
+                if door is not None and door.keyless_door:
+                    return None if has_stored_login(provider) else door.base_url
                 entry = find_provider_entry(load_config().get("providers"), provider)[1] or {}
                 known = registry_lookup(provider)       # OpenRouter has no row there
                 by_key = known.auth_type == "api_key" if known else bool(entry) or provider == "openrouter"

@@ -108,12 +108,12 @@ def _launch_env_captured() -> bool:
         return _snapshot is not None
 
 
-def _launch_env_source_writes(home: str) -> dict[str, str]:
-    """For ``env_loader`` only: name → source of every write the snapshot holds for *home*."""
+def _launch_env_source_writes(home: str) -> dict[str, tuple[str, str]]:
+    """For ``env_loader`` only: name → (source, value) of every write the snapshot holds for *home*."""
     with _lock:
         if _snapshot is None:
             return {}
-        return {name: rec[0] for (key, name), rec in _source_writes.items() if key == home}
+        return {name: rec[:2] for (key, name), rec in _source_writes.items() if key == home}
 
 
 def _track_launch_env_write(home: str, name: str, source: str, published: str, prior: Optional[str],

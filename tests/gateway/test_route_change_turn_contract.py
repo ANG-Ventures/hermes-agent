@@ -444,82 +444,33 @@ def test_cross_session_pin_mismatch_announces_on_emitted_turn(monkeypatch, tmp_p
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("event, tail", [
-    (None, "on fallback from pinned openrouter/user-pinned/model"),
-    # t_30f51ad8: the relay refused the pin; the reason reaches the chat, not only the ledger.
-    ({"old_provider": "openrouter", "head_label": "pinned seat unavailable", "pin_rider": "pinned seat drained"},
-     "pinned seat drained; back to openrouter/user-pinned/model when it is available"),
-])
-def test_pinned_session_on_its_own_fallback_says_so_once_per_episode(monkeypatch, tmp_path, event, tail):
-    """t_40a9186f: the pinned session replying on its own fallback read "emitting
-    session uses a different route", on every reply. Mutation: pass
-    own_fallback=False from _announce_chat_pin_mismatch -> RED (wording + count)."""
-    from gateway.chat_model_pins import ChatModelPins
-    from gateway.config import GatewayConfig
-    from gateway.session import SessionStore
-
-    agent = make_agent(monkeypatch)
-    agent._last_fallback_event = event
-    monkeypatch.setattr(agent, "_interruptible_api_call", lambda *a, **kw: response())
-    monkeypatch.setattr(agent, "_interruptible_streaming_api_call", lambda *a, **kw: response())
-    owner = make_turn_owner(agent, None)
-    store = SessionStore(sessions_dir=tmp_path, config=GatewayConfig())
-    store._db = None
-    owner.session_store = store
-    pin = {"model": "user-pinned/model", "provider": "openrouter"}
-    ChatModelPins(tmp_path).set("main", "discord", "test-chat", pin)
-    # The emitting session is this chat's own, so its choice IS the pin: this is its own failover.
-    monkeypatch.setattr(store, "get_chat_model_pin", lambda key: (True, dict(pin)))
-    adapter = RecordingAdapter()
-
-    async def scenario():
-        await run_turn(owner, agent, adapter)
-        await run_turn(owner, agent, adapter)
-        notices = [text for _, text, _ in adapter.messages if "⚠️ replying on" in text]
-        assert len(notices) == 1, notices
-        assert notices[0] == f"⚠️ replying on openrouter/primary/model — {tail}", notices[0]
-        assert "different route" not in notices[0]
-
-    asyncio.run(scenario())
-
-
-def test_chat_pin_notice_branches():
-    from agent.chat_completion_helpers import chat_pin_own_fallback, format_chat_pin_notice
+def test_chat_pin_is_own_and_cross_session_wording():
+    from agent.chat_completion_helpers import chat_pin_is_own, format_chat_pin_notice
 
     pin = {"model": "claude-fable-5-1", "provider": "claude-alr"}
-    own = format_chat_pin_notice("claude-fable-5-1", "claude-btpr", pin, own_fallback=True,
-                                 fallback_label="content-alias refused")
-    assert own == ("⚠️ replying on claude-btpr/claude-fable-5-1 (fallback: content-alias refused)"
-                   " — pinned route claude-alr/claude-fable-5-1")
     other = format_chat_pin_notice("claude-fable-5-1", "claude-btpr", pin)
     assert other.endswith("emitting session uses a different route")
-    agent = SimpleNamespace(_primary_runtime={"model": "claude-fable-5-1", "provider": "claude-alr"},
-                            _last_fallback_event={"head_label": "content-alias refused"})
-    assert chat_pin_own_fallback(agent, pin) == (True, "content-alias refused")
+    agent = SimpleNamespace(_primary_runtime={"model": "claude-fable-5-1", "provider": "claude-alr"})
+    assert chat_pin_is_own(agent, pin)
     agent._primary_runtime = {"model": "claude-fable-5-1", "provider": "claude-dtlr"}
-    assert chat_pin_own_fallback(agent, pin) == (False, None)
+    assert not chat_pin_is_own(agent, pin)
 
 
 def test_chat_pin_to_slot_name_matches_the_slots_current_id(monkeypatch):
     """t_13e3c18c: a chat pinned with ``!model opus`` replying on the slot's id is not a fallback."""
-    from agent.chat_completion_helpers import chat_pin_own_fallback, format_chat_pin_notice
+    from agent.chat_completion_helpers import chat_pin_is_own, format_chat_pin_notice
     from hermes_cli import model_registry
 
     monkeypatch.setattr(model_registry, "slot_view", lambda: {"opus": "claude-opus-5-5"})
     pin = {"model": "opus", "provider": "claude-alr"}
     agent = SimpleNamespace(_primary_runtime={"model": "claude-opus-5-5", "provider": "claude-alr"},
                             _last_fallback_event=None)
-    own, label = chat_pin_own_fallback(agent, pin)
-    assert own is True
-    assert format_chat_pin_notice("claude-opus-5-5", "claude-alr", pin,
-                                  own_fallback=own, fallback_label=label) is None
+    assert chat_pin_is_own(agent, pin)
+    assert format_chat_pin_notice("claude-opus-5-5", "claude-alr", pin) is None
     # A session override that stores the slot name is the pinned session too.
-    assert chat_pin_own_fallback(SimpleNamespace(_primary_runtime=None), pin,
-                                 {"model": "opus", "provider": "claude-alr"})[0] is True
+    assert chat_pin_is_own(SimpleNamespace(_primary_runtime=None), pin, {"model": "opus", "provider": "claude-alr"})
     # A real fallback off the slot still warns, naming the slot.
-    real = format_chat_pin_notice("claude-fable-5-1", "claude-btpr", pin, own_fallback=True)
-    assert real == ("⚠️ replying on claude-btpr/claude-fable-5-1 — on fallback from "
-                    "pinned claude-alr/opus")
+    assert "pinned to claude-alr/opus" in format_chat_pin_notice("claude-fable-5-1", "claude-btpr", pin)
     assert format_chat_pin_notice("claude-sonnet-5", "claude-alr", pin) is not None
     # A lane-prefixed slot pin matches the live id with the prefix normalized off.
     monkeypatch.setattr(model_registry, "slot_view", lambda: {"sol": "gpt-6.2-sol"})

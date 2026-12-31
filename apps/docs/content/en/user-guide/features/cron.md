@@ -640,8 +640,10 @@ cron:
 
 One-shot jobs, jobs with a finite `repeat` count (the interrupted run may be their last), and jobs whose failure lane is `local` are not rerouted.
 
-When a job runs on a fallback model instead of its own, the scheduler sends an
-alert (once per job, model switch and day). Set where those alerts go, with the
+When a job runs on a fallback model instead of its own, its output starts with one
+line that says which model answered instead of which, and why. A `[SILENT]` run stays
+silent. The scheduler also sends an alert (once per job, model switch and day) that
+names the job's own model and the one the run ended on. Set where those alerts go, with the
 same values as a job's `deliver` (except `inbox`):
 
 ```yaml

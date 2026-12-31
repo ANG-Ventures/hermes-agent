@@ -3,11 +3,12 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import NamedTuple, Optional
 
 from hermes_cli import kanban_records as rec
 from hermes_cli.kanban_records_prs import _key
@@ -126,6 +127,9 @@ def change_of(repo, number, head):
 
 
 def links(repo, number, *, kind=None):
+    """The live links of a PR. A parent can have been closed since its link was written, so a reader asks GitHub for
+    it. Merged: the link is met. Open, or no answer: the PR waits. Closed unmerged: it waits too, and the reader says
+    so, because the branch may hold the parent's commits and only a person or the card's worker can tell."""
     return _default_rows(PrLink, 'pr_links', 'AND ended_at IS NULL AND (? IS NULL OR kind=?) ORDER BY id',
                          (*_key(repo, number), kind, kind))
 
@@ -279,11 +283,15 @@ def links_db(c):
 
 def _link(c, source, target, by, proof, *, local=False, replay=None, head=None, changed=None):
     """The id of the new link, or None when the board has it. A declaration without ``head`` is explicit: it takes over
-    the inferred link of the same two PRs, which could end by itself, and one a rebuild made.
+    the inferred link of the same two PRs, which could end by itself. A new one of either kind takes over a link that a
+    rebuild made, so an undo of the rebuild leaves it.
 
     ``replay``: ``(card, when it was said)`` of a line read again. A link that was ended after that stays ended, and no
-    other PR of the card takes up the wait. An inferred link says nothing about an explicit line, nor, when the parent
-    is the card's own PR, about the card's other PRs."""
+    other PR of the card takes up the wait; card None: the line names its own PR, so only that one counts. An inferred
+    link says nothing about an explicit line, nor, when the parent is the card's own PR, about the card's other PRs.
+
+    A link that an operator declared stays the operator's, whoever says it again, and becomes the operator's when a
+    worker said it first: :func:`_link_end` lets a worker end only a worker's."""
     if source == target:
         raise ValueError('a PR cannot land after itself')
     db = 'main' if local else links_db(c)
@@ -294,8 +302,19 @@ def _link(c, source, target, by, proof, *, local=False, replay=None, head=None, 
                 (SELECT 1 FROM main.card_prs WHERE task_id=? AND role='implements' AND repo=? AND number=?)))""",
             (*target, replay[1], head is not None, *source, replay[0], replay[0], *target)).fetchone():
         return None
-    if head is None and _alter(c, db, source, target, changed, rebuilt=not replay and proof != 'rebuilt',
-                                to_head=None, set_by=by, proof=proof):
+    live = c.execute(f"""SELECT to_head,set_by,proof FROM {db}.pr_links WHERE repo=? AND number=? AND kind='lands_after'
+                         AND to_repo=? AND to_number=? AND ended_at IS NULL""", (*source, *target)).fetchone()
+    if live:
+        theirs, ours = _by_operator(*live[1:]), _by_operator(by, proof)
+        explicit = head is None and live[0] is not None
+        taken = live[2] == 'rebuilt' and proof != 'rebuilt' and not replay
+        new = {'to_head': None} if explicit else {}
+        if (ours or not theirs) and (explicit or taken or ours > theirs):
+            new.update(set_by=by, proof=proof)
+        elif taken:
+            new['proof'] = 'operator'
+        if new:
+            _alter(c, db, source, target, changed, '1', **new)
         return None
     done = c.execute(f'''INSERT INTO {db}.pr_links(repo,number,kind,to_repo,to_number,to_head,set_by,proof,created_at)
                          VALUES (?,?,'lands_after',?,?,?,?,?,?) ON CONFLICT DO NOTHING''',
@@ -303,12 +322,19 @@ def _link(c, source, target, by, proof, *, local=False, replay=None, head=None, 
     return done.lastrowid if done.rowcount else None
 
 
-def _alter(c, db, source, target, changed, *, rebuilt=False, **new):
-    """Change the live inferred link of the two PRs, if there is one; ``changed`` gets the row as it was.
-    ``rebuilt``: or the one a rebuild made. A new declaration takes that over, so an undo of the rebuild leaves it."""
+def _by_operator(by, proof):
+    """An operator declared the link. A rebuilt one has only the comment's author, whom :func:`declarer` has proven."""
+    from hermes_cli import kanban_actors
+    from hermes_cli.kanban_identity import is_operator_label
+
+    return proof == 'operator' or proof == 'rebuilt' and (
+        is_operator_label(by.split('/')[0]) or kanban_actors.resolve(by).operator)
+
+
+def _alter(c, db, source, target, changed, where, **new):
+    """Change the live link of the two PRs, if there is one and it is ``where``; ``changed`` gets the row as it was."""
     was = c.execute(f"SELECT * FROM {db}.pr_links WHERE repo=? AND number=? AND kind='lands_after' AND to_repo=? "
-                    "AND to_number=? AND ended_at IS NULL AND (to_head IS NOT NULL OR (proof='rebuilt' AND ?))",
-                    (*source, *target, rebuilt)).fetchone()
+                    f'AND to_number=? AND ended_at IS NULL AND {where}', (*source, *target)).fetchone()
     if was is None:
         return False
     c.execute(f"UPDATE {db}.pr_links SET {','.join(f'{k}=?' for k in new)} WHERE id=?", (*new.values(), was['id']))
@@ -322,18 +348,61 @@ def _alter(c, db, source, target, changed, *, rebuilt=False, **new):
 _PARENT_AT = re.compile(r'(?:([\w.-]+/[\w.-]+))?#([1-9]\d*)@([0-9a-f]{7,40})\b.*', re.I)
 
 
-def _stack(c, parent, sources, by, proof, *, local, replay, changed):
-    """The links of a ``#N@sha`` line, for the card's PRs in the parent's repo: a branch is cut from its own repo. When
+def _stack(c, target, sources, by, proof, *, head, spent, local, replay, changed):
+    """The links of a ``#N@sha`` line, for the card's PRs in the repo of ``target``, the parent: a branch is cut from its own. When
     the parent is the card's PR too, only the later ones wait for it, or a chain of PRs could wait for each other. Its
-    row can come after the line was read: the link the line gave an older PR then ends. ``to_head`` marks such a link."""
+    row can come after the line was read: the link the line gave an older PR then ends. ``to_head`` marks such a link.
+    A ``spent`` line gives no new one."""
     for child in sources:
-        target = _key(parent[1] or child[0], parent[2])
         if child[0] != target[0] or child == target:
             continue
-        if target not in sources or child[1] > target[1]:
-            yield _link(c, child, target, by, proof, local=local, replay=replay, head=parent[3].lower())
-        else:
-            _alter(c, 'main' if local else links_db(c), child, target, changed, ended_at=int(time.time()))
+        if target in sources and child[1] < target[1]:
+            _alter(c, 'main' if local else links_db(c), child, target, changed, 'to_head IS NOT NULL',
+                   ended_at=int(time.time()))
+        elif not spent:
+            yield _link(c, child, target, by, proof, local=local, replay=replay, head=head, changed=changed)
+
+
+class _Row(NamedTuple):
+    """A PR the card implements or did. ``since`` is the earliest it can have had the PR: a hand-back is recorded at its
+    end, so its PR counts from the start of its run. ``pr-link`` gives the card the PR when it runs."""
+    pr: tuple
+    given: int
+    since: int
+    ended: Optional[int]
+    replaced: bool
+
+
+def _history(c, tid):
+    return [_Row((row[0], row[1]), *row[2:]) for row in c.execute(
+        """SELECT p.repo,p.number,p.created_at,min(p.created_at,coalesce(r.started_at,p.created_at)),p.ended_at,
+                  p.end_reason IS 'superseded'
+           FROM card_prs p LEFT JOIN task_runs r ON r.id=p.run_id AND r.task_id=p.task_id AND p.source!='verb'
+           WHERE p.task_id=? AND p.role='implements'""", (tid,))]
+
+
+def _had(rows, at):
+    """Those of ``rows`` that the card can have had at ``at``, or when it had none, the first it got after that."""
+    rows = [row for row in rows if row.ended is None or row.ended >= at]
+    had = [row for row in rows if row.since <= at]
+    if rows and not had:
+        first = min(row.given for row in rows)
+        had = [row for row in rows if row.since <= first]
+    return had
+
+
+def _child(rows, at, sources):
+    """The one PR of ``sources`` that a line without its child is about: the card's only one of then, or the only one it
+    had when that was superseded. Once the PR has merged, no later one takes up its wait."""
+    while len(prs := {row.pr for row in _had(rows, at)}) == 1:
+        pr, = prs
+        if pr in sources:
+            return pr
+        at = max((row.ended for row in rows if row.pr == pr and row.replaced), default=None)
+        if at is None:
+            return None
+        rows = [row for row in rows if row.pr != pr]
+    return None
 
 
 def _comment_links(c, tid, body, by, proof, *, local=False, said_at=None, changed=None):
@@ -341,31 +410,76 @@ def _comment_links(c, tid, body, by, proof, *, local=False, said_at=None, change
     made, replay = [], None if said_at is None else (tid, said_at)
     sources = [tuple(r) for r in c.execute("SELECT repo,number FROM card_prs WHERE task_id=? AND role='implements' "
                                             'AND ended_at IS NULL', (tid,))]
+    # What a line without a repo, or without its child, is about: the card can have been given other PRs since.
+    history = [] if said_at is None else _history(c, tid)
+    repos = {repo for repo, _ in (sources if said_at is None else [row.pr for row in _had(history, said_at)])}
     for value in _markers(body, 'lands-after', 'stacked-on'):
         parts, parent = value.split(), _PARENT_AT.fullmatch(value)
         if not sources and (parent or len(parts) == 1 or proof != 'operator'):
             _missing_owner(tid)
             continue
+        if value.startswith('#') and len(repos) != 1:   # nothing says whose number it is: neither make nor end a link
+            continue
+        repo = next(iter(repos)) if value.startswith('#') else None
         if parent:
-            made += _stack(c, parent, sources, by, rec._link_proof.get() or proof, local=local, replay=replay,
-                           changed=changed)
+            # Read again, the line also counts for a PR opened since: it is often posted before the PR. Not when each PR
+            # it was about has merged.
+            target = _key(repo or parent[1], int(parent[2]))
+            then = _had([row for row in history if row.pr != target and row.pr[0] == target[0]], said_at)
+            spent = bool(then) and all(row.ended is not None and not row.replaced for row in then)
+            made += _stack(c, target, sources, by, rec._link_proof.get() or proof, head=parent[3].lower(), spent=spent,
+                           local=local, replay=replay, changed=changed)
             continue
         try:
             if len(parts) == 2:
                 source, target = map(_pr_key, parts)
                 if proof != 'operator' and source not in sources:
                     continue
-            elif len(parts) == 1 and len(sources) == 1:
-                source = sources[0]
-                target = _pr_key(source[0] + value if value.startswith('#') else value)
+            elif len(parts) == 1:
+                target = _pr_key((repo or '') + value)
+                # The card may have been given the parent, too, since the line was written.
+                if said_at is None:
+                    children = [s for s in sources if s != target and repo in (None, s[0])]
+                    source = children[0] if len(children) == 1 else None
+                else:
+                    source = _child([row for row in history if row.pr != target and repo in (None, row.pr[0])], said_at, sources)
+                if source is None:
+                    continue
             else:
                 continue
         except ValueError:   # not a declaration
             continue
         if source != target:
-            made.append(_link(c, source, target, by, rec._link_proof.get() or proof, local=local, replay=replay,
-                              changed=changed))
+            made.append(_link(c, source, target, by, rec._link_proof.get() or proof, local=local, changed=changed,
+                              replay=replay and (None if len(parts) == 2 else tid, said_at)))
     return [link for link in made if link is not None]
+
+
+def _end_closed(made):
+    """End those of the replayed links ``made`` whose parent GitHub says is closed unmerged: it never lands, and a
+    reader holds the child of a live link until it does. After their commit, so no lock is held while GitHub answers.
+    A hand-back waits for this, so the time is bounded: a parent not asked by then keeps its link, as with no answer."""
+    from hermes_cli import kanban_db as kb, kanban_open_pr
+
+    if not made:
+        return
+    try:
+        # The file links_db writes to: a named board's worker has its own board pinned.
+        with kb.connect_closing(kb._board_db_path_ignoring_pin(kb.DEFAULT_BOARD)) as c:
+            rows = c.execute('SELECT to_repo,to_number,id,to_head,set_by,proof FROM pr_links WHERE ended_at IS NULL '
+                             f"AND id IN ({','.join('?' * len(made))})", made).fetchall()
+            closed, until = set(), time.monotonic() + kanban_open_pr.QUERY_TIMEOUT_SECONDS
+            for parent in dict.fromkeys(tuple(row[:2]) for row in rows):
+                if time.monotonic() >= until:
+                    break
+                if (kanban_open_pr.query_pr_state(*parent) or {}).get('state') == 'CLOSED':
+                    closed.add(parent)
+            with kb.write_txn(c):   # not a link that somebody declared while GitHub was asked
+                c.executemany('UPDATE pr_links SET ended_at=? WHERE id=? AND to_head IS ? AND set_by=? AND proof=? '
+                              'AND ended_at IS NULL',
+                              [(int(time.time()), *row[2:]) for row in rows if tuple(row[:2]) in closed])
+    except Exception as exc:  # health: allow BLE001 -- the board write is committed: too late to fail it; logged
+        rec.failed('links', exc)
 
 
 def implements(c, tid, run):
@@ -385,7 +499,8 @@ def declarer(c, row, by, proof):
     was proven only when ``records.actors`` is not off; the event of :func:`record_comment` always does."""
     tid = row['task_id']
     # First: an operator who claimed a review writes with that run's id.
-    if proof == 'operator' or proof in ('unverified', 'worker_run') and c.execute(   # not a cron job's line
+    alias = proof == 'machine' and not row.get('cron_job') and not row.get('via_child')   # ``apollo/operator``
+    if proof == 'operator' or (alias or proof in ('unverified', 'worker_run')) and c.execute(   # not a cron job's line
             "SELECT 1 FROM task_events WHERE task_id=? AND kind='link_declared' AND json_valid(payload) "
             "AND json_extract(payload,'$.comment_id')=? AND json_extract(payload,'$.by')=?",
             (tid, row['id'], by)).fetchone():
@@ -397,6 +512,13 @@ def _implementing_run(c, tid):
     """This process is the card's current run, and that run implements."""
     run = rec.own_run(c, tid)
     return run is not None and implements(c, tid, run)
+
+
+def _in_cron():
+    from gateway.session_context import is_cron_session
+    from hermes_cli.kanban_identity import CRON_JOB_ID_ENV
+
+    return bool(os.environ.get(CRON_JOB_ID_ENV)) or is_cron_session()
 
 
 def record_comment(c, tid, author, body, *, run_id, grant_id=None, unproven=False):
@@ -430,7 +552,8 @@ def record_comment(c, tid, author, body, *, run_id, grant_id=None, unproven=Fals
 
     actor = rec.prepare('links', implementer)
     if actor:
-        if actor == 'operator':   # read by `declarer`, for a card that gets its PR later
+        # Read by `declarer`, for a card that gets its PR later. A comment the journal restores has no cron receipt.
+        if actor == 'operator' and not _in_cron():
             from hermes_cli import kanban_db as kb
             comment = c.execute('SELECT max(id) FROM task_comments WHERE task_id=?', (tid,)).fetchone()[0]
             kb._append_event(c, tid, 'link_declared', {'comment_id': comment, 'by': author}, run_id=run_id)
@@ -453,6 +576,7 @@ def link_declared(c, tid):
     """The card was given a PR: write the links its earlier comments declare. A worker names the parent when it cuts the
     branch, before its own PR exists. Call it after the write of the ``card_prs`` row."""
     from hermes_cli import record_switch
+    from hermes_cli.kanban_db_connect import on_commit
 
     if record_switch.mode('links') == 'off':
         return
@@ -460,6 +584,8 @@ def link_declared(c, tid):
     def lines():
         return c.execute("SELECT * FROM task_comments WHERE task_id=? AND (instr(lower(body), 'lands-after:') "
                          "OR instr(lower(body), 'stacked-on:')) ORDER BY id", (tid,)).fetchall()
+
+    made = []
 
     def declared():
         from hermes_cli.kanban_records_rebuild import _author
@@ -470,13 +596,16 @@ def link_declared(c, tid):
         for row in map(dict, lines()):
             by, proof, _ = _author(c, row)
             if proof := declarer(c, row, by, proof):
-                _comment_links(c, tid, row['body'], by, proof, said_at=row['created_at'])
+                made.extend(_comment_links(c, tid, row['body'], by, proof, said_at=row['created_at']))
+
+    def write():
+        _write_links(c, declared, when=lines)
+        on_commit(c, lambda: _end_closed(made))
 
     if record_switch.mode('prs') == 'shadow':   # its row is written after the commit, whatever the mode of links
-        from hermes_cli.kanban_db_connect import on_commit
-        on_commit(c, lambda: _write_links(c, declared, when=lines))
+        on_commit(c, write)
     else:
-        _write_links(c, declared, when=lines)
+        write()
 
 
 # --- PR-only verbs -------------------------------------------------------------------------------
@@ -590,11 +719,11 @@ def _change(c, args, who, proof):
                       int(time.time()))).rowcount
 
 
-def _lands_after(c, args, who, proof):
+def _linker(source, proof):
+    """Refuse a caller that is neither an operator nor the run that implements the PR ``source``."""
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_records_prs import implementer_card
 
-    source = _pr_key(args.pr)
     if proof != 'operator':
         card = implementer_card(*source)
         if not card or proof != 'worker_run':
@@ -602,7 +731,28 @@ def _lands_after(c, args, who, proof):
         with kb.connect_closing(board=card.board, readonly=True) as board:
             if not _implementing_run(board, card.task_id):
                 raise ValueError('not the implementing run')
-    return int(_link(c, source, _pr_key(args.target), who, proof) is not None)
+
+
+def _lands_after(c, args, who, proof):
+    source = _pr_key(args.pr)
+    _linker(source, proof)
+    changed = []
+    made = _link(c, source, _pr_key(args.target), who, proof, changed=changed)
+    if made is None and not changed:
+        print(f'{args.pr} is already declared to land after {args.target}')
+    return int(made is not None or bool(changed))
+
+
+def _link_end(c, args, who, proof):
+    """End one wait by hand. The row then names who ended it, so an undo of a rebuild leaves it, and has no head, so an
+    explicit line from before counts as answered too: no replay or rebuild opens the wait again. A later line does."""
+    source, target = _pr_key(args.pr), _pr_key(args.target)
+    _linker(source, proof)
+    where = '1' if proof == 'operator' else "proof='worker_run'"
+    if not _alter(c, links_db(c), source, target, None, where, ended_at=int(time.time()), to_head=None, set_by=who, proof=proof):
+        only = '' if proof == 'operator' else ' that a worker declared; only an operator ends another'
+        raise ValueError(f'{args.pr} has no live link to {args.target}{only}')
+    return 1
 
 
 def _default_board(args):
@@ -612,11 +762,24 @@ def _default_board(args):
     return None
 
 
+def _any_board(args):
+    """A link verb runs on the board that a worker is pinned to: :func:`links_db` finds the links from there."""
+    from hermes_cli import kanban_db as kb
+
+    pinned = kb.pinned_board()
+    if getattr(args, 'board', None) == pinned:
+        args.board = None
+    refused = _default_board(args)
+    if pinned and not refused:
+        args.board = None   # the pin decides
+    return refused
+
+
 def _run(args):
     from hermes_cli import kanban_db as kb
 
     who, proof = rec.caller_proof()
-    with kb.connect_closing(board=kb.DEFAULT_BOARD) as c, kb.write_txn(c):
+    with kb.connect_closing(board=args.board) as c, kb.write_txn(c):
         count = args.write_rows(c, args, who, proof)
     print(f'records.{args.records_switch}: {count} row(s) written')
     return 0
@@ -625,7 +788,8 @@ def _run(args):
 def setup_parser(sub):
     def verb(parent, name, switch, fn):
         p = parent.add_parser(name)
-        p.set_defaults(records_switch=switch, records_off_rc=1, records_prepare=_default_board,
+        p.set_defaults(records_switch=switch, records_off_rc=1,
+                       records_prepare=_any_board if switch == 'links' else _default_board,
                        records_run=_run, write_rows=fn)
         return p
 
@@ -651,6 +815,7 @@ def setup_parser(sub):
     p.add_argument('--proof', required=True, choices=_PROOFS)
     p.add_argument('--from-head')
     p.add_argument('--patch-id')
-    p = verb(sub, 'lands-after', 'links', _lands_after)
-    p.add_argument('pr')
-    p.add_argument('target')
+    for name, fn in ('lands-after', _lands_after), ('link-end', _link_end):   # the second takes back the first
+        p = verb(sub, name, 'links', fn)
+        p.add_argument('pr')
+        p.add_argument('target')

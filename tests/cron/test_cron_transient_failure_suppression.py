@@ -99,8 +99,7 @@ def test_none_and_empty_are_not_transient():
 
 def test_summarizer_names_no_eligible_sub_not_raw_blob():
     msg = sched._summarize_cron_failure_for_delivery(RECURRING_JOB, NO_ELIGIBLE_SUB)
-    assert "provider capacity" in msg.lower()
-    assert "capped" in msg.lower()
+    assert "every account is out of quota" in msg
     # the raw provider JSON must not leak into chat
     assert "RuntimeError" not in msg
     assert '{"error"' not in msg
@@ -110,8 +109,7 @@ def test_summarizer_names_no_eligible_sub_not_raw_blob():
 
 def test_summarizer_names_pool_at_capacity():
     msg = sched._summarize_cron_failure_for_delivery(RECURRING_JOB, POOL_AT_CAPACITY)
-    assert "provider capacity" in msg.lower()
-    assert "at capacity" in msg.lower()
+    assert "our own servers had no free seat" in msg
     assert "RuntimeError" not in msg
 
 
@@ -125,7 +123,7 @@ def test_summarizer_oneshot_capacity_says_no_auto_retry():
     # A one-shot capacity failure is NOT suppressed and does NOT self-heal —
     # the message must not falsely promise a retry (Greptile P1).
     msg = sched._summarize_cron_failure_for_delivery(ONESHOT_JOB, NO_ELIGIBLE_SUB)
-    assert "provider capacity" in msg.lower()
+    assert "every account is out of quota" in msg
     assert "will not retry automatically" in msg.lower()
     assert "retrying on the next scheduled tick" not in msg.lower()
 
@@ -141,7 +139,7 @@ def test_summarizer_bare_quota_gets_quota_framing():
 
 def test_summarizer_still_handles_real_defect_generically():
     msg = sched._summarize_cron_failure_for_delivery(RECURRING_JOB, REAL_DEFECT)
-    assert "provider capacity" not in msg.lower()
+    assert "out of quota" not in msg and "no free seat" not in msg
     assert "failed" in msg.lower()
 
 

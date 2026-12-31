@@ -2,11 +2,13 @@
 import json
 import os
 import sqlite3
+import time
+from types import SimpleNamespace
 
 import pytest
 
-from hermes_cli import kanban_db as kb, kanban_identity as ident, kanban_records as rec
-from hermes_cli import kanban_linear_in as lin, kanban_linear_out as lo
+from hermes_cli import kanban_actors, kanban_db as kb, kanban_identity as ident, kanban_records as rec
+from hermes_cli import kanban_linear_in as lin, kanban_linear_out as lo, kanban_open_pr
 from tests.hermes_cli import kanban_records_board as boards, test_kanban_records_prs as prs
 
 REPO, PR = 'Ang-Ventures/hermes-agent', 'Ang-Ventures/hermes-agent#11'
@@ -20,6 +22,7 @@ def home(tmp_path, monkeypatch):
     boards.switch(root, holds='on', changes='on', links='on', prs='on')
     monkeypatch.setattr(ident, 'operator_label_proven', lambda name: name in ('apollo', 'default'))
     monkeypatch.setattr(rec, 'caller_proof', lambda: ('apollo', 'operator'))
+    monkeypatch.setattr(kanban_open_pr, 'query_pr_state', lambda repo, number: {'state': 'OPEN'})
     kb.init_db()
     return root
 
@@ -763,3 +766,275 @@ def test_the_operators_other_name_holds_a_card_when_the_token_proves_it(home, mo
         assert bool(held()) is holds
         kb.add_comment(c, tid, 'apollo/operator', 'merge-hold: release')
         assert not held()
+
+
+def _live(c):
+    return [tuple(r) for r in c.execute('SELECT number, to_number FROM pr_links WHERE ended_at IS NULL ORDER BY number, to_number')]
+
+
+def test_lands_after_says_what_it_wrote(home, monkeypatch, capsys):
+    """76f1d5468b8f: taking over the inferred link was reported as 0 rows, like a repeat that writes nothing."""
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c, 11)
+        kb.add_comment(c, tid, 'builder', f'stacked-on: {REPO}#12@{SHA}', run_id=run)
+    monkeypatch.setattr(rec, 'caller_proof', lambda: ('apollo', 'operator'))
+    assert cli('lands-after', PR, f'{REPO}#12') == 0
+    assert '1 row(s) written' in capsys.readouterr().out
+    assert cli('lands-after', PR, f'{REPO}#12') == 0
+    out = capsys.readouterr().out
+    assert 'already declared' in out and '0 row(s) written' in out
+
+
+@pytest.mark.parametrize('mode', ['shadow', 'on'])
+@pytest.mark.parametrize('state, live', [('CLOSED', []), ('OPEN', [(11, 7)]), ('MERGED', [(11, 7)]), (None, [(11, 7)])])
+def test_replay_leaves_no_live_link_to_a_closed_parent(home, monkeypatch, mode, state, live):
+    boards.switch(home, links=mode, prs=mode)
+    asked = []
+
+    def query(repo, number):
+        asked.append((repo, number, c.in_transaction))
+        return state and {'state': state}
+    monkeypatch.setattr(kanban_open_pr, 'query_pr_state', query)
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c)
+        kb.add_comment(c, tid, 'builder', f'stacked-on: {REPO}#7@{SHA}', run_id=run)
+        for _ in range(2):   # the second hand-back has nothing to ask
+            with kb.write_txn(c):
+                prs.krp.record_handback(c, tid, {'own_prs': [PR]}, run_id=run)
+        assert _live(c) == live and asked == [(REPO.lower(), 7, False)]
+
+
+def test_a_closed_parent_ends_the_link_of_a_named_boards_worker(home, monkeypatch):
+    """4b0debda1f9c: the worker has its own board pinned, and the links are on the default board."""
+    monkeypatch.setattr(kanban_open_pr, 'query_pr_state', lambda repo, number: {'state': 'CLOSED'})
+    kb.create_board('project')
+    monkeypatch.delenv('HERMES_KANBAN_SANDBOX')   # kanban-sandbox: off — the pin is what is tested; the home is tmp
+    monkeypatch.setenv('HERMES_KANBAN_DB', str(kb._board_db_path_ignoring_pin('project')))
+    assert home in kb.kanban_db_path().parents and home in kb._board_db_path_ignoring_pin('default').parents
+    with kb.connect_closing() as c, kb.connect_closing(kb._board_db_path_ignoring_pin('default')) as default:
+        tid, run = _builder(home, monkeypatch, c)
+        kb.add_comment(c, tid, 'builder', f'stacked-on: {REPO}#7@{SHA}', run_id=run)
+        with kb.write_txn(c):
+            prs.krp.record_handback(c, tid, {'own_prs': [PR]}, run_id=run)
+        assert _links(default) and not _live(default)
+
+
+def test_a_link_declared_while_github_is_asked_stays(home, monkeypatch):
+    """899bc392b947"""
+    def query(repo, number):
+        monkeypatch.setattr(rec, 'caller_proof', lambda: ('apollo', 'operator'))
+        assert cli('lands-after', PR, f'{REPO}#7') == 0
+        return {'state': 'CLOSED'}
+    monkeypatch.setattr(kanban_open_pr, 'query_pr_state', query)
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c)
+        kb.add_comment(c, tid, 'builder', f'stacked-on: {REPO}#7@{SHA}', run_id=run)
+        with kb.write_txn(c):
+            prs.krp.record_handback(c, tid, {'own_prs': [PR]}, run_id=run)
+        assert _live(c) == [(11, 7)]
+
+
+@pytest.mark.parametrize('slow, asked_for, live', [(False, [7, 8], []), (True, [7], [(11, 8), (12, 8)])])
+def test_a_hand_back_asks_once_per_parent_and_not_for_long(home, monkeypatch, slow, asked_for, live):
+    """128004294a33, ba7bd1bb8e07"""
+    from hermes_cli import kanban_records_pr_state as state
+    asked, clock = [], [0.0]
+
+    def query(repo, number):
+        asked.append(number)
+        clock[0] += kanban_open_pr.QUERY_TIMEOUT_SECONDS if slow else 0
+        return {'state': 'CLOSED'}
+    monkeypatch.setattr(kanban_open_pr, 'query_pr_state', query)
+    monkeypatch.setattr(state, 'time', SimpleNamespace(time=time.time, monotonic=lambda: clock[0]))
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c)
+        kb.add_comment(c, tid, 'builder', f'stacked-on: {REPO}#7@{SHA}\nstacked-on: {REPO}#8@{SHA}', run_id=run)
+        with kb.write_txn(c):
+            prs.krp.record_handback(c, tid, {'own_prs': [PR, f'{REPO}#12']}, run_id=run)
+        assert (asked, _live(c)) == (asked_for, live)
+
+
+def test_a_line_that_names_its_pr_is_not_ended_by_another_pr(home, monkeypatch):
+    """4a5ff529050e"""
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c, 11)
+        _said(c, tid, run, 100, f'lands-after: {REPO}#20 {REPO}#7')
+        c.execute("INSERT INTO pr_links(repo,number,kind,to_repo,to_number,set_by,proof,created_at,ended_at) "
+                  "VALUES(?,11,'lands_after',?,7,'builder','worker_run',100,200)", (REPO.lower(), REPO.lower()))
+        c.commit()
+        _give(tid, 20)
+        assert _live(c) == [(20, 7)]
+
+
+def test_rebuild_reads_a_short_line_of_a_card_that_has_the_parent_too(home, monkeypatch):
+    """28ef63c3b519"""
+    boards.switch(home, links='off', prs='on')
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c, 11)
+        kb.add_comment(c, tid, 'builder', f'stacked-on: {REPO}#12@{SHA}', run_id=run)
+        kb.add_comment(c, tid, 'builder', 'lands-after: #12', run_id=run)
+        _give(tid, 12)
+        assert prs._cli('--board', 'default', 'records', 'rebuild', '--apply') == 0
+        assert _live(c) == [(11, 12)]
+
+
+@pytest.mark.parametrize('line, first', [('lands-after: #12', []), (f'stacked-on: #7@{SHA}', [(REPO.lower(), 12, 7)])])
+def test_a_bare_number_names_no_pr_of_another_repo(home, monkeypatch, line, first):
+    """6a50891da8b2: the line is about the first PR's repo; a PR in a second repo must not wait for its #N."""
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c, 12)
+        kb.add_comment(c, tid, 'builder', line, run_id=run)
+        assert cli('pr-opened', 'x/other', '11', '--head-ref', f'builder/{tid}-x') == 0
+        assert c.execute('SELECT count(*) FROM card_prs').fetchone()[0] == 2
+        assert [tuple(r) for r in c.execute('SELECT repo, number, to_number FROM pr_links')] == first
+
+
+def test_a_bare_number_ends_no_wait_of_another_repo(home, monkeypatch):
+    """cbc650c35eeb: with PRs in two repos nothing says whose #12 the second line names."""
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c, 11)
+        kb.add_comment(c, tid, 'builder', f'stacked-on: {REPO}#12@{SHA}', run_id=run)
+        for ref in (f'{REPO}#12', 'x/other#20'):   # given while the links were off
+            prs.krp._link(c, tid, prs.krp._one_ref(ref), role='implements', source='opened')
+        kb.add_comment(c, tid, 'builder', f'stacked-on: #12@{"b" * 40}', run_id=run)
+        assert _live(c) == [(11, 12)]
+
+
+@pytest.mark.parametrize('explicit', [False, True])
+def test_undo_leaves_a_stack_line_said_again_after_the_rebuild(home, monkeypatch, explicit):
+    """43eebeca19dc"""
+    boards.switch(home, links='off', prs='on')
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c, 11)
+        line = f'stacked-on: {REPO}#7@{SHA}'
+        kb.add_comment(c, tid, 'builder', line + (f'\nlands-after: {REPO}#7' if explicit else ''), run_id=run)
+        assert prs._cli('--board', 'default', 'records', 'rebuild', '--apply') == 0
+        boards.switch(home, links='on', prs='on')
+        kb.add_comment(c, tid, 'builder', line, run_id=run)
+        assert prs._cli('--board', 'default', 'records', 'rebuild', '--undo', '--apply') == 0
+        rows = [tuple(r) for r in c.execute('SELECT proof, to_head, ended_at FROM pr_links')]
+        assert rows == [('worker_run', None if explicit else SHA, None)]
+
+
+def test_the_operators_other_name_counts_later(home, monkeypatch):
+    """3d544c2f7afe"""
+    monkeypatch.setattr(kb, '_operator_token_state', lambda *a, **k: 'ok')
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='alias')
+        kb.add_comment(c, tid, 'apollo/operator', f'stacked-on: {REPO}#7@{SHA}')
+        monkeypatch.setattr(kb, '_operator_token_state', lambda *a, **k: 'absent')
+        kb.add_comment(c, tid, 'apollo/operator', f'stacked-on: {REPO}#8@{SHA}')   # only the name
+        _give(tid, 11)
+        assert _live(c) == [(11, 7)]
+
+
+def test_a_restored_cron_line_is_not_the_operators(home, monkeypatch):
+    """8e1cdc273f42: the journal keeps the event but not the comment's cron receipt."""
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='cron')
+        monkeypatch.setenv(ident.CRON_JOB_ID_ENV, 'nightly')
+        kb.add_comment(c, tid, 'apollo', f'stacked-on: {REPO}#7@{SHA}')
+        monkeypatch.delenv(ident.CRON_JOB_ID_ENV)
+        c.execute('UPDATE task_comments SET cron_job=NULL, actor_proof=NULL')
+        c.commit()
+        _give(tid, 11)
+        assert not _live(c)
+
+
+@pytest.mark.parametrize('rebuilt', [False, True])
+def test_a_wait_ended_by_hand_stays_ended_until_it_is_said_again(home, monkeypatch, rebuilt):
+    boards.switch(home, links='off' if rebuilt else 'on', prs='on')
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c, 11)
+        line = f'stacked-on: {REPO}#7@{SHA}'
+        kb.add_comment(c, tid, 'builder', line, run_id=run)
+        _said(c, tid, run, 100, f'lands-after: {REPO}#7')   # never read: the links were off
+        c.commit()
+        if rebuilt:
+            c.execute("DELETE FROM task_comments WHERE body LIKE 'lands%'")
+            c.commit()
+            assert prs._cli('--board', 'default', 'records', 'rebuild', '--apply') == 0
+            boards.switch(home, links='on', prs='on')
+        monkeypatch.setattr(rec, 'caller_proof', lambda: ('apollo', 'operator'))
+        assert _live(c) == [(11, 7)]
+        assert cli('link-end', PR, f'{REPO}#8') != 0
+        assert _live(c) == [(11, 7)]
+        assert cli('link-end', PR, f'{REPO}#7') == 0
+        assert not _live(c)
+        if rebuilt:
+            assert prs._cli('--board', 'default', 'records', 'rebuild', '--undo', '--apply') == 0
+        assert prs._cli('--board', 'default', 'records', 'rebuild', '--apply') == 0
+        _give(tid, 20)
+        assert not _live(c)
+        assert [tuple(r) for r in c.execute('SELECT set_by, proof FROM pr_links')] == [('apollo', 'operator')]
+        assert cli('lands-after', PR, f'{REPO}#7') == 0
+        assert _live(c) == [(11, 7)]
+
+
+@pytest.mark.parametrize('declared, ender, ends', [
+    ('worker_run', 'worker_run', True), ('operator', 'worker_run', False), ('rebuilt', 'worker_run', False),
+    ('worker_run', 'machine', False), ('worker_run', 'other_run', False)])
+def test_who_may_end_a_wait(home, monkeypatch, declared, ender, ends):
+    with kb.connect_closing() as c:
+        _builder(home, monkeypatch, c, 11)
+        c.execute("INSERT INTO pr_links(repo,number,kind,to_repo,to_number,set_by,proof,created_at) "
+                  "VALUES(?,11,'lands_after',?,7,'x',?,100)", (REPO.lower(), REPO.lower(), declared))
+        c.commit()
+        if ender == 'other_run':
+            monkeypatch.setattr(rec, 'own_run', lambda c, tid: None)
+        monkeypatch.setattr(rec, 'caller_proof', lambda: ('builder', 'worker_run' if ender == 'other_run' else ender))
+        assert (cli('link-end', PR, f'{REPO}#7') == 0) is ends
+        assert _live(c) == ([] if ends else [(11, 7)])
+
+
+@pytest.mark.parametrize('order', ['operator first', 'worker first', 'rebuilt', 'rebuilt alias'])
+def test_a_worker_does_not_end_a_wait_the_operator_declared_too(home, monkeypatch, order):
+    """dde9bbe49373: saying the operator's wait again made it the worker's. 7bac61baa264: or a registered alias's."""
+    rebuilt, name = order.startswith('rebuilt'), 'release-operator' if order == 'rebuilt alias' else 'apollo'
+    boards.switch(home, links='off' if rebuilt else 'on', prs='on', actors='on')
+    (home / 'config').mkdir(exist_ok=True)
+    (home / 'config/actors.json').write_text(json.dumps({'schema': kanban_actors.SCHEMA, 'external_prefixes': [], 'actors': [dict(
+        id='apollo', kind='operator_agent', aliases=['release-operator'], operator=True, spawnable=False, assignee_label=None)]}))
+    monkeypatch.setattr(kb, '_operator_token_state', lambda *a, **k: 'ok')
+    with kb.connect_closing() as c:
+        tid, _ = _builder(home, monkeypatch, c, 11)
+
+        def operator():
+            with monkeypatch.context() as m:
+                m.setattr(ident, 'worker_ancestor_profile', lambda: None)
+                kb.add_comment(c, tid, 'apollo', f'stacked-on: {REPO}#7@{SHA}')
+        if rebuilt:
+            c.execute("INSERT INTO task_comments(task_id,author,body,created_at,actor_proof) VALUES(?,?,?,100,'token')",
+                      (tid, name, f'stacked-on: {REPO}#7@{SHA}'))
+            c.commit()
+            assert prs._cli('--board', 'default', 'records', 'rebuild', '--apply') == 0
+            assert _links(c)[0][3] == 'rebuilt'
+            boards.switch(home, links='on', prs='on')
+        elif order == 'operator first':
+            operator()
+        assert cli('lands-after', PR, f'{REPO}#7') == 0
+        if order == 'worker first':
+            operator()
+        assert [tuple(r) for r in c.execute('SELECT to_head,set_by,proof FROM pr_links')] == [(None, name, 'operator')]
+        assert cli('link-end', PR, f'{REPO}#7') != 0
+        assert _live(c) == [(11, 7)]
+        if rebuilt:   # the worker's line is live work, so the undo leaves it
+            assert prs._cli('--board', 'default', 'records', 'rebuild', '--undo', '--apply') == 0
+            assert _live(c) == [(11, 7)]
+
+
+def test_a_named_boards_worker_declares_and_ends_a_wait(home, monkeypatch):
+    """8f3eb4fe8802: the worker has its own board pinned, and the links are on the default board."""
+    kb.create_board('project')
+    monkeypatch.delenv('HERMES_KANBAN_SANDBOX')   # kanban-sandbox: off — the pin is what is tested; the home is tmp
+    monkeypatch.setenv('HERMES_KANBAN_DB', str(kb._board_db_path_ignoring_pin('project')))
+    assert home in kb.kanban_db_path().parents and home in kb._board_db_path_ignoring_pin('default').parents
+    with kb.connect_closing() as c, kb.connect_closing(kb._board_db_path_ignoring_pin('default')) as default:
+        _builder(home, monkeypatch, c, 11)
+        for board in (), ('--board', 'default'), ('--board', 'project'):
+            assert prs._cli(*board, 'records', 'lands-after', PR, f'{REPO}#7') == 0
+            assert _live(default) == [(11, 7)]
+            assert prs._cli(*board, 'records', 'link-end', PR, f'{REPO}#7') == 0
+            assert not _live(default) and not _links(c)
+        assert prs._cli('--board', 'other', 'records', 'lands-after', PR, f'{REPO}#7') != 0
+        assert not _live(default)

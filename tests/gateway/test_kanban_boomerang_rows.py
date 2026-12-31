@@ -475,3 +475,15 @@ def test_a_renamed_board_is_imported_once_under_both_its_names(rig):  # health: 
     for did in reports:
         state.drop_handback(did)
     assert not bw.BoomerangWakeState().handbacks()
+
+
+def test_a_lost_line_names_a_later_open_wake(request):
+    # t_14c4efd2, on the board rows
+    r = request.getfixturevalue('rig')
+    state = bw.BoomerangWakeState()
+    mine, later = entry(r, 1), entry(r, 2)
+    assert state.claim(mine['key'], mine) and state.claim(later['key'], later)
+    state.update_claim(mine['key'], state='terminal', outcome='lost')
+    assert bw.wake_queue._later_wake(state, {'claim_key': mine['key']}) == '; a later wake for this card has started'
+    state.update_claim(later['key'], state='terminal', outcome='dropped')
+    assert bw.wake_queue._later_wake(state, {'claim_key': mine['key']}) == ''

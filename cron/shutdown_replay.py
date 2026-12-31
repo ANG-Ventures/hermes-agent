@@ -241,7 +241,8 @@ def _unstarted_slot(job, owner):
                 and attempt['scheduled_instant'] == row.due_at and attempt['status'] == 'claimed'
                 and not attempt.get('handoff_pending') and not attempt.get('started_at')
                 and not executions._owner_is_live(attempt['pid'], attempt['process_started_at'])):
-            return row.due_at
+            # The scan treats a changed wall offset as a profile timezone migration.
+            return jobs._ensure_aware(datetime.fromisoformat(row.due_at)).isoformat()
     return None
 
 
@@ -276,6 +277,12 @@ def release_orphaned_claims() -> List[str]:
             job.pop("pending_slot", None)
             released.append(job_id)
             if unstarted:
+                # Do not re-park a coalesced slot when saving the release:
+                # recovery reconciles unknown attempts unless this row is due.
+                from cron import quota_hold
+                if (J._occ_instant(job.get('quota_hold_until')) == J._occ_instant(unstarted)
+                        and not quota_hold.hold_active(job, J._hermes_now())):
+                    quota_hold.clear_state(job)
                 job["next_run_at"] = unstarted
                 logger.warning("cron.shutdown_replay.unstarted job=%s restored slot=%s", job_id, unstarted)
                 continue

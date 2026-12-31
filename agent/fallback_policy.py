@@ -37,9 +37,11 @@ import urllib.request
 from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 from agent import fallback_sticky_store as _store_mod
+from agent.error_classifier import _CONTEXT_OVERFLOW_PATTERNS, FailoverReason
 from agent.fallback_sticky_store import StickyKey, StickyState, StickyStore, StoreUnreadable
 from agent.lane_facts import lane_of, pool_capabilities, table_is_trusted
 from agent.relay_lanes import box_pin, is_relay_pinned
+from agent.route_reasons import CLASS_PHRASES, CONNECT_FAILED, FAILOVER_PHRASES, refusal_phrase
 
 logger = logging.getLogger(__name__)
 
@@ -1217,7 +1219,7 @@ BOX_STARTUP_CAUSE = "relay session startup timed out"
 
 # Our bridge/relay refused the request SHAPE for the lane (t_1ed37625). The
 # banner names OUR hop as the source: these codes are never Anthropic's.
-LANE_INCAPABLE_CAUSE = "lane cannot serve this request shape"
+LANE_INCAPABLE_CAUSE = "this route cannot serve this request shape"
 LANE_INCAPABLE_NOT_ANTHROPIC = "ours, not Anthropic"
 
 # The lane door's own 503 (``relay_error_hop: front``, t_ee435256): no relay behind the door.
@@ -1226,12 +1228,12 @@ LANE_INCAPABLE_NOT_ANTHROPIC = "ours, not Anthropic"
 DOOR_DOWN_CAUSES = frozenset({"local_unavailable", "studio_unavailable", "upstream_unavailable",
                               "studio-failover"})
 DOOR_DRILL_CAUSE = "standby_drill"
-DOOR_DOWN_HEAD = "relays down"
+DOOR_DOWN_HEAD = FAILOVER_PHRASES[FailoverReason.relay_door_down]
 DOOR_DRILL_HEAD = "standby drill"
 
 
 def door_head(row: Mapping[str, Any]) -> Optional[str]:
-    """``relays down`` / ``standby drill`` for a lane-door (hop front) row, else None."""
+    """``our own servers were not answering`` / ``standby drill`` for a lane-door (hop front) row, else None."""
     cause = row.get("door_cause")
     if not isinstance(cause, str):
         return None
@@ -1239,7 +1241,7 @@ def door_head(row: Mapping[str, Any]) -> Optional[str]:
 
 
 def door_rider(row: Mapping[str, Any]) -> str:
-    """``lane door 503 (local_unavailable): no relay behind the door (ours, not Anthropic)``; the
+    """``503 local unavailable (ours, not Anthropic)``; the
     drill and any other stated cause (verbatim, bounded) in their own words."""
     from agent.fallback_cause import _bounded
 
@@ -1248,26 +1250,19 @@ def door_rider(row: Mapping[str, Any]) -> str:
         return f"planned standby drill, relays stopped on purpose ({LANE_INCAPABLE_NOT_ANTHROPIC})"
     st = row.get("http_status") or 503
     if cause.lower() in DOOR_DOWN_CAUSES:
-        return (f"lane door {st} ({cause}): no relay behind the door "
-                f"({LANE_INCAPABLE_NOT_ANTHROPIC})")
+        cause = cause.replace("_", " ").replace("-", " ")
+        return f"{st} {cause} ({LANE_INCAPABLE_NOT_ANTHROPIC})"
     said = f'"{_bounded(cause, 60)}"' if cause else "no cause given"
-    return f"lane door {st} ({said}) ({LANE_INCAPABLE_NOT_ANTHROPIC})"
+    return f"{st} {said} ({LANE_INCAPABLE_NOT_ANTHROPIC})"
 
 
 # t_d41de21a: the relay refused a per-seat pin (``pinned sub unavailable: <why>``). The head says
 # the pinned seat is unavailable; the tail says why, in words, never naming the seat, the lane or a
 # card (the header already names the route; owner ruling 2026-10-17). A reason not listed here is
 # shown only when it is a plain token (operator 2026-12-05: a string the relay invents later could
-# carry a seat or card), underscores read as spaces; anything else gets no tail. The relay says
-# ``throttle`` for three gates on a new account: requests/min, traffic share, a chat begun elsewhere.
-PIN_REFUSED_HEAD = "pinned seat unavailable"
+# carry a seat or card), underscores read as spaces; anything else gets no tail.
+PIN_REFUSED_HEAD = FAILOVER_PHRASES[FailoverReason.pin_refused]
 _PIN_REFUSAL_PLAIN_TOKEN = re.compile(r"[a-z_]{1,24}")
-PIN_REFUSAL_PHRASES = {
-    "drain": "drained", "ineligible": "not eligible", "unknown_sub": "not in the pool",
-    "quota_seat": "out of quota", "quota_model": "out of quota",
-    "fable_reserved": "is keeping the rest of its week for Fable",  # refuses non-Fable calls only
-    "throttle": "held back by its new-account limits",
-}
 
 
 def pin_refusal_head(row: Mapping[str, Any]) -> Optional[str]:
@@ -1296,22 +1291,19 @@ def local_refusal_rider(row: Mapping[str, Any]) -> str:
 
 
 def pin_refusal_rider(row: Mapping[str, Any]) -> str:
-    """``pinned seat drained`` / ``pinned seat reserved`` / ...; an unknown plain-token reason as
+    """``pinned seat is set aside for maintenance`` / ...; a plain-token reason without a phrase as
     ``pinned seat unavailable: <word>``; anything else ``pinned seat unavailable``."""
-    why = str(row.get("pin_refusal") or "").strip()
-    key = why.lower()
-    if key.startswith("reserved_by:"):
-        return "pinned seat reserved"
-    phrase = PIN_REFUSAL_PHRASES.get(key)
+    phrase = refusal_phrase(row)
     if phrase:
-        return f"pinned seat {phrase}"
+        return phrase
+    why = str(row.get("pin_refusal") or "").strip()
     if _PIN_REFUSAL_PLAIN_TOKEN.fullmatch(why):
         return f"{PIN_REFUSED_HEAD}: {why.replace('_', ' ')}"
     return PIN_REFUSED_HEAD
 
 
 def _lane_incapable_cause(row: Mapping[str, Any]) -> str:
-    """``lane cannot serve tools`` / ``... images`` from the body's machine code
+    """``this route cannot serve tools`` / ``... images`` from the body's machine code
     (``row["lane_code"]``); the generic shape wording without one."""
     from agent.fallback_capability import LANE_INCAPABLE_CODES
 
@@ -1321,11 +1313,11 @@ def _lane_incapable_cause(row: Mapping[str, Any]) -> str:
     if code == "contentalias:history_tool":
         return "lane cannot alias this transcript's tool history"
     shape = LANE_INCAPABLE_CODES.get(code) if code else None
-    return f"lane cannot serve {shape}" if shape else LANE_INCAPABLE_CAUSE
+    return f"this route cannot serve {shape}" if shape else LANE_INCAPABLE_CAUSE
 
 
 def _lane_incapable_body(row: Mapping[str, Any], seat: str) -> str:
-    """``lane cannot serve tools — 400 tui_tools_unsupported at the bridge (ours,
+    """``this route cannot serve tools — 400 tui_tools_unsupported at the bridge (ours,
     not Anthropic) on sub-vps-24``. The relay's own ``mode_not_allowed`` is
     ``at the relay``; a bridge ``tui_*`` code is ``at the bridge``."""
     code = str(row.get("lane_code") or "").strip().lower()
@@ -1562,6 +1554,9 @@ def _credit_lane_body(row: Mapping[str, Any], seat_names: bool) -> str:
     if entry.seat_cause and seat and seat != "unknown":
         return entry.seat_cause.format(seat=str(seat) if seat_names else "a sub", exc=exc,
                                        took=took, size=size)
+    pinned = refusal_phrase(row)
+    if pinned:
+        return pinned
     why = f" ({row['credit_why']})" if row.get("credit_why") else ""
     return entry.cause.format(why=why, took=took, size=size)
 
@@ -1621,8 +1616,13 @@ def _budget_cut_body(row: Mapping[str, Any], seat_names: bool) -> str:
 CREDITS_CAUSE, PLAN_LIMIT_CAUSE = "out of credits", "plan limit"
 _CREDIT_NEEDLES = ("run out of credits", "out of credits", "spending-limit", "spending limit",
                    "insufficient credits", "credit balance")
-_WINDOW_WORDS = {"5h": "5h limit", "7d": "weekly limit", "7d_oi": "weekly (7d_oi) limit",
+_WINDOW_WORDS = {"5h": "5h limit", "7d": "weekly limit", "7d_oi": "weekly limit",
                  "7d_sonnet": "Sonnet weekly limit"}
+
+
+def window_words(window: Any) -> Optional[str]:
+    """``weekly limit`` for the quota window ``7d``; None for a window without words."""
+    return _WINDOW_WORDS.get(str(window or ""))
 
 
 def _window_cause(row: Mapping[str, Any], t: str) -> Optional[str]:
@@ -1682,7 +1682,13 @@ def _reason_only_cause(row: Mapping[str, Any]) -> Optional[str]:
 # POST /..."), never from an HTTP status alone. Their label is a class the evidence confirms, so an
 # unclassified row carries it into the detail and the label keeps it (t_ee4cff33, Prism 7e069e2c6566).
 # A reason missing here costs specificity ("unclassified error" in both), never a claim the detail lacks.
-_EVIDENCE_CONFIRMED_REASONS = frozenset({"endpoint_not_found", "stream_parse", "decode_error"})
+_EVIDENCE_CONFIRMED_REASONS = frozenset({
+    "endpoint_not_found", "stream_parse", "decode_error", "account_blocked", "upstream_blocked", "region_blocked",
+    "ssl_cert_verification", "image_corrupt", "image_too_large", "data_policy_denied",
+    "guardrail_blocked", "model_entitlement", "incomplete_response", "malformed_conversation", "role_alternation",
+    "invalid_encrypted_content", "multimodal_tool_content_unsupported", "reasoning_mandatory",
+    "reasoning_configuration", "thinking_signature", "long_context_tier", "oauth_long_context_beta_forbidden",
+    "llama_cpp_grammar_pattern"})
 
 
 def _confirmed_reason_cause(row: Mapping[str, Any]) -> Optional[str]:
@@ -1691,7 +1697,11 @@ def _confirmed_reason_cause(row: Mapping[str, Any]) -> Optional[str]:
     reason = row.get("display_reason") or row.get("reason")
     if row.get("reason") == "billing" and row.get("http_status") == 402:  # vendors word it freely
         return PLAN_LIMIT_CAUSE if row.get("usage_window") else CREDITS_CAUSE  # a spent plan may still hold credits
-    if getattr(reason, "value", reason) not in _EVIDENCE_CONFIRMED_REASONS:
+    value = getattr(reason, "value", reason)
+    # ``context_overflow`` is also a guess for a bare 400 on a large session: only the provider's words confirm it.
+    said_too_long = value == "context_overflow" and any(
+        p in f"{row.get('err_head') or ''}\n{row.get('err_text') or ''}".lower() for p in _CONTEXT_OVERFLOW_PATTERNS)
+    if value not in _EVIDENCE_CONFIRMED_REASONS and not said_too_long:
         return None
     from agent.chat_completion_helpers import _fallback_reason_label
     return _fallback_reason_label(reason)
@@ -1750,9 +1760,9 @@ def _cause_phrase(row: Mapping[str, Any]) -> str:
         if "interactive session slot" in t or "cli children" in t:
             return BOX_CAPACITY_CAUSE
         if "burn" in t:
-            return "burn-in ceiling"
+            return "new account's per-minute limit"
         if "newly-activated" in t or "young" in t:
-            return "young-seat ceiling"
+            return "new account's traffic limit"
         if "capacity" in t:
             from agent.fork_ext.relay_quota import pool_pressure_label
 
@@ -1763,7 +1773,7 @@ def _cause_phrase(row: Mapping[str, Any]) -> str:
         if "overloaded" in t or row.get("http_status") == 529:
             return "upstream overloaded"
         if "drain" in t:
-            return "seat drained"
+            return "seat set aside for maintenance"
         from agent.fork_ext.relay_quota import pool_pressure_label
 
         pp = row.get("pool_pressure")
@@ -1943,7 +1953,7 @@ def format_cause_rider(row: Mapping[str, Any], *, seat_names: bool = True,
         body = f"{body[:m.start()]}{nxt}{body[m.start():]}" if m else body + nxt
         reset = None
     # A 429 that named its quota window and a reset beyond the turn is a spent allowance
-    # the primary is benched for: say when it resets (t_b7884174: "weekly (7d_oi) limit"
+    # the primary is benched for: say when it resets (t_b7884174: "weekly limit"
     # with no reset, the reset 4.3 days out). A short Retry-After stays unsaid.
     _windowed_429 = False
     if row.get("trigger_class") == "rate_upstream" and row.get("quota_window"):
@@ -2028,7 +2038,7 @@ def cause_rider_with_floors(row: Mapping[str, Any], *, seat_names: bool = True,
 
 def _fable_allowance_tail(row: Mapping[str, Any],
                           tz: Optional[_dt.tzinfo]) -> Optional[str]:
-    """``Fable weekly allowance (7d_oi) exhausted on N/M seats; earliest reset
+    """``Fable weekly allowance exhausted on N/M seats; earliest reset
     <local Day HH:MM>`` when the relay stated the shared-snapshot allowance
     (``x-pool-fable-allowance``) on a model-quota failure and at least one
     seat is exhausted. Nothing about lanes or seats: the header already names
@@ -2040,7 +2050,7 @@ def _fable_allowance_tail(row: Mapping[str, Any],
     n, m = fa.get("exhausted"), fa.get("of")
     if not isinstance(n, int) or not isinstance(m, int) or n <= 0 or m <= 0:
         return None
-    text = f"Fable weekly allowance (7d_oi) exhausted on {n}/{m} seats"
+    text = f"Fable weekly allowance exhausted on {n}/{m} seats"
     reset = fa.get("earliest_reset")
     if isinstance(reset, (int, float)) and not isinstance(reset, bool):
         at = _hms(reset, tz)
@@ -2334,6 +2344,24 @@ def _fable_cap_busy(row: Mapping[str, Any]) -> Optional[dict]:
 FABLE_CAP_HEAD = "Fable weekly cap"
 
 
+_CONNECT_FAILED_TEXTS = ("upstream connect timed out", "connection refused")
+_CONNECT_FAILED_CAUSES = frozenset({"dns", "connect_refused", "connect_timeout"})
+_CONNECT_FAILED_EXCS = frozenset({"ConnectError", "ConnectTimeout"})
+
+
+def never_connected(row: Mapping[str, Any]) -> bool:
+    """The row shows that the failed attempt never had a connection. The relay's ``upstream unreachable`` does
+    not show it: the relay also says that of a seat that connected and then never answered."""
+    text = f"{row.get('err_head') or ''} {row.get('err_text') or ''}".lower()
+    if any(t in text for t in _CONNECT_FAILED_TEXTS):
+        return True
+    if row.get("http_status") is not None:  # somebody answered: an exception in the chain is an earlier attempt's
+        return False
+    raw = row.get("_dead_letter") if isinstance(row.get("_dead_letter"), Mapping) else {}
+    return (row.get("socket_cause") in _CONNECT_FAILED_CAUSES
+            or not _CONNECT_FAILED_EXCS.isdisjoint((row.get("exc_name"), *(raw.get("exc_chain") or ()))))
+
+
 def head_label_override(row: Mapping[str, Any]) -> Optional[str]:
     """The one head-label byte change (§4.8): relay-sourced conn/pool_pressure
     name the real cause instead of the status-derived ``rate limit``. When
@@ -2410,7 +2438,7 @@ def head_label_override(row: Mapping[str, Any]) -> Optional[str]:
     if cls == "conn" and _cause_phrase(row) == RELAY_DEADLINE_CAUSE:
         return "relay deadline"
     if cls == "pool_pressure" and _cause_phrase(row) == RELAY_DRAIN_CAUSE:
-        return "relay deploying"
+        return FAILOVER_PHRASES[FailoverReason.relay_draining]
     if cls == "pool_pressure" and _cause_phrase(row).startswith(SESSION_DEMOTED_CAUSE):
         return "session demoted"
     if cls == "pool_pressure" and _fable_cap_busy(row) is not None:
@@ -2428,6 +2456,8 @@ def head_label_override(row: Mapping[str, Any]) -> Optional[str]:
         # ledger: the head names the quota the rider names, not "credit
         # exhausted" (t_a3b7bc23).
         return _relay_quota_head(row)
+    if cls == "conn" and (relay_sourced or row.get("reason") == "timeout") and never_connected(row):
+        return CONNECT_FAILED
     if not relay_sourced:
         return None
     if cls in ("quota_model", "quota_seat"):
@@ -2435,24 +2465,37 @@ def head_label_override(row: Mapping[str, Any]) -> Optional[str]:
         # limiting: never "rate limit" (t_d6227140).
         return _relay_quota_head(row)
     if cls == "pool_pressure":
-        # The label is the rider's own cause ("relay busy" over "seat drained",
+        # The label is the rider's own cause ("relay busy" over the seat's own,
         # t_94a2b0e4); "relay busy" stays the generic one.
         cause = _cause_phrase(row)
         return "relay busy" if cause == "pool at capacity" else cause
-    return {"conn": "connection issue"}.get(cls)
+    return CLASS_PHRASES["conn"] if cls == "conn" else None
+
+
+# Every fixed label ``head_label_override`` and ``_provider_cause`` can give beside those of the error-code
+# tables and ``route_reasons``. The note the model reads may carry these; a label missing here reads "unavailable".
+FIXED_LABELS = frozenset({
+    DOOR_DRILL_HEAD, FABLE_CAP_HEAD, BUDGET_CUT_HEAD, SEAT_TIMEOUT_CAUSE, BOX_CAPACITY_CAUSE, BOX_STARTUP_CAUSE,
+    PAYLOAD_TOO_LARGE_CAUSE, THIRD_PARTY_CAUSE, EXTRA_USAGE_EXHAUSTED_CAUSE, CREDITS_CAUSE, PLAN_LIMIT_CAUSE,
+    *_WINDOW_WORDS.values(), *(f"Fable {w}" for w in _WINDOW_WORDS.values() if not w.startswith("Sonnet")),
+    "Fable limit", "5h session limit", "account rate limit", "model quota exhausted", "seat quota exhausted",
+    "model budget capped", "new account's per-minute limit", "new account's traffic limit",
+    "seat set aside for maintenance", "upstream overloaded", "content policy refusal", "OAuth revoked (401)",
+    "upload timed out", "empty reply", "empty tool-call reply", "connection error", "connection reset", "connect timeout",
+    "incomplete read", "read timeout", "timed out"})
 
 
 def _relay_quota_head(row: Mapping[str, Any]) -> str:
     """``Fable weekly limit`` when the relay stated a Fable allowance with an
     exhausted seat, or the model is Fable and the text names a weekly window;
-    else ``model quota`` / ``seat quota``."""
+    else ``model out of quota`` / ``seat out of quota``."""
     fa = row.get("fable_allowance")
     if isinstance(fa, Mapping) and isinstance(fa.get("exhausted"), int) and fa["exhausted"] > 0:
         return "Fable weekly limit"
     if ("fable" in str(row.get("from_model") or "").lower()
             and quota_window_from_text(row.get("err_head")) == "7d"):
         return "Fable weekly limit"
-    return "model quota" if row.get("trigger_class") == "quota_model" else "seat quota"
+    return CLASS_PHRASES["quota_model" if row.get("trigger_class") == "quota_model" else "quota_seat"]
 
 
 def _model_short(model: Optional[str]) -> str:
@@ -2488,7 +2531,7 @@ def format_recovery_rider(row: Mapping[str, Any], *, seat_names: bool = True) ->
     dwell = f"after {_mins(row.get('dwell_s'))} / {int(row.get('dwell_turns') or 0)} turns on {_model_short(row.get('from_model'))}"
     since = row.get("since_primary_call_s")
     warm = row.get("expected_warm")
-    expect = "expected warm" if warm else "expected cold"
+    expect = "saved context likely still cached" if warm else "saved context must be read again"
     if branch == "warm_seat":
         return f"primary eligible{on_seat}, last call {_mins(since)} ago ({expect}), {dwell}"
     if branch == "fallback_cold":

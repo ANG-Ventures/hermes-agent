@@ -49,7 +49,7 @@ from persistence.sqlite.conversation._store.messages_sql import (
     _DISPLAY_ACTIVE_CLAUSE, _DISPLAY_INDEX_MISSING_SQL, _DISPLAY_META_ROW_SQL, _INSERT_MESSAGE_SQL, _INVALID,
     _LIVE_IDENTITY_SQL, _MESSAGE_SCHEMA_KEYS, _MESSAGE_WRITE_COLUMNS, _PRESCAN_COLUMNS, _RECONCILE_KEY_COLUMNS, _SET_CODEX_REASONING_SQL,
     _SET_COUNTERS_SQL, _SET_DISPLAY_META_SQL, _SHADOWED_CHECKPOINT_ROWS_SQL, _TIMESTAMP_EPS, _TURN_LEASE_ROW_SQL,
-    _coerce_timestamp, _lineage_rows_sql, _max_active_timestamp, _min_timestamp, _parse_tool_calls, _scrub_surrogates, _stale_holder,
+    _coerce_timestamp, _lineage_rows_sql, clone_rows_sql, _max_active_timestamp, _min_timestamp, _parse_tool_calls, _scrub_surrogates, _stale_holder,
     _stamp_compaction_summary_timestamps, _tool_calls_count, _tool_calls_len, logger,
 )
 from persistence.sqlite.conversation._store.rules import (
@@ -826,16 +826,8 @@ def _clone_message_rows(holder: StoreHolder, conn, tail_ids: list[int], *, sessi
     """Pure-SQL clone of *tail_ids* as fresh live rows (new id/display order, active=1, compacted=0;
     message payload columns stay byte-exact and FTS triggers index the clones), into *session_id* when given."""
     retarget = session_id is not None
-    # A clone is a newly positioned display generation. Copy its indexed
-    # identity, but let the insert trigger assign order from rows that are
-    # still display-visible (the source may just have become rewind-only).
-    skip = ("id", "active", "compacted", "display_order") + (("session_id",) if retarget else ())
-    col_list = ", ".join(c for c in _message_column_names(holder, conn) if c not in skip)
-    conn.execute(
-        f"INSERT INTO messages ({col_list}, {'session_id, ' if retarget else ''}active, compacted) "
-        f"SELECT {col_list}, {'?, ' if retarget else ''}1, 0 FROM messages "
-        f"WHERE id IN ({_placeholders(tail_ids)}) ORDER BY id",
-        [session_id, *tail_ids] if retarget else tail_ids)
+    conn.execute(clone_rows_sql(_message_column_names(holder, conn), f"id IN ({_placeholders(tail_ids)})", retarget=retarget),
+                 [session_id, *tail_ids] if retarget else tail_ids)
     if session_id is not None:
         # Every INSERT path keeps ``effective_last_active`` correct for the receiving session (a
         # same-session clone is covered by its caller's final recompute).

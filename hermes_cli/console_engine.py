@@ -15,6 +15,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Iterable, Literal, NoReturn, Sequence
 
+from agent.redact_cards import mask_title
 from utils.text import strip_ansi as _strip_ansi
 
 
@@ -699,7 +700,7 @@ def _sessions_rename(_engine: HermesConsoleEngine, args: list[str]) -> None:
     ns = _parse("sessions rename", args, "session_id", (("title",), dict(nargs="+")))
     with _session_db(read_only=False) as store:
         resolved_session_id = store.sessions.resolve_id(ns.session_id)
-        title = " ".join(ns.title)
+        title = mask_title(" ".join(ns.title))
         if not resolved_session_id or not store.sessions.set_title(resolved_session_id, title):
             raise ConsoleCommandError(f"Session '{ns.session_id}' not found.")
         print(f"Session '{resolved_session_id}' renamed to: {title}")
