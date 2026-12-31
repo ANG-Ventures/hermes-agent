@@ -176,8 +176,9 @@ unless the wake needs human judgment.
   wrong); `⚠️ boomerang-wake failed <card>: <reason>` or `⚠️ boomerang-wake lost <card> (reason:
   …)` → the original wake was re-surfaced; handle it like any wake. `…; the wake was NOT delivered` at its end: not
   yet; the gateway retries it until it is delivered or dead-lettered (`boomerang-wake dead-letter <card>` in its log). No
-  `lost` line is posted when the wake was delivered, or when a later wake of the same card was delivered, handled or is
-  still open: the gateway log says `<card> no lost line in chat: <why>`. `boomerang-wake <card>: no helper
+  `lost` line once the wake's own turn ran in the session. It waits (gateway log: `<card> no lost line in chat: <why>`)
+  while that turn can still run, or is still retried while a later wake has the card. `…; the session took the wake but
+  no turn ran with it`: the turn was queued and went with a crash, a `/new`, or a newer wake that took its place. `boomerang-wake <card>: no helper
   ran (this session was busy for 300 s); the wake was delivered here instead` → nothing failed.
 - **Gateway restart:** a child killed by a restart is re-run once on the new boot, silently (one
   INFO line `redispatched after gateway restart` in the gateway log), when the card has not moved,

@@ -592,17 +592,31 @@ def done_parts(row: dict, delegation_id: str) -> Optional[set]:
         return set()
 
 
+def dead_reason(fail: dict, row: dict, now: float) -> Optional[str]:
+    """Why a part that failed as ``fail`` is not tried again, or None: it stays owed."""
+    from gateway import kanban_boomerang_wake as ah
+
+    age = now - float(row.get("created_at") or now)
+    err = str(fail.get("error") or "not delivered")
+    if fail.get("ended"):
+        return err
+    if fail.get("permanent"):
+        return f"permanent: {err}"
+    return f"undeliverable for {age / 3600:.0f}h: {err}" if age >= ah.DEAD_LETTER_AFTER_S else None
+
+
 def lost_line(task_id: str, reason: str) -> dict:
-    """The chat line of a wake whose helper gave no result. ``lost`` makes ``send_part`` post it only when neither this
-    wake nor a later one of the card reached anybody."""
+    """The chat line of a wake whose helper gave no result: ``line`` when its re-surfaced turn was never taken,
+    ``delivered_line`` when it was taken and did not run. ``lost``: :func:`_line_fate` says whether either is posted."""
     cut = reason.startswith("gateway restart, ")
-    return {"line": f"⚠️ boomerang-wake lost {task_id} (reason: {reason})" + ("; the wake was NOT delivered" if cut else ""),
-            "lost": True}
+    head = f"⚠️ boomerang-wake lost {task_id} (reason: {reason})"
+    return {"line": head + ("; the wake was NOT delivered" if cut else ""),
+            "delivered_line": f"{head}; the session took the wake but no turn ran with it", "lost": True}
 
 
 def _later_wake(state: Any, handback: dict) -> Optional[dict]:
     """A claim of the same card made after ``handback``'s own that was delivered, was handled, or is still open
-    (blocking). An open one runs or says itself that it was lost, so the card is not lost with this wake."""
+    (blocking). It does not carry this wake's text: it only makes a line wait while this wake's own turn is retried."""
     from gateway import kanban_boomerang_wake as ah
 
     key = handback.get("claim_key") or ""
@@ -611,33 +625,78 @@ def _later_wake(state: Any, handback: dict) -> Optional[dict]:
         return None
     card, claims = key.rpartition("|")[0] + "|", state.claims()
     if ah._row_mode(state):   # ``claims`` has the open ones only
-        claims.update(state.claims_after(key))
-    return next((c for k, c in claims.items() if k != key and k.startswith(card)
-                 and ah._claimed_at(c) > ah._claimed_at(mine)
+        claims.update(state.card_claims(key))
+    return next((c for k, c in claims.items() if k.startswith(card) and ah._claimed_at(c) > ah._claimed_at(mine)
                  and (c.get("state") in ah.OPEN_STATES or c.get("resurface_delivered")
                       or c.get("outcome") in ah.HANDLED_OUTCOMES)), None)
 
 
-async def _not_lost(state: Any, handback: dict, *, arrived: bool) -> bool:
-    """True, and one log line, when a lost line would be wrong: nothing goes to the chat then."""
+def _wake_needle(handback: dict) -> str:
+    from agent.redact_cards import mask_user_message_content
+
+    return mask_user_message_content(str(handback.get("turn") or "").strip())
+
+
+def _turn_ran(runner: Any, handback: dict) -> bool:
+    """The transcript of the chat that took the turn has a user row with the wake's whole text (blocking)."""
+    from gateway import kanban_owner_wake as ow
+    from persistence_assembly import open_persistence_reader, profile_scope
+
+    taken = handback["taken"]
+    home = ow._owner_home(runner, None, taken["profile"]) or profile_scope().profile_dir
+    with open_persistence_reader(home) as store:
+        return store.fork.user_message_contains([taken["session_id"]], _wake_needle(handback), since=taken["at"] - 5.0,
+                                                session_key=taken["session_key"])
+
+
+async def _taken_fate(runner: Any, handback: dict) -> tuple[str, str]:
+    """:func:`_line_fate` of a turn the session took. Taken is not run: a crash or a /new empties the queue it waits in."""
+    from gateway import kanban_boomerang_wake as ah
+    from gateway.admitted_completion_sweep import MIN_AGE_S, _parked_in_memory
+
+    taken = handback.get("taken")
+    if not taken:
+        return "post", ""
+    # The queue before the transcript: a turn that starts in between is in the transcript then.
+    parked = _parked_in_memory(runner, taken["session_key"], _wake_needle(handback))
+    try:
+        if await asyncio.to_thread(_turn_ran, runner, handback):
+            return "none", "its turn ran"
+    except Exception as exc:  # health: allow BLE001 -- unread is not lost: the line stays owed and this is asked again
+        logger.warning("kanban boomerang-wake: transcript of %s not read for its line: %s", handback["task_id"], exc)
+        parked = True
+    now = time.time()
+    young = now - max(taken["at"], float(getattr(runner, "_gateway_started_at", 0) or 0)) < MIN_AGE_S
+    # At the row's own limit, not later: past it a line that is held would be dead-lettered without a word.
+    if (parked or young) and now - float(handback.get("created_at") or 0) < ah.DEAD_LETTER_AFTER_S:
+        return "hold", "the wake was delivered"
+    return "post", ""
+
+
+async def _line_fate(runner: Any, state: Any, handback: dict, *, arrived: bool, turn_owed: bool) -> str:
+    """What becomes of a lost line now. ``none``: the wake's turn ran, so nothing was lost. ``hold``: it stays owed,
+    because the turn can still run, or is still retried while a later wake has the card. Else ``post``."""
     if arrived:
-        why = "the wake was delivered"
+        fate, why = await _taken_fate(runner, handback)
     else:
-        try:
-            later = await asyncio.to_thread(_later_wake, state, handback)
-        except Exception as exc:  # health: allow BLE001 -- unread claims: the owner is told, as without this check
-            logger.warning("kanban boomerang-wake: later wakes of %s not read: %s", handback["task_id"], exc)
-            return False
+        later = None
+        if turn_owed:
+            try:
+                later = await asyncio.to_thread(_later_wake, state, handback)
+            except Exception as exc:  # health: allow BLE001 -- unread claims: the owner is told, as without this check
+                logger.warning("kanban boomerang-wake: later wakes of %s not read: %s", handback["task_id"], exc)
         if later is None:
-            return False
+            return "post"
+        fate = "hold"
         why = f"a later wake has the card (delegation={later.get('delegation_id')} state={later.get('state')})"
-    logger.info("kanban boomerang-wake: %s no lost line in chat: %s delegation=%s", handback["task_id"], why,
-                handback.get("delegation_id"))
-    return True
+    if fate == "none" or (fate == "hold" and not handback.get("attempts")):   # not at every retry
+        logger.info("kanban boomerang-wake: %s no lost line in chat: %s delegation=%s", handback["task_id"], why,
+                    handback.get("delegation_id"))
+    return fate
 
 
 async def send_part(runner: Any, state: Any, handback: dict, part: str, failure: dict, *, handled: bool,
-                    arrived: bool, turn_failed: bool) -> bool:
+                    arrived: bool, turn_failed: bool, turn_owed: bool) -> bool:
     """One part of a pending handback; ``failure`` says why it was not taken."""
     from gateway import kanban_boomerang_wake as ah
 
@@ -647,8 +706,10 @@ async def send_part(runner: Any, state: Any, handback: dict, part: str, failure:
             return await ah.resurface(runner, handback, handback.get("turn"))
         if handled:
             return await ah._deliver_handled_line(runner, handback, handback, turn_failed=turn_failed)
-        if handback.get("lost") and await _not_lost(state, handback, arrived=arrived):
-            return True
+        if handback.get("lost"):
+            fate = await _line_fate(runner, state, handback, arrived=arrived, turn_owed=turn_owed)
+            if fate != "post":
+                return fate == "none"
         # ``delivered_line`` says the wake arrived: only on the turn part's receipt (``arrived``), never for a turn
         # that is still owed or was dead-lettered.
         line = (handback.get("delivered_line") if arrived else None) or handback.get("line")

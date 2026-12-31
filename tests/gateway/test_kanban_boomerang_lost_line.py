@@ -1,11 +1,14 @@
 """t_42fb9f29: the chat line of a wake whose helper gave no result says lost only when the wake was not delivered.
-t_14c4efd2: and only when no later wake of the card was delivered or started; otherwise the chat gets nothing."""
+t_14c4efd2: and not while its turn can still run or is retried beside a later wake of the card. A wake whose text reached
+no session always gets its line."""
 
 import asyncio
+import time
 
 import pytest
 
 from gateway import kanban_boomerang_wake as ah
+from gateway import kanban_home_route as hr
 from gateway.config import Platform
 from gateway.session import SessionSource
 from hermes_cli import kanban_db as kb
@@ -28,10 +31,11 @@ def test_lost_resurface_failed_send_is_queued_and_delivered_once_by_reconcile(en
     env["adapter"].fail_turns = int(failed_part == "turn")
     assert asyncio.run(ah.reconcile(env["runner"])) == 1
     state = ah.BoomerangWakeState()
-    assert [h["parts"] for h in state.handbacks().values()] == ([["turn"]] if failed_part else [])
+    assert [h["parts"] for h in state.handbacks().values()] == [["turn"] if failed_part else ["line"]]
     if stop_file:
         boom._config(False)
     assert asyncio.run(ah.reconcile(env["runner"])) == 0
+    boom._ran(env)
     assert asyncio.run(ah.reconcile(env["runner"])) == 0
     assert [t.text for t in env["adapter"].handled] == [f"Task {tid} wake"]
     assert env["adapter"].sent == ([   # posted once, for what was true then
@@ -107,7 +111,7 @@ def test_the_recorded_restart_posts_nothing(env, caplog, turn_refused):
     ("second", {"state": "running"}, False),   # the other wake is the older one
     ("second", {"state": "terminal", "outcome": "surfaced", "resurface_delivered": True}, False),
 ])
-def test_an_undelivered_wake_is_lost_unless_a_later_one_has_the_card(env, lost, other, silent):
+def test_a_refused_wake_has_no_line_yet_while_a_later_one_has_the_card(env, lost, other, silent):
     tid, first, second = _two_wakes(env)
     entry, rest = (first, second) if lost == "first" else (second, first)
     state = ah.BoomerangWakeState()
@@ -149,4 +153,200 @@ def test_a_subscribed_chat_that_is_not_the_owners_gets_nothing(env):
     boom._kill(env, entry)
     assert asyncio.run(ah.reconcile(env["runner"])) == 1
     assert [(t.text, t.source.chat_id) for t in env["adapter"].handled] == [(f"Task {tid} wake", owner.origin.chat_id)]
+    boom._ran(env)
+    asyncio.run(ah.reconcile(env["runner"]))
     assert env["adapter"].sent == [] and ah.BoomerangWakeState().handbacks() == {}
+
+
+# --- a wake whose text reached nobody always leaves a line (the reader's cases on #2669) --------------------------------
+
+def _event(tid, kind):
+    with kb.connect_closing() as conn, kb.write_txn(conn):
+        kb._append_event(conn, tid, kind, {})
+
+
+def _claim(env, tid, kind, text, **extra):
+    _event(tid, kind)
+    entry = boom._claimed_entry(env, tid, row=kind, kind=kind)
+    return ah.BoomerangWakeState().update_claim(entry["key"], wake_text=text, **extra)
+
+
+def _end_home(env):
+    """The card's home session ended; the subscribed chat (the claim's route) is still there."""
+    sid, read = "20261230_ended", hr.read_session_row
+    env["monkeypatch"].setattr(hr, "read_session_row", lambda s: {
+        "ended_at": 1.0, "end_reason": "new", "session_key": None} if s == sid else read(s))
+    return sid
+
+
+def _told(env, text):
+    return any("lost" in s for s in env["adapter"].sent) or any(text in t.text for t in env["adapter"].handled)
+
+
+def _job_and_review(env):
+    """A review card with a running job report (its restart retry spent) whose home session has ended."""
+    tid = boom._review_card(env, pr=71)
+    boom._dirty(env, 71)
+    sid = _end_home(env)
+    return tid, sid, _claim(env, tid, "mechanical_wake", "JOB FAILED rc=7", state="running", home_sid=sid)
+
+
+def _queued(env, tid, kind, **extra):
+    _event(tid, kind)
+    entry = boom._claimed_entry(env, tid, row=kind, kind=kind)
+    env["alive"].discard(entry["key"])
+    return ah.BoomerangWakeState().update_claim(entry["key"], state="claimed", queued_at=time.time(), slot_at=None, **extra)
+
+
+@pytest.mark.parametrize("later", [True, False])
+def test_a_later_queued_wake_that_is_dropped_at_its_start_hides_nothing(env, later):
+    tid, sid, job = _job_and_review(env)
+    state = ah.BoomerangWakeState()
+    state.bump_restart_retry(tid)
+    other = _queued(env, tid, "review_requested", home_sid=sid) if later else None
+    boom._kill(env, job)
+    boom._worker_close(tid)
+    for _ in range(3):
+        boom._reconcile(env)
+    assert not later or state.get_claim(other["key"])["outcome"] == "dropped"
+    assert state.handbacks() == {} and _told(env, "JOB FAILED")
+
+
+@pytest.mark.parametrize("reason", ["timeout", "deferred deadman page, dispatch failed"])
+@pytest.mark.parametrize("closed", [{"outcome": "acknowledge"}, {"outcome": "superseded"}, {"outcome": "stale"},
+                                    {"outcome": "surfaced", "resurface_delivered": False}])
+def test_a_later_closed_wake_does_not_hide_a_dead_lettered_one(env, closed, reason):
+    tid, sid, job = _job_and_review(env)
+    _claim(env, tid, "review_deadman", "review page", state="terminal", **closed)
+    asyncio.run(ah._lost(env["runner"], job, reason, ah.BoomerangWakeState()))
+    assert ah.BoomerangWakeState().handbacks() == {} and _told(env, "JOB FAILED")
+
+
+def test_a_refused_finding_is_not_hidden_by_a_queued_wake(env):
+    tid = boom._card(env)
+    boom._worker_close(tid)
+    sid = _end_home(env)
+    entry = boom._claimed_entry(env, tid, state="running", home_sid=sid)
+    ah.record_surface(entry, "FINDING: the deploy is broken")
+    _queued(env, tid, "review_deadman", status="review", home_sid=sid)
+    boom._kill(env, entry)
+    for _ in range(3):
+        boom._reconcile(env)
+    assert ah.BoomerangWakeState().handbacks() == {} and _told(env, "FINDING")
+
+
+@pytest.mark.parametrize("ends", ["dead-lettered", "later wake dropped"])
+def test_a_held_line_is_posted_when_the_wait_ends_without_a_turn(env, ends):
+    """The home is live and refuses the turn. Nothing is said while a later wake has the card."""
+    tid = boom._review_card(env, pr=71)
+    boom._dirty(env, 71)
+    job = _claim(env, tid, "mechanical_wake", "JOB FAILED rc=7", state="running")
+    state = ah.BoomerangWakeState()
+    state.bump_restart_retry(tid)
+    later = _queued(env, tid, "review_requested")
+    env["adapter"].fail_turns = 99
+    asyncio.run(ah._lost(env["runner"], job, "timeout", state))
+    (did, row), = state.handbacks().items()
+    assert row["parts"] == ["turn", "line"] and env["adapter"].sent == []
+    if ends == "dead-lettered":
+        state.update_handback(did, created_at=time.time() - ah.DEAD_LETTER_AFTER_S - 1)
+    else:
+        state.update_claim(later["key"], state="terminal", outcome="dropped")
+    asyncio.run(ah.deliver_handbacks(env["runner"], state))
+    assert env["adapter"].sent == [f"⚠️ boomerang-wake lost {tid} (reason: timeout)"]
+    assert [h["parts"] for h in state.handbacks().values()] == ([] if ends == "dead-lettered" else [["turn"]])
+
+
+def test_a_later_wake_that_is_lost_too_has_its_own_line(env):
+    tid, sid, job = _job_and_review(env)
+    page = _claim(env, tid, "review_deadman", "page", state="running", home_sid=sid)
+    for entry in (job, page):
+        asyncio.run(ah._lost(env["runner"], entry, "timeout", ah.BoomerangWakeState()))
+    assert env["adapter"].sent == [f"⚠️ boomerang-wake lost {tid} (reason: timeout)"] * 2
+
+
+@pytest.mark.parametrize("read", ["get_claim", "claims"])
+def test_unreadable_claims_post_the_line(env, read):
+    tid, first, _second = _two_wakes(env)
+    env["adapter"].fail_turns = 1
+    real = ah.wake_queue._later_wake
+
+    def broken(state, handback):
+        def unread(*_a):
+            raise OSError("unread")
+        with env["monkeypatch"].context() as m:
+            m.setattr(type(state), read, unread)
+            return real(state, handback)
+
+    env["monkeypatch"].setattr(ah.wake_queue, "_later_wake", broken)
+    asyncio.run(ah._lost(env["runner"], first, "timeout", ah.BoomerangWakeState()))
+    assert env["adapter"].sent == [f"⚠️ boomerang-wake lost {tid} (reason: timeout)"]
+
+
+# --- a turn the session took is not a turn that ran ---------------------------------------------------------------------
+
+def _taken(env, *, age=600.0):
+    """A cut wake whose turn the home session took ``age`` seconds ago; no transcript has it."""
+    tid = boom._card(env)
+    boom._worker_close(tid)
+    entry = boom._claimed_entry(env, tid, state=ah.STATE_RUNNING)
+    state = ah.BoomerangWakeState()
+    asyncio.run(ah._lost(env["runner"], entry, "gateway restart, retry spent", state))
+    (did, row), = state.handbacks().items()
+    assert row["parts"] == ["line"] and env["adapter"].sent == []   # not known yet: owed
+    state.update_handback(did, taken={**row["taken"], "at": row["taken"]["at"] - age})
+    return tid, state
+
+
+def _never_ran(tid):
+    return [f"⚠️ boomerang-wake lost {tid} (reason: gateway restart, retry spent); "
+            "the session took the wake but no turn ran with it"]
+
+
+def _drain(env, state):
+    asyncio.run(ah.deliver_handbacks(env["runner"], state))
+    return env["adapter"].sent
+
+
+@pytest.mark.parametrize("other_text", [False, True])
+def test_a_taken_turn_that_never_ran_has_a_line(env, other_text):
+    """/new or a crash emptied the queue. A newer turn about the card is not this wake's text."""
+    tid, state = _taken(env)
+    if other_text:
+        env["adapter"].handled[0].text = f"Task {tid} was reviewed"
+        boom._ran(env)
+    assert _drain(env, state) == _never_ran(tid) and state.handbacks() == {}
+    assert [t.metadata["card_id"] for t in env["adapter"].handled] == [tid]   # not sent twice
+
+
+def test_a_taken_turn_that_ran_has_none(env, caplog):
+    tid, state = _taken(env)
+    boom._ran(env)
+    with caplog.at_level("INFO"):
+        assert _drain(env, state) == [] and state.handbacks() == {}
+    assert any(f"{tid} no lost line in chat: its turn ran" in m for m in caplog.messages)
+
+
+def test_a_turn_that_can_still_run_keeps_its_line_owed(env):
+    """Waiting behind a busy session, or a boot that has just restored its queue. The wait ends with the row's 24 h."""
+    tid, state = _taken(env)
+    env["adapter"]._pending_messages = {env["group"].session_key: env["adapter"].handled[0]}
+    assert _drain(env, state) == []
+    env["adapter"]._pending_messages = {}
+    env["runner"]._gateway_started_at = time.time()
+    assert _drain(env, state) == []
+    did, = state.handbacks()
+    state.update_handback(did, created_at=time.time() - ah.DEAD_LETTER_AFTER_S - 1)
+    assert _drain(env, state) == _never_ran(tid)
+
+
+def test_an_unread_transcript_keeps_the_line_owed(env, monkeypatch):
+    tid, state = _taken(env)
+
+    def unread(*_a):
+        raise OSError("locked")
+
+    with monkeypatch.context() as m:
+        m.setattr(ah.wake_queue, "_turn_ran", unread)
+        assert _drain(env, state) == [] and len(state.handbacks()) == 1
+    assert _drain(env, state) == _never_ran(tid)

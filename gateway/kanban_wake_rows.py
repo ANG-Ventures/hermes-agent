@@ -276,10 +276,10 @@ class RowState(ah.BoomerangWakeState):
             claims = self._claims_of(data)
             return {k: dict(claims[k]) for k in keys if isinstance(claims.get(k), dict)}
 
-    def claims_after(self, key):
-        """The claims of the later events of this key's card, the closed ones too."""
-        board, task, event = key.split('|')
-        found = self._op('boom_read', board, after=[task, int(event)])
+    def card_claims(self, key):
+        """The claims of this key's card, the closed ones too."""
+        board, task, _ = key.split('|')
+        found = self._op('boom_read', board, card=task)
         return {c['key']: c for _, _, _, detail in (found[1] if found else ()) if (c := detail.get('claim'))}
 
     def has_claim(self, key):

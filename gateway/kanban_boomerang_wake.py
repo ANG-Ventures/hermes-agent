@@ -2585,8 +2585,11 @@ async def _deliver_one(runner: Any, state: BoomerangWakeState, delegation_id: st
                 await asyncio.to_thread(state.update_handback, delegation_id, parts=left)
                 delivery_parts.append(PART_LINE)
             continue
-        ok = await wake_queue.send_part(runner, state, entry, part, fail, handled=handled, arrived=PART_TURN in done,
-                                        turn_failed=PART_TURN in failures or bool(row.get("turn_failed")))
+        ok = await wake_queue.send_part(runner, state, entry, part, fail, handled=handled,
+                                        arrived=PART_TURN in done or bool(entry.get("taken")),
+                                        turn_failed=PART_TURN in failures or bool(row.get("turn_failed")),
+                                        turn_owed=backoff and PART_TURN in failures
+                                        and not wake_queue.dead_reason(failures[PART_TURN], row, now))
         if fail.get("not_allowed"):   # the card's home is a worker's now
             await wake_queue.drop_refused_handback(state, entry, fail["not_allowed"])
             return sent
@@ -2601,6 +2604,8 @@ async def _deliver_one(runner: Any, state: BoomerangWakeState, delegation_id: st
         left.remove(part)
         done = {*done, part}
         sent += 1
+        if part == PART_TURN and row.get("lost") and left:   # with or without the receipt below, ``taken`` says it arrived
+            await asyncio.to_thread(state.update_handback, delegation_id, parts=left, taken=entry.get("taken"))
         try:
             await asyncio.to_thread(_mark_delivered, row.get("board"), row["task_id"], delegation_id, part)
         except Exception as exc:   # the state row below still records it
@@ -2614,15 +2619,7 @@ async def _deliver_one(runner: Any, state: BoomerangWakeState, delegation_id: st
         if not left:
             return sent
     if left and backoff:
-        age = now - float(row.get("created_at") or now)
-        dead = {}
-        for part in left:
-            fail = failures.get(part) or {}
-            err = str(fail.get("error") or "not delivered")
-            if fail.get("permanent"):
-                dead[part] = f"permanent: {err}"
-            elif age >= DEAD_LETTER_AFTER_S:
-                dead[part] = f"undeliverable for {age / 3600:.0f}h: {err}"
+        dead = {p: why for p in left if (why := wake_queue.dead_reason(failures.get(p) or {}, row, now))}
         if dead:
             left = [p for p in left if p not in dead]
             await asyncio.to_thread(_dead_letter, state, delegation_id, row, dead, left, now)
@@ -3249,12 +3246,15 @@ async def resurface(runner: Any, entry: dict, text: Optional[str] = None, *,
                 "fork_died": bool(e.get("fork_died")),   # t_525de3f0 exception, kept at release
                 "items": [{"kind": e.get("kind"), "trigger": "boomerang_wake_resurface",
                            "event_ts": e.get("event_ts")}]})
+        at = _time.time()
         ok = await wake_queue.bounded(_ow.deliver_turn(
             runner, home, text if text is not None else str(entry.get("wake_text") or ""), cards))
         if ok is not True:   # no admission receipt (busy queue at cap, no handler): not delivered
             logger.warning("kanban boomerang-wake: turn for %s not admitted by the adapter", entry.get("task_id"))
             failure["error"] = "turn not admitted"
             return False
+        entry["taken"] = {"at": at, "session_id": home.session_id, "session_key": home.session_key,
+                          "profile": _ow.owner_profile_of(runner, home)}
         return True
     except Exception as exc:
         logger.warning("kanban boomerang-wake: re-surface of %s failed: %s", entry.get("task_id"), exc)

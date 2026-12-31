@@ -27,7 +27,7 @@ from gateway.session import SessionSource, SessionStore
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_notify as kbn
 from hermes_state import SessionDB
-from tests.gateway._kanban_wake_tick import tick as _tick
+from tests.gateway._kanban_wake_tick import ran as _ran, tick as _tick
 
 CHAT = "1553876718639390760"
 HUMAN = "117431298246705156"
@@ -2321,6 +2321,8 @@ def test_queued_lost_resurface_is_not_dropped_by_a_newer_owner_comment(env):
     assert ah.stale_surface_reason(entry) == "owner comment newer than handback"
     asyncio.run(ah.reconcile(env["runner"]))
     assert [t.text for t in env["adapter"].handled] == [f"Task {tid} wake"]
+    _ran(env)
+    asyncio.run(ah.reconcile(env["runner"]))
     assert env["adapter"].sent == []
     assert state.handbacks() == {}
 
