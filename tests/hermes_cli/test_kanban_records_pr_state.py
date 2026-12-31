@@ -6,7 +6,7 @@ import sqlite3
 import pytest
 
 from hermes_cli import kanban_db as kb, kanban_identity as ident, kanban_records as rec
-from hermes_cli import kanban_linear_in as lin, kanban_linear_out as lo
+from hermes_cli import kanban_linear_in as lin, kanban_linear_out as lo, kanban_open_pr
 from tests.hermes_cli import kanban_records_board as boards, test_kanban_records_prs as prs
 
 REPO, PR = 'Ang-Ventures/hermes-agent', 'Ang-Ventures/hermes-agent#11'
@@ -20,6 +20,7 @@ def home(tmp_path, monkeypatch):
     boards.switch(root, holds='on', changes='on', links='on', prs='on')
     monkeypatch.setattr(ident, 'operator_label_proven', lambda name: name in ('apollo', 'default'))
     monkeypatch.setattr(rec, 'caller_proof', lambda: ('apollo', 'operator'))
+    monkeypatch.setattr(kanban_open_pr, 'query_pr_state', lambda repo, number: {'state': 'OPEN'})
     kb.init_db()
     return root
 
@@ -763,3 +764,104 @@ def test_the_operators_other_name_holds_a_card_when_the_token_proves_it(home, mo
         assert bool(held()) is holds
         kb.add_comment(c, tid, 'apollo/operator', 'merge-hold: release')
         assert not held()
+
+
+def _live(c):
+    return [tuple(r) for r in c.execute('SELECT number, to_number FROM pr_links WHERE ended_at IS NULL ORDER BY number, to_number')]
+
+
+def test_lands_after_says_what_it_wrote(home, monkeypatch, capsys):
+    """76f1d5468b8f: taking over the inferred link was reported as 0 rows, like a repeat that writes nothing."""
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c, 11)
+        kb.add_comment(c, tid, 'builder', f'stacked-on: {REPO}#12@{SHA}', run_id=run)
+    monkeypatch.setattr(rec, 'caller_proof', lambda: ('apollo', 'operator'))
+    assert cli('lands-after', PR, f'{REPO}#12') == 0
+    assert '1 row(s) written' in capsys.readouterr().out
+    assert cli('lands-after', PR, f'{REPO}#12') == 0
+    out = capsys.readouterr().out
+    assert 'already declared' in out and '0 row(s) written' in out
+
+
+@pytest.mark.parametrize('mode', ['shadow', 'on'])
+@pytest.mark.parametrize('state, live', [('CLOSED', []), ('OPEN', [(11, 7)]), ('MERGED', [(11, 7)]), (None, [(11, 7)])])
+def test_replay_leaves_no_live_link_to_a_closed_parent(home, monkeypatch, mode, state, live):
+    boards.switch(home, links=mode, prs=mode)
+    asked = []
+
+    def query(repo, number):
+        asked.append((repo, number, c.in_transaction))
+        return state and {'state': state}
+    monkeypatch.setattr(kanban_open_pr, 'query_pr_state', query)
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c)
+        kb.add_comment(c, tid, 'builder', f'stacked-on: {REPO}#7@{SHA}', run_id=run)
+        for _ in range(2):   # the second hand-back has nothing to ask
+            with kb.write_txn(c):
+                prs.krp.record_handback(c, tid, {'own_prs': [PR]}, run_id=run)
+        assert _live(c) == live and asked == [(REPO.lower(), 7, False)]
+
+
+def test_a_line_that_names_its_pr_is_not_ended_by_another_pr(home, monkeypatch):
+    """4a5ff529050e"""
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c, 11)
+        _said(c, tid, run, 100, f'lands-after: {REPO}#20 {REPO}#7')
+        c.execute("INSERT INTO pr_links(repo,number,kind,to_repo,to_number,set_by,proof,created_at,ended_at) "
+                  "VALUES(?,11,'lands_after',?,7,'builder','worker_run',100,200)", (REPO.lower(), REPO.lower()))
+        c.commit()
+        _give(tid, 20)
+        assert _live(c) == [(20, 7)]
+
+
+def test_rebuild_reads_a_short_line_of_a_card_that_has_the_parent_too(home, monkeypatch):
+    """28ef63c3b519"""
+    boards.switch(home, links='off', prs='on')
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c, 11)
+        kb.add_comment(c, tid, 'builder', f'stacked-on: {REPO}#12@{SHA}', run_id=run)
+        kb.add_comment(c, tid, 'builder', 'lands-after: #12', run_id=run)
+        _give(tid, 12)
+        assert prs._cli('--board', 'default', 'records', 'rebuild', '--apply') == 0
+        assert _live(c) == [(11, 12)]
+
+
+@pytest.mark.parametrize('explicit', [False, True])
+def test_undo_leaves_a_stack_line_said_again_after_the_rebuild(home, monkeypatch, explicit):
+    """43eebeca19dc"""
+    boards.switch(home, links='off', prs='on')
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c, 11)
+        line = f'stacked-on: {REPO}#7@{SHA}'
+        kb.add_comment(c, tid, 'builder', line + (f'\nlands-after: {REPO}#7' if explicit else ''), run_id=run)
+        assert prs._cli('--board', 'default', 'records', 'rebuild', '--apply') == 0
+        boards.switch(home, links='on', prs='on')
+        kb.add_comment(c, tid, 'builder', line, run_id=run)
+        assert prs._cli('--board', 'default', 'records', 'rebuild', '--undo', '--apply') == 0
+        rows = [tuple(r) for r in c.execute('SELECT proof, to_head, ended_at FROM pr_links')]
+        assert rows == [('worker_run', None if explicit else SHA, None)]
+
+
+def test_the_operators_other_name_counts_later(home, monkeypatch):
+    """3d544c2f7afe"""
+    monkeypatch.setattr(kb, '_operator_token_state', lambda *a, **k: 'ok')
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='alias')
+        kb.add_comment(c, tid, 'apollo/operator', f'stacked-on: {REPO}#7@{SHA}')
+        monkeypatch.setattr(kb, '_operator_token_state', lambda *a, **k: 'absent')
+        kb.add_comment(c, tid, 'apollo/operator', f'stacked-on: {REPO}#8@{SHA}')   # only the name
+        _give(tid, 11)
+        assert _live(c) == [(11, 7)]
+
+
+def test_a_restored_cron_line_is_not_the_operators(home, monkeypatch):
+    """8e1cdc273f42: the journal keeps the event but not the comment's cron receipt."""
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='cron')
+        monkeypatch.setenv(ident.CRON_JOB_ID_ENV, 'nightly')
+        kb.add_comment(c, tid, 'apollo', f'stacked-on: {REPO}#7@{SHA}')
+        monkeypatch.delenv(ident.CRON_JOB_ID_ENV)
+        c.execute('UPDATE task_comments SET cron_job=NULL, actor_proof=NULL')
+        c.commit()
+        _give(tid, 11)
+        assert not _live(c)
