@@ -175,6 +175,8 @@ def mark_merged(target: Any, *others: Any) -> None:
     event keeps its own record."""
     try:  # every merge site calls this, also on Discord (no record): session_model consent reads it (t_bd8162f6)
         target.inbound_merged = True
+        target._maybe_answered = any(getattr(e, "_maybe_answered", False) for e in (target, *others))
+        target._followup_files = tuple(dict.fromkeys(f for e in (target, *others) for f in getattr(e, "_followup_files", ())))
         parts = [getattr(e, "_said", None) for e in (target, *others)]
         if any(p is not None for p in parts):   # typed messages of one sender stay his, each its own; else none
             who = {getattr(e, "user_id", None) or getattr(getattr(e, "source", None), "user_id", None) for e in (target, *others)}
@@ -560,7 +562,13 @@ def redirect_display_metadata(text: Any, parts: Any) -> dict:
 def display_metadata(event: Any, runner: Any = None) -> dict:
     """``{"inbound_record": {...}}`` for a human turn whose adapter recorded one, else ``{}``. A record
     whose ``message_id`` is not the event's (a batch that moved its id to a later message) reads merged. A caller
-    outside the turn's profile scope (the receiving bot's may be another profile's) names the *runner*."""
+    outside the turn's profile scope (the receiving bot's may be another profile's) names the *runner*.
+    Any turn on a stored restart follow-up names it too (``drain_notice.followup_metadata``)."""
+    from gateway.drain_notice import followup_metadata
+    return {**followup_metadata(event), **_record_metadata(event, runner)}
+
+
+def _record_metadata(event: Any, runner: Any) -> dict:
     if getattr(event, "internal", False):
         return {}
     meta = getattr(event, "metadata", None)

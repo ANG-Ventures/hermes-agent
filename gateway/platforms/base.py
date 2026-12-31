@@ -5260,6 +5260,7 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
     async def _notify_turn_error(self, event: MessageEvent, e: BaseException) -> Optional[dict]:
         """Tell the user a turn failed rather than leaving radio silence (last resort:
         a failing notice is logged, never raised). Returns the thread metadata used."""
+        from gateway.drain_notice import nobody_was_told, replied
         _thread_metadata = None
         try:
             _thread_metadata = _thread_metadata_for_event(event)
@@ -5272,8 +5273,10 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
                     logical_platform=event.source.platform, chat_id=event.source.chat_id, metadata=_thread_metadata)
             if content is None or not sender_may_see_activity(self, event):  # a failure before admission
                 return _thread_metadata  # never answers a sender the gate would drop
-            await self.send(chat_id=event.source.chat_id, content=content, metadata=_thread_metadata)
+            told = await self.send(chat_id=event.source.chat_id, content=content, metadata=_thread_metadata)
+            (nobody_was_told if told is not None and not told.success else replied)(self.gateway_runner, event)
         except Exception as notify_err:
+            nobody_was_told(self.gateway_runner, event)
             logger.error(
                 "[%s] Failed to send error notification to user: %s", self.name, notify_err, exc_info=True)
         self._page_turn_error(event, e)
@@ -5511,6 +5514,9 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
                         record_delivery=_record_delivery)
             _model_timing.delivery_finished(event, "ok" if delivery_succeeded or not delivery_attempted else "error")
             await self._release_turn_marker(event)
+            if delivery_succeeded:
+                from gateway.drain_notice import replied
+                replied(self.gateway_runner, event)
             processing_ok = delivery_succeeded if delivery_attempted else (not response or voice_only)
             # Clean up the per-turn streaming-TTS flag.
             self._streaming_tts_completed_turns.discard(self._streaming_tts_turn_key(

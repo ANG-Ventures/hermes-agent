@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from gateway import inbound_record
+from gateway import drain_notice, inbound_record
 from gateway.fork_ext import restart_followups
 from gateway.platforms.event import MessageEvent
 from gateway.run_busy import leftover_steer_display_metadata
@@ -245,6 +245,17 @@ async def test_a_cancel_while_the_record_is_masked_does_not_lose_the_follow_up(m
     go.set()
     await asyncio.get_running_loop().shutdown_default_executor()   # the worker finishes what it began
     assert [r["text"] for r in restart_followups.take_followups()[0]] == [MASKED]
+
+
+@pytest.mark.asyncio
+async def test_a_message_kept_in_silence_is_masked_too(monkeypatch, tmp_path):
+    """Restart notices off: ``drain_notice`` stores it, in a batch."""
+    runner = _runner()
+    monkeypatch.setattr(restart_followups, "spool_dir", lambda home=None: tmp_path / "gateway" / "spool")
+    with _cfg(**{KNOB: True}):
+        assert await drain_notice._store(runner, "key", _event(text=SAID)[1], admitted=True)
+    [record], _stale = restart_followups.take_followups()
+    assert record["event"]["metadata"][inbound_record.KEY]["text"] == MASKED
 
 
 # -- a number the raw text hides (glued to a letter) that the turn text shows ------------------------------------

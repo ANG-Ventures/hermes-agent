@@ -294,7 +294,7 @@ async def test_an_unread_steer_a_restart_spools_keeps_the_record(monkeypatch, tm
               "_pending_steer_display_metadata": leftover_steer_display_metadata(agent, leftover)}
     spooled = []
     monkeypatch.setattr(restart_followups, "spool_followup",
-                        lambda key, text, source, **kw: spooled.append((text, kw["event"])) or tmp_path)
+                        lambda *, text, event, **_: spooled.append((text, event())) or tmp_path)
     adapter = SimpleNamespace(_pending_messages={}, get_pending_message=lambda key: None)
     runner._draining = True
     assert await runner._run_agent_drain_pending(result, adapter, ev.source, "key") == (None, None)
