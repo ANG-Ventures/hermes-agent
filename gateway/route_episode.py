@@ -111,7 +111,9 @@ class _Episode:
             return
         # A sign-in fallback already said "A unavailable; using B" before the turn (primary_auth_fallback).
         line = "" if _pre_agent(self.agent) and not still else away_line(live, label, away, now, still=still)
-        shown = still or not line or self._post(line)
+        shown = not line or self._post(line)
+        if still and not shown:
+            return  # nothing was sent: the next reply off the route says it
         # A line without a time promised nothing later than the moment it was posted.
         self._save({"expected": self.expected, "shown": shown, "back_at": back_at or now,
                     "line": opened["line"] if still else line})
