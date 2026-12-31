@@ -355,13 +355,14 @@ def _apply_text(conn, enr: InEnrollment, it: RemoteIssue, iid: str, task, report
         return
     # Native priority on the local bucket can still be a move from the bound provider baseline. Schedule a
     # metadata refresh inside the same guarded transaction even if capture sees no changed card fields.
-    changes = {k: v for k, v in given.items() if getattr(task, k) != v or (it.native_record and k == "priority")}
+    held = {"title": lo.title_form(task.title), "body": task.body, "priority": task.priority}   # Linear's form of our title is no edit
+    changes = {k: v for k, v in given.items() if held[k] != v or (it.native_record and k == "priority")}
     if not changes:
         if not _advance(conn, task.id, iid, given, it.updated_at):
             raise _Pending()
         return
     try:
-        metadata_only = it.native_record and all(getattr(task, k) == v for k, v in changes.items())
+        metadata_only = it.native_record and all(held[k] == v for k, v in changes.items())
         with kb.event_actor(f"linear:{it.actor}"):
             ok, rev = _guarded(conn, task.id, iid, given, it.updated_at,
                                lambda: kb.edit_task(conn, task.id, **changes), metadata_only=metadata_only)

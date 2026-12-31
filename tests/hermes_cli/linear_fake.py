@@ -34,7 +34,7 @@ LONG_TITLE = {"message": "Argument Validation Error", "extensions": {
 
 def linear_title(title: str) -> str:
     """Measured live 2026-12-31 (t_a56ff25e): a title sent with two spaces in a row is stored with one."""
-    return " ".join(title.split())
+    return re.sub(" {2,}", " ", title)
 
 
 class Clock:

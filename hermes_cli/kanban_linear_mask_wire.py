@@ -15,17 +15,22 @@ class MaskWire:
     """Mixed into ``LinearTransport``."""
 
     def _wire(self: LinearTransport, card: str, title: Any, body: Any) -> tuple:
+        """:meth:`_as_written`, the title as Linear stores one (``lo.title_form``)."""
+        title, body = self._as_written(card, title, body)
+        return lo.title_form(title), body
+
+    def _as_written(self: LinearTransport, card: str, title: Any, body: Any) -> tuple:
         """The Linear form of a card's local title and body: its recorded masked one (t_1e895c38), else of a card taken
         in from Linear the receipt's text (only the exact receipt-bound staged values, not strings that resemble the
-        encoding), else as they are. The title always as Linear stores one (``lo.title_form``)."""
+        encoding), else as they are."""
         bound = self._native_text(card)
         if bound is None:
             head, rest = lo.split_body(body)
             form = km.sent_form(self.conn, "card", card, "body", rest)
-            return lo.title_form(km.sent_form(self.conn, "card", card, "title", title)), body if form == rest else head + form
+            return km.sent_form(self.conn, "card", card, "title", title), body if form == rest else head + form
         (staged_title, staged_body), (plain_title, plain_body) = bound
         head, rest = lo.split_body(body)
-        return (lo.title_form(plain_title if title == staged_title else title),
+        return (plain_title if title == staged_title else title,
                 head + plain_body if rest == staged_body else body)
 
     def _unwire(self: LinearTransport, card: str, local: dict, field: str, value: Any) -> Any:
@@ -50,11 +55,11 @@ class MaskWire:
 
     def _outgoing(self: LinearTransport, kind: str, key: str, state: dict) -> dict:
         """t_1e895c38: ``state`` with its texts in the form a send carries (:func:`kanban_linear_mask.outgoing`), for
-        egress to judge. A native card's are :meth:`_wire`'s."""
+        egress to judge. A native card's are :meth:`_as_written`'s."""
         if kind == "comment":
             return {**state, "comment": km.outgoing(self.conn, kind, key, "comment", state.get("comment"))}
         if self._native_issue(key) is not None:
-            return {**state, **dict(zip(lo.TEXT_FIELDS, self._wire(key, state.get("title"), state.get("body"))))}
+            return {**state, **dict(zip(lo.TEXT_FIELDS, self._as_written(key, state.get("title"), state.get("body"))))}
         head, rest = lo.split_body(state.get("body"))
         form = km.outgoing(self.conn, kind, key, "body", rest)
         return {**state, "title": km.outgoing(self.conn, kind, key, "title", state.get("title")),

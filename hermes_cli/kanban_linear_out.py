@@ -374,8 +374,9 @@ def text_hash(text: Optional[str]) -> str:
 
 
 def title_form(title: Any) -> Any:
-    """t_a56ff25e: ``title`` as Linear stores it, each run of whitespace one space (measured live 2026-12-31 for spaces)."""
-    return re.sub(r"[ \t\r\n]+", " ", title) if isinstance(title, str) else title
+    """t_a56ff25e: ``title`` as Linear stores it, each run of spaces one space (measured live 2026-12-31). Never a line break:
+    egress reads a secret by where its line starts."""
+    return re.sub(" {2,}", " ", title) if isinstance(title, str) else title
 
 
 def origin_led(text: Optional[str]) -> bool:
