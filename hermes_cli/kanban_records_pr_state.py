@@ -8,7 +8,7 @@ import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import NamedTuple, Optional
 
 from hermes_cli import kanban_records as rec
 from hermes_cli.kanban_records_prs import _key
@@ -324,9 +324,11 @@ def _link(c, source, target, by, proof, *, local=False, replay=None, head=None, 
 
 def _by_operator(by, proof):
     """An operator declared the link. A rebuilt one has only the comment's author, whom :func:`declarer` has proven."""
+    from hermes_cli import kanban_actors
     from hermes_cli.kanban_identity import is_operator_label
 
-    return proof == 'operator' or proof == 'rebuilt' and is_operator_label(by.split('/')[0])
+    return proof == 'operator' or proof == 'rebuilt' and (
+        is_operator_label(by.split('/')[0]) or kanban_actors.resolve(by).operator)
 
 
 def _alter(c, db, source, target, changed, where, **new):
@@ -346,26 +348,33 @@ def _alter(c, db, source, target, changed, where, **new):
 _PARENT_AT = re.compile(r'(?:([\w.-]+/[\w.-]+))?#([1-9]\d*)@([0-9a-f]{7,40})\b.*', re.I)
 
 
-def _stack(c, parent, sources, by, proof, *, repo, local, replay, changed):
-    """The links of a ``#N@sha`` line, for the card's PRs in ``repo``, the parent's: a branch is cut from its own. When
+def _stack(c, target, sources, by, proof, *, head, spent, local, replay, changed):
+    """The links of a ``#N@sha`` line, for the card's PRs in the repo of ``target``, the parent: a branch is cut from its own. When
     the parent is the card's PR too, only the later ones wait for it, or a chain of PRs could wait for each other. Its
-    row can come after the line was read: the link the line gave an older PR then ends. ``to_head`` marks such a link."""
-    target = _key(repo, parent[2])
+    row can come after the line was read: the link the line gave an older PR then ends. ``to_head`` marks such a link.
+    A ``spent`` line gives no new one."""
     for child in sources:
         if child[0] != target[0] or child == target:
             continue
         if target in sources and child[1] < target[1]:
             _alter(c, 'main' if local else links_db(c), child, target, changed, 'to_head IS NOT NULL',
                    ended_at=int(time.time()))
-        else:
-            yield _link(c, child, target, by, proof, local=local, replay=replay, head=parent[3].lower())
+        elif not spent:
+            yield _link(c, child, target, by, proof, local=local, replay=replay, head=head, changed=changed)
+
+
+class _Row(NamedTuple):
+    """A PR the card implements or did. ``since`` is the earliest it can have had the PR: a hand-back is recorded at its
+    end, so its PR counts from the start of its run. ``pr-link`` gives the card the PR when it runs."""
+    pr: tuple
+    given: int
+    since: int
+    ended: Optional[int]
+    replaced: bool
 
 
 def _history(c, tid):
-    """``(PR, given, since, ended, replaced)`` of every PR the card implements or did. ``since`` is the earliest it can have had
-    the PR: a hand-back is recorded at its end, so its PR counts from the start of its run. Too early only leaves a line
-    unread. ``pr-link`` gives the card the PR when it runs."""
-    return [((row[0], row[1]), *row[2:]) for row in c.execute(
+    return [_Row((row[0], row[1]), *row[2:]) for row in c.execute(
         """SELECT p.repo,p.number,p.created_at,min(p.created_at,coalesce(r.started_at,p.created_at)),p.ended_at,
                   p.end_reason IS 'superseded'
            FROM card_prs p LEFT JOIN task_runs r ON r.id=p.run_id AND r.task_id=p.task_id AND p.source!='verb'
@@ -373,10 +382,27 @@ def _history(c, tid):
 
 
 def _had(rows, at):
-    """The PRs of :func:`_history` that the card can have had at ``at``, or when it got its first one if that was later."""
-    rows = [row for row in rows if row[3] is None or row[3] >= at]
-    at = max(at, min((row[1] for row in rows), default=at))
-    return {row[0] for row in rows if row[2] <= at}
+    """Those of ``rows`` that the card can have had at ``at``, or when it had none, the first it got after that."""
+    rows = [row for row in rows if row.ended is None or row.ended >= at]
+    had = [row for row in rows if row.since <= at]
+    if rows and not had:
+        first = min(row.given for row in rows)
+        had = [row for row in rows if row.since <= first]
+    return had
+
+
+def _child(rows, at, sources):
+    """The one PR of ``sources`` that a line without its child is about: the card's only one of then, or the only one it
+    had when that was superseded. Once the PR has merged, no later one takes up its wait."""
+    while len(prs := {row.pr for row in _had(rows, at)}) == 1:
+        pr, = prs
+        if pr in sources:
+            return pr
+        at = max((row.ended for row in rows if row.pr == pr and row.replaced), default=None)
+        if at is None:
+            return None
+        rows = [row for row in rows if row.pr != pr]
+    return None
 
 
 def _comment_links(c, tid, body, by, proof, *, local=False, said_at=None, changed=None):
@@ -386,7 +412,7 @@ def _comment_links(c, tid, body, by, proof, *, local=False, said_at=None, change
                                             'AND ended_at IS NULL', (tid,))]
     # What a line without a repo, or without its child, is about: the card can have been given other PRs since.
     history = [] if said_at is None else _history(c, tid)
-    repos = {repo for repo, _ in (sources if said_at is None else _had(history, said_at))}
+    repos = {repo for repo, _ in (sources if said_at is None else [row.pr for row in _had(history, said_at)])}
     for value in _markers(body, 'lands-after', 'stacked-on'):
         parts, parent = value.split(), _PARENT_AT.fullmatch(value)
         if not sources and (parent or len(parts) == 1 or proof != 'operator'):
@@ -396,8 +422,13 @@ def _comment_links(c, tid, body, by, proof, *, local=False, said_at=None, change
             continue
         repo = next(iter(repos)) if value.startswith('#') else None
         if parent:
-            made += _stack(c, parent, sources, by, rec._link_proof.get() or proof, repo=repo or parent[1], local=local,
-                           replay=replay, changed=changed)
+            # Read again, the line also counts for a PR opened since: it is often posted before the PR. Not when each PR
+            # it was about has merged.
+            target = _key(repo or parent[1], int(parent[2]))
+            then = _had([row for row in history if row.pr != target and row.pr[0] == target[0]], said_at)
+            spent = bool(then) and all(row.ended is not None and not row.replaced for row in then)
+            made += _stack(c, target, sources, by, rec._link_proof.get() or proof, head=parent[3].lower(), spent=spent,
+                           local=local, replay=replay, changed=changed)
             continue
         try:
             if len(parts) == 2:
@@ -407,14 +438,13 @@ def _comment_links(c, tid, body, by, proof, *, local=False, said_at=None, change
             elif len(parts) == 1:
                 target = _pr_key((repo or '') + value)
                 # The card may have been given the parent, too, since the line was written.
-                children = [s for s in sources if s != target and repo in (None, s[0])]
-                if said_at is not None:
-                    # The child of then. If it has merged, no later PR takes up its wait; one that replaced it does.
-                    then = _had([h for h in history if h[0] != target and repo in (None, h[0][0]) and not h[4]], said_at)
-                    children = [s for s in children if s in then]
-                if len(children) != 1:
+                if said_at is None:
+                    children = [s for s in sources if s != target and repo in (None, s[0])]
+                    source = children[0] if len(children) == 1 else None
+                else:
+                    source = _child([row for row in history if row.pr != target and repo in (None, row.pr[0])], said_at, sources)
+                if source is None:
                     continue
-                source = children[0]
             else:
                 continue
         except ValueError:   # not a declaration

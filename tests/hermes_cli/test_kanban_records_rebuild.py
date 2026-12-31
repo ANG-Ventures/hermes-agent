@@ -1576,15 +1576,79 @@ def test_only_a_replacement_takes_up_the_wait_of_an_ended_pr(board, monkeypatch,
     assert [tuple(r) for r in c.execute('SELECT number,to_number FROM pr_links')] == waits
 
 
-def test_a_pr_that_merged_before_the_line_is_not_its_child(board, monkeypatch):
-    """A rebuild ends a merged PR's row at the time of the rebuild, so the row looks open when the line was written."""
+def merged(monkeypatch, number, at):
+    """GitHub: ``number`` merged at second ``at``, every other PR is open."""
+    monkeypatch.setattr(kanban_open_pr, 'query_pr_state', lambda repo, n: {
+        'state': 'MERGED', 'merged_at': f'1970-01-01T00:00:{at:02}Z'} if n == number else {'state': 'OPEN'})
+
+
+@pytest.mark.parametrize('second, at, waits', [(5, 7, [(12, 7)]), (20, 7, [(12, 7)]), (5, 15, []), (20, 15, [])])
+def test_a_pr_that_merged_before_the_line_is_not_its_child(board, monkeypatch, second, at, waits):
+    """869568e882e6: a rebuild ended a merged PR's row at the time of the rebuild, so it looked open at the line."""
     c, tid = board
-    monkeypatch.setattr(kanban_open_pr, 'query_pr_state', lambda repo, number: {'state': 'MERGED' if number == 11 else 'OPEN'})
+    merged(monkeypatch, 11, at)
     ran(c, tid, 1, own_prs=[PR])
-    ran(c, tid, 5, own_prs=[PR[:-2] + '12'])
+    ran(c, tid, second, own_prs=[PR[:-2] + '12'])
+    post(c, tid, 'lands-after: #7')   # at 10
+    assert rebuild() == 0             # the preview keeps the answers for the next run
+    assert rebuild('--apply') == 0
+    assert [tuple(r) for r in c.execute('SELECT number,to_number FROM pr_links')] == waits
+    assert c.execute('SELECT ended_at FROM card_prs WHERE number=11').fetchone()[0] == at
+
+
+def test_a_line_that_named_no_single_child_gets_none_later(board, monkeypatch):
+    """dadcf8faa392: #11 or #12 could be meant; when #13 replaced #11, the wait went to #12."""
+    c, tid = board
+    linked(c, tid, 11, at=5)
+    linked(c, tid, 12, at=5)
+    c.execute("UPDATE card_prs SET ended_at=20,end_reason='superseded' WHERE number=11")
+    linked(c, tid, 13, at=20)
     post(c, tid, 'lands-after: #7')   # at 10
     assert rebuild('--apply') == 0
-    assert [tuple(r) for r in c.execute('SELECT number,to_number FROM pr_links')] == [(12, 7)]
+    assert not c.execute('SELECT * FROM pr_links').fetchall()
+
+
+@pytest.mark.parametrize('repo', ['', PR[:-3]])
+@pytest.mark.parametrize('at, waits', [(15, []), (7, [(20, 7)])])
+def test_a_stack_line_whose_pr_merged_gives_no_later_pr_a_wait(board, monkeypatch, repo, at, waits):
+    """0f58c67968cb: #11 was the line's child and merged; the unrelated #20 got its wait."""
+    c, tid = board
+    merged(monkeypatch, 11, at)
+    ran(c, tid, 1, own_prs=[PR])
+    ran(c, tid, 30, own_prs=[PR[:-2] + '20'])
+    ran(c, tid, 40, own_prs=['acme/other#30'])
+    post(c, tid, f'stacked-on: {repo}#7@{A}')   # at 10
+    assert rebuild('--apply') == 0
+    assert [tuple(r) for r in c.execute('SELECT number,to_number FROM pr_links')] == waits
+
+
+def test_the_pr_of_the_run_that_wrote_the_line_counts_before_a_later_one(board, monkeypatch):
+    """2eb1bd3d0609: a PR recorded before that run's hand-back made the line's repo unclear."""
+    c, tid = board
+    monkeypatch.setattr(kanban_open_pr, 'query_pr_state', lambda repo, number: {'state': 'OPEN'})
+    ran(c, tid, 1)
+    linked(c, tid, 11, at=30)
+    c.execute('UPDATE card_prs SET run_id=(SELECT max(id) FROM task_runs)')
+    c.execute("INSERT INTO card_prs(task_id,repo,number,role,source,created_at) VALUES(?,'acme/other',20,'implements','verb',20)", (tid,))
+    post(c, tid, f'stacked-on: #7@{A}')   # at 10
+    assert rebuild('--apply') == 0
+    assert [tuple(r) for r in c.execute('SELECT number,to_repo,to_number FROM pr_links')] == [(11, 'ang-ventures/hermes-agent', 7)]
+
+
+def test_undo_gives_a_worker_back_the_wait_an_operators_stack_line_took_over(board, monkeypatch):
+    """59a38b8d1af0"""
+    c, tid = board
+    linked(c, tid, 11)
+    post(c, tid, f'stacked-on: {PR[:-3]}#7@{A}')
+    c.commit()
+    key = 'ang-ventures/hermes-agent'
+    with kb.write_txn(c):
+        state._link(c, (key, 11), (key, 7), 'builder', 'worker_run')
+    said = 'SELECT to_head,set_by,proof FROM pr_links'
+    assert rebuild('--apply') == 0
+    assert [tuple(r) for r in c.execute(said)] == [(None, 'apollo', 'rebuilt')]
+    assert rebuild('--undo', '--apply') == 0
+    assert [tuple(r) for r in c.execute(said)] == [(None, 'builder', 'worker_run')]
 
 
 @pytest.mark.parametrize('source, waits', [('verb', [(11, 7)]), ('handback', [])])

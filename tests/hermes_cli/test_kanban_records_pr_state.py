@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from hermes_cli import kanban_db as kb, kanban_identity as ident, kanban_records as rec
+from hermes_cli import kanban_actors, kanban_db as kb, kanban_identity as ident, kanban_records as rec
 from hermes_cli import kanban_linear_in as lin, kanban_linear_out as lo, kanban_open_pr
 from tests.hermes_cli import kanban_records_board as boards, test_kanban_records_prs as prs
 
@@ -987,10 +987,14 @@ def test_who_may_end_a_wait(home, monkeypatch, declared, ender, ends):
         assert _live(c) == ([] if ends else [(11, 7)])
 
 
-@pytest.mark.parametrize('order', ['operator first', 'worker first', 'rebuilt'])
+@pytest.mark.parametrize('order', ['operator first', 'worker first', 'rebuilt', 'rebuilt alias'])
 def test_a_worker_does_not_end_a_wait_the_operator_declared_too(home, monkeypatch, order):
-    """dde9bbe49373: saying the operator's wait again made it the worker's."""
-    boards.switch(home, links='off' if order == 'rebuilt' else 'on', prs='on')
+    """dde9bbe49373: saying the operator's wait again made it the worker's. 7bac61baa264: or a registered alias's."""
+    rebuilt, name = order.startswith('rebuilt'), 'release-operator' if order == 'rebuilt alias' else 'apollo'
+    boards.switch(home, links='off' if rebuilt else 'on', prs='on', actors='on')
+    (home / 'config').mkdir(exist_ok=True)
+    (home / 'config/actors.json').write_text(json.dumps({'schema': kanban_actors.SCHEMA, 'external_prefixes': [], 'actors': [dict(
+        id='apollo', kind='operator_agent', aliases=['release-operator'], operator=True, spawnable=False, assignee_label=None)]}))
     monkeypatch.setattr(kb, '_operator_token_state', lambda *a, **k: 'ok')
     with kb.connect_closing() as c:
         tid, _ = _builder(home, monkeypatch, c, 11)
@@ -999,9 +1003,9 @@ def test_a_worker_does_not_end_a_wait_the_operator_declared_too(home, monkeypatc
             with monkeypatch.context() as m:
                 m.setattr(ident, 'worker_ancestor_profile', lambda: None)
                 kb.add_comment(c, tid, 'apollo', f'stacked-on: {REPO}#7@{SHA}')
-        if order == 'rebuilt':
-            c.execute("INSERT INTO task_comments(task_id,author,body,created_at,actor_proof) VALUES(?,'apollo',?,100,'gateway')",
-                      (tid, f'stacked-on: {REPO}#7@{SHA}'))
+        if rebuilt:
+            c.execute("INSERT INTO task_comments(task_id,author,body,created_at,actor_proof) VALUES(?,?,?,100,'token')",
+                      (tid, name, f'stacked-on: {REPO}#7@{SHA}'))
             c.commit()
             assert prs._cli('--board', 'default', 'records', 'rebuild', '--apply') == 0
             assert _links(c)[0][3] == 'rebuilt'
@@ -1011,10 +1015,10 @@ def test_a_worker_does_not_end_a_wait_the_operator_declared_too(home, monkeypatc
         assert cli('lands-after', PR, f'{REPO}#7') == 0
         if order == 'worker first':
             operator()
-        assert [tuple(r) for r in c.execute('SELECT to_head,set_by,proof FROM pr_links')] == [(None, 'apollo', 'operator')]
+        assert [tuple(r) for r in c.execute('SELECT to_head,set_by,proof FROM pr_links')] == [(None, name, 'operator')]
         assert cli('link-end', PR, f'{REPO}#7') != 0
         assert _live(c) == [(11, 7)]
-        if order == 'rebuilt':   # the worker's line is live work, so the undo leaves it
+        if rebuilt:   # the worker's line is live work, so the undo leaves it
             assert prs._cli('--board', 'default', 'records', 'rebuild', '--undo', '--apply') == 0
             assert _live(c) == [(11, 7)]
 
