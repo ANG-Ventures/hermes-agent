@@ -133,6 +133,7 @@ canonical.queue.lostRow: "[gepouseer: verlore in herbegin · ↑ kies, Ctrl+X go
 canonical.queue.statusInputNotSaved: "invoer nie gestoor nie"
 canonical.queue.unconfirmedPrefix: "[onbevestig · Alt+K probeer weer] "
 canonical.queue.unknownExecution: "onbekende uitvoering — Ctrl+X om weg te gooi voor jy weer probeer"
+canonical.queue.untypedNotRun: "as teks gestuur, nie uitgevoer nie: dit bevat teks wat nie hier getik is nie — maak die invoer leeg en tik die opdrag om dit uit te voer"
 canonical.submit.admissionNotConfirmed: "toelating nie bevestig nie — invoer behou; gebruik Alt+K om weer te probeer met dieselfde identiteit"
 canonical.submit.busyTextOnly: "korreksies terwyl besig aanvaar net teks — beeldinvoer behou; dien dit in met /queue"
 canonical.submit.correction: "korreksie {0}"

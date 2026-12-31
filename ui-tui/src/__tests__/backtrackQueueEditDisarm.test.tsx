@@ -65,7 +65,7 @@ function mount() {
     useInputHandlers({
       actions: { countPrompts: () => 2, openBacktrack: vi.fn(), sys },
       composer: {
-        actions: { queueDraft: () => 'queued follow-up', setHistoryIdx: vi.fn(), setInput, setQueueEdit },
+        actions: { queueDraft: () => 'queued follow-up', setInput, setQueueEdit },
         refs: { historyRef: { current: [] }, queueRef: { current: [{ text: 'queued follow-up' }] } },
         state: { completions: [], input: '', inputBuf: [], queueEditIdx: null, queuedDisplay: ['queued follow-up'], tokens: [] }
       },
