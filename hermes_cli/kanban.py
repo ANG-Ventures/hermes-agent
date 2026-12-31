@@ -2125,7 +2125,6 @@ def _validate_provider(provider: Optional[str]) -> Optional[str]:
     If discovery yields no providers, refuse instead of persisting an
     unvalidated route; configured custom providers remain usable.
     """
-
     if not provider:
         return None
     known = _known_providers()
@@ -2135,7 +2134,8 @@ def _validate_provider(provider: Optional[str]) -> Optional[str]:
         return None
     suggestions = difflib.get_close_matches(provider, sorted(known), n=3, cutoff=0.6)
     hint = f" (did you mean: {', '.join(suggestions)}?)" if suggestions else ""
-    return f"unknown provider {provider!r}{hint}"
+    from hermes_cli.model_policy import seatless_pin_error
+    return seatless_pin_error(provider) or f"unknown provider {provider!r}{hint}"
 
 
 def _parse_ttl(value: str) -> int:
