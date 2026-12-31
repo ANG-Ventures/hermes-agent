@@ -1284,6 +1284,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
     # If that upload fails the reply is still sent in full, paced by discord.py's rate-limit buckets.
     MAX_SPLIT_MESSAGES = 8
 
+    _ask_cards = ask_buttons  # clarify(wait=false): one message per question, with buttons that never expire
+
     # Voice auto-disconnect after N idle seconds (discord.voice_channel_inactivity_timeout_seconds; 0 off).
     VOICE_TIMEOUT = 300
     # Minimum wait for one voice playback; the effective limit scales with clip duration.
@@ -6818,42 +6820,9 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         if view := self._clarify_views.get(clarify_id):
             await view.retire(notice)
 
-    async def send_ask(
-        self, chat_id: str, questions: list[dict], *, source, session_key: str,
-        metadata: Optional[dict[str, Any]] = None,
-    ) -> SendResult:
-        """``clarify(wait=false)``: one message per question, with buttons that never expire
-        (``ask_buttons.py``). Questions whose buttons cannot be used share one typed message.
-        Returns the first failure, else the first message, whose ``raw_response["questions"]`` are the questions it holds."""
-        typed, results = [], []
-        for question in questions:
-            sent = await ask_buttons.send(
-                self, chat_id, question, source=source, session_key=session_key, metadata=metadata)
-            if sent is None:
-                typed.append(question)
-            else:
-                results.append((sent, [question]))
-        if typed:
-            results.append((await super().send_ask(
-                chat_id, typed, source=source, session_key=session_key, metadata=metadata), typed))
-        result, held = next((r for r in results if not r[0].success), results[0])
-        raw = result.raw_response if isinstance(result.raw_response, dict) else {}
-        result.raw_response = {**raw, "questions": held}
-        return result
-
     async def chat_link(self, chat_id: str) -> str:
         channel = await self._resolve_channel(chat_id)
         return f"https://discord.com/channels/{channel.guild.id}/{channel.id}" if getattr(channel, "guild", None) else ""
-
-    @property
-    def asks_have_buttons(self) -> bool:
-        return ask_buttons.enabled(self)
-
-    def close_replied_ask(self, event: MessageEvent) -> None:
-        ask_buttons.close_replied(self, event)
-
-    async def redraw_asks(self, records: list[dict]) -> None:
-        await ask_buttons.redraw(self, records)
 
     async def send_update_prompt(
         self, chat_id: str, prompt: str, default: str = "", session_key: str = "",

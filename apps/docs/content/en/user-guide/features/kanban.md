@@ -1484,7 +1484,7 @@ A question is listed only when it was put to you on that platform, so set your u
 discord:
   ask_owner_id: "123456789012345678"   # also decides whose button tap counts
 telegram:
-  ask_owner_id: "987654321"            # any other platform works the same way; used by this list only
+  ask_owner_id: "987654321"            # the same on Telegram; on any other platform it is used by this list only
 ```
 
 While the list is on, agents are told to say what waits on each question, and to close a question they settled another way. Running conversations can still ask, and pick up the changed `clarify` tool in their next session. Set the key back to `""` to turn all of it off.
