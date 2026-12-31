@@ -12,7 +12,7 @@ from collections.abc import Iterable
 from contextlib import closing, nullcontext
 from dataclasses import dataclass, replace
 
-from hermes_cli import kanban_records as rec, kanban_sign_grants as grants
+from hermes_cli import kanban_journal, kanban_records as rec, kanban_sign_grants as grants
 from hermes_cli import kanban_close_on_guard as guard
 
 _CHOICES = '--close-when merge, manual, or "evidence: <observation>"'
@@ -197,9 +197,10 @@ class Replay:
             f"SELECT id, {self._line} FROM task_events ORDER BY id DESC LIMIT 1").fetchone() or (0, None)
         self._matched: set[int] = set()   # close events of the snapshot that have found their line
         self.restored_comments: set[int | None] = set()
-        self._posted = {(r[0], r[1]) for r in conn.execute(
-            "SELECT task_id, json_extract(payload, '$.comment_id') FROM task_events "
-            "WHERE kind='commented' AND json_valid(payload)")}
+        self._posted = {(tid, cid) for tid, *ids in conn.execute(
+            "SELECT task_id, json_extract(payload, '$.comment_id'), json_extract(payload, '$.journal_comment_id') "
+            "FROM task_events WHERE kind='commented' AND json_valid(payload)") for cid in ids}
+        self._post_events: dict[tuple, int | None] = {}   # the restored event of a post whose text has yet to come
         self._anchored = False   # is the newest event's line in the file
         self._end: dict = {}     # the last line the snapshot has
         last_id = 0
@@ -223,14 +224,12 @@ class Replay:
 
     @staticmethod
     def _follows(record: dict, end: dict) -> tuple[bool, bool]:
-        """Was ``record`` written after ``end``, and is that certain? Both have ``mono``: it gives the order within one
-        boot, and between two boots the place in the file does, for no writer lives through a reboot. Otherwise there
-        is only the place, and a line can reach the file before an older one."""
-        a, b = record.get("mono"), end.get("mono")
-        known = isinstance(a, list) and isinstance(b, list) and len(a) == len(b) == 2
-        if known and a[0] == b[0] and isinstance(a[1], int) and isinstance(b[1], int):
-            return a[1] > b[1], True
-        return record.get("pos", -1) > end.get("pos", -1), known
+        """Was ``record`` written after ``end``, and is that certain? Without ``mono`` there is only the place in the
+        file, and a line can reach the file before an older one."""
+        gap = kanban_journal.mono_gap(record, end)
+        if gap is None:
+            return record.get("pos", -1) > end.get("pos", -1), False
+        return gap > 0, True
 
     def after_snapshot(self, record: dict, later: bool, since: float | None = None) -> bool:
         """Was the line written after the last one the snapshot has? ``later``: its time says so. A clock that was set
@@ -261,6 +260,8 @@ class Replay:
 
     def keep_line(self, record: dict, event_id: int | None) -> None:
         """Give a restored event its ``line_id``, so the recovered board can be a snapshot too."""
+        if record["kind"] == "commented" and (cid := self._named_id(record)):
+            self._post_events[record["task_id"], cid] = event_id
         if self._keeps_lines and isinstance(record.get("line_id"), str):
             self._conn.execute("UPDATE task_events SET line_id=? WHERE id=?", (record["line_id"], event_id))
 
@@ -278,6 +279,18 @@ class Replay:
         another history of the board, which was then restored without its journal."""
         cid = _id(payload.get("comment_id"))
         return None if self._conn.execute("SELECT 1 FROM task_comments WHERE id=?", (cid,)).fetchone() else cid
+
+    def post_event(self, tid: str | None, payload: dict) -> int | None:
+        """The restored event of the post whose text this line has: its line comes just before."""
+        return self._post_events.pop((tid, _id(payload.get("comment_id"))), None)
+
+    def restored_comment(self, new_id: int | None, payload: dict, event_id: int | None) -> None:
+        """A comment that came back under another id takes its event along: the old id is another comment's.
+        ``journal_comment_id`` keeps the old one, by which the next replay knows the post."""
+        self.restored_comments.add(new_id)
+        if event_id is not None and new_id != payload["comment_id"]:
+            self._conn.execute("UPDATE task_events SET payload=json_set(payload, '$.comment_id', ?, "
+                               "'$.journal_comment_id', ?) WHERE id=?", (new_id, payload["comment_id"], event_id))
 
     def has_comment(self, tid: str | None, payload: dict, rows: Iterable) -> bool:
         """Is the comment on the board? ``rows``: the ids of the comments with its card, author, text and second. One

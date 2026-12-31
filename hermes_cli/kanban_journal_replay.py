@@ -16,7 +16,8 @@ What replay restores, and what it deliberately does not:
   the full text, so threads written after the snapshot come back. On
   2026-09-21 the subs-ace comment threads were the ONLY unrecoverable part of
   the wipe (card t_357330bf); everything else could be reconstructed. A comment
-  keeps its id, which events and records refer to.
+  keeps its id, which events and records refer to. When another comment has that id,
+  it gets a new one, and so does its event.
 * **Status / lifecycle events** are replayed into ``task_events`` so the
   audit trail is continuous across the restore seam.
 * **Close conditions** come back from ``close_condition`` records, each the whole
@@ -242,7 +243,7 @@ def replay_into(
                     dupe_sql += " AND grant_id IS ?"
                     dupe_args.append(grant_id)
                 # An equal comment under another id is a second post, as long as this id is free.
-                comment_id = closes.comment_id(payload)
+                comment_id, event_id = closes.comment_id(payload), closes.post_event(task_id, payload)
                 if closes.has_comment(task_id, payload, conn.execute(dupe_sql, dupe_args)):
                     result.comments_already_present += 1
                     continue
@@ -286,6 +287,7 @@ def replay_into(
                     from hermes_cli.kanban_actors import stamp_comment
 
                     stamp_comment(conn, cur.lastrowid, author=author, proof="none")
+                closes.restored_comment(cur.lastrowid, payload, event_id)   # before the records: they look the event up
                 own_links = board in (None, "", kanban_db.DEFAULT_BOARD)
                 result.links_not_restored += _links_left_out(own_links, task_id, body)
                 # Derived records must never cost recovery the original comment.
@@ -301,7 +303,6 @@ def replay_into(
                                    task_id, cur.lastrowid, exc)
                 finally:
                     conn.execute("RELEASE comment_records")
-                closes.restored_comments.add(cur.lastrowid)
                 result.comments_restored += 1
                 continue
 

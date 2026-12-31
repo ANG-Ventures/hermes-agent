@@ -42,11 +42,11 @@ Format: one JSON object per line, newline-terminated, UTF-8::
      "payload": {"author": "apollo", "body": "...", "session_ref": "a14..."}}
 
 ``seq`` (epoch nanoseconds, taken under the board's write lock) gives the commit order, which is not always the
-order in the file: a board write puts its lines there once the lock is free. :func:`read_entries` sorts by it. It is
-the wall clock, as ``ts`` is: lines written while the clock is set back can come out in the wrong order. Only the lines
-of one card's close verbs cannot: each has the version of its close row, which never goes back.
+order in the file: a board write puts its lines there once the lock is free. It is the wall clock, as ``ts`` is, and
+turns round when the clock is set back.
 ``mono`` (this boot's id, and the nanoseconds of the monotonic clock, taken under the same lock) gives the commit order
-of two lines of one boot whatever is done to the wall clock. Replay finds the end of a snapshot by it.
+of two lines of one boot whatever is done to the wall clock. :func:`read_entries` sorts by it, and by ``seq`` where one
+of the two lines has none. Replay finds the end of a snapshot by it.
 ``ts`` is the epoch the event row was stamped with; replay matches rows by it. ``kind`` mirrors the ``task_events`` vocabulary plus the content-bearing kinds this
 module adds (``comment_body``, ``task_body``, ``result``).
 
@@ -69,14 +69,15 @@ module adds (``comment_body``, ``task_body``, ``result``).
 from __future__ import annotations
 
 import errno
-import heapq
 import json
 import logging
+import math
 import os
 import threading
 import time
+from collections import deque
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Deque, Dict, Iterator, List, Optional, Tuple
 
 from hermes_cli.kanban_db_connect import _boot_id
 
@@ -216,6 +217,12 @@ class OpenJournal:
     __del__ = close
 
 
+def monotonic() -> list:
+    """``mono`` of a line, as of now; empty when the boot has no id."""
+    boot = _boot_id()
+    return [boot, time.monotonic_ns()] if boot else []
+
+
 def append(
     board: Optional[str],
     task_id: Optional[str],
@@ -227,6 +234,7 @@ def append(
     ts: Optional[float] = None,
     seq: Optional[int] = None,
     line_id: Optional[str] = None,
+    mono: Optional[list] = None,
     into: Optional[OpenJournal] = None,
 ) -> bool:
     """Append one mutation record. Returns True when it reached the disk (with ``into``: when ``into`` has the
@@ -241,9 +249,11 @@ def append(
     second reading taken here could fall into the next one and restore the event twice.
     ``seq``: its place in the commit order, for a caller that took it under the lock and writes the line later.
     ``line_id``: random, and also in the event row the line is for.
+    ``mono``: :func:`monotonic` as of the board write, for a caller that writes the line later.
     """
     if disabled():
         return False
+    mono = monotonic() if mono is None else mono
     record = {
         "ts": time.time() if ts is None else ts,
         "seq": time.time_ns() if seq is None else seq,
@@ -254,7 +264,7 @@ def append(
         "run_id": run_id,
         "payload": payload if payload is not None else {},
         **({"line_id": line_id} if line_id else {}),
-        **({"mono": [boot, time.monotonic_ns()]} if (boot := _boot_id()) else {}),
+        **({"mono": mono} if mono else {}),
     }
     try:
         line = json.dumps(record, ensure_ascii=False, sort_keys=True, default=str)
@@ -288,8 +298,21 @@ def stamp(record: dict) -> float:
         return 0.0
 
 
+def mono_gap(record: dict, other: dict) -> Optional[float]:
+    """How many nanoseconds after ``other`` was ``record`` written; None when one of them has no ``mono``. Of two boots
+    only the order is known, by the place in the file: no writer lives through a reboot."""
+    a, b = record.get("mono"), other.get("mono")
+    if not (isinstance(a, list) and isinstance(b, list) and len(a) == len(b) == 2
+            and isinstance(a[1], int) and isinstance(b[1], int)):
+        return None
+    if a[0] == b[0]:
+        return a[1] - b[1]
+    return math.inf if record["pos"] > other["pos"] else -math.inf
+
+
 def read_entries(board: Optional[str], *, since: float = 0.0) -> Iterator[dict]:
-    """Yield journal records for ``board``, oldest first: in ``seq`` order, which is the commit order. A record
+    """Yield journal records for ``board``, oldest first: in commit order, by ``mono``, or by ``seq`` between two
+    records of which one has no ``mono``. A record
     without a ``seq`` (older code wrote it) keeps its place in the file, and so does one that got there more than
     60 s after its commit (``_REORDER_NS``): sorting those too would mean holding the whole file.
 
@@ -300,21 +323,29 @@ def read_entries(board: Optional[str], *, since: float = 0.0) -> Iterator[dict]:
     replay tool must be able to recover everything that IS readable rather
     than refusing the whole file over one bad byte.
     """
-    late: List[Tuple[int, int, dict]] = []      # a heap; the count keeps equal keys in file order
+    held: Deque[Tuple[int, dict]] = deque()     # in commit order; a line is seldom late, so the search below is short
     newest = 0
+
+    def gap(one: Tuple[int, dict], other: Tuple[int, dict]) -> float:
+        known = mono_gap(one[1], other[1])
+        return one[0] - other[0] if known is None else known
+
     for n, record in enumerate(_file_entries(board, since)):
         record["pos"] = n
         seq = record.get("seq")
-        if not late and not isinstance(seq, int):       # the lines from before ``seq``, gigabytes of them: not held here
+        if not held and not isinstance(seq, int):       # the lines from before ``seq``, gigabytes of them: not held here
             yield record
             continue
         key = seq if isinstance(seq, int) else newest
         newest = max(newest, key)
-        heapq.heappush(late, (key, n, record))
-        while late[0][0] < newest - _REORDER_NS:
-            yield heapq.heappop(late)[2]
-    while late:
-        yield heapq.heappop(late)[2]
+        entry, at = (key, record), len(held)
+        while at and gap(entry, held[at - 1]) < 0:
+            at -= 1
+        held.insert(at, entry)
+        while gap(entry, held[0]) > _REORDER_NS:
+            yield held.popleft()[1]
+    for _, record in held:
+        yield record
 
 
 def _file_entries(board: Optional[str], since: float) -> Iterator[dict]:

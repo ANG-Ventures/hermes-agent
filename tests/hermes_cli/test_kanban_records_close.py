@@ -1015,6 +1015,67 @@ def test_each_post_of_one_second_keeps_its_event(conn, tmp_path, clock):
         snapshot = _snapshot(conn, tmp_path)
 
 
+def test_a_close_line_that_waited_for_the_commit_does_not_hide_a_later_comment(conn, monkeypatch, tmp_path, clock):
+    """Prism 29f10c01edb7: another process writes between the COMMIT of a close and the write of its line."""
+    from hermes_cli import kanban_db_connect as dbc
+
+    monkeypatch.setattr(records, "caller_proof", lambda: ("apollo", "operator"))
+    clock(0.5)
+    tid, other = kb.create_task(conn, title="live", close_when="manual"), kb.create_task(conn, title="other")
+    run, taken = dbc._post_commit_run, []
+
+    def paused(c):
+        if c is not conn and not taken:
+            taken.append(_snapshot(conn, tmp_path))
+            clock(1.5)
+            kb.add_comment(conn, other, "worker", "after the snapshot")
+        run(c)
+
+    monkeypatch.setattr(dbc, "_post_commit_run", paused)
+    assert _cli("records", "close", "met", tid, "read") == 0
+    events = [e.kind for e in kb.list_events(conn, other)]
+    _recover(conn, taken[0])
+    assert [c.body for c in kb.list_comments(conn, other)] == ["after the snapshot"]
+    assert [e.kind for e in kb.list_events(conn, other)] == events
+    assert close.close_condition(tid).state == "met"
+
+
+def test_the_event_of_a_renumbered_comment_names_its_new_id(conn, tmp_path, clock):
+    """Prism dd14857b159d: two posts of one id on one card, and the id on another card."""
+    clock(0.5)
+    tid, other = kb.create_task(conn, title="live"), kb.create_task(conn, title="other")
+    old = _snapshot(conn, tmp_path)
+    clock(5.5)
+    ids = []
+    for card, body in ((tid, "one"), (tid, "two"), (other, "three")):
+        _back_to(conn, old)
+        ids.append(kb.add_comment(conn, card, "worker", body))
+    assert len(set(ids)) == 1
+    snapshot = old
+    for _ in range(2):   # the recovered board is a good snapshot too
+        _recover(conn, snapshot)
+        assert [[c.body for c in kb.list_comments(conn, t)] for t in (tid, other)] == [["one", "two"], ["three"]]
+        for card in (tid, other):
+            assert [e.payload["comment_id"] for e in kb.list_events(conn, card) if e.kind == "commented"] == [
+                c.id for c in kb.list_comments(conn, card)]
+        snapshot = _snapshot(conn, tmp_path)
+
+
+@pytest.mark.parametrize("second", [1.2, -3600])
+def test_events_keep_their_order_when_the_clock_was_set_back(conn, tmp_path, clock, second):
+    """Prism 2365e8fb297a: the clock goes back between two posts, within one second or by an hour."""
+    clock(0.5)
+    tid = kb.create_task(conn, title="live")
+    snapshot = _snapshot(conn, tmp_path)
+    clock(1.8)
+    first = kb.add_comment(conn, tid, "worker", "first")
+    clock(second)
+    again = kb.add_comment(conn, tid, "worker", "second")
+    _recover(conn, snapshot)
+    rows = conn.execute("SELECT json_extract(payload, '$.comment_id') FROM task_events WHERE kind='commented' ORDER BY id")
+    assert [r[0] for r in rows] == [first, again]
+
+
 def test_replay_into_a_board_with_the_linear_checkpoint_triggers(conn, monkeypatch, tmp_path):
     """SQLite cannot even prepare a write on such a board without the function its triggers call."""
     from hermes_cli import kanban_linear_checkpoint as checkpoint
