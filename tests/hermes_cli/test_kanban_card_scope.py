@@ -50,7 +50,6 @@ def test_prose_only_body_infers_scope_and_warns():
     assert scope == ["capabilities/device_timing.yaml"]
     warning = kb.inferred_scope_warning(PROSE_BODY)
     assert warning is not None
-    assert "capabilities/device_timing.yaml" in warning
     assert "## Declared file scope" in warning and "scope: any" in warning
 
 
@@ -199,13 +198,6 @@ def _create_and_complete(body: str, ws: Path) -> str:
         return conn.execute("SELECT status FROM tasks WHERE id=?", (tid,)).fetchone()[0]
 
 
-def test_e2e_prose_scope_still_refuses_broad_handback(board, tmp_path):
-    ws = _fresh_broad_workspace(tmp_path)
-    with pytest.raises(bb.StaleBaseError) as ei:
-        _create_and_complete(PROSE_BODY, ws)
-    assert "outside the card's declared scope" in str(ei.value)
-
-
 def test_e2e_scope_any_lets_broad_handback_pass(board, tmp_path):
     ws = _fresh_broad_workspace(tmp_path)
     assert _create_and_complete(PROSE_BODY + "\nscope: any\n", ws) == "done"
@@ -242,7 +234,7 @@ def test_cli_create_prints_scope_warning(tmp_path):
          "--assignee", "worker1", "--home", "operator", "--body", PROSE_BODY],
         env=env, capture_output=True, text=True, timeout=180, cwd=str(REPO))
     assert proc.returncode == 0, proc.stderr
-    assert "handback will be limited to: capabilities/device_timing.yaml" in proc.stderr
+    assert "prose paths do not restrict handback" in proc.stderr
 
 
 def test_tool_create_returns_scope_warning(board, monkeypatch):
@@ -252,7 +244,7 @@ def test_tool_create_returns_scope_warning(board, monkeypatch):
     d = json.loads(kt._handle_create({"board": "default", "title": "prose card", "assignee": "peer",
                                       "body": PROSE_BODY, "unhomed": True}))
     assert d["ok"] is True, d
-    assert "capabilities/device_timing.yaml" in d["scope_warning"]
+    assert "prose paths do not restrict handback" in d["scope_warning"]
     d2 = json.loads(kt._handle_create({"board": "default", "title": "declared card", "assignee": "peer",
                                        "body": HEADING_BODY, "unhomed": True}))
     assert d2["ok"] is True, d2

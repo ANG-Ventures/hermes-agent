@@ -123,7 +123,8 @@ def test_backfill_requires_registry(board):
 
 
 def answer(c, author):
-    tid = kb.create_task(c, title='question', initial_status='blocked')
+    tid = kb.create_task(c, title='question')
+    assert kb.block_task(c, tid, kind='needs_input', reason='which one?\nunblock_when: ruling:which')
     kb.add_comment(c, tid, author, 'APOLLO RULED: proceed')
     return tid
 

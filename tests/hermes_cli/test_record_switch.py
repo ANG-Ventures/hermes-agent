@@ -23,14 +23,15 @@ def home(tmp_path, monkeypatch):
 def test_every_switch_ships_off_and_only_the_three_words_are_modes(home):
     from hermes_cli.config_defaults import DEFAULT_CONFIG
 
-    assert set(DEFAULT_CONFIG["records"].values()) == {"off"}
-    assert set(record_switch.modes().values()) == {"off"}
+    ships = {name: "on" if name in record_switch.RETIRED else "off" for name in DEFAULT_CONFIG["records"]}
+    assert DEFAULT_CONFIG["records"] == ships
+    assert record_switch.modes() == {name: ships[name] for name in record_switch.NAMES}
     for written, mode in (("'on'", "on"), ('"shadow"', "shadow"), ("shadow", "shadow"), ("off", "off"), ("yes", "off"),
                           ("true", "off"), ("on", "off"), ("read", "off"), ("1", "off"), ("[on]", "off")):
-        (home / "config.yaml").write_text(f"# {written}\nrecords: {{waits: {written}}}\n", encoding="utf-8")
-        assert record_switch.mode("waits", fresh=True) == mode, written
+        (home / "config.yaml").write_text(f"# {written}\nrecords: {{holds: {written}}}\n", encoding="utf-8")
+        assert record_switch.mode("holds", fresh=True) == mode, written
     (home / "config.yaml").write_text("records: [", encoding="utf-8")
-    assert record_switch.mode("waits", fresh=True) == "off"
+    assert record_switch.mode("holds", fresh=True) == "off"
     with pytest.raises(KeyError):
         record_switch.mode("no-such-record")
 
@@ -72,7 +73,7 @@ def _uncached(name, home):
         os.stat(path)
         return record_switch._parse(kb._board_home_config_raw(path).get("records"))[name]
     except Exception:
-        return "off"
+        return "on" if name in record_switch.RETIRED else "off"
 
 
 CONFIGS = {
@@ -95,7 +96,7 @@ def test_every_switch_reads_as_it_did_without_the_cache(home, state):
         path.write_bytes(text if isinstance(text, bytes) else text.encode())
     want = {name: _uncached(name, home) for name in record_switch.NAMES}
     if text in record_switch.MODES:
-        assert set(want.values()) == {text}
+        assert want == {name: "on" if name in record_switch.RETIRED else text for name in record_switch.NAMES}
     for _ in range(2):   # cold, then warm
         assert {name: record_switch.mode(name) for name in record_switch.NAMES} == want
         assert {name: record_switch.mode(name, home=home) for name in record_switch.NAMES} == want

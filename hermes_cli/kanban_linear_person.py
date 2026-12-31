@@ -303,6 +303,8 @@ def takeable(conn: sqlite3.Connection, transport: Any, card: str, field: str, te
         if field == "body":
             kanban_close_on_main.check_body(text, "edit")
             kanban_studio_pin.prepare_body(text)
+            if kb.ssh_root_problem(conn, card, text):
+                return False
     except ValueError:
         return False
     return field not in {f for f, *_ in transport.refused_texts("card", card, {**state, field: text}, True)}

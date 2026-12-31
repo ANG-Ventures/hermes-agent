@@ -267,7 +267,7 @@ def test_a_verdict_on_every_open_prism_key_reaches_the_operator(sent_back, monke
     _prism((K1, K2), [(K1, THIS_PR, [A]), (K2, THIS_PR, [A])], state)
     card = _answer(sent_back, monkeypatch, *(f"prism-verdict: {k} not-a-bug no caller" for k in keys), by=by)
     assert card.status == expected
-    assert card.assignee == ("_review-hold" if expected == "review" else "builder")
+    assert card.assignee == "builder"
 
 
 @pytest.mark.parametrize("found,expected", [
@@ -283,7 +283,7 @@ def test_a_verdict_answers_only_a_finding_of_this_pr(sent_back, monkeypatch, fou
     _prism((), found, "ARM")
     card = _answer(sent_back, monkeypatch, f"prism-verdict: {K1} not-a-bug no caller")
     assert card.status == expected
-    assert card.assignee == ("_review-hold" if expected == "review" else "builder")
+    assert card.assignee == "builder"
 
 
 @pytest.mark.parametrize("keys,expected", [((K1,), "review"), ((K2,), "ready")])
@@ -293,7 +293,7 @@ def test_a_verdict_on_a_finding_raised_before_a_rebase_is_a_handback(sent_back, 
     _prism((K1,), [(K1, THIS_PR, [B, C]), (K2, THIS_PR, [B])])
     card = _answer(sent_back, monkeypatch, *(f"prism-verdict: {k} not-a-bug no caller" for k in keys))
     assert card.status == expected
-    assert card.assignee == ("_review-hold" if expected == "review" else "builder")
+    assert card.assignee == "builder"
 
 
 def test_one_of_two_prs_may_have_nothing_to_answer(sent_back, monkeypatch):

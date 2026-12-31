@@ -1,11 +1,8 @@
 """Re-evaluate kanban blocks whose premise is an external GitHub PR.
 
-With records.waits on, only automatic PR park rows count. A merge satisfies
-pr_merged; pr_deployed additionally requires ancestry in the mapped tree.
-Shadow compares decisions without changing the legacy answer. Off and shadow
-use the last block reason, excluding owner holds, unrelated predicates and
-historical references. Both paths share the bounded cache, deploy probes,
-closed-without-merge advisory and gate_auto_resolved evidence.
+Only automatic PR park rows (``task_waits``) count. A merge satisfies pr_merged;
+pr_deployed additionally requires ancestry in the mapped tree. The text of a
+card is read once, when kanban_db_waits writes its rows, never here.
 
 Harness safety
 --------------
@@ -36,9 +33,7 @@ import os
 import re
 import subprocess
 import sqlite3
-import threading
 import time
-from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable, Optional
@@ -46,13 +41,6 @@ from typing import Callable, Iterable, Optional
 from hermes_cli import kanban_db_waits as waits
 
 _log = logging.getLogger(__name__)
-
-# Block kinds whose reason can legitimately name an external gate. ``transient``
-# is excluded on purpose: it means "this may clear on its own", not "this waits
-# on a specific object", and auto-resolving it would race the worker's own retry.
-GATE_BLOCK_KINDS: frozenset[str] = frozenset(
-    {"needs_input", "capability", "dependency"}
-)
 
 # Per-tick hard cap on GitHub lookups. Cards past the budget are deferred to a
 # later tick, not failed: the board keeps making progress without ever turning a
@@ -66,15 +54,6 @@ CACHE_TTL_SECONDS = 300
 _QUERY_TIMEOUT_SECONDS = 5
 _CACHE_LIMIT = 2048
 
-# Event kinds that carry a block reason. ``dependency_wait`` is the
-# ``kind="dependency"`` landing event; ``block_loop_detected`` is the
-# triage escalation. All three can name a PR.
-_BLOCK_EVENT_KINDS: tuple[str, ...] = (
-    "blocked",
-    "dependency_wait",
-    "block_loop_detected",
-)
-
 _OWNER_REPO = r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+"
 # Full canonical PR URL. Matched first so its digits are never re-read as a
 # bare ``#N``/``pull/N`` by the looser patterns below.
@@ -86,58 +65,6 @@ _URL_RE = re.compile(
 _QUALIFIED_RE = re.compile(rf"\b({_OWNER_REPO})#(\d+)\b")
 # Bare ``#123`` / ``pull/123`` — needs a repo context to be resolvable.
 _BARE_RE = re.compile(r"(?:(?<![\w/#])#|\bpull/)(\d+)\b")
-
-# A naked body mention must be a complete two-segment token. The slash guards
-# reject prefixes of deeper paths (``tests/hermes_cli/test_x.py``); the owner
-# rule and suffix filter below reject two-segment source paths.
-_REPO_MENTION_RE = re.compile(
-    rf"(?<![A-Za-z0-9._/-])({_OWNER_REPO})(?![A-Za-z0-9._/-])"
-)
-# A GitHub *owner* (user or org) is alphanumerics and single hyphens only —
-# never ``_`` and never ``.``. This is a POSITIVE property of a real slug, so
-# it closes the class that a file-extension denylist cannot: ``hermes_cli/
-# kanban*.py`` truncates to ``hermes_cli/kanban`` (no suffix left to deny) and
-# ``hermes_cli/kanban_db`` never had one. Both are rejected on the owner.
-_OWNER_RE = re.compile(r"\A[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\Z")
-# An all-digit segment. ``10/10``, ``5/5`` and ``30/31`` are prose, and the
-# first of those is ALSO a real GitHub repository — so existence alone cannot
-# reject it. Measured over every card body on all 76 boards: 522 bodies reach
-# the ranking branch below, and this filter is what separates the one prose
-# token that resolves on GitHub from the 18 genuine repo mentions.
-_NUMERIC_SEGMENT_RE = re.compile(r"\A\d+\Z")
-_SOURCE_PATH_SUFFIXES = frozenset(
-    {
-        ".c",
-        ".cc",
-        ".cpp",
-        ".css",
-        ".go",
-        ".h",
-        ".hpp",
-        ".html",
-        ".java",
-        ".js",
-        ".json",
-        ".jsx",
-        ".md",
-        ".py",
-        ".rb",
-        ".rs",
-        ".scss",
-        ".sh",
-        ".sql",
-        ".toml",
-        ".ts",
-        ".tsx",
-        ".yaml",
-        ".yml",
-    }
-)
-_GIT_REMOTE_RE = re.compile(
-    rf"(?:git@github\.com:|https?://(?:[^@/\s]+@)?github\.com/)({_OWNER_REPO}?)"
-    r"(?:\.git)?/?\s*$",
-    re.IGNORECASE,
-)
 
 # Repo -> the LIVE tree its merges must reach before a deploy-premised card may
 # resume. Keys are lowercased ``owner/repo``; values are ``~``-relative and are
@@ -221,12 +148,8 @@ class _PrefetchResult:
     # Per-key cause text for lookups that raised. Carried rather than logged so
     # the locked pass owns the ONE warning a failed lookup is allowed to emit.
     errors: dict[tuple[str, int], str] = field(default_factory=dict)
-    # ``task_id -> (fingerprint, repo)`` repo-context snapshot. Resolving a
-    # bare ``#N`` shells out to ``git remote -v``; carrying the answer keeps
-    # that subprocess — not just the ``gh`` one — out of the writer lock. The
-    # fingerprint is the card state the answer was derived from, so a card
-    # re-pointed in between is detected and skipped rather than resolved
-    # against a stale repository.
+    # ``task_id -> (wait rows, None)``: a card whose waits changed after the
+    # snapshot is skipped under the lock, not judged on stale answers.
     contexts: dict[str, tuple[tuple, Optional[str]]] = field(default_factory=dict)
     # ``(tree, merge_sha) -> is-ancestor-of-HEAD`` for every merged ref on a
     # deploy-premised card. ``git merge-base`` is a subprocess, so it is
@@ -240,17 +163,9 @@ class _PrefetchResult:
 # OPEN/CLOSED are reused for CACHE_TTL_SECONDS because GitHub permits reopen.
 _CACHE: dict[tuple[str, int], _CacheEntry] = {}
 
-# Process-lifetime cache for :func:`repo_exists`, keyed by lowercased slug.
-# Both outcomes are cached: a body's prose tokens are stable per card, so the
-# negative answers are what keep this to roughly one lookup per distinct token
-# for the life of the dispatcher.
-_REPO_EXISTS_CACHE: dict[str, bool] = {}
-
-
 def clear_cache() -> None:
     """Drop all cached PR states (tests; operator repair)."""
     _CACHE.clear()
-    _REPO_EXISTS_CACHE.clear()
     _DEPLOY_PROBE_STARVED.clear()
 
 
@@ -481,266 +396,6 @@ def parse_pr_refs(
     return refs
 
 
-def _git(workspace_path: str, *args: str) -> Optional[str]:
-    """Run a read-only git command in ``workspace_path``; None on any failure."""
-    try:
-        proc = subprocess.run(
-            ["git", "-C", workspace_path, *args],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True, encoding="utf-8", errors="replace",
-            timeout=_QUERY_TIMEOUT_SECONDS,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError, TimeoutError):
-        return None
-    if proc.returncode != 0:
-        return None
-    return proc.stdout or ""
-
-
-def _is_repo_toplevel(workspace_path: str) -> bool:
-    """True only when ``workspace_path`` IS a checkout root, not inside one.
-
-    ``git -C <dir>`` WALKS UP to the first enclosing repository, so a directory
-    with no repo of its own silently answers for whatever contains it. Every
-    ``scratch``-kind kanban workspace lives under ``~/.hermes``, which is itself
-    a checkout — and its remotes all agree, so the walk-up produced a single
-    UNANIMOUS (and wrong) slug that the disagreeing-remotes fail-safe in
-    :func:`repo_context` cannot see. That is how card ``t_cb701eee`` was
-    unblocked two seconds after a verifier blocked it, on merge evidence from
-    ``ANG-Ventures/hermes-home`` (2026-09-21).
-
-    Toplevel identity, not ``.git`` presence, is the discriminator: a git
-    worktree's ``.git`` is a file, and its toplevel is itself, so a worktree
-    workspace still resolves normally.
-    """
-    sig = _repo_probe_signature(workspace_path)
-    if sig is not None and sig[1] is None:
-        # No ``.git`` entry: discovery can only find an ENCLOSING repository,
-        # whose toplevel is never this path. Answer without forking, so a TTL
-        # expiry does not re-probe every scratch workspace (44 of 48 forks per
-        # TTL on the live boards, 2026-11-04, t_38e057fb).
-        return False
-    hit = _repo_probe_get(("toplevel", workspace_path), sig)
-    if hit is not None:
-        return hit
-    out = _git(workspace_path, "rev-parse", "--show-toplevel")
-    answer = False
-    if out and out.strip():
-        try:
-            answer = Path(out.strip()).resolve() == Path(workspace_path).resolve()
-        except OSError:
-            answer = False
-    # A failed probe on a path that HAS a ``.git`` may be transient (timeout, held
-    # lock, stale mount): do not pin it.
-    if out is not None:
-        _repo_probe_put(("toplevel", workspace_path), sig, answer)
-    return answer
-
-
-# Per-process memo of the two git probes above, keyed on a cheap stat signature
-# of every file their answers depend on. The dispatcher re-asks for every gated
-# card's workspace on every tick (2 git forks per card per tick, ~12 % of the
-# gateway's GIL samples on a 760-card board, 2026-10-26).
-#
-# The signature cannot see every input git reads (``GIT_CONFIG_GLOBAL``, the XDG
-# config, ``/etc/gitconfig``, nested includes), so every entry also expires
-# after ``_REPO_PROBE_TTL_SECONDS``: a change the signature misses is still
-# re-probed within that bound. Files named by ``[include]``/``[includeIf]`` in
-# the repo/global config are folded into the signature (best effort) so the
-# common case is seen at once.
-_REPO_PROBE_CACHE_MAX = 4096
-_REPO_PROBE_TTL_SECONDS = 120.0
-_REPO_PROBE_CACHE: "OrderedDict[tuple, tuple]" = OrderedDict()
-_REPO_PROBE_LOCK = threading.Lock()
-_repo_probe_clock: Callable[[], float] = time.monotonic
-_INCLUDE_SECTION_RE = re.compile(r"^\s*\[\s*include(?:if)?\b", re.IGNORECASE)
-_INCLUDE_PATH_RE = re.compile(r"^\s*path\s*=\s*(.*?)\s*$", re.IGNORECASE)
-
-
-def _stat_sig(path: str, *, full: bool = True) -> Optional[tuple]:
-    """``(dev, ino[, mtime_ns, ctime_ns, size])`` of ``path``; ``None`` when absent."""
-    try:
-        st = os.stat(path)
-    except FileNotFoundError:
-        return None
-    if not full:
-        return (st.st_dev, st.st_ino)
-    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
-
-
-def _repo_probe_signature(workspace_path: str) -> Optional[tuple]:
-    """What the toplevel/remotes answers for ``workspace_path`` depend on; ``None`` = uncacheable.
-
-    ``sig[1]`` is ``None`` exactly when the path has no ``.git`` entry. A ``.git``
-    DIRECTORY contributes identity only (its mtime moves on every index write);
-    a linked worktree's ``.git`` FILE contributes its full signature and leads to
-    the COMMON dir, whose ``config`` holds the remotes.
-    """
-    try:
-        parts: list = [_stat_sig(workspace_path, full=False)]
-        if parts[0] is None:
-            return None
-        dotgit = os.path.join(workspace_path, ".git")
-        if os.path.isdir(dotgit):
-            parts.append(("dir", *_stat_sig(dotgit, full=False)))
-            gitdir = common = dotgit
-        else:
-            fsig = _stat_sig(dotgit)
-            parts.append(fsig)
-            if fsig is None:
-                gitdir = common = None
-            else:
-                with open(dotgit, encoding="utf-8-sig", errors="replace") as fh:
-                    head = fh.read(4096).strip()
-                if not head.startswith("gitdir:"):
-                    return None
-                gitdir = os.path.join(workspace_path, head[len("gitdir:"):].strip())
-                common = gitdir
-                try:
-                    with open(os.path.join(gitdir, "commondir"), encoding="utf-8-sig",
-                              errors="replace") as fh:
-                        common = os.path.join(gitdir, fh.read(4096).strip())
-                except FileNotFoundError:
-                    pass
-        configs: list[str] = []
-        if common is not None:
-            configs.append(os.path.join(common, "config"))
-            configs.append(os.path.join(gitdir, "config.worktree"))
-            # Per-worktree HEAD: ``[includeIf "onbranch:..."]`` makes the
-            # effective config (and so the remotes) depend on the checked-out
-            # branch. HEAD is tiny; fold in its content as well as its stat.
-            head_path = os.path.join(gitdir, "HEAD")
-            try:
-                with open(head_path, "rb") as fh:
-                    head_bytes = fh.read(4096)
-            except FileNotFoundError:
-                head_bytes = None
-            parts.append(("head", head_bytes, _stat_sig(head_path)))
-        configs.append(os.path.expanduser("~/.gitconfig"))
-        for cfg in configs:
-            parts.append(_stat_sig(cfg))
-        for inc in _config_include_paths(configs):
-            parts.append(("inc", inc, _stat_sig(inc)))
-        return tuple(parts)
-    except (OSError, ValueError):
-        return None
-
-
-def _config_include_paths(configs: Iterable[str]) -> list[str]:
-    """Paths named by ``[include]``/``[includeIf]`` ``path =`` in ``configs`` (one level).
-
-    Best effort: relative paths resolve against the including file's directory,
-    ``~`` is expanded, conditions are ignored (a superset only costs an extra
-    stat). Unreadable configs contribute nothing; the TTL is the backstop.
-    """
-    out: list[str] = []
-    for cfg in configs:
-        try:
-            with open(cfg, encoding="utf-8-sig", errors="replace") as fh:
-                text = fh.read(1 << 20)
-        except OSError:
-            continue
-        if "include" not in text.lower():
-            continue
-        in_include = False
-        for line in text.splitlines():
-            stripped = line.strip()
-            if stripped.startswith("["):
-                in_include = bool(_INCLUDE_SECTION_RE.match(stripped))
-                continue
-            if not in_include:
-                continue
-            m = _INCLUDE_PATH_RE.match(line)
-            if not m:
-                continue
-            raw = m.group(1).strip().strip('"')
-            if not raw:
-                continue
-            raw = os.path.expanduser(raw)
-            if not os.path.isabs(raw):
-                raw = os.path.join(os.path.dirname(cfg), raw)
-            out.append(raw)
-    return out
-
-
-def _repo_probe_get(key: tuple, sig: Optional[tuple]):
-    if sig is None:
-        return None
-    with _REPO_PROBE_LOCK:
-        entry = _REPO_PROBE_CACHE.get(key)
-        if entry is None or entry[0] != sig:
-            return None
-        if _repo_probe_clock() - entry[2] >= _REPO_PROBE_TTL_SECONDS:
-            del _REPO_PROBE_CACHE[key]
-            return None
-        _REPO_PROBE_CACHE.move_to_end(key)
-        return entry[1]
-
-
-def _repo_probe_put(key: tuple, sig: Optional[tuple], value) -> None:
-    if sig is None:
-        return
-    with _REPO_PROBE_LOCK:
-        _REPO_PROBE_CACHE[key] = (sig, value, _repo_probe_clock())
-        _REPO_PROBE_CACHE.move_to_end(key)
-        while len(_REPO_PROBE_CACHE) > _REPO_PROBE_CACHE_MAX:
-            _REPO_PROBE_CACHE.popitem(last=False)
-
-
-def _remotes_for(workspace_path: str) -> set[str]:
-    """Return the distinct ``owner/repo`` slugs a checkout's remotes point at.
-
-    Empty when ``workspace_path`` is not the checkout TOPLEVEL — see
-    :func:`_is_repo_toplevel`. ``repo_context`` then falls through to
-    body-based resolution, which yields the card's own repo or None.
-    """
-    if not _is_repo_toplevel(workspace_path):
-        return set()
-    sig = _repo_probe_signature(workspace_path)
-    hit = _repo_probe_get(("remotes", workspace_path), sig)
-    if hit is not None:
-        return set(hit)
-    stdout = _git(workspace_path, "remote", "-v")
-    if stdout is None:
-        return set()
-    slugs: set[str] = set()
-    for line in stdout.splitlines():
-        parts = line.split()
-        if len(parts) < 2:
-            continue
-        match = _GIT_REMOTE_RE.search(parts[1])
-        if match:
-            slugs.add(match.group(1).removesuffix(".git"))
-    _repo_probe_put(("remotes", workspace_path), sig, frozenset(slugs))
-    return slugs
-
-
-def _body_repo_mentions(body: str) -> Iterable[str]:
-    """Yield plausible naked ``owner/repo`` mentions, excluding source paths.
-
-    Two filters, in increasing strength:
-
-    * the OWNER must look like a GitHub account (``_OWNER_RE``) — this is a
-      positive property, and is what rejects ``hermes_cli/kanban*.py`` and
-      ``hermes_cli/kanban_db``, neither of which a suffix denylist can catch;
-    * the repo segment must not carry a source-file extension.
-    """
-    seen: set[str] = set()
-    for match in _REPO_MENTION_RE.finditer(body):
-        slug = match.group(1).rstrip(".")
-        owner, _, repo_name = slug.partition("/")
-        if not _OWNER_RE.match(owner):
-            continue
-        if Path(repo_name).suffix.lower() in _SOURCE_PATH_SUFFIXES:
-            continue
-        if slug in seen:
-            continue
-        seen.add(slug)
-        yield slug
-
-
 def _corroborated_repos(body: str) -> list[str]:
     """Repos named by a PR URL or a qualified ``owner/repo#N`` in the body.
 
@@ -754,148 +409,6 @@ def _corroborated_repos(body: str) -> list[str]:
             if slug not in out:
                 out.append(slug)
     return out
-
-
-def _body_repo_choice(
-    body: str, *, exists_fn: Optional[Callable[[str], bool]] = None
-) -> Optional[str]:
-    """The single repo a bare ``#N`` in ``body`` may be resolved against.
-
-    ``src/utils`` is a *legal* repo slug, so a body naming both it and a real
-    repo has two candidates and no way to rank them. Rather than take the
-    first (a coin flip that queries the wrong repo), return None and let the
-    re-evaluator take no action — the same fail-safe as disagreeing remotes.
-
-    The remaining hole this closes is the SINGLE-candidate case. A lone
-    slash-bearing prose token (``before/after.`` on live card ``t_edb301c0``)
-    is the only candidate in its body, so it was RANKED as the default repo —
-    the same confidently-wrong shape :func:`_is_repo_toplevel` closed on the
-    workspace leg. ``_body_repo_mentions`` cannot tell prose from a slug
-    lexically, because real repo names and English word pairs have the same
-    shape; measured over all 76 boards, 522 bodies reach this branch and the
-    best lexical cue kept only 10 of 22 real repos while still admitting 14
-    prose tokens (``P0/P1``, ``title/body``, ``origin/main``).
-
-    So the discriminator is EXISTENCE, not vocabulary: a token may be ranked
-    only when GitHub actually has a repository by that name. Measured on the
-    same population that is 18 of 18 genuine repo mentions kept and 412 of 412
-    prose tokens rejected. ``10/10`` is the one prose token that IS a real
-    repository, which is why the numeric-segment filter runs first and why
-    existence alone is not sufficient.
-
-    This only ever RANKS — :func:`_body_corroborates` still only MATCHES, so
-    the asymmetry #870 relies on is preserved: noise can decline a resolution,
-    never redirect one.
-    """
-    corroborated = _corroborated_repos(body)
-    if len(corroborated) == 1:
-        return corroborated[0]
-    if corroborated:
-        return None
-    candidates = list(_body_repo_mentions(body))
-    if len(candidates) != 1:
-        return None
-    slug = candidates[0]
-    owner, _, name = slug.partition("/")
-    if _NUMERIC_SEGMENT_RE.match(owner) or _NUMERIC_SEGMENT_RE.match(name):
-        return None
-    exists_fn = exists_fn or repo_exists
-    return slug if exists_fn(slug) else None
-
-
-def _body_corroborates(slug: str, body: Optional[str]) -> bool:
-    """True when the CARD's own text supports resolving bare ``#N`` in ``slug``.
-
-    A workspace's remotes describe a *directory*, not a card. Two live shapes
-    make that directory answer for a repository the card has nothing to do
-    with, and only one of them involves a walk-up:
-
-    * ``scratch``/nested — ``git -C`` inherits an ENCLOSING repo's remotes
-      (closed by :func:`_is_repo_toplevel`);
-    * ``dir``-at-toplevel — the workspace IS a checkout root, just not of the
-      card's repo. Four live cards point at ``~/.hermes`` itself, whose remotes
-      both read ``ANG-Ventures/hermes-home``. Geometry is perfect; the answer is
-      still wrong.
-
-    So the trust test is card IDENTITY, not geometry: the body must either name
-    the workspace's repo, or name no repo at all. A body that names repositories
-    and omits this one is evidence AGAINST it — which is exactly the 2026-09-21
-    ``t_cb701eee`` body, naming ``Kyzcreig/ace-media-homelab`` in prose with its
-    PR as a bare ``#160``.
-
-    Silence is allowed on purpose: a worktree card whose body names no repo
-    (``t_8e1f2cf3``) is the legitimate case bare-``#N`` resolution exists for.
-    The rule MATCHES mentions, it never RANKS them, so slash-bearing prose that
-    ``_body_repo_mentions`` cannot tell from a slug (``try/except``, ``30/31``)
-    can only DECLINE a resolution, never redirect one at a wrong repo. Measured
-    over all 48 gate-candidate blocked cards on all 65 board DBs, that cost is
-    zero: the rule dropped exactly the 4 ``dir``-at-``~/.hermes`` cards and all
-    11 genuine resolutions survived.
-    """
-    if not isinstance(body, str):
-        return True
-    corroborated = _corroborated_repos(body)
-    if corroborated:
-        # PR-attached refs are evidence, not a guess: they outrank bare mentions.
-        return any(named.lower() == slug.lower() for named in corroborated)
-    mentions = list(_body_repo_mentions(body))
-    if not mentions:
-        return True
-    return any(named.lower() == slug.lower() for named in mentions)
-
-
-def repo_context(
-    *, workspace_path: Optional[str], body: Optional[str]
-) -> Optional[str]:
-    """Best-effort repository for resolving a bare ``#N``.
-
-    Order: the card's workspace remote (only when the workspace IS the
-    checkout toplevel AND every remote agrees — the hermes-agent checkout has
-    ``origin`` = upstream and ``fork`` = ours, so a bare ``#787`` there is
-    genuinely ambiguous), then the first ``owner/repo`` mentioned in the card
-    body. None means "do not resolve bare numbers".
-
-    Two fail-safes, both of which have to hold before a workspace answer is
-    trusted:
-
-    * **no walk-up** — :func:`_is_repo_toplevel` refuses an answer inherited
-      from an ENCLOSING repository (every ``scratch`` workspace sits under
-      ``~/.hermes``, itself a checkout);
-    * **body corroboration** — :func:`_body_corroborates` requires the card's
-      own text to name the workspace's repo, or to name none at all. Geometry
-      alone is not enough: a ``dir``-kind workspace pointing AT ``~/.hermes``
-      is a perfectly valid toplevel and still answers for the wrong repo.
-      Ambiguity detection cannot catch a confidently-wrong answer, and an
-      unblock reverts a human/verifier decision.
-    """
-    if workspace_path:
-        try:
-            exists = Path(workspace_path).is_dir()
-        except OSError:
-            exists = False
-        if exists:
-            slugs = _remotes_for(workspace_path)
-            if len(slugs) == 1:
-                chosen = next(iter(slugs))
-                if not _body_corroborates(chosen, body):
-                    # The body names repositories and the workspace's is not
-                    # among them. Two incompatible answers, no way to rank
-                    # them: take no action.
-                    return None
-                return chosen
-            if len(slugs) > 1 and isinstance(body, str):
-                # Ambiguous remotes: let an explicit body mention pick one.
-                lowered = {s.lower(): s for s in slugs}
-                for mention in _body_repo_mentions(body):
-                    hit = lowered.get(mention.lower())
-                    if hit:
-                        return hit
-                return None
-            if len(slugs) > 1:
-                return None
-    if isinstance(body, str):
-        return _body_repo_choice(body)
-    return None
 
 
 # ---------------------------------------------------------------------------
@@ -1074,47 +587,6 @@ def query_prs(repo: str, numbers: Iterable[int]) -> dict[int, Optional[dict]]:
     return out
 
 
-def repo_exists(slug: str) -> bool:
-    """True only when ``gh api repos/<slug>`` names EXACTLY ``slug``.
-
-    Fail-SAFE in the restrictive direction: any failure (no ``gh``, no network,
-    timeout, 404, bad JSON) returns False, which declines a bare-``#N``
-    resolution rather than guessing one. That is the same trade
-    :func:`query_pr` makes in the other direction — None means "cannot tell"
-    and the caller takes no action.
-
-    The full-name comparison is load-bearing, not belt-and-braces. GitHub
-    REDIRECTS renamed and numeric paths: ``repos/14/14`` answers 200 with
-    ``paglia201/paglia201``. Accepting a bare 200 would have re-admitted the
-    prose token ``14/14`` as a repository.
-
-    Results are cached for the process because this runs once per gate
-    candidate per tick and a repo's existence is not tick-volatile.
-    """
-    if not isinstance(slug, str) or "/" not in slug:
-        return False
-    key = slug.lower()
-    cached = _REPO_EXISTS_CACHE.get(key)
-    if cached is not None:
-        return cached
-    try:
-        proc = subprocess.run(
-            ["gh", "api", f"repos/{slug}", "--jq", ".full_name"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True, encoding="utf-8", errors="replace",
-            timeout=_QUERY_TIMEOUT_SECONDS,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError, TimeoutError):
-        return False
-    exists = proc.returncode == 0 and (proc.stdout or "").strip().lower() == key
-    while len(_REPO_EXISTS_CACHE) >= _CACHE_LIMIT:
-        _REPO_EXISTS_CACHE.pop(next(iter(_REPO_EXISTS_CACHE)))
-    _REPO_EXISTS_CACHE[key] = exists
-    return exists
-
-
 def _merge_sha(payload: dict) -> Optional[str]:
     commit = payload.get("mergeCommit")
     if isinstance(commit, dict):
@@ -1222,22 +694,6 @@ def _deploy_checks(
     return out
 
 
-def _deploy_trigger(reason: Optional[str], body: Optional[str]) -> Optional[str]:
-    """Why ``_deploy_checks`` gated the card, for the refusal text (C5 #47).
-
-    Every mapped ref is gated once any deploy tree is named (fail-safe). The
-    trigger is surfaced so an over-gated card is visible, not silent.
-    """
-    if names_deploy_gate(reason):
-        return "the block reason states a deploy gate"
-    for label, text in (("block reason", reason), ("card body", body)):
-        if isinstance(text, str):
-            m = _DEPLOY_TREE_MENTION_RE.search(text)
-            if m:
-                return f"the {label} names deploy tree {m.group(0)}"
-    return None
-
-
 def _deploy_marker(pending: Iterable[tuple[str, Optional[str]]]) -> str:
     names = sorted({f"{tree}@{sha or 'unknown'}" for tree, sha in pending})
     return "<!-- gate-deploy:" + "|".join(names) + " -->"
@@ -1248,7 +704,6 @@ _UNVERIFIABLE_TREE = "<no deploy tree>"
 
 def _awaiting_deploy_sentence(
     pending: list[tuple[PrRef, "_CacheEntry", Optional[str]]],
-    trigger: Optional[str] = None,
 ) -> str:
     parts = [
         f"{ref} MERGED, awaiting deploy of {(entry.sha or 'unknown')[:8]} "
@@ -1263,14 +718,10 @@ def _awaiting_deploy_sentence(
         "so this gate will NOT auto-resolve: unblock it by hand once deployed."
         if any(tree is None for _, _, tree in pending) else ""
     )
-    why = (
-        f" Deploy-gated because {trigger}; every PR whose repo maps to a "
-        "deploy tree is gated (fail-safe)." if trigger else ""
-    )
     return (
         "gate held: " + "; ".join(parts) + ". The card's premise is the "
         "change being LIVE, so it stays blocked until the merge commit is an "
-        f"ancestor of the tree's HEAD.{why}{tail}\n{marker}"
+        f"ancestor of the tree's HEAD.{tail}\n{marker}"
     )
 
 
@@ -1361,110 +812,6 @@ class _Resolver:
 # ---------------------------------------------------------------------------
 
 
-def _latest_block_event(
-    conn: sqlite3.Connection, task_id: str
-) -> tuple[Optional[str], Optional[float]]:
-    """``(reason, created_at)`` of the most recent block-family event.
-
-    ``created_at`` is what separates a PR the card is WAITING on from a PR its
-    reason merely cites as history: one already merged at block time cannot be
-    the thing the card is blocked on.
-    """
-    placeholders = ",".join("?" * len(_BLOCK_EVENT_KINDS))
-    row = conn.execute(
-        f"SELECT payload, created_at FROM task_events WHERE task_id = ? "
-        f"AND kind IN ({placeholders}) ORDER BY id DESC LIMIT 1",
-        (task_id, *_BLOCK_EVENT_KINDS),
-    ).fetchone()
-    if row is None or not row["payload"]:
-        return None, None
-    try:
-        blocked_at = float(row["created_at"]) if row["created_at"] is not None else None
-    except (TypeError, ValueError):
-        blocked_at = None
-    try:
-        payload = json.loads(row["payload"])
-    except (TypeError, ValueError):
-        return None, blocked_at
-    if not isinstance(payload, dict):
-        return None, blocked_at
-    reason = payload.get("reason")
-    return (reason if isinstance(reason, str) else None), blocked_at
-
-
-def _latest_block_reason(
-    conn: sqlite3.Connection, task_id: str
-) -> Optional[str]:
-    """Reason text of the most recent block-family event for a task."""
-    return _latest_block_event(conn, task_id)[0]
-
-
-def _parse_merged_at(value: Optional[str]) -> Optional[float]:
-    """GitHub ``mergedAt`` (ISO-8601, ``Z`` suffix) as epoch seconds, or None."""
-    if not value or not isinstance(value, str):
-        return None
-    from datetime import datetime, timezone
-
-    text = value.strip()
-    if text.endswith(("Z", "z")):
-        text = text[:-1] + "+00:00"
-    try:
-        parsed = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed.timestamp()
-
-
-def _previously_resolved_refs(conn: sqlite3.Connection, task_id: str) -> set[str]:
-    """Lower-cased PR names a prior ``gate_auto_resolved`` on this card cited.
-
-    A PR this gate already resolved for the card is spent: re-reading it from a
-    later block reason is the t_20b94ef5 loop. This is the fallback for a PR
-    whose ``mergedAt`` is missing or unparseable, where the time test cannot
-    decide.
-    """
-    spent: set[str] = set()
-    for row in conn.execute(
-        "SELECT payload FROM task_events "
-        "WHERE task_id = ? AND kind = 'gate_auto_resolved'",
-        (task_id,),
-    ):
-        try:
-            payload = json.loads(row["payload"] or "{}")
-        except (TypeError, ValueError):
-            continue
-        prs = payload.get("prs") if isinstance(payload, dict) else None
-        if isinstance(prs, list):
-            spent.update(str(p).lower() for p in prs if isinstance(p, str))
-    return spent
-
-
-def _is_history(
-    ref: PrRef,
-    entry: _CacheEntry,
-    *,
-    blocked_at: Optional[float],
-    spent: set[str],
-) -> bool:
-    """True when ``ref`` cannot be what the card is blocked on.
-
-    Only a MERGED PR can be history. It is history when it merged at or before
-    the block event, or when this gate already resolved it for this card.
-    """
-    if entry.state != "MERGED":
-        return False
-    if str(ref).lower() in spent:
-        return True
-    merged_ts = _parse_merged_at(entry.merged_at)
-    return (
-        merged_ts is not None
-        and blocked_at is not None
-        and merged_ts <= blocked_at
-    )
-
-
 def _closed_ref_marker(refs: Iterable[PrRef]) -> str:
     names = sorted({str(ref).lower() for ref in refs})
     return "<!-- gate-pr-set:" + "|".join(names) + " -->"
@@ -1535,122 +882,16 @@ _PREFETCH_DEPLOY_BUDGET_S = 30.0
 _DEPLOY_PROBE_STARVED: list[tuple[str, str]] = []
 
 
-def _gate_ref_text(reason: Optional[str]) -> Optional[str]:
-    """The text this gate may read PR refs from, or None for "not a PR gate".
-
-    An explicit ``unblock_when`` predicate is the card's gate: only a
-    ``pr_merged:<o/r#n>`` predicate is this gate's to clear, and only its PR.
-    A ruling, card or time predicate is never cleared by a PR named in the
-    prose around it (t_4111f879, t_47ee55d3), and neither is an empty or
-    malformed line-start declaration. With no declaration the whole reason is
-    read, as before.
-    """
-    if not isinstance(reason, str):
-        return reason
-    last: Optional[str] = None
-    for m in waits.MARKER_RE.finditer(reason):
-        if waits.declares(m):
-            last = m.group(1)
-    if last is None:
-        return reason
-    kind, _, arg = last.partition(":")
-    arg = arg.rstrip(".,;")
-    return arg if kind.lower() == "pr_merged" and arg else None
-
-
-def _gate_candidates(
-    conn: sqlite3.Connection,
-) -> list[tuple[str, tuple, Optional[str], Optional[str], str, Optional[float]]]:
-    """In-scope blocked cards whose reason could name a PR. Pure DB reads.
-
-    Returns ``(task_id, fingerprint, workspace_path, body, reason,
-    blocked_at)``. The
-    fingerprint is every input ``repo_context`` depends on, so a cached
-    context can be proven still applicable without re-deriving it.
-    """
-    placeholders = ",".join("?" * len(GATE_BLOCK_KINDS))
-    rows = conn.execute(
-        f"SELECT id, body, workspace_path FROM tasks "
-        f"WHERE status = 'blocked' AND block_kind IN ({placeholders}) "
-        f"ORDER BY id",
-        tuple(sorted(GATE_BLOCK_KINDS)),
-    ).fetchall()
-    out: list[tuple[str, tuple, Optional[str], Optional[str], str, Optional[float]]] = []
-    for row in rows:
-        reason, blocked_at = _latest_block_event(conn, row["id"])
-        if not reason or ("#" not in reason and "pull/" not in reason):
-            continue
-        if _gate_ref_text(reason) is None:
-            continue
-        if owner_holds_unblock(reason):
-            # The blocker reserved the unblock for a named owner. No PR state
-            # can override that, so the card is not a candidate (and burns
-            # no lookup budget).
-            continue
-        fingerprint = (row["workspace_path"], row["body"], reason)
-        out.append(
-            (row["id"], fingerprint, row["workspace_path"], row["body"], reason,
-             blocked_at)
-        )
-    return out
-
-
-def _blocked_gate_refs(
-    conn: sqlite3.Connection,
-    *,
-    contexts: Optional[dict[str, tuple[tuple, Optional[str]]]] = None,
-) -> list[tuple[str, list[PrRef], list[tuple[PrRef, Optional[str]]], Optional[float], Optional[str]]]:
-    """Snapshot in-scope blocked cards, their resolvable PR refs, deploy checks, block time, and deploy trigger.
-
-    ``contexts`` is a repo-context snapshot taken by the unlocked prefetch.
-    When supplied this function performs NO subprocess I/O: a card absent from
-    the snapshot, or whose fingerprint moved since it was taken, is dropped so
-    the locked pass takes no action on it (the next tick re-derives it). When
-    it is None the caller is the direct, unlocked path and contexts are
-    resolved inline.
-    """
-    candidates: list[tuple[str, list[PrRef], list[tuple[PrRef, Optional[str]]], Optional[float], Optional[str]]] = []
-    for (
-        task_id, fingerprint, workspace_path, body, reason, blocked_at,
-    ) in _gate_candidates(conn):
-        if contexts is None:
-            default_repo = repo_context(workspace_path=workspace_path, body=body)
-        else:
-            cached = contexts.get(task_id)
-            if cached is None or cached[0] != fingerprint:
-                # Card is new or changed since the unlocked snapshot. Resolving
-                # it here would mean shelling out under the caller's lock, so
-                # fail safe instead — a deferred gate costs one tick.
-                continue
-            default_repo = cached[1]
-        refs = parse_pr_refs(_gate_ref_text(reason), default_repo=default_repo)
-        if refs:
-            candidates.append(
-                (task_id, refs, _deploy_checks(refs, reason=reason, body=body),
-                 blocked_at, _deploy_trigger(reason, body))
-            )
-    return candidates
 
 
 def _prefetch_refs(conn, contexts, deploy_checks):
-    mode = waits.mode()
-    if mode != 'on':
-        for tid, fingerprint, path, body, reason, _ in _gate_candidates(conn):
-            repo = repo_context(workspace_path=path, body=body)
-            contexts[tid] = (fingerprint, repo)
-            refs = parse_pr_refs(_gate_ref_text(reason), default_repo=repo)
-            deploy_checks.extend(_deploy_checks(refs, reason=reason, body=body))
-            yield from refs
-    # Legacy requests always have first claim on both budgets in shadow.
-    if mode != 'off':
-        for tid, (rows, refs) in waits.pr_cards(conn).items():
-            if mode == 'on':
-                contexts[tid] = (rows, None)
-            for row in rows:
-                if row.id in refs and row.kind == 'pr_deployed':
-                    ref = refs[row.id]
-                    deploy_checks.append((ref, deploy_tree_for(ref.repo)))
-            yield from refs.values()
+    for tid, (rows, refs) in waits.pr_cards(conn).items():
+        contexts[tid] = (rows, None)
+        for row in rows:
+            if row.id in refs and row.kind == 'pr_deployed':
+                ref = refs[row.id]
+                deploy_checks.append((ref, deploy_tree_for(ref.repo)))
+        yield from refs.values()
 
 
 def prefetch_pr_gate_states(
@@ -1663,9 +904,9 @@ def prefetch_pr_gate_states(
 ) -> _PrefetchResult:
     """Fetch stale PR states concurrently before the dispatch writer lock.
 
-    The returned snapshot is reapplied only after the card's live blocked state
-    and reason are parsed again under the lock. A changed/new reference is absent
-    from the snapshot and therefore causes a fail-safe no-op, never lock-held I/O.
+    The returned snapshot is reapplied only after the card's open waits are read
+    again under the lock. A changed or new wait is absent from the snapshot and
+    therefore causes a fail-safe no-op, never lock-held I/O.
     Six workers bound 30 five-second lookups to roughly 25 seconds worst case.
     """
     query_fn = query_fn or query_pr
@@ -1829,10 +1070,9 @@ def reevaluate_pr_gates(
     prefetched: Optional[_PrefetchResult] = None,
     deploy_fn: Optional[Callable[[str, str], bool]] = None,
 ) -> list[GateOutcome]:
-    """Re-evaluate every in-scope blocked card against its referenced PRs.
+    """Re-evaluate every parked card that has an automatic PR wait.
 
-    Return one GateOutcome per candidate. With records.waits on, an automatic
-    PR wait is required; otherwise use the legacy block reason.
+    Return one GateOutcome per candidate.
 
     Safe to call on every dispatcher tick: bounded lookups, cached results, and
     every uncertain path degrades to no action.
@@ -1853,149 +1093,10 @@ def reevaluate_pr_gates(
         prefetched=prefetched,
     )
 
-    mode = waits.mode()
-    contexts = prefetched.contexts if prefetched is not None and mode == 'on' else None
-    cards = waits.pr_cards(conn, contexts) if mode != 'off' else {}
+    cards = waits.pr_cards(conn, None if prefetched is None else prefetched.contexts)
     warned = set()
-    if mode == 'on':
-        return [waits.pr_outcome(conn, tid, rows, refs, resolver, prefetched, deploy_fn, True, warned)
-                for tid, (rows, refs) in cards.items()]
-    outcomes: list[GateOutcome] = []
-    warned_failures: set[tuple[str, int]] = set()
-    # Re-read and re-parse under the caller's dispatch lock. This is the state
-    # revalidation seam for an unlocked prefetch: if the card changed in the
-    # interim, its fingerprint no longer matches the snapshot and it is skipped
-    # (fail-safe), so this pass performs NO subprocess I/O of any kind.
-    for task_id, refs, deploy_checks, blocked_at, deploy_trigger in _blocked_gate_refs(
-        conn, contexts=None if prefetched is None else prefetched.contexts,
-    ):
-
-        resolved: list[tuple[PrRef, _CacheEntry]] = []
-        unresolved = False
-        unresolved_ref: Optional[PrRef] = None
-        for ref in refs:
-            entry = resolver.resolve(ref)
-            if entry is None:
-                unresolved = True
-                unresolved_ref = ref
-                break
-            resolved.append((ref, entry))
-
-        names = tuple(str(r) for r in refs)
-        if unresolved:
-            if resolver.budget_exhausted:
-                outcomes.append(GateOutcome(
-                    task_id=task_id, action="budget_exhausted", prs=names,
-                    detail="lookup budget spent this tick; deferred",
-                ))
-            else:
-                failure_key = (
-                    (unresolved_ref.repo.lower(), unresolved_ref.number)
-                    if unresolved_ref is not None else None
-                )
-                if failure_key not in warned_failures:
-                    cause = resolver.failure_causes.get(failure_key or ("", 0))
-                    _log.warning(
-                        "kanban PR-gate: could not resolve PR state for %s (%s)%s; "
-                        "taking no action",
-                        task_id, ", ".join(names),
-                        f" ({cause})" if cause else "",
-                    )
-                    if failure_key is not None:
-                        warned_failures.add(failure_key)
-                outcomes.append(GateOutcome(
-                    task_id=task_id, action="lookup_failed", prs=names,
-                    detail="PR state lookup failed",
-                ))
-            continue
-
-        # A ref already merged when the card blocked (or already resolved by
-        # this gate for this card) is context, not the gate. See t_20b94ef5.
-        # A deploy-premised ref is never history: a card that blocked on
-        # "#N live in <tree>" after #N merged is waiting on the DEPLOY, which
-        # the merge time says nothing about (t_289e8020).
-        spent = _previously_resolved_refs(conn, task_id)
-        # Only a MAPPED deploy check exempts a ref from history: an unmapped
-        # stated-deploy ref (tree=None, t_a7287385) can never be proven live, so a
-        # merge that predates the block is still just context (t_20b94ef5).
-        deploy_keys = {(r.repo.lower(), r.number) for r, t in deploy_checks if t}
-        gating = [
-            (r, e) for r, e in resolved
-            if (r.repo.lower(), r.number) in deploy_keys
-            or not _is_history(r, e, blocked_at=blocked_at, spent=spent)
-        ]
-        if not gating:
-            outcomes.append(GateOutcome(
-                task_id=task_id, action="history_only", prs=names,
-                detail="every referenced PR had already merged before the "
-                       "block (or was already resolved for this card); "
-                       "not a PR gate",
-            ))
-            continue
-        resolved = gating
-        names = tuple(str(r) for r, _ in gating)
-
-        closed = [(r, e) for r, e in resolved if e.state == "CLOSED"]
-        if closed:
-            detail = _closed_sentence(closed)
-            if not _already_flagged_closed(conn, task_id, (r for r, _ in closed)):
-                _safe_comment(conn, task_id, detail)
-            outcomes.append(GateOutcome(
-                task_id=task_id, action="closed_unmerged", prs=names,
-                detail=detail,
-            ))
-            continue
-
-        if any(e.state != "MERGED" for _, e in resolved):
-            outcomes.append(GateOutcome(
-                task_id=task_id, action="held", prs=names,
-                detail="at least one referenced PR is still open",
-            ))
-            continue
-
-        # MERGED is not DEPLOYED. A card whose premise names a deploy tree may
-        # resume only once every mapped merge is an ancestor of that tree's
-        # HEAD. Under a prefetch this is a dict read (no subprocess under the
-        # writer lock); a key missing from the snapshot holds silently.
-        by_ref = {(r.repo.lower(), r.number): e for r, e in resolved}
-        pending: list[tuple[PrRef, _CacheEntry, Optional[str]]] = []
-        unverified = False
-        for ref, tree in deploy_checks:
-            entry = by_ref.get((ref.repo.lower(), ref.number))
-            if entry is None:
-                # Filtered out above as history: it is not the gate, so its
-                # deploy state cannot hold the card either.
-                continue
-            live = _deployment(tree, entry.sha, prefetched, deploy_fn)
-            if live is None:
-                unverified = True
-            elif not live:
-                pending.append((ref, entry, tree))
-        if pending:
-            detail = _awaiting_deploy_sentence(pending, deploy_trigger)
-            marker = _deploy_marker(
-                (t or _UNVERIFIABLE_TREE, e.sha) for _, e, t in pending
-            )
-            if not _has_comment_marker(conn, task_id, marker):
-                _safe_comment(conn, task_id, detail)
-            outcomes.append(GateOutcome(
-                task_id=task_id, action="awaiting_deploy", prs=names,
-                detail=detail,
-            ))
-            continue
-        if unverified:
-            outcomes.append(GateOutcome(
-                task_id=task_id, action="held", prs=names,
-                detail="deploy state not verified this tick; deferred",
-            ))
-            continue
-
-        detail = _satisfied_sentence(resolved)
-        outcomes.append(_apply_satisfied(conn, task_id, names, detail))
-
-    if mode == 'shadow':
-        waits.compare_pr_outcomes(conn, cards, outcomes, resolver, prefetched, deploy_fn)
-    return outcomes
+    return [waits.pr_outcome(conn, tid, rows, refs, resolver, prefetched, deploy_fn, warned)
+            for tid, (rows, refs) in cards.items()]
 
 
 def _safe_comment(conn: sqlite3.Connection, task_id: str, body: str) -> None:

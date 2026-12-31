@@ -38,16 +38,12 @@ def board(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize('kind', ['ruling', 'person_step'])
-def test_wait_for_this_block_only(board, caplog, kind):
+def test_wait_for_this_block_only(board, kind):
     conn, task, event, scan = board
     old = event('blocked', reason='until tomorrow')
     current = event('blocked', reason='wait until I decide')
     waits.open_wait(conn, task, scope='park', kind=kind, target='choice', event_id=current)
-    legacy = [(old, wake.TRIGGER_PRECONDITION), (current, wake.TRIGGER_PRECONDITION)]
-    assert scan('off') == legacy
-    assert scan('on') == [legacy[0], (current, wake.TRIGGER_NEEDS_INPUT)]
-    assert scan('shadow') == legacy
-    assert 'record_mismatch name=waits' in caplog.text
+    assert scan('on') == [(old, wake.TRIGGER_PRECONDITION), (current, wake.TRIGGER_NEEDS_INPUT)]
 
 
 def test_precondition_unknown_and_unreadable(board):
@@ -115,16 +111,14 @@ def test_initial_hold_does_not_name_a_precondition(board):
 
 
 @pytest.mark.parametrize('decision', [True, False])
-def test_deferred_block_with_optional_decision(board, decision, caplog):
+def test_deferred_block_with_optional_decision(board, decision):
     conn, task, _, scan = board
     assert scan('on') == []
     reason = 'unblock_when: ruling:pick-host' if decision else 'until tomorrow'
     assert kb.block_task(conn, task, kind='deferred', until=int(time.time()) + 3600, reason=reason)
     eid = conn.execute("SELECT id FROM task_events WHERE kind='scheduled' AND task_id=?", (task,)).fetchone()[0]
     assert {w.kind for w in waits.open_waits(conn, task, scope='park')} == ({'time', 'ruling'} if decision else {'time'})
-    assert scan('off') == scan('shadow') == []
     assert scan('on') == ([(eid, wake.TRIGGER_NEEDS_INPUT)] if decision else [])
-    assert ('record_mismatch name=waits' in caplog.text) == decision
 
 
 @pytest.mark.parametrize('trigger, status, kept', [

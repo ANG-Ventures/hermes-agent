@@ -36,7 +36,7 @@ def test_requires_studio_state_names_the_studio_and_the_line(kanban_home, pool):
     with kb.connect_closing() as conn:
         tid, line = _line(conn, "host: studio\nrequires: studio-state (reads the live state.db file)\nwork")
     assert line.startswith("will run on the Mac Studio"), line
-    assert "`requires: studio-state (reads the live state.db file)`" in line, line
+    assert "`requires: studio-state`" in line, line
 
 
 def test_an_unpinned_card_runs_on_a_pool_host(kanban_home, pool):
@@ -131,7 +131,7 @@ def test_a_capability_only_pool_hosts_serve_names_them_never_the_studio(kanban_h
         _tid, line = _line(conn, "requires: docker (builds the image)\nwork")
     assert line.startswith("will run on ace-ai,"), line
     assert "Mac Studio" not in line, line
-    assert "`requires: docker (builds the image)`" in line, line
+    assert "`requires: docker`" in line, line
 
 
 def test_a_lost_origin_route_keeps_the_pin_wait_not_the_studio(kanban_home, monkeypatch):

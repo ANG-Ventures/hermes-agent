@@ -161,8 +161,6 @@ def test_check_skips_a_running_timer(board, cli, at):
     kb.block_task(c, held, kind="transient", reason="x")
     c.execute("UPDATE task_waits SET state='released' WHERE task_id=?", (held,))
     assert cli("waits", "--check").split() == [held]
-    rec.switch(home, waits="off")  # unchanged while off: every parked card without a row
-    assert set(cli("waits", "--check").split()) == {tid, held}
 
 
 @pytest.mark.parametrize("status", ["ready", "todo", "done"])

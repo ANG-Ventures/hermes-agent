@@ -210,15 +210,18 @@ def test_access_bound_beats_the_pool_pin_in_portable():
 
 # -- AC-23: the dispatcher ------------------------------------------------------
 
+BOARD_READ = "requires: control-plane-read (opens the live board on the Studio)\nCount the rows."
+
+
 def test_unpinned_access_bound_card_runs_local_and_says_why(home):
     with kb.connect_closing() as conn:
-        tid = kb.create_task(conn, title="setpci", assignee="alpha", body=SETPCI)
+        tid = kb.create_task(conn, title="board read", assignee="alpha", body=BOARD_READ)
         res, _spawned = _tick(conn, dry_run=True)
     assert [t for t, _w, _s in res.spawned] == [tid] and not res.placed
     (entry,) = [e for e in res.routes if e["task_id"] == tid]
-    assert entry["rule"] == "access_bound:ssh-root:ci-box"
+    assert entry["rule"] == "access_bound:control-plane-read"
     line = kanban_ops._route_line(entry, True)
-    assert "rule=access_bound:ssh-root:ci-box" in line and "host_reach" not in line
+    assert "rule=access_bound:control-plane-read" in line and "host_reach" not in line
 
 
 def test_access_bound_card_held_local_records_the_rule(home):
@@ -237,14 +240,14 @@ def test_access_bound_plus_pool_pin_parks_needs_input(home):
     """AC-23 last arm: never waits on ci-box. MUTATION (let the pin win): it
     spawns on / waits for ci-box -> RED."""
     with kb.connect_closing() as conn:
-        tid = kb.create_task(conn, title="setpci", assignee="alpha", body="host: ci-box\n" + SETPCI)
+        tid = kb.create_task(conn, title="board read", assignee="alpha", body="host: ci-box\n" + BOARD_READ)
         res, spawned = _tick(conn)
         row = conn.execute("SELECT status FROM tasks WHERE id=?", (tid,)).fetchone()
         comments = [r[0] for r in conn.execute(
             "SELECT body FROM task_comments WHERE task_id=?", (tid,))]
     assert spawned == []
     assert row[0] == "blocked"
-    want = "access ssh-root:ci-box is Studio-only; remove host:ci-box or run it from the Studio"
+    want = "access control-plane-read is Studio-only; remove host:ci-box or run it from the Studio"
     assert res.access_contradictions == {tid: want}
     assert want in comments
     assert tid not in (res.placement_waits or {})
@@ -252,12 +255,12 @@ def test_access_bound_plus_pool_pin_parks_needs_input(home):
 
 def test_dry_run_reports_the_contradiction_without_parking(home):
     with kb.connect_closing() as conn:
-        tid = kb.create_task(conn, title="setpci", assignee="alpha", body="host: ci-box\n" + SETPCI)
+        tid = kb.create_task(conn, title="board read", assignee="alpha", body="host: ci-box\n" + BOARD_READ)
         res, _spawned = _tick(conn, dry_run=True)
         status = conn.execute("SELECT status FROM tasks WHERE id=?", (tid,)).fetchone()[0]
     assert not res.spawned and status == "ready"
     assert tid in res.access_contradictions
-    assert res.placement_waits[tid] == "access_bound:ssh-root:ci-box"
+    assert res.placement_waits[tid] == "access_bound:control-plane-read"
 
 
 def test_host_studio_pin_on_access_bound_card_is_not_a_contradiction(home):

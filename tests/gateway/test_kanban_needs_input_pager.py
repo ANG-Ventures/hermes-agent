@@ -406,16 +406,6 @@ def _legacy_rekinded_block(conn, tid):
             "WHERE task_id = ? AND kind IN ('blocked', 'block_loop_detected'))", (tid,))
 
 
-def test_legacy_rekinded_dependency_does_not_page(kanban_home):
-    with kb.connect_closing() as conn:
-        tid = kb.create_task(conn, title="park", body=ORIGIN, priority=150, assignee="w")
-        _legacy_rekinded_block(conn, tid)
-        assert kb.needs_input_page_candidates(conn) == []
-        # control: an explicit needs_input block still pages
-        other = _card(conn)
-        assert [c["task_id"] for c in kb.needs_input_page_candidates(conn)] == [other]
-
-
 def test_legacy_rekinded_dependency_pages_once_escalated_to_triage(kanban_home):
     """Prism aefe736f033c on #1835: a recurrence into ``triage`` needs a ruling."""
     with kb.connect_closing() as conn:

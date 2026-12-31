@@ -15,6 +15,7 @@ from gateway.session import SessionSource
 from tests.gateway.test_kanban_owner_wake import CHAT, HUMAN, OTHER_CHAT, _blocked, _event, _tick, env
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_notify as kbn
+from hermes_cli import kanban_db_waits as waits
 
 PR = "ANG-Ventures/hermes-home#21505"
 REASON = (
@@ -54,6 +55,8 @@ def _hold(env, tid):  # health: allow F811 -- a pytest fixture
 def _block(tid, reason=REASON):
     _blocked(tid)
     _event(tid, "blocked", {"kind": "needs_input", "recurrences": 1, "source_status": "ready", "reason": reason})
+    with kb.connect_closing() as conn, kb.write_txn(conn):
+        waits.reconcile(conn, [tid])   # the event above is written by hand: give it the rows a tick gives it
 
 
 def test_block_on_an_operator_card_wakes_the_subscribed_session_when_the_host_is_busy(env, gate):  # health: allow F811 -- a pytest fixture

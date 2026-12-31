@@ -1,0 +1,121 @@
+"""D2 Z1: the wait and requirement rows are the only record; card text places, holds and releases nothing."""
+import ast
+import json
+import re
+import time
+from pathlib import Path
+
+import pytest
+
+from hermes_cli import kanban_db as kb, kanban_db_waits as waits, kanban_headroom, kanban_host_capabilities as khc
+from hermes_cli import kanban_overlap as overlap, kanban_pr_gate as gate, record_switch
+from hermes_cli.kanban_db_dispatch import check_respawn_guard as guard
+from tests.hermes_cli import kanban_records_board as rec
+
+SSH = "Restart it: ssh nas-truenas 'sudo -n systemctl restart smbd'"
+# Every module that still matches a replaced line, and why. Remove the row with its last caller.
+READERS = {
+    "kanban_create_placement.py": "quotes the host: line in the create preview",
+    "kanban_db.py": "block: is an unblock_when stated at all",
+    "kanban_host_capabilities.py": "requires: for kanban_db_attrs, which writes the rows",
+    "kanban_db_waits.py": "unblock_when: this module writes the rows",
+    "kanban_human_ask.py": "splits the ask from its unblock_when line to show it",
+    "kanban_lifecycle_guards.py": "the event gate of a scheduled card that a raw writer made",
+    "kanban_placement_block.py": "reads a block reason, and writes the re-route line",
+    "kanban_pr_intent.py": "skips the directive lines when it reads the intent",
+    "kanban_studio_pin.py": "refuses a bare host: studio at create",
+    "kanban_worker_pool.py": "host: and reach: for kanban_db_attrs; portable(body=...) for hermes-home",
+}
+
+
+@pytest.fixture
+def board(tmp_path, monkeypatch):
+    home = rec.isolate(tmp_path, monkeypatch)
+    monkeypatch.setenv("HERMES_KANBAN_SANDBOX", "1")
+    # The switches are gone: a config that still says off changes nothing.
+    rec.switch(home, waits="off", attrs="off", placement="off")
+    (home / "fleet").mkdir()
+    (home / "fleet" / "host-capabilities.json").write_text(json.dumps({
+        "schema": 1, "hosts": {}, "capabilities": {
+            "nas-admin": {"probe": "true", "ssh_root": ["nas-truenas"]}, "docker": {"probe": "true"}}}), encoding="utf-8")
+    assert khc.load_map(home / "fleet").ssh_root == {"nas-truenas": "nas-admin"}
+    kb.init_db()
+    with kb.connect_closing() as conn:
+        yield conn
+
+
+def _patterns(path):
+    """Every constant pattern the module hands to ``re``, compiled with the flags of its call."""
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.args
+                and isinstance(node.func.value, ast.Name) and node.func.value.id == "re"
+                and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)):
+            words = {n.attr for n in ast.walk(node) if isinstance(n, ast.Attribute)}
+            yield re.compile(node.args[0].value, (re.I if words & {"I", "IGNORECASE"} else 0)
+                             | (re.M if words & {"M", "MULTILINE"} else 0))
+
+
+def test_a_new_reader_of_a_replaced_line_is_named():  # noqa: source-proxy -- the property is about the source
+    lines = ("requires: docker", "host: ci-box", "host: studio", "reach: ci-box", "footprint: ram_gb=8",
+             "unblock_when: pr_merged:o/r#1", "unblock_when: event:x")
+    found = {path.name for path in Path(kb.__file__).parent.glob("kanban*.py") for pattern in _patterns(path)
+             for line in lines
+             if pattern.search(line) and not pattern.search(re.sub(r"^[a-z]+", "zqx", line))}
+    assert found == set(READERS)
+
+
+@pytest.mark.parametrize("name", ["waits", "attrs", "placement"])
+def test_the_switch_is_gone(board, name):
+    assert record_switch.mode(name) == "on"
+
+
+@pytest.mark.parametrize("fields", [
+    {}, {"requires": ["docker"]},
+])
+def test_ssh_sudo_without_its_row_is_refused(board, fields):
+    with pytest.raises(ValueError, match="--requires nas-admin"):
+        kb.create_task(board, title="t", body=SSH, typed_attrs=kb.card_flags(fields))
+    assert not board.execute("SELECT 1 FROM tasks").fetchone()
+    tid = kb.create_task(board, title="t", body="work")
+    with pytest.raises(ValueError, match="--requires nas-admin"):
+        kb.edit_task(board, tid, body=SSH)
+    assert SSH not in kb.get_task(board, tid).body
+    assert kb.ssh_root_problem(board, tid, SSH) and not kb.ssh_root_problem(board, tid)
+    triage = kb.create_task(board, title="t", triage=True)
+    with pytest.raises(ValueError, match="--requires nas-admin"):
+        kb.specify_triage_task(board, triage, body=SSH)
+    assert kb.get_task(board, triage).status == "triage"
+
+
+@pytest.mark.parametrize("body,fields", [
+    (SSH, {"requires": ["nas-admin"]}),
+    (SSH, {"requires": ["none"]}),
+    ("requires: nas-admin (root on the NAS)\n" + SSH, {}),
+    ("ssh nas-truenas uptime && sudo reboot", {}),
+])
+def test_ssh_sudo_with_its_row_is_stored(board, body, fields):
+    tid = kb.create_task(board, title="t", body=body, typed_attrs=kb.card_flags(fields))
+    assert not kb.ssh_root_problem(board, tid, body + "\nmore") and kb.edit_task(board, tid, body=body + "\nmore")
+
+
+def test_a_pull_request_in_the_reason_releases_nobody(board):
+    asked = []
+    tid = kb.create_task(board, title="t")
+    kb.claim_task(board, tid)
+    assert kb.block_task(board, tid, kind="needs_input", reason="merge o/r#7 then unblock me",
+                         expected_run_id=kb.get_task(board, tid).current_run_id)
+    assert gate.reevaluate_pr_gates(board, query_fn=lambda *a: asked.append(a)) == []
+    assert not asked and kb.get_task(board, tid).status == "blocked"
+
+
+def test_an_overlap_event_without_a_row_holds_nobody(board):
+    tid = kb.create_task(board, title="t")
+    board.execute("INSERT INTO task_events(task_id,kind,payload,created_at) VALUES(?,?,?,?)",
+                  (tid, overlap.OVERLAP_EVENT, json.dumps({"hold_until": int(time.time()) + 600}), int(time.time())))
+    assert guard(board, tid) is None and not waits.open_waits(board, tid)
+
+
+def test_a_footprint_line_is_text(board):
+    tid = kb.create_task(board, title="t", body="footprint: ram_gb=8 threads=4")
+    row = board.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone()
+    assert kanban_headroom.job_for_row(board, row).footprint is None

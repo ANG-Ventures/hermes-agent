@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.hermes_cli.kanban_records_board import placed
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_host_capabilities as khc
@@ -140,8 +141,9 @@ def kanban_home(tmp_path: Path, monkeypatch):
 def _placed_block(conn, body, reason, host="ci-box"):
     # Seed a legacy body: this suite exercises recovery, not mint validation.
     tid = kb.create_task(conn, title="t", assignee="alpha")
-    conn.execute("UPDATE tasks SET body=? WHERE id=?", (body, tid))
-    conn.commit()
+    with kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET body=? WHERE id=?", (body, tid))
+        kb.sync_body(conn, tid, body, "")
     assert kb.claim_task(conn, tid, claimer="alpha") is not None
     run_id = conn.execute("SELECT current_run_id FROM tasks WHERE id=?", (tid,)).fetchone()[0]
     if host:
@@ -169,8 +171,8 @@ def test_tick_pins_a_misplaced_capability_block_and_requeues_it(kanban_home):
         assert res.placement_rerouted == [(tid, "studio")]
         row = conn.execute("SELECT status, body FROM tasks WHERE id=?", (tid,)).fetchone()
         assert row["status"] == "ready"
-        assert row["body"].splitlines()[0] == "host: studio"
-        pin, _ = kwp.resolve_pin(row["body"], POOL.hosts)
+        assert _body(conn, tid).splitlines()[0] == "host: studio"
+        pin, _ = kwp.resolve_pin(_body(conn, tid), POOL.hosts)
         assert pin == kwp.PIN_STUDIO
         assert _events(conn, tid, kpb.REROUTED_EVENT)[0]["from_host"] == "ci-box"
         comments = [r[0] for r in conn.execute("SELECT body FROM task_comments WHERE task_id=?", (tid,))]
@@ -194,7 +196,7 @@ def test_a_rerouted_card_that_blocks_again_is_unroutable_not_rerouted_again(kanb
         assert kb.block_task(conn, tid, reason="still cannot: re-run on the Studio", kind="capability")
         res = _tick(conn)
         assert res.placement_rerouted == [] and res.placement_unroutable == [tid]
-        body = conn.execute("SELECT body FROM tasks WHERE id=?", (tid,)).fetchone()[0]
+        body = _body(conn, tid)
         assert body.count("host: studio") == 1
 
 
@@ -215,7 +217,7 @@ def test_concurrent_body_edit_is_not_overwritten(kanban_home, monkeypatch):
         assert (row["status"], row["body"]) == ("blocked", "operator edit")
         monkeypatch.setattr(kpb, "_latest_blocks", real)
         assert _tick(conn).placement_rerouted == [(tid, "studio")]       # next tick, against the edit
-        body = conn.execute("SELECT body FROM tasks WHERE id=?", (tid,)).fetchone()[0]
+        body = _body(conn, tid)
         assert _NOTE_RE.sub("", body.splitlines()[1]) == "requires: studio-state"   # t_388c4ab2: never a bare pin
         assert body.splitlines()[0::2] == ["host: studio", "operator edit"]
 
@@ -370,7 +372,7 @@ def _portable(body):
 
 
 def _body(conn, tid):
-    return conn.execute("SELECT body FROM tasks WHERE id=?", (tid,)).fetchone()[0]
+    return placed(conn, tid)
 
 
 def _comments(conn, tid):

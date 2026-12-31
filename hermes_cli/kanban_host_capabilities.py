@@ -663,6 +663,29 @@ def ssh_root_hits(body: Optional[str], cmap: CapabilityMap) -> List[Tuple[str, s
     return [(a, cmap.ssh_root[a]) for a in found]
 
 
+def ssh_root_refusal(body: Optional[str], skills: Iterable[str], requirements: Requirements,
+                     fleet_dir: Path) -> Optional[str]:
+    """Why a card whose text runs ``ssh <alias> ... sudo`` may not be stored, or None. Text places no card, so the
+    access has to be a ``requires`` row (or come with an attached skill); without it the card runs on a host that has
+    none. ``requires: none`` says the command is only quoted. No map, or a malformed one, refuses nothing (F11)."""
+    try:
+        cmap = load_map(fleet_dir)
+    except Exception:  # health: allow BLE001 -- as in kanban_requires_words: a broken map must not stop every create
+        return None
+    if cmap is None or not cmap.valid or requirements.none_declared:
+        return None
+    have = {cmap.canonical(w) for w in requirements.hard}
+    if cmap.index_error is None:
+        have |= {cmap.canonical(c) for s in skills or () if isinstance(s, str) for c in cmap.index.get(skill_key(s), ())}
+    missing = [(alias, cap) for alias, cap in ssh_root_hits(body, cmap) if cmap.canonical(cap) not in have]
+    if not missing:
+        return None
+    flags = " ".join(f"--requires {cap}" for cap in dict.fromkeys(cap for _, cap in missing))
+    return (f"the text runs sudo over ssh on {', '.join(alias for alias, _ in missing)}, and the card does not say it "
+            f"needs that access: add {flags}, so that it runs on a host that has it. "
+            "If the command is only quoted, add --requires none.")
+
+
 def served_ssh_root(ctx: Optional[CapabilityTick]) -> frozenset:
     """Aliases whose ssh-root access a pool capability carries this tick, so :func:`access_bound_cap`
     stops treating it as Studio-only: the capability is ENFORCED (a real hold, placed only on the hosts

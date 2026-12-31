@@ -7,6 +7,7 @@ import pytest
 
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_continuation as kc
+from hermes_cli import kanban_db_attrs as attrs
 from hermes_cli import kanban_host_capabilities as khc
 
 
@@ -23,6 +24,7 @@ def db(tmp_path, monkeypatch):
 def card(c, tid="t_11111111", origin="ace-media", body="requires: none", status="ready"):
     c.execute("INSERT INTO tasks(id,title,assignee,status,created_at,workspace_path,origin_host,body) "
               "VALUES(?,?,'alpha',?,1,'/missing',?,?)", (tid, tid, status, origin, body))
+    kb.sync_body(c, tid, body)
     return c.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone()
 
 
@@ -273,7 +275,7 @@ def test_create_continues_real_kernel(tmp_path, monkeypatch):
         task = kb.get_task(conn, child)
         assert task.workspace_path == str(tmp_path / 'state')
         assert task.origin_host == 'ace-media'
-        assert 'requires: screen' in task.body
+        assert [a.value for a in attrs.read_attrs(conn, child, 'requires')] == ['screen']
         assert task.status == 'ready'
 
 

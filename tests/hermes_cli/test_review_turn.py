@@ -156,20 +156,14 @@ def test_all_own_merges_and_open_evidence(c, home, monkeypatch):
     assert not waits.pending_repairs(c)
 
 
-def test_off_preview_apply_and_undo(c, home):
-    rec.switch(home, waits="off")
+def test_preview_and_apply(c, home):
     tid = review(c)
-    assert not waits.open_waits(c, tid)
-    assert not waits.pending_repairs(c)
-    rec.switch(home, waits="on")
+    c.execute("DELETE FROM task_waits")   # as a card from before the rows
     assert backfill.main(["--check"]) == 1
     assert not waits.open_waits(c, tid)
     assert backfill.main(["--apply"]) == 0
     turn(c, tid, "verdict", "human:one")
     assert backfill.main(["--check"]) == 0
-    rec.switch(home, waits="off")
-    assert backfill.main(["--undo"]) == 0
-    assert waits.card_turn(c, tid) is None
 
 
 def test_only_target_or_card_wide_approval_moves_turn(c):
@@ -215,10 +209,9 @@ def test_review_reconcile_preserves_declared_verdict(c):
 
 
 def test_backfill_during_review_claim(c, home):
-    rec.switch(home, waits="off")
     tid = review(c)
     assert kb.claim_review_task(c, tid)
-    rec.switch(home, waits="on")
+    c.execute("DELETE FROM task_waits")   # as a card from before the rows
     assert waits.pending_repairs(c) == [tid]
     assert backfill.main(["--apply"]) == 0
     wid = turn(c, tid, "verdict", "human:one")

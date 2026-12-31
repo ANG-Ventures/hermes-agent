@@ -67,10 +67,8 @@ def test_deployment(board):
 
 def test_old_park_backfilled(board):
     c, home = board
-    rec.switch(home, waits='off')
     tid = block(c)
-    assert not waits.open_waits(c, tid)
-    rec.switch(home, waits='on')
+    c.execute('DELETE FROM task_waits')   # as a card parked before the rows
     assert kanban_wait_backfill.main(['--apply']) == 0
     assert waits.find_open(c, kind='pr_merged', scope='park')[0].target == 'o/r#1'
     assert gate.reevaluate_pr_gates(c, query_fn=merged)[0].action == 'unblocked'
@@ -106,39 +104,6 @@ def test_read_failure(board):
     assert kb.get_task(c, tid).status == 'blocked'
 
 
-def test_shadow(board, caplog):
-    c, home = board
-    rec.switch(home, waits='shadow')
-    tid = block(c, 'background o/r#2')
-    assert tick(c)[0].action == 'unblocked'
-    assert any('shadow' in r.message and tid in r.message for r in caplog.records)
-
-
-def shadow_lines(caplog):
-    return [r.getMessage() for r in caplog.records if 'shadow' in r.getMessage()]
-
-
-def test_shadow_names_a_difference_once(board, caplog):
-    c, home = board
-    rec.switch(home, waits='shadow')
-    tid = block(c)
-    history = lambda repo, n: {**merged(repo, n), 'mergedAt': '2020-01-01T00:00:00Z'}   # merged before the block
-    assert [tick(c, history)[0].action for _ in range(3)] == ['history_only'] * 3
-    line, = shadow_lines(caplog)
-    assert tid in line and 'history_only' in line and 'unblocked' in line
-
-
-def test_shadow_two_ways_to_hold_are_no_difference(board, caplog):
-    c, home = board
-    rec.switch(home, waits='shadow')
-    block(c, 'unblock_when: pr_merged:o/r#1\nwaits for the deploy too')
-    tick(c)
-    gate.clear_cache()
-    waits.open_wait(c, block(c), scope='park', kind='unknown')
-    tick(c, lambda repo, n: {'state': 'OPEN'})
-    assert not shadow_lines(caplog)
-
-
 def test_names_the_pr_as_the_block_wrote_it(board):
     c, _ = board
     tid = block(c, 'unblock_when: pr_merged:Some-Org/Repo#12')
@@ -167,14 +132,12 @@ def test_new_wait_during_lookup(board):
 ])
 @pytest.mark.parametrize('backfill', [False, True])
 def test_legacy_constraints(board, suffix, expected, backfill):
-    c, home = board
-    if backfill:
-        rec.switch(home, waits='off')
+    c, _ = board
     tid = kb.create_task(c, title='legacy park')
     reason = 'unblock_when: pr_merged:ANG-Ventures/hermes-agent#1\n' + suffix
     assert kb.block_task(c, tid, kind='needs_input', reason=reason)
     if backfill:
-        rec.switch(home, waits='on')
+        c.execute('DELETE FROM task_waits')   # as a card parked before the rows
         waits.reconcile(c)
     tick(c)
     assert kb.get_task(c, tid).status == 'blocked'
@@ -318,8 +281,6 @@ def test_overdue_timed_card_is_reported_with_its_wait(board):
     entry, = kb.find_unwoken_scheduled(c, now=late)
     assert entry == (tid, late - now - 60, 'pr_merged:o/r#1')
     assert 'OVERDUE: ' + tid in kb.format_unwoken_scheduled([entry])
-    rec.switch(home, waits='off')
-    assert kb.find_unwoken_scheduled(c, now=late) == []
 
 
 def test_deployment_stays_open_until_the_last_sibling_clears(board):
@@ -374,15 +335,13 @@ def test_early_exit_does_not_hold_a_deployed_pr_past_the_date(board):
 
 
 @pytest.mark.parametrize('fault', [False, True])
-def test_due_card_waits_for_its_declared_wait_after_an_undo(board, monkeypatch, fault):
+def test_due_card_waits_for_its_declared_wait_after_its_rows_were_lost(board, monkeypatch, fault):
     c, home = board
     now = int(time.time())
     tid = kb.create_task(c, title='timed')
     assert kb.schedule_task(c, tid, wake_at=now + 60, wait=['pr_merged:o/r#1'])
-    rec.switch(home, waits='off')
-    assert kanban_wait_backfill.main(['--undo', '--all']) == 0
+    c.execute('DELETE FROM task_waits')
     c.execute('UPDATE tasks SET next_eligible_at=? WHERE id=?', (now - 1, tid))
-    rec.switch(home, waits='on')
     if fault:
         monkeypatch.setattr(waits, 'reconcile', lambda *a, **k: 1 / 0)
     assert kb.wake_due_scheduled(c) == []
@@ -412,14 +371,3 @@ def test_new_date_during_the_gate_keeps_the_deployment_wait(board, monkeypatch):
     monkeypatch.setattr(kb, 'write_txn', late)
     gate.reevaluate_pr_gates(c, prefetched=snap)
     assert moved and [w.kind for w in waits.open_waits(c, tid) if w.kind != 'time'] == ['pr_deployed']
-
-
-@pytest.mark.parametrize('tail, action', [('Correction: unblock_when:', None), ('The `unblock_when:` line stays.', 'unblocked'),
-    ('See `add unblock_when:`', 'unblocked'), ('See ``add unblock_when:``', 'unblocked'), ('The `key`: unblock_when:', None),
-    ('Correction (see ``a`b``): unblock_when:', None), ('A stray ` here: unblock_when:', None), ('See ``a`b unblock_when:``', 'unblocked')])
-def test_text_gate_reads_an_empty_correction(board, tail, action):
-    c, home = board
-    rec.switch(home, waits='off')
-    tid = block(c, 'unblock_when: pr_merged:o/r#1\n' + tail)
-    assert [o.action for o in tick(c)] == ([action] if action else [])
-    assert kb.get_task(c, tid).status == ('ready' if action else 'blocked')

@@ -44,10 +44,14 @@ PROFILE_NAMES = ("delegation_units",   # D3, tools/delegation_store/units.py
                  "turn_facts",         # G1, gateway/session_results.py
                  "cron_occurrences")   # A1, cron/jobs.py: the profile that owns the cron store
 
+# D2 Z1 deleted the readers these switches turned back to, so their rows are the only record. A value in the config
+# changes nothing; anything but ``on`` is logged. Undo: revert that change and deploy; the rows stay.
+RETIRED = ("waits", "attrs", "placement")
+
 _BOARD_NAMES = frozenset(NAMES)
 
 _log = logging.getLogger(__name__)
-_OFF: Mapping[str, Mode] = {name: "off" for name in NAMES + PROFILE_NAMES}
+_OFF: Mapping[str, Mode] = {name: "on" if name in RETIRED else "off" for name in NAMES + PROFILE_NAMES}
 _UNREAD: Mapping[str, Mode] = dict(_OFF)   # the same answers when no switch could be read: no config file, a broken one, or a bad ``records``
 # One ``stat`` of a config answers every read of it for this long. A stat is 2 to 5 us, so 0.1 s keeps it under 0.01 %
 # of a caller's time, and under 1 % where the file system takes 1 ms for one.
@@ -93,14 +97,15 @@ def _parse(section: Any) -> Mapping[str, Mode]:
     for name, value in section.items():
         if value is False:   # a bare off
             value = "off"
-        if name in out and value in MODES:
+        if name in RETIRED:
+            if value != "on":
+                _log.warning("records.%s: %r ignored; the switch is retired and always on", name, value)
+        elif name in out and value in MODES:
             out[name] = value
         elif name in out and value is True:
             _log.warning("records.%s: a YAML boolean is not a mode; write 'on' in quotes (reads off)", name)
         else:
             _log.warning("records.%s: %r is not a known switch and value; ignored (reads off)", name, value)
-    if out["attrs"] == "off":
-        out["placement"] = "off"
     return out
 
 

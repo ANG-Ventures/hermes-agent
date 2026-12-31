@@ -102,16 +102,3 @@ def test_run_end_releases_and_the_tick_reaps_orphans(home):
     exp = [r for r in _adm(home) if r["decision"] == "expired"]
     assert sorted(r["job_id"] for r in exp) == sorted(t for t, _ in spawned[1:])
     assert placement.live_reservations(home / placement.RESERVATIONS_REL, now=time.time() + kh.RESERVE_TTL_S + 2) == {}
-
-
-def test_card_footprint_line_overrides_the_class_default(home):
-    _, spawned, _ = _dispatch(home, _budget_for_four(home), 1,
-                              bodies={0: "Build the thing.\nfootprint: ram_gb=12 threads=4 scratch_gb=5\n"})
-    assert len(spawned) == 1, (_, spawned, _adm(home))
-    row = _adm(home)[-1]
-    assert row["decision"] == "admitted" and row["footprint"] == {"ram_gb": 12.0, "threads": 4.0,
-                                                                  "scratch_gb": 5.0, "gpu_mb": 0.0}
-    assert row["band"] == "warm"     # 12 GB of a 12 GB budget: admits this one, no room for another
-    # the budget is spent by the ONE big card: the next default card defers
-    _, spawned2, res = _dispatch(home, _budget_for_four(home), 1)
-    assert spawned2 == [] and len(res.placement_waits) == 1

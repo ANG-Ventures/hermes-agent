@@ -62,14 +62,12 @@ def test_unreadable(c):
     assert not kb.requeue_host_transient_blocks(c, note='ok')
 
 
-@pytest.mark.parametrize('mode', ['shadow', 'on'])
-def test_failed_repair_does_not_stop_the_tick(c, home, caplog, monkeypatch, mode):
+def test_failed_repair_does_not_stop_the_tick(c, home, caplog, monkeypatch):
     parent = card(c)
     due = card(c, parents=[parent])
     held = card(c)
     c.execute("UPDATE tasks SET status='done' WHERE id=?", (parent,))
     c.execute("UPDATE tasks SET status='blocked' WHERE id=?", (held,))   # a raw park: no event, no wait row
-    rec.switch(home, waits=mode)
 
     def broken(*args, **kwargs):
         raise RuntimeError('bad row')
@@ -77,9 +75,9 @@ def test_failed_repair_does_not_stop_the_tick(c, home, caplog, monkeypatch, mode
     monkeypatch.setattr(waits, 'reconcile', broken)
     kb.recompute_ready(c, repair_waits=True)
     assert kb.get_task(c, due).status == 'ready'
-    # In `on` a parked card moves on its rows only, and nobody could judge them.
-    assert kb.get_task(c, held).status == ('blocked' if mode == 'on' else 'ready')
-    assert caplog.text.count(f'waits failed in {mode}') == 1
+    # A parked card moves on its rows only, and nobody could judge them.
+    assert kb.get_task(c, held).status == 'blocked'
+    assert caplog.text.count('waits failed in on') == 1
 
 
 def test_only_the_tick_reads_the_whole_board(c, monkeypatch):
@@ -97,14 +95,6 @@ def test_only_the_tick_reads_the_whole_board(c, monkeypatch):
     seen.clear()
     kbd.dispatch_once(c, dry_run=True)
     assert None in seen
-
-
-def test_shadow(c, home, caplog):
-    t = card(c, initial_status='blocked')
-    rec.switch(home, waits='shadow')
-    prune(c)
-    assert kb.recompute_ready(c, repair_waits=True) == 1
-    assert 'shadow' in caplog.text and t in caplog.text
 
 
 def test_pre_tag_creation(c):
@@ -242,17 +232,6 @@ def test_schedule_preopens_body_event(c):
     assert waits.park(c, t)[0].opened_event_id is not None
 
 
-@pytest.mark.parametrize('mode', ['off', 'shadow'])
-def test_bodyless_gate_rollout(c, home, mode):
-    rec.switch(home, waits=mode)
-    t = card(c)
-    waits.open_wait(c, t, scope='park', kind='event', target='answer')
-    with pytest.raises(ValueError, match='wake'):
-        kb.schedule_task(c, t)
-    with kb.connect_closing() as other, pytest.raises(sqlite3.IntegrityError, match='wake'):
-        other.execute("UPDATE tasks SET status='scheduled' WHERE id=?", (t,))
-
-
 @pytest.mark.parametrize('spec', ['start_hold', 'host_load'])
 def test_prose_cannot_declare_internal_release(c, spec):
     t = card(c)
@@ -332,15 +311,6 @@ def test_event_edit_before_schedule(c, body):
     assert kb.schedule_task(c, t)
     assert [w.target for w in waits.park(c, t)] == ['new']
     assert not waits.pending_repairs(c)
-
-
-def test_shadow_unreadable_promotes(c, home):
-    parent = card(c)
-    card(c, parents=[parent])
-    c.execute("UPDATE tasks SET status='done' WHERE id=?", (parent,))
-    rec.switch(home, waits='shadow')
-    c.execute('DROP TABLE task_waits')
-    assert kb.recompute_ready(c, repair_waits=True) == 1
 
 
 def paged(c):
@@ -432,17 +402,6 @@ def test_answered_question_with_a_machine_release(c):
     assert kb._ruled_since_block(c, t) and not paged(c)
 
 
-def test_first_shadow_tick_logs_no_difference(c, home, caplog):
-    rec.switch(home, waits='off')
-    for kw in ({'initial_status': 'blocked'}, {'initial_status': 'blocked', 'parents': [card(c)]}):
-        card(c, **kw)
-    assert kb.block_task(c, card(c), kind='needs_input', reason='Which?\nunblock_when: card_done:t_1')
-    rec.switch(home, waits='shadow')
-    kb.recompute_ready(c, repair_waits=True)
-    assert len(paged(c)) == 1
-    assert 'shadow difference' not in caplog.text
-
-
 def test_pager_reads_only_its_cards_events(c):
     assert kb.block_task(c, card(c), kind='needs_input', reason='Which?')
     seen = []
@@ -471,51 +430,14 @@ def test_lifecycle_repair_leaves_a_card_parked_on_an_event_wait(c):
     assert not [change for change in plan(c) if change['id'] == t]
 
 
-def test_shadow_names_a_question_again_when_it_differs_again(c, home, caplog):
-    """Per board and card: a pass over another board, or another card's difference, neither repeats nor hides it."""
-    rec.switch(home, waits='shadow')
-    kb.create_board('other')
-    first, second = card(c), card(c)
-    for t in (first, second):
-        assert kb.block_task(c, t, kind='needs_input', reason='Which?')
-    lost = dict(c.execute("SELECT task_id,id FROM task_waits WHERE state='open'").fetchall())
-
-    def state(tid, value):
-        c.execute('UPDATE task_waits SET state=? WHERE id=?', (value, lost[tid]))
-
-    def named():
-        caplog.clear()
-        kb.needs_input_page_candidates(c)
-        with kb.connect_closing(board='other') as other:
-            kb.needs_input_page_candidates(other)
-        return [t for r in caplog.records if 'shadow difference: questions' in r.getMessage()
-                for t in (first, second) if t in r.getMessage()]
-
-    state(first, 'released')
-    assert (named(), named()) == ([first], [])
-    state(second, 'released')
-    assert named() == [second]
-    state(first, 'open')
-    assert named() == []
-    state(first, 'released')
-    assert (named(), named()) == ([first], [])
-    assert kb.unblock_task(c, first)
-    assert named() == []   # neither side asks
-    c.execute('UPDATE tasks SET block_recurrences=0')
-    assert kb.block_task(c, first, kind='needs_input', reason='Which?')
-    c.execute("UPDATE task_waits SET state='released' WHERE task_id=?", (first,))
-    assert named() == [first]
-
-
 def test_cli_schedules_on_an_event_no_tick_has_read_yet(c, home, capsys):
     import argparse
     from hermes_cli import kanban
 
-    rec.switch(home, waits='off')
     gated, bare = card(c), card(c)
     assert kb.block_task(c, gated, kind='capability', reason='unblock_when: event:deploy')
     assert kb.block_task(c, bare, kind='capability', reason='nothing to wake it')
-    rec.switch(home, waits='on')
+    c.execute('DELETE FROM task_waits')   # as cards no tick has read yet
     parser = argparse.ArgumentParser()
     kanban.build_parser(parser.add_subparsers())
     assert kanban.kanban_command(parser.parse_args(['kanban', 'schedule', gated, '--ids', bare])) == 1

@@ -26,10 +26,6 @@ def text(conn, tid):
     return kb.get_task(conn, tid).body
 
 
-def diffs(conn, tid):
-    return conn.execute("SELECT count(*) FROM task_events WHERE kind='placement_diff' AND task_id=?", (tid,)).fetchone()[0]
-
-
 # --- 1: a body edit -----------------------------------------------------------------------------
 
 def test_edit_keeps_a_row_removed_by_hand(board):
@@ -109,18 +105,6 @@ def test_specify_and_dashboard_are_edits_too(board):
     assert need(conn, tid).host is None
     api._patch_title_body(conn, tid, api.UpdateTaskBody(body="host: ci-a\nfrom the page"), None)
     assert need(conn, tid).host is None
-
-
-def test_edit_writes_no_row_when_switched_off(board):
-    conn, modes = board
-    modes.update(attrs="off", placement="off")
-    tid = card(conn, "host: ci-a")
-    before = conn.total_changes
-    statements = []
-    conn.set_trace_callback(statements.append)
-    kb.edit_task(conn, tid, body="host: ci-b")
-    conn.set_trace_callback(None)
-    assert conn.total_changes > before and not [q for q in statements if "task_attrs" in q or "SELECT body" in q]
 
 
 # --- 2: a card that comes back -------------------------------------------------------------------
@@ -412,8 +396,6 @@ def test_rollback_cannot_say_an_unknown_pin_without_a_registry(board, capsys, mo
     out = to_body(capsys, "--apply")
     assert "not representable" in out and out.endswith("different=1\n")
     assert text(conn, tid) == stored
-    modes["placement"] = "off"
-    assert tid not in tick(conn).placement_waits
 
 
 @pytest.mark.parametrize("old,row,new", [
@@ -478,61 +460,11 @@ def test_rollback_writes_a_pin_given_by_alias(board, capsys, monkeypatch):
 
 # --- 10, 12: what shadow costs and says ----------------------------------------------------------
 
-def test_told_difference_takes_no_write_lock(board):
-    conn, modes = board
-    modes["placement"] = "shadow"
-    tid = card(conn, "host: ci-a")
-    attrs.remove_attr(conn, tid, "host")
-    dispatch._placement_diff(conn, tid, ["pin", "ci-a"], ["local", None])
-    statements = []
-    conn.set_trace_callback(statements.append)
-    dispatch._placement_diff(conn, tid, ["pin", "ci-a"], ["local", None])
-    conn.set_trace_callback(None)
-    assert len(statements) == 1 and diffs(conn, tid) == 1
-
-
-def test_moving_host_lists_are_capped_per_day(board):
-    conn, _ = board
-    tid = card(conn, "work")
-    for n in range(50):
-        dispatch._placement_diff(conn, tid, ["portable", [f"ci-{n}"]], ["portable", None])
-    assert diffs(conn, tid) == attrs.PLACEMENT_DIFFS_PER_DAY
-    conn.execute("UPDATE task_events SET created_at=created_at-90000 WHERE kind='placement_diff'")
-    dispatch._placement_diff(conn, tid, ["portable", ["next day"]], ["portable", None])
-    assert diffs(conn, tid) == attrs.PLACEMENT_DIFFS_PER_DAY + 1
-
-
-def test_real_planned_shadow_tick_answers_as_off(board, monkeypatch):
-    conn, modes = board
-    monkeypatch.setattr(pool.SpilloverPlan, "take", lambda *a, **kw: None)   # spawn_limit bounds local starts only
-    same = card(conn, "host: ace-ai")
-    moved = card(conn, "host: ace-ai")
-    attrs.set_attr(conn, moved, "host", "ace-media", source="reroute")
-    freed = card(conn, "host: ace-ai\nwork")
-    attrs.remove_attr(conn, freed, "host")
-
-    def answers(mode):
-        modes["placement"] = mode
-        result = tick(conn, _plan(), dry=False)
-        assert not result.spawned
-        return result.routes, result.placement_waits, result.unknown_pins
-
-    off = answers("off")
-    assert {r["task_id"]: r["host"] for r in off[0]} == dict.fromkeys((same, moved, freed), "ace-ai")
-    for _ in range(3):
-        assert answers("shadow") == off
-    assert [diffs(conn, tid) for tid in (same, moved, freed)] == [0, 1, 1]
-    pair = json.loads(json.loads(conn.execute(
-        "SELECT payload FROM task_events WHERE kind='placement_diff' AND task_id=?", (moved,)).fetchone()[0])["pair"])
-    assert (pair[0][0][1], pair[1][0][1]) == ("ace-ai", "ace-media")
-
-
 @pytest.mark.parametrize("planned", [True, False])
-@pytest.mark.parametrize("body,row,told", [("host: ci-a", "ci-b", 1), ("host: ci-b", "ci-a", 1), ("host: ci-a", "ci-a", 0)])
-def test_shadow_asks_the_pause_hold_about_the_rows_pin(board, paused, monkeypatch, planned, body, row, told):
-    """Prism db6c98831fa1: the text's pin holds the card and the row's does not, or the other way round."""
-    conn, modes = board
-    modes["placement"] = "shadow"
+@pytest.mark.parametrize("body,row", [("host: ci-a", "ci-b"), ("host: ci-b", "ci-a"), ("host: ci-a", "ci-a")])
+def test_the_pause_hold_is_asked_about_the_rows_pin(board, paused, monkeypatch, planned, body, row):
+    """Prism db6c98831fa1: the text's pin names the held host and the row's does not, or the other way round."""
+    conn, _ = board
     monkeypatch.setattr(pause, "enabled", lambda: True)
     monkeypatch.setattr(pause, "_fwa_hold", lambda host, cache: ("wait", "pause_hold (ci-a:test)") if host == "ci-a" else None)
     monkeypatch.setattr(pool.SpilloverPlan, "take", lambda *a, **kw: None)
@@ -544,8 +476,7 @@ def test_shadow_asks_the_pause_hold_about_the_rows_pin(board, paused, monkeypatc
     for _ in range(2):
         plan = pool.plan(hosts, {}, probe=lambda h: (1.0, 16), config=cfg) if planned else None
         waits = tick(conn, plan, dry=False).placement_waits
-        assert waits.get(tid, "").startswith("pause_hold") == (body == "host: ci-a")
-    assert diffs(conn, tid) == told
+        assert waits.get(tid, "").startswith("pause_hold") == (row == "ci-a")
 
 
 # --- from 2265: root over ssh, and the boot check ------------------------------------------------

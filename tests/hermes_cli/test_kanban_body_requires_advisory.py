@@ -52,30 +52,6 @@ def _held_comments(conn, tid):
             if r[0].startswith(khc.HELD_PREFIX)]
 
 
-BODY = "Repro the leak: docker run --rm -it alpine sh, then count fds."
-
-
-def test_body_docker_run_is_placed_with_an_ignored_event(home, monkeypatch):  # noqa: F811
-    _mode(monkeypatch)
-    with kb.connect_closing() as conn:
-        tid = _card(conn, BODY)
-        res, spawned = _tick(conn, spawn_limit=0)   # no local slot: the pool ladder decides
-        assert tid not in res.placement_waits, res.placement_waits
-        assert spawned == [(tid, "ace-ai")]          # the ladder's first free pool host
-        (ev,) = _events(conn, tid, khc.BODY_IGNORED_EVENT)
-        assert ev["reason"] == "requires_body_ignored:docker" and ev["term"] == "docker run"
-
-
-def test_kill_switch_enforce_restores_the_hold(home, monkeypatch):  # noqa: F811
-    # body_requires_mode: enforce holds a body sniff only while t_c82eded0's outer switch is off too.
-    _mode(monkeypatch, "enforce", prose=False)
-    with kb.connect_closing() as conn:
-        tid = _card(conn, BODY)
-        res, spawned = _tick(conn)
-        assert spawned == [] and res.placement_waits[tid] == "requires_unsatisfied:docker"
-        assert _events(conn, tid, khc.BODY_IGNORED_EVENT) == []
-
-
 def test_declared_requires_waits_and_comments_once_on_tick_two(home, monkeypatch):  # noqa: F811
     _mode(monkeypatch)
     with kb.connect_closing() as conn:

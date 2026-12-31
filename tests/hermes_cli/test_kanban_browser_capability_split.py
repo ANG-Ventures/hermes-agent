@@ -21,6 +21,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.hermes_cli.kanban_records_board import placed
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_host_capabilities as khc
 from hermes_cli import kanban_placement_failfast as pff
@@ -282,9 +283,10 @@ def test_public_absent_reroutes_to_a_pool_host_never_the_studio(board, monkeypat
     assert kwe.block_on_rail_absent(line) is True
     with kb.connect_closing() as conn:
         t = kb.get_task(conn, tid)
+        text = placed(conn, tid)
     assert t.status == "ready"
-    assert t.body.rstrip().endswith("requires: browser-public (re-routed after BROWSER_PUBLIC_ABSENT on ci-box)")
-    v = khc.evaluate(t.body, (), khc.tick(board, ENFORCE, POOL))
+    assert khc.declared_words(text) == ["browser-public"]
+    v = khc.evaluate(text, (), khc.tick(board, ENFORCE, POOL))
     assert v.hard_rule is None and v.only == ("ace-ai", "ace-media")
 
 

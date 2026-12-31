@@ -141,7 +141,7 @@ def _blocked_card(conn, refs: list[str]) -> str:
     tid = kb.create_task(conn, title="gated card", body=None)
     kb.claim_task(conn, tid)
     assert kb.block_task(
-        conn, tid, reason="waits on " + " ".join(refs) + " then unblock me",
+        conn, tid, reason="waits on " + " ".join(refs) + "\n" + "\n".join(f"unblock_when: pr_merged:{r}" for r in refs),
         kind="needs_input",
         expected_run_id=kb.get_task(conn, tid).current_run_id,
     )

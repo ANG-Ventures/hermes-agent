@@ -18,6 +18,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.hermes_cli.kanban_records_board import placed
+from hermes_cli import kanban_db_attrs as attrs
 from hermes_cli import kanban as kc
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
@@ -109,7 +111,7 @@ def _parent():
 
 def _body(tid):
     with kbc.connect_closing() as conn:
-        return kb.get_task(conn, tid).body
+        return placed(conn, tid)
 
 
 def _comments(tid):
@@ -169,7 +171,9 @@ def test_continues_still_inherits_with_a_reason_the_rule_accepts(board, capsys, 
         child = kb.create_task(conn, title="successor", assignee="peer", continues=parent)
     body = _body(child)
     assert {"studio-state", "docker"} <= set(khc.declared_words(body)), body
-    assert f"inherited from {parent} by --continues" in body
+    with kbc.connect_closing() as conn:
+        assert {f"inherited from {parent}"} == {
+            a.reason for a in attrs.read_attrs(conn, child, "requires")}
     assert kri.NOT_INHERITED_PREFIX not in capsys.readouterr().err
     _all_stored_pass()
 
@@ -194,7 +198,9 @@ def test_failfast_reroute_writes_a_reasoned_line(board, monkeypatch, kanban_work
     assert kwe.block_on_rail_absent(line) is True
     body = _body(tid)
     assert "studio-state" in khc.declared_words(body), body
-    assert body.rstrip().endswith("requires: studio-state (re-routed after STUDIO_STATE_ABSENT on ace-ai)")
+    with kbc.connect_closing() as conn:
+        assert [a.reason for a in attrs.read_attrs(conn, tid, "requires")] == [
+            "re-routed after STUDIO_STATE_ABSENT on ace-ai"]
     _all_stored_pass()
 
 

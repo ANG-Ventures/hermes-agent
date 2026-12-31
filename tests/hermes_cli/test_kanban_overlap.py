@@ -205,7 +205,6 @@ def test_later_overlap_on_a_held_card_does_not_release_its_hold(kanban_home, clo
         assert "hold_until" not in json.loads(newest["payload"])
 
         clock["now"] = born + 180
-        assert kov.overlap_hold_until(conn, held, ("requeued",)) == born + kov.OVERLAP_HOLD_SECONDS
         assert kbd.check_respawn_guard(conn, held) == "overlap_hold"
         # Requeue after the hold still releases it early.
         with kb.write_txn(conn):

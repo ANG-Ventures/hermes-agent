@@ -22,6 +22,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.hermes_cli.kanban_records_board import placed
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_workspace as kbw
@@ -164,7 +165,7 @@ def test_entry_refuses_bare_pin_and_edit_is_atomic(kanban_home, monkeypatch, hos
             kb.edit_task(conn, tid, body=f"host: {host}")
         assert kb.get_task(conn, tid).body == original
         assert kb.edit_task(conn, tid, body=f"host: {host}\nlaunchctl print gui/501")
-        assert "requires: studio-state" in kb.get_task(conn, tid).body
+        assert "requires: studio-state" in placed(conn, tid)
         saved = kb.create_task(conn, title="saved", body=f"host: {host}\nrequires: studio-state\nfix lint")
         stored = kb.get_task(conn, saved).body
         assert stored.startswith("origin:")
@@ -173,10 +174,10 @@ def test_entry_refuses_bare_pin_and_edit_is_atomic(kanban_home, monkeypatch, hos
             kb.edit_task(conn, saved, body=bare)
         assert kb.get_task(conn, saved).body == stored
         assert kb.edit_task(conn, saved, body=bare + "\nlaunchctl print gui/501")
-        assert "requires: studio-state" in kb.get_task(conn, saved).body
+        assert "requires: studio-state" in placed(conn, saved)
         for work in ("launchctl", "vault", "skill_view", "localhost:18810", "run ~/.hermes/scripts/check.py"):
             derived = kb.create_task(conn, title="derived", body=f"host: {host}\n{work}")
-            assert "requires: studio-state" in kb.get_task(conn, derived).body
+            assert "requires: studio-state" in placed(conn, derived)
         from hermes_cli import kanban as cli
         output = cli.run_slash(f"--board default create 'derive cli' --body 'host: {host}\nlaunchctl print gui/501'")
         assert "auto-derived requires: studio-state" in output
@@ -215,7 +216,7 @@ def test_entry_modes_preserve_bare_pins_and_notice_once(kanban_home, monkeypatch
             assert sum(r[0].startswith("[placement] bare host: studio") for r in before) == int(warns)
             _route(conn, tid, _caps())
             after = conn.execute("SELECT body FROM task_comments WHERE task_id=?", (tid,)).fetchall()
-            assert sum(r[0].startswith("[placement] bare host: studio") for r in after) == 1
+            assert sum(r[0].startswith("[placement] bare host: studio") for r in after) == int(warns)
         tid = kb.create_task(conn, title="mode edit", body="host: any")
         original = kb.get_task(conn, tid).body
         stamped = original.replace("host: any", "host: mac-studio-m3u\nfix lint")
@@ -233,7 +234,7 @@ def test_entry_modes_preserve_bare_pins_and_notice_once(kanban_home, monkeypatch
         if mode is not False and mode != "off":
             capsys.readouterr()
             derived = kb.create_task(conn, title="mode derived", body="host: studio\nlaunchctl print gui/501")
-            assert "requires: studio-state" in kb.get_task(conn, derived).body
+            assert "requires: studio-state" in placed(conn, derived)
             assert "Warning: bare host: studio" not in capsys.readouterr().err
 
 
@@ -246,8 +247,8 @@ def test_derived_requires_on_stamped_edit_keeps_the_host_line_first(kanban_home,
         stored = kb.get_task(conn, tid).body
         assert stored.startswith("origin:")
         assert kb.edit_task(conn, tid, body=stored + "\nlaunchctl print gui/501")
-        content = [ln for ln in kwp.without_header_lines(kb.get_task(conn, tid).body).splitlines() if ln.strip()]
-        assert content[:2] == ["host: mac-studio-m3u", "requires: studio-state (auto: card names studio_launchd)"]
+        content = [ln for ln in placed(conn, tid).splitlines() if ln.strip()]
+        assert content[:2] == ["host: mac-studio-m3u", "requires: studio-state"]
         route, rule, _ = _route(conn, tid, _caps())
         assert route[0] == "local", (route, rule)
 
@@ -268,17 +269,6 @@ def test_entry_notice_failure_does_not_fail_a_saved_create(kanban_home, monkeypa
     assert any(r.levelname == "WARNING" and "placement notice" in r.message for r in caplog.records)
 
 
-def test_drop_notice_is_durable_and_warning(kanban_home, caplog):
-    with kb.connect_closing() as conn:
-        tid = kb.create_task(conn, title="legacy", body="host: studio")
-        for _ in range(2):
-            kwp._ignored_pin_warned.clear()
-            _route(conn, tid, _caps())
-        notices = conn.execute("SELECT body FROM task_comments WHERE task_id=?", (tid,)).fetchall()
-        assert sum(r[0].startswith("[placement] bare host: studio dropped: add requires:") for r in notices) == 1
-    assert any(r.levelname == "WARNING" and "bare `host: studio` dropped" in r.message for r in caplog.records)
-
-
 def test_drop_notice_already_posted_takes_no_write_lock(kanban_home, monkeypatch):
     """Every tick re-routes every dropped-pin card: once its notice exists, routing must not write."""
     with kb.connect_closing() as conn:
@@ -292,21 +282,6 @@ def test_drop_notice_already_posted_takes_no_write_lock(kanban_home, monkeypatch
         monkeypatch.setattr(kb, "write_txn", no_write)
         assert _route(conn, tid, _caps()) == first
     assert writes == []
-
-
-def test_drop_notice_failure_does_not_change_routing(kanban_home, monkeypatch, caplog):
-    """A placement notice must never stop dispatch: a raising note_drop leaves the route unchanged."""
-    with kb.connect_closing() as conn:
-        tid = kb.create_task(conn, title="legacy", body="host: studio")
-        expected = _route(conn, tid, _caps())
-        conn.execute("DELETE FROM task_comments WHERE task_id=?", (tid,))
-        conn.commit()
-
-        def boom(*_a, **_k):
-            raise sqlite3.OperationalError("database is locked")
-        monkeypatch.setattr(kb, "write_txn", boom)
-        assert _route(conn, tid, _caps()) == expected
-    assert any(r.levelname == "WARNING" and "placement notice" in r.message for r in caplog.records)
 
 
 # -- rule 2: local_files is continuity ------------------------------------------------------------------------

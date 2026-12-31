@@ -14,6 +14,7 @@ from tests.hermes_cli import kanban_records_board as rec
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
+from hermes_cli import kanban_db_waits as waits
 
 CLAIM = ("claim_lock", "claim_expires", "worker_pid", "worker_started_at", "last_heartbeat_at")
 NO_CLAIM = (None,) * 5
@@ -132,6 +133,7 @@ def test_a_leaked_open_run_the_card_does_not_name_does_not_stop_a_claim(conn, st
     tid = kb.create_task(conn, title="c", assignee="w")
     leaked = _add_run(conn, tid)
     conn.execute("UPDATE tasks SET status = ? WHERE id = ?", (status, tid))
+    waits.reconcile(conn, [tid])
     claim = kb.claim_task if status == "ready" else kb.claim_review_task
     assert claim(conn, tid, claimer="h:1")
     (run,) = _open_runs(conn, tid)
@@ -368,6 +370,7 @@ def test_ending_the_only_finished_run_of_a_waiting_card_frees_the_card(db, statu
     kb.init_db()
     with kb.connect_closing() as conn:
         assert _open_runs(conn, tid) == [] and _claim(conn, "tasks", tid) == NO_CLAIM
+        waits.reconcile(conn, [tid])
         claim = kb.claim_task if status == "ready" else kb.claim_review_task
         assert claim(conn, tid, claimer="h:2") and _claim(conn, "tasks", tid)[0] == "h:2"
 

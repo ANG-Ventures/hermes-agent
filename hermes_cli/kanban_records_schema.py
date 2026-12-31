@@ -221,6 +221,7 @@ CREATE TABLE IF NOT EXISTS task_waits (
 );
 CREATE INDEX IF NOT EXISTS idx_waits_open ON task_waits(task_id) WHERE state = 'open';
 CREATE INDEX IF NOT EXISTS idx_waits_kind ON task_waits(kind, target) WHERE state = 'open';
+CREATE INDEX IF NOT EXISTS idx_waits_overlap ON task_waits(task_id, opened_event_id) WHERE kind = 'overlap';
 
 CREATE TABLE IF NOT EXISTS task_attrs (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,

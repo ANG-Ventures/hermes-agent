@@ -15,11 +15,10 @@ def body_event(body: str | None) -> str | None:
 def has_event_gate(body: str | None, conn=None, task_id=None) -> bool:
     from hermes_cli import kanban_db_waits as waits
 
-    legacy = body_event(body) is not None
+    named = body_event(body) is not None
     if conn is None or task_id is None:
-        return legacy
-    return waits.answer('event', task_id, lambda: legacy,
-                        lambda: legacy or waits.event_gate(conn, task_id) is not None, hold=False)
+        return named
+    return waits.answer('event', task_id, lambda: named or waits.event_gate(conn, task_id) is not None, hold=False)
 
 
 def install(conn: sqlite3.Connection) -> None:
@@ -49,10 +48,10 @@ def install_session(conn: sqlite3.Connection) -> None:
     the status write."""
     from hermes_cli import record_switch
 
-    # The persistent guard must work for raw SQLite writers too. Refresh its
-    # SQL on a mode change without requiring a schema migration or a UDF.
+    # The persistent guard must work for raw SQLite writers too. A board last opened with
+    # records.waits off still has the guard without the wait rows.
     guard = conn.execute("SELECT sql FROM sqlite_master WHERE name='tasks_scheduled_wake_update'").fetchone()
-    if guard and ('task_waits' in guard[0]) != (record_switch.mode('waits') == 'on'):
+    if guard and 'task_waits' not in guard[0]:
         install(conn)
     if record_switch.mode("reviews") == "off":
         return
@@ -98,14 +97,13 @@ def install_session(conn: sqlite3.Connection) -> None:
 
 
 def _trigger_definitions() -> dict[str, str]:
-    from hermes_cli import record_switch
     definitions = {}
     typed = """AND NOT EXISTS (SELECT 1 FROM task_waits WHERE task_id=NEW.id
-                    AND scope='park' AND kind='event' AND state='open'{})""" if record_switch.mode('waits') == 'on' else ''
+                    AND scope='park' AND kind='event' AND state='open'{})"""
     # A card enters scheduled on the wait schedule_task opened for this very park (its event binds the wait in the
     # same transaction). Any other open wait belongs to a park that this write ends.
     entered = " AND (OLD.status='scheduled' OR (opened_event_id IS NULL AND opened_by='schedule_task'))"
-    # Existing legacy rows remain readable/repairable. Only entering scheduled,
+    # Existing named rows remain readable/repairable. Only entering scheduled,
     # or clearing an existing wake, is rejected; unrelated edits stay possible.
     for operation in ("INSERT", "UPDATE OF status, next_eligible_at, body"):
         name = "insert" if operation == "INSERT" else "update"

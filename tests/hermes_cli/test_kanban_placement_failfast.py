@@ -69,6 +69,13 @@ def _claim(tid):
         return kb.latest_run(conn, tid).id
 
 
+def _requires(tid):
+    from hermes_cli import kanban_db_attrs as attrs
+
+    with kb.connect_closing() as conn:
+        return [(a.value, a.reason) for a in attrs.read_attrs(conn, tid, "requires")]
+
+
 def _task(tid):
     with kb.connect_closing() as conn:
         return kb.get_task(conn, tid)
@@ -96,7 +103,7 @@ def test_reroute_then_needs_input_never_triage(board, monkeypatch):
     assert kwe.block_on_rail_absent(RAIL) is True
     t = _task(tid)
     assert t.status == "ready"
-    assert t.body.rstrip().endswith("requires: browser-session (re-routed after BROWSER_RAIL_ABSENT on ace-ai)")
+    assert _requires(tid) == [("browser-session", "re-routed after BROWSER_RAIL_ABSENT on ace-ai")]
     ev = _events(tid, pff.REROUTE_EVENT)
     assert ev[0].pop("after_comment_id") == 0          # continuation causality snapshot (360354deb8ab)
     assert ev == [{"from": "ace-ai", "cap": "browser-session", "run_id": run1, "token": "BROWSER_RAIL_ABSENT",
@@ -749,7 +756,7 @@ def test_cli_only_preload_is_refused_before_anything_renders(board, monkeypatch,
         csq._run_single_query_mode(cli, "do it", None, True, True)
     assert exc.value.code == 0 and cli.calls == []
     t = _task(tid)
-    assert t.status == "ready" and t.body.rstrip().endswith("requires: browser-session (re-routed after BROWSER_RAIL_ABSENT on ace-ai)")
+    assert t.status == "ready" and _requires(tid) == [("browser-session", "re-routed after BROWSER_RAIL_ABSENT on ace-ai")]
 
 
 @pytest.mark.parametrize("body", ["requires: never-defined-cap", "plain\nrequires: browser-session, never-defined-cap"])
@@ -1139,8 +1146,8 @@ def test_mixed_requirement_with_preload_unknown_parks_only(board, monkeypatch):
     _placed_env(monkeypatch, tid, 1)
     assert pff.boot_check(tid).startswith("BROWSER_RAIL_ABSENT")                 # control
     monkeypatch.setattr(pff, "hard_requirements",
-                        lambda cmap, body, skills, _r=pff.hard_requirements:
-                        ["unknown:never-defined-cap"] if list(skills) == ["odd-skill"] else _r(cmap, body, skills))
+                        lambda cmap, body, skills, _r=pff.hard_requirements, **kw:
+                        ["unknown:never-defined-cap"] if list(skills) == ["odd-skill"] else _r(cmap, body, skills, **kw))
     assert pff.boot_check(tid, preloads=["odd-skill"]).startswith(pff.UNRESOLVED_TOKEN)
 
 

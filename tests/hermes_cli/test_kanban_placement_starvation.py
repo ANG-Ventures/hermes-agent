@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+from hermes_cli import kanban_db_attrs as attrs
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_placement_starvation as kps
@@ -181,6 +182,10 @@ def test_structural_hold_gets_one_comment_across_ticks(kanban_home, monkeypatch)
                               skills=["media-homelab-servarr"], body="host: ace-media\nssh ace-ai x")
         low = kb.create_task(conn, title="low", assignee="alpha", priority=10,
                              skills=["media-homelab-servarr"], body="host: ace-media\nssh ace-ai y")
+        for tid in (held, low):
+            # The pool of this test is an object: create read no host list to know the body's pin by.
+            attrs.set_attr(conn, tid, "host", "ace-media", source="flag")
+            attrs.set_attr(conn, tid, "reach", "ace-ai", source="flag")
         res = _tick(conn, plan)
         assert res.placement_waits[held] == "not_portable:host_reach"
         assert _comments(conn, held) == []          # fresh: not yet
