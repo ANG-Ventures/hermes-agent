@@ -140,6 +140,7 @@ _DOCS_APP = "apps/docs/"
 # Every package's vitest config loads the worker-slot pool; tests-js covers it.
 _FRONTEND_FILES = {
     "gateway/owner_reach_requests.py",  # tests-js/owner-reach-client-polls.test.ts reads it
+    "hermes_cli/gateway_connections_ssh_programs.py",  # tests-js/remote-marker-programs.test.mjs runs it
     "scripts/desktop-update/ui.html",
     "scripts/ci/desktop_build_cache.py",
     "scripts/ci/oxlint-check.mjs",

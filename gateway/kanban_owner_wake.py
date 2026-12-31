@@ -220,23 +220,22 @@ def _legacy_block(payload: Optional[dict]) -> Optional[str]:
 
 def machine_comment(author: Any, actor_sid: Any, *, conn: sqlite3.Connection, task_id: str,
                     comment_id: Any, mode: str) -> bool:
+    """By the comment's stamp, read on this board only. Today's name rule answers without one (from before the switch,
+    or archived since), and for a worker not proven to be this card's own: nobody else reads that note."""
     from hermes_cli import kanban_actors
 
     if mode != "off" and comment_id:
         try:
-            # Read the exact columns on this board, not the archive. The public
-            # Comment model omits actor stamps; this accessor preserves them.
             from hermes_cli.kanban_archive_read import archived_comments
-
-            cid = int(comment_id)
-            row = archived_comments(conn, [cid]).get(cid, {})
+            # The public Comment model omits actor stamps; this accessor preserves them.
+            row = next(iter(archived_comments(conn, [int(comment_id)]).values()), {})
         except (sqlite3.Error, OverflowError, TypeError, ValueError):
             row = {}
         kind, proof = row.get("actor_kind"), row.get("actor_proof")
         if row.get("task_id") == task_id and kind in kanban_actors.KINDS and proof in kanban_actors.PROOFS:
-            typed = kind in ("automation", "worker") or proof in ("run", "cron")
+            typed = kind == "automation" or proof == "cron" or (proof == "run" and row.get("run_id") is not None)
             # An unproven operator claim cannot clear the legacy machine filter.
-            if typed or (kind != "unknown" and proof != "none"):
+            if typed or (kind not in ("unknown", "worker") and proof not in ("none", "run")):
                 if mode == "on":
                     return typed
                 legacy = _legacy_machine_comment(author, actor_sid)
@@ -1775,8 +1774,8 @@ def _live_items(card, current, now):
     # needs nothing from its owner any more.
     live = []
     for i in card["items"]:
-        stale = _fresh.is_stale_notice if i.get("kind") == "block_loop_detected" else _fresh.is_stale
-        if stale(current.get("status"), str(i.get("kind") or ""), i.get("payload")):
+        moot = i.get("kind") == "scheduled" and i.get("trigger") == TRIGGER_NEEDS_INPUT   # a deferred park's question
+        if _fresh.is_stale_item(current.get("status"), i, question_of_park=moot):
             _fresh.log_dropped(card["task_id"], str(i.get("kind")), i.get("event_ts"),
                                "owner-wake", current.get("status"), now)
         else:

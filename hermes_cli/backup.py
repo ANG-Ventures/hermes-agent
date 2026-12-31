@@ -16,7 +16,7 @@ import zipfile
 from contextlib import contextmanager, suppress
 from datetime import datetime, timezone, UTC
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from hermes_constants import (
     LOCAL_RUNTIME_ROOT_DIRS, _get_platform_default_hermes_home, get_default_hermes_root, get_hermes_home,
@@ -34,6 +34,7 @@ from hermes_cli.backup_atomic import (
 from hermes_cli.backup_integrity import verify_sqlite_integrity
 from hermes_cli.backup_sqlite import (
     _SAFE_COPY_BASE_BUDGET_S, _SAFE_COPY_BUDGET_PER_GB_S, _SAFE_COPY_STALL_DEADLINE_S, _safe_copy_budget_s, _safe_copy_db)
+from hermes_cli.backup_leave_out import manifest_record, names_to_leave_out, say_left_alone
 from hermes_cli.backup_snapshot_prune import _newest_mtime, beyond_slots, contained, prune_automatic_snapshots
 from hermes_cli.backup_staging import print_backup_residue, prune_backup_staging, staged_backup_file, sweep_backup_folders, warn_legacy_backup_file
 from hermes_cli.config_backend import drop_other_access, require_file_tooling, supports_file_tooling
@@ -41,7 +42,7 @@ from hermes_cli.profiles_initialization import is_profile_staging
 from hermes_cli.import_record import protected_destination, record_plain_restore_start
 from hermes_cli.home_data_layout import (
     BRIDGE_LOG_PARTS, HOST_MANAGED_ROOT_DIRS, PM_RUNTIME_ROOT_DIRS, PROFILE_HISTORY_STORES, PROVIDER_PLUGIN_SNAPSHOT_PARTS,
-    SECRET_CACHE_FILES, external_lands_on_proxy_token, is_proxy_token_path, profile_root_entry)
+    SECRET_CACHE_FILES, external_lands_on_proxy_token, is_import_staging, is_proxy_token_path, profile_root_entry)
 from hermes_cli.kanban_comment_archive import whole_copy
 from hermes_cli.sizefmt import format_bytes as _format_size
 from hermes_cli.sqlite_safe_read import is_database_file, is_database_sidecar
@@ -62,7 +63,7 @@ from hermes_cli.backup_restore import (
     _restore_auth_json, _restore_snapshot_entry,
     _safe_restore_db,
     _set_config_path_value,
-    _validate_backup_zip, _is_database_member, quick_walk_leaves_out, without_listed_sidecars,
+    _validate_backup_zip, _is_database_member, quick_walk, without_listed_sidecars,
 )
 
 logger = logging.getLogger(__name__)
@@ -338,14 +339,17 @@ _STAGING_FILE_GLOBS = ("*.partial", "export-*.tgz", "export-*.tar", "export-*.zi
 # scripts/lints/backup-exclude-classes-lint.py reports regrowth.
 
 
+def _live_db_of_rollback_copy(rel_path: Path) -> Optional[Path]:
+    """The live DB a class-1 rollback copy was made from, by its name alone; None for any other name."""
+    m = _DB_ROLLBACK_RE.match(rel_path.name)
+    return rel_path.with_name(m.group("db") or m.group("sq")) if m else None
+
+
 def _is_db_rollback_copy(hermes_root: Path, rel_path: Path) -> bool:
     """True when *rel_path* is a class-1 rollback copy whose live sibling DB exists in the same dir."""
-    m = _DB_ROLLBACK_RE.match(rel_path.name)
-    if not m:
-        return False
-    live = m.group("db") or m.group("sq")
+    live = _live_db_of_rollback_copy(rel_path)
     try:
-        return (hermes_root / rel_path.parent / live).is_file()
+        return live is not None and (hermes_root / live).is_file()
     except OSError:
         return False
 
@@ -658,7 +662,7 @@ def _is_link_path(path: Path) -> bool:
 def _should_exclude(rel_path: Path) -> bool:
     """Return True if *rel_path* (relative to hermes root) should be skipped."""
     parts = rel_path.parts
-    if _in_excluded_root_dir(rel_path):
+    if _in_excluded_root_dir(rel_path) or is_import_staging(rel_path.name):  # a file: a killed import's copy
         return True
     # Prefix-excluded dirs are matched on ANCESTOR components only: a regular file whose own
     # name starts with ``chrome-`` is preserved.
@@ -1809,7 +1813,7 @@ def _zip_cron_pairs(zf: zipfile.ZipFile, hermes_root: Path, homes: list[tuple[st
                 names = store_pair.capture(hermes_root.joinpath(*home), staged, identity=read_from)
                 if paused_names is not None and names:
                     from hermes_cli.backup_keep_host.policy import pause_staged_pair
-                    names = pause_staged_pair(Path(tmp), paused_names)
+                    names = pause_staged_pair(Path(tmp), paused_names, hermes_root.joinpath(*home))
             except (OSError, ValueError, RuntimeError) as exc:
                 on_error(rel_cron / store_pair.JOBS_NAME, exc)  # neither half archived
                 continue
@@ -1943,11 +1947,17 @@ def create_quick_snapshot(
     hermes_home: Optional[Path] = None,
     keep: Optional[int] = None,
     max_file_size: Optional[int] = None,
+    failed_dbs: Optional[list[str]] = None,
+    leave_out: Iterable[str] = (),
 ) -> Optional[str]:
-    """Create one atomic quick snapshot while holding the shared backup slot."""
+    """Create one atomic quick snapshot while holding the shared backup slot. *failed_dbs* takes the name of each
+    database it holds no good copy of, also when it kept nothing. *leave_out*: entries of ``_QUICK_STATE_FILES`` not
+    to open or copy; ``ValueError``, before any work, for any other name."""
+    skipped = names_to_leave_out(leave_out, _QUICK_STATE_FILES)
     home = hermes_home or get_hermes_home()
     with _backup_operation_lock(home):
-        return _create_quick_snapshot_locked(label=label, hermes_home=home, keep=keep, max_file_size=max_file_size)
+        return _create_quick_snapshot_locked(label=label, hermes_home=home, keep=keep, max_file_size=max_file_size,
+                                             failed_dbs=[] if failed_dbs is None else failed_dbs, skipped=skipped)
 
 
 def _snapshot_named(src: Path, dst: Path, rel: str, failed_dbs: list[str], left_out: list[str]) -> bool:
@@ -1975,6 +1985,8 @@ def _create_quick_snapshot_locked(
     hermes_home: Optional[Path] = None,
     keep: Optional[int] = None,
     max_file_size: Optional[int] = None,
+    *, failed_dbs: list[str],  # filled: present *.db that could not be snapshotted
+    skipped: list[str],  # left out because the caller asked
 ) -> Optional[str]:
     """Create a quick state snapshot of critical files.
 
@@ -2038,7 +2050,6 @@ def _create_quick_snapshot_locked(
     logger.info("quick snapshot phase=copy status=started id=%s", snap_id)
 
     manifest: dict[str, int] = {}  # rel_path -> file size
-    failed_dbs: list[str] = []  # present *.db that could not be snapshotted
     left_out: list[str] = []  # unreadable old copies beside a database: named, and no fault of the snapshot
     # #68805: track protected DB files skipped for size — they are snapshot
     # incompleteness just like a failed copy, so pruning must be suppressed
@@ -2046,7 +2057,10 @@ def _create_quick_snapshot_locked(
     # recoverable database.
     oversized_skipped: list[str] = []
 
-    for rel in quick_snapshot_entries(_QUICK_STATE_FILES, home, manifest):  # then what sessions/ holds beside it
+    if skipped:
+        print(f"  Snapshot: left out on request: {', '.join(skipped)}")
+    wanted = [rel for rel in _QUICK_STATE_FILES if rel not in skipped]
+    for rel in quick_snapshot_entries(wanted, home, manifest, failed_dbs):  # then what sessions/ holds
         if rel == _CRON_RUNTIME_REL:
             continue  # captured with jobs.json, below
         if rel == _CRON_JOBS_REL:
@@ -2074,18 +2088,11 @@ def _create_quick_snapshot_locked(
         src = home / rel
         if not src.exists():
             continue
-
         if src.is_dir():
             # Walk the directory and record each file individually in the
             # manifest so restore can treat them uniformly.  Empty dirs are
             # skipped (nothing to snapshot).
-            for sub in src.rglob("*"):
-                if not sub.is_file():
-                    continue
-                sub_rel = sub.relative_to(home).as_posix()
-                # Only the board databases + their metadata are needed to restore a board.
-                if quick_walk_leaves_out(sub, sub_rel):
-                    continue
+            for sub, sub_rel in quick_walk(src, home, _live_db_of_rollback_copy, manifest, failed_dbs):
                 if _too_large(sub, sub_rel):
                     if sub.suffix == ".db":
                         oversized_skipped.append(sub_rel)
@@ -2129,17 +2136,9 @@ def _create_quick_snapshot_locked(
         # Critical: update path used to log-and-continue with exit 0, so a
         # missing state.db backup looked like a successful pre-update snapshot
         # (#68474). Surface this on stdout where operators actually look.
-        print(
-            "  ⚠ CRITICAL: could not snapshot DB file(s): "
-            + ", ".join(failed_dbs)
-        )
-        print(
-            f"  ⚠ If sessions disappear after the update, check {root}. {_snapshot_recovery_hint()}"
-        )
-        logger.error(
-            "Quick snapshot failed to capture DB file(s): %s",
-            ", ".join(failed_dbs),
-        )
+        print("  ⚠ CRITICAL: could not snapshot DB file(s): " + ", ".join(failed_dbs))
+        print(f"  ⚠ If sessions disappear after the update, check {root}. {_snapshot_recovery_hint()}")
+        logger.error("Quick snapshot failed to capture DB file(s): %s", ", ".join(failed_dbs))
 
     if not manifest:
         shutil.rmtree(staging_dir, ignore_errors=True)
@@ -2162,7 +2161,7 @@ def _create_quick_snapshot_locked(
         "files": manifest, "session_files": [],  # state.db names none: what it named was folded into its copy
         "databases": [rel for rel in manifest if is_database_file(staging_dir / rel)],  # a damaged header says it no more
         "failed_dbs": failed_dbs, "unrestorable": named_snapshot_faults(staging_dir, manifest),
-        "oversized_skipped": oversized_skipped, "left_out": left_out,
+        "oversized_skipped": oversized_skipped, "left_out": left_out, **manifest_record(skipped),
     }
     with open(staging_dir / "manifest.json", "w", encoding="utf-8") as f:
         json.dump(meta, f, indent=2)
@@ -2349,6 +2348,7 @@ def _restore_quick_snapshot_exclusive(snapshot_id: str, home: Path) -> bool:
                 incomplete = True  # whatever the file is: a restore that left one out is not a restore of the snapshot
                 print(f"  ⚠ Snapshot restore: {rel} was NOT restored (see logs)")
         sessions_failed = state.set_aside() if state_restored else state.files_without_state(files)
+    say_left_alone(meta)
 
     logger.info("Restored %d files from snapshot %s", restored, snapshot_id)
     return restored > 0 and not incomplete and not sessions_failed
@@ -2771,21 +2771,28 @@ def cmd_backup(args) -> None:
     """``hermes backup``: a full backup, or ``--quick`` a state snapshot."""
     if getattr(args, "quick", False):
         run_quick_backup(args)
+    elif getattr(args, "leave_out", None):
+        print("hermes backup: --leave-out needs --quick; nothing was backed up", file=sys.stderr)
+        raise SystemExit(2)
     elif not run_backup(args):
         raise SystemExit(1)  # archive written but incomplete: never shell-success for a timer
 
 
 def run_quick_backup(args) -> None:
-    """CLI entry point for hermes backup --quick."""
-    label = getattr(args, "label", None)
-    snap_id = create_quick_snapshot(label=label)
+    """CLI entry point for hermes backup --quick. Exits 1 when a database was left out; the rest is kept."""
+    failed_dbs: list[str] = []
+    snap_id = create_quick_snapshot(label=getattr(args, "label", None), failed_dbs=failed_dbs,
+                                    leave_out=getattr(args, "leave_out", None) or ())
     if snap_id:
         print(f"State snapshot created: {snap_id}")
         snaps = list_quick_snapshots()
         print(f"  {len(snaps)} snapshot(s) stored in {display_hermes_home()}/state-snapshots/")
         print(f"  Restore with: /backup snapshot restore {snap_id}")
-    else:
+    elif not failed_dbs:
         print("No state files found to snapshot.")
+    if failed_dbs:
+        print(f"Quick backup incomplete, no good copy of database(s): {', '.join(failed_dbs)}", file=sys.stderr)
+        raise SystemExit(1)
 
 
 # ---------------------------------------------------------------------------

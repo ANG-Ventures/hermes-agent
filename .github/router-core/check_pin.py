@@ -11,15 +11,16 @@ import sys
 from pathlib import Path
 
 here = Path(__file__).resolve().parent
-pin = json.loads((here / "PIN.json").read_text(encoding="utf-8"))
+# A missing file is a FAIL line, not a traceback: scripts/prepush-lints.py lets a push go on when a guard crashes.
+pin = json.loads((here / "PIN.json").read_text(encoding="utf-8")) if (here / "PIN.json").is_file() else {"files": {}}
 bad = 0
 for name, row in sorted(pin["files"].items()):
-    got = hashlib.sha256((here / name).read_bytes()).hexdigest()
+    got = hashlib.sha256((here / name).read_bytes()).hexdigest() if (here / name).is_file() else "missing"
     ok = got == row["sha256"]
     bad += not ok
     print(f"{'ok  ' if ok else 'FAIL'} {name} == {pin['source_repo']}@{row['source_sha'][:12]}:{row['source_path']}"
           + ("" if ok else f" (sha256 {got[:16]} != pinned {row['sha256'][:16]})"))
 if not pin["files"]:
-    print("FAIL PIN.json lists no files")
+    print("FAIL PIN.json is missing or lists no files")
     bad = 1
 sys.exit(1 if bad else 0)

@@ -5,17 +5,30 @@ test counts its calls.
 """
 
 import asyncio
+import json
+from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
 from approval import gate
 from approval.gateway_wait import _ApprovalEntry
-from gateway.config import Platform
+from fabric.connector.core import ConnectorServer
+from fabric.connector.discord.inbound import DiscordInbound
+from fabric.connector.discord.outbound import DiscordOutbound
+from gateway.config import Platform, PlatformConfig
 from gateway.platforms.event import MessageEvent
+from gateway.relay.ws_transport import _event_from_wire
 from gateway.session import SessionSource
 from gateway.session_identity import RoutingIdentity
+from tests.fabric import test_connector_inbound as inbound_tests
+from tests.fabric.test_connector_inbound import DMChannel, message
 from tests.tools.test_gateway_restart_tool import _Chat
+
+adapter = inbound_tests.adapter
+discord_types = inbound_tests.discord_types
 
 
 def _typed(text, message_id, user="77", topic=None, bot=None):
@@ -162,19 +175,124 @@ async def test_an_approve_whose_use_cannot_be_recorded_restarts_nothing(tmp_path
 
 
 @pytest.mark.asyncio
-async def test_an_unreadable_record_of_uses_refuses_a_restart_but_not_a_command(tmp_path, monkeypatch):
+@pytest.mark.parametrize("damaged", [
+    '{"telegram', "[]", "null", '"x"', '{"k": 1}', '{"k": {}}', '{"k": {"at": "soon"}}', '{"k": {"at": true}}',
+    pytest.param('{"k": {"at": 1' + "0" * 309 + "}}", id="at is over the largest float"),
+    '{"k": {"at": -1e309}}', '{"k": {"at": 1e309}}', '{"k": {"at": NaN}}'])
+async def test_an_unreadable_record_of_uses_refuses_a_restart_but_not_a_command(tmp_path, monkeypatch, caplog, damaged):
     restarts = []
     gateway = _Gateway(tmp_path, monkeypatch, 1, restarts)
     used = tmp_path / "gateway" / "used_approvals.json"
     used.parent.mkdir(exist_ok=True)
-    used.write_text('{"telegram')
+    used.write_text(damaged)
     _, [reply] = await gateway.turn(_typed("/approve", "900"))
     assert restarts == [] and "could not be recorded" in reply
+    assert [str(used) in r.getMessage() for r in caplog.records if r.name == "gateway.typed_restart_approval"] == [True]
 
     command = _ApprovalEntry({"command": "rm -rf build"})
     gate._gateway_queues[gateway.chat.key] = [command]
     await gateway.runner._handle_approve_command(_typed("/approve", "901"))
-    assert command.result == "once"
+    assert command.result == "once" and used.read_text() == damaged
+
+
+async def _slash_through_the_holder(adapter, expired):
+    """``/approve`` as Discord's slash command in the DM, as the holder's connector writes it on the link."""
+    held, frames = adapter(), []
+    out = DiscordOutbound(held, ConnectorServer(lambda _gateway: []))
+
+    async def sink(inbound):
+        frames.append(json.dumps(inbound.wire))
+        if not expired:
+            await out.handle(None, {"action": {"op": "send", "chat_id": "123", "content": "ok", "reply_to": "5555"}})
+    DiscordInbound(held, str, out.answering(sink))
+    interaction = SimpleNamespace(
+        id=5555, channel=DMChannel(123), channel_id=123, guild_id=None, guild=None, response=AsyncMock(),
+        user=SimpleNamespace(id=77, name="ace", display_name="Ace", bot=False), edit_original_response=AsyncMock())
+    if expired:
+        interaction.response.defer.side_effect = type("NotFound", (Exception,), {"code": 10062, "status": 404})()
+    await held._run_simple_slash(interaction, "/approve")
+    [frame] = frames
+    return frame
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("expired", [False, True])
+async def test_a_slash_approve_the_holder_gives_again_after_the_restart_restarts_nothing(
+        tmp_path, monkeypatch, adapter, expired):
+    """The holder keeps a command until the gateway acknowledged it, so one that restarted first gets it again."""
+    frame, restarts = await _slash_through_the_holder(adapter, expired), []
+    replies = []
+    for boot in (1, 2):
+        gateway = _Gateway(tmp_path, monkeypatch, boot, restarts, platform=Platform.DISCORD)
+        replies += (await gateway.turn(_event_from_wire(json.loads(frame))))[1]
+    assert restarts == [1] and "already used" in replies[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read_again", ["_dispatch_incoming_message", "_dispatch_recovered_message"])
+async def test_the_discord_adapters_history_sweeps_never_dispatch_a_slash_command(adapter, read_again):
+    """Why a slash command on the gateway's own connection needs no record: nothing here gives it a second time. That
+    Discord's session does not either is ``tests/e2e/core/platforms/test_discord_slash_not_replayed.py``."""
+    made = adapter()
+    made.handle_message = AsyncMock()
+    for id, kind, dispatched in ((5001, "chat_input_command", 0), (5002, "default", 1)):
+        await getattr(made, read_again)(message(DMChannel(123), id=id, user=77, text="/approve", kind=kind))
+        assert made.handle_message.await_count == dispatched
+
+
+def _slack_command(text="/approve", trigger="13345224609.738474920.8088930838d88f008e0"):
+    from plugins.platforms.slack.adapter import SlackAdapter
+
+    made = SlackAdapter(PlatformConfig(enabled=True, token="xoxb-synthetic"))
+    command, _, args = text.partition(" ")
+    return made, made._handle_slash_command({
+        "command": command, "text": args, "user_id": "77", "channel_id": "123", "trigger_id": trigger})
+
+
+def _signal_message(text="/approve", at=1700000000000):
+    from plugins.platforms.signal.adapter import SignalAdapter
+
+    made = SignalAdapter(PlatformConfig(enabled=True, extra={"account": "+15550000000"}))
+    return made, made._handle_envelope({"envelope": {
+        "sourceNumber": "123", "timestamp": at, "dataMessage": {"timestamp": at, "message": text}}})
+
+
+def _simplex_message(text="/approve", shared="ZVRUSUlFblhnQzBaZHFqMA==", row=8):
+    from plugins.platforms.simplex.adapter import SimplexAdapter
+
+    made = SimplexAdapter(PlatformConfig(enabled=True))
+    made._enqueue_text_event = lambda event: made._background_tasks.add(asyncio.ensure_future(made.handle_message(event)))
+    return made, made._handle_event({"resp": {"type": "newChatItems", "chatItems": [{
+        "chatInfo": {"type": "direct", "contact": {"contactId": 123, "localDisplayName": "ace"}},
+        "chatItem": {"chatDir": {"type": "directRcv"}, "meta": {"itemId": row, "itemSharedMsgId": shared},
+                     "content": {"type": "rcvMsgContent", "msgContent": {"type": "text", "text": text}}}}]}})
+
+
+async def _given(made, delivery):
+    """The event the real adapter *made* hands the gateway for one *delivery* from its platform."""
+    made.handle_message = AsyncMock()
+    await delivery
+    await asyncio.gather(*made._background_tasks)
+    [call] = made.handle_message.await_args_list
+    assert call.args[0].message_id is None  # nothing replies to it, reacts to it or stores it as a message id
+    return call.args[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("platform,deliver,another,chat", [
+    ("slack", _slack_command, {"trigger": "13345224610.738474920.1"}, {"chat_type": "group"}),
+    ("signal", _signal_message, {"at": 1700000000001}, {"user": "123", "admins": ("123",)}),
+    ("simplex", _simplex_message, {"shared": "S1MwU053NmpWZWVLZHdqMA=="}, {"user": "123", "admins": ("123",)}),
+    ("simplex", partial(_simplex_message, shared=None), {"row": 9}, {"user": "123", "admins": ("123",)}),
+], ids=["slack slash", "signal", "simplex", "simplex without a shared id"])
+async def test_an_approve_without_a_message_id_given_again_after_the_restart_restarts_nothing(
+        tmp_path, monkeypatch, platform, deliver, another, chat):
+    restarts, replies = [], []
+    for boot, same in ((1, {}), (2, {}), (3, another)):
+        event = await _given(*deliver(**same))
+        gateway = _Gateway(tmp_path, monkeypatch, boot, restarts, platform=Platform(platform), **chat)
+        replies += (await gateway.turn(event))[1]
+    assert restarts == [1, 3] and "already used" in replies[1]
 
 
 @pytest.mark.asyncio

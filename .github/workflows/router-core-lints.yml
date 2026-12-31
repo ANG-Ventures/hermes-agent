@@ -24,7 +24,9 @@ jobs:
     name: router-core-lints
     # The mirror is private: hosted ubuntu-latest never starts there (billing), so run where ci.yaml's plumbing runs.
     runs-on: ${{ vars.CI_PLUMBING_RUNNER && fromJSON(vars.CI_PLUMBING_RUNNER) || 'ubuntu-latest' }}
-    timeout-minutes: 10
+    # 5 to 9.3 min on six hosted main runs of 2026-12-30. At 10 it was cut off twice that day,
+    # and one timed-out job makes the whole finished main run end `cancelled` (t_3d6730bd).
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -43,22 +45,20 @@ jobs:
       - name: admission-decider ratchet (no new host-load decider outside the ONE admission library; baseline only goes DOWN, t_22955b73)
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          PYTHON: uv run --no-project --python 3.11 python
+        run: |
+          set --
+          if [ -n "$BASE_SHA" ]; then
+            git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null || git fetch -q --no-tags --depth=1 origin "$BASE_SHA"
+            set -- --base-ref "$BASE_SHA"
+          fi
+          uv run --no-project --python 3.11 python .github/router-core/admission-decider-lint.py "$@"
+      - name: acceptance on this tree (one planted host-load comparison in a script is red)
         run: |
           set -euo pipefail
-          read -ra PY <<< "${PYTHON:-python3}"
-          lint=.github/router-core/admission-decider-lint.py
-          if [ -n "${BASE_SHA:-}" ]; then
-            git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null || git fetch -q --no-tags --depth=1 origin "$BASE_SHA"
-            "${PY[@]}" "$lint" --base-ref "$BASE_SHA"
-          else
-            "${PY[@]}" "$lint"
-          fi
-          # acceptance on this tree: one planted `if load1 > 0.9 * ncpu:` in a script is red
           t=$(mktemp -d); out=$(mktemp); trap 'rm -rf -- "$t" "$out"' EXIT
           git checkout-index -a -f --prefix="$t/"
           mkdir -p "$t/scripts"; printf 'if load1 > 0.9 * ncpu:\n    pass\n' > "$t/scripts/planted_decider.py"
-          rc=0; "${PY[@]}" "$lint" --root "$t" > "$out" 2>&1 || rc=$?
+          rc=0; uv run --no-project --python 3.11 python .github/router-core/admission-decider-lint.py --root "$t" > "$out" 2>&1 || rc=$?
           cat "$out"
           [ "$rc" = 1 ] && grep -q 'scripts/planted_decider.py: 1 new' "$out" || { echo "planted decider NOT red (rc $rc)"; exit 1; }
           echo "planted decider red (rc 1): ok"

@@ -30,11 +30,11 @@ from typing import Any, Callable, Iterable, NamedTuple, Optional
 
 from agent.i18n import t
 from gateway import kanban_needs_input_hold as _hold
-from gateway.inbound_record import share_as_stored
+from gateway.inbound_record import off_loop, share_as_stored
 from gateway.kanban_artifact_delivery import deliver_artifacts
 from gateway.kanban_watchers_common import (
     _acquire_singleton_lock,
-    _kanban_dispatch_allowed,
+    _board_arrived, _home_unfed, _kanban_dispatch_allowed, _tick_step_failed,
     _release_singleton_lock,
     _resolve_auto_decompose_settings,
     _to_thread_process_service,
@@ -492,7 +492,7 @@ def _dispatch_starvation_reasons(res) -> str:
             else:
                 reasons.setdefault(route["task_id"], "no_gate_reported")
     reasons.update(getattr(res, "claim_refusals", {}))
-    board_gate = (getattr(res, "spawn_capped", None) or getattr(res, "spawn_paused", None)
+    board_gate = (_home_unfed() or getattr(res, "spawn_capped", None) or getattr(res, "spawn_paused", None)
                   or ("budget_paused" if getattr(res, "budget_paused", False) else None)
                   or ("dispatch_lock_busy" if getattr(res, "skipped_locked", False) else None)
                   or ("memory_critical" if getattr(res, "memory_pressure", None) == "critical" else None))
@@ -956,8 +956,8 @@ class _GuardStuckNotifier:
         reason = str(item.get("reason") or "active_pr")
         # An active_pr hold is ONE episode per (card, PR): a requeue/respawn
         # that restarts the streak on the same open PR is not a new episode
-        # (r19, t_f1af5dcd). Other guards keep the streak-start episode.
-        episode = (f"pr={item['pr']}" if reason == "active_pr" and item.get("pr")
+        # (r19, t_f1af5dcd), nor is another spelling of it. Other guards keep the streak-start episode.
+        episode = (f"pr={str(item['pr']).lower()}" if reason == "active_pr" and item.get("pr")
                    else str(item.get("guarded_since") or ""))
         return "|".join((str(board), str(item["task_id"]), reason, episode))
 
@@ -995,9 +995,9 @@ class _GuardStuckNotifier:
             return {}
         try:
             import json
-
+            from hermes_cli.kanban_held_pr_wake import fold_pages
             data = json.loads(self._state_path.read_text(encoding="utf-8-sig"))
-            return {str(k): float(v) for k, v in data.items()} if isinstance(data, dict) else {}
+            return fold_pages(data) if isinstance(data, dict) else {}
         except (OSError, ValueError, TypeError, AttributeError):
             return {}
 
@@ -1905,14 +1905,14 @@ class GatewayKanbanWatchersMixin:
 
         if "_wake_key" in sub:
             from dataclasses import replace
-
+            from gateway.routing_identity import StoredRouteGone
             key = sub["_wake_key"]
             entry = self.session_store.lookup_by_session_key(key)
             if not entry or not entry.origin or entry.origin.platform != plat:
-                raise RuntimeError("stored wake route unavailable")
+                raise StoredRouteGone("stored wake route unavailable")
             source = replace(entry.origin)
             if self.session_store._generate_session_key(source) != key:
-                raise RuntimeError("stored wake route changed")
+                raise StoredRouteGone("stored wake route changed")
             return source, _WakeRoutingIdentity(source.user_id or "", source.user_id_alt or "", source.scope_id or "")
 
         if not profile:
@@ -2039,8 +2039,8 @@ class GatewayKanbanWatchersMixin:
                 "downgraded": downgrade,
             }
         try:
-            source, identity = self._build_wake_source(
-                plat, adapter, sub, profile=profile or None,
+            source, identity = await off_loop(
+                self, self._build_wake_source, plat, adapter, sub, profile=profile or None,
             )
             from gateway.job_wake_read import job_result_meta
             from gateway.kanban_wake_freshness import obligation_wake
@@ -3311,8 +3311,8 @@ class GatewayKanbanWatchersMixin:
                                         _ns.note_red_seen(_seen, (d.get("red_keys") or {}).get(_rid) or (), time.time())
                                 return
 
-                            _source, _wake_identity = self._build_wake_source(
-                                plat, adapter, sub,
+                            _source, _wake_identity = await off_loop(
+                                self, self._build_wake_source, plat, adapter, sub,
                                 profile=sub_profile or None,
                                 creator_session_key=_session_key,
                             )
@@ -3442,7 +3442,7 @@ class GatewayKanbanWatchersMixin:
 
                 await _owner_wake.tick(self)
             except Exception as exc:
-                logger.warning("kanban owner-wake tick failed: %s", exc)
+                _tick_step_failed(logger, "kanban owner-wake tick failed: %s", exc)
             # t_b7b31563: fire deferred human-owner wakes once the gate clears
             # or their ceiling passes.
             try:
@@ -4150,7 +4150,7 @@ class GatewayKanbanWatchersMixin:
             # through the end of the board loop, on this thread's CPU clock.
             _t_cpu0, _t_wall0 = time.thread_time(), time.perf_counter()
             from hermes_cli import kanban_tick_steps as _kts
-            with _kbc_tick.count_statements() as _queries, _kts.scope() as _steps:
+            with _kbc_tick.count_statements() as _queries, _kts.tick_scope() as _steps:
                 out = _tick_body(boards)
             _series_tick["steps"] = _steps
             _write_gate_series(boards, out, time.thread_time() - _t_cpu0,
@@ -4644,6 +4644,6 @@ class GatewayKanbanWatchersMixin:
             # Sleep in 1s slices so shutdown is snappy — otherwise a stop()
             # waits up to `interval` seconds for the current sleep to finish.
             slept = 0.0
-            while slept < interval and self._running:
+            while slept < interval and self._running and not _board_arrived():
                 await asyncio.sleep(min(1.0, interval - slept))
                 slept += 1.0

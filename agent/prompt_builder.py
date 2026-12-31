@@ -17,7 +17,7 @@ import tempfile
 import threading
 from collections import OrderedDict
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, NamedTuple, Optional
 
 from hermes_constants import (
     get_hermes_home, get_scratch_dir, get_skills_dir, is_wsl, reset_hermes_home_override, set_hermes_home_override,
@@ -30,15 +30,19 @@ from agent.model_metadata import CHARS_PER_TOKEN
 from agent.runtime_cwd import resolve_agent_cwd
 from hermes_cli import kanban_review_schema as _review_schema
 from agent.delegation_context import KANBAN_DECOMPOSES_ENV
+from agent.skill_parse_cache import (
+    _CTIME_IS_CHANGE_TIME, _SKILL_PARSE_DISK_TARGET, _flush_skill_parse_disk, _parse_skill_frontmatter_cached,
+    known_skill_parse,
+)
 from agent.skills_prompt_wording import SkillsPromptWording, skills_load_guidance, skills_prompt_wording
 from agent.skill_utils import (
     can_read_skills,
     EXCLUDED_SKILL_DIRS, SKILL_PROMPT_DESC_LIMIT, SKILL_SUPPORT_DIRS,
-    TIER_LOCAL, clip_skill_description, extract_skill_conditions, extract_skill_description,
+    TIER_LOCAL, TIER_PROJECT, clip_skill_description, extract_skill_conditions, extract_skill_description,
     get_disabled_skill_names, get_skill_desc_limit, get_skill_search_roots,
-    iter_skill_index_files, parse_frontmatter, skill_matches_apps, skill_matches_environment,
-    skill_matches_platform, skill_matches_platform_list, _CONDITION_KEYS, _hermes_metadata, _SKILL_PROMPT_DESC_LIMIT_MAX,
-    _skills_cfg_get, requires_apps_list,
+    is_disabled_entry, iter_project_skill_files, iter_skill_index_files, parse_frontmatter, requires_apps_list,
+    resolve_skill_catalog, skill_matches_apps, skill_matches_environment, skill_matches_platform,
+    _SKILL_PROMPT_DESC_LIMIT_MAX, _is_dir_redirect, _skills_cfg_get, _hermes_metadata,
 )
 from approval.threat_patterns import scan_for_threats as _scan_for_threats
 from session_rules.turns import STEER_MARKER_CLOSE, STEER_MARKER_OPEN
@@ -1201,22 +1205,29 @@ _BOOT_HEADER_LIMIT = 512
 _BOOT_FILE_LIMIT = 64 * 1024
 # v2 added org provenance fields (org_id/org_author); v4 adds ``rel`` (SKILL.md path relative to its root) for
 # duplicate-name resolution; v5 stores descriptions clipped at a word boundary. Older snapshots are rebuilt.
-# v6 adds redirect_to (folded stubs). ``desc_limit`` records the skills.index_desc_limit the rows were clipped at (absent = the 60 default).
-_SKILLS_SNAPSHOT_VERSION = 6
+# v6 adds redirect_to (folded stubs); v7 adds environments. ``desc_limit`` records the skills.index_desc_limit the rows were clipped at (absent = the 60 default).
+_SKILLS_SNAPSHOT_VERSION = 7
 
 
 def _skills_prompt_snapshot_path() -> Path:
     return get_hermes_home() / ".skills_prompt_snapshot.json"
 
 
-def clear_skills_system_prompt_cache(*, clear_snapshot: bool = False) -> None:
-    """Drop the in-process skills prompt cache (and optionally the disk snapshot)."""
+def clear_skills_system_prompt_cache(*, clear_snapshot: bool = False, written: Optional[Path] = None) -> None:
+    """Drop the in-process skills prompt cache (and optionally the disk snapshot). *written*: the one skill folder
+    that changed. Every cache here is checked against file signatures, so then they stay: dropping them made the
+    next new session hash ~2,100 files on its turn, after each skill_manage call of any session (t_23b7c3c2)."""
+    if written is not None and _CTIME_IS_CHANGE_TIME:
+        skills_refresh.expire(written, index=not _index_row_unchanged(written))
+        return
     with _SKILLS_PROMPT_CACHE_LOCK:
         _SKILLS_PROMPT_CACHE.clear()
+        _CATALOGS.clear()
         _BOOT_HEADERS.clear()
     with _MANIFEST_DIGESTS_LOCK:
         _MANIFEST_DIGESTS.clear()
-    # _SKILL_PARSE_CACHE is kept on purpose: it is per-file stat-validated, and dropping it here would make the
+        _INDEX_FILES.clear()
+    # agent.skill_parse_cache is kept on purpose: it is per-file stat-validated, and dropping it here would make the
     # rebuild after every skill_manage write re-parse ~1,200 unchanged files.
     try:
         if clear_snapshot:
@@ -1233,10 +1244,6 @@ def clear_skills_system_prompt_cache(*, clear_snapshot: bool = False) -> None:
 _MANIFEST_DIGESTS: OrderedDict[str, dict[str, tuple[tuple, str]]] = OrderedDict()
 _MANIFEST_DIGESTS_MAX = _SKILLS_PROMPT_CACHE_MAX
 _MANIFEST_DIGESTS_LOCK = threading.Lock()
-# Reuse needs a signature that changes on EVERY write. POSIX ctime does (userland cannot set it); on
-# Windows st_ctime is the creation time and st_ino may be 0, so an equal-length in-place rewrite that
-# restores the mtime keeps the whole signature: there every file is hashed on every scan, as before.
-_CTIME_IS_CHANGE_TIME = os.name != "nt"
 
 
 def _manifest_file_version(path: str, st: os.stat_result, known: dict, seen: dict) -> list:
@@ -1257,25 +1264,51 @@ def _manifest_file_version(path: str, st: os.stat_result, known: dict, seen: dic
     return version
 
 
-@skills_refresh.once_per_pass
-def _build_skills_manifest(skills_dir: Path) -> skills_refresh.SkillsManifest:
-    """File-signature manifest of every SKILL.md and DESCRIPTION.md (and, beside it, the loose Markdown)."""
-    manifest = skills_refresh.SkillsManifest()
-    skills_dir_str = str(skills_dir)
-    prefix_len = len(os.path.join(skills_dir_str, ""))
-    with _MANIFEST_DIGESTS_LOCK:
-        known: dict = _MANIFEST_DIGESTS.get(skills_dir_str, {})
-    seen: dict = {}
-    for root, dirs, files in skill_folders.walk(skills_dir_str):
+def _add_to_manifest(manifest: skills_refresh.SkillsManifest, folders, skills_dir: str, known: dict, seen: dict) -> None:
+    """Record what *folders* (an ``os.walk`` at or below *skills_dir*) hold."""
+    prefix_len = len(os.path.join(skills_dir, ""))
+    for root, dirs, files in folders:
         has_skill_md = "SKILL.md" in files
         dirs[:] = [d for d in dirs if d not in EXCLUDED_SKILL_DIRS and not (has_skill_md and d in SKILL_SUPPORT_DIRS)]
-        if not has_skill_md or root == skills_dir_str:
+        if not has_skill_md or root == skills_dir:
             manifest.markdown += [os.path.join(root, n) for n in (*files, *dirs) if n.lower().endswith(".md")]
         for path in (os.path.join(root, name) for name in ("SKILL.md", "DESCRIPTION.md") if name in files):
             try:
                 manifest[path[prefix_len:]] = _manifest_file_version(path, os.stat(path), known, seen)
             except OSError:
                 pass
+
+
+def _manifest_after_write(
+    before: skills_refresh.SkillsManifest, skills_dir: Path, folder: Path,
+) -> skills_refresh.SkillsManifest:
+    """*before* with one skill folder below *skills_dir* read again: a write costs a new session that skill, not
+    the whole tree."""
+    root, inside = str(skills_dir), folder.relative_to(skills_dir).as_posix() + "/"
+    manifest = skills_refresh.SkillsManifest()
+    manifest.update((rel, version) for rel, version in before.items() if not rel.replace(os.sep, "/").startswith(inside))
+    manifest.markdown = [path for path in before.markdown if folder != Path(path) and folder not in Path(path).parents]
+    above = [folder, *folder.parents][:len(folder.relative_to(skills_dir).parts)]
+    hidden = any(at.name in EXCLUDED_SKILL_DIRS or (
+        at.name in SKILL_SUPPORT_DIRS and str(at.parent.relative_to(skills_dir) / "SKILL.md") in before) for at in above)
+    links: list[str] = []
+    if not hidden:
+        _add_to_manifest(manifest, skill_folders.read_walk(str(folder), links), root, {}, {})
+    manifest.places = [place for place in before.places if folder not in (at := Path(place[0]), *at.parents)]
+    manifest.places += [(link, os.path.realpath(link)) for link in links]
+    return manifest
+
+
+def _walk_skills_manifest(skills_dir: Path) -> skills_refresh.SkillsManifest:
+    """File-signature manifest of every SKILL.md and DESCRIPTION.md (and, beside it, the loose Markdown)."""
+    manifest = skills_refresh.SkillsManifest()
+    skills_dir_str = str(skills_dir)
+    with _MANIFEST_DIGESTS_LOCK:
+        known: dict = _MANIFEST_DIGESTS.get(skills_dir_str, {})
+    seen: dict = {}
+    links = [skills_dir_str]
+    _add_to_manifest(manifest, skill_folders.walk(skills_dir_str, links), skills_dir_str, known, seen)
+    manifest.places = [(link, os.path.realpath(link)) for link in links]
     with _MANIFEST_DIGESTS_LOCK:  # only files that still exist: no growth across deletes; no entry for an empty root
         if seen:
             _MANIFEST_DIGESTS[skills_dir_str] = seen
@@ -1285,6 +1318,57 @@ def _build_skills_manifest(skills_dir: Path) -> skills_refresh.SkillsManifest:
         else:
             _MANIFEST_DIGESTS.pop(skills_dir_str, None)
     return manifest
+
+
+_build_skills_manifest = skill_folders.once_per_pass(_walk_skills_manifest, _manifest_after_write)
+
+
+def _index_row_unchanged(folder: Path) -> bool:
+    """Whether the skill at *folder*, just written, still has the index row the last pass gave it: most
+    writes change a skill's body or a file beside it. False when that cannot be told."""
+    skill_md, walked = folder / "SKILL.md", skills_refresh.last_walked(_build_skills_manifest)
+    known = known_skill_parse(str(skill_md), os.fspath(get_hermes_home() / "cache" / "skill_parse_cache.json"))
+    texts: set[str] = set()
+    if known is None:
+        return False
+    inside = os.path.join(os.path.realpath(folder), "")
+    if any(target.startswith(inside) for found in walked.values() for _link, target in found.places):
+        return False  # a file or folder in this skill is linked as a skill elsewhere: that row may have changed
+    for root in (root for root in folder.parents if str(root) in walked):
+        before, rel = walked[str(root)], str(skill_md.relative_to(root))
+        after = _manifest_after_write(before, root, folder)
+        # Any other difference is a skill inside this one, written by its path.
+        if not (rel in before and rel in after) or tuple(before[rel][:-1]) != known[0] or any(
+                before.get(path) != after.get(path) for path in {*before, *after} - {rel}):
+            return False
+        texts |= {before[rel][-1], after[rel][-1]}
+    # One of identical copies under a root wins the name; once they differ, or start to match, it resolves anew.
+    if not texts or any(sum(version[-1] in texts for version in found.values()) > 1 for found in walked.values()):
+        return False
+    return _parse_skill_file(skill_md, limit=_SKILL_PROMPT_DESC_LIMIT_MAX) == known[1:]
+
+
+# root -> (its SKILL.md files by manifest, the ones the index lists: a link back up the tree is followed once)
+_INDEX_FILES: OrderedDict[str, tuple[frozenset, list[Path]]] = OrderedDict()
+
+
+def _index_files(root: Path, manifest: dict) -> list[Path]:
+    """``iter_skill_index_files(root, "SKILL.md")``, walking *root* again only when its set of skills changed in a
+    way the manifest does not explain."""
+    names = frozenset(rel for rel in manifest if os.path.basename(rel) == "SKILL.md")
+    with _MANIFEST_DIGESTS_LOCK:
+        kept = _INDEX_FILES.get(str(root))
+    if kept is not None and kept[0] == names:
+        return kept[1]
+    added = [root / rel for rel in names - kept[0]] if kept is not None else []
+    if kept is None or any(_is_dir_redirect(str(at)) for path in added for at in path.parents if root in at.parents):
+        files = list(iter_skill_index_files(root, "SKILL.md"))
+    else:
+        gone = {root / rel for rel in kept[0] - names}
+        files = sorted([*(path for path in kept[1] if path not in gone), *added], key=str)
+    with _MANIFEST_DIGESTS_LOCK:
+        publish_lru(_INDEX_FILES, str(root), (names, files), _MANIFEST_DIGESTS_MAX)
+    return files
 
 
 def _load_skills_snapshot(skills_dir: Path, manifest: Optional[dict] = None) -> Optional[dict]:
@@ -1307,193 +1391,17 @@ def _build_snapshot_entry(skill_file: Path, skills_dir: Path, frontmatter: dict,
     category = "general" if len(parts) < 2 else "/".join(parts[:-2]) if len(parts) > 2 else parts[0]
     platforms = frontmatter.get("platforms") or []
     platforms = [platforms] if isinstance(platforms, str) else platforms
+    environments = frontmatter.get("environments") or []
     entry = {
         "skill_name": skill_name, "category": category, "frontmatter_name": str(frontmatter.get("name", skill_name)),
         "rel": skill_file.relative_to(skills_dir).as_posix(),
         "description": description, "platforms": [str(p).strip() for p in platforms if str(p).strip()],
         "conditions": extract_skill_conditions(frontmatter),
+        "environments": [str(e) for e in (environments if isinstance(environments, list) else [environments])],
         "requires_apps": requires_apps_list(frontmatter),
         "redirect_to": str(_hermes_metadata(frontmatter).get("redirect_to") or ""),
     }
     return entry
-
-
-# Parsed SKILL.md frontmatter keyed by (absolute path, file_signature). The rendered-index LRU above is keyed by
-# every render input (tools, toolsets, platform, compact/promoted sets), so each new key (a delegate_task child's
-# brief, a session with a different tool set) used to re-read and YAML-parse every SKILL.md in the external dirs:
-# ~1,200 files, 0.6-2.5 s of CPU per miss (t_67b52d2f). A file's frontmatter depends only on its bytes, so a stat
-# signature (plus a content digest on Windows, see _CTIME_IS_CHANGE_TIME) is the whole cache key; host gates (platform/environment/apps) are still evaluated on every call.
-_SKILL_PARSE_CACHE_MAX = 8192
-_SKILL_PARSE_CACHE: OrderedDict[str, tuple[tuple, dict, str]] = OrderedDict()
-_SKILL_PARSE_CACHE_LOCK = threading.Lock()
-
-# The same entries persisted in <profile home>/cache/skill_parse_cache.json, so a FRESH process (a detached delegation
-# child, `python -m tools.delegate_detached`) does not re-parse ~1,200 files: 22 of 23 slow subagent prompt builds
-# on the Studio 12-17 were such children, 0.6-3.2 s CPU each (t_1f142f7a). Loaded once per process per file; every
-# entry is still checked against the file's current stat signature. Written whole by temp file + rename with no
-# lock: concurrent writers never corrupt it, the last one wins, and an entry it lacks is parsed again.
-# Under cache/ so a profile export never carries it (t_8b2b7312): it holds absolute paths of skills outside the profile.
-_SKILL_PARSE_DISK_VERSION = 1
-_SKILL_PARSE_DISK: dict[str, dict[str, tuple[tuple, dict, str]]] = {}
-_SKILL_PARSE_DISK_NEW: dict[str, dict[str, tuple[tuple, dict, str]]] = {}  # parsed here, not yet written
-_SKILL_PARSE_DISK_LOCK = threading.Lock()
-# Bound by build_skills_system_prompt to the profile's cache file; None (any other caller) means memory only.
-_SKILL_PARSE_DISK_TARGET: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
-    "skill_parse_disk_target", default=None)
-
-
-def _skill_parser_fingerprint() -> list:
-    """Stat signatures of the parsing code: a deploy that changes how frontmatter parses voids the file."""
-    import agent.skill_utils as _su
-
-    return [list(file_signature(os.stat(_su.__file__))), list(file_signature(os.stat(__file__)))]
-
-
-# Taken once at import: the code this process runs. Stat'ing at write time would stamp an old-parser process's
-# entries with a newer deploy's fingerprint, and new-code processes would accept them (Prism b04b6ae2e5ed).
-try:
-    _SKILL_PARSER_FINGERPRINT: Optional[list] = _skill_parser_fingerprint()
-except OSError:  # no source file to stat (frozen build): memory cache only
-    _SKILL_PARSER_FINGERPRINT = None
-
-
-def _skill_index_frontmatter(frontmatter: dict) -> dict:
-    """The frontmatter keys the skills index reads (_build_snapshot_entry, the platform/environment/apps gates and
-    extract_skill_conditions, the redirect_to of a folded stub); the rest is never needed after the parse, so it is
-    neither kept nor persisted."""
-    out = {k: frontmatter[k] for k in ("name", "platforms", "environments", "requires_apps") if k in frontmatter}
-    hermes = _hermes_metadata(frontmatter)
-    conditions = {k: hermes[k] for k in (*_CONDITION_KEYS, "redirect_to") if k in hermes}
-    if conditions:
-        out["metadata"] = {"hermes": conditions}
-    return out
-
-
-def _read_skill_parse_disk(path: str) -> dict[str, tuple[tuple, dict, str]]:
-    """Entries of the cache file at *path*; {} when it is missing, corrupt, another version or another parser."""
-    try:
-        with open(path, encoding="utf-8-sig") as f:
-            data = json.load(f)
-        if (_SKILL_PARSER_FINGERPRINT is None or not isinstance(data, dict)
-                or data.get("version") != _SKILL_PARSE_DISK_VERSION or data.get("parser") != _SKILL_PARSER_FINGERPRINT):
-            return {}
-        out = {}
-        for key, val in (data.get("entries") or {}).items():
-            if (isinstance(val, list) and len(val) == 3 and isinstance(val[0], list) and isinstance(val[1], dict)
-                    and isinstance(val[2], str)):
-                out[key] = (tuple(val[0]), val[1], val[2])
-        return out
-    except Exception as e:
-        logger.debug("skill parse cache file %s unusable: %s", path, e)
-        return {}
-
-
-def _skill_parse_disk_entries(path: str) -> dict[str, tuple[tuple, dict, str]]:
-    with _SKILL_PARSE_DISK_LOCK:
-        entries = _SKILL_PARSE_DISK.get(path)
-        if entries is None:
-            entries = _SKILL_PARSE_DISK[path] = _read_skill_parse_disk(path)
-            # The file's pre-t_8b2b7312 home was the profile root, where exports picked it up.
-            with contextlib.suppress(OSError):
-                os.unlink(os.path.join(os.path.dirname(os.path.dirname(path)), ".skill_parse_cache.json"))
-        return entries
-
-
-def _flush_skill_parse_disk(path: str) -> None:
-    """Merge this process's new entries into the file at *path* (best-effort, never raises)."""
-    with _SKILL_PARSE_DISK_LOCK:
-        mine = _SKILL_PARSE_DISK_NEW.pop(path, None)
-    if not mine or _SKILL_PARSER_FINGERPRINT is None:
-        return
-    try:
-        merged = _read_skill_parse_disk(path)  # what is there now, including other processes' writes
-        merged.update(mine)
-        keys = list(merged)[-_SKILL_PARSE_CACHE_MAX:]
-        payload = json.dumps({
-            "version": _SKILL_PARSE_DISK_VERSION, "parser": _SKILL_PARSER_FINGERPRINT,
-            "entries": {k: [list(merged[k][0]), merged[k][1], merged[k][2]] for k in keys},
-        })
-        # A bare os.replace swaps the directory entry itself: a symlink at *path* is replaced, never written through
-        # (atomic_json_write follows it into its target, which could be any profile file).
-        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".skill_parse_cache.", suffix=".tmp")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(payload)
-            os.replace(tmp, path)
-        except BaseException:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp)
-            raise
-    except Exception as e:
-        logger.debug("Could not write skill parse cache %s: %s", path, e)
-
-
-def _index_description(description: str) -> str:
-    """*description* at the active profile's index width. The caches hold it at the widest one, so a changed
-    ``skills.index_desc_limit`` (or another profile's) never gets text clipped for a different width."""
-    return description if len(description) <= SKILL_PROMPT_DESC_LIMIT else clip_skill_description(description)
-
-
-def _parse_skill_frontmatter_cached(
-    skill_file: Path, prepared: Optional[tuple[bytes, dict]] = None, signature: Optional[tuple] = None,
-) -> tuple[dict, str]:
-    """(index frontmatter, description) of *skill_file*, reused while its stat signature is unchanged. The
-    frontmatter holds only the keys the skills index reads (_skill_index_frontmatter). Callers must treat the
-    returned frontmatter as read-only (it is shared across builds). *prepared* is the boot warm-up's
-    ``(content digest, header)`` for the file (warm_skill_headers): it saves the YAML parse on a cache miss.
-    *signature*: the file's, when the caller's folder walk already took it; it saves the stat."""
-    sig = None
-    # Absolute but NOT normalised: abspath() would collapse "link/.." lexically while the kernel follows the
-    # symlink first, so the key could name another profile's file. The same string is stat'ed and read.
-    key = os.fspath(skill_file)
-    if not os.path.isabs(key):
-        key = os.path.join(os.getcwd(), key)
-    skill_file = Path(key)
-    try:
-        # Without a change time (Windows) an in-place rewrite can keep the whole stat signature: key on content.
-        sig = ((signature or file_signature(os.stat(key))) if _CTIME_IS_CHANGE_TIME
-               else file_cache_version(key, os.stat(key), always_digest=True))
-        with _SKILL_PARSE_CACHE_LOCK:
-            hit = _SKILL_PARSE_CACHE.get(key)
-            if hit is not None and hit[0] == sig:
-                _SKILL_PARSE_CACHE.move_to_end(key)
-                return hit[1], _index_description(hit[2])
-        disk_path = _SKILL_PARSE_DISK_TARGET.get()
-        if disk_path is not None:
-            # Served from this profile's file only, never promoted into the process-wide cache: another profile
-            # that shares the skill dir must not get an entry it did not parse or read from its own file.
-            hit = _skill_parse_disk_entries(disk_path).get(key)
-            if hit is not None and hit[0] == sig:
-                return hit[1], _index_description(hit[2])
-    except Exception as e:  # cache trouble never blocks the direct parse
-        logger.debug("skill parse cache lookup failed for %s: %s", skill_file, e)
-        sig = None
-    raw = skill_file.read_text(encoding="utf-8-sig")
-    if prepared is not None and prepared[0] == hashlib.sha256(raw.encode()).digest():
-        frontmatter = prepared[1]
-    else:
-        frontmatter, _ = parse_frontmatter(raw)
-    description = extract_skill_description(frontmatter, limit=_SKILL_PROMPT_DESC_LIMIT_MAX)
-    frontmatter = _skill_index_frontmatter(frontmatter)
-    if sig is not None:
-        try:
-            _store_skill_parse(key, (sig, frontmatter, description), _SKILL_PARSE_DISK_TARGET.get())
-        except Exception as e:
-            logger.debug("skill parse cache store failed for %s: %s", skill_file, e)
-    return frontmatter, _index_description(description)
-
-
-def _store_skill_parse(key: str, entry: tuple[tuple, dict, str], disk_path: Optional[str]) -> None:
-    with _SKILL_PARSE_CACHE_LOCK:
-        _SKILL_PARSE_CACHE[key] = entry
-        _SKILL_PARSE_CACHE.move_to_end(key)
-        while len(_SKILL_PARSE_CACHE) > _SKILL_PARSE_CACHE_MAX:
-            _SKILL_PARSE_CACHE.popitem(last=False)
-    # Persist only what JSON gives back unchanged (a YAML date or set would not): those files stay parsed per process.
-    if disk_path is not None and json.loads(json.dumps(entry[1])) == entry[1]:
-        with _SKILL_PARSE_DISK_LOCK:
-            _SKILL_PARSE_DISK_NEW.setdefault(disk_path, {})[key] = entry
 
 
 def warm_skill_headers(stopping) -> None:
@@ -1533,17 +1441,20 @@ def warm_skill_headers(stopping) -> None:
             headers[path] = (digest, header)
 
 
-def _parse_skill_file(skill_file: Path, prepared: Optional[tuple[bytes, dict]] = None, signature: Optional[tuple] = None) -> tuple[bool, dict, str]:
-    """Read a SKILL.md once -> (is_compatible, frontmatter, description); errors yield (True, {}, "")."""
+def _skill_fits_host(frontmatter: dict) -> bool:
+    """Host-platform / runtime-environment gates are offer-time only; explicit loads bypass them. Asked on every
+    build: app presence and environments change without any skill file changing."""
+    return skill_matches_platform(frontmatter) and skill_matches_environment(frontmatter) and skill_matches_apps(frontmatter)
+
+
+def _parse_skill_file(skill_file: Path, prepared: Optional[tuple[bytes, dict]] = None, signature: Optional[tuple] = None,
+                      limit: Optional[int] = None) -> tuple[dict, str]:
+    """Read a SKILL.md once -> (index frontmatter, description); errors yield ({}, "")."""
     try:
-        frontmatter, description = _parse_skill_frontmatter_cached(skill_file, prepared, signature)
-        # Host-platform / runtime-environment gates are offer-time only; explicit loads bypass them.
-        if not skill_matches_platform(frontmatter) or not skill_matches_environment(frontmatter) or not skill_matches_apps(frontmatter):
-            return False, frontmatter, description
-        return True, frontmatter, description
+        return _parse_skill_frontmatter_cached(skill_file, prepared, signature, limit)
     except Exception as e:
         logger.warning("Failed to parse skill file %s: %s", skill_file, e)
-        return True, {}, ""
+        return {}, ""
 
 
 def _skill_should_show(
@@ -1661,16 +1572,17 @@ def _entry_name(entry: dict) -> str:
 
 
 def _scan_extra_root(root: Path, skill_files, tier: int, log_fmt: str,
-                     manifest: Optional[dict] = None) -> list[tuple[dict, bool]]:
-    """``(entry tagged with tier/root, is_compatible)`` for every skill under a project/create_dir/external root.
+                     manifest: Optional[dict] = None) -> list[tuple[dict, dict]]:
+    """``(entry tagged with tier/root, its frontmatter for _skill_fits_host)`` for every skill under a project/create_dir/external root.
     *manifest*: the root's, whose file signatures save a stat per skill."""
     rows, prefix_len = [], len(os.path.join(str(root), ""))
+    limit = get_skill_desc_limit()  # once: every read of it checks config.yaml
     for skill_file in skill_files:
         try:
             version = (manifest or {}).get(str(skill_file)[prefix_len:])
-            is_compatible, frontmatter, desc = _parse_skill_file(
-                skill_file, signature=tuple(version[:-1]) if version else None)  # the last item is the digest
-            rows.append(({**_build_snapshot_entry(skill_file, root, frontmatter, desc), "tier": tier, "root": root}, is_compatible))
+            frontmatter, desc = _parse_skill_file(
+                skill_file, signature=tuple(version[:-1]) if version else None, limit=limit)  # the last item is the digest
+            rows.append(({**_build_snapshot_entry(skill_file, root, frontmatter, desc), "tier": tier, "root": root}, frontmatter))
         except Exception as e:
             logger.debug(log_fmt, skill_file, e)
     return rows
@@ -1678,7 +1590,6 @@ def _scan_extra_root(root: Path, skill_files, tier: int, log_fmt: str,
 
 def _label_visible_entries(visible_entries: list[dict], skills_by_category: dict[str, list[tuple[str, str]]]) -> None:
     """Index rows under each entry's ``load_name`` (what skill_view accepts)."""
-    from agent.skill_utils import TIER_PROJECT
     for entry in (e for e in visible_entries if e["load_name"]):
         desc = entry.get("description", "")
         if entry["tier"] == TIER_PROJECT:
@@ -1785,6 +1696,98 @@ def _oneshot_prompt_variant() -> bool:
     return is_single_query_session()
 
 
+class _Catalog(NamedTuple):
+    """What the skill files under one list of roots say, the same for every session: each skill resolved against
+    the others (``resolve_skill_catalog``), with the frontmatter that decides whether it fits this host now."""
+
+    files: frozenset
+    desc_limit: int
+    rows: list[tuple[dict, dict]]
+    app_gated: bool
+
+
+_CATALOGS: OrderedDict[tuple, _Catalog] = OrderedDict()  # (skills dir, extra roots) -> its newest catalog
+_CATALOGS_MAX = 16
+
+
+def _edited_catalog(kept: _Catalog, files: frozenset) -> Optional[_Catalog]:
+    """*kept* with the skills edited since read again, or None when more changed than their text: a skill added,
+    removed, renamed or unreadable, or one that shares a name (which copy wins can depend on the text)."""
+    edited = {version[:2] for version in files - kept.files}
+    if edited != {version[:2] for version in kept.files - files}:
+        return None
+    rows, at = list(kept.rows), {(str(entry["root"]), entry["rel"]): i for i, (entry, _) in enumerate(kept.rows)}
+    copies: dict[tuple, set[str]] = {}  # (root, digest) -> the files with that text
+    for version in kept.files | files:
+        copies.setdefault((version[0], version[-1]), set()).add(version[1])
+    if any(len(copies[version[0], version[-1]]) > 1 for version in kept.files ^ files):
+        return None
+    for root, rel in edited:
+        if os.path.basename(rel) != "SKILL.md":
+            continue
+        i = at.get((root, Path(rel).as_posix()))
+        if i is None or rows[i][0]["status"] != "unique":
+            return None
+        before = rows[i][0]
+        frontmatter, desc = _parse_skill_file(before["path"], limit=kept.desc_limit)
+        try:
+            entry = {**before, **_build_snapshot_entry(before["path"], before["root"], frontmatter, desc)}
+        except (TypeError, ValueError, AttributeError):  # no row can be made of it: the full scan leaves it out
+            return None
+        if _entry_name(entry) != before["name"]:
+            return None
+        rows[i] = entry, frontmatter
+    return _Catalog(files, kept.desc_limit, rows,
+                    any(entry.get("requires_apps") for entry, _ in rows if entry["tier"] == TIER_LOCAL))
+
+
+def _skill_catalog(skills_dir: Path, extra_roots: list[tuple[int, Path]], manifest: dict, extra_manifests: dict,
+                   files: frozenset, headers: dict) -> _Catalog:
+    """The catalog of these *files*, kept: a session with other tools or another brief only filters and renders it."""
+    scope, limit = (str(skills_dir), tuple((t, str(d)) for t, d in extra_roots)), get_skill_desc_limit()
+    with _SKILLS_PROMPT_CACHE_LOCK:
+        kept = _CATALOGS.get(scope)
+    if kept is not None and kept.files == files and kept.desc_limit == limit:
+        return kept
+    if kept is not None and kept.desc_limit == limit and (edited := _edited_catalog(kept, files)) is not None:
+        with _SKILLS_PROMPT_CACHE_LOCK:
+            publish_lru(_CATALOGS, scope, edited, _CATALOGS_MAX)
+        return edited
+    snapshot = _load_skills_snapshot(skills_dir, manifest)
+    # Disk snapshot (fast path) vs. full scan: both yield (entry, host gate) pairs so labeling runs identically.
+    if snapshot is not None:
+        local = [(entry, {gate: entry.get(gate) for gate in ("platforms", "environments", "requires_apps")})
+                 for entry in snapshot.get("skills", []) if isinstance(entry, dict)]
+    else:
+        local = []
+        for skill_file in iter_skill_index_files(skills_dir, "SKILL.md"):
+            frontmatter, desc = _parse_skill_file(skill_file, headers.get(skill_file), limit=limit)
+            local.append((_build_snapshot_entry(skill_file, skills_dir, frontmatter, desc), frontmatter))
+        try:  # persist for fast cold-start reuse (best-effort)
+            atomic_json_write(_skills_prompt_snapshot_path(), {
+                "version": _SKILLS_SNAPSHOT_VERSION, "desc_limit": limit,
+                "manifest": _build_skills_manifest(skills_dir), "skills": [entry for entry, _ in local],
+            })
+        except Exception:
+            logger.debug("Could not write skills prompt snapshot", exc_info=True)
+    # Every tier is resolved together, exactly as skill_view resolves names (agent.skill_utils precedence:
+    # project > local > create_dir > external_dirs; same-tier duplicates listed by exact path). Hidden and
+    # incompatible copies still take part: skill_view sees them too.
+    rows: list[tuple[dict, dict]] = []
+    for root in (d for t, d in extra_roots if t == TIER_PROJECT and d.exists()):
+        rows += _scan_extra_root(root, iter_project_skill_files(root), TIER_PROJECT, "Error reading project skill %s: %s")
+    rows += [({**entry, "tier": TIER_LOCAL, "root": skills_dir}, gate) for entry, gate in local]
+    for tier, root in ((t, d) for t, d in extra_roots if t != TIER_PROJECT and d.exists()):
+        rows += _scan_extra_root(root, _index_files(root, extra_manifests[root]), tier, "Error reading external skill %s: %s", extra_manifests[root])
+    resolved = resolve_skill_catalog([
+        {**entry, "name": _entry_name(entry), "path": entry["root"] / entry["rel"]} for entry, _ in rows])
+    catalog = _Catalog(files, limit, [(entry, gate) for entry, (_, gate) in zip(resolved, rows, strict=True)],
+                       any(entry.get("requires_apps") for entry, _ in local))
+    with _SKILLS_PROMPT_CACHE_LOCK:
+        publish_lru(_CATALOGS, scope, catalog, _CATALOGS_MAX)
+    return catalog
+
+
 def _build_skills_system_prompt_inner(
     skills_dir: Path, extra_roots: list[tuple[int, Path]], available_tools: set[str] | None,
     available_toolsets: set[str] | None, compact_categories: frozenset[str] | None,
@@ -1803,7 +1806,7 @@ def _build_skills_system_prompt_inner(
     # inside the gateway, a git pull of an external dir) never clears this process's LRU, so a key of
     # config alone served the pre-change index to every running session until restart (#92313).
     manifest = _build_skills_manifest(skills_dir)
-    files = frozenset((rel, *sig) for rel, sig in manifest.items())
+    files = frozenset((str(skills_dir), rel, *sig) for rel, sig in manifest.items())
     extra_manifests = {d: _build_skills_manifest(d) for _, d in extra_roots}
     files |= {(str(d), rel, *sig) for d, found in extra_manifests.items() for rel, sig in found.items()}
     # Folded stubs ("Folded into X") stay loadable by name and searchable; a row for one tells the model nothing.
@@ -1828,44 +1831,18 @@ def _build_skills_system_prompt_inner(
         if cached is not None and not cached[1]:
             _SKILLS_PROMPT_CACHE.move_to_end(cache_key)
             return cached[0]
-    snapshot = _load_skills_snapshot(skills_dir, manifest)
+    catalog = _skill_catalog(skills_dir, extra_roots, manifest, extra_manifests, files, headers)
 
-    def hides(entry: dict) -> bool:
+    def shows(entry: dict, gate: dict) -> bool:
         """Per-build visibility rule shared by every skill source (snapshot, scan, project, external)."""
-        return (entry.get("skill_name") in disabled
-                or (hide_redirects and bool(entry.get("redirect_to")))
-                or not _skill_should_show(entry.get("conditions") or {}, available_tools, available_toolsets,
-                                          _platform_hint or None))
+        return not (entry["status"] == "shadowed" or entry.get("skill_name") in disabled
+                    or (hide_redirects and entry.get("redirect_to"))
+                    or not _skill_should_show(entry.get("conditions") or {}, available_tools, available_toolsets,
+                                              _platform_hint or None)
+                    or is_disabled_entry(entry, disabled) or not _skill_fits_host(gate))
 
     skills_by_category: dict[str, list[tuple[str, str]]] = {}
-    # Disk snapshot (fast path) vs. full scan: both yield (entry, is_compatible) pairs so labeling runs identically.
-    if snapshot is not None:
-        # Platforms and app presence are host facts that change without SKILL.md changing: re-evaluate both.
-        candidates = [(entry, skill_matches_platform_list(entry.get("platforms") or [])
-                       and skill_matches_apps({"requires_apps": entry.get("requires_apps") or []}))
-                      for entry in snapshot.get("skills", []) if isinstance(entry, dict)]
-    else:
-        candidates = []
-        for skill_file in iter_skill_index_files(skills_dir, "SKILL.md"):
-            is_compatible, frontmatter, desc = _parse_skill_file(skill_file, headers.get(skill_file))
-            candidates.append((_build_snapshot_entry(skill_file, skills_dir, frontmatter, desc), is_compatible))
-    # Every tier is resolved together, exactly as skill_view resolves names (agent.skill_utils precedence:
-    # project > local > create_dir > external_dirs; same-tier duplicates listed by exact path). Hidden and
-    # incompatible copies still take part — skill_view sees them too.
-    from agent.skill_utils import TIER_PROJECT, is_disabled_entry, iter_project_skill_files, resolve_skill_catalog
-    project_roots = [d for t, d in extra_roots if t == TIER_PROJECT and d.exists()]
-    rows: list[tuple[dict, bool]] = []
-    for root in project_roots:
-        rows += _scan_extra_root(root, iter_project_skill_files(root), TIER_PROJECT, "Error reading project skill %s: %s")
-    rows += [({**entry, "tier": TIER_LOCAL, "root": skills_dir}, ok) for entry, ok in candidates]
-    for tier, root in ((t, d) for t, d in extra_roots if t != TIER_PROJECT and d.exists()):
-        rows += _scan_extra_root(root, skills_refresh.skill_files(root), tier, "Error reading external skill %s: %s", extra_manifests[root])
-    resolved = resolve_skill_catalog([
-        {**entry, "name": _entry_name(entry), "path": entry["root"] / entry["rel"],
-         "visible": ok and not hides(entry)}
-        for entry, ok in rows])
-    visible_entries = [e for e in resolved
-                       if e["visible"] and e["status"] != "shadowed" and not is_disabled_entry(e, disabled)]
+    visible_entries = [entry for entry, gate in catalog.rows if shows(entry, gate)]
     _label_visible_entries(visible_entries, skills_by_category)
     # Qualified names (gateway:guide, plugin:skill) cannot collide with on-disk load_names. Gateway rows go
     # first because skill_view resolves a managed gateway name before a plugin skill of the same name.
@@ -1874,24 +1851,13 @@ def _build_skills_system_prompt_inner(
         if name not in listed:
             listed.add(name)
             skills_by_category.setdefault(category, []).append((name, desc))
-    if snapshot is None:  # persist for fast cold-start reuse (best-effort)
-        try:
-            atomic_json_write(_skills_prompt_snapshot_path(), {
-                "version": _SKILLS_SNAPSHOT_VERSION, "desc_limit": get_skill_desc_limit(),
-                "manifest": _build_skills_manifest(skills_dir),
-                "skills": [entry for entry, _ in candidates],
-            })
-        except Exception as e:
-            logger.debug("Could not write skills prompt snapshot: %s", e)
-
     unloadable = sorted({e["name"] for e in visible_entries if not e["load_name"]})
     result = _render_skills_index(
         skills_by_category, compact_categories, available_tools, unloadable, promoted_skills=promoted_skills,
         wording=wording,
     )
-    app_gated = any(entry.get("requires_apps") for entry, _ in candidates if isinstance(entry, dict))
     with _SKILLS_PROMPT_CACHE_LOCK:
-        _SKILLS_PROMPT_CACHE[cache_key] = (result, app_gated)
+        _SKILLS_PROMPT_CACHE[cache_key] = (result, catalog.app_gated)
         _SKILLS_PROMPT_CACHE.move_to_end(cache_key)
         while len(_SKILLS_PROMPT_CACHE) > _SKILLS_PROMPT_CACHE_MAX:
             _SKILLS_PROMPT_CACHE.popitem(last=False)

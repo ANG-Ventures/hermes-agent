@@ -187,7 +187,13 @@ CREATE TABLE IF NOT EXISTS occurrences (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_occ_slot ON occurrences(job_id, due_at) WHERE cause = 'schedule';
 CREATE INDEX IF NOT EXISTS idx_occ_open ON occurrences(job_id, due_at)
-    WHERE state IN ('due','claimed','running','held','interrupted')
+    WHERE state IN ('due','claimed','running','held','interrupted');
+CREATE TABLE IF NOT EXISTS occurrence_stats (
+    id INTEGER PRIMARY KEY,
+    writes INTEGER NOT NULL,
+    mismatches INTEGER NOT NULL,
+    last_write TEXT NOT NULL
+)
 """
 
 # Top-level jobs.json keys a mirror write embeds (first, so a 256-byte peek reads them): the seq
@@ -497,7 +503,7 @@ def one_connection() -> Iterator[None]:
         _close_kept()
 
 
-def _take_kept(path: Path) -> Optional[sqlite3.Connection]:
+def _take_kept(path: Path, busy_ms: int) -> Optional[sqlite3.Connection]:
     """The kept connection when it is still to the file at *path*, else None (and it is closed)."""
     entry = getattr(_kept, "entry", None)
     if entry is None:
@@ -506,14 +512,16 @@ def _take_kept(path: Path) -> Optional[sqlite3.Connection]:
         _close_kept()
         return None
     _kept.entry = None
-    entry[0].execute(f"PRAGMA busy_timeout={int(BUSY_TIMEOUT_S * 1000)}")  # a user may have cut it
+    entry[0].execute(f"PRAGMA busy_timeout={busy_ms}")  # its last user may have asked for another
     return entry[0]
 
 
 @contextlib.contextmanager
-def connect(cron_dir: Path, *, create: bool = True) -> Iterator[Optional[sqlite3.Connection]]:
+def connect(cron_dir: Path, *, create: bool = True,
+            busy_timeout_s: Optional[float] = None) -> Iterator[Optional[sqlite3.Connection]]:
     """Short-lived connection (open per operation: no per-thread fd caches in a long-lived
     gateway). Yields ``None`` when ``create`` is False and the database does not exist.
+    *busy_timeout_s* (default ``BUSY_TIMEOUT_S``): how long each statement waits for another one's lock.
 
     The database file is pre-created 0600 with O_EXCL before SQLite opens it, on EVERY path: SQLite
     would otherwise create it with the process umask (0644 under umask 022), and it holds the same
@@ -538,10 +546,11 @@ def connect(cron_dir: Path, *, create: bool = True) -> Iterator[Optional[sqlite3
         Path(cron_dir).mkdir(parents=True, exist_ok=True)
         with contextlib.suppress(FileExistsError):
             os.close(os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
-    conn = _take_kept(path)
+    busy_ms = int((BUSY_TIMEOUT_S if busy_timeout_s is None else busy_timeout_s) * 1000)
+    conn = _take_kept(path, busy_ms)
     fresh = conn is None
     if conn is None:
-        conn = open_db(path, db_label=f"cron/{DB_NAME}", busy_timeout_ms=int(BUSY_TIMEOUT_S * 1000),
+        conn = open_db(path, db_label=f"cron/{DB_NAME}", busy_timeout_ms=busy_ms,
                        synchronous_full=True, row_factory=None)
     keep = False
     try:
@@ -623,12 +632,12 @@ def reading(cron_dir: Path, *, settle: bool = False, file_gen: Optional[str] = N
 
 
 @contextlib.contextmanager
-def transaction(cron_dir: Path) -> Iterator[sqlite3.Connection]:
+def transaction(cron_dir: Path, *, busy_timeout_s: Optional[float] = None) -> Iterator[sqlite3.Connection]:
     """``BEGIN IMMEDIATE`` .. ``COMMIT`` (``ROLLBACK`` on any exception). A caller that must publish
     a second artifact atomically with the rows (the definitions file) does it INSIDE this block,
     so a failed SQLite write never leaves new definitions behind and a crash leaves at most the
     microseconds between the file rename and the COMMIT."""
-    with connect(cron_dir) as conn:
+    with connect(cron_dir, busy_timeout_s=busy_timeout_s) as conn:
         conn.execute("BEGIN IMMEDIATE")
         try:
             yield conn
@@ -1721,7 +1730,7 @@ def _portable_records(conn: sqlite3.Connection) -> Records:
 
 
 def merged_jobs(jobs_file: Path, *, strict: bool = False,
-                complete: bool = False, source_home: Optional[Path] = None) -> List[Dict[str, Any]]:
+                complete: bool = False) -> List[Dict[str, Any]]:
     """READ-ONLY merged view for out-of-process readers (cron-health, dashboards, watchers that
     read jobs.json directly): the raw jobs list with each job's runtime row overlaid, i.e. the
     shape jobs.json had before the split. Never creates the database, never migrates, never
@@ -1756,7 +1765,7 @@ def merged_jobs(jobs_file: Path, *, strict: bool = False,
         try:
             conn.execute("BEGIN")
             if complete:
-                if has_authoritative_open_occurrences(conn, source_home or jobs_file.parent.parent):
+                if has_authoritative_open_occurrences(conn, jobs_file.parent.parent):
                     raise OpenOccurrencesNotPortable(OPEN_OCCURRENCES_HINT)
                 records = _portable_records(conn)
             for job_id, fields in conn.execute(
@@ -1826,12 +1835,11 @@ def has_authoritative_open_occurrences(conn: sqlite3.Connection, home: Path) -> 
                         "('due','claimed','running','held','interrupted') LIMIT 1").fetchone() is not None
 
 
-def fold_staged_copy(cron_dir: Path, *, source_home: Optional[Path] = None) -> bool:
+def fold_staged_copy(cron_dir: Path) -> bool:
     """For a STAGED copy of a cron dir (profile export): rewrite its jobs.json as the merged view
     and delete the database + sidecars, so the archive carries runtime text only inside jobs.json,
     where the export's secret scrubber reads it. Never call on a live store (no lock taken).
-    Pass source_home for a pair staged without its config. Raises OpenOccurrencesNotPortable
-    when an open slot is still authoritative.
+    Raises OpenOccurrencesNotPortable when an open slot is still authoritative.
     All or nothing (Prism 93002a296759): returns False (database kept, nothing written) when it
     cannot fold EVERY row: no definitions, the database cannot be read in full, a row is not a
     JSON object, or a row's job is not in jobs.json (dropping the db would lose it, and keeping it
@@ -1858,7 +1866,7 @@ def fold_staged_copy(cron_dir: Path, *, source_home: Optional[Path] = None) -> b
     try:
         # complete=True: resolves a pending generation the file names, raises on any row it
         # cannot place.
-        merged = merged_jobs(jobs_file, complete=True, source_home=source_home)
+        merged = merged_jobs(jobs_file, complete=True)
     except (RetiredJobsNotPortable, OpenOccurrencesNotPortable):
         raise
     except (OSError, ValueError, sqlite3.Error):

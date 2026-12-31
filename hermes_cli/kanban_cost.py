@@ -1,7 +1,7 @@
 """``hermes kanban cost <card>``: what a card cost, from the Blackbox records. Read-only.
 
-A run's turns are found two ways: ``turns.chat_id`` = the card id, and the run's worker session id as the
-``turn_id`` prefix (a killed or reclaimed run can leave calls with no turn row, or a row with no chat id).
+A run's turns are found two ways: ``turns.chat_id`` = the card id, and the run's worker session id
+(:func:`session_turn_ids`; a killed or reclaimed run can leave calls with no turn row, or a row with no chat id).
 Dollars are priced per ``turn_api_calls`` row, because ``turns.model`` holds only a turn's last model. A turn
 with no call rows falls back to its stored row. Every database is opened ``mode=ro``.
 """
@@ -34,6 +34,28 @@ def _stores(root: Path) -> dict[str, Path]:
     homes = {"default": root}
     homes.update({p.name: p for p in sorted((root / "profiles").glob("*")) if p.is_dir()})
     return homes
+
+
+def _session_turn_ids(db: sqlite3.Connection, table: str, session_id: str) -> tuple[str, tuple]:
+    """``(sql, args)`` for the ids of a session's turns in *table* (``turns`` or ``turn_api_calls``): the session is the id's
+    prefix, or for an id that names none (a claimed ``trn_...``) the row's ``session_id``."""
+    # ';' sorts right after ':' -> a PK range scan, no LIKE
+    sql, args = f"SELECT turn_id FROM {table} WHERE turn_id >= ? AND turn_id < ?", (session_id + ":", session_id + ";")
+    if _has_session(db, table):
+        sql, args = f"{sql} UNION SELECT turn_id FROM {table} WHERE session_id = ?", (*args, session_id)
+    return sql, args
+
+
+def _has_session(db: sqlite3.Connection, table: str) -> bool:
+    """A ledger no current process has written yet lacks the column; it is opened read-only here."""
+    return any(row[1] == "session_id" for row in db.execute(f"PRAGMA table_info({table})"))
+
+
+def session_totals(ledger: Path, session_id: str, columns: str) -> tuple:
+    """The aggregate *columns* over the ``turns`` rows of one session."""
+    with closing(_open_ledger(ledger)) as db:
+        ids, args = _session_turn_ids(db, "turns", session_id)
+        return tuple(db.execute(f"SELECT {columns} FROM turns WHERE turn_id IN ({ids})", args).fetchone())
 
 
 def _bucket() -> dict:
@@ -144,10 +166,7 @@ def card_cost(card: str, history: list, spawned: set[int], root: Path | None = N
                 turns: dict[str, dict | None] = {}  # turn_id -> run named by its session, else None
                 for sid, run in sessions.get(profile, {}).items():
                     for table in ("turns", "turn_api_calls"):
-                        for r in db.execute(
-                            f"SELECT DISTINCT turn_id FROM {table} WHERE turn_id >= ? AND turn_id < ?",
-                            (sid + ":", sid + ";"),
-                        ):
+                        for r in db.execute(*_session_turn_ids(db, table, sid)):
                             turns[r["turn_id"]] = run
                 for r in db.execute(
                     "SELECT turn_id FROM turns WHERE ts_start >= ? AND chat_id = ?", (since, card)):
@@ -164,7 +183,13 @@ def card_cost(card: str, history: list, spawned: set[int], root: Path | None = N
 
 def _add_delegated(db: sqlite3.Connection, since: float, sessions: dict, turns: dict) -> None:
     """Add ``delegate_task`` children: their rows name only the parent session, in ``parent_turn_id``."""
-    parents = {turn_id.split(":", 1)[0]: run for turn_id, run in turns.items()} | sessions
+    parents = {turn_id.split(":", 1)[0]: run for turn_id, run in turns.items()}
+    if _has_session(db, "turns"):
+        for turn_id in [t for t in turns if ":" not in t]:
+            row = db.execute("SELECT session_id FROM turns WHERE turn_id = ?", (turn_id,)).fetchone()
+            if row and row["session_id"]:
+                parents[row["session_id"]] = turns[turn_id]
+    parents |= sessions
     children = db.execute(
         "SELECT turn_id, parent_turn_id FROM turns WHERE ts_start >= ? AND parent_turn_id != ''", (since,)).fetchall()
     grew = True

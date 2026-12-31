@@ -611,6 +611,7 @@ def _schedule_resume_hydration(sid: str, stored_id: str, db, *, close_db: bool =
                                model_history_only: bool = False) -> None:
     """Load a cold resume's transcript off the JSON-RPC response path; releases ``persistence`` (the storage
     interface handle beside ``db``) when done."""
+    from session_rules.origin import reader_batch
 
     def _run() -> None:
         session = _sessions.get(sid)
@@ -626,7 +627,8 @@ def _schedule_resume_hydration(sid: str, stored_id: str, db, *, close_db: bool =
                 def read():
                     if handle is not None:
                         handle.sessions.retire_undrained_queue_rows(stored_id)
-                    return _load_resume_transcript(handle, stored_id, model_history_only=model_history_only)
+                    with reader_batch(session.get("profile_home")):
+                        return _load_resume_transcript(handle, stored_id, model_history_only=model_history_only)
                 raw_history, display_history, prefix = _resume_read_with_retry(read)
             # Display keeps the full transcript; the model-fed history uses the
             # same canonicalization as gateway resume and the send path.

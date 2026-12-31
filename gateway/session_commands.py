@@ -502,6 +502,14 @@ def _ask_owner(params):
 
 
 async def execute_command(connection, ref, params, *, dispatch=False):
+    result = await _execute_command(connection, ref, params, dispatch=dispatch)
+    if result.get('type') in ('send', 'skill') and (live := connection.authority.sessions.get(ref.session_id)) is not None:
+        from gateway.written import note_directive
+        note_directive(live.host_prompts, result, _parse(params, dispatch)[1])
+    return result
+
+
+async def _execute_command(connection, ref, params, *, dispatch=False):
     authority, actor = connection.authority, connection.actor
     authority.authorize(actor, ref, 'session:read')
     name, arg = _parse(params, dispatch)

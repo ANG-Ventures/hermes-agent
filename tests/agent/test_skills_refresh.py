@@ -233,7 +233,7 @@ def test_a_pass_walks_a_folder_once_for_both_answers(skills, monkeypatch):
     _turn(_agent(), prompt)
     ss.wait_for_background_builds()
     walks, real = [], skill_folders.walk
-    monkeypatch.setattr(skill_folders, "walk", lambda top: walks.append(top) or real(top))
+    monkeypatch.setattr(skill_folders, "walk", lambda top, *links: walks.append(top) or real(top, *links))
     skills_refresh.refresh()
     assert walks == [str(skills)]
 

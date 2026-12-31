@@ -256,6 +256,7 @@ def test_goal_resume_after_budget_exhaustion_dispatches_continuation(
     assert result["type"] == "send"
     assert result["message"].strip()
     assert result["display"] == "/goal resume"
+    assert server._submitted_origin(server._sessions[sid], result["message"], None) == "continuation"  # not a person's
 
     state = GoalManager(session_key).state
     assert state.status == "active"

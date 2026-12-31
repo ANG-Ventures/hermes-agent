@@ -1545,25 +1545,6 @@ def _notify_context_engine_turn_complete(
         )
 
 
-def _preflight_timeout_result(agent, exc, conversation_history) -> dict[str, Any]:
-    """Typed recovery result when turn-start preflight compression timed out (#98424): no
-    provider call was sent, and surfaces would otherwise hide the actionable guidance."""
-    logger.warning(
-        "Turn-start preflight compression timed out — ending turn with typed recovery result: %s", exc,
-    )
-    # Clear the tripwire slot note_turn_start registered (the early return skips the persist
-    # funnel). The user row is deliberately NOT persisted (#7100).
-    from agent.agent_runtime_helpers import note_turn_persisted
-    note_turn_persisted(agent)
-    # Not _COMPRESSION_TIMEOUT_FINAL_RESPONSE — that describes a different state
-    # (compression ran, could not reduce); the exception text carries the guidance.
-    return _partial_turn_result(
-        str(exc), list(conversation_history or []), 0,
-        failed=True, compression_exhausted=True, turn_exit_reason="context_compression_timeout",
-        failure_reason="context_overflow", failure_retryable=False,
-    )
-
-
 @dataclass
 class _LoopState:
     """Every local the turn loop threads through the phase helpers in ``agent/turn_*.py``.
@@ -2527,7 +2508,8 @@ def _run_conversation_turn(
             title_user_message=title_user_message,
         )
     except PreflightCompressionTimedOut as _preflight_timeout_exc:
-        return _preflight_timeout_result(agent, _preflight_timeout_exc, conversation_history)
+        from agent.turn_overflow import preflight_timeout_result
+        return preflight_timeout_result(agent, _preflight_timeout_exc, conversation_history)
     # Voice turns may run on auxiliary.voice_chat: bound after the prompt/row/compaction were settled
     # against the main model, undone in finalize_turn (and run_conversation's finally on early exits).
     from agent.voice_turn_route import begin_voice_turn_route
@@ -2669,12 +2651,15 @@ def run_conversation(
     from agent import turn_tool_tally
     from agent.interrupt_control import export_intervention, reset_intervention
     from agent.voice_turn_route import end_voice_turn_route
+    from agent.fallback_wiring import primary_refused_context
     from agent.turn_observer_lifecycle import observe_turn_completion
     from agent.message_metadata import turn_token_scope
     from tools.vision_tools_history_budget import native_turn_images
 
     preload_turn_completion_modules()
-    agent._hold_silence_reply = hold_silence_reply is True
+    agent._hold_silence_reply, agent._context_refusal_route = hold_silence_reply is True, None
+    # Read before a compaction this turn can forget the refusal.
+    agent._pinned_route_refused = primary_refused_context(agent)
     _open_steer = getattr(agent, "_open_steer", None)   # a new turn accepts steers (t_2b16f0e6)
     if callable(_open_steer):
         _open_steer()
@@ -2682,8 +2667,7 @@ def run_conversation(
     reset_intervention(agent)
     turn_tool_tally.reset(agent)
     agent._voice_review_reasoning = None
-    # Images attached natively to this user turn stay visible to vision_analyze for the turn, so
-    # it does not embed the same pixels a second time into the same request (#76411).
+    # Images attached to this user turn stay visible to vision_analyze, so it does not embed them twice (#76411).
     try:   # t_b83a6cf7: the export is the anchor's last reader; the anchor never outlives the turn, raised or not
         with native_turn_images(user_message), observe_turn_completion(agent) as observation, turn_token_scope(), turn_row_scope(agent):
             try:
@@ -2711,8 +2695,7 @@ def run_conversation(
                 _close_steer = getattr(agent, "_close_steer", None)
                 if callable(_close_steer):
                     _close_steer()
-                # t_634b4ddf: a fallback line held for same-cause collapse posts by
-                # turn end at the latest (chain exhausted, terminal error, interrupt).
+                # t_634b4ddf: a fallback line held for same-cause collapse posts by turn end at the latest.
                 from agent.fallback_cause import flush_banner
                 flush_banner(agent)
                 from agent.turn_usage import flush_pending_moa_usage
@@ -2726,6 +2709,8 @@ def run_conversation(
         # Joined before settle_held_final so a held transform sees the lead, unless a collapsed partial already ran it.
         from agent.primary_auth_fallback import lead_failed_turn_with_primary_auth
         lead_failed_turn_with_primary_auth(agent, result)
+        from agent.fallback_notice import name_context_refusal
+        name_context_refusal(agent, result)
         settle_held_final(agent, result)
         result = export_current_turn_boundary(agent, result, user_message)
     finally:

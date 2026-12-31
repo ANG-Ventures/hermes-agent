@@ -30,8 +30,8 @@ _GROUP_PROBE_FAILED_MSG = "Could not verify this group. Try again after the gate
 
 def _history_user_indices(history: list) -> list:
     """Indices of canonical live-user turns, including composite carriers."""
-    from session_rules.turns import user_originated_turn_view
-    return [i for i, m in enumerate(history) if user_originated_turn_view(m) is not None]
+    from session_rules.origin import user_indices
+    return user_indices(history)
 
 
 def _message_row_id(msg: dict):
@@ -847,8 +847,10 @@ def _lock_in_submit_turn(
                 "confirm_truncate requires truncate_before_user_ordinal, truncate_before_message_id, or truncate_before_row_id",
             ), fields
         if has_truncation:
-            err, fields = _truncate_history_for_submit(
-                rid, sid, session, params, requested_rebind_ids)
+            from session_rules.origin import reader_batch
+            with reader_batch(session.get("profile_home")):  # one count of the user turns, by the chat's own profile
+                err, fields = _truncate_history_for_submit(
+                    rid, sid, session, params, requested_rebind_ids)
             if err is not None:
                 return err, {}
         session["running"] = True
@@ -874,6 +876,7 @@ def _claim_submit_turn(
         text = _resolved_resume_text(session, text, token, media=media)  # ty: ignore[unresolved-reference]  # server globals
         if text is None:
             return _ok(rid, {"status": "cancelled"}), {}, None  # ty: ignore[unresolved-reference]  # server globals
+        _note_host_prompt(session, text, "continuation")  # ty: ignore[unresolved-reference]  # server globals
     err, fields = _lock_in_submit_turn(
         rid, sid, session, text, params, has_truncation, requested_rebind_ids, hosted_task, display_kind,
         turn_system_context)
@@ -949,10 +952,9 @@ def _(rid, params: dict) -> dict:
     # share of replies.
     turn_system_context = _turn_system_context(params.get("system_context"))
     has_truncation = any(params.get(k) is not None for k in _TRUNCATION_PARAMS)
+    from gateway.written import take_host_prompt
     if has_truncation and isinstance(text, str):
-        # A rewind replays what the transcript shows: re-expand a skill invocation or
-        # `/work fix it` sends nine literal chars.
-        text = _expand_skill_invocation_for_replay(text, str(session.get("session_key") or ""))
+        text = _replayed_text(session, text)  # ty: ignore[unresolved-reference]  # server globals
     turn_isolation = _session_uses_compute_host(session, _load_dashboard_process_isolation_config())
     if internal_hosted_submit and turn_isolation:
         return _err(rid, 4121, "hosted room turns do not support isolated compute workers yet")
@@ -992,6 +994,7 @@ def _(rid, params: dict) -> dict:
             # turn's session["turn_system_context"]); same-context text submits merge, others stay separate.
             system_context=turn_system_context)
         if busy_response is not None:
+            take_host_prompt(session.get("_host_prompts"), text)
             return busy_response
     raw_rebind_ids = params.get("rebind_survivor_row_ids")
     requested_rebind_ids = (
@@ -1025,6 +1028,7 @@ def _(rid, params: dict) -> dict:
         if not isolated_response.get("error"):
             # The truncation already happened inline above (memory + DB).
             isolated_response["result"].update(survivor_fields)
+            take_host_prompt(session.get("_host_prompts"), text)
             return isolated_response
         # An ordinal/id alone is not consent. A client that carries a leftover ordinal into an ORDINARY
         # submit sends a request that is indistinguishable, field by field, from a real rewind — same

@@ -321,6 +321,19 @@ def _cap_pinned_sub(monkeypatch):
                         lambda *a, **k: ("claude-opus-5", "claude-apr"))
 
 
+def test_a_capped_lane_pin_waits_too(kanban_home, monkeypatch):
+    """The card names no route here: only the lane's stated reason keeps it off the profile rung."""
+    _cap_pinned_sub(monkeypatch)
+    with kb.connect_closing() as conn:
+        kb.set_lane_model_override(conn, provider="claude-bpx-24", model=OPUS, expires_at=10**10,
+                                   reason="r", assignee="a", pin_sub_reason="lane test")
+        tid = kb.create_task(conn, title="unpinned card", assignee="a")
+        seen = []
+        res = kbd.dispatch_once(conn, spawn_fn=_spawner(seen))
+    assert seen == []
+    assert (tid, "provider_capped") in res.respawn_guarded
+
+
 def test_capped_pin_waits_by_default(kanban_home, monkeypatch):
     _cap_pinned_sub(monkeypatch)
     with kb.connect_closing() as conn:

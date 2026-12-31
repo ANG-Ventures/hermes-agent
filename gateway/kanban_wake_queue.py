@@ -35,7 +35,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Awaitable, Callable, Literal, Optional
 
-from gateway.kanban_watchers_common import _run_in_fresh_context
+from gateway.kanban_watchers_common import _run_in_fresh_context, _tick_step_failed
 from hermes_cli.kanban_identity import actor_evaluation
 from hermes_cli.sqlite_util import is_busy_error
 from hermes_constants import get_hermes_home
@@ -843,7 +843,7 @@ async def reconcile_tick(runner: Any) -> None:
     try:
         await ah.reconcile(runner)
     except Exception as exc:  # health: allow BLE001 -- the next tick retries; a bad claim must not stop every wake
-        logger.warning("kanban boomerang-wake reconcile failed: %s", exc)
+        _tick_step_failed(logger, "kanban boomerang-wake reconcile failed: %s", exc)
     if QUEUE.restored or ah._gateway_stopping(runner):
         return
     # The tasks reconcile created take their place in their first step: let each of them run it.

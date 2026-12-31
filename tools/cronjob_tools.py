@@ -127,6 +127,7 @@ def _resolve_cron_llm_model(
       2. No explicit model + config ``cron.default_model``:
            - ``"auto"`` → same as (1).
            - a literal model id → that model (+ ``cron.default_provider`` if set).
+         A provider the caller named stays: the config fills in only the model.
       3. Otherwise unchanged (explicit model kept; unpinned stays unpinned).
 
     An "auto" that cannot resolve (the agent model was never published — e.g. a
@@ -155,7 +156,8 @@ def _resolve_cron_llm_model(
     if want_auto:
         a_provider, a_model = get_current_agent_model()
         if a_model:
-            return (a_model, _pool_for_single_sub(a_provider) or a_provider or provider)
+            named = None if explicit_auto else provider
+            return (a_model, named or _pool_for_single_sub(a_provider) or a_provider or provider)
         # Could not resolve "auto" → leave the job UNPINNED rather than guess.
         # Drop both the "auto" sentinel and any provider that rode along with it
         # (a config-pinned provider glued to an unresolved model is worse than
@@ -166,7 +168,7 @@ def _resolve_cron_llm_model(
         return (model, provider)
 
     if not model and default_model:
-        return (default_model, default_provider or provider)
+        return (default_model, provider or default_provider)
 
     if model and not provider:
         live_provider, _ = get_current_agent_model()
@@ -1200,6 +1202,14 @@ def _admission_warnings_for(job: dict[str, Any], model_spec_warning: Optional[st
     return [model_spec_warning, *warnings] if model_spec_warning else warnings
 
 
+def _auto_beside_a_pin_error(a: dict[str, Any]) -> Optional[str]:
+    """``auto`` drops the provider written beside it, so a seat's reason would be stored on another route."""
+    if a["provider"] and str(a["pin_sub_reason"] or "").strip() and str(a["model"]).strip().lower() == _AUTO_MODEL:
+        return (f"model 'auto' takes the creating agent's provider, so the job would not run on '{a['provider']}'; "
+                "name the model beside a --pin-sub / pin_sub_reason seat")
+    return None
+
+
 def _action_create(a: dict[str, Any]) -> str:
     prompt, script = a["prompt"], a["script"]
     deliver = _normalize_deliver_param(a["deliver"])
@@ -1208,6 +1218,9 @@ def _action_create(a: dict[str, Any]) -> str:
     canonical_skills = _canonical_skills(a["skill"], a["skills"])
     _no_agent = bool(a["no_agent"])
     if not _no_agent:
+        auto_error = _auto_beside_a_pin_error(a)
+        if auto_error:
+            return tool_error(auto_error, success=False)
         _resolve_create_model(a)
     # no_agent=True -> the script IS the job (prompt/skills optional); else prompt or skills.
     if _no_agent:
@@ -1454,14 +1467,19 @@ def _update_core_fields(job: dict[str, Any], a: dict[str, Any], updates: dict[st
         canonical_skills = _canonical_skills(skill, skills)
         updates["skills"] = canonical_skills
         updates["skill"] = canonical_skills[0] if canonical_skills else None
+    named_provider = a["provider"]
     if a["model"] is not None:
         # Model resolution must use the mode AFTER this update, not the stored mode: a script job
         # can become an LLM job (or vice versa) in the same request that changes its model.
         effective_no_agent = bool(a["no_agent"]) if a["no_agent"] is not None else bool(job.get("no_agent"))
         model, flagship_reason = a["model"], a["allow_flagship_reason"]
         if isinstance(model, str) and model.strip().lower() == _AUTO_MODEL and not effective_no_agent:
+            auto_error = _auto_beside_a_pin_error(a)
+            if auto_error:
+                return auto_error
             model, provider = _resolve_cron_llm_model(model, a["provider"])
             updates["provider"] = _normalize_optional_job_value(provider)
+            named_provider = None  # "auto" ignores it, as on create
             # Same exemption create applies: an inherited flagship is the session's own elected
             # model, not a caller-chosen worker route — without it update_job's
             # validate_worker_model refuses the very row create just persisted.
@@ -1473,8 +1491,8 @@ def _update_core_fields(job: dict[str, Any], a: dict[str, Any], updates: dict[st
                 updates["provider"] = pool_provider
         updates["model"] = _normalize_optional_job_value(model)
         updates["allow_flagship_reason"] = flagship_reason
-    if a["provider"] is not None:
-        updates["provider"] = _normalize_optional_job_value(a["provider"])
+    if named_provider is not None:
+        updates["provider"] = _normalize_optional_job_value(named_provider)
     if a["pinned"] is not None:
         updates["pinned"] = bool(a["pinned"])
     if a["base_url"] is not None:

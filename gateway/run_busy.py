@@ -20,10 +20,10 @@ import threading
 import time
 from agent.i18n import t
 from agent.session_activity import format_iteration_progress
-from gateway import inbound_record, inbox_log, owner_inbox_note, owner_inbox_steer, wake_digest
+from gateway import inbound_record, inbox_log, owner_inbox_note, owner_inbox_steer, wake_digest, written
 from approval.slash_confirm import approval_input_words  # catalog plugins import it from here (scripts/ci/catalog_core_imports)
 from gateway.config import Platform
-from gateway.drain_notice import drain_notice
+from gateway.drain_notice import carry_silently, drain_notice, queues_in_drain, replay_busy_mode
 from gateway.inbound_reply_context import steer_body
 from gateway.run_compression_hold import CompressionLockRead, compression_active_for_decision
 from gateway.platforms.base import EphemeralReply
@@ -187,6 +187,93 @@ def _keeps_full_text(event: Any) -> bool:
 def _with_folded_note(text: str, kinds: list[str]) -> str:
     n = len(kinds)
     return f"{text}\n\n[{n} earlier notice{'s' if n != 1 else ''} for this card: {', '.join(kinds)}]"
+
+
+def _merge_wake(event, payload, previous, *, digest):
+    # The store calls this under its writer lock with ONLY a still-queued predecessor.
+    if digest:
+        payload.pop('wake_freshness', None)  # a digest is not the incoming card's text
+        item = _new_wake_digest(event)
+        if previous:
+            item._wake_digest = previous['wake_digest']
+        _add_to_wake_digest(item, event)
+        payload.update(text=item.text, wake_digest=item._wake_digest)
+    else:
+        kind = _wake_notice_kind(event)
+        payload.update(wake_kinds=[], notice_kind=kind, wake_base_text=event.text)
+        if previous:
+            old = previous['notice_kind']
+            page = _is_deadman_wake(event)
+            kinds = [*previous['wake_kinds'], kind if page else old]
+            if page and not (old == 'review deadman' or (old == 'review deadman FAILSAFE' and _is_failsafe(event))):
+                payload.update(notice_kind=old, wake_base_text=previous.get('wake_base_text', previous['text']),
+                               wake_freshness=previous.get('wake_freshness', {}))
+            payload.update(wake_kinds=kinds, text=_with_folded_note(payload['wake_base_text'], kinds))
+    return payload
+
+
+async def admit_busy_wake(authority, key, event, adapter):
+    from agent.redact_cards import mask_card_numbers_deep, mask_user_message_content
+    from gateway import session_queue_hold
+    from gateway.session_automation import route_wake_identity, snapshot_automation, _settle_coalesced
+    from gateway.session_authority import admission_row
+    from gateway.session_contract import SessionRef
+    from gateway.session_runtime_workers import tracked_write
+    from persistence.authority.admissions import AdmissionFacts, AdmissionHold
+    from persistence.core.errors import AuthorityRefusal
+
+    runner = authority.runner
+    authority._require_admission_open()
+    meta = event.metadata or {}
+    identity = route_wake_identity(runner, event.source, 'kanban-wake')
+    event.text = mask_user_message_content(event.text)
+    route = {k: meta[k] for k in ('gateway_session_key', 'gateway_session_id', 'notification_category',
+                                 'requester_user_id') if k in meta}
+    route.setdefault('gateway_session_id', runner.session_store.peek_session_id(key))
+    snapshot = dataclasses.replace(event, metadata=route)
+    payload, entry = snapshot_automation(authority, adapter, snapshot, identity)
+    markers = {k: meta[k] for k in ('kanban_wake_cards', 'kanban_wake_obligations') if k in meta}
+    if markers:
+        payload['wake_freshness'] = mask_card_numbers_deep(markers)
+    ref = SessionRef(authority.profile_id, payload['native_text_v1']['automation']['owner'])
+    if (entry.session_key != key or ref.session_id not in authority.sessions
+            or (meta.get('gateway_session_strict') and meta.get('gateway_session_id') != entry.session_id)):
+        raise AuthorityRefusal('admission_conflict')
+    decision = AdmissionHold()
+    import hashlib
+    binding = hashlib.sha256(json.dumps(_wake_binding(event)).encode()).hexdigest()
+    card = meta.get('card_id')
+
+    def write():
+        def admit(digest):
+            name = 'digest:' + binding if digest else (f'card:{binding}:{card}' if card else None)
+            facts = AdmissionFacts('wake', 'digest' if digest else event.wake_kind, name)
+            def select(lookup):
+                nonlocal digest
+                saved = lookup('digest:' + binding) if card else None
+                digest = bool(saved and card in saved['wake_digest']['cards'])
+                return AdmissionFacts('wake', 'digest', 'digest:' + binding) if digest else facts
+
+            row, _ = authority.persistence.admissions.admit_wake(
+                epoch=authority.epoch, principal_id='automation:' + key, session_id=ref.session_id,
+                request_id=identity, payload=payload, facts=facts, gate=authority.gate_refusal,
+                hold_result=decision, select=None if digest else select,
+                merge=lambda incoming, old: _merge_wake(event, incoming, old, digest=digest))
+            return admission_row(row)
+        try:
+            return admit(False)
+        except AuthorityRefusal as exc:
+            if exc.reason != 'queue_full':
+                raise
+            return admit(True)
+
+    async def committed(row):
+        session_queue_hold.inherit_stored(authority, ref, identity, decision.held)
+        await _settle_coalesced(authority, ref, decision.coalesced)
+        return authority._admitted(ref, event, row)
+
+    await tracked_write(authority, write, then=committed, ordered=True,
+                        after=functools.partial(authority._schedule_admitted, ref))
 
 
 def _render_wake_digest(state: dict) -> str:
@@ -497,9 +584,8 @@ async def _busy_accepted() -> None:
 def chat_queue_in_process(runner: Any, source: Any) -> bool:
     """Fork: True when *source*'s chat keeps the in-process queue although a session authority runs.
 
-    /queue verbs, the /stop hold, the wake digest, the turn-lease flush window and the restart spool act
-    on the in-process queue; the authority's durable FIFO bypasses them. LOCAL and API sessions have no
-    in-process queue and always use the authority. The runner attribute is absent = upstream behaviour."""
+    The turn-lease flush window and restart spool still act on the in-process queue.
+    LOCAL and API sessions always use the authority. An absent attribute means upstream behaviour."""
     if getattr(runner, "chat_queue_in_process", False) is not True:
         return False
     return getattr(source, "platform", None) not in (None, Platform.LOCAL, Platform.API_SERVER)
@@ -718,7 +804,7 @@ class GatewayBusySessionMixin:
         if pending_event is None and not self._adapter_drains_after_turn(session_key):
             # Nothing drains a slot after this authority-run row: the steer goes back on the turn's
             # receipt (``_return_steer_on_receipt``) instead of running ahead of settlement.
-            self._return_steer_on_receipt(session_key, leftover_steer)
+            self._return_steer_on_receipt(session_key, leftover_steer, result.get(inbound_record.LEFTOVER_STEER_META))
             return True
         if leftover_steer:
             if pending_event is not None:
@@ -766,20 +852,22 @@ class GatewayBusySessionMixin:
         if not text:
             return None
         if not drains:
-            self._return_steer_on_receipt(session_key, text.strip(), newly_drained=True)
+            self._return_steer_on_receipt(session_key, text.strip(), meta, newly_drained=True)
             return None
         return text.strip(), meta
 
-    def _return_steer_on_receipt(self, session_key: str, text: str, *, newly_drained: bool = False) -> None:
+    def _return_steer_on_receipt(self, session_key: str, text: str, meta: Any, *, newly_drained: bool = False) -> None:
         """Hand *text* back as ``pending_steer`` on the executing admission's captured result (the
         receipt its submitter reads), once. Copying the turn result's own ``pending_steer`` is
         idempotent: text the receipt already carries is not added again. Text ``newly_drained`` from the
-        agent's buffer is a separate submission and is always added, even when it repeats a line."""
+        agent's buffer is a separate submission and is always added, even when it repeats a line. The receipt holds text
+        alone, so what *meta* says of the steer's chat stays here (``steer_handed_back``)."""
         from gateway.session_results import execution_result
         captured = execution_result.get()
         result = captured.get("result") if isinstance(captured, dict) else None
         if not isinstance(result, dict):
             return
+        inbound_record.steer_handed_back(self, session_key, meta)
         prior = str(result.get("pending_steer") or "").strip()
         if not newly_drained and f"\n{text}\n" in f"\n{prior}\n":
             return
@@ -2191,9 +2279,9 @@ class GatewayBusySessionMixin:
     async def _send_busy_drain_notice(self, event: MessageEvent, session_key: str, effective_mode: str) -> None:
         """Busy path while the gateway is restarting/stopping: queue (if allowed) and tell the user."""
         adapter = self._delivery_adapter_for(event.source)
-        if not adapter:
+        if not adapter or await carry_silently(self, event, session_key):
             return
-        if queued := self._queue_during_drain_enabled(effective_mode):
+        if queued := queues_in_drain(self, event, session_key, effective_mode):
             self._queue_or_replace_pending_event(session_key, event)
         else:
             inbox_log.log_disposition("refused", session_key, event, path="drain")
@@ -2573,12 +2661,12 @@ class GatewayBusySessionMixin:
         if not (self._admit_bot_message_for_source(event.source) and self._admit_bot_chain(event)):
             return True
         event._bot_loop_admitted = True
-        inbound_record.keep_last_count(self, event.source)
+        await inbound_record.keep_last_count(self, event.source)
         if self._mute_drops(event):  # never steers, interrupts or queues; a bare yes/no still answers
             await self._route_plaintext_approval_while_busy(event, session_key)
             return True
 
-        effective_mode = self._effective_busy_input_mode(event.source)
+        effective_mode = replay_busy_mode(event, self._effective_busy_input_mode(event.source))
         if self._draining:  # gateway restarting/stopping
             await self._send_busy_drain_notice(event, session_key, effective_mode)
             return True
@@ -2643,6 +2731,8 @@ class GatewayBusySessionMixin:
         ):
             await self._interrupt_running_agent_for_busy_event(event, adapter, running_agent)
 
+        if getattr(event, "_followup_files", ()) and not refused:
+            return  # a replay after a restart that says nothing in this chat
         # Disabled ack: still process input. Checked before debounce so an undelivered ack never
         # stamps the "last ack" timestamp.
         if os.environ.get("HERMES_GATEWAY_BUSY_ACK_ENABLED", "true").lower() != "true":
@@ -2841,6 +2931,8 @@ class GatewayBusySessionMixin:
         # /stop ends the TURN: background units (t_8c4608e6) and jobs earlier turns started keep running.
         # Upstream's sweep of every process this chat ever started (dccbdaf9263) is not taken (R3-5).
         await _busy_accepted()
+        from gateway import queue_mgmt
+        await queue_mgmt.hold_saved_wakes(self, quick_key, source)
         await self._interrupt_and_clear_session(
             quick_key, source, interrupt_reason=_INTERRUPT_REASON_STOP, invalidation_reason="stop_command",
             **({"invoke_timing": event.invoke_timing} if isinstance(getattr(event, "invoke_timing", None), dict) else {}),
@@ -2848,7 +2940,6 @@ class GatewayBusySessionMixin:
         logger.info("STOP for session %s — agent interrupted, session lock released", quick_key)
         suffix = ""
         try:  # never let the queue reminder break /stop
-            from gateway import queue_mgmt
             suffix = queue_mgmt.stop_reply_suffix(self, quick_key, self._delivery_adapter_for(source))
         except Exception:
             logger.warning("queue suffix skipped on /stop for %s", quick_key, exc_info=True)
@@ -2904,15 +2995,33 @@ class GatewayBusySessionMixin:
         from gateway import queue_mgmt
         adapter = self._delivery_adapter_for(source)
         has_media = bool(getattr(event, "media_urls", None))
-        refused = queue_mgmt.refuse_command_prompt(queued_text) or queue_mgmt.cap_reply(self, quick_key, adapter)
+        from agent.redact_cards import mask_user_message_content
+        from gateway.session_ingress import ALREADY_ADMITTED_REPLY
+        queued_text = mask_user_message_content(queued_text)
+        authority = queue_mgmt.chat_authority(self, source)
+        try:
+            refused = queue_mgmt.refuse_command_prompt(queued_text) or queue_mgmt.cap_reply(
+                self, quick_key, adapter, authority=authority)
+        except Exception:
+            logger.warning('Queue read failed for %s', quick_key, exc_info=True)
+            return ALREADY_ADMITTED_REPLY
         if refused:
             return refused
         await _busy_accepted()
         _queued_event = None
         if adapter:
             _queued_event = self._queued_turn_event(event, queued_text, has_media)
-            if await self._queue_command_turn(quick_key, event, _queued_event, adapter, t("gateway.queue.queued")):
-                return None  # its commit sends the ack
+            if authority is not None:
+                if not self._command_turn_admitted(_queued_event, quick_key):
+                    return t('gateway.queue.unavailable')
+                try:
+                    await self._queue_command_turn(quick_key, event, _queued_event, adapter,
+                                                   self._committed_queue_ack)
+                except Exception:
+                    logger.warning('Queue write failed for %s', quick_key, exc_info=True)
+                    return ALREADY_ADMITTED_REPLY
+                return None
+            await self._queue_command_turn(quick_key, event, _queued_event, adapter, t("gateway.queue.queued"))
             queue_mgmt.log_items(self, "add", quick_key, [_queued_event])
         depth = self._queue_depth(quick_key, adapter=adapter)
         held = queue_mgmt.held_note(self, quick_key)
@@ -2923,7 +3032,19 @@ class GatewayBusySessionMixin:
         return (t("gateway.queue.queued") + (t("gateway.queue.queued_depth", depth=depth) if depth > 1 else "")
                 + held)
 
-    def _queue_person_ack(self, quick_key: str, adapter: Any, source, queued_event) -> str:
+    def _committed_queue_ack(self, adapter, event, key):
+        from gateway import queue_mgmt
+        authority = queue_mgmt.chat_authority(self, event.source)
+        _, rows = queue_mgmt._chat_rows(self, authority, key)
+        inbox_log.log_disposition('queued', key, event, depth=len(rows), path='fifo')
+        if not self._queue_ack_muted(event.source):
+            people = [row for row in rows if row.principal_id.startswith('messaging:')]
+            ahead = next((i for i, row in enumerate(people) if row.request_id == str(event.message_id)),
+                         max(0, len(people) - 1))
+            ack = self._queue_person_ack(key, adapter, event.source, event, ahead=ahead)
+            self._send_after_commit(adapter, event, ack)
+
+    def _queue_person_ack(self, quick_key: str, adapter: Any, source, queued_event, *, ahead=None) -> str:
         """The busy /queue ack, from the person's side (t_85d6a430): where HE stands and why it waits.
         Counts people only; internal wakes run after him (``select_person_first``)."""
         from gateway import queue_mgmt
@@ -2934,7 +3055,8 @@ class GatewayBusySessionMixin:
             minutes = int(max(0.0, time.time() - started) / 60)
             age = (t("gateway.queue.ack_age_min", minutes=minutes) if minutes
                    else t("gateway.queue.ack_age_now"))
-        ahead = queue_mgmt.people_ahead(self, quick_key, adapter, queued_event)
+        if ahead is None:
+            ahead = queue_mgmt.people_ahead(self, quick_key, adapter, queued_event)
         reply = (t("gateway.queue.ack_behind", age=age, count=ahead) if ahead
                  else t("gateway.queue.ack_next", age=age))
         try:
@@ -2974,7 +3096,7 @@ class GatewayBusySessionMixin:
             auto_skill=event.auto_skill, channel_prompt=event.channel_prompt, channel_context=event.channel_context,
             internal=event.internal, timestamp=event.timestamp, edit_revision=event.edit_revision,  # an edited /queue is its own input (admission id)
             wake_kind=getattr(event, "wake_kind", None), metadata=inbound_record.display_metadata(event),
-            inbound_merged=bool(getattr(event, "inbound_merged", False)), _said=event._said, _senders=event._senders,
+            inbound_merged=bool(getattr(event, "inbound_merged", False)), _said=event._said, _senders=event._senders, _written=written.of_command(event, text),
         )
 
     async def _busy_moa_command(self, event: MessageEvent, quick_key: str, source):
@@ -3017,7 +3139,7 @@ class GatewayBusySessionMixin:
                 # object such as a Discord interaction is no chat message, so the turn gets none.
                 raw_message=event.raw_message if isinstance(event.raw_message, dict) else None,
                 message_id=event.message_id, channel_prompt=event.channel_prompt, channel_context=event.channel_context,
-                metadata=inbound_record.display_metadata(event), edit_revision=event.edit_revision, inbound_merged=event.inbound_merged, native_reply=event.native_reply,
+                metadata=inbound_record.display_metadata(event), edit_revision=event.edit_revision, inbound_merged=event.inbound_merged, native_reply=event.native_reply, _written=written.of_command(event, steer_text),
                 reply_to_message_id=event.reply_to_message_id, reply_to_text=event.reply_to_text,
                 reply_to_author_id=event.reply_to_author_id, reply_to_author_name=event.reply_to_author_name,
                 reply_to_is_own_message=event.reply_to_is_own_message), adapter, reply):
@@ -3096,7 +3218,7 @@ class GatewayBusySessionMixin:
         return await self._hm_authority_admission(self._as_fifo_turn(event, stop_epoch), source, session_key, False)
 
     async def _queue_command_turn(self, session_key: str, command: MessageEvent, event: MessageEvent, adapter,
-                                  ack: Optional[str] = None, stop_epoch: Optional[int] = None) -> bool:
+                                  ack: Any = None, stop_epoch: Optional[int] = None) -> bool:
         """A turn of its own after the current run. True: committed in the background like a busy
         text follow-up (``dispatch_shared_busy``), and ``ack`` is sent once the row commits, never
         on the transport's earlier release or a refusal. False: the in-process slot (no authority),
@@ -3109,7 +3231,9 @@ class GatewayBusySessionMixin:
         from gateway.session_ingress_context import carry_callback
         carry_callback(command, event)  # the native or relay callback authenticated the command's event
         epoch = self._route_stop_epoch(session_key) if stop_epoch is None else stop_epoch
-        if ack:
+        if callable(ack):
+            event._on_commit = functools.partial(ack, adapter, event, session_key)
+        elif ack:
             event._on_commit = functools.partial(self._send_after_commit, adapter, event, ack)
         await dispatch_shared_busy(adapter, self._as_fifo_turn(event, epoch), session_key)
         return True

@@ -1,6 +1,8 @@
 """A quick snapshot of a board folder that also holds an old database copy nobody can read (t_d821b0b8).
 
 2026-12-30: one ``kanban.db.corrupt.<hash>.bak`` from September cost the whole snapshot and the nightly backup.
+A copy with such a rollback name is now not opened at all once its board is in the snapshot (t_9ba04277); one under any
+other name still is.
 """
 
 import json
@@ -12,7 +14,7 @@ import pytest
 import hermes_cli.backup as bk
 
 BOARD = "kanban/boards/work/kanban.db"
-SIDE = "kanban/boards/work/kanban.db.corrupt.6222b99ffc7b98de.bak"
+SIDE = "kanban/boards/work/kanban-corrupt-6222b99ffc7b98de.old"
 
 
 @pytest.fixture
@@ -45,8 +47,8 @@ def _damaged(path: Path) -> None:
     path.write_bytes(data)
 
 
-def _snapshot(home: Path) -> tuple[Path, dict]:
-    snap = home / "state-snapshots" / str(bk.create_quick_snapshot(hermes_home=home))
+def _snapshot(home: Path, **options) -> tuple[Path, dict]:
+    snap = home / "state-snapshots" / str(bk.create_quick_snapshot(hermes_home=home, **options))
     return snap, json.loads((snap / "manifest.json").read_text())
 
 
@@ -90,3 +92,46 @@ def test_a_new_incomplete_snapshot_outlives_renamed_ones(home):
         snap, _ = _snapshot(home)
         snap.rename(snap.with_name(name))
     assert _snapshot(home)[0].is_dir()
+
+
+def test_rollback_copies_beside_their_board_are_left_out_unopened_and_counted(home, capsys):
+    """The account-health board had ten, each opened and copied into every snapshot."""
+    work = home / "kanban/boards/work"
+    for name in ("kanban.db.bak-before-sweep", "kanban.db.close-ac10.bak", "kanban.db.pre-migrate"):
+        _database(work / name)
+    _unreadable(work / "kanban.db.corrupt.6222b99ffc7b98de.bak")
+    lone = "kanban/boards/gone/kanban.db.bak-1"  # its board is not there: this is the only copy
+    _database(home / lone)
+    snap, manifest = _snapshot(home)
+
+    assert sorted(manifest["files"]) == [lone, BOARD]
+    assert manifest["left_out"] == manifest["failed_dbs"] == []  # the unreadable one was never tried
+    assert [p.name for p in (snap / BOARD).parent.iterdir()] == ["kanban.db"]
+    assert "left out of kanban/boards: 4 " in capsys.readouterr().out
+
+
+def _over_the_cap(path: Path) -> None:
+    with sqlite3.connect(path) as conn:
+        conn.execute("INSERT INTO tasks(data) VALUES (?)", ("x" * 2_000_000,))
+    conn.close()
+
+
+@pytest.mark.parametrize("spoil, fault", [
+    (_unreadable, "failed_dbs"), (_damaged, "failed_dbs"), (_over_the_cap, "oversized_skipped")])
+def test_a_rollback_copy_is_taken_when_its_board_is_not_captured(home, capsys, spoil, fault):
+    """It is then the only good copy of that board the snapshot can have."""
+    good, other = f"{BOARD}.bak-1", "kanban/boards/other/kanban.db"
+    for rel in (good, other, f"{other}.bak-1"):
+        _database(home / rel)
+    spoil(home / BOARD)
+    snap, manifest = _snapshot(home, max_file_size=1_000_000)
+
+    assert manifest[fault] == [BOARD]  # the board's own fault is still named
+    assert set(manifest["files"]) - {BOARD} == {good, other}
+    assert bk.verify_sqlite_integrity(snap / good)["valid"]
+    assert "left out of kanban/boards: 1 " in capsys.readouterr().out
+
+
+def test_no_rollback_copies_no_line(home, capsys):
+    _snapshot(home)
+    assert "rollback copies" not in capsys.readouterr().out

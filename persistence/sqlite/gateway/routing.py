@@ -24,6 +24,7 @@ from .._backend import SQLiteStore, register_repository, translated
 from .._last_active import (
     _recompute_effective_last_active, _recompute_effective_last_active_for_session, _resolve_effective_last_active_root,
 )
+from .._schema_ddl import DELETED_ROWS_PREFIX
 from ..conversation._store.core import _session_row_dict
 from ..conversation._store.local import owned_lineage_ids
 from ..conversation._store.retirement import FILE_STORES, _in_files
@@ -239,7 +240,10 @@ class SQLiteRoutingRepository:
                     hand_off_conversations(conn, moved_receipts(conn, moved))
                 # No early return: the fork's recency recompute below covers this branch too.
             # The UPDATE silently no-ops on a missing row: insert it with full identity.
-            if not ancestors and conn.execute("SELECT 1 FROM sessions WHERE id = ? LIMIT 1", (session_id,)).fetchone() is None:
+            # Not that of a deleted session whose messages are still going: they would be its transcript.
+            if not ancestors and conn.execute(
+                    "SELECT 1 FROM sessions WHERE id = ? UNION ALL SELECT 1 FROM state_meta WHERE key = ? LIMIT 1",
+                    (session_id, DELETED_ROWS_PREFIX + session_id)).fetchone() is None:
                 conn.execute(
                     """INSERT INTO sessions (
                                id, source, created_source, user_id, session_key, chat_id,

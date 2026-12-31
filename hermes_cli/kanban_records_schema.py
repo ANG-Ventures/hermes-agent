@@ -158,6 +158,7 @@ CREATE TABLE IF NOT EXISTS pr_holds (
     lifted_head  TEXT,              -- a lift is for this head only; NULL = every head
     lift_reason  TEXT,
     held_head    TEXT,              -- approval stamp; NULL = every head
+    operator_heads TEXT,            -- heads an operator released, space separated: these outlive a grant's lift
     CHECK ((repo IS NOT NULL AND number IS NOT NULL) OR task_id IS NOT NULL)
 );
 CREATE INDEX IF NOT EXISTS idx_pr_holds_pr ON pr_holds(repo, number, id);
@@ -327,7 +328,9 @@ TABLES_SQL = D1_SQL + D2_SQL + D3_SQL
 # SCHEMA_SQL's CREATE TABLE, as are the others in theirs; the DDL must match.
 COLUMNS = (
     ("pr_holds", "held_head", "held_head TEXT"),
+    ("pr_holds", "operator_heads", "operator_heads TEXT"),
     ("close_conditions", "seq", "seq INTEGER"),
+    ("task_events", "line_id", "line_id TEXT"),   # its journal line; NULL: from an older build, or not by _append_event
     ("tasks", "close_kind", "close_kind TEXT"),
     ("tasks", "assignee_actor", "assignee_actor TEXT"),
     ("tasks", "creator_actor", "creator_actor TEXT"),
@@ -354,15 +357,24 @@ def _columns(conn: sqlite3.Connection, table: str) -> set:
     return {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
 
 
-def migrate(conn: sqlite3.Connection) -> None:
-    """Add :data:`COLUMNS` to a board that predates them (caller's transaction). A partial board that lacks a
-    whole table is left alone, like the rest of the additive migration."""
+def _add_columns(conn: sqlite3.Connection, columns) -> None:
     from hermes_cli.sqlite_util import add_column_if_missing
 
-    for table, name, ddl in COLUMNS:
+    for table, name, ddl in columns:
         have = _columns(conn, table)
         if have and name not in have:
             add_column_if_missing(conn, table, name, ddl)
+
+
+def migrate_holds(conn: sqlite3.Connection) -> None:
+    """For the record rebuild, which replays holds into a board or snapshot it opened without :func:`migrate`."""
+    _add_columns(conn, [c for c in COLUMNS if c[0] == "pr_holds"])
+
+
+def migrate(conn: sqlite3.Connection) -> None:
+    """Add :data:`COLUMNS` to a board that predates them (caller's transaction). A partial board that lacks a
+    whole table is left alone, like the rest of the additive migration."""
+    _add_columns(conn, COLUMNS)
     if "card_kind" in _columns(conn, "tasks"):
         _install_card_kind(conn)
 
@@ -435,6 +447,7 @@ def enforce_one_open_run(conn: sqlite3.Connection, closed_run: Callable[[sqlite3
     """One open run per card, and the card's claim columns are a copy of that run's (caller's transaction; after the
     table rebuild, which drops a table's indexes and triggers). A run left open on a closed card is ended and handed to
     ``closed_run``. A board that still has two open runs for a card gets no index and an error in the log, and works on."""
+    mirrored = _has_claim_mirror(conn)
     ended = [r[0] for r in conn.execute("SELECT r.id FROM task_runs r CROSS JOIN tasks t ON t.id = r.task_id "
                                         f"WHERE r.ended_at IS NULL AND t.status IN {_CLOSED}").fetchall()]
     for run_id in ended:
@@ -443,8 +456,11 @@ def enforce_one_open_run(conn: sqlite3.Connection, closed_run: Callable[[sqlite3
                      (int(time.time()), run_id))
         conn.execute("UPDATE tasks SET current_run_id = NULL WHERE current_run_id = ?", (run_id,))
         closed_run(conn, run_id)
-    conn.execute(f"{_CLEAR_CLAIM} WHERE status IN {_CLOSED} "
-                 "AND (claim_lock IS NOT NULL OR claim_expires IS NOT NULL OR worker_pid IS NOT NULL)")
+    if not mirrored:
+        # Walks every closed card, so once per board: from then on the end of a card's run clears its claim, also when
+        # a hand-written UPDATE closed the card (the loop above, or ``end_orphaned_terminal_runs``, ends that run).
+        conn.execute(f"{_CLEAR_CLAIM} WHERE status IN {_CLOSED} "
+                     "AND (claim_lock IS NOT NULL OR claim_expires IS NOT NULL OR worker_pid IS NOT NULL)")
     double = [r[0] for r in conn.execute("SELECT task_id FROM task_runs WHERE ended_at IS NULL "
                                          "GROUP BY task_id HAVING COUNT(*) > 1 ORDER BY task_id")]
     if double:
@@ -453,7 +469,7 @@ def enforce_one_open_run(conn: sqlite3.Connection, closed_run: Callable[[sqlite3
             conn.execute("PRAGMA database_list").fetchone()[2], ", ".join(double))
     else:
         conn.execute(ONE_OPEN_RUN_INDEX)
-    if not _has_claim_mirror(conn):
+    if not mirrored:
         # Until now the readers acted on the card's copy: where the two differ it wins, once.
         conn.execute(f"UPDATE task_runs SET ({_CLAIM}) = (SELECT {_CLAIM} FROM tasks WHERE id = task_runs.task_id) "
                      "WHERE ended_at IS NULL AND id IN (SELECT current_run_id FROM tasks WHERE status = 'running')")
@@ -514,14 +530,22 @@ def mark_imported(conn: sqlite3.Connection, slug: str, source_board_id: Optional
                  "WHERE card_kind IS NULL")
     for table in ("pr_verdicts", "decisions", "close_conditions"):
         conn.execute(f"UPDATE {table} SET proof = 'imported'")
-    # Keep the hold, but only a fresh, locally authorized release can lift it.
+    # Keep the hold, but only a fresh, locally authorized release can lift it. The earlier release stays readable:
+    # a card's hold is lifted by a comment only, and the card's comments come with it.
     conn.execute("UPDATE pr_holds SET set_proof = 'imported', lifted_at = NULL, lifted_by = NULL, "
-                 "lifted_head = NULL, lift_reason = NULL")
+                 "lifted_head = NULL, lift_reason = NULL, operator_heads = NULL")
     conn.execute("UPDATE card_prs SET source = 'imported'")
     conn.execute("UPDATE task_comments SET actor_proof = 'none' WHERE actor_proof IS NOT NULL")
     conn.execute("DELETE FROM board_identity")
     ensure_identity(conn, slug)
     conn.execute("UPDATE board_identity SET source_board_id = ?", (source_board_id,))
+
+
+def is_default_board(conn: sqlite3.Connection) -> bool:
+    """The one board no archive was ever imported as (``kanban_transfer._reserve_slug``). Of any other board nothing
+    lasting says it was not: ``gc_events`` prunes the 'imported' events, and an old archive named no source board."""
+    row = conn.execute("SELECT slug FROM board_identity").fetchone()
+    return row is not None and row[0] == "default"
 
 
 def _set_origin(conn: sqlite3.Connection, task_id: str, name: str, value: str, *, source: str,

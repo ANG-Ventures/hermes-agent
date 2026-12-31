@@ -132,7 +132,7 @@ def filter_obligations(event: Any, *, now: Optional[float] = None) -> bool:
     if "header" not in meta:  # opaque control text: only the ids can be narrowed
         return False
     header = re.sub(r"has \d+ open decision", f"has {len(live)} open decision", meta["header"], count=1)
-    event.text = header + "\n" + "\n".join(r["text"] for r in live)
+    event.text = header + "\n" + "\n".join(r["text"] for r in live) + meta.get("saved_footer", "")
     meta.update(header=header, text=event.text)
     return False
 
@@ -163,6 +163,14 @@ def is_stale_notice(status: Optional[str], kind: str, payload: Any = None) -> bo
         return True
     held = NOTICE_STATUSES.get(kind)
     return bool(held) and bool(status) and status not in held
+
+
+def is_stale_item(status: Optional[str], item: dict, *, question_of_park: bool) -> bool:
+    """For a held owner-wake item. What a deferred park asks is moot once the card has resumed (its timer ran out)."""
+    if question_of_park and status not in ("blocked", "scheduled"):
+        return True
+    stale = is_stale_notice if item.get("kind") == "block_loop_detected" else is_stale
+    return stale(status, str(item.get("kind") or ""), item.get("payload"))
 
 
 # The status each notice kind leaves the card in, measured from the board events (3 days, 11-18):
