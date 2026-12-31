@@ -560,7 +560,8 @@ def test_a_backup_of_a_home_an_undo_point_was_restored_into_is_no_undo_point(hom
     assert "has no cron/jobs.json" in _refused(monkeypatch, capsys, dst, archive)
 
 
-@pytest.mark.parametrize("name", ["hermes-backup-older.zip", "pre-transfer-2026-12-30-123456-a1b2c3.incomplete.zip"])
+@pytest.mark.parametrize("name", ["hermes-backup-older.zip", "pre-transfer-x.zip.bak",
+                                  "pre-transfer-2026-12-30-123456-a1b2c3.incomplete.zip"])
 def test_an_older_backup_that_holds_an_undo_points_profile_list_is_no_undo_point(homes, monkeypatch, capsys, name):
     """An older release restored that list into a home and backed it up from there. The name tells the two apart."""
     from cron import jobs as cron_jobs
@@ -602,6 +603,46 @@ def test_a_job_only_the_runtime_mirror_still_names_counts_as_a_job(homes, monkey
     _write(dst, "cron/jobs.json", listed)
     cron_jobs.remove_job(jid)  # a job that was removed is not one the mirror still knows
     _import(monkeypatch, dst, archive, keep_host=True)
+
+
+def test_a_job_only_an_interrupted_restore_still_holds_counts_as_a_job(homes, monkeypatch, capsys):
+    """The published list names the generation its job is in; the next load applies it."""
+    import shutil
+
+    from cron import jobs as cron_jobs
+    from cron import runtime_state, store_pair
+    src, dst, tmp = homes
+    (src / "cron/jobs.json").unlink()
+    archive = _backup(monkeypatch, src, tmp / "src.zip")
+    _records_on(monkeypatch, src, dst)
+    for home in (src, dst):
+        env = home / ".env"
+        env.write_text(env.read_text().replace("HERMES_CRON_OVERRIDES=both", "HERMES_CRON_OVERRIDES=only"))
+    monkeypatch.setenv("HERMES_CRON_OVERRIDES", "only")
+    monkeypatch.setenv("HERMES_HOME", str(src))
+    jid = cron_jobs.create_job("Check.", "every 1h", name="Mine")["id"]
+    pair = tmp / "pair"
+    pair.mkdir()
+    store_pair.capture(src, pair)
+    real = runtime_state.apply_pending
+
+    def stopped(conn, gen):
+        if gen in (dst / "cron/jobs.json").read_text() and not (tmp / "stopped").exists():
+            shutil.copytree(dst / "cron", tmp / "stopped")
+        return real(conn, gen)
+
+    monkeypatch.setattr(runtime_state, "apply_pending", stopped)
+    store_pair.restore(pair, dst)
+    monkeypatch.setattr(runtime_state, "apply_pending", real)
+    runtime_state.drop_database(dst / "cron")
+    shutil.rmtree(dst / "cron")
+    shutil.copytree(tmp / "stopped", dst / "cron")
+    assert json.loads((dst / "cron/jobs.json").read_text())["jobs"] == []
+
+    assert "has no cron/jobs.json" in _refused(monkeypatch, capsys, dst, archive)
+
+    monkeypatch.setenv("HERMES_HOME", str(dst))
+    assert [job["id"] for job in cron_jobs.load_jobs()] == [jid]
 
 
 def test_an_agent_without_a_cron_store_has_no_jobs_whatever_its_settings(homes, monkeypatch):

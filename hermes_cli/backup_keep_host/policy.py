@@ -335,7 +335,7 @@ class KeepHostImport:
         self.new_dirs = {root / "profiles" / n for n in self.profiles if not (root / "profiles" / n).exists()}
         # Older releases also backed the profile list up from a home, and kept an undo point they could not finish.
         self.from_undo = (_PROFILES_MANIFEST in self.rels and self.source.name.startswith(_UNDO_PREFIX)
-                          and not self.source.name.endswith(INCOMPLETE_ZIP_SUFFIX))
+                          and self.source.suffix == ".zip" and not self.source.name.endswith(INCOMPLETE_ZIP_SUFFIX))
         before, introduced, pending = _undo_profiles(zf, prefix) if self.from_undo else (set(), set(), {})
         # Absence from the snapshot alone says nothing about who added a profile later.
         self.created = (_profile_names(root) & introduced) - before - self.profiles if introduced else set()
@@ -782,13 +782,16 @@ def _has_jobs(home: Path) -> bool:
     with cron_jobs.use_cron_store(home):
         try:
             jobs = cron_jobs._peek_jobs_unlocked()
-            with runtime_state.reading(home / store_pair.CRON_DIR) as conn:  # never brings an older schema up in place
+            # A restore that stopped after publishing the list has its records in the generation the list names.
+            gen = cron_jobs._file_runtime_gen()
+            # Never brings an older schema up, or applies that generation, in place.
+            with runtime_state.reading(home / store_pair.CRON_DIR, settle=True, file_gen=gen) as conn:
                 if conn and jobs is not None:
                     jobs = runtime_state.effective_jobs(jobs, runtime_state.read_records(conn, isolate=True))[0]
             # With records on, a load refuses while the database or the mirror still knows a job the list lost.
             if jobs == [] and any((home / store_pair.CRON_DIR / name).exists() for name in (
                     store_pair.DB_NAME, runtime_state.RUNTIME_MIRROR_NAME)) and cron_jobs._record_mode() != "0":
-                return bool(cron_jobs._lost_job_ids({"jobs": jobs}, jobs))
+                return bool(cron_jobs._lost_job_ids({"jobs": jobs, "runtime_gen": gen}, jobs))
         except (OSError, RuntimeError, ValueError, sqlite3.Error):
             return True
     return jobs is None or bool(jobs)
