@@ -614,19 +614,87 @@ def _no_id(monkeypatch, fault):
 
 @pytest.mark.parametrize("mode", ["absent", "off", "shadow"])
 @pytest.mark.parametrize("place", ["delegate", "cron", "turn"])
-def test_a_start_that_gets_no_execution_id_goes_on_as_unknown(clean, caplog, mode, place):
+def test_a_start_that_gets_no_execution_id_goes_on_as_what_it_is(clean, caplog, mode, place):
     if mode != "absent":
         _switch(mode)
     process = ex.current()
     before = _answers(), _bound()
     expected = _PLACES[place](_answers)
     _no_id(clean, OSError("no entropy"))
-    assert _PLACES[place](lambda: (ex.current().kind, len(ex.lineage()))) == ("unknown", 2)
+    kind = {"delegate": "delegate_child", "cron": "cron_job", "turn": "gateway_turn"}[place]
+    assert _PLACES[place](lambda: (ex.current().kind, ex.current().execution_id, len(ex.lineage()))) == (kind, "unknown", 2)
     [line] = [r.getMessage() for r in caplog.records]
     assert line.startswith("execution unknown: a ") and "no entropy" in line
     assert _PLACES[place](_answers) == expected
     assert (_answers(), _bound()) == before
     assert ex.lineage() == (process,)
+
+
+def _booted_with(clean, tmp_path, owner):
+    """This process below card t_1, started with *owner* as the stamp: its own pid, another one, or no card at all."""
+    if owner:
+        for name, value in {**_DISPATCHED, dc.KANBAN_OWNER_PID_ENV: str(os.getpid()) if owner == "ours" else owner,
+                            "HERMES_KANBAN_DB": str(tmp_path / "kanban.db")}.items():
+            clean.setenv(name, value)
+    ex.enter_process_from_env()
+
+
+@pytest.mark.parametrize("place", [place for place in _PLACES if place not in ("process", "thread")])
+@pytest.mark.parametrize("owner", ["ours", "1", None], ids=["worker", "below-a-worker", "no-card"])
+def test_every_answer_of_a_start_without_an_execution_id_is_the_flags_answer(clean, caplog, tmp_path, owner, place):
+    def ask():
+        return {**dict(zip((p.__name__ for p in _PREDICATES), _answers())),
+                "kanban_path_is_fenced": dc.kanban_path_is_fenced(tmp_path / "kanban.db")}
+
+    _booted_with(clean, tmp_path, owner)
+    _no_id(clean, OSError("no entropy"))
+    answers = {}
+    for mode in ("off", "shadow", "on"):
+        _switch(mode)
+        answers[mode] = _PLACES[place](ask)
+    assert answers["on"] == answers["off"] == answers["shadow"]
+    assert answers["on"]["kanban_path_is_fenced"] is ("delegate" in place)
+    assert "record_mismatch" not in caplog.text
+
+
+@pytest.mark.parametrize("fault", ["id", "current"])
+@pytest.mark.parametrize(("place", "owner"), [("delegate", "ours"), ("cron", "ours"), ("turn", "1")])
+def test_a_start_without_an_execution_id_stays_under_its_card(clean, tmp_path, place, owner, fault):
+    """The guards that refuse on the card (another board, a signing grant, a model change) ask ``task_id``."""
+    from tools import kanban_tools as kt
+
+    def look():
+        clean.undo_fault()
+        now = ex.current()
+        clean.setenv("HERMES_KANBAN_DB", str(tmp_path / "other.db"))
+        with pytest.raises(kt._Reject, match="board pin changed"), kt._board(None, verb="show"):
+            pass
+        clean.setenv("HERMES_KANBAN_DB", str(tmp_path / "kanban.db"))
+        return now.kind, now.session_id, now.task_id, now.run_id, now.board_pin, now.owns_card
+
+    clean.delenv("HERMES_KANBAN_SANDBOX", raising=False)  # kanban-sandbox: off — the pin guard is skipped in it; the pins are in tmp_path
+    _booted_with(clean, tmp_path, owner)
+    uuid, current = ex.uuid, ex.current
+    clean.undo_fault = lambda: (clean.setattr(ex, "uuid", uuid), clean.setattr(ex, "current", current))
+    expected = _PLACES[place](look)
+    if fault == "id":
+        _no_id(clean, OSError("no entropy"))
+    else:
+        clean.setattr(ex, "current", _boom)
+    assert _PLACES[place](look) == expected
+    assert expected[2:] == ("t_1", 7, str(tmp_path / "kanban.db"), False)
+
+
+def test_work_started_by_a_child_without_an_execution_id_is_still_the_childs(worker):
+    _switch("on")
+    uuid = ex.uuid
+    _no_id(worker, OSError("no entropy"))
+    with dc.delegated_child_context("s_child"):
+        worker.setattr(ex, "uuid", uuid)
+        with dc.non_dispatcher_owned_context():
+            job = ex.current()
+            assert dc.is_delegated_child_context() and dc.kanban_path_is_fenced("/any/kanban.db")
+    assert (job.kind, job.parent_id, job.task_id, job.owns_card) == ("cron_job", None, "t_1", False)
 
 
 def _bound() -> tuple:

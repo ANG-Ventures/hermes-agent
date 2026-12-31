@@ -21,13 +21,14 @@ write_failures = 0
 
 
 def best_effort(conn, what, write):
-    """``write()`` inside the caller's transaction. A failure undoes only itself (savepoint): the message or the turn it
-    describes matters more. When SQLite already ended the whole transaction (a full disk), the rollback raises and the
-    caller's write fails as it would without facts."""
+    """``write()``'s answer, inside the caller's transaction. A failure undoes only itself (savepoint) and answers None:
+    the message or the turn it describes matters more. When SQLite already ended the whole transaction (a full disk), the
+    rollback raises and the caller's write fails as it would without facts."""
     global write_failures
+    answer = None
     conn.execute("SAVEPOINT turn_facts")
     try:
-        write()
+        answer = write()
     except Exception as exc:  # health: allow BLE001 -- a turn never fails for its record
         conn.execute("ROLLBACK TO turn_facts")
         write_failures += 1
@@ -35,6 +36,7 @@ def best_effort(conn, what, write):
                    "Turn facts not written (%s): %r; %d since this process started, later ones log at debug",
                    what, exc, write_failures, exc_info=write_failures == 1)
     conn.execute("RELEASE turn_facts")
+    return answer
 
 
 def initialize(conn):
@@ -181,6 +183,18 @@ class SQLiteTurnFacts:
     def get(self, turn_id):
         rows = self._read('SELECT * FROM turn_facts WHERE turn_id=?', (turn_id,))
         return TurnFacts(**dict(rows[0])) if rows else None
+
+    def execution(self, *, session_id, generation, head_admission_id):
+        rows = self._read("""SELECT t.*, a.transcript_mark FROM turn_facts t JOIN session_admissions a
+                             ON a.admission_id=t.head_admission_id AND a.generation=t.generation
+                             AND a.target_session_id=t.session_id
+                             WHERE t.session_id=? AND t.generation=? AND t.head_admission_id=?
+                             ORDER BY t.owner_epoch DESC LIMIT 1""", (session_id, generation, head_admission_id))
+        if not rows:
+            return None
+        row = dict(rows[0])
+        mark = row.pop('transcript_mark')
+        return TurnFacts(**row), mark
 
     def cut(self, *, before_epoch):
         rows = self._read("""SELECT * FROM turn_facts t WHERE ended_at IS NULL AND owner_epoch < ? AND NOT EXISTS (

@@ -4,6 +4,12 @@ A platform can deliver one message twice, and a restart is what makes it likely:
 gateway exits before confirming it. So every ``/approve`` message that answers a prompt is written down first, in a file
 that outlives the restart, and a message already in it approves no restart. It is recorded whatever it answered: a yes to
 a command is not a yes to a restart. Card buttons carry their prompt's request id and never come through here.
+
+A slash command has no message. On the gateway's own Discord connection its event has no id and is not recorded, because
+it cannot come twice: Discord sends an interaction once per gateway session, discord.py resumes a session after the last
+event it received and only inside one process, and the adapter's history sweeps take typed messages only. A Discord
+holder does give an unacknowledged command again, so it names each by its interaction id, which is recorded here.
+Slack's slash commands and the messages of Signal and SimpleX have no id here either, and are not recorded.
 """
 
 import asyncio
@@ -33,9 +39,13 @@ _LOCK = threading.Lock()
 def _read(path: Path) -> dict[str, dict[str, Any]]:
     """The recorded uses. An unreadable or damaged file raises: an unread use must not pass for no use."""
     try:
-        return json.loads(path.read_text(encoding="utf-8-sig"))
+        used = json.loads(path.read_text(encoding="utf-8-sig"))
     except FileNotFoundError:
         return {}
+    if not isinstance(used, dict) or not all(
+            isinstance(use, dict) and type(use.get("at")) in (int, float) for use in used.values()):
+        raise ValueError(f"{path} is JSON, but not a record of uses")
+    return used
 
 
 def _first_use(path: Path, message: str, answered: dict[str, Any]) -> Optional[dict[str, Any]]:
@@ -74,7 +84,7 @@ async def refusal(runner: Any, event: Any, session_key: str, request_ids: list[s
     if restart and any(arg != "all" and arg not in APPROVE_CHOICE_BY_ARG and arg not in restart for arg in args):
         return t("gateway.approve.restart_other_target")
     if not event.message_id:
-        return None  # a native slash command: the platform gives it no message to deliver again
+        return None  # not recorded: see the module docstring
     answered = {"session": session_key, "requests": request_ids,
                 "generation": runner._current_session_run_generation(session_key)}
     path = _hermes_home / "gateway" / "used_approvals.json"

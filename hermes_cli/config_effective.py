@@ -99,6 +99,16 @@ def _unlocked_effective_hit(config_path: Path, path_key: str, fail_closed: bool)
     return None if fail_closed and root_is_mapping is not True else copy.deepcopy(effective)
 
 
+def value_moves_only_with_files(config_path: Path, cache_sig: tuple[Any, ...], section: str, key: str) -> bool:
+    """Whether ``section.key`` of the effective config just read is settled by *cache_sig*
+    (``config._load_config_cache_sig``, taken before that read): the read was a good parse of those files, and
+    neither layer writes the value as a ``${VAR}``, which can move with no file changing."""
+    if versioned_cache_entry(_EFFECTIVE_CACHE, str(config_path), cache_sig) is None:
+        return False  # no file, or a failed read served from the last good copy
+    layers = (load_user_config_raw_last_good(config_path), managed_scope.load_managed_config())
+    return not any("${" in str(section_mapping(layer, section).get(key)) for layer in layers)
+
+
 def _effective(raw: dict[str, Any]) -> dict[str, Any]:
     if "agent" in raw:  # a non-mapping `agent:` reads as {}, as in load_config (#144067)
         raw = {**raw, "agent": section_mapping(raw, "agent")}

@@ -1462,7 +1462,7 @@ class RelayAdapter(SendOnce, RelayAuthLifecycleMixin, RelayDiscordInteractionMix
         """``helpers.typing_metadata_for_turn`` hook: the turn's typing metadata, status anchor fixed."""
         return self._with_status_thread_anchor(chat_id, metadata, anchor)
 
-    async def edit_message(
+    async def _edit_once(
         self,
         chat_id: str,
         message_id: str,
@@ -1471,7 +1471,7 @@ class RelayAdapter(SendOnce, RelayAuthLifecycleMixin, RelayDiscordInteractionMix
         finalize: bool = False,
         metadata: Optional[dict[str, Any]] = None,
     ) -> SendResult:
-        """Edit a relayed message through the connector-owned platform API."""
+        """Edit a relayed message through the connector-owned platform API (``SendOnce.edit_message``)."""
         if self._transport is None:
             return SendResult(success=False, error="no transport")
         result = await self._outbound(
@@ -1983,10 +1983,10 @@ class RelayAdapter(SendOnce, RelayAuthLifecycleMixin, RelayDiscordInteractionMix
             await self._notify_prompt_expired(event)
             return True
         self._note_prompt_resolved(prompt_id)
-
         kind = state.get("kind")
         chat_id = str(state.get("chat_id") or getattr(event.source, "chat_id", ""))
-        from gateway.relay.prompt_resolvers import PROMPT_RESOLVERS
+        from gateway.relay.prompt_resolvers import PROMPT_RESOLVERS, close_prompt
+        close_prompt(self, event, chat_id)
         handler = PROMPT_RESOLVERS.get(kind)
         try:
             if handler is None:

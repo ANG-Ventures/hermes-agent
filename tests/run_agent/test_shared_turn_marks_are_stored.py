@@ -11,6 +11,7 @@ from agent.memory_manager import MemoryManager
 from gateway.run import _build_gateway_agent_history
 from gateway.run_turn import bound_model_input_without_hygiene
 from session_rules.shared_turns import mark_shared, shared_mark, without_shared_turns
+from session_rules.turns import _SUMMARY_END_MARKER
 from tests.agent.test_micro_compaction import _compressor
 from tests.agent.test_tool_call_incremental_persistence import (
     _attach_real_session_db, _make_agent, _mock_response, _mock_tool_call)
@@ -81,6 +82,116 @@ def test_a_correction_after_a_compaction_marks_the_copy_the_compaction_stored(ch
     chat("DELTA")
     text = chat.provider.transcripts[-1]
     assert [word in text for word in ("re ALPHA", "found DELTA", "BRAVO", "CHARLIE")] == [True, True, False, False]
+
+
+@pytest.mark.parametrize("in_place", [True, False])
+def test_a_correction_after_a_summary_took_the_opener_marks_the_stored_summary(chat, in_place):
+    """The summary has the assistant's role, so no user row holds the turn's opener any more. The rows the turn wrote
+    between the compaction and the correction go with it."""
+    seen = []
+
+    def compacted(agent):
+        engine = agent.context_compressor = MagicMock(
+            compression_count=1, last_prompt_tokens=0, last_completion_tokens=0, _last_summary_error=None,
+            _last_compress_aborted=False, _last_aux_model_failure_model=None, _last_aux_model_failure_error=None)
+        engine.compress.side_effect = lambda messages, *a, **k: [
+            {"role": "user", "content": "ALPHA"},
+            {"role": "assistant", "content": "SUMMARY of BRAVO", "_compressed_summary": True},
+            {"role": "user", "content": "go on"}, *messages[-1:]]
+        agent._compression_feasibility_checked, agent.compression_in_place = True, in_place
+        messages = agent._session_messages
+        messages[:] = agent._compress_context(messages, "", approx_tokens=100, force=True)[0]
+        seen.append(agent)
+    chat("ALPHA")
+    chat("BRAVO", correction="CHARLIE", before_correction=compacted)
+    [agent] = seen
+    assert (agent.session_id == "s") is in_place
+    rows = [row for row in conversation(agent._session_db, agent.session_id) if row["role"] != "system"]
+    assert [word in str(rows) for word in ("SUMMARY", "go on", "found BRAVO", "CHARLIE", "re BRAVO")] == [True] * 5
+    assert _private(rows) == ["ALPHA"]
+    if in_place:   # the next turn loads this session
+        chat("DELTA")
+        assert [word in chat.provider.transcripts[-1] for word in ("ALPHA", "found DELTA", "SUMMARY", "BRAVO")] == [
+            True, True, False, False]
+
+
+@pytest.mark.parametrize("role", ["assistant", "user"])
+@pytest.mark.parametrize("restated", [True, False])
+def test_a_correction_after_a_restated_opener_marks_the_summary_before_it_too(chat, role, restated):
+    """The compressor restates the unfinished request behind its summary, under the request's own uid. An opener that was
+    not restated is in no summary: the one before it is about earlier turns."""
+    def compacted(agent):
+        messages = agent._session_messages
+        opener = next(row for row in messages if row["content"] == "BRAVO")
+        engine = agent.context_compressor = MagicMock(
+            compression_count=1, last_prompt_tokens=0, last_completion_tokens=0, _last_summary_error=None,
+            _last_compress_aborted=False, _last_aux_model_failure_model=None, _last_aux_model_failure_error=None)
+        summary = {"role": role, "content": f"SUMMARY of {'BRAVO' if restated else 'ALPHA'}\n\n{_SUMMARY_END_MARKER}",
+                   "_compressed_summary": True}
+        tail = [{"role": "assistant", "content": "kept"}] if role == "user" else []
+
+        def compress(rows, *_a, **_k):
+            if not restated:
+                return [summary, *tail, *rows[rows.index(opener):]]
+            head = [{"role": "user", "content": "ALPHA"}] if role == "assistant" else []
+            return _compressor("")._reappend_inflight_user_task([*head, summary, *tail], opener)
+        engine.compress.side_effect = compress
+        agent._compression_feasibility_checked, agent.compression_in_place = True, True
+        messages[:] = agent._compress_context(messages, "", approx_tokens=100, force=True)[0]
+        assert any("BRAVO" in str(row["content"]) and row["role"] == "user" and not row.get("_compressed_summary")
+                   for row in messages)
+    chat("ALPHA")
+    chat("BRAVO", correction="CHARLIE", before_correction=compacted)
+    chat("DELTA")
+    text = chat.provider.transcripts[-1]
+    assert [word in text for word in ("found DELTA", "SUMMARY", "BRAVO", "CHARLIE")] == [True, not restated, False, False]
+
+
+@pytest.mark.parametrize("opener_is", ["summarized", "restated", "rewritten"])
+@pytest.mark.parametrize("corrected, first_write_fails", [(True, False), (True, True), (False, False)])
+def test_a_correction_reaches_the_tool_round_a_compaction_kept(chat, monkeypatch, opener_is, corrected, first_write_fails):
+    """Behind an earlier shared turn the compaction says "private" on the first row it kept as it was. When that row is of
+    the running turn, a mark on the summary or the opener before it ends there."""
+    seen = []
+
+    def compacted(agent):
+        messages = agent._session_messages
+        opener = next(row for row in messages if row["content"] == "BRAVO")
+        engine = agent.context_compressor = MagicMock(
+            compression_count=1, last_prompt_tokens=0, last_completion_tokens=0, _last_summary_error=None,
+            _last_compress_aborted=False, _last_aux_model_failure_model=None, _last_aux_model_failure_error=None)
+
+        def compress(rows, *_a, **_k):
+            tail = rows[rows.index(opener) + 1:]
+            if opener_is == "rewritten":
+                return [{**opener, "content": "SUMMARY, then BRAVO"}, *tail]
+            kept = [{"role": "user", "content": "ZERO"},
+                    {"role": "assistant", "content": f"SUMMARY of BRAVO\n\n{_SUMMARY_END_MARKER}", "_compressed_summary": True}, *tail]
+            return kept if opener_is == "summarized" else _compressor("")._reappend_inflight_user_task(kept, opener)
+        engine.compress.side_effect = compress
+        agent._compression_feasibility_checked, agent.compression_in_place = True, True
+        messages[:] = agent._compress_context(messages, "", approx_tokens=100, force=True)[0]
+        seen.extend(shared_mark(row) for row in messages if row.get("tool_calls"))
+        if first_write_fails:
+            from agent import session_persistence
+            merge, tried = session_persistence._merge_row_metadata, set()
+
+            def fails_once(agent_, row_id, patch):
+                if "shared_turn" in patch and row_id not in tried:
+                    tried.add(row_id)
+                    return False
+                return merge(agent_, row_id, patch)
+            monkeypatch.setattr(session_persistence, "_merge_row_metadata", fails_once)
+    chat("ALPHA", correction="CHARLIE")
+    chat("BRAVO", correction="ECHO" if corrected else None, before_correction=compacted)
+    kept = _private([row for row in chat.history() if row["role"] != "system"])   # a later load may hide a wrong mark
+    chat("DELTA")
+    text = chat.provider.transcripts[-1]
+    if corrected:
+        assert kept == []
+        assert seen == [False]   # the layout this is about
+    assert [word in text for word in ("found DELTA", "found BRAVO", "c-BRAVO", "ECHO", "SUMMARY", "ALPHA")] == [
+        True, not corrected, not corrected, False, False, False]
 
 
 def test_a_turn_nobody_corrects_stores_no_mark(chat):

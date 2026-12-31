@@ -115,7 +115,8 @@ ACTIVE_CLONES_SQL = (
 
 ACTIVE_USER_ROW_BY_UID_SQL = (
     "SELECT id, content, api_content FROM messages WHERE session_id = ? AND message_uid = ? "
-    "AND role = 'user' AND active = 1 ORDER BY id DESC LIMIT 1")
+    "AND role = 'user' AND active = 1 AND EXISTS (SELECT 1 FROM sessions WHERE id = messages.session_id) "
+    "ORDER BY id DESC LIMIT 1")
 
 
 _SET_DISPLAY_META_SQL = "UPDATE messages SET display_metadata = ? WHERE id = ?"

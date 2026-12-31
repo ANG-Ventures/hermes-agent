@@ -732,7 +732,7 @@ def _counting_exe(path, log, stdout):
     """A fake executable that appends its argv to `log` and prints `stdout`."""
     path.write_text("#!/bin/sh\n"
                     f"echo \"$@\" >> {log}\n"
-                    f"echo {stdout}\n")
+                    f"echo {stdout}\n", encoding="utf-8")
     path.chmod(0o755)
 
 
@@ -775,7 +775,7 @@ def test_default_reader_goes_through_op_cached_read_when_present(op_env, tmp_pat
     # run with the gateway's own interpreter, so the fake is Python, not sh
     (root / "scripts" / "op-cached-read").write_text(
         "import sys\n"
-        f"open({str(cached_log)!r}, 'a').write(' '.join(sys.argv[1:]) + '\\n')\n"
+        f"open({str(cached_log)!r}, 'a', encoding='utf-8').write(' '.join(sys.argv[1:]) + '\\n')\n"
         "print('cached-tok')\n", encoding="utf-8")
     assert BridgeExtractor._op_read("op://V/p/secret") == "cached-tok"
     assert cached_log.read_text(encoding="utf-8-sig").split()[-1] == "op://V/p/secret"
