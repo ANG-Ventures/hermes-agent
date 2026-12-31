@@ -1,9 +1,15 @@
 """The wake helpers' state (``kanban_boomerang_wake.BoomerangWakeState``) with ``records.owed_wakes`` in shadow or on:
-the claims, handbacks and dead letters are rows of ``owed_wakes`` on their card's board. Off never comes here."""
+the claims, handbacks and dead letters are rows of ``owed_wakes`` on their card's board. Off never comes here.
+
+Both modes ask the boards while they hold ``ah._LOCK``, several calls to a hold; for a board on another computer each is
+an ssh call. All calls of one hold share one deadline, ``CALL_S`` from its read: what is left of it is the limit of the
+next call, and past it none is sent. In *on* the read or write then fails as when the home does not answer; in
+shadow it is a ``record_mismatch`` line and the files go on."""
 from __future__ import annotations
 
 import copy
 import logging
+import math
 import time
 
 from gateway import kanban_boomerang_wake as ah, kanban_wake_queue as wake_queue
@@ -70,10 +76,13 @@ class RowState(ah.BoomerangWakeState):
         self.before = {}
         self.retired = set()
         self.closing = set()
+        self.until = math.inf   # time.monotonic() by which the calls of this hold of _LOCK end
 
     def _op(self, action, board, **kwargs):
+        from hermes_cli.kanban_coordinator import answer_by
         from hermes_cli.kanban_wakes import gateway_op
-        return gateway_op(action, board, profile=self.profile, **kwargs)
+        with answer_by(self.until):
+            return gateway_op(action, board, profile=self.profile, **kwargs)
 
     def _commit(self, events, *, importing=False, again=False):
         from gateway.kanban_watchers_notifier import claimant_id
@@ -137,6 +146,8 @@ class RowState(ah.BoomerangWakeState):
             self.closing = {r['key'] for r in records}
 
     def _read(self, *keys, shared=False):
+        from hermes_cli import kanban_coordinator
+        self.until = time.monotonic() + kanban_coordinator.CALL_S   # every hold of _LOCK that asks a board reads first
         if self.mode == 'shadow':
             data = super()._read(shared=shared)
             try:
