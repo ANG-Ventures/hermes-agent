@@ -795,6 +795,44 @@ def test_a_row_written_here_while_the_copy_goes_in_is_sent_before_the_pull_repla
     assert rig.host.rows()[-1]["content"] == "written meanwhile"
 
 
+@pytest.mark.parametrize("dies", ["before the rows are replaced", "after them"])
+def test_a_row_written_while_a_dead_pull_is_done_again_is_not_lost(rig, monkeypatch, dies):
+    """Prism f7cae7b9f55f. Before: the row is unsent like any other, and the loop sends it. After: the rows here are the
+    dead pull's, which the loop must not send, so the next pull keeps the one the copy lacks."""
+    from persistence.sqlite.admin import moved_import
+    _begin(rig)
+    rig.source.pulling = lambda sid: pull_module.pulling(rig.host.home, sid)
+    rig.run(5)
+    monkeypatch.setattr(moved_import, "STEP_S", 0)
+
+    def again():
+        return arrive(rig.host.home, SID, 3, lambda _sid: _pulled_copy(rig), profile_name="default", wait_s=0)
+
+    def killed(*_args, **_more):
+        raise KeyboardInterrupt
+    with monkeypatch.context() as patched:
+        if dies == "after them":
+            note = pull_module._note
+            patched.setattr(pull_module, "_note", lambda *a, **k: note(*a, **k) if a[2] is True else killed())
+        else:
+            patched.setattr(moved_import.time, "sleep", killed)
+        with pytest.raises(KeyboardInterrupt):
+            again()
+    with monkeypatch.context() as patched:
+        late = iter([said("user", "late")])
+        patched.setattr(moved_import.time, "sleep", lambda _s: seed_messages(rig.host.store, SID, *late))
+        with pytest.raises(UnpushedRows):
+            again()
+    rig.run(20)
+    assert again() is True and not pull_module.pulling(rig.host.home, SID)
+    assert [row["content"] for row in rig.host.rows()].count("late") == 1 and rig.host.rows()[-1]["content"] == "late"
+    rig.loop._leases = _granted("ci-box", 3)
+    rig.source.pulled = lambda sid: pulled(rig.host.home, sid)
+    seed_messages(rig.host.store, SID, said("user", "the next turn"))
+    rig.run(20)
+    assert [row["content"] for row in rig.copy()][-2:] == ["late", "the next turn"]
+
+
 def test_a_pull_that_dies_while_this_computers_older_grant_is_in_force_pushes_nothing(rig, monkeypatch):
     """07194fd6bbdd: a returning computer keeps the grant it held last published until ``arrive`` returns. The copy
     is still of that epoch here, so the receiver would apply the half-pulled rows under it."""
