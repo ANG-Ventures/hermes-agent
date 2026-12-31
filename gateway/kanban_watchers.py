@@ -2473,6 +2473,7 @@ class GatewayKanbanWatchersMixin:
                         # chat subscribes to many tasks) legible at a glance.
                         who = (task.assignee if task and task.assignee else None)
                         tag = f"@{who} " if who else ""
+                        ran_on = f"\n{ev.payload['ran_on']}" if ev.payload and ev.payload.get("ran_on") else ""
                         if kind == "completed":
                             # Prefer the run's summary (the worker's
                             # intentional human-facing handoff, carried
@@ -2480,9 +2481,7 @@ class GatewayKanbanWatchersMixin:
                             # task.result for legacy rows written before
                             # runs shipped.
                             handoff = ""
-                            payload_summary = None
-                            if ev.payload and ev.payload.get("summary"):
-                                payload_summary = str(ev.payload["summary"])
+                            payload_summary = str((ev.payload or {}).get("summary") or "")
                             if payload_summary:
                                 lines = payload_summary.strip().splitlines()
                                 h = lines[0][:200] if lines else payload_summary[:200]
@@ -2506,12 +2505,12 @@ class GatewayKanbanWatchersMixin:
                                 msg = (
                                     f"↩️ {board_tag}{tag}Kanban {sub['task_id']} closed"
                                     f" — premise superseded by "
-                                    f"{str(superseded_by)[:160]} — {title}{handoff}"
+                                    f"{str(superseded_by)[:160]} — {title}{handoff}{ran_on}"
                                 )
                             else:
                                 msg = (
                                     f"✔ {board_tag}{tag}Kanban {sub['task_id']} done"
-                                    f" — {title}{handoff}"
+                                    f" — {title}{handoff}{ran_on}"
                                 )
                         elif kind == "blocked":
                             reason = ""
@@ -2590,7 +2589,7 @@ class GatewayKanbanWatchersMixin:
                                 )
                             msg = (
                                 f"👀 {board_tag}{tag}Kanban {sub['task_id']} ready for review"
-                                f" — {title}{handoff}"
+                                f" — {title}{handoff}{ran_on}"
                             )
                         elif kind == "changes_requested":
                             payload = ev.payload or {}

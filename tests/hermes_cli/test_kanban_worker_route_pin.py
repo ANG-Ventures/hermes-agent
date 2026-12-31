@@ -152,6 +152,7 @@ def test_unpinned_worker_auth_fallback_is_recorded(board, monkeypatch):
     sub = _events(tid, "worker_route_substituted")
     assert [r for r, _ in sub] == [run_id]
     assert sub[0][1]["stage"] == "auth"
+    assert sub[0][1]["cause"] == "rate_limit"
     assert sub[0][1]["from_provider"] == "openai-codex"
     assert sub[0][1]["to_provider"] == "claude-bpr"
 

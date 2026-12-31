@@ -519,7 +519,7 @@ class CLIAgentSetupMixin:
         ``pin_model``: a kanban card MODEL pin — rungs naming another model are refused
         (recorded once via ``record_worker_route_pin_refused``), never started on."""
         from cli import _cprint, logger
-        from hermes_cli.auth import AuthError, primary_failure_wording
+        from hermes_cli.auth import AuthError, is_rate_limited_auth_error, primary_failure_wording
         from hermes_cli.kanban_worker_route import (
             record_worker_route_pin_refused,
             record_worker_route_substitution,
@@ -538,8 +538,6 @@ class CLIAgentSetupMixin:
                 # The card pins the MODEL: never start on another one.
                 if not _pin_refused_logged:
                     _pin_refused_logged = True
-                    from hermes_cli.auth import is_rate_limited_auth_error
-
                     _rate_limited = is_rate_limited_auth_error(primary_exc)
                     record_worker_route_pin_refused(
                         provider=getattr(self, "requested_provider", None), model=getattr(self, "model", None),
@@ -569,6 +567,7 @@ class CLIAgentSetupMixin:
                         stage="auth", from_provider=getattr(self, "requested_provider", None),
                         from_model=getattr(self, "model", None), to_provider=_fb_provider,
                         to_model=_fb_model, reason=str(primary_exc),
+                        cause="rate_limit" if is_rate_limited_auth_error(primary_exc) else "auth",
                     )
                 except Exception:
                     logger.debug("worker route substitution record failed", exc_info=True)
