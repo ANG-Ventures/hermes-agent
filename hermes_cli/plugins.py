@@ -1587,6 +1587,8 @@ def _get_pre_tool_call_directive_details(
         if action == "block" and not message:
             continue
         if action == "block":
+            if any(isinstance(other, dict) and other.get("action") == "approve" for other in hook_results):
+                message = ApprovalRefused(message)
             return _PreToolCallDirective(action="block", message=message, modified_args=modified_args)
         # approve is held back until the whole list has been scanned for a veto.
         if first_approve is None:
@@ -1634,7 +1636,8 @@ def _connector_effect(tool_name: str, details: _PreToolCallDirective, args: Opti
 
 
 class ApprovalRefused(str):
-    """The block message of an approval gate that denied, timed out or failed; a hook's own veto stays a plain str."""
+    """The block message of a call that needed a human's yes and did not get it: the approval gate denied, timed out or
+    failed, or a veto won over another hook's ``approve``. A veto alone stays a plain str."""
 
 
 def _resolve_block_from_details(

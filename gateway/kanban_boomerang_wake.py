@@ -3302,7 +3302,7 @@ def _hook_pass_off() -> Optional[Path]:
 class WakeHookRefused(Exception):
     def __init__(self, line: str, approval: bool = False):
         super().__init__(line)
-        self.line, self.approval = line, approval   # approval: the human gate said no, not a hook's own veto
+        self.line, self.approval = line, approval   # approval: a human's yes was needed and not given
 
 
 def _card_status(entry: dict) -> str:

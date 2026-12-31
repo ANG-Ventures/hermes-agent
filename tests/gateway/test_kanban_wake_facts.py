@@ -206,10 +206,13 @@ def test_a_full_status_page_says_it_may_be_incomplete(env, github, rows, full):
     assert ("this list may be incomplete" in _brief(env, _handed_back(env))) is full
 
 
-def test_a_job_wake_reads_the_pr_its_text_names(env, github):
+@pytest.mark.parametrize("text", [
+    f"your PR {REPO}#88 is named by main-train",
+    f"{REPO}#88 waits on {REPO}#71; see https://github.com/{REPO}/pull/88"])
+def test_a_job_wake_reads_the_pr_its_text_names(env, github, text):
     github[f"repos/{REPO}/pulls/88"] = {**github[PULL], "title": "The job's own PR"}
     _switch(brief_facts=True)
-    entry = _handed_back(env, row="mechanical_wake", wake_text=f"your PR {REPO}#88 is named by main-train")
+    entry = _handed_back(env, row="mechanical_wake", wake_text=text)
     assert "The job's own PR" in _brief(env, entry)
 
 
@@ -259,6 +262,23 @@ def test_a_refused_approval_starts_no_helper(env, github, monkeypatch, gate):
 
     monkeypatch.setattr(approval_gate, "request_tool_approval", answer)
     monkeypatch.setattr(lifecycle, "invoke_hook", lambda name, **kw: [{"action": "approve", "message": "ask first"}]
+                        if name == "pre_tool_call" and "CARD_BODY" in kw["args"]["goal"] else [])
+    calls = _delegate(monkeypatch, {"status": "completed", "summary": "no verdict"})
+    _switch(brief_facts=True)
+    entry = _handed_back(env)
+    _start(env, entry, ah.MODE_FRESH)
+    assert calls == []
+    assert _claims()[entry["key"]]["outcome"] == ah.HOOK_REFUSED
+
+
+@pytest.mark.parametrize("order", [("approve", "block"), ("block", "approve")])
+def test_a_veto_beside_an_approval_request_starts_no_helper(env, github, monkeypatch, order):
+    """The veto wins, so nobody is asked: the plain brief must not start on a card another hook wanted a yes for."""
+    from approval import gate as approval_gate
+    from hermes_cli import lifecycle
+
+    monkeypatch.setattr(approval_gate, "request_tool_approval", lambda *_a, **_k: pytest.fail("a vetoed call was asked for"))
+    monkeypatch.setattr(lifecycle, "invoke_hook", lambda name, **kw: [{"action": a, "message": a} for a in order]
                         if name == "pre_tool_call" and "CARD_BODY" in kw["args"]["goal"] else [])
     calls = _delegate(monkeypatch, {"status": "completed", "summary": "no verdict"})
     _switch(brief_facts=True)
