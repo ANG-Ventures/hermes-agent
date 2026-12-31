@@ -4121,17 +4121,16 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             "--session, --priority, --no-worker, --worker-ok, --no-page, --page, "
             "--skill, --clear-skills, --started-by, --owner-notices, --boomerang-wake or "
             "--no-boomerang-wake)", 2)
-    from hermes_cli import kanban_requires_words as _krw
+    from hermes_cli import kanban_requires_words as _krw, kanban_studio_browser_pin as _ksbp
     from hermes_cli.kanban_slash_surface import operator_flag_refusal
     unknown_ok = (getattr(args, "requires_unknown_ok", None) or "").strip()
     if (why := operator_flag_refusal("edit", args)):
         return _err(why, 2)
-    unknown = _krw.refusal(body) if body is not None else None
+    unknown = _krw.refusal(body)
     if unknown and not unknown_ok:
         return _err(f"kanban edit: {unknown}", 2)
-    from hermes_cli import kanban_studio_browser_pin as _ksbp
     studio_pin_ok = (getattr(args, "studio_pin_ok", None) or "").strip()
-    from hermes_cli.kanban_records import placement_attrs_for_edit
+    from hermes_cli.kanban_records import placement_edit_view
     from hermes_cli import kanban_retired_repo as _krr
     retired_ok = (getattr(args, "retired_repo_ok", None) or "").strip()
     retired = _krr.refusal(body) if body is not None else None
@@ -4151,10 +4150,11 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     with kbc.connect_closing() as conn:
         refusal, studio_pin = _ksbp.edit_preflight(
             body, studio_pin_ok, lambda: kb.SqliteRecordStore(conn).get_task(args.task_id),
-            lambda: placement_attrs_for_edit(conn, args.task_id),
+            lambda: placement_edit_view(conn, args.task_id),
         )
-        if refusal:
-            return _err(f"kanban edit: {refusal}", 2)
+        why, unknown = _krw.edit_preflight(conn, args.task_id, body, unknown, unknown_ok)
+        if refusal or why:
+            return _err(f"kanban edit: {refusal or why}", 2)
         if retired:
             # Same rule (t_40cfe0c3): refuse only an edit that ADDS a retired Repo: slug the old body lacked.
             old = kb.SqliteRecordStore(conn).get_task(args.task_id)
