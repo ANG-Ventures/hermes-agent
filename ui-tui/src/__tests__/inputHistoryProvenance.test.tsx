@@ -18,9 +18,11 @@ import { patchUiState, resetUiState } from '../app/uiStore.js'
 import { useComposerState } from '../app/useComposerState.js'
 import { useInputHandlers } from '../app/useInputHandlers.js'
 import { useSubmission } from '../app/useSubmission.js'
+import { TextInput } from '../components/textInput.js'
 import { expandTokens } from '../domain/attachments.js'
 import { recalledEntry } from '../domain/historyEntry.js'
 import { typedInput } from '../hooks/useQueue.js'
+import { isMac } from '../lib/platform.js'
 import { pasteTokenLabel } from '../lib/text.js'
 
 // The editor runs without a terminal to hand over.
@@ -33,6 +35,8 @@ vi.mock('@hermes/ink', async original => ({
 
 const UP = '\x1b[A'
 const DOWN = '\x1b[B'
+const CLEAR_LINE = '\x15'
+const UNDO = isMac ? '\x1b[122;9u' : '\x1a'
 const UNTYPED = expect.stringContaining('sent as text, not run: it holds text that was not typed here')
 const PASTE = 'a\nb\nc\nd\n{!id}'
 
@@ -66,7 +70,7 @@ afterEach(() => {
 
 type Rpc = (method: string, params: any) => unknown
 
-function mount({ canonical = false, rpc = () => undefined, suggestion }: { canonical?: boolean; rpc?: Rpc; suggestion?: string } = {}) {
+function mount({ canonical = false, line = false, rpc = () => undefined, suggestion }: { canonical?: boolean; line?: boolean; rpc?: Rpc; suggestion?: string } = {}) {
   const request = vi.fn(async (method: string, params: any) => {
     const own = rpc(method, params)
 
@@ -106,7 +110,17 @@ function mount({ canonical = false, rpc = () => undefined, suggestion }: { canon
       terminal: { hasSelection: false, scrollRef: { current: null }, stdout }, voice: { recordKey: 'ctrl+b' }, wheelStep: 3
     } as any)
 
-    return <Text>composer</Text>
+    // With `line` the keys also reach the real input line, wired as useMainApp's updateInput does.
+    return line ? (
+      <TextInput
+        onChange={(value, undone) => {
+          composer.actions.syncTokens(value, undone)
+          composer.actions.setInput(value)
+        }}
+        onSubmit={submission.submit}
+        value={composer.state.input}
+      />
+    ) : <Text>composer</Text>
   }
 
   const instance = renderSync(<Harness />, { patchConsole: false, stdin: stdin as any, stdout: stdout as any })
@@ -115,6 +129,7 @@ function mount({ canonical = false, rpc = () => undefined, suggestion }: { canon
   const sent = (method: string) => request.mock.calls.filter(([name]) => name === method).map(([, params]) => params)
 
   const h = {
+    calls: () => request.mock.calls.map(([name]) => name),
     commands: () => sent('shell.exec').map(params => params.command),
     get composer() {
       return composer
@@ -563,9 +578,13 @@ it('a recalled entry does not take the attachment of the draft it set aside', as
   expect(h.shown).toBe(draft)
   expect(h.composer.refs.tokensRef.current).toEqual(chips)
 
+  // Sent as it is, the entry takes no image along: the gateway gives a prompt all that are attached.
+  expect(h.detached()).toEqual([])
   await h.key(UP)
   await h.enter()
   expect(h.prompts()).toEqual([literal, literal])
+  expect(h.calls().filter(name => name === 'image.detach' || name === 'prompt.submit')).toEqual(['prompt.submit', 'image.detach', 'prompt.submit'])
+  expect(h.detached()).toEqual(['/tmp/a.png'])
 })
 
 it('an image attached to a recalled entry goes with it, and the draft keeps its own', async () => {
@@ -627,4 +646,57 @@ it('a paste opened with Ctrl+P and saved in the editor runs nothing; a typed dra
   await h.composer.actions.openEditor()
   await settle()
   expect(h.commands()).toEqual(['date'])
+})
+
+it.each(['suggestion', 'opened paste'])('undo brings an erased %s back as text that was not typed', async what => {
+  const h = mount({ line: true, suggestion: 'note {!echo x}' })
+
+  if (what === 'suggestion') {
+    await h.key('\t')
+  } else {
+    await h.paste(PASTE)
+    h.composer.actions.togglePaste(1)
+    await settle()
+  }
+
+  const text = h.shown
+
+  while (h.shown) {
+    await h.key(CLEAR_LINE)
+    await h.key('\x7f')
+  }
+
+  while (h.shown !== text) {
+    const before = h.shown
+    await h.key(UNDO)
+    expect(h.shown).not.toBe(before)
+  }
+
+  await h.key('\r')
+  expect(h.commands()).toEqual([])
+  expect(h.prompts()).toEqual([text])
+
+  // The next draft is typed, also after an undo in it.
+  patchUiState({ busy: false })
+  await h.key('!date')
+  await h.key('s')
+  await h.key(UNDO)
+  await h.key('\r')
+  expect(h.commands()).toEqual(['date'])
+})
+
+it('an image attached to both the draft and the recalled entry stays attached for the draft', async () => {
+  const h = mount(attachPng)
+
+  await h.type('older')
+  await h.enter()
+  await h.composer.actions.attachImagePath('/tmp/a.png')
+  await settle()
+  await h.key(UP)
+  await h.composer.actions.attachImagePath('/tmp/a.png')
+  await settle()
+  await h.key(DOWN)
+
+  expect(h.composer.refs.tokensRef.current).toMatchObject([{ path: '/tmp/a.png' }])
+  expect(h.detached()).toEqual([])
 })

@@ -228,6 +228,10 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
     setPasteExpanded(Boolean(span))
   }, [])
 
+  // Text the user did not type was erased from the line. The line can still undo that, and the text
+  // that comes back then is no more typed than it was.
+  const erasedUntyped = useRef(false)
+
   const inputGeneration = useRef(0)
   const setInput = useCallback((next: Parameters<StateSetter<string>>[0], fromBrowse = false) => {
     const prev = inputRef.current
@@ -249,7 +253,9 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
     landingValue.current = null
 
     if (pasteSpanRef.current) {
-      setPasteSpan(shiftSpan(prev, inputRef.current, pasteSpanRef.current))
+      const span = shiftSpan(prev, inputRef.current, pasteSpanRef.current)
+      erasedUntyped.current ||= !span
+      setPasteSpan(span)
     }
 
     setInputState(inputRef.current)
@@ -290,6 +296,11 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
   }, [setHistoryIdx])
 
   const clearIn = useCallback(() => {
+    // Replacing the line's text from here ends its undo history; an empty line keeps it.
+    if (inputRef.current) {
+      erasedUntyped.current = false
+    }
+
     rowDraft.current = null
     draftLife.current++
     draftEpoch.current++
@@ -366,10 +377,15 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
 
       const queued = queueRef.current.flatMap(row => typedChips(row) ?? [])
 
+      // `image.detach` takes every copy of an image's path, but one copy of a clip's.
+      const shared = [...tokensRef.current, ...(browse.current?.draft.tokens ?? [])].filter(
+        token => token.kind === 'image' && !gone.includes(token)
+      )
+
       for (const token of gone) {
         // `image.detach` drops the path from the standalone queue of images AND clips. A queued row's
         // own stay attached: the row still holds them, whatever becomes of the copy in the composer.
-        if (!queued.some(chip => chip.path === token.path) && (token.kind === 'image' || token.kind === 'media') && !gw.isCanonical) {
+        if (![...queued, ...shared].some(chip => chip.path === token.path) && (token.kind === 'image' || token.kind === 'media') && !gw.isCanonical) {
           void gw.request('image.detach', { path: token.path, session_id: getUiState().sid }).catch(() => {})
         }
       }
@@ -380,6 +396,14 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
     [gw, queueRef, setComposerTokens]
   )
 
+  /** The history entry shown becomes the draft; the one it set aside is gone with its attachments. */
+  const dropSetAside = useCallback(() => {
+    if (browse.current) {
+      dropTokens(browse.current.draft.tokens)
+      leaveHistory()
+    }
+  }, [dropTokens, leaveHistory])
+
   /**
    * Deleting an `[[ Image N ]]` token IS how you unattach the image — there is
    * no separate control. Reconcile on every edit so the gateway's
@@ -387,26 +411,30 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
    * what used to make a stale image ride along on the next unrelated turn.
    */
   const syncTokens = useCallback(
-    (value: string) => {
+    (value: string, undone = false) => {
       // The draft is the buffered `\`+Enter lines plus the line being edited: a chip on an earlier
       // line is still in it. A sibling result landing first leaves this one's token textless for a moment.
       const own = value === landingValue.current
 
       if (rowDraft.current?.left || (!value && !inputBufRef.current.length && queueEditRef.current === null)) {
+        erasedUntyped.current ||= Boolean(rowDraft.current?.data && !rowDraft.current.left)
         rowDraft.current = null
       }
 
-      // An edited entry is the draft now, and the one it set aside is gone with its attachments.
-      if (browse.current && value !== browse.current.shown) {
-        dropTokens(browse.current.draft.tokens)
-        leaveHistory()
+      if (undone && value && erasedUntyped.current) {
+        rowDraft.current ??= dataDraft()
+      }
+
+      // An edited entry is the draft now.
+      if (value !== browse.current?.shown) {
+        dropSetAside()
       }
 
       dropTokens(droppedTokens(tokensRef.current, [...inputBufRef.current, value].join('\n')).filter(
         token => !(own && unlanded.current.has(token))
       ))
     },
-    [dropTokens, leaveHistory, queueEditRef]
+    [dropSetAside, dropTokens, queueEditRef]
   )
 
   /**
@@ -474,8 +502,10 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
       const folded = collapsePaste(draft)
       const typed = !isRowData(draft)
       remember(historyEntry(folded, tokensRef.current, typed))
+      // Before the send: the gateway gives a prompt every image still attached.
+      dropSetAside()
     },
-    [collapsePaste, isRowData, remember]
+    [collapsePaste, dropSetAside, isRowData, remember]
   )
 
   /** Show history entry `index`, or with null the draft that was there before; each brings its own chips and mark. */
@@ -494,8 +524,8 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
           setPasteSpan(null)
           rowDraft.current = draft.row
           dropTokens(lineTokens())
-          setComposerTokens(prev => [...prev, ...draft.tokens])
           leaveHistory()
+          setComposerTokens(prev => [...prev, ...draft.tokens])
           setInput(draft.text)
         }
 
