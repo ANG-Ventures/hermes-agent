@@ -3468,7 +3468,7 @@ def _db_parent(runner: Any, home: Any) -> Any:
     model, runtime = runner._resolve_session_agent_runtime(
         source=home.origin, session_key=home.session_key, background=True,
     )
-    home_provider, refusal = runtime.get("provider"), None
+    home_route, refusal = (runtime.get("provider"), model), None
     chain = fallback_chain_for_source(runner, home.origin, home.session_key)
     try:
         model, runtime, chain = cold_route(model, runtime, chain, getattr(runner, "_provider_routing", None))
@@ -3483,7 +3483,8 @@ def _db_parent(runner: Any, home: Any) -> Any:
     agent = AIAgent(**kw, session_id=getattr(home, "session_id", None), quiet_mode=True,
                     skip_memory=True, skip_context_files=True)
     agent._boomerang_route_source = "session-rehydrated"
-    agent._wake_home_provider = home_provider   # the lane an override's bare model is read against
+    # The lane an override's bare model is read against, and the model that lane was picked for.
+    agent._wake_home_provider, agent._wake_home_model = home_route  # ty: ignore[missing-attribute]
     agent._cold_refusal = refusal
     return agent
 
@@ -3636,7 +3637,7 @@ def _run_child_delegate(parent: Any, goal: str, mode: str) -> tuple:
 
 
 def _run_child_once(parent: Any, goal: str, mode: str, route: Optional[dict]) -> tuple:
-    from gateway.kanban_wake_child_route import delegate_kwargs
+    from gateway.kanban_wake_child_route import child_text, delegate_kwargs
     from agent.subagents.spawn import delegate_task
     from agent.subagents.child_run import DETACHED_FROM_PARENT_TURN
 
@@ -3687,7 +3688,7 @@ def _run_child_once(parent: Any, goal: str, mode: str, route: Optional[dict]) ->
         # t_c4e82186: the provider's safety filter refused the child; nothing here rewords
         # it or falls back on its own, and the owner line must say what was lost.
         return "refused", str(res.get("summary") or res.get("error") or "")
-    return str(res.get("status") or "failed"), str(res.get("summary") or res.get("error") or "")
+    return str(res.get("status") or "failed"), child_text(res)
 
 
 def _refused_reason(entry: dict, status: str) -> str:

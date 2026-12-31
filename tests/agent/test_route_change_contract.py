@@ -19,6 +19,8 @@ from agent.error_classifier import FailoverReason
 from agent.fallback_cause import _away_reason, away_line
 from agent.fallback_notice import fallback_reason_text, recorded_cause
 from agent.route_identity import MAX_NOTE_CHARS, Known, Now, RouteIdentity, _current_reason, render_note
+from agent.subagents.progress import format_subagent_failure_line
+from agent.turn_failure_copy import nonretryable_copy
 from cron.scheduler import _summarize_cron_failure_for_delivery
 from hermes_cli import kanban_db, kanban_db_dispatch, kanban_worker_exit
 from hermes_cli.kanban_ran_on import _why
@@ -136,6 +138,28 @@ def test_the_chat_line_and_the_models_note_say_why_the_relay_refused_the_pin(why
     assert line.endswith(f"— pinned seat {phrase}; back when it is available"), line
     assert_plain(line)
     assert f"(pinned seat {phrase})" in model_note(agent)
+
+
+def subagent_line(reason, summary):
+    """The "Subagent failed" chat line of a child that ended with ``reason``, from the child's own chat copy."""
+    copy = nonretryable_copy(SimpleNamespace(reason=reason, is_auth=False), provider=PINNED, model=EXPECTED, summary=summary)
+    return format_subagent_failure_line("read the card", "failed", error=copy, duration_seconds=23, failure_reason=reason.value)
+
+
+@pytest.mark.parametrize("reason", list(FailoverReason), ids=lambda r: r.value)
+def test_the_subagent_failed_line_gives_every_failover_reason(reason):
+    line = subagent_line(reason, "HTTP 500: internal detail")
+    assert f" after 23s: {route_reasons.FAILOVER_PHRASES[reason]}. Details: /agents" in line
+    assert_plain(line)
+    assert "/model" not in line and "Seat" not in line and "agent.log" not in line
+
+
+@pytest.mark.parametrize("why", PIN_REASONS)
+def test_the_subagent_failed_line_says_why_the_relay_refused_the_pin(why):
+    line = subagent_line(FailoverReason.pin_refused, f'HTTP 503: {{"error":"pinned sub unavailable: {why}; a pinned '
+                                                     'request is never re-routed"}')
+    assert f": pinned seat {route_reasons.PIN_REFUSAL_PHRASES.get(why, 'is reserved for other work')}. Details" in line
+    assert line.endswith("Details: /agents.") and CARD not in line   # nothing a smaller task would change
 
 
 @pytest.mark.parametrize("state", sorted(RELAY_CREDIT_STATES))

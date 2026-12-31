@@ -647,6 +647,16 @@ def _resolver_kept_endpoint(named: dict, configured_url: str) -> bool:
         return (url or "").rstrip("/").removesuffix("/v1")
     return sans_version(named["base_url"]) == sans_version(expected)
 
+def _lane_off_parent_pin(parent_agent, model: str) -> Optional[str]:
+    """The lane for a child given ``model`` but no provider when the parent's one-seat pin is for another model
+    (``lane_for_child``), else None: the child inherits the parent's lane."""
+    if not isinstance(getattr(parent_agent, "provider", None), str):
+        return None
+    from agent.fable_seat_route import lane_for_child, session_lane  # health: allow PLC0415 -- keep model_tools startup lazy
+    lane = session_lane(parent_agent)
+    child_lane = lane_for_child(lane, getattr(parent_agent, "model", None), model)
+    return None if child_lane == lane else child_lane
+
 def _resolve_delegation_credentials(cfg: dict, parent_agent) -> dict:
     """Child credential bundle from the ``delegation`` config section. Three branches: ``base_url`` set → direct
     endpoint (``api_key`` None means inherit the parent's key, so providers keyed outside OPENAI_API_KEY work; a
@@ -680,6 +690,8 @@ def _resolve_delegation_credentials(cfg: dict, parent_agent) -> dict:
                                                    None, for_pin=True)[0]
         return _direct_endpoint_credentials(values, explicit_request_overrides, parent_base_url or "",
                                             getattr(parent_agent, "model", None))
+    if not values["provider"] and values["model"]:
+        values["provider"] = _lane_off_parent_pin(parent_agent, values["model"])
     if not values["provider"]:
         # Pure inherit; explicit request_overrides still merge OVER the parent's.
         return _credential_bundle(

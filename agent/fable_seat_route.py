@@ -1,4 +1,5 @@
-"""Where a background review goes when its seat is reserved for Fable (t_4db89772).
+"""Which lane a child runs on when its parent is pinned to one seat: a background review whose seat is reserved
+for Fable (t_4db89772), and any child on another model than the pin's (:func:`lane_for_child`, t_afe3da49).
 
 A one-seat lane (``claude-alx-27``) can be held for Fable: its relay lists Opus but answers it 503
 ``fable_reserved``. ``auxiliary.background_review.model_by_main: {fable: opus}`` keeps the session's own
@@ -39,6 +40,24 @@ def _alias_row(model: str) -> Any:
         if alias is not None and not alias.base_url and alias.provider not in ("", "auto", "custom"):
             return alias
     return None
+
+
+def lane_for_child(lane: str, parent_model: Any, model: str) -> str:
+    """The lane a child on ``model`` takes from a parent on ``lane``/``parent_model``: the parent's, unless that lane
+    is one seat and the child's model is another one. A chat's seat pin is for the chat's model, and the seat may
+    refuse any other (owner ruling 2026-12-19). Such a child runs where an unpinned call of its model does: the lane
+    ``model.aliases`` names for it, else the seat's family pool. With neither, nothing else is known to serve it
+    and the parent's lane stays. An unknown parent model counts as another one."""
+    from hermes_cli.model_policy import is_sub_pin_route, sub_pin_family_pool
+    from hermes_cli.model_registry import slot_resolve
+
+    def model_id(name: Any) -> str:
+        return str(slot_resolve(str(name or ""))[0] or "").lower()
+
+    if not is_sub_pin_route(None, lane) or model_id(parent_model) == model_id(model):
+        return lane
+    alias = _alias_row(model)
+    return (alias.provider if alias is not None else sub_pin_family_pool(lane)) or lane
 
 
 def _off_the_lane(provider: str, model: str, base_url: Optional[str]) -> bool:
