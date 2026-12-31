@@ -198,22 +198,27 @@ def _is_sqlite(path: Path) -> bool:
         return False
 
 
-def _without_databases(ignore, found: list[Path]):
+def _without_databases(ignore, profile_dir: Path, found: list[Path]):
     """*ignore* that also leaves out every SQLite store and its sidecars, noting each store the copy
     would have carried in *found*: those are added through :func:`backup_database`, never copied raw.
-    The file a heat is making is one too: it is renamed when the heat ends."""
-    from hermes_cli.backup_session_files import is_heating
+    The file a heat is making is one too: it is renamed when the heat ends. So is a session's file that was
+    listed and is gone, whatever *ignore* says of its name: it was moved."""
+    from hermes_cli.backup_session_files import in_a_shard, is_heating, whose_side
 
     def wrapped(directory: str, contents: list) -> set:
         ignored = set(ignore(directory, contents))
         for entry in contents:
-            if entry in ignored:
-                continue
-            if entry.endswith(_SQLITE_SIDECARS):
-                ignored.add(entry)
-            elif (is_heating((*Path(directory).parts[-2:], entry))
-                  or entry.endswith(".db") and _is_sqlite(Path(directory) / entry)):
-                found.append(Path(directory) / entry)
+            path = Path(directory) / entry
+            parts = path.relative_to(profile_dir).parts
+            owner = whose_side(path, parts)
+            if entry not in ignored:
+                if entry.endswith(_SQLITE_SIDECARS) or owner is not None:
+                    ignored.add(entry)
+                elif is_heating(parts) or entry.endswith(".db") and _is_sqlite(path):
+                    found.append(path)
+                    ignored.add(entry)
+            if (owner is not None or in_a_shard(parts)) and not os.path.lexists(path):
+                found.append(owner or path)
                 ignored.add(entry)
         return ignored
 
@@ -251,7 +256,7 @@ def _stage(canon: str, profile_dir: Path, staged: Path) -> None:
     from hermes_cli.profiles import _default_export_ignore
     ignore = _default_export_ignore(profile_dir) if canon == "default" else _named_ignore(profile_dir)
     found: list[Path] = []
-    shutil.copytree(profile_dir, staged, symlinks=True, ignore=_without_databases(ignore, found))
+    shutil.copytree(profile_dir, staged, symlinks=True, ignore=_without_databases(ignore, profile_dir, found))
     _copy_media(profile_dir, staged)
     env = profile_dir / ".env"
     if env.is_file():

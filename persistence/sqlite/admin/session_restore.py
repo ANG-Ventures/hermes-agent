@@ -74,6 +74,25 @@ def _ids_free(conn: sqlite3.Connection, file: sqlite3.Connection, session_id: st
     return not any(block <= row_id < block + SESSION_ID_BLOCK for block in blocks for row_id in ids)
 
 
+def _moved_whole(home: Path, path: Path, session_id: str) -> None:
+    """Refuse a file of ``.trash`` whose WAL is still in the shard it was moved from (a kill between the renames of
+    ``session_file.to_trash``): the turns only the WAL holds would be left out, and a second run refused."""
+    named = session_file._ASIDE_NAME.fullmatch(path.name)
+    was = session_file.path_for(home, session_id).with_name(named["name"] if named else f"{session_id}.db")
+    if session_file.look(was) is None and (side := session_move._beside(was)):
+        raise SessionFileRefused("in_use", f"{was}{side}, which it was written with, is still there and may hold turns the "
+                                           f"file does not; nothing was changed. Move {path} back to {was}, then run it again")
+
+
+def _slots(rows: list[sqlite3.Row], ids: dict[int, int]) -> list[tuple]:
+    """``(display_identity, display_order, id)`` for each of the file's messages ``rows`` under its new id (``ids``), in
+    the order they were shown in. A slot is the id of a message of the session, so it becomes that message's new id. When
+    one is not (that message is gone), the slots are numbered anew, in their order, with the new ids from the lowest."""
+    slots = sorted({row["display_order"] for row in rows if row["display_order"] is not None})
+    to = ids if ids.keys() >= set(slots) else dict(zip(slots, sorted(ids.values())))  # no more slots than messages
+    return [(row["display_identity"], to.get(row["display_order"]), ids[row["id"]]) for row in rows]
+
+
 def restore(admin: AdminFile, which: str) -> SessionFileRestored:
     """Restore the session of the carried file ``which`` (a session id, or a path) in ONE write transaction, which is
     undone unless ``state.db`` then holds all the file holds. Messages keep their ids, or all get new ones when another
@@ -86,6 +105,8 @@ def restore(admin: AdminFile, which: str) -> SessionFileRestored:
         session_move._checkpointed(path, session_id)
     if side := session_move._beside(path):
         raise SessionFileRefused("in_use", f"{path.name}{side} is beside it and may hold turns the file does not")
+    if not at_place:
+        _moved_whole(home=admin.db_path.parent, path=path, session_id=session_id)
     made = [side for side in ("-wal", "-shm") if not os.path.lexists(f"{path}{side}")]
     try:
         with closing(session_file.open_reader(path, session_id)) as file:
@@ -124,9 +145,10 @@ def _put(conn: sqlite3.Connection, file: sqlite3.Connection, path: Path, session
         ids[row["id"]] = conn.execute(
             f"INSERT INTO messages ({', '.join(there)}) VALUES ({', '.join('?' * len(there))}) RETURNING id",
             [row[name] for name in there]).fetchone()[0]
-    if kept_ids:  # the insert triggers settle a display slot of their own; the file's is what a fold would bring
-        conn.executemany("UPDATE messages SET display_identity = ?, display_order = ? WHERE id = ?", file.execute(
-            "SELECT display_identity, display_order, id FROM messages WHERE session_id = ?", (session_id,)).fetchall())
+    # The insert triggers settle a display slot of their own; the file's is what a fold would bring.
+    shown = file.execute("SELECT id, display_identity, display_order FROM messages WHERE session_id = ?", (session_id,)).fetchall()
+    conn.executemany("UPDATE messages SET display_identity = ?, display_order = ? WHERE id = ?",
+                     [(row["display_identity"], row["display_order"], row["id"]) for row in shown] if kept_ids else _slots(shown, ids))
     attempts = file.execute(session_move._ATTEMPTS, (session_id,)).fetchall()
     conn.executemany("INSERT INTO tool_attempts (request_row, call_uid, attempt_uid) VALUES (?, ?, ?)",
                      [(ids[row["request_row"]], row["call_uid"], row["attempt_uid"]) for row in attempts])
@@ -140,8 +162,10 @@ def _put(conn: sqlite3.Connection, file: sqlite3.Connection, path: Path, session
 
 def _compare(conn: sqlite3.Connection, file: sqlite3.Connection, path: Path, session_id: str, names: list[str],
              kept_ids: bool) -> None:
-    """Raise, which undoes it all, unless the messages here are those of the file, in order."""
-    same = [name for name in names if kept_ids or name not in ("id", "display_order", "display_identity")]
+    """Raise, which undoes it all, unless the messages here are those of the file, in order, and are shown in its order."""
+    same = [name for name in names if kept_ids or name not in ("id", "display_order")]
+    if not kept_ids:
+        same.append("CASE WHEN display_order IS NOT NULL THEN DENSE_RANK() OVER (ORDER BY display_order) END")
     found: list[Optional[tuple]] = [session_move._digest(side, session_id, same) for side in (conn, file)]
     if found[0] != found[1]:
         raise SessionFileRefused("differs", f"what was written to state.db is not what {path} holds; nothing was changed")

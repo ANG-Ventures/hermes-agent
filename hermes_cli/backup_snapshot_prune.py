@@ -39,6 +39,7 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any, Optional
 
+from hermes_cli.backup_leased_staging import is_marked, mark_staging
 from hermes_cli.backup_leave_out import left_out_on_request
 from hermes_cli.backup_restore import snapshot_faults
 
@@ -234,12 +235,16 @@ def _sweep_stale_partials(root: Path, max_age_s: float = _QUICK_PARTIAL_MAX_AGE_
 
 
 def sweep_partials_of_ended_runs(root: Path, home: Path, own: Path) -> None:
-    """In a ``home`` prepared for session files, remove every other ``.<id>.<pid>.partial`` whose writer is gone, the newest and a young one too. The caller holds
-    the home's backup slot, so no other run is making one here, and a partial holds only copies of what is in the home."""
+    """In a ``home`` prepared for session files, mark ``own`` as this code's (``mark_staging``; publishing takes the mark
+    out), then remove every other marked ``.<id>.<pid>.partial`` whose writer is gone, the newest and a young one too. The
+    caller holds the home's backup slot, so no other run is making one here, and such a folder holds only copies of what is
+    in the home. One without the mark is left to ``_sweep_stale_partials``."""
     if not (home / "sessions" / ".trash").is_dir():
         return
+    mark_staging(own)
     for folder in root.iterdir():
         match = _QUICK_PARTIAL_RE.match(folder.name)
-        if match and folder != own and folder.is_dir() and not folder.is_symlink() and not _pid_alive(int(match["pid"])):
+        if (match and folder != own and folder.is_dir() and not folder.is_symlink() and is_marked(folder)
+                and not _pid_alive(int(match["pid"]))):
             shutil.rmtree(folder, ignore_errors=True)
             logger.info("Removed the staging folder of a snapshot that was killed: %s", folder.name)

@@ -14,14 +14,22 @@ from hermes_cli.backup_staging import _lock
 
 _WHOLE_PREFIX, _MEMBER_PREFIX = ".state-whole-", ".import-session-"
 PACK_PREFIX, EXPORT_PREFIX = ".transfer-pack-", "hermes-export-"
-_STAGING_MARK = ".hermes-staging"
+STAGING_MARK = ".hermes-staging"
 _STAGING_KEPT_S = 24 * 3600  # a folder of a release that held no lock on its marker may be a running import's
 
 
 def mark_staging(folder: Path) -> None:
     """Write into a staging folder this code made the marker that says so: the folder's own name. A folder that
     a kill left is known by it, never by its name alone."""
-    (folder / _STAGING_MARK).write_bytes(os.fsencode(folder.name))
+    (folder / STAGING_MARK).write_bytes(os.fsencode(folder.name))
+
+
+def is_marked(folder: Path) -> bool:
+    """Whether ``folder`` holds the marker ``mark_staging`` writes: this code made it, under this very name."""
+    try:
+        return (folder / STAGING_MARK).read_bytes() == os.fsencode(folder.name)
+    except OSError:
+        return False
 
 
 def _leased_mark(name: str) -> bytes:
@@ -33,7 +41,7 @@ def leased_staging(folder: Path, prefix: str) -> Iterator[Path]:
     """A staging folder of this run's own in ``folder``, removed when the run is done with it. Its marker is locked for
     as long as the run lives, so a later run knows a killed one's at once (``sweep_staging``). It holds copies only."""
     with tempfile.TemporaryDirectory(prefix=prefix, dir=folder) as work:
-        with open(Path(work, _STAGING_MARK), "x+b") as lease:
+        with open(Path(work, STAGING_MARK), "x+b") as lease:
             try:
                 _lock(lease)
             except OSError:  # a file system without locks: known by its age, as before
@@ -48,7 +56,7 @@ def leased_staging(folder: Path, prefix: str) -> Iterator[Path]:
 def _abandoned(folder: Path) -> bool:
     """Whether the marker in ``folder`` is this code's own and its run is gone: nobody holds the lock on it, or, for one
     that says nothing of a lock, a day has passed."""
-    with open(folder / _STAGING_MARK, "r+b") as lease:
+    with open(folder / STAGING_MARK, "r+b") as lease:
         lease.seek(1)
         if lease.read(4096) == _leased_mark(folder.name)[1:]:
             _lock(lease)  # OSError: its run is alive

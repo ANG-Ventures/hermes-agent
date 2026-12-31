@@ -871,10 +871,10 @@ def _write_zip_entries(
     total_bytes = 0
     in_shards: dict[Path, ZippedSessionFiles] = {}  # by home
 
-    def _of_home(abs_path: Path, rel_path: Path) -> ZippedSessionFiles:
-        home = abs_path.parents[2]
+    def _of_home(abs_path: Path, rel_path: Path, up: int = 2) -> ZippedSessionFiles:
+        home = abs_path.parents[up]
         if home not in in_shards:
-            in_shards[home] = ZippedSessionFiles(zf, home, Path(*rel_path.parts[:-3]), out_path, on_error)
+            in_shards[home] = ZippedSessionFiles(zf, home, Path(*rel_path.parts[:-1 - up]), out_path, on_error)
         return in_shards[home]
 
     for i, (abs_path, rel_path) in enumerate(files_to_add, 1):
@@ -883,6 +883,8 @@ def _write_zip_entries(
                 if _of_home(abs_path, rel_path).carry(abs_path) is not None:
                     on_db_failure(rel_path)
                 continue
+            if rel_path.name == "state.db" and session_file_place((*rel_path.parts[:-1], "sessions", "00", "x.db")):
+                _of_home(abs_path, rel_path, 0)  # its second look finds a file no listing had
             if is_database_file(abs_path):
                 # Under another name it is one more file that could not be read, not a reason to abort the run.
                 failed = on_db_failure if abs_path.suffix == ".db" else lambda rel: on_error(rel, "SQLite safe copy failed")

@@ -173,8 +173,9 @@ def _snapshotting_databases(ignore, profile_dir: Path, staged: Path, refused: li
                 continue  # part of that database, never one of its own
             if is_heating((*folder.relative_to(profile_dir).parts, entry)) or _is_database(folder / entry, folder == profile_dir and entry in _STORE_FILE_NAMES):
                 databases.append(entry)
-        for entry in [e for e in contents if e not in ignored]:  # listed without its file, which was being moved
-            owner = whose_side(folder / entry, (*folder.relative_to(profile_dir).parts, entry))
+        for entry in contents:  # a session's file that was listed and is gone, or its sidecar: it was being moved
+            parts = (*folder.relative_to(profile_dir).parts, entry)
+            owner = whose_side(folder / entry, parts) or (folder / entry if in_a_shard(parts) else None)
             if owner is not None and owner.name not in databases and not os.path.lexists(folder / entry):
                 ignored.add(entry)
                 if why := files.carry(owner):

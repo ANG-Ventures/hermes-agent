@@ -95,8 +95,9 @@ class SessionFiles:
 
     def second_look(self) -> list[Fault]:
         """After the last file: carry what was moved into ``sessions/.trash`` since the run began, and answer with every
-        moved file the run could not copy. Nothing is read for a home whose run listed no session file."""
-        if not self.listed:
+        moved file the run could not copy. A file the run never listed is looked for too: ``.trash`` may have been listed
+        before the move and the shard after it. Nothing is read for a home that lists none and has no ``.trash``."""
+        if not self.listed and not os.path.lexists(self.home / "sessions" / ".trash"):
             return []
         faults: list[Fault] = []
         found: set[str] = set()
@@ -190,6 +191,7 @@ class SnapshotSessionFiles(SessionFiles):
                 self.manifest[name] = copy.stat().st_size
         except OSError as exc:
             logger.warning("Could not snapshot %s: %s", name, exc)
+            return str(exc)
         return NO_COPY if failed else None
 
     def copy_all(self, names: list[str]) -> None:
