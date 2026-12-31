@@ -323,6 +323,9 @@ def _config_str_list(raw) -> list[str]:
     return [e for e in (str(entry).strip() for entry in raw) if e]
 
 
+_is_dir = skill_folders.once_per_pass(Path.is_dir)
+
+
 def get_external_skills_dirs() -> list[Path]:
     """Validated, deduplicated ``skills.external_dirs`` (existing dirs only). Entries
     are ``~``/``${VAR}`` expanded, relative to HERMES_HOME; the local skills dir is skipped."""
@@ -349,7 +352,7 @@ def get_external_skills_dirs() -> list[Path]:
             _EXTERNAL_DIRS_CACHE[cache_key] = candidates
     result: list[Path] = []
     for p in candidates:
-        if p.is_dir():
+        if _is_dir(p):
             result.append(p)
         else:
             logger.debug("External skills dir does not exist, skipping: %s", p)
@@ -508,6 +511,9 @@ def resolve_skill_catalog(entries: list[dict[str, Any]]) -> list[dict[str, Any]]
             owners.setdefault(alias, []).append(i)
     winner: dict[str, Optional[int]] = {}
     for alias, idxs in owners.items():
+        if len(idxs) == 1:
+            winner[alias] = idxs[0]
+            continue
         won, _ = pick_skill_candidate([
             (out[j]["tier"], str(out[j]["root"]), skill_candidate_rank(out[j]["path"], out[j]["root"]), out[j]["path"])
             for j in idxs])
