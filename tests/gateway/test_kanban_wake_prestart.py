@@ -1,0 +1,270 @@
+"""A wake child starts from its card as it is then, and only a real change of the card discards its answer (t_18dd13a8).
+
+Real temp board, queue, ``run_entry`` and executor; the parent and the child are the seams.
+"""
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+
+from gateway import kanban_wake_queue as wq
+from gateway.kanban_wake_disposition import AUTO, Disposition
+from hermes_cli import kanban_db as kb
+from tests.gateway.test_kanban_boomerang_wake_dispatch import (  # noqa: F401
+    WORKER_SID, _card, _claims, _green, _human_handback, _raw_event, _verdict, ah, env as wake_env,
+)
+from tests.gateway.test_kanban_wake_queue import _comments, _crashed, _requeued, _wake, children, executor  # noqa: F401
+
+_HOUSEKEEPING = [
+    "heartbeat", "claim_extended", "loop_host_ended", "orphans_reaped", "worker_leftovers_reaped",
+    "continuation_observed", "placement_affinity_warn", "retention_shadow", "allocation_wait",
+    "dispatch_scope_partial", "dispatch_scope_unknown", "dispatch_collision_warning", "notify_suppressed"]
+
+
+def _event(tid, kind, payload=None, session=None):
+    with kb.connect_closing() as conn, \
+            kb.mutation_actor(session_ids=[session] if session else [], profile="worker", surface="worker"), \
+            kb.write_txn(conn):
+        kb._append_event(conn, tid, kind, payload or {})
+
+
+def _owner_comment(env, tid, body="I read it myself"):
+    with kb.connect_closing() as conn, \
+            kb.mutation_actor(session_ids=[env["group"].session_id], profile="default", surface="gateway"):
+        kb.add_comment(conn, tid, "default", body)
+
+
+def _send_back(_env, tid):
+    with kb.connect_closing() as conn, kb.mutation_actor(session_ids=[], profile="default", surface="gateway"):
+        ok, detail = kb.request_changes(conn, tid, reason="CI red", claimer="ci-sendback", operator="ci-sendback: CI red",
+                                        operator_kind=kb.OPERATOR_KIND_MACHINE)
+    assert ok, detail
+
+
+def _done(_env, tid):
+    with kb.connect_closing() as conn, kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET status = 'done' WHERE id = ?", (tid,))
+
+
+@pytest.fixture
+def wakes(request, monkeypatch):
+    """``executor`` with free slots, so no wake waits. ``before`` runs while the parent is resolved, ``during`` while the
+    child runs; ``goals`` are the briefs of the children that started."""
+    env = request.getfixturevalue("executor")
+    env.update(cap=5, before=lambda: None, during=lambda: None, goals=[])
+    wq.QUEUE.open()
+
+    async def parent(*_a, **_k):
+        await asyncio.to_thread(env["before"])
+        return object(), "fork"
+
+    def child(_parent, goal, _mode):
+        env["goals"].append(goal)
+        env["during"]()
+        entry = next(c for c in _claims().values() if c.get("verdict_nonce") and c["verdict_nonce"] in goal)
+        return "completed", _verdict(entry, env["action"], findings=["own CI red"])
+
+    monkeypatch.setattr(ah, "parent_resolver", parent)
+    monkeypatch.setattr(ah, "run_child", child)
+    return env
+
+
+def _review(env, pr=3401):
+    _green(env, pr)
+    tid = _card(env)
+    _human_handback(tid, pr)
+    with kb.connect_closing() as conn:
+        return tid, max(e.id for e in kb.list_events(conn, tid) if e.kind == "review_requested")
+
+
+def _run(env, tid, *wakes_):
+    async def go():
+        for event_id, row, kind, text in wakes_:
+            await _wake(env, tid, event_id, row=row, kind=kind, text=text)
+        await asyncio.gather(*ah._INFLIGHT.values())
+
+    asyncio.run(go())
+    return [_claims()[ah.claim_key(None, tid, w[0])] for w in wakes_]
+
+
+# --- 1: housekeeping during the child's run ---------------------------------------------------------------------
+
+@pytest.mark.parametrize("session", [None, WORKER_SID])
+@pytest.mark.parametrize("kind", _HOUSEKEEPING)
+def test_a_housekeeping_event_does_not_discard_the_answer(wakes, kind, session):
+    tid, event_id = _review(wakes)
+    wakes["action"], wakes["during"] = "request_changes", lambda: _event(tid, kind, session=session)
+    [claim] = _run(wakes, tid, (event_id, "own_repo_review_human", "review_requested", "handback"))
+    assert claim["outcome"] == "request_changes"
+
+
+@pytest.mark.parametrize("change", [_done, _send_back, _owner_comment])
+def test_a_real_change_beside_housekeeping_still_discards_it(wakes, change):
+    tid, event_id = _review(wakes)
+
+    def during():
+        _event(tid, "heartbeat", session=WORKER_SID)
+        change(wakes, tid)
+        _event(tid, "loop_host_ended", session=WORKER_SID)
+
+    wakes["action"], wakes["during"] = "request_changes", during
+    [claim] = _run(wakes, tid, (event_id, "own_repo_review_human", "review_requested", "handback"))
+    assert (claim["outcome"], claim["reason"]) == ("superseded", "state moved")
+
+
+# --- 2: the card is read again right before the child -----------------------------------------------------------
+
+def test_a_card_that_closed_before_the_child_started_starts_none(wakes):
+    tid = _card(wakes)
+    event_id = _crashed(tid)
+    wakes["action"], wakes["before"] = "retry", lambda: _done(wakes, tid)
+    [claim] = _run(wakes, tid, (event_id, "crash_first_occurrence", "crashed", "card crashed"))
+    assert wakes["goals"] == [] and (claim["outcome"], claim["reason"]) == ("dropped", "the card is done")
+    assert "card crashed" in _comments(tid)[-1]
+
+
+def test_a_job_report_on_a_card_that_closed_is_still_read_by_its_child(wakes):
+    tid = _card(wakes)
+    event_id = _raw_event(tid, "mechanical_wake", {"text": "job x rc=1"})
+    wakes["action"], wakes["before"] = "surface", lambda: _done(wakes, tid)
+    [claim] = _run(wakes, tid, (event_id, "mechanical_wake", "mechanical_wake", "job x rc=1"))
+    [goal] = wakes["goals"]
+    assert "> status done" in goal and claim["outcome"] == "surfaced" and len(wakes["adapter"].handled) == 1
+
+
+def test_a_newer_wake_of_the_same_row_takes_over_one_that_did_not_start_yet(wakes, monkeypatch):
+    tid, first = _review(wakes)
+    second = _raw_event(tid, "review_requested", {"summary": "again"})
+    wakes["action"], both = "surface", asyncio.Event()
+
+    async def parent(_runner, entry):
+        if entry["event_id"] == second:
+            both.set()
+            await ah._INFLIGHT[ah.claim_key(None, tid, first)]   # the older one's re-read comes first
+        await both.wait()
+        return object(), "fork"
+
+    monkeypatch.setattr(ah, "parent_resolver", parent)
+
+    async def go():
+        for event_id, text in ((first, "first text"), (second, "second text")):
+            assert await ah.dispatch(
+                wakes["runner"], board=None, task={"id": tid, "title": "t"}, event_id=event_id, kind="review_requested",
+                event_ts=0, disposition=Disposition(AUTO, "fork", 0, "own_repo_review_human"),
+                wake_text=text, home_sid=wakes["group"].session_id, route={}, path="test")
+        await asyncio.gather(*ah._INFLIGHT.values())
+
+    asyncio.run(go())
+    old, new = (_claims()[ah.claim_key(None, tid, e)] for e in (first, second))
+    assert (old["outcome"], old["merged_into"]) == ("merged", new["key"])
+    [goal] = wakes["goals"]
+    assert "first text" in goal and "second text" in goal and new["outcome"] != "merged"
+
+
+@pytest.mark.parametrize("state, merged", [(ah.STATE_CLAIMED, True), (ah.STATE_RUNNING, False)])
+def test_a_wake_is_not_merged_into_one_whose_child_runs(wakes, state, merged):
+    claims = ah.BoomerangWakeState()
+    old, new = ({"key": k, "task_id": "t_1", "event_id": n, "row": "completed", "home_key": "h", "delegation_id": k,
+                 "wake_text": k, "state": ah.STATE_CLAIMED, "queued_at": float(n)} for n, k in ((1, "old"), (2, "new")))
+    for entry in (old, new):
+        claims.claim(entry["key"], entry)
+    claims.update_claim("new", state=state)
+
+    async def go():
+        wq.QUEUE.enter(new)
+        return await wq._merged_into_newer(old, claims)
+
+    assert asyncio.run(go()) is merged
+    assert ("old" in claims.get_claim("new")["wake_text"]) is merged is ("old" in new["wake_text"])
+    assert claims.get_claim("old")["state"] == (ah.STATE_TERMINAL if merged else ah.STATE_CLAIMED)
+
+
+def test_a_comment_before_the_start_is_shown_to_the_child_whose_answer_counts(wakes):
+    tid, event_id = _review(wakes)
+    wakes["action"], wakes["before"] = "request_changes", lambda: _owner_comment(wakes, tid, "check the lint first")
+    [claim] = _run(wakes, tid, (event_id, "own_repo_review_human", "review_requested", "handback"))
+    [goal] = wakes["goals"]
+    assert "> comment by default: check the lint first" in goal and "refuses a write" not in goal
+    assert claim["outcome"] == "request_changes"
+
+
+def test_a_card_edited_before_the_start_gives_the_child_its_new_text(wakes):
+    """The edit needs no board event."""
+    tid, event_id = _review(wakes)
+
+    def edit():
+        with kb.connect_closing() as conn, kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET body = 'line one\nanother prerequisite' WHERE id = ?", (tid,))
+
+    wakes["action"], wakes["before"] = "surface", edit
+    _run(wakes, tid, (event_id, "own_repo_review_human", "review_requested", "handback"))
+    [goal] = wakes["goals"]
+    assert "> line one\n> another prerequisite" in goal
+
+
+def test_a_card_that_moved_before_the_start_cancels_no_child_and_takes_no_write(wakes):
+    """A status change, a send-back or a new crash: the child is told, may surface, and its write is still refused."""
+    tid = _card(wakes)
+    event_id = _crashed(tid)
+    wakes["action"], wakes["before"] = "retry", lambda: _crashed(tid)
+    [claim] = _run(wakes, tid, (event_id, "crash_first_occurrence", "crashed", "card crashed"))
+    [goal] = wakes["goals"]
+    assert "> events since: crashed" in goal and "refuses a write" in goal
+    assert claim["outcome"] == "superseded" and _requeued(tid) == 0
+
+
+def test_a_sent_back_card_still_gets_its_child_told_so(wakes):
+    tid, event_id = _review(wakes)
+    wakes["action"], wakes["before"] = "surface", lambda: _send_back(wakes, tid)
+    [claim] = _run(wakes, tid, (event_id, "own_repo_review_human", "review_requested", "handback"))
+    [goal] = wakes["goals"]
+    assert "(at the claim: review)" in goal and "changes_requested" in goal and claim["outcome"] == "surfaced"
+
+
+def test_an_unchanged_card_adds_nothing_to_the_brief(wakes):
+    tid, event_id = _review(wakes)
+    wakes["action"], wakes["before"] = "surface", lambda: _event(tid, "heartbeat", session=WORKER_SID)
+    _run(wakes, tid, (event_id, "own_repo_review_human", "review_requested", "handback"))
+    [goal] = wakes["goals"]
+    assert goal.endswith("> handback")
+
+
+def test_a_card_that_cannot_be_read_again_starts_its_child_from_the_claim(wakes, monkeypatch):
+    tid, event_id = _review(wakes)
+    wakes["action"] = "request_changes"
+
+    def broken(*_a, **_k):
+        raise OSError("board busy")
+
+    monkeypatch.setattr(wq, "start_check", broken)
+    [claim] = _run(wakes, tid, (event_id, "own_repo_review_human", "review_requested", "handback"))
+    assert len(wakes["goals"]) == 1 and claim["outcome"] == "request_changes"
+
+
+# --- 3: a review reminder the owner already answered ------------------------------------------------------------
+
+@pytest.mark.parametrize("when, children_run, outcome, reason", [
+    ("before", 0, "dropped", "the review was answered"),
+    ("during", 1, "stale", "operator already acted")])
+def test_a_reminder_the_owner_answered_says_why_it_ended(wakes, when, children_run, outcome, reason):
+    tid, _event_id = _review(wakes)
+    event_id = _raw_event(tid, "review_deadman", {})
+    wakes["action"], wakes[when] = "surface", lambda: _event(tid, "commented", {"author": "human:apollo"})
+    [claim] = _run(wakes, tid, (event_id, "review_deadman", "review_deadman", "waiting 16 min"))
+    assert (len(wakes["goals"]), claim["outcome"], claim.get("reason")) == (children_run, outcome, reason)
+    assert wakes["adapter"].handled == []
+
+
+def test_a_reminder_nobody_answered_still_reaches_the_owner(wakes):
+    """A worker's comment is not the owner acting."""
+    tid, _event_id = _review(wakes)
+    event_id = _raw_event(tid, "review_deadman", {})
+
+    def worker_comment():
+        with kb.connect_closing() as conn, kb.mutation_actor(session_ids=[WORKER_SID], profile="worker", surface="worker"):
+            kb.add_comment(conn, tid, "worker", "still waiting")
+
+    wakes["action"], wakes["before"] = "surface", worker_comment
+    [claim] = _run(wakes, tid, (event_id, "review_deadman", "review_deadman", "waiting 16 min"))
+    assert len(wakes["goals"]) == 1 and claim["outcome"] == "surfaced" and len(wakes["adapter"].handled) == 1

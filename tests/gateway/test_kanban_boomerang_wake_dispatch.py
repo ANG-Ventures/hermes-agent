@@ -1364,7 +1364,8 @@ async def _resolved():
 
 
 def _run(env, entry, status, final):
-    """The real dispatched task with a fake child (parent + child are the seams)."""
+    """The real dispatched task, a fake child. A card change made before this call stands for one while the child ran."""
+    env["monkeypatch"].setattr(ah.wake_queue, "start_check", lambda *_a, **_k: ah.wake_queue.StartCheck("start"))
     env["monkeypatch"].setattr(ah, "parent_resolver", lambda *_a, **_k: _resolved())
     env["monkeypatch"].setattr(ah, "run_child", lambda parent, goal, mode: (status, final))
     asyncio.run(_REAL_RUN_ENTRY(env["runner"], entry, ah.BoomerangWakeState()))
@@ -3597,9 +3598,8 @@ def _human_handback_again(tid, pr):
 
 def _raw_event(tid, kind, payload) -> int:
     with kb.connect_closing() as conn, kb.write_txn(conn):
-        cur = conn.execute("INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?,?,?,?)",
-                           (tid, kind, json.dumps(payload), int(time.time())))
-        return int(cur.lastrowid)
+        return int(conn.execute("INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?,?,?,?)",
+                                (tid, kind, json.dumps(payload), int(time.time()))).lastrowid)
 
 
 def _deadman_event(tid, episode, cycle=0):

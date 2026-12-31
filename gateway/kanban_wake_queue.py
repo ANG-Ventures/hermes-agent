@@ -7,16 +7,17 @@ its place and spends no retry, because no child ran. Its 45 min budget starts wh
 asks (``gateway/session_ask.py``) are not counted: a person's question is waiting on them.
 
 A wake that waited acts on nothing decided before the wait: when its turn comes, :func:`start_check` reads the
-emergency stop, the card and its home again. Every child, waited or not, also asks the stop right before it starts
-(:func:`unless_stopped`). After a boot no wake gets a slot until the waiting ones of the
-process before are back in line (:func:`reconcile_tick`).
+emergency stop, the card and its home again. Every wake, waited or not, reads its card once more when its parent is
+resolved (:func:`begin`), and its child asks the stop right before it starts (:func:`unless_stopped`). After a boot
+no wake gets a slot until the waiting ones of the process before are back in line (:func:`reconcile_tick`).
 
 Merge rule: a wake still waiting is merged into a newer wake that arrives for the same card (same board
 and same resolved home session) when both have the same disposition row, or when the card has changed
 status since the older one was claimed (its verdict would be refused as ``state moved``). The newer wake
 takes the older one's place in line and carries its text; the older claim closes with outcome ``merged``
 and ``merged_into``, in the same write. A ``mechanical_wake`` never merges either way: each one reports its
-own job. A wake whose child has started is never merged.
+own job. A wake whose child has started is never merged. A wake that has its slot and is about to start its child is
+merged by the same rule into a newer one whose child has not started either.
 """
 from __future__ import annotations
 
@@ -51,6 +52,15 @@ _SETTING = "delegation.boomerang.wake_child.max_concurrent"
 _PASSABLE = frozenset({"commented", "edited", "attached", "mechanical_wake", "review_deadman",
                        "boomerang_wake_executed",   # another wake child's receipt, beside the event of its write
                        "session_restamped", "home_moved"})   # a new home: start_check reads it
+#: Board events the moved check never counts, whichever session wrote them (t_18dd13a8): each says how the board or a
+#: host runs the card, never what the card is, asks or got. A kind that could bear on a verdict stays out.
+HOUSEKEEPING_KINDS = frozenset({
+    "heartbeat", "claim_extended",                                  # the worker that held the card still lives
+    "loop_host_ended", "orphans_reaped", "worker_leftovers_reaped",  # processes of a run that is over
+    "continuation_observed", "placement_affinity_warn", "retention_shadow",   # a log of what a switched-off rule would do
+    "allocation_wait",                                              # no host is free yet: the card stays ready
+    "dispatch_scope_partial", "dispatch_scope_unknown", "dispatch_collision_warning",   # the file overlap check's notes
+    "notify_suppressed"})                                           # a chat line was withheld
 #: An unreadable board is tried this often before the wake goes to the home its claim names.
 _CHECK_TRIES, _CHECK_RETRY_S = 3, 2.0
 #: A chat that takes one send no faster than this has failed it: the send is retried and the slot is given up.
@@ -135,6 +145,10 @@ class WakeQueue:
             if not ticket.turn.done():   # done: its task was cancelled and is about to leave
                 self._running[ticket.entry["key"]] = ticket
                 ticket.turn.set_result(True)
+
+    def tickets(self) -> list[_Ticket]:
+        """Newest first."""
+        return sorted((*self._running.values(), *self._waiting), key=lambda t: t.entry["event_id"], reverse=True)
 
     def snapshot(self) -> dict:
         return {"pid": os.getpid(), "cap": self.cap, "running": len(self._running), "queued": len(self._waiting),
@@ -308,10 +322,11 @@ async def run_queued(runner: Any, entry: dict, state: Any,
         _publish(runner)
 
 
-def _write_wait(entry: dict, absorbed: list[dict], state: Any, waited: bool) -> list[dict]:
+def _write_wait(entry: dict, absorbed: list[dict], state: Any, waited: bool, unstarted: bool = False) -> list[dict]:
     """One state write: ``entry``'s place and text, and the end of the claims it absorbed. A kill leaves both
     or neither, so no wake is lost and none runs twice. Returns the entries closed. An ``entry`` that was
-    itself stopped meanwhile closes nothing: ``reconcile`` puts the absorbed wakes back in line."""
+    itself stopped meanwhile closes nothing: ``reconcile`` puts the absorbed wakes back in line. ``unstarted``: nor
+    does one whose child has started, because that child no longer reads the text."""
     from gateway import kanban_boomerang_wake as ah
 
     closed = (ah.STATE_CANCELLED, ah.STATE_TERMINAL)
@@ -319,6 +334,8 @@ def _write_wait(entry: dict, absorbed: list[dict], state: Any, waited: bool) -> 
         data = state._read()
         claims = state._claims_of(data)
         live = claims.get(entry["key"]) or {}
+        if unstarted and live.get("state") != ah.STATE_CLAIMED:
+            return []
         if live.get("state") not in closed:
             claims[entry["key"]] = {**live, "wake_text": entry["wake_text"], "queued_at": entry["queued_at"],
                                     **({"slot_at": None} if waited else {})}
@@ -333,12 +350,13 @@ def _write_wait(entry: dict, absorbed: list[dict], state: Any, waited: bool) -> 
     return done
 
 
-async def _record_wait(entry: dict, absorbed: list[dict], state: Any, waited: bool) -> None:
-    done = await asyncio.to_thread(_write_wait, entry, absorbed, state, waited)
+async def _record_wait(entry: dict, absorbed: list[dict], state: Any, waited: bool, unstarted: bool = False) -> bool:
+    done = await asyncio.to_thread(_write_wait, entry, absorbed, state, waited, unstarted)
     for old in done:
         logger.info("kanban boomerang-wake: %s wake %s merged into %s delegation=%s", old["task_id"], old["key"],
                     entry["key"], old.get("delegation_id"))
         await _close_ledger(old, "merged")
+    return bool(done)
 
 
 async def _close_ledger(entry: dict, reason: str) -> None:
@@ -468,10 +486,11 @@ class StartCheck:
 
 
 @actor_evaluation()
-def start_check(runner: Any, claim: dict, state: Any) -> StartCheck:
-    """The one place that decides what a wake that waited does, from what is true now (blocking): the emergency
+def start_check(runner: Any, claim: dict, state: Any, at_child: bool = False) -> StartCheck:
+    """The one place that decides what a wake does with its slot, from what is true now (blocking): the emergency
     stop, the card's home, whether the wake still applies, and its class. The claim only says which wake it is,
-    and what the card looked like then, to tell whether it moved."""
+    and what the card looked like then, to tell whether it moved. ``at_child``: the parent is resolved and the child is
+    next, so a card that only changed cancels nothing; the child is told what changed (``card_now``)."""
     from gateway import kanban_boomerang_wake as ah
     from gateway import kanban_wake_freshness as fresh
     from gateway.kanban_wake_disposition import AUTO
@@ -490,11 +509,13 @@ def start_check(runner: Any, claim: dict, state: Any) -> StartCheck:
         return StartCheck("drop", refused, home)
     # Before the stop: a surfaced wake is never dropped later, so one a closed card made moot must not become one.
     status = fresh.read_status(board, tid)
-    if status != claim.get("status") and fresh.is_stale(status, ev.kind, ev.payload):
+    # At the child, a job's report on a closed card goes on: the helper reads it, and surfaces what is still owed.
+    if status != claim.get("status") and fresh.is_stale(status, ev.kind, ev.payload) and not (
+            at_child and moot == "surface"):
         return StartCheck(moot, f"the card is {status}", home)
     if is_stopped(state):
         return StartCheck("surface", _STOPPED, home)
-    if not ah.opted_in(card.task):
+    if not at_child and not ah.opted_in(card.task):
         return StartCheck("surface", "boomerang wake is off on the card", home)
     if claim.get("row") == ah.ROW_REVIEW_DEADMAN and (
             ah.review_episode_answered(state, board, tid, event_id) or ah.deadman_owner_acted({**claim, **home})):
@@ -505,13 +526,16 @@ def start_check(runner: Any, claim: dict, state: Any) -> StartCheck:
     read = SimpleNamespace(get_run=lambda _conn, _run_id: card.run, list_comments=lambda _conn, _tid: card.comments)
     disp = classify_now(read, None, card.task, ev, retries, ah._health_fn(), {})
     switched = disp.row in (ah.ROW_REVIEW_DEADMAN, ah.ROW_MECHANICAL_WAKE) and not ah.row_enabled(disp.row)
-    if disp.verdict != AUTO or switched:
+    owners = disp.verdict != AUTO or switched
+    if owners and not at_child:
         return StartCheck("surface", f"the card is now the owner's to read (row {disp.row}{', off' if switched else ''})", home)
     since = [e for e in card.events if e.id > cursor]
     snap = ah.card_snapshot(board, tid)
-    if ((snap["status"], snap["assignee"]) != (claim.get("status"), claim.get("assignee"))
-            or any(e.kind not in _PASSABLE and not ah._moved_noise(
-                (e.actor_session_id, e.kind, json.dumps(e.payload), e.created_at), None) for e in since)):
+    moved = (snap["status"], snap["assignee"]) != (claim.get("status"), claim.get("assignee")) or any(
+        e.kind not in _PASSABLE and not _is_noise(e) for e in since)
+    if at_child:
+        home = {"card_now": _card_now(claim, card, refused=moved or owners)}   # the parent is the claimed home's
+    if moved or owners:
         return StartCheck("start", fields=home)   # the card moved: the old, stricter snapshot refuses a write on it
     return StartCheck("start", fields={
         **home, "row": disp.row, "mode": disp.mode, "pr": snap["pr"], "head": snap["head"],
@@ -519,35 +543,109 @@ def start_check(runner: Any, claim: dict, state: Any) -> StartCheck:
         "assessed_card_digest": ah._card_digest(snap["card_text"]), "assessed_last_comment": snap["last_comment"]})
 
 
+_BRIEF_BODY_MAX = 4000   # characters of an edited card's body in the brief; the child reads the rest on the card
+
+
+def _is_noise(event: Any) -> bool:
+    from gateway import kanban_boomerang_wake as ah
+
+    return ah._moved_noise((event.actor_session_id, event.kind, json.dumps(event.payload), event.created_at), None)
+
+
+def _card_now(claim: dict, card: Any, *, refused: bool) -> str:
+    """What the child is told about the card when it changed after the wake's event, else "". ``refused``: the executor
+    will refuse a write for this wake."""
+    from gateway import kanban_boomerang_wake as ah
+
+    event_id, task = int(claim["event_id"]), card.task
+    event = next((e for e in card.events if e.id == event_id), None)
+    at = event.created_at if event else claim.get("claimed_at") or 0
+    kinds = [e.kind for e in card.events if e.id > event_id and e.kind != ah.RECEIPT_KIND and not _is_noise(e)]
+    edited = "edited" in kinds or ah._card_digest([task.title, task.body]) != claim.get("assessed_card_digest")
+    if not kinds and not refused and not edited:
+        return ""
+    said = [f"{c.author}: {ah._first_line(c.body)}" for c in card.comments if c.created_at >= at and c.author != ah.AUTHOR]
+    lines = ["", "[the card has changed since; read again right before you started]",
+             f"status {task.status} (at the claim: {claim.get('status')}), assignee {task.assignee}",
+             f"events since: {', '.join(kinds[-12:]) or 'none'}", *(f"comment by {line}" for line in said[-3:])]
+    if edited:
+        lines.append(f"its text was edited: {task.title}\n{str(task.body or '')[:_BRIEF_BODY_MAX]}")
+    return "\n".join(lines) + ("\nThe board refuses a write for this wake now. What the owner still needs goes in a "
+                              "`surface`." if refused else "")
+
+
+async def _checked(runner: Any, entry: dict, state: Any, **at: bool) -> Optional[StartCheck]:
+    """:func:`start_check`, tried again while the card cannot be read; None when it never could. It runs in the
+    gateway's own context: a wake about to start its child is already in its home's profile."""
+    for left in range(_CHECK_TRIES - 1, -1, -1):
+        try:
+            return await asyncio.to_thread(_run_in_fresh_context, lambda: start_check(runner, entry, state, **at))
+        except Exception as exc:  # health: allow BLE001 -- the caller decides what a wake with unread facts does
+            logger.warning("kanban boomerang-wake: %s not re-read before its child (%d tries left): %s", entry["task_id"],
+                           left, exc)
+            if left:
+                await asyncio.sleep(_CHECK_RETRY_S)
+    return None
+
+
 async def _start(runner: Any, entry: dict, state: Any) -> Optional[dict]:
     """:func:`start_check` carried out: the claim, with its slot, when its child may start; else None."""
     from gateway import kanban_boomerang_wake as ah
 
-    closed = (ah.STATE_CANCELLED, ah.STATE_TERMINAL)
-    for left in range(_CHECK_TRIES - 1, -1, -1):
-        try:
-            check = await asyncio.to_thread(start_check, runner, entry, state)
-            break
-        except Exception as exc:  # health: allow BLE001 -- unread facts start no child; the wake still goes to a home
-            logger.warning("kanban boomerang-wake: %s not re-read after its wait (%d tries left): %s", entry["task_id"],
-                           left, exc)
-            check = StartCheck("surface", "the card could not be read")
-            if left:
-                await asyncio.sleep(_CHECK_RETRY_S)
+    # Unread facts start no child; the wake still goes to a home.
+    check = await _checked(runner, entry, state) or StartCheck("surface", "the card could not be read")
     if check.verdict == "start":
-        return await asyncio.to_thread(state.update_claim, entry["key"], unless_state=closed, slot_at=time.time(),
-                                       **check.fields) or entry
+        return await asyncio.to_thread(state.update_claim, entry["key"], unless_state=(ah.STATE_CANCELLED, ah.STATE_TERMINAL),
+                                       slot_at=time.time(), **check.fields) or entry
+    await _end_unstarted(runner, entry, state, check)
+    return None
+
+
+async def _end_unstarted(runner: Any, entry: dict, state: Any, check: StartCheck) -> None:
+    """The end of a wake whose child does not start: ``check`` says surface or drop."""
+    from gateway import kanban_boomerang_wake as ah
+
     live = await asyncio.to_thread(state.get_claim, entry["key"]) or entry
-    if live.get("state") in closed:
-        return None
+    if live.get("state") in (ah.STATE_CANCELLED, ah.STATE_TERMINAL):
+        return
     logger.info("kanban boomerang-wake: %s starts no child after its wait: %s (%s) delegation=%s", entry["task_id"],
                 check.reason, check.verdict, entry.get("delegation_id"))
     await _close_ledger(entry, "owner_review" if check.verdict == "surface" else "dropped")
     if check.verdict == "surface":
         await _surface(runner, {**live, **check.fields}, state, check.reason)
-        return None
+        return
     await _drop(live, state, check.reason, comment=bool(check.fields))   # a card that is gone has no thread
-    return None
+
+
+async def begin(runner: Any, entry: dict, state: Any, **running: Any) -> dict:
+    """The claim as its child starts from it: ``running`` with the card as it is now. A wake that is moot by now is
+    ended here, before any model call, and comes back closed. A card that cannot be read starts its child from the
+    claim, as it would have without this read."""
+    from gateway import kanban_boomerang_wake as ah
+
+    ended = {**entry, "state": ah.STATE_TERMINAL}
+    if await _merged_into_newer(entry, state):
+        return ended
+    check = await _checked(runner, entry, state, at_child=True) or StartCheck("start")
+    if check.verdict != "start":
+        await _end_unstarted(runner, entry, state, check)
+        return ended
+    return await asyncio.to_thread(state.update_claim, entry["key"], unless_state=(ah.STATE_CANCELLED, ah.STATE_TERMINAL),
+                                   state=ah.STATE_RUNNING, **running, **check.fields) or entry
+
+
+async def _merged_into_newer(entry: dict, state: Any) -> bool:
+    """The merge rule for a wake that already has its slot: a newer wake whose child has not started takes its text."""
+    newer = next((t.entry for t in QUEUE.tickets() if supersedes(t.entry, entry)), None)
+    if newer is None:
+        return False
+    before = newer["wake_text"]
+    newer["wake_text"] = text = _merged_text(newer, entry)   # first: a third wake may absorb the newer one meanwhile
+    if await _record_wait(newer, [entry], state, waited=False, unstarted=True):
+        return True
+    if newer["wake_text"] == text:
+        newer["wake_text"] = before
+    return False
 
 
 async def owner_acted(entry: dict) -> bool:

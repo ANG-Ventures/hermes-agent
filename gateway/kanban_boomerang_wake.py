@@ -1376,7 +1376,8 @@ YES_HINTS = {"own_repo_review_human": 'approve: add "head": "<full 40-hex PR hea
 
 
 def build_goal(entry: dict) -> str:
-    quoted = "\n".join("> " + ln for ln in str(entry.get("wake_text") or "").splitlines()) or "> (empty)"
+    told = str(entry.get("wake_text") or "").splitlines() + str(entry.get("card_now") or "").splitlines()
+    quoted = "\n".join("> " + ln for ln in told) or "> (empty)"
     allowed = ", ".join(sorted(ALLOWED.get(entry.get("row") or "", ())))
     brief = ROW_BRIEFS.get(entry.get("row") or "")
     return (
@@ -1572,14 +1573,13 @@ def _moved_noise(row: Any, episode: Optional[int], *, action: Optional[str] = No
     already never reads as the owner: event-land ci-red lines, CI-red labels); the review_deadman of the claim's
     own review episode; a boomerang delivery marker; kernel bookkeeping (:data:`_KERNEL_NOISE_KINDS`); for a
     ``request_changes`` verdict only, a pipeline-derived APPROVE record (a reader's send-back is not refused by a
-    derived approval). Anything carrying a session (owner, worker, another child) and every other kind still counts."""
+    derived approval). Anything carrying a session (owner, worker, another child) and every other kind still counts,
+    but for ``wake_queue.HOUSEKEEPING_KINDS``: those are noise under any session."""
     from hermes_cli.kanban_identity import MOVED_NOISE_CHILDREN, is_machine_author
 
-    if row[0]:
-        return False
-    if row[1] in _KERNEL_NOISE_KINDS:
+    if row[1] in wake_queue.HOUSEKEEPING_KINDS or (not row[0] and row[1] in _KERNEL_NOISE_KINDS):
         return True
-    if row[1] not in ("commented", "review_deadman", DELIVERED_KIND):
+    if row[0] or row[1] not in ("commented", "review_deadman", DELIVERED_KIND):
         return False
     try:
         payload = json.loads(row[2] or "{}")
@@ -4130,9 +4130,8 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
         if route and route.get("model"):   # t_54bbaca0: a model override runs fresh on its own model
             mode = MODE_FRESH
             extra["wake_model_override"] = f"{route['provider']}/{route['model']}"
-        # Compare-and-set: a claim cancelled (budget, /stop) while the route was read starts no child.
-        entry = await asyncio.to_thread(state.update_claim, key, unless_state=(STATE_CANCELLED, STATE_TERMINAL),
-                                        state=STATE_RUNNING, inherit_mode=mode, **extra) or entry
+        # A claim cancelled (budget, /stop) while the route was read, or moot by now, starts no child.
+        entry = await wake_queue.begin(runner, entry, state, inherit_mode=mode, **extra)
         if entry.get("state") in (STATE_CANCELLED, STATE_TERMINAL):
             status, final = "interrupted", "claim closed before the child started"
         else:
@@ -4206,7 +4205,8 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
                     "reason=operator already acted delegation=%s", live["task_id"], live.get("delegation_id"))
         await asyncio.to_thread(enqueue_handback, live, {"summary": "operator already acted; stale wake ignored"},
                                 state=state, stale=True)
-        await asyncio.to_thread(state.update_claim, key, state=STATE_TERMINAL, outcome="stale")
+        await asyncio.to_thread(state.update_claim, key, state=STATE_TERMINAL, outcome="stale",
+                                reason="operator already acted")
         return
     # handback=True: the pending row commits with the terminal claim (one state write), then the
     # best-effort breadcrumb, then the send (ruling t_e98f651e-handback-first-then-everything).
