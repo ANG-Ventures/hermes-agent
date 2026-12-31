@@ -165,6 +165,14 @@ def is_stale_notice(status: Optional[str], kind: str, payload: Any = None) -> bo
     return bool(held) and bool(status) and status not in held
 
 
+def is_stale_item(status: Optional[str], item: dict, *, question_of_park: bool) -> bool:
+    """For a held owner-wake item. What a deferred park asks is moot once the card has resumed (its timer ran out)."""
+    if question_of_park and status not in ("blocked", "scheduled"):
+        return True
+    stale = is_stale_notice if item.get("kind") == "block_loop_detected" else is_stale
+    return stale(status, str(item.get("kind") or ""), item.get("payload"))
+
+
 # The status each notice kind leaves the card in, measured from the board events (3 days, 11-18):
 # blocked -> blocked, gave_up -> blocked, block_loop_detected -> triage, review_requested -> review.
 NOTICE_STATUSES = {

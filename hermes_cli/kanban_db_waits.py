@@ -431,6 +431,20 @@ def _text_specs(at, reason, body=None):
     return out
 
 
+def add_text_waits(declared, reason, body, *, deferred):
+    """Add what the reason of a park declares beside its ``--wait``."""
+    from hermes_cli.kanban_db import BlockRefused
+
+    now = int(time.time())
+    said = _text_specs(now, reason, body)
+    if any(due is not None or name == 'unknown' for name, _, due in said):
+        raise BlockRefused('cannot combine --wait with an invalid or timed unblock_when line')
+    for name, target, _ in _early_exits(now, reason, body) if deferred else said:
+        if (name, target) not in declared['waits']:
+            declared['waits'].append((name, target))
+            declared.setdefault('text_waits', []).append((name, target))
+
+
 def _early_exits(at, reason, body):
     """What lifts a deferred park before its date. The sweep leaves a second clock and an unreadable predicate to the
     date. A deferral may name a condition that a machine can check in the body; a ruling there is prose."""
@@ -1031,7 +1045,7 @@ def pr_cards(conn, contexts=None):
 
 
 def pr_outcome(conn, tid, rows, refs, resolver, prefetched, deploy_fn, apply, warned):
-    from hermes_cli import kanban_pr_gate as gate
+    from hermes_cli import kanban_db as kb, kanban_pr_gate as gate
 
     names = tuple(dict.fromkeys(map(str, refs.values())))
     entries = {ref: resolver.resolve(ref) for ref in dict.fromkeys(refs.values())}
@@ -1051,14 +1065,12 @@ def pr_outcome(conn, tid, rows, refs, resolver, prefetched, deploy_fn, apply, wa
                 continue
         satisfied.append(row.id)
 
-    status, wake = conn.execute('SELECT status, next_eligible_at FROM tasks WHERE id=?', (tid,)).fetchone()
-    if status == 'scheduled':
+    task = kb.get_task(conn, tid)
+    if task is not None and task.status == 'scheduled':
         # A deployment can roll back before the timer runs out, so it counts from then on.
         done = [row.id for row in rows if row.id in satisfied and (
-            row.kind == 'pr_merged' or wake is not None and wake <= time.time())]
+            row.kind == 'pr_merged' or (task.next_eligible_at or float('inf')) <= time.time())]
         if done and apply:
-            from hermes_cli import kanban_db as kb
-
             with kb.write_txn(conn):
                 close_waits(conn, tid, ids=done, state='satisfied', closed_by='pr_gate')
         if len(done) == len(rows):
@@ -1072,8 +1084,6 @@ def pr_outcome(conn, tid, rows, refs, resolver, prefetched, deploy_fn, apply, wa
     # A merge is permanent. A deploy can roll back before the last sibling clears.
     satisfied = [row.id for row in rows if row.id in satisfied and row.kind == 'pr_merged']
     if satisfied and apply:
-        from hermes_cli import kanban_db as kb
-
         with kb.write_txn(conn):
             if open_waits(conn, tid) == rows and kb._task_status(conn, tid) == 'blocked':
                 close_waits(conn, tid, ids=satisfied, state='satisfied', closed_by='pr_gate')

@@ -15599,16 +15599,7 @@ def block_task(
         if expected_run_id is not None and cur_row["current_run_id"] != expected_run_id:
             return False
         if declared and _kwaits.mode() == 'on':
-            now = int(time.time())
-            said = _kwaits._text_specs(now, reason, cur_row['body'])
-            if any(due is not None or name == 'unknown' for name, _, due in said):
-                raise BlockRefused('cannot combine --wait with an invalid or timed unblock_when line')
-            if kind == 'deferred':
-                said = _kwaits._early_exits(now, reason, cur_row['body'])
-            for name, target, _ in said:
-                if (name, target) not in declared['waits']:
-                    declared['waits'].append((name, target))
-                    declared.setdefault('text_waits', []).append((name, target))
+            _kwaits.add_text_waits(declared, reason, cur_row['body'], deferred=kind == 'deferred')
         if (not declared and kind is None and cur_row["status"] in ('running', 'ready', 'review')
                 and not re.search(r"(?m)^unblock_when:\s*\S+:\S+", reason or "")):
             raise BlockRefused("block needs a kind or an explicit unblock_when predicate")
@@ -20039,12 +20030,6 @@ def set_task_priority(
 # ---------------------------------------------------------------------------
 # ``schedule_task`` and ``wake_due_scheduled`` live in ``kanban_db_schedule``.
 
-# Scheduled cards with no timed wake (``next_eligible_at IS NULL``) wait on a
-# named event only a human/automation will act on. Past this age they are
-# reported every dispatch tick instead of rotting silently (t_6915068e).
-SCHEDULED_UNWOKEN_THRESHOLD_SECONDS = 24 * 3600
-
-
 def schedule_wake_history(conn: sqlite3.Connection, task_id: str, event_id: int):
     """Only park and timer facts known at this wake, in append order."""
     return conn.execute(
@@ -20143,82 +20128,6 @@ def set_schedule_wake(
         )
     return True, None
 
-
-def find_unwoken_scheduled(
-    conn: sqlite3.Connection,
-    *,
-    now: Optional[int] = None,
-    threshold_seconds: int = SCHEDULED_UNWOKEN_THRESHOLD_SECONDS,
-) -> list[tuple[str, int]]:
-    """Return ``(task_id, parked_seconds)`` for ``scheduled`` cards with NO
-    timed wake that have been parked at least ``threshold_seconds``.
-
-    Such a card waits on a named event in its body; nothing in the dispatcher
-    will ever move it, so without this read it rots silently (t_dab7ed4e sat
-    32h past its gate on 2026-09-26). Parked-since is the latest ``scheduled``
-    event, falling back to ``created_at``. Pure read; ordered oldest first.
-    """
-    now = int(time.time()) if now is None else int(now)
-    rows = conn.execute(
-        "SELECT t.id AS id, COALESCE(("
-        "  SELECT MAX(e.created_at) FROM task_events e "
-        "  WHERE e.task_id = t.id AND e.kind = 'scheduled'"
-        "), t.created_at) AS parked_at "
-        "FROM tasks t "
-        "WHERE t.status = 'scheduled' AND t.next_eligible_at IS NULL",
-    ).fetchall()
-    out = [
-        (r["id"], now - int(r["parked_at"] or now))
-        for r in rows
-        if now - int(r["parked_at"] or now) >= int(threshold_seconds)
-    ]
-    out.sort(key=lambda item: (-item[1], item[0]))
-    return out
-
-
-def find_overdue_waits(conn: sqlite3.Connection, *, now: Optional[int] = None,
-                       threshold_seconds: int = SCHEDULED_UNWOKEN_THRESHOLD_SECONDS) -> list[tuple[str, int, str]]:
-    """``(task_id, overdue_seconds, waits)`` of the ``scheduled`` cards whose wake time passed at least
-    ``threshold_seconds`` ago and that an open declared wait still holds, longest first. Pure read."""
-    if _kwaits.mode() != "on":
-        return []
-    now = int(time.time()) if now is None else int(now)
-    out = []
-    for tid, wake in conn.execute(
-            "SELECT id, next_eligible_at FROM tasks WHERE status = 'scheduled' AND next_eligible_at <= ? "
-            "ORDER BY next_eligible_at, id", (now - int(threshold_seconds),)).fetchall():
-        try:
-            held = [f"{w.kind}:{w.target}" for w in _kwaits.open_waits(conn, tid, scope="park")
-                    if w.source == "declared" and w.kind != "time"]
-        except _kwaits.records.RecordsUnreadable as exc:
-            held = [f"unreadable waits ({exc})"]
-        if held:
-            out.append((tid, now - int(wake), ", ".join(held)))
-    return out
-
-
-def format_unwoken_scheduled(entries, overdue=()) -> str:
-    """One operator-facing line (plus per-card lines) for
-    :func:`find_unwoken_scheduled` and :func:`find_overdue_waits` output; ``""`` when there is nothing.
-    Shared by the CLI dispatch report and the gateway dispatcher warning."""
-    entries = list(entries or [])
-    late = [f"OVERDUE: {tid} passed its wake time {int(age) // 3600}h ago; still held by {held}. "
-            f"Close it with: hermes kanban waits {tid}" for tid, age, held in overdue or ()]
-    if not entries:
-        return "\n".join(late)
-    lines = [
-        f"STRANDED: {len(entries)} scheduled task(s) have no timed wake "
-        f"(next_eligible_at NULL) and have been parked >= "
-        f"{SCHEDULED_UNWOKEN_THRESHOLD_SECONDS // 3600}h — nothing will "
-        f"wake them:"
-    ]
-    for tid, age in entries:
-        lines.append(f"  - {tid} parked {int(age) // 3600}h")
-    lines.append(
-        "  wake with: hermes kanban unblock <id>  |  "
-        "hermes kanban schedule <id> --now|--at TS"
-    )
-    return "\n".join(lines + late)
 
 # A blocked card with a recent handoff can still own unmerged files. Keep it
 # in the pre-dispatch collision scan for one week; older blocked cards are too
@@ -25605,7 +25514,8 @@ from hermes_cli.kanban_db_connect import (
     write_card_boomerang_wake,
     write_txn,
 )
-from hermes_cli.kanban_db_schedule import schedule_task, wake_due_scheduled
+from hermes_cli.kanban_db_schedule import (
+    SCHEDULED_UNWOKEN_THRESHOLD_SECONDS, find_unwoken_scheduled, format_unwoken_scheduled, schedule_task, wake_due_scheduled)
 from hermes_cli.kanban_db_workspace import (
     _cleanup_workspace,
     _defer_shared_workspace_cleanup,

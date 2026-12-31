@@ -87,7 +87,7 @@ def test_only_the_tick_reads_the_whole_board(c, monkeypatch):
     seen = []
     repair = waits.reconcile
     monkeypatch.setattr(waits, 'reconcile', lambda conn, cards=None, **kw: seen.append(cards) or repair(conn, cards, **kw))
-    parent, held, ready = card(c), card(c), card(c)
+    parent, held = card(c), card(c)
     assert kb.block_task(c, held, kind='capability', reason='keep')
     raw = card(c)
     c.execute("UPDATE tasks SET status='blocked' WHERE id=?", (raw,))
@@ -451,3 +451,21 @@ def test_pager_reads_only_its_cards_events(c):
     c.set_trace_callback(None)
     plans = [row[3] for sql in seen if 'task_events' in sql for row in c.execute('EXPLAIN QUERY PLAN ' + sql)]
     assert plans and not [p for p in plans if 'task_events' in p and 'task_id=?' not in p]
+
+
+def test_cli_parks_on_an_event_wait_without_a_body_line(c):
+    from tests.hermes_cli.test_kanban_records_prs import _cli
+
+    t = card(c)
+    assert kb.block_task(c, t, kind='capability', reason='unblock_when: event:deploy')
+    assert _cli('schedule', t) == 0
+    assert kb.get_task(c, t).status == 'scheduled'
+    assert [(w.kind, w.target) for w in waits.open_waits(c, t)] == [('event', 'deploy')]
+
+
+def test_lifecycle_repair_leaves_a_card_parked_on_an_event_wait(c):
+    from hermes_cli.kanban_lifecycle_repair import plan
+
+    t = card(c)
+    assert kb.schedule_task(c, t, event='deploy')
+    assert not [change for change in plan(c) if change['id'] == t]

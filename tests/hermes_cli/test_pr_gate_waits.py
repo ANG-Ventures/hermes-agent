@@ -312,9 +312,9 @@ def test_overdue_timed_card_is_reported_with_its_wait(board):
     tid = kb.create_task(c, title='timed')
     assert kb.schedule_task(c, tid, wake_at=now + 60, wait=['pr_merged:o/r#1'])
     late = now + 60 + kb.SCHEDULED_UNWOKEN_THRESHOLD_SECONDS
-    assert kb.find_overdue_waits(c, now=late - 1) == []
-    entry, = kb.find_overdue_waits(c, now=late)
+    assert kb.find_unwoken_scheduled(c, now=late - 1) == []
+    entry, = kb.find_unwoken_scheduled(c, now=late)
     assert entry == (tid, late - now - 60, 'pr_merged:o/r#1')
-    assert tid in kb.format_unwoken_scheduled([], [entry])
+    assert 'OVERDUE: ' + tid in kb.format_unwoken_scheduled([entry])
     rec.switch(home, waits='off')
-    assert kb.find_overdue_waits(c, now=late) == []
+    assert kb.find_unwoken_scheduled(c, now=late) == []
