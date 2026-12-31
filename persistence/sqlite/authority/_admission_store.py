@@ -90,7 +90,7 @@ def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: st
                         request_id: str, payload: Mapping[str, Any], intent: str = 'queue',
                         gate=None, replaces=None, supersedes=None, api_target=None, rewrite=None,
                         hosted=None, fold=None, resumes_hold=False, moves=None,
-                        hold_result=None, facts=None) -> tuple[dict, bool]:
+                        hold_result=None, facts=None, merge=None, select=None) -> tuple[dict, bool]:
     """Admit input; ``(row, created)``. ``gate`` (the owner's ``GateRefusal``, or a callable answered here on every
     attempt) refuses a NEW write after the queue cap, then the typed extras run in the same write before the insert. Exact
     existing and terminal replays bypass both; ``replaces`` runs its replay check on the exact live replay. Only the
@@ -110,7 +110,7 @@ def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: st
     if retired is not None:
         return retired, False
     digest = admission_fingerprint(canonical_target=session_id, payload={'input': retry_input(json.loads(stored_payload)), 'intent': intent})
-    def write(conn):
+    def write(conn, facts=facts):
         if hold_result is not None:  # this attempt's outcome only: a retried write starts over
             hold_result.held, hold_result.kept, hold_result.coalesced = False, False, ()
         _epoch(conn, epoch)
@@ -127,6 +127,14 @@ def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: st
                 _leave_queue(conn, moves, principal_id, session_id, request_id)
             return _row(old), False
         queue = queued_rows(conn, session_id)
+        if select is not None:
+            def lookup(key):
+                for row in queue:
+                    if row.coalesce_key == key:
+                        return json.loads(_admission(conn, row.admission_id)['payload_json'])
+                return None
+            facts = select(lookup)
+            check_facts(facts)
         queued = budget_depth(((row.author_kind, row.coalesce_key) for row in queue), facts)
         cap = ADMISSION_WAKE_MAX if facts is not None and facts.is_wake else ADMISSION_QUEUE_MAX
         # Main's cap holds in both states: a FIFO paused behind an unknown turn runs every accepted
@@ -160,6 +168,9 @@ def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: st
         behind = conn.execute("SELECT 1 FROM session_admissions WHERE target_session_id=? "
                               "AND status IN ('queued','started','unknown') LIMIT 1", (session_id,)).fetchone()
         kept_payload = stored_payload if behind is None else _sqlite_payload_json(unnamed_input(payload))
+        if merge is not None:
+            previous = json.loads(_admission(conn, same_key[0].admission_id)['payload_json']) if same_key else None
+            kept_payload = _sqlite_payload_json(merge(json.loads(kept_payload), previous))
         conn.execute('''INSERT INTO session_admissions(admission_id,request_id,principal_id,
             target_session_id,lineage_json,payload_json,payload_digest,intent,status,owner_epoch)
             VALUES(?,?,?,?,?,?,?,?,'queued',?)''',
@@ -555,6 +566,19 @@ def read_session_wait(holder, *, admission_id: str):
         row = conn.execute('SELECT status, owner_epoch, generation FROM session_admissions WHERE admission_id=?',
                            (admission_id,)).fetchone()
         return None if row is None else wait_view(admission_id, held, row[0], row[1], row[2])
+
+
+def replace_queued_text(holder, epoch, session_id, admission_id, text):
+    def write(conn):
+        _epoch(conn, epoch)
+        row = _admission(conn, admission_id)
+        if row['status'] != 'queued' or row['target_session_id'] != session_id:
+            raise AuthorityRefusal('stale_generation')
+        payload = json.loads(row['payload_json'])
+        payload['text'] = text
+        conn.execute('UPDATE session_admissions SET payload_json=? WHERE admission_id=?',
+                     (_sqlite_payload_json(payload), admission_id))
+    holder._execute_write(write)
 
 
 def cancel_session_input(holder, *, epoch: int, admission_id: str) -> dict:
