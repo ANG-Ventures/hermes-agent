@@ -47,6 +47,7 @@ from typing import Any, Awaitable, Callable, Literal, Optional
 
 from agent.daemon_pool import DaemonThreadPoolExecutor
 from gateway.kanban_watchers_common import _run_in_fresh_context, _tick_step_failed
+from terminal_backends.delegated_child_qos import CARD_EVENT_HELPER
 from hermes_cli.kanban_identity import actor_evaluation
 from hermes_cli.sqlite_util import is_busy_error
 from hermes_constants import get_hermes_home
@@ -966,6 +967,7 @@ def unless_stopped(entry: dict, state: Any, run: Callable[..., tuple], *args: An
     and has its own switch."""
     if entry.get("event_id") is not None:
         refuse_if_stopped(state)
+        CARD_EVENT_HELPER.set(True)   # in this child's own copy of the context (_run_child_watched)
     return run(*args)
 
 

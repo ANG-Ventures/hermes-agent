@@ -1319,6 +1319,14 @@ order. A waiting wake is a persisted claim: a gateway restart puts it back in it
 place without spending the wake's one restart retry, before any new wake gets a
 slot, and its 45-minute limit starts when its child starts.
 
+On macOS a delegated child's shell commands start in the system's background tier,
+which uses only the efficiency cores. With
+`delegation.boomerang.wake_child.normal_priority: true` (default `false`) the commands
+of a board-wake child start at normal priority instead. Every other delegated child,
+including one that a board-wake child starts, stays in the background tier. The key is
+read at every command, so a change needs no restart. The child's `tool terminal
+completed` log lines end in `tier=background` or `tier=normal`.
+
 With `delegation.boomerang.wake_child.model` set, a child runs on that model instead
 of the chat's own. A slot name (`opus`) runs on `wake_child.provider` when that is set,
 else on the chat's provider when it lists the model, else on the provider
