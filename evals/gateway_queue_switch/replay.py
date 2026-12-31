@@ -36,7 +36,7 @@ def read_day(lines, day):
         action = 'start' if tick else 'busy'
         if tick and (chat, mid) in seen:
             action = 'advance'
-        elif path in ('steer', 'steer_command', 'steer_behind_queued'):
+        elif path in ('steer', 'steer_command', 'steer_behind_queued', 'steer_queued'):
             action = 'steer'
         seen.add((chat, mid))
         day_events.append([at.isoformat(), chat, mid, action])
@@ -66,9 +66,11 @@ def compare(day):
 def differences(left, right):
     def index(trace):
         values = defaultdict(list)
-        for pos, group in enumerate(trace['turns']):
+        positions = defaultdict(int)
+        for lane, group in zip(trace['lanes'], trace['turns'], strict=True):
             for mid in group:
-                values[mid, 'turns'].append((pos, group))
+                values[mid, 'turns'].append((lane, positions[lane], group))
+            positions[lane] += 1
         for field in ('verbs', 'held', 'refused', 'steered'):
             for mid, value in trace[field]:
                 values[mid, field].append(value)
@@ -100,11 +102,11 @@ async def worker(home, phase):
     db = owner.persistence
     events = json.loads((home / 'schedule').read_text())
     ids = {f'item{i}x': row[2] for i, row in enumerate(events)}
-    trace = dict(turns=[], verbs=[], held=[], refused=[], steered=[], runs=[], sent=[])
+    trace = dict(lanes=[], turns=[], verbs=[], held=[], refused=[], steered=[], runs=[], sent=[])
     gates = {}
 
     def disposition(kind, key, event, **kwargs):
-        if kind in ('held', 'refused', 'steered'):
+        if event is not None and kind in ('held', 'refused', 'steered'):
             trace[kind].append([event.message_id, kind])
     patch.setattr(inbox_log, 'log_disposition', disposition)
 
@@ -118,6 +120,7 @@ async def worker(home, phase):
     async def turn(event, source, quick_key, run_generation):
         await runner._mark_durable_active_turn(event, quick_key)
         runner._session_state(quick_key).turn.agent = Agent()
+        trace['lanes'].append(source.chat_id)
         trace['turns'].append([ids.get(token, token) for token in re.findall(r'item\d+x', event.text)])
         if claimed_turn.get():
             fact = db.turn_facts.get(claimed_turn.get()[0])
@@ -217,6 +220,13 @@ async def worker(home, phase):
     runner.session_store.close_all_db_handles()
 
 
+def check_recovery(result, original):
+    expected = ['first'] + [f'item{i}x' for i in range(5)]
+    assert result['sent'] == expected and not result['pending'], result
+    assert [r[0] for r in result['runs']] == expected
+    assert result['runs'][0][1::2] == [2, original]
+
+
 def drill(root):
     for phase in ('cut', 'stop'):
         home = root / phase
@@ -225,14 +235,13 @@ def drill(root):
         _, original = json.loads((home / 'original').read_text())
         result = child(home, 'recover')
         if phase == 'cut':
-            expected = ['first'] + [f'item{i}x' for i in range(5)]
-            assert result['sent'] == expected and not result['pending'], result
-            assert [r[0] for r in result['runs']] == expected
-            assert result['runs'][0][1::2] == [2, original]
+            check_recovery(result, original)
+            recovered = result, original
             assert child(home, 'back', memory=True)['sent'] == ['back']
         else:
             assert not result['runs'] and not result['sent'] and result['cause'] == 'user_stop', result
             assert result['pending'] == result['hold'] == list('01234'), result
+    return recovered
 
 
 if __name__ == '__main__':

@@ -23,4 +23,12 @@ def test_day(capsys):
 
 @pytest.mark.platforms('posix')
 def test_restart(tmp_path):
-    replay.drill(tmp_path)
+    result, original = replay.drill(tmp_path)
+    runs = result['runs']
+    runs[1], runs[2] = runs[2], runs[1]
+    with pytest.raises(AssertionError):
+        replay.check_recovery(result, original)
+    runs[1], runs[2] = runs[2], runs[1]
+    runs[0][3] = None
+    with pytest.raises(AssertionError):
+        replay.check_recovery(result, original)

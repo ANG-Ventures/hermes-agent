@@ -71,10 +71,65 @@ async def test_busy_stop(monkeypatch, in_process):
         rows = authority.persistence.admissions.list(session_id=owner, pending_only=False)
         result = [(row.request_id, row.status.value, row.outcome) for row in rows]
         print('stop', in_process, str(reply), result)
-        assert result == [('B', 'terminal', 'cancelled')]
+        if in_process:  # A stale durable row is not the adapter's FIFO.
+            assert result == [('B', 'terminal', 'cancelled')]
+        else:
+            assert result == [('B', 'queued', None)]
+            assert authority.persistence.admissions.queue_hold(session_id=owner) == {'B'}
         from agent.i18n import t
         assert str(reply) == (t('gateway.stop.stopped') +
                               '\nAutomatic work is paused. Send a message or /queue run to resume.')
+
+
+@pytest.mark.asyncio
+async def test_fresh_turn_precedes_stopped_person(monkeypatch):
+    from gateway.platforms.event import MessageEvent
+    from gateway.session_contract import SessionRef
+    from gateway.session_ingress_context import native_callback
+    from hermes_constants import get_hermes_home
+
+    async with chat(monkeypatch, False) as (runner, _, authority, owner, _, send):
+        live = authority.sessions[owner]
+        await send('/stop')
+        event = MessageEvent(text='hello', source=live.source, message_id='hello')
+        with native_callback(runner, event, get_hermes_home()):
+            await authority.admit_native(event)
+        row, _ = await authority._claim_next(SessionRef(authority.profile_id, owner), live)
+        assert row['payload']['text'] == 'hello'  # D5: only its successful completion releases B.
+
+
+@pytest.mark.asyncio
+async def test_stop_then_new(monkeypatch):
+    async with chat(monkeypatch, False) as (runner, _, authority, owner, _, send):
+        monkeypatch.setattr(runner, '_read_user_config', lambda: {'approvals': {'destructive_slash_confirm': False}})
+        store = authority.persistence.admissions
+        await send('/stop')
+        assert store.queue_hold(session_id=owner) == {'B'}
+        await send('/new')
+        assert [(r.request_id, r.outcome) for r in store.list(session_id=owner, pending_only=False)] == [('B', 'cancelled')]
+        assert not store.list(session_id=owner)  # Hold ids outlive cancelled rows; none is runnable.
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('memory', [True, False])
+async def test_stop_mixed_wake(monkeypatch, memory):
+    from gateway import queue_mgmt
+    async with chat(monkeypatch, memory) as (runner, adapter, authority, owner, key, send):
+        if not memory:
+            await wake(send, 'notice', 't_00000001')
+        else:
+            from gateway.platforms.event import MessageEvent
+            runner._enqueue_fifo(key, MessageEvent(text='notice', source=authority.sessions[owner].source,
+                                 internal=True, wake_kind='kanban', metadata={'hermes_gateway_wake': True}), adapter)
+            assert [e.text for e in queue_mgmt.active_items(runner, key, adapter)] == ['notice']
+        await send('/stop')
+        if memory:
+            assert [e.text for e in queue_mgmt.held_list(runner, key)] == ['notice']
+        else:
+            store = authority.persistence.admissions
+            rows = store.list(session_id=owner)
+            assert [r.author_kind for r in rows] == ['person', 'wake']
+            assert store.queue_hold(session_id=owner) == {r.request_id for r in rows}
 
 
 @pytest.mark.asyncio
@@ -186,6 +241,7 @@ async def test_run_adapter_wake(monkeypatch):
     from gateway import queue_mgmt
     from agent.i18n import t
     async with chat(monkeypatch, False) as (runner, adapter, authority, owner, key, send):
+        await send('/queue rm 1')  # No pending person in this adapter-only case.
         await send('/stop')
         await wake(send, 'parked', 't_00000001')
         assert not authority.persistence.admissions.list(session_id=owner)
@@ -199,6 +255,7 @@ async def test_stop_saved_wake(monkeypatch):
     from gateway.session_contract import SessionRef
     async with chat(monkeypatch, False) as (_, _, authority, owner, key, send):
         await wake(send, 'saved', 't_00000001')
+        await send('/queue rm 1')  # Isolate the saved wake; mixed holds are tested separately.
         await send('/stop')
         store = authority.persistence.admissions
         ref = SessionRef(authority.profile_id, owner)
@@ -273,6 +330,7 @@ async def test_new_native_message_resumes_saved_wake(monkeypatch):
         await wake(send, 'saved', 't_00000001')
         await send('/stop')
         store = authority.persistence.admissions
+        await send('/queue rm 1')  # Keep the cancelled-redelivery case independent of Stop.
         for text in ('B', 'hello'):  # Redelivery of the cancelled message must not resume work.
             event = MessageEvent(text=text, source=live.source, message_id=text)
             with native_callback(runner, event, get_hermes_home()):

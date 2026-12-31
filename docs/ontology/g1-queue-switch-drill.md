@@ -1,6 +1,6 @@
 # Switching one chat gateway to the saved queue
 
-**Do not switch now.** The scratch `/stop` drill on 1cec52f2d81 cancelled all five queued inputs. A stopped turn did not resume, but zero messages stayed held. `gateway/run_inbound.py::_hm_stop_owner_turn` cancels queued messaging rows for Stop as well as New. `test_busy_stop` in `test_queue_verbs_durable.py` expects cancellation. Resolve that contract and pass the drill before proceeding. Neither parity on a quiet day nor a passing cut-turn test overrides this gate.
+**Do not switch now.** The Stop restart drill now retains five inputs, but a new human message can release them before its own turn completes. The classic path requires successful completion first (D5). The default profile schedule on 2026-12-30 also differed: 508 events, 392 classic vs 386 saved turns, 66 differing IDs including downstream position shifts within a chat. None is waived. Aegis on 2026-12-24 had 14 events, 11 turns each and no differences. Neither a quiet day nor the restart drill overrides a failed control.
 
 ## Before changing the queue
 
