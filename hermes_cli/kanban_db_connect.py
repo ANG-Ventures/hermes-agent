@@ -1965,7 +1965,7 @@ def _settle_open_runs(conn: sqlite3.Connection) -> None:
         # A rebuild may renumber an existing run. Repair its pointer, never invent a run from a card.
         conn.execute("UPDATE tasks SET current_run_id = (SELECT MAX(id) FROM task_runs "
                      "WHERE task_id = tasks.id AND ended_at IS NULL) "
-                     "WHERE status = 'running' AND current_run_id IS NULL "
+                     "WHERE status IN ('running') AND current_run_id IS NULL "
                      "AND id IN (SELECT task_id FROM task_runs WHERE ended_at IS NULL)")
         _krs.enforce_one_open_run(conn, _kb._stamp_no_worker_class)
 
