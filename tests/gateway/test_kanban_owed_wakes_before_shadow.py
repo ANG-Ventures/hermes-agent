@@ -2,6 +2,7 @@
 a way back to off."""
 import asyncio
 import json
+from dataclasses import replace
 
 import pytest
 
@@ -9,7 +10,7 @@ from gateway import kanban_wake_defer as defer, kanban_watchers_notifier as noti
 from tests.gateway import test_kanban_notifier_conversation as conversation_board
 from tests.gateway.test_kanban_owed_wakes_switch import MODES, Away, gateway, mismatches, tick, turns
 from tests.hermes_cli import kanban_records_board as rec
-from hermes_cli import kanban_db as kb, kanban_db_connect as kbc, kanban_db_notify as kbn
+from hermes_cli import conversations, kanban_db as kb, kanban_db_connect as kbc, kanban_db_notify as kbn
 
 rig = conversation_board.rig
 FILE_MODES = pytest.mark.parametrize("mode", ["off", "shadow"])
@@ -62,6 +63,15 @@ def test_older_gateway_gets_its_line_and_its_wake(rig, monkeypatch, caplog, mode
     assert not rig.states()
     told = [r for r in caplog.records if "sends no wake plan" in r.getMessage()]
     assert len(told) == (0 if mode == "off" else 1)
+
+
+@pytest.mark.parametrize("profile", ["../../escaped", "..", "/tmp/escaped"])
+def test_note_of_an_older_caller_stays_in_its_directory(rig, caplog, profile):
+    for _ in range(2):
+        notifier._note_old_caller(profile)
+    notes = kb.kanban_home() / "kanban" / "notify-callers-without-wake-plan"
+    assert len(list(notes.iterdir())) == 1 and not list(rig.home.rglob("escaped"))
+    assert len([r for r in caplog.records if f"profile {profile} runs" in r.getMessage()]) == 1
 
 
 # --- the file and the rows disagree ------------------------------------------
@@ -139,6 +149,36 @@ def test_first_wake_keeps_its_route_when_a_recorded_one_joins(rig):
         assert (row["session_key"], row["legacy_session_key"]) == ("stored", "creator")
     row = pending.add(sub=sub, cursor=4, session_key="creator-2", **common)
     assert (row["session_key"], row["legacy_session_key"]) == ("stored", "creator-2")
+
+
+def test_joined_wake_of_an_older_file_outlives_its_stored_chat(rig, monkeypatch):
+    mixed(rig)
+    state = defer._state(rig.runner())
+    for row in state.rows.values():
+        del row["legacy_session_key"]       # written before the row kept it
+    state.write()
+    rig.sql(f"UPDATE owed_wakes SET attempts={notifier.MAX_SEND_FAILURES - 1}")
+    get = conversations.get
+    monkeypatch.setattr(conversations, "get", lambda cid: (c := get(cid)) and replace(c, state="gone"))
+    monkeypatch.setattr(rig.store, "lookup_by_session_key", lambda key: None)
+    rec.switch(rig.home, owed_wakes="on")
+    assert fire(rig) == (1, {})
+    assert turns(rig) == ["chat-1"] and ("dead",) not in rig.states()
+
+
+def test_imported_wake_keeps_its_route_when_a_recorded_one_joins(rig, monkeypatch):
+    rec.switch(rig.home, owed_wakes="off")
+    rig.tick(paused=True)
+    rec.switch(rig.home, owed_wakes="on")
+    defer.prepare(rig.runner())
+    handoff(rig)
+    rig.tick(paused=True)
+    row, = defer._state(rig.runner()).rows.values()
+    assert len(row["wake_refs"]) == 2 and not row.get("has_legacy_wake")
+    rig.sql(f"UPDATE owed_wakes SET attempts={notifier.MAX_SEND_FAILURES - 1}")
+    monkeypatch.setattr(rig.store, "lookup_by_session_key", lambda key: None)
+    assert fire(rig) == (1, {})
+    assert turns(rig) == ["chat-1"] and set(rig.states()) == {("delivered",)}
 
 
 def test_recorded_wake_whose_chat_is_gone_ends(rig, monkeypatch):

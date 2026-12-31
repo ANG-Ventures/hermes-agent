@@ -267,12 +267,19 @@ def _import_identity(conn, row):
 _NO_ADDRESS = dict.fromkeys(("thread_id", "user_id", "user_id_alt", "notifier_profile", "scope_id"))
 
 
+def legacy_key(row):
+    """The session key of a payload's part that came without a record. Empty when a file from before that key was kept
+    has only the stored chat's: the subscription's address is what is left."""
+    return row.get("legacy_session_key", "" if "_wake_key" in row["sub"] else row.get("session_key")) or ""
+
+
 def import_pending(row, profile):
     # The conversation store belongs to the gateway, not the board coordinator.
     from hermes_cli import conversations, kanban_db_notify
 
     row = row.copy()  # publish only after commit
     sub = row["sub"] = dict(row["sub"])
+    row["legacy_session_key"] = legacy_key(row)     # the import ends has_legacy_wake, not the need for a route
     found, home = gateway_op("identity", row["board"], row=row)
     cid = sub.get("conversation_id") or found
     if not cid:
@@ -290,7 +297,6 @@ def import_pending(row, profile):
     chat = conversations.get(cid)
     if chat and chat.state == "live":
         cid = chat.conversation_id
-        row.setdefault("legacy_session_key", row.get("session_key") or "")
         row["session_key"] = sub["_wake_key"] = chat.session_key
     sub["conversation_id"] = cid
     return gateway_op("import", row["board"], row=row, profile=profile)

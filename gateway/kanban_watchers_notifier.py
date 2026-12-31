@@ -672,9 +672,11 @@ def home_pending(profiles: list, include_unowned: bool, gc_days: int = 0) -> dic
 def _note_old_caller(profile: str) -> None:
     """Log once per gateway that it runs code from before the wake plan. A file keeps the "once": each question of a
     gateway elsewhere is answered by a process of its own."""
+    from urllib.parse import quote
     from hermes_cli import kanban_db as kb
 
-    seen = kb.kanban_home() / "kanban" / "notify-callers-without-wake-plan" / profile
+    # A subscription's profile is free text: one file name, never a path.
+    seen = kb.kanban_home() / "kanban" / "notify-callers-without-wake-plan" / f"{quote(profile, safe='')}.seen"
     try:
         seen.parent.mkdir(parents=True, exist_ok=True)
         seen.open("x").close()

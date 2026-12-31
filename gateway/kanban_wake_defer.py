@@ -55,6 +55,7 @@ from gateway import kanban_notify_suppress as _ns
 from gateway import kanban_wake_freshness as _fresh
 from hermes_cli.kanban_identity import actor_evaluation
 from hermes_cli.kanban_db import HUMAN_REVIEWER_SENTINEL, SUBAGENT_AUTHOR_MARKER
+from hermes_cli.kanban_wakes import legacy_key
 
 logger = logging.getLogger(__name__)
 
@@ -221,10 +222,10 @@ class PendingWakes:
             if "_wake_key" in sub:
                 row["sub"]["_wake_key"] = session_key
             row["wake_refs"] = (existing or {}).get("wake_refs", []) + wake_refs
-        if existing and row.get("has_legacy_wake") and row.get("wake_refs"):
-            # The key of the unrecorded part, for when no recorded wake is left to give the row its chat.
-            row["legacy_session_key"] = (existing.get("legacy_session_key", existing["session_key"]) if wake_refs
-                                         else session_key or "")
+        if existing and row.get("wake_refs") and (row.get("has_legacy_wake") or "legacy_session_key" in existing):
+            # The key of the part that came without a record, for when no recorded wake is left to give the row its
+            # chat. An import gives that part a receipt; its key stays.
+            row["legacy_session_key"] = legacy_key(existing) if wake_refs else session_key or ""
         self.rows[key] = row
         return row
 
@@ -619,8 +620,7 @@ async def _evaluate_row(state, key, row, on):
 
 def _at_address(row, sub):
     """``(sub, session key)`` of a wake without a record: the subscription's own address, no stored chat."""
-    return ({k: v for k, v in sub.items() if k != "_wake_key"},
-            row.get("legacy_session_key", row.get("session_key")) or "")
+    return {k: v for k, v in sub.items() if k != "_wake_key"}, legacy_key(row)
 
 
 def _wake_route(runner, plat, adapter, row, sub, profile, on):
@@ -635,7 +635,7 @@ def _wake_route(runner, plat, adapter, row, sub, profile, on):
     try:
         return build(sub, row.get("session_key") or "")
     except StoredRouteGone as exc:
-        if on and "legacy_session_key" not in row:
+        if on and "legacy_session_key" not in row and not row.get("has_legacy_wake"):
             raise
         logger.warning("kanban wake deferred: %s for %s; sent to the subscription's address", exc, row["task_id"])
         return build(*_at_address(row, sub))
