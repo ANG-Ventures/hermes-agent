@@ -241,7 +241,9 @@ records:
 | `"shadow"` | Rows are written. A row that fails is logged and the board write still succeeds. Readers use the old source and log `record_mismatch` when a row differs from it |
 | `"on"` | Rows are written, and readers use them. A row that fails also fails the board write |
 
-Keep the quotes: YAML reads a bare `on` as `true`, which counts as `off`. A change takes effect without a restart. With `records.prs` in `shadow` or `on`, `hermes kanban records pr-link <card> <owner/repo#N> --role implements` corrects which card has a pull request.
+`records.prs`, `records.reviews` and `records.decisions` are different: their rows are written on every board whatever the value is, in the transaction of the board write, and a row that fails fails the board write. For them the value only chooses what the readers use. A board that is older than these rows needs its history first: `hermes kanban --board <board> records rebuild --apply` writes it, and `hermes kanban --board <board> records rebuild --check` prints what is still missing and exits with 0 when nothing is. Set one of the three to `"on"` only when the check is 0 on every board.
+
+Keep the quotes: YAML reads a bare `on` as `true`, which counts as `off`. A change takes effect without a restart. `hermes kanban records pr-link <card> <owner/repo#N> --role implements` corrects which card has a pull request.
 
 To take `records.landing` back, set it to `"off"` and then run `hermes kanban records landing-undo --apply`. A child card whose after-merge dependency was already satisfied waits again until you do. The command copies each board to `kanban.db.before-landing-undo-<time>-<random>` next to it, gives satisfied dependencies the form they have with the switch off, and clears the stored close reasons. It covers every board; `--board` limits it to one, and without `--apply` it only counts.
 

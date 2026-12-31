@@ -41,6 +41,12 @@ def conn(home):
 
 
 @pytest.fixture
+def older_writers():
+    with rec.older_writers():
+        yield
+
+
+@pytest.fixture
 def operator(monkeypatch):
     """This process is the operator's gateway: it can prove ``apollo`` and ``default``."""
     monkeypatch.setattr(ident, "operator_label_proven", lambda name: name in ("apollo", "default"))
@@ -245,6 +251,7 @@ def test_a_producer_s_sendback_and_an_archive_end_the_review(conn):
     assert [c[2] for c in _cycles(conn)] == ["changes_requested", "withdrawn"]
 
 
+@pytest.mark.usefixtures("older_writers")
 def test_a_cycle_that_ended_while_the_switch_was_off_lends_no_name(home, conn):
     tid = _in_review(conn)
     rec.switch(home, reviews="off")
@@ -262,9 +269,9 @@ def _raw_ready(conn, tid):
 
 
 def _other(home, conn, *acts):
-    """What another process does to the board, with the switch off."""
+    """What a process of an older build does to the board, with the switch off."""
     rec.switch(home, reviews="off")
-    with kb.connect_closing() as c:
+    with rec.older_writers(), kb.connect_closing() as c:
         for act in acts:
             act(c)
     rec.switch(home, reviews="shadow")
@@ -310,6 +317,7 @@ def test_a_raw_entry_from_a_block_another_process_made_is_another_review(home, c
     assert [c[::2] for c in _cycles(conn)] == [("worker", "withdrawn"), (None, None)]
 
 
+@pytest.mark.usefixtures("older_writers")
 def test_a_cycle_opened_late_still_ends_with_its_own_review(home, conn):
     rec.switch(home, reviews="off")
     tid = _in_review(conn)
@@ -331,6 +339,7 @@ def test_what_another_process_did_inside_a_review_leaves_it_the_same_one(home, c
     assert _verdicts(conn, "cycle_id") == [(1,)] and _cycles(conn) == [("worker", "human:three", None)]
 
 
+@pytest.mark.usefixtures("older_writers")
 def test_a_row_written_after_another_process_moved_on_tells_what_the_board_tells(home, conn, monkeypatch):
     """A shadow row is written after the commit of the board write: here the send-back comes in between."""
     tid, real = _card(conn), kr._own_transaction
@@ -344,6 +353,7 @@ def test_a_row_written_after_another_process_moved_on_tells_what_the_board_tells
     assert _cycles(conn) == [("worker", "human:one", "changes_requested")]
 
 
+@pytest.mark.usefixtures("older_writers")
 def test_a_connection_older_than_the_switch_misses_a_raw_entry_and_links_nothing_to_it(home):
     rec.switch(home, reviews="off")
     with kb.connect_closing() as conn:
@@ -408,12 +418,14 @@ def _all_doors(conn):
     return kb.get_task(conn, tid), [(e.kind, e.payload) for e in kb.list_events(conn, tid)]
 
 
+@pytest.mark.usefixtures("older_writers")
 def test_off_writes_nothing(home, conn):
     rec.switch(home, reviews="off")
     assert _all_doors(conn)[0].status == "done"
     assert _cycles(conn) == [] and _verdicts(conn, "id") == []
 
 
+@pytest.mark.usefixtures("older_writers")
 def test_off_adds_nothing_to_a_connection_or_the_file(home):
     rec.switch(home, reviews="off", prs="off")
     with kb.connect_closing() as conn:
@@ -444,6 +456,7 @@ def _break(conn, how):
                 conn.execute(f"CREATE TRIGGER no_{verb}_{table} BEFORE {verb} ON {table} BEGIN SELECT RAISE(ABORT, 'no'); END")
 
 
+@pytest.mark.usefixtures("older_writers")
 @pytest.mark.parametrize("how", ["no table", "refused"])
 def test_a_record_the_board_cannot_store_changes_no_board_write(home, conn, caplog, how):
     rec.switch(home, reviews="off")
@@ -461,13 +474,15 @@ def test_a_record_the_board_cannot_store_changes_no_board_write(home, conn, capl
     assert kb.get_task(conn, tid).status == "review" and len(kb.list_comments(conn, tid)) == 1
 
 
-def test_an_unreadable_row_changes_no_board_write(conn, caplog):
+def test_an_event_that_is_no_json_leaves_the_card_completable(conn, caplog):
     tid = _in_review(conn)
     conn.execute("INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, 'reopened', '{broken', 1)", (tid,))
     assert kb.complete_task(conn, tid, summary="approved")
-    assert kb.get_task(conn, tid).status == "done" and caplog.text.count("failed in shadow") == 1
+    assert kb.get_task(conn, tid).status == "done" and "failed in" not in caplog.text
+    assert _cycles(conn) == [("worker", "human:one", "approved")]
 
 
+@pytest.mark.usefixtures("older_writers")
 @pytest.mark.parametrize("table", ["review_cycles", "pr_verdicts"])
 def test_a_damaged_page_of_a_record_table_fails_no_board_write(conn, monkeypatch, caplog, table):
     monkeypatch.setattr(kr, "_DAMAGED", set())
@@ -487,6 +502,7 @@ def test_a_damaged_page_of_a_record_table_fails_no_board_write(conn, monkeypatch
     assert (kb.get_task(conn, tid).status, kb.get_task(conn, raw).status) == ("done", "review")
 
 
+@pytest.mark.usefixtures("older_writers")
 @pytest.mark.parametrize("boom", [RuntimeError, KeyboardInterrupt, SystemExit])
 def test_no_exception_leaves_the_function_a_trigger_calls(home, monkeypatch, caplog, boom):
     def fail(*a):
@@ -504,6 +520,7 @@ def test_no_exception_leaves_the_function_a_trigger_calls(home, monkeypatch, cap
     assert "failed in shadow" in caplog.text
 
 
+@pytest.mark.usefixtures("older_writers")
 def test_a_large_verdict_is_stored_and_its_row_is_what_goes(conn, caplog):
     """9,300 pages are spare: enough for the comment and its stamp, which writes it once more before the first copy is
     free, not for the comment, its row and the reserve."""
@@ -516,6 +533,7 @@ def test_a_large_verdict_is_stored_and_its_row_is_what_goes(conn, caplog):
     assert kb.complete_task(conn, tid, summary="approved")
 
 
+@pytest.mark.usefixtures("older_writers")
 def test_a_record_never_takes_the_last_pages_from_the_board(home, conn, caplog):
     """For every number of spare pages: what is stored with the switch off is stored in shadow."""
     tid = _in_review(conn)
@@ -561,6 +579,7 @@ def test_a_record_costs_the_write_lock_no_scan_of_the_board(conn, monkeypatch):
     assert _verdicts(conn, "verdict") == [("approve",), ("changes_requested",)]
 
 
+@pytest.mark.usefixtures("older_writers")
 def test_a_failing_writer_never_fails_the_board_in_shadow(conn, monkeypatch, caplog):
     def half_then_fail(name):
         real = getattr(krv, name)
@@ -722,12 +741,15 @@ def test_an_operator_s_prose_send_back_holds_and_names_no_head(conn, operator, a
     ([], {}, (BASE, OWN), (None, HEAD)),
 ])
 def test_a_send_back_names_the_card_s_one_pr(home, conn, monkeypatch, prs, extra, routed, want):
-    """``routed``: the head and PR ``request_changes`` reads from GitHub; with no ``prs`` the card has no typed PR row."""
+    """``routed``: the head and PR ``request_changes`` reads from GitHub; with no ``prs`` the card has no typed PR row:
+    an older build handed it over."""
+    handed_over = contextlib.nullcontext() if prs else rec.older_writers()
     if not prs:
         rec.switch(home, reviews="shadow")
     monkeypatch.setattr(kb, "_send_back_routed_head", lambda conn, tid: routed[0] if routed else None)
     prs = prs or (routed or [])[1:]
-    tid = _in_review(conn, metadata={"pr_urls": list(prs)} if prs else None)
+    with handed_over:
+        tid = _in_review(conn, metadata={"pr_urls": list(prs)} if prs else None)
     _send_back(conn, tid, {**extra, "verdict": "approve"})   # the act decides, not the word in the record
     assert _verdicts(conn, "verdict", "number", "head_sha") == [("changes_requested", *want)]
     (event,) = [e.id for e in kb.list_events(conn, tid) if e.kind == "changes_requested"]

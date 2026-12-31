@@ -20,6 +20,8 @@ from hermes_cli import kanban_records_pr_state as state, kanban_records_prs as p
 from hermes_cli import kanban_records_reviews as reviews, kanban_records_schema as schema, kanban_sign_grants as grants
 
 _TABLES = ('card_prs', 'review_cycles', 'review_assignments', 'pr_verdicts', 'decisions', 'close_conditions', 'pr_holds', 'pr_links')
+# What records.prs, reviews and decisions read. The other tables belong to switches of their own.
+_MANDATORY_TABLES = ('card_prs', 'review_cycles', 'review_assignments', 'pr_verdicts', 'decisions')
 _OPEN = "t.status NOT IN ('done','archived')"
 # Archiving a card that was never done leaves completed_at empty; the status audit has the time.
 _CLOSED_AT = ('coalesce(t.completed_at,(SELECT max(a.changed_at) FROM task_status_audit a '
@@ -71,6 +73,10 @@ def setup_parser(sub):
     parser.add_argument('--apply', action='store_true', help='Commit the records (default: preview only)')
     parser.add_argument('--undo', action='store_true',
                         help='Take back what earlier rebuilds wrote to the board; rows written since by live work stay')
+    parser.add_argument('--check', action='store_true',
+                        help='Only count what a rebuild would still write, without asking GitHub. Exit 1 while a row of '
+                             f"{', '.join(_MANDATORY_TABLES)} is missing or a review cannot be placed: until it "
+                             'is 0 on every board, records.prs, reviews and decisions may not go to on')
     parser.add_argument('--into', type=Path, help='Replay with original proof on an existing offline copy only')
     parser.set_defaults(records_run=_command)
 
@@ -351,12 +357,12 @@ def _built_again(c, tid, first, said):
     return came is not None and (came[0] == 'ready' or came[0] == 'running' and not reviews.review_run(c, tid, came[1]))
 
 
-def _cycle(c, tid, assignee, created):
+def _openings(c, tid):
+    """``(open, ended)``: the hand-off that opened the review the card is in, and the one that opened its newest ended
+    review, each ``(event, implementer, time)`` or None."""
     from hermes_cli import kanban_db as kb
 
-    if reviews._open_row(c, tid):
-        return
-    first = done = None
+    first = done = past = None
     for eid, kind, payload, at in c.execute(
             "SELECT id,kind,payload,created_at FROM task_events WHERE task_id=? AND kind IN ('review_requested',"
             "'changes_requested','sendback','completed','archived','triage_resolved','reopened') ORDER BY id", (tid,)):
@@ -366,11 +372,39 @@ def _cycle(c, tid, assignee, created):
         elif kind == 'triage_resolved' and said.get('to') == 'todo':   # the review goes on
             continue
         elif kind != 'review_requested':
+            past = first or past
             first, done = None, first if kind == 'completed' or (kind, said.get('to')) == ('triage_resolved', 'done') else None
         elif first is None or (reviews._entered_again(c, tid, first[0], eid + 1)
                                if said.get('source') == 'lifecycle_entry_repair' else _built_again(c, tid, first[0], said)):
+            past = first or past
             first = (eid, said.get('implementer'), at)
-    event, implementer, at = first or (None, None, created)
+    return first, past
+
+
+def _past(c, tid):
+    """Seed the card's newest review although it has ended: the next hand-off goes to its reviewer, a late send-back to
+    its implementer. Older ones answer no question."""
+    from hermes_cli import kanban_db as kb
+
+    asked, last = reviews._newest(c, tid, 'review_requested'), kb._last_cycle(c, tid)
+    if asked is None or last and max(last['open_event'] or 0, last['close_event'] or 0) >= asked:
+        return
+    first, past = _openings(c, tid)
+    event, implementer, at = first or past
+    outcome, end = reviews._ended_by_event(c, tid, event, sys.maxsize) or (reviews.WITHDRAWN, asked)
+    row = c.execute('INSERT INTO review_cycles(task_id,implementer,reviewer,opened_at,open_event,closed_at,close_event,outcome) '
+                    'VALUES(?,?,?,?,?,(SELECT created_at FROM task_events WHERE id=?),?,?)',
+                    (tid, implementer, kb._event_reviewer(c, tid) or None, at, event, end, end, outcome)).lastrowid
+    if kb._cycle_resume(c, tid) == 'review':   # the events say that the card does not wait to go back to it
+        c.execute('DELETE FROM review_cycles WHERE id=?', (row,))
+
+
+def _cycle(c, tid, assignee, created):
+    from hermes_cli import kanban_db as kb
+
+    if reviews._open_row(c, tid):
+        return
+    event, implementer, at = _openings(c, tid)[0] or (None, None, created)
     reviewer = _handed(c, tid)[0] or assignee
     last = kb._last_cycle(c, tid)
     if last and event and last['open_event'] == event and last['outcome'] == reviews.WITHDRAWN:
@@ -426,6 +460,8 @@ def _review(c, tid, status, assignee, created):
     if not (status == 'review' or status == 'running' and reviews.review_run(c, tid, kb._current_run_id(c, tid))
             or parked and kb._event_resume(c, tid) == 'review'):
         block = _review_block(c, tid) if status == 'blocked' else None
+        if block is None:
+            _past(c, tid)
         # The records know the review, and go on with it once the switch is on. Only its stamp can be out of date.
         recorded = block in ('gone', 'lost') and kb._cycle_resume(c, tid) == 'review'
         if block != 'seed' and not recorded:
@@ -898,6 +934,25 @@ def _target(path, apply):
             yield c
 
 
+def _check(c, board, scope, copy):
+    """Rebuild the private copy ``c`` and compare. A PR nobody has asked GitHub about counts as open: its row is missing
+    whatever the answer would be."""
+    def rows(table):
+        return Counter(map(tuple, c.execute(f'SELECT * FROM {table}')))
+
+    before = {table: rows(table) for table in _MANDATORY_TABLES}
+    unknown = _unrecorded(c, scope)
+    owed = _fill(c, scope, dict.fromkeys(unknown, {'state': 'OPEN'}), copy, True, False)
+    missing = {table: (rows(table) - before[table]).total() for table in _MANDATORY_TABLES}
+    print(f'{board}: ' + ', '.join(f'{table} {n}' for table, n in missing.items())
+          + f"; pull requests to ask GitHub about {len(unknown)}; reviews to unblock first {len(owed['lost'])}")
+    if not any(missing.values()) and not owed['lost']:
+        print('complete: the rows hold the history of this board')
+        return 0
+    print('REFUSED: records.prs, reviews and decisions may not go to on: run this command with --apply instead of --check')
+    return 1
+
+
 def _command(args):
     from hermes_cli import kanban_board_select, kanban_db as kb
     from hermes_cli.kanban_db_board_registry import board_db_layout
@@ -905,6 +960,10 @@ def _command(args):
     writing = False
     try:
         copy = args.into is not None
+        if args.check and (args.apply or args.undo):
+            raise ValueError('--check only reads: use it without --apply and --undo')
+        if args.check and (args.open_cards or args.since is not None):
+            raise ValueError('--check answers for the whole board: use it without --open-cards and --since')
         if copy:
             path = args.into.expanduser().resolve(strict=True)
             if args.undo:
@@ -922,6 +981,7 @@ def _command(args):
             except FileNotFoundError:
                 default = None  # A4 still refuses to attach a missing DB if a link actually needs writing.
         with _target(path, args.apply) as c:
+            c.executescript(schema.D1_SQL)   # a board or an archive that no process has opened since the records exist
             if default and not args.apply:
                 # A named board's links live on default. Seed only that table
                 # in the private preview, including already-existing edges.
@@ -943,6 +1003,11 @@ def _command(args):
                     print(f'{table}: {before[table]} -> {after[table]}')
                 return 0
             scope = _scope(args)
+            if args.check:
+                with kb.write_txn(c):
+                    c.execute(_UNDO_SQL)
+                    schema.migrate_holds(c)
+                return _check(c, board, scope, copy)
             states = _states(c, scope, path.with_name(path.name + '.pr-lookups.jsonl'), args.rate)  # no network inside a write transaction
             with kb.write_txn(c):
                 c.execute(_UNDO_SQL)

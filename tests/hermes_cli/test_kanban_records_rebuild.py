@@ -18,7 +18,7 @@ from tests.hermes_cli.test_kanban_records_prs import _cli
 def board(tmp_path, monkeypatch):
     boards.isolate(tmp_path, monkeypatch)
     monkeypatch.setattr(kanban_open_pr, 'query_pr_state', lambda repo, number: {'state': 'MERGED'})
-    with kb.connect_closing() as c:
+    with boards.older_writers(), kb.connect_closing() as c:   # what a rebuild is for: history no writer recorded
         yield c, kb.create_task(c, title='old')
 
 

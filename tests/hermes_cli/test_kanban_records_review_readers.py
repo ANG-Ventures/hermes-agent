@@ -150,7 +150,7 @@ def test_off_does_not_access_assignment_table(tmp_path, monkeypatch):
     home = rec.isolate(tmp_path, monkeypatch)
     rec.switch(home, reviews="off")
     kb.init_db()
-    with kb.connect_closing() as c:
+    with rec.older_writers(), kb.connect_closing() as c:   # the writers need the table; the readers may not ask for it
         c.execute("DROP TABLE review_assignments")
         tid = board._in_review(c, reviewer="reviewer-a")
         assert kb.assign_task(c, tid, "reviewer-b")

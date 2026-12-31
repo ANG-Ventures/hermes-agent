@@ -12,6 +12,8 @@ on       yes                  the rows
 
 ``actors`` differs: every comment is stamped, in every mode and while no switch can be read (``kanban_actors``); its
 switch only tells the readers whether to use the stamps.
+``prs``, ``reviews`` and ``decisions`` (:data:`MANDATORY`) are written on every board, whatever their switch says, in the
+transaction of the board write: for them the switch chooses only what the readers use (:func:`write_mode`).
 
 Read from the board owner's ``config.yaml`` (``kanban_home()``) only, as written: a board is shared by every profile,
 so two profiles must never write one board under different modes. A record in ``PROFILE_NAMES`` is not on a board: it
@@ -48,6 +50,7 @@ PROFILE_NAMES = ("delegation_units",   # D3, tools/delegation_store/units.py
                  "cron_occurrences")   # A1, cron/jobs.py: the profile that owns the cron store
 
 _BOARD_NAMES = frozenset(NAMES)
+MANDATORY = frozenset({"prs", "reviews", "decisions"})   # their writers have no switch
 
 _log = logging.getLogger(__name__)
 _OFF: Mapping[str, Mode] = {name: "off" for name in NAMES + PROFILE_NAMES}
@@ -150,6 +153,11 @@ def mode(name: str, *, home: Path | None = None, fresh: bool = False) -> Mode:
         raise KeyError(f"unknown record switch {name!r}")
     path = _board_config() if home is None else os.path.join(home, "config.yaml")
     return _read(path, _board_owner_config, fresh=fresh)[name]
+
+
+def write_mode(name: str) -> Mode:
+    """What the writer of a board record does. :func:`mode` is for its readers."""
+    return "on" if name in MANDATORY else mode(name)
 
 
 def profile_mode(name: str, home: Path) -> Mode:

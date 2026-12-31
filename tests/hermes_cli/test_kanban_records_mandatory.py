@@ -1,0 +1,277 @@
+"""``records.prs``, ``reviews`` and ``decisions``: every board gets the rows, whatever its config says, and a board whose
+history was rebuilt answers from the rows as it does from the text."""
+from __future__ import annotations
+
+import json
+import sqlite3
+
+import pytest
+
+from tests.hermes_cli import kanban_records_board as rec
+from tests.hermes_cli.test_kanban_records_prs import _cli
+from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_identity as ident
+from hermes_cli import kanban_journal as journal
+from hermes_cli import kanban_open_pr as op
+from hermes_cli import kanban_pr_owner as owner
+from hermes_cli import kanban_records as kr
+from hermes_cli import kanban_records_decisions as krd
+from hermes_cli import kanban_records_prs as krp
+from hermes_cli import kanban_records_rebuild as rebuild
+from hermes_cli import kanban_records_reviews as krv
+from hermes_cli import record_switch
+
+PR = "ang-ventures/hermes-home#11"
+OTHER = "ang-ventures/hermes-home#12"
+NAMES = ("prs", "reviews", "decisions")
+TABLES = ("card_prs", "review_cycles", "review_assignments", "pr_verdicts", "decisions")
+APPROVE = "review_coverage: " + json.dumps({"verdict": "approve", "head_sha": "a" * 40, "pr": PR})
+RED = {"source": "ci-red", "reason": "red", "summary": "s"}
+CONFIGS = [None, dict.fromkeys(NAMES, "off"), dict.fromkeys(NAMES, "shadow"), dict.fromkeys(NAMES, "on")]
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    home = rec.isolate(tmp_path, monkeypatch)
+    monkeypatch.setattr(ident, "operator_label_proven", lambda name: name == "apollo")
+    monkeypatch.setattr(op, "query_pr_state", lambda repo, number: {"state": "OPEN"})
+    kb.init_db()
+    return home
+
+
+@pytest.fixture
+def conn(home):
+    with kb.connect_closing() as c:
+        yield c
+
+
+def _switch(home, modes):
+    if modes:
+        rec.switch(home, **modes)
+    for name in NAMES:
+        record_switch.mode(name, fresh=True)
+
+
+def _card(conn, pr=PR, assignee="worker", reviewer="human:one"):
+    tid = kb.create_task(conn, title="t", assignee=assignee)
+    assert kb.claim_task(conn, tid)
+    assert kb.request_review(conn, tid, summary="ready", metadata={"pr_url": pr}, reviewer=reviewer, force=True)
+    return tid
+
+
+def _counts(conn):
+    return {t: conn.execute(f"SELECT count(*) FROM {t}").fetchone()[0] for t in TABLES}
+
+
+@pytest.mark.parametrize("modes", CONFIGS)
+def test_every_board_gets_the_rows(home, conn, modes):
+    _switch(home, modes)
+    tid = _card(conn)
+    kb.add_comment(conn, tid, "worker", APPROVE)
+    kb.add_comment(conn, tid, "apollo", "OPERATOR OVERRIDE: round cap")
+    assert _counts(conn) == dict.fromkeys(TABLES, 1)
+
+
+@pytest.mark.parametrize("modes", CONFIGS[:3])
+@pytest.mark.parametrize("module, name, act", [
+    (krp, "_link", lambda c, t: kb.complete_task(c, t, summary="ok", metadata={"pr_url": OTHER}, force=True)),
+    (krv, "_conclude", lambda c, t: kb.complete_task(c, t, summary="ok", force=True)),
+    (krv, "_close", lambda c, t: kb.request_sendback(c, t, payload=RED)),
+    (krv, "_close", lambda c, t: kb.archive_task(c, t)),
+    (krv, "_add", lambda c, t: kb.add_comment(c, t, "worker", APPROVE)),
+    (krv, "_seen", lambda c, t: kb.block_task(c, t, kind="needs_input", reason="wait")),
+])
+def test_a_refused_row_takes_the_whole_write_back(home, conn, monkeypatch, modes, module, name, act):
+    _switch(home, modes)
+    tid = _card(conn)
+    tables = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE '%fts%'")]
+
+    def board():
+        return {t: [tuple(r) for r in conn.execute(f"SELECT * FROM {t}")] for t in tables}
+
+    before, lines = board(), len(list(journal.read_entries(None)))
+    real = getattr(module, name)
+
+    def written_then_refused(*args, **kwargs):
+        real(*args, **kwargs)
+        raise sqlite3.OperationalError("boom")
+    monkeypatch.setattr(module, name, written_then_refused)
+    with pytest.raises(sqlite3.OperationalError):
+        act(conn, tid)
+    assert not conn.in_transaction and board() == before
+    assert len(list(journal.read_entries(None))) == lines
+
+
+def test_a_board_without_the_tables_refuses_the_write_and_gets_them_at_the_next_open(home, conn):
+    tid = _card(conn)
+    for table in TABLES:
+        conn.execute(f"DROP TABLE {table}")
+    with pytest.raises(sqlite3.OperationalError, match="no such table"):
+        kb.archive_task(conn, tid)
+    assert kb.get_task(conn, tid).status == "review"
+    with kb.connect_closing() as again:
+        assert kb.archive_task(again, tid) and _counts(again)["review_cycles"] == 0
+
+
+def _history(conn):
+    """One card for each question the readers ask. Returns ``{name: card}``."""
+    cards = {"held": _card(conn), "helper": _card(conn, assignee="second"), "answered": _card(conn, OTHER)}
+    assert kb.request_sendback(conn, cards["helper"], payload=RED)[0]
+    assert kb.block_task(conn, cards["answered"], kind="needs_input", reason="which one?")
+    home_ref = kb.derive_session_ref("home")
+    kb.add_comment(conn, cards["answered"], "apollo", "APOLLO RULED for ACE: A, msg 1585592084897988680", session_ref=home_ref)
+    cards["moved"] = _card(conn, "ang-ventures/hermes-home#13")
+    assert kb.block_task(conn, cards["moved"], kind="needs_input", reason="wait")
+    assert kb.assign_task(conn, cards["moved"], "builder")
+    cards["claimed"] = _card(conn, "ang-ventures/hermes-home#14", reviewer="reviewer")
+    assert kb.claim_review_task(conn, cards["claimed"])
+    cards["done"] = _card(conn, "ang-ventures/hermes-home#15")
+    kb.add_comment(conn, cards["done"], "worker", APPROVE)
+    assert kb.complete_task(conn, cards["done"], summary="ok", force=True)
+    return cards
+
+
+def _answers(conn, cards, *, rulings=True):
+    """Ownership, retry, send-back and ruling answers of every card."""
+    out = {}
+    for name, tid in cards.items():
+        task = kb.get_task(conn, tid)
+        out[name] = {
+            "owns": {r.lower() for r in kb._card_recorded_pr_refs(conn, tid)},
+            "targets": sorted(owner.card_pr_targets(conn, tid)),
+            "retry": kb._retry_status_for_run(conn, tid),
+            **({"resume": kb._resume_status_from_events(conn, tid)} if task.status in ("blocked", "todo") else {}),
+            "sendback": krv.sendback_target(conn, tid, task.assignee),
+            "round": kb._latest_review_provenance(conn, tid),
+            **({"ruled": kb._ruled_since_block(conn, tid), "home": kb.home_ruling_msg_id(conn, tid, "home")} if rulings else {}),
+        }
+    return out
+
+
+def _compare(home, conn, cards, monkeypatch, *, rulings=True):
+    _switch(home, dict.fromkeys(NAMES, "off"))
+    old = _answers(conn, cards, rulings=rulings)
+    _switch(home, dict.fromkeys(NAMES, "on"))
+    # From here on no answer may come from the text.
+    for name in ("_review_cycle_scan", "_answered_after"):
+        monkeypatch.setattr(kb, name, lambda *a, **kw: pytest.fail("a legacy read"))
+    monkeypatch.setattr(op, "recorded_pr_refs", lambda *a: pytest.fail("a legacy read"))
+    new = _answers(conn, cards, rulings=rulings)
+    # The one intended difference: two cards handed PR 11 back. The text gives it to both, the rows to the first, with
+    # a ``card_pr_conflict`` event on the second (``idx_card_prs_impl``: one implementer for a PR).
+    assert (old["helper"].pop("owns"), new["helper"].pop("owns")) == ({PR}, set())
+    assert new == old
+    return old
+
+
+def test_a_fresh_unconfigured_board_answers_alike(home, conn, monkeypatch):
+    cards = _history(conn)
+    assert _cli("--board", "default", "records", "rebuild", "--check") == 0
+    old = _compare(home, conn, cards, monkeypatch)
+    assert old["answered"]["ruled"] and old["answered"]["home"] == 1585592084897988680
+    assert old["held"]["sendback"] == "worker" and old["moved"]["sendback"] == "builder"
+    assert old["claimed"]["retry"] == "review"
+
+
+@pytest.mark.parametrize("cut", [False, True])
+def test_an_upgraded_board_answers_alike_once_it_is_rebuilt(home, conn, monkeypatch, capsys, cut):
+    """The rulings are not compared: nothing proves who wrote an old one, so its row is no ruling."""
+    with rec.older_writers():
+        cards = _history(conn)
+    assert _counts(conn) == dict.fromkeys(TABLES, 0)
+    check = ("--board", "default", "records", "rebuild", "--check")
+    assert _cli(*check) == 1 and _counts(conn) == dict.fromkeys(TABLES, 0)
+    assert "REFUSED" in capsys.readouterr().out
+    if cut:
+        steps, monkeypatch_s = rebuild._note_cycle, rebuild._BATCH_S
+        monkeypatch.setattr(rebuild, "_BATCH_S", 0)
+
+        def stop(c, tid, had):
+            steps(c, tid, had)
+            if tid == cards["answered"]:
+                raise KeyboardInterrupt
+        monkeypatch.setattr(rebuild, "_note_cycle", stop)
+        assert _cli("--board", "default", "records", "rebuild", "--apply") == 130
+        monkeypatch.setattr(rebuild, "_note_cycle", steps)
+        monkeypatch.setattr(rebuild, "_BATCH_S", monkeypatch_s)
+        assert _counts(conn)["card_prs"] and _cli(*check) == 1
+    assert _cli("--board", "default", "records", "rebuild", "--apply") == 0
+    assert _cli(*check) == 0
+    _compare(home, conn, cards, monkeypatch, rulings=False)
+
+
+def test_undo_takes_a_seeded_ended_review_back(home, conn):
+    with rec.older_writers():
+        tid = _card(conn)
+        assert kb.complete_task(conn, tid, summary="ok", force=True)
+    base = ("--board", "default", "records", "rebuild")
+    assert _cli(*base, "--apply") == 0 and _counts(conn)["review_cycles"] == 1
+    assert _cli(*base, "--undo", "--apply") == 0 and _counts(conn)["review_cycles"] == 0
+
+
+@pytest.mark.parametrize("scope", [("--open-cards",), ("--since", "2026-01-01")])
+def test_a_check_of_some_cards_never_calls_the_board_complete(home, conn, capsys, scope):
+    with rec.older_writers():
+        assert kb.complete_task(conn, _card(conn), summary="ok", force=True)
+    assert _cli("--board", "default", "records", "rebuild", "--check", *scope) == 1
+    assert "complete:" not in capsys.readouterr().out
+
+
+def test_an_archived_file_from_before_the_tables_is_rebuilt_in_place(home, conn, tmp_path):
+    """Its board is no longer open anywhere, so no process adds the tables. The file is checked by its path."""
+    with rec.older_writers():
+        cards = _history(conn)
+    path = tmp_path / "archived.db"
+    with sqlite3.connect(path) as archived:
+        conn.backup(archived)
+        for table in (*TABLES, "close_conditions", "pr_holds", "pr_links"):
+            archived.execute(f"DROP TABLE {table}")
+    archived.close()
+    into = ("--board", "default", "records", "rebuild", "--into", str(path))
+    assert _cli(*into, "--check") == 1 and _cli(*into, "--apply") == 0 and _cli(*into, "--check") == 0
+    with sqlite3.connect(path) as archived:
+        assert archived.execute("SELECT count(*) FROM review_cycles").fetchone()[0] == len(cards)
+    archived.close()
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow"])
+def test_the_readers_of_off_and_shadow_answer_as_before(home, conn, mode):
+    """The same history written by a build with switched writers and by this one: every answer is the same, also for
+    the second card of a PR."""
+    _switch(home, dict.fromkeys(NAMES, mode))
+    with rec.older_writers():
+        before = _history(conn)
+        old = _answers(conn, before)
+        for tid in before.values():   # out of the way: one PR, one implementer
+            assert kb.delete_task(conn, tid)
+    now = _history(conn)
+    assert _answers(conn, now) == old
+
+
+def test_a_ruling_in_any_comment_door_is_a_row(home, conn, monkeypatch):
+    tid = _card(conn)
+    monkeypatch.setattr(kb, "_operator_send_back_refusal", lambda *a: None)
+    ruling = "OPERATOR OVERRIDE: go on"
+    with kb.write_txn(conn):
+        kb._insert_comment(conn, tid, "apollo", ruling, 1)
+    conn.execute("UPDATE tasks SET status = 'triage' WHERE id = ?", (tid,))
+    assert kb.triage_resolve_task(conn, tid, to="todo", reason="APOLLO for ACE: go, msg 1585592084897988680", actor="apollo")[0]
+    got = [(d.subject, d.value) for d in krd.decisions(task_id=tid)]
+    assert sorted(got) == [("card", "answered"), ("home", "cited")]
+
+
+def test_who_ended_a_review_is_worked_out_before_the_lock(home, conn, monkeypatch):
+    tid, locked, real = _card(conn), [], kr.caller_proof
+    ask = ident.worker_ancestor_profile
+    monkeypatch.setattr(ident, "worker_ancestor_profile", lambda: locked.append(conn.in_transaction) or ask())
+    assert real()
+    locked.clear()
+    assert kb.complete_task(conn, tid, summary="ok", force=True)
+    assert locked and not any(locked)
+
+
+def test_an_edited_handback_links_its_pr(home, conn):
+    tid = kb.create_task(conn, title="t", assignee="worker")
+    assert kb.claim_task(conn, tid) and kb.complete_task(conn, tid, summary="ok", force=True)
+    assert kb.edit_task(conn, tid, result="ok", metadata={"pr_url": PR})
+    assert [(r.repo + "#" + str(r.number), r.role) for r in krp.prs_for_card(tid)] == [(PR, "implements")]

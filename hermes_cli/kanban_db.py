@@ -8449,7 +8449,7 @@ def assign_task(
                 f"(changes_requested, status ready) or land/close the PR first."
             )
     implementer = None
-    with _krec.journal_at_commit(conn), write_txn(conn):
+    with _krec.journal_at_commit(conn, task_id), write_txn(conn):
         # Judge before any write, under the writer lock: the route the card
         # ends on is ``profile``'s (a send-back only moves the assignee), and
         # a pin cleared since the preflight is seen here (Prism 5df499a16242,
@@ -8814,7 +8814,7 @@ def _set_model_override_locked(
 
 def _force_author(actor):
     # A creator or audit label is not the identity approving the forced pin.
-    if record_switch.mode("decisions") != "off":
+    if record_switch.write_mode("decisions") != "off":
         who, proof = _krec.caller_proof()
         if proof == "operator":
             return who
@@ -10121,6 +10121,7 @@ def _insert_comment(
     _krp.record_comment(conn, task_id, body, run_id=run_id)
     _krstate.record_comment(conn, task_id, author, body, run_id=run_id)
     _krv.record_comment(conn, task_id, _krv.read_comment(author, body, run_id=run_id), cur.lastrowid)
+    _krd.record_comment(conn, task_id, _krd.read_comment(author, body, run_id=run_id, grant_id=None), cur.lastrowid, created_at)
     _krc.commented(conn, task_id, _krc.for_comment(conn, task_id, author, body, run_id), cur.lastrowid, created_at)
 
 
@@ -13770,7 +13771,7 @@ def complete_task(
                            routed=routed_own, abandoned=bind_abandoned, query_fn=_closed_query)
     if acceptance is False:
         return False
-    with _krec.journal_at_commit(conn), write_txn(conn):
+    with _krec.journal_at_commit(conn, task_id), write_txn(conn):
         # Parent completion is a hard invariant even for direct human review
         # approval. A parent may have been reopened after this task entered
         # ``review`` or ``running``.
@@ -14386,7 +14387,7 @@ def edit_task(
         field for field, value in (("title", title), ("body", body), ("priority", priority))
         if value is not None
     ]
-    with write_txn(conn):
+    with _krec.journal_at_commit(conn), write_txn(conn):
         status = _task_status(conn, task_id)
         if status is None or (result is not None and status != "done"):
             return False
@@ -14443,6 +14444,7 @@ def edit_task(
                         "UPDATE task_runs SET metadata = ? WHERE id = ?",
                         (json.dumps(metadata, ensure_ascii=False), run_id),
                     )
+            _krp.record_handback(conn, task_id, metadata, run_id=run_id)
             _append_event(
                 conn, task_id, "edited",
                 {
@@ -15500,7 +15502,7 @@ def block_task(
         except ValueError as exc:
             raise BlockRefused(str(exc)) from None
     recurrences = 0
-    with _krec.journal_at_commit(conn), write_txn(conn):
+    with _krec.journal_at_commit(conn, task_id), write_txn(conn):
         cur_row = conn.execute(
             "SELECT status, block_kind, block_recurrences, claim_lock, current_run_id, body FROM tasks WHERE id = ?",
             (task_id,),
@@ -17283,6 +17285,8 @@ def request_changes(
                 _krc.commented(conn, task_id, gate, comment_cur.lastrowid, now)
             _krstate.record_comment(conn, task_id, comment_author, coverage_body, run_id=int(current_run_id))
             _krp.record_comment(conn, task_id, coverage_body, run_id=int(current_run_id))
+            _krd.record_comment(conn, task_id, _krd.read_comment(comment_author, coverage_body, run_id=int(current_run_id),
+                                                                 grant_id=None), comment_cur.lastrowid, now)
             _append_event(
                 conn, task_id, "commented",
                 {"author": comment_author, "len": len(coverage_body)},
@@ -17363,7 +17367,7 @@ def request_changes(
         return True, implementer
 
     try:
-        with _krec.journal_at_commit(conn), write_txn(conn, allow_nested=nested):
+        with _krec.journal_at_commit(conn, task_id, proven["ahead"]), write_txn(conn, allow_nested=nested):
             ok, detail = _in_txn()
             # A refusal rolls back everything this call wrote: the opened
             # claim AND a posted coverage comment the gate just rejected
@@ -17537,7 +17541,7 @@ def request_sendback(
     for key in ("implementer", "reviewer", *RESUME_PHASE_KEYS):
         record.pop(key, None)
 
-    with _krec.journal_at_commit(conn), write_txn(conn):
+    with _krec.journal_at_commit(conn, task_id), write_txn(conn):
         row = conn.execute(
             "SELECT status, assignee, current_run_id FROM tasks WHERE id = ?", (task_id,),
         ).fetchone()
@@ -18517,13 +18521,14 @@ def triage_resolve_task(
             return False, close_on_error
         _run_id, _sess_ref = _inline_comment_provenance(task_id)
         said = _krv.read_comment(actor, reason, run_id=_run_id)
+        rulings = _krd.read_comment(actor.strip(), f"TRIAGE-RESOLVE -> {to}: {reason}", run_id=_run_id, grant_id=None)
         gate = _krc.for_comment(conn, task_id, actor, f"TRIAGE-RESOLVE -> {to}: {reason}", _run_id)
         ahead = _actors.look_ahead(conn, task_id, actor, run_id=_run_id)
 
     from hermes_cli.kanban_ruling_citation import validate_fields
     validate_fields(conn, [("reason", reason)])
     now = int(time.time())
-    with _krec.journal_at_commit(conn), write_txn(conn):
+    with _krec.journal_at_commit(conn, task_id), write_txn(conn):
         row = conn.execute(
             "SELECT status FROM tasks WHERE id = ?", (task_id,),
         ).fetchone()
@@ -18598,6 +18603,7 @@ def triage_resolve_task(
             _krstate.record_comment(conn, task_id, actor, reason, run_id=_run_id)
             _krp.record_comment(conn, task_id, reason, run_id=_run_id)
             _krv.record_comment(conn, task_id, said, cur.lastrowid)
+            _krd.record_comment(conn, task_id, rulings, cur.lastrowid, now)
             _krc.commented(conn, task_id, gate, cur.lastrowid, now)
         _append_event(
             conn, task_id, "triage_resolved",
@@ -18788,7 +18794,7 @@ def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None,
     # it was never signalled, and its workspace was reaped. Inside the txn a
     # later stamp is fenced by _set_worker_pid's run check (the run is ended
     # below) and the spawner terminates that orphan.
-    with _krec.journal_at_commit(conn), write_txn(conn, journals=True):
+    with _krec.journal_at_commit(conn, task_id), write_txn(conn, journals=True):
         if reparent:
             _reparent_children(conn, task_id, reparent)
         elif not release_children:
@@ -22394,7 +22400,7 @@ def detect_progress_stalls(
         ).fetchone()[0]
         escalate = attempts >= 2
         reason = f"worker progress stalled for {age}s; {evidence['signals']}; heartbeat age {evidence['heartbeat_age_seconds']}s"
-        with _krec.journal_at_commit(conn), write_txn(conn):
+        with _krec.journal_at_commit(conn, row["id"]), write_txn(conn):
             if _dead_claim_release_voided(conn, row["id"], termination):
                 continue    # late worker evidence: the next pass re-judges it (t_bf2c4ade)
             retry_status = _retry_status_for_run(conn, row["id"], rid)

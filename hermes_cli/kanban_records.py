@@ -73,6 +73,8 @@ def _own_transaction(conn: sqlite3.Connection, path: Optional[str], fn: Callable
             dbc._POST_COMMIT[id(conn)][2].extend(boards)
         fn()
         _leave_room(conn, path)   # after the rows: they count, whatever their size
+        if journals:
+            dbc._run_last(conn)
         conn.execute("COMMIT")
         dbc._post_commit_run(conn)
     finally:
@@ -104,8 +106,8 @@ def replay_as(proof: str, *, copy: bool):
 
 def write(conn: sqlite3.Connection, name: str, fn: Callable[[], object], *, in_statement: bool = False,
           when: Optional[Callable[[], object]] = None, journals: bool = False) -> None:
-    """Run ``fn``, which writes rows of record ``name``. ``off``: nothing. ``on``: in the caller's transaction, and a
-    failure fails the board write.
+    """Run ``fn``, which writes rows of record ``name``, as :func:`record_switch.write_mode` says. ``off``: nothing.
+    ``on``: in the caller's transaction, or in one of its own when none is open, and a failure fails the board write.
 
     ``shadow``: after the caller's commit, in a transaction of its own. A full file, a damaged page or an I/O error
     makes SQLite drop the whole transaction, and no savepoint survives that, so a shadow row never shares one with the
@@ -118,13 +120,17 @@ def write(conn: sqlite3.Connection, name: str, fn: Callable[[], object], *, in_s
     then runs inside it: small rows only, and each statement of ``fn`` right without the next.
 
     ``journals``: ``fn`` appends journal lines of its rows."""
-    mode = "on" if _replay_proof.get() else record_switch.mode(name)
+    mode = "on" if _replay_proof.get() else record_switch.write_mode(name)
     if mode == "off":
         return
+    from hermes_cli.kanban_db_connect import _main_db_file, on_commit, write_txn
+
     if mode == "on":
-        fn()
+        if not (in_statement or conn.in_transaction) and when is not None and not when():
+            return
+        with contextlib.nullcontext() if in_statement or conn.in_transaction else write_txn(conn, journals=journals):
+            fn()
         return
-    from hermes_cli.kanban_db_connect import _main_db_file, on_commit
 
     def shadow() -> None:
         path = _main_db_file(conn)
@@ -150,7 +156,7 @@ def write(conn: sqlite3.Connection, name: str, fn: Callable[[], object], *, in_s
 def prepare(name: str, fn: Callable[[], Optional[T]]) -> Optional[T]:
     """``fn()``: what a later :func:`write` needs, read at the time of the board write, or before its lock when it is
     slow. None when ``name`` is off, or when ``fn`` failed in shadow."""
-    mode = "on" if _replay_proof.get() else record_switch.mode(name)
+    mode = "on" if _replay_proof.get() else record_switch.write_mode(name)
     if mode == "off":
         return None
     try:
@@ -162,29 +168,48 @@ def prepare(name: str, fn: Callable[[], Optional[T]]) -> Optional[T]:
         return None
 
 
-# The kanban journal is a file: a rollback does not take its lines back. In ``on`` a refused record rolls back a whole
-# board write, so a verb that journals before its record holds its lines until the commit.
-_AT_COMMIT: contextvars.ContextVar[bool] = contextvars.ContextVar("kanban_journal_at_commit", default=False)
+# The kanban journal is a file: a rollback does not take its lines back. A refused mandatory record rolls back a whole
+# board write, so a verb that journals before its record holds its lines until every write has succeeded. They go out
+# under the writer lock: after it, another process's lines could overtake them. True: only once the commit is done.
+_AT_COMMIT: contextvars.ContextVar[Any] = contextvars.ContextVar("kanban_journal_at_commit", default=False)
+_LAST = "last"
 _LEFT: contextvars.ContextVar[Optional[list]] = contextvars.ContextVar("kanban_records_left_review", default=None)
 _RESUMED: contextvars.ContextVar[Optional[set]] = contextvars.ContextVar("kanban_records_resumed", default=None)
+# The ``kanban_actors.Ahead`` of the running verb, so that the process is not looked at twice.
+_AHEAD: contextvars.ContextVar[Any] = contextvars.ContextVar("kanban_records_ahead", default=None)
+_CALLER: contextvars.ContextVar[Optional[tuple[str, str]]] = contextvars.ContextVar("kanban_records_caller", default=None)
+
+
+def _was_handed_over(conn: sqlite3.Connection, task_id: str) -> bool:
+    # ``+kind``: by the index on kind SQLite reads every such event of the board.
+    return conn.execute("SELECT 1 FROM tasks WHERE id = ? AND status = 'review' UNION ALL SELECT 1 FROM task_events "
+                        "WHERE task_id = ? AND +kind = 'review_requested' LIMIT 1", (task_id, task_id)).fetchone() is not None
 
 
 @contextlib.contextmanager
-def journal_at_commit(conn: sqlite3.Connection) -> Iterator[None]:
-    """Put it around the ``write_txn`` of a verb that writes records. Holds journal lines only when a record switch is
-    ``on``. Inside a caller's transaction it does what the caller does: lines it held alone would be overtaken by the
+def journal_at_commit(conn: sqlite3.Connection, task_id: Optional[str] = None, ahead: Any = None) -> Iterator[None]:
+    """Put it around the ``write_txn`` of a verb that writes records: its journal lines wait until just before the
+    commit. Inside a caller's transaction it does what the caller does: lines it held alone would be overtaken by the
     caller's later ones, and lines it let through would outlive the caller's refusal.
 
     Such a verb names the end of a review itself. The cards it took out of review (:func:`left_review`) are looked at
-    once more after its commit, so that a verb which forgot leaves a record too."""
-    at_commit = _AT_COMMIT.set(_AT_COMMIT.get() if conn.in_transaction else "on" in record_switch.modes().values())
+    once more after its commit, so that a verb which forgot leaves a record too.
+
+    ``task_id``: the verb may end this card's review. Who ends it is then worked out here, before the write lock,
+    because that opens every board (:func:`caller_proof`). ``ahead``: what the verb has already found out about that."""
+    at_commit = _AT_COMMIT.set(_AT_COMMIT.get() if conn.in_transaction else _LAST)
     outer = _LEFT.get()
     left = _LEFT.set([] if outer is None else outer)
     resumed_now = _RESUMED.set(set() if outer is None else _RESUMED.get())
+    looked = _AHEAD.set(ahead)
+    caller = _CALLER.set(caller_proof() if task_id and not conn.in_transaction and _was_handed_over(conn, task_id)
+                         else _CALLER.get())
     try:
         yield
         moved = [] if outer is not None else _LEFT.get() or []
     finally:
+        _CALLER.reset(caller)
+        _AHEAD.reset(looked)
         _RESUMED.reset(resumed_now)
         _LEFT.reset(left)
         _AT_COMMIT.reset(at_commit)
@@ -193,7 +218,7 @@ def journal_at_commit(conn: sqlite3.Connection) -> Iterator[None]:
 
         for task_id in dict.fromkeys(moved):
             try:
-                record_exit(conn, task_id)
+                record_exit(conn, task_id, in_statement=False)
             except Exception as exc:  # health: allow BLE001 -- the board write is committed: too late to fail it; logged
                 failed("reviews", exc)
 
@@ -230,13 +255,14 @@ def end_named(task_id: str) -> None:
 
 
 def journal(conn: sqlite3.Connection, line: Callable[[], object]) -> None:
-    """Write a journal line now, or once the transaction commits (:func:`journal_at_commit`), in the same order."""
-    if not _AT_COMMIT.get():
+    """Write a journal line now, or at the end of the transaction (:func:`journal_at_commit`), in the same order."""
+    when = _AT_COMMIT.get()
+    if not when:
         line()
         return
-    from hermes_cli.kanban_db_connect import on_commit
+    from hermes_cli.kanban_db_connect import before_commit, on_commit
 
-    on_commit(conn, line)
+    (before_commit if when == _LAST else on_commit)(conn, line)
 
 
 _FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)$")
@@ -331,12 +357,15 @@ def caller_proof() -> tuple[str, str]:
     from hermes_cli import kanban_identity as ident
     from hermes_cli.profiles import current_profile_name
 
-    who = current_profile_name("user") or "user"
-    worker = ident.worker_ancestor_profile()
+    if known := _CALLER.get():
+        return known
+    who, ahead = current_profile_name("user") or "user", _AHEAD.get()
+    worker = ahead.worker if ahead else ident.worker_ancestor_profile()
     if worker:
         return worker, "worker_run"
     if ident.needs_operator_proof(who):
-        return who, "operator" if ident.operator_label_proven(who) else "unverified"
+        proven = ahead.gateway if ahead and ahead.author == who else False
+        return who, "operator" if proven or ident.operator_label_proven(who) else "unverified"
     return who, "machine"
 
 
@@ -666,7 +695,7 @@ def nothing_to_do(args: argparse.Namespace) -> Optional[tuple[int, str]]:
     if getattr(args, "records_verb", None) in ("rebuild", "scope-check"):
         # Dispatch before auto-init: neither a dry run, --into nor a check can migrate the selected board.
         return (0, "")
-    mode = record_switch.mode(args.records_switch)
+    mode = record_switch.write_mode(args.records_switch)
     if getattr(args, "records_undo", False):   # the other way round: a writer still at work would leave new rows
         return None if mode == "off" else (
             1, f"records.{args.records_switch} is {mode}: set it to 'off' first; nothing written")
