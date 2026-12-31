@@ -145,6 +145,7 @@ _cls("local_policy", _KB, "enforce_operator_flag_gate", "_validate_comment_args"
 _cls("local_policy", _KB, "resolve_signature")
 _cls("local_policy", _KB, "board_identity_matches")
 _cls("local_policy", "hermes_cli.goals.", "kanban_handoff_rejection")
+_cls("local_policy", "hermes_cli.kanban_lifecycle_guards.", "has_event_gate")   # may this card park without a date
 _cls("local_policy", "hermes_cli.kanban_verb_input.", "build_coverage", "why_report")
 _cls("local_policy", "hermes_cli.kanban_requires_inherit.", "not_inherited_note")
 _cls("local_policy", "hermes_cli.kanban_handback_new_head.", "bounce_receipt", "bounced_note")
