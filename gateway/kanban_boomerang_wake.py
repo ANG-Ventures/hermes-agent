@@ -4538,7 +4538,7 @@ async def _cancel_then_resurface(runner: Any, entry: dict, state: BoomerangWakeS
             await asyncio.sleep(0.2)
         if _alive(entry["key"]):
             await asyncio.to_thread(state.update_claim, entry["key"], cancel_timeout=True)
-            wake_queue.QUEUE.leave(wake_queue.started_as(entry["key"]))   # a child that never exits must not hold its slot for good
+            wake_queue.QUEUE.leave(wake_queue.started_as(entry["key"]) or entry["key"])   # a child that never exits must not hold its slot for good
         logger.info("kanban boomerang-wake: cancelled child of %s (signal=%s)", entry["task_id"], sent)
     finally:
         await _lost(runner, entry, "timeout", state)

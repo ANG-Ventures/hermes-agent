@@ -1,5 +1,6 @@
-"""``records.owed_wakes`` changes while a retried wake helper runs: what the helper writes afterwards still reaches its
-row, and the gateway still knows that it runs."""
+"""What ``records.owed_wakes: shadow`` reported on 2026-12-31. A switch that changes while a retried wake helper runs:
+what the helper writes afterwards still reaches its row, and the gateway still knows that it runs. And the owner's scan
+of an event another path had first."""
 import asyncio
 import json
 import logging
@@ -7,14 +8,15 @@ from types import SimpleNamespace
 
 import pytest
 
-from gateway import kanban_boomerang_wake as bw
+from gateway import kanban_boomerang_wake as bw, kanban_owner_wake as owner
 from tests.gateway import test_kanban_notifier_conversation as conversation_board
 from tests.gateway.test_kanban_boomerang_rows import entry
-from tests.gateway.test_kanban_wake_defer import _human_review_task
+from tests.gateway.test_kanban_wake_defer import _human_review_task, _tick
 from tests.hermes_cli.kanban_records_board import switch
 from hermes_cli import record_switch
 
 rig = conversation_board.rig
+MODES = pytest.mark.parametrize('mode', ['off', 'shadow', 'on'])
 CHANGES = pytest.mark.parametrize('before, after', [
     ('shadow', 'shadow'), ('on', 'on'), ('off', 'shadow'), ('off', 'on'), ('shadow', 'on')])
 
@@ -52,8 +54,17 @@ def restart(rig, monkeypatch):
                     bw.BoomerangWakeState().claims()   # another path reads while the pass goes on
                     switched.set()
                 await switched.wait()
+                written, loop, write = asyncio.Event(), asyncio.get_running_loop(), store.update_claim
+
+                def writing(key, **fields):
+                    found = write(key, **fields)
+                    if key == row['key'] and 'child_session' in fields:
+                        loop.call_soon_threadsafe(written.set)
+                    return found
+
+                monkeypatch.setattr(store, 'update_claim', writing)
                 noting = asyncio.ensure_future(bw._note_child_session(row, store, runner))
-                await asyncio.sleep(0.3)
+                await written.wait()
                 noting.cancel()
                 noted.release()
                 await ticked.wait()
@@ -126,3 +137,72 @@ def test_shadow_still_reports_a_row_that_lost_a_write(rig, caplog):
     rig.sql("UPDATE boomerang_shadow SET detail=json_remove(detail, '$.claim.route')")
     bw.BoomerangWakeState().claims()
     assert 'record_mismatch' in caplog.text
+
+
+# --- the owner's scan after another path had the event (gateway/kanban_owner_wake.py) ---
+
+
+@pytest.fixture
+def gateway(rig):
+    runner = rig.runner()
+    runner._adapter_for_source = lambda source: rig.adapter
+    runner._active_profile_name = lambda: 'default'
+    runner._running = True
+    return runner
+
+
+def homed(rig, boomerang):
+    rig.sql(f"UPDATE tasks SET boomerang_wake={boomerang}, session_id='{rig.entry.session_key}', "
+            f"home_kind='conversation', home_conversation_id='{rig.cid}'")
+
+
+def notify(monkeypatch, runner):
+    """The notifier's tick alone."""
+    with monkeypatch.context() as m:
+        m.setattr(owner, 'resolve_settings', lambda: (False, ()))
+        asyncio.run(_tick(m, runner))
+
+
+@MODES
+def test_an_event_a_helper_has_is_no_mismatch_of_the_owners_scan(rig, monkeypatch, gateway, caplog, mode):
+    switch(rig.home, owed_wakes=mode)
+    homed(rig, 1)
+    rig.sql("UPDATE tasks SET status='blocked', assignee='worker'")
+    rig.sql("""UPDATE task_events SET kind='blocked', payload='{"kind":"needs_input","reason":"A or B?"}'
+               WHERE kind='review_requested'""")
+    started = []
+
+    async def child(runner, row, store, run):
+        started.append(row['key'])
+
+    monkeypatch.setattr(bw.wake_queue, 'run_queued', child)
+    monkeypatch.setattr(bw, '_INFLIGHT', {})
+    monkeypatch.setattr(bw.wake_queue, 'reconcile_tick', lambda runner: asyncio.sleep(0))
+    notify(monkeypatch, gateway)
+    assert len(started) == 1
+    assert asyncio.run(owner.tick(gateway, use_default_pr_health=False)) == 0
+    assert not rig.adapter.handled and len(started) == 1
+    assert 'record_mismatch' not in caplog.text
+
+
+@MODES
+@pytest.mark.parametrize('carried', [False, True])
+def test_a_pr_found_red_after_the_notifiers_wake_reaches_the_owner_once(rig, monkeypatch, gateway, caplog, mode, carried):
+    switch(rig.home, owed_wakes=mode)
+    homed(rig, 0)
+    rig.sql("UPDATE tasks SET assignee='human:apollo'")
+    rig.sql("""UPDATE task_events SET payload='{"summary":"PR ANG-Ventures/hermes-agent#1712 ready"}'
+               WHERE kind='review_requested'""")
+    rig.sql("UPDATE kanban_notify_subs SET user_id='member', chat_type='group', delivery_metadata=NULL")
+    health = dict(state='open', mergeable_state='dirty', failing=[])
+    if carried:
+        monkeypatch.setattr(owner, 'default_pr_health', lambda: lambda repo, number: health)
+    notify(monkeypatch, gateway)
+    texts = [event.text for event in rig.adapter.handled]
+    assert len(texts) == 1 and ('cannot land' in texts[0]) == carried
+    for _ in range(2):
+        asyncio.run(owner.tick(gateway, pr_health=lambda repo, number: health))
+        gateway._kanban_owner_wake_state.last_wake.clear()
+    assert len(rig.adapter.handled) == (1 if carried else 2)
+    assert 'cannot land' in rig.adapter.handled[-1].text
+    assert 'record_mismatch' not in caplog.text
