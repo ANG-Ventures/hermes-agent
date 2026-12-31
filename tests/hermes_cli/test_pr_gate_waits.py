@@ -415,7 +415,8 @@ def test_new_date_during_the_gate_keeps_the_deployment_wait(board, monkeypatch):
 
 
 @pytest.mark.parametrize('tail, action', [('Correction: unblock_when:', None), ('The `unblock_when:` line stays.', 'unblocked'),
-    ('See `add unblock_when:`', 'unblocked'), ('See ``add unblock_when:``', 'unblocked'), ('The `key`: unblock_when:', None)])
+    ('See `add unblock_when:`', 'unblocked'), ('See ``add unblock_when:``', 'unblocked'), ('The `key`: unblock_when:', None),
+    ('Correction (see ``a`b``): unblock_when:', None), ('A stray ` here: unblock_when:', None), ('See ``a`b unblock_when:``', 'unblocked')])
 def test_text_gate_reads_an_empty_correction(board, tail, action):
     c, home = board
     rec.switch(home, waits='off')

@@ -405,15 +405,18 @@ MARKER_RE = re.compile(
 )
 _PREDICATE_RE = re.compile(r"[A-Za-z_]+:\S+")
 _LINE_LEAD = " \t`*>-"
-_CODE_SPAN = re.compile(r"(`+)[^`]+\1")
+_CODE_SPAN = re.compile(r"(?<!`)(`+)(?!`).+?(?<!`)\1(?!`)")   # closed by a run of the same length
 
 
 def declares(m: re.Match) -> bool:
     """Whether this ``MARKER_RE`` match is a declaration, not a mention in a sentence."""
     head = m.string[m.string.rfind("\n", 0, m.start()) + 1:m.start()]
     tail = m.string[m.end():].partition("\n")[0]
-    return bool(_PREDICATE_RE.fullmatch(m[1]) or not head.strip(_LINE_LEAD)
-                or not (m[1] or tail.strip(" \t\r*_") or "`" in _CODE_SPAN.sub("", head)))
+    if _PREDICATE_RE.fullmatch(m[1]) or not head.strip(_LINE_LEAD):
+        return True
+    if m[1] or tail.strip(" \t\r*_"):
+        return False
+    return not any(span.start() < len(head) < span.end() for span in _CODE_SPAN.finditer(head + m[0]))
 
 
 # One marker anywhere in the text, as the PR gate and the unblock_when sweep (hermes-home scripts/lib/unblock_when.py)
