@@ -23,6 +23,12 @@ import { recalledEntry } from '../domain/historyEntry.js'
 import { typedInput } from '../hooks/useQueue.js'
 import { pasteTokenLabel } from '../lib/text.js'
 
+// The editor runs without a terminal to hand over.
+vi.mock('@hermes/ink', async original => ({
+  ...(await original<object>()),
+  withInkSuspended: (run: () => Promise<void>) => run()
+}))
+
 // ↑, ↓ and Esc Esc are real key presses here; shell.exec is always the mock.
 
 const UP = '\x1b[A'
@@ -601,4 +607,24 @@ it('a chip on a `\\`+Enter line stays live while history is browsed, and an edit
   expect(h.detached()).toEqual([])
   await h.type('older, edited')
   expect(h.detached()).toEqual(['/tmp/a.png'])
+})
+
+it('a paste opened with Ctrl+P and saved in the editor runs nothing; a typed draft saved there still does', async () => {
+  vi.stubEnv('VISUAL', 'true')
+  const h = mount()
+
+  await h.paste(PASTE)
+  h.composer.actions.togglePaste(1)
+  await settle()
+  await h.composer.actions.openEditor()
+  await settle()
+  expect(h.commands()).toEqual([])
+  expect(h.prompts()).toEqual([PASTE])
+  expect(h.sys).toHaveBeenCalledWith(UNTYPED)
+
+  patchUiState({ busy: false })
+  await h.type('at {!date}')
+  await h.composer.actions.openEditor()
+  await settle()
+  expect(h.commands()).toEqual(['date'])
 })

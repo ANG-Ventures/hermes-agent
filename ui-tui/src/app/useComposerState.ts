@@ -1249,7 +1249,9 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
     const destination = captureDestination()
     const draft = captureDraft(inputRef.current)
     const draftTokens = [...tokensRef.current]
-    const typed = isRowData([...inputBuf, input].join('\n')) ? undefined : typedInput(draftTokens)
+    // An opened paste goes into the file as plain text, so nothing tells it from typed text afterwards.
+    const openedPaste = pasteSpanRef.current !== null
+    const typed = openedPaste || isRowData([...inputBuf, input].join('\n')) ? undefined : typedInput(draftTokens)
     const dir = mkdtempSync(join(tmpdir(), 'hermes-'))
     const file = join(dir, 'prompt.md')
     const [cmd, ...args] = resolveEditor()
@@ -1277,6 +1279,10 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
         enqueue(expandTokens(draftTokens)(text), text, destination, imageAttachments(text, draftTokens), typed)
 
         return
+      }
+
+      if (openedPaste) {
+        rowDraft.current = dataDraft()
       }
 
       setInput('')
