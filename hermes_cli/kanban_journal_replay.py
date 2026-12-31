@@ -4,11 +4,11 @@ The recovery half of :mod:`hermes_cli.kanban_journal`. The snapshot bounds loss
 to the snapshot interval; replaying the journal tail on top of it closes that
 window to a single fsync.
 
-Usage::
+There is no CLI verb. Usage, with the hermes interpreter; it prints every count::
 
-    hermes kanban journal-replay --board subs-ace \\
-        --snapshot "/Volumes/Models SSD 4TB/fleet-backups/kanban/<ts>/subs-ace.kanban.db" \\
-        --into /tmp/recovered.db
+    from pathlib import Path
+    from hermes_cli.kanban_journal_replay import replay_into
+    print(replay_into("subs-ace", Path("<backup>/subs-ace.kanban.db"), Path("/tmp/recovered.db")).as_dict())
 
 What replay restores, and what it deliberately does not:
 
@@ -21,7 +21,8 @@ What replay restores, and what it deliberately does not:
   audit trail is continuous across the restore seam.
 * **Close conditions** come back from ``close_condition`` records, each the whole
   row as committed. Nothing is read out of a comment. A settlement made under a
-  grant that the snapshot lacks reads as unreadable, never as settled.
+  grant that the snapshot lacks reads as unreadable, never as settled. For which
+  time a journal has them all: :mod:`hermes_cli.kanban_journal`.
 * **PR links** (``lands-after:``, ``stacked-on:``) of every board live on the default
   board. A restore of the default board writes them; a restore of a named board has no
   default board to write to, so it lists those comments in ``links_not_restored`` and
@@ -32,9 +33,16 @@ What replay restores, and what it deliberately does not:
   operator rather than half-invented -- inventing a plausible-looking row is
   exactly the failure mode this card is about.
 
+Which lines are replayed: those later than the snapshot's newest second, and those
+that stand in the file after the line of the snapshot's newest event, whatever
+the clock said when they were written. The event and its line have the same random
+``line_id``.
+
 Replay is idempotent: re-running against the same snapshot and journal produces
 the same DB. A comment is present when its id is taken and (task_id, author,
-body, created_at) match; a line without an id is matched on those four alone.
+body, created_at) match, or when they match under another id and the snapshot has
+the event of this post (an earlier recovery renumbered it); a line without an id is
+matched on those four alone.
 """
 
 from __future__ import annotations
@@ -98,7 +106,9 @@ class ReplayResult:
             + str(self.comment_record_failures) + " comment record failures, "
             + str(self.events_restored) + " events restored, "
             + str(self.orphan_events) + " orphan events across "
-            + str(len(self.orphan_task_ids)) + " unknown task(s)"
+            + str(len(self.orphan_task_ids)) + " unknown task(s), "
+            + str(self.closes_restored) + " close conditions restored ("
+            + str(self.closes_dropped) + " dropped)"
             + "".join(f"\nPR link not restored, post it again on {task_id}: {line}"
                       for task_id, line in self.links_not_restored)
         )
@@ -183,11 +193,8 @@ def replay_into(
         closes = kanban_records_close.Replay(conn, kanban_journal.read_entries(board))
         for record in kanban_journal.read_entries(board):
             result.entries_read += 1
-            try:
-                ts = float(record.get("ts") or 0.0)
-            except (TypeError, ValueError):
-                ts = 0.0
-            if ts <= watermark:
+            ts = kanban_journal.stamp(record)
+            if ts <= watermark and not closes.after_snapshot(record, since):
                 continue
             kind = str(record.get("kind") or "")
             task_id = record.get("task_id")
@@ -224,7 +231,7 @@ def replay_into(
                 # grant_id is part of the row's identity: a granted record and an
                 # identical ungranted operator record are two comments, and
                 # collapsing them would lose the durable one (Prism 3ee6a1868ab2).
-                dupe_sql = ("SELECT 1 FROM task_comments WHERE task_id = ? AND author = ? "
+                dupe_sql = ("SELECT id FROM task_comments WHERE task_id = ? AND author = ? "
                             "AND body = ? AND created_at = ?")
                 dupe_args = [task_id, author, body, created]
                 if has_grant_col:
@@ -232,7 +239,7 @@ def replay_into(
                     dupe_args.append(grant_id)
                 # An equal comment under another id is a second post, as long as this id is free.
                 comment_id = closes.comment_id(payload)
-                if comment_id is None and conn.execute(dupe_sql, dupe_args).fetchone():
+                if closes.has_comment(task_id, payload, conn.execute(dupe_sql, dupe_args)):
                     result.comments_already_present += 1
                     continue
                 if has_grant_col and grant_id and (ksg.parse_granted_author(author) or (None, None))[1] == grant_id:
@@ -348,25 +355,18 @@ def replay_into(
                         conn.execute("UPDATE task_events SET payload = ? WHERE id = ?", (pl, prior[0]))
                         result.events_restored += 1
                     continue
-                conn.execute(
-                    "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) "
-                    "VALUES (?, ?, ?, ?, ?)",
-                    (task_id, run_id, kind, pl, int(ts)),
-                )
-                result.events_restored += 1
-                continue
-            dupe = conn.execute(
+            elif closes.had_event(record, conn.execute(
                 "SELECT 1 FROM task_events WHERE task_id = ? AND kind = ? "
                 "AND created_at = ?",
                 (task_id, kind, int(ts)),
-            ).fetchone() if kind != kanban_records_close.EVENT_KIND else closes.had_event(task_id, payload, int(ts))
-            if dupe:
+            )):
                 continue
-            conn.execute(
+            cur = conn.execute(
                 "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) "
                 "VALUES (?, ?, ?, ?, ?)",
-                (task_id, record.get("run_id"), kind, pl, int(ts)),
+                (task_id, run_id, kind, pl, int(ts)),
             )
+            closes.keep_line(record, cur.lastrowid)
             result.events_restored += 1
 
         result.closes_restored, result.closes_dropped = closes.finish()

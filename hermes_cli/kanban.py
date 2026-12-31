@@ -6074,7 +6074,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     import sqlite3
     from hermes_cli import kanban_db_capture as cap, kanban_linear_in as li, kanban_linear_intake as kli
     from hermes_cli import kanban_linear_out as lo, kanban_linear_rebuild as klr, kanban_linear_transport as klt
-    from hermes_cli import kanban_backend_setting as kbs, kanban_linear_drift as drift
+    from hermes_cli import kanban_backend_setting as kbs, kanban_linear_drift as drift, kanban_linear_holds as holds
     from hermes_cli import kanban_linear_history as history, kanban_linear_moves as moves
     from hermes_cli import kanban_linear_panel as panel, kanban_linear_person as person, kanban_linear_quota as lq
     from hermes_cli import kanban_linear_relations as relations, kanban_linear_say as say, kanban_linear_switch as lsw
@@ -6180,7 +6180,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     outs = lo.flush_cards(conn, todo, tr, enrollment_id=capture.enrollment_id)   # B1: in batches, one lock hold
     tr.send_pointers()   # before the read that lets the checkpoint go on; history links and the live panel write later
     polled = polled if drift.settle(conn, tr) else None
-    lines, failed, unsent = say.flush_report(outs, todo)
+    lines, failed, unsent = say.flush_report(outs, todo, holds.let_go(conn, tr, outs))
     held += failed
     gone, failed = relations.remove(conn, tr, enr, polled, dry_run=dry_run)   # the answered ones: their comment is there
     held += failed

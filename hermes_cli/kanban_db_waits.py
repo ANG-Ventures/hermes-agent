@@ -261,7 +261,7 @@ def _read_open(conn, **filters):
     try:
         cur = conn.execute(f"SELECT * FROM task_waits {where} ORDER BY id", args)
         names = [col[0] for col in cur.description]
-        return tuple(Wait(**dict(zip(names, row))) for row in cur)
+        return tuple(records.typed(Wait, names, row) for row in cur)
     except (sqlite3.Error, TypeError) as exc:
         error = records.RecordsAbsent if 'no such table' in str(exc) else records.RecordsUnreadable
         raise error(str(exc)) from exc
