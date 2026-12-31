@@ -53,7 +53,8 @@ or named by file name) counts too: ``tests/scripts/test_boundary_lint.py`` leave
 So does a test that imports a helper under ``tests/`` that parses the checkout's source
 (``ast.parse`` in a file that uses ``__file__``): ``tests/gateway/_loop_atomic_write_reachability.py``
 follows the gateway's imports without a tree walk, so hermes-agent#1939 merged with
-``test_no_atomic_write_reachable_from_loop.py`` red and never run.
+``test_no_atomic_write_reachable_from_loop.py`` red and never run. The helper may be reached
+through other helpers and test files.
 
 TESTS THAT IMPORT TESTS. A test that imports another test file also depends on what that file
 imports at module scope, over any number of such links, and on the file itself. hermes-agent#1648
@@ -296,7 +297,7 @@ class _Index:
                     and _SOURCE_PARSE_RE.search(text)
                 ):
                     source_parsers.add(mod)
-        source_parsers = self.affected_modules(source_parsers)
+        source_parsers = self.affected_modules(source_parsers, through_tests=True)
         self.repo_scanners = [
             t
             for t in self.test_files
