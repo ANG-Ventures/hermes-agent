@@ -510,7 +510,8 @@ _DEFAULT_FABLE_CLASS_FAMILIES = ("claude-fable", "claude-mythos")
 
 def _is_fable_class(model, data: dict | None) -> bool:
     """Whether ``model`` (a slot or id) is Fable-class by the relay's own list (R2: Mythos too)."""
-    fams = ((data or {}).get("fable_reserve") or {}).get("fable_class_families")
+    reserve = (data or {}).get("fable_reserve")
+    fams = reserve.get("fable_class_families") if isinstance(reserve, dict) else None
     if not (isinstance(fams, list) and fams and all(isinstance(f, str) and f for f in fams)):
         fams = _DEFAULT_FABLE_CLASS_FAMILIES
     try:
