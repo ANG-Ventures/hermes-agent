@@ -2468,8 +2468,7 @@ def test_ac14_live_child_past_max_cancelled_first_late_handoff_dropped(env):
     asyncio.run(scenario())
     assert order[0] == "cancel" and order.index("child-exit") < order.index("resurface"), order
     assert not any(s.startswith("[boomerang-wake]") for s in env["adapter"].sent), env["adapter"].sent
-    assert [s for s in env["adapter"].sent if "boomerang-wake" in s] == [
-        f"boomerang-wake {tid}: no helper result (timeout); the wake was delivered to this session"]
+    assert [s for s in env["adapter"].sent if "boomerang-wake" in s] == []   # delivered, so nothing was lost
     with kb.connect_closing() as conn:
         assert not any(e.kind == ah.RECEIPT_KIND for e in kb.list_events(conn, tid))
 
