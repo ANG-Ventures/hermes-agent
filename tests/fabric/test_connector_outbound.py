@@ -25,6 +25,7 @@ from tests.gateway.conftest import _ensure_discord_mock
 _ensure_discord_mock()
 
 import plugins.platforms.discord.adapter as discord_platform
+from fabric.connector.buffer import Buffer
 from fabric.connector.core import ConnectorServer
 from fabric.connector.discord import outbound as outbound_module
 from fabric.connector.discord.inbound import DiscordInbound, discord_descriptor
@@ -42,7 +43,7 @@ from gateway.session import SessionSource
 from gateway.stream_consumer import GatewayStreamConsumer, StreamConsumerConfig
 from persistence_assembly import profile_scope
 from tests.fabric import test_connector_inbound as inbound_tests
-from tests.fabric.test_connector_inbound import BOT, HOST, SECRET, Channel, Thread, message
+from tests.fabric.test_connector_inbound import BOT, HOST, SECRET, Channel, DMChannel, Thread, message
 from tests.gateway.test_delivery_ledger import TestGatewayRedeliverySweep as _ReplayHarness, _execute, _holder
 from tests.waiting import async_wait_until
 
@@ -174,7 +175,9 @@ async def server(held):
         await link.send({"type": "going_idle_ack"})
     made.handlers["going_idle"] = idle
     made.clock = [1000.0]
-    made.out = DiscordOutbound(held, made, now=lambda: made.clock[0])
+    made.chats = Buffer()  # the chats a message came from: the channel and its thread
+    made.chats.add(("discord", "1", "12"), {"source": {"chat_id": "12", "thread_id": CHAT}})
+    made.out = DiscordOutbound(held, made, now=lambda: made.clock[0], chats=made.chats)
 
     async def deliver(event):
         assert await made.deliver(HOST, event.wire)
@@ -990,3 +993,118 @@ async def test_a_reply_sent_again_under_its_key_is_posted_once_and_one_that_fail
     assert not (await send("k3", "third"))["success"]
     assert (await send("k3", "third"))["success"]
     assert [one["text"] for one in held._client.shown()].count("third") == 1
+
+
+# ---- the reader's findings H2, H3 and H5 (card t_d639a3d8) ---------------------------------------------------------
+
+def _raw(host, **action):
+    """One action on the host's real link, as the holder's answer to it."""
+    return host._transport.send_outbound({"chat_id": CHAT, **action})
+
+
+@pytest.mark.asyncio
+async def test_an_edit_that_a_newer_one_overtook_does_not_land_after_it(held, host, server, monkeypatch):
+    """H2. Each frame is its own task at the holder: a stream's edit that Discord answers late landed after the
+    edit that finished the reply, which then showed its own beginning."""
+    sent = await host.send(CHAT, "k0")
+    late, plain = asyncio.Event(), Posted.edit
+
+    async def edit(self, *, content=None, **rest):
+        if content == "the beginning":
+            await late.wait()
+        await plain(self, content=content, **rest)
+    monkeypatch.setattr(Posted, "edit", edit)
+    arrived, handle = [], server.outbound
+
+    async def counted(link, frame):
+        arrived.append(frame["action"].get("edit_seq"))
+        return await handle(link, frame)
+    server.outbound = counted
+    old = asyncio.ensure_future(_raw(host, op="edit", message_id=sent.message_id, content="the beginning", edit_seq=5))
+    await async_wait_until(lambda: late._waiters, what="the old edit at Discord")
+    older = asyncio.ensure_future(_raw(host, op="edit", message_id=sent.message_id, content="the middle", edit_seq=7))
+    new = asyncio.ensure_future(_raw(host, op="edit", message_id=sent.message_id, content="the whole reply",
+                                     edit_seq=9))
+    await async_wait_until(lambda: arrived == [5, 7, 9], what="both later edits at the holder")
+    late.set()
+    older, newest, _ = await asyncio.gather(older, new, old)
+    assert newest["success"] and not older["success"] and "newer edit" in older["error"], (newest, older)
+    assert [m["text"] for m in held._client.shown()] == ["the whole reply"]
+
+
+@pytest.mark.asyncio
+async def test_an_edit_from_a_link_that_a_newer_one_replaced_is_refused_and_logged(held, host, server, caplog):
+    """H2. The edits written into a link that went dark arrive when it is back, and a newer link is there."""
+    sent = await host.send(CHAT, "the whole reply")
+    stale = outbound_module.Link(HOST, None, generation=1, remote="127.0.0.1")
+    frame = {"action": {"op": "edit", "chat_id": CHAT, "message_id": sent.message_id, "content": "the beginning"}}
+    assert not server.is_current(stale) and server.is_current(server.link_for(HOST))
+    answer = await server.out.handle(stale, frame)
+    assert not answer["success"] and "replaced" in answer["error"]
+    assert [m["text"] for m in held._client.shown()] == ["the whole reply"]
+    assert f"{HOST}#1@127.0.0.1" in caplog.text
+    assert (await server.out.handle(server.link_for(HOST), frame))["success"]
+
+
+def _refuse_part(held, monkeypatch, number, times):
+    """Discord refuses the *number*-th message posted to the thread, *times* times."""
+    there, posts, refused = held._client.channels[13], [0], [0]
+    plain = there.send
+
+    async def send(content=None, **rest):
+        posts[0] += 1
+        if content != outbound_module.INCOMPLETE_LINE and posts[0] >= number and refused[0] < times:
+            refused[0] += 1
+            raise RuntimeError("403 Forbidden (error code: 50001): Missing Access")
+        return await plain(content, **rest)
+    monkeypatch.setattr(there, "send", send)
+    monkeypatch.setattr(outbound_module, "_PART_AGAIN_S", (0, 0, 0))
+
+
+@pytest.mark.asyncio
+async def test_a_part_discord_refused_once_is_posted_again_and_the_reply_is_whole(held, host, monkeypatch):
+    """H3. The reply stopped at its first part and was sent again cut at 3,500 characters, counted as delivered."""
+    reply = " ".join(f"k{n:04d}" for n in range(900))
+    _refuse_part(held, monkeypatch, 2, times=1)
+    result = await host._send_with_retry(CHAT, reply)
+    assert result.success
+    shown = " ".join(m["text"] for m in held._client.shown()).split()
+    assert [word for word in shown if word.startswith("k")] == reply.split()
+
+
+@pytest.mark.asyncio
+async def test_a_part_that_cannot_be_posted_is_said_in_the_chat_and_the_reply_is_not_delivered(
+        held, host, monkeypatch):
+    """H3. Not delivered to the gateway, a line to the person, and no cut copy of the reply."""
+    reply = " ".join(f"k{n:04d}" for n in range(900))
+    _refuse_part(held, monkeypatch, 2, times=99)
+    result = await host._send_with_retry(CHAT, reply)
+    assert not result.success and result.raw_response["partial_overflow"]
+    shown = [m["text"] for m in held._client.shown()]
+    assert shown[1:] == [outbound_module.INCOMPLETE_LINE] and reply.startswith(shown[0].rsplit(" (1/", 1)[0])
+
+
+@pytest.mark.asyncio
+async def test_the_holder_acts_only_in_a_chat_a_message_came_from_or_the_config_names(
+        held, host, server, caplog):
+    """H5. Whoever has the link secret posted wherever the token reaches: another guild, a stranger's DM."""
+    client = held._client
+    client.channels[50] = fake_channel(client, Channel, 50)       # no message ever came from it
+    client.channels[60] = fake_channel(client, DMChannel, 60)     # a stranger's DM
+    client.channels[60].recipient = SimpleNamespace(id=4242)
+    client.channels[70] = fake_channel(client, Channel, 70)       # the config names it
+    held.config.extra["free_response_channels"] = "70"
+    refused = [await _raw(host, op="send", chat_id="50", content="x"),
+               await _raw(host, op="send", chat_id="60", content="x"),
+               await _raw(host, op="send", content="x", metadata={"thread_id": "50"}),
+               await _raw(host, op="thread_create", chat_id="50", thread_name="made"),
+               await _raw(host, op="typing", chat_id="50")]
+    assert [answer["success"] for answer in refused] == [False] * 5, refused
+    assert held._client.shown() == [] and 77 not in client.channels and client.requests == []
+    assert "send to chat 50 refused" in caplog.text and f"link {HOST}#" in caplog.text
+    allowed = [await _raw(host, op="send", content="in the thread a message came from"),
+               await _raw(host, op="send", chat_id="12", content="in its channel"),
+               await _raw(host, op="send", chat_id="70", content="where the config says")]
+    assert [answer["success"] for answer in allowed] == [True] * 3, allowed
+    server.chats.add(("discord", "1", "60"), {"source": {"chat_id": "60"}})  # the stranger writes to the bot
+    assert (await _raw(host, op="send", chat_id="60", content="an answer"))["success"]

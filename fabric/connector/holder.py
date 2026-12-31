@@ -135,7 +135,7 @@ class DiscordHolder:
                                       public_url=holder.url)
         self.server.media = KeptShelf(buffer)
         self.server.front(holder.bot_id, discord_descriptor(adapter.MAX_MESSAGE_LENGTH, DISCORD_OPS))
-        out = DiscordOutbound(adapter, self.server)
+        out = DiscordOutbound(adapter, self.server, chats=buffer)
         # A buffer in memory has no file to write beside: it sets nothing down.
         self._dead = dead_letter_path(buffer.path, holder.bot_id) if buffer.path is not None else None
         self._to_page, self._full_paged = asyncio.Event(), False
