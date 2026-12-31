@@ -57,13 +57,15 @@ def board_is_here() -> bool:
 
 def arrived() -> bool:
     """Whether the board came to this computer since the dispatcher's last tick found it away: that tick's sleep
-    ends now instead of after its interval, so a home whose gateway ran before the move places within a second."""
-    global _said_waiting
+    ends now, once, instead of after its interval, so a home whose gateway ran before the move places within a
+    second."""
+    global _said_waiting, _here
     if _here is not False:
         return False
     from hermes_cli.kanban_coordinator import WAITS, _home, away
     try:
         if away() is None:
+            _here = None        # said once: a tick that `hermes pause` stops never reads the pointer again
             return True
         if time.monotonic() - _said_waiting >= 3:       # `move --start-first` waits for this before the board closes
             _said_waiting = time.monotonic()

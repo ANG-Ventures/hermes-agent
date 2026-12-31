@@ -888,9 +888,8 @@ def test_host_mismatch_is_the_servers_refusal_not_a_crash(home, allocd, monkeypa
     assert [m for m in caplog.messages if "actual not recorded" in m]
 
 
-# -- t_b160accf: on the allocator's own computer a pinned card books its own ledger row (book_pin), never through
-# alloc_client; its run's end left no usage row at all (6 of 241 runs on 12-22, one with a 1.06 GB peak). On any
-# other computer the pin is booked by allocd (t_91a5a276, tests/hermes_cli/test_kanban_home_files.py).
+# -- t_b160accf: a pinned card books its own ledger row (book_pin), never through alloc_client; its run's end left no
+# usage row at all (6 of 241 runs on 12-22, one with a 1.06 GB peak).
 
 def _dispatch_pinned(home, pin="ace-media"):
     plan = _plan(home, Fleet(), now=time.time())
@@ -914,7 +913,6 @@ def test_a_pinned_runs_peak_is_recorded_like_any_other(home, allocd, monkeypatch
         return {"host": fp["host"], "cpus": 0.4, "ram_gb": 0.481, "ram_peak_gb": 1.061, "cpu_s": 120.0, "wall_s": 300.0}
 
     monkeypatch.setattr(kh, "measure_run_footprint", measure)
-    monkeypatch.setattr(kh, "_ledger_is_here", lambda table: True)
     conn, tid, run_id = _dispatch_pinned(home)
     rid = kh.run_reservation(conn, tid, run_id)[0]
     try:
@@ -940,7 +938,6 @@ def test_a_pinned_run_without_a_usable_measurement_still_ends_its_lease(home, al
         return {"host": measured_on, "cpus": 0.4, "ram_gb": 1.0}
 
     monkeypatch.setattr(kh, "measure_run_footprint", measure)
-    monkeypatch.setattr(kh, "_ledger_is_here", lambda table: True)
     conn, tid, _run_id = _dispatch_pinned(home)
     with caplog.at_level("INFO", logger=kh.__name__):
         try:

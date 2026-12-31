@@ -308,7 +308,12 @@ def test_only_the_boards_first_home_sends(homes, monkeypatch):
     assert "no answer" in kco.status(first)["home_files"]["sent"]["error"]
 
 
-def test_a_pin_on_a_home_that_is_not_the_allocators_is_booked_by_the_allocator(tmp_path, monkeypatch):
+def test_a_pin_is_booked_by_the_allocator_only_on_a_home_the_board_moved_to(homes, tmp_path, monkeypatch):
+    from hermes_cli.fleet_placement import alloc_client
+    first, moved, use = homes
+    use(moved)
+    here = []                           # whether this computer is the allocator's, as the host table would say
+    monkeypatch.setattr(alloc_client, "ledger_is_local", lambda table=None, **kw: bool(here))
     asked, released = [], []
     grant = SimpleNamespace(host="ace-ai", reservation_id="r-1", reason=None, source="allocd", detail={"unified": True},
                             job_id="k")
@@ -320,7 +325,6 @@ def test_a_pin_on_a_home_that_is_not_the_allocators_is_booked_by_the_allocator(t
     plan = SimpleNamespace(dry_run=False, _alloc={}, last_pick=None, signal=SimpleNamespace(
         placement_table=table, placement_reservations=str(ledger), allocd=kh.ALLOCD_ON, clock=khf.time.time))
 
-    monkeypatch.setattr(kh, "_ledger_is_here", lambda table: False)
     assert kh.book_pin(plan, "ace-ai", "t_1") == "r-1"
     assert asked == [["ace-ai"]] and plan._alloc == {"r-1": True} and not ledger.exists()
 
@@ -329,9 +333,12 @@ def test_a_pin_on_a_home_that_is_not_the_allocators_is_booked_by_the_allocator(t
         kh.book_pin(plan, "ace-ai", "t_2")
     assert released == ["r-1"]
 
-    monkeypatch.setattr(kh, "_ledger_is_here", lambda table: True)      # the allocator's own computer: its file
     monkeypatch.setattr(placement, "reserve", lambda *a, **kw: "local-row")
+    here.append(1)                      # a moved home that is the allocator's own computer: its file
     assert kh.book_pin(plan, "ace-ai", "t_3") == "local-row" and len(asked) == 2
+    here.clear()
+    use(first)                          # a home that never moved, on a computer not known as the allocator's:
+    assert kh.book_pin(plan, "ace-ai", "t_4") == "local-row" and len(asked) == 2    # its own file, as before
 
 
 def test_the_old_home_is_asked_whether_it_reaches_the_new_one_before_anything_moves(monkeypatch):
@@ -363,6 +370,28 @@ def test_start_first_waits_for_the_new_homes_dispatcher_and_refuses_when_none_ru
         kco._dispatcher_waits(kco.End("", "hermes"), "gpu", "start-gw")
     kco.write_pointer(moved, kco.Pointer(kco.HERE, socket.gethostname(), epoch=1, origin="the-studio"))
     assert kanban_pointer_fault.arrived() is True                   # the board came: the tick's sleep ends
+    assert kanban_pointer_fault.arrived() is False                  # once: no tick ran since (`hermes pause`)
+
+
+def test_a_board_that_arrives_during_a_pause_ends_one_sleep_not_every_sleep(homes):
+    from agent import estop
+    from gateway import kanban_pointer_fault
+    from gateway.kanban_watchers_common import _kanban_dispatch_allowed
+    first, moved, use = homes
+    use(moved)
+    kco.write_pointer(moved, kco.Pointer(kco.AWAY, "the-studio", epoch=0, origin="the-studio"))
+    assert _kanban_dispatch_allowed() is False and kanban_pointer_fault.arrived() is False
+    assert estop.sentinel_path().parent == moved
+    estop.engage("pytest")
+    try:
+        kco.write_pointer(moved, kco.Pointer(kco.HERE, socket.gethostname(), epoch=1, origin="the-studio"))
+        woke = []
+        for _ in range(5):              # the dispatcher loop: a sleep that ends at once, then a tick the pause stops
+            woke.append(kanban_pointer_fault.arrived())
+            assert _kanban_dispatch_allowed() is False
+        assert woke == [True, False, False, False, False]
+    finally:
+        estop.disengage()
 
 
 def test_the_tick_line_names_why_a_home_places_nothing(monkeypatch):

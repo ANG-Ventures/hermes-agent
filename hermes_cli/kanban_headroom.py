@@ -348,7 +348,7 @@ def book_pin(plan, name: str, job_id: Optional[str], job: Optional[placement.Job
     admitted on, not the declared footprint (Prism 8e0e895ec5d4), as admit() does."""
     sig = plan.signal
     table = sig.placement_table
-    if plan_allocd_mode(plan) == ALLOCD_ON and not _ledger_is_here(table):
+    if plan_allocd_mode(plan) == ALLOCD_ON and _moved_off_the_allocator(table):
         return _book_pin_allocd(plan, name, job_id, job)
     rpath = Path(sig.placement_reservations)
     fp = table.footprint(CONSUMER, job.footprint if job is not None else None,
@@ -371,14 +371,17 @@ def book_pin(plan, name: str, job_id: Optional[str], job: Optional[placement.Job
                                            now=now, admissions_path=aps, decision=None, job_class=ctx.job_class)
 
 
-def _ledger_is_here(table) -> bool:
+def _moved_off_the_allocator(table) -> bool:
+    """Whether this is a home the board moved to that is not the allocator's computer. A home that never moved
+    books a pin in its own file whatever its host name is: there the pin's placement is what it was before any
+    board could move."""
     from hermes_cli.fleet_placement import alloc_client
-    return alloc_client.ledger_is_local(table)
+    from hermes_cli.kanban_coordinator import guest_home
+    return bool(guest_home()) and not alloc_client.ledger_is_local(table)
 
 
 def _book_pin_allocd(plan, name: str, job_id: Optional[str], job: Optional[placement.Job]) -> str:
-    """A pinned take on a dispatcher that is not on the allocator's computer (a home the board moved to,
-    t_91a5a276): the ledger file under this root is read by nobody, so the pin is booked by allocd with the pin as
+    """A pinned take on a home the board moved to that is not the allocator's computer (t_91a5a276): the ledger file under this root is read by nobody, so the pin is booked by allocd with the pin as
     its one candidate. The row is then the allocator's like any unpinned take's, renewed and released through it.
     A pin keeps its place in the queue; it is admitted by the allocator's rule, as ``check`` admits it by the same
     rule on the allocator's own computer. Refusal = ClassRefusal; no answer = PlacementError (both fail closed)."""
