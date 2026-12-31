@@ -22,7 +22,7 @@ def _held(db):
 
 def _archive_with(archive, extra, drop=()):
     """*archive* without the members in *drop* and with *extra* added."""
-    out = archive.with_name("edited.zip")
+    out = archive.with_name("pre-transfer-edited.zip" if _UNDO.items() <= extra.items() else "edited.zip")
     with zipfile.ZipFile(archive) as src, zipfile.ZipFile(out, "w") as dst:
         for name in src.namelist():
             if name not in drop:
