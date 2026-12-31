@@ -23,6 +23,7 @@ from agent.turn_failure_copy import (
 from agent.turn_empty_response import (
     housekeeping_reply_line, recover_empty_response, take_housekeeping_reply_line,
 )
+from agent.turn_interrupt_exit import save_unfinalized_turn, unfinalized_result
 from agent.turn_stop_gates import apply_stop_gates
 from agent.turn_truncation import partial_result, repetition_copy
 from agent.usage_anchor import release_discarded_reply
@@ -466,10 +467,10 @@ def finish_text_response(
         line, user_response, error = _REPETITION_STOPPED
         agent._vprint(f"{agent.log_prefix}{line}", force=True, diagnostic=True)
         agent._cleanup_task_resources(effective_task_id)
-        agent._persist_session(messages, conversation_history)
-        return _verdict("return", stamp_failure(
+        save_unfinalized_turn(agent, messages, conversation_history)
+        return _verdict("return", unfinalized_result(agent, messages, stamp_failure(
             partial_result(messages, api_call_count, user_response, error), "truncated", True,
-        ))
+        )))
 
     final_msg = agent._build_assistant_message(assistant_message, finish_reason)
     if _promoted:

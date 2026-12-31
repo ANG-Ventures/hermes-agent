@@ -217,6 +217,40 @@ it('a skill slash command keeps the staged image descriptors through the expande
   } finally { h.close() }
 })
 
+it('a goal resume sends its token, and the retry after a lost reply sends it again from the journal', async () => {
+  const message = '[Continuing toward your standing goal]\nGoal: ship it'
+  let submits = 0
+
+  const h = mount(true, method => {
+    if (method === 'slash.exec') { return { type: 'send', message, goal_resume: 'resume-token' } }
+
+    return method === 'prompt.submit' && ++submits === 1 ? Promise.reject(new Error('lost reply')) : undefined
+  })
+
+  const sent = () => h.request.mock.calls.filter(([method]) => method === 'prompt.submit').map(([, params]) => params)
+
+  try {
+    await h.submit('/goal resume')
+    await vi.waitFor(() => expect(h.composer.refs.queueRef.current[0]?.failed).toBe(true))
+    expect(sent()).toEqual([expect.objectContaining({ text: message, goal_resume: 'resume-token' })])
+    const [saved] = pendingInputs.loadPendingInputs(h.composer.refs.queueRef.current[0]!.destination!)
+    expect(saved).toMatchObject({ text: message, goalResume: 'resume-token' })
+
+    // Only what the journal kept: the row as a restarted TUI loads it.
+    h.composer.refs.queueRef.current.splice(0, 1, saved!)
+    patchUiState({ busy: false })
+    await h.submit('')
+    await h.submit('')
+    await vi.waitFor(() => expect(sent()).toHaveLength(2))
+    expect(sent()[1]).toMatchObject({ text: message, goal_resume: 'resume-token', submission_id: saved!.submissionId })
+
+    // A person's own prompt carries none.
+    await h.submit('hello')
+    await vi.waitFor(() => expect(sent()).toHaveLength(3))
+    expect(sent()[2]).not.toHaveProperty('goal_resume')
+  } finally { h.close() }
+})
+
 it('keeps the caption and its image token in the composer when the pending-input journal cannot be written', async () => {
   const h = mount(true)
   vi.stubEnv('HERMES_TUI_GATEWAY_URL', '')
@@ -371,5 +405,199 @@ it('lists an empty queue from a bare /queue and does not enqueue the word list',
     expect(lastNotice(h)).toBe(
       'Queue is empty.  Usage: /queue <prompt> | /queue list | /queue edit N <prompt> | /queue rm N | /queue move FROM TO | /queue clear'
     )
+  } finally { h.close() }
+})
+
+// Every prompt.submit reply is lost, so a sent row stays queued. The first is `/review foo`, labelled as typed.
+// `/review down` cannot be resolved.
+async function mountFailedCommandRow() {
+  const h = mount(true, (method, params) => {
+    if (method === 'slash.exec') {
+      return params.command === 'review down'
+        ? Promise.reject(new Error('network disconnected'))
+        : { type: 'skill', name: 'review', message: `BODY {!date} ${params.command}`, display: `/${params.command}` }
+    }
+
+    if (method === 'command.dispatch') { return Promise.reject(new Error('network disconnected')) }
+
+    return method === 'prompt.submit' ? Promise.reject(new Error('lost reply')) : undefined
+  })
+
+  const calls = (wanted: string) => h.request.mock.calls.filter(([method]) => method === wanted).map(([, params]) => params)
+
+  await h.submit('/review foo')
+  await vi.waitFor(() => expect(h.composer.refs.queueRef.current[0]).toMatchObject({ display: '/review foo', failed: true }))
+  patchUiState({ busy: false })
+  h.composer.actions.setQueueEdit(0)
+  await flush()
+
+  const rows = () => h.composer.refs.queueRef.current.map(item => item.display)
+
+  return { calls, h, rows }
+}
+
+it('extending a queued slash command replaces its row and does not run the command again', async () => {
+  const { calls, h, rows } = await mountFailedCommandRow()
+
+  try {
+    expect(h.composer.actions.queueDraft(0)).toBe('/review foo')
+    await h.submit('/review foo and be brief')
+    await vi.waitFor(() => expect(calls('prompt.submit')).toHaveLength(2))
+    expect(calls('slash.exec').map(params => params.command)).toEqual(['review foo'])
+    expect(calls('prompt.submit')[1].text).toBe('BODY {!date} review foo and be brief')
+    expect(rows()).toEqual(['/review foo and be brief'])
+    expect(calls('shell.exec')).toEqual([])
+  } finally { h.close() }
+})
+
+it('extending a queued slash command sends the image and the paste added to it', async () => {
+  const { calls, h } = await mountFailedCommandRow()
+
+  try {
+    h.composer.refs.queueRef.current[0]!.attachments = [{ mime: 'image/png', path: '/w/old.png' }]
+    const paste = '[[ Paste 1 [2 lines] ]]'
+
+    h.composer.actions.setComposerTokens([
+      { index: 1, kind: 'image', label: '[[ Image 1 ]]', mime: 'image/png', path: '/w/new.png' },
+      { kind: 'paste', label: paste, text: 'line one\nline two' }
+    ] as any)
+    await h.submit(`/review foo ${paste} [[ Image 1 ]]`)
+    await vi.waitFor(() => expect(calls('prompt.submit')).toHaveLength(2))
+    expect(calls('prompt.submit')[1]).toMatchObject({
+      attachments: [{ path: '/w/old.png' }, { path: '/w/new.png' }],
+      text: 'BODY {!date} review foo line one\nline two'
+    })
+  } finally { h.close() }
+})
+
+it('a command that only mentions the queued one is a new argument', async () => {
+  const { calls, h, rows } = await mountFailedCommandRow()
+
+  try {
+    await h.submit('/review bar, not /review foo')
+    await vi.waitFor(() => expect(calls('prompt.submit')).toHaveLength(2))
+    expect(calls('prompt.submit')[1].text).toBe('BODY {!date} review bar, not /review foo')
+    expect(rows()).toEqual(['/review bar, not /review foo'])
+  } finally { h.close() }
+})
+
+it('a queued slash command stays queued when its replacement cannot be resolved', async () => {
+  const { calls, h, rows } = await mountFailedCommandRow()
+
+  try {
+    await h.submit('/review down')
+    await vi.waitFor(() => expect(h.sys).toHaveBeenCalledWith(expect.stringContaining('network disconnected')))
+    expect(rows()).toEqual(['/review foo'])
+    expect(calls('prompt.submit')).toHaveLength(1)
+  } finally { h.close() }
+})
+
+it('extending a slash command that is already being sent keeps the draft', async () => {
+  const { calls, h, rows } = await mountFailedCommandRow()
+
+  try {
+    h.composer.refs.queueRef.current[0]!.inFlight = true
+    await h.submit('/review foo and be brief')
+    expect(h.composer.state.input).toBe('/review foo and be brief')
+    expect(h.composer.refs.queueEditRef.current).toBe(0)
+    expect(rows()).toEqual(['/review foo'])
+    expect(calls('prompt.submit')).toHaveLength(1)
+  } finally { h.close() }
+})
+
+it('changing the argument of a queued slash command runs the new command in place of the row', async () => {
+  const { calls, h, rows } = await mountFailedCommandRow()
+
+  try {
+    const attachments = [{ mime: 'image/png', path: '/w/shot.png' }]
+    h.composer.refs.queueRef.current[0]!.attachments = attachments
+    await h.submit('/review bar')
+    await vi.waitFor(() => expect(calls('prompt.submit')).toHaveLength(2))
+    expect(calls('prompt.submit')[1]).toMatchObject({ attachments, text: 'BODY {!date} review bar' })
+    expect(rows()).toEqual(['/review bar'])
+  } finally { h.close() }
+})
+
+it('another command typed over a queued slash command runs and leaves the row queued', async () => {
+  const { calls, h, rows } = await mountFailedCommandRow()
+
+  try {
+    await h.submit('/status')
+    await vi.waitFor(() => expect(calls('slash.exec').map(params => params.command)).toEqual(['review foo', 'status']))
+    expect(rows()).toEqual(['/review foo'])
+  } finally { h.close() }
+})
+
+it('changing the argument of a slash command that is already being sent keeps the draft', async () => {
+  const { calls, h, rows } = await mountFailedCommandRow()
+
+  try {
+    h.composer.refs.queueRef.current[0]!.inFlight = true
+    await h.submit('/review bar')
+    expect(h.composer.state.input).toBe('/review bar')
+    expect(h.composer.refs.queueEditRef.current).toBe(0)
+    expect(rows()).toEqual(['/review foo'])
+    expect(calls('slash.exec')).toHaveLength(1)
+  } finally { h.close() }
+})
+
+it('retiring the replaced row keeps a row picked meanwhile selected', async () => {
+  const { calls, h, rows } = await mountFailedCommandRow()
+
+  try {
+    h.composer.actions.enqueue('B')
+    h.composer.actions.enqueue('C')
+    let answer!: (value: unknown) => void
+    const base = h.request.getMockImplementation()!
+    h.request.mockImplementation((method, params) =>
+      method === 'slash.exec' ? new Promise(resolve => { answer = resolve }) : base(method, params))
+    await h.submit('/review bar')
+    h.composer.actions.setQueueEdit(1)
+    h.composer.actions.setInput('B')
+    answer({ type: 'skill', name: 'review', message: 'BODY bar', display: '/review bar' })
+    await vi.waitFor(() => expect(rows()).toEqual(['B', 'C', '/review bar']))
+    expect(h.composer.refs.queueEditRef.current).toBe(0)
+    patchUiState({ busy: false })
+    await h.submit('B')
+    await vi.waitFor(() => expect(calls('prompt.submit').at(-1)?.text).toBe('B'))
+    expect(rows()).toContain('C')
+  } finally { h.close() }
+})
+
+it('a replacement that cannot be saved gives the draft and its image back', async () => {
+  const { calls, h, rows } = await mountFailedCommandRow()
+  const save = vi.spyOn(pendingInputs, 'savePendingInput').mockImplementation(() => { throw new Error('EACCES') })
+
+  try {
+    h.composer.actions.setComposerTokens([
+      { index: 1, kind: 'image', label: '[[ Image 1 ]]', mime: 'image/png', path: '/w/new.png' }
+    ] as any)
+    await h.submit('/review bar [[ Image 1 ]]')
+    await vi.waitFor(() => expect(h.sys).toHaveBeenCalledWith('input not saved: EACCES — draft kept'))
+    await flush()
+    expect(h.composer.state.input).toBe('/review bar [[ Image 1 ]]')
+    expect(h.composer.refs.tokensRef.current).toMatchObject([{ path: '/w/new.png' }])
+    expect(h.composer.refs.queueEditRef.current).toBe(0)
+    expect(rows()).toEqual(['/review foo'])
+    expect(calls('prompt.submit')).toHaveLength(1)
+  } finally { save.mockRestore(); h.close() }
+})
+
+it.each([
+  ['summarize this', [], 'summarize this example: {!date}\nend'],
+  ['at {!pwd}', ['pwd'], 'at OUT example: {!date}\nend']
+])('a paste added to the queued row %j is never run as a shell command', async (row, commands, sent) => {
+  const h = mount(true, method => (method === 'shell.exec' ? { code: 0, stderr: '', stdout: 'OUT' } : undefined))
+  const calls = (wanted: string) => h.request.mock.calls.filter(([method]) => method === wanted).map(([, params]) => params)
+
+  try {
+    const paste = '[[ Paste 1 [2 lines] ]]'
+    h.composer.actions.enqueue(row)
+    h.composer.actions.setQueueEdit(0)
+    h.composer.actions.setComposerTokens([{ kind: 'paste', label: paste, text: 'example: {!date}\nend' }] as any)
+    await h.submit(`${row} ${paste}`)
+    await vi.waitFor(() => expect(calls('prompt.submit')).toHaveLength(1))
+    expect(calls('prompt.submit')[0].text).toBe(sent)
+    expect(calls('shell.exec').map(params => params.command)).toEqual(commands)
   } finally { h.close() }
 })

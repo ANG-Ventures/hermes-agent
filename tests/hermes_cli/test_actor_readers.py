@@ -260,6 +260,46 @@ def test_an_answer_from_before_the_switch_still_counts(home, monkeypatch, caplog
         assert not kb._ruled_since_block(conn, before)
 
 
+@pytest.mark.parametrize("outage", ["gone", "records: [", "records: []", "one failed read"])
+def test_an_unproven_answer_written_while_the_config_is_out_never_counts(home, monkeypatch, outage):
+    """Prism 4ec11789ed44, c24022210441, 3944fed65729: the switch reads off then, and with no stamp the comment read as
+    one from before it."""
+    kb.init_db()
+    with kb.connect_closing() as conn:
+        def answered(**how):
+            tid = kb.create_task(conn, title="ask", assignee="coder")
+            assert kb.block_task(conn, tid, reason="A or B?", kind="needs_input")
+            kb.add_comment(conn, tid, "default", "APOLLO RULED: A", **how)
+            return tid
+
+        config = home / "config.yaml"
+        written = config.read_text()
+        if outage == "gone":
+            config.unlink()
+        elif outage == "one failed read":
+            read, stamp = record_switch._board_owner_config, kanban_actors.stamp_comment
+
+            def torn(path):
+                monkeypatch.setattr(record_switch, "_board_owner_config", read)
+                raise OSError("torn read")
+
+            def stamp_during_it(*args, **how):
+                monkeypatch.setattr(kanban_actors, "stamp_comment", stamp)
+                monkeypatch.setattr(record_switch, "_board_owner_config", torn)
+                record_switch._CACHE.clear()
+                stamp(*args, **how)
+
+            monkeypatch.setattr(kanban_actors, "stamp_comment", stamp_during_it)
+        else:
+            config.write_text(outage)
+        during = answered(unproven_author=True)
+        rec.switch(home, actors="off")
+        before = answered(unproven_author=True)  # switched off on purpose: the label is still the rule
+        config.write_text(written)
+        assert not kb._ruled_since_block(conn, during) and policy.find_ruled_parent(conn, [during]) is None
+        assert kb._ruled_since_block(conn, before)
+
+
 def test_an_imported_board_brings_no_ruling(home):
     from hermes_cli import kanban_transfer as transfer
 

@@ -28,6 +28,7 @@ from agent.message_sanitization import (
 from tools.results import tool_may_have_side_effect
 from session_rules.turns import coalesce_tool_call_id
 from agent.turn_failure_copy import site_copy, stamp_failure
+from agent.turn_interrupt_exit import save_unfinalized_turn, unfinalized_result
 from hermes_constants import FINISH_REASON_LENGTH
 
 logger = logging.getLogger("agent.conversation_loop")
@@ -112,15 +113,15 @@ def _partial_exit(agent, messages, conversation_history, api_call_count, final_r
     tail; close it as interrupt aborts do so the next turn is not tool→user (#48879).
     This path never reaches finalize_turn, so persist here."""
     close_interrupted_tool_sequence(messages, final_response)
-    agent._persist_session(messages, conversation_history)
-    return stamp_failure({
+    save_unfinalized_turn(agent, messages, conversation_history)
+    return unfinalized_result(agent, messages, stamp_failure({
         "final_response": final_response,
         "messages": messages,
         "api_calls": api_call_count,
         "completed": False,
         "partial": True,
         "error": final_response,
-    }, reason, retryable)
+    }, reason, retryable))
 
 
 def _normalize_tool_args(raw_args: Any) -> str:

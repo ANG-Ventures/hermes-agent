@@ -454,7 +454,7 @@ def begin_iteration(
             detach_undispatched_steer_rows,
             reattach_undispatched_steer_rows,
         )
-        _detached_steers = detach_undispatched_steer_rows(agent, messages)
+        _detached_steers = detach_undispatched_steer_rows(agent, messages, ticketed_only=True)
         try:
             agent._persist_session(messages, conversation_history)
         finally:

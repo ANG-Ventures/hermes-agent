@@ -34,7 +34,7 @@ drop_stale_root_modules()
 
 from agent.redact_approval_display import sanitize_command_for_display
 from hermes_cli.archive_safe import normalize_archive_parts
-from hermes_cli.home_data_layout import IMPORT_STAGING_SUFFIX, PROFILE_HISTORY_STORES, external_lands_on_proxy_token, is_import_staging
+from hermes_cli.home_data_layout import IMPORT_STAGING_SUFFIX, external_lands_on_proxy_token, is_import_staging
 from hermes_cli.import_record import protected_destination
 from hermes_cli.kanban_comment_archive import BOARD_NAME, restore_refusal
 from hermes_cli.sqlite_safe_read import is_database_file, is_database_sidecar, read_header_bytes_preopen
@@ -429,19 +429,22 @@ def _restore_db_pages(src: Path, dst: Path) -> bool:
 
 
 _WHOLE_ATTEMPTS = 3  # fresh copies of a state.db whose home went on between its copy and that of a session file
-# The session files this copy-out run folded into the copy of ``state.db`` it made, as ``(home, session id)``; None
-# outside a run. Only those are left out of what the run writes.
-_FOLDED: ContextVar[Optional[set]] = ContextVar("session_files_folded_into_a_copy", default=None)
+# What this copy-out run folded into the copy of ``state.db`` it made, by the place the file was fetched from; None
+# outside a run. Only a file at such a place that the copy is shown to hold is left out of what the run writes.
+_FOLDED: ContextVar[Optional[dict]] = ContextVar("session_files_folded_into_a_copy", default=None)
 
 
 @contextmanager
-def copy_out_run() -> Iterator[set]:
+def copy_out_run() -> Iterator[dict]:
     """One run of a command that copies a home out (a backup, a snapshot, an export, a pack). It leaves a session's
-    file out of what it writes only when it has itself folded that file into its copy of ``state.db``
+    file out of what it writes only when it has itself folded that very file into its copy of ``state.db``
     (:func:`folded_into_copy`): the copy's own registry named it, never a look at the home's. Every other file under
     ``sessions/<2 hex>/`` is carried as before this rule, whatever happened to the home between two steps of the run.
-    Yields the ``(home, session id)`` pairs folded so far."""
-    folded: set = set()
+    No such run changes or removes anything under the home's ``sessions/`` folder, or makes anything there but
+    the empty ``-wal`` and the ``-shm`` a read leaves (``tests/hermes_cli/test_copy_out_never_writes_the_live_sessions_folder.py``), and a home that keeps sessions
+    in files behind a link is refused before the run starts (``backup_links.linked_session_files``).
+    Yields what was folded so far: ``{place of the file in the home: what the fetched file said it was}``."""
+    folded: dict = {}
     token = _FOLDED.set(folded)
     try:
         yield folded
@@ -449,15 +452,33 @@ def copy_out_run() -> Iterator[set]:
         _FOLDED.reset(token)
 
 
-def folded_into_copy(path: Path) -> bool:
-    """Whether ``path`` is the file (``<home>/sessions/<2 hex>/<id>.db``) of a session this run folded into its copy
-    of ``<home>/state.db``, so that the copy holds what the file held when it was fetched. False outside a run and
-    while nothing was folded, which is every home with no session in a file: no file is opened to tell."""
-    folded = _FOLDED.get()
-    if not folded or len(path.parts) < 4:
+def folded_into_copy(path: Path, *, place: Optional[Path] = None) -> bool:
+    """Whether the copy of ``state.db`` this run made holds what the file at ``path`` holds: ``path`` (or ``place``,
+    for a copy of the file that lies elsewhere) is the place a file was fetched from and folded, and the file at
+    ``path`` is that file by its own word (block and heat) at a version the folded one went through
+    (``StoreAdmin.session_file_held_in``). Not by the session's name: a file of that name in another shard, another
+    heat's file a restore or a heat put at the place meanwhile, and a later version of the folded one may each hold
+    turns the copy lacks. True too when the place was folded and no file is at ``path`` any more (a fold and the
+    sweep after it, or a new heat, took it away meanwhile): nothing is there to carry, and that is no fault of the
+    run. False outside a run and while nothing was folded, which is every home with no session in a file: no file
+    is opened to tell."""
+    folded = (_FOLDED.get() or {}).get(place or path)
+    if folded is None:
         return False
-    home = path.parents[2]
-    return (home, path.stem) in folded and is_session_file(path.relative_to(home).as_posix())
+    return _file_door(path).session_file_held_in(folded, live=place is None) or not os.path.lexists(path)
+
+
+@contextmanager
+def keeping_copy(src: Path) -> Iterator[None]:
+    """Around the step that keeps a run's copy of ``src`` (writes it into the archive). When the step fails the copy
+    is not kept, so nothing counts as folded into it any more: the session files of that home are carried."""
+    try:
+        yield
+    except BaseException:
+        folded = _FOLDED.get() or {}
+        for place in [place for place in folded if place.parents[2] == src.parent]:
+            del folded[place]
+        raise
 
 
 def whole_store_copy(copy_to: Callable[[Path], bool], src: Path, dst: Path) -> bool:
@@ -478,7 +499,8 @@ def whole_store_copy(copy_to: Callable[[Path], bool], src: Path, dst: Path) -> b
                 raise CopyNotWhole(None, "store", f"{dst} cannot be asked which sessions it says are in files")
             done, folded = copy.make_whole(src.parent), _FOLDED.get()
             if folded is not None:
-                folded.update((src.parent, session_id) for session_id in done.sessions)
+                folded.update((src.parent / copy.session_place(file.record.session_id).relative_to(dst.parent), file)
+                              for file in done.files)
             return True
         except (PersistenceError, OSError) as exc:
             for side in ("", "-wal", "-shm", "-journal"):
@@ -929,6 +951,8 @@ class SessionFileMembers:
 
     def __init__(self, zf: zipfile.ZipFile, root: Path) -> None:
         self.zf, self.root, self._named = zf, root, {}
+        self._waiting: dict[str, list[tuple[str, Path]]] = {}  # archived state.db -> the members it is to take in
+        self._imported: set[str] = set()
         sweep_staging(root)
 
     def _names(self, state_member: str) -> Optional[frozenset[str]]:
@@ -958,16 +982,19 @@ class SessionFileMembers:
         too; with no ``state.db`` of its home in the archive it is the reason the import is not complete."""
         if not session_file_place(target.relative_to(self.root).parts):
             return None
-        named = self._names(member[:-len("/".join(target.parts[-3:]))] + "state.db")
+        state_member = member[:-len("/".join(target.parts[-3:]))] + "state.db"
+        named = self._names(state_member)
         if named and "/".join(target.parts[-3:]) in named:
+            self._waiting.setdefault(state_member, []).append((member, target))
             return ""
         with _staging(self.root, _MEMBER_PREFIX) as work:
             taken = work / target.name
             _member_to(self.zf, member, taken)
             if not _own_word_session_file(taken):
                 # A file that could not be set aside is named by no registry and is still a session's file.
+                state = target.parents[2] / "state.db"  # the file it names is at ITS place, not in any shard
                 if ((os.path.lexists(target) and _own_word_session_file(target))
-                        or target.stem in replaced_registry(target.parents[2] / "state.db")):
+                        or target in map(_file_door(state).session_place, replaced_registry(state))):
                     return ("a session's file is at this place (by the file's own word, or the home's state.db "
                             "names it); it was not written over, and the file is as it was")
                 return None
@@ -979,6 +1006,40 @@ class SessionFileMembers:
         print(f"  ⚠ {target.relative_to(self.root)}: a session's own file that the archive's state.db does not name: "
               f"{where}")
         return ""
+
+    def imported(self, state_member: str) -> None:
+        """The archived ``state_member`` was put into its home, with the files it names folded into it."""
+        self._imported.add(state_member)
+
+    def not_folded(self) -> list[str]:
+        """After the last member: one line for each session file an archived ``state.db`` names when that
+        ``state.db`` was not put into its home (refused for another file it names, failed, left out), so that
+        nothing took the file in. It is carried into the home's ``sessions/.trash`` as a file no ``state.db``
+        names is, and the line says where it is, or why it could not be kept."""
+        lines = []
+        untold: dict[Path, str] = {}  # a home whose state.db could not be asked: one wait an import, not one a file
+        for state_member, waiting in self._waiting.items():
+            for member, target in () if state_member in self._imported else waiting:
+                rel = display_text(target.relative_to(self.root).as_posix())
+                try:
+                    with _staging(self.root, _MEMBER_PREFIX) as work:
+                        _member_to(self.zf, member, work / target.name)
+                        door = _file_door(work / target.name, read_only=False)
+                        # A home that holds its every message already (an import run again) needs no second copy.
+                        try:
+                            why = untold.get(target.parents[2]) or door.why_not_a_copy(target.parents[2])
+                        except SessionFileRefused as exc:
+                            why = untold[target.parents[2]] = str(exc)
+                        if not why:
+                            continue
+                        kept = door.keep_aside(target.parents[2])
+                except (OSError, PersistenceError, zipfile.BadZipFile, EOFError, RuntimeError) as exc:
+                    lines.append(f"  {rel}: the archive's state.db names it and was not imported, and the file could "
+                                 f"not be kept either ({exc})")
+                    continue
+                lines.append(f"  {rel}: the archive's state.db names it and was not imported, and {why}. It is kept "
+                             f"as {kept}, which only `hermes sessions purge` removes")
+        return lines
 
     def fetch(self, state_member: str) -> Callable[[Path], Callable[[str, Path], bool]]:
         """What brings a file the archived ``state_member`` names out of the archive: the member at the file's
@@ -1016,7 +1077,11 @@ class _RestoredSnapshotState:
             return False
         left = set_replaced_aside(self._live, self._replaced)
         for src in self._unnamed:
-            rel = src.relative_to(src.parents[2]).as_posix()
+            root, rel = src.parents[2], src.relative_to(src.parents[2]).as_posix()
+            if not src.is_file() or src.resolve() != root.resolve() / rel:
+                left.append(f"the snapshot's {rel}, a file its state.db does not name, is listed in its manifest and "
+                            "is not in the snapshot (or is a link out of it); nothing of it was restored")
+                continue
             try:
                 kept, proven = _carried(self._live.parent, src)
             except (PersistenceError, OSError) as exc:
@@ -1027,6 +1092,8 @@ class _RestoredSnapshotState:
                       "lie at such a place); it is still in the snapshot")
                 logger.warning("Restore: the snapshot's %s is another program's database and was left out", rel)
             elif proven:
+                print(f"  ⚠ Snapshot restore: {rel} is a session's own file that its state.db does not name; its "
+                      f"turns are not in state.db unless that held them already. It is kept as {kept}")
                 logger.warning("Restore: the snapshot's %s is a session's own file that its state.db does not "
                                "name; its turns are not in state.db unless that held them already. It is kept "
                                "as %s, which only `hermes sessions purge` removes", rel, kept)
@@ -1035,6 +1102,7 @@ class _RestoredSnapshotState:
                             f"file by this release (damaged, or of a newer version). It may hold turns and is kept "
                             f"as {kept}, which nothing removes on its own")
         for line in left:
+            print(f"  ⚠ Snapshot restore: {line}")
             logger.error("Restore: %s", line)
         return bool(left)
 
@@ -1042,10 +1110,12 @@ class _RestoredSnapshotState:
     def files_without_state(files) -> bool:
         """When ``state.db`` was NOT restored (not in the snapshot, or refused): whether the snapshot lists session
         files (logged). They are one unit with it, so the restore of the rest is not a success."""
-        if listed := any(map(is_session_file, files)):
+        if listed := sorted(filter(is_session_file, files)):
+            print(f"  ⚠ Snapshot restore: NOT restored, the snapshot's state.db was not and they belong together: "
+                  f"{', '.join(listed)}")
             logger.error("The snapshot's session file(s) were not restored: its state.db was not, and they belong "
-                         "together. The live session files are as they were")
-        return listed
+                         "together. The live session files are as they were: %s", ", ".join(listed))
+        return bool(listed)
 
 
 def _carried(home: Path, src: Path) -> tuple[Optional[Path], bool]:
@@ -1070,12 +1140,12 @@ def _carried(home: Path, src: Path) -> tuple[Optional[Path], bool]:
 
 
 def _unnamed_in_snapshot(files, root: Path, state: Path) -> list[Path]:
-    """The session files the snapshot in ``root`` lists and holds that its ``state.db`` does not name; a file a
-    link leads to is not held. A snapshot that lists none (every default home's) costs no read."""
+    """The session files the snapshot in ``root`` lists that its ``state.db`` does not name, held or not (one that
+    is missing, or that a link leads to, is said and not restored: ``set_aside``). A snapshot that lists none
+    (every default home's) costs no read."""
     listed = [rel for rel in files if is_session_file(rel)]
     named = places_named_by(state) if listed else frozenset()
-    return [root / rel for rel in listed if Path(rel).as_posix() not in named
-            and (root / rel).is_file() and (root / rel).resolve() == root.resolve() / rel]
+    return [root / rel for rel in listed if Path(rel).as_posix() not in named]
 
 
 @contextmanager
@@ -1153,44 +1223,6 @@ def _restore_snapshot_entry(rel: str, src: Path, dst: Path, snap_dir: Path) -> b
     except (OSError, PermissionError) as exc:
         logger.error("Failed to restore %s: %s", rel, exc)
         return False
-
-
-def linked_store_errors(hermes_root: Path) -> list[str]:
-    """One line for each of the home's own stores (``state.db``, ``shared-state.db``) that is a symbolic link. A
-    full backup follows no link (it would copy data from outside the home), so that store is not in the archive:
-    said as an error, the archive is reported incomplete and not as a backup of the conversations."""
-    return [f"{name}: is a symbolic link to {os.readlink(hermes_root / name)}; a link is not followed, so this "
-            "store is NOT in the archive (back up the file it leads to, or put the file in its place)"
-            for name in sorted(_STORE_FILE_NAMES) if (hermes_root / name).is_symlink()]
-
-
-_LEFT_OUT_HEADER = "Not in this backup: conversation history of named profiles"
-
-
-def left_out_record(hermes_root: Path) -> bytes:
-    """The conversation stores a full backup of *hermes_root* leaves out, as the archive's zip comment; ``b""`` for
-    none. A comment, not a member: every release's import would write a member into the restored home.
-
-    Unprintable characters are escaped: raw ``PK\\x05\\x06`` in a comment reads as the zip's end record, and the
-    whole archive is then refused."""
-    stores = sorted(path.relative_to(hermes_root).as_posix() for name in PROFILE_HISTORY_STORES
-                    for path in hermes_root.glob(f"profiles/[!.]*/{name}") if path.is_file())
-    lines = ("".join(c if c.isprintable() else ascii(c)[1:-1] for c in store) for store in stores)
-    return "\n".join((_LEFT_OUT_HEADER, *lines)).encode() if stores else b""
-
-
-def print_left_out(record: bytes, limit: int | None = 10) -> None:
-    """Tell the user what :func:`left_out_record` recorded; silent for any other zip comment. ``limit``: files
-    named before the list points at the archive; None names them all, for an archive the user will not have."""
-    header, *stores = record.decode("utf-8", "replace").split("\n")
-    if header != _LEFT_OUT_HEADER:
-        return
-    print(f"\n  {header} ({len(stores)} file(s)):")
-    for store in stores[:limit]:
-        print(f"    {sanitize_command_for_display(store)}")
-    if limit is not None and len(stores) > limit:
-        print(f"    ... and {len(stores) - limit} more (full list: unzip -z <archive>)")
-    print("  Copy a profile's chats on the source machine with: hermes -p <name> backup --quick")
 
 
 def _validate_backup_zip(zf: zipfile.ZipFile) -> tuple[bool, str]:
@@ -1778,7 +1810,10 @@ def _import_db_member(
         return None
     try:
         with exclusive_maintenance([target.absolute().parent, target.resolve().parent]):
-            return _import_db_member_exclusive(zf, member, target, new_file_mode, count_staged, session_files)
+            counted = _import_db_member_exclusive(zf, member, target, new_file_mode, count_staged, session_files)
+        if session_files is not None and target.name == "state.db":
+            session_files.imported(member)
+        return counted
     except OwnershipConflict as exc:
         raise OSError(str(exc)) from exc
 
@@ -1897,6 +1932,8 @@ def _import_db_member_exclusive(
         restore_file_owner(target, owner)
         restore_file_mode(target, mode)
         if left := set_replaced_aside(target, replaced):
+            if whole is not None:
+                whole.imported(member)  # it IS in the home, with the files it names folded in: none of them is carried
             raise OSError(f"it was replaced; {'; '.join(left)}")
         return count_staged(staged) if count_staged else None
     finally:

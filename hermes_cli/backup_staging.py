@@ -34,6 +34,11 @@ _PAYLOADS = frozenset(
         "snapshot.db-shm",
     }
 )
+# Where the fold of a state.db's session files into ``snapshot.db`` fetches them, and what it then holds there
+# (``StoreAdmin.make_whole``): gone when the fold ends, left by a kill during it.
+_FOLD_FOLDERS = frozenset({"sessions", "cache"})
+_SHARD = re.compile(r"[0-9a-f]{2}\Z")
+_FOLDED_FILE = re.compile(r".+\.db(?:-wal|-shm|-journal)?\Z", re.DOTALL)
 # Stages this process is writing right now. A run that could not lock its stage
 # leaves it unmarked, and its own walk must not report that as residue.
 _ACTIVE: set[Path] = set()
@@ -117,10 +122,40 @@ def _lock(lease: BinaryIO) -> None:
         fcntl.flock(lease.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
-def _stage_entries(stage: Path) -> list[Path] | None:
-    entries = list(stage.iterdir())
-    if any(p.name not in _PAYLOADS | {_LEASE} or not _plain_path(p) for p in entries):
+def _fold_residue(folder: Path) -> list[Path] | None:
+    """What a kill left in ``folder`` (``sessions`` or ``cache`` of a stage) while the session files a ``state.db``
+    names were being folded into ``snapshot.db``, each file and folder before the folder it lies in; None when
+    anything there is not what that fold puts there: ``sessions/<2 hex>/<name>.db`` with SQLite's sidecars, and
+    ``cache/schema_columns.json``. No link is followed."""
+    if not _plain_path(folder, directory=True):
         return None
+    found: list[Path] = []
+    for entry in folder.iterdir():
+        if folder.name == "sessions" and _SHARD.fullmatch(entry.name) and _plain_path(entry, directory=True):
+            files = list(entry.iterdir())
+            if not all(_FOLDED_FILE.fullmatch(p.name) and _plain_path(p) for p in files):
+                return None
+            found += [*files, entry]
+        elif folder.name == "cache" and entry.name == "schema_columns.json" and _plain_path(entry):
+            found.append(entry)
+        else:
+            return None
+    return [*found, folder]
+
+
+def _stage_entries(stage: Path) -> list[Path] | None:
+    """Everything in ``stage``, in an order it can be removed in; None when something there is not this protocol's."""
+    entries: list[Path] = []
+    for path in stage.iterdir():
+        if path.name in _FOLD_FOLDERS:
+            residue = _fold_residue(path)
+            if residue is None:
+                return None
+            entries += residue
+        elif path.name in _PAYLOADS | {_LEASE} and _plain_path(path):
+            entries.append(path)
+        else:
+            return None
     return entries
 
 
@@ -130,7 +165,11 @@ def _remove_payload(stage: Path) -> bool:
         logger.warning("Leaving backup staging with unexpected contents: %s", stage)
         return False
     for path in entries:
-        if path.name != _LEASE:
+        if path.name == _LEASE and path.parent == stage:
+            continue
+        if path.is_dir():  # never a link: _stage_entries passed it
+            path.rmdir()
+        else:
             path.unlink()
     return True
 

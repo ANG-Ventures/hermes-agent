@@ -21,6 +21,12 @@ Demand file (one per class, atomic replace; the class's own scheduler writes it 
 ``unified`` = the publisher's <WORKLOAD>_UNIFIED_ADMIT switch (absent in a file from an older publisher).
 ``hosts`` null = may run anywhere. A file older than demand_max_age_s, unreadable, or malformed holds nothing back
 (said once on stderr): a dead publisher must never starve the other classes, and the host line still protects the box.
+
+A publication does not rewrite the spent-unit index (``consumed``, 99% of ci.json) each time (t_68c70904): it writes
+<workload>.head = everything else, plus the index records it changed, bound to the exact <workload>.json it was made on
+by that file's sha256. _parse() puts the two together. Any other write replaces <workload>.json whole, and that alone
+ends the old head. <workload>.json always holds every spent unit, and its queue is at most HEAD_LAG_S behind, so a
+reader that does not know the head (an older allocd, a vendored copy) reads it as before.
 """
 from __future__ import annotations
 
@@ -847,9 +853,63 @@ def _writer(root=None, timeout_s=None, *, directory=None):
         raise DoorConflict("auth") from refusal
 
 
+#: t_68c70904: a publication writes <workload>.json whole when that file is older than this.
+HEAD_LAG_S = 10.0
+
+
+def _head_of(path):
+    return path.parent / (path.name.removesuffix(".json") + ".head")
+
+
+def _parse(path):
+    """(document, sha256 and length of <workload>.json, the index as that file has it). OSError / ValueError as reading
+    and parsing <workload>.json raise them. The head is read FIRST: a whole write between the two reads then only makes
+    it not match, and that file alone is the newer state. A head that is torn, foreign or of another <workload>.json is
+    ignored: it never holds a grant, only a queue its publishers send again and index changes the next call repeats."""
+    head, side = None, _head_of(path)
+    try:
+        if not side.is_symlink() and side.stat().st_uid == path.stat().st_uid:
+            head = json.loads(side.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError) as exc:
+        _say(f"head:{side}", f"{side} unreadable, ignored: {exc}")
+    text = path.read_text(encoding="utf-8")
+    doc = json.loads(text)
+    sha = hashlib.sha256(text.encode()).hexdigest()
+    spent = doc.get("consumed", {}) if isinstance(doc, dict) else {}
+    if (isinstance(head, dict) and head.get("base") == sha and isinstance(spent, dict)
+            and isinstance(head.get("doc"), dict) and isinstance(head.get("consumed"), dict)):
+        # null in the head = dropped by that publication; a null record of <workload>.json itself stays spent
+        gone = {k for k, v in head["consumed"].items() if v is None}
+        doc = {**head["doc"], "consumed": {k: v for k, v in {**spent, **head["consumed"]}.items() if k not in gone}}
+    return doc, (sha, len(text), spent)
+
+
+def _publish(path, doc, base, now):
+    """store_door's write: the head when that saves at least half of a whole write, else _replace. ``base`` is _parse's
+    second value under the same writer lock, or None when there was no file."""
+    if base is not None and 0 <= now - path.stat().st_mtime <= HEAD_LAG_S:
+        sha, size, was = base
+        kept = doc.get("consumed", {})
+        with _stage("store_serialize"):
+            data = _dump({"base": sha, "doc": {k: v for k, v in doc.items() if k != "consumed"},
+                          "consumed": {k: kept.get(k) for k in {**was, **kept} if was.get(k) != kept.get(k)}})
+        if 2 * len(data) <= size:
+            if LOCKED_CHECK is not None:
+                LOCKED_CHECK()
+            path.parent.replace(_head_of(path).name, data)
+            return
+    _replace(path, doc)
+
+
+def _dump(doc) -> str:
+    return json.dumps(doc, sort_keys=True, allow_nan=False, separators=(",", ":"))
+
+
 def _replace(path, doc):
     with _stage("store_serialize"):
-        data = json.dumps(doc, sort_keys=True, allow_nan=False)
+        data = _dump(doc)
     if LOCKED_CHECK is not None:
         LOCKED_CHECK()
     if isinstance(path, RootFile):
@@ -893,7 +953,12 @@ class DemandStoreUnreadable(OSError):
 
 
 def _existing(path, workload, root=None, *, uid=...):
-    """``uid``: _owner_uid(workload, root) resolved by the caller BEFORE it took the demand writer (t_2b90a362: the
+    return _stored(path, workload, root, uid=uid)[0]
+
+
+def _stored(path, workload, root=None, *, uid=...):
+    """(document, _publish's ``base``); ({}, None) when there is no store.
+    ``uid``: _owner_uid(workload, root) resolved by the caller BEFORE it took the demand writer (t_2b90a362: the
     policy read + passwd lookup ran twice per store_door inside the writer). Omitted = resolved here, as before."""
     if uid is ...:
         with _stage("owner_lookup"):
@@ -907,14 +972,14 @@ def _existing(path, workload, root=None, *, uid=...):
         # Carry only immutable delivery facts through lock unwinding, never an open fd.
         raise OwnershipRefused(str(path), workload, _root(root))
     if absent:
-        return {}
+        return {}, None
     try:
-        doc = json.loads(path.read_text(encoding="utf-8"))
+        doc, base = _parse(path)
     except (OSError, ValueError) as exc:
         raise DemandStoreUnreadable(f"{path}: unreadable demand store ({exc}); refusing to replace it") from exc
     if not isinstance(doc, dict) or doc.get("workload") != workload:
         raise DemandStoreUnreadable(f"{path}: malformed demand store; refusing to replace it")
-    return doc
+    return doc, base
 
 
 class OwnershipRefused(Exception):
@@ -1037,6 +1102,22 @@ CONSUMED_HORIZON_S = 2 * DOOR_TTL_MAX_S
 #: Most CI units end by release, so this is what bounds ci.json (955 KB on 2026-11-13 at ~1,800 authorizes/h).
 RELEASED_HORIZON_S = 900.0
 LEDGER_REL = Path("var") / "placement" / "headroom-reservations.json"   # placement.RESERVATIONS_REL
+#: t_68c70904: what a spent unit's ``accounting`` keeps once its holder released it and its lease is gone. Nothing can be
+#: restored from it any more (recover_existing refuses a released unit); these two still say whose it was, and where.
+SETTLED_KEYS = ("consumer", "host")
+
+
+def _settle(record):
+    row = record.get("accounting")
+    if record.get("released") is not True or not isinstance(row, dict) or len(row) <= len(SETTLED_KEYS):
+        return record
+    return {**record, "accounting": {k: row[k] for k in SETTLED_KEYS if k in row}}
+
+
+def settled(record) -> bool:
+    """Whether bound_consumed cut this record's ``accounting`` to SETTLED_KEYS."""
+    row = record.get("accounting")
+    return record.get("released") is True and isinstance(row, dict) and set(row) == set(SETTLED_KEYS)
 
 
 def _ledger_until(root):
@@ -1054,7 +1135,8 @@ def _ledger_until(root):
 
 
 def bound_consumed(consumed, *, root=None, now):
-    """Drop tombstones whose lease has been gone for CONSUMED_HORIZON_S; stamp ``gone_at`` on newly gone ones.
+    """Drop tombstones whose lease has been gone for CONSUMED_HORIZON_S; stamp ``gone_at`` on newly gone ones and cut a
+    released one's ``accounting`` (SETTLED_KEYS).
 
     A tombstone whose reservation is live is never dropped. ``gone_at`` is re-stamped whenever any liveness evidence
     postdates it (the ledger row's ``until``, a recover_existing ``observed_at``, the grant ``at``), so a lease that
@@ -1076,6 +1158,8 @@ def bound_consumed(consumed, *, root=None, now):
             elif now - record["gone_at"] > (RELEASED_HORIZON_S if record.get("released") is True
                                             else CONSUMED_HORIZON_S):
                 continue
+            if "gone_at" in record:
+                record = _settle(record)
         out[unit_id] = record
     return out
 
@@ -1101,7 +1185,7 @@ def store_door(req, *, owner: str, root=None, now=None):
     with _writer(root) as directory:
         now = float(time.time() if now is None else now)
         path = directory / f"{workload}.json"
-        doc = _existing(path, workload, root, uid=uid)
+        doc, base = _stored(path, workload, root, uid=uid)
         if req.get("op") == "queue":
             # Class-level aggregate (legacy holdback input), last writer wins; ``hosts`` keeps every pair host that
             # published within demand_max_age_s, so two hosts' publishers never hide each other's restriction.
@@ -1118,7 +1202,7 @@ def store_door(req, *, owner: str, root=None, now=None):
                        hosts=sorted(host_at), host_at=host_at,
                        unit={k: float(req["unit"][k]) for k in ("cpus", "ram_gb", "gpu_mib")},
                        unified=req["unified"])
-            _replace(path, doc)
+            _publish(path, doc, base, now)
             return {"at": now, "queued": req["queued"]}
         by_host = doc.get("by_host", {})
         if not isinstance(by_host, dict):
@@ -1185,7 +1269,8 @@ def store_door(req, *, owner: str, root=None, now=None):
                 state.pop("consumed", None)
         by_host[host] = {"at": now, "waiting": waiting, "verdict": verdict}
         doc.update(schema=SCHEMA, workload=workload, by_host=by_host, consumed=consumed)
-        _replace(path, doc)
+        # an operator's mark is said once, so it goes in the file every reader knows; a queue is published again
+        _publish(path, doc, None if op == "mark_asap" else base, now)
     state = by_host[host]
     if op == "enqueue":
         ordered = sorted(waiting, key=lambda u: (not u.get("asap"), u["at"], u["id"]))
@@ -1271,7 +1356,7 @@ def read_demand(host: str, *, root=None, now: Optional[float] = None, max_age: O
                 continue
         else:
             try:
-                doc = json.loads(p.read_text(encoding="utf-8"))
+                doc = _parse(p)[0]
             except (OSError, ValueError):
                 _say(f"demand:{p}", f"{p} unreadable: holds nothing back")
                 continue
@@ -1392,7 +1477,7 @@ def published_unified(workload: str, *, root=None, now: Optional[float] = None,
     now = float(time.time() if now is None else now)
     max_age = max_age_s(root=root) if max_age is None else float(max_age)
     try:
-        doc = json.loads((_root(root) / DEMAND_REL / f"{workload}.json").read_text(encoding="utf-8"))
+        doc = _parse(_root(root) / DEMAND_REL / f"{workload}.json")[0]
     except (OSError, ValueError):
         return None
     if not isinstance(doc, dict) or doc.get("schema") != SCHEMA or doc.get("workload") != workload:

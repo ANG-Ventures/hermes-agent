@@ -135,6 +135,7 @@ Settings under `platforms.telegram.extra`:
 | `drop_pending_on_cold_boot` | `false` | `true` discards the queue on a cold boot. |
 | `pending_command_max_age_seconds` | `0` | A backlog command younger than this runs; `0` skips every backlog command. |
 | `pending_message_max_age_seconds` | `43200` (12 h) | A backlog message older than this is skipped; `0` means no limit. |
+| `keep_updates_until_answered` | `false` | `true` keeps each received message on disk until it is answered, see below. |
 
 Notes:
 
@@ -153,6 +154,37 @@ Notes:
   during the conflict are delivered once polling resumes. Updates already
   received before the conflict are handled as live traffic.
 - A redelivered update that was already handled is not delivered twice.
+
+### Keep messages until they are answered
+
+Telegram counts a message as delivered as soon as the bot asks for the next one. A gateway that is
+killed at that moment (out of memory, `kill -9`) loses every message it has not stored in
+a chat history yet, including those that wait behind a running answer. To keep them:
+
+```yaml
+platforms:
+  telegram:
+    extra:
+      keep_updates_until_answered: true
+```
+
+- Each received update is written to `gateway/unanswered_updates/` in the Hermes home before Telegram
+  is told that it arrived, and deleted once its chat is idle again. The file holds the whole update (text,
+  names, contacts, locations) and is written before the gateway checks whether the sender is allowed.
+  Folder and files are readable only by the gateway's user (modes 0700 and 0600).
+- The next start handles what is left before it asks Telegram for new messages. A message that the
+  chat history shows as answered is not answered again. The model is told that any other may already
+  have been answered: a kill in the middle of an answer can repeat a part of it.
+- Slash commands and button presses run at most once: their file is deleted just before they act. One
+  that had not run yet when the gateway was killed counts as a backlog command (see above).
+- A message is given up when it is more than 6 hours old, or when five gateways in a row died after
+  they had taken it up. The chat is then told to send it again. Its file, like one that cannot be read,
+  stays in the folder for 7 days.
+- This covers a killed process, not a power loss: the newest files may then be missing.
+- Not kept: a one-time code typed for a login prompt, and a message sent while the chat has an open
+  approval or question.
+- If the file cannot be written, the gateway logs `PHASE=update_not_kept` and handles the message as usual.
+- Polling mode only. Turning the switch off leaves existing files where they are; delete the folder.
 
 ### Concurrent update handling
 

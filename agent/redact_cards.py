@@ -37,7 +37,7 @@ import logging
 import os
 import re
 import subprocess
-from typing import Any, Callable, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Iterable, Iterator, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +62,7 @@ _RUN = re.compile(r"\d+(?:(?:%s)\d+)*" % _SEP)
 _GROUP = re.compile(r"\\u201[0-5]|\d+")
 _TAIL_SEP = re.compile(f"(?:{_SEP})?")
 _MENTION = re.compile(r"@\w+")
+_ESCAPED_DASH = re.compile(r"\\u201[0-5]")
 
 TESSERACT = ("/opt/homebrew/bin/tesseract", "/usr/local/bin/tesseract", "/usr/bin/tesseract")
 OCR_TIMEOUT_S = 5.0
@@ -151,15 +152,31 @@ def unfinished_card_start(text: str) -> int:
     return len(text)
 
 
-def card_numbers(text: str) -> set[str]:
+def card_numbers(text: str, *, strict: bool = True) -> set[str]:
     """The numbers ``mask_card_numbers`` masks in *text*, as ASCII digits."""
-    return {_ascii_digits("".join(text[s:e] for s, e in groups)) for groups in _card_spans(text, strict=True)}
+    return {_ascii_digits("".join(text[s:e] for s, e in groups)) for groups in _card_spans(text, strict=strict)}
+
+
+def _hide_numbers(text: str, numbers: Iterable[str]) -> str:
+    """*text* with each of *numbers* masked to its last four wherever ``holds_only_masked`` would still see it."""
+    masked: set = set()
+    for ignored in ((), (_MENTION,), (_ESCAPED_DASH,), (_MENTION, _ESCAPED_DASH)):
+        skip = {i for rx in ignored for m in rx.finditer(text) for i in range(*m.span())}
+        at = [i for i, ch in enumerate(text) if ch.isdecimal() and i not in skip]
+        digits = _ascii_digits("".join(text[i] for i in at))
+        for number in numbers:
+            start = digits.find(number)
+            while start >= 0:
+                masked.update(at[start:start + len(number) - 4])
+                start = digits.find(number, start + 1)
+    return _render(text, masked, {}) if masked else text
 
 
 def holds_only_masked(text: str, numbers: set[str]) -> bool:
     """Whether *text* shows none of *numbers* in full, whatever non-digits stand between the digits. A mention may stand
-    there too (``@bot2``: the turn text drops the bot's). A number *text* never held is not shown."""
-    shown = [_ascii_digits(t) for t in (text, _MENTION.sub("", text))]
+    there too (``@bot2``: the turn text drops the bot's), and a dash's JSON escape. A number *text* never held is not
+    shown."""
+    shown = [_ascii_digits(t) for said in (text, _MENTION.sub("", text)) for t in (said, _ESCAPED_DASH.sub("", said))]
     return not any(number in digits for number in numbers for digits in shown)
 
 
@@ -295,6 +312,46 @@ def _values(text: str, *, card_next: bool = False) -> List[Tuple[int, int]]:
     """The CVC/expiry spans the mask finds in *text*; ``card_next``: were a card number to follow it."""
     text += _NEXT_CARD if card_next else ""
     return _labelled_values(text, [(g[0][0], g[-1][1]) for g in _card_spans(text, strict=True)])
+
+
+def _alnums(text: str) -> tuple:
+    return tuple(re.findall(r"[^\W_]+", text))
+
+
+def mask_alike(text: str, turn: str, *, numbers: Iterable[str] = (), all_values: bool = False,
+               json_quoting: bool = False) -> str:
+    """*text* masked where it repeats words of *turn*: its own card numbers, *numbers* also where the mask leaves them
+    (glued to a letter, split by a mention), and each labelled CVC/expiry the mask hides in *turn*, since the number that
+    marks it may be in *turn* only (a link's URL, a quoted message). ``all_values``: every labelled one. The same digits
+    elsewhere (an order number) stay. Same length out as in, so equal words stay equal in every copy, unless
+    ``json_quoting`` (``mask_card_numbers``)."""
+    text = _hide_numbers(mask_card_numbers(text, json_quoting=json_quoting), numbers)
+    hidden = {_alnums(turn[start:end]) for start, end in _values(turn)}
+    if not (hidden or all_values):
+        return text
+    # The turn text drops the bot's mention, so one may stand between a label and its value.
+    skip = {i for m in _MENTION.finditer(text) for i in range(*m.span())}
+    at = [i for i in range(len(text)) if i not in skip]
+    said = "".join(text[i] for i in at)
+    pieces = {piece for value in hidden for piece in value}
+    # A table names its values in a header row: judge each row that holds one of them.
+    rows = [m.start() for m in re.finditer(r"[^\W_]+", said) if m[0] in pieces or (all_values and m[0].isdecimal())]
+    found = _labelled_values(said, [(0, len(said))]) + list(_table_values(said, rows))
+    return _render(text, {at[i] for start, end in found if all_values or _alnums(said[start:end]) in hidden
+                          for i in range(start, end) if said[i].isalnum()}, {})
+
+
+_MASKED_CARD = re.compile(rf"(?<![^\W_])X(?:(?:{_SEP})?X){{10,11}}(?:{_SEP})?\d{{4}}(?![^\W_])")
+
+
+def holds_masked_card(text: str) -> bool:
+    """Whether *text* shows a card number the mask already hid."""
+    return bool(_MASKED_CARD.search(text))
+
+
+def shown_numbers(text: str) -> set[str]:
+    """Every number in *text* that may be a card's, also one the mask leaves: glued to a letter, or split by a mention."""
+    return {number for t in (text, _MENTION.sub("", text)) for number in card_numbers(t, strict=False)}
 
 
 def _cut_value_start(text: str, *, card_next: bool = False) -> int:

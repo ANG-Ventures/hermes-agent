@@ -14,6 +14,7 @@ from typing import Any, Generator, Mapping, Optional, Sequence
 from persistence import AuthorityRefusal, RetiredSessionError, SessionId
 from persistence.authority.vocabulary import OwnerRule
 from persistence.core.conventions import UNTRUSTED_INSTANT, stored_instant
+from persistence.conversation.messages import NewMessage
 from persistence.conversation.sessions import (
     END_REASON_SESSION_RESET, ArchiveChange, BotChatHead, CanonicalTitleLocked, CronRunEntry, CronRunIdentity, DeclaredScopeIdentity, DeleteManyOutcome,
     ONBOARDING_RUN_KEY, LiveListingFacts, LiveListingRow, NewSession, OnboardingAdvance, PendingAdmissionRef, PickerFacts,
@@ -58,6 +59,7 @@ from ._store.sessions import (
     unarchive_recoverable_session, update_session_cwd, update_session_meta, update_session_model,
     update_session_runtime_lock, update_session_tool_names, update_system_prompt,
 )
+from ._store.stepped_create import create_session_with_messages
 from ._store.telegram import list_unlinked_telegram_sessions_for_user
 from ._store.title_search import search_session_ids_by_title
 from ._store.titles import (
@@ -67,6 +69,7 @@ from ._store.titles import (
 )
 from ._errors import refusals
 from ._store.retirement import create_conflict
+from .messages import _message_dict
 
 __all__ = ["SQLiteSessionRepository", "session_record"]
 
@@ -364,6 +367,31 @@ def _roster_session(fields: Optional[Mapping[str, Any]]) -> Optional[RosterSessi
     )
 
 
+def _row_of(spec: NewSession) -> dict[str, Any]:
+    """The arguments of the session row insert for *spec*."""
+    config = dict(spec.model_config or {})
+    if marker := _MARKER_OF_KIND.get(spec.lineage_kind):
+        config[marker] = spec.parent_session_id
+    return dict(
+        session_id=spec.session_id, source=spec.source, model=spec.model, model_config=config or None,
+        system_prompt=spec.system_prompt, user_id=spec.user_id, session_key=spec.session_key,
+        chat_id=spec.chat_id, chat_type=spec.chat_type, thread_id=spec.thread_id,
+        parent_session_id=spec.parent_session_id, cwd=spec.cwd, profile_name=spec.profile_name,
+        git_repo_root=spec.git_repo_root, origin_json=json.dumps(dict(spec.origin)) if spec.origin else None,
+        display_name=spec.display_name, transport_profile=spec.transport_profile)
+
+
+@contextmanager
+def _retired(session_id: SessionId) -> Generator[None, None, None]:
+    """The row insert's refusal of a retired id as the contract's class."""
+    try:
+        yield
+    except AuthorityRefusal as exc:
+        if exc.reason != "not_found":
+            raise
+        raise RetiredSessionError(session_id, "not_found") from exc
+
+
 class SQLiteSessionRepository:
     """Session rows of the bound profile's ``state.db``."""
 
@@ -373,25 +401,15 @@ class SQLiteSessionRepository:
     # ── writes ──
 
     def create(self, spec: NewSession) -> SessionId:
-        config = dict(spec.model_config or {})
-        if marker := _MARKER_OF_KIND.get(spec.lineage_kind):
-            config[marker] = spec.parent_session_id
         holder = self._store.holder()
-        with refusals(holder, spec.session_id):
-            try:
-                create_session(holder,
-                    spec.session_id, spec.source, model=spec.model, model_config=config or None,
-                    system_prompt=spec.system_prompt, user_id=spec.user_id, session_key=spec.session_key,
-                    chat_id=spec.chat_id, chat_type=spec.chat_type, thread_id=spec.thread_id,
-                    parent_session_id=spec.parent_session_id, cwd=spec.cwd, profile_name=spec.profile_name,
-                    git_repo_root=spec.git_repo_root,
-                    origin_json=json.dumps(dict(spec.origin)) if spec.origin else None,
-                    display_name=spec.display_name, transport_profile=spec.transport_profile,
-                )
-            except AuthorityRefusal as exc:
-                if exc.reason != "not_found":
-                    raise
-                raise RetiredSessionError(spec.session_id, "not_found") from exc
+        with refusals(holder, spec.session_id), _retired(spec.session_id):
+            create_session(holder, **_row_of(spec))
+        return SessionId(spec.session_id)
+
+    def create_with_transcript(self, spec: NewSession, messages: Sequence[NewMessage]) -> SessionId:
+        holder = self._store.holder()
+        with refusals(holder, spec.session_id), _retired(spec.session_id):
+            create_session_with_messages(holder, [_message_dict(m) for m in messages], **_row_of(spec))
         return SessionId(spec.session_id)
 
     def end(self, session_id: SessionId, reason: str) -> None:

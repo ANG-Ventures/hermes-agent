@@ -1648,6 +1648,7 @@ platform_toolsets:
 #       drop_pending_on_cold_boot: false # Default false: messages sent while offline are delivered on the next start (backlog commands are not run). Set true to drop Telegram's queue on a cold boot; watcher reconnects and 409 retries always preserve it
 #       pending_command_max_age_seconds: 0      # Backlog commands younger than this run; 0 = never run a backlog command
 #       pending_message_max_age_seconds: 43200  # Skip backlog messages older than this (12 h); 0 = no limit
+#       keep_updates_until_answered: false  # true: write each received message to disk before Telegram may forget it and keep it until it is answered, so a killed gateway loses none
 #       tls_classic_key_exchange: false  # Opt in to X25519 for TLS handshake EOFs on PQ-incompatible paths; keeps TLS 1.3 and certificate verification
 #       disable_link_previews: false  # Set true to suppress Telegram URL previews in bot messages
 #       rich_messages: false          # Bot API 10.1 rich messages (tables/task lists/details/math); default false for copyable legacy MarkdownV2, set true to opt in

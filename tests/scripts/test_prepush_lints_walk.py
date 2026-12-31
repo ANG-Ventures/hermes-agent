@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import os
 import subprocess
 import sys
@@ -14,10 +15,11 @@ from tests.scripts.prepush_walk import _Clone, _git_env
 
 
 def test_every_blocking_check_is_walked_by_one_file():
-    dealt = [name for part in range(prepush_walk.PARTS) for name in prepush_walk.part_checks(part)]
+    walked = {path.stem: importlib.import_module(f"tests.scripts.{path.stem}").PART
+              for path in Path(__file__).parent.glob("test_prepush_lints_walk_*.py")}
+    assert walked == {f"test_prepush_lints_walk_{part}": part for part in range(prepush_walk.PARTS)}
+    dealt = [name for part in walked.values() for name in prepush_walk.part_checks(part)]
     assert sorted(dealt) == sorted(prepush_walk.BLOCKING)
-    files = {path.name for path in Path(__file__).parent.glob("test_prepush_lints_walk_*.py")}
-    assert files == {f"test_prepush_lints_walk_{part}.py" for part in range(prepush_walk.PARTS)}
 
 
 @pytest.mark.parametrize("flag", [None, "--assume-unchanged", "--skip-worktree"])
