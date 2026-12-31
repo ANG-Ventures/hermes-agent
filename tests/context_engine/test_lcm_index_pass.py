@@ -206,14 +206,18 @@ def test_the_forget_half_goes_on_when_no_index_may_be_merged(chats, monkeypatch)
 def test_the_weekly_work_can_be_switched_off(chats, monkeypatch, setting, rows_left):
     from plugins.context_engine.lcm.config import LCMConfig
     _with_summary(chats, "gone", "heron")
+    _with_summary(chats, "gone now", "quokka")
     _delete_unseen(chats, monkeypatch, "gone")
     config = chats.home / "config.yaml"
     as_it_was = config.read_text(encoding="utf-8")
     config.write_text(f"{as_it_was}lcm:\n  {setting}\n", encoding="utf-8")
     assert LCMConfig.from_env().ignored_config_yaml_lcm_keys == []
+    chats.delete("gone now")
+    assert chats.rows("gone now") == 0 and _meta(chats, index_pass.INDEX_SCRUB_DUE)
     for _ in range(3):
         housekeeping_settled_results()
-    assert chats.rows("gone") == rows_left and _in_index(chats, "heron") == {"messages_fts", "nodes_fts"}
+    assert chats.rows("gone") == rows_left
+    assert _in_index(chats, "heron") == _in_index(chats, "quokka") == {"messages_fts", "nodes_fts"}
     assert _meta(chats, index_pass._BEGAN_AT) is None
 
 
