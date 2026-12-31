@@ -3764,6 +3764,7 @@
       "tests/cron/test_cron_lane_handoff.py",
       "tests/cron/test_cron_lanes.py",
       "tests/hermes_cli/test_cron_runner_install.py",
+      "tests/cron/test_cron_runner_parent.py",
       "tests/cron/test_cron_script_runner.py",
       "tests/cron/test_script_runner_land_hold.py"
     ],
@@ -3783,6 +3784,7 @@
       "gateway/run_*.py",
       "hermes_cli/cron.py",
       "hermes_cli/cron_*.py",
+      "hermes_cli/cron_runner_parent.py",
       "hermes_cli/cron_runner_plist.py"
     ],
     "why": "A gateway restart killed running no_agent scripts and script load starved the event loop. The runner ticks the script lane and the gateway must not tick it too. Audit t_11272f83, id C01.",

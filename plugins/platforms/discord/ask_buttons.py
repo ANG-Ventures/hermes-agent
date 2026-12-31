@@ -13,6 +13,9 @@ nothing and nothing expires. A question answered in words is closed, buttons inc
 the owner's reply to its message (``close_replied``), else by the agent (``clarify(close=[...])``). The record itself
 lives in ``gateway/ask_store.py``, and so does the record of who tapped (``record_tap``), which is written before the
 answer is delivered: an agent acting on the answer at once must find it.
+
+A tap on an irreversible question answers nothing yet: it shows who tapped, and nobody else, the pick with Confirm and
+Cancel. The confirm button is an ``ask:`` button too, so it passes every check the first tap passed.
 """
 
 from __future__ import annotations
@@ -31,7 +34,8 @@ from gateway.session_identity import replace_source
 
 logger = logging.getLogger(__name__)
 
-_CUSTOM_ID = re.compile(r"ask:([0-9a-f]{32}):(\d):(\d)")
+# The last part is on Confirm (the id of the question's message) and Cancel ("no") only.
+_CUSTOM_ID = re.compile(r"ask:([0-9a-f]{32}):(\d):(\d)(?::(\d+|no))?")
 _MESSAGE_LIMIT = 2000
 _LABEL_LIMIT = 80
 _IN_FLIGHT: set[tuple[str, int]] = set()  # (ask id, question) whose answer is on its way to the session
@@ -127,7 +131,7 @@ def _save_message(path: Path, channel_id: str, message_id: str) -> None:
 def _content(record: dict) -> str:
     blocks = []
     for question in record["questions"]:
-        text = t("gateway.clarify.question", question=f"{question['prefix']}{question['question']}")
+        text = ask_store.card_text(question)
         if question["answer"] is not None:
             text += "\n" + t("gateway.clarify.answered", response=question["answer"])
         elif question.get("closed_at"):
@@ -136,22 +140,31 @@ def _content(record: dict) -> str:
     return "\n\n".join(blocks)[:_MESSAGE_LIMIT]
 
 
-def _view(record: dict):
+def _lasting_view(buttons: list[dict]):
     from plugins.platforms.discord.adapter import _truncate_discord_component_text, discord
 
-    view = discord.ui.View(timeout=None)
+    ui, styles = discord.ui, discord.ButtonStyle  # ty: ignore[missing-attribute]  # None only without discord.py
+    view = ui.View(timeout=None)
+    for button in buttons:
+        view.add_item(ui.Button(**{
+            **button, "label": _truncate_discord_component_text(button["label"], _LABEL_LIMIT),
+            "style": getattr(styles, button["style"])}))
+    # A finished view is sent but never stored by discord.py: taps go to on_interaction only.
+    view.stop()
+    return view
+
+
+def _view(record: dict):
+    buttons = []
     for q, question in enumerate(record["questions"]):
         number = question["prefix"].replace(".", ":") if len(record["questions"]) > 1 else ""
         for c, choice in enumerate(question["choices"]):
             picked = question["answer"] == choice
             style = "success" if picked else "primary" if c == 0 else "secondary"
-            view.add_item(discord.ui.Button(
-                label=_truncate_discord_component_text(f"{number}{choice}", _LABEL_LIMIT),
-                style=getattr(discord.ButtonStyle, style), row=q, disabled=not ask_store.is_open(question),
-                custom_id=f"ask:{record['id']}:{q}:{c}"))
-    # A finished view is sent but never stored by discord.py: taps go to on_interaction only.
-    view.stop()
-    return view
+            buttons.append({
+                "label": f"{number}{ask_store.option_mark(c)}. {choice}", "style": style, "row": q,
+                "disabled": not ask_store.is_open(question), "custom_id": f"ask:{record['id']}:{q}:{c}"})
+    return _lasting_view(buttons)
 
 
 async def redraw(adapter, records: list[dict]) -> None:
@@ -209,21 +222,43 @@ async def send(adapter, chat_id: str, question: dict, *, source, session_key: st
 
 # ── the tap ─────────────────────────────────────────────────────────────────────────────────────
 
-async def _tell(interaction, text: str) -> None:
+async def _tell(interaction, text: str, **extra: Any) -> None:
     try:
-        await interaction.followup.send(text, ephemeral=True)
+        await interaction.followup.send(text, ephemeral=True, **extra)
     except Exception as exc:
         logger.info("ask notice not shown: %s", exc)
 
 
+async def _ask_to_confirm(interaction, record: dict, q: int, c: int) -> None:
+    """The second step of an irreversible question, shown to who tapped only."""
+    question, mark = record["questions"][q], ask_store.option_mark(c)
+    choice = question["choices"][c]
+    button = f"ask:{record['id']}:{q}:{c}"
+    view = _lasting_view([
+        {"label": t("platform.discord.prompt.clarify_confirm", choice=f"{mark}: {choice}"), "style": "danger",
+         "custom_id": f"{button}:{interaction.message.id}"},
+        {"label": t("platform.discord.slash_confirm.cancel"), "style": "secondary", "custom_id": f"{button}:no"}])
+    text = [t("gateway.clarify.problem", number=question["prefix"], question=question["question"]),
+            t("gateway.clarify.option_line", index=mark, choice=choice)]
+    await _tell(interaction, "\n".join(text), view=view)
+
+
+async def _drop_confirm(interaction) -> None:
+    try:
+        await interaction.delete_original_response()
+    except Exception:
+        logger.info("ask confirm step not removed", exc_info=True)
+
+
 async def record_tap(asks_dir: Path, interaction, *, ref: str, ask_id: str, number: int, question: str, choice: str,
-                     choice_index: int, session_key: str) -> None:
-    """Save who tapped. A failed save does not hold the answer back; it only proves nothing afterwards."""
+                     choice_index: int, session_key: str, message_id: Any = None) -> None:
+    """Save who tapped. A failed save does not hold the answer back; it only proves nothing afterwards.
+    ``message_id``: the question's message, when the button was on another one (Confirm)."""
     tap = ask_store.Tap(
         platform="discord", ref=ref, ask_id=ask_id, question_number=number, question=question, choice=choice,
         choice_index=choice_index, tapped_by=str(interaction.user.id), tapped_at=interaction.created_at.timestamp(),
         interaction_id=str(interaction.id), channel_id=str(interaction.channel_id),
-        message_id=str(interaction.message.id), session_key=session_key)
+        message_id=str(message_id or interaction.message.id), session_key=session_key)
     try:
         await asyncio.to_thread(ask_store.save_tap, asks_dir, tap)
     except OSError:
@@ -278,11 +313,15 @@ async def handle_interaction(adapter, interaction) -> None:
     match = _CUSTOM_ID.fullmatch(str((interaction.data or {}).get("custom_id") or ""))
     if match is None:
         return
-    ask_id, q, c = match[1], int(match[2]), int(match[3])
+    ask_id, q, c, step = match[1], int(match[2]), int(match[3]), match[4]
     try:
         await interaction.response.defer()
     except Exception as exc:
         logger.warning("[%s] ask %s: tap not acknowledged: %s", adapter.name, ask_id, exc)
+    if step == "no":
+        await _drop_confirm(interaction)
+        return
+    message = interaction.channel.get_partial_message(int(step)) if step else interaction.message
     if not enabled(adapter):
         await _tell(interaction, t("platform.discord.prompt.clarify_hint_text"))
         return
@@ -296,6 +335,10 @@ async def handle_interaction(adapter, interaction) -> None:
                     else t("platform.discord.prompt.clarify_already_answered"))
         return
     question = record["questions"][q]
+    if question["irreversible"] and step is None:
+        _IN_FLIGHT.discard((ask_id, q))  # nothing is answered yet
+        await _ask_to_confirm(interaction, record, q, c)
+        return
     quoted = " ".join(question["question"].split())
     # The leading quote also keeps a pick such as "/stop" from being read as a command.
     event = adapter._build_slash_event(interaction, f"> {quoted}\n\n{question['choices'][c]}")
@@ -315,7 +358,7 @@ async def handle_interaction(adapter, interaction) -> None:
         ref = ask_store.question_ref(record, q)
         await record_tap(adapter._asks_dir, interaction, ref=ref, ask_id=ask_id, number=q + 1,
                          question=question["question"], choice=question["choices"][c], choice_index=c,
-                         session_key=record["session_key"])
+                         session_key=record["session_key"], message_id=message.id)
         try:
             await adapter.handle_message(event)
             delivered = event._gateway_accepted  # False when refused without raising, e.g. a full queue
@@ -330,11 +373,13 @@ async def handle_interaction(adapter, interaction) -> None:
         _IN_FLIGHT.discard((ask_id, q))
         await _tell(interaction, undelivered)
         return
+    if step:
+        await _drop_confirm(interaction)
     record = await asyncio.to_thread(_answer, _path(adapter, ask_id), q, c)
     if record is None:
         return
     try:
         # The bot's own edit, not the interaction's: it works after the interaction token expired.
-        await interaction.message.edit(content=_content(record), view=_view(record))
+        await message.edit(content=_content(record), view=_view(record))
     except Exception as exc:
         logger.warning("[%s] ask %s: could not show the pick: %s", adapter.name, ask_id, exc)

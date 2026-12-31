@@ -28,7 +28,8 @@ file list at the REST cap, a file with no blob sha, an unreadable mode or main c
 abbreviation the reader could not resolve to a full sha (Prism c804beeb6820: a new commit sharing the reviewed
 commit's 7-char prefix is not the reviewed commit). A ``merge_only`` head also routes when the pending send-back
 asked for that merge (``request-changes --merge-main``, t_ad65d464); an unchanged head still bounces. Either
-no-op routes when the send-back accepts an answer (``--answer-ok``, t_f410ff4a) and the worker commented after it.
+no-op routes when the send-back accepts an answer (``--answer-ok``, t_f410ff4a) and the worker commented after it,
+or when the worker answered every open Prism key at the head with a ``prism-verdict:`` card line (t_7c869e93).
 Inside pytest there is no default reader; tests pass a stub.
 """
 from __future__ import annotations
@@ -274,8 +275,8 @@ def _send_back_payload(conn: sqlite3.Connection, task_id: str) -> dict:
     return kb._json_dict(event["payload"]) if event is not None else {}
 
 
-def answered(conn: sqlite3.Connection, task_id: str, send_back: dict) -> bool:
-    """True when ``send_back`` accepts an answer and a WORKER run of this card commented after it.
+def _worker_comments(conn: sqlite3.Connection, task_id: str, send_back: dict) -> list[str]:
+    """Bodies of the comments a WORKER run of this card posted after ``send_back``.
 
     The CLI posts the send-back text itself after the event, bound to the review run, and another card's worker can
     comment here under its own run, so a comment counts only when bound to a run of this card that is not a review.
@@ -283,11 +284,25 @@ def answered(conn: sqlite3.Connection, task_id: str, send_back: dict) -> bool:
     from hermes_cli import kanban_db as kb
 
     bound = send_back.get("after_comment_id")
-    if send_back.get("answer_ok") is not True or not isinstance(bound, int):
-        return False
-    runs = {c.run_id for c in kb.list_comments_after(conn, task_id, after_id=bound)}
-    return any(r.id in runs and kb._retry_status_for_run(conn, task_id, r.id) != "review"
-               for r in kb.list_runs(conn, task_id))
+    if not isinstance(bound, int):
+        return []
+    workers = {r.id for r in kb.list_runs(conn, task_id)
+               if kb._retry_status_for_run(conn, task_id, r.id) != "review"}
+    return [c.body for c in kb.list_comments_after(conn, task_id, after_id=bound) if c.run_id in workers]
+
+
+def answered(conn: sqlite3.Connection, task_id: str, send_back: dict, refs: Iterable, heads: dict) -> bool:
+    """True when the worker's comments answer ``send_back``: any comment if it was sent with ``--answer-ok``, else
+    a ``prism-verdict:`` line for every P0/P1 open at each PR's head (t_992cdb65: a false P1 has no commit to push).
+
+    An unreadable Prism round answers nothing, so the bounce stands.
+    """
+    from gateway.kanban_prism_answers import all_answered
+
+    texts = _worker_comments(conn, task_id, send_back)
+    if not texts or send_back.get("answer_ok") is True:
+        return bool(texts)
+    return all(all_answered(r.repo, r.number, heads[f"{r.repo}#{r.number}"], task_id, texts) is True for r in refs)
 
 
 def bounces_since(conn: sqlite3.Connection, task_id: str, event_id: int) -> int:
@@ -336,7 +351,7 @@ def verdict(conn: sqlite3.Connection, task_id: str, refs: Iterable, *,
         heads[f"{ref.repo}#{ref.number}"] = str(view["head"]).lower()
     overall = "unchanged" if all(r == "unchanged" for r in reasons.values()) else "merge_only"
     asked = _send_back_payload(conn, task_id)
-    if (overall == "merge_only" and asked.get("merge_main") is True) or answered(conn, task_id, asked):
+    if (overall == "merge_only" and asked.get("merge_main") is True) or answered(conn, task_id, asked, refs, heads):
         return None
     return {"seen": seen, "reason": overall, "prs": reasons, "heads": heads}
 
