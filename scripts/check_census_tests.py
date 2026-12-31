@@ -19,8 +19,8 @@ The tests import the runtime, so they need an interpreter with the test dependen
 so: a check that did not run is not a pass. pytest is started here and not through ``scripts/run_tests.sh``, which would
 provision an environment for each snapshot the push hook makes.
 
-One line per red test, its message as ``note:`` lines, then one line per name in that message, and one more per call when
-the message counts them. ``scripts/prepush-lints.py``
+One line per red test, its message as ``note:`` lines, then one line per name in that message, and when the message counts
+a site's calls, one line with the site for each call after the first. ``scripts/prepush-lints.py``
 compares the lines that are not notes with the merge-base's: a second offender in a test main already has red is a new
 line, and fixing one of two is only a line less.
 """
@@ -87,6 +87,8 @@ _NOTE_LINES = 25  # limit-reason: a stale call-site map prints the diff of the w
 # A quoted word, or one with a separator in it: code, a path. Or how many calls the name before it has:
 # ``(('a.py', 'f'), 3)``, ``a.py f (x3, baseline x1)``, ``'count': 3``.
 _NAME_OR_COUNT = re.compile(r"(?:'count': |\(x|\), )(?P<count>\d+)\b|'[^'\s]+'|[\w./:-]*\w[_./:]\w[\w./:-]*")
+_WORD = re.compile(r"[^\s'\"()\[\]{},]+")
+_MAX_CALLS = 100  # limit-reason: the call-site map's highest count is 8; a time or a size read as a count prints no more
 # The check hands its snapshot's to every guard; a test that runs git in a directory of its own must not inherit them.
 _GIT_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")
 
@@ -115,14 +117,22 @@ def _notes(text: str) -> list[str]:
 
 
 def _mentions(lines: list[str]) -> Counter:
-    """How often *lines* give each name; a count beside a name is that many mentions more. Line numbers are not counts."""
+    """How often *lines* give each name, and each counted site once per call after its first. Line numbers are not counts.
+
+    A site is the words between the last ``: `` or count on its line and its own count: two sites can end in the same name.
+    """
     found: Counter = Counter()
     name = ""
-    for match in (match for line in lines for match in _NAME_OR_COUNT.finditer(line)):
-        if match["count"] is None:
-            name = match[0].strip("'")
-        if name:
-            found[name] += int(match["count"] or 1)
+    for line in lines:
+        start = 0
+        for match in _NAME_OR_COUNT.finditer(line):
+            if match["count"] is None:
+                name = match[0].strip("'")
+                found[name] += 1
+                continue
+            site = " ".join(_WORD.findall(line[start:match.start()].rpartition(": ")[2])) or name
+            found[site] += max(0, min(int(match["count"]), _MAX_CALLS) - 1)
+            start = match.end()
     return found
 
 

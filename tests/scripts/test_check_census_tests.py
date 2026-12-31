@@ -94,6 +94,23 @@ def test_the_push_hook_refuses_one_more_call_at_a_site_main_has_red(tmp_path, ch
     assert added(red(3, 3), red(3, 3)) == added(red(2, 3), red(3, 3)) == []
 
 
+def test_one_site_does_not_pay_for_another_that_ends_in_the_same_words(tmp_path):
+    """test_no_sync_fs_walk_on_loop.py: ``read:.read_text`` stands before the count of every such site."""
+    def red(*counts):
+        lines = [f"a.py {site} -> read:.read_text (x{n}, baseline x1)" for site, n in zip(("watch", "send"), counts)]
+        (tmp_path / "test_x.py").write_text(f"def test_a():\n    assert False, '\\n  '.join({['new read:', *lines]})\n", encoding="utf-8")
+        return {"census": census.run_group(sys.executable, ("test_x.py::test_a",), tmp_path)}
+
+    added = _hook().added
+    assert added(red(4, 5), red(5, 4)) == ["census"]
+    assert added(red(5, 4), red(5, 4)) == added(red(4, 4), red(5, 4)) == []
+
+
+def test_one_call_is_only_the_name_and_a_huge_number_is_cut():
+    assert census._names("new: [(('a.py', 'f'), 1)]") == ["a.py", "f"]
+    assert len(census._names("new: [(('a.py', 'f'), 1700000000)]")) == census._MAX_CALLS + 1
+
+
 def test_a_line_number_is_not_a_count(tmp_path):
     def red(line):
         return {"census": _report(tmp_path, [f"a.py::f::set (line {line})", f"b.py:{line}"])}
