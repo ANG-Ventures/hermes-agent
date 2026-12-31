@@ -20,7 +20,7 @@ from agent.managed_worker import (
 from approval import preapproved
 from gateway.session_worker_reservation import owner_worker_subject, reserve_admission_worker
 from persistence.core.errors import AuthorityRefusal
-from session_rules.origin import ORIGIN_SPANS, known_origin, span_list
+from session_rules.origin import ORIGIN_SPANS, fit_parts, known_origin, span_list
 from hermes_cli.own_python import own_python
 
 # The interpreter only imports psutil before it introduces itself; a child silent this long
@@ -84,12 +84,14 @@ def _automation_kind(row):
     return kind if kind in MACHINERY_DISPLAY_KINDS else INTERNAL_NOTIFICATION_DISPLAY_KIND
 
 
-def turn_writer(row, policy):
-    """``turn_v1``'s ``origin`` (one writer) or ``origin_spans`` (several) of the turn's input; ``{}``: nobody is named."""
+def turn_writer(row, policy, sent):
+    """``turn_v1``'s ``origin`` (one writer) or ``origin_spans`` (several) of the turn's input; ``{}``: nobody is named.
+    *sent*: the text the worker runs, the admitted one with its ``@`` references read in."""
     from gateway import written
     from gateway.session_a2a import forward_author
     held = written.claimed(row, forward_author(policy))
     origin, parts = written.fitted(SimpleNamespace(text=row['payload']['text'], _written=held))
+    parts = fit_parts(sent, parts or ())
     return {'origin': origin} if origin else {ORIGIN_SPANS: span_list(parts)} if parts else {}
 
 
@@ -98,7 +100,6 @@ def writer_scope(agent, frame):
     from agent.session_persistence import input_origin
     from gateway.written import from_spans
     turn = json.loads(frame['policy'].get('request_json') or '{}').get('turn_v1') or {}
-    # Spans that no longer tile the text (an expanded ``@`` reference) name nobody.
     return input_origin(agent, turn.get('origin'), list(from_spans(frame['text'], turn.get(ORIGIN_SPANS))) or None)
 
 
@@ -106,6 +107,7 @@ def _bootstrap(authority, ref, row, policy, scope, text=None):
     from gateway.session_ingress import row_turn_author
     from gateway.session_policy import route_launch_key
     from gateway.session_policy_credentials import recover_config_secrets
+    text = row['payload']['text'] if text is None else text
     terminal = json.loads(policy.terminal_json)
     if policy.config_secret_ref:
         for path, value in recover_config_secrets(authority, policy).items():
@@ -127,7 +129,7 @@ def _bootstrap(authority, ref, row, policy, scope, text=None):
         **({'preapproved': True} if preapproved.is_active(live.route) else {}),
         **({'hermes_launched': True} if row['payload'].get('hermes_launched') is True or card else {}),
         **({'turn_id': row['turn_id']} if row.get('turn_id') else {}),
-        **turn_writer(row, policy),
+        **turn_writer(row, policy, text),
         **({'surface_v1': row['payload']['surface_v1']} if row['payload'].get('surface_v1') else {}),
         **({'display_v1': row['payload']['display_v1']} if row['payload'].get('display_v1') else {})})
     from gateway.session_worker_construct import construct_inputs
@@ -143,7 +145,7 @@ def _bootstrap(authority, ref, row, policy, scope, text=None):
                        credential_ref=None, config_secret_ref=None)
     return {'version': 1, 'home': authority.profile_id, 'scope': scope,
             'policy': asdict(hydrated), 'api_key': route_launch_key(authority, policy, config),
-            'text': row['payload']['text'] if text is None else text, 'route': live.route,
+            'text': text, 'route': live.route,
             **({'attachments_v1': row['payload']['attachments_v1']} if 'attachments_v1' in row['payload'] else {}),
             'user_id': live.source.user_id, 'chat_id': live.source.chat_id,
             'turn_author': row_turn_author(policy, row),

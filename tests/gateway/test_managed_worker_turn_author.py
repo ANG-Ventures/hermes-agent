@@ -106,6 +106,13 @@ def test_a_managed_turn_stores_who_wrote_it(tmp_path, monkeypatch):
     assert 'origin' not in stored
     assert [span[0] for span in stored['display_metadata']['origin_spans']] == ['context_note', 'human', 'context_note', 'wake']
 
+    # An ``@`` reference's content is added behind the batch: it has no known writer, the parts before it keep theirs.
+    read_in = both['payload']['text'] + '\n\n--- Attached Context ---\n\nnotes'
+    stored, _ = _stored_rows(tmp_path, monkeypatch, both, read_in)
+    assert stored['content'] == read_in
+    assert [span[0] for span in stored['display_metadata']['origin_spans']] == [
+        'context_note', 'human', 'context_note', 'wake', None]
+
     from gateway.session_kanban import run_worker_turns
     request = json.loads(frame['policy']['request_json'])
     request['turn_v1']['origin'] = 'boss'
