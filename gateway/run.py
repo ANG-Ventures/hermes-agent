@@ -5937,7 +5937,7 @@ class GatewayRunner(
     ) -> Optional[dict[str, Any]]:
         """The ``spool_followup`` arguments for one follow-up; None when it cannot be stored.
         ``kept``: its sender is told nothing (``gateway.drain_notice``), so the limits apply."""
-        from gateway.drain_notice import spool_time
+        from gateway.drain_notice import followup_id, spool_time
         from gateway.fork_ext.restart_followups import admission_fields, event_fields
         from gateway.session_identity import transport_profile_of
 
@@ -6007,6 +6007,7 @@ class GatewayRunner(
             "now": spool_time(self, session_key, pending_event, kept),
             "kept": kept,
             "replaces": getattr(pending_event, "_followup_files", ()),
+            "updates": [followup_id(p) for p in getattr(pending_event, "_update_files", ())],
         }
 
     def _followup_spooled(self, session_key: Optional[str], pending_event: Any, call: Optional[dict[str, Any]], path: Any) -> bool:
@@ -6237,6 +6238,9 @@ class GatewayRunner(
             return False
         if platform_value != "telegram":
             return False
+        from gateway.update_files import answered_meanwhile, offered_again as left_on_disk
+        if left_on_disk(event):  # not Telegram's copy: a dead process left it, and the transcript showed no answer
+            return answered_meanwhile(self, event)
         # Config gate (default on). config.yaml telegram.redelivery_guard.
         try:
             from hermes_cli.config import load_config as _load_full_config

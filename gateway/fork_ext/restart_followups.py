@@ -355,11 +355,13 @@ def _prepare(
     transport_profile: Optional[str] = None,
     kept: bool = False,
     replaces: Collection[str] = (),
+    updates: Collection[str] = (),
 ) -> Optional[Tuple[Path, Dict[str, Any]]]:
     """``(file path, record)`` for one follow-up, not written yet; None when it must not be stored.
 
     ``kept`` marks a message its sender is told nothing about: refused (None) over
-    ``MAX_KEPT_PER_CHAT`` / ``MAX_KEPT``. ``replaces`` are the files this one takes over from.
+    ``MAX_KEPT_PER_CHAT`` / ``MAX_KEPT``. ``replaces`` are the files this one takes over from,
+    ``updates`` the ids of the update files (``gateway.update_files``) whose messages it holds.
 
     ``event`` is the ``event_fields`` dict of the parked MessageEvent; without
     it the record replays as a plain user text message (version 1 shape).
@@ -389,6 +391,8 @@ def _prepare(
     }
     if event is not None:
         record["event"] = event
+    if updates:
+        record["updates"] = list(updates)
     if isinstance(transport_profile, str) and transport_profile.strip():
         record["transport_profile"] = transport_profile.strip()
     if admission or "transport_profile" in record:

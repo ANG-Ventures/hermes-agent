@@ -232,6 +232,8 @@ class MessageEvent:
     # The restart follow-up files whose messages this event holds: its own, and those of messages merged into it.
     # Not annotated, so not a field: the paths mean nothing to the next process and are never stored.
     _followup_files = ()
+    # The files of the platform updates it is made of (``gateway.update_files``), in the same way.
+    _update_files = ()
     # Set when ``admit_internal_event`` hands its producer a receipt before any drain began. The
     # producer will not retry, so a restart drain runs this event instead of refusing it at the
     # drain gate or discarding it as a queued follow-up (#138123).
