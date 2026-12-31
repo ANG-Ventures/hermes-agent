@@ -62,10 +62,10 @@ class WriteBatch:
         written = li.written_at(self.conn, iid)
         return bool(at) and at < written and lq.now() - datetime.fromisoformat(written).timestamp() < li.BEHIND_WITHIN
 
-    def _date_written(self: Any, iid: Optional[str], node: Any) -> None:
+    def _date_written(self: Any, iid: Optional[str], node: Any, state: Optional[str]) -> None:
         if iid and not self.person_edits and isinstance(node, dict) and node.get("id") == iid:   # there ``person.judge`` decides
             with lo._txn(self.conn):
-                li.mark_written(self.conn, iid, node.get("updatedAt"))
+                li.mark_written(self.conn, iid, node.get("updatedAt"), self._state_name(state))
 
     def read_late(self: Any, rev: lo.Revision, remote: Optional[dict]) -> bool:
         """``remote``, a read of the card ``rev`` on a board without receipts, is from before our last write of its issue."""
@@ -97,6 +97,8 @@ class WriteBatch:
         # The claim door still requires the actual state to match local execution.
         kept = meta.get("native_kept") if meta.get("native") == issue.get("id") else None
         baseline = (kept or {}).get("status", str(prior).capitalize())
+        if prior and not self.large:   # t_e67f0ca8: the record may be from before our last status write
+            baseline = li.sent_status(self.conn, issue["id"]) or baseline
         if not isinstance(live, str) or not live.strip():
             return "unknown"
         ack = self._issue_ack(issue["id"]) if self.large else None

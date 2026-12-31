@@ -713,17 +713,22 @@ def _incomplete_record(remote: dict, sent: dict) -> bool:
         remote["record_priority"] != sent["state"]["priority"]))
 
 
-def _own_write_unseen(transport: Any, rev: Revision, remote: dict, loose: Any) -> bool:
+def _own_write_unseen(conn: sqlite3.Connection, transport: Any, rev: Revision, remote: dict, loose: Any) -> bool:
     """t_e67f0ca8: the read-back ``remote`` of the accepted send ``rev`` differs from it only by lagging it: it is from before
-    the write, or the issue shows all of it and only our record, which no person writes, does not yet. Not on a large board
-    (``record_status``): its receipt says so."""
+    the write, or the issue shows all of it and only our record, which no person writes, does not yet: for as long as
+    ``li.record_awaited`` says. Not on a large board (``record_status``): its receipt says so."""
+    from hermes_cli import kanban_linear_in as li
     if getattr(transport, "read_late", lambda *_: False)(rev, remote):
         return True
     sent = rev.payload["state"]
     if "record_status" in remote or remote["state"]["status"] not in (sent["status"], f"linear:{str(sent['status']).capitalize()}"):
         return False
     live = {k: v for k, v in remote.items() if k not in ("record_stale", "record_priority")}
-    return _matches({**live, "state": {**remote["state"], "status": sent["status"]}}, rev.payload, loose)
+    seen = getattr(remote, "record_seen", None)
+    if not seen or not _matches({**live, "state": {**remote["state"], "status": sent["status"]}}, rev.payload, loose):
+        return False
+    with _txn(conn):
+        return li.record_awaited(conn, *seen)
 
 
 def _rows(conn: sqlite3.Connection, card: str) -> dict:
@@ -807,6 +812,9 @@ def _confirm(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict] = N
                        if rev.kind == "card" else {"comment": state.get("body")})
         if rev.kind == "card":   # H1: an agent release over an origin: line is spent by the confirm that follows
             _drop_issue_ack(conn, (remote or {}).get("ack_issue"))
+            if seen := getattr(remote, "record_seen", None):
+                from hermes_cli import kanban_linear_in as li
+                li.forget(conn, seen[0], li.SENT_STATUS, li.UNRECORDED)
             conn.execute("DELETE FROM kanban_linear_out_agent_release WHERE card = ?", (rev.key,))
             spend_write_back(conn, rev.key)
         enr = cap.enrollment(conn)
@@ -1038,11 +1046,14 @@ def _after_send(conn: sqlite3.Connection, rev: Revision, before: Optional[dict],
         return CONFLICT, "person_edit"
     if remote is None or remote.get("ack_issue") or (raised and (remote == before or _incomplete_record(remote, rev.payload))):
         return PENDING, reason  # nothing (of our accepted write) visible, or a raised send that changed nothing: not landed (yet)
-    if rev.kind == "card" and not raised and _own_write_unseen(transport, rev, remote, _loose(conn, rev)):
+    if rev.kind == "card" and not raised and _own_write_unseen(conn, transport, rev, remote, _loose(conn, rev)):
         return PENDING, person.BEHIND
     if rev.kind != "card" or li.later_save(conn, transport, rev, remote) or (   # t_608c7a7b: a person did, during a send without a text
             held := person.off_new_record(conn, rev, before, remote)) is None:
         return PENDING, "readback_mismatch"  # comments append-only, links outbound only: retried next flush
+    if seen := getattr(remote, "record_seen", None):
+        with _txn(conn):
+            li.forget(conn, seen[0], li.UNRECORDED)   # a release may wait again
     _hold(conn, rev, remote, why := _hold_reason(rev, remote, held), comments)
     return CONFLICT, why.partition(" ")[0]
 

@@ -37,6 +37,7 @@ own events (``edited``, ``reprioritized``, ``commented``) on an existing card, n
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 import sqlite3
@@ -67,6 +68,8 @@ RELATIONS = "relations"   # a field of linear_in_watermarks: the revision kanban
 CONFIRMED = "confirmed"   # likewise: the revision at which outbound last read the card's own texts back
 WRITTEN = "written"       # likewise: the revision Linear gave our last accepted write of the issue (:func:`mark_written`)
 UNDATED = "undated"       # likewise, no revision: "<when first seen> <hash>" of the text :func:`waits_for_date` lets a card wait for
+SENT_STATUS = "sent_status"   # likewise, no revision: the state our last accepted status write gave the issue, until a confirm
+UNRECORDED = "unrecorded"     # likewise: "<when first seen> <digest>" of the old record :func:`record_awaited` lets a card wait on
 WAITS = "linear_text_undated"   # why it is pending then
 BEHIND_WITHIN = 300       # seconds after our write in which a read from before it is only late; later it is judged as it is
 DATED_WITHIN = 30         # seconds. Linear took up to 1.1 s; one linear-sync may flush a card twice within less (after_verb)
@@ -269,12 +272,14 @@ def mark_confirmed(conn, iid: str, at: str) -> None:
     conn.execute("DELETE FROM linear_in_watermarks WHERE issue_id = ? AND field = ?", (iid, UNDATED))
 
 
-def mark_written(conn, iid: str, at: Optional[str]) -> None:
+def mark_written(conn, iid: str, at: Optional[str], status: Optional[str] = None) -> None:
     """t_c1caab00: ``at``, the ``updatedAt`` in Linear's answer to our write: an older read is from before it. In the
-    transaction that keeps the receipt of that write."""
+    transaction that keeps the receipt of that write. ``status``: the state it gave the issue, on a board without receipts."""
     if at:
         conn.execute(next(s for s in _DDL if "linear_in_watermarks" in s))
         _mark(conn, iid, [WRITTEN], at)
+        if status:
+            _mark(conn, iid, [SENT_STATUS], status)
 
 
 def written_at(conn, iid: str) -> str:
@@ -283,6 +288,30 @@ def written_at(conn, iid: str) -> str:
         return _watermark(conn, iid, WRITTEN)
     except sqlite3.OperationalError:   # no poll and no dated write yet
         return ""
+
+
+def sent_status(conn, iid: str) -> str:
+    try:
+        return _watermark(conn, iid, SENT_STATUS)
+    except sqlite3.OperationalError:
+        return ""
+
+
+def record_awaited(conn, iid: str, record: str) -> bool:
+    """t_e67f0ca8: Linear shows an accepted write of ours and still the ``record`` from before it. True for
+    :data:`BEHIND_WITHIN` from the first time on: sending again starts no new wait, only another record does."""
+    conn.execute(next(s for s in _DDL if "linear_in_watermarks" in s))
+    since, _, seen = _watermark(conn, iid, UNRECORDED).partition(" ")
+    if seen != record:
+        since = str(lq.now())
+        _mark(conn, iid, [UNRECORDED], f"{since} {record}")
+    return lq.now() - float(since) < BEHIND_WITHIN
+
+
+def forget(conn, iid: str, *fields: str) -> None:
+    """The waits above are over: the card is confirmed, or held."""
+    with contextlib.suppress(sqlite3.OperationalError):   # no poll and no dated write yet
+        conn.executemany("DELETE FROM linear_in_watermarks WHERE issue_id = ? AND field = ?", [(iid, f) for f in fields])
 
 
 def _advance(conn, task_id: str, iid: str, fields, at: str) -> bool:

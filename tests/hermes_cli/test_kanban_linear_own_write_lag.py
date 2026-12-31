@@ -401,3 +401,89 @@ def test_a_persons_change_right_after_our_write_on_a_small_board_is_held(small, 
     step = b.sync()
     assert b.held == ([held] if late else now) and len(b.sent("IssueUpdate")) == n, step
     assert {k: b.fake.issues[b.iid][k] for k in theirs} == theirs
+
+
+def _old_status_in_record(b, status):
+    for a in b.fake.issues[b.iid]["attachments"].values():
+        a["metadata"]["card"]["status"] = status
+
+
+def _record_stays(b, m):
+    """From here on every read shows the issue as it is, with our record as it is now."""
+    node, record = b.fake._node, copy.deepcopy(b.fake.issues[b.iid]["attachments"])
+    m.setattr(b.fake, "_node", lambda issue: node({**issue, "attachments": record} if issue["id"] == b.iid else issue))
+
+
+def test_a_persons_move_back_is_not_written_over_while_our_record_is_behind(small):
+    """Prism ac351b413e2f: every read-back is from before our Done, the person moves the issue back to Scheduled, and the next
+    run reads that with the record from before our Done, which says Scheduled too."""
+    b = small
+    b.lag.behind = 4
+    _verb(b, "complete", b.card, "--summary", "synthetic")
+    assert b.lag.behind == 0 and _state(b) == ("done", "state-done", lo.PENDING, [])
+    _old_status_in_record(b, "scheduled")
+    b.fake.person_edit(b.iid, state="state-scheduled")
+    n = len(b.sent("IssueUpdate"))
+    step = b.sync()
+    assert b.fake.issues[b.iid]["state"] == "state-scheduled" and len(b.sent("IssueUpdate")) == n, step
+    assert b.held == ["status_request local=done linear=Scheduled"] and b.state != lo.CONFIRMED, step
+    b.fake.person_edit(b.iid, state="state-done")
+    step = b.sync()
+    assert step["exit"] == 0 and _state(b) == ("done", "state-done", lo.CONFIRMED, []), step
+    assert b.rows("SELECT field FROM linear_in_watermarks WHERE field IN ('sent_status', 'unrecorded')") == []
+
+
+def test_a_listed_persons_move_back_is_applied_while_our_record_is_behind(small):
+    """Theirs is judged against the status we sent, which the card still has, so it is no move the board overtook."""
+    b = small
+    cfg = kb.kanban_home() / "config.yaml"
+    cfg.write_text(cfg.read_text() + f"        person_moves: [{PERSON}]\n")
+    _set(b, "blocked")
+    assert b.sync()["exit"] == 0
+    _set(b, "ready")
+    b.lag.behind = 4
+    assert b.sync()["exit"] == 3 and _state(b) == ("ready", "state-ready", lo.PENDING, [])
+    _old_status_in_record(b, "blocked")
+    b.fake.person_edit(b.iid, state="state-blocked")
+    step = b.sync()
+    assert f"applied as linear:{PERSON}" in step["stdout"] and _state(b)[:2] == ("blocked", "state-blocked"), step
+    assert b.sync()["exit"] == 0 and _state(b) == ("blocked", "state-blocked", lo.CONFIRMED, [])
+
+
+def test_the_wait_for_our_record_ends(small):
+    """Prism f2c062a2facb: the issue shows all we sent and the record never does. Each run sends it again, and none of that
+    starts the wait anew; what ends it is a hold a person can release, and the release may wait again."""
+    b, clock = small, [lq.now()]
+    b.monkeypatch.setattr(lq, "now", lambda: clock[0])
+    with b.monkeypatch.context() as m:
+        _record_stays(b, m)
+        _verb(b, "complete", b.card, "--summary", "synthetic")
+        assert _state(b) == ("done", "state-done", lo.PENDING, [])
+        for wait in (100, 100, 99):
+            clock[0] += wait
+            n = len(b.fake.requests)
+            step = b.sync()
+            assert _state(b) == ("done", "state-done", lo.PENDING, []) and len(b.fake.requests) > n, step
+        clock[0] += 1
+        step = b.sync()
+        assert _state(b) == ("done", "state-done", lo.CONFLICT, ["readback_mismatch"]), step
+        assert b.run("linear-release", b.card, "--stands", "agent")["exit"] == 0
+        b.sync()
+        assert (b.state, b.held) == (lo.PENDING, [])
+    step = b.sync()
+    assert step["exit"] == 0 and _state(b) == ("done", "state-done", lo.CONFIRMED, []), step
+
+
+def test_a_record_that_moved_on_starts_a_wait_of_its_own(small):
+    """The record of an earlier send came late and was never confirmed: a later send does not get what is left of its wait."""
+    b, clock = small, [lq.now()]
+    b.monkeypatch.setattr(lq, "now", lambda: clock[0])
+    with b.monkeypatch.context() as m:
+        _record_stays(b, m)
+        _verb(b, "edit", b.card, "--title", AGENT)
+        assert (b.state, b.held) == (lo.PENDING, [])
+    clock[0] += 400
+    with b.monkeypatch.context() as m:
+        _record_stays(b, m)
+        step = _verb(b, "complete", b.card, "--summary", "synthetic")
+        assert _state(b) == ("done", "state-done", lo.PENDING, []), step

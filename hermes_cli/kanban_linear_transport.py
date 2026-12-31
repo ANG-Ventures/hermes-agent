@@ -492,9 +492,10 @@ class StatusMove:
 
 class _CheckpointReadback(dict):
     """Local-only proof alongside normal matching fields, not part of the wire payload."""
-    def __init__(self, payload, record, state=None, updated_at="", native=None):
+    def __init__(self, payload, record, state=None, updated_at="", native=None, seen=None):
         super().__init__(payload)
         self.checkpoint_record, self.checkpoint_state, self.updated_at, self.native = record, state, updated_at, native
+        self.record_seen = seen   # of a card: its issue's id and the digest of what our record there says of the card
 
 
 class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgrade, PartWire, RestoreArchived, DriftRead,
@@ -757,7 +758,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
                 last = max(entries, key=lambda h: h.get("createdAt") or "", default={})
                 seen = bool(last.get("id")) and "botActor" in last and last["toStateId"] == state.get("id")
                 sent = ack[2].lower() if ack and ("stateId" in ack[4].split() or state.get("name") != ack[2]) else (
-                    meta["card"]["status"])   # what ``_status_request`` judges the live state against
+                    not self.large and li.sent_status(self.conn, node["id"]).lower() or meta["card"]["status"])   # what ``_status_request`` judges the live state against
                 kept = meta.get("native_kept") if meta.get("native") == node["id"] else None
                 found[card] = StatusMove(
                     state=state.get("name"), request=self._status_request(node, meta, local["status"]), sent=sent,
@@ -1003,7 +1004,8 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
                             self._save_stored("card", oid, self._exact(inp["description"]), acknowledged[1])
                     return
         elif op in ("IssueCreate", "IssueUpdate"):
-            self._date_written(inp.get("id") if op == "IssueCreate" else variables.get("id"), reply.get("issue"))
+            self._date_written(inp.get("id") if op == "IssueCreate" else variables.get("id"), reply.get("issue"),
+                               inp.get("stateId"))
         if op in ("IssueCreate", "IssueUpdate") and "description" in inp:
             kind, oid, sent, node, field = ("card", inp.get("id") if op == "IssueCreate" else variables.get("id"),
                                             inp["description"], reply.get("issue"), "description")
@@ -1827,7 +1829,8 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
         proof = self._checkpoint_card(issue, key)
         state = ["record", key, card.get("status"), card.get("priority")] if proof and self.as_of else None
         return _CheckpointReadback(payload, proof, state, issue.get("updatedAt") or "",
-                                   issue if native or self._native_issue(key) else None)   # a person's own, as it is
+                                   issue if native or self._native_issue(key) else None,   # a person's own, as it is
+                                   (issue["id"], self._exact(json.dumps([card, meta.get("native_kept")], sort_keys=True))))
 
     def _checkpoint_card(self, issue, key):
         # A normal confirmation can compare only live text. For a checkpoint
