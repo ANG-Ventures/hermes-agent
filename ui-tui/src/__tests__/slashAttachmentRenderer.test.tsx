@@ -373,3 +373,62 @@ it('lists an empty queue from a bare /queue and does not enqueue the word list',
     )
   } finally { h.close() }
 })
+
+// Every prompt.submit reply is lost, so a sent row stays queued. The first is `/review foo`, labelled as typed.
+async function mountFailedCommandRow() {
+  const h = mount(true, (method, params) => {
+    if (method === 'slash.exec') {
+      return { type: 'skill', name: 'review', message: `BODY ${params.command}`, display: `/${params.command}` }
+    }
+
+    return method === 'prompt.submit' ? Promise.reject(new Error('lost reply')) : undefined
+  })
+
+  const calls = (wanted: string) => h.request.mock.calls.filter(([method]) => method === wanted).map(([, params]) => params)
+
+  await h.submit('/review foo')
+  await vi.waitFor(() => expect(h.composer.refs.queueRef.current[0]).toMatchObject({ display: '/review foo', failed: true }))
+  patchUiState({ busy: false })
+  h.composer.actions.setQueueEdit(0)
+  await flush()
+
+  const rows = () => h.composer.refs.queueRef.current.map(item => item.display)
+
+  return { calls, h, rows }
+}
+
+it('extending a queued slash command replaces its row and does not run the command again', async () => {
+  const { calls, h, rows } = await mountFailedCommandRow()
+
+  try {
+    expect(h.composer.actions.queueDraft(0)).toBe('/review foo')
+    await h.submit('/review foo and be brief')
+    await vi.waitFor(() => expect(calls('prompt.submit')).toHaveLength(2))
+    expect(calls('slash.exec').map(params => params.command)).toEqual(['review foo'])
+    expect(calls('prompt.submit')[1].text).toBe('BODY review foo and be brief')
+    expect(rows()).toEqual(['/review foo and be brief'])
+  } finally { h.close() }
+})
+
+it('changing the argument of a queued slash command runs the new command in place of the row', async () => {
+  const { calls, h, rows } = await mountFailedCommandRow()
+
+  try {
+    const attachments = [{ mime: 'image/png', path: '/w/shot.png' }]
+    h.composer.refs.queueRef.current[0]!.attachments = attachments
+    await h.submit('/review bar')
+    await vi.waitFor(() => expect(calls('prompt.submit')).toHaveLength(2))
+    expect(calls('prompt.submit')[1]).toMatchObject({ attachments, text: 'BODY review bar' })
+    expect(rows()).toEqual(['/review bar'])
+  } finally { h.close() }
+})
+
+it('another command typed over a queued slash command runs and leaves the row queued', async () => {
+  const { calls, h, rows } = await mountFailedCommandRow()
+
+  try {
+    await h.submit('/status')
+    await vi.waitFor(() => expect(calls('slash.exec').map(params => params.command)).toEqual(['review foo', 'status']))
+    expect(rows()).toEqual(['/review foo'])
+  } finally { h.close() }
+})

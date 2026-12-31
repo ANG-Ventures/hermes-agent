@@ -46,6 +46,24 @@ export const queueItemFromSlash = (displayCommand: string, expandedCommand: stri
   return queueItem(slashArgument(expandedCommand), display)
 }
 
+/**
+ * How Enter treats a slash command typed while queued row `label` is being edited. The row holds
+ * the command's expansion, so `edit` (the label is still there, or the row was never expanded)
+ * edits the row like any other; `rerun` (same command, new argument) needs a new expansion, sent
+ * in place of the row. Undefined: another command, which runs and leaves the row queued.
+ */
+export const queuedCommandEdit = (typed: string, label: string, row?: QueueItem): 'edit' | 'rerun' | undefined => {
+  if (!looksLikeSlashCommand(label) || parseSlashCommand(typed).name !== parseSlashCommand(label).name) {
+    return undefined
+  }
+
+  if (typed.includes(label) || !row || row.text === row.display) {
+    return 'edit'
+  }
+
+  return row.inFlight ? undefined : 'rerun'
+}
+
 export const prepareSubmission = (display: string, tokens: ComposerToken[]) => ({
   display,
   text: expandTokens(tokens)(display),
@@ -386,7 +404,28 @@ export function useSubmission(opts: UseSubmissionOptions) {
         }
       }
 
-      if (looksLikeSlashCommand(full)) {
+      const live = getUiState()
+
+      // No session yet (boot, or the socket is down): the input joins the local queue and the
+      // sid/connected drain effect sends it once the session is bound. On an attached gateway
+      // the first session.create lands seconds after the composer accepts input, so an Enter
+      // in that window must not be refused.
+      const unbound = !live.sid || live.gatewayConnected === false
+      const editIdx = composerRefs.queueEditRef.current
+      const isSlash = looksLikeSlashCommand(full)
+      const editedRow = editIdx === null ? undefined : composerRefs.queueRef.current[editIdx]
+
+      const commandEdit =
+        isSlash && !unbound && editIdx !== null
+          ? queuedCommandEdit(full, composerActions.queueDraft(editIdx), editedRow)
+          : undefined
+
+      if (isSlash && commandEdit !== 'edit') {
+        // The row goes first: a removal that fails keeps the draft and runs nothing.
+        if (commandEdit === 'rerun' && !journaled(() => composerActions.removeQueue(editIdx!))) {
+          return
+        }
+
         const slash = prepareSlashSubmission(full, submissionTokens)
 
         appendMessage({ kind: 'slash', role: 'system', text: slash.display })
@@ -426,7 +465,12 @@ export function useSubmission(opts: UseSubmissionOptions) {
           composerActions.clearIn()
           // Image tokens are labels in the command; the descriptors and their
           // expander ride along so a skill/alias send still carries the image.
-          slashRef.current(slash.command, { attachments: submission.attachments, expand: expandTokens(submissionTokens) })
+          const kept = (commandEdit === 'rerun' && editedRow?.attachments) || []
+
+          slashRef.current(slash.command, {
+            attachments: kept.length ? [...kept, ...submission.attachments] : submission.attachments,
+            expand: expandTokens(submissionTokens)
+          })
         }
 
         return
@@ -441,22 +485,12 @@ export function useSubmission(opts: UseSubmissionOptions) {
       // The user row shows each chip and expands it from these payloads.
       stagePastes(full, submission.text, submissionTokens)
 
-      const live = getUiState()
-
-      // No session yet (boot, or the socket is down): the input joins the local queue and the
-      // sid/connected drain effect sends it once the session is bound. On an attached gateway
-      // the first session.create lands seconds after the composer accepts input, so an Enter
-      // in that window must not be refused.
-      const unbound = !live.sid || live.gatewayConnected === false
-
       if (unbound) {
         composerActions.pushHistory(toHistory)
         journaled(() => composerActions.enqueue(submission.text, submission.display, destination, submission.attachments))
 
         return
       }
-
-      const editIdx = composerRefs.queueEditRef.current
 
       if (editIdx !== null) {
         const picked = journaled(() => composerActions.takeQueue(editIdx, full))?.value
