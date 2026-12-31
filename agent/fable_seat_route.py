@@ -31,7 +31,8 @@ def lane_off_reserved_seat(provider: Optional[str], model: str) -> Optional[tupl
     names for it. Raises :class:`ReviewSeatReserved` when there is none, or its seat is reserved too."""
     from hermes_cli.kanban_provider_health import seat_fable_reserved
 
-    if not seat_fable_reserved(provider, model):
+    # Every seat lane is a ``claude-`` name; asking about another one warns in a home without a lane table.
+    if not str(provider or "").lower().startswith("claude-") or not seat_fable_reserved(provider, model):
         return None
     alias = _alias_row(model)
     if alias is None or seat_fable_reserved(alias.provider, alias.model):
