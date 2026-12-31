@@ -26,6 +26,23 @@ logger = logging.getLogger(__name__)
 TOKEN_NAME = "FABRIC_COORDINATOR_TOKEN"
 
 
+def coordinator_token(config: Any) -> str:
+    """The bearer token this gateway sends the coordinator: the profile's ``FABRIC_COORDINATOR_TOKEN``, else what
+    ``fabric.coordinator.token_file`` holds. A gateway on the coordinator's own computer names the file the
+    coordinator minted, so the token has one copy and is in no profile's ``.env``. A file that cannot be read
+    sends none: the coordinator then refuses, and the chat is told so at once."""
+    from agent.secret_scope import get_secret_str
+    token = get_secret_str(TOKEN_NAME)
+    named = ((config.get("fabric") or {}).get("coordinator") or {}).get("token_file")
+    if token or not named:
+        return token
+    try:
+        return Path(str(named)).expanduser().read_text(encoding="utf-8-sig").strip()
+    except (OSError, ValueError) as error:
+        logger.error("fabric: the coordinator's token file %s cannot be read: %s", named, error)
+        return ""
+
+
 def session_hosts(runner: Any) -> Any:
     """The runner's ``fabric.session.stub.SessionHosts``, made at the first placed turn."""
     hosts = getattr(runner, "_fabric_session_hosts", None)
@@ -483,7 +500,6 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
         # Whether a pool computer may be in a turn of this chat cannot be read: never "it was never placed".
         logger.error("fabric: %s cannot be looked at: %s", home / host_pin.PLACED_FILE, error)
         return _refused(runner, PLACED_UNKNOWN)
-    from agent.secret_scope import get_secret_str
     from fabric.session.stub import HostUnavailable, NotesUnreadable
     from gateway.config import platform_value
     from gateway.run_config_loaders import ephemeral_prompt_for_turn
@@ -557,7 +573,7 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
             session_id=session_id, message="\n\n".join(entry["message"] for entry in held) if held else message,
             context_prompt=ephemeral_prompt_for_turn(runner, source, context_prompt, channel_prompt) if pinned else "",
             platform=platform_value(getattr(source.platform, "value", source.platform)), chat=chat,
-            token=get_secret_str(TOKEN_NAME), cancelled=lambda: not still_current(), has_history=has_history,
+            token=await asyncio.to_thread(coordinator_token, config), cancelled=lambda: not still_current(), has_history=has_history,
             pin=pinned or "", grew=grew,    # the pin the checks above saw: one set since waits for the next turn
             show=_shows(runner, source, still_current), on_sent=sent)
         if result is None:      # it runs here: what the chat is owed goes out before its reply

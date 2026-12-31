@@ -366,6 +366,28 @@ def test_a_coordinator_that_refuses_the_gateways_token_is_said_at_once(tmp_path,
     chat(tmp_path, monkeypatch, steps)
 
 
+def test_the_coordinator_is_sent_the_token_of_the_file_the_profile_names(tmp_path, monkeypatch):
+    """Card t_5c01f9c7: the token had to be a line of the profile's `.env`, a file no reviewed writer changes on
+    the coordinator's computer. A profile names the coordinator's own minted file instead; its own secret, when
+    set, still wins, and a file that is not there sends no token."""
+    from fabric.session import stub
+    sent = []
+
+    async def steps(rig, _store, _key, _session_id, turn):
+        minted = tmp_path / "session-lease"
+        minted.write_text("of-the-minted-file\n")
+        rig.config["fabric"]["coordinator"]["token_file"] = str(minted)
+        monkeypatch.setattr(stub, "http_post", lambda _url, token: sent.append(token) or rig.coord.post)
+        assert (await answered(rig, turn("hello", [])))["final_response"] == "host-b answers"
+        assert sent == ["of-the-minted-file"]
+        monkeypatch.setenv(fabric_turn.TOKEN_NAME, "of-the-profile")
+        assert fabric_turn.coordinator_token(rig.config) == "of-the-profile"
+        monkeypatch.delenv(fabric_turn.TOKEN_NAME)
+        minted.unlink()
+        assert fabric_turn.coordinator_token(rig.config) == ""
+    chat(tmp_path, monkeypatch, steps)
+
+
 def test_a_waiting_line_is_written_whole_or_not_at_all(tmp_path, monkeypatch):
     """Prism 5e190caf409b: a write that takes half the line and an fsync that succeeds left half an entry, which
     no reader takes for one: the message was not recovered and nobody was told."""
