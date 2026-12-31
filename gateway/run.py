@@ -6230,13 +6230,7 @@ class GatewayRunner(
         except Exception:
             return False
         # Platform gate: only Telegram populates platform_update_id.
-        source = getattr(event, "source", None)
-        platform = getattr(source, "platform", None)
-        try:
-            platform_value = platform.value
-        except Exception:
-            return False
-        if platform_value != "telegram":
+        if getattr(getattr(getattr(event, "source", None), "platform", None), "value", None) != "telegram":
             return False
         from gateway.update_files import answered_meanwhile, offered_again as left_on_disk
         if left_on_disk(event):  # not Telegram's copy: a dead process left it, and the transcript showed no answer

@@ -16,7 +16,7 @@ from gateway.update_files import OpenUpdate, UpdateFiles
 from plugins.platforms.telegram.telegram_batching import resolve_routing
 
 if TYPE_CHECKING:
-    from telegram import Update
+    from telegram import Update  # ty: ignore[missing-module-member]  # python-telegram-bot is an extra
 
 logger = logging.getLogger("plugins.platforms.telegram.adapter")
 
@@ -37,7 +37,7 @@ class TelegramUpdateFilesMixin:
 
     async def _open_update_files(self: Any) -> None:
         """Right before the first poll: dispatch what a dead process left ahead of anything newer."""
-        from telegram import Update
+        from telegram import Update  # ty: ignore[missing-module-member]
         from plugins.platforms.telegram.update_admission import _load_receipts
         runner = getattr(self, "gateway_runner", None)
         if runner is None or not self._coerce_bool_extra("keep_updates_until_answered", False):

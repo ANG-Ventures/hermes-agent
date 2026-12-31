@@ -1,7 +1,8 @@
 """What a draining gateway answers to a message it does not run, and the care of what it stores instead
 (``gateway.fork_ext.restart_followups``): a stored message's file is deleted when the message is answered.
 
-All of it applies only where ``gateway_restart_notification`` is false (``restart_notices_off``)."""
+All of that applies only where ``gateway_restart_notification`` is false (``restart_notices_off``). What it says
+about ``_update_files`` is for ``gateway.update_files``, a switch of its own."""
 
 from __future__ import annotations
 
