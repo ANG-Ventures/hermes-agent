@@ -733,15 +733,15 @@ class GatewayBusySessionMixin:
         input folded into that turn. Built from the source alone it would run as the turn opener.
         It is the person's literal text (``allow_gateway_control=False``): a steer of ``/help`` or
         ``1`` is never run as a command or taken as a prompt reply when the drain replays it.
-        *meta* (``leftover_steer_display_metadata``): a steer whose chat was shared, or could not be counted, keeps
-        that and its writers in the turn it becomes, also when the turn it was meant for was a private one.
-        """
+        *meta* (``leftover_steer_display_metadata``): the steer keeps its inbound record and message id. One whose chat
+        was shared, or could not be counted, keeps that and its writers, also when it was meant for a private turn."""
         own = inbound_record.leftover_source(meta, source)
         writers = {} if own is source else inbound_record.leftover_writers(meta, own)
         prompt, pinned_source = self._pinned_channel_inputs(session_key, None, own, internal=True)
         running = self._session_state(session_key).turn.running_event()
         actor = running if getattr(running, "user_id", None) is not None else getattr(running, "source", None)
         return MessageEvent(text=text, source=pinned_source, channel_prompt=prompt, allow_gateway_control=False,
+                            metadata=dict(meta or {}), message_id=inbound_record.leftover_message_id(meta),
                             user_id=getattr(actor, "user_id", None), user_name=getattr(actor, "user_name", None), **writers)
 
     def _requeue_event_at_front(self, session_key: str, event: MessageEvent, adapter: Any) -> None:
