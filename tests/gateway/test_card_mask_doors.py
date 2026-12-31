@@ -146,6 +146,32 @@ def test_a_flushed_message_is_masked_as_its_own_profile_says(tmp_path, monkeypat
     assert rows == [f"Card: {shown}"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("masks", [(), ("default",), ("work",)])
+async def test_what_he_says_on_a_call_is_masked_as_its_readers_profiles_say(tmp_path, monkeypatch, masks):
+    """#2721: the wakes of all the asks a call read out share one file of his words. He reads a number out in two lines."""
+    from gateway import owner_reach
+    root = tmp_path / ".hermes"
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    for name, home in (("default", root), ("work", root / "profiles" / "work")):
+        home.mkdir(parents=True, exist_ok=True)
+        (home / "config.yaml").write_text(f"security:\n  mask_card_numbers_user_messages: {str(name in masks).lower()}\n")
+    reach = owner_reach.OwnerReach(root, root, {}, inbox=True)
+    reach.dir.mkdir(parents=True)
+    monkeypatch.setattr(reach, "_wake_agent", AsyncMock())
+    asks = [owner_reach._Question(f"inbox-{i}", "Which?", "", "", 0.0, 0.0, ask_id=i, ask={
+        "id": i, "class": "decision", "problem": "Which?", "profile": profile, "options": [{"key": "A", "text": "this"}]})
+        for i, profile in (("A1", "default"), ("A2", "work"))]
+    said = f"HE SAID: {CARD}, CVC: 817\nHE SAID: again {VISA[:8]}\nHE SAID: {VISA[8:]}"
+    await reach._wake_askers(asks, "DL1f", f"dialled\n{said}\nRESULT: ANSWERED Echo call DL1f")
+    kept = [(reach.dir / "calls" / "DL1f.txt").read_text(), *(call.args[2] for call in reach._wake_agent.await_args_list)]
+    assert len(kept) == 3
+    for text in kept:
+        assert [secret in text for secret in (VISA, "817", VISA[:8])] == [not masks] * 3
+        assert (said in text) is not bool(masks) and text.count("HE SAID: ") == 3
+
+
 # -- a file shared in a hosted room -----------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("masking", [True, False])

@@ -230,11 +230,15 @@ def _owner_of(session_key: str, value: Any) -> Any:
     """``_owned_by`` the profile a pending *value* is for: one shutdown flushes the messages of every served profile."""
     from gateway.session_identity import identity_of
     from session_keys import profile_from_session_key
-    from hermes_cli.profiles import get_profile_dir, profile_exists
     source = getattr(value, "source", None)
     if (identity := identity_of(source)) is not None:
         return _owned_by(identity.runtime_home)
-    name = getattr(source, "profile", None) or profile_from_session_key(session_key)
+    return owner_named(getattr(source, "profile", None) or profile_from_session_key(session_key))
+
+
+def owner_named(name: Any) -> Any:
+    """``_owned_by`` the profile *name*; None = the one in scope, also for a name no profile has."""
+    from hermes_cli.profiles import get_profile_dir, profile_exists
     return _owned_by(get_profile_dir(name)) if isinstance(name, str) and name != "default" and profile_exists(name) else None
 
 
