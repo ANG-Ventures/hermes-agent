@@ -223,7 +223,8 @@ def same_path(a: Optional[str], b: Optional[str]) -> bool:
 
 def _stays(conn: sqlite3.Connection, task_id: str, path: str) -> list[tuple[str, Optional[tuple[int, int]]]]:
     """The card, then each card that ``path`` was given to, with the event ids between which it held ``path``. None:
-    the events do not say that it ever held it."""
+    the events do not say that it ever held it. A transfer names the path, so it counts also when the card's own path
+    leads to it no more (a card opened again without its fresh directory has none)."""
     until, taker, held = 2**62, None, _where(conn, task_id)[0]
     for leave in (*_leaves(conn, task_id), None):
         if same_path(held, path):
@@ -231,6 +232,13 @@ def _stays(conn: sqlite3.Connection, task_id: str, path: str) -> list[tuple[str,
             return [(task_id, stay), *(_stays(conn, taker, path) if taker else ())]
         if leave:
             until, taker, held = leave.event_id, leave.taker, leave.path
+    for event_id, gave, to, since in conn.execute(
+            "SELECT id, json_extract(payload, '$.path'), json_extract(payload, '$.to'), COALESCE((SELECT MAX(b.id) "
+            "FROM task_events b WHERE b.task_id = e.task_id AND b.id < e.id AND b.kind IN "
+            "('origin_dropped','workspace_transferred')), 0) FROM task_events e WHERE task_id = ? "
+            "AND kind = 'workspace_transferred' ORDER BY id DESC", (task_id,)).fetchall():
+        if to and same_path(gave, path):
+            return [(task_id, (since, event_id)), *_stays(conn, to, path)]
     return [(task_id, None)]
 
 
@@ -248,6 +256,12 @@ def last_run_at(conn: sqlite3.Connection, task_id: str, path: str) -> tuple[bool
         if last and last[0]:
             return True, last[0]
     return stays[0][1] is not None, None
+
+
+def _last_run_on(conn: sqlite3.Connection, task_id: str, host: str, path: str) -> Optional[int]:
+    """The card's last run on ``host`` up to the last one at ``path``, also when it has left ``path`` since."""
+    return conn.execute("SELECT MAX(id) FROM task_runs WHERE task_id = ? AND LOWER(host) = ? AND id <= ?",
+                        (task_id, host.lower(), last_run_at(conn, task_id, path)[1] or 0)).fetchone()[0]
 
 
 @dataclass(frozen=True)
@@ -320,27 +334,32 @@ def _no_row(conn: sqlite3.Connection, carries: Iterator[Carry]) -> list[Carry]:
 
 
 def _told(conn: sqlite3.Connection, c: Carry) -> bool:
-    """A row that says the directory is gone, or was given away, tells of what was there before that. It does not tell
-    of a later carry, or of files that a later run made there (both in ``off``), of the card or of one that it gave the
-    directory to. Later than a removal is by event id; by the clock only where the events that would say so were
-    pruned."""
+    """A row that says the directory is gone, or was given away, tells of what was there before that. So does the event
+    of a removal by the card, or by one that it gave the directory to (:func:`removed` writes no row where the board
+    does not settle the carry). Neither tells of a later carry, or of files that a later run of those cards made there.
+    Later than a removal is by event id; by the clock only where the events that would say so were pruned."""
     place = (c.host, _key(c.path))
     there = _select(conn, "WHERE host = ? AND path = ?", place)
     here = any(w.state not in ("moved", "gone") for w in there)
-    removal = conn.execute(
-        "SELECT MAX(id) FROM task_events WHERE task_id IN (SELECT owner_task_id FROM workspaces WHERE host = ? AND "
-        "path = ? AND state = 'gone') AND kind = ? AND json_extract(payload, '$.host') = ? "
-        "AND json_extract(payload, '$.path') = ?", (*place, REMOVED_EVENT, *place)).fetchone()[0] if there else None
+    stays = _stays(conn, c.task_id, c.path)
+    cards = {card for card, _ in stays} | {w.owner_task_id for w in there if w.state == "gone"}
+    removal, removed_at = conn.execute(
+        f"SELECT id, created_at FROM task_events WHERE task_id IN ({', '.join('?' * len(cards))}) AND kind = ? "
+        "AND json_extract(payload, '$.host') = ? AND json_extract(payload, '$.path') = ? ORDER BY id DESC LIMIT 1",
+        (*cards, REMOVED_EVENT, *place)).fetchone() or (None, None)
     row = _select(conn, f"WHERE owner_task_id = ? AND host = ? AND path = ? AND {_CARRIED} AND ({_HERE} OR "
                         "COALESCE(CASE state WHEN 'gone' THEN ? > ? END, updated_at >= ?)) ORDER BY rowid DESC LIMIT 1",
                   (c.task_id, *place, removal, c.event_id, c.at))
-    if not row or here or all(w.state == "moved" for w in there):
-        return bool(row)
-    for card, stay in _stays(conn, c.task_id, c.path):   # not known when: any run on that host can have been there
+    if row and (here or all(w.state == "moved" for w in there)):
+        return True
+    if not row and (removal or 0) <= c.event_id:
+        return False
+    since = max(w.updated_at for w in there) if row else removed_at
+    for card, stay in stays:   # not known when: any run on that host can have been there
         if conn.execute("SELECT 1 FROM (SELECT started_at, (SELECT MIN(e.id) FROM task_events e WHERE e.run_id = r.id "
                         "AND e.task_id = r.task_id) AS first FROM task_runs r WHERE task_id = ? AND LOWER(host) = ?) "
                         "WHERE COALESCE(first > ? AND first < ?, 1) AND COALESCE(first > ?, started_at > ?) LIMIT 1",
-                        (card, c.host, *(stay or (0, 2**62)), removal, max(w.updated_at for w in there))).fetchone():
+                        (card, c.host, *(stay or (0, 2**62)), removal, since)).fetchone():
             return False
     return True
 
@@ -422,10 +441,7 @@ def replay(conn: sqlite3.Connection, task_id: str) -> Replay:
     pool_run = conn.execute("SELECT MAX(id) FROM task_runs WHERE task_id = ? AND host = ?",   # one spelling: a run
                             (task_id, at)).fetchone()[0] if pool else None                    # sets both columns
     left = next(_leaves(conn, task_id), None)
-    left_run = None
-    if left and left.host:
-        left_run = conn.execute("SELECT MAX(id) FROM task_runs WHERE task_id = ? AND host = ? AND id <= ?",
-                                (task_id, left.host, last_run_at(conn, task_id, left.path)[1] or 0)).fetchone()[0]
+    left_run = _last_run_on(conn, task_id, left.host, left.path) if left and left.host else None
     why = ""
     if not path:
         why = "no workspace path"
@@ -515,12 +531,12 @@ def _put(conn: sqlite3.Connection, seen: Replay, host: str, path: str, run_id: O
         place(conn, task_id=seen.task_id, host=host, path=path, kind=seen.kind, run_id=run_id)
 
 
-def _seed(conn: sqlite3.Connection, seen: Replay, only: Optional[tuple[str, ...]] = None) -> bool:
-    """Add what the rows of the card's directory lack (``only``: of these). No row is deleted, and no row of another
-    card is written but of one that gave this card the directory. False: the card cannot be placed."""
+def _seed(conn: sqlite3.Connection, seen: Replay) -> bool:
+    """Add what the rows of the card's directory lack. No row is deleted, and no row of another card is written but of
+    one that gave this card the directory. False: the card cannot be placed."""
     if seen.unplaced or not seen.path:
         return False
-    lacks = [name for name in _lacks(conn, seen) if only is None or name in only]
+    lacks = _lacks(conn, seen)
     taken = seen.carried and _theirs(conn, seen.task_id, seen.carried, seen.path)
     if taken and "carried" in lacks:
         return False
@@ -569,6 +585,22 @@ def _arrive(conn: sqlite3.Connection, source_id: str, owner: str, host: str, run
         run_id = run_id or there.holder_run_id
     _insert(conn, owner_task_id=owner, host=host.lower(), path=source.path, kind=source.kind, state="live",
             holder_run_id=run_id or source.holder_run_id, source_id=source_id)
+
+
+def _ended(conn: sqlite3.Connection, seen: Replay, host: str, path: str, run_id: Optional[int]) -> None:
+    """The card's carry to ``host`` that only its event told of, and its end: finished rows of its own. On another host
+    only the card's own Studio row is written, which the carry came from."""
+    source = _at(conn, STUDIO, path)
+    if source and source.owner_task_id == seen.task_id:
+        set_state(conn, source.id, "moved", holder_run_id=max(source.holder_run_id or 0, seen.studio_run or 0) or None)
+        source_id = source.id
+    else:
+        source_id = _past(conn, seen, STUDIO, path, seen.studio_run)
+    there = _at(conn, host, path)
+    if there and not _theirs(conn, seen.task_id, host, path):   # the carry was merged over it
+        set_state(conn, there.id, "moved")
+    _insert(conn, owner_task_id=seen.task_id, host=host, path=_key(path), kind=seen.kind, state="gone",
+            holder_run_id=run_id, source_id=source_id)
 
 
 # --- the writers' moments -------------------------------------------------------------------------
@@ -656,25 +688,34 @@ def transferred(conn: sqlite3.Connection, parent_id: str, child_id: str, fresh: 
 
 def removed(conn: Optional[sqlite3.Connection], task_id: Optional[str], host: str, path: str) -> bool:
     """The directory at ``host:path`` was removed. That ends the custody of a carry, also of one that only an event of
-    the card told of until now: a later backfill must not bring it back. It says nothing of another host, or of the
-    row of a card that did not give this one the directory. No reader asks it of another row. True always: the files
-    are gone, also when the row cannot be written. It then stays, and holds the path."""
+    the card, or of one that gave it the directory, told of until now: a later backfill must not bring it back. Where
+    the board does not settle such a carry the event alone says so (:func:`_told`). It says nothing of another host, or
+    of the row of a card that did not give this one the directory. No reader asks it of a row that no carry led to.
+    True always: the files are gone, also when the row cannot be written. It then stays, and holds the path."""
     if conn is None:
         return True
     from hermes_cli import kanban_db
+
+    host = host.lower()
 
     def rows() -> None:
         with _txn(conn):
             seen = replay(conn, task_id) if task_id else None
             here = seen if seen and same_path(seen.path, path) else None
-            if here and here.carried == host.lower() and "carried" in _lacks(conn, here) and not any(
-                    c.host == here.carried and same_path(c.path, path) for c, _ in _undecided(conn, here)):
-                _seed(conn, here, ("owner", "studio", "carried"))
+            told_by_event = {c.task_id for card in (task_id, *_givers(conn, task_id, path))
+                             for c in _own_no_row(conn, card) if c.host == host and same_path(c.path, path)
+                             } if task_id else set()
             there = None if task_id and _theirs(conn, task_id, host, path) else _at(conn, host, path)
-            if there and _select(conn, f"WHERE id IN ({_CARRIED_LINE}) AND host = ? LIMIT 1", (_key(path), "", there.host)):
-                ran = here.pool_run if here and here.pool == there.host else None   # also one in ``off``: it is over
+            ran = max((here.pool_run if here and here.pool == host else None) or 0,   # also one in ``off``: it is over
+                      (_last_run_on(conn, task_id, host, path) if task_id else None) or 0) or None
+            by = task_id if told_by_event else None
+            if here and task_id in told_by_event and here.carried == host and not here.unplaced:
+                _ended(conn, here, host, path, ran)
+            elif there and _select(conn, f"WHERE id IN ({_CARRIED_LINE}) AND host = ? LIMIT 1", (_key(path), "", host)):
                 set_state(conn, there.id, "gone", holder_run_id=max(ran or 0, there.holder_run_id or 0) or None)
-                kanban_db._append_event(conn, there.owner_task_id, REMOVED_EVENT, {"host": there.host, "path": there.path})
+                by = there.owner_task_id
+            if by:
+                kanban_db._append_event(conn, by, REMOVED_EVENT, {"host": host, "path": _key(path)})
     try:
         rec.write(conn, NAME, rows)
     except (sqlite3.Error, rec.RecordsUnreadable) as exc:
