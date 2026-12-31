@@ -253,12 +253,6 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
     takeQ
   } = useQueue(gw)
 
-  const editedRowChips = useCallback((): ComposerToken[] => {
-    const row = queueEditRef.current === null ? undefined : queueRef.current[queueEditRef.current]
-
-    return (row && typedChips(row)) ?? []
-  }, [queueEditRef, queueRef])
-
   const { historyRef, historyIdx, setHistoryIdx, historyDraftRef, pushHistory } = useInputHistory()
   const { completions, compIdx, setCompIdx, compReplace } = useCompletion(input, isBlocked, gw)
 
@@ -347,12 +341,12 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
         return
       }
 
-      const rowChips = editedRowChips()
+      const queued = queueRef.current.flatMap(row => typedChips(row) ?? [])
 
       for (const token of gone) {
         // `image.detach` drops the path from the standalone queue of images AND clips. A queued row's
-        // own stay attached: the row still holds them until the edit is submitted.
-        if (!rowChips.includes(token) && (token.kind === 'image' || token.kind === 'media') && !gw.isCanonical) {
+        // own stay attached: the row still holds them, whatever becomes of the copy in the composer.
+        if (!queued.some(chip => chip.path === token.path) && (token.kind === 'image' || token.kind === 'media') && !gw.isCanonical) {
           void gw.request('image.detach', { path: token.path, session_id: getUiState().sid }).catch(() => {})
         }
       }
@@ -360,25 +354,24 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
       gone.forEach(token => unlanded.current.delete(token))
       setComposerTokens(prev => prev.filter(token => !gone.includes(token)))
     },
-    [editedRowChips, gw, setComposerTokens]
+    [gw, queueRef, setComposerTokens]
   )
 
   // A queued row's text is loaded with its chips, so an edit submits what the row holds, never a bare label.
+  // Deselecting leaves both: the text may stay in the composer, and its chips go when the text does.
   const setQueueEdit = useCallback(
     (index: null | number) => {
-      const left = editedRowChips()
-
       if (index === null) {
-        setComposerTokens(prev => prev.filter(token => !left.includes(token)))
-      } else {
-        // The row's text replaces the line being edited, and the chips in it.
-        syncTokens('')
+        return selectRow(null)
       }
 
+      // The row's text replaces the line being edited, and the chips in it.
+      syncTokens('')
       selectRow(index)
-      setComposerTokens(prev => [...prev, ...editedRowChips()])
+      const row = queueRef.current[index]
+      setComposerTokens(prev => [...prev, ...((row && typedChips(row)) ?? [])])
     },
-    [editedRowChips, selectRow, setComposerTokens, syncTokens]
+    [queueRef, selectRow, setComposerTokens, syncTokens]
   )
 
   const discardToken = useCallback(

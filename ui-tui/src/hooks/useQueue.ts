@@ -59,6 +59,11 @@ export const typedChips = (item: QueueItem) => (item.typed === true ? item.chips
 /** A row that shows a label for text the user did not type, such as `/review foo` for a skill body. */
 export const isExpansion = (item: QueueItem) => !typedChips(item) && item.text !== item.display
 
+const chipContent = (chip: ComposerToken) => (chip.kind === 'paste' ? chip.text : chip.path)
+
+const sameContent = (a: ComposerToken[], b: ComposerToken[]) =>
+  a.length === b.length && a.every((chip, i) => chipContent(chip) === chipContent(b[i]!))
+
 export function prependQueueItem(queue: QueueItem[], item: QueueItem): void {
   queue.unshift(item)
 }
@@ -76,12 +81,17 @@ export function takeQueueItem(
 
   const [item] = queue.splice(index, 1)
 
-  if (!item || editedDisplay === undefined || editedDisplay === item.display) {
+  if (!item || editedDisplay === undefined) {
     return item
   }
 
   const own = typedChips(item)
   const chips = tokenChips(editedDisplay, tokens).map(chip => chip.token)
+
+  // A label shows only the ends of its paste, so the same text can hold an edited one.
+  if (editedDisplay === item.display && (!own || sameContent(chips, tokenChips(item.display, own).map(chip => chip.token)))) {
+    return item
+  }
 
   // A typed row's images are chips in the text; a data row's stay, next to the ones the edit adds.
   const attachments = [

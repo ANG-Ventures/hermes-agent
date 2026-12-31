@@ -496,8 +496,8 @@ async function drain(h: ReturnType<typeof mount>) {
 
 const OUT = { code: 0, stderr: '', stdout: 'OUT' }
 const body = 'example {!echo x}\nend'
-// The label a real paste gets: it previews the paste, marker included.
-const label = pasteTokenLabel(body, 2)
+// A label as an older TUI saved it on a row: its preview still holds the marker as pasted.
+const label = '[[ example {!echo x} end [2 lines] ]]'
 const bang = '!echo x\nend'
 const bangLabel = pasteTokenLabel(bang, 2)
 
@@ -517,15 +517,12 @@ const mountShell = () => {
   const h = mount(false, method =>
     method === 'shell.exec' ? OUT
       : method === 'prompt.submit' ? { status: 'streaming' }
-        : method === 'input.detect_drop' ? { matched: false } : undefined)
+        : method === 'input.detect_drop' ? { matched: false }
+          : method === 'paste.collapse' ? {} : undefined)
   patchUiState({ busyInputMode: 'queue' })
 
   return h
 }
-
-it('the preview in these labels holds the marker', () => {
-  expect(label).toContain('{!echo x}')
-})
 
 it.each(['busy', 'unbound', '/queue', '/steer', 'fresh'])('a paste is data on the %s path, before and after a restart', async path => {
   for (const restarted of [false, true]) {
@@ -705,7 +702,7 @@ it.each([
   const h = mountShell()
 
   try {
-    const chip = pasteTokenLabel(pasted, 2)
+    const chip = `[[ ${pasted.replace('\n', ' ')} [2 lines] ]]`
     h.composer.actions.enqueue('one')
     paste(h, chip, pasted)
     await h.submit(typed + chip)
@@ -810,7 +807,7 @@ it('a paste too large to keep still never lends its label to the shell', async (
   try {
     patchUiState({ pasteCollapseLines: 5 })
     const text = await pasteAt(h, `${'a\n'.repeat(2 * 1024 * 1024)}{!echo x}`)
-    expect(text).toContain('{!echo x}')
+    expect(text).toContain('echo x}')
     await h.submit(text)
     await vi.waitFor(() => expect(sent(h, 'prompt.submit')).toHaveLength(1))
     expect(commands(h)).toEqual([])
@@ -836,3 +833,113 @@ it('leaving a queued row keeps its image attached, whatever was done to the draf
     expect(sent(h, 'image.detach')).toEqual([])
   } finally { h.close() }
 })
+
+/** An edit as the input line reports it: the chips are reconciled with the text on every change. */
+async function type(h: ReturnType<typeof mount>, text: string) {
+  h.composer.actions.syncTokens(text)
+  h.composer.actions.setInput(text)
+  await flush()
+}
+
+it('sending the queue head while a row is loaded keeps the paste of the text left in the composer', async () => {
+  const h = mountShell()
+
+  try {
+    h.composer.actions.enqueue('first')
+    paste(h)
+    await h.submit(`/queue look ${label}`)
+    await load(h, 1)
+    // What Ctrl+K does.
+    const head = h.composer.actions.dequeue(true)!
+    h.composer.actions.setQueueEdit(null)
+    h.sendQueued(head)
+    await vi.waitFor(() => expect(sent(h, 'prompt.submit')).toHaveLength(1))
+    patchUiState({ busy: false })
+    await h.submit(h.composer.state.input)
+    await vi.waitFor(() => expect(sent(h, 'prompt.submit')).toHaveLength(2))
+    expect(sent(h, 'prompt.submit').map(params => params.text)).toEqual(['first', `look ${body}`])
+    expect(commands(h)).toEqual([])
+  } finally { h.close() }
+})
+
+it.each([
+  ['its preview holds `]]]`', '', 'a\nb\nc\nd\nx[y[z[0]]]{!id}'],
+  ['`[[` is typed before it', 'if [[ $x ', 'a\nb\nc\nd\n{!id}']
+])('a paste stays a chip through the input line when %s', async (_name, typed, pasted) => {
+  const h = mountShell()
+
+  try {
+    patchUiState({ pasteCollapseLines: 5 })
+    await type(h, typed)
+    const text = await pasteAt(h, pasted)
+    await type(h, `${text} `)
+    await h.submit(text)
+    await vi.waitFor(() => expect(sent(h, 'prompt.submit')).toHaveLength(1))
+    expect(sent(h, 'prompt.submit')[0].text).toBe(typed + pasted)
+    expect(commands(h)).toEqual([])
+  } finally { h.close() }
+})
+
+it('a chip broken by one backspace leaves no command from its paste', async () => {
+  const h = mountShell()
+
+  try {
+    patchUiState({ pasteCollapseLines: 5 })
+    const text = await pasteAt(h, 'a\nb\nc\nd\n{!id}')
+    await type(h, text.slice(0, -1))
+    await h.submit(text.slice(0, -1))
+    await vi.waitFor(() => expect(sent(h, 'prompt.submit')).toHaveLength(1))
+    expect(commands(h)).toEqual([])
+  } finally { h.close() }
+})
+
+it('an edit inside a queued paste is sent even when the chip reads the same', async () => {
+  const h = mountShell()
+  const long = (middle: string) => `the same first line\n2\n3\n${middle}\n5\n6\n7\nthe very same last line of both`
+
+  try {
+    patchUiState({ busy: true, pasteCollapseLines: 5 })
+    await h.submit(await pasteAt(h, long('AAA')))
+    await load(h)
+    const row = h.composer.state.input
+    h.composer.actions.togglePaste(0)
+    await flush()
+    await type(h, h.composer.state.input.replace('AAA', 'BBB'))
+    patchUiState({ busy: false })
+    await h.submit(h.composer.state.input)
+    expect(pasteTokenLabel(long('BBB'), 8)).toBe(row)
+    await vi.waitFor(() => expect(sent(h, 'prompt.submit')).toHaveLength(1))
+    expect(sent(h, 'prompt.submit')[0].text).toBe(long('BBB'))
+  } finally { h.close() }
+})
+
+it.each([
+  ['/queue edit 1 ', 'usage: /queue edit'], ['/queue add ', 'usage: /queue add'], ['/queue ', '']
+])('%s with a paste of only spaces changes no row', async (typed, notice) => {
+  const h = mountShell()
+
+  try {
+    h.composer.actions.enqueue('one')
+    paste(h, '[[ 3 lines ]]', '  \n \n ')
+    await h.submit(`${typed}[[ 3 lines ]]`)
+    expect(queuedText(h)).toEqual(['one'])
+    expect(lastNotice(h).toLowerCase()).toContain(notice)
+  } finally { h.close() }
+})
+
+it.each([['no session', { sid: '' }], ['no gateway', { gatewayConnected: false }]] as const)(
+  'with %s, an edited row that is not the first keeps its place', async (_name, down) => {
+    const h = mountShell()
+
+    try {
+      patchUiState(down)
+      for (const row of ['A', 'B', 'C']) { await h.submit(row) }
+      await load(h, 1)
+      await h.submit('B edited')
+      expect(queuedText(h)).toEqual(['A', 'B edited', 'C'])
+      patchUiState({ gatewayConnected: true, sid: 'owner' })
+      expect(queuedText(h)).toEqual(['A', 'B edited', 'C'])
+      restart(h)
+      expect(queuedText(h)).toEqual(['A', 'B edited', 'C'])
+    } finally { h.close() }
+  })

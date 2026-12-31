@@ -52,8 +52,14 @@ export const compactPreview = (s: string, max: number) => {
 
 export const estimateTokensRough = (text: string) => (!text ? 0 : (text.length + 3) >> 2)
 
+/**
+ * Pasted text or a file's name shown inside a `[[ … ]]` chip: it cannot close the chip, and its `{!cmd}` is no
+ * marker. A chip is plain characters in the composer, so one backspace turns its label into typed text.
+ */
+export const chipText = (s: string) => s.replace(/\](?=\])/g, '] ').replaceAll('{!', '{ !')
+
 export const edgePreview = (s: string, head = 16, tail = 28) => {
-  const one = s.replace(WS_RE, ' ').trim().replace(/\]\]/g, '] ]')
+  const one = chipText(s.replace(WS_RE, ' ').trim())
 
   return !one
     ? ''

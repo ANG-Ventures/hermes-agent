@@ -62,7 +62,12 @@ const indexToken = (token: string): number | null => {
 
 type Expand = (typed: string) => string
 
-const enqueuePlan = (typed: string, expand: Expand): QueuePlan => ({ display: typed, kind: 'enqueue', text: expand(typed).trim() })
+/** A paste of only spaces is an empty argument: `blank` says what the command is then. */
+const enqueuePlan = (typed: string, expand: Expand, blank: QueuePlan = { kind: 'list' }): QueuePlan => {
+  const text = expand(typed).trim()
+
+  return text ? { display: typed, kind: 'enqueue', text } : blank
+}
 
 const planEdit = (rest: string, payload: string, expand: Expand): QueuePlan => {
   if (!rest) {
@@ -78,8 +83,9 @@ const planEdit = (rest: string, payload: string, expand: Expand): QueuePlan => {
 
   // A collapsed paste keeps its label on the row and the expanded text as the prompt.
   const display = rest.slice(token.length).trim()
+  const text = expand(display).trim()
 
-  return display ? { display, index, kind: 'edit', text: expand(display).trim() } : { key: 'edit', kind: 'usage' }
+  return text ? { display, index, kind: 'edit', text } : { key: 'edit', kind: 'usage' }
 }
 
 const planRemove = (rest: string, payload: string, expand: Expand): QueuePlan => {
@@ -129,7 +135,9 @@ export function planQueueSlash(command: string, expand: Expand = typed => typed)
   const { rest, verb } = splitHead(payload)
 
   if (verb === 'add') {
-    return rest ? enqueuePlan(rest, expand) : { key: 'add', kind: 'usage' }
+    const usage: QueuePlan = { key: 'add', kind: 'usage' }
+
+    return rest ? enqueuePlan(rest, expand, usage) : usage
   }
 
   if (LIST_VERBS.has(verb)) {
