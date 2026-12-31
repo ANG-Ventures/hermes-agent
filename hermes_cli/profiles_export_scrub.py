@@ -185,6 +185,19 @@ def _snapshotting_databases(ignore, profile_dir: Path, staged: Path, refused: li
 
 
 def stage_export_tree(profile_dir: Path, staged: Path, ignore) -> None:
+    """:func:`_stage_tree` between two looks for session files behind a link: ValueError before anything is copied for
+    a profile that keeps sessions in files and has ``sessions/``, a shard, a file or ``sessions/.trash`` behind one
+    (``backup_links.linked_session_files``), and after the last file for a link put there meanwhile."""
+    from hermes_cli.backup_links import linked_session_files  # heavy: not at CLI start
+
+    if refusal := linked_session_files(profile_dir):
+        raise ValueError(f"refusing export: {refusal}")
+    _stage_tree(profile_dir, staged, ignore)
+    if refusal := linked_session_files(profile_dir):
+        raise ValueError(f"refusing export: {refusal}")
+
+
+def _stage_tree(profile_dir: Path, staged: Path, ignore) -> None:
     """Copy a profile to ``staged`` for an archive, links kept, without what ``ignore`` names. Every SQLite
     database is copied with the backup API and checked (``_snapshotting_databases``), never as raw files: a writer may
     be running. The staged ``state.db`` is then asked once which sessions it says are in files of their
@@ -194,21 +207,18 @@ def stage_export_tree(profile_dir: Path, staged: Path, ignore) -> None:
     what the files it names hold (``backup_restore.whole_store_copy``, which only reads the profile); that copy
     takes the place of the staged one, and each staged file it is shown to hold (the file that was folded, or an
     earlier version of it: ``backup_restore.folded_into_copy``) is taken out of the staged tree. Every other file
-    there stays, a session's file a restore or a heat replaced in the profile meanwhile among them. ValueError,
-    before anything is copied, for a profile that keeps sessions in files behind a link (``sessions/``, a shard or
-    a file: ``backup_restore.linked_session_files``), and again when such a link turns up in the staged tree (one
-    put there while the tree was copied): nothing is folded or taken out through a link. ValueError too when the
-    copy cannot be made whole: an archive whose ``state.db`` names a session's file it does not hold is not
-    written."""
+    there stays, a session's file a restore or a heat replaced in the profile meanwhile among them. ValueError
+    when a link to session files turns up in the staged tree (one put there while the tree was copied): nothing is
+    folded or taken out through a link. ValueError too when the copy cannot be made whole:
+    an archive whose ``state.db`` names a session's file it does not hold is not written."""
     from persistence.core.admin import AdminUnsupported
     from persistence.core.errors import CopyNotWhole, PersistenceError
     from persistence_assembly import open_store_admin
-    from hermes_cli.backup_restore import (  # heavy: not at CLI start
-        _linked_place, copy_out_run, folded_into_copy, linked_session_files, sessions_named_by, whole_store_copy)
+    from hermes_cli.backup_links import _linked_place  # heavy: not at CLI start
+    from hermes_cli.backup_restore import (
+        copy_out_run, folded_into_copy, sessions_named_by, whole_store_copy)
 
     source, copy = profile_dir / "state.db", staged / "state.db"
-    if refusal := linked_session_files(profile_dir):
-        raise ValueError(f"refusing export: {refusal}")
     if (source.is_symlink() and "state.db" not in ignore(str(profile_dir), ["state.db"])
             and not source.resolve().is_relative_to(profile_dir.resolve())):
         # Refused, not written incomplete: the archive would hold the link and not the store, and

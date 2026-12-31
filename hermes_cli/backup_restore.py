@@ -442,7 +442,7 @@ def copy_out_run() -> Iterator[dict]:
     ``sessions/<2 hex>/`` is carried as before this rule, whatever happened to the home between two steps of the run.
     No such run changes or removes anything under the home's ``sessions/`` folder, or makes anything there but
     the empty ``-wal`` and the ``-shm`` a read leaves (``tests/hermes_cli/test_copy_out_never_writes_the_live_sessions_folder.py``), and a home that keeps sessions
-    in files behind a link is refused before the run starts (:func:`linked_session_files`).
+    in files behind a link is refused before the run starts (``backup_links.linked_session_files``).
     Yields what was folded so far: ``{place of the file in the home: what the fetched file said it was}``."""
     folded: dict = {}
     token = _FOLDED.set(folded)
@@ -1223,49 +1223,6 @@ def _restore_snapshot_entry(rel: str, src: Path, dst: Path, snap_dir: Path) -> b
     except (OSError, PermissionError) as exc:
         logger.error("Failed to restore %s: %s", rel, exc)
         return False
-
-
-def linked_store_errors(hermes_root: Path) -> list[str]:
-    """One line for each of the home's own stores (``state.db``, ``shared-state.db``) that is a symbolic link. A
-    full backup follows no link (it would copy data from outside the home), so that store is not in the archive:
-    said as an error, the archive is reported incomplete and not as a backup of the conversations."""
-    return [f"{name}: is a symbolic link to {os.readlink(hermes_root / name)}; a link is not followed, so this "
-            "store is NOT in the archive (back up the file it leads to, or put the file in its place)"
-            for name in sorted(_STORE_FILE_NAMES) if (hermes_root / name).is_symlink()]
-
-
-def _linked_place(home: Path) -> Optional[Path]:
-    """``sessions/`` of ``home``, a shard folder of it, or a database in a shard, that is a symbolic link; None
-    for none, which is one listing of ``sessions/`` in a home that has no shard."""
-    sessions = home / "sessions"
-    if sessions.is_symlink():
-        return sessions
-    for shard in sorted(sessions.glob("[0-9a-f][0-9a-f]")):
-        if shard.is_symlink():
-            return shard
-        if link := next((path for path in sorted(shard.glob("*.db")) if path.is_symlink()), None):
-            return link
-    return None
-
-
-def linked_session_files(root: Path, *, profiles: bool = False) -> Optional[str]:
-    """Why a command that copies ``root`` out, or imports into it, refuses before it writes anything: a home that
-    keeps sessions in files of their own (its ``state.db`` names one) has ``sessions/``, a shard folder or a
-    database in a shard that is a symbolic link. Session files and links do not mix: a file behind a link is not
-    staged, folded or set aside as one in the home is, and each way of following the link lost or left out turns
-    somewhere. None for every other home; one with no such link (every plain ``sessions/`` folder) is not read at
-    all, the read leaves nothing beside a ``state.db`` nobody has open, and a ``state.db`` that cannot be asked
-    names none here (its copy is then refused as before). With ``profiles`` the named profiles under ``root`` too."""
-    named = sorted(path for path in (root / "profiles").glob("*") if path.is_dir()) if profiles else []
-    for home in (root, *named):
-        link, state, keeps = _linked_place(home), home / "state.db", False
-        if link is not None and state.is_file():
-            with suppress(PersistenceError, OSError, ValueError):
-                keeps = bool(_file_door(state).sessions_named_in_files(live=True, alone=True))
-        if keeps:
-            return (f"{link} is a symbolic link to {os.readlink(link)}: session files must live inside the home; "
-                    "links are not supported (put the folder or file itself there)")
-    return None
 
 
 _LEFT_OUT_HEADER = "Not in this backup: conversation history of named profiles"

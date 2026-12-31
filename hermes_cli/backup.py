@@ -47,6 +47,7 @@ from hermes_cli.kanban_comment_archive import whole_copy
 from hermes_cli.sizefmt import format_bytes as _format_size
 from hermes_cli.sqlite_safe_read import is_database_file, is_database_sidecar
 
+from hermes_cli.backup_links import drop_when_linked, linked_session_files, linked_store_errors, linked_while_copied, refuse_linked_session_files
 from hermes_cli.backup_restore import (
     ExternalPlan, external_restore_roots, left_out_record, print_left_out,
     _count_cron_jobs,
@@ -57,7 +58,7 @@ from hermes_cli.backup_restore import (
     _extract_member_atomically,
     _get_config_path_value,
     _import_db_member,
-    _is_store_file, copy_out_run, folded_into_copy, is_session_file, keeping_copy, linked_session_files, linked_store_errors, quick_snapshot_entries, restorable_store_copy,
+    _is_store_file, copy_out_run, folded_into_copy, is_session_file, keeping_copy, quick_snapshot_entries, restorable_store_copy,
     named_snapshot_faults, snapshot_restorable, unrestorable_copies, whole_store_copy,
     SessionFileMembers, restored_snapshot_state, session_file_place, snapshot_failure_level, _print_replaced_data_warnings,
     _restore_auth_json, _restore_snapshot_entry,
@@ -1061,14 +1062,6 @@ def _worktree_bundle_meta(worktree: Path, commits: int) -> dict[str, Any]:
     return meta
 
 
-def _refuse_linked_session_files(root: Path, **scope) -> None:
-    """Exit 1, with the one line that names it, before a command writes anything for a home whose session files
-    lie behind a link (``backup_restore.linked_session_files``)."""
-    if refusal := linked_session_files(root, **scope):
-        print(f"Error: {refusal}. Nothing was written.")
-        raise SystemExit(1)
-
-
 def run_backup(args) -> bool:
     """Create a zip backup of the Hermes home directory.
 
@@ -1083,7 +1076,7 @@ def run_backup(args) -> bool:
     if not hermes_root.is_dir():
         print(f"Error: Hermes home directory not found at {hermes_root}")
         sys.exit(1)
-    _refuse_linked_session_files(hermes_root, profiles=True)
+    refuse_linked_session_files(hermes_root, profiles=True)
 
     try:
         with _backup_operation_lock(hermes_root):
@@ -1241,6 +1234,7 @@ def _run_backup_locked(args, hermes_root: Path) -> bool:
                 errors.append(f"{arcname}: {exc}")
             finally:
                 tmp_bundle.unlink(missing_ok=True)
+        errors += linked_while_copied(hermes_root, profiles=True)
 
     elapsed = time.monotonic() - t0
     zip_size = out_path.stat().st_size
@@ -1392,7 +1386,7 @@ def run_import(args) -> Optional[int]:
                           f"decompress or fail their CRC); nothing was restored:", corrupt, "  ")
             return 1
 
-        _refuse_linked_session_files(hermes_root, profiles=True)
+        refuse_linked_session_files(hermes_root, "Nothing was restored", profiles=True)  # the import log has its entry
 
         # Extract
         print(f"\nImporting {file_count} files ...")
@@ -2147,6 +2141,7 @@ def _create_quick_snapshot_locked(
         except (OSError, PermissionError) as exc:
             logger.warning("Could not snapshot %s: %s", rel, exc)
 
+    drop_when_linked(home, manifest, failed_dbs)
     if failed_dbs:
         # Critical: update path used to log-and-continue with exit 0, so a
         # missing state.db backup looked like a successful pre-update snapshot
@@ -2796,7 +2791,7 @@ def cmd_backup(args) -> None:
 def run_quick_backup(args) -> None:
     """CLI entry point for hermes backup --quick. Exits 1 when a database was left out; the rest is kept."""
     failed_dbs: list[str] = []
-    _refuse_linked_session_files(get_hermes_home())
+    refuse_linked_session_files(get_hermes_home())
     snap_id = create_quick_snapshot(label=getattr(args, "label", None), failed_dbs=failed_dbs,
                                     leave_out=getattr(args, "leave_out", None) or ())
     if snap_id:
@@ -2881,6 +2876,10 @@ def _write_full_zip_backup_locked(out_path: Path, hermes_root: Path, extra: list
                     "automatic backup phase=archive status=progress completed=%d total=%d", i, len(files_to_add)))
             _zip_cron_pairs(zf, hermes_root, cron_homes, out_path,
                             lambda rel, exc: errors.append(f"{rel}: {exc}"))
+            for error in linked_while_copied(hermes_root, profiles=True):
+                print(f"  ✗ Backup: {error}.")
+                linked.append(error)
+                errors.append(error)
     except (OSError, _SQLiteSnapshotError) as exc:
         # The hidden partial is already gone; ``out_path`` may be a previous valid backup: keep it.
         logger.warning("Full-zip backup: zip write failed: %s", exc)
