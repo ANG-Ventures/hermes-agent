@@ -750,12 +750,12 @@ def _ended_in_rows(state, key, row, on) -> bool:
     return True
 
 
-def _report_lost(key, filed, held) -> None:
-    """Name the references of the file's row *filed* that *held*, what the rows still have of it, lacks. A claim moves
-    a reference's generation, not its id."""
+def _report_lost(key, on, filed, held) -> None:
+    """Off and shadow go by the file: name the references of its row *filed* that *held*, what the board's rows still
+    have of it, lacks. The wake is still sent. A claim moves a reference's generation, not its id."""
     ids = {wid for wid, _, _ in held.get("wake_refs") or ()}
     lost = [ref for ref in filed.get("wake_refs") or () if ref[0] not in ids]
-    if lost:
+    if lost and not on:
         logger.warning("record_mismatch name=owed_wakes key=%s refs=%s deferred wake is not in the rows; sent from "
                        "the file", key, lost)
 
@@ -838,8 +838,7 @@ async def tick(runner: Any, *, now: Optional[float] = None,
             state.rows.pop(key, None)
             dirty = True
             continue
-        if not on:      # off and shadow go by the file: what the rows lack is reported and still sent
-            _report_lost(key, state.rows[key], row)
+        _report_lost(key, on, state.rows[key], row)
         why = (f"gate cleared (was: {row.get('reason')})" if not reason
                else f"ceiling {ceiling}s reached (still: {reason})")
         text = f"{row.get('text') or ''}\n{deferred_line(row.get('first_seen') or now, str(row.get('reason') or '?'), now)}"
