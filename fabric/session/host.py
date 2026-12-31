@@ -573,8 +573,8 @@ def install_views(start: Mapping[str, Any]) -> None:
     config = root / "config"
     config.mkdir(exist_ok=True)
     (config / "model-slots.json").write_text(json.dumps({"slots": start["slots"]}), encoding="utf-8")
-    if start.get("meta"):
-        (config / "model-meta.json").write_text(json.dumps({"models": start["meta"]}), encoding="utf-8")
+    # Also when empty: an earlier start's file is still here (Prism 9d1d2f2b5e86).
+    (config / "model-meta.json").write_text(json.dumps({"models": start.get("meta") or {}}), encoding="utf-8")
     if start["registry"]:
         (config / REGISTRY).write_text(start["registry"], encoding="utf-8")
         os.environ["HERMES_USAGE_REGISTRY"] = str(config / REGISTRY)

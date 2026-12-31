@@ -307,6 +307,9 @@ def test_the_model_views_are_written_where_the_resolver_of_this_home_reads(tmp_p
                                 "meta": {"actual-model-id": {"tier": "flagship"}}})
     assert slot_resolve("sol") == ("actual-model-id", "sol")
     assert registry_tier("actual-model-id") == "flagship"
+    # The root outlives a start: an empty table ends the ban of the one before it (Prism 9d1d2f2b5e86).
+    session_host.install_views({"slots": {}, "registry": "", "meta": {}})
+    assert json.loads(next(tmp_path.rglob("model-meta.json")).read_text(encoding="utf-8")) == {"models": {}}
 
 
 def test_a_session_root_inside_the_computers_own_home_replaces_none_of_its_files(tmp_path, monkeypatch):

@@ -528,8 +528,11 @@ def _remember_tiers(table: Any) -> None:
     if not isinstance(table, dict):
         return
     root = str(get_default_hermes_root())
-    rows = {key.strip().lower(): row for key, row in table.items()}
-    read = {key: tier for key, row in rows.items() if (tier := _known_tier(key, row))}
+    read: dict[str, str] = {}
+    for key, row in ((key.strip().lower(), row) for key, row in table.items()):
+        tier = _known_tier(key, row)
+        if tier and read.get(key) != "flagship":        # two rows may differ only in the case of their key
+            read[key] = tier
     lifting = [key for key, tier in read.items() if tier != "flagship"]
     kept = {key: tier for key, tier in _tier_memo.get(root, {}).items()
             if key not in read and not any(_answers_for(other, key) for other in lifting)}
@@ -557,12 +560,13 @@ def model_meta_view() -> dict[str, dict]:
 
 def model_meta_to_send() -> dict[str, dict]:
     """:func:`model_meta_view` for another computer's home, each row with the tier this process enforces: a ban the
-    file has lost since is in ``_tier_memo`` only, and a fresh process there would not know it (Prism 5a925010484d)."""
+    file has lost since is in ``_tier_memo`` only, and a fresh process there would not know it (Prism 5a925010484d).
+    Its row carries the facts this process reads for that key: there it hides the row they come from (814c4ad53568)."""
     from hermes_constants import get_default_hermes_root
 
     rows = model_meta_view()
     tiers = _tier_memo.get(str(get_default_hermes_root()), {})
-    return rows | {key: {**rows.get(key, {}), "tier": tier} for key, tier in tiers.items()}
+    return rows | {key: {**(rows.get(key) or _meta_row(key) or {}), "tier": tier} for key, tier in tiers.items()}
 
 
 def _meta_row(model: Optional[str]) -> Optional[dict]:
@@ -733,11 +737,12 @@ def _is_provider_name(name: str) -> bool:
 
 def _is_lane_prefix(name: str, base: str) -> bool:
     """``name/`` before the bare id ``base`` is the provider that serves it, not its vendor. ``anthropic/`` and the like
-    are both, and stay the vendor. ``nvidia/`` serves other vendors' models too: it is the vendor of its own only."""
-    from hermes_cli.model_normalize import _CATALOGUE_PREFIX_REPAIR_PROVIDERS, _VENDOR_PREFIXES, detect_vendor
+    are both, and stay the vendor. ``nvidia/`` serves other vendors' models too: it is the vendor of its own only,
+    the Nemotron ids, also those named after the model they are made from (``llama-3.1-nemotron-70b-instruct``)."""
+    from hermes_cli.model_normalize import _VENDOR_PREFIXES
 
-    if name in _CATALOGUE_PREFIX_REPAIR_PROVIDERS:
-        return detect_vendor(base) != name
+    if name == "nvidia":
+        return "nemotron" not in base
     return _is_provider_name(name) and name not in _VENDOR_PREFIXES.values()
 
 
