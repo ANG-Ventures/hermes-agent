@@ -95,7 +95,8 @@ HEAD = f"🔄 Model fallback (pinned seat unavailable): {PIN}/claude-haiku-5-5 �
     ("ineligible", "pinned seat not eligible"),
     ("reserved_by:t_0123abcd", "pinned seat reserved"),
     ("unknown_sub", "pinned seat not in the pool"),
-    ("throttle", "pinned seat over its requests-per-minute limit"),
+    ("throttle", "pinned seat held back by its new-account limits"),
+    ("fable_reserved", "pinned seat is keeping the rest of its week for Fable"),
 ])
 def test_pinned_refusal_banner_names_the_reason(why, tail):
     line = banner(pin_error(pin_body(why)))
@@ -178,6 +179,18 @@ def test_the_away_reason_says_why_the_pin_was_refused(why, words):
     row = failover_row(pin_error(pin_body(why)), FailoverReason.pin_refused)
     away = fbc.away_fields(SimpleNamespace(), row, fp.head_label_override(row), (PIN, "claude-haiku-5-5"))
     assert away == {"why": words, "reset_at": None, "retry_at": None}
+
+
+@pytest.mark.parametrize("why,stated,reset_in", [
+    ("fable_reserved", {"retry_after_s": 3000.0}, 3000.0),
+    ("quota_model", {"retry_after_s": 3000.0}, 3000.0),
+    ("fable_reserved", {"retry_at": TS + 1200}, None),  # our bench does not lift it: no time
+    ("drain", {"retry_after_s": 5.0}, None),  # paces retries, says nothing about the drain
+])
+def test_only_a_quota_refusals_retry_after_is_a_reset(why, stated, reset_in):
+    row = {**failover_row(pin_error(pin_body(why)), FailoverReason.pin_refused), **stated}
+    away = fbc.away_fields(SimpleNamespace(), row, fp.head_label_override(row), (PIN, "claude-haiku-5-5"))
+    assert (away["reset_at"], away["retry_at"]) == (reset_in and TS + reset_in, None)
 
 
 # ── no retry: the refused pin is not re-sent before the fallback ─────────

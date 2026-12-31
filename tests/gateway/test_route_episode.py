@@ -139,7 +139,7 @@ def test_a_reserved_seat_states_the_relays_own_reset(chat):
     chat.down["primary/model"] = refusal(
         503, "pinned sub unavailable: fable_reserved; a pinned request is never re-routed", retry_after="3000")
     [left] = chat.turn()
-    assert re.fullmatch(rf"⚠️ .* — pinned seat unavailable: fable reserved; its limit resets {CLOCK}", left), left
+    assert re.fullmatch(rf"⚠️ .* — pinned seat is keeping the rest of its week for Fable; its limit resets {CLOCK}", left), left
 
 
 def test_two_hops_keep_the_first_reason(chat):

@@ -474,7 +474,9 @@ def away_fields(agent: Any, row: Any, head_label: Optional[str], from_route: tup
         return prior.get("away") if isinstance(prior, dict) else None
     if not isinstance(row, dict):
         return {"why": head_label, "reset_at": None, "retry_at": None}
-    return {"why": _away_reason(row, head_label), "reset_at": _stated_reset_at(row), "retry_at": row.get("retry_at")}
+    # A seat kept for Fable takes this model again at the weekly reset, not after our own bench.
+    retry_at = None if row.get("pin_refusal") == "fable_reserved" else row.get("retry_at")
+    return {"why": _away_reason(row, head_label), "reset_at": _stated_reset_at(row), "retry_at": retry_at}
 
 
 def _away_reason(row: Dict[str, Any], head_label: Optional[str]) -> str:
