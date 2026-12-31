@@ -164,12 +164,15 @@ def _live_gateway_pids_from_fleet(fleet_rows: list) -> dict:
 
 
 def _gateway_unit_runs_one_of(unit: str, pids: set) -> bool:
-    """Every scope that has ``hermes-gateway*`` *unit* loaded runs it as one of *pids*.
+    """Every scope that has ``hermes-gateway*`` *unit* loaded runs it as one of *pids*; so does launchd for a job.
 
     The restart bookkeeping keeps bare unit names, so it cannot say which scope failed: a loaded twin
     in the other scope that is not proven keeps the failure. Anything unreadable proves nothing.
     """
     from hermes_cli import update_cmd_fleet as fleet
+    if pids and unit.startswith("ai.hermes.gateway"):
+        from hermes_cli.gateway import _launchctl_supervised_pid
+        return _launchctl_supervised_pid(unit) in pids
     if not pids or not (unit == "hermes-gateway" or unit.startswith("hermes-gateway-")):
         return False
     loaded = False
@@ -339,9 +342,10 @@ def _verify_fleet_after_update(restart, *, _pre_update_plan, _windows_gateway_re
     """Post-restart verification: legacy-unit warning, dashboard cleanup, stale serve
     probe, fleet version matrix, plan-vs-execution reconciliation, receipt finalize.
 
-    Never fails the committed update (contract C3): when any gateway may still be stale it
-    records a ``gateway_restart`` follow-up and leaves ``fleet_restart_pending`` armed for the
-    next catch-up and the startup warning; otherwise clears the marker.
+    When any gateway may still be stale it records a ``gateway_restart`` follow-up and leaves
+    ``fleet_restart_pending`` armed for the next catch-up and the startup warning; otherwise it
+    clears the marker. That never fails the committed update (contract C3), except for a launchd
+    gateway (``update_launchd_verdict``): the run is then ``partial`` and exits 1.
     """
     from hermes_cli import update_cmd_fleet as fleet
     from hermes_cli.update_cmd import (
@@ -503,8 +507,8 @@ def _verify_fleet_after_update(restart, *, _pre_update_plan, _windows_gateway_re
         restart.incomplete = _gateway_owed = True
     if restart.incomplete:
         # Code is committed (contract C3): a gateway that may still run stale modules is a
-        # follow-up, never a failed update. The fleet obligation stays armed, every CLI start
-        # warns about it, and the next `hermes update` retries the restart.
+        # follow-up, never a failed update (launchd: see update_launchd_verdict). The fleet obligation
+        # stays armed, every CLI start warns about it, and the next `hermes update` retries the restart.
         from hermes_cli.update_receipt import record_followup
         stopped = sorted(getattr(restart, "stopped_unmapped_pids", None) or ())
         record_followup("gateway_restart", _owed_restart_reason(
@@ -519,6 +523,8 @@ def _verify_fleet_after_update(restart, *, _pre_update_plan, _windows_gateway_re
     from hermes_cli.update_launch_files import settle_not_updated
     with _best_effort('Service definitions that were not updated could not be settled: %s'):
         settle_not_updated(restart, _fleet_snapshot)
+    from hermes_cli.update_launchd_verdict import settle_restart
+    settle_restart(restart, _fleet_snapshot, _pre_update_plan, gateway_owed=_gateway_owed)
     update_id = None
     with _best_effort('Update receipt finalize failed: %s'):
         from hermes_cli import update_receipt
