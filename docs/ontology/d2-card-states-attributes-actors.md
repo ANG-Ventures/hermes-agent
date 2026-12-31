@@ -290,6 +290,24 @@ an unknown name is refused.
 **Writers.** `kanban_db_attrs.py` alone, on create, on edit, and on re-route. The body is parsed **once, when it is written**.
 An edit replaces only the rows with source `body`, so a re-route's row survives a text edit.
 
+**A `repo` row that is not `owner/name`.** `body_repos` keeps a word it cannot resolve (`none`, `the`, a bare name), so a
+body row can hold one; a flag cannot. It means "names something we cannot resolve". It counts when a reader asks whether
+every repo of the card is in some set, so the answer is no. It never matches a repo, and nothing clones it or shows it as
+one. `kanban_db_attrs.is_repo` tells them apart, and the backfill's dry run counts them.
+
+**Precondition of every reader slice.** Code from before hermes-agent 2219 leaves a card it creates with no rows and a
+card it edits with stale rows, and a reader cannot tell. A row has a time, but a body has none and
+`edited` events are pruned, so there is no fallback to the text. Before `records.attrs` or `records.placement` goes to `on`, and before a later slice that reads rows ships:
+
+1. Every gateway and every CLI that writes the board runs code with hermes-agent 2552. Code with only 2219 writes rows,
+   but it reads a `no_pr:` line in an example as a declaration and can miss a scope below a list. The `no_pr` readers
+   check a body row against the text for this reason; the `scope_path` readers do not.
+2. `python -m hermes_cli.kanban_attr_backfill --db <board> --check` prints `different=0` for each board, in the board
+   owner's home.
+3. The same check runs again at the cutover. If it differs, `--apply` and check once more.
+
+A card that was closed when the backfill ran gets its rows when it is reopened.
+
 **Readers.** `kanban_db.py` (`body_repos`, `card_declared_scope`, the factory rule), `kanban_branch_base.py`,
 `kanban_publish_line.py`, `kanban_mint_scratch.py`, `kanban_retired_repo.py`, `kanban_resources.py`, `kanban_survivor.py`
 (`_NO_PR_RE`).

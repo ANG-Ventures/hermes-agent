@@ -12895,7 +12895,7 @@ def _merged_survivor_prs(metadata: Optional[dict], survivor_pr) -> Optional[list
 def _legacy_handback_scope(task: Task, recorded: Optional[list[str]]) -> list[str]:
     legacy = card_declared_scope(task.body)[0]
     if recorded is not None and recorded != legacy:
-        _log.warning("records.attrs shadow: scope_path differs for %s", task.id)
+        _attrs.differs("scope_path", task.id)
     return legacy
 
 
@@ -23491,7 +23491,6 @@ def _extract_explicit_dispatch_file_paths(body: Optional[str]) -> set[str]:
 
 _SCOPE_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s*declared\s+file\s+scope\s*#*\s*$", re.IGNORECASE)
 _ANY_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s")
-_FENCE_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})")
 _SCOPE_ANY_RE = re.compile(r"^\s*scope\s*:\s*any\s*$", re.IGNORECASE | re.MULTILINE)
 
 
@@ -23505,22 +23504,7 @@ def card_declared_scope(body: Optional[str]) -> tuple[list[str], str]:
     behaviour). An empty list means unrestricted.
     """
     text = body or ""
-    # Fenced code blocks are examples, never the card's own declaration. A
-    # fence closes only on the SAME marker char, at least as long, with no
-    # info string (CommonMark); toggling on any fence-looking line let a
-    # ``` inside a ~~~ example expose its ``scope: any`` (Prism cc6692a839eb).
-    lines: list[str] = []
-    fence: Optional[str] = None
-    for ln in text.splitlines():
-        m = _FENCE_RE.match(ln)
-        if fence is None:
-            if m:
-                fence = m.group(1)
-            else:
-                lines.append(ln)
-        elif m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence) \
-                and not ln.strip()[len(m.group(1)):].strip():
-            fence = None
+    lines = _attrs.outside_fences(text)
     if any(_SCOPE_ANY_RE.match(ln) for ln in lines):
         return [], "any"
     start = next((i for i, ln in enumerate(lines) if _SCOPE_HEADING_RE.match(ln)), None)
