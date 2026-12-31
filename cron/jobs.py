@@ -1784,8 +1784,8 @@ def _warn_kill_switch_refused(exc: Exception) -> None:
         logger.warning("cron runtime-state: staying on sqlite: %s", exc)
 
 
-def load_jobs() -> list[dict[str, Any]]:
-    """Load all jobs from storage."""
+def load_jobs(*, _reread: bool = False) -> list[dict[str, Any]]:
+    """Load all jobs from storage. ``_reread``: this load already starts over (``_show_records``)."""
     jobs_file = _current_cron_store().jobs_file
     ensure_dirs()
     # Stamp BEFORE reading (fail-safe, see _record_load_stamp): a racing write then forces the
@@ -1930,7 +1930,9 @@ def load_jobs() -> list[dict[str, Any]]:
             # dropped the database between our two reads): retry consistently under the lock.
             with _jobs_lock():
                 return load_jobs()
-        jobs, pre_read_stamp = _show_records(jobs, file_jobs, unshown, pre_read_stamp, read_stamp)
+        jobs, pre_read_stamp, replaced = _show_records(jobs, file_jobs, unshown, pre_read_stamp, read_stamp)
+        if replaced and not _reread:  # a caller that saves what it loaded must not bring the old file back
+            return load_jobs(_reread=True)
     # Persist even an empty result, or an all-junk store repeats the repair on every tick.
     if repair:
         if not locked:
@@ -2467,16 +2469,16 @@ def _mirror_definitions(ids: Collection[str]) -> dict[str, dict[str, Any]]:
 
 
 def _show_records(jobs: list[dict[str, Any]], file_jobs: list[dict[str, Any]], records: Optional[_rs.Records],
-                  stamp: Any, read_stamp: Any) -> tuple[list[dict[str, Any]], Any]:
+                  stamp: Any, read_stamp: Any) -> tuple[list[dict[str, Any]], Any, bool]:
     """Write the effective *jobs* to jobs.json when *records* are due (caller holds ``_jobs_lock``); mode ``0``
     then drops the records the file shows. A retired job leaves *file_jobs* here, so its definition is kept first,
     also a finished one-shot's: whoever put it back in the file may want to clear it. Returns load_jobs' jobs and
-    stamp. A section that may not write leaves this to the next locked load, as does a file rewritten since
-    *read_stamp*; a record is dropped only while the file written here is still the one on disk."""
+    stamp, and whether another file took the place of the one read or written here: that file is left alone, no
+    record is dropped, and the next load judges it. A section that may not write leaves this to the next locked load."""
     if records is None or not _runtime_write_allowed() or not _destructive_ok():
-        return jobs, stamp
+        return jobs, stamp, False
     if _jobs_file_stamp(_current_cron_store().jobs_file) != read_stamp:
-        return jobs, stamp
+        return jobs, stamp, True
     dropped = {str(j["id"]): _rs.strip_runtime(j) for j in file_jobs if str(j.get("id")) in records.standing}
     payload = [{k: v for k, v in job.items() if k != _rs.STALE_KEY} for job in jobs]
     try:
@@ -2484,7 +2486,7 @@ def _show_records(jobs: list[dict[str, Any]], file_jobs: list[dict[str, Any]], r
             with _runtime_txn(lands=False) as conn:
                 _rs.keep_definitions(conn, dropped, _current_cron_store().jobs_file.name, finished=True)
         if not _write_shown_file(payload, read_stamp, removed_ids=records.standing):
-            return jobs, stamp
+            return jobs, stamp, True
         published = _jobs_lock_state.published_stamp
         with override_scope_read(fresh=True):  # not the section's memo: folding deletes the records
             folds = _record_mode() == "0"
@@ -2494,13 +2496,14 @@ def _show_records(jobs: list[dict[str, Any]], file_jobs: list[dict[str, Any]], r
                 local = _rs._apply_overrides(records.local[jid], records.overrides.get(jid, {}))[0]
                 _journal_updated({k: v for k, v in local.items() if k != _rs.STALE_KEY}, _rs.strip_runtime(job))
         with _runtime_txn() as conn:
-            if _destructive_ok() and _mirror_stamp(_current_cron_store().jobs_file) == published:
+            replaced = _mirror_stamp(_current_cron_store().jobs_file) != published
+            if _destructive_ok() and not replaced:
                 _rs.fold_records(conn, ids, records)
             _rs.mark_due(conn)
     except OSError as exc:
         store_health.note_unwritable(exc, "cron records not written to jobs.json", "load")
-        return jobs, None
-    return payload, None
+        return jobs, None, False
+    return payload, None, replaced
 
 
 def _write_shown_file(payload: list[dict[str, Any]], read_stamp: Any, *, removed_ids: Collection[str] = ()) -> bool:

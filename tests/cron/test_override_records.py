@@ -1485,10 +1485,8 @@ def test_file_replaced_while_the_fold_stages_is_not_overwritten(live, monkeypatc
     monkeypatch.setenv("HERMES_CRON_DEFINITIONS_ONLY", definitions_only)
     _mode(monkeypatch, then)
     _replace_after(monkeypatch, "_stage_jobs_payload", live, _definition(J), _definition(K, prompt="newer"))
-    with cj._jobs_lock():  # no second load at the section's exit yet
-        assert not {j["id"]: j for j in cj.load_jobs()}[J]["enabled"]
-        assert _file(live) == {J: _definition(J), K: _definition(K, prompt="newer")}
-        assert len(_table(live, "job_override")) == 1 and not list(live.parent.glob(".jobs_*"))
+    loaded = {j["id"]: j for j in cj.load_jobs()}
+    assert not loaded[J]["enabled"] and loaded[K]["prompt"] == "newer" and not list(live.parent.glob(".jobs_*"))
     assert _due(live) == {K} and not _file(live)[J]["enabled"] and _file(live)[K]["prompt"] == "newer"
 
 
@@ -1500,12 +1498,22 @@ def test_file_replaced_after_the_fold_published_keeps_the_records(live, monkeypa
     monkeypatch.setenv("HERMES_CRON_DEFINITIONS_ONLY", definitions_only)
     _mode(monkeypatch, "0")
     _replace_after(monkeypatch, "_publish_jobs_json", live, _definition(J))
-    with cj._jobs_lock():
-        cj.load_jobs()
-        assert _file(live) == {J: _definition(J)}
-        assert len(_table(live, "job_override")) == 1 and len(_table(live, "job_local")) == 1
+    assert {j["id"]: j["enabled"] for j in cj.load_jobs()} == {J: False, K: True}
     assert _due(live) == {K} and not _file(live)[J]["enabled"] and K in _file(live)
     assert not _table(live, "job_override") and not _table(live, "job_local")
+
+
+@pytest.mark.parametrize("step", ["_stage_jobs_payload", "_publish_jobs_json"])
+def test_file_replaced_during_the_fold_of_a_mirror_flush_drops_the_omitted_job(live, monkeypatch, step):
+    """58d436b0cac4: the flush writes what its load returned, so that must be the new file's jobs."""
+    _write(live, _definition(J), _definition(K))
+    cj.pause_job(J, reason="r")
+    monkeypatch.setenv("HERMES_CRON_DEFINITIONS_ONLY", "0")
+    _mode(monkeypatch, "0")
+    rs.write_rows(live.parent, {J: {"last_status": "ok"}})
+    _replace_after(monkeypatch, step, live, _definition(J))
+    cj.maybe_flush_runtime_mirror(force=True)
+    assert _file(live).keys() == {J} and not _file(live)[J]["enabled"] and _due(live) == set()
 
 
 def test_file_replaced_during_a_clear_or_a_repair_is_not_overwritten(live, monkeypatch):
