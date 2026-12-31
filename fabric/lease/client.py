@@ -16,7 +16,8 @@ The rules (spec 4.3, and the model check of it on card t_32033cf3):
 * **Moved**: the coordinator answered that the session is held under a later epoch. It stops and is dropped.
 * **Arriving**: a pull can outlast the 45 s, so the grant of a session whose conversation is still being pulled is
   renewed too (``arriving``). The session is not held here meanwhile: ``grant``, ``sessions`` and the grants file do
-  not name the new grant until the pull is done.
+  not name the new grant until the pull is done. A pull that is not done after ``ARRIVE_WITHIN_S`` is renewed no
+  more: the lease runs out, and another computer can take the session.
 * **Release** is sent only for a session whose loop has ended (``ended``).
 * **The grants are readable**: ``grant`` gives a held session's grant as last renewed, and with ``grants_file`` every
   change of them is written to that file, for the sync loop, which is another process (``fabric.sync.granted``). The
@@ -50,6 +51,7 @@ RENEW_EVERY_S = 15.0
 STOP_AFTER_S = 45.0
 ORPHAN_GRACE_S = 10.0
 CONFIRM_WITHIN_S = 15.0
+ARRIVE_WITHIN_S = 600.0     # a pull still running then is stuck; one takes about a minute per 4,000 messages
 LEFT_KEPT = 256             # sessions that left whose last grant the grants file still names
 RENEW_PATH, RELEASE_PATH, PROGRESS_PATH = "/session/renew", "/session/release", "/session/progress"
 
@@ -254,8 +256,8 @@ class LeaseClient:
         with self._lock:
             shown = {sid: h.grant for sid, h in self._held.items()
                      if not h.ended and sent - h.confirmed_at <= CONFIRM_WITHIN_S}
-            # The block of ``arriving`` is the live process of these.
-            shown.update({sid: h.grant for sid, h in self._arriving.items()})
+            # Nothing confirms these: ``confirmed_at`` is when the pull began.
+            shown.update({sid: h.grant for sid, h in self._arriving.items() if sent - h.confirmed_at <= ARRIVE_WITHIN_S})
             progress = {sid: h.progress_at_ms for sid, h in self._held.items() if sid in shown and h.progress_at_ms}
         if not shown:
             return
