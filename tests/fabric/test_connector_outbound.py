@@ -594,6 +594,25 @@ async def test_follow_up_answers_the_sessions_command_privately(held, host):
     assert not refused.success
 
 
+@pytest.mark.asyncio
+async def test_a_follow_up_answers_the_last_command_that_had_a_private_reply(held, host):
+    """Not a later one Discord let expire: its token never worked, and the one before it still does."""
+    events = []
+    host.handle_message = AsyncMock(side_effect=events.append)
+    usable, expired = slash(held._client.channels[13]), slash(held._client.channels[13])
+    expired.id = 5556
+    expired.response.defer.side_effect = type("NotFound", (Exception,), {"code": 10062, "status": 404})()
+    first = asyncio.create_task(held._run_simple_slash(usable, "/usage"))
+    await async_wait_until(lambda: len(events) == 1, what="the first command at the gateway")
+    await held._run_simple_slash(expired, "/usage")
+    await async_wait_until(lambda: len(events) == 2, what="the expired command at the gateway")
+    sent = await host.send_follow_up(host._event_session_key(events[0]), "discord.interaction_token", "42 %")
+    await first
+    assert sent.success, sent.error
+    usable.edit_original_response.assert_awaited_once_with(content="42 %")
+    expired.followup.send.assert_not_awaited()
+
+
 # ---- a link or a Discord connection that is down --------------------------------------------------------------------
 
 @pytest.fixture
