@@ -533,8 +533,9 @@ class AdmissionRepository(Protocol):
 
     def admit_wake(self, *, epoch: int, principal_id: str, session_id: str, request_id: str,
                    payload: Mapping[str, Any], facts: AdmissionFacts, gate: AdmissionGate,
-                   hold_result: AdmissionHold, merge: Callable, select: Callable | None = None) -> tuple[AdmissionRecord, bool]:
-        """Admit a wake, merging the previous queued payload for its key inside the write.
+                   hold_result: AdmissionHold, merge: Callable, select: Callable | None = None,
+                   moves: str | None = None) -> tuple[AdmissionRecord, bool]:
+        """Admit a wake, merging the previous queued payload for its key inside the write. ``moves`` as in ``admit``.
 
         Before the cap check, optional ``select(saved)`` chooses the facts for this attempt; ``saved``
         maps each coalesce key still queued in the same session to its payload, in queue order.

@@ -573,3 +573,87 @@ async def test_failsafe_page_folded_in_the_saved_queue_files_one_item(monkeypatc
             await wake(send, 'review deadman FAILSAFE (tier 2)', 't_00000009', **FAILSAFE)
         assert filed == ['t_00000009']
         assert sum('notice' in r.payload['text'] for r in saved_wakes(authority, owner)) == 1
+
+
+READ = 'handback\n\nline 1 of the child\'s read\nline 2 of it'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('digest', [False, True])
+async def test_a_notice_keeps_the_childs_read_that_waits(monkeypatch, digest):
+    """Prism 31b73f20e270 / 5253c3bff0f6: a boomerang turn's text is the only full copy of the child's read."""
+    async with chat(monkeypatch, False) as (_, _, authority, owner, key, send):
+        for n in range(8 if digest else 0):
+            await wake(send, f'first {n}', f't_{n:08x}')
+        await wake(send, READ, 't_00000009', wake_sub='boomerang', gateway_session_key=key, gateway_session_id=owner)
+        # A stale notice is dropped whole at its turn: not one that carries the read.
+        await wake(send, 'notice', 't_00000009', kanban_wake_cards=[{'task_id': 't_00000009'}])
+        await wake(send, 'page', 't_00000009', **PAGE)
+        await wake(send, 'newest', 't_00000009')
+        row = saved_wakes(authority, owner)[-1]
+        assert row.payload['text'].count(READ) == 1 and 'newest' in row.payload['text']
+        assert 'kanban_wake_cards' not in row.payload.get('wake_freshness', {})
+        await wake(send, 'second read', 't_00000009', wake_sub='boomerang')
+        text = saved_wakes(authority, owner)[-1].payload['text']
+        assert text.count(READ) == 1 and 'second read' in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('digest', [False, True])
+@pytest.mark.parametrize('waiting, later', [('page', FAILSAFE), ('notice', {})])
+async def test_an_unpinned_wake_does_not_unpin_the_waiting_one(monkeypatch, digest, waiting, later):
+    """Prism d0f7c2ccba90: newer text in the slot of an owner wake does not take it to the next conversation."""
+    from gateway import turn_error_pager
+
+    paged = []
+    monkeypatch.setattr(turn_error_pager, 'page_dropped_wake',
+                        lambda event, reason, key=None: paged.append(event.metadata['card_id']))
+    async with chat(monkeypatch, False) as (runner, _, authority, owner, key, send):
+        for n in range(8 if digest else 0):
+            await wake(send, f'first {n}', f't_{n:08x}')
+        await wake(send, waiting, 't_00000009', gateway_session_key=key, gateway_session_id=owner,
+                   **(PAGE if waiting == 'page' else {}))
+        await wake(send, 'later', 't_00000009', **later)
+        await send('/new')
+        fresh = runner.session_store.peek_session_id(key)
+        assert not any('t_00000009' in r.payload['text'] or 'later' in r.payload['text']
+                       for r in saved_wakes(authority, fresh))
+        assert paged == ['t_00000009']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('digest', [False, True])
+async def test_a_wake_moved_by_new_keeps_its_cards_slot(monkeypatch, digest):
+    """Prism 4cbe715c3b39: the card's next wake finds the moved one."""
+    async with chat(monkeypatch, False) as (runner, _, authority, owner, key, send):
+        for n in range(8 if digest else 0):
+            await wake(send, f'first {n}', f't_{n:08x}')
+        if digest:
+            await wake(send, 'pinned', 't_00000008', gateway_session_key=key, gateway_session_id=owner)
+        await wake(send, 'older', 't_00000009')
+        agent = runner._session_state(key).turn.agent
+        await send('/new')
+        runner._session_state(key).turn.agent = agent
+        fresh = runner.session_store.peek_session_id(key)
+        before = len(saved_wakes(authority, fresh))
+        await wake(send, 'newest', 't_00000009')
+        rows = saved_wakes(authority, fresh)
+        assert len(rows) == before
+        assert sum('newest' in r.payload['text'] for r in rows) == 1
+        assert not any('older' in r.payload['text'] for r in rows)
+
+
+@pytest.mark.asyncio
+async def test_a_moved_wake_never_replaces_a_newer_one(monkeypatch):
+    """A wake for the same card can reach the fresh session before the old one is moved there: both stay."""
+    from gateway import session_automation
+
+    async with chat(monkeypatch, False) as (runner, _, authority, owner, key, send):
+        await wake(send, 'older', 't_00000009')
+        agent = runner._session_state(key).turn.agent
+        fresh = runner.session_store.reset_session(key).session_id
+        runner._session_state(key).turn.agent = agent
+        await wake(send, 'newest', 't_00000009')
+        await session_automation.move_route_wakes(runner, key, owner)
+        assert sorted(r.payload['text'] for r in saved_wakes(authority, fresh)) == ['newest', 'older']
+        assert not saved_wakes(authority, owner)

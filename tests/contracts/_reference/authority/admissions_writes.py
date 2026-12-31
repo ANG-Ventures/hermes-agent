@@ -181,7 +181,8 @@ class AdmissionWritesMixin:
 
     def admit_wake(self, *, epoch: int, principal_id: str, session_id: str, request_id: str,
                    payload: Mapping[str, Any], facts: AdmissionFacts, gate: AdmissionGate,
-                   hold_result: AdmissionHold, merge: Callable, select: Callable | None = None) -> tuple[AdmissionRecord, bool]:
+                   hold_result: AdmissionHold, merge: Callable, select: Callable | None = None,
+                   moves: str | None = None) -> tuple[AdmissionRecord, bool]:
         state = self._state()
         with state.guarded():
             if select is not None:
@@ -192,7 +193,7 @@ class AdmissionWritesMixin:
                 facts = select(saved)
             row, created = self.admit(epoch=epoch, principal_id=principal_id, session_id=session_id,
                                       request_id=request_id, payload=payload, gate=gate, facts=facts,
-                                      hold_result=hold_result)
+                                      hold_result=hold_result, moves=moves)
             if created:
                 saved = state.snapshot["admissions"]
                 old = hold_result.coalesced

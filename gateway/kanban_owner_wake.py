@@ -1752,14 +1752,8 @@ async def deliver_turn(runner: Any, entry: Any, text: str,
             ],
         },
     )
-    event._gateway_accepted = False
-    from gateway.wake import WakeRefused
-    from persistence.core.errors import STORE_FAILURES, AuthorityRefusal
-    try:
-        await adapter.handle_message(event)
-    except (AuthorityRefusal, *STORE_FAILURES) as exc:  # not taken: the caller keeps the wake and its claim
-        raise WakeRefused(str(exc), reason=getattr(exc, "reason", None)) from exc
-    return event._gateway_accepted is True
+    from gateway.wake import offer
+    return await offer(adapter, event)
 
 
 def _scan_inputs(mode, state, now, pr_health, default_health, runner):

@@ -378,7 +378,8 @@ async def gate_stopped_event(runner: Any, key: str, event: Any, adapter: Any) ->
     if (state.automatic_turns_paused is not True and getattr(event, 'internal', False)
             and (meta.get('hermes_gateway_wake') or meta.get('kanban_owner_wake')) and not event.media_urls
             and runner._session_state(key).turn.event is not event and runner._is_session_running(key)):
-        from gateway.run_busy import _is_plugin_wake, admit_busy_wake
+        from gateway.run_busy import _is_plugin_wake
+        from gateway.saved_wakes import admit_busy_wake
         from gateway.session_ingress import executing_admission
         authority = chat_authority(runner, event.source)
         if (authority is not None and not executing_admission.get() and not _is_plugin_wake(event)

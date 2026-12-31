@@ -158,6 +158,18 @@ def session_owned_by_profile(config: Any, profile: Optional[str], session_id: An
     return row is not None and (row.profile_name or profile) == profile
 
 
+async def offer(adapter: Any, event: Any) -> bool:
+    """Hand *event* to the adapter; whether it was accepted. ``WakeRefused``: the chat is alive, its saved queue
+    refused the wake, and the caller keeps it."""
+    from persistence.core.errors import STORE_FAILURES, AuthorityRefusal
+    event._gateway_accepted = False
+    try:
+        await adapter.handle_message(event)
+    except (AuthorityRefusal, *STORE_FAILURES) as exc:
+        raise WakeRefused(str(exc), reason=getattr(exc, "reason", None)) from exc
+    return event._gateway_accepted is True
+
+
 async def admit_internal_event(adapter: Any, event: Any) -> None:
     """Require a concrete adapter admission, not merely a handler returning None.
 
@@ -170,12 +182,7 @@ async def admit_internal_event(adapter: Any, event: Any) -> None:
     # on the in-process queue spools it for the next boot instead (t_cff27691).
     if _runner_draining(adapter) and not _drain_spools_wake(adapter, event):
         raise WakeRefused("gateway is draining; retry after restart", reason="runtime_draining")
-    from persistence.core.errors import STORE_FAILURES, AuthorityRefusal
-    try:
-        await adapter.handle_message(event)
-    except (AuthorityRefusal, *STORE_FAILURES) as exc:  # the chat is alive, its saved queue refused the wake
-        raise WakeRefused(str(exc), reason=getattr(exc, "reason", None)) from exc
-    if event._gateway_accepted is not True:
+    if not await offer(adapter, event):
         raise WakeNotAccepted()
     # handle_message can await before it claims or queues the event (Telegram topic recovery, the
     # busy handler's profile scope). A drain seen here dooms the stored event: the drain gate refuses

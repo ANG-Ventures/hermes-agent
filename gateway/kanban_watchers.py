@@ -3394,27 +3394,8 @@ class GatewayKanbanWatchersMixin:
                             # delivery; the wake injection stays best-effort.
                             # Before the batch is settled: a gateway killed in
                             # between delivers it again, wake included.
-                            try:
-                                await _push_wake()
-                            except WakeRefused as _refused:   # as above; the line is posted and stays so
-                                await _settle.refund_wake(d, _refused)
-                                if not recorded:   # no record owes the wake: only the batch can bring it back
-                                    await _settle.put_back(self, d)
-                                    continue
-                                d["waiting"] = True
-                            # A wake that keeps failing must show in normal logs: WARNING, with its traceback.
-                            except Exception as _wk_err:  # health: allow BLE001 -- must not wedge the tick
-                                if recorded:
-                                    # The passive delivery succeeded. Retry just the debt;
-                                    # do not rewind its line or count against the subscription.
-                                    dead = {i for i, ref in d["held"].items() if ref[2] >= MAX_SEND_FAILURES}
-                                    await finish_wakes(d, "dead", dead)
-                                    d["waiting"] = bool(d["held"]) or d.get("waiting")
-                                await finish_wakes(d, "retry")
-                                logger.warning(
-                                    "kanban notifier: wakeup injection failed for %s: %s",
-                                    sub["task_id"], _wk_err, exc_info=True,
-                                )
+                            if not await _settle.wake_beside_line(self, d, _push_wake, recorded):
+                                continue
                         # Delivery complete: the batch is settled and not
                         # delivered again.
                         await finish_wakes(d, "delivered" if _wake_kinds else "dropped")

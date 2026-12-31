@@ -608,3 +608,19 @@ def test_a_wake_whose_merge_fails_leaves_the_waiting_one_queued(queue):
     row, created = admit("c", lambda payload, previous: {"text": previous["text"] + payload["text"]})
     assert created and row.payload == {"text": "bc"}
     assert [r.request_id for r in queue.pending()] == ["c"]
+
+
+def test_a_moved_wake_can_keep_its_key(queue):
+    def admit(session_id, request_id, **extras):
+        return queue.store.admissions.admit_wake(
+            epoch=queue.epoch, principal_id=PRINCIPAL, session_id=session_id, request_id=request_id,
+            payload={"text": request_id}, facts=_card("card:K"), gate=None, hold_result=AdmissionHold(),
+            merge=lambda payload, previous: {"text": (previous or {"text": ""})["text"] + payload["text"]}, **extras)
+
+    queue.store.sessions.create(NewSession(session_id="sess-fresh", source="contract"))
+    old, _ = admit(SESSION, "b")
+    admit("sess-fresh", "b", moves=old.admission_id)
+    assert queue.pending() == []
+    # CONTRACT: the card's next wake finds the moved one.
+    admit("sess-fresh", "c")
+    assert [r.payload["text"] for r in queue.pending("sess-fresh")] == ["bc"]

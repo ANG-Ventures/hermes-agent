@@ -879,11 +879,12 @@ async def move_route_wakes(runner, session_key, old_session_id):
     if entry is None or not old_session_id:
         return
     import asyncio
+    from dataclasses import replace
     from functools import partial
-    from gateway.run_busy import without_pinned_wakes
+    from gateway.saved_wakes import saved_wake_key, without_pinned_wakes
     from gateway.session_authority import LiveSession, admission_row
     from gateway.session_detached import lane_source
-    from gateway.session_results import admission_facts
+    from gateway.session_results import admission_facts, input_facts
     from gateway.session_runtime_workers import tracked_write
     old = SessionRef(authority.profile_id, authority.logical_owner(old_session_id))
     new = SessionRef(authority.profile_id, authority.logical_owner(entry.session_id))
@@ -920,11 +921,19 @@ async def move_route_wakes(runner, session_key, old_session_id):
             # One write: the wake leaves the old session, keeps its Stop's hold and queues here, or stays as it was. No
             # gate: this is no new input, and left on the closed conversation when a restart begins, it would never run.
             decision = AdmissionHold()
-            moved = admission_row(store.admissions.admit(
-                epoch=authority.epoch, principal_id=row.principal_id, session_id=new.session_id,
-                request_id=row.request_id, payload=payload, moves=row.admission_id, hold_result=decision,
-                facts=admission_facts(store, payload, principal_id=row.principal_id, request_id=row.request_id))[0])
-            return moved, decision.held, decision.coalesced
+            who = dict(principal_id=row.principal_id, request_id=row.request_id)
+            where = dict(who, epoch=authority.epoch, session_id=new.session_id, payload=payload,
+                         moves=row.admission_id, hold_result=decision)
+            key = saved_wake_key(payload)
+            if key is None:
+                moved, _ = store.admissions.admit(**where, facts=admission_facts(store, payload, **who))
+            else:
+                # It keeps its key, so the card's next wake finds it; a newer wake that has it already keeps it.
+                facts = input_facts(payload, **who, wake_kind='digest' if 'wake_digest' in payload else None)
+                moved, _ = store.admissions.admit_wake(
+                    **where, facts=facts, gate=None, merge=lambda incoming, _: incoming,
+                    select=lambda saved: facts if key in saved else replace(facts, coalesce_key=key))
+            return admission_row(moved), decision.held, decision.coalesced
 
         async def readmitted(result, row=row, dropped=dropped):
             moved, held, coalesced = result
