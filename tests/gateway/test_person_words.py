@@ -101,6 +101,36 @@ _UNMASKED = {
             text = event.text if quick else row_content(event.text)
             path.write_text(text)
         """,
+    "a mask some calls skip": """
+        from gateway.inbound_record import row_content
+        def keep(path, user_text, redact):
+            if redact:
+                user_text = row_content(user_text)
+            path.write_text(user_text)
+        """,
+    "words given after the mask": """
+        from gateway.inbound_record import row_content
+        def keep(path, user_text, event):
+            user_text = row_content(user_text)
+            user_text = event.text
+            path.write_text(user_text)
+        """,
+    "words given later in the loop": """
+        from gateway.inbound_record import row_content
+        def keep(path, user_text, events):
+            user_text = row_content(user_text)
+            for event in events:
+                path.write_text(user_text)
+                user_text = event.text
+        """,
+    "history": """
+        def keep(path, conversation_history):
+            path.write_text(conversation_history)
+        """,
+    "instructions": """
+        def keep(path, ephemeral_system_prompt):
+            path.write_text(ephemeral_system_prompt)
+        """,
 }
 _MASKED = {
     "masked row": """
@@ -113,6 +143,15 @@ _MASKED = {
         async def keep(path, runner, event):
             text = await inbound_record.off_loop_if_long(event.text, runner, None, inbound_record.row_content, event.text)
             path.write_text(text)
+        """,
+    "masked, then trimmed": """
+        from gateway.inbound_record import masking_on, row_content
+        def keep(path, user_text):
+            if masking_on():
+                user_text = row_content(user_text)
+            with open(path) as fh:
+                user_text = user_text.strip()
+                path.write_text(user_text)
         """,
     "no words": """
         def keep(path, event):
@@ -188,6 +227,41 @@ async def test_the_restart_spool_masks_every_field_it_stores(monkeypatch, tmp_pa
     with _setting(False):
         record, turn = await _spool(_runner(), event, None)
     assert record["text"] == _CARD and turn.media_urls == event.media_urls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("masking", [True, False])
+async def test_the_restart_spool_masks_a_number_only_a_clips_name_shows(monkeypatch, tmp_path, masking):
+    """Prism 22b6b94fca24: a transcribed clip has left ``media_urls``, its name stays with his words."""
+    monkeypatch.setattr(restart_followups, "spool_dir", lambda home=None: tmp_path / "gateway" / "spool")
+    event = MessageEvent(text="pay it", source=SessionSource(platform=Platform.TELEGRAM, chat_id="1", user_id="1"),
+                         _said=(inbound_record.Said("", (f"{VISA}.ogg",), ("pay it",)),))
+    with _setting(masking):
+        record, turn = await _spool(_runner(), event, None)
+    assert (VISA in json.dumps(record)) is not masking
+    assert turn._said[0][2] in (("pay it",), ["pay it"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("written", [0, 2], ids=["none of it", "half of it"])
+async def test_a_spooled_file_that_cannot_be_copied_is_still_opened(monkeypatch, tmp_path, written):
+    """Prism 095d82997f74: a folder that cannot be written, a disk that is full."""
+    monkeypatch.setattr(restart_followups, "spool_dir", lambda home=None: tmp_path / "gateway" / "spool")
+    cached = tmp_path / "cache" / f"{VISA}.pdf"
+    cached.parent.mkdir()
+    cached.write_bytes(b"%PDF")
+
+    def copy(source, target):
+        if written:
+            with open(target, "wb") as fh:
+                fh.write(b"%PDF"[:written])
+        raise OSError("no space")
+    monkeypatch.setattr(inbound_record.shutil, "copy2", copy)
+    event = MessageEvent(text="see", media_urls=[str(cached)], source=SessionSource(platform=Platform.TELEGRAM, chat_id="1", user_id="1"))
+    with _setting(True):
+        record, turn = await _spool(_runner(), event, None)
+    assert VISA not in json.dumps(record)
+    assert turn.media_urls == [str(cached)] and os.listdir(cached.parent) == [cached.name]
 
 
 def test_a_field_that_holds_no_words_is_a_field():

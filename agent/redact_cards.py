@@ -38,6 +38,7 @@ import os
 import re
 import subprocess
 from functools import partial
+from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
@@ -376,6 +377,18 @@ def same_but_masked(one: str, other: str) -> bool:
     hidden = [mask_alike(t, "", numbers=shown_numbers(t).union(*(card_numbers(_LINE_ENDS.sub(gap, t)) for gap in ("", " "))),
                          all_values=True, json_quoting=True) for t in (one, other)]
     return hidden[0] == hidden[1]
+
+
+def behind_card_mask(path: Path) -> Path:
+    """The file *path* names once the card mask hid a number in it: the one entry of its folder whose name differs only in
+    what the mask hides. *path* when there is none, or two."""
+    if "XXXX" not in path.name:
+        return path
+    try:
+        found = [entry for entry in os.listdir(path.parent) if entry != path.name and same_but_masked(entry, path.name)]
+    except OSError:
+        return path
+    return path.parent / found[0] if len(found) == 1 else path
 
 
 def shown_numbers(text: str) -> set[str]:

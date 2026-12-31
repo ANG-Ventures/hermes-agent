@@ -178,6 +178,8 @@ def admit_api_steps(adapter, **kwargs):
     text, history = kwargs['user_message'], None if kwargs.get('history_from_session') else kwargs['conversation_history']
     if inbound_record.masking_on():
         text, history = yield partial(inbound_record.client_words, text, history)
+        if settings['ephemeral_system_prompt']:   # the request's system message
+            settings['ephemeral_system_prompt'] = yield partial(inbound_record.row_content, settings['ephemeral_system_prompt'])
     payload = json.loads(canonical_json({'text': text, 'api_turn_v1': {'history': history, 'settings': settings}}))
     run_owner_scope = kwargs.get('run_owner_scope')
     if run_owner_scope is not None:

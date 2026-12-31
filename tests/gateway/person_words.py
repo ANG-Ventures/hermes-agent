@@ -31,8 +31,10 @@ ROOT = Path(__file__).resolve().parents[2]
 #: settings, so a value they returned is not masked here.
 MASKS = frozenset({
     "mask_user_message_content", "row_content", "event_words", "spooled", "admitted",
-    "submitted", "client_words", "row_display", "steer_display_metadata", "_stored",
+    "submitted", "client_words", "sent_history", "row_display", "steer_display_metadata", "_stored",
 })
+#: The mask's own questions: is the setting on, can the words hold a number.
+_MASK_ASKED = frozenset({"masking_on", "may_hold_card"})
 #: ``MessageEvent`` fields that hold no words of a message: ids, kinds, times, flags, and what the operator configured.
 NO_WORDS = frozenset({
     "message_type", "user_id", "user_name", "source", "message_id", "delivery_id", "ledger_message_id",
@@ -45,7 +47,7 @@ NO_WORDS = frozenset({
 #: What a turn's text, its title and its quote are called once they left their event or their request.
 TURN_WORDS = frozenset({
     "message_text", "user_message", "persist_user_message", "title_user_message", "original_user_message", "title_preview",
-    "excerpt", "user_text", "conversation_history",
+    "excerpt", "user_text", "conversation_history", "ephemeral_system_prompt",
 })
 #: The same, for a parameter that no caller in the gateway gives.
 GIVEN_WORDS = TURN_WORDS | {"prompt", "updates"}
@@ -178,6 +180,43 @@ class Function:
                 for one in (*node.args, *(k.value for k in node.keywords)):
                     give(node.func.value, one)
         return out
+
+    @functools.cached_property
+    def places(self) -> dict[tuple, tuple]:
+        """``(line, column)`` of a node -> the blocks it stands in, outermost first: ``(block, which statement, is a loop's)``."""
+        out: dict[tuple, tuple] = {}
+
+        def walk(node: Any, path: tuple) -> None:
+            if hasattr(node, "lineno"):
+                out.setdefault((node.lineno, node.col_offset), path)
+            for name, held in ast.iter_fields(node):
+                loop = name == "body" and isinstance(node, (ast.For, ast.AsyncFor, ast.While))
+                # A body that runs whenever its statement does, or whenever there is something to mask.
+                always = name == "body" and (isinstance(node, (ast.With, ast.AsyncWith)) or (
+                    isinstance(node, ast.If) and isinstance(node.test, ast.Call)
+                    and getattr(node.test.func, "attr", getattr(node.test.func, "id", None)) in _MASK_ASKED))
+                for at, one in enumerate(held if isinstance(held, list) else [held]):
+                    if isinstance(one, (ast.stmt, ast.ExceptHandler, ast.match_case)):
+                        walk(one, path if always else (*path, ((id(node), name), at, loop)))
+                    elif isinstance(one, ast.AST):
+                        walk(one, path)
+
+        walk(self.node, ())
+        return out
+
+    def before(self, one: Any, use: Any) -> bool:
+        """Whether *one* always ran when *use* does: it stands above *use*, in a block *use* is in too."""
+        first, then = (self.places.get((n.lineno, n.col_offset), ()) for n in (one, use))
+        if one.lineno >= use.lineno or len(first) > len(then):
+            return False
+        return [p[0] for p in first] == [p[0] for p in then[:len(first)]] and [p[1] for p in first[:-1]] == [
+            p[1] for p in then[:len(first) - 1]]
+
+    def between(self, mask: Any, given: Any, use: Any) -> bool:
+        """Whether *given* can run after *mask* and before *use*: it stands between them, or below in a loop round *use*."""
+        loops = [{p[0] for p in self.places.get((n.lineno, n.col_offset), ()) if p[2]} for n in (mask, given, use)]
+        return given is not mask and (mask.lineno < given.lineno < use.lineno or (
+            given.lineno >= use.lineno and bool((loops[1] & loops[2]) - loops[0])))
 
     @property
     def where(self) -> str:
@@ -400,15 +439,17 @@ class Source:
                 known = known and sure
         return held, known
 
-    @staticmethod
-    def _masked_before(name: str, use: Any, function: Function) -> bool:
-        """Whether *function* gave *name* its own masked value above *use* (``event = admitted(event)``)."""
-        return any(isinstance(given, (ast.Call, ast.Await, ast.Yield)) and given.lineno < use.lineno and _mask_call(given)
-                   and any(ast.unparse(n) == name for n in ast.walk(given) if isinstance(n, (ast.Name, ast.Attribute)))
-                   for given in function.bound.get(name, ()))
+    def _masked_before(self, name: str, use: Any, function: Function) -> bool:
+        """Whether *function* gave *name* its own masked value (``event = admitted(event)``) on every way to *use*, and
+        nothing a person said since."""
+        given = function.bound.get(name, ())
+        return any(isinstance(one, (ast.Call, ast.Await, ast.Yield)) and _mask_call(one) and function.before(one, use)
+                   and any(ast.unparse(n) == name for n in ast.walk(one) if isinstance(n, (ast.Name, ast.Attribute)))
+                   and not any(self.value(other, function)[0] for other in given if function.between(one, other, use))
+                   for one in given)
 
     def _named(self, node: Any, function: Function) -> tuple[set, bool]:
-        if _NO_TEXT.search(node.id):
+        if _NO_TEXT.search(node.id) and not is_word(node.id):
             return set(), True
         at: Optional[Function] = function
         while at is not None:

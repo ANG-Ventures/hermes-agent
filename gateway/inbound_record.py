@@ -29,10 +29,11 @@ import os
 import re
 import shutil
 import uuid
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from contextvars import copy_context
 from copy import copy
 from functools import partial
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, NamedTuple, TypeVar
 
@@ -281,8 +282,9 @@ def spooled(runner: Any, fields: Any, source: Any, text: str) -> tuple:
     _each(beside, names.append)
     turn_text = _turn_words(*said, *around, text)   # his words may hold a number the queued text lost to the mask
     copies = _turn_words(*said, prompt, steers, *(rec.get(k) for k in _SAID), *names, *kept)
-    # A cached file is named as its sender named it.
+    # A cached file is named as its sender named it; a transcribed clip has left ``media_urls`` but not his words.
     files = [os.path.basename(path) for path in held.get("media_urls") or () if isinstance(path, str)]
+    files += [clip for one in held.get("_said") or () for clip in one[1]]
     names += files
     copies = _turn_words(copies, *files)
     # The merge joins his messages with a line break, so the text does not show a number split over two of them.
@@ -305,7 +307,7 @@ def spooled(runner: Any, fields: Any, source: Any, text: str) -> tuple:
     out.update({name: _each(beside[name], hide) for name in ("media_filenames", _KEPT_NAMES) if name in beside})
     if kept:
         out["metadata"] = {**out["metadata"], wake_digest.KEPT_READS_KEY: wake_digest.masked_reads(meta, text, masked, hide)}
-    if files:
+    if held.get("media_urls"):
         out["media_urls"] = [_renamed(path, hide) for path in held["media_urls"]]
     if held.get("_said"):
         now = {os.path.basename(old): os.path.basename(new)   # a clip is found by the name of its file
@@ -328,14 +330,26 @@ def _renamed(path: Any, hide: Callable[[str], str]) -> Any:
     first stays, this process may still run the message. Raises nothing: a message is worth more than its file."""
     if not isinstance(path, str) or "://" in path or (name := hide(os.path.basename(path))) == os.path.basename(path):
         return path
-    kept = os.path.join(os.path.dirname(path), name)
+    folder = os.path.dirname(path)
+    kept, part = os.path.join(folder, name), os.path.join(folder, f".{uuid.uuid4().hex}.part")
     try:
         if os.path.exists(kept) and not filecmp.cmp(path, kept, shallow=False):   # another card with the same last four
-            kept = os.path.join(os.path.dirname(path), f"{uuid.uuid4().hex[:8]}_{name}")
-        shutil.copy2(path, kept)
-    except OSError as exc:   # gone already: the replay has no file under either name. No traceback: it quotes the path
-        logger.warning("a file of a spooled message was not kept under a masked name: %s", type(exc).__name__)
+            kept = os.path.join(folder, f"{uuid.uuid4().hex[:8]}_{name}")
+        try:
+            shutil.copy2(path, part)
+            os.replace(part, kept)   # whole or not at all: a full disk leaves no half of a file under this name
+        finally:
+            with suppress(OSError):
+                os.unlink(part)
+    except OSError as exc:   # the replay finds the first by the masked name (``spooled_file``). No traceback: it quotes the path
+        logger.warning("a file of a spooled message was not copied to a masked name: %s", type(exc).__name__)
     return kept
+
+
+def spooled_file(path: Any) -> Any:
+    """Where the replay opens a spooled *path*: there, or at the file it was to be a copy of when that copy failed."""
+    from agent.redact_cards import behind_card_mask
+    return path if not isinstance(path, str) or "://" in path or os.path.exists(path) else str(behind_card_mask(Path(path)))
 
 
 # Not an event field: the file names in ``media_urls``, which the admission's retained copies would keep.
@@ -399,7 +413,8 @@ def row_content(content: Any, runner: Any = None, source: Any = None, turn: Any 
 
 def submitted(payload: dict, runner: Any = None, source: Any = None) -> dict:
     """A client's prompt (``SessionAuthority._submit``) as its admission may hold it: the text, the text sent to the
-    model instead, what he said aloud before it, the title preview and the quote, each masked beside the others."""
+    model instead, what he said aloud before it, the title preview and the quote, each masked beside the others. A retry
+    is judged by these words too: a digest of the ones he typed would give the number away (its last four are shown)."""
     from gateway.session_display import admit_display, display_words, row_display
     shown, cli = payload.get("display_v1") or {}, payload.get("cli_turn_v1") or {}
     text, sent, surface = payload["text"], cli.get("api_text") or "", payload.get("surface_v1") or {}
@@ -417,11 +432,19 @@ def submitted(payload: dict, runner: Any = None, source: Any = None) -> dict:
     return out
 
 
-def client_words(text: Any, history: Any) -> tuple:
-    """``(text, history)`` of an API request as its admission may hold them."""
-    rows = history and [{**row, "content": row_content(row["content"])} if isinstance(row, dict) and row.get("role") == "user"
+def client_words(text: Any, history: Any, runner: Any = None, source: Any = None) -> tuple:
+    """``(text, history)`` of an API request as its admission may hold them, or a remote server may get them."""
+    hide = partial(row_content, runner=runner, source=source)
+    rows = history and [{**row, "content": hide(row["content"])} if isinstance(row, dict) and row.get("role") == "user"
                         and "content" in row else row for row in history]
-    return row_content(text), rows
+    return hide(text), rows
+
+
+async def sent_history(rows: list, runner: Any, source: Any) -> list:
+    """*rows* as a remote server may get them: those stored before the setting was on still hold a number."""
+    if not masking_on(runner, source):
+        return rows
+    return (await asyncio.to_thread(client_words, "", rows, runner, source))[1]
 
 
 def event_words(words: Any, event: Any, runner: Any = None, turn: Any = "") -> Any:

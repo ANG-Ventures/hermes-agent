@@ -811,10 +811,10 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         # note rides there) so the remote reads the same transcript the local path would.
         api_messages: list[dict[str, Any]] = [{"role": "system", "content": context_prompt}] if context_prompt else []
         _api_text = self._proxy_history_text
-        api_messages += [
+        api_messages += await inbound_record.sent_history([
             {"role": msg.get("role"), "content": _api_text(msg)}
             for msg in history if msg.get("role") in {"user", "assistant"} and _api_text(msg)
-        ]
+        ], self, source)
         # The gateway's one-shot must-deliver notes (the /branch thread correction, voice-channel
         # state, onboarding) are consumed by the local TurnRunner only; a proxied turn forwards them
         # on the user message the same way (Prism f813c37414ba), persisting the sent bytes as the

@@ -98,6 +98,77 @@ async def test_the_remote_server_and_the_row_of_a_proxied_turn_get_no_number(mon
         assert result["messages"][0] == {"role": "user", "content": message}
 
 
+@pytest.mark.asyncio
+@ON_OFF
+async def test_the_remote_server_gets_no_number_out_of_the_history(monkeypatch, masking):
+    """Prism bb695690e83a: rows stored while the setting was off."""
+    monkeypatch.setenv("GATEWAY_PROXY_URL", "http://host:8642")
+    session = proxy._FakeSession(proxy._FakeSSEResponse(sse_chunks=["data: [DONE]\n\n"]))
+    history = [{"role": "user", "content": CARD, "api_content": f"{CARD}, sent"}, {"role": "assistant", "content": "ok"}]
+    before = json.dumps(history)
+    with patch("gateway.run._load_gateway_config", return_value={}), proxy._patch_aiohttp(session), _setting(masking):
+        await proxy._make_runner()._run_agent_via_proxy(
+            message="continue", context_prompt="", history=history, source=proxy._make_source(), session_id="s")
+    shown = HIDDEN if masking else VISA
+    assert session.captured_json["messages"] == [
+        {"role": "user", "content": f"Card: {shown}, sent"}, {"role": "assistant", "content": "ok"}, {"role": "user", "content": "continue"}]
+    assert json.dumps(history) == before
+
+
+# -- the shutdown flush: the profile the message is for --------------------------------------------------------------
+
+@pytest.mark.parametrize("owner_masks", [True, False])
+@pytest.mark.parametrize("kind", ["event", "text"])
+def test_a_flushed_message_is_masked_as_its_own_profile_says(tmp_path, monkeypatch, owner_masks, kind):
+    """Prism 0de47263f9b7: one shutdown flushes the messages of every served profile, and one start recovers them."""
+    from gateway import shutdown_flush
+    launch = tmp_path / ".hermes"
+    named = launch / "profiles" / "work"
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+    monkeypatch.setenv("HERMES_HOME", str(launch))
+    for home, masks in ((launch, not owner_masks), (named, owner_masks)):
+        home.mkdir(parents=True, exist_ok=True)
+        (home / "config.yaml").write_text(f"security:\n  mask_card_numbers_user_messages: {str(masks).lower()}\n")
+    source = SessionSource(platform=Platform.TELEGRAM, chat_id="1", user_id="1", profile="work")
+    value = MessageEvent(text=CARD, source=source) if kind == "event" else CARD
+    shown = HIDDEN if owner_masks else VISA
+    assert shutdown_flush.flush_overflow_to_file({"agent:work:telegram:dm:1": [value]}) == 1
+    [path] = (launch / "pending_messages").glob("*.json")
+    payload = json.loads(path.read_text())
+    assert payload["data"]["text"] == f"Card: {shown}"
+
+    payload["data"]["text"] = CARD   # as an earlier build flushed it
+    path.write_text(json.dumps(payload))
+    rows = []
+    monkeypatch.setattr(shutdown_flush.host_pin, "append_outside_a_turn", lambda _store, _sid, row: rows.append(row.content))
+    target = SimpleNamespace(scope=SimpleNamespace(profile_dir=named))
+    assert shutdown_flush.recover_pending_to_db(SimpleNamespace(), session_resolver=lambda _key, not_after=None: ("s", target)) == 1
+    assert rows == [f"Card: {shown}"]
+
+
+# -- a file shared in a hosted room -----------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("masking", [True, False])
+@pytest.mark.parametrize("prompt, name", [("read", f"{VISA}.txt"), (CARD, "note.txt"), (CARD, f"a{VISA}.txt")])
+def test_a_masked_hosted_input_is_still_the_one_its_room_sent(tmp_path, monkeypatch, masking, prompt, name):
+    """Prism a8f0b0c61cd4: the claim compares the admission with the room's prompt and files, and the member opens them."""
+    from pathlib import Path
+    from gateway import session_hosted_attachments as hosted
+    from tests.gateway.test_session_hosted_transport import _SourceTask
+    task = _SourceTask(tmp_path, monkeypatch, b"the bill", name=name, prompt=prompt)
+    rpc = SimpleNamespace(authority=task.authority, room_id="room", member_id="two")
+    with task.db, _setting(masking):
+        kept = inbound_record.submitted(hosted.submission_payload(rpc, prompt, task.bound))
+        digests = [task.store.read(room_id="room", attachment_id=task.bound[0]["attachment_id"], event_id="event",
+                                   recipient_member_id="two").attachment["sha256"]]
+        assert (VISA in kept["text"]) is not masking
+        assert Path(kept["text"].split("file: ")[1].split("\n")[0]).read_bytes() == b"the bill"
+        assert hosted.is_committed(kept, hosted.committed_submission_payload(rpc, prompt, task.bound))
+        assert hosted.is_committed(kept, hosted.attested_submission_payload(prompt, task.bound, digests))
+        assert not hosted.is_committed(kept, hosted.attested_submission_payload(f"{prompt}, twice", task.bound, digests))
+        hosted.verify_attested_documents(prompt, task.bound, digests)
+
+
 # -- Prism's open findings on #2633 ---------------------------------------------------------------------------------
 
 @pytest.mark.asyncio
@@ -168,10 +239,22 @@ def test_an_api_request_keeps_no_number_in_its_text_or_history(masking):
     assert history[1] == {"role": "assistant", "content": "ok"}
 
 
+@pytest.mark.parametrize("masking", [True, False])
+def test_an_api_admission_keeps_no_number_of_the_system_message(api, owner, masking):
+    """Prism 4ea1a6cc2428: neither the admission nor the settings the session keeps for its later turns."""
+    from gateway.session_api_turn import admit_api_turn, api_settings
+    with _setting(masking):
+        _, ref, row = admit_api_turn(api, session_id="s", request_id="r", user_message="Continue", conversation_history=[],
+                                     ephemeral_system_prompt=CARD)
+    shown = f"Card: {HIDDEN if masking else VISA}"
+    assert row["payload"]["api_turn_v1"]["settings"]["ephemeral_system_prompt"] == shown
+    assert api_settings(owner, ref)["ephemeral_system_prompt"] == shown
+
+
 def test_the_response_store_keeps_no_number_a_client_sent(tmp_path):
     from gateway.platforms.api_server_response_store import ResponseStore
     store = ResponseStore(db_path=str(tmp_path / "r.db"))
-    data = {"response": {"id": "resp_1"}, "conversation_history": [{"role": "user", "content": CARD}]}
+    data = {"response": {"id": "resp_1"}, "conversation_history": [{"role": "user", "content": CARD}], "instructions": CARD}
     try:
         for masking in (False, True):
             with _setting(masking):
@@ -207,6 +290,17 @@ def test_the_quick_look_of_the_row_mask_lets_no_card_number_past():
     amex = "378" + "0" * 12
     for text in (VISA, "-".join(VISA), "X" * 12 + LAST, amex, VISA.translate({48 + n: 0xFF10 + n for n in range(10)})):
         assert inbound_record._MAY_HOLD_CARD.search(f"a {text} b"), text
+
+
+def test_an_uploaded_room_file_is_named_without_the_number():
+    from gateway import session_hosted_attachments as hosted
+    names = []
+    store = SimpleNamespace(put=lambda **kw: names.append(kw["name"]))
+    with patch.object(hosted, "_room_attachments", lambda _service: nullcontext(store)):
+        for masking in (True, False):
+            with _setting(masking):
+                hosted.store_upload(None, "room", {"data_base64": "QQ==", "name": f"{VISA}.txt"})
+    assert names == [f"{HIDDEN}.txt", f"{VISA}.txt"]
 
 
 def test_a_session_is_titled_without_the_number():
