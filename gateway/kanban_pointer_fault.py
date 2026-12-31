@@ -24,21 +24,55 @@ RETRY_S = 300.0                         # an undelivered page is sent again this
 _paged: Optional[str] = None            # the fault that was paged, or is being paged now
 _logged: Optional[str] = None
 _retry_at = float("inf")                # monotonic time of the next try of an undelivered page
+_said_waiting = float("-inf")           # monotonic time of the last touch of kanban_coordinator.WAITS
+_here: Optional[bool] = None            # what the last tick read: the board is here
+_unfed = ""                             # why this home places nothing, as last logged (kanban_home_files.fault)
 
 
 def board_is_here() -> bool:
     """Whether this computer's dispatcher may place cards: the board is here. False while it is away or moving, and
     while the pointer cannot be read (then :func:`_note` logs and pages)."""
-    global _paged, _logged, _retry_at
-    from hermes_cli.kanban_coordinator import away
+    global _paged, _logged, _retry_at, _here, _unfed
+    from hermes_cli import kanban_home_files
+    from hermes_cli.kanban_coordinator import _home, away
     try:
         pointer = away()
     except (OSError, ValueError) as exc:    # unreadable, not JSON, not UTF-8, or a state that is none of the three
         _note(f"{type(exc).__name__}: {exc}")
+        _here = False
         return False
     with _lock:
         _paged, _logged, _retry_at = None, None, float("inf")
-    return pointer is None
+    _here = pointer is None
+    if pointer is not None:
+        kanban_home_files.feed_soon(pointer, _home())   # the board's first home keeps sending what its dispatcher reads
+        return False
+    why = kanban_home_files.fault(_home())  # the tick still runs (reclaims, renewals); the pool reads as refused
+    if why != _unfed:
+        _unfed = why
+        (logger.error if why else logger.info)(
+            "kanban dispatcher: %s", f"no card is placed: {why}" if why else "this home may place cards again")
+    return True
+
+
+def arrived() -> bool:
+    """Whether the board came to this computer since the dispatcher's last tick found it away: that tick's sleep
+    ends now, once, instead of after its interval, so a home whose gateway ran before the move places within a
+    second."""
+    global _said_waiting, _here
+    if _here is not False:
+        return False
+    from hermes_cli.kanban_coordinator import WAITS, _home, away
+    try:
+        if away() is None:
+            _here = None        # said once: a tick that `hermes pause` stops never reads the pointer again
+            return True
+        if time.monotonic() - _said_waiting >= 3:       # `move --start-first` waits for this before the board closes
+            _said_waiting = time.monotonic()
+            (_home() / "kanban" / WAITS).touch()
+    except (OSError, ValueError):
+        pass
+    return False
 
 
 def _note(fault: str) -> None:

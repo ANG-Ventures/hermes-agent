@@ -23,6 +23,15 @@ def mode(config: dict) -> str:
     return value if isinstance(value, str) and value in MODES else "off"
 
 
+def resolves_unplanned(config: dict, home) -> bool:
+    """Whether a tick with no pool plan resolves each card's origin against the registry. Not on a home the board
+    moved to while it waits for the first home's files (``kanban_home_files.fault``): its registry is empty only
+    until they come, and an origin refused by it is a block a person must clear. Its cards wait (such a home
+    starts none on itself) and are routed on the next tick that has a plan."""
+    from hermes_cli import kanban_home_files
+    return mode(config) == "enforce" and not kanban_home_files.fault(home)
+
+
 def backfill_origin_hosts(conn) -> int:
     """One-shot migration; never resurrect an explicitly dropped origin.
 
