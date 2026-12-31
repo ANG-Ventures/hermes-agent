@@ -1266,8 +1266,7 @@ PIN_REFUSAL_PHRASES = {
     "quota_seat": "out of quota",
     "quota_model": "out of quota",
     "ineligible": "not eligible",
-    "unknown_sub": "not in the pool",
-    "throttle": "over its requests-per-minute limit",
+    "unknown_sub": "not in the pool", "throttle": "over its requests-per-minute limit",
 }
 
 

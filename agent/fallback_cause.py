@@ -468,6 +468,14 @@ def pin_refusal_event(row: Any, head_label: Optional[str]) -> Dict[str, Any]:
     return out
 
 
+def own_fallback_tail(event: Any, label: Optional[str], pin_provider: Optional[str], pinned: str) -> str:
+    """What follows ``⚠️ replying on <route>`` when the pinned session is on its own fallback."""
+    refused = pin_refusal_tail(event, pin_provider, pinned)
+    if refused:
+        return f"— {refused}"
+    return f"(fallback: {label}) — pinned route {pinned}" if label else f"— on fallback from pinned {pinned}"
+
+
 def pin_refusal_tail(event: Any, pin_provider: Optional[str], pinned: str) -> Optional[str]:
     """``pinned seat drained; back to <pinned> in about 20 min``, or None when the last failover
     was not the relay refusing this pin. The time is what is left now: the line posts at turn end."""

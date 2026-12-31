@@ -3289,10 +3289,9 @@ def _emit_fallback_announce(
     # causality, not wall-clock proximity). See conversation_compression.
     # Only a genuine failover records this — a recovery must not tag a following
     # compaction as "after fallback."
+    from agent import fallback_cause as _fbc
     if record_event:
         try:
-            from agent.fallback_cause import pin_refusal_event
-
             agent._last_fallback_event = {
                 "old_model": old_model,
                 "new_model": new_model,
@@ -3309,7 +3308,7 @@ def _emit_fallback_announce(
                 # The head label the 🔄 line rendered (head override included),
                 # reused by the chat-pin notice (t_40a9186f).
                 "head_label": _reason_label if kind != "recovery" else None,
-                **(pin_refusal_event(ledger_row, _reason_label) if kind != "recovery" else {}),
+                **(_fbc.pin_refusal_event(ledger_row, _reason_label) if kind != "recovery" else {}),
                 "reason": (str(getattr(reason, "value", reason))
                            if reason is not None else None),
                 "turn_id": getattr(agent, "_current_turn_id", None),
@@ -3320,8 +3319,6 @@ def _emit_fallback_announce(
 
     if not announce_enabled:
         return
-    from agent import fallback_cause as _fbc
-
     _ckey = (_fbc.collapse_key(ledger_row, _reason_label)
              if kind != "recovery" and isinstance(ledger_row, dict) else None)
     if _ckey:
@@ -3449,15 +3446,9 @@ def format_chat_pin_notice(model, provider, pin, *, reason=None, own_fallback=Fa
     live = _format_model_route_label(provider, model)
     pinned = _format_model_route_label(pin.get("provider"), pin.get("model"))
     if own_fallback:
-        from agent.fallback_cause import pin_refusal_tail
-
-        refused = pin_refusal_tail(fallback_event, pin.get("provider"), pinned)
-        if refused:
-            return NoticeText(f"⚠️ replying on {live} — {refused}", NoticeKind.ROUTE_CHANGE)
-        if fallback_label:
-            return NoticeText(f"⚠️ replying on {live} (fallback: {fallback_label}) — pinned route {pinned}",
-                              NoticeKind.ROUTE_CHANGE)
-        return NoticeText(f"⚠️ replying on {live} — on fallback from pinned {pinned}", NoticeKind.ROUTE_CHANGE)
+        from agent.fallback_cause import own_fallback_tail
+        tail = own_fallback_tail(fallback_event, fallback_label, pin.get("provider"), pinned)
+        return NoticeText(f"⚠️ replying on {live} {tail}", NoticeKind.ROUTE_CHANGE)
     why = (_fallback_reason_label(reason) if reason else None) or "emitting session uses a different route"
     return NoticeText(f"⚠️ replying on {live} — this chat is pinned to {pinned}; {why}", NoticeKind.ROUTE_CHANGE)
 
