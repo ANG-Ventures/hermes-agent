@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import filecmp
+import glob
 import hashlib
 import logging
 import os
@@ -255,7 +256,7 @@ def spooled(runner: Any, fields: Any, source: Any, text: str) -> tuple:
     owning profile's mask on, no copy of the words holds a card number that any of them shows, nor a CVC or expiry the
     turn on *text* would hide (t_264969f2, t_ed967b30). The text reads as the live mask leaves it. Reads the config: off
     the loop."""
-    from agent.redact_cards import card_numbers, marks_every_value, mask_alike, shown_numbers
+    from agent.redact_cards import card_numbers, marks_every_value, mask_alike, shown_numbers, told_numbers
     held = fields or {}
     around = (held.get("channel_context"), held.get("reply_to_text"))
     said = [words for one in held.get("_said") or () for words in (one[0], *one[2])]
@@ -279,7 +280,7 @@ def spooled(runner: Any, fields: Any, source: Any, text: str) -> tuple:
     files += [clip for one in held.get("_said") or () for clip in one[1]]
     names += files
     copies = said_words(copies, *files)
-    numbers = card_numbers(said_words(turn_text, copies, written.join_parts(writers)), said=True)
+    numbers = card_numbers(said_words(turn_text, copies, written.join_parts(writers)), said=True) | told_numbers(said_words(turn_text, copies))
     masked_before = marks_every_value(turn_text, numbers)
     if masked_before:
         numbers |= shown_numbers(said_words(copies, *around, " ".join(said)))
@@ -423,6 +424,80 @@ def typed_title(title: Any, runner: Any = None, source: Any = None) -> Any:
     if not masking_on(runner, source):
         return title
     return row_content(clean_title(row_content(title, runner, source)) or "", runner, source)
+
+
+async def mask_command(event: Any, runner: Any) -> None:
+    """Mask the text of a slash command before anything reads its arguments: most commands store or send them on their
+    own (a goal, a card, a side question), where no turn masks them. Any other text is left to its turn."""
+    if event.get_command():
+        event.text = await off_loop_for(event, "", runner, lambda one, _text: event_words(one.text, one, runner))
+
+
+async def command_params(params: dict, name: str) -> dict:
+    """A client's request with the typed words in its field *name* masked, as ``mask_command`` does."""
+    words = params.get(name)
+    masked = await off_loop_if_long(words, None, None, row_content, words)
+    return params if masked == words else {**params, name: masked}
+
+
+def typed_words(value: Any) -> Any:
+    """``row_content`` of every text in *value* (JSON): the arguments of a goal or loop call."""
+    return _each(value, row_content)
+
+
+def masked_name(name: str, runner: Any = None, source: Any = None) -> str:
+    """A file's *name* with no card number; the quotes the mask puts around a bare JSON number are no part of a name."""
+    masked = row_content(name, runner, source)
+    return name if masked == name else masked.replace('"', "")
+
+
+def without_card_in_name(path: Any, runner: Any = None, source: Any = None) -> Any:  # noqa: atomic-write-on-loop a rename
+    """*path* of a file in the platform cache, renamed when its name holds a card number. Asking again for the old path
+    gives the new one. A path outside the cache is a file of the user's own and stays, as do the retained inputs
+    (``native-inputs``), which are named by their bytes. Raises nothing."""
+    if not isinstance(path, str) or not os.path.isabs(path):
+        return path
+    folder, old = os.path.split(path)
+    if (name := masked_name(old, runner, source)) == old or not _in_platform_cache(Path(folder)):
+        return path
+    kept = os.path.join(folder, name)
+    try:
+        if not os.path.lexists(path):
+            twins = Path(folder).glob("?" * 8 + "_" + glob.escape(name))   # which of them it became, nobody knows
+            return kept if os.path.lexists(kept) and not any(twins) else path
+        if os.path.lexists(kept):   # another card with the same last four
+            kept = os.path.join(folder, f"{uuid.uuid4().hex[:8]}_{name}")
+        os.rename(path, kept)
+    except OSError as exc:   # no traceback: it quotes the path
+        logger.warning("a received file kept a card number in its name: %s", type(exc).__name__)
+        return path
+    return kept
+
+
+def _in_platform_cache(folder: Path) -> bool:
+    from gateway.platforms.base import _profile_dirs
+    from hermes_constants import get_hermes_home, get_routing_process_hermes_home
+    if "native-inputs" in folder.parts:
+        return False
+    homes = {Path(get_hermes_home()), Path(get_routing_process_hermes_home()), *_profile_dirs()}
+    kinds = ("cache", "document_cache", "image_cache", "audio_cache", "video_cache", "platforms/whatsapp_cloud/media",
+             "whatsapp_cloud/media")
+    return any(folder.is_relative_to(home / kind) for home in homes for kind in kinds)
+
+
+def name_cached_files(event: Any, runner: Any) -> None:
+    """``without_card_in_name`` for the files of an arriving *event*, as the profile it is routed to says: the adapter
+    cached them before anyone knew which one that is. The event names them by the new path everywhere."""
+    renamed = {old: new for old in event.media_urls or ()
+               if (new := without_card_in_name(old, runner, event.source)) != old}
+    if not renamed:
+        return
+    event.media_urls = [renamed.get(path, path) for path in event.media_urls]
+    for old, new in renamed.items():
+        event.text = (event.text or "").replace(old, new)
+    names = {os.path.basename(old): os.path.basename(new) for old, new in renamed.items()}
+    if event._said:
+        event._said = tuple(Said(one[0], tuple(names.get(clip, clip) for clip in one[1]), one[2]) for one in event._said)
 
 
 def titled(title: Any, runner: Any = None, source: Any = None) -> Any:

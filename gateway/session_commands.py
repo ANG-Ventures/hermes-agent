@@ -407,6 +407,7 @@ async def observe_command(connection, ref, params):
     from hermes_cli.profiles import profile_matches_home
     authority, actor = connection.authority, connection.actor
     authority.authorize(actor, ref, 'session:read')
+    params = await _masked(authority, params, 'arg')
     name, arg = _parse(params, True)
     if params.get('profile') and not profile_matches_home(params['profile'], Path(authority.profile_id)):
         raise AuthorityRefusal('profile_mismatch')
@@ -501,7 +502,16 @@ def _ask_owner(params):
     return owner if isinstance(owner, str) and owner else None
 
 
+async def _masked(authority, params, name):
+    """*params* with the typed words in *name* masked as this owner's profile says (``inbound_record.mask_command``)."""
+    from gateway.inbound_record import command_params
+    from gateway.run import _profile_runtime_scope
+    with _profile_runtime_scope(Path(authority.profile_id)):
+        return await command_params(params, name)
+
+
 async def execute_command(connection, ref, params, *, dispatch=False):
+    params = await _masked(connection.authority, params, 'arg' if dispatch else 'command')
     result = await _execute_command(connection, ref, params, dispatch=dispatch)
     if result.get('type') in ('send', 'skill') and (live := connection.authority.sessions.get(ref.session_id)) is not None:
         from gateway.written import note_directive

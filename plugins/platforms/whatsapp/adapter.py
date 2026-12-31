@@ -374,7 +374,7 @@ from gateway.platforms.base import (
     BasePlatformAdapter, SendResult, SUPPORTED_DOCUMENT_TYPES, cache_image_from_url, cache_audio_from_url,
 )
 from gateway.platforms.helpers import cancel_task, chat_ordered_work, spoken_mention_clips, voice_mention_gate_enabled
-from gateway.platforms.helpers import bypasses_chat_order
+from gateway.platforms.helpers import bypasses_chat_order, cached_file_path
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.platforms.helpers import caption_is_command
 from utils import env_int
@@ -1598,6 +1598,9 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
     async def _build_message_event(self, data: dict[str, Any]) -> Optional[MessageEvent]:
         """Build a MessageEvent from bridge message data, downloading images to cache."""
         try:
+            for urls in ("mediaUrls", "quotedMediaUrls"):   # the bridge names a document as its sender did
+                if data.get(urls):
+                    data[urls] = [cached_file_path(url) for url in data[urls]]
             clips: list[str] = []
             if not self._should_process_message(data) and not (clips := await self._spoken_mention_clips(data)):
                 return None

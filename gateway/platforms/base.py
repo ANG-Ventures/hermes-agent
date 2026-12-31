@@ -987,12 +987,10 @@ get_image_cache_dir, cleanup_image_cache = _cache_dir_accessors(
 def _secure_media_cache_dir(cache_dir: Path) -> None:
     """Create/reconcile a gateway media-cache dir owner-only (0700), except managed.
 
-    Inbound media (photos, voice notes, documents a user sent through a
-    messaging platform) is user content, not regenerable cache: the
-    umask-derived 0755 these dirs inherited made them readable by every other
-    local account whenever ``HERMES_HOME`` is traversable — the documented
-    ``HERMES_HOME_MODE=0701`` web-server hatch. The mode is passed to ``mkdir``
-    so it is set at creation, then reconciled by the house policy helper
+    Inbound media (photos, voice notes, documents a user sent through a messaging platform) is user content, not
+    regenerable cache: the umask-derived 0755 these dirs inherited made them readable by every other local account
+    whenever ``HERMES_HOME`` is traversable — the documented ``HERMES_HOME_MODE=0701`` web-server hatch. The mode is
+    passed to ``mkdir`` so it is set at creation, then reconciled by the house policy helper
     ``hermes_cli.config._secure_dir`` (managed/NixOS installs keep their
     group-share design: these lazily-created dirs are not covered by the
     module's ``systemd.tmpfiles`` rules, so the mode is left to the
@@ -1793,7 +1791,8 @@ def cache_document_from_bytes(data: bytes, filename: str) -> str:
     safe_name = (Path(filename).name if filename else "document").replace("\x00", "").replace("@", "_").strip()
     if not safe_name or safe_name in {".", ".."}:
         safe_name = "document"
-    filepath = cache_dir / f"doc_{uuid.uuid4().hex[:12]}_{safe_name}"
+    from gateway.inbound_record import masked_name
+    filepath = cache_dir / masked_name(f"doc_{uuid.uuid4().hex[:12]}_{safe_name}")   # no card number in the name
     # Final safety check: ensure path stays inside cache dir
     if not filepath.resolve().is_relative_to(cache_dir.resolve()):
         raise ValueError(f"Path traversal rejected: {filename!r}")
@@ -4947,9 +4946,8 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
             # say so once per adapter (#102260).
             if not getattr(self, "_no_message_handler_logged", False):
                 self._no_message_handler_logged = True
-                logger.error("[%s] Dropping inbound message: no gateway message handler is installed on this "
-                             "adapter. The adapter is connected and can send, but every inbound message is "
-                             "discarded.", self.name)
+                logger.error("[%s] Dropping inbound message: no gateway message handler is installed on this adapter. The "
+                             "adapter is connected and can send, but every inbound message is discarded.", self.name)
             return
 
         defuse_pasted_origin(event)
@@ -4958,6 +4956,8 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
         # Identity FIRST: every key below (routing check, guard lookup, batch lane) derives from it.
         if self._drop_unresolved(event):
             return
+        from gateway.inbound_record import name_cached_files
+        name_cached_files(event, getattr(self, "gateway_runner", None))
         expected_session_key = str((event.metadata or {}).get("gateway_session_key") or "").strip()
         # Explicitly routed events already name their destination; recovering a
         # different topic would redirect them and yield before the session claim.
