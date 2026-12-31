@@ -75,12 +75,14 @@ def _backdate(conn, tid, *, run_age, beat_age):
     now = int(time.time())
     with kb.write_txn(conn):
         conn.execute(
-            "UPDATE tasks SET claim_expires = ?, last_heartbeat_at = ? WHERE id = ?",
-            (now - 10, now - beat_age, tid),
+            "UPDATE task_runs SET started_at = ?, claim_expires = ? "
+            "WHERE id = (SELECT current_run_id FROM tasks WHERE id = ?)",
+            (now - run_age, now - 10, tid),
         )
+        # Seed the legacy card-only beat after the run trigger mirrors expiry.
         conn.execute(
-            "UPDATE task_runs SET started_at = ? WHERE id = (SELECT current_run_id FROM tasks WHERE id = ?)",
-            (now - run_age, tid),
+            "UPDATE tasks SET last_heartbeat_at = ? WHERE id = ?",
+            (now - beat_age, tid),
         )
 
 
