@@ -87,6 +87,7 @@ _NOTE_LINES = 25  # limit-reason: a stale call-site map prints the diff of the w
 # A quoted word, or one with a separator in it: code, a path. Or how many calls the name before it has:
 # ``(('a.py', 'f'), 3)``, ``a.py f (x3, baseline x1)``, ``'count': 3``.
 _NAME_OR_COUNT = re.compile(r"(?:'count': |\(x|\), )(?P<count>\d+)\b|'[^'\s]+'|[\w./:-]*\w[_./:]\w[\w./:-]*")
+_OPENS_LIST = re.compile(r"'([^'\s]+)': \[$")  # in pytest's diff of a map: the function whose calls the next lines give
 _WORD = re.compile(r"[^\s'\"()\[\]{},]+")
 _MAX_CALLS = 100  # limit-reason: the call-site map's highest count is 8; a time or a size read as a count prints no more
 # The check hands its snapshot's to every guard; a test that runs git in a directory of its own must not inherit them.
@@ -120,19 +121,24 @@ def _mentions(lines: list[str]) -> Counter:
     """How often *lines* give each name, and each counted site once per call after its first. Line numbers are not counts.
 
     A site is the words between the last ``: `` or count on its line and its own count: two sites can end in the same name.
+    In a list of a printed map every name has the list's key before it: two functions can call the same one.
     """
     found: Counter = Counter()
-    name = ""
+    name = key = ""
     for line in lines:
         start = 0
+        if line.lstrip().startswith("]"):
+            key = ""
         for match in _NAME_OR_COUNT.finditer(line):
             if match["count"] is None:
-                name = match[0].strip("'")
+                name = key + match[0].strip("'")
                 found[name] += 1
                 continue
             site = " ".join(_WORD.findall(line[start:match.start()].rpartition(": ")[2])) or name
             found[site] += max(0, min(int(match["count"]), _MAX_CALLS) - 1)
             start = match.end()
+        if opens := _OPENS_LIST.search(line):
+            key = f"{opens[1]} "
     return found
 
 

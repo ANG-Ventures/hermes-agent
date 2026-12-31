@@ -5786,6 +5786,7 @@ def _has_ruling(conn, task_id, n, *, typed):
     from .kanban_worker_policy import RULING_AUTHORS
 
     columns = ", actor_id, actor_kind, actor_proof, via_child" if typed else ""
+    unread = None
     for r in conn.execute(
         f"SELECT author, body, run_id{columns} FROM task_comments WHERE task_id = ? ORDER BY id DESC LIMIT ?",
         (task_id, int(n)),
@@ -5806,10 +5807,16 @@ def _has_ruling(conn, task_id, n, *, typed):
             continue
         # A missing registry may describe a claim via FALLBACK, but cannot
         # authorize it. Check the stamp still agrees with the author.
-        actor = _actors.load(kanban_home() / "config" / "actors.json").by_label.get(author.lower())
+        try:
+            actor = _actors.load(kanban_home() / "config" / "actors.json").by_label.get(author.lower())
+        except _actors.RegistryError as exc:
+            unread = exc  # an older answer, from before the switch, may still count
+            continue
         if (actor and actor.id == r["actor_id"] and actor.kind == r["actor_kind"]
                 and r["via_child"] == 0 and _actors.may_rule(actor, r["actor_proof"])):
             return True
+    if unread:
+        raise unread
     return False
 
 

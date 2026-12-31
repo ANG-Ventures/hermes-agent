@@ -247,6 +247,12 @@ def test_an_answer_from_before_the_switch_still_counts(home, monkeypatch, caplog
         kanban_actors.backfill(conn, apply=True)
         kb.add_comment(conn, after, "default", "APOLLO RULED: A")
         assert kb._ruled_since_block(conn, before) and not kb._ruled_since_block(conn, after)
+        kb.add_comment(conn, before, "default", "APOLLO RULED: B")  # stamped: without the registry it counts for nothing
+        registry = home / "config/actors.json"
+        rows = registry.read_text()
+        registry.unlink()
+        assert kb._ruled_since_block(conn, before) and not kb._ruled_since_block(conn, after)
+        registry.write_text(rows)
         rec.switch(home, actors="shadow")
         assert kb._ruled_since_block(conn, before) and "ruling differs" not in caplog.text
         rec.switch(home, actors="on")

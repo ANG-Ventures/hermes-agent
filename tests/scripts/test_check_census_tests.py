@@ -106,6 +106,27 @@ def test_one_site_does_not_pay_for_another_that_ends_in_the_same_words(tmp_path)
     assert added(red(5, 4), red(5, 4)) == added(red(4, 4), red(5, 4)) == []
 
 
+@pytest.mark.parametrize("stored, inherited, pushed, fixed", [
+    ((3, 1), (2, 1), (2, 2), (3, 1)),  # a call fewer in one function does not pay for one more in another
+    ((1, 0), (0, 0), (0, 1), (1, 0)),  # nor a row gone for a new row
+])
+def test_one_function_does_not_pay_for_another_that_calls_the_same(tmp_path, stored, inherited, pushed, fixed):
+    """test_kanban_callsite_map.py: the same callee stands under many functions of the map."""
+    def map_of(edit, diagnostics):
+        rows = {name: [{"kind": "store", "callee": "kanban_db.get_task", "count": n}] if n else []
+                for name, n in (("_cmd_diagnostics", diagnostics), ("_cmd_edit", edit))}
+        return {"surfaces": {"kanban.py": {"by_function": rows}}, "handlers": {"edit": "kanban._cmd_edit"}}
+
+    def red(live):
+        (tmp_path / "test_x.py").write_text(
+            f"def test_a():\n    stored = {map_of(*stored)}\n    assert stored == {map_of(*live)}, 'stale map'\n", encoding="utf-8")
+        return {"census": census.run_group(sys.executable, ("test_x.py::test_a",), tmp_path)}
+
+    added = _hook().added
+    assert added(red(pushed), red(inherited)) == ["census"]
+    assert added(red(inherited), red(inherited)) == added(red(fixed), red(inherited)) == added(red(inherited), red(pushed)) == []
+
+
 def test_one_call_is_only_the_name_and_a_huge_number_is_cut():
     assert census._names("new: [(('a.py', 'f'), 1)]") == ["a.py", "f"]
     assert len(census._names("new: [(('a.py', 'f'), 1700000000)]")) == census._MAX_CALLS + 1
