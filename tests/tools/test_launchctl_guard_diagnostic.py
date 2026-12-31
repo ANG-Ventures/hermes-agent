@@ -192,6 +192,9 @@ UPPERCASE_PASSWORD = "QMVJZRNXTF" + "DECPKWAGYH"
      URL_PASSWORD),
     # The quotes tell a password from a help placeholder, and rebuilding the call drops them.
     ("launchctl submit -l com.x.y -- /bin/sync --password '{}' --mode sync", UPPERCASE_PASSWORD),
+    # The outer shell removes those quotes before the inner call is read, here through one and two shells.
+    ("sh -c 'launchctl submit -l com.x.y -- /bin/sync --password '{}' --mode sync'", UPPERCASE_PASSWORD),
+    ("sh -c 'bash -c \"launchctl submit -l com.x.y -- /bin/sync --password '{}' --mode sync\"'", UPPERCASE_PASSWORD),
     # The lifecycle match ends inside the password, before the `@`.
     ("launchctl submit -l com.x.y -- /bin/sync postgresql://jobs:{}-hermes-gateway@db/jobs", URL_PASSWORD),
     # Without the secret nothing is left to quote.
@@ -209,8 +212,8 @@ def test_a_refusal_masks_a_secret_it_quotes_from_a_script_or_a_plist(refusal, jo
         f"launchctl bootstrap gui/501 {job('by-script', program=('/bin/sh', str(script)))}",
     ):
         error = refusal(command)
-        assert line[:19] in error or "its text may hold a secret" in error, command
         assert secret[4:14] not in error, command
+        assert line[:19] in error or "its text may hold a secret" in error, command
 
 
 def test_a_failure_to_mask_the_quote_still_refuses(refusal, tmp_path, monkeypatch):
