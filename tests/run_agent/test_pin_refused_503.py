@@ -96,7 +96,7 @@ HEAD = f"ðŸ”„ Model fallback (pinned seat unavailable): {PIN}/claude-haiku-5-5 â
     ("reserved_by:t_0123abcd", "pinned seat reserved"),
     ("unknown_sub", "pinned seat not in the pool"),
     ("throttle", "pinned seat held back by its new-account limits"),
-    ("fable_reserved", "pinned seat holding its remaining weekly quota for Fable"),
+    ("fable_reserved", "pinned seat is keeping the rest of its week for Fable"),
 ])
 def test_pinned_refusal_banner_names_the_reason(why, tail):
     line = banner(pin_error(pin_body(why)))
@@ -219,6 +219,11 @@ def test_replying_on_line_says_why_the_pin_was_refused(why, words):
 def test_replying_on_line_says_when_a_benched_pin_is_retried(fields, waited_s, when):
     line = replying_on("throttle", waited_s=waited_s, **fields)
     assert line == REPLYING + "pinned seat held back by its new-account limits" + BACK + when
+
+
+def test_a_seat_kept_for_fable_states_no_time():
+    line = replying_on("fable_reserved", same_err_backoff_s=1200.0)
+    assert line == REPLYING + "pinned seat is keeping the rest of its week for Fable" + BACK + "when it is available"
 
 
 def test_another_seats_refusal_is_not_told_as_the_pins():

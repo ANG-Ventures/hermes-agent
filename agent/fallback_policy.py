@@ -1265,7 +1265,7 @@ _PIN_REFUSAL_PLAIN_TOKEN = re.compile(r"[a-z_]{1,24}")
 PIN_REFUSAL_PHRASES = {
     "drain": "drained", "ineligible": "not eligible", "unknown_sub": "not in the pool",
     "quota_seat": "out of quota", "quota_model": "out of quota",
-    "fable_reserved": "holding its remaining weekly quota for Fable",  # refuses non-Fable calls only
+    "fable_reserved": "is keeping the rest of its week for Fable",  # refuses non-Fable calls only
     "throttle": "held back by its new-account limits",
 }
 
