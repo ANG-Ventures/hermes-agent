@@ -738,6 +738,13 @@ class SessionEntry:
         object.__setattr__(self, "metadata", dict(self.metadata))
         object.__setattr__(self, "touched", set(touched))
 
+    def moved(self, session_key: str, origin: Optional[SessionSource]) -> "SessionEntry":
+        """This route under another key, with what an outage noted of it, which ``replace`` drops."""
+        entry = replace(self, session_key=session_key, origin=origin)
+        if self.touched is not None:
+            entry.track_changes(*self.touched)
+        return entry
+
     def stop_tracking(self) -> None:
         object.__setattr__(self, "touched", None)
 
@@ -1885,7 +1892,6 @@ class SessionStore(
 
     def rekey_profile_routing(self, old_name: str, new_name: str) -> int:
         """Rekey the live routing index and reject target collisions before mutation."""
-        from dataclasses import replace as _dc_replace
         old, new = (old_name or "").strip(), (new_name or "").strip()
         if not old or not new or old == new:
             return 0
@@ -1908,12 +1914,14 @@ class SessionStore(
                 entry = self._entries.pop(key)
                 origin = entry.origin
                 if origin is not None and getattr(origin, "profile", None) == old:
-                    origin = _dc_replace(origin, profile=new)
-                self._entries[new_key] = _dc_replace(entry, session_key=new_key, origin=origin)
+                    origin = replace(origin, profile=new)
+                self._entries[new_key] = entry.moved(new_key, origin)
+                self._state.route_moved_locked(new_key, [key])
             for key in moving_held:  # a held row (platform not registered yet) moves with its profile too
                 new_key = new_ns + key[len(old_ns):]
                 data = held.pop(key)
                 origin = data["origin"]
+                self._state.route_moved_locked(new_key, [key])
                 held[new_key] = {**data, "session_key": new_key,
                                  "origin": {**origin, "profile": new} if origin.get("profile") == old else origin}
             self._state.drop_routes_locked([*moving, *moving_held])
@@ -2561,24 +2569,24 @@ class SessionStore(
             if len(aliases) == 1 and aliases[0][0] == canonical:
                 continue
             aliases.sort(key=lambda item: item[1].updated_at.timestamp(), reverse=True)
-            primary = replace(aliases[0][1], session_key=canonical)
+            newest = aliases[0][1]
+            origin = newest.origin and replace(newest.origin, chat_type=canonical.split(":")[3])
+            if origin and origin.chat_type == "thread" and not origin.prospective_thread_id:
+                origin.thread_id = origin.chat_id
+            elif origin and origin.chat_type == "dm":
+                origin.thread_id = origin.prospective_thread_id = None
+            primary = newest.moved(canonical, origin)
             # Preserve the most recently updated pinned entry when the
             # newer, accidentally-created session has no preference.
             for _, entry in aliases:
                 if entry.model_override_identity or entry._model_override_identity_invalid:
-                    primary.model_override_identity = entry.model_override_identity
-                    primary._model_override_identity_invalid = entry._model_override_identity_invalid
+                    if entry is not newest:
+                        primary.model_override_identity = entry.model_override_identity
+                        primary._model_override_identity_invalid = entry._model_override_identity_invalid
                     break
             for key, _ in aliases:
                 entries.pop(key)
                 retired_keys.add(key)
-            primary.session_key = canonical
-            if primary.origin:
-                primary.origin = replace(primary.origin, chat_type=canonical.split(":")[3])
-                if primary.origin.chat_type == "thread" and not primary.origin.prospective_thread_id:
-                    primary.origin.thread_id = primary.origin.chat_id
-                elif primary.origin.chat_type == "dm":
-                    primary.origin.thread_id = primary.origin.prospective_thread_id = None
             entries[canonical] = primary
             merged += 1
         return merged, retired_keys

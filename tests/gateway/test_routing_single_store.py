@@ -2,6 +2,7 @@
 to retire old aliases), and a file nobody rewrites any more never brings a route back."""
 
 import asyncio
+import hashlib
 import json
 import threading
 from datetime import datetime, timedelta
@@ -9,10 +10,13 @@ from pathlib import Path
 
 import pytest
 
+import utils.files
 from gateway.config import GatewayConfig, Platform
 from gateway.mirror import _find_session_id
 from gateway.session import SessionEntry, SessionSource, SessionStore
+from gateway.session_persistence import routing_file_finished, routing_file_key
 from hermes_cli.config_defaults import DEFAULT_CONFIG
+from tests.fixtures.storage_holder import raw_holder
 
 
 @pytest.fixture
@@ -380,3 +384,137 @@ def test_no_idle_prune_on_the_old_files_ages(open_store, unread):
     assert store._entries[key].updated_at == long_ago
     assert store.prune_old_entries(90) == 0
     assert _after(open_store, store, key, recover).session_id == session
+
+
+def test_the_switch_back_on_does_not_prove_the_old_file_current(open_store, unread):
+    """/yolo is revoked with the file off; the file is switched on, and that start cannot read state.db."""
+    old = open_store(write_sessions_json=True)
+    key = old.get_or_create_session(_source("1")).session_key
+    old.set_session_yolo(key, True)
+    old.close_all_db_handles()
+    store = open_store()
+    store.set_session_yolo(key, False)
+    store.close_all_db_handles()
+    assert json.loads(_file(store).read_text())[key]["yolo_toggle"] is True
+
+    broken = open_store(write_sessions_json=True)
+    recover = unread(broken)
+    _routes(broken)
+    assert broken._entries[key].yolo is False
+    assert _after(open_store, broken, key, recover).yolo is False
+
+
+@pytest.mark.parametrize("write", ["save", "strip"])
+def test_a_file_replaced_right_after_the_write_is_not_recorded_as_finished(open_store, monkeypatch, write):
+    """Nothing here has seen the other process's version, so its routes are still news."""
+    routes = _mirrored_store(open_store, "1", "2")
+    store = open_store()
+    _routes(store)
+    store.flush()
+    assert routing_file_finished(store._routing_persistence, _file(store))
+    real = utils.files.atomic_replace
+
+    def replaced_at_once(tmp_path, target):
+        written = real(tmp_path, target)
+        if Path(target) == _file(store):
+            _file(store).write_text(json.dumps({"theirs": {"session_id": "s"}}))
+        return written
+
+    with monkeypatch.context() as race:
+        race.setattr(utils.files, "atomic_replace", replaced_at_once)
+        if write == "strip":
+            gone = next(iter(routes.values()))
+            store.persistence.sessions.delete(gone, media_root=str(store.sessions_dir))
+            store.strip_retired_mirror_routes([gone])
+        else:
+            _refuse_saves(store, race)
+            store.get_or_create_session(_source("3"))
+    assert "theirs" in json.loads(_file(store).read_text())
+    store.flush()
+    assert not routing_file_finished(store._routing_persistence, _file(store))
+
+
+def _rename(store):
+    assert store.rekey_profile_routing("old", "new") == 1
+
+
+def _settle_types(store):
+    assert store.migrate_discord_session_keys({"9": "thread"}) == 1
+
+
+def _slack(scope=None):
+    return SessionSource(platform=Platform.SLACK, chat_id="D1", chat_type="dm", user_id="U1", scope_id=scope)
+
+
+def _discord(kind):
+    return SessionSource(platform=Platform.DISCORD, chat_id="9", chat_type=kind)
+
+
+# The key the old file and state.db have, its origin, what moves the route in the outage, and the key it gets.
+MOVES = {
+    "profile rename": ("agent:old:telegram:dm:1", _source("1"), _rename, "agent:new:telegram:dm:1"),
+    "alias at load": ("agent:main:discord:channel:9", _discord("channel"), _routes, "agent:main:discord:group:9"),
+    "alias by adapter": ("agent:main:discord:group:9", _discord("group"), _settle_types,
+                         "agent:main:discord:thread:9:9"),
+    "slack workspace": ("agent:main:slack:dm:D1", _slack(), lambda store: store.get_or_create_session(_slack("T1")),
+                        "agent:main:slack:dm:T1:D1"),
+}
+
+
+@pytest.fixture(params=MOVES)
+def moved(request, open_store, unread):
+    """A route that gets another key while state.db cannot be read: ``(store, new key, recovery)``."""
+    def _moved(durable, *, finished=False):
+        key, origin, move, new_key = MOVES[request.param]
+        now = datetime.now()
+
+        def row(**settings):
+            return json.dumps(SessionEntry(
+                session_key=key, session_id="s", created_at=now, updated_at=now, origin=origin, platform=origin.platform,
+                chat_type=origin.chat_type, **settings).to_dict())
+
+        seed = open_store()
+        seed.sessions_dir.mkdir(exist_ok=True)
+        _file(seed).write_text(json.dumps({key: json.loads(row(reasoning_override={"effort": "low"}, metadata={"a": 0}))}))
+        store = seed._routing_persistence
+        if durable:
+            raw_holder(store)._execute_write(lambda conn: conn.execute(
+                "INSERT INTO gateway_routing(scope, session_key, entry_json, updated_at) VALUES (?, ?, ?, ?)",
+                (seed._routing_scope(), key, row(**durable), now.timestamp())))
+        if finished:
+            store.state_meta.set(routing_file_key(seed.sessions_dir), hashlib.sha256(_file(seed).read_bytes()).hexdigest())
+        seed.close_all_db_handles()
+        broken = open_store()
+        recover = unread(broken)
+        _routes(broken)
+        move(broken)
+        assert _routes(broken) == {new_key: "s"}
+        return broken, new_key, recover
+
+    return _moved
+
+
+def test_a_route_moved_in_the_outage_keeps_its_durable_settings(open_store, moved):
+    """state.db has the route under its old key: its row wins there too, but for what was set here."""
+    high = {"reasoning_override": {"effort": "high"}, "yolo": True, "metadata": {"a": 1}}
+    store, key, recover = moved(high)
+    store.update_session(key, last_prompt_tokens=7)
+    store.set_session_metadata(key, "b", 2)
+    entry = _after(open_store, store, key, recover)
+    assert (entry.session_key, entry.session_id, entry.last_prompt_tokens) == (key, "s", 7)
+    assert (entry.reasoning_override, entry.yolo, entry.metadata) == ({"effort": "high"}, True, {"a": 1, "b": 2})
+    assert _rows(open_store()) == {key: "s"}
+
+
+def test_a_new_session_after_the_move_stays_whole(open_store, moved):
+    store, key, recover = moved({"yolo": True, "metadata": {"a": 1}})
+    new = store.reset_session(key)
+    entry = _after(open_store, store, key, recover)
+    assert (entry.session_id, entry.yolo, entry.metadata) == (new.session_id, None, {})
+
+
+def test_a_dropped_route_does_not_come_back_under_its_new_key(moved, request):
+    """Only the finished file has it. A message in the outage keeps it (the Slack move is one)."""
+    store, key, recover = moved(None, finished=True)
+    recover()
+    assert _routes(store) == ({key: "s"} if "slack" in request.node.name else {})
