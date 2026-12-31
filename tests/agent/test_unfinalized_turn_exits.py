@@ -179,6 +179,61 @@ def test_a_request_the_terminal_byte_check_refuses_was_not_dispatched(db):
     assert agent.withdraw_steer("adm-1") is True
 
 
+def test_a_stop_that_lands_while_the_take_back_waits_for_the_lock_keeps_the_row(db):
+    """Judged before the lock, the row went back to the buffer the Stop then drops: neither saved nor returned."""
+    from agent.interrupt_control import take_back_undispatched_steers
+
+    agent = _agent(db)
+    messages = [{"role": "user", "content": "start"}]
+    agent.steer(PLAIN)
+    messages.append(spoken_steer_row(agent, agent._drain_pending_steer()))
+    lock = agent._pending_steer_lock
+
+    class StopThenLock:
+        def __enter__(self):
+            agent._pending_steer_lock = lock
+            agent.hard_interrupt()
+            return lock.__enter__()
+
+        def __exit__(self, *exc):
+            return lock.__exit__(*exc)
+
+    agent._pending_steer_lock = StopThenLock()
+    assert take_back_undispatched_steers(agent, messages) == 0
+    assert PLAIN in messages[-1]["content"]
+
+
+@pytest.mark.parametrize("ticket, saved", [(None, True), ("adm-1", False)], ids=["plain", "ticketed"])
+def test_a_plain_redirect_after_a_plain_steer_is_saved_at_once(db, ticket, saved):
+    """A ticketed steer ahead of it still holds the save back: its row must stay withdrawable."""
+    from agent.turn_iteration_prep import begin_iteration
+
+    agent = _agent(db)
+    call = {"id": "c1", "type": "function", "function": {"name": _PROBE, "arguments": "{}"}}
+    messages = [{"role": "user", "content": "start"}, {"role": "assistant", "content": "", "tool_calls": [call]},
+                {"role": "tool", "tool_call_id": "c1", "content": "ok"}]
+    agent._persist_session(messages, [])
+    agent.steer(PLAIN, ticket=ticket)
+    agent._model_request_active.set()
+    assert agent.redirect("then redirect") is True
+    begin_iteration(agent, messages=messages, conversation_history=[], original_user_message="start",
+                    api_call_count=1, interrupted=False, _turn_exit_reason=None)
+
+    rows = [row["content"] or "" for row in db.get_messages(agent.session_id)]
+    assert any("then redirect" in text for text in rows) is saved, rows
+    assert any(PLAIN in text for text in rows) is saved
+    order = [i for i, m in enumerate(messages) if PLAIN in m["content"] or "then redirect" in m["content"]]
+    assert len(order) == 2 and PLAIN in messages[order[0]]["content"]
+
+
+def test_chat_keeps_the_steer_its_string_reply_cannot_name(db):
+    agent = _agent(db)
+    result = {"final_response": "too large", "pending_steer": PLAIN}
+    with patch.object(agent, "run_conversation", return_value=result):
+        assert agent.chat("do the task") == "too large"
+    assert agent._pending_steer == PLAIN
+
+
 @pytest.mark.parametrize("end", EXITS)
 def test_an_exit_with_no_steer_leaves_the_interrupt_and_the_result_alone(db, end):
     agent = _agent(db)

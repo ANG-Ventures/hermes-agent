@@ -494,14 +494,17 @@ def stage_redirect_row(agent, redirect_text: str, row: dict) -> None:
     _stage_drained_row(agent, "_redirect_last_drain", redirect_text, row, plain=False)
 
 
-def detach_undispatched_steer_rows(agent, messages: list) -> list[dict]:
+def detach_undispatched_steer_rows(agent, messages: list, *, ticketed_only: bool = False) -> list[dict]:
     """Temporarily pull the trailing unpersisted suffix starting at the first staged steer/redirect
     row out of ``messages`` before compaction, pruning, or intermediate checkpoint flushes, so
     rotating compaction neither persists an unsent correction prematurely nor reorders simultaneous
-    steer + redirect rows."""
+    steer + redirect rows. ``ticketed_only`` starts at the first row an owner can still withdraw: a
+    plain steer ahead of a plain redirect must not hold the redirect's save back."""
     detached: list[dict] = []
     with _ic_lock(agent, "_pending_steer_lock"):
         staged = _undispatched_steer_rows(agent)
+        if ticketed_only:
+            staged = [entry for entry in staged if any(part.ticket is not None for part in entry[2])]
         if not staged:
             return detached
         stage_ids = {sid for sid, row, _parts in staged if _is_row_unpersisted(row)}
@@ -547,8 +550,8 @@ def take_back_undispatched_steers(agent, messages: list) -> int:
     user's Stop is pending: the Stop drops the buffer, and nobody could withdraw the text from there.
     Returns the number of rows taken back."""
     taken = 0
-    stopped = is_user_stop(agent)
     with _ic_lock(agent, "_pending_steer_lock"):
+        stopped = is_user_stop(agent)  # under the lock: a Stop that landed while this waited for it counts
         staged = _undispatched_steer_rows(agent)
         restored: list = []
         for stage_id, row, parts in staged:
