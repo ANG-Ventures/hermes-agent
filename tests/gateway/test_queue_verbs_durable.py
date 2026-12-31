@@ -605,6 +605,47 @@ async def test_a_notice_keeps_the_childs_read_that_waits(monkeypatch, digest, su
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('digest', [False, True])
+@pytest.mark.parametrize('waiting', [[], ['notice']], ids=['the-read', 'a-notice-over-it'])
+async def test_a_read_saved_before_the_list_shape_stays_whole(monkeypatch, digest, waiting):
+    """t_649f0706: the code before it saved a card's reads as ONE text, and no ``wake_child_read``. A gateway start
+    reads those rows: the text is one read, never its characters."""
+    from gateway import saved_wakes as sw
+
+    merge, old_code = sw._merge_wake, False
+
+    def merge_wake(event, payload, previous, **kw):
+        payload = merge(event, payload, previous, **kw)
+        if old_code:
+            payload.pop('wake_child_read', None)
+            for held, name in ((payload, 'wake_reads'), *((line, 'full') for line in
+                               payload.get('wake_digest', {}).get('cards', {}).values())):
+                if name in held:
+                    held[name] = '\n\n'.join(held[name])
+        return payload
+
+    monkeypatch.setattr(sw, '_merge_wake', merge_wake)
+    async with chat(monkeypatch, False) as (_, _, authority, owner, _, send):
+        for n in range(8 if digest else 0):
+            await wake(send, f'first {n}', f't_{n:08x}')
+        sent = [(READ, {'wake_sub': 'boomerang', 'wake_child_read': True}), *((text, {}) for text in waiting)]
+        for n, (text, meta) in enumerate(sent, 1):
+            old_code = n == len(sent)
+            await wake(send, text, 't_00000009', **meta)
+        old_code = False
+        saved = saved_wakes(authority, owner)[-1].payload
+        assert 'wake_child_read' not in saved
+        if digest or waiting:
+            assert (saved['wake_digest']['cards']['t_00000009']['full'] if digest else saved['wake_reads']) == READ
+        await wake(send, 'page', 't_00000009', **PAGE)
+        await wake(send, 'newest', 't_00000009')
+        await wake(send, 'second read', 't_00000009', wake_sub='boomerang', wake_child_read=True)
+        await wake(send, 'last', 't_00000009')
+        text = saved_wakes(authority, owner)[-1].payload['text']
+        assert text.endswith(f"--- t_00000009, the child's read:\n{READ}\n\nsecond read"), text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('digest', [False, True])
 @pytest.mark.parametrize('waiting, later', [('page', FAILSAFE), ('notice', {})])
 async def test_an_unpinned_wake_does_not_unpin_the_waiting_one(monkeypatch, digest, waiting, later):
     """Prism d0f7c2ccba90: newer text in the slot of an owner wake does not take it to the next conversation."""

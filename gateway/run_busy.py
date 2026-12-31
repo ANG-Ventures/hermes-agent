@@ -134,7 +134,7 @@ def _add_to_wake_digest(digest: MessageEvent, event: Any) -> Optional[str]:
             # Of this card: a saved digest can hold other bindings' cards. Newer text never unpins the line.
             line["pinned"] = line.get("pinned", False) or _is_pinned(event)
             line["text"] = wake_digest.line_text(event)
-        line["full"] = wake_digest.join_reads(line.get("full") or [], wake_digest.child_reads(event))
+        line["full"] = wake_digest.join_reads(line.get("full"), wake_digest.child_reads(event))
     else:
         state["other"].append(getattr(event, "text", None) or "")
     digest.text = _render_wake_digest(state)

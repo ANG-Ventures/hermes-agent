@@ -156,3 +156,12 @@ def test_a_folded_wake_queued_again_after_a_restart_keeps_its_read(env):  # heal
     second = dataclasses.replace(read, text="second read", metadata=dict(read.metadata))
     (slot,) = _queue_and_release(second, ["READ", spooled, tid])
     assert text in slot and "second read" in slot
+
+
+@pytest.mark.parametrize("ahead", [[], [FILLER]], ids=["slot", "digest"])
+def test_a_read_spooled_before_the_marker_is_kept(env, ahead):  # health: allow F811 -- a pytest fixture
+    """The restart that loads the marker brings back wakes queued without it."""
+    tid, read = _read(env)
+    text = read.text
+    del read.metadata["wake_child_read"]
+    assert text in _queue_and_release(read, [*ahead, "READ", tid])[-1]

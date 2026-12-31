@@ -92,10 +92,11 @@ def _merge_wake(event, payload, previous, *, digest, repeats):
         kind = _wake_notice_kind(event)
         payload.update(wake_kinds=[], notice_kind=kind, wake_base_text=event.text,
                        wake_pinned=_is_pinned(event), wake_card=card,
-                       wake_child_read=bool((event.metadata or {}).get(wake_digest.CHILD_READ_KEY)))
+                       wake_child_read=wake_digest.is_child_read(event.metadata or {}))
         if previous:
             old, base = previous['notice_kind'], previous.get('wake_base_text', previous['text'])
-            reads = previous.get('wake_reads', [])
+            reads = wake_digest.as_reads(previous.get('wake_reads'))
+            child_read = previous.get('wake_child_read', old == 'boomerang')  # absent: saved before the marker
             kinds = [*previous['wake_kinds'], kind if page else old]
             if page:
                 payload['deadman_suppressed'] = previous.get('deadman_suppressed')
@@ -105,11 +106,11 @@ def _merge_wake(event, payload, previous, *, digest, repeats):
                 payload.update(notice_kind=old, wake_base_text=base,
                                wake_freshness=previous.get('wake_freshness', {}),
                                wake_pinned=previous.get('wake_pinned', False),
-                               wake_child_read=previous.get('wake_child_read', False))
+                               wake_child_read=child_read)
             else:
                 # Newer text in the slot: the wake stays with its conversation, and a child's read stays whole.
                 payload['wake_pinned'] = payload['wake_pinned'] or previous.get('wake_pinned', False)
-                if previous.get('wake_child_read'):
+                if child_read:
                     reads = wake_digest.join_reads(reads, [base])
                 reads = [read for read in reads if read != event.text]
             text = _with_folded_note(payload['wake_base_text'], kinds)

@@ -86,9 +86,14 @@ def line_text(event: Any) -> str:
     return meta.get(DIGEST_LINE_KEY) or _clip(_first_line(event.text), _LINE_MAX)
 
 
-def join_reads(kept: list, more: Iterable[str]) -> list:
+def as_reads(stored: Any) -> list:
+    """Stored reads as a list. A saved row or digest line from before t_649f0706 holds them as one text: one read."""
+    return [stored] if stored and isinstance(stored, str) else list(stored or [])
+
+
+def join_reads(kept: Any, more: Any) -> list:
     """The children's reads a waiting wake carries, with *more*: each whole and once, none dropped."""
-    return list(dict.fromkeys([*kept, *more]))
+    return list(dict.fromkeys([*as_reads(kept), *as_reads(more)]))
 
 
 def child_read_meta(items: Iterable[dict]) -> dict:
@@ -96,16 +101,22 @@ def child_read_meta(items: Iterable[dict]) -> dict:
     return {CHILD_READ_KEY: True} if any(i.get("trigger") == RESURFACE_TRIGGER for i in items) else {}
 
 
+def is_child_read(meta: dict) -> bool:
+    """The producer's marker; for an owner wake queued before it existed (a restart brings it back), its sub-kind."""
+    unmarked = meta.get("wake_sub") == "boomerang" and bool(meta.get("kanban_owner_wake"))
+    return bool(meta.get(CHILD_READ_KEY, unmarked))
+
+
 def child_reads(event: Any) -> list:
     """Every child's read *event* carries: those its slot kept, then its own text if it is one."""
     meta = getattr(event, "metadata", None) or {}
-    own = [getattr(event, "_wake_base_text", None) or event.text or ""] if meta.get(CHILD_READ_KEY) else []
-    return join_reads(meta.get(KEPT_READS_KEY) or [], own)
+    own = [getattr(event, "_wake_base_text", None) or event.text or ""] if is_child_read(meta) else []
+    return join_reads(meta.get(KEPT_READS_KEY), own)
 
 
-def reads_block(card: Any, reads: list) -> str:
+def reads_block(card: Any, reads: Any) -> str:
     """The reads as a turn shows them, below its notice or its card lines; "" for none."""
-    return f"--- {card}, the child's read:\n" + "\n\n".join(reads) if reads else ""
+    return f"--- {card}, the child's read:\n" + "\n\n".join(as_reads(reads)) if reads else ""
 
 
 def with_reads(text: str, card: Any, reads: list) -> str:
@@ -135,4 +146,4 @@ def merge_card_line(cards: dict, card: str, line: dict) -> None:
     if line.get("full"):
         if not mine.get("full"):
             mine["text"] = line["text"]
-        mine["full"] = join_reads(mine.get("full") or [], line["full"])
+        mine["full"] = join_reads(mine.get("full"), line["full"])
