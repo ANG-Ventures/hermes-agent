@@ -8,9 +8,13 @@ from __future__ import annotations
 
 import gc
 import logging
+import random
+import sys
 import threading
 import time
 from collections import Counter
+from itertools import islice
+from types import CodeType, FunctionType, ModuleType
 from typing import Any, Iterable, Optional
 
 logger = logging.getLogger(__name__)
@@ -19,8 +23,7 @@ TOP_TYPES = 30
 TOP_SHAPES = 15
 SHAPE_KEYS = 4
 SAMPLE_MAX = 1_000_000
-# A dict shape is logged only when this share of the dicts has it: then its keys are field names written in code. The
-# keys of a rarer one can be a person's data.
+# A dict shape is logged only when this share of the dicts has it.
 SHAPE_MIN_SHARE = 0.01
 
 
@@ -28,44 +31,72 @@ def _type_name(kind: type) -> str:
     return kind.__qualname__ if kind.__module__ == "builtins" else f"{kind.__module__}.{kind.__qualname__}"
 
 
-def _shape(found: dict) -> Optional[tuple[str, ...]]:
-    """The first keys of a dict that looks like a record, else None."""
-    keys = []
+def _words_in_code() -> set[str]:
+    """The identifiers that loaded code spells out as string constants. Any other dict key can be a person's data."""
+    held = [found for module in list(sys.modules.values()) if isinstance(module, ModuleType)
+            for found in list(vars(module).values())]
+    held += [found for kind in held if issubclass(type(kind), type) for found in list(vars(kind).values())]
+    todo: list[Any] = []
+    for found in held:  # type(), not isinstance: that would ask a lazy proxy to resolve
+        if type(found) in (staticmethod, classmethod):
+            found = found.__func__
+        elif type(found) is property:
+            found = found.fget
+        while type(found) is FunctionType:
+            todo.append(found.__code__)
+            found = vars(found).get("__wrapped__")
+    words: set[str] = set()
+    seen: set[int] = set()
+    while todo:
+        found = todo.pop()
+        if type(found) is str:
+            if len(found) <= 40 and found.isidentifier():
+                words.add(found)
+        elif type(found) in (tuple, frozenset):
+            todo += found
+        elif type(found) is CodeType and id(found) not in seen:
+            seen.add(id(found))
+            todo += found.co_consts
+    return words
+
+
+def _shape(found: dict, words: set[str]) -> Optional[tuple[str, ...]]:
+    """The first keys of a dict, ``?`` for each that is not a word in the code."""
     try:
-        for key in found:
-            if type(key) is not str or len(key) > 40 or not key.isidentifier():
-                return None
-            keys.append(key)
-            if len(keys) == SHAPE_KEYS:
-                break
+        keys = list(islice(found, SHAPE_KEYS))
     except RuntimeError:  # another thread changed it meanwhile
         return None
-    return tuple(keys) or None
+    return tuple(key if type(key) is str and key in words else "?" for key in keys) or None
 
 
-def _top(counts: Iterable[tuple[str, int]], stride: int) -> str:
-    return ",".join(f"{name}:{count * stride}" for name, count in counts) or "-"
+def _top(counts: Iterable[tuple[str, int]], scale: float) -> str:
+    return ",".join(f"{name}:{count * scale:.0f}" for name, count in counts) or "-"
 
 
 def object_count_line() -> str:
     """Count the objects the collector tracks. What was frozen after boot is not among them. Listing them stops every
-    thread (``stopped_ms``), for about a sixth of what a full collection of the same heap takes; types are then counted
-    on an even sample."""
+    thread (``stopped_ms``), for less than half of what a full collection of the same heap takes; types are then
+    counted on a random sample."""
     started = time.perf_counter()
     objects = gc.get_objects()
+    listed = time.perf_counter()
     total = len(objects)
-    stride = max(1, -(-total // SAMPLE_MAX))
-    sample = objects[::stride]
+    # Random, not every n-th: types allocated in turn would fall in step with a fixed distance.
+    sample = random.choices(objects, k=SAMPLE_MAX) if total > SAMPLE_MAX else objects
+    sampled_at = time.perf_counter()
     del objects
-    stopped_ms = (time.perf_counter() - started) * 1000
+    stopped_ms = (listed - started + time.perf_counter() - sampled_at) * 1000
+    scale = total / len(sample)
     types: Counter[type] = Counter(map(type, sample))
-    shapes = Counter(shape for found in sample if type(found) is dict and (shape := _shape(found)))
+    words = _words_in_code()
+    shapes = Counter(shape for found in sample if type(found) is dict and (shape := _shape(found, words)))
+    sampled = len(sample)
     del sample
     common = [("{" + "|".join(shape) + "}", count) for shape, count in shapes.most_common(TOP_SHAPES)
               if count >= types[dict] * SHAPE_MIN_SHARE]
-    return (f"PHASE=object_count objects={total} stride={stride} stopped_ms={stopped_ms:.0f} "
-            f"types={_top(((_type_name(kind), count) for kind, count in types.most_common(TOP_TYPES)), stride)} "
-            f"dict_shapes={_top(common, stride)}")
+    return (f"PHASE=object_count objects={total} sampled={sampled} stopped_ms={stopped_ms:.0f} "
+            f"types={_top(((_type_name(kind), count) for kind, count in types.most_common(TOP_TYPES)), scale)} "
+            f"dict_shapes={_top(common, scale)}")
 
 
 class ObjectCounter:

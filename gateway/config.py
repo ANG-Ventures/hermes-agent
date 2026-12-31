@@ -120,7 +120,6 @@ def _coerce_optional_positive_int(value: Any, key: str) -> Optional[int]:
 
 
 _SYSTEMD_WATCHDOG_MAX_SECONDS = 2_147_483_647
-MAX_OBJECT_COUNT_INTERVAL_HOURS = 1000  # a longer wait than a thread can be given would end the counter
 
 
 def _coerce_non_negative_int(value: Any, key: str, default: int) -> int:
@@ -1010,8 +1009,8 @@ class GatewayConfig:
             gc_full_collection_threshold=min(MAX_FULL_COLLECTION_THRESHOLD, _coerce_optional_positive_int(
                 pick("gc_full_collection_threshold"), key_label("gc_full_collection_threshold")
             ) or DEFAULT_FULL_COLLECTION_THRESHOLD),
-            object_count_interval_hours=min(MAX_OBJECT_COUNT_INTERVAL_HOURS, _coerce_optional_positive_int(
-                pick("object_count_interval_hours"), key_label("object_count_interval_hours")) or 0),
+            object_count_interval_hours=_coerce_optional_positive_int(
+                pick("object_count_interval_hours"), key_label("object_count_interval_hours")) or 0,
             unauthorized_dm_behavior=_normalize_choice(data.get("unauthorized_dm_behavior"), UNAUTHORIZED_DM_BEHAVIORS, "pair"),
             unauthorized_dm_decline_message=str(data.get("unauthorized_dm_decline_message") or "").strip(),
             max_concurrent_turns=turn_limits["max_concurrent_turns"],

@@ -114,7 +114,7 @@ The second command changes the number of saved output files per job. Use `hermes
 | `gateway.restart_loop_guard.max_gap_seconds` | `300` | Maximum gap between chained restarts, floored by the window. Repeated restarts can suspend automatic resume, not inbound messages. |
 | `gateway.scale_to_zero.idle_timeout_minutes` | `2` | Minutes of inactivity before an eligible on-demand gateway exits. Nonpositive or non-finite values use the default. |
 | `gateway.gc_full_collection_threshold` | `10` | How rarely the gateway process runs a full garbage collection, which stops all its work while it runs. `10` is Python's own setting. A higher value (1 to 1000000) gives fewer pauses; memory held in reference cycles is freed later. Read at gateway start. |
-| `gateway.object_count_interval_hours` | `0` | Hours between two `PHASE=object_count` log lines, which name the types with the most live objects in the gateway process. Use it to find what makes its memory grow. Each count stops the gateway briefly, for about a sixth of the time of a full garbage collection. `0` turns it off. Read at gateway start. |
+| `gateway.object_count_interval_hours` | `0` | Hours between two `PHASE=object_count` log lines, which name the types with the most live objects in the gateway process. Use it to find what makes its memory grow. Each count stops the gateway briefly, for less than half the time of a full garbage collection. `0` turns it off. Read at gateway start. |
 | `dashboard.compute_host_heartbeat_secs` | `15` | Heartbeat interval in seconds for an isolated dashboard compute process. |
 | `dashboard.compute_host_respawn_max` | `3` | Restart allowance for the isolated compute process. |
 

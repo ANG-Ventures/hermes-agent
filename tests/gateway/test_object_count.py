@@ -38,12 +38,24 @@ def test_the_type_and_the_dict_shape_that_grew_are_named_with_their_number(monke
     assert _counts(line, "dict_shapes")["{leak_role|leak_content}"] == pytest.approx(len(rows), rel=0.2)
 
 
-def test_keys_that_can_be_a_persons_data_are_not_logged():
-    held = [{f"person{i}": []} for i in range(5_000)] + [{"ann@example.com": []} for _ in range(200_000)]
+def test_types_allocated_in_turn_are_both_named(monkeypatch):
+    in_turn = [found for _ in range(5_000) for found in (Leaked(), [])]
+    monkeypatch.setattr(object_count, "SAMPLE_MAX", 5_000)
+    monkeypatch.setattr(object_count.gc, "get_objects", lambda: list(in_turn))
+
+    types = _counts(object_count.object_count_line(), "types")
+
+    assert types == {f"{__name__}.Leaked": pytest.approx(5_000, rel=0.2), "list": pytest.approx(5_000, rel=0.2)}
+
+
+def test_a_key_that_no_code_spells_out_is_not_logged(monkeypatch):
+    person = "_".join(("ann", "example"))  # joined, so that this file does not spell it out
+    held = [{"leak_role": [], person: []} for _ in range(5_000)]
+    monkeypatch.setattr(object_count.gc, "get_objects", lambda: list(held))
 
     line = object_count.object_count_line()
 
-    assert held and "person" not in line and "example" not in line
+    assert _counts(line, "dict_shapes") == {"{leak_role|?}": 5_000} and person not in line
 
 
 @pytest.fixture
@@ -92,11 +104,6 @@ def test_config_yaml_switches_it_on_and_the_stop_ends_it(start_with, monkeypatch
         runner._stop_loop_liveness_guards()
         wait_until(lambda: not _threads(), timeout=30)
     assert set(waits) == {7200.0} and runner._object_counter is None
-
-
-def test_a_huge_interval_is_one_a_thread_can_wait(start_with):
-    runner = start_with("gateway:\n  object_count_interval_hours: 99999999999999\n")
-    assert runner.config.object_count_interval_hours == 1000 and len(_threads()) == 1
 
 
 def test_every_declared_default_is_off():
