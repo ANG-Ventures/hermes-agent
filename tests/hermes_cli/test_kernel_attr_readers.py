@@ -186,13 +186,12 @@ def _unparsable(monkeypatch):
 
 
 @pytest.mark.parametrize("mode", ["off", "shadow"])
-def test_a_scope_parser_that_raises_does_not_end_the_handback(kanban_home, monkeypatch, caplog, mode):
+def test_a_scope_parser_that_raises_does_not_end_a_handback_without_a_checkout(kanban_home, monkeypatch, mode):
     (kanban_home / "config.yaml").write_text(f"records: {{attrs: '{mode}'}}\n")
     with kb.connect() as conn:
         task = kb.get_task(conn, kb.create_task(conn, title="scope", body="Compare src/old.py", assignee="builder"))
         _unparsable(monkeypatch)
-        kb._enforce_branch_base(conn, task, {})
-    assert "branch-base guard skipped" in caplog.text
+        assert kb._enforce_branch_base(conn, task, {}) is None
 
 
 def test_scope_check_refuses_until_declared_scopes_have_rows(kanban_home, capsys):

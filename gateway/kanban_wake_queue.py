@@ -592,6 +592,9 @@ def done_parts(row: dict, delegation_id: str) -> Optional[set]:
         return set()
 
 
+LOST_PREFIX = "⚠️ boomerang-wake lost "
+
+
 def lost_lines(task_id: str, reason: str) -> dict:
     """The chat line of a wake whose helper gave no result, for each end of its re-surface: ``send_part`` posts
     ``delivered_line`` once the owner session has the wake (nothing is lost then), else ``line``. The line goes to the
@@ -601,7 +604,7 @@ def lost_lines(task_id: str, reason: str) -> dict:
     delivered = (f"boomerang-wake {task_id}: {'helper cut by a gateway restart' if cut else 'no helper result'} "
                  f"({why}); the wake was delivered to ")
     return {
-        "line": f"⚠️ boomerang-wake lost {task_id} (reason: {reason})" + ("; the wake was NOT delivered" if cut else ""),
+        "line": f"{LOST_PREFIX}{task_id} (reason: {reason})" + ("; the wake was NOT delivered" if cut else ""),
         "delivered_line": delivered + "this session",
         "delivered_away_line": delivered + "the card's owner session, not to this chat"}
 
@@ -626,8 +629,24 @@ def _route_is_home(runner: Any, handback: dict) -> bool:
     return hr.same_chat(target, getattr(origin.platform, "value", origin.platform), origin.chat_id, origin.thread_id)
 
 
-async def send_part(runner: Any, handback: dict, part: str, failure: dict, *, handled: bool, arrived: bool,
-                    turn_failed: bool) -> bool:
+def _later_wake(state: Any, handback: dict) -> str:
+    """What a lost line adds when a later wake of its card is open (blocking), else "". It never replaces the line: the
+    later wake does not carry this one's text."""
+    from gateway import kanban_boomerang_wake as ah
+
+    key = handback.get("claim_key") or ""
+    mine, card = state.get_claim(key), key.rpartition("|")[0] + "|"
+    if not mine:
+        return ""
+    later = {c.get("state") for k, c in state.claims().items()
+             if k.startswith(card) and ah._claimed_at(c) > ah._claimed_at(mine)}
+    if later & {ah.STATE_RUNNING, ah.STATE_EXECUTING}:
+        return "; a later wake for this card has started"
+    return "; a later wake for this card is queued" if ah.STATE_CLAIMED in later else ""
+
+
+async def send_part(runner: Any, state: Any, handback: dict, part: str, failure: dict, *, handled: bool,
+                    arrived: bool, turn_failed: bool) -> bool:
     """One part of a pending handback; ``failure`` says why it was not taken."""
     from gateway import kanban_boomerang_wake as ah
 
@@ -643,7 +662,13 @@ async def send_part(runner: Any, handback: dict, part: str, failure: dict, *, ha
         away = handback.get("delivered_away_line") if arrived else None
         if away and not await asyncio.to_thread(_route_is_home, runner, handback):
             line = away
-        return await ah.post_line(runner, handback, str(line or ""))
+        line = str(line or "")
+        if str(handback.get("line") or "").startswith(LOST_PREFIX):
+            try:
+                line += await asyncio.to_thread(_later_wake, state, handback)
+            except Exception as exc:  # health: allow BLE001 -- the line is owed whatever the other claims say
+                logger.warning("kanban boomerang-wake: later wakes of %s not read: %s", handback.get("task_id"), exc)
+        return await ah.post_line(runner, handback, line)
     finally:
         ah._SEND_FAILURE.reset(token)
 

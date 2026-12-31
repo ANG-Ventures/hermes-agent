@@ -1,4 +1,4 @@
-"""A branch seed whose transcript copy fails discards the child row it created.
+"""A branch seed whose title write fails discards the child it created; one whose copy fails creates none.
 
 A row nobody was admitted against is removed without retirement and without any post-delete work. A row that
 already holds an admission goes through the fenced delete, so ``on_session_delete`` fires for it with
@@ -41,15 +41,16 @@ def _admit(db, session_id: str) -> None:
         (session_id,)))
 
 
-def _fail_copy(monkeypatch, before=lambda: None):
-    def fail(_row):
+def _fail_title(db, monkeypatch, before=lambda: None):
+    def fail(_sessions, session_id, _title):
+        assert [row.content for row in db.messages.read_transcript(session_id)] == ["hello"]
         before()
-        raise RuntimeError("copy failed")
-    monkeypatch.setattr(server, "_new_message", fail)
+        raise RuntimeError("title failed")
+    monkeypatch.setattr(type(db.sessions), "set_title", fail)
 
 
-def _seed_child(db) -> None:
-    with pytest.raises(RuntimeError, match="copy failed"):
+def _seed_child(db, match="title failed") -> None:
+    with pytest.raises(RuntimeError, match=match):
         server._persist_branch(db, "child", "parent", "Branch", [{"role": "user", "content": "hello"}],
                                source="desktop", cwd=None, profile_name="default", model="test-model",
                                compensate=True)
@@ -60,7 +61,7 @@ def _delete_hooks(calls) -> list[tuple[str, str]]:
 
 
 def test_admitted_child_discard_fires_the_delete_hook(db, hooks, monkeypatch):
-    _fail_copy(monkeypatch, before=lambda: _admit(db, "child"))
+    _fail_title(db, monkeypatch, before=lambda: _admit(db, "child"))
 
     _seed_child(db)
 
@@ -70,10 +71,21 @@ def test_admitted_child_discard_fires_the_delete_hook(db, hooks, monkeypatch):
 
 
 def test_unadmitted_child_discard_fires_nothing(db, hooks, monkeypatch):
-    _fail_copy(monkeypatch)
+    _fail_title(db, monkeypatch)
 
     _seed_child(db)
 
     assert db.sessions.get("child") is None
     assert not db.runtime.retired_session("child")
+    assert _delete_hooks(hooks) == []
+
+
+def test_a_failed_copy_creates_no_child(db, hooks, monkeypatch):
+    def fail(_row):
+        raise RuntimeError("copy failed")
+    monkeypatch.setattr(server, "_new_message", fail)
+
+    _seed_child(db, "copy failed")
+
+    assert db.sessions.get("child") is None
     assert _delete_hooks(hooks) == []

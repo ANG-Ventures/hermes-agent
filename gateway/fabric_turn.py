@@ -564,7 +564,7 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
             # On disk before the wait for the computer, which can take minutes: a gateway killed in it has the
             # message nowhere else. With it go the ones an earlier kill left unsent, in one turn, as waiting
             # messages are joined for a turn that runs here.
-            own = _entry(session_id, message, inbound_message_id, persist)
+            own = await inbound_record.off_loop_if_long(message, None, None, _entry, session_id, message, inbound_message_id, persist)
             message = own["message"] if own is not None else message
             try:
                 held[:] = await asyncio.to_thread(hold, home, session_id, own)

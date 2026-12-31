@@ -646,6 +646,10 @@ def _resolve_path(cwd: Path, target: str, *, allowed_root: Path | None = None) -
     if is_nt_namespace_path(target):  # raw-string check: resolving such a path is the NTLM-leak trigger
         raise ValueError("path uses a Windows NT/device namespace prefix and cannot be attached")
     resolved = (cwd / Path(os.path.expanduser(target))).resolve()  # `/` keeps an absolute target as-is
+    if not resolved.exists():   # a file that has the name as written is the one meant: a masked copy has such a name too
+        from agent.redact_cards import behind_card_mask, card_knob
+        if card_knob("mask_card_numbers_user_messages"):   # a queued message is stored masked (t_b2d9e239)
+            resolved = behind_card_mask(resolved).resolve()
     if (
         allowed_root is not None
         and not is_within(resolved, allowed_root)

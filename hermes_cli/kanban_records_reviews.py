@@ -294,6 +294,20 @@ def brought_back(conn: sqlite3.Connection, task_id: str, entry: int) -> bool:
     return then[0] in ("unblocked", "promoted", "reopened") if then else rec.resumed(task_id)
 
 
+def goes_on(conn: sqlite3.Connection, task_id: str, entry: sqlite3.Row, in_review: bool) -> bool:
+    """The trigger wrote the hand-off event ``entry`` for a review that goes on: :func:`brought_back`, or the retry of a
+    reviewer's run whose round had lost its own hand-off. ``in_review``: the events before it leave the card in review;
+    otherwise another round began after the last exit they tell of, and that round lost its hand-off."""
+    from hermes_cli.kanban_db import _json_dict
+
+    if brought_back(conn, task_id, entry["id"]):
+        return True
+    came = conn.execute("SELECT old_run_id FROM task_status_audit WHERE task_id = ? AND new_status = 'review' AND "
+                        "old_status != 'review' AND id > ? ORDER BY id LIMIT 1",
+                        (task_id, _json_dict(entry["payload"]).get("review_exit_id"))).fetchone() if in_review else None
+    return came is not None and review_run(conn, task_id, came[0])
+
+
 def parked_phase(conn: sqlite3.Connection, task_id: str) -> str:
     """The phase a blocked card goes back to, for one more block event on it. A review that only the events know (no
     cycle was written for it) stays one, or neither ``records rebuild`` nor a rollback could find it again."""
@@ -318,9 +332,10 @@ def _entered_again(conn: sqlite3.Connection, task_id: str, after: int, before: i
 
 def _ended_raw(conn: sqlite3.Connection, task_id: str, row: tuple, seen: _Seen) -> bool:
     """The card was ready, done or archived after it entered the review of ``row`` (:func:`_open_row`) and has moved on.
-    Whoever moved it: the file's own trigger writes the audit. A completion that ``reopen_task`` voided does not count."""
-    opened = conn.execute(f"SELECT payload {_EVENTS} ('review_requested') AND id <= ? ORDER BY id DESC LIMIT 1",
-                          (task_id, row[1] or 0)).fetchone()
+    Whoever moved it: the file's own trigger writes the audit. A completion that ``reopen_task`` voided does not count.
+    With the event that opened the cycle gone, an older hand-off is another round's: the times tell the entry."""
+    opened = conn.execute(f"SELECT payload {_EVENTS} ('review_requested') AND id <= ? AND EXISTS (SELECT 1 FROM "
+                          "task_events WHERE id = ?) ORDER BY id DESC LIMIT 1", (task_id, row[1] or 0, row[1])).fetchone()
     gone = json.loads(opened[0] or "{}").get("review_exit_id") if opened else None
     entries = "FROM task_status_audit WHERE task_id = ? AND new_status = 'review' AND old_status != 'review'"
     entered = conn.execute(f"SELECT min(id) {entries} AND id > ?", (task_id, gone)).fetchone()[0] or gone \
@@ -444,11 +459,25 @@ def _assignment(conn: sqlite3.Connection, task_id: str, seen: _Seen, in_review: 
 
 def assignment_stamp(conn: sqlite3.Connection, task_id: str) -> Optional[int]:
     """Was the card given to its assignee in review: 1, 0, or None when its last cycle has no stamp. A later cycle must
-    not inherit an older stamp."""
-    row = conn.execute("SELECT a.in_review FROM review_cycles c LEFT JOIN review_assignments a "
+    not inherit an older stamp. When the card was given to somebody after the stamp (the switch was off), the events
+    tell: from the newest hand-off, or from the stamp when no hand-off came after it (its own may be gone)."""
+    from hermes_cli.kanban_db import _review_cycle_scan
+
+    row = conn.execute("SELECT a.in_review, a.event_id FROM review_cycles c LEFT JOIN review_assignments a "
                        "ON a.task_id = c.task_id AND a.cycle_id = c.id WHERE c.task_id = ? ORDER BY c.id DESC LIMIT 1",
                        (task_id,)).fetchone()
-    return row[0] if row else None
+    if row is None or row[0] is None:
+        return None
+    handed = conn.execute(f"SELECT max(kind = 'review_requested') {_EVENTS} ('assigned', 'review_requested') AND id > ? "
+                          "AND NOT (json_valid(payload) AND json_extract(payload, '$.source') IS 'lifecycle_entry_repair')",
+                          (task_id, row[1])).fetchone()[0]
+    if handed is None:
+        return row[0]
+    if handed:
+        return int(_review_cycle_scan(conn, task_id)[1])
+    # A rebuild can stamp the hand-off of a wake: the card is in review then, whoever was named before it.
+    woke = conn.execute("SELECT 1 FROM task_events WHERE id = ? AND kind = 'review_requested'", (row[1],)).fetchone()
+    return int(_review_cycle_scan(conn, task_id, stamp=(row[1], bool(row[0]), bool(row[0] or woke)))[1])
 
 
 def sendback_target(conn: sqlite3.Connection, task_id: str, assignee: Optional[str]) -> Optional[str]:

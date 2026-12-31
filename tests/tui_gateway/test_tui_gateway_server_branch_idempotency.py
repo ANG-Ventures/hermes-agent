@@ -72,10 +72,7 @@ def test_session_branch_idempotency_key_dedupes_retry(monkeypatch, tmp_path):
         def next_title_in_lineage(self, current):
             return f"{current} (branch)"
 
-        def create(self, _spec):
-            pass
-
-        def append_batch(self, session_id, messages, **kwargs):
+        def create_with_transcript(self, _spec, _messages):
             return types.SimpleNamespace(outcomes=())
 
         def set_title(self, key, title):

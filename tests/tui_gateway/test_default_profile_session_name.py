@@ -77,22 +77,22 @@ def test_profile_home_resolution_stamps_default_rows(tmp_path, monkeypatch):
     def create(spec):
         captured.profile_name = spec.profile_name
 
-    def append_batch(_key, _messages, *, chunk_rows):
-        assert chunk_rows == 500
+    def create_with_transcript(spec, _messages):
+        captured.profile_name = spec.profile_name
         return SimpleNamespace(outcomes=())
 
     def set_auto_title(_key, _title, *, source):
         captured.title_source = source.value
 
     persistence = SimpleNamespace(sessions=SimpleNamespace(
-        create=create, get=lambda _key: None, get_title=lambda _key: "branch",
-        next_title_in_lineage=lambda title: f"{title} (branch)", set_auto_title=set_auto_title),
-        messages=SimpleNamespace(append_batch=append_batch))
+        create=create, create_with_transcript=create_with_transcript, get=lambda _key: None, get_title=lambda _key: "branch",
+        next_title_in_lineage=lambda title: f"{title} (branch)", set_auto_title=set_auto_title))
     monkeypatch.setattr(server, "_persistence_for", lambda _db: contextlib.nullcontext(persistence))
     session = {"session_key": "default-row", "profile_home": str(default_home)}
     assert server._ensure_session_db_row(session) is True
     assert captured.profile_name == "default"
 
+    captured.profile_name = None
     monkeypatch.setattr(server, "_session_db", owner_db)
     record = {"cwd": str(tmp_path), "pending_title": "branch"}
     server._seed_branch_row(record, "seeded-row", "parent-row", [{"role": "user", "content": "hi"}], "desktop",

@@ -12536,7 +12536,7 @@ _REVIEW_EXIT_KINDS = ("dependency_wait", "changes_requested", "sendback", "block
 _REVIEW_RESUME_KINDS = {"unblocked": "status", "promoted": "status", "reopened": "to_status"}
 
 
-def _review_cycle_scan(conn: sqlite3.Connection, task_id: str, before: int = sys.maxsize):
+def _review_cycle_scan(conn: sqlite3.Connection, task_id: str, before: int = sys.maxsize, stamp: Optional[tuple] = None):
     """``(swaps, last_assignment_in_review)`` for the latest review cycle, from the event ORDER (not a payload
     field, so a reassignment written by any version counts; Prism 1953ce5049b5).
 
@@ -12545,29 +12545,28 @@ def _review_cycle_scan(conn: sqlite3.Connection, task_id: str, before: int = sys
     as in review again (2a08733c4d2a, 3ad3e981f866).
     ``last_assignment_in_review``: False when the newest ``assigned`` event of the cycle was made while the card
     was OUT of review -- an operator's explicit choice (4509b37e638c); True otherwise (none, or made in review).
-    A card brought back to review keeps that answer: the trigger's ``review_requested`` of such a wake assigns nobody.
-    ``(None, True)`` when the card was never reviewed. Events from ``before`` on are not read."""
-    rr = conn.execute(
+    A review that goes on keeps that answer: the trigger's ``review_requested`` of a wake or a retry assigns nobody.
+    ``(None, True)`` when the card was never reviewed. Events from ``before`` on are not read.
+    ``stamp``: start at this event instead: ``(event, last_assignment_in_review, in review at the event)``."""
+    rr, last_in_review, in_review = stamp or (conn.execute(
         # ``+kind``: by the index on kind SQLite reads every event of the board of that kind (41 ms a card).
         "SELECT COALESCE(max(CASE WHEN json_valid(payload) AND json_extract(payload, '$.source') = "
         "'lifecycle_entry_repair' THEN NULL ELSE id END), min(id)) FROM task_events "
         "WHERE task_id = ? AND +kind = 'review_requested' AND id < ?", (task_id, before),
-    ).fetchone()[0]
+    ).fetchone()[0], True, True)
     if rr is None:
         return None, True
     kinds = tuple(dict.fromkeys(("assigned", "review_requested", *_REVIEW_EXIT_KINDS, *_REVIEW_RESUME_KINDS)))
     marks = ",".join("?" for _ in kinds)
     swaps: list = []
-    in_review = True
-    last_in_review = True
     for row in conn.execute(
         f"SELECT id, kind, payload FROM task_events WHERE task_id = ? AND id > ? AND id < ? AND kind IN ({marks}) ORDER BY id",
         (task_id, rr, before, *kinds),
     ):
         kind = row["kind"]
         if kind == "review_requested":
+            last_in_review = last_in_review or not _krv.goes_on(conn, task_id, row, in_review)
             swaps, in_review = [], True
-            last_in_review = last_in_review or not _krv.brought_back(conn, task_id, row["id"])
             continue
         if kind == "assigned":
             last_in_review = in_review
@@ -12846,13 +12845,6 @@ def _merged_survivor_prs(metadata: Optional[dict], survivor_pr) -> Optional[list
     return merged
 
 
-def _legacy_handback_scope(task: Task, recorded: Optional[list[str]]) -> list[str]:
-    legacy = card_declared_scope(task.body)[0]
-    if recorded is not None and recorded != legacy:
-        _attrs.differs("scope_path", task.id)
-    return legacy
-
-
 def _enforce_branch_base(
     conn: sqlite3.Connection, task: Task, metadata: Optional[dict],
     survivor_pr=None,
@@ -12876,12 +12868,12 @@ def _enforce_branch_base(
     """
     from hermes_cli import kanban_branch_base as _bb
 
-    # A records failure must not enter the guard's best-effort catch; a body the old parser cannot read must.
+    # A records failure must not enter the guard's best-effort catch. Nor may a body that cannot be read (no markdown-it
+    # in this Python): it would pass as unrestricted, so the guard refuses the checkouts it would have measured.
     mode = record_switch.mode("attrs")
     scope = _read_attrs_for_kernel(mode, lambda: _attrs.handback_scope(conn, task.id))
+    scope, unread = (scope, None) if mode == "on" else _attrs.text_scope(task, scope)
     try:
-        if mode != "on":
-            scope = _legacy_handback_scope(task, scope)
         checked = _bb.enforce_handoff(
             task.id,
             workspace_path=task.workspace_path,
@@ -12889,10 +12881,12 @@ def _enforce_branch_base(
             scope=scope,
             created_at=task.created_at,
             metadata=metadata,
+            scope_unread=unread,
         )
     except _bb.StaleBaseError as err:
         failures = {r.repo: r.failures for r in err.reports}
-        merged = _merged_survivor_prs(metadata, survivor_pr)
+        # a merged PR shows what landed, not that it was in a scope nobody could read
+        merged = None if unread else _merged_survivor_prs(metadata, survivor_pr)
         untied: list = []
         if merged:
             prs = [(head, merge_sha) for _, head, merge_sha in merged]
@@ -13791,6 +13785,7 @@ def complete_task(
             have = {str(pr).lower() for pr in routed_abandon["prs"]}
             routed_abandon = dict(routed_abandon, prs=list(routed_abandon["prs"])
                                   + [pr for pr in routed_own if pr.lower() not in have])
+    from hermes_cli import kanban_ran_on as _kro   # before the write lock
     acceptance = prepare_acceptance(conn, task_id, expected_run_id, metadata, superseded=content_survivors,
                                     routed=routed_own, abandoned=bind_abandoned, query_fn=_closed_query)
     if acceptance is False:
@@ -13880,12 +13875,10 @@ def complete_task(
             )
         if isinstance(metadata, dict):
             _stage_completion_artifacts(conn, task_id, metadata, now)
+        run_summary, ran_on = _kro.add_to_handback(
+            conn, _current_run_id(conn, task_id), summary if summary is not None else result)
         run_id = _end_run(
-            conn, task_id,
-            outcome=run_outcome, status="done",
-            summary=summary if summary is not None else result,
-            metadata=metadata,
-        )
+            conn, task_id, outcome=run_outcome, status="done", summary=run_summary, metadata=metadata)
         # If complete_task was called on a never-claimed task (ready or
         # blocked → done with no run in flight), synthesize a
         # zero-duration run so the handoff fields are persisted in
@@ -13918,7 +13911,7 @@ def complete_task(
         ev_summary = _ev_lines[0][:400] if _ev_lines else ""
         completed_payload: dict = {
             "result_len": len(result) if result else 0,
-            "summary": ev_summary or None,
+            "summary": ev_summary or None, **ran_on,
         }
         if survivor:
             completed_payload["survivor"] = survivor
@@ -16619,7 +16612,7 @@ def _request_review_txn(
     inside the txn; the caller discards staged copies on rollback). ``negative_result`` ({policy, match})
     is recorded in the same txn so a failed audit write rolls the transition back instead of orphaning it."""
     # _end_run needs these: loaded here, so that their import does not run under the board's write lock.
-    from hermes_cli import kanban_headroom, kanban_worker_hosts  # noqa: F401
+    from hermes_cli import kanban_headroom, kanban_ran_on, kanban_worker_hosts  # noqa: F401
     with _krec.journal_at_commit(conn), write_txn(conn):
         if not _parents_satisfied(conn, task_id):
             return _ret(False, "parent dependencies are not satisfied")
@@ -16726,14 +16719,13 @@ def _request_review_txn(
             staged_copies.extend(_stage_completion_artifacts(
                 conn, task_id, metadata, now, uploaded_by="kanban_request_review",
             ))
+        run_summary, ran_on = kanban_ran_on.add_to_handback(conn, _current_run_id(conn, task_id), summary)
         run_id = _end_or_synthesize_run(
-            conn, task_id, outcome="review_requested", status="review",
-            summary=summary, metadata=metadata, synthesize=bool(summary or metadata),
-            profile=implementer,
-        )
+            conn, task_id, outcome="review_requested", status="review", summary=run_summary,
+            metadata=metadata, synthesize=bool(summary or metadata), profile=implementer)
         _krp.record_handback(conn, task_id, metadata, run_id=run_id)
         payload: dict = {
-            "summary": _first_line(summary, 400) or None,
+            "summary": _first_line(summary, 400) or None, **ran_on,
             "implementer": implementer,
             "reviewer": reviewer,
             **(
@@ -20082,10 +20074,10 @@ def set_schedule_wake(
             return False, f"task {task_id} changed state concurrently; retry"
         from hermes_cli.kanban_db_schedule import wait_input
         _, declared = wait_input(wait)
-        if _kwaits.mode() == 'on':
-            for w in _kwaits.carried(conn, task_id):
-                declared.setdefault('waits', []).append((w.kind, w.target))
-                declared.setdefault('carried_wait_ids', []).append(w.id)
+        kept, ids = _kwaits.carried(conn, task_id)
+        if kept:
+            declared['waits'] = [*declared.get('waits', ()), *kept]
+            declared['carried_wait_ids'] = ids
         _append_event(
             conn, task_id, "schedule_wake_set",
             {"actor": actor, "reason": reason, "wake_at": int(wake_at), **declared},
@@ -23414,6 +23406,7 @@ def _extract_explicit_dispatch_file_paths(body: Optional[str]) -> set[str]:
 _SCOPE_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s*declared\s+file\s+scope\s*#*\s*$", re.IGNORECASE)
 _ANY_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s")
 _SCOPE_ANY_RE = re.compile(r"^\s*scope\s*:\s*any\s*$", re.IGNORECASE | re.MULTILINE)
+_SCOPE_ENTRY_TEXT_RE = re.compile(r"^\s*(?:[-*+]\s+)*[^\s*+-]")   # its text begins with no sign glued to it
 
 
 def card_declared_scope(body: Optional[str]) -> tuple[list[str], str]:
@@ -23427,14 +23420,14 @@ def card_declared_scope(body: Optional[str]) -> tuple[list[str], str]:
     """
     text = body or ""
     lines = _attrs.card_lines(text, _SCOPE_ANY_RE, _SCOPE_HEADING_RE)   # only a line at the top level declares
-    if any(top and _SCOPE_ANY_RE.match(ln) for ln, top in lines):
+    if any(top and _SCOPE_ANY_RE.match(ln) for ln, top, _ in lines):
         return [], "any"
-    start = next((i for i, (ln, top) in enumerate(lines) if top and _SCOPE_HEADING_RE.match(ln)), None)
+    start = next((i for i, (ln, top, _) in enumerate(lines) if top and _SCOPE_HEADING_RE.match(ln)), None)
     if start is None:
         return sorted(_extract_explicit_dispatch_file_paths(text)), "inferred"
     level = len(lines[start][0].strip()) - len(lines[start][0].strip().lstrip("#"))
     entries: list[str] = []
-    for ln, top in lines[start + 1:]:
+    for ln, top, bullet in lines[start + 1:]:
         if _ANY_HEADING_RE.match(ln):
             if top and len(ln.strip()) - len(ln.strip().lstrip("#")) <= level:
                 break
@@ -23449,7 +23442,9 @@ def card_declared_scope(body: Optional[str]) -> tuple[list[str], str]:
             entries.extend(t for t in tokens[1:] if _normalize_dispatch_file_path(t))
             continue
         if tokens[0].lower() == "any":
-            return [], "any"
+            if (top or bullet) and _SCOPE_ENTRY_TEXT_RE.match(ln):
+                return [], "any"
+            continue   # text inside a bullet, or a flag (`-any`): too little to lift the limit
         entries.append(tokens[0])
     if not entries:
         # A declaration that names nothing must not widen the scope to

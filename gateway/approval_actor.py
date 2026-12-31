@@ -69,6 +69,9 @@ def _refusal(authority: dict, actor_id: Any, admin_ids: Any, extra: Any, command
     from gateway.slash_access import SlashAccessPolicy, _coerce_id_list, policy_for_chat_type
 
     actor = str(actor_id or "").strip()
+    if authority.get("requester_only") is True:  # an answer acts as the requester: no admin or approver stands in
+        asker = str(authority.get("requester_id") or "")
+        return None if actor and actor == asker else str(authority.get("requester_name") or asker or _NO_REQUESTER)
     if extra is not None:
         policy = policy_for_chat_type(extra, authority.get("chat_type"))
     elif isinstance(admin_ids, SlashAccessPolicy):

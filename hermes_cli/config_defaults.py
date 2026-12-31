@@ -2759,6 +2759,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # free turn slots (max_inflight - active_turns); an unreadable
         # /health admits none (fail closed). false = off.
         "pool_relay_capacity": True,
+        # Start new worker cards on claude-duet while at least min_lapse_usd of Duet promo credit
+        # lapses within 24 h (hermes_cli/kanban_duet_credit.py, t_e57b78b9). enabled: false = off.
+        "duet_credit": {"enabled": False, "min_lapse_usd": 100},
         # t_c754f664: `kanban create` / `edit --body` refuse a requires: line naming words the
         # capability map does not define, and a ready card holding one wakes its home session
         # once after 30 min (hermes_cli/kanban_requires_words.py). false = both off.
