@@ -224,6 +224,15 @@ def _under_gateway(author):
                  lambda yes: _KEEP_S if yes else 0.0)
 
 
+def _asks_worker(author, actor=None):
+    """Whether the stamp needs the look for a worker above this process, which opens every board. With the switch off
+    only for a label that can rule: of any other, no reader takes a 'run' without a run id for more than a 'none'."""
+    from hermes_cli import kanban_identity as ident
+
+    return (record_switch.mode("actors") != "off" or ident.is_operator_label(author)
+            or (actor or resolve(author)).operator)
+
+
 class Ahead(NamedTuple):
     """What :func:`look_ahead` found out before the write lock."""
     worker: Optional[str]
@@ -241,7 +250,7 @@ def look_ahead(conn, task_id, author, *, run_id=None, session_ref=None) -> Optio
         return None
     try:
         if (run_id is not None and kb.review_claim_run_for_session(conn, task_id, session_ref) != run_id
-                or _typed_in_chat()):
+                or _typed_in_chat() or not _asks_worker(author)):
             return None
         worker = ident.worker_ancestor_profile()
         asks_gateway = operator_label and not worker and kb._operator_token_state() != "ok"
@@ -279,7 +288,7 @@ def _proof(author, actor, run_id, grant_id, cron_job, ahead=None):
         return "grant"
     if author.lower().endswith(_SUBAGENT):
         return "run" if run_id else "none"
-    if run_id is not None or (ahead.worker if ahead else _worker_ancestor()):
+    if run_id is not None or (ahead.worker if ahead else _asks_worker(author, actor) and _worker_ancestor()):
         return "run"
     if author.lower().startswith(_UNVERIFIED) or _GRANT.match(author.lower()):
         return "none"
@@ -332,7 +341,8 @@ def stamp_comment(conn, comment_id, *, author, run_id=None, grant_id=None, cron_
                   task_id=None, session_ref=None, send_back=False, held_run=None, ahead=None):
     """Stamp this INSERT, including savepoint probes, whatever ``records.actors`` says and also while it cannot be
     read: the switch is for the readers. So no stamp means a comment from before this rule, and one written during a
-    rollback or a config outage carries what was proven then. Replay passes an explicit 'none'.
+    rollback or a config outage carries what was proven then (:func:`_asks_worker`: what costs a look at every board is
+    asked there only of a label that can rule). Replay passes an explicit 'none'.
 
     These are fields of the inserted row itself, not a side table: deferring a shadow
     write past commit would expose unstamped comments and outlive a rolled-back probe.
