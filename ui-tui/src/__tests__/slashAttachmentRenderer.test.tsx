@@ -217,6 +217,40 @@ it('a skill slash command keeps the staged image descriptors through the expande
   } finally { h.close() }
 })
 
+it('a goal resume sends its token, and the retry after a lost reply sends it again from the journal', async () => {
+  const message = '[Continuing toward your standing goal]\nGoal: ship it'
+  let submits = 0
+
+  const h = mount(true, method => {
+    if (method === 'slash.exec') { return { type: 'send', message, goal_resume: 'resume-token' } }
+
+    return method === 'prompt.submit' && ++submits === 1 ? Promise.reject(new Error('lost reply')) : undefined
+  })
+
+  const sent = () => h.request.mock.calls.filter(([method]) => method === 'prompt.submit').map(([, params]) => params)
+
+  try {
+    await h.submit('/goal resume')
+    await vi.waitFor(() => expect(h.composer.refs.queueRef.current[0]?.failed).toBe(true))
+    expect(sent()).toEqual([expect.objectContaining({ text: message, goal_resume: 'resume-token' })])
+    const [saved] = pendingInputs.loadPendingInputs(h.composer.refs.queueRef.current[0]!.destination!)
+    expect(saved).toMatchObject({ text: message, goalResume: 'resume-token' })
+
+    // Only what the journal kept: the row as a restarted TUI loads it.
+    h.composer.refs.queueRef.current.splice(0, 1, saved!)
+    patchUiState({ busy: false })
+    await h.submit('')
+    await h.submit('')
+    await vi.waitFor(() => expect(sent()).toHaveLength(2))
+    expect(sent()[1]).toMatchObject({ text: message, goal_resume: 'resume-token', submission_id: saved!.submissionId })
+
+    // A person's own prompt carries none.
+    await h.submit('hello')
+    await vi.waitFor(() => expect(sent()).toHaveLength(3))
+    expect(sent()[2]).not.toHaveProperty('goal_resume')
+  } finally { h.close() }
+})
+
 it('keeps the caption and its image token in the composer when the pending-input journal cannot be written', async () => {
   const h = mount(true)
   vi.stubEnv('HERMES_TUI_GATEWAY_URL', '')

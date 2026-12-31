@@ -303,6 +303,8 @@ def _snapshot_native(runner, event, provenance, fresh_roles=False, encoded_sourc
         envelope['event']['inherit_channel_pin'] = True
         if event._goal_round:
             envelope['event']['_goal_round'] = event._goal_round
+        if event.wake_kind == 'goal':
+            envelope['event']['wake_kind'] = 'goal'
     envelope['event'].update({name: True for name in _VOICE_FIELDS if getattr(event, name) is True})
     if metadata := _native_metadata(event):
         envelope['event']['metadata'] = metadata

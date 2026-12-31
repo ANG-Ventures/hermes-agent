@@ -498,17 +498,17 @@ def detach_undispatched_steer_rows(agent, messages: list, *, ticketed_only: bool
     """Temporarily pull the trailing unpersisted suffix starting at the first staged steer/redirect
     row out of ``messages`` before compaction, pruning, or intermediate checkpoint flushes, so
     rotating compaction neither persists an unsent correction prematurely nor reorders simultaneous
-    steer + redirect rows. ``ticketed_only`` starts at the first row an owner can still withdraw: a
-    plain steer ahead of a plain redirect must not hold the redirect's save back."""
+    steer + redirect rows. ``ticketed_only`` pulls nothing unless an owner can still withdraw one of the rows: a
+    plain steer ahead of a plain redirect must not hold the redirect's save back. With such a row, a plain steer
+    ahead of it goes too: it is as unread."""
     detached: list[dict] = []
     with _ic_lock(agent, "_pending_steer_lock"):
-        staged = _undispatched_steer_rows(agent)
-        if ticketed_only:
-            staged = [entry for entry in staged if any(part.ticket is not None for part in entry[2])]
-        if not staged:
+        staged = [entry for entry in _undispatched_steer_rows(agent) if _is_row_unpersisted(entry[1])]
+        withdrawable = any(part.ticket is not None for _sid, _row, parts in staged for part in parts)
+        if not staged or (ticketed_only and not withdrawable):
             return detached
-        stage_ids = {sid for sid, row, _parts in staged if _is_row_unpersisted(row)}
-        row_ids = {id(row) for _sid, row, _parts in staged if _is_row_unpersisted(row)}
+        stage_ids = {sid for sid, _row, _parts in staged}
+        row_ids = {id(row) for _sid, row, _parts in staged}
         first_idx = next(
             (
                 i for i, msg in enumerate(messages)

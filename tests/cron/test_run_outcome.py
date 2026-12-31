@@ -96,7 +96,8 @@ def test_a_script_that_prints_the_deferred_sentence_and_exits_1_is_stored_as_fai
     got = _stored(job["id"])[0]
     assert got["last_status"] == "error"
     assert got["last_error"] == "Script exited with code 1\nstdout:\nScript exited with code 76"
-    assert got["last_outcome"] == {"v": 1, "kind": "failed", "rc": 1, "cut_by": None, "refire": False}
+    assert got["last_outcome"] == {"v": 1, "kind": "failed", "rc": 1, "cut_by": None, "refire": False,
+                                   "at": got["last_run_at"]}
 
 
 @pytest.mark.parametrize("body, fields, columns, row_status, last_status", [
@@ -217,7 +218,8 @@ def test_a_script_that_outlived_the_gateway_gets_the_same_outcome(env, counted):
     assert got["last_status"] == "error"
     assert got["last_error"] == ("Script exited with code 4 (read from the script's own exit status after the "
                                  "scheduler restarted mid-run)")
-    assert got["last_outcome"] == {"v": 1, "kind": "findings", "rc": 4, "cut_by": None, "refire": False}
+    assert got["last_outcome"] == {"v": 1, "kind": "findings", "rc": 4, "cut_by": None, "refire": False,
+                                   "at": got["last_run_at"]}
     assert stored["status"] == "unknown"  # terminal rows keep the status recovery wrote
     assert _columns(stored) == ("findings", 4, None)
 
@@ -280,6 +282,71 @@ def test_a_ledger_that_stays_unwritable_does_not_hide_the_result(env, counted, c
     assert _columns(row) == (None, None, None)
     assert len(_reports(job["id"])) == 1 and not list(base.parent.glob(f"{base.name}*"))
     assert "gave up writing the outcome of run" in caplog.text and "after 3 passes" in caplog.text
+
+
+def test_a_settled_crash_on_a_findings_code_counts_as_a_failure(env):
+    from cron import script_outcome_records as records
+
+    job, base = _outlived(env, counted=False)
+    Path(f"{base}.err").write_text("Traceback (most recent call last):\n  boom\n", encoding="utf-8")
+    assert records.settle() == 1
+    got = _stored(job["id"])[0]
+    assert (got["last_outcome"]["kind"], got["failure_streak"]) == ("failed", 1)
+
+
+def _recorded_by_older_code(job_id: str, success: bool, error: str | None, *, tied: bool) -> dict:
+    """Code from before ``last_outcome`` records a run: every other field moves on, the row stays."""
+    from cron.jobs import get_job, mark_job_run, update_job
+
+    row = dict(get_job(job_id)["last_outcome"])
+    if not tied:
+        row.pop("at", None)  # written before rows carried it
+    mark_job_run(job_id, success, error)
+    update_job(job_id, {"last_outcome": row})
+    return get_job(job_id)
+
+
+@pytest.mark.parametrize("tied", [True, False], ids=["tied-row", "row-without-at"])
+def test_a_row_left_by_an_earlier_run_does_not_describe_the_last_one(env, tied):
+    import cron.scheduler as sched
+
+    job = _job(env, "echo fine")
+    sched.run_one_job(job)
+    finding = "Script exited with code 3\nstdout:\nchecked 10\nprobe: FINDINGS: a"
+    stale = _recorded_by_older_code(job["id"], False, finding, tied=tied)
+    assert stale["last_outcome"]["kind"] == "ok" and stale["last_status"] == "error"
+    # The same finding under another status line is the same error, if the last run is read as the exit 3 it was.
+    _script(env, "echo checked 11; echo 'probe: FINDINGS: a'; exit 3")
+    sched.run_one_job(stale)
+    assert _stored(job["id"])[0]["error_repeat_streak"] == 2
+
+
+def test_a_job_is_read_from_its_text_when_the_row_is_stale():
+    ok = to_row(RunOutcome("ok", 0))
+    error = "Script exited with code 3"
+    for row in (ok, {**ok, "at": "2026-01-01T00:00:00+00:00"}):
+        got = run_outcome.of_job({"last_run_at": "2026-01-02T00:00:00+00:00", "last_status": "error",
+                                  "last_error": error, "last_outcome": row})
+        assert (got.kind, got.exit_code) == ("failed", 3)
+    row = to_row(RunOutcome("findings", 3))
+    for kept in (row, {**row, "at": "t"}):  # its own run: the row still knows more than the text
+        assert run_outcome.of_job({"last_run_at": "t", "last_status": "error", "last_error": error,
+                                   "last_outcome": kept}).kind == "findings"
+
+
+@pytest.mark.parametrize("tied", [True, False], ids=["tied-row", "row-without-at"])
+def test_a_deploy_cut_is_settled_by_a_run_older_code_recorded(env, tied):
+    from cron.jobs import mark_job_run
+    from cron.skew_cuts import open_cut
+
+    job_id = _job(env, "exit 0")["id"]
+    cut = RunOutcome("cut_off", -15, "code_skew", True, detail=SKEW_REFIRE, cut_s=300)
+    with run_outcome.scope(job_id):
+        run_outcome.note(cut)
+        mark_job_run(job_id, False, sentence(cut))
+    assert open_cut(_stored(job_id)[0])["cut_s"] == 300
+    assert open_cut({**_stored(job_id)[0], "last_outcome": to_row(cut)})  # a debt from before ``at`` is kept
+    assert open_cut(_recorded_by_older_code(job_id, True, None, tied=tied)) is None
 
 
 def test_a_run_stopped_by_this_process_going_away_is_not_a_lost_claim(env):
@@ -401,6 +468,37 @@ def test_shutdown_cut_text(env, withheld, manual, fields, refire):
     if not withheld:  # what is stored is what cron then does
         mark_job_run(job_id, False, text)
         assert request_restart_requeue(job_id, "test") is refire
+
+
+@pytest.mark.parametrize("cut_by", ["shutdown", "code_skew"])
+def test_a_kill_keeps_its_exit_text_when_the_refire_rule_cannot_be_read(env, monkeypatch, cut_by):
+    import cron.scheduler as sched
+    from cron import jobs
+
+    def broken(*_a, **_kw):
+        raise ValueError("invalid literal for int()")
+
+    monkeypatch.setattr(jobs, "restart_refire_refusal", broken)
+    job_id = _job(env, "exit 0")["id"]
+    started, release = env / "started", env / "release"
+
+    def stop():
+        wait_until(started.exists, timeout=30)
+        if cut_by == "shutdown":
+            sched.signal_shutdown("test")
+        else:
+            sched._skew_interrupted_job_ids.add(sched._inflight_key(job_id))
+        release.touch()
+
+    stopper = threading.Thread(target=stop)
+    stopper.start()
+    _ok, text, outcome = _run(
+        env, f"touch '{started}'\nwhile [ ! -f '{release}' ]; do sleep 0.05; done\nkill -TERM $$", job_id=job_id)
+    stopper.join(60)
+    assert text.startswith({
+        "shutdown": "Script exited with code -15\nKilled by gateway shutdown mid-run;",
+        "code_skew": "Script interrupted by the cron script runner's code-skew drain (exit -15). It will NOT"}[cut_by])
+    assert (outcome.kind, outcome.exit_code, outcome.cut_by, outcome.refire) == ("cut_off", -15, cut_by, False)
 
 
 @pytest.mark.parametrize("spent, fields, followup, refire", [

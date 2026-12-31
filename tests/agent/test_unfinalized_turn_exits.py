@@ -226,6 +226,30 @@ def test_a_plain_redirect_after_a_plain_steer_is_saved_at_once(db, ticket, saved
     assert len(order) == 2 and PLAIN in messages[order[0]]["content"]
 
 
+def test_a_plain_steer_ahead_of_a_ticketed_redirect_is_handed_back_too(db):
+    """Both arrive during the second request; the rebuilt one is over the byte cap. The redirect's checkpoint
+    saved the steer as sent, and only the ticketed redirect came back."""
+    agent = _agent(db)
+    calls = []
+
+    def model_call(_api_kwargs):
+        calls.append(1)
+        if len(calls) == 2:
+            assert agent.steer(PLAIN) and agent.redirect("new direction", ticket="adm-1")
+            raise InterruptedError("request cancelled by the redirect")
+        call = SimpleNamespace(id="c1", type="function", function=SimpleNamespace(name=_PROBE, arguments="{}"))
+        return _mock_response(content=None, finish_reason="tool_calls", tool_calls=[call])
+
+    agent._interruptible_api_call = model_call
+    with patch("agent.turn_body_budget._body_cap", side_effect=lambda _agent: 10 if len(calls) == 2 else None):
+        result = agent.run_conversation("do the task")
+    assert len(calls) == 2 and result["body_too_large"] is True
+    saved = [row["content"] or "" for row in db.get_messages(agent.session_id)]
+    assert not any(PLAIN in text or "new direction" in text for text in saved), saved
+    assert result.get("pending_steer") == PLAIN
+    assert agent.withdraw_steer("adm-1") is True
+
+
 def test_chat_keeps_the_steer_its_string_reply_cannot_name(db):
     agent = _agent(db)
     result = {"final_response": "too large", "pending_steer": PLAIN}
@@ -270,7 +294,7 @@ def test_a_codex_app_server_turn_hands_a_buffered_steer_back_unless_stopped(db, 
 
 
 AGENT = Path(__file__).resolve().parents[2] / "agent"
-_SETTLERS = {"unfinalized_result", "_settle_leftover_steer"}
+_SETTLERS = {"unfinalized_result": "turn_interrupt_exit", "_settle_leftover_steer": "turn_finalizer"}  # name: its module
 _SAVES = {"_persist_session", "_flush_messages_to_session_db"}
 _MARK = re.compile(r"# steer-exit: (builder|exempt) -- \S.*$")
 
@@ -287,18 +311,43 @@ class _Module:
         self.name, self.lines, tree = name, source.splitlines(), ast.parse(source)
         self.parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
         self.nodes = list(ast.walk(tree))
-        # A local closure that settles the result it is given (the preflight gate's ``_done``) counts as the helper.
-        self.settlers = _SETTLERS | {
-            self.function(node) for node in self.nodes if _callee(node) in _SETTLERS
-            and node.args and isinstance(node.args[-1], ast.Name) and node.args[-1].id in self.parameters(node)
+        # A local closure that settles the result it is given (the preflight gate's ``_done``) counts as the helper:
+        # that definition, not its name.
+        self.settling: set = set()
+        self.settling = {
+            self.owner(node) for node in self.nodes if self.settles(node) and node.args
+            and isinstance(node.args[-1], ast.Name) and node.args[-1].id in self.parameters(node)
             and self.unconditional(node, node.args[-1].id)}
 
     def chain(self, node):
         while node := self.parents.get(node):
             yield node
 
+    def owner(self, node):
+        """The function *node* is in, None at module level."""
+        return next((n for n in self.chain(node) if isinstance(n, ast.FunctionDef)), None)
+
+    def definitions(self, call) -> list:
+        """The functions of this module the plain name *call* uses can mean: those of the nearest scope with one."""
+        if not isinstance(call.func, ast.Name):
+            return []
+        same = [n for n in self.nodes if isinstance(n, ast.FunctionDef) and n.name == call.func.id
+                and not isinstance(self.parents[n], ast.ClassDef)]
+        scopes = [*(n for n in self.chain(call) if isinstance(n, ast.FunctionDef)), None]
+        return next((found for scope in scopes if (found := [n for n in same if self.owner(n) is scope])), [])
+
+    def settles(self, node) -> bool:
+        """*node* calls the helper, or a closure that settles."""
+        name = _callee(node)
+        if not name:
+            return False
+        if defined := self.definitions(node):
+            return all(d in self.settling or (self.owner(d) is None and _SETTLERS.get(name) == self.name)
+                       for d in defined)
+        return name in _SETTLERS
+
     def parameters(self, node) -> set:
-        owner = next((n for n in self.chain(node) if isinstance(n, ast.FunctionDef)), None)
+        owner = self.owner(node)
         return {a.arg for a in owner.args.args} if owner else set()
 
     def unconditional(self, node, result: str) -> bool:
@@ -314,7 +363,8 @@ class _Module:
         return False
 
     def function(self, node) -> str:
-        return next((n.name for n in self.chain(node) if isinstance(n, ast.FunctionDef)), "<module>")
+        owner = self.owner(node)
+        return owner.name if owner else "<module>"
 
     def mark(self, node):
         """The marker kind on the first line of the statement *node* is in."""
@@ -331,7 +381,7 @@ class _Module:
         return [node for node in self.nodes if is_result(node)]
 
     def settled(self, node) -> bool:
-        return any(_callee(outer) in self.settlers for outer in self.chain(node))
+        return any(self.settles(outer) for outer in self.chain(node))
 
 
 def _check(sources: dict) -> tuple[list, Counter]:
@@ -382,6 +432,9 @@ def test_every_exit_that_skips_the_finalizer_settles_the_steer():
 
 _EXIT = "def new_exit(agent, messages, history):\n"
 _RESULT = '{"final_response": "x", "messages": messages}'
+_SETTLING_DONE = ("def other_exit(agent, messages):\n    def _done(result):\n"
+                  "        return unfinalized_result(agent, messages, result)\n"
+                  f"    return _done({_RESULT})\n")
 
 
 @pytest.mark.parametrize("planted, offence", [
@@ -393,7 +446,13 @@ _RESULT = '{"final_response": "x", "messages": messages}'
     (f"    return unfinalized_result(agent, messages, {_RESULT})  # steer-exit: exempt\n", "marker with no reason"),
     ("    def _done(result):\n        if agent.stopped:\n            unfinalized_result(agent, messages, result)\n"
      f"        return result\n    return _done({_RESULT})\n", "new_exit: a turn result outside"),
-], ids=["dict", "dict-call", "builder-call", "saved-first", "no-reason", "conditional-closure"])
+    (f"    def _done(result):\n        return result\n    return _done({_RESULT})\n\n\n" + _SETTLING_DONE,
+     "new_exit: a turn result outside"),
+    (f"    return _done({_RESULT})\n\n\n" + _SETTLING_DONE, "new_exit: a turn result outside"),
+    (f"    def unfinalized_result(agent, messages, result):\n        return result\n"
+     f"    return unfinalized_result(agent, messages, {_RESULT})\n", "new_exit: a turn result outside"),
+], ids=["dict", "dict-call", "builder-call", "saved-first", "no-reason", "conditional-closure",
+        "closure-named-like-a-settling-one", "another-function's-closure", "closure-named-like-the-helper"])
 def test_a_planted_exit_that_skips_the_helper_is_refused(planted, offence):
     offences, _marks = _check({**_turn_sources(), "turn_planted": _EXIT + planted})
     assert len(offences) == 1 and offence in offences[0], offences

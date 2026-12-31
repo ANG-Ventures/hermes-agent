@@ -368,8 +368,7 @@ def _steer_consent(event: Any, internal: bool) -> Optional[tuple]:
     try:
         if internal or event is None or getattr(event, "internal", False) or not event.source.user_id:
             return None
-        merged = getattr(event, "inbound_merged", False)
-        words = (inbound_record.WITHDRAWN,) if merged else inbound_record.sender_words(event)
+        words = (inbound_record.WITHDRAWN,) if inbound_record.words_mixed(event) else inbound_record.sender_words(event)
         return str(event.source.user_id), words or ("",)
     except Exception:
         return None
@@ -1601,7 +1600,7 @@ class GatewayBusySessionMixin:
         """Once per episode (*episode*: the queued slot's metadata, or the card's digest line): one log
         line, and for a tier-2 (FAILSAFE) page one agent-inbox item."""
         first = not episode.get("deadman_suppressed")
-        tier2 = "FAILSAFE" in (page.text or "")
+        tier2 = _is_failsafe(page)
         filed = episode.get("deadman_suppressed") == "tier2"
         episode["deadman_suppressed"] = "tier2" if (tier2 or filed) else "tier1"
         if first:
@@ -3016,7 +3015,7 @@ class GatewayBusySessionMixin:
             auto_skill=event.auto_skill, channel_prompt=event.channel_prompt, channel_context=event.channel_context,
             internal=event.internal, timestamp=event.timestamp, edit_revision=event.edit_revision,  # an edited /queue is its own input (admission id)
             wake_kind=getattr(event, "wake_kind", None), metadata=inbound_record.display_metadata(event),
-            inbound_merged=bool(getattr(event, "inbound_merged", False)), _said=event._said, _senders=event._senders, _written=written.of_command(event, text),
+            inbound_merged=bool(getattr(event, "inbound_merged", False)), _said=event._said, _said_apart=event._said_apart, _senders=event._senders, _written=written.of_command(event, text),
         )
 
     async def _busy_moa_command(self, event: MessageEvent, quick_key: str, source):

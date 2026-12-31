@@ -243,7 +243,7 @@ def mark_merged(target: Any, *others: Any) -> None:
     event keeps its own record."""
     target._written = written.merged(target, others)
     try:  # every merge site calls this, also on Discord (no record): session_model consent reads it (t_bd8162f6)
-        target.inbound_merged = True
+        target.inbound_merged, target._said_apart = True, False
         target._maybe_answered = any(getattr(e, "_maybe_answered", False) for e in (target, *others))
         for files in ("_followup_files", "_update_files", "_spooled_updates"):
             setattr(target, files, tuple(dict.fromkeys(f for e in (target, *others) for f in getattr(e, files, ()))))
@@ -261,6 +261,11 @@ def mark_merged(target: Any, *others: Any) -> None:
     rec = meta.get(KEY) if isinstance(meta, dict) else None
     if isinstance(rec, dict):
         target.metadata = {**meta, KEY: {**rec, "merged": True}}
+
+
+def words_mixed(event: Any) -> bool:
+    """*event* is a batch whose ``_said`` is no consent; a pair ``MessageEvent.join_message`` joined keeps its own."""
+    return bool(getattr(event, "inbound_merged", False)) and not getattr(event, "_said_apart", False)
 
 
 def mark_edited(event: Any) -> None:
@@ -596,7 +601,7 @@ def retyped(event: Any, by: Any) -> Any:
     clips that were his own still are, each an earlier message than the edit. No consent (a merged batch, a forward)
     stays no consent, and an event nobody recorded stays unrecorded."""
     old = getattr(event, "_said", None)
-    if getattr(event, "inbound_merged", False) or not old:
+    if words_mixed(event) or not old:
         return old and ()
     his = by is not None and by.sender_id() and str(by.sender_id()) == str(event.sender_id())
     return (*(Said("", part[1], part[2]) for part in old if part[1]), Said("\n".join(sender_words(by)) if his else ""))

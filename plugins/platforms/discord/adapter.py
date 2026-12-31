@@ -1184,7 +1184,7 @@ def _env_bool(name: str, default: bool = False) -> bool:
 
 
 from plugins.platforms.discord import ask_buttons
-from plugins.platforms.discord.adapter_clarify_card import MAX_CHOICES, build_clarify_choice_view, card_body, choice_text, small
+from plugins.platforms.discord.adapter_clarify_card import MAX_CHOICES, build_clarify_choice_view, card_body, choice_text, option_marks, small
 from plugins.platforms.discord.adapter_media import DiscordMediaMixin, files_not_the_senders, replied_files_for_turn
 from plugins.platforms.discord.standalone_rest import (
     ERROR_BODY_LIMIT_BYTES as _DISCORD_STANDALONE_ERROR_BODY_LIMIT_BYTES, api_url as _rest_url,
@@ -6862,7 +6862,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         Skip; with no choices Skip alone, and the gateway's text-intercept captures the next message."""
         def _build(_channel):
             texts = [s for s in map(choice_text, choices or []) if s][:MAX_CHOICES]
-            body = card_body(question, texts)
+            body = card_body(question, texts, option_marks(clarify_id))
             view = ClarifyChoiceView(
                 choices=texts, clarify_id=clarify_id, allowed_user_ids=self._allowed_user_ids,
                 allowed_role_ids=self._allowed_role_ids, asks_dir=self._asks_dir, body=body)
@@ -6885,12 +6885,11 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         metadata: Optional[dict[str, Any]] = None,
     ) -> SendResult:
         """``clarify(wait=false)``: one message per question, with buttons that never expire
-        (``ask_buttons.py``). Irreversible questions, and every question whose buttons cannot be used,
-        share one typed message. Returns the first failure, else the first message, whose ``raw_response["questions"]``
-        are the questions it holds."""
+        (``ask_buttons.py``). Questions whose buttons cannot be used share one typed message.
+        Returns the first failure, else the first message, whose ``raw_response["questions"]`` are the questions it holds."""
         typed, results = [], []
         for question in questions:
-            sent = None if question["irreversible"] else await ask_buttons.send(
+            sent = await ask_buttons.send(
                 self, chat_id, question, source=source, session_key=session_key, metadata=metadata)
             if sent is None:
                 typed.append(question)
