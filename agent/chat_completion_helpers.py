@@ -47,7 +47,7 @@ from agent.chat_completion_headers import _chat_completion_capturing_headers
 from agent.dispatch_route import live_route, recorded_provider
 from agent.chat_completion_stream_monitor import ProbeReceiptKey, ReceiptKey, StreamingWaitMonitor, StreamLifetimeExceeded
 from agent.transports.chat_completions import is_router_timeout_shim, router_timeout_shim_may_follow
-from agent.fallback_notice import shown_failure
+from agent.fallback_notice import recorded_cause, shown_failure
 from agent.fast_mode import effective_request_overrides
 from agent.lane_facts import pool_capabilities
 from agent.refused_routes import note_other_failure
@@ -4404,12 +4404,11 @@ def _announce_fallback_switch(
         # Kanban worker: put the swap on the card's run (t_4fe0700a) so
         # a pinned route that ended up elsewhere is visible on the board.
         from hermes_cli.kanban_worker_route import record_worker_route_substitution
-        _shown = shown_failure(display_reason if display_reason is not None else reason, _ledger_row)
         record_worker_route_substitution(
             stage="runtime", from_provider=old_provider, from_model=old_model,
             to_provider=fb_provider, to_model=fb_model,
             reason=getattr(reason, "value", reason),
-            cause=None if _shown == reason else str(getattr(_shown, "value", _shown)),  # what the banner says
+            cause=recorded_cause(reason, display_reason, _ledger_row),  # what the banner says
         )
         # Chat announce — gated on model.announce_route_change (default on).
         _announce_on = True

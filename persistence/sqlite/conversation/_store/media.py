@@ -3,12 +3,17 @@
 
 import hashlib
 import json
+from pathlib import Path
 
 
 PREFIX = 'gateway.media.retired.v1.'
 
 
 SPILLOVER_PREFIX = 'gateway.spillover.retired.v1.'
+
+
+#: On a message dict that ``drop_gone_files`` changed: the live message it was made from is to change too.
+FILES_TAKEN_OUT = '_files_taken_out'
 
 
 def retire_media(conn, payload, request_id='', *, media_root):
@@ -31,6 +36,24 @@ def archives_named(conn, where, value):
     for texts in conn.execute(f"SELECT content, api_content FROM messages WHERE {where} AND {SPILLOVER_SQL_FILTER}", (value,)):
         names |= retirement_candidates_in_text(*(text for text in texts if isinstance(text, str)))  # not a damaged row's bytes
     return names
+
+
+def drop_gone_files(message, home):
+    """For one message about to be copied from a chat that was deleted first: its files may be gone, and a copy names none
+    that is. *home* is the profile's. A file that is there stays: from the write on, the copy's message names it."""
+    from session_rules.media import without_gone_files
+
+    def exists(path):
+        return (Path(home) / path).exists()
+
+    def inputs(digest):
+        folders = (Path(home) / documents / 'native-inputs' / digest for documents in ('cache/documents', 'document_cache'))
+        return [file.name for folder in folders if folder.is_dir() for file in folder.iterdir()]
+
+    for field in ('content', 'api_content'):
+        if message.get(field) and (left := without_gone_files(message[field], exists, inputs)) != message[field]:
+            message[field] = left
+            message[FILES_TAKEN_OUT] = True
 
 
 def note_archives(conn, names):

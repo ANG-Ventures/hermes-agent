@@ -1144,9 +1144,13 @@ class TestSlashRestartRecovery:
             await wire.slash(command, user="U1", channel=channel)
             await async_wait_until(lambda: bool(seen), what="queued turn ran", timeout=20)
             await wire.settle()
+            rows = [row.payload["native_text_v1"] for sid in authority.sessions
+                    for row in authority.persistence.admissions.list(session_id=sid, pending_only=False)]
         finally:
             close_stores_under(authority.persistence.scope.profile_dir)
         assert seen == [(private, not private)]
+        # Recovery in the next process reads the verdict from the row; a public row's payload is unchanged.
+        assert [row.get("reply_private") for row in rows] == [private or None]
 
 
 async def _slash_turn_event(wire, adapter, command="/plan", channel="C1"):

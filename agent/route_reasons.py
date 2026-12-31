@@ -66,18 +66,19 @@ FAILOVER_PHRASES: Mapping[FailoverReason, str] = {
 }
 UNEXPLAINED = FAILOVER_PHRASES[_R.unknown]
 
-# The failure classes of ``fallback_events`` that are not also a ``FailoverReason`` value.
+# The failure classes of ``fallback_events`` that are not also a ``FailoverReason`` value, and ``connect_failed``:
+# a connection that was never made ("connection dropped" is only for one that was).
 CLASS_PHRASES: Mapping[str, str] = {
     "rate_upstream": "rate limit",
     "quota_seat": "seat out of quota",
     "quota_model": "model out of quota",
     "pool_pressure": "our own servers had no free seat",
     "conn": "connection dropped",
+    "connect_failed": "could not connect",
     "refusal": "safety refusal",
 }
 
-# A connection that was never made; "connection dropped" is only for one that was.
-CONNECT_FAILED = "could not connect"
+CONNECT_FAILED = CLASS_PHRASES["connect_failed"]
 
 # Labels composed with the model's name: ``<model> is out of quota ...``, ``<model> usage exhausted · 7d limit``.
 MODEL_OUT = "is out of quota on every account, other models unaffected"

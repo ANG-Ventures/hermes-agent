@@ -21,7 +21,8 @@ from persistence.conversation.messages import NewMessage, ReplaceMode
 from persistence.conversation.sessions import NewSession, RuntimeLock
 from persistence.sqlite.conversation._store import stepped_create
 from persistence_assembly import open_persistence, profile_scope
-from session_retention import collect_retired_media
+from session_retention import after_sessions_removed, collect_retired_media
+from session_rules.media import FILE_GONE
 from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_read import session_row
 from tests.fixtures.storage_seed import seed_messages, seed_session
@@ -409,13 +410,17 @@ async def test_a_source_that_loses_messages_while_its_fork_is_written_leaves_the
 @pytest.mark.parametrize("before_the_read", [True, False])
 async def test_a_source_deleted_around_the_read_of_its_messages(adapter, session_db, monkeypatch, before_the_read):
     session_db.sessions.create(NewSession(session_id="src", source="api_server", cwd="/work/heron/sub", git_repo_root="/work/heron"))
-    session_db.messages.append("src", NewMessage(role="user", content="hello"))
+    (archive := session_db.scope.profile_dir / "cache/spillover/heron.txt").parent.mkdir(parents=True, exist_ok=True)
+    archive.write_text("only the source names it")
+    session_db.messages.append("src", NewMessage(role="user", content=f"hello, see {archive} there"))
     messages = api_server_store.adapter_persistence(adapter).messages
     read = messages.read_transcript
 
     def read_and_deleted(session_id, *args):
         rows = None if before_the_read else read(session_id, *args)
-        session_db.sessions.delete(session_id, media_root=str(get_hermes_home() / "media"))
+        after_sessions_removed(session_db, session_db.scope.profile_dir,
+                               session_db.sessions.delete(session_id, media_root=str(get_hermes_home() / "media")), reason="delete")
+        assert not archive.exists()
         return read(session_id, *args) if rows is None else rows
     with monkeypatch.context() as patched:
         patched.setattr(messages, "read_transcript", read_and_deleted)
@@ -427,7 +432,7 @@ async def test_a_source_deleted_around_the_read_of_its_messages(adapter, session
         assert (resp.status, answer["error"]["code"], fork) == (404, "session_not_found", None)
         return
     assert (resp.status, fork.parent_session_id, fork.cwd, fork.git_repo_root) == (201, None, "/work/heron/sub", "/work/heron")
-    assert [row.content for row in session_db.messages.read_transcript("fk")] == ["hello"]
+    assert [row.content for row in session_db.messages.read_transcript("fk")] == [f"hello, see {FILE_GONE} there"]
 
 
 @pytest.mark.asyncio

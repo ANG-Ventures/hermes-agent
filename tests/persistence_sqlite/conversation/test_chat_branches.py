@@ -17,7 +17,7 @@ from persistence.authority.runtime import Branch
 from persistence.sqlite._holder import StoreHolder
 from persistence.sqlite.conversation._store import stepped_create
 from persistence_assembly import open_persistence, profile_scope
-from tests.fixtures.chat_branches import ENTRIES, branch, seed_source
+from tests.fixtures.chat_branches import ENTRIES, branch, branch_and_history, seed_source
 from tests.fixtures.storage_holder import raw_holder
 from tests.persistence_sqlite.conversation.test_create_with_transcript import (
     REPO, _assert_sound, _pause, _rows, _said)
@@ -102,7 +102,7 @@ def test_one_claim_keeps_the_parents_files_from_the_first_step_to_the_last(home,
     """And a branch whose parent is deleted meanwhile still has the file that a message not yet copied named."""
     from persistence.sqlite.conversation import messages as repository
     from session_retention import after_sessions_removed, finish_deletes
-    monkeypatch.setattr(repository, "parent_rows_kept", lambda *_a: pytest.fail("a second claim, by append_batch"))
+    monkeypatch.setattr(repository, "parent_files_kept", lambda *_a: pytest.fail("a second claim, by append_batch"))
     (archive := home / "cache/spillover/own.txt").parent.mkdir(parents=True)
     archive.write_text("the heron walked past")
     source = seed_source(home, entry, [*_said(8), NewMessage(role="user", content=f"see <persisted-output> {archive}")])
@@ -126,6 +126,188 @@ def test_one_claim_keeps_the_parents_files_from_the_first_step_to_the_last(home,
         while finish_deletes(store) is False:
             pass
     assert archive.exists() and any(str(archive) in row["content"] for row in _rows(home, child))
+
+
+@pytest.mark.parametrize("steps", ["one write", "many"])
+@pytest.mark.parametrize("entry", [entry for entry in ENTRIES if entry != "runtime"])  # which reads and claims in one write
+def test_a_copy_whose_parent_was_deleted_first_names_no_file_that_is_gone(home, monkeypatch, request, entry, steps):
+    """Deleted after its messages were read and before the copy's first write. A file that another chat names stays."""
+    from gateway.session_ingress_media import native_inputs_root
+    from persistence.sqlite.conversation.sessions import SQLiteSessionRepository
+    from session_retention import after_sessions_removed
+    from session_rules.media import FILE_GONE
+    if steps == "many":
+        request.getfixturevalue("between")
+    own, pruned, shared = (home / "cache" / name for name in ("spillover/own.txt", "pruned/own.json", "spillover/shared.txt"))
+    image = native_inputs_root() / ("a" * 64) / "heron.png"
+    for file in (own, pruned, shared, image):
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text("the heron walked past")
+    text = "see <persisted-output> {} and {}, {}.\n[Image attached at: {}]"
+    source = seed_source(home, entry, [*_said(4), NewMessage(role="user", content=text.format(own, pruned, shared, image),
+                                                            api_content=f"sent: {own}")])
+    create = SQLiteSessionRepository.create_with_transcript
+
+    def deleted_first(self, spec, *args, **kwargs):
+        if spec.parent_session_id == source:
+            with open_persistence(profile_scope(home=home)) as store:
+                store.sessions.create(NewSession(session_id="other", source="cli"))
+                store.messages.append("other", NewMessage(role="user", content=str(shared)))
+                store.admissions.record_retired_media([{"path": str(image), "sha256": "a" * 64, "size": 1}])
+                after_sessions_removed(store, home, store.sessions.delete(source, media_root=str(home / "media")), reason="delete")
+            assert [file.exists() for file in (own, pruned, shared, image)] == [False, False, True, False]
+        return create(self, spec, *args, **kwargs)
+    monkeypatch.setattr(SQLiteSessionRepository, "create_with_transcript", deleted_first)
+    child, live = branch_and_history(home, entry, source)
+    left = text.format(FILE_GONE, FILE_GONE, shared, FILE_GONE)
+    assert left in [row["content"] for row in _rows(home, child)]
+    assert str(own) not in str(_rows(home, child)) + str(live)  # nor does the chat that goes on from what the client holds
+    assert not live or left in [message["content"] for message in live]
+
+
+@pytest.mark.parametrize("chunk_rows", [2, 50])
+@pytest.mark.parametrize("deleted", ["before", "meanwhile"])
+def test_a_seed_appended_to_a_chat_names_no_file_that_is_gone(home, monkeypatch, chunk_rows, deleted):
+    """The chat has its row already. Its parent goes before the append, or before its last write: then the files stay."""
+    from persistence.sqlite.conversation import messages as repository
+    from session_retention import after_sessions_removed, finish_deletes
+    from session_rules.media import FILE_GONE
+    from tui_gateway import server
+    (own := home / "cache/spillover/own.txt").parent.mkdir(parents=True)
+    own.write_text("the heron walked past")
+    source = seed_source(home, "seed", said := [*_said(4), NewMessage(role="user", content=f"see {own}")])
+    append, writes = repository._append_chunk, []
+    with open_persistence(profile_scope(home=home)) as store:
+        assert server._ensure_session_db_row(_seeded(home, []))  # the row a title or a queued prompt gives it before the seed
+
+        def delete():
+            after_sessions_removed(store, home, store.sessions.delete(source, media_root=str(home / "media")), reason="delete")
+
+        def then(*args, **kwargs):
+            writes.append(1)
+            if deleted == "meanwhile" and len(writes) == -(-5 // chunk_rows):
+                delete()
+            return append(*args, **kwargs)
+        monkeypatch.setattr(repository, "_append_chunk", then)
+        if deleted == "before":
+            delete()
+        store.messages.append_batch("child", said, chunk_rows=chunk_rows)
+        while finish_deletes(store) is False:
+            pass
+    assert own.exists() == (deleted == "meanwhile")
+    assert _rows(home, "child")[-1]["content"] == f"see {own if own.exists() else FILE_GONE}"
+    _assert_sound(home, "child")
+
+
+def test_the_claim_of_a_long_append_is_renewed(home, monkeypatch):
+    """139,000 messages took 197 s to append, and a claim holds 120."""
+    from types import SimpleNamespace
+    from persistence.sqlite.conversation import messages as repository
+    source = seed_source(home, "seed", _said(1))
+    now, append, left = [time.time()], repository._append_chunk, []
+    monkeypatch.setattr(stepped_create, "time", SimpleNamespace(time=lambda: now[0], monotonic=time.monotonic, sleep=time.sleep))
+
+    def slow(*args, **kwargs):
+        with closing(sqlite3.connect(home / "state.db")) as conn:
+            (value,), = conn.execute("SELECT value FROM state_meta WHERE key='create.rows.v1:child'").fetchall()
+        left.append(float(value.split()[0]) - now[0])
+        now[0] += 40
+        return append(*args, **kwargs)
+    monkeypatch.setattr(repository, "_append_chunk", slow)
+    with open_persistence(profile_scope(home=home)) as store:
+        store.sessions.create(NewSession(session_id="child", source="desktop", parent_session_id=source))
+        store.messages.append_batch("child", _said(10), chunk_rows=1)
+    assert len(left) == 10 and min(left) >= 60
+    _assert_sound(home, source, "child")
+
+
+def _seeded(home, history):
+    import threading
+    return {"session_key": "child", "parent_session_id": "source", "seeded": True, "history": history, "source": "desktop",
+            "history_lock": threading.Lock(), "profile_home": str(home), "cwd": str(home)}
+
+
+def _count(home, session_id):
+    return len(_rows(home, session_id))
+
+
+def test_a_seed_whose_copy_failed_part_way_is_copied_at_the_first_prompt(home, monkeypatch, between):
+    """With no cleanup in between: the rows of the failed copy, however many, do not keep the id taken."""
+    from tui_gateway import server
+    monkeypatch.setattr(stepped_create, "drop_rows_set_aside", lambda _holder: None)
+    monkeypatch.setattr(stepped_create, "_STEP_ROWS", 3)
+    seed_source(home, "seed", _said(1))
+    history = [{"role": "assistant" if n % 2 else "user", "content": f"m{n}"} for n in range(8)]
+    session = _seeded(home, history)
+
+    def fail():
+        if _count(home, "child") == 7:
+            between.clear()
+            raise sqlite3.OperationalError("disk I/O error")
+    between.append(fail)
+    server._seed_branch_row(session, "child", "source", history, "desktop", str(home))
+    assert not between and _count(home, "child") == 0
+    assert server._persist_session_row_for_submit(1, session, "") is None
+    assert [row["content"] for row in _rows(home, "child")] == [f"m{n}" for n in range(8)]
+    with open_persistence(profile_scope(home=home)) as store:
+        while store.maintenance.drop_deleted_rows(budget_s=60) is False:
+            pass
+    _assert_sound(home, "source", "child")
+
+
+@pytest.mark.parametrize("write", ["set_auto_title", "patch_model_config"])
+def test_a_seed_that_is_in_when_the_disk_fills_up_is_not_copied_again(home, monkeypatch, write):
+    from tui_gateway import server
+    seed_source(home, "seed", _said(1))
+    history = [{"role": "user", "content": "hello"}, {"role": "assistant", "content": "hi"}]
+    session = _seeded(home, history)
+    with open_persistence(profile_scope(home=home)) as store:
+        sessions = type(store.sessions)
+    with monkeypatch.context() as patched:
+        def full(*_args, **_kwargs):
+            raise sqlite3.OperationalError("database or disk is full")
+        patched.setattr(sessions, write, full)
+        server._seed_branch_row(session, "child", "source", history, "desktop", str(home))
+    assert server._persist_session_row_for_submit(1, session, "") is None
+    assert [row["content"] for row in _rows(home, "child")] == ["hello", "hi"]
+    with open_persistence(profile_scope(home=home)) as store:
+        assert store.sessions.get("child").fork_after_row_id == history[-1]["_row_id"]
+
+
+def test_only_the_path_of_a_file_that_is_gone_is_taken_out(home):
+    """Not a neighbour's, and not one whose name another chat gave to the same bytes."""
+    from persistence.sqlite.conversation._store.media import drop_gone_files
+    from session_rules.media import FILE_GONE
+    spill, inputs = home / "cache/spillover", home / "cache/documents/native-inputs" / ("a" * 64)
+    for file in (spill / "kept.txt", inputs / "b.png", inputs / "my photo.png"):
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text("x")
+    kept, gone = spill / "kept.txt", spill / "gone.txt"
+    for text, left in ((f"see {kept},{gone}", f"see {kept},{FILE_GONE}"), (f"see {gone},{kept}", f"see {FILE_GONE},{kept}"),
+                       (f"at: {inputs}/a.png]", f"at: {FILE_GONE}]"), (f"at: {inputs}/b.png.", f"at: {inputs}/b.png."),
+                       (f"at: {inputs}/b.png,{gone}", f"at: {inputs}/b.png,{FILE_GONE}"),
+                       (f"at: {inputs}/my photo.png]", f"at: {inputs}/my photo.png]"),
+                       ("https://example.org/cache/spillover/report.txt",) * 2):
+        message = {"content": text}
+        drop_gone_files(message, home)
+        assert message["content"] == left
+
+
+def test_a_seed_whose_child_was_taken_back_is_not_marked_as_stored(home, monkeypatch):
+    from tui_gateway import server
+    seed_source(home, "seed", _said(1))
+    history = [{"role": "user", "content": "hello"}, {"role": "assistant", "content": "hi"}]
+    session = _seeded(home, history)
+    with open_persistence(profile_scope(home=home)) as store:
+        sessions = type(store.sessions)
+    with monkeypatch.context() as patched:
+        def fail(*_args, **_kwargs):
+            raise ValueError("no title")
+        patched.setattr(sessions, "set_auto_title", fail)
+        server._seed_branch_row(session, "child", "source", history, "desktop", str(home))
+    assert _rows(home, "child") == [] and not any("_row_id" in message for message in history)
+    assert server._persist_session_row_for_submit(1, session, "") is None
+    assert [row["content"] for row in _rows(home, "child")] == ["hello", "hi"]
 
 
 KILLED = """

@@ -25,6 +25,7 @@ from typing import Iterable
 from typing import Mapping
 from typing import Optional
 from typing import TYPE_CHECKING
+from agent.route_reasons import failover_phrase
 from hermes_cli import kanban_board_ref as _refs, kanban_db_attrs as _attrs, kanban_placement_shadow, record_switch
 from hermes_cli import kanban_host_affinity as _kha, kanban_host_limits as _khl, kanban_loop_host as _klh, kanban_orphan_scan
 from hermes_cli import kanban_records as _krec, kanban_run_workers as _krw, kanban_workspaces as _kws
@@ -2868,9 +2869,8 @@ def detect_crashed_workers(
                 _wall = {
                     "credential_cooldown": "credential cooldown",
                     "upstream_capacity": "provider capacity overload",
-                    "pool_exhausted": "sub pool capped",
                     "pinned_provider_unavailable": "pinned provider unavailable",
-                }.get(exit_class or "", "quota wall")
+                }.get(exit_class or "") or failover_phrase(exit_class) or "quota wall"
                 error_text = (
                     f"pid {pid} exited rate-limited ({_wall}) — "
                     f"requeued without counting a failure"
