@@ -6,7 +6,8 @@ The script runner knows the exit code, both output streams and why a process die
 signatures are built from it.
 
 Stored without any output text: ``outcome_kind`` / ``exit_code`` / ``cut_by`` on the execution row, and
-``to_row`` as the job's run field ``last_outcome``. A run that ran no script (an agent job) has neither.
+``to_row`` as the job's run field ``last_outcome``, with ``at`` = the ``last_run_at`` of its run. A run that ran no
+script (an agent job) has neither. Read the job's field through ``job_row`` / ``of_job``.
 
 ``scope`` carries the outcome of the run in progress from the runner to the two writers (``jobs.mark_job_run``,
 ``executions.finish_execution``), whose callers pass only ``(success, error)``.
@@ -169,6 +170,31 @@ def from_row(row: Any, error_text: Optional[str]) -> Optional[RunOutcome]:
     return replace(known, stdout=stdout, stderr=stderr, detail=first[m.end():] if m else "")
 
 
+def job_row(job: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """*job*'s ``last_outcome`` when it describes the job's last recorded run, else None. Code from before the
+    field records a run and leaves the field as it was, so it can be about an earlier run."""
+    row = job.get("last_outcome")
+    if not isinstance(row, dict):
+        return None
+    if "at" in row:
+        return row if row["at"] == job.get("last_run_at") else None
+    # Written before rows carried ``at``: stale when the job's other fields contradict it.
+    error = job.get("last_error")
+    if (said := _from_text(error)) is not None:
+        code = row.get("rc")
+        stale = said.exit_code != code or (code is not None and said.cut_by != row.get("cut_by"))
+    elif row.get("kind") == "ok":
+        stale = job.get("last_status") == "error"
+    else:
+        stale = not error and job.get("last_status") in ("ok", "delivery_failed")
+    return None if stale else row
+
+
+def of_job(job: dict[str, Any]) -> Optional[RunOutcome]:
+    """The outcome of *job*'s last recorded run; None = not a script outcome."""
+    return from_row(job_row(job), job.get("last_error"))
+
+
 # --- the run in progress ------------------------------------------------------------------------
 
 
@@ -206,11 +232,17 @@ def note_shutdown_cut() -> None:
         run.outcome = replace(run.outcome, cut_by="shutdown")
 
 
-def stamp_job(job: dict[str, Any]) -> None:
-    """Set ``last_outcome`` for the run being recorded on ``job``; a run without one clears the previous."""
+def noted(job_id: Any) -> Optional[RunOutcome]:
+    """What the runner ``note``d for the run in progress, when that is a run of ``job_id``."""
     run = _run.get()
-    if run is not None and run.outcome is not None and run.job_id == str(job.get("id")):
-        job["last_outcome"] = to_row(run.outcome)
+    return run.outcome if run is not None and run.job_id == str(job_id) else None
+
+
+def stamp_job(job: dict[str, Any]) -> None:
+    """Set ``last_outcome`` for the run being recorded on ``job``, whose ``last_run_at`` is already this run's;
+    a run without one clears the previous."""
+    if (outcome := noted(job.get("id"))) is not None:
+        job["last_outcome"] = {**to_row(outcome), "at": job.get("last_run_at")}
     else:
         job.pop("last_outcome", None)
 

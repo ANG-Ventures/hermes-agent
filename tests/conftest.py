@@ -188,18 +188,11 @@ _PRE_SANDBOX_KANBAN_OVERRIDE = os.environ.get("HERMES_KANBAN_HOME", "").strip()
 _PRE_SANDBOX_HERMES_HOME = os.environ.get("HERMES_HOME", "")
 
 # Capture before any test fixture can override Path.home()/LOCALAPPDATA.
-from hermes_constants import _expand_hermes_home, _get_platform_default_hermes_home
+from hermes_constants import _get_platform_default_hermes_home
+
+from tests._fixtures.worker_home import inherited_home_path, is_pool_worker_home, pool_worker_root
 
 _NATIVE_HERMES_PARENT = _get_platform_default_hermes_home().parent
-
-
-def _inherited_home_path(value: str) -> Path:
-    """An inherited HERMES_HOME as the runtime resolves it (strip, $VARS, ~), resolved.
-
-    Same steps as ``hermes_constants.get_process_hermes_home``, so ``'$HOME/.hermes-worker'``
-    or ``' ~/.hermes '`` is judged by the home the gateway would actually write to.
-    """
-    return _expand_hermes_home(value.strip()).resolve()
 
 
 def _hermes_home_points_at_production(value: str) -> bool:
@@ -224,7 +217,7 @@ def _hermes_home_points_at_production(value: str) -> bool:
         # install so the state.db guard tripped on every store-touching test (#112692).
         from persistence.sqlite._state.guard import _real_platform_state_root
 
-        resolved = _inherited_home_path(value)
+        resolved = inherited_home_path(value)
         real_root = _real_platform_state_root() or (Path.home() / ".hermes").resolve()
     except Exception:
         return True
@@ -234,34 +227,9 @@ def _hermes_home_points_at_production(value: str) -> bool:
     return resolved.parent.name == "profiles" and resolved.parent.parent == real_root
 
 
-def _hermes_home_is_pool_worker_root(value: str) -> bool:
-    """True for the pool worker's live home, ``<account home>/.hermes-worker``.
-
-    Pool-host workers run with HERMES_HOME set to it (owner-worker-setup.sh), so
-    pytest inherited it as a "custom" home and wrote the worker's real
-    gateway_state.json (ci-box, t_207f9afc). It is a real home: sandbox it. It is
-    still guarded as a pre-sandbox custom root below (kanban, state.db, file I/O).
-    """
-    if not value.strip():
-        return False
-    try:
-        from hermes_state_roots import account_home
-
-        home = account_home()
-    except Exception:
-        home = None
-    if home is None:
-        # Never fall back to "custom": that would let tests write the worker home again.
-        home = Path.home()
-    try:
-        return _inherited_home_path(value) == (home / ".hermes-worker").resolve()
-    except Exception:
-        return False
-
-
 def _hermes_home_needs_sandbox(value: str) -> bool:
     """True when the inherited HERMES_HOME is a live home tests must not use."""
-    return _hermes_home_points_at_production(value) or _hermes_home_is_pool_worker_root(value)
+    return _hermes_home_points_at_production(value) or is_pool_worker_home(value)
 
 
 # ``import hermes_bootstrap`` (transitively: any entry-point module) runs
@@ -300,6 +268,9 @@ _guarded_tmp_roots = [_real_test_root]
 _custom_test_home = os.environ.get("HERMES_HOME")
 if _custom_test_home:
     _guarded_tmp_roots.append(Path(_custom_test_home).expanduser().resolve())
+    if is_pool_worker_home(_custom_test_home):
+        # The run's scratch sits beside its home, so the sandbox made there would be in the live tree.
+        _guarded_tmp_roots.append(pool_worker_root())
 for _key in SCRATCH_TMP_ENV_VARS:
     _value = os.environ.get(_key)
     if _value:
@@ -1773,9 +1744,11 @@ def _capture_real_kanban_root() -> Path:
     """
     if _PRE_SANDBOX_KANBAN_OVERRIDE:
         return Path(_PRE_SANDBOX_KANBAN_OVERRIDE).expanduser().resolve()
-    if _hermes_home_is_pool_worker_root(_PRE_SANDBOX_HERMES_HOME):
+    if is_pool_worker_home(_PRE_SANDBOX_HERMES_HOME):
         # Sandboxed away above, so the env resolver would return the tempdir.
-        return _inherited_home_path(_PRE_SANDBOX_HERMES_HOME)
+        # A per-run home is a profile dir: its root holds the boards.
+        from hermes_constants import get_default_hermes_root
+        return get_default_hermes_root(home=_PRE_SANDBOX_HERMES_HOME).resolve()
     if _PRE_SANDBOX_HERMES_HOME and not _hermes_home_points_at_production(
         _PRE_SANDBOX_HERMES_HOME
     ):
@@ -1951,7 +1924,7 @@ def _state_db_write_guard(request, monkeypatch):
     if _PRE_SANDBOX_HERMES_HOME and not _hermes_home_points_at_production(
         _PRE_SANDBOX_HERMES_HOME
     ):
-        extra_roots.append(_inherited_home_path(_PRE_SANDBOX_HERMES_HOME))
+        extra_roots.append(inherited_home_path(_PRE_SANDBOX_HERMES_HOME))
     for module in guarded:
         monkeypatch.setattr(module, "_STATE_DB_GUARD_EXTRA_DENY_ROOTS", tuple(extra_roots))
     yield
@@ -3048,7 +3021,7 @@ def _capture_real_hermes_root() -> list[Path]:
         _PRE_SANDBOX_HERMES_HOME
     ):
         try:
-            custom = _inherited_home_path(_PRE_SANDBOX_HERMES_HOME)
+            custom = inherited_home_path(_PRE_SANDBOX_HERMES_HOME)
             # The live session sandbox is test-owned, never a guarded root
             # (a re-imported conftest body sees it as _PRE_SANDBOX_HERMES_HOME).
             sandbox = os.environ.get("HERMES_TEST_SANDBOX_HOME", "")

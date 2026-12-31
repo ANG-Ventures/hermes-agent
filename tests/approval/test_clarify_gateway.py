@@ -12,6 +12,9 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+import pytest
+
+
 from tests.waiting import wait_until
 
 
@@ -317,6 +320,15 @@ class TestMultiSelectTextFallback:
         from approval import clarify_gateway as cm
         entry = cm.register("s4", "sk", "Q?", ["A", "B"])
         assert cm._coerce_text_response_detailed(entry, "b") == ("B", None)
+
+    @pytest.mark.parametrize("typed, bound", [
+        ("A", ("red", None)), ("c", ("B", None)), ("3", ("B", None)), ("Green", ("green", None)),
+        ("b", ("B", None)),  # an option that is itself one letter: its text wins over the position
+        ("D", (None, "prose")), ("a red one", (None, "prose"))])
+    def test_single_select_letter(self, typed, bound):
+        from approval import clarify_gateway as cm
+        entry = cm.register("s5", "sk", "Q?", ["red", "green", "B"])
+        assert cm._coerce_text_response_detailed(entry, typed) == bound
 
 
 class TestNativeRejectClassification:

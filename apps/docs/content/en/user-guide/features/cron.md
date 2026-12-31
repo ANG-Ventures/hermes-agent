@@ -1502,7 +1502,7 @@ cron:
     skew_drain_max_s: 7200   # after an update, wait this long for running scripts to finish; 0 = 120 s
 ```
 
-When an update changes code the runner has loaded, the runner starts no new script, waits for the running ones to finish and then restarts on the new code. The gateway ticks the script jobs in the meantime. Scripts still running after `skew_drain_max_s` seconds are terminated and re-run once. Keep it at or above `cron.script_timeout_seconds`, so that no script is cut before its own timeout. Stopping or restarting the runner itself does not wait: it terminates running scripts at once.
+When an update changes code the runner has loaded, the runner starts no new script and only waits for its running ones to finish. A second runner starts at once on the new code and ticks the script jobs in the meantime. The gateway ticks them only if no new runner is working after 240 seconds. Scripts still running after `skew_drain_max_s` seconds are terminated and re-run once. Keep it at or above `cron.script_timeout_seconds`, so that no script is cut before its own timeout. Stopping or restarting the runner itself does not wait: it terminates running scripts at once.
 
 ## Schedule formats
 
