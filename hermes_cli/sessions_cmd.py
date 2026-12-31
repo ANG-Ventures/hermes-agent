@@ -7,7 +7,6 @@ import — must run without opening the session store, which a malformed schema 
 """
 
 import json
-import logging
 import os
 import shutil
 import sqlite3
@@ -126,10 +125,7 @@ def _clear_search_index(store) -> None:
     if left:
         print(f"Text of what you deleted is still in the context engine's store: {left}. A running gateway tries again "
               "every minute; without one, run 'hermes sessions delete' with its full id again")
-    try:
-        weekly_context_cleanup(store, budget_s=_INDEX_BUDGET_S)
-    except Exception as exc:  # health: allow BLE001 -- see above; the next delete or a gateway goes on with it
-        logging.getLogger(__name__).debug("context engine cleanup: %s", exc)
+    weekly_context_cleanup(store, budget_s=_INDEX_BUDGET_S)
 
 
 def _print_dry_run_preview(candidates, filters) -> None:

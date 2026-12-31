@@ -515,7 +515,7 @@ def test_the_archive_is_free_between_two_writes_for_as_long_as_it_was_locked(cha
     monkeypatch.setattr(moved_rows, "_delete_for_a_moment", noting)
     with moved_rows.moved_rows(chats.home / "lcm.db") as moved:
         assert moved.forget(["gone"], 1000, set)
-    assert len(held) == 3 and paused == held and min(held) > 0
+    assert len(held) == 60 / moved_rows._STEP_ROWS and paused == held and min(held) > 0
 
 
 def test_a_summary_over_a_summary_of_a_living_chat_stays_though_all_messages_are_the_deleted_chats(chats):

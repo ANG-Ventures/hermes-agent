@@ -57,8 +57,8 @@ _A_LOT = "there is a lot of it"
 #: clear. ``{"began": when, "after": the id it is at, until it is done}``.
 CONTEXT_SWEEP = "context.sweep.v1"
 CONTEXT_SWEEP_EVERY_S = 7 * 86400.0
-#: Chats of that look put on the list in one tick: the summaries of all that are on it go in one write.
-_SWEEP_CHATS = 20
+#: Chats of that look put on the list in one tick: the summaries of all of them go in one write.
+_SWEEP_CHATS = 5
 
 
 @contextmanager
@@ -190,12 +190,15 @@ def weekly_context_cleanup(store, *, budget_s: float = INDEX_SCRUB_BUDGET_S) -> 
     all deleted chats leave its search index. The first goes the way of a delete, so ``finish_deletes`` runs before this.
     A few reads when nothing is due."""
     from plugins.context_engine import clear_index
-    with _bound_to_profile_of(store.scope.profile_dir):
-        progress = _progress(store)
-        if any(progress.get(token, _A_LOT) == _A_LOT for token in store.maintenance.context_forget_due().values()):
-            return  # rows are still going, and their words would be left for next week's pass
-        if not _owe_missed_chats(store):
-            clear_index(budget_s)
+    try:
+        with _bound_to_profile_of(store.scope.profile_dir):
+            progress = _progress(store)
+            if any(progress.get(token, _A_LOT) == _A_LOT for token in store.maintenance.context_forget_due().values()):
+                return  # rows are still going, and their words would be left for next week's pass
+            if not _owe_missed_chats(store):
+                clear_index(budget_s)
+    except Exception as exc:  # health: allow BLE001 -- maintenance: the next call goes on where this one stopped
+        logger.info("the context engine's store may still hold words of deleted sessions: %s", exc)
 
 
 def _owe_missed_chats(store) -> bool:

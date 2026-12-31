@@ -81,6 +81,25 @@ def _varint(block: bytes, at: int) -> tuple[int, int]:
     return value << 7 | block[at], at + 1
 
 
+def segments(conn, table: str) -> list[tuple[int, int, int]]:
+    """``(segment id, first page, last page)`` of the segments of *table*. A merge that is open has moved the first page
+    of each segment it reads up to where it is. The layout is that in ``_drop_empty_levels``."""
+    block, = conn.execute(f"SELECT block FROM {table}_data WHERE id=10").fetchone()
+    count, at = _varint(block, 4)
+    _total, at = _varint(block, at)
+    _written, at = _varint(block, at)
+    found = []
+    for _level in range(count):
+        _merging, at = _varint(block, at)
+        held, at = _varint(block, at)
+        for _segment in range(held):
+            segment, at = _varint(block, at)
+            first, at = _varint(block, at)
+            last, at = _varint(block, at)
+            found.append((segment, first, last))
+    return found
+
+
 def _drop_empty_levels(conn, table: str) -> None:
     """Take empty levels out of the structure record of *table*, the highest first, down to ``LEVELS_KEPT`` levels. FTS5
     has no command for it. The order of the levels, which is the age of their segments, stays, and so does a merge that
