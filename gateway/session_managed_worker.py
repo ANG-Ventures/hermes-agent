@@ -1,6 +1,6 @@
 """Admission-owned production exec; observers never own the worker lifetime."""
 import asyncio
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from collections import deque
 from dataclasses import asdict, replace
 from functools import partial
@@ -20,6 +20,7 @@ from agent.managed_worker import (
 from approval import preapproved
 from gateway.session_worker_reservation import owner_worker_subject, reserve_admission_worker
 from persistence.core.errors import AuthorityRefusal
+from session_rules.origin import ORIGIN_SPANS, known_origin, span_list
 from hermes_cli.own_python import own_python
 
 # The interpreter only imports psutil before it introduces itself; a child silent this long
@@ -83,6 +84,26 @@ def _automation_kind(row):
     return kind if kind in MACHINERY_DISPLAY_KINDS else INTERNAL_NOTIFICATION_DISPLAY_KIND
 
 
+def turn_writer(row, policy):
+    """``turn_v1``'s ``origin`` (one writer) or ``origin_spans`` (several) of the turn's input; ``{}``: nobody is named."""
+    from gateway import written
+    from gateway.session_a2a import forward_author
+    held = written.claimed(row, forward_author(policy))
+    origin, parts = written.fitted(SimpleNamespace(text=row['payload']['text'], _written=held))
+    return {'origin': origin} if origin else {ORIGIN_SPANS: span_list(parts)} if parts else {}
+
+
+def writer_scope(agent, frame):
+    """Child side of ``turn_writer``: the turn's row is stored with who wrote it, as in the owner's process."""
+    from agent.session_persistence import input_origin
+    from gateway.written import from_spans
+    turn = json.loads(frame['policy'].get('request_json') or '{}').get('turn_v1') or {}
+    if 'origin' not in turn and ORIGIN_SPANS not in turn:
+        return nullcontext()
+    # Spans that no longer tile the text (an expanded ``@`` reference) name nobody.
+    return input_origin(agent, turn.get('origin'), list(from_spans(frame['text'], turn.get(ORIGIN_SPANS))) or None)
+
+
 def _bootstrap(authority, ref, row, policy, scope, text=None):
     from gateway.session_ingress import row_turn_author
     from gateway.session_policy import route_launch_key
@@ -108,6 +129,7 @@ def _bootstrap(authority, ref, row, policy, scope, text=None):
         **({'preapproved': True} if preapproved.is_active(live.route) else {}),
         **({'hermes_launched': True} if row['payload'].get('hermes_launched') is True or card else {}),
         **({'turn_id': row['turn_id']} if row.get('turn_id') else {}),
+        **turn_writer(row, policy),
         **({'surface_v1': row['payload']['surface_v1']} if row['payload'].get('surface_v1') else {}),
         **({'display_v1': row['payload']['display_v1']} if row['payload'].get('display_v1') else {})})
     from gateway.session_worker_construct import construct_inputs
@@ -174,13 +196,15 @@ def worker_turn_scope(frame):
         yield
         return
     from gateway.response_filters import MACHINERY_DISPLAY_KINDS
-    flags = {k: v for k, v in turn.items() if k not in ('surface_v1', 'display_v1', 'automation_kind', 'turn_id')} if isinstance(turn, dict) else None
+    flags = {k: v for k, v in turn.items() if k not in ('surface_v1', 'display_v1', 'automation_kind', 'turn_id', 'origin', ORIGIN_SPANS)} if isinstance(turn, dict) else None
     if (isinstance(turn, dict) and 'automation_kind' in turn
             and (not isinstance(turn['automation_kind'], str) or turn['automation_kind'] not in MACHINERY_DISPLAY_KINDS)):
         raise ValueError('invalid_managed_worker_bootstrap')
     if (flags is None
             or not {'finite', 'unattended', 'yolo'} <= set(flags) <= {'finite', 'unattended', 'yolo', 'hermes_launched', 'preapproved'}
             or not isinstance(turn.get('turn_id', ''), str)
+            or ('origin' in turn and known_origin(turn['origin']) is None)
+            or not isinstance(turn.get(ORIGIN_SPANS, []), list)
             or any(type(v) is not bool for v in flags.values()) or (turn['unattended'] and not turn['finite'])
             or flags.get('hermes_launched') is False or flags.get('preapproved') is False):
         raise ValueError('invalid_managed_worker_bootstrap')

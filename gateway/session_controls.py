@@ -286,6 +286,7 @@ class AuthorityConnection:
         from gateway.session_local_migration import bind_native_transport
         bind_native_transport(authority, self.actor, identity)
         self.native_owner = identity.get('native_bootstrap') is True
+        self.relayed = identity.get('relayed_login') is True  # the dashboard relays a signed-in client's frames
         self.subscriptions = {}
         self._canonical_attachments = False
         # session_id -> [{'path', 'mime'}, ...] staged via image.attach_bytes for non-canonical plain prompt.submit.
@@ -1191,9 +1192,10 @@ class AuthorityConnection:
         forbidden = set(params) - {'session_id', 'text', 'submission_id', 'input_id', 'queued', 'attachments', 'finite', 'unattended',
                                    'hermes_launched', 'surface', 'voice_context', 'interrupted', 'voice_turn', 'voice_aside',
                                    'display_kind', 'title_preview', 'reply_to',
-                                   'turn_author', 'api_text', 'goal_resume', 'model_override', 'clarify_batch', 'observe_computer',
-                                   'system_context', 'client_turn_id'}
-        if forbidden or (params.get('observe_computer') and not self.native_owner):
+                                   'turn_author', 'api_text', 'goal_resume', 'host_prompt', 'model_override', 'clarify_batch',
+                                   'observe_computer', 'system_context', 'client_turn_id'}
+        if (forbidden or (params.get('observe_computer') and not self.native_owner)
+                or (params.get('host_prompt') is not None and (self.relayed or not self.native_owner))):
             raise AuthorityRefusal('invalid_params')
         request_id = params.get('submission_id') or params.get('input_id')
         if not isinstance(request_id, str) or not request_id:

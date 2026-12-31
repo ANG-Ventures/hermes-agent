@@ -126,8 +126,9 @@ def _payload_for(event_type: str, payload: Any) -> dict | None:
 
 
 class _Relay:
-    def __init__(self, sid: str, session: dict, key: str, home: Path, endpoint, text: str, emit, goal_resume: str | None = None):
-        self.goal_resume = goal_resume
+    def __init__(self, sid: str, session: dict, key: str, home: Path, endpoint, text: str, emit, goal_resume: str | None = None,
+                 host_prompt: dict | None = None):
+        self.goal_resume, self.host_prompt = goal_resume, host_prompt
         self.sid, self.session, self.key, self.home, self.text, self.emit = sid, session, key, home, text, emit
         self.endpoint, self.listed = endpoint, None
         self.admitted: Future = Future()
@@ -169,10 +170,17 @@ class _Relay:
         commit (a gateway restart mid-forward, a storage error publishing the pending list), so it is
         unconfirmed, never "nothing was sent" (a resend would run a second copy)."""
         from hermes_cli.gateway_client import GatewayRPCError
+        fields = {"session_id": target, "text": self.text, "submission_id": self.request_id,
+                  **({"goal_resume": self.goal_resume} if self.goal_resume else {})}
         try:
-            return await client.rpc("prompt.submit", session_id=target, text=self.text,
-                                    submission_id=self.request_id,
-                                    **({"goal_resume": self.goal_resume} if self.goal_resume else {}))
+            if self.host_prompt is not None:
+                try:
+                    return await client.rpc("prompt.submit", **fields, host_prompt=self.host_prompt)
+                except GatewayRPCError as exc:
+                    if str(exc) != "invalid_params":
+                        raise
+                    # An owner older than this backend does not know the field, and refused before its write.
+            return await client.rpc("prompt.submit", **fields)
         except Exception as exc:
             # The owner names its refusal in ``data.reason``; ``message`` may be a display string.
             reason = exc.data.get("reason", str(exc)) if isinstance(exc, GatewayRPCError) else None
@@ -243,8 +251,9 @@ def forward_rpc(home: Path, endpoint, method: str, params: dict) -> Any:
 
 
 def forward_prompt(sid: str, session: dict, text: str, *, emit=None, home: Path | None = None,
-                   goal_resume: str | None = None) -> dict:
-    """Admit ``text`` into the owner's FIFO for this session; the owner's receipt.
+                   goal_resume: str | None = None, host_prompt: dict | None = None) -> dict:
+    """Admit ``text`` into the owner's FIFO for this session; the owner's receipt. ``host_prompt``: ``{"origin": ...}``
+    of a text no person typed (only this backend saw the command that made it), None for a person's.
 
     Raises ``OwnerNotRunning`` when no gateway serves the home, ``OwnerUnavailable`` (or the
     client's refusal) when the owner did not take it, and ``OwnerUnconfirmed`` when the prompt may
@@ -254,7 +263,8 @@ def forward_prompt(sid: str, session: dict, text: str, *, emit=None, home: Path 
     if not key:
         raise OwnerUnavailable("the chat has no stored session yet")
     home = Path(home or session.get("profile_home") or server._hermes_home).resolve()
-    relay = _Relay(sid, session, key, home, discover_owner(home), text, emit or server._emit, goal_resume)
+    relay = _Relay(sid, session, key, home, discover_owner(home), text, emit or server._emit, goal_resume,
+                   host_prompt)
     from agent.memory_provider import spawn_context_thread
     spawn_context_thread(relay.run, name=f"owner-forward-{key[:24]}").start()
     try:

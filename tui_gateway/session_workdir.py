@@ -842,6 +842,12 @@ def _submitted_origin(session: dict, text: Any, display_kind: str | None) -> str
     return None if display_kind else client_origin(session.get("_host_prompts"), text)
 
 
+def _forwarded_host_prompt(session: dict, text: Any, params: dict) -> dict | None:
+    """What the owner is told of the writer of a *text* forwarded to it; None when a person typed it."""
+    origin = None if params.get("_turn_author") else _submitted_origin(session, text, params.get("display_kind"))
+    return None if origin == "human" else {"origin": origin}
+
+
 def _write_submit_user_row(session: dict, text: Any, display_kind: str | None,
                            accept_metadata: dict | None = None,
                            display_metadata: dict | None = None, writer: tuple | None = None) -> dict | None:
