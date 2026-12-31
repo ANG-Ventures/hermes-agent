@@ -11,7 +11,7 @@ from tests.hermes_cli.test_kanban_prose_pins_advisory import home, _plan, _host
 @pytest.fixture
 def board(home, monkeypatch):
     modes = {'attrs': 'shadow', 'placement': 'on'}
-    monkeypatch.setattr(record_switch, 'mode', lambda name: modes.get(name, 'off'))
+    monkeypatch.setattr(record_switch, 'mode', lambda name, **_: modes.get(name, 'off'))
     monkeypatch.setattr(pool, 'known_host_ids', lambda *_, **kw: ('ci-a', 'ci-b'))
     with kb.connect_closing() as conn:
         yield conn, modes

@@ -2004,14 +2004,15 @@ def _destructive_call_sites():
 
 def test_every_destructive_runtime_call_sits_under_destructive_ok():
     """Ruling R1 (operator-required AST check): every call that discards a pending generation,
-    retires rows or drops the database is under ``_destructive_ok()``. The one exemption is
-    ``fold_staged_copy``, which only ever runs on a STAGED copy (profile export), never the live
-    store."""
+    retires rows or drops the database is under ``_destructive_ok()``. The exemptions run on a STAGED
+    copy, never the live store: ``fold_staged_copy`` (profile export), and the retirements
+    ``restore_members`` adds to the store it unpacked in a temporary directory."""
     sites = _destructive_call_sites()
     names = {name for _, _, name, _ in sites}
     assert names == {"drop_database", "delete_records_if_unchanged", "_discard_pending", "_retire_runtime_rows", "write_records", "restore_records", "import_retirements", "fold_records", "put_retirement_rows"}, sites
     unguarded = [s for s in sites if not s[3]
-                 and (s[0], s[1]) != ("runtime_state.py", "fold_staged_copy")]
+                 and (s[0], s[1]) != ("runtime_state.py", "fold_staged_copy")
+                 and s[:3] != ("store_pair.py", "restore_members", "put_retirement_rows")]
     assert unguarded == [], unguarded
 
 
