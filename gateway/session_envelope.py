@@ -18,6 +18,7 @@ from gateway.platforms.base_delivery_ledger import reply_is_private
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session import SessionSource
 from gateway.session_ingress_media import capture_native_media, restore_native_media
+from persistence.authority.vocabulary import retry_input
 from persistence.core.errors import AuthorityRefusal
 
 logger = logging.getLogger(__name__)
@@ -348,10 +349,9 @@ def _snapshot_native(runner, event, provenance, fresh_roles=False, encoded_sourc
         if entry is not None:
             legacy = deepcopy(payload)
             legacy['native_text_v1'].pop('provenance')
-            legacy['native_text_v1'].pop('written', None)
-            legacy['native_text_v1'].pop('one_message', None)
+            legacy = retry_input(legacy)
             for row in authority_persistence(authority).admissions.list(session_id=entry.session_id, pending_only=False):
-                if row.request_id == event.message_id and row.payload == legacy:
+                if row.request_id == event.message_id and retry_input(row.payload) == legacy:
                     return legacy
     return payload
 
