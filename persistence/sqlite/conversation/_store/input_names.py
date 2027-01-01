@@ -129,8 +129,12 @@ def index_inputs(holder, deadline: float) -> bool:
     return archive_names.run_steps(lambda: _step(holder), deadline)
 
 
+#: The first row says that older messages are still to be read, in the statement that also takes the upper end: of two
+#: readers that began together, one may write its ends over those of the one that was through.
 _NAMED_SQL = f"""
-SELECT asked.key, NULL FROM json_each(?) asked WHERE EXISTS (
+SELECT -1, NULL WHERE (SELECT message_id FROM message_inputs WHERE name = '{_AT}') IS NOT 0
+    OR NOT EXISTS (SELECT 1 FROM message_inputs WHERE name = '{_TOP}')
+UNION ALL SELECT asked.key, NULL FROM json_each(?) asked WHERE EXISTS (
     SELECT 1 FROM message_inputs a CROSS JOIN messages m ON m.id = a.message_id CROSS JOIN json_each(asked.value, '$[1]') needle
     WHERE a.name = json_extract(asked.value, '$[0]') AND instr(m.content, needle.value) > 0 AND m.{NOT_DELETED_ROW_SQL})
 UNION ALL SELECT NULL, CAST(m.content AS BLOB) FROM message_inputs a CROSS JOIN messages m ON m.id = a.message_id
@@ -148,14 +152,14 @@ def inputs_named(conn, asked: Mapping[str, tuple[str, Sequence[str]]]) -> Option
         by_digest.setdefault(digest, []).append(key)
     named = {key for key in keys if not _DIGEST.fullmatch(asked[key][0])}  # of such a one the table says nothing
     deadline = time.monotonic() + archive_names.READ_S
-    at, top = _read_so_far(conn)
-    if at != 0 or top is None:
-        return None
     if not keys:
-        return named
+        at, top = _read_so_far(conn)
+        return None if at != 0 or top is None else named
     cursor = conn.execute(_NAMED_SQL, (json.dumps(list(asked.values())),))
     try:
         for index, text in cursor:
+            if index == -1:
+                return None
             if index is not None:
                 named.add(keys[index])
                 continue

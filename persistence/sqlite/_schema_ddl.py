@@ -879,13 +879,16 @@ def names_archive_sql(text: str) -> str:
 #: has no such table and gets none of them.
 MESSAGE_ARCHIVE_TRIGGERS = ("messages_archives_insert", "messages_archives_update", "messages_archives_delete")
 #: The triggers that keep ``message_inputs``. A new message has an id above every one there ever was and is found by it
-#: (``input_names``); one that is put in below that (a removed id again, a reserved block) is noted.
+#: (``input_names``); one that is put in below that (a removed id again, a reserved block) is noted. A ``messages`` from
+#: before ``AUTOINCREMENT`` gives its highest id out again once that is removed, and has no count to tell by (one that
+#: ``session_blocks`` put there stands still): there each message is noted.
 MESSAGE_INPUT_TRIGGERS = ("messages_inputs_insert", "messages_inputs_update", "messages_inputs_delete")
 DEFERRED_INDEX_SQL = f"""
 DROP TRIGGER IF EXISTS {MESSAGE_INPUT_TRIGGERS[0]};
 CREATE TRIGGER IF NOT EXISTS {MESSAGE_INPUT_TRIGGERS[0]}
 AFTER INSERT ON messages WHEN new.id < (SELECT MAX(id) FROM messages)
     OR new.id <= (SELECT seq FROM sqlite_sequence WHERE name = 'messages')
+    OR NOT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages' AND sql LIKE '%AUTOINCREMENT%')
 BEGIN
     INSERT OR IGNORE INTO message_inputs(name, message_id) VALUES ('', new.id);
 END;

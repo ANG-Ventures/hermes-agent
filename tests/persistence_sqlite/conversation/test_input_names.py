@@ -257,6 +257,60 @@ def test_a_message_that_gets_a_removed_id_is_read(store, home, ids):
     assert store.maintenance.index_archives(budget_s=60) and _mentioned(store, own) == {str(own)}
 
 
+@pytest.mark.parametrize("counted", [False, True], ids=["no count", "a count that stands still"])
+def test_a_store_from_before_autoincrement_gives_its_newest_id_out_again(home, counted):
+    own = _image("own")
+    with closing(sqlite3.connect(home / "state.db")) as conn, conn:
+        conn.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT, "
+                     "timestamp REAL NOT NULL, tool_name TEXT, tool_calls TEXT, tool_call_id TEXT)")
+    with open_persistence(profile_scope(home=home)) as store:
+        store.sessions.create(NewSession("kept", "cli"))
+        if counted:
+            _write(home, "INSERT INTO sqlite_sequence(name, seq) VALUES('messages', 1)")
+        for n in range(3):
+            last = int(_say(store, "kept", f"the bittern number {n} walked past"))
+        assert store.maintenance.index_archives(budget_s=60)
+        _write(home, "DELETE FROM messages WHERE id=?", (last,))
+        assert int(_say(store, "kept", f"see {own}")) == last
+        assert _mentioned(store, own) == {str(own)}
+        assert store.maintenance.index_archives(budget_s=60) and _mentioned(store, own) == {str(own)}
+
+
+def test_a_lookup_takes_both_ends_of_what_is_read_at_once(store, home, monkeypatch):
+    """A second reader, which began before the first was through, writes its first page while a lookup is under way."""
+    own = _image("own")
+    _say(store, "kept", "the bittern walked past")
+    assert store.maintenance.index_archives(budget_s=60)
+    row = int(_say(store, "kept", f"see {own}"))
+    _say(store, "kept", "the newest")
+    so_far, sql, done = input_names._read_so_far, input_names._NAMED_SQL, []
+
+    def first_page_of_another():
+        if not done:
+            done.append(True)
+            _write(home, "UPDATE message_inputs SET message_id=CASE name WHEN '*' THEN ? ELSE ? END WHERE name IN ('*', '^')",
+                   (-row, -(row + 1)))
+
+    def then_written(conn):
+        found = so_far(conn)
+        first_page_of_another()
+        return found
+
+    class Lookup:
+        def __init__(self, conn):
+            self.conn = conn
+
+        def execute(self, text, *params):
+            if text == sql:
+                first_page_of_another()
+            return self.conn.execute(text, *params)
+    named = input_names.inputs_named
+    monkeypatch.setattr(input_names, "_read_so_far", then_written)
+    monkeypatch.setattr("persistence.sqlite.authority._admission_media.inputs_named", lambda conn, asked: named(Lookup(conn), asked))
+    assert _mentioned(store, own) is None and done
+    assert store.maintenance.index_archives(budget_s=60) and _mentioned(store, own) == {str(own)}
+
+
 @pytest.mark.parametrize("marker", ["*", "^"])
 def test_a_store_with_one_of_its_two_markers_does_not_know(store, home, marker):
     own = _image("own")
