@@ -33,7 +33,9 @@ REMEMBER_SCHEMA = {
         "numbers, speculation, one-off requests or transient events. One fact per call, as a "
         "standalone declarative sentence. A fact already stored is skipped and the stored text is "
         "returned; if your fact CHANGES or CORRECTS a stored one, call again with `supersedes` set "
-        "to the stored text so the update names what it replaces."
+        "to the stored text so the update names what it replaces. A correction hides one fact at most: if the "
+        "answer lists `live_facts`, nothing was hidden; for each of them that your fact makes wrong, call again with the "
+        "same fact and that id as `supersedes`. Leave those that are still true."
     ),
     "parameters": {
         "type": "object",
@@ -41,7 +43,7 @@ REMEMBER_SCHEMA = {
             "fact": {"type": "string", "description": "The single durable fact, as a standalone declarative sentence."},
             "supersedes": {
                 "type": "string",
-                "description": "Optional: the stored fact this one corrects or replaces (its text as returned).",
+                "description": "Optional: the stored fact this one corrects or replaces (its text as returned, or an id from `live_facts`).",
             },
         },
         "required": ["fact"],

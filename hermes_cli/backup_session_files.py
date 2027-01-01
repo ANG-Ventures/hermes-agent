@@ -18,7 +18,7 @@ from typing import Callable, NamedTuple, Optional
 from persistence.core.errors import PersistenceError
 from hermes_cli.sqlite_safe_read import SQLITE_SIDECARS
 from hermes_cli.backup_restore import (
-    _file_door, folded_into_copy, restorable_store_copy, run_started_ns, session_file_place)
+    _FOLDED, _file_door, folded_into_copy, restorable_store_copy, run_started_ns, session_file_place)
 
 logger = logging.getLogger(__name__)
 
@@ -55,17 +55,20 @@ def in_a_shard(parts: tuple[str, ...]) -> bool:
     return session_file_place(parts) or is_heating(parts)
 
 
-def beside_live(rel: str, dst: Path) -> Path:
-    """Where a snapshot restore writes its file ``rel``: ``dst``, but for a file of ``sessions/.trash`` whose name is
-    taken in the home a new name beside it, of the same session by its name. Either may hold the only copy of a turn."""
-    if Path(rel).parts[:-1] != ("sessions", ".trash") or not os.path.lexists(dst):
+def beside_live(rel: str, dst: Path, whose: str = "snapshot") -> Path:
+    """Where a snapshot restore or an import writes its file ``rel`` (under the install root): ``dst``, but for a file
+    of a home's ``sessions/.trash`` whose name is taken there a new name beside it, of the same session by its name.
+    Either may hold the only copy of a turn."""
+    parts = Path(rel).parts
+    of_a_home = len(parts) == 3 or (len(parts) == 5 and parts[0] == "profiles")
+    if parts[-3:-1] != ("sessions", ".trash") or not of_a_home or not os.path.lexists(dst):
         return dst
     named, stamp, new = _ASIDE.fullmatch(dst.name), time.time_ns(), dst
     while os.path.lexists(new):
         new = dst.with_name(f"{dst.name[:named.start('stamp')]}{stamp}{dst.name[named.end('stamp'):]}" if named
                             else f"{dst.name}.{stamp}")
         stamp += 1
-    print(f"  {rel} is in the home already and stays as it is; the snapshot's copy goes beside it as {new.name}")
+    print(f"  {rel} is in the home already and stays as it is; the {whose}'s copy goes beside it as {new.name}")
     return new
 
 
@@ -75,6 +78,22 @@ def _which(path: Path) -> Optional[tuple[int, int]]:
     except OSError:
         return None
     return info.st_dev, info.st_ino
+
+
+def folded_and_lost(home: Path) -> list[Path]:
+    """The places in ``home`` this run folded a file from where none is any more while the home's ``state.db`` still says
+    a session's file is there. No command leaves a home so: a fold lets the session go before the file is moved, and a
+    heat puts the file there before it names it. Somebody moved the file by hand, and what was written to it after the
+    run's fold is in nothing the run writes. Each place that is empty when ``state.db`` cannot say."""
+    gone = [place for place in _FOLDED.get() or {} if place.parents[2] == home and not os.path.lexists(place)]
+    if not gone:
+        return []
+    door = _file_door(home / "state.db")
+    try:
+        named = set(map(door.session_place, door.sessions_named_in_files(live=True)))
+    except (PersistenceError, OSError):
+        return gone
+    return [place for place in gone if place in named and not os.path.lexists(place)]
 
 
 class SessionFiles:
@@ -131,10 +150,12 @@ class SessionFiles:
     def second_look(self) -> list[Fault]:
         """After the last file: carry what was moved into ``sessions/.trash`` since the run began, and answer with every
         moved file the run could not copy. A file the run never listed is looked for too: ``.trash`` may have been listed
-        before the move and the shard after it. Nothing is read for a home that lists none and has no ``.trash``."""
+        before the move and the shard after it. Nothing is read for a home that lists none and has no ``.trash``. A file
+        the run folded into its copy of ``state.db`` and that the home lost since is a fault too: it may have been
+        written after the fold, and no later version of it was carried."""
+        faults = [Fault(path, MOVED) for path in folded_and_lost(self.home) if path not in self.moved]
         if not self.listed and not os.path.lexists(self.home / "sessions" / ".trash"):
-            return []
-        faults: list[Fault] = []
+            return faults
         found: set[str] = set()
         done: set[Path] = set()
         for _look in range(_LOOKS):

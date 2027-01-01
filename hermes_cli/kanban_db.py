@@ -10486,13 +10486,18 @@ def _forget_release(conn, parent_id, child_id):
     conn.execute("DELETE FROM task_link_releases WHERE parent_id=? AND child_id=?", (parent_id, child_id))
 
 
+def _parents_release_hold(conn: sqlite3.Connection, task_id: str) -> bool:
+    """A creation hold with parents goes when they are all done; a parentless one waits for its operator."""
+    parents = any(kind in GATING_LINK_KINDS for _, kind in parent_links(conn, task_id))
+    return (parents or _creation_dependency_released(conn, task_id)) and _parents_satisfied(conn, task_id)
+
+
 def _has_sticky_block(conn: sqlite3.Connection, task_id: str) -> bool:
     def sticky():
         source = _kwaits.block_source(conn, task_id)
         if source != 'initial_status':
             return source is not None
-        parents = any(kind in GATING_LINK_KINDS for _, kind in parent_links(conn, task_id))
-        return not ((parents or _creation_dependency_released(conn, task_id)) and _parents_satisfied(conn, task_id))
+        return not _parents_release_hold(conn, task_id)
 
     return _kwaits.answer('sticky', task_id, lambda: _legacy_has_sticky_block(conn, task_id), sticky, hold=True)
 
@@ -11454,7 +11459,7 @@ def claim_task(
     expires = now + _resolve_claim_ttl_seconds(ttl_seconds)
     with write_txn(conn, journals=True):
         if linear_out is not None and (refusal := linear_out.claim_refusal(conn, task_id)):
-            _append_event(conn, task_id, "claim_rejected", linear_out.rejection(refusal))
+            _append_event(conn, task_id, "claim_rejected", linear_out.rejection(conn, task_id, refusal))
             return None
         # Single enforcement point: never ready -> running with an undone
         # parent, whichever writer set 'ready'. Demote to 'todo';
@@ -11615,7 +11620,7 @@ def claim_review_task(
     with write_txn(conn):
         if linear_out is not None and (refusal := linear_out.claim_refusal(conn, task_id)):
             _append_event(conn, task_id, "claim_rejected",
-                          {**linear_out.rejection(refusal), "source_status": "review"})
+                          {**linear_out.rejection(conn, task_id, refusal), "source_status": "review"})
             return None
         if not _parents_satisfied(conn, task_id):
             demoted = conn.execute(
@@ -18024,6 +18029,9 @@ def _unblock_expectation_holds(
     status = _task_status(conn, task_id)
     if status not in ("blocked", "scheduled"):
         return False
+    # A start hold can have no row yet: repaired first, it is a wait the caller did not see.
+    if expect_waits is not None and not _kwaits.recheck(conn, [task_id]):
+        return False
     if expect_waits is not None and {w.id for w in _kwaits.open_waits(conn, task_id, scope="park")} != {
             int(n) for n in expect_waits.split(",") if n.strip()}:
         return False
@@ -18110,14 +18118,14 @@ def unblock_task(
             if not conn.execute("SELECT 1 FROM tasks WHERE id=? AND status='scheduled' AND next_eligible_at<=?",
                                 (task_id, scheduled_due)).fetchone():
                 return False
-            if _kwaits.mode() == 'on':
-                # next_eligible_at is the timer. What the board read from text is an early exit, never an extra gate.
-                # Its rows can be gone (undone while the switch was off): repair them before they answer.
-                if not _kwaits.recheck(conn, [task_id]) or any(
-                        w.source == 'declared' and w.kind != 'time' for w in _kwaits.open_waits(conn, task_id, scope='park')):
-                    return False
+            if _kwaits.mode() == 'on' and (held := _kwaits.held_past_date(conn, task_id)):
+                if held == 'start_hold':   # back to its hold; the event wakes its owner
+                    conn.execute("UPDATE tasks SET status='blocked', block_kind=NULL, next_eligible_at=NULL WHERE id=?",
+                                 (task_id,))
+                    _append_event(conn, task_id, "blocked", _kwaits.PAST_DATE)
+                return held == 'start_hold'
         if expect_host_wait is not None:
-            if _kwaits.mode() != 'on' or _task_status(conn, task_id) != 'blocked':
+            if _kwaits.mode() != 'on' or _task_status(conn, task_id) != 'blocked' or not _kwaits.recheck(conn, [task_id]):
                 return False
             current = _kwaits.answer('host_check', task_id, lambda: None,
                                      lambda: _kwaits.host_wait(conn, task_id), hold=None)
