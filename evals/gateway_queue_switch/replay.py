@@ -228,7 +228,8 @@ async def worker(home, phase):
         if runner.chat_queue_in_process:
             # The fake replaces run_turn, including its recursive drain. Use its actual selector,
             # not the adapter's idle rescue (which cannot see the runner's overflow FIFO).
-            while (following := runner._select_and_dequeue(quick_key, adapter)) is not None:
+            # No card wakes here, so the wake fold is off (0).
+            while (following := runner._select_and_dequeue(quick_key, adapter, 0)) is not None:
                 await adapter.send(source.chat_id, reply)
                 reply = await turn(following, source, quick_key, run_generation)
         return reply

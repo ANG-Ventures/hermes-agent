@@ -315,6 +315,45 @@ async def test_a_stop_while_the_number_is_read_leaves_the_queue_to_it(chat, monk
     assert [e.text for e in queue] == left
 
 
+_JOB = {"final_response": "ok", "pending_steer": "LOOSE", "_pending_steer_internal": True}
+_CUT = {"final_response": "ok", "interrupted": True, "interrupt_message": "LOOSE"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["stop_command", "new_command", "newer_turn"])
+@pytest.mark.parametrize("result, queued, restarting", [
+    (_JOB, 0, False), (_JOB, 2, False),
+    ({"final_response": "ok", "pending_steer": "LOOSE"}, 0, True), (_CUT, 0, True),
+], ids=["job-result", "job-result-behind-wakes", "steer-in-restart", "interrupt-text-in-restart"])
+async def test_text_that_only_the_result_has_survives_a_stop_at_the_drains_first_await(
+        chat, monkeypatch, command, result, queued, restarting):
+    """The drain awaited the number with this text in no queue; superseded there, it returned nothing (t_3e4086a6)."""
+    runner, adapter, source, key = chat
+    for i in range(queued):
+        await _kanban(adapter, source, f"t_{i:08x}", "review", f"W{i}")   # names no card to check: no later await
+    spooled = []
+
+    async def spool(_key, event, pending, *_args, **_kwargs):
+        spooled.append(event.text if event else pending)
+
+    monkeypatch.setattr(runner, "_preserve_followup_across_restart", spool)
+    runner._draining = restarting
+    generation = runner._begin_turn_run_generation(key)
+    drain = asyncio.create_task(runner._run_agent_drain_pending(
+        dict(result), adapter, source, key, "sess", run_generation=generation))
+    await asyncio.sleep(0)   # to its first await, or its end
+    if command == "newer_turn":
+        runner._begin_turn_run_generation(key)
+    else:
+        await runner._interrupt_and_clear_session(
+            key, source, interrupt_reason="x", invalidation_reason=command, release_running_state=False)
+    event, text = await drain
+    if event or text:
+        assert runner._followup_superseded(key, generation, source, event, text)   # the caller's next step
+    kept = [e.text for e in (qm.held_list(runner, key) or []) + _queued(runner, adapter, key)] + spooled
+    assert sorted(kept) == ["LOOSE", *(f"W{i}" for i in range(queued))]
+
+
 @pytest.mark.asyncio
 async def test_a_new_wake_does_not_jump_the_overflow_when_the_head_slot_is_empty(chat):
     """The depth-cap hand-back empties the slot and promotes nothing (12-31 12:46, t_59c5de6c)."""

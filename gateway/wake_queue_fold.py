@@ -103,13 +103,15 @@ def fold_old_wakes(runner: Any, key: str, adapter: Any, fold_after: float) -> No
 
 
 async def dequeue_next(runner: Any, key: str, adapter: Any, session_id: Optional[str], owns_queue: Callable[[], bool],
-                       generation: Optional[int]) -> tuple[bool, Any]:
+                       generation: Optional[int], unqueued: dict) -> tuple[bool, Any]:
     """The turn-end drain's next item, checked, or None. False, and nothing in hand, once a /stop, /new or newer turn
-    owns the queue. An unread steer is in the queue by now, so a /stop during the first read holds it."""
+    owns the queue. *unqueued* is the turn's result unless its steer is queued. Text that only it has is in no store,
+    so a /stop during the read would lose it: then nothing is read, and the fold waits for the next turn end."""
     from gateway.job_wake_read import drop_handled_job
     from gateway.kanban_wake_freshness import drop_stale
 
-    fold_after = await asyncio.to_thread(read_fold_after)
+    loose = unqueued.get("pending_steer") or (unqueued.get("interrupted") and unqueued.get("interrupt_message"))
+    fold_after = 0 if loose else await asyncio.to_thread(read_fold_after)
     if not owns_queue():
         return False, None
     event = runner._select_and_dequeue(key, adapter, fold_after)
