@@ -285,6 +285,8 @@ def publish_local_session(authority, sid, prepared, *, route_proof=None):
                 entry.yolo = False  # state.db lost this route, and with it any OFF newer than sessions.json
             entry.origin = source
             _publish_local_route_locked(store, entry)
+        if route_proof is None and recovered_off(store, route):  # startup holds the lock here: it saves after
+            store._save_entry_durably(route)
         adapter.policies[chat_id] = policy
         if live is None:
             authority.sessions[sid] = LiveSession(source, route)
@@ -356,6 +358,15 @@ def _publish_local_route_locked(store, entry):
     or prompt-pin write still running for the previous route then writes this one back instead of
     overwriting it."""
     store._publish_route_locked(entry, json.dumps(entry.to_dict()))
+
+
+def recovered_off(store, route):
+    """Whether *route*'s ``/yolo`` OFF came from a sessions.json route that state.db lacks. Its row must then be
+    saved: the next rewrite of that file may leave the route out, and a later start would follow ``--yolo`` again.
+    While state.db's index is unread the OFF is only assumed, and the reconcile decides."""
+    entry = store._entries.get(route)
+    return (entry is not None and entry.yolo is False and route in store._routing_file.only_here
+            and not store._state.awaits_db_reconcile)
 
 
 def _route_already_restored(store, route, target, lineage):
