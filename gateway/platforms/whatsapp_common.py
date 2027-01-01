@@ -393,7 +393,7 @@ def resolve_whatsapp_bridge_dir() -> Path:
     if hermes_home_bridge.exists():
         # Refresh the source on every resolve: a mirror frozen at its first copy would keep spawning a pre-update
         # bridge (one without /auth-proof can never pass the adapter's token proof). node_modules is the mirror's
-        # own install (re-run by the adapter when package.json changes), so it is left alone.
+        # own install (re-run by the adapter when package.json or the lock changes), so it is left alone.
         try:
             shutil.copytree(install_bridge, hermes_home_bridge, dirs_exist_ok=True,
                             ignore=shutil.ignore_patterns("node_modules"))

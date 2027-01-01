@@ -140,7 +140,11 @@ def _clear_search_index(store) -> None:
         done = finish_deletes(store, index_budget_s=_INDEX_BUDGET_S, rows_budget_s=stay_s)
     except Exception:  # health: allow BLE001 -- the delete has committed, and the mark it left stays: said below
         done = False
-    if not done:
+    if done is None:
+        print("Words of what you deleted stay in the search index of state.db until its next weekly pass, for up to seven "
+              "days: the index is large, and each pass writes all of it again. No list or search shows them. To clear them "
+              "now, stop the gateway and run: hermes sessions optimize")
+    elif not done:
         print("Some text of what you deleted is still in state.db or its search index. No list or search shows it. A running "
               "gateway clears it in the next minutes; without one, run: hermes sessions optimize")
     try:

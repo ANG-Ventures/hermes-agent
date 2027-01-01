@@ -150,7 +150,7 @@ def test_an_answer_just_after_the_wait_is_used_only_with_a_grace(monkeypatch, tm
     release.set()
     line = next(r.getMessage() for r in caplog.records if "mem0.prefetch_wait" in r.getMessage())
     assert (out == f"## Fleet Memory\n- row for <{q}>") is used
-    assert ("outcome=ok" in line and line.endswith(" grace=1")) is used
+    assert ("outcome=ok" in line and " grace=1 sent_ms=" in line) is used
     assert ("outcome=timeout" in line) is not used
     assert p._consecutive_failures == (0 if used else 1)
     assert asked[1:] == ([1.0] if used else [])   # 5000 ms asked for: capped at one second

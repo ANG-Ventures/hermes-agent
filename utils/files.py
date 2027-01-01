@@ -122,13 +122,32 @@ def _restore_file_metadata(path: Path, owner: tuple[int, int] | None, mode: int 
     ``os.replace`` swaps in the temp file's owner, so privileged callers chown it back. ``mkstemp``
     creates 0o600 files; without re-applying *mode* the target would inherit that and break
     volume mounts relying on broader permissions.
+
+    Neither follows a link: who can write the directory can swap the published file for one, and root
+    would give its target away or open it up. A caller that wrote through a link passes the real file.
     """
     if owner is not None and hasattr(os, "chown"):
         with suppress(OSError):
-            os.chown(path, owner[0], owner[1])
+            os.chown(path, owner[0], owner[1], follow_symlinks=False)
     if mode is not None:
         with suppress(OSError):
-            os.chmod(path, mode)
+            _chmod_no_follow(path, mode)
+
+
+def _chmod_no_follow(path: Path, mode: int) -> None:
+    """``os.chmod`` that leaves a link's target alone. Linux has no such call, so there it goes through
+    an ``O_PATH`` handle: unlike a readable one it needs no read permission, and closing it does not
+    drop this process's locks on the file (SQLite's)."""
+    if os.chmod in os.supports_follow_symlinks:
+        os.chmod(path, mode, follow_symlinks=False)
+    elif hasattr(os, "O_PATH"):
+        fd = os.open(path, os.O_PATH | os.O_NOFOLLOW)
+        try:
+            os.chmod(f"/proc/self/fd/{fd}", mode)
+        finally:
+            os.close(fd)
+    else:
+        os.chmod(path, mode)
 
 
 def default_new_file_mode() -> int | None:

@@ -237,6 +237,7 @@ class Ahead(NamedTuple):
     """What :func:`look_ahead` found out before the write lock."""
     worker: Optional[str]
     gateway: bool   # False also when a good token made the question needless: a token gone since then proves nothing
+    author: str     # whom ``gateway`` was asked about
 
 
 def look_ahead(conn, task_id, author, *, run_id=None, session_ref=None) -> Optional[Ahead]:
@@ -254,7 +255,7 @@ def look_ahead(conn, task_id, author, *, run_id=None, session_ref=None) -> Optio
             return None
         worker = ident.worker_ancestor_profile()
         asks_gateway = operator_label and not worker and kb._operator_token_state() != "ok"
-        return Ahead(worker, asks_gateway and ident._runs_under_operator_gateway(author.strip()))
+        return Ahead(worker, asks_gateway and ident._runs_under_operator_gateway(author.strip()), author.strip())
     except Exception as exc:  # health: allow BLE001 -- the stamp asks again, and decides there what a failure costs
         records.failed("actors", exc)
         return None

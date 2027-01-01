@@ -23,7 +23,8 @@ def home(tmp_path, monkeypatch):
 def test_every_switch_ships_off_and_only_the_three_words_are_modes(home):
     from hermes_cli.config_defaults import DEFAULT_CONFIG
 
-    assert set(DEFAULT_CONFIG["records"].values()) == {"off"}
+    assert {name for name, mode in DEFAULT_CONFIG["records"].items() if mode != "off"} == {"mandatory_writes"}
+    assert DEFAULT_CONFIG["records"]["mandatory_writes"] == "on"   # a break-glass: the rows are mandatory
     assert set(record_switch.modes().values()) == {"off"}
     for written, mode in (("'on'", "on"), ('"shadow"', "shadow"), ("shadow", "shadow"), ("off", "off"), ("yes", "off"),
                           ("true", "off"), ("on", "off"), ("read", "off"), ("1", "off"), ("[on]", "off")):

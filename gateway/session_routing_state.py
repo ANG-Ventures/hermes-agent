@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from gateway.config import GatewayConfig
     from gateway.session import SessionEntry, SessionSource
     from gateway.session_db_recovery import RecoverableHandleCache
+    from gateway.session_persistence import RoutingFile
 
 _T = TypeVar("_T")
 
@@ -368,6 +369,25 @@ class SessionStoreHost:
         state = self.__dict__.get("_routing_state")
         return state if state is not None else self.__dict__.setdefault("_routing_state", RoutingIndexState())
 
+    def _note_file_only_routes(self, in_file: Iterable[str], in_db: Collection[str], *, db_read: bool = True) -> None:
+        """Note the local routes that sessions.json (*in_file*) has and state.db (*in_db*) lacks: a ``/yolo`` OFF was
+        lost with such a route. They are kept in state.db (once its index was read, *db_read*) for every later start,
+        because the next write of the file may leave them out; so call this before anything prunes or saves the
+        index. Only the key is kept: no route becomes routable again."""
+        if self._routing_file_is_only_copy:
+            return
+        found = self._routing_file.only_here.union(key for key in in_file if key.split(":")[2:3] == ["local"])
+        if db_read and (store := self._routing_persistence) is not None:
+            meta_key = f"gateway.sessions_json_only_routes.v1.{Path(self.sessions_dir).resolve()}"
+            try:
+                noted = frozenset(json.loads(store.state_meta.get(meta_key) or "[]"))
+                found |= noted
+                if (kept := found.difference(in_db)) != noted:
+                    store.state_meta.set(meta_key, json.dumps(sorted(kept)))
+            except Exception as exc:
+                logger.warning("gateway.session: could not record the routes only sessions.json has: %s", exc, exc_info=True)
+        self._routing_file.only_here |= found.difference(in_db)
+
     def _lazy(self, name: str, factory: Callable[[], _T]) -> _T:
         """``self.<name>``, created via *factory* when missing or None (bare ``object.__new__`` stores)."""
         if (value := getattr(self, name, None)) is None:
@@ -375,6 +395,12 @@ class SessionStoreHost:
         return value
 
     if TYPE_CHECKING:  # defined by one mixin, called from another
+        @property
+        def _routing_file(self) -> RoutingFile: ...
+        @property
+        def _routing_file_is_only_copy(self) -> bool: ...
+        @property
+        def _routing_persistence(self) -> Any: ...
         def _ensure_loaded(self) -> None: ...
         def _scoped_persistence(self) -> Any: ...
         def _persistence_for_key(self, session_key: Optional[str]) -> Any: ...

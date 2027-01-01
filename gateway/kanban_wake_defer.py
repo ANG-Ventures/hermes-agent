@@ -230,6 +230,7 @@ class PendingWakes:
     def add(self, *, board: Optional[str], sub: dict, sub_profile: Optional[str], cursor: int,
             kinds: Iterable[str], text: str, reason: str, owner: str, home_sid: Optional[str],
             session_key: str, event_ts: Any, now: Optional[float] = None, wake_refs=None) -> dict:
+        from hermes_cli.kanban_coordinator import away
         from hermes_cli.kanban_db import claim_pin
 
         now = time.time() if now is None else now
@@ -260,7 +261,8 @@ class PendingWakes:
             # clock: the owner has been waiting since then.
             "first_seen": float(existing["first_seen"]) if existing else now,
         }
-        if pin := claim_pin():
+        # A board on another computer: this one's path means nothing to the home that reads the row.
+        if (pin := claim_pin()) and away() is None:
             row["db_pin"] = pin
         if existing and (existing.get("has_legacy_wake") or bool(existing.get("wake_refs")) != bool(wake_refs)):
             # A mixed batch owes a turn independently of the recorded generations.

@@ -334,6 +334,42 @@ def _update_deliver_overrides(a: dict[str, Any], updates: dict[str, Any]) -> Opt
     return None
 
 
+# Model-facing tri-state for ``wrap_response``: the tool cannot tell an omitted argument from an
+# explicit null, so "inherit" is the spelled-out reset. Real booleans and None (programmatic
+# callers, the CLI and dashboard lanes) pass through for update_job's strict normaliser to check.
+_WRAP_RESPONSE_MODES = {"on": True, "off": False, "inherit": None}
+
+
+def _wrap_response_override(value: Any) -> Any:
+    if isinstance(value, str) and value.strip().lower() in _WRAP_RESPONSE_MODES:
+        return _WRAP_RESPONSE_MODES[value.strip().lower()]
+    return value
+
+
+def _update_fallback_fields(_job: dict[str, Any], a: dict[str, Any], updates: dict[str, Any]) -> Optional[str]:
+    """``fallback`` (``provider:model`` texts, or ``["none"]`` to clear) and its cross-provider switch."""
+    from cron.fork_ext.fable_refusal import REASON, is_flagship
+    from hermes_cli.models import parse_model_input
+
+    if a["allow_cross_provider_fallback"] is not None:
+        updates["allow_cross_provider_fallback"] = bool(a["allow_cross_provider_fallback"])
+    if a["fallback"] is None:
+        return None
+    steps = [str(step).strip() for step in a["fallback"]]
+    chain = []
+    for step in [] if [s.lower() for s in steps] == ["none"] else steps:
+        provider, _, model = (part.strip() for part in step.partition(":"))
+        if provider.lower() == "custom" and model:  # custom:<name>:<model>
+            provider, model = parse_model_input(step, provider)
+        if not provider or not model:
+            return f"Invalid fallback '{step}': use <provider>:<model>, or 'none' alone to clear the list."
+        if is_flagship(model):  # the scheduler would strike this step at every run
+            return f"fallback model {model} refused: {REASON}. Nothing was saved."
+        chain.append({"provider": provider, "model": model})
+    updates["fallback"] = chain
+    return None
+
+
 def _endpoint_for(base_url: str, configured: str) -> Optional[str]:
     """The URL a job's *base_url* is sent to when it may carry *configured*'s stored key, else None.
 

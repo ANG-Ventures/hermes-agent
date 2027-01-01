@@ -331,6 +331,34 @@ def test_concurrent_bridge_workers_install_once(tmp_path, monkeypatch):
     assert len(installs) == 1
 
 
+def test_lock_only_bump_reinstalls_bridge_dependencies(tmp_path, monkeypatch):
+    """A transitive security bump changes only package-lock.json and must still reach an installed bridge."""
+    import plugins.platforms.whatsapp.adapter as module
+
+    adapter = WhatsAppAdapter(PlatformConfig(extra={"bridge_script": str(tmp_path / "bridge.js")}))
+    package, lock = tmp_path / "package.json", tmp_path / "package-lock.json"
+    package.write_text("{}")
+    lock.write_text('{"ws": "8.23.4"}')
+    (tmp_path / "node_modules").mkdir()
+    # The stamp written before the lock was part of it: the package.json hash alone.
+    (tmp_path / "node_modules" / ".hermes-pkg-hash").write_text(module._file_content_hash(package))
+    installs = []
+    monkeypatch.setattr("pm.npm_command", lambda: ("npm", {}))
+    monkeypatch.setattr(subprocess, "run",
+                        lambda argv, **kwargs: installs.append(argv) or subprocess.CompletedProcess(argv, 0))
+
+    assert adapter._ensure_bridge_deps(tmp_path) is True
+    assert len(installs) == 1
+    assert adapter._ensure_bridge_deps(tmp_path) is True
+    assert len(installs) == 1, "an unchanged package.json and lock must not reinstall"
+
+    running = module._bridge_config_fingerprint({}, adapter._bridge_package_hash())
+    lock.write_text('{"ws": "8.23.5"}')
+    assert running != module._bridge_config_fingerprint({}, adapter._bridge_package_hash())
+    assert adapter._ensure_bridge_deps(tmp_path) is True
+    assert len(installs) == 2
+
+
 @pytest.mark.parametrize("failure, current", [("open", True), ("open", False), ("acquire", True), ("acquire", False)])
 def test_bridge_lock_failure_never_installs_unlocked(tmp_path, monkeypatch, failure, current):
     import plugins.platforms.whatsapp.adapter as module
@@ -340,7 +368,7 @@ def test_bridge_lock_failure_never_installs_unlocked(tmp_path, monkeypatch, fail
     package.write_text("{}")
     modules = tmp_path / "node_modules"
     modules.mkdir()
-    stamp = module._file_content_hash(package) if current else "stale"
+    stamp = module._bridge_deps_hash(tmp_path) if current else "stale"
     (modules / ".hermes-pkg-hash").write_text(stamp)
     lock_path = tmp_path / ".hermes-npm-install.lock"
     if failure == "open":

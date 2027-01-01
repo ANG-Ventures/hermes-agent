@@ -132,9 +132,15 @@ def _effort(entry: dict) -> Optional[str]:
 
 
 def _files(entry: dict) -> Path:
-    """The request file of this claim's helper; its lock, side file and log lie beside it."""
+    """The request file of this claim's helper; its lock, side file and log lie beside it. In the gateway's own home,
+    whatever profile the chat has: that is where :func:`sweep` looks."""
+    return _folder() / f"{entry['delegation_id']}.json"
+
+
+def _folder() -> Path:
     from gateway import kanban_boomerang_wake as ah
-    return ah.state_path().parent / "kanban-helpers" / f"{entry['delegation_id']}.json"
+    from gateway.kanban_watchers_common import _run_in_fresh_context
+    return _run_in_fresh_context(ah.state_path).parent / "kanban-helpers"
 
 
 #: Every module of the helper's process comes from one commit, whatever a deploy makes of the files while it runs.
@@ -443,5 +449,27 @@ def _settled(entry: dict) -> None:
                           "reason": "completed"})
     except Exception as exc:  # health: allow BLE001 -- the ledger is a log; the claim holds the state
         logger.debug("kanban boomerang-wake: ledger close failed: %s", exc)
-    for suffix in (".json", ".lock", ".at", ".log"):
+    for suffix in _SUFFIXES:
         _files(entry).with_suffix(suffix).unlink(missing_ok=True)
+
+
+_SUFFIXES = (".json", ".lock", ".at", ".log")
+
+
+def sweep(state: Any) -> None:
+    """Settle the helpers whose event has its outcome but whose gateway was killed before :func:`_settled` (blocking).
+    The files are listed before the claims are read: a claim is on disk before its helper's first file, so a helper
+    that starts meanwhile is never taken for one of these. One still at work is left to the next tick."""
+    from gateway import kanban_boomerang_wake as ah
+    try:
+        left = {path.stem for path in _folder().iterdir() if path.suffix in _SUFFIXES}
+        if left:
+            left -= {c.get("delegation_id") for c in state.claims().values() if c.get("state") != ah.STATE_TERMINAL}
+        for delegation_id in left:
+            entry = {"delegation_id": delegation_id}
+            if _at_work(entry) is None:
+                _settled(entry)
+    except FileNotFoundError:       # no pool helper ever ran here
+        return
+    except Exception as exc:  # health: allow BLE001 -- files left behind are tried again on the next tick
+        logger.warning("kanban boomerang-wake: pool helper files not swept: %s", exc)

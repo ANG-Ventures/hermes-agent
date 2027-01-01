@@ -532,6 +532,34 @@ def test_a_deferred_wake_waits_when_its_pin_is_gone(boards, monkeypatch, repinne
     assert [row["task_id"] for row in runner._kanban_pending_wakes.rows.values()] == [card]
 
 
+def test_a_deferred_wake_waits_when_its_pin_is_a_symlink_to_another_board_now(boards, monkeypatch):
+    """Prism b081b153929f: the pin reads the same and opens another file."""
+    from gateway import kanban_wake_defer as wd
+
+    if not boards.pinned:
+        pytest.skip("the wake is claimed under a pin")
+    link = boards.home / "current.db"
+    link.symlink_to(boards.paths["second"])
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(link))
+    monkeypatch.setattr(kb, "_PIN_AT_IMPORT", str(link))
+    with kb.connect_closing(boards.paths["second"]) as conn:
+        card = kb.create_task(conn, title="owed a turn", assignee="default")
+        assert kb.block_task(conn, card, reason="which one?", kind="needs_input")
+    first = wd.PendingWakes(wd.state_path())
+    first.add(board="default", sub={"task_id": card, "platform": "discord", "chat_id": "c1"}, sub_profile=None,
+              cursor=10**6, kinds=["blocked"], text="t", reason="gate", owner="owner", home_sid=None, session_key="",
+              event_ts=1)
+    first.write()
+    asked = []
+    for target, reads in (("default", []), ("second", [card])):
+        link.unlink()
+        link.symlink_to(boards.paths[target])
+        runner = SimpleNamespace()
+        asyncio.run(wd._fire_due(runner, None, lambda row: asked.append(row["task_id"]) or "gate"))
+        assert [row["task_id"] for row in runner._kanban_pending_wakes.rows.values()] == [card]
+        assert asked == reads
+
+
 def test_a_wake_that_waited_for_a_slot_works_on_the_board_it_was_claimed_on(boards, monkeypatch):
     """From the claim over the wait to the helper's writes and its handback, each from the claim or its state file."""
     from gateway import kanban_boomerang_wake as bw

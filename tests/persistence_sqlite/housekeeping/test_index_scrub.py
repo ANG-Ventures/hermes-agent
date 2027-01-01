@@ -528,7 +528,7 @@ def test_a_pass_is_off_the_write_lock_for_as_long_as_it_was_on_it(store, monkeyp
         slept.append(seconds)
         now[0] += seconds
     raw_holder(store)._execute_write(retirement.mark_index_scrub_due)
-    monkeypatch.setattr(raw_holder(store), "_execute_write", lambda fn, **_: fn(None))
+    monkeypatch.setattr(raw_holder(store), "_execute_write", lambda fn, **_: fn(raw_holder(store)._conn))
     monkeypatch.setattr(maintenance, "scrub_index_step", step)
     monkeypatch.setattr(maintenance, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=sleep))
     assert store.maintenance.scrub_index(budget_s=60)
@@ -687,3 +687,133 @@ def test_an_unfinished_pass_does_not_settle_what_the_answer_stores_still_owe(sto
     monkeypatch.setattr(session_retention, "_forget_in_api_stores", lambda _home: False)
     assert not finish_deletes(store, index_budget_s=0)
     assert _index_due(store) and store.maintenance.scrub_due()
+
+
+@pytest.fixture
+def large(monkeypatch):
+    """Every index counts as large, and a step is short enough for a pass to take several."""
+    monkeypatch.setattr(_index_scrub, "WEEKLY_OVER_BYTES", 0)
+    monkeypatch.setattr(_index_scrub, "STEP_PAGES", 1)
+
+
+def _began_at(store):
+    return float(raw_holder(store).get_meta_committed(_index_scrub.BEGAN_AT_KEY))
+
+
+def _a_week_later(store):
+    raw_holder(store).set_meta(_index_scrub.BEGAN_AT_KEY, str(_began_at(store) - _index_scrub.PASS_EVERY_S - 1))
+
+
+def _tick_steps(monkeypatch):
+    """The steps of each of the gateway's ticks from now on, in a list that grows."""
+    ran, step = [], maintenance.scrub_index_step
+    monkeypatch.setattr(maintenance, "scrub_index_step", lambda conn: ran.append(1) or step(conn))
+    return ran
+
+
+def test_deletes_on_a_large_index_share_one_pass_a_week(store, tmp_path, monkeypatch, large):
+    _chat(store, "gone too", "plover")
+    _chat(store, "gone last", "whimbrel")
+    _delete(store, tmp_path, "gone")
+    housekeeping_settled_results()
+    assert not _index_due(store), "the first pass does not wait"
+    ran, looks = _tick_steps(monkeypatch), []
+    monkeypatch.setattr(maintenance, "room_for_steps", lambda holder: looks.append(1) or True)
+    for session_id in ("gone too", "gone last"):
+        _delete(store, tmp_path, session_id)
+        housekeeping_settled_results()
+    assert (ran, looks) == ([], []) and _index_due(store), "a tick that waits neither writes nor empties the log"
+    assert store.maintenance.scrub_index(budget_s=60) is None and finish_deletes(store) is None
+    assert store.search.search_messages("plover", limit=5) == store.search.search_messages("whimbrel", limit=5) == ()
+    assert not store.maintenance.scrub_due(), "the log holds nothing of them"
+    _a_week_later(store)
+    housekeeping_settled_results()
+    assert ran and not _index_due(store)
+    for index in INDEXES:
+        assert _rows_in_index(tmp_path, index) == _rows_of(store, "kept")
+    assert _held(tmp_path, "plover") == [] and _held(tmp_path, "whimbrel") == []
+
+
+def test_a_delete_during_a_weekly_pass_waits_for_the_next_and_the_pass_survives_a_reopen(tmp_path, monkeypatch, large):
+    with open_persistence(profile_scope(home=tmp_path)) as store:
+        _chat(store, "kept", "bittern")
+        _chat(store, "gone", "heron")
+        _chat(store, "gone too", "plover")
+        gone, later = _rows_of(store, "gone"), _rows_of(store, "gone too")
+        _delete(store, tmp_path, "gone")
+        assert store.maintenance.scrub_index(budget_s=0) is False
+        began = _began_at(store)
+    with open_persistence(profile_scope(home=tmp_path)) as store:
+        holder = raw_holder(store)
+        while '"left": ["messages_fts_trigram"]' not in holder.get_meta_committed(_index_scrub.PASS_KEY):
+            assert store.maintenance.scrub_index(budget_s=0) is False
+        _delete(store, tmp_path, "gone too")  # the first index is done: this one's words stay in it
+        housekeeping_settled_results()
+        assert holder.get_meta_committed(_index_scrub.PASS_KEY) is None and _began_at(store) == began
+        assert not gone & _rows_in_index(tmp_path, INDEXES[0]) and later <= _rows_in_index(tmp_path, INDEXES[0])
+        ran = _tick_steps(monkeypatch)
+        housekeeping_settled_results()
+        assert ran == [] and _index_due(store)
+        _a_week_later(store)
+        housekeeping_settled_results()
+        assert not _index_due(store) and not later & _rows_in_index(tmp_path, INDEXES[0])
+
+
+def test_a_small_index_is_cleaned_on_the_tick_after_each_delete(store, tmp_path):
+    _chat(store, "gone too", "plover")
+    for session_id in ("gone", "gone too"):
+        _delete(store, tmp_path, session_id)
+        housekeeping_settled_results()
+        assert not _index_due(store)
+    assert _held(tmp_path, "heron") == [] and _held(tmp_path, "plover") == []
+
+
+def test_the_size_that_counts_is_that_of_the_indexes(store, tmp_path, monkeypatch):
+    _delete(store, tmp_path, "gone")
+    assert finish_deletes(store)
+    _fill(store, messages=4)
+    _chat(store, "gone too", "plover")
+    _delete(store, tmp_path, "gone too")
+    conn = raw_holder(store)._conn
+    size = sum(conn.execute(f"SELECT SUM(length(block)) FROM {index}_data").fetchone()[0] for index in INDEXES)
+    for limit, waits in ((size * 0.9, True), (size * 1.2, False)):
+        monkeypatch.setattr(_index_scrub, "WEEKLY_OVER_BYTES", limit)
+        assert _index_scrub.pass_waits(conn) is waits
+
+
+def test_a_pass_begun_by_a_release_without_the_clock_counts_as_this_weeks(store, tmp_path, monkeypatch, large):
+    _chat(store, "gone too", "plover")
+    _delete(store, tmp_path, "gone")
+    assert store.maintenance.scrub_index(budget_s=0) is False
+    raw_holder(store)._execute_write(lambda conn: conn.execute("DELETE FROM state_meta WHERE key=?", (_index_scrub.BEGAN_AT_KEY,)))
+    _delete(store, tmp_path, "gone too")
+    housekeeping_settled_results()
+    assert _index_due(store) and raw_holder(store).get_meta_committed(_index_scrub.PASS_KEY) is None
+
+
+def test_sessions_optimize_clears_a_large_index_at_once_and_is_this_weeks_pass(store, tmp_path, monkeypatch, large):
+    _delete(store, tmp_path, "gone")
+    assert finish_deletes(store)
+    _chat(store, "gone too", "plover")
+    rows = _rows_of(store, "gone too")
+    _delete(store, tmp_path, "gone too")
+    assert finish_deletes(store) is None
+    _a_week_later(store)
+    assert optimize_fts(store) == len(INDEXES)
+    for index in INDEXES:
+        assert not rows & _rows_in_index(tmp_path, index)
+    ran = _tick_steps(monkeypatch)
+    housekeeping_settled_results()
+    assert ran == [] and not _index_due(store), "the tick does not write the index again"
+    assert _held(tmp_path, "plover") == []
+
+
+def test_a_cli_delete_says_that_the_words_wait(store, tmp_path, capsys, large):
+    from hermes_cli.sessions_cmd import _clear_search_index
+    _delete(store, tmp_path, "gone")
+    assert finish_deletes(store)
+    _chat(store, "gone too", "plover")
+    _delete(store, tmp_path, "gone too")
+    _clear_search_index(store)
+    said = capsys.readouterr().out
+    assert "up to seven days" in said and "hermes sessions optimize" in said
