@@ -608,6 +608,74 @@ def test_a_keyless_lane_keeps_the_headers_its_client_adds(req, monkeypatch):
     assert (sent["model"], sent["providers"]) == (config["model"], config["providers"])
 
 
+@pytest.mark.parametrize("url, config, sent", [
+    ("http://rig.test/v1", {"tts": {"openai": {"api_key": "fake-lane-pass-01/"}}}, {"tts": {"openai": {}}}),
+    ("http://rig.test/v1?t=fake-lane-query-03", {"stt": {"openai": {"base_url": "http://rig.test/v1?t=fake-lane-query-03/"}}},
+     {"stt": {"openai": {}}}),
+    ("http://rig.test/v1", {"model": {"default": "y", "provider": "custom", "base_url": "http://other.test/v1",
+                                      "api": "fake-other-key-04"}},       # the old spelling of model.api_key
+     {"model": {"default": "y", "provider": "custom", "base_url": "http://other.test/v1"}}),
+    ("http://rig.test/v1", {"model": {"default": "y", "provider": "rig", "api": "${RIG_KEY}"}},
+     {"model": {"default": "y", "provider": "rig", "api": "${RIG_KEY}"}}),
+])
+def test_only_what_is_exactly_the_lanes_own_stays(req, url, config, sent):
+    """A slash more at the end made another key the lane's header, and ``model.api`` was no credential's name. In a
+    provider's entry ``api`` is its address (t_66d3e058)."""
+    root = hs.Path(req["home"])
+    rig = {"api": url + ("" if "?" in url else "/"), "key_env": "RIG_KEY", "extra_headers": {"X-Pass": "fake-lane-pass-01"}}
+    _profile(root, env="RIG_KEY=fake-rig-key-02\n", config={
+        "model": {"default": "y", "provider": "rig"}, "providers": {"rig": rig}, **config})
+    start = hs._start(req, hs.HelperStub(COMMIT, req), [{"provider": "rig", "model": "y", "hosts": ["pool-1"]}],
+                      root / "profiles" / "alpha")
+    got = _sent_config(start)
+    assert {k: got[k] for k in sent} == sent and got["providers"] == {"rig": rig}
+
+
+@pytest.mark.parametrize("pinned, placed", [({"providers": {"rig": {"extra_headers": {"X-Access": "fake-access-id-01"}}}}, False),
+                                            ({"display": {"skin": "mono"}}, True)])
+def test_a_lane_that_needs_this_machines_managed_config_takes_no_helper(req, monkeypatch, tmp_path, pinned, placed):
+    """The managed config is not sent, and was read in the sent home too: the helper's calls had no such header (t_66d3e058)."""
+    from hermes_cli import managed_scope
+    (tmp_path / "managed").mkdir()
+    (tmp_path / "managed" / "config.yaml").write_text(json.dumps(pinned), encoding="utf-8")
+    monkeypatch.setenv("HERMES_MANAGED_DIR", str(tmp_path / "managed"))
+    _profile(hs.Path(req["home"]), env="RIG_KEY=fake-rig-key-02\n", config={
+        "model": {"default": "y", "provider": "rig"}, "providers": {"rig": {"base_url": "http://rig.test/v1", "key_env": "RIG_KEY"}}})
+    _one_host(monkeypatch)
+    with contextlib.nullcontext() if placed else pytest.raises(hs.NoHelper, match="no pool host can log in"):
+        hs.lanes({**req, "routes": [{"provider": "rig", "model": "y"}]}, COMMIT)
+    assert managed_scope.load_managed_config() == pinned        # this machine's own policy is back
+
+
+@pytest.mark.parametrize("spare_header, spare_on, placed", [
+    ("${RIG_KEY}", ("pool-1", "pool-2"), {"rig": ["pool-1", "pool-2"], "spare": ["pool-1", "pool-2"]}),
+    ("${RIG_KEY}", ("pool-1",), {"rig": ["pool-1"], "spare": ["pool-1"]}),      # pool-2 is not sent SPARE_KEY
+    ("${NOT_SENT}", ("pool-1", "pool-2"), {}),                                  # spare falls out, and its key with it
+])
+def test_lanes_are_judged_with_what_their_host_is_sent_for_all_of_them(req, monkeypatch, spare_header, spare_on, placed):
+    """Each lane was judged with its own variables alone; a helper is sent those of every lane on its host (t_66d3e058)."""
+    from hermes_cli import kanban_loop_host as klh
+    root = hs.Path(req["home"])
+    _profile(root, env="RIG_KEY=fake-rig-key-01\nSPARE_KEY=fake-spare-key-02\nNOT_SENT=fake-other-key-03\n", config={
+        "model": {"default": "y", "provider": "rig"}, "providers": {
+            "rig": {"base_url": "http://rig.test/v1", "key_env": "RIG_KEY", "extra_headers": {"X-Pass": "${SPARE_KEY}"}},
+            "spare": {"base_url": "http://spare.test/v1", "key_env": "SPARE_KEY", "extra_headers": {"X-Pass": spare_header}}}})
+    _one_host(monkeypatch)
+    hosts = [SimpleNamespace(name=n, state="active", profiles=("alpha",)) for n in ("pool-1", "pool-2")]
+    monkeypatch.setattr(klh, "green_hosts", lambda: {h.name for h in hosts})
+    monkeypatch.setattr("hermes_cli.kanban_worker_pool.load_pool", lambda *_a, **_kw: (hosts, []))
+    monkeypatch.setattr(klh, "_door_hosts", lambda url: frozenset(spare_on) if "spare" in url else None)
+    asked = {**req, "routes": [{"provider": "rig", "model": "y"}, {"provider": "spare", "model": "z"}]}
+    if not placed:
+        with pytest.raises(hs.NoHelper, match="no pool host can log in"):
+            hs.lanes(asked, COMMIT)
+        return
+    routes, on = hs.lanes(asked, COMMIT)
+    assert {r["provider"]: r["hosts"] for r in routes} == placed and [h.name for h in on] == placed["rig"]
+    start = hs._start(req, hs.HelperStub(COMMIT, req), routes, root / "profiles" / "alpha")     # on pool-1
+    assert set(start["secret_names"]) == {"RIG_KEY", "SPARE_KEY"}
+
+
 def test_a_lane_is_judged_without_the_profiles_env_file(req, monkeypatch):
     """LM Studio's address is rewritten (``/api/v1`` to ``/v1``), so its variable is not sent. The reader of it takes the
     ``.env`` of the home before the variables it is given: judged in the profile's own home, the lane passed."""

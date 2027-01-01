@@ -183,7 +183,8 @@ def lane_login(task: Any, there: Optional[tuple[str, dict[str, str]]] = None) ->
     With it, what of that ``.env`` the login takes: the key, under every name it has there, and the lane's address where
     a variable gives it. Nothing else of the file.
 
-    ``there``: the same question for a loop that has this home (:func:`sent_home`) and only these variables."""
+    ``there``: the same question for a loop that has this home (:func:`sent_home`), only these variables and nothing of
+    this machine's managed config, which is not sent."""
     from agent.credential_pool import custom_provider_pool_key_candidates
     from agent.credential_pool.seeding import has_stored_login, without_pools
     from agent.runtime_scope import bind_state, scope_for_profile
@@ -194,6 +195,7 @@ def lane_login(task: Any, there: Optional[tuple[str, dict[str, str]]] = None) ->
     from hermes_cli.kanban_db_dispatch import _worker_profile_scope
     from hermes_cli.kanban_provider_health import effective_provider, model_override
     from hermes_cli.kanban_tick_steps import route_memo
+    from hermes_cli.managed_scope import without_managed_scope
     from hermes_cli.profiles import normalize_profile_name, resolve_profile_env
     from hermes_cli.runtime_provider import resolve_runtime_provider
     from providers import get_provider_profile
@@ -231,7 +233,10 @@ def lane_login(task: Any, there: Optional[tuple[str, dict[str, str]]] = None) ->
                                or value.startswith(("http://", "https://")) and url.startswith(value.rstrip("/"))},
                          headers)
         # Asked for every card on every host: once per route and dispatcher tick (t_64d384ee). An error is not kept.
-        return route_memo("lane_login", home, resolve, provider, model) if env is None else resolve()
+        if env is None:
+            return route_memo("lane_login", home, resolve, provider, model)
+        with without_managed_scope():
+            return resolve()
     except (Exception, ConfigBackendUnavailable) as exc:  # health: allow BLE001 -- a provider plugin can raise anything; it must not end the tick
         logger.info("%s: no login for %s to send to a pool host: %s", task.id, provider, exc)
         return None
@@ -435,15 +440,19 @@ _URL_LOGIN = re.compile(r"(?:://|\0)[\0:]*[^/\s@:\0][^/\s@]*@|(?:://|\0)[^\s?&]*
 
 
 def _kept(logins: Collection[Login]) -> Callable[[str], bool]:
-    """Whether a config text is what one of ``logins`` needs: its key, its address or a header of it, as it reads with
-    the variables that are sent."""
+    """Whether a config text is what one of ``logins`` needs, as it reads with the variables that are sent: exactly its
+    key or a header of it, or its address, whose path may end in a slash more or less."""
     from hermes_cli.config import _ENV_REF_RE, _env_ref_var_name
     env = {name: value for login in logins for name, value in login.env.items()}
-    keep = {*env.values(), *(text for login in logins for text in (login.url.rstrip("/"), *login.headers.values()))}
+    keep = {*env.values(), *(text for login in logins for text in login.headers.values())}
+
+    def address(text: str) -> str:
+        return text if "?" in text or "#" in text else text.rstrip("/")     # there the end is a value's, not the path's
+    addresses = {address(login.url) for login in logins}
 
     def kept(text: str) -> bool:
         text = _ENV_REF_RE.sub(lambda ref: env.get(_env_ref_var_name(ref[1]) or "", ref[0]), text)
-        return text in keep or text.rstrip("/") in keep
+        return text in keep or address(text) in addresses
     return kept
 
 
@@ -488,7 +497,10 @@ def home_tar(home: Path, over: Optional[dict] = None, logins: Optional[Collectio
     if (home / OFF_FILE).exists():
         sent["agent"] = {**(sent.get("agent") or {}), "prompt_trim": {"enabled": False}}
     if logins is not None:
-        sent = _without_keys(sent, _kept(logins))
+        kept, model = _kept(logins), sent.get("model")
+        if isinstance(model, dict) and _written_out(model.get("api"), True, kept):
+            sent["model"] = {k: v for k, v in model.items() if k != "api"}      # a key here, an address in ``providers``
+        sent = _without_keys(sent, kept)
     text = yaml.safe_dump(sent, sort_keys=False).encode()
     out = io.BytesIO()
     with _HomeTar.open(fileobj=out, mode="w:gz", dereference=True) as tar:

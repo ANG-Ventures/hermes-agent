@@ -180,6 +180,22 @@ def _counts(commits: Iterable[str]) -> str:
     return ", ".join(f"{n} on {commit[:12]}" for commit, n in Counter(commits).most_common()) or "none"
 
 
+def _rebuilt(req: dict, logins: dict[int, loop.Login]) -> dict[int, loop.Login]:
+    """Of these lanes, by their place in the request, those a helper that is sent all of them can make the address and
+    headers of: the host has nothing else to make them from. Asked again without one that cannot, whose variables are
+    then not sent either."""
+    while logins:
+        env = {name: value for login in logins.values() for name, value in login.env.items()}
+        with loop.sent_home(req["profile"], logins.values()) as sent:
+            there = {n: loop.lane_login(_task(req, req["routes"][n]), (sent, env)) for n in logins}
+        good = {n: login for n, login in logins.items()
+                if (got := there[n]) and (got.url, got.headers) == (login.url, login.headers)}
+        if len(good) == len(logins):
+            break
+        logins = good
+    return logins
+
+
 def lanes(req: dict, commit: str) -> tuple[list[dict], list[Any]]:
     """The routes of the request a pool host can log in to, and the active hosts of :func:`builds` that serve the
     first of them. Both from what the worker loops' own placement reads."""
@@ -191,20 +207,23 @@ def lanes(req: dict, commit: str) -> tuple[list[dict], list[Any]]:
              if h.name in green and h.state == "active" and req["profile"] in h.profiles]
     if not hosts:
         raise NoHelper(f"no active pool host for {req['profile']} (ready hosts: {_counts(green.values())})")
+    logins = {n: login for n, route in enumerate(req["routes"]) if (login := loop.lane_login(_task(req, route)))}
+    doors = {n: klh._door_hosts(login.url) for n, login in logins.items()}
+    made: dict[tuple[int, ...], dict[int, loop.Login]] = {}       # the lanes that open on a host -> those it can make
+    on = {h.name: tuple(n for n, serves in doors.items() if serves is None or h.name in serves) for h in hosts}
+    for opens in on.values():
+        if opens not in made:
+            made[opens] = _rebuilt(req, {n: logins[n] for n in opens})
     routes = []
-    logins = [loop.lane_login(_task(req, route)) for route in req["routes"]]
-    with loop.sent_home(req["profile"], [login for login in logins if login]) as sent:
-        for route, login in zip(req["routes"], logins):
-            if login:       # asked again of what the helper is sent: the host has nothing else to make the address from
-                there = loop.lane_login(_task(req, route), (sent, login.env))
-                if there is None or (there.url, there.headers) != (login.url, login.headers):
-                    line(Path(req["home"]), "route refused", event=req["event_id"], card=req["task_id"], provider=route["provider"],
-                         reason=json.dumps("a pool host cannot make its address or headers from what a helper is sent"))
-                    continue
-            serves = klh._door_hosts(login.url) if login else frozenset()
-            here = [h for h in hosts if serves is None or h.name in serves]
-            if here:
-                routes.append({**route, "hosts": [h.name for h in here]})
+    for n, route in enumerate(req["routes"]):
+        here = [name for name, opens in on.items() if n in made[opens]]
+        refused = [name for name, opens in on.items() if n in opens and n not in made[opens]]
+        if refused:
+            line(Path(req["home"]), "route refused", event=req["event_id"], card=req["task_id"], provider=route["provider"],
+                 hosts=",".join(refused),
+                 reason=json.dumps("a pool host cannot make its address or headers from what a helper is sent"))
+        if here:
+            routes.append({**route, "hosts": here})
     if not routes:
         raise NoHelper("no pool host can log in to any of the helper's model lanes")
     return routes, [h for h in hosts if h.name in routes[0]["hosts"]]
