@@ -51,8 +51,8 @@ def hook_dir(tmp_path: Path) -> Path:
     return tmp_path
 
 
-def _dispatch(hooks: list, payload: str = PAYLOAD) -> dict:
-    request = json.dumps({"hooks": hooks, "stdin": payload})
+def _dispatch(hooks: list, payload: str = PAYLOAD, env: dict | None = None) -> dict:
+    request = json.dumps({"hooks": hooks, "stdin": payload, "env": env or {}})
     proc = subprocess.run([sys.executable, shell_hooks_batch.DISPATCHER], input=request.encode(),
                           capture_output=True, timeout=60)
     assert proc.returncode == 0, proc.stderr
@@ -132,6 +132,13 @@ def test_dispatcher_reports_an_absent_script_as_missing(hook_dir: Path) -> None:
     assert rows[0] == {"i": 0, "missing": True}
 
 
+def test_a_child_that_fails_before_its_hook_reports_the_exception(hook_dir: Path) -> None:
+    """A fail-closed refusal shows this stderr as its reason."""
+    rows = _dispatch([{"script": str(hook_dir / "allow.py"), "timeout": 30}], env={"BAD": "a\0b"})
+    assert (rows[0]["rc"], rows[0]["out"]) == (1, b"")
+    assert b"ValueError: embedded null byte" in rows[0]["err"]
+
+
 # --- through the real registration + invoke_hook path --------------------------------------------
 
 def _settle() -> None:
@@ -156,9 +163,11 @@ def manager(monkeypatch, tmp_path: Path):
     monkeypatch.setattr(plugins, "_plugin_manager", mgr)
     monkeypatch.setattr(plugins, "get_plugin_manager", lambda: mgr)
     yield mgr
-    _settle()  # a dispatcher pooled after the close below would show up in the next test
-    shell_hooks.reset_for_tests()
-    getattr(shell_hooks_batch, "close_dispatchers", lambda: None)()
+    try:
+        _settle()  # a dispatcher pooled after the close below would show up in the next test
+    finally:
+        shell_hooks.reset_for_tests()
+        getattr(shell_hooks_batch, "close_dispatchers", lambda: None)()
 
 
 def _count_spawns(monkeypatch) -> list:

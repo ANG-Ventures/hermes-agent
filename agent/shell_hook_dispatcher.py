@@ -319,6 +319,7 @@ def _run_child(script, args, in_fd, out_fd, err_fd, code=None, env=None):
     except BaseException:
         try:
             traceback.print_exc()
+            sys.stderr.flush()  # os._exit below skips it, and the row would carry no reason
         except Exception:
             pass
     finally:
