@@ -115,6 +115,8 @@ class RoutingIndexState:
     outage_moves: dict[str, list[str]] = field(default_factory=dict)
     outage_moved_keys: set[str] = field(default_factory=set)  # every key in those lists: each row has one owner
     disputed_file_routes: set[str] = field(default_factory=set)  # the session's own row names another workspace
+    # Sessions given back whose rows still name the claimer, each with its owner's route once that is known.
+    undone_claims: dict[str, Optional[SessionEntry]] = field(default_factory=dict)
     reconcile_in_progress: bool = False
     retired_during_load: set[str] = field(default_factory=set)
     rows_pending: set[str] = field(default_factory=set)  # routed ids whose state.db row is not live yet
@@ -179,7 +181,8 @@ class RoutingIndexState:
     ) -> list[tuple[str, Any, str]]:
         """state.db's rows (*parsed*: key, entry, JSON) with each route that moved since the outage start under the
         key it has in the *current* index, so that it is reconciled with its own row; its loaded row moves too. A row
-        that is another chat's, or whose new key state.db had given away, stays where it is."""
+        that is another chat's, or whose new key state.db had given away, stays where it is. A Slack route whose session
+        any row gives to another workspace has no claim to it, also where that row was never under an old key of it."""
         assert self.routing_fallback_baseline is not None
         rows = {row[0]: row for row in parsed}
         loaded = dict(self.routing_fallback_baseline)  # read here, written there: one route's new key can be another's old
@@ -194,9 +197,12 @@ class RoutingIndexState:
             self.db_retirements |= set(keys) - current.keys() - left
             if left:  # sessions.json has the move that is undone here: the next save rewrites it
                 self.db_retirements.add(key)
-            if not found and live.get("session_id") in {getattr(rows[old][1], "session_id", None) for old in left}:
-                self.drop_routes_locked([key])  # the session itself is the other workspace's
-                continue
+            if self._is_another_workspaces(key, live, parsed):
+                self.undone_claims.setdefault(live["session_id"], None)
+                if not found:
+                    self.db_retirements.add(key)
+                    self.drop_routes_locked([key])
+                    continue
             newest = max(found, key=lambda old: (_updated_at(found[old]), old == key), default=None)
             row = found[newest] if newest is not None else live
             was = loaded.get(keys[0], {})
@@ -213,6 +219,13 @@ class RoutingIndexState:
             followed[old] = stay[old]
             self.routing_fallback_baseline.pop(old, None)  # the route loaded under that name is the one that moved
         return list(followed.values())
+
+    @staticmethod
+    def _is_another_workspaces(key: str, live: dict[str, Any], parsed: list[tuple[str, Any, str]]) -> bool:
+        """Whether state.db's rows (*parsed*) give the session of the *live* Slack route *key* to another workspace."""
+        return key.split(":")[2] == "slack" and any(
+            entry is not None and entry.session_id == live.get("session_id")
+            and _scope(_json_object(raw) or {}) not in (None, _scope(live)) for _, entry, raw in parsed)
 
     @staticmethod
     def _take_rows_left_behind(key: str, live: dict[str, Any], found: dict[str, dict[str, Any]]) -> set[str]:
@@ -287,7 +300,7 @@ class RoutingIndexState:
             logger.warning("gateway.session: recovered state.db routing load failed: %s", exc)
 
     def db_retry_due(self) -> bool:
-        return self.routing_db_sync_pending and time.monotonic() >= self.routing_db_retry_at
+        return bool(self.routing_db_sync_pending or self.undone_claims) and time.monotonic() >= self.routing_db_retry_at
 
     def in_memory(self) -> bool:
         """Whether ``_ensure_loaded`` has nothing to read or write, so the event loop may call it."""
@@ -376,6 +389,9 @@ class SessionStoreHost:
         def _save_entry(self, session_key: str, *, entry_data: Optional[dict[str, Any]] = None, lock_held: bool = False, revision: Optional[int] = None) -> bool: ...
         def _persist_entry_candidate(self, session_key: str, prepare_locked: Any, publish_locked: Any) -> bool: ...
         def _generate_session_key(self, source: SessionSource, key_source: Optional[SessionSource] = None) -> str: ...
+        def _slack_source_of_key(self, source: SessionSource, key: str) -> Optional[SessionSource]: ...
+        def _give_back_claimed_sessions(self) -> None: ...
+        def _parsed_durable_routes(self, durable: dict[str, str]) -> list[tuple[str, Any, str]]: ...
         def _disputed_file_route(self, key: str, entry: SessionEntry) -> bool: ...
         def _poisoned_route_owner(self, session_key: str, session_id: str) -> Optional[str]: ...
         def _recover_session_from_db(self, *, session_key: str, source: SessionSource, now: datetime, raise_on_lookup_error: bool = False) -> Optional[SessionEntry]: ...

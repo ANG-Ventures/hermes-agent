@@ -866,6 +866,7 @@ class SessionPersistenceMixin(SessionStoreHost):
         replace or fence write-back, or a reconciled /stop). Caller holds ``_load_lock``."""
         if self._routing_persistence is None:
             return
+        self._give_back_claimed_sessions()
         try:
             self._save_entries()
         except Exception as exc:
@@ -1002,14 +1003,8 @@ class SessionPersistenceMixin(SessionStoreHost):
         except Exception as exc:  # health: allow BLE001 -- say_unread logs it; the cold load logged the traceback
             self._state.say_unread(exc)
             return
-        parsed: list[tuple[str, Any, str]] = []
-        parsed_entries = []
-        for key, entry_json in durable.items():
-            durable_entry = self._routing_entry_from_json(key, entry_json)
-            parsed.append((key, durable_entry, entry_json))
-            if durable_entry is not None:
-                parsed_entries.append(durable_entry)
-        self._heal_missing_origins(parsed_entries)
+        parsed = self._parsed_durable_routes(durable)
+        self._heal_missing_origins([entry for _, entry, _ in parsed if entry is not None])
         durable_rows = self._parsed_routing_rows(durable)
         finished_file = self._loaded_a_finished_file()
         with self._lock:
@@ -1030,6 +1025,7 @@ class SessionPersistenceMixin(SessionStoreHost):
             self._promote_held_routes_locked()
             if merged and self._owes_save_after_merge_locked(durable_rows):
                 save = self._routing_save_locked()
+        self._give_back_claimed_sessions()
         if save is not None:
             # Local changes kept over the recovered rows (a /stop during the outage) reached only the
             # mirror: write them to state.db, or the next start loads the older rows back. A failed
@@ -1241,6 +1237,7 @@ class SessionPersistenceMixin(SessionStoreHost):
             if owes_save:
                 self._save()
             elif self._state.db_retry_due() and self._routing_persistence is not None:
+                self._give_back_claimed_sessions()
                 try:
                     self._save()
                 except Exception as exc:
@@ -1308,11 +1305,11 @@ class SessionPersistenceMixin(SessionStoreHost):
             if entry.origin is None:
                 entry.origin = self._stored_origin(entry)
 
-    def _stored_origin(self, entry: SessionEntry) -> Optional[SessionSource]:
+    def _stored_origin(self, entry: SessionEntry, *, slack_route: bool = False) -> Optional[SessionSource]:
         """*entry*'s messaging source rebuilt from its conversation row, if it still routes to the
         entry's key. A routing entry persisted without an origin (#146696) otherwise leaves restart
         resume, route recovery and wakes nothing to route by until the chat speaks again. Local and
-        API routes are left alone: their receipts, not the row, name their owner."""
+        API routes are left alone: their receipts, not the row, name their owner. *slack_route*: as ``_slack_source_of_key``."""
         import sqlite3
 
         from gateway.session_route_recovery import _messaging_platform, _row_source
@@ -1322,8 +1319,10 @@ class SessionPersistenceMixin(SessionStoreHost):
             row = store.sessions.get(entry.session_id) if store is not None else None
             platform = row and _messaging_platform(entry.platform.value if entry.platform else row.source)
             source = _row_source(row, platform, self._named_profile_for_key(entry.session_key)) if platform else None
-            same = source is not None and source.platform == platform
-            return source if same and self._generate_session_key(source) == entry.session_key else None
+            if source is None or source.platform != platform:
+                return None
+            same = self._generate_session_key(source) == entry.session_key
+            return source if same else self._slack_source_of_key(source, entry.session_key) if slack_route else None
         except (sqlite3.Error, conversations.ConversationStoreUnavailable, *STORE_FAILURES):
             return None
 
@@ -1557,9 +1556,10 @@ class SessionPersistenceMixin(SessionStoreHost):
         except Exception as exc:  # health: allow BLE001 -- say_unread logs it; the cold load logged the traceback
             self._state.say_unread(exc)
             return False
-        parsed = [(key, self._routing_entry_from_json(key, entry_json), entry_json) for key, entry_json in durable.items()]
+        parsed = self._parsed_durable_routes(durable)
         if not self._merge_recovered_routing_locked(parsed, finished_file=self._loaded_a_finished_file()):
             return False
+        self._give_back_claimed_sessions()
         self._heal_missing_origins(self._entries.values())
         return self._owes_save_after_merge_locked(self._parsed_routing_rows(durable))
 
