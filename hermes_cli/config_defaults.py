@@ -1613,9 +1613,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "gateway_mode": "background",  # gateway: inline (join in the turn) | background | auto = inline where interim msgs are off (fork R6; upstream: auto)
         # Orchestrator role controls. Depth floored at 1, no ceiling; each level multiplies cost.
         "max_spawn_depth": 1,  # 1 = flat, 2 = orchestrator→leaf, 3+ = deeper
-        # Board-wake children. lean: a fresh one gets the verdict rules in its brief, ten tools and a short skills index
-        # instead of this chat's tools and every skill name. Read at each start; a fork is never lean.
-        "boomerang": {"wake_child": {"lean": False}},
         "orchestrator_enabled": True,  # false = every child is a leaf, whatever max_spawn_depth says
         # Total subagents a finite one-shot run (hermes chat -q / --oneshot) may spawn; 0 = unlimited.
         # Each child re-pays a cold system prompt and re-explores the repo, and one-shot spawns are mostly

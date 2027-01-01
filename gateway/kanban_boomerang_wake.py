@@ -3668,16 +3668,20 @@ def _run_child_delegate(parent: Any, goal: str, mode: str) -> tuple:
         mode, name, tried = MODE_FRESH, route_name(step), tried + ", "
 
 
+def _lean_on() -> bool:
+    from gateway.kanban_wake_child_route import wake_child_cfg
+
+    return wake_child_cfg().get("lean") is True
+
+
 def _lean_brief(goal: str, mode: str) -> Optional[str]:
     """The brief of a helper that starts lean, None when it does not: a fork, ``wake_child.lean`` off (read at every
     start), or a goal that is no wake's. What follows the plain brief (the gateway's reads, a retry note) is kept."""
-    from gateway.kanban_wake_child_route import wake_child_cfg
-
     entry = _WAKE_ENTRY.get()
     if mode == "fork" or entry is None:
         return None
     try:
-        if wake_child_cfg().get("lean") is not True:
+        if not _lean_on():
             return None
     except Exception as exc:  # health: allow BLE001 -- an unreadable key is off; the helper starts as it always did
         logger.warning("kanban boomerang-wake: wake_child.lean not read (%s); %s starts as usual", exc, entry.get("task_id"))
