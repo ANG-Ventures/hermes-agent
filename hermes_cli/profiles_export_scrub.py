@@ -67,9 +67,8 @@ def _mask_secret_envelopes(text: str) -> str:
 # One part of a private key: its armor lines and base64 lines, and nothing else. The prose beside a part is not one.
 _KEY_PART_RE = re.compile(
     r"(?:\s*(?:-----(?:BEGIN|END) [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|[A-Za-z0-9+/=]{16,}+))+\s*")
-# One line of such a part where an armor line stands in the same text: a key line beside it can have any length.
-_KEY_TEXT_LINE_RE = re.compile(
-    r"[ \t]*(?:-----(?:BEGIN|END) [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|[A-Za-z0-9+/=]*)[ \t]*")
+# One line on the key's side of an armor line in the same text: a key line there can have any length.
+_KEY_TEXT_LINE_RE = re.compile(r"[ \t]*[A-Za-z0-9+/=]*[ \t]*")
 _KEY_LINE_RE = re.compile(r"[A-Za-z0-9+/=]{16,}")
 _LONG_KEY_LINE_RE = re.compile(r"[A-Za-z0-9+/=]{40,}")  # in a field that holds ids, channels and paths
 _FREE_TEXT = frozenset({"prompt", "manual_run_prompt", "name"})
@@ -136,6 +135,19 @@ def _with_split_key_ends(entries: list[Any]) -> list[int]:
     return list(ends) if len(ends) > 1 and {"BEGIN", "END"} <= set().union(*ends.values()) else []
 
 
+def _only_key_text(text: str) -> bool:
+    """Whether *text*, which has an armor line in it, holds nothing but key lines between a BEGIN (or its start) and an
+    END (or its end): a word after an END or before a BEGIN is no part of the key."""
+    marks = list(_PRIVATE_KEY_ARMOR_RE.finditer(text))
+    inside, pos = marks[0][1] == "END", 0
+    for kind, start, end in (*((mark[1], *mark.span()) for mark in marks), ("", len(text), len(text))):
+        part = text[pos:start]
+        if part.strip() and not (inside and (_KEY_PART_RE.fullmatch(part) or all(map(_KEY_TEXT_LINE_RE.fullmatch, part.splitlines())))):
+            return False
+        inside, pos = kind == "BEGIN", end
+    return True
+
+
 def _without_key_ends(node: Any) -> Any:
     """*node* with each text masked that holds the BEGIN or the END of a split private key and else only lines of it,
     however short. ValueError for a text with more in it: what of it is secret cannot be told."""
@@ -145,7 +157,7 @@ def _without_key_ends(node: Any) -> Any:
         return [_without_key_ends(value) for value in node]
     if not isinstance(node, str) or not _open_ends(node):
         return node
-    if _KEY_PART_RE.fullmatch(node) or all(map(_KEY_TEXT_LINE_RE.fullmatch, node.splitlines())):
+    if _only_key_text(node):
         return "[REDACTED PRIVATE KEY]"
     raise ValueError("text beside a key")
 

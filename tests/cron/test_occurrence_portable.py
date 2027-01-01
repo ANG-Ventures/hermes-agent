@@ -493,6 +493,15 @@ def test_a_short_key_line_in_a_longer_prompt_beside_an_end_refuses_and_names_the
         _scrubbed(tmp_path, ["\n".join(KEY_PARTS[:2]), f"sign with\n{SHORT_KEY_LINE}\n{KEY_PARTS[2]}"][::order])
 
 
+@pytest.mark.parametrize("prompts", [
+    [f"{SHORT_KEY_LINE}\n{KEY_PARTS[2]}\nContinue", "\n".join(KEY_PARTS[:2])],
+    ["Continue\n" + "\n".join(KEY_PARTS[:2]), KEY_PARTS[2]],
+])
+def test_a_word_outside_a_split_key_refuses_and_is_not_lost(tmp_path, prompts):
+    with pytest.raises(ValueError, match=r"losing part of job\(s\) job0;"):
+        _scrubbed(tmp_path, prompts)
+
+
 @pytest.mark.parametrize("last, refused", [(SHORT_KEY_LINE, False), ("and report", True)])
 def test_many_key_lines_before_a_short_line_or_prose_are_read_in_linear_time(tmp_path, last, refused):
     # Each line of 64 characters could be cut in 188 ways: three lines and a word took 6 s, and each more line 188 times as long.
