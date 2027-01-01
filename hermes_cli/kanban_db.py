@@ -9516,7 +9516,7 @@ def _validate_comment_args(
         check_comment_hold(task_id, author, body)
 
 
-def check_comment_hold(task_id: str, author: str, body: str) -> None:
+def check_comment_hold(task_id: str, author: str, body: str, *, unproven: bool = False) -> None:
     """Refuse a ``deadman: hold`` line the deadman would not honour, and an operator's ``merge-hold: release`` line with
     more text on it (:func:`kanban_records_pr_state.check_release`), judged on the author as
     :func:`add_comment` STORES it (subagent marker included). A caller that writes its comment after
@@ -9526,7 +9526,7 @@ def check_comment_hold(task_id: str, author: str, body: str) -> None:
     if _is_delegated_child() and not author.strip().endswith(SUBAGENT_AUTHOR_MARKER.strip()):
         author = author.strip() + SUBAGENT_AUTHOR_MARKER
     check_hold_author(task_id, author, body)
-    _krstate.check_release(author, body)
+    _krstate.check_release(author, body, unproven=unproven)
 
 
 # Bound on an unhonoured ``--author`` label kept for forensics (see add_comment).
@@ -9591,7 +9591,7 @@ def add_comment(
     run_id, session_ref = _validate_comment_provenance(run_id, session_ref)
     # A granted write is judged in _add_comment_txn after the grant validated, so the grant's own refusal wins.
     if grant_id is None:
-        check_comment_hold(task_id, author, body)
+        check_comment_hold(task_id, author, body, unproven=unproven_author)
     now = int(time.time())
     if grant_id is not None:
         return _add_granted_comment(
