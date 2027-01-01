@@ -39,6 +39,7 @@ from gateway import (
     kanban_wake_facts as wake_facts, kanban_wake_pool as wake_pool, kanban_wake_queue as wake_queue,
     kanban_wake_route as wake_route, wake_digest,
 )
+from gateway.kanban_wake_freshness import log_refused
 from gateway.kanban_wake_live_parent import ParentStillBusy, ParentWaitStopped, _live_agent, route_view
 from utils.jsonl import read_keyed_jsonl
 from hermes_cli.sqlite_util import is_busy_error
@@ -2586,6 +2587,11 @@ async def _deliver_one(runner: Any, state: BoomerangWakeState, delegation_id: st
                     except Exception as exc:
                         logger.warning("kanban boomerang-wake: stale-read comment on %s not written: %s",
                                        row.get("task_id"), exc)
+                if PART_TURN in left:   # the reason the report never reached the chat (t_3df05052)
+                    await asyncio.to_thread(log_refused, guard_entry, why)
+                    if row.get("claim_key"):
+                        await asyncio.to_thread(state.update_claim, row["claim_key"], reason=_first_line(
+                            f"not sent, {why}; {claim.get('reason') or claim.get('outcome') or ''}"))
                 await asyncio.to_thread(state.drop_handback, delegation_id)
                 return sent
         fail: dict = {}

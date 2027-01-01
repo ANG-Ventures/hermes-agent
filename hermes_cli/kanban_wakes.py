@@ -287,8 +287,10 @@ def _take(conn, action, *, task_id, boot_id, recipient=None, events=(), refs=(),
 
 def _save_pending(conn, *, row, profile, refs):
     # first_seen is the first eligible gate check, not the ceiling: a clear gate fires immediately.
+    # "owner-only": the owner side may claim it meanwhile (:func:`_take`), and then it is not this payload's any more.
+    reason = "owner-only" if row.get("owner_may_claim") else row["reason"]
     for wid, gen, _ in refs:
-        if not defer(conn, wid, expected_gen=gen, not_before=int(row["first_seen"]), reason=row["reason"]):
+        if not defer(conn, wid, expected_gen=gen, not_before=int(row["first_seen"]), reason=reason):
             raise RuntimeError("wake generation changed before defer")
     for wid, gen, _ in row["wake_refs"]:    # beside the claim of a helper that never started: no second one starts
         conn.execute("UPDATE owed_wakes SET detail=json_set(COALESCE(detail, '{}'), '$.gateway_profile', ?, '$.pending', "
