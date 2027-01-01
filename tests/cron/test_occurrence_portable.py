@@ -424,8 +424,8 @@ def _scrubbed(tmp_path, prompts):
 
     path = tmp_path / "cron" / "jobs.json"
     path.parent.mkdir()
-    made = [{"id": f"job{n}", "name": f"n{n}", "prompt": prompt, "schedule": {"kind": "cron", "expr": "0 8 * * *"}}
-            for n, prompt in enumerate(prompts)]
+    made = [{"id": f"job{n}", "name": f"n{n}", "schedule": {"kind": "cron", "expr": "0 8 * * *"},
+             **(prompt if isinstance(prompt, dict) else {"prompt": prompt})} for n, prompt in enumerate(prompts)]
     path.write_text(json.dumps({"jobs": made}, indent=2))
     scrub_export_secrets(tmp_path, tmp_path)
     return made, json.loads(path.read_text())["jobs"]
@@ -459,6 +459,32 @@ def test_a_key_part_in_a_longer_prompt_refuses_and_names_the_job(tmp_path, monke
     _limit(monkeypatch, limit)
     with pytest.raises(ValueError, match=r"losing part of job\(s\) job1;"):
         _scrubbed(tmp_path, [KEY_PARTS[0], f"sign with {KEY_PARTS[1]} and report", KEY_PARTS[2]])
+
+
+@pytest.mark.parametrize("limit", [None, 300])
+@pytest.mark.parametrize("split", [
+    {"name": KEY_PARTS[0], "prompt": KEY_PARTS[2]},
+    {"name": "\n".join(KEY_PARTS[:2]), "prompt": KEY_PARTS[2]},
+    {"name": KEY_PARTS[0], "prompt": "\n".join(KEY_PARTS[1:])},
+])
+def test_a_key_split_over_two_fields_of_one_job_is_masked_and_every_field_stays(tmp_path, monkeypatch, limit, split):
+    _limit(monkeypatch, limit)
+    made, kept = _scrubbed(tmp_path, [{**split, "deliver": "local"}, "say hello"])
+    assert kept == [{**made[0], **dict.fromkeys(split, "[REDACTED PRIVATE KEY]")}, made[1]]
+
+
+@pytest.mark.parametrize("limit", [None, 300])
+@pytest.mark.parametrize("split, named", [
+    ({"name": f"starts with {KEY_PARTS[0]}", "prompt": f"ends with {KEY_PARTS[2]}"}, "name, prompt"),
+    ({"name": KEY_PARTS[0], "prompt": f"{KEY_PARTS[1]} and report", "script": KEY_PARTS[2]}, "name, prompt, script"),
+    ({"skills": [KEY_PARTS[0], "other", KEY_PARTS[2]], "prompt": "say hello"}, "skills"),
+    ({"script": "\n".join(KEY_PARTS[:2]), "prompt": f"ends with {KEY_PARTS[2]}"}, "script, prompt"),
+])
+def test_a_split_key_that_would_take_a_field_along_refuses_and_names_job_and_fields(
+        tmp_path, monkeypatch, limit, split, named):
+    _limit(monkeypatch, limit)
+    with pytest.raises(ValueError, match=rf"job job1 in cron/jobs\.json .* field\(s\) {named};"):
+        _scrubbed(tmp_path, ["say hello", split])
 
 
 @pytest.mark.parametrize("limit", [None, 1500])

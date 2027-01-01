@@ -80,9 +80,10 @@ def _in_split_secret(parts: list[Any], redact: Callable[[str], str]) -> list[int
     def plain(text: str) -> str:
         return redact(f"#\n{text}").removeprefix("#\n")  # not a JSON document, so no syntax is kept: plain matches
 
-    alone = [plain(_dumped(part)) for part in parts]
-    together = plain("\n".join(map(_dumped, parts)))
-    if together == "\n".join(alone):
+    ends = [f"\n#{n}\n" for n in range(len(parts))]  # own to each part, so a match that runs on takes it along
+    alone = [plain(_dumped(part)) + end for part, end in zip(parts, ends)]
+    together = plain("".join(_dumped(part) + end for part, end in zip(parts, ends)))
+    if together == "".join(alone):
         return None
     touched, pos = [], 0
     for n, text in enumerate(alone):
@@ -145,6 +146,48 @@ def _mask_split_secret(jobs: list[Any], rows: list[Any], columns: list[str], hea
     return entries[:len(jobs)], entries[len(jobs):]
 
 
+def _kept_whole(node: Any, left: Any) -> bool:
+    """Whether *left*, *node* with its secrets masked, still has every field and every list item of it."""
+    if isinstance(node, dict):
+        return isinstance(left, dict) and len(left) == len(node) and all(map(_kept_whole, node.values(), left.values()))
+    if isinstance(node, list):
+        return isinstance(left, list) and len(left) == len(node) and all(map(_kept_whole, node, left))
+    return not isinstance(left, (dict, list))
+
+
+def _masked_entry(node: Any, what: str, redact: Callable[[str], str], columns: list[str] | None = None) -> Any:
+    """*node*, one entry of the cron ``jobs.json`` (an occurrence: its values under *columns*), with its secrets masked
+    and every field still there: the mask of a private key that is split over several fields takes those between its
+    ends out, so each part is masked in its own field. ValueError that names *what* and the fields when that fails."""
+    def masked(entry: Any) -> Any:
+        try:
+            left = json.loads(redact(_dumped(entry)))
+        except ValueError:
+            return None
+        return left if _kept_whole(entry, left) else None
+
+    if (left := masked(node)) is not None:
+        return left
+    fields = dict(zip(columns, node)) if columns and isinstance(node, list) and len(columns) == len(node) else node
+    if not isinstance(fields, dict):
+        raise ValueError(f"refusing export: {what} in cron/jobs.json cannot be masked without losing part of it")
+    names = list(fields)
+    touched = _in_split_secret([{name: fields[name]} for name in names], redact) or []
+    parts, lost = dict(fields), {names[n] for n in (*touched[:1], *touched[-1:])}  # where the secret starts and ends
+    for name in (names[n] for n in touched):
+        try:
+            parts[name] = _without_key_parts(fields[name], name)
+        except ValueError:
+            lost.add(name)
+            touched = []
+    if touched and (left := masked(parts if fields is node else list(parts.values()))) is not None:
+        return left
+    lost = lost or {name for name in names if masked({name: fields[name]}) is None}
+    raise ValueError(f"refusing export: a secret in {what} in cron/jobs.json cannot be masked without losing part of "
+                     f"its field(s) {', '.join(name for name in names if name in lost) or 'unknown'}; take it out of "
+                     "them and export again")
+
+
 def _cron_entries(doc: Any) -> tuple[list[Any], list[Any]] | None:
     """The jobs and the occurrence rows of a cron ``jobs.json``; None when *doc* is not one."""
     from cron.occurrence_store import SNAPSHOT_KEY
@@ -157,18 +200,12 @@ def _cron_entries(doc: Any) -> tuple[list[Any], list[Any]] | None:
 
 
 def _redacted_cron_jobs(text: str, whole: str, redact: Callable[[str], str]) -> str:
-    """*whole*, the cron ``jobs.json`` *text* redacted in one pass, when it is still JSON with every job and every
-    occurrence in it. Else *text* with each of them redacted by itself: the redactor keeps the syntax of a document
-    only up to a size, which a store with its occurrences can pass, and the mask of a secret that is split over
-    several jobs takes the jobs between its ends out of the file. Raises ValueError when that cannot be done."""
+    """*whole*, the cron ``jobs.json`` *text* redacted in one pass, when it is still JSON with every job, every
+    occurrence and every field of them in it. Else *text* with each of them redacted by itself: the redactor keeps the
+    syntax of a document only up to a size, which a store with its occurrences can pass, and the mask of a secret that
+    is split over several jobs or fields takes those between its ends out of the file. Raises ValueError when that
+    cannot be done."""
     from cron.occurrence_store import SNAPSHOT_KEY
-
-    def masked(node: Any, what: str) -> Any:
-        try:
-            return json.loads(redact(_dumped(node)))
-        except ValueError as exc:
-            raise ValueError(f"refusing export: {what} of cron/jobs.json is no longer valid JSON with its "
-                             "secrets masked") from exc
 
     try:
         doc = json.loads(text)
@@ -178,19 +215,22 @@ def _redacted_cron_jobs(text: str, whole: str, redact: Callable[[str], str]) -> 
         return whole
     jobs, rows = entries
     try:
-        left = _cron_entries(json.loads(whole))
+        if _kept_whole(doc, json.loads(whole)):
+            return whole
     except ValueError:
-        left = None
-    if left is not None and [*map(len, left)] == [*map(len, entries)]:
-        return whole
+        pass
     doc["jobs"] = []
     if rows:
         doc[SNAPSHOT_KEY]["rows"] = []
-    jobs, rows = _mask_split_secret(jobs, rows, doc[SNAPSHOT_KEY].get("columns") or [] if rows else [], doc, redact)
-    doc = masked(doc, "the header")
-    doc["jobs"] = [masked(job, f"job {n}") for n, job in enumerate(jobs, 1)]
+    columns = doc[SNAPSHOT_KEY].get("columns") or [] if rows else []
+    jobs, rows = _mask_split_secret(jobs, rows, columns, doc, redact)
+    doc = _masked_entry(doc, "the header", redact)
+    doc["jobs"] = [_masked_entry(job, f"job {job.get('id', n) if isinstance(job, dict) else n}", redact)
+                   for n, job in enumerate(jobs, 1)]
     if rows:
-        doc[SNAPSHOT_KEY]["rows"] = [masked(row, f"occurrence {n}") for n, row in enumerate(rows, 1)]
+        doc[SNAPSHOT_KEY]["rows"] = [_masked_entry(
+            row, f"a queued run of job {row[1]}" if isinstance(row, list) and len(row) > 1 else f"queued run {n}",
+            redact, columns) for n, row in enumerate(rows, 1)]
     return json.dumps(doc, indent=2)
 
 
