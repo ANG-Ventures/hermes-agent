@@ -50,7 +50,9 @@ def pop_plugin_notices(agent: Any) -> str:
 class TurnNotes:
     """One turn's late notes. What ``put`` is given, from any thread, rides the turn's next tool result. Unlike a
     plugin notice such a note never rides a later user message: memory recalled for one message does not answer
-    another. ``ended`` is set when the turn is over; from then on ``put`` takes nothing."""
+    another. A row that carried one keeps it and is replayed as sent, like the user row with the memory its turn began
+    with: taking it out would break the cached prefix. ``ended`` is set when the turn is over; from then on ``put``
+    takes nothing."""
 
     def __init__(self) -> None:
         self.ended = threading.Event()

@@ -668,7 +668,7 @@ is dropped. `prefetch_grace_ms` (default 0 = off, at most 1000) lets such a turn
 stops waiting; an answer that comes in that time is used and its line says `outcome=ok ... grace=1`. The store is still told
 `prefetch_wait_s`. `prefetch_late_join` (default false) looks for the full answer beside a turn that went on without it, after a
 timeout, an error or an answer from keywords (`late=keywords`): the turn's next tool result carries it, without the memories the turn
-already has; when the turn ends, the search for it stops. It costs no wait and at most four more searches per such turn, and writes
+already has; an answer from keywords is handed over too, and the search goes on; when the turn ends, the search for it stops. It costs no wait and at most four more searches per such turn, and writes
 one `mem0.prefetch_late outcome=handed_over|none|busy` line (handed over = given to the turn, not read by the model; busy = four
 others were already looking). `on_turn_start` returns a handle and the turn passes that same object to `prefetch`:
 the provider keeps no table of searches, so no other turn, session or caller can reach one, and a

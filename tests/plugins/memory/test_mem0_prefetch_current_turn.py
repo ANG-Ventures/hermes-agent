@@ -1077,6 +1077,24 @@ def test_a_keyword_answer_is_completed_by_the_full_one_without_repeating_a_line(
     assert late == build_memory_context_block(f"## Fleet Memory\n{turn_search.LATE_JOIN_LABEL}\n- by meaning")
 
 
+def test_an_answer_from_keywords_does_not_end_the_search_for_the_full_one(monkeypatch, tmp_path):
+    c = _LateStore((["by words"], "keywords"), (["by words"], "keywords"), ["by words", "by meaning"])
+    _, _, finish = _late_turn(monkeypatch, tmp_path, c, prefetch_late_join=True)
+    (late,) = finish()
+    assert late == build_memory_context_block(f"## Fleet Memory\n{turn_search.LATE_JOIN_LABEL}\n- by meaning")
+
+
+def test_a_turn_without_memory_gets_the_keyword_answer_at_once_and_the_rest_later(monkeypatch, tmp_path, caplog):
+    down = urllib.error.HTTPError("http://mem0.test", 502, "Bad Gateway", {}, None)
+    c = _LateStore(down, (["by words"], "keywords"), ["by words", "by meaning"])
+    with caplog.at_level(logging.INFO, logger="plugins.memory.mem0"):
+        _, block, finish = _late_turn(monkeypatch, tmp_path, c, prefetch_late_join=True)
+        got = finish()
+    assert block == "" and len(got) == 2
+    assert "- by words\n" in got[0] and "- by meaning\n" in got[1] and "- by words" not in got[1]
+    assert [r.getMessage().split()[1] for r in caplog.records if "prefetch_late " in r.getMessage()] == ["outcome=handed_over"]
+
+
 def test_a_search_that_outlasts_the_wait_is_handed_over_and_not_asked_again(monkeypatch, tmp_path):
     q, release = "where is the backup schedule for the nas", threading.Event()
     c = _Client(hold={q: release})

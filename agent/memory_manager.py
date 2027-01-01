@@ -30,8 +30,9 @@ from agent.memory_manager_tools import (inject_memory_provider_tools, memory_pro
 from agent.memory_provider import MemoryProvider, PRE_COMPRESS_CHECKPOINT_API_VERSION, SessionMemory, ctx_bound, spawn_context_thread
 from agent.plugin_live_notes import TurnNotes
 from agent.redact import redact_for_egress
-from agent.redaction.exact_stream import redact_exact_values
+from agent.route_note_ingest import relabel_route_note_text
 from agent.secret_served import on_one_reading
+from agent.tool_dispatch_helpers import mask_tool_row_content
 from session_rules.shared_turns import without_shared_turns
 from session_rules.turns import extract_user_instruction_from_skill_message
 from hermes_constants import hermes_home_key
@@ -548,7 +549,7 @@ class MemoryManager:
 
     def follow_late_recall(self, turn_handles: dict[Any, Any], notes: TurnNotes, *,
                            session_id: str = "") -> None:
-        """After prefetch_all(): a handle with ``on_late(deliver, ended)`` may still hand over, once and from its own
+        """After prefetch_all(): a handle with ``on_late(deliver, ended)`` may still hand over, from its own
         thread, what its search found after the turn had stopped waiting."""
         if self._fork_turn_hooks_suppressed() or not turn_handles or not self._owner_allows("prefetch"):
             return
@@ -559,8 +560,8 @@ class MemoryManager:
             def _deliver(text: str) -> bool:
                 if notes.ended.is_set():
                     return False
-                # The tool row was scrubbed before this joins it, and the spill file is never scrubbed.
-                text = redact_exact_values(text)
+                # The tool row was masked before this joins it, and the spill file never is: the row's masks, here.
+                text = relabel_route_note_text(mask_tool_row_content("memory", text))
                 return notes.put(build_memory_context_block(self._spill_prefetch(p, text, session_id)))
 
             if callable(on_late):

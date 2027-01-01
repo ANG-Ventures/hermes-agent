@@ -6,7 +6,7 @@ import logging
 import math
 import threading
 import time
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterator, Optional
 
 from agent.memory_provider import spawn_context_thread
 
@@ -23,7 +23,7 @@ _LATE_JOIN_WAITS_S = (0.0, 5.0, 15.0, 30.0)
 _LATE_SEARCH_S = 30.0
 _LATE_POLL_S = 0.25   # how soon a join that waits for its own search sees that the turn has ended
 _LATE_JOINS = threading.BoundedSemaphore(4)   # at once in this process, so a hung store holds no more threads than that
-LATE_JOIN_LABEL = "(Recalled for the user's current message; it arrived after this turn had begun.)"
+LATE_JOIN_LABEL = "(Recalled for the user's last message above; it arrived after that turn had begun.)"
 
 
 class _TurnSearch:
@@ -94,35 +94,44 @@ class _TurnSearch:
             _LATE_JOINS.release()
             logger.debug("mem0 late join not started: %s", e)
 
-    def _full_answer(self, ended: threading.Event) -> list[str]:
-        """This search's own answer when only the wait was too short; else a new search, until one is answered or
-        the turn has ended."""
+    def _late_answers(self, ended: threading.Event) -> Iterator[list[str]]:
+        """This search's own answer when only the wait was too short, then a new search, until the full answer is in or
+        the turn has ended. An answer from keywords is given on the way and does not end the search."""
         give_up = time.monotonic() + _LATE_SEARCH_S
         while self.missed and not ended.is_set() and time.monotonic() < give_up:
             if self.done.wait(_LATE_POLL_S):
-                if self.error is None and not self.late:
-                    return self.rows
+                if self.error is None:
+                    yield self.rows
+                    if not self.late:
+                        return
                 break
         p = self.provider
         for wait_s in _LATE_JOIN_WAITS_S:
             if ended.wait(wait_s):
-                break
+                return
             if p._recall_side()._is_breaker_open():
                 continue
+            marks: list[str] = []
             try:
-                return p._mem0_prefetch_leg(self.query, on_answer=lambda late: None, log_qtext=False,
+                rows = p._mem0_prefetch_leg(self.query, on_answer=marks.append, log_qtext=False,
                                             deadline=time.monotonic() + _LATE_SEARCH_S)
             except Exception as e:  # health: allow BLE001 -- any store fault means "ask again"; the turn has gone on
                 logger.debug("mem0 late search failed: %s", type(e).__name__)
-        return []
+                continue
+            yield rows
+            if not any(marks):
+                return
 
     def _join_late(self, deliver: Callable[[str], bool], ended: threading.Event) -> None:
         handed = False
         try:
             # Whole entries, never lines: an entry's later lines say nothing without its first.
             had = set() if self.missed else set(self.rows)
-            new = "\n".join(row for row in self._full_answer(ended) if row not in had)
-            handed = bool(new) and deliver(f"## Fleet Memory\n{LATE_JOIN_LABEL}\n{new}")
+            for rows in self._late_answers(ended):
+                new = [row for row in rows if row not in had]
+                had.update(new)
+                if new and deliver(f"## Fleet Memory\n{LATE_JOIN_LABEL}\n" + "\n".join(new)):
+                    handed = True
         finally:
             _LATE_JOINS.release()
             self._log_late("handed_over" if handed else "none")

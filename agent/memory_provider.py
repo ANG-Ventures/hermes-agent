@@ -252,9 +252,8 @@ class MemoryProvider(ABC):
 
         A provider whose prefetch() declares ``turn_handle`` may return a non-None handle here; the turn hands
         that same object back to its prefetch() as ``turn_handle`` (MemoryManager.prefetch_all(turn_handles=)).
-        A handle with ``on_late(deliver, ended)`` is given, after that prefetch(), a callable it may call once from
-        any thread with memory text that came too late for it: the turn's next tool result carries the text to the
-        model. ``ended`` (a threading.Event) is set when the turn is over: stop looking then. ``deliver`` returns
+        A handle with ``on_late(deliver, ended)`` is given, after that prefetch(), a callable it may call from any
+        thread with memory text that came too late for it: the turn's next tool result carries the text to the model. ``ended`` (a threading.Event) is set when the turn is over: stop looking then. ``deliver`` returns
         whether the turn took the text."""
 
     def identity_signature(self) -> dict[str, Any]:
