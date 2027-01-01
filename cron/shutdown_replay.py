@@ -421,7 +421,7 @@ def consume_replay_markers() -> Dict[str, List[str]]:
                     f"but it was not re-run: {why}. Re-run it by hand: {_rerun_command(job, keep_slot=bool(slot))}")))
                 continue
             if slot:
-                if _parse(slot) <= now:
+                if (due := _parse(slot)) is None or due <= now:
                     extra_fire.keep_slot(job, attempt)
                     continue  # the slot came during the stop, or a newer run-now waits: that runs, not a replay over it
                 job[extra_fire.RESTORE_KEY] = slot
