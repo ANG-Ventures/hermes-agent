@@ -493,18 +493,21 @@ def test_a_short_key_line_in_a_longer_prompt_beside_an_end_refuses_and_names_the
         _scrubbed(tmp_path, ["\n".join(KEY_PARTS[:2]), f"sign with\n{SHORT_KEY_LINE}\n{KEY_PARTS[2]}"][::order])
 
 
-def test_many_key_lines_beside_other_text_refuse_in_linear_time(tmp_path):
+@pytest.mark.parametrize("last, refused", [(SHORT_KEY_LINE, False), ("and report", True)])
+def test_many_key_lines_before_a_short_line_or_prose_are_read_in_linear_time(tmp_path, last, refused):
     # Each line of 64 characters could be cut in 188 ways: three lines and a word took 6 s, and each more line 188 times as long.
     # A subprocess with a hard timeout, because an in-process regex cannot be interrupted.
-    prompts = ["\n".join([KEY_PARTS[0], *[KEY_PARTS[1]] * 50, "and report"]), KEY_PARTS[2]]
+    prompts = ["\n".join([KEY_PARTS[0], *[KEY_PARTS[1]] * 50, last]), KEY_PARTS[2]]
     (tmp_path / "cron").mkdir()
-    (tmp_path / "cron" / "jobs.json").write_text(
-        json.dumps({"jobs": [{"id": f"job{n}", "prompt": prompt} for n, prompt in enumerate(prompts)]}))
+    store = tmp_path / "cron" / "jobs.json"
+    store.write_text(json.dumps({"jobs": [{"id": f"job{n}", "prompt": prompt} for n, prompt in enumerate(prompts)]}))
     code = ("import sys; from pathlib import Path; from hermes_cli.profiles_export_scrub import scrub_export_secrets; "
             "scrub_export_secrets(Path(sys.argv[1]), Path(sys.argv[1]))")
     ran = subprocess.run([sys.executable, "-c", code, str(tmp_path)], capture_output=True, text=True, timeout=30,
                          cwd=Path(__file__).resolve().parents[2])
-    assert "losing part of job(s) job0;" in ran.stderr
+    assert ("losing part of job(s) job0;" in ran.stderr) == refused == (ran.returncode != 0), ran.stderr
+    if not refused:
+        assert [job["prompt"] for job in json.loads(store.read_text())["jobs"]] == ["[REDACTED PRIVATE KEY]"] * 2
 
 
 @pytest.mark.parametrize("name", ["AWS_SECRET_ACCESS_KEY", "API_TOKEN"])
