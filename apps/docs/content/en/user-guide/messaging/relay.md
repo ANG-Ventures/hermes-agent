@@ -175,7 +175,7 @@ whether Discord and the gateway are connected and how many messages wait.
 
 On each connection the gateway and the holder prove to each other that they have `GATEWAY_RELAY_SECRET`, and every line
 after that carries a seal made with it. A program that takes the gateway's port has no secret: over the link it cannot
-post text, type a message, or confirm one. Attachments are not covered, see below. Both set their `.env` to mode 0600
+post text, type a message, or confirm one. Both set their `.env` to mode 0600
 at start. `forwarded` must be the same on both sides:
 
 - `false` (default): gateway and holder on one computer, with nothing between them. The proof names the two ends of the
@@ -185,13 +185,15 @@ at start. `forwarded` must be the same on both sides:
   on, and the link is not encrypted for it: such a program can read every message and can drop some, though it can
   change or add none.
 
-**Attachments have no such protection yet.** Files travel beside the link, as plain HTTP requests to the same address,
-with no seal. A program in the way can take a file that is sent, make the bot post a file of its own in its place, and
-give the gateway a file nobody sent. This is so with `forwarded: true`, and with `false` while a program holds the
-gateway's port. Do not run the gateway and the holder on two computers until attachments are sealed too. On one
-computer, write `127.0.0.1` in `url`, not `localhost`: a program that listens on `[::1]` could answer for the latter.
+Attachments travel beside the link, as plain HTTP requests to the same address. The sealed line that names a file has the
+file's SHA-256, and each side refuses a file with other bytes and logs an error. So a program in the way cannot make the
+bot post a file of its own, or give the gateway a file nobody sent. It can keep a file from arriving. With
+`forwarded: true` it can also read each file, as it can read each message. The gateway gives a file only while the link
+is up, and waits for the link up to 4 minutes, so a program that takes the port after the holder went is given none.
+`localhost` in `url` is dialled as `127.0.0.1`, where the holder listens.
 
-Update the gateway and the holder together: an older version on one side gets no link.
+Update the gateway and the holder together. An older version on one side gets no link, or a link on which no attachment
+is taken; the gateway's log says which side is older.
 
 To switch over, start the holder, wait for `"discord_ready": true`, set `connection` and restart the gateway at once.
 No message is lost; one sent while both are connected is answered twice. To go back, first see
@@ -199,8 +201,9 @@ that `/fabric/holder` says `"held": 0`, then set `local`, restart the gateway an
 `connector/holder-<bot_id>.db` away, or what it holds is answered at the next switch-over. Delete the file only if
 `held` was still 0 just before the stop: otherwise it has messages the gateway never got.
 
-A `connection` that cannot work (a missing value, no secret, a relay URL already in use) is logged as an error and
-the gateway connects to Discord itself. Voice channels, new slash commands and reading a channel's history need
+`connection: holder` that cannot work (a missing or bad value, no secret, a relay already in use, `platforms.relay`
+switched off) is logged as an error, and the gateway then opens no Discord connection at all: the holder may have it,
+and with two connections a message is answered twice. Mend the setting or write `connection: local`. Voice channels, new slash commands and reading a channel's history need
 `local`. A message over 1 MiB with its context is not handed on, and its sender is told.
 
 A `config.yaml` that cannot be read for a moment does not switch the connection. The gateway keeps the holder its
