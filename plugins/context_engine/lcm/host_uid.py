@@ -24,7 +24,13 @@ from dataclasses import dataclass, field, replace
 from itertools import accumulate, islice, pairwise
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, TypeGuard, Unpack, cast
 
+from agent.context_compressor import _is_demotable_text
+from agent.replay_cleanup import _INTERRUPTED_NOTICES
+from session_rules.recovery import DANGLING_NOTICES
+
 from .config import REPLAY_IDENTITY_MODES as MODES
+from .ingest_protection import _is_hermes_persisted_output_marker, protect_message_for_ingest
+from .message_content import normalize_content_value
 from .sqlite_util import GuardedConnection, StoreClosed, _temporary_sqlite_busy_timeout
 from .store import MessageStore
 
@@ -46,6 +52,10 @@ _BIND_ROWS = 20_000  # a session with more rows no summary has replaced is not b
 #                      to be read and compared (about 40 us), or a second copy of a text would go unseen
 _BIND_BUSY_MS = 250  # how long the binding of a resume waits for another process's write. The first message waits with it,
 #                      and a binding that gave up costs nothing: the next resume tries again
+
+# The host's resume shows one of these under the id of a tool result whose call was interrupted. Compared whole: a tool
+# can print text that begins the same way.
+_NOTES = frozenset((*_INTERRUPTED_NOTICES, *DANGLING_NOTICES))
 
 _reported: set[tuple[str, ...]] = set()
 _reported_lock = threading.Lock()
@@ -521,7 +531,7 @@ class HostUidMixin:
     ) -> int:
         """The ingest cursor of a resume the ids decide: the first row to store."""
         cursor = min(self._rows_missed_by_text(messages, range(len(messages)), known), default=len(messages))
-        self._count_changed_texts(replay_messages, list(range(cursor)), known)
+        self._count_changed_texts(messages, replay_messages, list(range(cursor)), known)
         self._record_ingest_reconciliation(
             action="advanced cursor", reason="matched by host id", cursor=cursor, incoming=len(messages),
             session_count=self._store.get_session_count(self._session_id), stored_tail_count=0,
@@ -630,6 +640,36 @@ class HostUidMixin:
         logger.info("LCM bound stored rows to host ids: session=%s bound=%d unproven=%d",
                     self._session_id, bound, len(wanted) - bound)
         return bound
+
+    def _put_results_over_notes(
+        self: LCMEngine, messages: List[Dict[str, Any]], replay_messages: List[Dict[str, Any]],
+        hits: Mapping[int, Optional[Known]], stored: dict[int, Dict[str, Any]],
+    ) -> None:
+        """``uid``: the first text of an id stays, unless it is the host's note that a result is missing and the host
+        has the result now. By id the message is stored, so nothing else would ever save the result. What the host
+        leaves in place of a result it cleared is not one. ``stored`` gets the new text, so a second row with the id
+        finds no note."""
+        if self._config.replay_identity != "uid":
+            return
+        for idx, hit in hits.items():
+            old, new = stored.get(hit.store_id) if hit else None, replay_messages[idx]
+            if (not hit or not old or not old["role"] == new.get("role") == "tool"
+                    or old["content"] not in _NOTES
+                    or (text := normalize_content_value(new.get("content")) or "") in _NOTES
+                    or not _is_demotable_text(text, 0) or self._is_ignored_row(messages[idx])):
+                continue
+            # The file behind a marker is found by the marker as the host wrote it, before redaction; an insert does
+            # the same.
+            if _is_hermes_persisted_output_marker(sent := normalize_content_value(messages[idx].get("content"))):
+                new = {**new, "content": sent}
+            kept = protect_message_for_ingest(new, config=self._config, hermes_home=self._hermes_home,
+                                              session_id=str(old["session_id"]))
+            result = normalize_content_value(kept.get("content")) or ""
+            if self._store.gc_externalized_tool_result(
+                hit.store_id, result,
+                before_commit=lambda conn, store_id: self._archive_chunks_for_messages([store_id], connection=conn),
+            ):
+                stored[hit.store_id] = {**old, "content": result}
 
     def _payloads_from(self: LCMEngine, scan_start: int, count: int) -> int:
         """The first of ``count`` rows whose broken output an ingest saves to a file of its own."""
