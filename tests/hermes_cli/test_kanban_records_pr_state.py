@@ -985,6 +985,26 @@ def test_a_restored_machine_send_back_has_the_proof_machine_only_where_the_live_
     assert restore(proofs) == [(kept,)]
 
 
+def test_a_restored_machine_send_back_gives_its_proof_to_no_other_row(journaled, monkeypatch):
+    """41168923832b: the restore also ends the review there, and nothing in the comment proves who ended it."""
+    from tests.hermes_cli.test_kanban_request_changes_coverage_journal import _coverage
+    take, restore = journaled
+    monkeypatch.setattr(kb, '_operator_caller_profiles', lambda: {'apollo'})
+    monkeypatch.setattr(kb, '_operator_token_state', lambda: 'absent')
+    monkeypatch.setattr(rec, 'caller_proof', lambda: ('apollo', 'unverified'))   # as it reads a caller with no token
+    proofs = 'SELECT event_id IS NOT NULL, proof FROM pr_verdicts ORDER BY 1'
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='review', assignee='builder')
+        run = kb.claim_task(c, tid).current_run_id
+        assert kb.request_review(c, tid, summary='ready', reviewer='human', expected_run_id=run)
+        take(c)
+        ok, why = kb.request_changes(c, tid, reason='CI red', claimer='ci-watch', operator='Apollo: CI red',
+                                     operator_kind='machine', session_ref='0123456789ab', coverage=_coverage())
+        assert ok, why
+        assert [tuple(r) for r in c.execute(proofs)] == [(0, 'machine'), (1, 'unverified')]
+    assert restore(proofs) == [(0, 'machine'), (1, 'rebuilt')]
+
+
 @pytest.mark.parametrize('author', ['apollo', 'default', 'apollo/operator'])
 @pytest.mark.parametrize('line', [
     'merge-hold: release -- read by the operator at c69e5cdc',

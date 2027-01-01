@@ -710,8 +710,9 @@ def _verdicts(c, row, said, copy, opened, proof='rebuilt'):
     c.execute('UPDATE pr_verdicts SET created_at=?,cycle_id=? WHERE id>?',
               (row['created_at'], _cycle_at(c, tid, cid, row['created_at']), last))
     if not copy:
-        c.execute("UPDATE pr_verdicts SET proof=?,head_sha=CASE WHEN verdict!='approve' THEN head_sha END "
-                  'WHERE id>?', (proof, last))
+        # Storing the comment can also end the review: that row has an event, and ``proof`` is not about it.
+        c.execute("UPDATE pr_verdicts SET proof=CASE WHEN event_id IS NULL THEN ? ELSE 'rebuilt' END,"
+                  "head_sha=CASE WHEN verdict!='approve' THEN head_sha END WHERE id>?", (proof, last))
 
 
 def _comment(c, row, *, copy, opened, local, journal=False, tables=_TABLES, merged=None, machine=False,
