@@ -7,6 +7,7 @@ import json
 import logging
 import sqlite3
 import sys
+import tempfile
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -467,6 +468,51 @@ def test_a_result_that_only_begins_like_a_note_is_kept(rig, before):
     for text in (*before, printed, short):
         r.send([row("u1", "go"), call, row("t1", text, "tool", tool_call_id="c1"), row("u2", "and now?")]).start()
     assert r.rows()[2] == ("t1", printed) and len(r.rows()) == 4
+
+
+def noted_call(*results):
+    """One tool call and the rows the host shows for its result, all under the id ``t1``."""
+    call = row("a1", "", "assistant", tool_calls=[{"id": "c1", "function": {"name": "terminal"}}])
+    return [row("u1", "go"), call, *(row("t1", text, "tool", tool_call_id="c1") for text in results), row("u2", "next")]
+
+
+def test_of_two_rows_with_the_id_of_a_note_the_first_is_kept(rig):
+    r = rig().start().send(noted_call(DANGLING_NOTICES[0])).start().send(noted_call("42 files copied", "other text"))
+    assert r.rows()[2] == ("t1", "42 files copied") and len(r.rows()) == 4
+
+
+@pytest.mark.parametrize("stub", [
+    "[Old tool output cleared to save context space]", "[terminal] ran `cp` -> exit 0 (9,000 chars)",
+    "[Duplicate tool output — same content as a more recent call]"])
+def test_what_the_host_leaves_for_a_cleared_result_does_not_replace_a_note(rig, stub):
+    r = rig().start().send(noted_call(DANGLING_NOTICES[0])).start().send(noted_call(stub))
+    assert r.rows()[2] == ("t1", DANGLING_NOTICES[0])
+    r.start().send(noted_call("42 files copied"))
+    assert r.rows()[2] == ("t1", "42 files copied") and len(r.rows()) == 4
+
+
+@pytest.mark.parametrize("ignored", [False, True])
+def test_a_spilled_result_with_a_secret_replaces_a_note_whole(rig, tmp_path, monkeypatch, ignored):
+    """The host's marker shows the start of a file; the secret in it is redacted only after the file is found."""
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    secret, spill = "sk-" + "a1B2" * 10, tmp_path / "hermes-results" / "c1.txt"
+    spill.parent.mkdir()
+    start = f"api_key={secret}\n" + "line\n" * 20
+    full = start + "only in the file\n" * 200
+    spill.write_text(full)
+    marker = (f"<persisted-output>\nThis tool result was too large ({len(full):,} characters, 3.4 KB).\n"
+              f"Full output saved to: {spill}\nPreview (first {len(start)} chars):\n{start}\n...\n</persisted-output>")
+    config = {"sensitive_patterns_enabled": True, "large_output_externalization_enabled": True}
+    monkeypatch.setattr(LCMEngine, "_matches_ignore_message_patterns",
+                        lambda self, msg: ignored and "too large" in str(msg.get("content")))
+    r = rig().start(**config).send(noted_call(DANGLING_NOTICES[0])).start(**config).send(noted_call(marker))
+    stored = r.rows()[2][1]
+    if ignored:
+        assert stored == DANGLING_NOTICES[0]
+        return
+    saved = [text for f in r.home.rglob("*.json") if "only in the file" in (text := f.read_text())]
+    assert stored.startswith("[Externalized") and len(saved) == 1
+    assert secret not in stored + saved[0]
 
 
 def test_two_rows_with_one_id_in_one_batch(rig):
