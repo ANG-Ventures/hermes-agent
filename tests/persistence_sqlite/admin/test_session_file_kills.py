@@ -18,7 +18,8 @@ from persistence.sqlite.admin import session_file
 from tests.fixtures.storage_seed import seed_messages, seed_session, seed_usage
 from tests.persistence_sqlite.conftest import profile_home
 
-pytestmark = pytest.mark.platforms("posix")
+# Ten sessions a test, each with an interpreter of its own to kill: over a minute on a loaded host.
+pytestmark = [pytest.mark.platforms("posix"), pytest.mark.timeout(300)]
 
 RUNS = 10
 HOME_ROWS = ["hello", "hi", "more"]

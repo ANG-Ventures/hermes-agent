@@ -731,7 +731,13 @@ class GatewayAgentCacheMixin:
             from gateway.queue_mgmt import AUTO_RESET_REASONS
             # An automatic reset keeps mid-turn settings (no reply target); a person's reset drops them.
             _carry_settings = state.conversation.deferred_settings if reason in AUTO_RESET_REASONS else []
+            # A wake's producer never retries (#114456): one behind the head outlives the boundary as the head does.
+            from hermes_cli.goals import is_goal_synthetic_event
+            _queued = state.conversation.queued_events
+            _carry_wakes = [e for e in (_queued if isinstance(_queued, list) else ())
+                            if getattr(e, "internal", False) and not is_goal_synthetic_event(e)]
             state.conversation.clear()
+            state.conversation.queued_events.extend(_carry_wakes)
             state.conversation.deferred_settings.extend(_carry_settings)
             if _carry_held:
                 state.conversation.held_queue.extend(_carry_held)

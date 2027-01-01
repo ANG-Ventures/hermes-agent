@@ -34,7 +34,7 @@ from ..conversation._store.messages import (
 )
 from ..conversation._store.messages_sql import _parse_tool_calls, _tool_calls_count
 from ..conversation._store.portability import _SQLITE_INT_MAX, _SQLITE_INT_MIN
-from ..conversation._store.retirement import retired_in
+from ..conversation._store.retirement import refuse_in_files, retired_in
 from ..conversation._store.rules import coerce_epoch
 from ..conversation._store.sessions import get_session, search_sessions
 from ..conversation.messages import _transcript_row
@@ -465,7 +465,9 @@ class SessionPortability:
     def export_session(self, session_id: SessionId, include_compacted: bool = False,
                        include_inactive: bool = False) -> Optional[SessionExport]:
         with translated():
-            return self._export_session(self._store.holder(), session_id, include_compacted, include_inactive)
+            exported = self._export_session(self._store.holder(), session_id, include_compacted, include_inactive)
+            refuse_in_files(self._store.holder(), [session_id])
+            return exported
 
     def export_session_lineage(self, session_id: SessionId, include_compacted: bool = False,
                                include_inactive: bool = False) -> Optional[SessionLineageExport]:
@@ -476,6 +478,7 @@ class SessionPortability:
                 return None
             segments = tuple(seg for seg in (self._export_session(holder, SessionId(sid), include_compacted, include_inactive)
                                              for sid in lineage_ids) if seg)
+            refuse_in_files(holder, lineage_ids)
         if not segments:
             return None
         messages = tuple(msg for seg in segments for msg in seg.messages)
@@ -510,7 +513,9 @@ class SessionPortability:
     def export_all(self, source: Optional[str] = None, include_compacted: bool = False,
                    include_inactive: bool = False) -> tuple[SessionExport, ...]:
         with translated():
-            return self._export_all(self._store.holder(), source, include_compacted, include_inactive)
+            exported = self._export_all(self._store.holder(), source, include_compacted, include_inactive)
+            refuse_in_files(self._store.holder(), [entry.session.id for entry in exported])
+            return exported
 
     def import_sessions(self, sessions: Sequence[Mapping[str, Any]]) -> ImportResult:
         if not isinstance(sessions, (list, tuple)):

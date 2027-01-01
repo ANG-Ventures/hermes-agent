@@ -116,7 +116,7 @@ async def wake_home(runner: Any, entry: Any, text: str, *, board: Optional[str],
     from gateway.wake import WakeRefused
 
     import asyncio
-    from hermes_cli import kanban_wakes
+    from hermes_cli import conversations, kanban_wakes
 
     kinds = sorted(kinds)
     mode, known = await asyncio.to_thread(wake_mode, runner)
@@ -131,6 +131,8 @@ async def wake_home(runner: Any, entry: Any, text: str, *, board: Optional[str],
                 held = await asyncio.to_thread(_ow.take_owner, runner, entry, board, task_id, events)
             except _ow.UnlistedOwner:   # a live session from before the store: woken as in *off*, and marked carried
                 recorded = False
+            except conversations.ConversationStoreUnavailable as exc:   # no strike against the subscription
+                raise HomeLeased("the #alerts home's conversation cannot be read") from exc
             if held is None:
                 raise HomeLeased("alerts home wake already leased")
             if recorded and not held:
