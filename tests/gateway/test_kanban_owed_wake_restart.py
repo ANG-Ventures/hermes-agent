@@ -658,3 +658,59 @@ def test_a_later_event_on_one_file_leaves_the_wake_of_the_other(rig, monkeypatch
              "events": [SimpleNamespace(id=10**6)]}
     asyncio.run(defer.retire(runner, later))
     assert [row["db_pin"] for row in rows.values()] == [str(first)]
+
+
+def notice_through(rig, monkeypatch, adapter, sub_profile=None):
+    """The tick of a restarted gateway in which the notice of a wake held for its pin is due, sent by *adapter*."""
+    from gateway import kanban_watchers_notifier as notifier
+    from hermes_cli import kanban_db as kb
+
+    other = pinned_copy(rig, monkeypatch)
+    deferred_under(rig, monkeypatch, kb.kanban_db_path())
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(other))
+    monkeypatch.setattr(notifier, "_adapter_for_subscription", lambda *a: adapter)
+    runner = rig.runner()
+    row, = defer._state(runner).rows.values()
+    row["sub_profile"] = sub_profile
+    return runner, lambda: asyncio.run(defer.tick(runner, now=row["first_seen"] + defer.PIN_NOTICE_S)), row
+
+
+def test_notice_through_a_relay_names_the_platform_of_its_chat(rig, monkeypatch):
+    """No inbound message told the relay the chat's platform since the restart."""
+    from gateway.config import PlatformConfig
+    from gateway.relay.adapter import RelayAdapter
+    from tests.gateway.relay.stub_connector import StubConnector
+    from tests.gateway.relay.test_relay_adapter import make_desc
+
+    connector = StubConnector(make_desc(platform="slack"))
+    connector._identities.append(("telegram", ""))
+    _, tick, row = notice_through(rig, monkeypatch, RelayAdapter(PlatformConfig(), connector._descriptor, connector))
+    tick()
+    assert row["pin_told"] and connector.sent_platforms == ["telegram"]
+    assert "_relay_logical_platform" not in connector.sent[0]["metadata"]
+
+
+def test_notice_turn_runs_in_the_home_of_the_served_profile(rig, monkeypatch):
+    from types import SimpleNamespace
+    from hermes_constants import get_hermes_home
+
+    ops, homes = rig.home / "profiles" / "ops", []
+    ops.mkdir(parents=True)
+
+    async def turn(*, session_id, text, profile, **_):
+        homes.append((profile, get_hermes_home()))
+    monkeypatch.setattr(rig.adapter, "supports_async_delivery", False, raising=False)
+    monkeypatch.setattr(rig.adapter, "run_internal_session_turn", turn, raising=False)
+    runner, tick, row = notice_through(rig, monkeypatch, rig.adapter, "ops")
+    runner.config = SimpleNamespace(multiplex_profiles=True)
+    runner._resolve_profile_home_for_source = lambda source: ops
+    tick()
+    assert row["pin_told"] and homes == [("ops", ops)]
+
+
+@pytest.mark.parametrize("folder", ["/b", "/home/someone/" + "deep/" * 40])
+def test_notice_line_of_a_local_chat_tells_the_two_files_apart(folder):
+    from gateway.wake import _RECEIPT_CHARS
+
+    line = defer._pin_receipt({"task_id": "t_0123abcd", "db_pin": f"{folder}/one/kanban.db"}, 90000, f"{folder}/two/kanban.db")
+    assert len(line) <= _RECEIPT_CHARS and "/one/kanban.db" in line and "/two/kanban.db" in line

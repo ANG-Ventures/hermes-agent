@@ -100,7 +100,8 @@ async def test_pin_notice_reaches_a_local_chat_as_a_turn(tmp_path, monkeypatch):
         assert await defer.tick(runner, now=row['first_seen'] + defer.PIN_NOTICE_S + later) == 0
         [told] = _admissions(authority, ref, 'Kanban t_1')
         assert str(first) in str(told.payload) and str(second) in str(told.payload)
-        assert "'display_text': '⏳ Kanban t_1: a wake for this chat has waited 24 h and was not sent.'" in str(told.payload)
+        shown = str(told.payload).partition("'display_text': '")[2].partition("'")[0]
+        assert 'Kanban t_1' in shown and all(name in shown for name in ('/first.db', '/second.db'))
     assert [r.get('pin_told') for r in defer._state(runner).rows.values()] == [True]
     assert not _admissions(authority, ref, 'the wake')
 

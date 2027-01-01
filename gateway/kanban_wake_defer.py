@@ -923,6 +923,23 @@ def _chats_unread() -> tuple[Path, bool]:
     return conversations.conversations_db_path(), False
 
 
+def _pin_receipt(row, age, opened) -> str:
+    """The notice in the one line a local chat shows, with both files. Two paths too long for it lose the folders they
+    share, so what tells them apart stays."""
+    from gateway.wake import _RECEIPT_CHARS
+
+    line = (f"⏳ Kanban {row['task_id']}: wake not sent for {int(age // 3600)} h. It waits for the board file {{}}, "
+            "open now is {}").format
+    files = [str(row["db_pin"]), str(opened)]
+    room = (_RECEIPT_CHARS - len(line("", ""))) // 2
+    if sum(map(len, files)) > 2 * room:
+        shared = os.path.commonprefix(files)
+        cut = max(shared.rfind("/"), shared.rfind("\\"), 0)
+        files = ["…" + name[cut:] for name in files]
+        files = [name if len(name) <= room else name[:room - 1] + "…" for name in files]
+    return line(*files)
+
+
 async def _tell_pin_left(runner, state, now, on) -> None:
     """One plain line to the chat of each wake that has waited :data:`PIN_NOTICE_S` for the file it was deferred on. The
     wake stays. ``pin_told`` is written at once after the send, so a restart does not repeat the line. Off and shadow import
@@ -930,7 +947,7 @@ async def _tell_pin_left(runner, state, now, on) -> None:
     import asyncio
     from gateway.config import Platform
     from gateway.kanban_wake_queue import bounded
-    from gateway.kanban_watchers_notifier import _adapter_for_subscription
+    from gateway.kanban_watchers_notifier import _adapter_for_subscription, _served_profile_scope
     from gateway.wake import adapter_supports_push, deliver_wake
     from gateway.wake_kind import KANBAN
     from hermes_cli import kanban_wakes
@@ -949,20 +966,23 @@ async def _tell_pin_left(runner, state, now, on) -> None:
             adapter = _adapter_for_subscription(runner, plat, sub, profile)
             if adapter is None:
                 continue
-            head = f"⏳ Kanban {row['task_id']}: a wake for this chat has waited {int(age // 3600)} h and was not sent."
-            text = (f"{head} It was deferred on the board file `{row['db_pin']}`, and this gateway now opens `{opened}`. "
+            text = (f"⏳ Kanban {row['task_id']}: a wake for this chat has waited {int(age // 3600)} h and was not sent. "
+                    f"It was deferred on the board file `{row['db_pin']}`, and this gateway now opens `{opened}`. "
                     "The wake is kept, and it is sent when HERMES_KANBAN_DB names the first file again.")
             if not adapter_supports_push(adapter):  # it has no lines: a turn is the only way to its chat
-                await deliver_wake(adapter, text=text, session_id=row.get("session_key") or row["chat_id"],
-                                   profile=profile, wake_kind=KANBAN)
+                async with _served_profile_scope(runner, plat, sub, profile) as served:     # its session is in there
+                    await deliver_wake(adapter, text=text, session_id=row.get("session_key") or row["chat_id"],
+                                       profile=served, wake_kind=KANBAN)
             elif not getattr(adapter, "send_shows_text", True):     # its send answers success and shows nobody the text
                 sub, session_key, source = await _wake_route(runner, plat, adapter, row, sub, profile, on)
                 await deliver_wake(adapter, text=text, session_id=session_key, source=source, wake_kind=KANBAN,
-                                   display_text=head)
+                                   display_text=_pin_receipt(row, age, opened))
             else:
                 meta = dict(sub.get("delivery_metadata") or {})
                 if sub.get("thread_id"):
                     meta.setdefault("thread_id", sub["thread_id"])
+                if getattr(adapter, "platform", None) is Platform.RELAY:     # it forgets the chat's at a restart
+                    meta["_relay_logical_platform"] = plat.value
                 res = await bounded(adapter.send(row["chat_id"], text, metadata=meta))
                 if getattr(res, "success", True) is False:
                     raise RuntimeError(getattr(res, "error", None) or "send refused")
