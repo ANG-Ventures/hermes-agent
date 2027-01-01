@@ -362,12 +362,15 @@ def log_unsent(board: Optional[str], task_id: str, kind: str, event: int, *, cls
 
 
 def log_line(card: dict, item: dict, sub: dict, thread_id: Any) -> None:
-    """The row of an event the chat of *sub* got as a plain line in *thread_id*, with no wake."""
+    """The row of an event the chat of *sub* got as a plain line in *thread_id*, with no wake.
+    ``profile``: the one whose bot sent it, when the subscription names one."""
     now = time.time()
-    chat = _chat_name(sub.get("platform"), sub.get("chat_id"), thread_id)
+    where = {"chat": _chat_name(sub.get("platform"), sub.get("chat_id"), thread_id)}
+    if sub.get("notifier_profile"):
+        where["profile"] = sub["notifier_profile"]
     _log_card({"wake_id": f"{card.get('board') or 'default'}|{item['event_id']}", "board": card.get("board"),
                "task_id": card["task_id"], "kinds": [item["kind"]], "events": [item["event_id"]], "enqueued_at": now},
-              {}, action="delivered", cls=LIVE, stage="line", now=now, chat=chat)
+              {}, action="delivered", cls=LIVE, stage="line", now=now, **where)
 
 
 def log_replaced(gone: Any, by: Any, cls: str = REPLACED) -> None:
