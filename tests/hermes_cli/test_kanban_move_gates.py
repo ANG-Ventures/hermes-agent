@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import socket
+import subprocess
 import time
 from pathlib import Path
 
@@ -73,6 +74,8 @@ def test_a_transfer_that_hangs_while_the_board_is_closed_opens_the_old_home_agai
     with pytest.raises(kco.MoveRefused, match="no answer within") as refused:
         kco.move(kco.MovePlan(to="b", remote_cmd=REMOTE_CMD))
     assert not isinstance(refused.value, kco.MoveUnsettled)
+    # the time shared by everything after the close, not one of the step's own
+    assert int(str(refused.value).split("no answer within ")[1].split(" s")[0]) <= 4
     _writes("the old home writes")
     assert kco.status(a)["pointer"]["state"] == kco.HERE
 
@@ -95,6 +98,70 @@ def test_a_take_that_gives_no_answer_is_asked_over_a_fresh_connection(hosts, han
     assert kco.read_pointer(a).state == state
     hosts("b" if ran else "a")
     _writes("the one home that writes")
+
+
+@_MOVES
+@_moves.needs_rsync
+@pytest.mark.parametrize("lost, state", (({"asking": 1}, kco.HERE), ({"asking": 99, "point": 1}, kco.AWAY)))
+def test_a_lost_answer_of_the_old_home_leaves_no_home_closed_once_the_link_is_back(hosts, steps, monkeypatch, lost, state):
+    """Prism e4a887cc66e8: the old home was told that the new one is about to be asked, and its answer was lost. It does
+    not open itself from there, and the move gave up after one try to tell it. ``lost``: how many answers of a verb."""
+    a, b = _board_on_b(hosts, token_file=False)
+    monkeypatch.setattr(kco.guard, "consent", lambda *_a, **_k: {})
+    monkeypatch.setattr(steps, "ASK_S", 12)
+    monkeypatch.setattr(steps, "ASK_PAUSE_S", 0.1)
+    real = steps.subprocess.run
+
+    def run(argv, **kw):
+        done = real(argv, **kw)
+        verb = next((v for v in lost if argv[0] == "ssh" and f"coordinator {v}" in argv[-1]), "")
+        if verb and lost[verb] > 0:
+            lost[verb] -= 1
+            raise subprocess.TimeoutExpired(argv, kw.get("timeout") or 0)
+        return done
+    monkeypatch.setattr(steps.subprocess, "run", run)
+    lost = dict(lost)
+    plan = kco.MovePlan(to=kco.HERE, no_route=True)
+    if state == kco.HERE:
+        assert kco.move(plan)["epoch"] == 2
+    else:
+        with pytest.raises(kco.MoveRefused, match="asking gave no answer") as refused:
+            kco.move(plan)
+        assert not isinstance(refused.value, kco.MoveUnsettled)
+        assert not (a / "kanban" / kco.STAGING / kco.MOVER).exists()
+    assert kco.read_pointer(a).state == state
+    hosts("a" if state == kco.HERE else "b")
+    _writes("the one home that writes")
+
+
+@_MOVES
+@_moves.needs_rsync
+def test_an_old_home_that_stays_out_of_reach_is_not_said_to_open_itself(hosts, steps, monkeypatch):
+    """Prism 76736b92358f: told that the new home is about to be asked, then the link is gone for longer than the move
+    asks. It stays closed, the move says so, and `recover` opens it."""
+    a, b = _board_on_b(hosts, token_file=False)
+    monkeypatch.setattr(kco.guard, "consent", lambda *_a, **_k: {})
+    monkeypatch.setattr(steps, "ASK_S", 1)
+    monkeypatch.setattr(steps, "ASK_PAUSE_S", 0.1)
+    real, gone = steps.subprocess.run, []
+
+    def run(argv, **kw):
+        if gone and argv[0] == "ssh":
+            return subprocess.CompletedProcess(argv, 255, "", "no route to host")
+        if argv[0] == "ssh" and "coordinator asking" in argv[-1]:
+            gone.append(real(argv, **{**kw, "timeout": 60}))
+            raise subprocess.TimeoutExpired(argv, 1)
+        return real(argv, **kw)
+    with monkeypatch.context() as link:
+        link.setattr(steps.subprocess, "run", run)
+        with pytest.raises(kco.MoveUnsettled, match="may stay closed to writes until then") as said:
+            kco.move(kco.MovePlan(to=kco.HERE, no_route=True))
+    assert "recover" in str(said.value) and "does within" not in str(said.value)
+    assert kco._record(b)["asked"] and kco._pointer_file(b).state == kco.MOVING
+    monkeypatch.setattr(kco, "_runs", lambda who: False)
+    assert kco.recover(a)["taken"] is False
+    hosts("b")
+    _writes("the old home writes")
 
 
 def test_an_old_home_nobody_can_tell_opens_itself_until_the_new_one_may_have_been_asked(hosts, steps, monkeypatch):
@@ -181,6 +248,49 @@ def test_a_computer_with_a_login_on_the_boards_home_does_not_make_itself_the_hom
     assert kco.move(plan)["epoch"] == 2 and kco.read_pointer(a).state == kco.HERE
 
 
+@_MOVES
+@_moves.needs_rsync
+def test_only_the_home_that_gives_the_board_gets_the_operators_token(hosts, steps, monkeypatch):
+    """Prism 414c59f25257: the new home and every ``--also`` computer were sent the old home's token too."""
+    a, _b = _board_on_b(hosts)
+    hosts("c")
+    hosts("a")
+    monkeypatch.setenv(kb.OPERATOR_TOKEN_ENV, TOKEN)
+    real, got = steps.subprocess.run, set()
+
+    def run(argv, **kw):
+        if argv[0] == "ssh" and TOKEN in f"{kw.get('input')}{argv}":
+            got.add((argv[-2], argv[-1].split(" coordinator ")[1].split()[0]))
+        return real(argv, **kw)
+    monkeypatch.setattr(steps.subprocess, "run", run)
+    assert kco.move(kco.MovePlan(to=kco.HERE, no_route=True, also=("c",), remote_cmd=REMOTE_CMD))["repointed"] == ["c"]
+    assert got == {("b", "consent"), ("b", "pack")}
+    got.clear()
+    kco.move(kco.MovePlan(to="b", remote_cmd=REMOTE_CMD, also=("c",)))      # typed on the home that gives it: to nobody
+    assert got == set() and kco.read_pointer(a).state == kco.AWAY
+
+
+def test_a_new_route_to_the_same_home_is_not_taken_from_just_anyone(hosts, monkeypatch):
+    """Prism a9e22009034d: with the home's name unchanged, the route was written without a look at who sent it."""
+    a = hosts("a")
+    monkeypatch.delenv(kb.OPERATOR_TOKEN_ENV, raising=False)
+    away = kco.Pointer(kco.AWAY, "gpu-box", "route-a", "hermes", 1, origin="the-studio")
+    kco.write_pointer(a, away)
+    same = {"state": kco.AWAY, "home": "gpu-box", "epoch": 1, "remote_cmd": "hermes", "origin": "the-studio"}
+    for change in ({"ssh": "route-b"}, {"ssh": "route-a", "remote_cmd": "other"}, {"ssh": "route-a", "origin": "x"}):
+        with pytest.raises(kco.MoveRefused, match="the board it follows is on gpu-box"):
+            kco.point(a, **{**same, **change})
+        assert kco._pointer_file(a) == away
+    kco.point(a, **same, ssh="route-a")                                  # what it knows, told again
+    kco.point(a, **same, ssh="route-b", giver="gpu-box")
+    assert kco._pointer_file(a).ssh == "route-b"
+    (a / "kanban").mkdir(exist_ok=True)
+    (a / "kanban" / "operator-token").write_text(TOKEN)
+    monkeypatch.setenv(kb.OPERATOR_TOKEN_ENV, TOKEN)
+    kco.point(a, **{**same, "home": "ci-box"}, ssh="ci-box")             # the refusal names this way out
+    assert kco._pointer_file(a).home == "ci-box"
+
+
 def test_a_home_without_an_operator_token_agrees_to_a_move_typed_there_and_to_its_first_home(hosts, monkeypatch):
     from hermes_cli import kanban_move_guard as guard
     a = hosts("a")
@@ -245,6 +355,25 @@ def test_a_dropped_profile_whose_settings_were_edited_here_gets_no_card(hosts):
     assert config.read_text() == "model: edited\n" and kwp.derived_profiles(b / "profiles", ()) == ()
     assert khf.take(b, _sent("alpha", "model: n\n"))["want"] == {}                # sent again: in the pool again
     assert kwp.derived_profiles(b / "profiles", ()) == ("alpha",)
+
+
+def test_no_list_of_the_pool_brings_a_dropped_profile_back(hosts):
+    """Prism 9656eadc4e62: only the derived list left it out, not the sidecar's own lists."""
+    from tests.hermes_cli.test_kanban_worker_pool import _write_pool
+    b = hosts("b")
+    khf.take(b, _sent("alpha", "model: m\n"))
+    sidecar = _write_pool(b / "fleet")
+    sidecar["hosts"]["ace-ai"]["profiles"] = ["alpha", "beta"]
+    lists = ({"profiles": ["alpha", "beta"]}, {"studio_only": []})
+    for given in lists:
+        _write_pool(b / "fleet", sidecar={**{k: v for k, v in sidecar.items() if k != "profiles"}, **given})
+        assert "alpha" in kwp.read_pool(b / "fleet", kanban_cfg={}).profiles
+    (b / "profiles" / "alpha" / "config.yaml").write_text("model: edited\n")
+    khf.take(b, {"from": "the-studio", "digests": {}, "content": {}})
+    for given in lists:
+        _write_pool(b / "fleet", sidecar={**{k: v for k, v in sidecar.items() if k != "profiles"}, **given})
+        pool = kwp.read_pool(b / "fleet", kanban_cfg={})
+        assert pool.profiles == ("beta",) and all("alpha" not in h.profiles for h in pool.pool_hosts)
 
 
 def test_recover_on_the_old_home_names_the_computers_only_the_movers_computer_can_tell(hosts):

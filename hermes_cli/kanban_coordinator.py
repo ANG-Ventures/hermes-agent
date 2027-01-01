@@ -74,7 +74,7 @@ from hermes_cli import kanban_identity
 from hermes_cli import kanban_move_guard as guard
 from hermes_cli import kanban_move_steps as steps
 from hermes_cli import kanban_verb_input as kvi
-from hermes_cli.kanban_move_steps import End, MoveRefused, MoveUnsettled, _ask, _copy, _rsync, _tell
+from hermes_cli.kanban_move_steps import End, MoveRefused, MoveUnsettled, _ask, _asking, _copy, _reopen, _rsync, _tell
 
 POINTER = "coordinator.json"
 STAGING = "coordinator-move"
@@ -991,7 +991,8 @@ def point(root: Path, *, state: str, home: str = "", ssh: str = "", remote_cmd: 
                               f"Run `{RECOVER}`. Nothing was changed")
     if state == AWAY and pointer.state == HERE and not ours:    # ours: this home gave them in that move
         _refuse_own_boards(status(root))
-    if state == AWAY and not ours and not same_host(pointer.home, home, root):
+    if state == AWAY and not ours and not (same_host(pointer.home, home, root) and (
+            pointer.ssh, pointer.remote_cmd, pointer.origin) == (ssh, remote_cmd, origin)):     # told again what it knows
         why = guard.stranger(root, pointer, giver)
         if why:
             raise MoveRefused(why)
@@ -1100,7 +1101,7 @@ def _carry(plan: MovePlan, src: End, dst: End, ends: tuple, token: str, reach: s
     back."""
     from hermes_cli import kanban_home_files
     old, new = ends
-    clock, pointed, packs = time.monotonic, "", False
+    clock, pointed, packs, asked = time.monotonic, "", False, False
     route = ("--to-home", new["host"], "--to-root", new["root"], "--mover", json.dumps({**_me(), "also": list(plan.also)}),
              "--remote-cmd", plan.remote_cmd,
              *(("--reach", reach) if reach else ()))
@@ -1130,9 +1131,10 @@ def _carry(plan: MovePlan, src: End, dst: End, ends: tuple, token: str, reach: s
                 packed = src.call("pack", "--final", "--token", token, *route,
                                   *(["--release-running"] if plan.release_running else []))
                 _copy(src, dst, old["root"], new["root"], token)
-                src.call("asking", "--token", token)
+                asked = True
+                _asking(src, token)
         except BaseException as exc:       # the new home was never asked to take the board
-            _undo(src, dst, new, token, back if packs else (), pointed, exc)
+            _undo(src, dst, new, token, back if packs else (), pointed, asked, exc)
             raise
         taken = _take(src, dst, new["host"], token, back)
     except MoveUnsettled:
@@ -1168,22 +1170,24 @@ def _carry(plan: MovePlan, src: End, dst: End, ends: tuple, token: str, reach: s
             **({"profile_env_left_on_the_old_home": pointed["left"]} if pointed.get("left") else {})}
 
 
-def _undo(src: End, dst: End, new: dict, token: str, back: tuple, pointed: str, why: BaseException) -> None:
+def _undo(src: End, dst: End, new: dict, token: str, back: tuple, pointed: str, asked: bool, why: BaseException) -> None:
     """A move that stops before the new home is asked to take the board: the new home forgets it (its answer is
     then no for good, and what was staged there is removed, a profile's ``.env`` with it), a pointer
     ``--start-first`` set there (``pointed``: at that epoch, the old home's) is set back, and the old home, once it was asked to pack (``back``), is pointed
-    back. An end that cannot be told leaves the move to ``coordinator recover``."""
+    back. An end that cannot be told leaves the move to ``coordinator recover``. ``asked``: the old home may have been
+    told that the new one is about to be asked, so it does not open itself (:func:`asking`)."""
     try:
         if back:                    # first: the old home works again whatever the new one answers
-            _tell(src, *back)
+            _reopen(src, *back)
         with steps.within(steps.ASK_ONCE_S):
             dst.call("settle", "--token", token)
         if pointed:
             _tell(dst, "--state", HERE, "--epoch", pointed, "--home", new["pointer"]["home"], "--not-moved")
-    except (MoveRefused, OSError, ValueError, subprocess.SubprocessError) as exc:
+    except (*steps.LOST, KeyboardInterrupt) as exc:
+        old = "may stay closed to writes until then" if asked else f"writes again, or does within {steps.CLOSED_S} s of its close"
         raise MoveUnsettled(f"the move stopped ({why}) and an end could not be told ({exc}). The new home does not have "
-                            f"the board; the old one writes again, or does within {steps.CLOSED_S} s of its close. Run "
-                            f"`{RECOVER}` on this computer: it ends what is left, and opens the old one if it stays shut") from exc
+                            f"the board; run `{RECOVER}` on this computer: it ends what is left and opens the old home, "
+                            f"which {old}") from exc
 
 
 def _refuse_unreached(plan: MovePlan, src: End, reach: str, origin: str, ends: tuple) -> None:
@@ -1279,7 +1283,7 @@ def _take(src: End, dst: End, new_host: str, token: str, back: tuple) -> dict:
         if answer["taken"]:
             return answer
         try:
-            _tell(src, *back)
+            _reopen(src, *back)
         except (MoveRefused, OSError, ValueError, subprocess.SubprocessError) as lost:
             raise MoveUnsettled(f"{new_host} did not take the board ({exc}) and the old home could not be pointed "
                                 f"back ({lost}). Run `{RECOVER}` on this computer") from exc

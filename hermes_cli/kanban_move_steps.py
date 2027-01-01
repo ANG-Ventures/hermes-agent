@@ -8,11 +8,13 @@ keep it closed. Three things bound that:
   gives up and the old home writes again. An old home that cannot be told so opens itself at that time
   (``kanban_move_guard.reopen``): until it was told :func:`kanban_coordinator.asking`, no other home can have the board;
 - the new home has :data:`TAKE_S` to answer that it took the board, and is then asked for :data:`ASK_S` over fresh
-  connections whether it did. Its yes leaves it the home, its no opens the old one.
+  connections whether it did. Its yes leaves it the home, its no opens the old one;
+- an old home that was told :func:`kanban_coordinator.asking` does not open itself any more, so it is told that the move
+  is over for :data:`ASK_S` too, over fresh connections (:func:`_reopen`).
 
-What no limit can end: the link stays dead from the moment the new home was asked until :data:`ASK_S` is over. If the new
-home took the board it is the home and writes; if the question never reached it, neither writes until it can be asked
-(``coordinator recover``). Opening the old one on a guess would make two homes of the first case.
+What no limit can end: the link stays dead until :data:`ASK_S` is over, from the moment the old home was told that the new
+one is about to be asked. If the new home took the board it is the home and writes; otherwise neither writes until both
+can be reached (``coordinator recover``). Opening the old one on a guess would make two homes of the first case.
 """
 from __future__ import annotations
 
@@ -26,19 +28,19 @@ import subprocess
 import time
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Any, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional
 
 LINK = ("ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3")
 STEP_S = 3600              # one step on one end while the board is open: a backup of every database, the checks
 COPY_S = 6 * 3600          # one rsync pass while the board is open; the first one carries every attachment
 CLOSED_S = 600             # the old home closed and the new one not asked yet: final copies, their transfer
 TAKE_S = 300               # the new home's answer to "take the board": it checks every copy and puts them in place
-ASK_S = 300                # asking it again whether it did, over fresh connections
+ASK_S = 300                # asking one end again over fresh connections: did it take the board, is it told
 ASK_ONCE_S = 60            # one of those questions
 ASK_PAUSE_S = 5            # between two of them
 TELL_S = 120               # telling one computer where the board is now
 OPERATOR_TOKEN = "KANBAN_OPERATOR_TOKEN"
-GATED = frozenset({"consent", "files-out", "pack", "unpack", "point"})      # sent with the operator's token, when there is one
+GATED = frozenset({"consent", "files-out", "pack"})      # asked of the home that gives the board: sent with the operator's token
 
 _until: ContextVar[float] = ContextVar("kanban_move_until", default=math.inf)
 
@@ -47,8 +49,15 @@ class MoveRefused(RuntimeError):
     """The move stopped before the new home took the board."""
 
 
+class NoAnswer(MoveRefused):
+    """A step whose answer did not come back: it may have run."""
+
+
 class MoveUnsettled(MoveRefused):
     """The move stopped and one end was not told how it ended: ``coordinator recover`` concludes it."""
+
+
+LOST = (MoveRefused, OSError, ValueError, subprocess.SubprocessError)      # what a step that did not work raises
 
 
 @contextlib.contextmanager
@@ -74,7 +83,7 @@ def _step(argv: list, what: str, limit: float, stdin: Optional[str] = None) -> s
         return subprocess.run(argv, input=stdin, capture_output=True, timeout=wait, text=True, encoding="utf-8",
                               errors="replace", check=False)
     except subprocess.TimeoutExpired:
-        raise MoveRefused(f"{what} gave no answer within {wait:.0f} s") from None
+        raise NoAnswer(f"{what} gave no answer within {wait:.0f} s") from None
 
 
 class End:
@@ -88,13 +97,15 @@ class End:
         if not self.ssh:
             from hermes_cli.kanban_coordinator import _answer
             return _answer(argparse.Namespace(coordinator_action=argv[0], sent=sent, **_flags(argv[1:])))
-        if argv[0] in GATED and os.environ.get(OPERATOR_TOKEN):       # on stdin: an argument is read by every user there
+        # on stdin: an argument is read by every user there. Never to a computer that only follows or takes the board
+        if argv[0] in GATED and "--giver" not in argv and os.environ.get(OPERATOR_TOKEN):
             argv, sent = (*argv, "--operator-token-on-stdin"), {"operator_token": os.environ[OPERATOR_TOKEN]}
         cmd = f"{self.remote_cmd} kanban coordinator {shlex.join(argv)}"
         done = _step([*LINK, self.ssh, cmd], f"{self.ssh}: {argv[0]}", STEP_S,
                      stdin="" if sent is None else json.dumps(sent) + "\n")
         if done.returncode:
-            raise MoveRefused(f"{self.ssh}: {argv[0]} failed (rc {done.returncode}): {done.stderr.strip()[-600:]}")
+            # 255 is ssh's own: no connection, or one that broke off
+            raise (NoAnswer if done.returncode == 255 else MoveRefused)(f"{self.ssh}: {argv[0]} failed (rc {done.returncode}): {done.stderr.strip()[-600:]}")
         return json.loads(done.stdout.strip().splitlines()[-1])
 
     def shell(self, command: str) -> None:
@@ -150,15 +161,32 @@ def _tell(end: End, *pointer: str) -> dict:
         return end.call("point", *pointer)
 
 
+def _again(end: End, ask: Callable[[], dict], lost: tuple, once: float = ASK_ONCE_S) -> dict:
+    """``ask()``, over a fresh connection until :data:`ASK_S` is over when it raises one of ``lost``: the connection that
+    hung or broke says nothing about the next. Nothing waits past that, the last question included. Asked of this
+    computer: once."""
+    with within(ASK_S):
+        while True:
+            try:
+                with within(once):
+                    return ask()
+            except lost:
+                if not end.ssh or left(ASK_S) <= ASK_PAUSE_S:
+                    raise
+                time.sleep(ASK_PAUSE_S)   # health: allow HX002 -- a wait for a link to come back, bounded by ASK_S
+
+
 def _ask(dst: End, token: str) -> dict:
-    """Whether the new home took the board of move ``token``, asked over a fresh connection until ``ASK_S`` is over:
-    the one that hung or broke says nothing about the next."""
-    until = time.monotonic() + (ASK_S if dst.ssh else 0)
-    while True:
-        try:
-            with within(ASK_ONCE_S):
-                return dst.call("settle", "--token", token)
-        except (MoveRefused, OSError, ValueError, subprocess.SubprocessError):
-            if time.monotonic() + ASK_PAUSE_S >= until:
-                raise
-            time.sleep(ASK_PAUSE_S)   # health: allow HX002 -- a wait for a link to come back, bounded by ASK_S
+    """Whether the new home took the board of move ``token``."""
+    return _again(dst, lambda: dst.call("settle", "--token", token), LOST)
+
+
+def _asking(src: End, token: str) -> dict:
+    """Tell the old home that the new one is about to be asked (``kanban_coordinator.asking``). Told twice is told once,
+    so an answer that was lost is asked for again; a refusal is not."""
+    return _again(src, lambda: src.call("asking", "--token", token), (NoAnswer,))
+
+
+def _reopen(src: End, *back: str) -> dict:
+    """Tell the old home that the move is over and it has the board."""
+    return _again(src, lambda: src.call("point", *back), LOST, TELL_S)

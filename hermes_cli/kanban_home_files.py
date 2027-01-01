@@ -286,6 +286,11 @@ def retired(home: Path) -> bool:
     return (home / RETIRED).is_file() and (home / MARK).is_file()
 
 
+def retired_names(profiles_dir: Path) -> set[str]:
+    """The profiles below ``profiles_dir`` that are :func:`retired`, in lower case as the pool's deny-list is."""
+    return {mark.parent.name.lower() for mark in Path(profiles_dir).glob(f"*/{RETIRED}") if retired(mark.parent)}
+
+
 def give_back(root: Path) -> list[str]:
     """The board left this home: take back every profile the first home sent, so none of its ``.env`` stays on a
     computer that is no longer the board's home. Returns each ``.env`` that is still there: changed on this

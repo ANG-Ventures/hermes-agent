@@ -63,7 +63,7 @@ from hermes_cli import placement_ledger as _ledger
 from hermes_cli import allocation_policy as _policy
 from hermes_cli.config_backend import config_exists
 from hermes_cli.kanban_coordinator import fed, key_here
-from hermes_cli.kanban_home_files import retired
+from hermes_cli.kanban_home_files import retired_names
 from hermes_cli.kanban_host_capabilities import read_ssh_skills, skill_host_bound
 
 logger = logging.getLogger(__name__)
@@ -417,10 +417,10 @@ def _read_json(path: Path):
 def derived_profiles(profiles_dir: Path, studio_only: Iterable[str]) -> Tuple[str, ...]:
     """Pool profiles under the deny-list (t_7b1eca07), sorted: every named profile with a ``config.yaml``, minus
     ``studio_only`` and what the board's first home stopped sending. ``portable()`` still refuses a native lane."""
-    deny = {s.strip().lower() for s in studio_only or ()}
+    deny = {s.strip().lower() for s in studio_only or ()} | retired_names(profiles_dir)
     try:
         names = sorted(p.name for p in Path(profiles_dir).iterdir()
-                       if not p.name.startswith(".") and config_exists(p / "config.yaml") and not retired(p))
+                       if not p.name.startswith(".") and config_exists(p / "config.yaml"))
     except OSError:
         return ()
     return tuple(n for n in names if n.lower() not in deny)
@@ -474,10 +474,10 @@ def read_pool(fleet_dir: Path, *, kanban_cfg: Optional[Mapping] = None) -> PoolC
                           refused="sidecar")
     prio: List[str] = sidecar["priority"]
     rows: dict = sidecar["hosts"]
-    gprofiles = tuple(sidecar.get("profiles") or ())
     # studio_only binds EVERY list a host serves, per-host overrides included,
-    # so no row can re-admit a denied profile (Prism 34f523dde2d6).
-    deny = {s.strip().lower() for s in sidecar.get("studio_only") or ()}
+    # so no row can re-admit a denied profile (Prism 34f523dde2d6), nor one the first home stopped sending.
+    deny = {s.strip().lower() for s in sidecar.get("studio_only") or ()} | retired_names(fleet_dir.parent / "profiles")
+    gprofiles = tuple(p for p in sidecar.get("profiles") or () if p.lower() not in deny)
     if "studio_only" in sidecar:
         # Deny-list (t_7b1eca07): every live profile is a pool profile unless the
         # sidecar keeps it on the Studio, so a new profile never lands Studio-bound.
