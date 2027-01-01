@@ -194,15 +194,22 @@ def _entry(session_id: str, message: Any, inbound_message_id: Optional[str], per
     a turn that runs here writes at its start, and the mark by which every later writer knows it is written), and
     the text the computer is sent. None for a turn with no text of its own. The mark is the platform's id of the
     message where it has one: the platform delivers a message again when the gateway died before it answered,
-    and that is the same message, not a second one. An edit of a message (*revision*) is a message of its own,
-    with its own mark: its own row, its own wait, its own run on the computer. Both are masked as the agent of a turn that runs here masks them
-    (the setting of the profile in scope: the chat's)."""
+    and that is the same message, not a second one. An edit of a message is a message of its own, with its own
+    mark: its own row, its own wait, its own run on the computer. The platform's name of the edit (*revision*)
+    tells it apart, and so do its words (*persist*'s ``words``: what the sender wrote, as the turn's caller has
+    it before anything is put before or into it), for a platform that sends an edit under the message's id and
+    names no revision. Never the text the model is sent: that holds what an ``@file:`` reference read, a skill
+    loaded for a new session, a picture's description, and the same message delivered again can get another.
+    Row and text are masked as the agent of a turn that runs here masks them (the setting of the profile in
+    scope: the chat's)."""
     if not message:
         return None
     persist = persist or {}
     shown = message if persist.get("message") is None else persist["message"]
     content, message = inbound_record.row_content(shown, turn=message), inbound_record.row_content(message, turn=shown)
-    named = f"{session_id}\n{inbound_message_id}" + (f"\n{revision}" if revision else "")
+    words = persist.get("words")
+    named = (f"{session_id}\n{inbound_message_id}" + (f"\n{revision}" if revision else "")
+             + (f"\n{hashlib.sha256(words.encode()).hexdigest()}" if isinstance(words, str) else ""))
     owner = "placed-" + (hashlib.sha256(named.encode()).hexdigest()[:32] if inbound_message_id else uuid.uuid4().hex)
     row = {"role": "user", "content": content,
            "timestamp": persist.get("timestamp") or time.time(),
@@ -216,10 +223,8 @@ def _entry(session_id: str, message: Any, inbound_message_id: Optional[str], per
 
 def _delivery(entry: dict) -> dict[str, str]:
     """How the pool computer is told of a waiting message: its text, and an id that a restart of this gateway
-    gives it again (the mark it waits under is on disk; an edit has a mark of its own, ``_entry``). The text is
-    part of the id: a message that waits under one mark with another text is not the same one again."""
-    return {"id": f"{entry['owner']}-{hashlib.sha256(entry['message'].encode()).hexdigest()[:16]}",
-            "message": entry["message"]}
+    gives it again: the mark it waits under, which is on disk (``_entry``)."""
+    return {"id": entry["owner"], "message": entry["message"]}
 
 
 def _stamp_event(owner: str) -> None:
@@ -452,7 +457,7 @@ def _placed_result(runner: Any, result: Any, reply: str, message: Any, session_i
         # The lease ended the turn, not the user: said, and never recorded as an empty answer.
         return {**runner._proxy_error_result(
             f"The turn on {result['host']} was stopped before it answered: {result['stopped']}. Tools may already "
-            "have run. Send the message again; `/host` shows where this chat runs."),
+            "have run: ask what was done before you ask for it again. `/host` shows where this chat runs."),
             "failed": True, "completed": False, "error": f"stopped: {result['stopped']}", **recorded}
     if not reply and result.get("interrupted"):     # the user's stop: nothing to say, and no empty reply to record
         return {"final_response": "", "messages": [], "api_calls": result.get("api_calls") or 0, "tools": [],
@@ -485,8 +490,9 @@ def _write_held(store: Any, home: Any, session_id: str, held: list) -> list:
     rows, new = set(), []
     try:
         for entry in held:
-            try:    # a row from before a kill that came between the row and the release below
-                written = store.has_input_owner(session_id, entry["owner"])
+            try:    # a row from before a kill that came between the row and the release below, or one the end
+                # of its turn took out of the conversation (refused, too long): delivered again, it stays out
+                written = store.has_input_owner(session_id, entry["owner"], taken_back=True)
             except TranscriptReadError:
                 written = False
             if not written:
@@ -502,11 +508,14 @@ def _write_held(store: Any, home: Any, session_id: str, held: list) -> list:
     return new
 
 
-def _not_sent_yet(store: Any, home: Any, session_id: str, held: list) -> list:
-    """*held* without the messages whose mark the gateway's record holds; those wait no more. Blocking."""
+def _not_sent_yet(store: Any, home: Any, session_id: str, held: list, own: Optional[str]) -> list:
+    """*held* without the messages whose mark the gateway's record holds; those wait no more. The turn's own
+    message (mark *own*) stays: it is delivered now, and the computer is told its id whatever this record
+    holds, as only the computer knows whether it ran (a turn with no id runs there unasked). Blocking."""
     from gateway.session_transcript import TranscriptReadError
     try:
-        sent = [entry for entry in held if store.has_input_owner(session_id, entry["owner"])]
+        sent = [entry for entry in held
+                if entry["owner"] != own and store.has_input_owner(session_id, entry["owner"], taken_back=True)]
     except TranscriptReadError:     # not known: sent again rather than lost
         return held
     if sent:
@@ -603,7 +612,8 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
             if len(held) > (own is not None):
                 # A message an earlier kill left waiting whose row the record already has was sent before that
                 # kill (the row is written when the turn is out): the computer has it, and it is not sent twice.
-                held[:] = await asyncio.to_thread(_not_sent_yet, store, home, session_id, held)
+                held[:] = await asyncio.to_thread(_not_sent_yet, store, home, session_id, held,
+                                                  own["owner"] if own is not None else None)
             recorded["user_row_written"] = not held
         result = await hosts.run(
             config, store, session_key, home=home, profile=profile_name_for_home(home) or "default",
@@ -669,7 +679,7 @@ async def run_off_host(runner: Any, *, history: list, event_message_id: Optional
                        persist: Optional[dict] = None, **turn: Any) -> Optional[dict[str, Any]]:
     """The turn's result when it ran on the pinned pool host or through the proxy; None when it runs here.
     *persist*: what a turn that runs here writes its message's row with (``message``, ``timestamp``,
-    ``display_kind``, ``display_metadata``)."""
+    ``display_kind``, ``display_metadata``), and ``words``: what the sender of the message wrote (``_entry``)."""
     placed = await _on_pinned_host(runner, history=history, channel_prompt=channel_prompt,
                                    inbound_message_id=inbound_message_id, persist=persist, **turn)
     if placed is not None or not runner._get_proxy_url():

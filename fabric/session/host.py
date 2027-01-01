@@ -435,6 +435,20 @@ class SessionHost:
         store = open_persistence(profile_scope(home=self.home))
         return [message.as_openai_message() for message in store.messages.read_conversation(session_id)]
 
+    def _close_unanswered(self, session_id: str) -> list[dict]:
+        """The conversation ends in a message no turn answered: its turn was ended here (a kill, a stop) before
+        an answer was a row. The turn that begins has a message of its own, and the agent joins user rows that
+        follow one another: the provider would be asked the old message again as part of the new one, though it
+        is left out of the turn. The row a stopped turn of the agent ends with is written after it (hidden; the
+        model is sent its placeholder). The history with that row. A turn with no message of its own (the one a
+        restart resumes) goes on with the unanswered one, as before."""
+        from agent.agent_runtime_helpers_placeholders import hidden_interrupt_placeholder_row
+        from persistence.conversation.messages import NewMessage
+        from persistence_assembly import open_persistence, profile_scope
+        open_persistence(profile_scope(home=self.home)).messages.append(
+            session_id, NewMessage.from_live({**hidden_interrupt_placeholder_row(), "finish_reason": "interrupted"}))
+        return self._history(session_id)
+
     def _retain_refused(self, session_id: str, boundary_row_id: Optional[int]) -> None:
         """The provider refused the turn. The agent wrote its user row before that, and the owner of the transcript
         takes the turn out of what the model is sent (kept for display), as the gateway does for a turn it runs: a
@@ -503,6 +517,8 @@ class SessionHost:
                     ran = {"already_ran": True}
                 else:
                     history = self._history(session_id)
+                    if new and history and history[-1].get("role") == "user":
+                        history = self._close_unanswered(session_id)
                     if new:     # the last step before the agent: a turn that fails before it began nothing
                         note_ran(self.home, session_id, [delivery["id"] for delivery in new])
                     ran = agent.run_conversation(

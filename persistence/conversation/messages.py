@@ -1464,8 +1464,8 @@ class MessageRepository(Protocol):
         """Whether a ``user`` row carries the platform message id inside the gateway steer origin envelope (``session_rules.fork_markers.STEER_ORIGIN_HEADER``), in its content or, on a steer row, its ``api_content``."""
         ...
 
-    def has_gateway_input_owner(self, session_id: SessionId, owner: str) -> bool:
-        """Whether an unobserved active or compaction-archived ``user`` row of the session carries ``display_metadata.gateway_input_owner == owner``."""
+    def has_gateway_input_owner(self, session_id: SessionId, owner: str, *, taken_back: bool = False) -> bool:
+        """Whether an unobserved active or compaction-archived ``user`` row of the session carries ``display_metadata.gateway_input_owner == owner``. With ``taken_back`` also an inactive one (deactivated or rewound)."""
         ...
 
     def gateway_input_owner_row(self, session_id: SessionId, owner: str) -> Optional[MessageId]:

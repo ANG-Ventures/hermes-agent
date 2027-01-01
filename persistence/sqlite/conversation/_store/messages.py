@@ -2150,11 +2150,11 @@ def message_count(holder: StoreHolder, session_id: str | None = None) -> int:
     return int(row[0]) if row is not None else 0
 
 
-def has_gateway_input_owner(holder: StoreHolder, session_id: str, owner: str) -> bool:
-    """Probe the accepted-input marker without allocating message bodies or archives."""
+def has_gateway_input_owner(holder: StoreHolder, session_id: str, owner: str, taken_back: bool = False) -> bool:
+    """Probe the accepted-input marker without allocating message bodies or archives; *taken_back*: also on inactive rows."""
     return holder._read_one(
         "SELECT 1 FROM messages WHERE session_id = ? AND role = 'user' "
-        "AND observed = 0 AND (active = 1 OR compacted = 1) "
+        f"AND observed = 0 {'' if taken_back else 'AND (active = 1 OR compacted = 1) '}"
         "AND CASE WHEN json_valid(display_metadata) "
         "THEN json_extract(display_metadata, '$.gateway_input_owner') END = ? LIMIT 1",
         (session_id, owner)) is not None

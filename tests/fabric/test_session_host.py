@@ -1161,6 +1161,7 @@ def test_a_turn_the_lease_stopped_is_said_and_a_turn_the_user_stopped_records_no
     _key, result = off_host(tmp_path, monkeypatch, Placed({"final_response": "", "interrupted": True, "stopped": "lease"}))
     assert result["failed"] is True and "was stopped" in result["final_response"] and result["messages"] == []
     assert "Tools may already have run" in result["final_response"]
+    assert "again" not in result["final_response"].replace("before you ask for it again", "")   # Prism 083f81e1cc62
     _key, result = off_host(tmp_path, monkeypatch, Placed({"final_response": "", "interrupted": True}))
     assert result["interrupted"] is True and result["messages"] == [] and result["final_response"] == ""
     _key, result = off_host(tmp_path, monkeypatch, Placed({"final_response": "", "error": "the connection to host-a ended"}))

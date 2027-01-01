@@ -922,10 +922,10 @@ class SQLiteMessageRepository:
             return has_steered_platform_message_id(holder, session_id, platform_message_id)
 
     @_none_when_deleted
-    def has_gateway_input_owner(self, session_id: SessionId, owner: str) -> bool:
+    def has_gateway_input_owner(self, session_id: SessionId, owner: str, *, taken_back: bool = False) -> bool:
         holder = self._store.holder()
         with _refusals(holder, session_id):
-            return has_gateway_input_owner(holder, session_id, owner)
+            return has_gateway_input_owner(holder, session_id, owner, taken_back)
 
     @_none_when_deleted
     def gateway_input_owner_row(self, session_id: SessionId, owner: str) -> Optional[MessageId]:

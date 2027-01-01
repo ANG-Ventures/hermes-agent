@@ -7,6 +7,8 @@ real kill; these are the two halves on the real ``SessionHost`` and the real tur
 import asyncio
 import threading
 
+import pytest
+
 from fabric.session import host as session_host
 from gateway import fabric_turn
 from tests.fabric.handoff_rig import Computer, Stack
@@ -78,7 +80,8 @@ async def killed_after_the_send(rig, monkeypatch, turn, text="buy one ticket"):
 
 def test_a_refusal_of_the_new_message_leaves_the_one_that_ran_before_in_the_gateways_record(tmp_path, monkeypatch):
     """Prism c040b7ac5098: the refused turn's cleanup took every message the turn named out of the record, also
-    the one the computer had left out of it. And Prism e8445b52b5fb: an edit of a message is another delivery."""
+    the one the computer had left out of it. (Prism e8445b52b5fb, an edit of a message is another delivery:
+    ``test_a_message_delivered_again_has_the_id_of_its_first_send_whatever_the_model_is_sent_for_it``.)"""
     async def steps(rig, store, key, session_id, turn):
         before = await killed_after_the_send(rig, monkeypatch, turn)
         resumed = turn("REFUSE this", [], message_id="m2")
@@ -87,10 +90,6 @@ def test_a_refusal_of_the_new_message_leaves_the_one_that_ran_before_in_the_gate
             "failed": True, "compression_exhausted": True, "left_out": [before[0]["id"]]})
         await persisted(store, key, session_id, refused)
         assert users(store.load_transcript(session_id, repair_alternation=False)) == ["buy one ticket"]
-
-        entry = {"owner": "placed-m2", "message": "REFUSE this"}
-        assert fabric_turn._delivery(entry) == fabric_turn._delivery(dict(entry))
-        assert fabric_turn._delivery({**entry, "message": "REFUSE this, edited"})["id"] != fabric_turn._delivery(entry)["id"]
     chat(tmp_path, monkeypatch, steps)
 
 
@@ -148,3 +147,129 @@ def test_an_edit_of_a_message_is_a_message_of_its_own_here_and_on_the_pool_compu
         assert (await sent_to(rig, again, count=4))["deliveries"] == sent
         await answered(rig, again, reply="", result={"already_ran": True, "left_out": [sent[0]["id"]]}, count=4)
     chat(tmp_path, monkeypatch, steps)
+
+
+# ---- card t_d570baa6: the five cases the reviewer's third round left open
+
+
+def test_a_message_delivered_again_is_named_also_when_its_row_is_in_the_record_and_it_still_waits(
+        tmp_path, monkeypatch):
+    """Prism 6bbdd43a4b42 (second text): a gateway killed between the rows of a sent batch [A, B] and their
+    release finds both waiting with their rows written. B delivered again was sent with no name, and the pool
+    computer runs an unnamed turn without looking at what it ran."""
+    async def steps(rig, store, key, session_id, turn):
+        await killed_after_the_send(rig, monkeypatch, turn)
+        release = fabric_turn.release
+        monkeypatch.setattr(fabric_turn, "release", lambda *_a: None)    # the kill: rows written, nothing released
+        batch = turn("and a coffee", [], message_id="m2")
+        sent = (await sent_to(rig, batch))["deliveries"]
+        await persisted(store, key, session_id, await answered(rig, batch, result={"left_out": [sent[0]["id"]]}))
+        assert [entry["message"] for entry in fabric_turn.waiting(tmp_path, session_id)] == [
+            "buy one ticket", "and a coffee"]
+        monkeypatch.setattr(fabric_turn, "release", release)
+
+        again = turn("and a coffee", store.load_transcript(session_id), message_id="m2")
+        resent = await sent_to(rig, again, count=2)
+        assert resent["deliveries"] == [sent[1]]
+        await answered(rig, again, reply="", result={"already_ran": True, "left_out": [sent[1]["id"]]}, count=2)
+        assert users(store.load_transcript(session_id, repair_alternation=False)) == ["buy one ticket", "and a coffee"]
+        assert fabric_turn.waiting(tmp_path, session_id) == []
+    chat(tmp_path, monkeypatch, steps)
+
+
+def test_a_message_delivered_again_has_the_id_of_its_first_send_whatever_the_model_is_sent_for_it(
+        tmp_path, monkeypatch):
+    """Prism c0f777c20c16: the id held a digest of the text the model is sent, and that text holds what an
+    ``@file:`` reference reads at the time: the file changed, the same message had another id and ran again.
+    So did a message that opened a session with a bound skill: only its first delivery has the skill before it.
+    The id is of the message as its sender wrote it; an edit the platform gives no revision for has other
+    words, so it is a message of its own: its own delivery, and its own row in the record."""
+    async def steps(rig, store, key, session_id, turn):
+        def delivered(words, rendered):
+            return turn(rendered, store.load_transcript(session_id), persist={"words": words})
+
+        first = delivered("Process @file:order.txt", "[skill loaded]\n\nProcess @file:order.txt\n\norder.txt: red")
+        red = (await sent_to(rig, first))["deliveries"][0]
+        await persisted(store, key, session_id, await answered(rig, first))
+
+        again = delivered("Process @file:order.txt", "Process @file:order.txt\n\norder.txt: blue")
+        blue = (await sent_to(rig, again, count=2))["deliveries"][0]     # the session is not new: no skill before it
+        assert blue["id"] == red["id"] and blue["message"].endswith("blue")
+        await answered(rig, again, reply="", result={"already_ran": True, "left_out": [blue["id"]]}, count=2)
+
+        edit = delivered("Process @file:invoice.txt", "Process @file:invoice.txt\n\ninvoice.txt: 3")
+        assert (await sent_to(rig, edit, count=3))["deliveries"][0]["id"] != red["id"]
+        history = await persisted(store, key, session_id, await answered(rig, edit, count=3))
+        assert len(users(history)) == 2
+    chat(tmp_path, monkeypatch, steps)
+
+
+@pytest.mark.parametrize("verdict", [{"failure_reason": "content_policy_blocked"},
+                                     {"failure_reason": "oversized_user_message"}, {"compression_exhausted": True}],
+                         ids=["the provider refused it", "it is too long", "the conversation is too long"])
+def test_a_message_the_record_took_out_is_not_put_back_when_it_is_delivered_again(tmp_path, monkeypatch, verdict):
+    """Prism 1e416f19a1fb, b72de1bc7e92: the turn's end took the message's row out of what the model is sent.
+    Delivered again, the pool computer answers "already ran" with no verdict, and the row written at that send
+    stayed: the oversized text was back in the record. (The refused one was not, also before this card: its
+    row is kept for display with its mark, so 1e416f19a1fb as written is false; its case passes on the base.)
+    Prism 664e34132c3f: an edit of that message (no revision from the platform, other words) is another
+    message, and its row is written."""
+    async def steps(rig, store, key, session_id, turn):
+        def turn_m2(text):
+            return turn(text, store.load_transcript(session_id), message_id="m2", persist={"words": text})
+        await persisted(store, key, session_id, await answered(rig, turn("hello", [])))
+        refused = turn_m2("REFUSE this")
+        named = (await sent_to(rig, refused, count=2))["deliveries"][0]["id"]
+        await persisted(store, key, session_id, await answered(
+            rig, refused, reply="Not this one.", result={"failed": True, **verdict}, count=2))
+        before = store.load_transcript(session_id, repair_alternation=False)
+        assert "REFUSE this" not in [row["content"] for row in before]
+
+        again = turn_m2("REFUSE this")
+        assert (await sent_to(rig, again, count=3))["deliveries"][0]["id"] == named
+        await persisted(store, key, session_id, await answered(
+            rig, again, reply="", result={"already_ran": True, "left_out": [named]}, count=3))
+        after = store.load_transcript(session_id, repair_alternation=False)
+        assert users(after) == users(before) and "REFUSE this" not in [row["content"] for row in after]
+        if verdict.get("failure_reason") == "content_policy_blocked":
+            return      # the edit below needs this card's mark; up to here the case passes on the base
+
+        edit = turn_m2("a short one")
+        assert (await sent_to(rig, edit, count=4))["deliveries"][0]["id"] != named
+        await async_wait_until(lambda: "a short one" in users(store.load_transcript(session_id, repair_alternation=False)),
+                               what="the row of the edit")
+        await answered(rig, edit, count=4)
+    chat(tmp_path, monkeypatch, steps)
+
+
+def test_a_message_whose_turn_was_cut_short_is_not_sent_to_the_model_as_part_of_the_next_one(tmp_path, monkeypatch):
+    """Prism 9fa4183fdb50: the turn of A ended with no answer (a kill; here a turn that ends silent). A is
+    left out of the next turn's message, and was still its last row of history: the agent joins two user rows
+    that follow one another, so the provider was asked ``A\\n\\nB``. What the provider is asked is read with
+    the agent's own repair of the rows it sends."""
+    from session_rules.turns import repair_message_sequence
+
+    async def run():
+        stack = Stack(tmp_path, monkeypatch)
+        try:
+            there = Computer(stack, "host-b")
+            far, asked = there.process(connect=True), []
+            run_turn = far.run
+
+            def run_and_note(user_message, conversation_history):
+                request = [dict(row) for row in conversation_history] + [{"role": "user", "content": user_message}]
+                repair_message_sequence(None, request)
+                asked.append(request[-1]["content"])
+                return run_turn(user_message, conversation_history)
+            far.run, far.silent = run_and_note, True
+            await stack.say("host-b", A["message"], has_history=False, deliveries=[A])
+            far.silent = False
+            both = await stack.say("host-b", "buy one ticket\n\nand a coffee", deliveries=[A, B])
+            assert both["left_out"] == ["placed-a"] and asked == ["buy one ticket", "and a coffee"]
+            await stack.say("host-b", "and a tea", deliveries=[{"id": "placed-c", "message": "and a tea"}])
+            assert asked[-1] == "and a tea"
+            assert [row for row in there.rows() if row] == [
+                "buy one ticket", "and a coffee", "host-b answers: and a coffee", "and a tea", "host-b answers: and a tea"]
+        finally:
+            stack.close()
+    asyncio.run(run())
