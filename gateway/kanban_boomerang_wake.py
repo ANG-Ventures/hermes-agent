@@ -107,6 +107,7 @@ TERMINAL_FIELDS = frozenset({
     "blocked_budget_exhausted", "restart_redispatch", "redispatched_as", "tried_action",
     "merged_into",        # t_af5e0309: the newer wake that took this one over while both were queued
     "interrupt_reason",   # t_cc0f520a: why the first child was interrupted before its one re-run
+    "not_sent",           # t_3df05052: why its turn was refused at delivery (``reason`` is why it ended)
     "surfaced_text",      # t_bd061fc5: all a mechanical wake's child said, at most SURFACED_TEXT_MAX characters
 }) | wake_queue.LEDGER_FIELDS
 #: Kill switch for the backoff, dead-letter and claim pruning (present = pre-t_827d5940 behaviour).
@@ -2590,8 +2591,7 @@ async def _deliver_one(runner: Any, state: BoomerangWakeState, delegation_id: st
                 if PART_TURN in left:   # the reason the report never reached the chat (t_3df05052)
                     await asyncio.to_thread(log_refused, guard_entry, why)
                     if row.get("claim_key"):
-                        await asyncio.to_thread(state.update_claim, row["claim_key"], reason=_first_line(
-                            f"not sent, {why}; {claim.get('reason') or claim.get('outcome') or ''}"))
+                        await asyncio.to_thread(state.update_claim, row["claim_key"], not_sent=why)
                 await asyncio.to_thread(state.drop_handback, delegation_id)
                 return sent
         fail: dict = {}

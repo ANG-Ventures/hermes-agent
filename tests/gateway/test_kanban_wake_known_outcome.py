@@ -80,7 +80,7 @@ def test_a_refused_report_says_why(env):  # noqa: F811
     assert (row["action"], row["class"], row["reason"], row["delegation"]) == (
         "dropped", fresh.STALE_SUPERSEDED, why, entry["delegation_id"])
     claim = state.get_claim(entry["key"])
-    assert claim["reason"] == f"not sent, {why}; child surfaced it" and claim["outcome"] == "surfaced"
+    assert (claim["not_sent"], claim["outcome"], claim["reason"]) == (why, "surfaced", "child surfaced it")
 
 
 # --- a wake sent as a plain line ---------------------------------------------

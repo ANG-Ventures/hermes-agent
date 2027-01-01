@@ -949,7 +949,7 @@ async def _fire_due(runner: Any, now: Optional[float], downgrade: Optional[Calla
                 # Keep the durable deferral receipt intact until admission succeeds.
                 row = row.copy()
                 row["wake_refs"] = list(held.values())
-                if row.get("owner_may_claim"):    # the owner side may have sent some of them
+                if held and row.get("owner_may_claim"):    # the owner side may have sent some of them
                     row["events"] = [e for e in row.get("events") or () if str(e[0]) in held]
         except Exception as exc:
             logger.exception("kanban wake deferred: cannot re-read %s (%s); retrying", key, exc)
