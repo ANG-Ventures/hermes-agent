@@ -383,25 +383,27 @@ class _Row(NamedTuple):
 
 
 def _history(c, tid, merged):
-    """``merged``: when GitHub says a PR merged. Nothing ends the row of a recorded PR when it merges."""
+    """``merged``: when GitHub says a PR merged. Nothing ends the row of a recorded PR when it merges, and one ended
+    later for another reason had merged all the same."""
     rows = [_Row((row[0], row[1]), *row[2:]) for row in c.execute(
         """SELECT p.repo,p.number,CASE WHEN p.created_at<=r.started_at THEN coalesce(r.ended_at,p.created_at)
                   ELSE p.created_at END,min(p.created_at,coalesce(r.started_at,p.created_at)),p.ended_at,
                   p.end_reason
            FROM card_prs p LEFT JOIN task_runs r ON r.id=p.run_id AND r.task_id=p.task_id AND p.source!='verb'
            WHERE p.task_id=? AND p.role='implements' ORDER BY p.id""", (tid,))]
-    return [row._replace(ended=merged[row.pr], reason='merged') if row.ended is None and row.pr in merged else row for row in rows]
+    return [row._replace(ended=at, reason='merged') if (at := merged.get(row.pr)) is not None
+            and (row.ended is None or at <= row.ended) else row for row in rows]
 
 
 def _parks(c, tid):
-    """``(closed PR, the successor the park named)``, oldest first."""
+    """``(closed PR, the successor the park named, when)``, oldest first."""
     from hermes_cli import kanban_db as kb
 
     parks = []
-    for (payload,) in c.execute("SELECT payload FROM task_events WHERE task_id=? AND kind='routed_pr_superseded' ORDER BY id", (tid,)):
+    for payload, at in c.execute("SELECT payload,created_at FROM task_events WHERE task_id=? AND kind='routed_pr_superseded' ORDER BY id", (tid,)):
         for park in kb._json_dict(payload).get('targets') or ():
             try:
-                parks.append((_pr_key(park['closed']), _pr_key(park['successor'])))
+                parks.append((_pr_key(park['closed']), _pr_key(park['successor']), at))
             except (KeyError, TypeError, ValueError):   # it names no PR
                 continue
     return parks
@@ -419,7 +421,7 @@ def _had(rows, at):
 
 def _child(every, repo, at, sources, parks):
     """The one PR of ``sources`` that a line without its child is about: the card's only one of then, or when that left
-    the card, the one after it: the successor its last park names, or without a park (it was reassigned, or the event is
+    the card, the one after it: the successor its park names, or without a park (it was reassigned, or the event is
     pruned) the only one the card had then or got next. Once the PR has merged, no later one takes up its wait.
     ``repo``: the line is about a PR of that one, but a park can name a successor in another."""
     rows = [row for row in every if repo in (None, row.pr[0])]
@@ -428,15 +430,17 @@ def _child(every, repo, at, sources, parks):
         pr, = prs
         if pr in sources:
             return pr
-        gone = sorted((row for row in every if row.pr == pr), key=lambda row: row.ended)
-        if not gone or any(row.reason == 'merged' for row in gone):
+        ends = [row for row in every if row.pr == pr and row.ended >= at]
+        if not ends or any(row.reason == 'merged' for row in ends):
             return None
-        named = max((i for i, (closed, _) in enumerate(parks) if closed == pr), default=None)
-        if gone[-1].reason == 'superseded' and named is not None:
+        left = min(ends, key=lambda row: row.ended)   # it can have come back, and left again
+        named = next((i for i, (closed, _, when) in enumerate(parks) if closed == pr and when >= at), None)
+        at = left.ended
+        if left.reason == 'superseded' and named is not None:
             prs, parks = {parks[named][1]}, parks[named + 1:]   # only later parks: two PRs can replace each other
         else:
             rows = [row for row in rows if row.pr != pr]
-            prs = {row.pr for row in _had(rows, gone[-1].ended)}
+            prs = {row.pr for row in _had(rows, at)}
     return None
 
 

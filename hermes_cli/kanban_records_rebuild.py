@@ -574,7 +574,7 @@ def _to_ask(c, scope):
     return {key for tid, _, _, key in _own(c, scope) if not _known(c, tid, key, sure=True)} | {
         tuple(row) for row in c.execute(
             "SELECT p.repo,p.number FROM card_prs p JOIN tasks t ON t.id=p.task_id WHERE p.role='implements' AND "
-            f'p.ended_at IS NULL AND {scope} AND EXISTS (SELECT 1 FROM task_comments m WHERE m.task_id=p.task_id AND {line})')}
+            f'{scope} AND EXISTS (SELECT 1 FROM task_comments m WHERE m.task_id=p.task_id AND {line})')}
 
 
 def _merged_at(answer):

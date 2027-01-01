@@ -1783,16 +1783,20 @@ def test_rebuild_reads_a_line_without_its_child_by_the_pr_the_card_had_then(boar
 
 
 @pytest.mark.parametrize('reason, waits', [('merged', []), ('superseded', [(12, 7)]), ('reassigned', [(12, 7)]),
-                                           ('reassigned, given back, merged', [])])
+                                           ('reassigned, given back, merged', []),
+                                           ('reassigned, #13 merged, given back, reassigned', [])])
 def test_only_a_replacement_takes_up_the_wait_of_an_ended_pr(board, monkeypatch, reason, waits):
     """0f58c67968cb: a line without its child was given to the one PR still open, although #11 was its child."""
     c, tid = board
     monkeypatch.setattr(kanban_open_pr, 'query_pr_state', lambda repo, number: {'state': 'OPEN'})
     linked(c, tid, 11, at=5)
     c.execute('UPDATE card_prs SET ended_at=20,end_reason=?', (reason.split(',')[0],))
+    if '#13' in reason:   # 50154fb20868: #13 took the line up, and its merge spent it
+        linked(c, tid, 13, at=20)
+        c.execute("UPDATE card_prs SET ended_at=21,end_reason='merged' WHERE ended_at IS NULL")
     if 'given back' in reason:
         linked(c, tid, 11, at=22)
-        c.execute("UPDATE card_prs SET ended_at=25,end_reason='merged' WHERE ended_at IS NULL")
+        c.execute('UPDATE card_prs SET ended_at=25,end_reason=? WHERE ended_at IS NULL', (reason.split(', ')[-1],))
     linked(c, tid, 12, at=30)
     c.execute("INSERT INTO card_prs(task_id,repo,number,role,source,created_at) VALUES(?,'acme/other',20,'implements','opened',30)", (tid,))
     post(c, tid, 'lands-after: #7')   # at 10
@@ -2006,6 +2010,25 @@ def test_a_recorded_pr_that_has_merged_since_is_not_the_child(board, monkeypatch
     assert links(c) == before   # who has the PR stays as it was recorded
 
 
+@pytest.mark.parametrize('line', ['lands-after: #7', f'stacked-on: #7@{A}'])
+@pytest.mark.parametrize('at, ended, reason, given, waits', [
+    (15, 20, 'reassigned', 30, []),          # Prism 8080641b8f08: its merge spent the line before it was given away
+    (25, 20, 'reassigned', 30, [(12, 7)]),   # merged on the other card
+    (7, 40, 'merged', 5, [(12, 7)]),         # Prism a20af8479e98: an older rebuild ended it at its own time
+])
+def test_a_merge_before_the_recorded_end_counts_from_its_own_time(board, monkeypatch, line, at, ended, reason, given, waits):
+    c, tid = board
+    merged(monkeypatch, 11, at)
+    linked(c, tid, 11, at=5)
+    c.execute('UPDATE card_prs SET ended_at=?,end_reason=?', (ended, reason))
+    linked(c, tid, 12, at=given)
+    before = links(c)
+    post(c, tid, line)   # at 10
+    assert rebuild('--apply') == 0
+    assert [tuple(r) for r in c.execute('SELECT number,to_number FROM pr_links')] == waits
+    assert links(c) == before
+
+
 def test_the_answers_about_recorded_prs_are_asked_only_for_cards_with_a_line(board, monkeypatch):
     c, tid = board
     github = GitHub(monkeypatch)
@@ -2020,7 +2043,7 @@ def test_the_answers_about_recorded_prs_are_asked_only_for_cards_with_a_line(boa
     (30, [12], [(12, 7)]),        # Prism e0502453e723: the row of the second time hid the first one's successor
     (8, [12, 13], []),            # parked and given back before the line: that park is not about it
 ])
-def test_the_last_time_a_pr_left_the_card_says_who_is_next(board, monkeypatch, back, others, waits):
+def test_the_first_time_a_pr_left_after_the_line_says_who_is_next(board, monkeypatch, back, others, waits):
     c, tid = board
     monkeypatch.setattr(kanban_open_pr, 'query_pr_state', lambda repo, number: {'state': 'OPEN'})
     linked(c, tid, 11, at=5)
