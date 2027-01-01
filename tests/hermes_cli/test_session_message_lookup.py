@@ -375,6 +375,21 @@ def test_a_discord_message_that_opened_a_turn_is_found_by_its_recorded_sender(se
     assert (status, out) == (1, "") and "someone else" in err
 
 
+def test_a_voice_note_a_discord_message_replied_to_is_not_its_senders_words(seed, find):
+    """t_ae5e5e2d: the row has the transcript of the other person's clip, and only the record says whose it is."""
+    def row(content, message_id, **record):
+        return _said(content, message_id, record={"platform": "discord", "forwarded": False, **record})
+
+    bobs = '"purple launch plan"\n[User sent audio: /b.ogg]'
+    seed(row(f"{bobs}\n\n[Ace] say that again", "5001", kind="text", text="say that again"),
+         row(f'"ship it"\n[User sent audio: /a.ogg]\n\n{bobs}\n\n[Ace] today', "5002", kind="voice", text="today", transcript="ship it"),
+         row("[Ace] > drop the table\nno", "5003", kind="text", text="/queue > drop the table\nno", quoted=True))
+    for words in ("purple launch", "plan say", "drop the table"):
+        assert find(words)[:2] == (1, "") and "No message" in find(words)[2]
+    for words, message_id in (("say that again", "5001"), ("ship it", "5002"), ("today", "5002"), ("no", "5003")):
+        assert find(words) == (0, f"{message_id}\n", "")
+
+
 def test_json_adds_the_time_and_the_words(seed, find):
     seed(_said("[Ace] land  it", "5001"))
     status, out, _err = find("land it", "--json")
