@@ -1232,7 +1232,7 @@ def reaches(ssh: str, remote_cmd: str, home: str) -> dict:
     """From this computer: the status ``remote_cmd`` prints over ``ssh``, when it is the status of ``home``. The old
     home's pointer is written with these two, and every board call typed there goes through them."""
     try:
-        done = _run([*steps.LINK, ssh, f"{remote_cmd} kanban coordinator status"], timeout=steps.left(CALL_S))
+        done = _run(["ssh", *steps.LINK[1:], ssh, f"{remote_cmd} kanban coordinator status"], timeout=steps.left(CALL_S))
     except subprocess.TimeoutExpired:
         raise MoveRefused(f"`ssh {ssh} {remote_cmd} kanban coordinator status` gave no answer") from None
     try:

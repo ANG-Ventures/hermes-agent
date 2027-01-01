@@ -309,6 +309,7 @@ def test_a_lost_answer_never_leaves_two_homes_writing(hosts, monkeypatch, acts, 
     monkeypatch.setattr(_LostReply, "acts", acts)
     monkeypatch.setattr(_LostReply, "deaf", deaf)
     monkeypatch.setattr(kco, "End", _LostReply)
+    monkeypatch.setattr(kco.steps, "ASK_S", 0)          # asked once more, not for minutes
     plan = kco.MovePlan(to="b", remote_cmd=REMOTE_CMD)
     if state == "away":
         assert kco.move(plan)["epoch"] == 1
@@ -481,12 +482,13 @@ def test_a_refused_move_changes_no_board_file_and_a_staged_copy_is_compared_by_c
 
 
 @needs_rsync
-def test_a_board_or_token_removed_on_the_new_home_does_not_come_back(hosts):
+def test_a_board_or_token_removed_on_the_new_home_does_not_come_back(hosts, monkeypatch):
     a = hosts("a")
     task = _card_with_file()
     kb.create_board("temporary", name="Temporary")
     kbc.connect(board="temporary").close()
     (a / "kanban" / "operator-token").write_text("synthetic-token")
+    monkeypatch.setenv(kb.OPERATOR_TOKEN_ENV, "synthetic-token")        # the home gives its board to its operator only
     kb.create_board("files", name="Files")          # an attachment may be named like a database
     with kbc.connect_closing(board="files") as conn:
         odd = kb.create_task(conn, title="odd", assignee="alpha")
