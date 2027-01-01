@@ -196,14 +196,22 @@ class _IdleConnection:
         except OSError:
             return None
 
+    def _kept(self, now: Optional[tuple]) -> bool:
+        if self._conn is not None and now != self._files:
+            self._conn.close()  # the file was removed, replaced or restored
+            self._conn = None
+        return self._conn is not None
+
+    def before_write(self, path: Path) -> None:
+        """A writer shares the ``-shm`` that this process has open: that of a store restored in place is the old one's."""
+        with self._lock:
+            self._kept(self._identity(path))
+
     def before_read(self, path: Path) -> None:
         with self._lock:
             now = self._identity(path)
-            if self._conn is not None:
-                if now == self._files:
-                    return
-                self._conn.close()  # the file was removed, replaced or restored
-                self._conn = None
+            if self._kept(now):
+                return
             again = now is not None and self._seen == now[:2]
             self._seen = now and now[:2]
             if again:
@@ -262,6 +270,7 @@ def _write(*, create: bool = False) -> Iterator[sqlite3.Connection]:
     with _available(path):
         if not create and not path.exists():
             raise FileNotFoundError("no conversation store")
+        _idle.before_write(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         secure_db_files(path, create_main=create)  # before the first row: it holds every profile's chat addresses
         with _open_read_only(path) as conn:  # open_db may already change the file of a newer release

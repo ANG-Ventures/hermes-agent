@@ -380,6 +380,7 @@ def test_two_processes_that_upsert_one_key_get_one_id():
 # --- the idle connection: no read is the last close of the file (t_89934a89) ---------------------------------------
 
 
+@pytest.mark.requires_wal
 def test_a_process_that_reads_again_keeps_the_file_open_and_blocks_no_checkpoint():
     cid, path = _upsert(session="s1"), store.conversations_db_path()
     store.get(cid)
@@ -397,6 +398,7 @@ def test_a_process_that_reads_again_keeps_the_file_open_and_blocks_no_checkpoint
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows cannot replace an open file")
+@pytest.mark.requires_wal
 @pytest.mark.parametrize("how", ["replaced", "copied over in place", "removed"])
 def test_the_idle_connection_lets_go_of_a_file_that_is_not_the_store_any_more(tmp_path, how):
     cid, path = _upsert(session="s1"), store.conversations_db_path()
@@ -423,6 +425,23 @@ def test_the_idle_connection_lets_go_of_a_file_that_is_not_the_store_any_more(tm
         assert [store.get(cid).current_session_id for _ in range(3)] == ["s1"] * 3
         assert has_live_connection(path)
     assert not process_holds_open_fd(tmp_path / "old-shm")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows cannot replace an open file")
+@pytest.mark.requires_wal
+def test_a_write_right_after_a_restore_in_place_reaches_the_restored_store(tmp_path):
+    cid, path = _upsert(session="s1"), store.conversations_db_path()
+    _rows("PRAGMA wal_checkpoint(TRUNCATE)")
+    backup = Path(shutil.copy(path, tmp_path / "backup.db"))
+    store.get(cid), store.get(cid)
+    assert has_live_connection(path)
+    _upsert(session="s2")  # its frames stay in the WAL: this close is not the last one
+    for name in ("-wal", "-shm"):
+        path.with_name(path.name + name).unlink()
+    path.write_bytes(backup.read_bytes())
+    assert _upsert(session="s3") == cid
+    assert store.get(cid).current_session_id == "s3"
+    assert _rows("PRAGMA integrity_check") == [("ok",)]
 
 
 _FORK = """
