@@ -1421,19 +1421,14 @@ def test_undo_takes_no_verdict_of_before_an_older_rebuild_s_note_for_live_work(b
     assert [r[0] for r in c.execute('SELECT outcome FROM review_cycles')] == ['withdrawn']
 
 
-def _follow(out, tid):
-    """Run the commands the report prints for a blocked review with no history left, as they are printed."""
-    def printed(start):
-        line = next((x for x in out.splitlines() if x.startswith(start)), '')
-        return [x.removeprefix('hermes kanban ') for x in re.findall("'([^']*)'", line)]
-
-    assign, unblock, request = printed('blocked reviews with no history left')
-    around = printed(f'{tid} waits on a parent')
-    unlinks, links = ([x for x in around if x.startswith(verb)] for verb in ('unlink ', 'link '))
-    for command in (assign, unblock, *unlinks, request, *links):
+def _follow(out, tid, start='blocked reviews with no history left'):
+    """Run the commands a line of the report prints for the card, as they are printed."""
+    line = next(x for x in out.splitlines() if x.startswith(start))
+    assert line.endswith(f': 1 {tid}')
+    for command in re.findall("'([^']*)'", line):
         for name, value in (('<id>', tid), ('<builder>', 'builder-b'), ('<who>', 'reviewer-a')):
             command = command.replace(name, value)
-        assert _cli(*command.split()) == 0, command
+        assert _cli(*command.removeprefix('hermes kanban ').split()) == 0, command
 
 
 @pytest.mark.parametrize('policy', ['all', 'milestone_only'])
@@ -1447,21 +1442,26 @@ def test_the_printed_commands_restore_a_blocked_review_with_no_history_left(boar
     parents = [kb.create_task(c, title='parent', assignee='worker') for _ in kinds]
     for parent, kind in zip(parents, kinds):
         kb.link_tasks(c, parent, tid, kind=kind)
+        kb.edit_task(c, parent, body=f'Follow-up: {tid}')   # such a link could not be made again (Prism 32740f7b75ae)
     kb.link_tasks(c, other, tid, kind='derived-from')   # holds nothing
     before = kb.parent_links(c, tid)
     c.execute("DELETE FROM task_events WHERE kind='blocked'")
     assert rebuild('--open-cards') == 0
-    _follow(capsys.readouterr().out, tid)
-    card = kb.get_task(c, tid)
-    assert (card.status, card.assignee) == ('review', 'reviewer-a')
-    assert kb.parent_links(c, tid) == before
-    if parents:   # it still waits, and the end of its parents gives it to the reviewer
-        assert not kb.claim_review_task(c, tid) and kb.get_task(c, tid).status == 'todo'
+    out, behind = capsys.readouterr().out, 'of these, behind an unfinished parent'
+    assert (behind in out) == bool(parents)
+    if parents:
+        _follow(out, tid, behind)
+        assert kb.parent_links(c, tid) == before
         for parent in parents:
             assert kb.complete_task(c, parent, summary='done')
         kb.recompute_ready(c)
-        card = kb.get_task(c, tid)
-        assert (card.status, card.assignee) == ('review', 'reviewer-a')
+        assert kb.get_task(c, tid).status == 'blocked'   # it waits for the steps, and the report still names it
+        assert rebuild('--open-cards') == 0
+        out = capsys.readouterr().out
+        assert behind not in out
+    _follow(out, tid)
+    card = kb.get_task(c, tid)
+    assert (card.status, card.assignee) == ('review', 'reviewer-a')
     assert rebuild('--open-cards') == 0
     assert "--reviewer <who>'): 0\n" in capsys.readouterr().out
 
