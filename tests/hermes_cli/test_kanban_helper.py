@@ -58,6 +58,19 @@ def test_every_board_tool_but_the_three_reads_is_refused_on_this_side(req, monke
     assert all(args.get("task_id") == req["task_id"] for _n, args in called)
 
 
+def test_it_reads_no_file_of_another_card(req):
+    import tools.kanban_tools  # noqa: F401  (registers the toolset)
+    with kb.connect_closing() as conn:
+        other = kb.create_task(conn, title="o", assignee="alpha")
+        ours, theirs = (kb.store_attachment_bytes(conn, tid, "a.txt", b"hello") for tid in (req["task_id"], other))
+    stub = hs.HelperStub(COMMIT, req)
+
+    def read(att, **args):
+        return stub.on_tool({"name": "kanban_attachment_read", "args": {"attachment_id": att, **args}})
+    assert "hello" in read(ours)
+    assert "is not an attachment of" in read(theirs, task_id=other)
+
+
 @pytest.mark.parametrize("said, why", [
     ({"error": "kanban_show refused by the gate"}, "the card could not be read: kanban_show refused by the gate"),
     ({"task": {}, "worker_context": "worker context unavailable: archived history unreadable (x)"}, "could not be read"),

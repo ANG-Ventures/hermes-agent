@@ -51,6 +51,7 @@ def rig(env, tmp_path, monkeypatch):  # noqa: F811
     monkeypatch.setattr(ah, "run_entry", REAL_RUN_ENTRY)
     monkeypatch.setattr(ah, "_alive", lambda key: (t := ah._INFLIGHT.get(key)) is not None and not t.done())
     monkeypatch.setattr(pool, "LOOK_SECONDS", 0.02)
+    monkeypatch.delenv("INVOCATION_ID", raising=False)      # under systemd a start goes through a scope's wrapper
     cfg = {"placement": {"main_train": "pool"}, "pool_profile": "default"}
     monkeypatch.setattr("gateway.kanban_wake_child_route.wake_child_cfg", lambda *_a: cfg)
     monkeypatch.setattr(pool, "_routes", lambda *_a: [{"provider": "p", "model": "m"}])
@@ -126,6 +127,14 @@ def test_the_answer_is_applied_by_the_executor_once(rig):
     with kb.connect_closing() as conn:
         kinds = [e.kind for e in kb.list_events(conn, tid)]
     assert kinds.count(ah.RECEIPT_KIND) == 1 and kinds.count(rec.KIND) == 1
+
+
+def test_a_token_in_an_answer_is_masked_on_the_card_and_the_answer_still_applies(rig):
+    token = "ghp_" + "a1B2" * 9
+    tid = _go(rig, f"answer('acknowledge', 'found {token}')")
+    assert _claim()["outcome"] == "acknowledge"
+    with kb.connect_closing() as conn:
+        assert token not in str([e.payload for e in kb.list_events(conn, tid)])
 
 
 @pytest.mark.parametrize("script, why", [

@@ -123,6 +123,8 @@ class HelperStub(loop.Stub):
         if msg.get("name") not in TOOLS:
             return tool_error(f"{msg.get('name')} refused: a card-event helper only reads the board")
         args = {"task_id": self.task, **dict(msg.get("args") or {}), "board": self.req["board"] or "default"}
+        if msg["name"] == "kanban_attachment_read":
+            args["task_id"] = self.task         # a file of another card is then refused, as for a worker
         return super().on_tool({"name": msg["name"], "args": args})
 
     def on_tick(self, msg: dict) -> list[str]:

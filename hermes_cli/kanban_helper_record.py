@@ -63,8 +63,9 @@ def home_op(op: str, board: Optional[str] = None, *, task_id: str, event_id: int
     if op == "state":
         return _state(board, task_id)
     if op == "write":
+        from hermes_cli.kanban_db import redact_review_value
         from hermes_cli.kanban_db_notify import write_helper_answer
-        value = {**(record or {}), "claim_event_id": int(event_id)}
+        value = {**redact_review_value(record or {}), "claim_event_id": int(event_id)}      # it stays on the card
         if isinstance(value.get("final"), str):
             value["final"] = value["final"][-FINAL_MAX:]
         return write_helper_answer(task_id, int(event_id), KIND, value, board=board)
