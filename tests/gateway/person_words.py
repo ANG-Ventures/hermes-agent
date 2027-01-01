@@ -40,7 +40,7 @@ NO_WORDS = frozenset({
     "message_type", "user_id", "user_name", "source", "message_id", "delivery_id", "ledger_message_id",
     "reply_anchor_override", "platform_update_id", "media_types", "reply_to_message_id", "reply_to_author_id",
     "reply_to_author_name", "auto_skill", "channel_prompt", "timestamp", "_goal_round", "edit_revision", "wake_kind",
-    "deferred_reply_text", "_senders", "_messages", "_reply_route", "_turn_origin", "_turn_client", "_webhook_delivery_platforms",
+    "deferred_reply_text", "_senders", "_reply_route", "_turn_origin", "_turn_client", "_webhook_delivery_platforms",
     "_webhook_pre_upgrade_key", "_loop_session_id", "_claimed_owner", "_stop_revoked_confirm_keys", "invoke_timing",
     "_goal_reply", "metadata", "prompt_response",
 })

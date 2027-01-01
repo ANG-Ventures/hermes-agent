@@ -37,7 +37,7 @@ logger = logging.getLogger(__name__)
 # and source_turn_at_defaulted (True when that time was unknown and sync time was used).
 # and the chat message the turn came from (source_message.metadata).
 PROVENANCE_KEYS = ("source_session_id", "source_turn_at", "source_turn_at_defaulted", "source_platform", "source_chat_id",
-                   "source_message_id", "source_message_rule", "source_message_ids")
+                   "source_message_id")
 
 try:
     from .window import drain_paused as _drain_paused

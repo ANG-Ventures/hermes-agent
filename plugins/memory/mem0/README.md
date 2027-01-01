@@ -128,16 +128,15 @@ fact has one. Ranking does not change.
 
 ### Which message a fact came from
 
-Every fact captured from a turn that a Discord, Telegram or Matrix message opened keeps that message in its metadata (with
-`capture_provenance`, and always on Hindsight): `source_platform`, `source_chat_id`, `source_message_id`. The store writes several
-facts from one turn and does not say which message each is from, so `source_message_rule` says how the id was picked: `only` (the
-turn holds one message), `only_with_words` (one of several has text), `first` (the first of several, or of a turn corrected while
-it ran), `one_of_several` (a restart lost their order). With several, `source_message_ids` holds every known id. An automatic
-notice, a cron job, an API request and a text typed in a Desktop client name no message.
+With `capture_provenance`, a fact captured from a turn that one Discord, Telegram or Matrix message opened keeps that message in
+its metadata: `source_platform`, `source_chat_id`, `source_message_id`. The store writes several facts from one turn and does not
+say which message each is from, so a turn that holds more than one names none: an album, a burst of photos, messages sent close
+together, a correction or a steer while it ran. Nor does an automatic notice, a cron job, an API request or a text typed in a
+Desktop client.
 
 | key | default | |
 |---|---|---|
-| `show_source_message` | `false` | `true`: the automatic recall shows `- <fact> [captured from Discord <id>]` (`Telegram msg <n>`, `matrix:<event id>`; `, one of several messages` after an id that may not be the one), `memory_search` adds the same as `captured_from`. It is where the fact was heard, not proof that the owner ruled it: an uncited owner rule keeps its label. `supersedes` takes a line with or without it |
+| `show_source_message` | `false` | `true`: `memory_search` adds `"captured_from": {"platform": "discord", "chat_id": "<id>", "message_id": "<id>"}` to a result that has it. It is where the fact was heard, not proof that the owner ruled it: an uncited owner rule keeps its label. The automatic recall does not show it |
 
 ### Whose words a captured turn holds
 

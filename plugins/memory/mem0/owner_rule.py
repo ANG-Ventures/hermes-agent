@@ -9,7 +9,6 @@ import re
 from typing import Any
 
 from . import ruling_citation as lint
-from . import source_message
 from .config_schema import _truthy
 
 LABEL = "no source message, not proof of a rule"
@@ -80,4 +79,4 @@ def line(row: Any, config: Any) -> str:
 
 def unlabelled(text: str) -> str:
     """A line copied from the profile or the automatic recall, back to the stored text that ``supersedes`` names."""
-    return _SUFFIX_RE.sub("", source_message.without(_LEARNED_RE.sub("", text)))
+    return _SUFFIX_RE.sub("", _LEARNED_RE.sub("", text))

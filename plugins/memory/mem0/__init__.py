@@ -2769,7 +2769,9 @@ class Mem0MemoryProvider(MemoryProvider):
             # a stable per-turn ordinal so the idempotency key is deterministic across retries
             self._capture_turn_ordinal = getattr(self, "_capture_turn_ordinal", 0) + 1
             try:
-                provenance = source_message.added(self._turn_provenance(session_id, turn_user_at), turn_message)
+                provenance = self._turn_provenance(session_id, turn_user_at)
+                if self._capture_provenance:   # Hindsight gets its date without it
+                    provenance = {**(provenance or {}), **source_message.metadata(turn_message)}
             except Exception as e:  # provenance never costs a capture: enqueue exactly as without it
                 logger.debug("mem0 capture provenance skipped: %s", e)
                 provenance = None

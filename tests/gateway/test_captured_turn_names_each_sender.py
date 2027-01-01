@@ -65,9 +65,9 @@ def documents(monkeypatch, tmp_path, request):
         "api_key": "fake", "base_url": "http://127.0.0.1:1/v1", "provider": "openai-compat"})
 
     async def run(mode, *others, attribute=True, rounds=1, then=(), opener=DANA, during=None, after=None,
-                  arrives=False):
+                  arrives=False, **config):
         opener = opener if isinstance(opener, MessageEvent) else _event(*opener)
-        provider = new_provider("hindsight", attribute_turns=attribute)
+        provider = new_provider("hindsight", attribute_turns=attribute, **config)
         provider.initialize("s", platform="telegram", user_id="U1", user_name="Dana Example",
                             chat_type=opener.source.chat_type)
         manager = MemoryManager()

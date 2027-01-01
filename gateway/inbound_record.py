@@ -598,7 +598,6 @@ def mark_merged(target: Any, *others: Any) -> None:
             getattr(e, "message_id", None), *(getattr(e, "_constituent_message_ids", None) or ()), *getattr(e, "merged_message_ids", ()))]
         target.merged_message_ids = tuple(dict.fromkeys(str(mid) for mid in ids if mid is not None))
     try:  # every merge site calls this, also on Discord (no record): session_model consent reads it (t_bd8162f6)
-        target._messages = tuple(m for e in (target, *others) for m in _messages(e))
         target.inbound_merged, target._said_apart = True, False
         target._maybe_answered = any(getattr(e, "_maybe_answered", False) for e in (target, *others))
         for files in ("_followup_files", "_update_files", "_spooled_updates"):
@@ -710,27 +709,25 @@ def _senders(event: Any) -> tuple:
     return (_sender(source, sender_id, name),)
 
 
-def _messages(event: Any) -> tuple:
-    """``(message id, whether it has words)`` of each platform message *event* holds, in order. One without an id counts
-    too: ``(None, True)`` in front says that the batch lost its list and its own id may be any of them."""
-    if batch := getattr(event, "_messages", None):
-        return tuple(map(tuple, batch))   # lists when the event was replayed after a restart
-    message_id, text = getattr(event, "message_id", None), getattr(event, "text", None)
-    own = (None if message_id is None else str(message_id), bool(isinstance(text, str) and text.strip()))
-    return ((None, True), own) if getattr(event, "inbound_merged", False) else (own,)
+def one_message(event: Any) -> bool:
+    """Whether *event* is one platform message: not a batch, nor a stored row that does not say so."""
+    return event._one_message and not event.inbound_merged
 
 
-def turn_message(api: Any, source: Any, message_id: Any) -> dict[str, Any] | None:
-    """The chat messages that opened the turn this context runs, for memory provenance only: ``{"platform", "chat_id",
-    "messages"}`` (``_messages``). None for a turn that no message of a chat opened. *message_id* is the turn's own; an
-    event with another id is not this turn's."""
+def turn_message(api: Any, message_id: Any) -> dict[str, Any] | None:
+    """The chat message that opened the turn this context runs, ``{"platform", "chat_id", "message_id"}``, for memory
+    provenance only. None when no message of a chat did, or when it cannot be told which one: a batch, or an event that is
+    not this turn's (*message_id* is the turn's own). A leftover steer's event has no id; the turn's is its record's, which
+    names none for several messages (``leftover_message_id``)."""
     from gateway.session_context import _SESSION_TURN_EVENT
     event = _SESSION_TURN_EVENT.get()
-    if api is not None or message_id is None or getattr(event, "internal", False):
+    if (api is not None or message_id is None or event is None or event.internal or not one_message(event)
+            or str(event.message_id or message_id) != str(message_id)):
         return None
-    mine = event is not None and str(getattr(event, "message_id", None)) == str(message_id)
-    return {"platform": getattr(source.platform, "value", source.platform), "chat_id": source.chat_id,
-            "messages": _messages(event) if mine else ((str(message_id), True),)}
+    source, chat_id = event.source, event.source.chat_id
+    if source.auto_thread_created and str(source.message_id) == str(message_id):
+        chat_id = source.parent_chat_id   # Discord opened the thread for this message, which stands in the channel
+    return {"platform": getattr(source.platform, "value", source.platform), "chat_id": chat_id, "message_id": str(message_id)}
 
 
 def _sender(source: Any, sender_id: Any, name: Any) -> tuple:

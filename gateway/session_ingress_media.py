@@ -239,7 +239,7 @@ def ingress_fingerprint(payload, raw=None):
     envelope = {**payload['native_text_v1']}
     envelope.pop('ingress_sha256', None)
     envelope.pop('written', None)  # an earlier build's fingerprint has no such field
-    envelope.pop('messages', None)  # nor this one
+    envelope.pop('one_message', None)  # nor this one
     if 'media' in envelope:
         envelope['media'] = [[media['sha256'], media['size']] for media in envelope['media']]
     received = {**payload, 'native_text_v1': envelope}

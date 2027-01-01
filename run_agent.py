@@ -1092,6 +1092,7 @@ class AIAgent(
         is almost certainly a retry of the same intent, and a prefetch keyed on the interrupted turn would
         fire against stale context. See #15218.
         """
+        turn_message = vars(self).pop("_turn_message", None)   # this turn's alone: the gateway sets it per turn
         if interrupted or not (self._memory_manager and final_response and original_user_message):
             return
         # Flatten multimodal parts to text (newline-joined for memory).
@@ -1130,10 +1131,8 @@ class AIAgent(
                 sync_kwargs["turn_user_at"] = turn_user_at
             if machinery:
                 sync_kwargs["turn_is_machinery"] = True
-            elif message := vars(self).get("_turn_message"):
-                # A correction is part of the text too; its own id is not kept.
-                sync_kwargs["turn_message"] = {**message, "messages": (*message["messages"], *[
-                    (None, True) for _ in (vars(self).get("_turn_words") or ())[1:]])}
+            elif turn_message:
+                sync_kwargs["turn_message"] = turn_message
             if speakers:
                 sync_kwargs["turn_speakers"] = speakers
             if shared:

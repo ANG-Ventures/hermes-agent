@@ -3764,6 +3764,7 @@ def note_steer_injected(agent, text) -> None:
     tool batch) leaves it unsettled, so it is reported as ``missed_steer``.
     Agents without an inject sink keep the immediate delivery note.
     """
+    agent._turn_message = None   # the turn is no longer one message's (``gateway.inbound_record.turn_message``)
     sink = getattr(agent, "_steer_inject_sink", None)
     if not callable(sink):
         note_steer_delivered(agent, text)
