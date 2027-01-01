@@ -1370,8 +1370,8 @@ Every chat back to a copy, except where a card line or an entry for one chat say
 hermes config set delegation.boomerang.wake_child.model inherit
 ```
 
-Both commands save the value and then print that the key is not a recognized one. The gateway
-does read it; `--force` leaves that notice out. `hermes kanban show <card>` prints the home
+Neither command needs `--force`. `hermes config get delegation.boomerang.wake_child` prints every
+key of this block with its current value. `hermes kanban show <card>` prints the home
 session id as `session`. An entry belongs to that one session id, so a chat that gets a new id,
 for example after `/new`, needs a new entry. Every level is read again for each event, with no
 restart: the card line when the gateway takes the event, the two config keys when its helper
@@ -1425,9 +1425,10 @@ A copy is not always possible, also when the setting asks for one:
 
 With `delegation.boomerang.wake_child.model` set, a child runs on that model instead
 of the chat's own. It copies nothing of the chat, so it starts at once while the chat is in
-the middle of a turn. A slot name (`opus`) runs on `wake_child.provider` when that is set,
-else on the chat's provider when it lists the model, else on the provider
-`model.aliases` names for the slot (an alias written without a provider names none).
+the middle of a turn. A slot name (`opus`) runs on
+`delegation.boomerang.wake_child.provider` when that is set, else on the chat's provider
+when it lists the model, else on the provider `model.aliases` names for the slot
+(an alias written without a provider names none).
 A chat pinned to one seat keeps that seat for its own model: a child on another model runs
 on the provider `model.aliases` names for it, else on the seat's pool.
 Write a provider name in `wake_child.provider`, not `auto`. A one-seat provider whose seat is
