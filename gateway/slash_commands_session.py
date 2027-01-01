@@ -621,6 +621,7 @@ class GatewaySessionCommandsMixin:
         """Handle /retry command - re-send the last user message."""
         # The canonical projection skips bookkeeping rows (role=user + display_kind) and pure
         # handoffs while still recognizing a real ask embedded in a compaction carrier.
+        from session_rules.retry import keep_notices
         from session_rules.turns import (
             history_before_user_originated_turn, retryable_user_text, split_user_originated_turn,
             user_originated_turn_view,
@@ -635,6 +636,7 @@ class GatewaySessionCommandsMixin:
             pinned = owned and await asyncio.to_thread(
                 _authority_store(owned).messages.active_message_ids, session_entry.session_id)
             history = await self.async_session_store.load_transcript(session_entry.session_id)
+            rows = await self.async_session_store.load_transcript(session_entry.session_id, repair_alternation=False)
         except TranscriptReadError:
             return history_unreadable()
         except Exception:
@@ -644,12 +646,16 @@ class GatewaySessionCommandsMixin:
                               if user_originated_turn_view(history[i]) is not None), None)
         if last_user_idx is None:
             return t("gateway.retry.no_previous")
+        history, last_user_idx, kept = keep_notices(history, last_user_idx, rows)
         # Resolve text + scaffold-preserving prefix BEFORE any write; messaging retries cannot
         # reconstruct attachments, so media/unknown content is rejected with the session untouched.
         try:
             truncated, live_view = history_before_user_originated_turn(history, last_user_idx)
             last_user_msg = retryable_user_text(live_view.get("content"))
+            truncated += kept
             handoff, _ = split_user_originated_turn(history[last_user_idx])
+            # The rewind drops every row after the carrier; with rows to keep, the rewrite stores the scaffold.
+            rewind = handoff is not None and not kept
         except ValueError as exc:
             return t("gateway.retry.unsafe", error=exc)
         note = "[The user sent an image"  # run_inbound._enrich_message_with_vision
@@ -666,9 +672,9 @@ class GatewaySessionCommandsMixin:
 
         if owned:
             return (await self._retry_in_admission(
-                event, session_entry, owned, pinned, truncated, last_user_msg, handoff is not None,
+                event, session_entry, owned, pinned, truncated, last_user_msg, rewind,
                 history[last_user_idx])) or ""
-        if handoff is not None:
+        if rewind:
             # Composite carrier (one row = retained summary + live ask): the carrier-aware rewind
             # archives it and inserts the pure scaffold atomically, reselecting the latest carrier
             # on the same snapshot so a concurrent newer turn is never removed for stale text.
