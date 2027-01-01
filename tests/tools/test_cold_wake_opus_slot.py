@@ -162,7 +162,8 @@ def test_a_spent_helper_chain_never_ends_on_the_flagship_of_the_chats_own_list(m
 
     _children, [reason] = _dispatched(monkeypatch, _runner(model, provider), result=walk, wake_child={
         "model": "opus", "provider": "claude-alr", "fallback": ["claude-alr/opus", "claude-dtlr/opus", "cpa/sol"]})
-    assert reason.startswith("child failed") and not [m for m in ran if "fable" in m or "astra" in m]
+    assert not [m for m in ran if "fable" in m or "astra" in m]
+    assert reason.startswith("child failed")
     assert ran[:4] == [OPUS, OPUS, "gpt-6.2-sol", model]   # the chain in its order, then the chat's own route
 
 
