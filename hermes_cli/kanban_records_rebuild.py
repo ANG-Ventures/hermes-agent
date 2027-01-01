@@ -76,7 +76,7 @@ def setup_parser(sub):
                         help='Take back what earlier rebuilds wrote to the board; rows written since by live work stay')
     parser.add_argument('--check', action='store_true',
                         help='Only count what a rebuild would still write, without asking GitHub. Exit 1 while a row of '
-                             f"{', '.join(_MANDATORY_TABLES)} is missing, or a card's review or ruling would be lost: until it "
+                             f"{', '.join(_MANDATORY_TABLES)} is missing, or a card's review, ruling or PR would be lost: until it "
                              'is 0 on every board, records.prs, reviews and decisions may not go to on')
     parser.add_argument('--into', type=Path, help='Replay with original proof on an existing offline copy only')
     parser.set_defaults(records_run=_command)
@@ -381,7 +381,11 @@ def _openings(c, tid):
         elif first is None or (reviews._entered_again(c, tid, first[0], eid + 1)
                                if said.get('source') == 'lifecycle_entry_repair' else _built_again(c, tid, first[0], said)):
             past = first or past
-            first = (eid, said.get('implementer'), at)
+            name = said.get('implementer')
+            # The board's own repair writes a placeholder when it knows no builder.
+            if said.get('source') in ('lifecycle_entry_repair', 'lifecycle_repair') and not reviews.is_builder(name):
+                name = None
+            first = (eid, name, at)
     return first, past
 
 
@@ -590,31 +594,62 @@ def _own(c, scope, args=()):
             yield tid, run, at, prs._key(ref.repo, ref.number)
 
 
+def _claimed(c, card, key):
+    """``(earliest, latest)`` the card can first have handed the PR back, each ``(time, event)``, or None when no run names
+    it. A run has the order of its hand-back's event, not that of its id: that one dates from the claim. An edit of the
+    finished run may be what named the PR, or may have named it once more: the span holds both, unless the rows written
+    at the hand-back tell."""
+    spans = []
+    for _, run, _, pr in _own(c, 't.id=?', (card,)):
+        if pr != key:
+            continue
+        started, at, event = c.execute(
+            "SELECT started_at,coalesce(ended_at,started_at),(SELECT min(id) FROM task_events WHERE task_id=r.task_id AND "
+            "run_id=r.id AND +kind IN ('completed','review_requested')) FROM task_runs r WHERE id=?", (run,)).fetchone()
+        first, last = (at, event or 0), (at, event or sys.maxsize)
+        edits = [tuple(r) for r in c.execute(
+            "SELECT created_at,id FROM task_events WHERE task_id=? AND run_id=? AND +kind='edited' AND json_valid(payload) "
+            "AND instr(json_extract(payload,'$.fields'),'\"metadata\"') ORDER BY id", (card, run))]
+        if edits:
+            # A row of an offline copy's rebuild has the time its run started.
+            live = {tuple(r) for r in c.execute(
+                "SELECT repo,number FROM card_prs WHERE task_id=? AND run_id=? AND source='handback' AND created_at>=? "
+                'AND created_at>? AND created_at<?', (card, run, at, started, edits[0][0]))}
+            if key not in live:
+                first, last = edits[0] if live else first, max(last, edits[-1])
+        spans.append((first, last))
+    return (min(first for first, _ in spans), min(last for _, last in spans)) if spans else None
+
+
 def _first(c, tid, holder, key):
     """The card handed the PR back before the card ``holder`` that implements it: its writer recorded nothing then, and the
-    later card's did. A correction by hand stands, also one that confirmed the holder: then only its event tells."""
+    later card's did. None when nothing tells who was first. A correction by hand stands, also one that confirmed the
+    holder: then only its event tells."""
     source, created = c.execute('SELECT source,created_at FROM card_prs WHERE task_id=? AND repo=? AND number=? '
                                 'AND ended_at IS NULL', (holder, *key)).fetchone()
     said = c.execute("SELECT json_extract(payload,'$.role') FROM task_events WHERE task_id=? AND +kind='card_pr_linked' AND "
                      "json_valid(payload) AND json_extract(payload,'$.pr')=? ORDER BY id DESC LIMIT 1",
                      (holder, f'{key[0]}#{key[1]}')).fetchone()
-    if source == 'verb' or said and said[0] == prs.IMPLEMENTS:
+    mine = _claimed(c, tid, key)
+    if source == 'verb' or said and said[0] == prs.IMPLEMENTS or mine is None:
         return False
+    theirs, row = _claimed(c, holder, key), ((created, 0), (created, sys.maxsize))
+    if theirs is None:   # the run is gone
+        theirs = row
+    elif source == 'opened':   # its branch claimed the PR
+        theirs = min(theirs[0], row[0]), min(theirs[1], row[1])
+    return True if mine[1] < theirs[0] else False if theirs[1] < mine[0] else None
 
-    def handed(card):
-        return [tuple(c.execute('SELECT coalesce(ended_at,started_at),id FROM task_runs WHERE id=?', (run,)).fetchone())
-                for _, run, _, pr in _own(c, 't.id=?', (card,)) if pr == key]
 
-    def surely(at, run):
-        # An edit of the finished run may be what named the PR. The holder gets the benefit of that doubt.
-        edit = c.execute("SELECT max(created_at) FROM task_events WHERE task_id=? AND run_id=? AND +kind='edited' AND "
-                         "json_valid(payload) AND instr(json_extract(payload,'$.fields'),'\"metadata\"')", (tid, run)).fetchone()[0]
-        return (at, run) if edit is None else (edit, sys.maxsize)
-    theirs = handed(holder)
-    if source == 'opened' or not theirs:   # its branch claimed the PR, or the run is gone
-        theirs.append((created, 0))
-    mine = [surely(*at) for at in handed(tid)]
-    return bool(mine) and min(mine) < min(theirs)
+def _unsettled(c, scope):
+    """``(PR, its card, the other)`` where another card may have handed the PR back first and nothing tells."""
+    found = set()
+    for tid, _, _, key in _own(c, scope):
+        role, source = prs._open_row(c, tid, *key)
+        holder = role == prs.WORKS_ON and source != 'verb' and prs._implementer(c, *key)
+        if holder and _first(c, tid, holder, key) is None:
+            found.add((f'{key[0]}#{key[1]}', holder, tid))
+    return sorted(found)
 
 
 def _known(c, tid, key, *, sure=False):
@@ -1098,16 +1133,20 @@ def _check(c, board, scope, copy):
     missing = {table: (rows(table) - before[table]).total() for table in _MANDATORY_TABLES}
     print(f'{board}: ' + ', '.join(f'{table} {n}' for table, n in missing.items())
           + f"; pull requests to ask GitHub about {len(unknown)}; reviews to unblock first {len(owed['lost'])}")
-    unusable = _unusable(c)
+    unusable, unsettled = _unusable(c), _unsettled(c, scope)
     if owed['unnamed']:
         print(f"{_UNNAMED}: {len(owed['unnamed'])}", *owed['unnamed'])
     if unusable:
         print('proven rulings with a rebuilt row, which no reader accepts; say each again in a new comment, '
               'a home ruling from the chat of the card and with its message id: '
               f'{len(unusable)}', *unusable)
+    if unsettled:
+        print("pull requests that one of two cards handed back first and nothing tells which, name it with 'hermes kanban "
+              f"records pr-link <card> <PR> --role implements': {len(unsettled)}",
+              *(f'{pr} ({holder} has it, or {other})' for pr, holder, other in unsettled))
     if any(missing.values()) or owed['lost']:
         print('REFUSED: records.prs, reviews and decisions may not go to on: run this command with --apply instead of --check')
-    elif owed['unnamed'] or unusable:
+    elif owed['unnamed'] or unusable or unsettled:
         print('REFUSED: records.prs, reviews and decisions may not go to on: see to the cards above, --apply cannot')
     else:
         print('complete: the rows hold the history of this board')

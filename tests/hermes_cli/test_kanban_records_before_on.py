@@ -12,6 +12,7 @@ from tests.hermes_cli import test_kanban_records_mandatory as mandatory
 from tests.hermes_cli.test_kanban_records_prs import _cli
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_journal as journal
+from hermes_cli import kanban_lifecycle_repair as lifecycle_repair
 from hermes_cli import kanban_open_pr as op
 from hermes_cli import kanban_pr_owner as owner
 from hermes_cli import kanban_records_prs as krp
@@ -100,20 +101,13 @@ def test_the_card_that_handed_a_pr_back_first_keeps_it_after_an_upgrade(home, co
     assert _table(conn, "card_prs") == before
 
 
-@pytest.mark.parametrize("why", ["by hand", "it was first"])
-def test_a_rebuild_leaves_a_pr_with_the_card_that_has_it_by_right(home, conn, why):
-    """f5d7187d8272: a correction by hand stands, and so does a card whose own older hand-back no row knows."""
+def test_a_rebuild_leaves_a_pr_that_was_given_by_hand(home, conn):
+    """f5d7187d8272: a correction by hand stands."""
     with rec.older_writers():
-        if why == "it was first":
-            holder = mandatory._done(conn, PR)
-            conn.execute("UPDATE task_runs SET started_at = started_at - 120, ended_at = ended_at - 120")
         other = mandatory._done(conn, PR)
-        conn.execute("UPDATE task_runs SET started_at = started_at - 60, ended_at = ended_at - 60")
-    if why == "by hand":
-        holder = mandatory._done(conn, PR)
-        conn.execute("UPDATE card_prs SET source = 'verb'")
-    else:
-        assert kb.edit_task(conn, holder, result="ok", metadata={"pr_url": PR})
+    conn.execute("UPDATE task_runs SET started_at = started_at - 60, ended_at = ended_at - 60")
+    holder = mandatory._done(conn, PR)
+    conn.execute("UPDATE card_prs SET source = 'verb'")
     assert _rebuild("--apply") == 0 and _rebuild("--check") == 0
     assert _roles(conn) == {holder: "implements", other: "works_on"}
 
@@ -215,7 +209,7 @@ def test_the_check_refuses_while_a_review_names_no_builder(home, conn, capsys):
 
 def _later(conn, seconds):
     """Everything on the board so far happened ``seconds`` earlier."""
-    conn.execute("UPDATE task_runs SET started_at = started_at - ?, ended_at = ended_at - ?", (seconds, seconds))
+    conn.execute("UPDATE task_runs SET started_at = started_at - ?, ended_at = ended_at - ?", (seconds + 1, seconds))
     conn.execute("UPDATE task_events SET created_at = created_at - ?", (seconds,))
     conn.execute("UPDATE card_prs SET created_at = created_at - ?", (seconds,))
 
@@ -328,6 +322,118 @@ def test_a_pr_link_that_confirms_the_owner_stands(home, conn):
     assert _cli("records", "pr-link", later, PR, "--role", "implements") == 0
     assert _rebuild("--apply") == 0 and _rebuild("--check") == 0
     assert _roles(conn) == {later: "implements", older: "works_on"}
+
+
+# --- the second review ---------------------------------------------------------------------------
+
+def _implementer(conn):
+    return [t for t, role in _roles(conn).items() if role == "implements"]
+
+
+def test_an_edit_before_the_hand_back_does_not_date_it(home, conn):
+    """d0a208023489: the edit is of another run."""
+    first = mandatory._done(conn, mandatory.OTHER)
+    assert kb.edit_task(conn, first, result="ok", metadata={"pr_url": mandatory.OTHER, "note": "n"})
+    _later(conn, 60)
+    holder = mandatory._done(conn, PR)
+    _later(conn, 60)
+    with rec.older_writers():
+        assert kb.reopen_task(conn, first, to_status="ready", reason="again", actor="apollo")
+        assert kb.claim_task(conn, first)
+        assert kb.complete_task(conn, first, summary="ok", metadata={"pr_url": PR}, force=True)
+    assert _rebuild("--apply") == 0 and _rebuild("--check") == 0
+    assert _roles(conn) == {holder: "implements", first: "works_on"}
+
+
+def test_a_former_reviewer_chosen_to_build_is_no_gap(home, conn):
+    """8fd7ef37ec88: no builder is known, but the reviewer of the ended review was given the work after it."""
+    tid = mandatory._card(conn, reviewer="reviewer")
+    assert kb.complete_task(conn, tid, summary="ok", force=True)
+    assert kb.reopen_task(conn, tid, to_status="todo", reason="again", actor="apollo")
+    assert kb.assign_task(conn, tid, "someone") and kb.assign_task(conn, tid, "reviewer")
+    conn.execute("UPDATE review_cycles SET implementer = NULL, open_event = NULL")
+    assert _rebuild("--apply") == 0
+    assert _rebuild("--check") == 0
+
+
+def test_a_pr_the_holder_added_to_an_old_run_is_no_earlier_hand_back(home, conn):
+    """e5c5b1d247f2: the row of the PR that the run named first tells that the edit brought this one."""
+    with rec.older_writers():
+        first = kb.create_task(conn, title="t", assignee="worker")
+    holder = mandatory._done(conn, mandatory.OTHER)
+    _later(conn, 60)
+    with rec.older_writers():
+        assert kb.claim_task(conn, first)
+        assert kb.complete_task(conn, first, summary="ok", metadata={"pr_url": PR}, force=True)
+    _later(conn, 60)
+    assert kb.edit_task(conn, holder, result="ok", metadata={"pr_url": PR})
+    assert _implementer(conn) == [holder]
+    assert _rebuild("--apply") == 0 and _rebuild("--check") == 0
+    assert _roles(conn) == {first: "implements", holder: "works_on"}
+
+
+@pytest.mark.parametrize("confirmed", ["holder", "other"])
+def test_the_check_names_a_pr_when_an_edit_hides_who_was_first(home, conn, capsys, confirmed):
+    """e5c5b1d247f2: the edit named the PR for the first time or once more, and nothing tells which. ``pr-link`` settles it."""
+    with rec.older_writers():
+        holder = mandatory._done(conn, PR)
+        _later(conn, 60)
+        other = mandatory._done(conn, PR)
+        _later(conn, 60)
+    assert kb.edit_task(conn, holder, result="ok", metadata={"pr_url": PR})
+    assert _rebuild("--apply") == 0
+    assert _roles(conn) == {holder: "implements", other: "works_on"}
+    capsys.readouterr()
+    assert _rebuild("--check") == 1
+    out = capsys.readouterr().out
+    assert all(name in out for name in (PR, holder, other)) and "complete:" not in out
+    with kb.write_txn(conn):
+        krp._correct(conn, {"holder": holder, "other": other}[confirmed], op.extract_pr_refs(PR)[0], "implements", "",
+                     "apollo", "operator", None)
+    assert _rebuild("--apply") == 0 and _rebuild("--check") == 0
+    assert _implementer(conn) == [{"holder": holder, "other": other}[confirmed]]
+
+
+@pytest.mark.parametrize("pruned", [False, True])
+def test_hand_backs_of_one_second_go_by_their_events(home, conn, pruned):
+    """385c4a71e858. A run gets its id at the claim. ``pruned``: with the events gone, nothing tells."""
+    holder, other = (kb.create_task(conn, title="t", assignee="worker") for _ in range(2))
+    assert kb.claim_task(conn, other) and kb.claim_task(conn, holder)
+    assert kb.complete_task(conn, holder, summary="ok", metadata={"pr_url": PR}, force=True)
+    with rec.older_writers():
+        assert kb.complete_task(conn, other, summary="ok", metadata={"pr_url": PR}, force=True)
+    conn.execute("UPDATE task_runs SET ended_at = (SELECT max(ended_at) FROM task_runs)")
+    if pruned:
+        conn.execute("DELETE FROM task_events WHERE kind = 'completed'")
+    assert _rebuild("--apply") == 0
+    assert _roles(conn) == {holder: "implements", other: "works_on"}
+    assert _rebuild("--check") == int(pruned)
+
+
+@pytest.mark.parametrize("entry", ["update", "insert", "repair"])
+def test_a_placeholder_is_no_known_builder(home, conn, capsys, entry):
+    """27f2b45649a9: the board's own repair writes a name into the hand-off also when it knows none."""
+    tid = kb.create_task(conn, title="t", assignee="human:one")
+    if entry == "insert":
+        conn.execute("UPDATE tasks SET status = 'archived' WHERE id = ?", (tid,))
+        row = dict(conn.execute("SELECT * FROM tasks WHERE id = ?", (tid,)).fetchone(), id="t_0000000a", status="review")
+        conn.execute(f"INSERT INTO tasks ({','.join(row)}) VALUES ({','.join('?' * len(row))})", tuple(row.values()))
+        tid = row["id"]
+    else:
+        conn.execute("UPDATE tasks SET status = 'review', assignee = 'human:two' WHERE id = ?", (tid,))
+    if entry == "repair":
+        conn.execute("DELETE FROM task_events WHERE kind = 'review_requested'")
+        conn.execute("DELETE FROM review_cycles")
+        assert lifecycle_repair.repair(conn, apply=True)["changes"]
+    assert _rebuild("--apply") == 0
+    assert kb._last_cycle(conn, tid)["implementer"] is None
+    capsys.readouterr()
+    assert _rebuild("--check") == 1
+    assert tid in capsys.readouterr().out
+    _on(home, "reviews")
+    assert kb.request_sendback(conn, tid, payload=RED)[0] is False
+    assert _cli("assign", tid, "builder-b", "--request-changes", "red") == 0
+    assert kb.get_task(conn, tid).assignee == "builder-b" and _rebuild("--check") == 0
 
 
 # --- B: an old offline copy of a board -----------------------------------------------------------
