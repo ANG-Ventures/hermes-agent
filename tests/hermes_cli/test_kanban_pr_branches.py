@@ -111,8 +111,7 @@ def test_the_walk_records_only_the_card_s_branch(home, conn, monkeypatch):
 
 def test_a_failing_row_fails_the_killed_run_s_write_whole(home, conn, monkeypatch):
     monkeypatch.setattr(krp, "_link", lambda *a, **kw: (_ for _ in ()).throw(sqlite3.OperationalError("boom")))
-    with pytest.raises(sqlite3.OperationalError):
-        _timed_out(conn, monkeypatch, {"pr": PR, "sha": "a" * 40, "url": None})
+    _timed_out(conn, monkeypatch, {"pr": PR, "sha": "a" * 40, "url": None})   # the pass goes on with the next card
     assert [tuple(r) for r in conn.execute("SELECT t.status, r.ended_at FROM tasks t JOIN task_runs r ON r.task_id = t.id")] == [
         ("running", None)]
 
