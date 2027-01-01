@@ -857,7 +857,7 @@ class SessionHosts:
         from agent.redact_home_files import masks_for_loop
         from hermes_cli.kanban_loop_stub import home_tar, runtime_commit
         from hermes_cli.kanban_provider_health import _usage_registry_path
-        from hermes_cli.model_registry import model_meta_to_send, slot_view
+        from hermes_cli.model_registry import model_meta_to_send, plugin_views_to_send, slot_view
         from hermes_constants import hermes_home_key
         import base64
         commit = runtime_commit() or ""
@@ -867,7 +867,7 @@ class SessionHosts:
         fabric = config.get("fabric") or {}
         start = {"commit": commit, "profile": profile, "env": env, "secret_names": secret_names, "masks": masks,
                  "home": base64.b64encode(home_tar(home)).decode(), "slots": slot_view(),
-                 "meta": model_meta_to_send(),
+                 "meta": model_meta_to_send(), "plugin_views": plugin_views_to_send(),
                  "registry": registry.read_text(encoding="utf-8-sig") if registry.is_file() else "",
                  "root": (fabric.get("session_host") or {}).get("root") or "",
                  "coordinator": {"url": fabric["coordinator"]["url"], "token": token}}

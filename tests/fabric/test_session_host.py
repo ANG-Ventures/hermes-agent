@@ -2,6 +2,7 @@
 gateway as the chat's holder. The real lease client, the real holder check, an injected clock; no ssh."""
 import asyncio
 import json
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -309,6 +310,36 @@ def test_the_model_views_are_written_where_the_resolver_of_this_home_reads(tmp_p
     # The root outlives a start: an empty table ends the ban of the one before it (Prism 9d1d2f2b5e86).
     session_host.install_views({"slots": {}, "registry": "", "meta": {}})
     assert json.loads(next(tmp_path.rglob("model-meta.json")).read_text(encoding="utf-8")) == {"models": {}}
+
+
+def test_a_session_process_gets_the_gateways_views_for_the_lane_plugins_and_keeps_no_old_one(tmp_path, monkeypatch):
+    """t_f2bee8f4: both halves, the gateway's start message and the files the plugins read on the pool computer."""
+    from fabric.session.stub import _Process
+    gateway, home = tmp_path / "gateway", tmp_path / "fabric" / "homes" / "p1"
+    (gateway / "config").mkdir(parents=True)
+    home.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_USAGE_REGISTRY", str(tmp_path / "no-registry.json"))
+    sent = []
+    monkeypatch.setattr(_Process, "send", lambda _self, message: sent.append(json.loads(json.dumps(message))))
+
+    async def start():
+        hosts = SessionHosts(asyncio.get_running_loop(), ssh_argv=lambda *_: [sys.executable, "-c", "import sys; sys.stdin.read()"])
+        hosts._start(gateway, "alpha", "host-a", {"fabric": {"coordinator": {"url": "http://127.0.0.1:9"}}}, "").close()
+
+    def installed():
+        monkeypatch.setenv("HERMES_HOME", str(gateway))
+        asyncio.run(start())
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        session_host.install_views(sent[-1])
+        return {name: json.loads((home / "config" / name).read_text(encoding="utf-8"))
+                for name in ("claude-models.json", "cpa-slot-aliases.json") if (home / "config" / name).exists()}
+
+    views = {"claude-models.json": {"models": {"claude-opus-9-9": {"serves": ["a"]}}}, "cpa-slot-aliases.json": {"x": 1}}
+    for name, view in views.items():
+        (gateway / "config" / name).write_text(json.dumps(view), encoding="utf-8")
+    assert installed() == views
+    (gateway / "config" / "claude-models.json").unlink()
+    assert installed() == {"cpa-slot-aliases.json": {"x": 1}}       # the root outlives a start
 
 
 def test_a_session_root_inside_the_computers_own_home_replaces_none_of_its_files(tmp_path, monkeypatch):

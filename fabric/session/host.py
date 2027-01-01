@@ -616,9 +616,10 @@ def main() -> None:
 
 
 def install_views(start: Mapping[str, Any]) -> None:
-    """The gateway's model slots, model facts and usage registry, where this process's resolver reads them (``HERMES_HOME`` is
-    set)."""
+    """The gateway's model slots, model facts, lane plugin views and usage registry, where this process's resolver and
+    plugins read them (``HERMES_HOME`` is set)."""
     from hermes_cli.kanban_loop_remote import REGISTRY
+    from hermes_cli.model_registry import PLUGIN_VIEWS
     from hermes_constants import get_default_hermes_root, get_hermes_home
     root = get_default_hermes_root()
     if root != get_hermes_home():     # these files would replace this computer's own (Prism e72793d64ea1)
@@ -630,6 +631,11 @@ def install_views(start: Mapping[str, Any]) -> None:
     _replace(config / "model-slots.json", json.dumps({"slots": start["slots"]}))
     # Also when empty: an earlier start's file is still here (Prism 9d1d2f2b5e86).
     _replace(config / "model-meta.json", json.dumps({"models": start.get("meta") or {}}))
+    for name in PLUGIN_VIEWS:
+        if view := start.get("plugin_views", {}).get(name):
+            _replace(config / name, json.dumps(view))
+        else:       # an earlier start's file; without one the lane plugins use their own lists
+            (config / name).unlink(missing_ok=True)
     if start["registry"]:
         _replace(config / REGISTRY, start["registry"])
         os.environ["HERMES_USAGE_REGISTRY"] = str(config / REGISTRY)
