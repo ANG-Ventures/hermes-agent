@@ -164,7 +164,12 @@ def test_away_owner_round_trip(rig, monkeypatch):
     monkeypatch.setattr(coordinator, "away", lambda: pointer)
     monkeypatch.setattr(coordinator, "at_home", rpc)
     assert scan(rig, home_said_on(rig.runner())) == 1
-    assert calls == ["notify-owner-scan", "pending", "card", "owner", "finish"]
+    # A home without the helpers' state file asks the board for their rows; the import among them comes once.
+    assert calls == ["notify-owner-scan", "pending", "card", "owner", "boom_read", "boom_write", "boom_read", "boom_read",
+                     "finish"]
+    calls.clear()
+    from gateway.kanban_wake_queue import claim_outcomes
+    assert claim_outcomes("default", rig.tid, [1]) == {} and set(calls) == {"boom_read"}
 
 
 def test_control_metadata(rig):
