@@ -18,7 +18,7 @@ from typing import Any, Callable, Optional
 
 from gateway import queue_mgmt, wake_digest
 from gateway.dead_home_wake import wake_cards
-from gateway.kanban_wake_route import LINE_MAX, cut
+from gateway.kanban_wake_route import cut
 from gateway.kanban_watchers_common import _run_in_fresh_context
 from gateway.wake_kind import DIGEST, KANBAN
 from hermes_cli.goals import is_goal_synthetic_event
@@ -52,13 +52,13 @@ def _among(event: Any, events: list) -> bool:
 
 def show_whole(event: Any, *, past_budget: bool = False) -> None:
     """*event*'s line in a digest becomes all it says; not the reads its slot kept, which stand whole below the lines.
-    *past_budget*: as long as the line of an event that went straight to the chat (t_88c1c931), or as the line its
-    producer built, if that is longer."""
+    *past_budget*: as long as the line of an event that went straight to the chat (t_88c1c931). The line its producer
+    built stays whole, and the rest gets what room is left."""
     meta = event.metadata or {}
     line = wake_digest.whole_line(SimpleNamespace(text=wake_digest.base_text(event), metadata=meta))
     if past_budget:
-        built = meta.get(wake_digest.DIGEST_LINE_KEY) or ""
-        line = {wake_digest.DIGEST_LINE_KEY: built if len(built) > LINE_MAX else cut(line[wake_digest.DIGEST_LINE_KEY])}
+        built, shown = meta.get(wake_digest.DIGEST_LINE_KEY) or "", cut(line[wake_digest.DIGEST_LINE_KEY])
+        line = {wake_digest.DIGEST_LINE_KEY: shown if shown.startswith(built) else built}
     event.metadata = {**meta, **line}
 
 
@@ -109,13 +109,15 @@ def fold_old_wakes(runner: Any, key: str, adapter: Any, fold_after: float) -> No
 
 
 async def dequeue_next(runner: Any, key: str, adapter: Any, session_id: Optional[str], owns_queue: Callable[[], bool],
-                       generation: Optional[int]) -> tuple[bool, Any]:
+                       generation: Optional[int], unqueued: dict) -> tuple[bool, Any]:
     """The turn-end drain's next item, checked, or None. False, and nothing in hand, once a /stop, /new or newer turn
-    owns the queue. An unread steer is in the queue by now, so a /stop during the first read holds it."""
+    owns the queue. *unqueued* is the turn's result unless its steer is queued. Text that only it has is in no store,
+    so a /stop during the read would lose it: then nothing is read, and the fold waits for the next turn end."""
     from gateway.job_wake_read import drop_handled_job
     from gateway.kanban_wake_freshness import drop_stale
 
-    fold_after = await asyncio.to_thread(read_fold_after)
+    loose = unqueued.get("pending_steer") or (unqueued.get("interrupted") and unqueued.get("interrupt_message"))
+    fold_after = 0 if loose else await asyncio.to_thread(read_fold_after)
     if not owns_queue():
         return False, None
     event = runner._select_and_dequeue(key, adapter, fold_after)
@@ -137,4 +139,7 @@ async def dequeue_next(runner: Any, key: str, adapter: Any, session_id: Optional
         for waiting in queue_mgmt.active_items(runner, key, adapter):
             if is_goal_synthetic_event(waiting):
                 waiting._fold_passed = True
+    elif event is not None and not queue_mgmt.is_person_item(runner, event) and not owns_queue():
+        runner._requeue_event_at_front(key, event, adapter)   # no mark keeps a wake: back, as _followup_superseded does
+        return False, None
     return True, event

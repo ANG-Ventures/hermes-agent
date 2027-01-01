@@ -11,7 +11,7 @@ import builtins
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum, StrEnum
-from typing import TYPE_CHECKING, Any, Literal, NamedTuple, NewType, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, NewType, Optional, Protocol, runtime_checkable
 
 from ..core.errors import AuthorityRefusal, Conflict
 from .vocabulary import AUTHOR_KINDS, DIGEST_KEY_PREFIX, STEERING
@@ -757,8 +757,8 @@ class AdmissionRepository(Protocol):
         """Terminal API admissions carrying an inline image beside committed media, or a client history outside ``responses:``."""
         ...
 
-    def history_mentions(self, references: Sequence[Mapping[str, Any]]) -> tuple[int, frozenset[str]]:
-        """The highest ``messages.id`` and the reference paths a transcript row up to it mentions by their ``<sha256>/<name>`` tail, raw or JSON-escaped."""
+    def history_mentions(self, references: Sequence[Mapping[str, Any]]) -> Optional[tuple[int, frozenset[str]]]:
+        """The highest ``messages.id`` and the reference paths a transcript row up to it mentions by their ``<sha256>/<name>`` tail, raw or JSON-escaped. None while the store cannot tell yet (``SessionMaintenance.index_archives``), also without references: then any path may be mentioned."""
         ...
 
     def settled_media(self) -> builtins.list[Sequence[Mapping[str, Any]]]:

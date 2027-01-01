@@ -40,7 +40,7 @@ from gateway.relay.egress import (
 )
 from gateway.relay.holder_link import SendOnce, framed, may_ask_again, part_posted
 from gateway.relay.holder_switch import discord_holder
-from gateway.relay.inbound_admission import AdmissionLanes, admit_relay_delivery, on_inbound
+from gateway.relay.inbound_admission import AdmissionLanes, admit_relay_delivery, on_inbound, start_relay_command
 from gateway.relay.media import RelayMediaClient, document_name
 from gateway.relay.transport import RelayCredentialsMissing, RelayTransport
 from datetime import UTC
@@ -871,17 +871,16 @@ class RelayAdapter(SendOnce, RelayAuthLifecycleMixin, RelayDiscordInteractionMix
     async def _on_inbound(self, event) -> Optional[asyncio.Task]:
         """Bridge a connector-delivered MessageEvent into the normal adapter path; a task when its
         admission runs off the reader (``admit_relay_delivery``) and the transport ACKs on its end."""
-        # Inbound replay dedupe: the relay leg is at-least-once — on WS re-handshake
-        # the connector replays its durable buffer, and a long turn straddling a
-        # quiet socket drop got re-run (final answer 2-5x). Platform message identity
-        # is stable across replays.
+        # Inbound replay dedupe: the relay leg is at-least-once — on WS re-handshake the connector replays its
+        # durable buffer, and a long turn straddling a quiet socket drop got re-run (final answer 2-5x).
+        # Platform message identity is stable across replays.
         runner = getattr(self._message_handler, '__self__', None)
         native = getattr(runner, 'session_authority', None) is not None and not event.get_command()
         dedupe_key = None if native else self._inbound_dedupe_key(event)
         if dedupe_key is not None:
             if dedupe_key in self._seen_inbound:
                 logger.info("relay inbound dropped as replay (dedupe key=%s)", dedupe_key)
-                return
+                return self._admission_lanes.commands.get(dedupe_key)  # one not handled yet: ACKed when it is
             self._seen_inbound[dedupe_key] = None
             self._evict_oldest(self._seen_inbound, self._SEEN_INBOUND_MAX)
         try:
@@ -907,8 +906,9 @@ class RelayAdapter(SendOnce, RelayAuthLifecycleMixin, RelayDiscordInteractionMix
             event.timestamp = datetime.fromtimestamp(0, UTC)
             # Never wait for inference or outbound ACKs (those need this same WS reader).
             return await admit_relay_delivery(self, runner, event)
+        if getattr(runner, 'session_authority', None) is not None:
+            return start_relay_command(self, event, dedupe_key)
         await self.handle_message(event)
-        return None
 
     _SEEN_INBOUND_MAX = 512
 

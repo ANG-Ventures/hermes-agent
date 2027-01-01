@@ -127,8 +127,8 @@ def _new_wake_digest(event: Any) -> MessageEvent:
 def _add_to_wake_digest(digest: MessageEvent, event: Any, *, released: bool = False) -> Optional[str]:
     """Fold *event* into *digest* (one line per card, deduped; a no-card wake keeps its whole text);
     returns the card id, if any. *released*: both waited, *event* behind what the digest holds; it does not arrive."""
-    state = kanban_wake_freshness.carry_cards(digest, event)
     card = (getattr(event, "metadata", None) or {}).get(CARD_ID_KEY)
+    state = kanban_wake_freshness.carry_cards(digest, event, as_text=not card)
     if card:
         line = state["cards"].setdefault(card, {"text": "", "kinds": []})
         line["kinds"].append(_wake_notice_kind(event))

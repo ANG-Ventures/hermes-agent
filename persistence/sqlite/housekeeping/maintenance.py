@@ -38,6 +38,7 @@ from .._schema_ddl import SESSIONS_LIST_REVISION_KEY, SESSIONS_LIST_REVISION_TRI
 from .._side_checkpoint import truncating_checkpoint
 from .._state.keys import prefix_range
 from ..conversation._store.archive_names import index_archives
+from ..conversation._store.input_names import index_inputs
 from ..conversation._store.core import _delete_unreferenced_system_prompts
 from ..conversation._store.deleted_rows import (
     drop_deleted_rows, leave_rows_behind, owe_hooks, owed_deletes, retire_archives, settle_deletes, while_gone,
@@ -665,7 +666,8 @@ class SQLiteSessionMaintenance(SessionPortability):
 
     def index_archives(self, *, budget_s: float) -> bool:
         with translated():
-            return index_archives(self._store.holder(), budget_s)
+            holder, deadline = self._store.holder(), time.monotonic() + budget_s
+            return index_archives(holder, deadline) and index_inputs(holder, deadline)
 
     def drop_deleted_rows(self, *, budget_s: float) -> Optional[bool]:
         with translated():

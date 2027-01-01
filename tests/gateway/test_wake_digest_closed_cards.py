@@ -8,6 +8,7 @@ from __future__ import annotations
 import pytest
 
 from gateway import kanban_wake_freshness as fresh
+from gateway.platforms.base import MessageEvent
 from gateway.wake import deliver_wake
 from gateway.wake_kind import KANBAN, wake_meta
 from hermes_cli import kanban_db as kb
@@ -126,6 +127,30 @@ async def test_a_wake_about_several_cards_says_nothing_about_a_cards_own_line(ch
 
 
 @pytest.mark.asyncio
+async def test_a_digest_inside_a_digest_says_nothing_about_a_cards_own_line(chat):
+    """Prism 0be805470042: a message of the wake window comes past the budget and stands whole below the card lines. Its
+    entry for a card is not the one that the card's own wake, which has none, is missing."""
+    from gateway.kanban_wake_window import _combined
+    from gateway.wake import offer
+
+    a, b = _cards(2)
+    runner, adapter, source, key = chat
+    runner._BUSY_QUEUE_MAX_SYSTEM = 1
+    await deliver_wake(adapter, text="first", source=source, wake_kind="watcher")
+    await _kanban(adapter, source, a, "handback", "separate handoff")
+    window = _combined([MessageEvent(text=f"window {c}", source=source, internal=True, wake_kind=KANBAN, metadata={
+        **wake_meta(sub="review", card_id=c),
+        fresh.META_KEY: [fresh.card_entry(None, c, ["mechanical_wake"], 1, f"window {c}")]}) for c in (a, b)])
+    assert await offer(adapter, window)
+    _first, digest = _queued(runner, adapter, key)
+    assert digest._wake_digest["other"] == [window.text]
+    _status("done", a)
+    _first, turn = await _turns(*chat)
+    assert f"- {a} (handback): separate handoff" in turn.text and f"window {a}" in turn.text
+    assert _outcomes() == sorted([(a, "delivered"), (b, "delivered")])
+
+
+@pytest.mark.asyncio
 async def test_a_stop_during_the_check_holds_the_cards_not_an_empty_digest(chat, monkeypatch):
     runner, adapter, source, key = chat
     cards = _cards(2)
@@ -157,8 +182,10 @@ async def test_the_ninth_wake_keeps_its_handoff(chat):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("built, length, end", [(None, 400, " … more on the card"), ("PR first " * 60, 540, "PR first ")],
-                         ids=["text", "a-longer-built-line"])
+@pytest.mark.parametrize("built, length, end", [
+    (None, 400, " … more on the card"), ("PR first " * 60, 540, "PR first "), (f"o/r#1: {'x' * 382}!", 390, "x!"),
+    ("o/r#1: held.", 400, " … more on the card"),
+], ids=["text", "a-longer-built-line", "a-built-line-the-cut-would-reach", "a-short-built-line"])
 async def test_a_long_wake_past_the_budget_is_cut_and_says_so(chat, built, length, end):
     runner, adapter, source, key = chat
     runner._BUSY_QUEUE_MAX_SYSTEM = 1
@@ -167,4 +194,4 @@ async def test_a_long_wake_past_the_budget_is_cut_and_says_so(chat, built, lengt
         **wake_meta(sub="review", card_id="t_0000000a"), **({"wake_digest_line": built} if built else {})})
     _first, digest = _queued(runner, adapter, key)
     said = digest.text.split("- t_0000000a (review): ")[1]
-    assert length - 3 <= len(said) <= length and said.endswith(end)
+    assert length - 3 <= len(said) <= length and said.startswith(built or "word") and said.endswith(end)

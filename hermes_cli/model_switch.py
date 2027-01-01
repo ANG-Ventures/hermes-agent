@@ -10,7 +10,7 @@ import logging
 import os
 import re
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Collection, NamedTuple, Optional
 
 from hermes_cli.providers import (
@@ -18,6 +18,7 @@ from hermes_cli.providers import (
     determine_api_mode, get_label, host_mandated_api_mode, is_aggregator, normalize_provider, overlay_profile_id, resolve_provider_full)
 from agent.fork_ext.relay_headers import LoopbackLaneRefused, require_loopback_lane
 from hermes_cli import provider_seam
+from hermes_cli.models_validate import is_pinned_tag, is_saved_publisher_id, maybe_local_tag
 from hermes_cli.model_normalize import is_known_vendor_namespace, normalize_model_for_provider, split_version_suffix
 from agent.models_dev import (
     ModelCapabilities, ModelInfo, get_model_capabilities, get_model_info, list_provider_models)
@@ -381,7 +382,8 @@ def resolve_startup_model_route(
     raw_model: str, *, explicit_provider: str = "", current_provider: str = "",
     user_providers: Optional[dict] = None,
     custom_providers: Optional[list] = None, alias_config: Optional[dict] = None,
-    explicit_api_key: Optional[str] = None, explicit_base_url: Optional[str] = None) -> Optional[StartupModelRoute]:
+    explicit_api_key: Optional[str] = None, explicit_base_url: Optional[str] = None,
+    saved: bool = False) -> Optional[StartupModelRoute]:
     """Resolve aliases, ``provider:model`` and configured ``provider/model`` input at startup.
 
     ``HermesCLI`` is constructed before the interactive ``/model`` pipeline runs; resolving here keeps startup from
@@ -389,8 +391,9 @@ def resolve_startup_model_route(
     only for providers present in user config. When ``current_provider`` is a routing aggregator and the raw string is an
     aggregator-native slug (``anthropic/claude-opus-4.6`` on OpenRouter) the input stays on the aggregator — a
     ``providers:`` block for the same vendor must not steal the route. ``alias_config`` is a caller's config snapshot to
-    read aliases from instead of the global cache. ``explicit_api_key`` / ``explicit_base_url`` are the launch's own. An
-    empty ``provider`` in the answer keeps the configured one. Raises :class:`AliasKeyBlank` for an unset own key."""
+    read aliases from instead of the global cache. ``explicit_api_key`` / ``explicit_base_url`` are the launch's own.
+    ``saved``: *raw_model* is ``model.default``, not typed, so a tag or ``publisher/model`` saved with the user's own server stays its id.
+    An empty ``provider`` in the answer keeps the configured one. Raises :class:`AliasKeyBlank` for an unset own key."""
     raw = _clean(raw_model)
     if not raw:
         return None
@@ -421,12 +424,15 @@ def resolve_startup_model_route(
         prefix, _, model = raw.partition("/")
         if prefix.strip().lower() in custom_ids and model.strip():
             return None if is_aggregator(current_provider) else StartupModelRoute(model=model.strip(), provider=prefix.strip().lower())
+    config = {"providers": user_providers, "custom_providers": custom_providers}
+    if saved and qualified_provider.partition(":")[0] != "custom" and maybe_local_tag(raw, current_provider, config):
+        return None
     if qualified_provider:
         return StartupModelRoute(model=qualified_model, provider=qualified_provider)
     if "/" not in raw:
         return None
     prefix, model = (part.strip() for part in raw.split("/", 1))
-    if not prefix or not model:
+    if not prefix or not model or (saved and is_saved_publisher_id(raw, current_provider, config)):
         return None
 
     if current_provider:
@@ -553,6 +559,8 @@ def resolve_startup_model_arg(
     current_provider: str,
     user_providers: dict | None = None,
     custom_providers: list | None = None,
+    *,
+    provider_named: bool = False,
 ) -> tuple[Optional[str], Optional[str]]:
     """Resolve a non-interactive ``-m/--model`` value the way ``/model`` would.
 
@@ -574,6 +582,9 @@ def resolve_startup_model_arg(
     Only DIRECT aliases (exact mappings: config rows, plugin answers) are honored here —
     the catalog-search alias ladder needs network/credentials and belongs to
     the interactive ``/model`` path.
+
+    ``provider_named``: ``current_provider`` was given beside the model (``--provider``, a stored pin), it is not the
+    configured default. When it is the user's own server, a tag (``solar:10.7b``) stays (:func:`is_pinned_tag`).
     """
     if not isinstance(raw_model, str):
         return None, raw_model
@@ -594,6 +605,8 @@ def resolve_startup_model_arg(
         inline = _parse_inline_provider_model(
             raw, current_provider or "", user_providers, custom_providers
         )
+        if inline is not None and provider_named and is_pinned_tag(raw, current_provider, user_providers, custom_providers):
+            inline = None
         if inline is not None:
             provider, model = inline
             # A VENDOR namespace (`anthropic/…`, `openai/…`, `deepseek/…`) is a model-id prefix, not a provider switch
@@ -642,7 +655,7 @@ def resolve_model_pair_for_storage(
         return model, provider
     explicit_provider = (provider or "").strip() or None
     resolved_provider, resolved_model = resolve_startup_model_arg(
-        model, explicit_provider or ""
+        model, explicit_provider or "", provider_named=bool(explicit_provider)
     )
     if explicit_provider:
         # `--model X --provider Y`: the explicit flag wins, like /model.
@@ -2117,6 +2130,29 @@ def _build_switch_result(st: _Switch) -> ModelSwitchResult:
         model_info=model_info, is_global=st.is_global, alias_endpoint_applied=st.alias_endpoint_applied)
 
 
+def _listed_local_tag(st: _Switch) -> Optional[_Switch]:
+    """The switch that keeps an Ollama-style tag (``solar:10.7b``, ``mistral:7b``) on the user's own server when that
+    server lists it, although its first word also names a provider. None: it is ``provider:model``."""
+    from hermes_cli.models import fetch_api_models
+    if not st.probe_catalog or not maybe_local_tag(
+            st.new_model, st.current_provider, {"providers": st.user_providers, "custom_providers": st.custom_providers}):
+        return None
+    # A short first look (the probe makes up to four tries): a switch away from a server that hangs must not wait long.
+    try:
+        listed = fetch_api_models(st.current_api_key, st.current_base_url, timeout=1.5) or ()
+    except (AttributeError, TypeError):  # a 200 that is not a model list, e.g. ``{"data": null}``
+        return None
+    if st.new_model not in listed:
+        return None
+    local = replace(st)
+    try:
+        if _resolve_switch_credentials(local) is not None or not same_base_url_origin(local.base_url, st.current_base_url):
+            return None  # the provider's configured address is another server than the one that lists the tag
+        return local if _validate_switch(local) is None else None
+    except LoopbackLaneRefused:
+        return None
+
+
 def switch_model(
     raw_input: str, current_provider: str, current_model: str, current_base_url: str = "",
     current_api_key: str = "", is_global: bool = False, explicit_provider: str = "",
@@ -2165,6 +2201,8 @@ def switch_model(
     if not explicit_provider:
         inline_provider = _parse_inline_provider_model(raw_input, current_provider, user_providers, custom_providers)
         if inline_provider is not None:
+            if (local := _listed_local_tag(st)) is not None:
+                return _build_switch_result(local)
             st.explicit_provider, st.new_model = inline_provider
         else:
             _raw_slug = raw_input.strip()

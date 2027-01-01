@@ -14,7 +14,8 @@ import re
 from typing import Any, Callable, Iterable, Optional
 
 from agent.i18n import t
-from gateway.kanban_wake_freshness import _FOLD_NOTE, META_KEY
+from agent.redact_cards import cut_like
+from gateway.kanban_wake_freshness import _FOLD_NOTE, META_KEY, OBLIGATION_META_KEY
 
 #: Event metadata: the line a digest shows for this wake instead of the first line of its text.
 DIGEST_LINE_KEY = "wake_digest_line"
@@ -159,15 +160,10 @@ def child_read_meta(items: Iterable[dict]) -> dict:
 
 def is_child_read(meta: dict) -> bool:
     """THE test for a child's read, in every store: the producer's marker; without one, the sub-kind ``boomerang``.
-    That is an owner wake queued before the marker existed, or a control-socket wake that names itself so.
-
-    Last, for the read of a deadman page queued before the marker (Prism 834aafa0f49a): its card entry, which a saved
-    row holds under ``wake_freshness``, names the child. Delete this fallback one release after every gateway has
-    restarted on hermes-agent#2619: no wake without the marker waits then."""
+    That is an owner wake queued before the marker existed, or a control-socket wake that names itself so."""
     if CHILD_READ_KEY in meta:
         return bool(meta[CHILD_READ_KEY])
-    cards = meta.get(META_KEY) or (meta.get("wake_freshness") or {}).get(META_KEY) or []
-    return meta.get("wake_sub") == "boomerang" or any(card.get("delegation_id") for card in cards)
+    return meta.get("wake_sub") == "boomerang"
 
 
 def base_text(event: Any) -> str:
@@ -210,6 +206,26 @@ def reads_block(card: Any, reads: Any) -> str:
 def with_reads(text: str, card: Any, reads: list) -> str:
     """One card's slot: the newest notice first, the reads it replaced after it."""
     return f"{text}\n\n{reads_block(card, reads)}" if reads else text
+
+
+def repeats(meta: dict) -> dict:
+    """What *meta* repeats of a wake's words, beside the reads it keeps: of a card entry its text, not its ids."""
+    found = {key: meta[key] for key in (OBLIGATION_META_KEY, DIGEST_LINE_KEY) if meta.get(key)}
+    if cards := meta.get(META_KEY):
+        found[META_KEY] = [card.get("text") for card in cards]
+    return found
+
+
+def masked_cards(meta: dict, text: str, masked: str, hide: Callable[[str], str]) -> dict:
+    """Metadata: the card entries with their texts as *masked* shows them, *text* masked at the same length. So the
+    replay still finds the two equal and drops a wake that went stale (``kanban_wake_freshness.filter_event``). Where
+    *text* does not start with them (a combined message), each goes through *hide*."""
+    cards = meta.get(META_KEY)
+    if not cards:
+        return {}
+    texts = [card.get("text") or "" for card in cards]
+    shown = cut_like(masked, texts) if text.startswith("\n\n".join(texts)) else [hide(one) for one in texts]
+    return {META_KEY: [{**card, "text": one} for card, one in zip(cards, shown, strict=True)]}
 
 
 def masked_reads(meta: dict, text: str, masked: str, hide: Callable[[str], str]) -> list:

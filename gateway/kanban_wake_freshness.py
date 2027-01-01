@@ -24,7 +24,6 @@ import uuid
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
-from gateway.wake_kind import CARD_ID_KEY
 from utils.files import atomic_json_write, read_json_or_empty
 
 logger = logging.getLogger(__name__)
@@ -299,7 +298,7 @@ STALE_SUPERSEDED, REDUNDANT = "stale-superseded", "redundant"
 REPLACED, REPEATED, EXPIRED = "replaced", "repeats-queued", "expired"
 #: Event metadata: the id of a ``[wake digest]``; its cards' entries are under :data:`META_KEY`.
 DIGEST_ID_KEY = "kanban_wake_digest_id"
-#: In the card entry of a wake about several cards: a digest shows that wake's text, and no line for the card.
+#: In a card entry: the digest shows its wake, about several cards or itself a digest, as text, not in a card's line.
 NO_LINE = "no_digest_line"
 STALE_REPARKED = "stale-reparked"   # t_cf95bcf6: a timer turn on a card its own session re-timed since
 BUSY_META_KEY = "kanban_wake_busy_at_enqueue"
@@ -457,14 +456,13 @@ def log_replaced(gone: Any, by: Any, cls: str = REPLACED) -> None:
                   replaced_by=ids.get(card.get("task_id")) or other)
 
 
-def carry_cards(digest: Any, event: Any) -> dict:
+def carry_cards(digest: Any, event: Any, *, as_text: bool = False) -> dict:
     """*digest* takes over the card entries of *event*, for their rows when it is delivered. Not their text: the
     digest has what it shows of it. An event that went straight to the chat keeps it, one line: :func:`_drop_digest_lines`
-    compares it. Returns the digest's state."""
-    meta = getattr(event, "metadata", None) or {}
-    cards = meta.get(META_KEY) or ()
+    compares it. *as_text*: the digest shows *event* whole, in no card's line. Returns the digest's state."""
+    cards = (getattr(event, "metadata", None) or {}).get(META_KEY) or ()
     if cards:
-        if getattr(event, "_wake_digest", None) is None and not meta.get(CARD_ID_KEY):
+        if as_text:
             for card in cards:
                 card[NO_LINE] = True
         digest.metadata[META_KEY] = [*(digest.metadata.get(META_KEY) or ()), *(
@@ -596,10 +594,15 @@ def _close_dropped(card: dict, cls: str, status: Optional[str]) -> None:
         logger.warning("kanban wake freshness: drop of %s not in the ledger: %s", card.get("claim_key"), exc)
 
 
+def holds_read(card: dict) -> bool:
+    """The wake of this card entry is a helper's read: its text is the only full copy."""
+    return bool(card.get("delegation_id")) and card.get("handback_action") != STRAIGHT
+
+
 def _leaves_digest(card: dict, cls: str, drops_off: bool) -> bool:
     """A card's wake in a digest is over: its card closed with no news for a closed card (t_88c1c931), or it went
-    straight to the chat and is overtaken (t_bde160ae)."""
-    return _drops(card, cls, drops_off) and (cls == STALE_TERMINAL or card.get("handback_action") == STRAIGHT)
+    straight to the chat and is overtaken (t_bde160ae). A helper's read never is."""
+    return not holds_read(card) and _drops(card, cls, drops_off) and (cls == STALE_TERMINAL or card.get("handback_action") == STRAIGHT)
 
 
 def _drop_digest_lines(event: Any, judged: list) -> set:

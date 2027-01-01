@@ -33,7 +33,7 @@ from types import SimpleNamespace
 from typing import Any, Iterator, Optional
 
 from gateway.dead_home_wake import wake_cards
-from gateway.kanban_wake_freshness import META_KEY, STRAIGHT, filter_event
+from gateway.kanban_wake_freshness import META_KEY, STRAIGHT, filter_event, holds_read
 from gateway.wake_kind import CARD_ID_KEY, KANBAN, WAKE_SUB_KEY, kanban_wake_sub
 
 logger = logging.getLogger(__name__)
@@ -356,6 +356,8 @@ def _combined(events: list) -> Any:
     digest._wake_digest["waited"] = True
     cards = []
     for event in events:
+        if any(holds_read(card) for card in event.metadata.get(META_KEY) or ()):   # also one without the marker
+            event.metadata = {**event.metadata, CHILD_READ_KEY: True}
         event.metadata = {**event.metadata, **whole_line(event)}
         if any(card.get("handback_action") == STRAIGHT for card in event.metadata.get(META_KEY) or ()):
             event.metadata[CHILD_READ_KEY] = False   # its line says all of it: no copy below the card lines
