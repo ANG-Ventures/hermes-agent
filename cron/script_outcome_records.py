@@ -396,8 +396,9 @@ def _record_outcome(meta: Dict[str, Any], base: Path, rc: int) -> str:
         job = get_job(job_id)
         newer = _newer_attempt(latest, execution_id, meta)
         once = bool(job) and (job.get("schedule") or {}).get("kind") == "once"
-        unused = once and bool(attempt) and slot_unused(job, attempt)
-        hand = bool(meta.get("hand_run")) or is_hand_run(attempt) or unused or (once and newer)
+        by_hand = bool(meta.get("hand_run")) or is_hand_run(attempt)
+        unused = once and not by_hand and bool(attempt) and slot_unused(job, attempt)
+        hand = by_hand or unused or (once and newer)
         if not hand and newer:
             # A newer attempt exists (an interval job fired again, or someone ran it by hand):
             # its own result is the current one.

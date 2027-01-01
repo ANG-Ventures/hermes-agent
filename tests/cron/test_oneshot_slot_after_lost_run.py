@@ -201,7 +201,7 @@ def test_a_finished_run_now_does_not_stop_the_late_catch_up(home, clock, monkeyp
 
 @pytest.mark.parametrize("mode", ["off", "shadow", "on"])
 @pytest.mark.parametrize("stop", ["none", "killed", "drained"])  # what became of a run-now before the queued one
-@pytest.mark.parametrize("down", [1, 10])  # minutes: inside and past the run-now's grace
+@pytest.mark.parametrize("down", [1, 10])  # minutes: inside and past the grace; a drained stop fires it either way
 def test_a_queued_run_now_never_takes_the_slot_with_it(home, clock, monkeypatch, pages, mode, stop, down):  # health: allow F811 -- pytest fixtures
     if stop == "none":
         monkeypatch.setattr(executions, "_hermes_now", lambda: clock["now"])
@@ -218,7 +218,7 @@ def test_a_queued_run_now_never_takes_the_slot_with_it(home, clock, monkeypatch,
     clock["now"] += timedelta(minutes=down)
     _boot(monkeypatch, "the next boot")
     InProcessCronScheduler().recover_interrupted()
-    if down == 1:
+    if down == 1 or stop == "drained":
         assert _dispatch() == [jid]
         second = InProcessCronScheduler().claim_fire(jid)
         assert second and second["manual_run_prompt"] == "The second one."
@@ -226,4 +226,40 @@ def test_a_queued_run_now_never_takes_the_slot_with_it(home, clock, monkeypatch,
         executions.finish_execution(second["execution_id"], success=True)
     else:
         assert _dispatch() == []
+    _runs_once_at(clock, jid, SLOT, late=False)
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
+@pytest.mark.parametrize("lane", ["agent", "script"])
+def test_a_run_now_asked_during_the_slots_own_run_does_not_give_the_slot_back(home, clock, monkeypatch, pages, mode, lane):  # health: allow F811 -- pytest fixtures
+    jid = _lost_run(home, clock, monkeypatch, mode=mode, lane=lane, case="own slot", started=True)
+    jobs.trigger_job(jid, "Try again.")
+    clock["now"] += timedelta(minutes=5)  # past the run-now's grace
+    _boot(monkeypatch, "the next boot")
+    assert InProcessCronScheduler().recover_interrupted() == 1
+    job = jobs.get_job(jid)
+    assert (job["state"], job["last_status"]) == ("completed", "unknown")
+    assert _dispatch() == []
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
+@pytest.mark.parametrize("refused", ["dashboard", "hand"])  # the newest ledger row, which never held the dead claim
+def test_the_boot_judges_the_attempt_that_held_the_dead_claim(home, clock, monkeypatch, pages, mode, refused):  # health: allow F811 -- pytest fixtures
+    jid = _lost_run(home, clock, monkeypatch, mode=mode, lane="agent", case="run-now", started=True)
+    jobs.trigger_job(jid, "The second one.")
+    clock["now"] += timedelta(seconds=10)
+    if refused == "dashboard":
+        with monkeypatch.context() as live:
+            live.setattr(jobs, "_claim_owner_is_dead", lambda *_: False)
+            assert InProcessCronScheduler().claim_fire(jid, manual=True) is None
+    else:
+        executions.create_execution(jid, source=executions.HAND_RUN_SOURCE)
+    clock["now"] += timedelta(seconds=40)
+    _boot(monkeypatch, "the next boot")
+    InProcessCronScheduler().recover_interrupted()
+    assert _dispatch() == [jid]
+    second = InProcessCronScheduler().claim_fire(jid)
+    assert second and second["manual_run_prompt"] == "The second one."
+    assert jobs.claim_dispatch(jid) and jobs.mark_job_run(jid, True, expected_fire_owner=second["fire_claim"]["by"])
+    executions.finish_execution(second["execution_id"], success=True)
     _runs_once_at(clock, jid, SLOT, late=False)

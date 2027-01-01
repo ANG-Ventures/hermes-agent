@@ -149,16 +149,15 @@ def _died_queued(job: dict[str, Any], claimed: Optional[datetime]) -> bool:
 def slot_unused(job: dict[str, Any], attempt: dict[str, Any]) -> bool:
     """Whether a one-shot's pending slot is not the one *attempt* (an executions row) ran for: a run-now ahead of
     the slot, or a slot the job was moved to since. The attempt names its slot, except a run-now, which used none
-    that was still to come when it was claimed."""
+    that was still to come when it was claimed. A run-now queued since covers the slot, it does not replace it."""
     from cron.jobs import _instant_before, _parse_aware
 
-    claimed = _parse_aware(attempt.get("claimed_at"))
-    died_queued = _died_queued(job, claimed)
-    slot = _parse_aware(job.get(RESTORE_KEY if died_queued else "next_run_at"))
+    slot = _parse_aware(restore_target(job))
     if slot is None or (job.get("schedule") or {}).get("kind") != "once":
         return False
-    if not died_queued and (ran_for := _parse_aware(attempt.get("scheduled_instant"))) is not None:
+    if (ran_for := _parse_aware(attempt.get("scheduled_instant"))) is not None:
         return ran_for.timestamp() != slot.timestamp()
+    claimed = _parse_aware(attempt.get("claimed_at"))
     return claimed is not None and _instant_before(claimed, slot)
 
 

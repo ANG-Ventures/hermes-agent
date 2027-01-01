@@ -229,11 +229,14 @@ def _execution_live(job_id: str) -> bool:
 
 
 def _claimed_attempt(job_id: str, claim: Dict[str, Any], run_id: Optional[str] = None) -> Dict[str, Any]:
-    """The attempt a dead claim stands for: *run_id*, or the newest ledger row, else what the claim itself says."""
-    from cron.executions import get_execution, latest_execution
+    """The attempt a dead claim stands for: *run_id*, or the newest ledger row that can have held it, else what the
+    claim itself says. A fire refused because that claim was live, and a run by hand, never held it."""
+    from cron.executions import get_execution, is_hand_run, list_executions
 
     try:
-        row = get_execution(run_id) if run_id else latest_execution(job_id)
+        row = get_execution(run_id) if run_id else next(
+            (r for r in list_executions(job_id=job_id)
+             if r["status"] in ("claimed", "running", "unknown") and not is_hand_run(r)), None)
     except Exception:
         logger.warning("cron.shutdown_replay: attempts of %s unreadable", job_id, exc_info=True)
         row = None
@@ -376,8 +379,9 @@ def consume_replay_markers() -> Dict[str, List[str]]:
             run_id = marker.get("run_id") if isinstance(marker, dict) else None
             marked_at = _parse(marker.get("marked_at")) if isinstance(marker, dict) else None
             attempt = _claimed_attempt(job_id, {}, str(run_id)) if run_id else {}
-            slot = job.get("next_run_at") if extra_fire.slot_unused(job, attempt) else None
-            if slot and attempt.get("scheduled_instant"):
+            slot = extra_fire.restore_target(job) if extra_fire.slot_unused(job, attempt) else None
+            waiting = extra_fire.queued(job)  # a run-now asked for during the run: it fires now, in place of a replay
+            if slot and attempt.get("scheduled_instant") and not waiting:
                 extra_fire.keep_slot(job, attempt)
                 continue  # moved since the stop: it runs at its new time instead
             age = (now - marked_at).total_seconds() if marked_at else None
@@ -421,9 +425,9 @@ def consume_replay_markers() -> Dict[str, List[str]]:
                     f"but it was not re-run: {why}. Re-run it by hand: {_rerun_command(job, keep_slot=bool(slot))}")))
                 continue
             if slot:
-                if (due := _parse(slot)) is None or due <= now:
+                if not waiting and ((due := _parse(slot)) is None or due <= now):
                     extra_fire.keep_slot(job, attempt)
-                    continue  # the slot came during the stop, or a newer run-now waits: that runs, not a replay over it
+                    continue  # the slot came during the stop: that runs, not a replay over it
                 job[extra_fire.RESTORE_KEY] = slot
             job["next_run_at"] = stamp
             job["manual_run_at"] = stamp
