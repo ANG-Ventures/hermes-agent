@@ -204,7 +204,10 @@ def gateway_op(action, board=None, **args):
         if _board_gone(board):
             return None  # transient read errors must propagate
         with db.connect_closing(board=board, readonly=True) as conn:
-            return _boom_read(conn, **args)
+            found = _boom_read(conn, **args)
+        if found is None or args.get("closed") is not None or args.get("events") is not None:
+            return found
+        return [*found, kb.resolve_board_alias(board or kb.DEFAULT_BOARD)]   # its name now: a renamed board has two
     if action in ("gone", "slug"):
         slug = _board_slug(board)
         return slug is None if action == "gone" else slug

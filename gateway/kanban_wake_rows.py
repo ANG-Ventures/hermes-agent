@@ -77,6 +77,7 @@ class RowState(ah.BoomerangWakeState):
         self.home = self.path.parent.parent
         self.profile = profile_name_for_home(self.home) or 'default'
         self.boards = {'default'}
+        self.slugs = {'default': 'default'}   # a board's name in the manifest or a claim -> its name now
         self.refs = {}
         self.before = {}
         self.retired = set()
@@ -93,13 +94,19 @@ class RowState(ah.BoomerangWakeState):
     def _log_import(snapshot):
         logger.info("budget import: cards=%d", len({task for counters in snapshot.values() for task in counters}))
 
-    def _budgets(self, data, events):
+    def _slug(self, board):
+        """One name per database, or two snapshots of the budgets overwrite each other."""
+        if board not in self.slugs:   # no read of this hold named it
+            self.slugs[board] = self._op('slug', board) or board
+        return self.slugs[board]
+
+    def _budgets(self, data, events, slug):
         # A counter can outlive its last open claim. Keep its board even then.
         owners = {task: board for board, snapshot in self.budgets.items()
                   for counters in snapshot.values() for task in counters}
         for key in events:
             board, task, _ = key.split('|')
-            owners.setdefault(task, board)
+            owners.setdefault(task, slug(board))
         grouped = {board: {} for board in self.budgets}
         for name in _BUDGETS:
             for task, n in self._restart_spent_of(data, name).items():
@@ -110,20 +117,25 @@ class RowState(ah.BoomerangWakeState):
     def _commit(self, events, *, importing=False, again=False, data=None):
         from gateway.kanban_watchers_notifier import claimant_id
         batches = {}
+        # The import has its own merge of the names below; shadow writes no budgets.
+        slug_of = self._slug if data is not None and not importing else str
         for key, detail in events.items():
             board, task, event = key.split('|')
             claim = detail.get('claim') or {}
             if claim.get('state') == ah.STATE_TERMINAL and not detail['handbacks']:
                 detail['claim'] = {k: v for k, v in claim.items() if k in ah.TERMINAL_FIELDS or k == 'route'}
-            batches.setdefault(board, []).append([task, int(event), self.refs.get(key), detail])
-        budgets = self._budgets(data, events) if data is not None else {}
+            batches.setdefault(slug_of(board), []).append([task, int(event), self.refs.get(key), detail])
+        budgets = self._budgets(data, events, slug_of) if data is not None else {}
         if importing:
             budgets.setdefault('default', {})
+            listed = set()
             for board in {*batches, *self.boards} - {'default'}:
                 changes = batches.pop(board, [])
                 slug = self._op('slug', board)
                 if slug:
                     budgets.setdefault(slug, {})
+                    if board in self.boards:
+                        listed.add(slug)
                 if board in budgets and board != slug:
                     counters = budgets.pop(board)
                     for name, values in counters.items():
@@ -136,6 +148,10 @@ class RowState(ah.BoomerangWakeState):
             # Each read asks these boards: one with closed claims only is not among them.
             self.boards = {board for board, changes in batches.items() if any(map(_is_open, changes))}
             self.boards.update(board for board, snapshot in budgets.items() if snapshot)
+            for board in sorted(listed - self.boards):   # the report of a deleted card has no claim and no counter
+                found = self._op('boom_read', board)
+                if found and found[3]:
+                    self.boards.add(board)
         for board, snapshot in budgets.items():
             if snapshot != self.budgets.get(board):
                 batches.setdefault(board, [])
@@ -245,12 +261,18 @@ class RowState(ah.BoomerangWakeState):
         rows = first[1]
         retired = first[3]
         self.budgets = {'default': first[2] or {}}
-        for board in self.boards - {'default'}:
+        self.slugs = {'default': 'default'}
+        for board in sorted(self.boards - {'default'}):
             result = self._op('boom_read', board)
             if result:
+                slug = self.slugs[board] = result[4]
+                if slug in self.budgets:   # read already, under its other name
+                    continue
+                self.slugs[slug] = slug
                 rows.extend(result[1])
-                self.budgets[board] = result[2] or {}
+                self.budgets[slug] = result[2] or {}
                 retired.extend(result[3])
+        self.boards = {self.slugs.get(board, board) for board in self.boards}
         for of in self._by_event_rows(keys).values():
             rows.extend(of)
         data = hot

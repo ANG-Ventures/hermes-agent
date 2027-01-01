@@ -261,3 +261,143 @@ def test_control_follows_merge(request):
     params = dict(platform="telegram", chat_id="chat-1", chat_type="group", text="hello", user_id="member")
     assert asyncio.run(board.runner()._deliver_control_wake(params))["delivered"]
     assert board.adapter.handled[0].source.user_id == "survivor"
+
+
+def test_control_refuses_a_chat_that_only_resumed_the_session(request):
+    """An unrelated merge into the chat that now runs the asked route's session proves nothing about that route."""
+    import asyncio
+    from dataclasses import replace
+    from hermes_cli import conversations
+
+    board = request.getfixturevalue("rig")
+    asked = board.store.get_or_create_session(replace(board.entry.origin, chat_id="asked"))
+    other = board.store.get_or_create_session(replace(board.entry.origin, chat_id="other"))
+    resumed = conversations.upsert(other.origin, profile="default", session_key=other.session_key,
+                                   session_id=asked.session_id)   # /resume of it in another chat
+    assert conversations.merge(board.cid, resumed)
+    assert conversations.of_session(asked.session_id, profile="default") == resumed
+    params = dict(platform="telegram", chat_id="asked", chat_type="group", text="hello", user_id="member")
+    answer = asyncio.run(board.runner()._deliver_control_wake(params))
+    assert not answer["delivered"] and "no live conversation" in answer["error"], answer
+    assert not board.adapter.handled
+
+
+def _named_board(slug):
+    from hermes_cli import kanban_db as kb, kanban_db_connect as db
+
+    kb.create_board(slug)
+    with db.connect_closing(board=slug) as conn:
+        return kb.create_task(conn, title=slug, assignee="worker")
+
+
+def _claim_on(board, slug, tid, event=1, **fields):
+    return dict(entry(board, event), task_id=tid, board=slug, key=f"{slug}|{tid}|{event}", **fields)
+
+
+def test_a_renamed_board_keeps_its_spent_retries(request):
+    import json
+    from hermes_cli import kanban_db as kb
+
+    board = request.getfixturevalue("rig")
+    tid = _named_board("old")
+    state = bw.BoomerangWakeState()
+    first = _claim_on(board, "old", tid, row="crash_first_occurrence")
+    assert state.claim(first["key"], first) and state.retries(tid) == 1
+    kb.board_dir("old").rename(kb.board_dir("old").with_name("current"))
+    aliases = kb.board_aliases_path()
+    aliases.write_text(json.dumps({"old": "current"}))
+    second = _claim_on(board, "current", tid, 2)
+    state = bw.BoomerangWakeState()
+    assert state.claim(second["key"], second)
+    here = entry(board, 3)
+    assert state.claim(here["key"], here)
+    assert bw.BoomerangWakeState().retries(tid) == 1
+    # A counter of another card, written under the old name, joins the same snapshot.
+    from hermes_cli import kanban_db_connect as db
+    with db.connect_closing(board="current") as conn:
+        later = kb.create_task(conn, title="later", assignee="worker")
+    third = _claim_on(board, "old", later, 4, row="crash_first_occurrence")
+    assert bw.BoomerangWakeState().claim(third["key"], third)
+    fresh = bw.BoomerangWakeState()
+    assert (fresh.retries(tid), fresh.retries(later)) == (1, 1)
+    assert set(fresh.claims()) == {first["key"], second["key"], here["key"], third["key"]}
+
+
+def _retire_report(board, slug, tid, did="kept"):
+    """An undelivered report whose card is then deleted."""
+    from hermes_cli import kanban_db as kb, kanban_db_connect as db
+
+    state = bw.BoomerangWakeState()
+    claim = _claim_on(board, slug, tid, 9)
+    assert state.claim(claim["key"], claim)
+    state.update_claim(claim["key"], state="terminal",
+                       handback=(did, dict(claim_key=claim["key"], parts=["turn"], turn="undelivered")))
+    with db.connect_closing(board=slug) as conn:
+        assert kb.delete_task(conn, tid)
+
+
+def test_retired_reports_do_not_use_up_the_dead_letter_cap(request, monkeypatch):
+    from hermes_cli import kanban_db as kb, kanban_db_connect as db
+
+    board = request.getfixturevalue("rig")
+    monkeypatch.setattr(bw, "DEAD_LETTER_KEEP", 2)
+    with db.connect_closing() as conn:
+        gone = kb.create_task(conn, title="gone", assignee="worker")
+    _retire_report(board, "default", gone)   # newer than every ordinary one below
+    for n in (1, 2, 3):
+        live = entry(board, n)
+        assert bw.BoomerangWakeState().claim(live["key"], live)
+        bw.BoomerangWakeState().dead_letter(f"live-{n}", dict(claim_key=live["key"], parts=["turn"], turn="t",
+                                                              task_id=board.tid, dead_at=float(n)), left=[])
+        assert set(bw.BoomerangWakeState().dead_letters()) == {"kept", *(f"live-{i}" for i in range(max(1, n - 1), n + 1))}
+
+
+def test_reimport_keeps_a_board_that_holds_only_retired_reports(request):
+    from tests.hermes_cli.kanban_records_board import switch
+
+    board = request.getfixturevalue("rig")
+    _retire_report(board, "ops", _named_board("ops"))
+    assert set(bw.BoomerangWakeState().dead_letters()) == {"kept"}
+    bw.state_path().unlink()   # only the board has the report
+    switch(board.home, owed_wakes="off")
+    here = entry(board)
+    assert bw.BoomerangWakeState().claim(here["key"], here)
+    switch(board.home, owed_wakes="on")
+    for _ in range(2):
+        state = bw.BoomerangWakeState()
+        assert set(state.claims()) == {here["key"]} and set(state.dead_letters()) == {"kept"}
+
+
+def test_a_stale_file_does_not_replace_the_owner_checkpoint(request, monkeypatch):
+    from gateway import kanban_owner_wake as owner
+    from tests.hermes_cli.kanban_records_board import switch
+
+    board = request.getfixturevalue("rig")
+    switch(board.home, owed_wakes="off")
+    state = owner.runner_state(board.runner())
+    state.cursors["default"] = 42
+    state.write_owner_wake_state(10)
+    switch(board.home, owed_wakes="on")
+    state = owner.runner_state(board.runner())
+    state.prepare_checkpoint("default")
+    state.cursors["default"], state.pending["held"] = 50, {"items": [{"event_id": 50}]}
+
+    def full(*args):
+        raise OSError("no space")
+    with monkeypatch.context() as m:
+        m.setattr(owner.os, "replace", full)
+        state.write_owner_wake_state(11)
+    for _ in range(2):   # a restart writes nothing, so the second one finds the same stale file
+        state = owner.runner_state(board.runner())
+        assert state.cursors == {"default": 42}
+        state.prepare_checkpoint("default")
+        assert state.cursors == {"default": 50} and "held" in state.pending
+    # A gateway with the switch off that did go on from that file owns the position again.
+    switch(board.home, owed_wakes="off")
+    state = owner.runner_state(board.runner())
+    state.cursors["default"] = 45
+    state.write_owner_wake_state(12)
+    switch(board.home, owed_wakes="on")
+    state = owner.runner_state(board.runner())
+    state.prepare_checkpoint("default")
+    assert state.cursors == {"default": 45} and not state.pending

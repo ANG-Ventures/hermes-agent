@@ -143,6 +143,9 @@ def state_path() -> Path:
 class BoomerangWakeState:
     """Retry counters keyed by task id, persisted on every change."""
 
+    #: Claim keys whose card or board is gone: their reports stay for the operator and are not pruned.
+    retired: "frozenset | set" = frozenset()
+
     def __new__(cls, path: Optional[Path] = None):
         if cls is BoomerangWakeState and (path is None or Path(path).name == STATE_FILENAME):
             from hermes_cli import record_switch
@@ -612,9 +615,10 @@ class BoomerangWakeState:
             if len(str(prev.get("turn") or "")) > len(str(merged.get("turn") or "")):
                 merged["turn"] = prev["turn"]
             dead[delegation_id] = merged
-            if len(dead) > DEAD_LETTER_KEEP:
-                order = sorted(dead, key=lambda k: float((dead[k] or {}).get("dead_at") or 0) if isinstance(dead[k], dict) else 0)
-                for k in order[:len(dead) - DEAD_LETTER_KEEP]:
+            live = [k for k, v in dead.items() if not (isinstance(v, dict) and v.get("claim_key") in self.retired)]
+            if len(live) > DEAD_LETTER_KEEP:
+                order = sorted(live, key=lambda k: float((dead[k] or {}).get("dead_at") or 0) if isinstance(dead[k], dict) else 0)
+                for k in order[:len(live) - DEAD_LETTER_KEEP]:
                     dead.pop(k, None)
             data["dead_letters"] = dead
             self._write(data)

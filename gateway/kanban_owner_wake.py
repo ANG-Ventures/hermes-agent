@@ -56,6 +56,7 @@ history nor drops held events. A first run with no state starts
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 import logging
 import os
@@ -851,15 +852,23 @@ class WakeState:
         # card it read last. The next scan starts after it, so no owed row or held card waits behind the same one.
         self.resume: dict[str, Any] = {}
         self.checkpoint_profile = None
+        self._file_sha: Optional[str] = None  # of the file as this process last read or wrote it
         self._persisted: Optional[str] = None
         self._load()
 
     def _load(self) -> None:
         try:
-            raw = json.loads(self.path.read_text(encoding="utf-8-sig"))
+            blob = self.path.read_bytes()
+            raw = json.loads(blob.decode("utf-8-sig"))
         except (OSError, ValueError):
             return
+        self._file_sha = hashlib.sha256(blob).hexdigest()
         self._restore(raw)
+
+    def checkpoint(self, snapshot=None) -> str:
+        """The board's copy. It names the file it is newer than: when the write of the file then fails, the next
+        process finds that same file and does not take it for the work of a gateway with the switch off."""
+        return json.dumps({**json.loads(snapshot or self._serialize()), "supersedes": self._file_sha}, sort_keys=True)
 
     def prepare_checkpoint(self, profile):
         """Import the owner's held scan before the first pass, off the event loop."""
@@ -874,13 +883,14 @@ class WakeState:
             logger.warning("owner checkpoint unavailable; keeping file state", exc_info=True)
 
     def _prepare_local_checkpoint(self, kanban_wakes, profile):
-        snapshot = self._serialize()
+        snapshot = self.checkpoint()
         local, previous = kanban_wakes.local_owner_checkpoint(profile, snapshot, seed=True)
         if not local:
             return
         if previous is None:
             logger.info("owner checkpoint import: pending=%d cursors=%d", len(self.pending), len(self.cursors))
-        elif self._persisted is None or getattr(self, "_row_mirror", False):
+        elif (self._persisted is None or getattr(self, "_row_mirror", False)
+              or json.loads(previous).get("supersedes") == self._file_sha):
             self._restore(json.loads(previous))
         elif previous != snapshot:
             # An intervening off/shadow writer owns the new scan position.
@@ -935,7 +945,7 @@ class WakeState:
         if self.checkpoint_profile:
             from hermes_cli import kanban_wakes
             try:
-                local, _ = kanban_wakes.local_owner_checkpoint(self.checkpoint_profile, snapshot)
+                local, _ = kanban_wakes.local_owner_checkpoint(self.checkpoint_profile, self.checkpoint(snapshot))
             except Exception:
                 logger.warning("owner checkpoint unavailable; writing file only", exc_info=True)
                 local = False
@@ -948,8 +958,9 @@ class WakeState:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             fd, tmp = tempfile.mkstemp(prefix=".owner-wake-", dir=str(self.path.parent))
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(json.dumps({**json.loads(snapshot), "rows": True}, sort_keys=True)
-                         if self.checkpoint_profile else snapshot)
+                text = (json.dumps({**json.loads(snapshot), "rows": True}, sort_keys=True)
+                        if self.checkpoint_profile else snapshot)
+                fh.write(text)
                 fh.flush()
                 os.fsync(fh.fileno())
             os.replace(tmp, self.path)
@@ -968,6 +979,7 @@ class WakeState:
                     os.unlink(tmp)
             return
         self._persisted = snapshot
+        self._file_sha = hashlib.sha256(text.encode()).hexdigest()
         self._row_mirror = bool(self.checkpoint_profile)
 
 
@@ -1870,7 +1882,7 @@ async def _claim_owner(runner, state, key, card, items, entry, mode, now, auto_o
     outcomes = None
     if mode != "off":
         try:
-            checkpoint = (state.checkpoint_profile, state._serialize()) if state.checkpoint_profile else None
+            checkpoint = (state.checkpoint_profile, state.checkpoint()) if state.checkpoint_profile else None
             held = await asyncio.to_thread(take_owner, runner, entry, card["board"], card["task_id"],
                                            [(i["event_id"], i["kind"]) for i in items],
                                            checkpoint=checkpoint, with_outcomes=mode == "on",
