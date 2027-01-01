@@ -385,6 +385,8 @@ def consume_replay_markers() -> Dict[str, List[str]]:
             marked_at = _parse(marker.get("marked_at")) if isinstance(marker, dict) else None
             attempt = _claimed_attempt(job_id, {}, str(run_id)) if run_id else {}
             slot = job.get("next_run_at") if extra_fire.slot_unused(job, attempt) else None
+            if slot and extra_fire.queued(job) and (ahead := _parse(job[extra_fire.RESTORE_KEY])) and ahead > now:
+                extra_fire.reschedule(job, now.isoformat())  # the stop, not its asker, made this run-now late
             if slot and attempt.get("scheduled_instant"):
                 extra_fire.keep_slot(job, attempt)
                 continue  # moved since the stop: it runs at its new time instead

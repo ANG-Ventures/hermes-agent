@@ -71,10 +71,10 @@ def _make_job(home: Path, rc: int, **extra):
     return get_job(job["id"]), started, release
 
 
-def _gateway_dies_mid_run(home: Path, job_id: str, started: Path) -> subprocess.Popen:
+def _gateway_dies_mid_run(home: Path, job_id: str, started: Path, code: str = GATEWAY) -> subprocess.Popen:
     """Run the job in a separate process, then SIGKILL that process while the script runs."""
     child_env = dict(os.environ, HERMES_HOME=str(home), PYTHONPATH=str(REPO))
-    gw = subprocess.Popen([sys.executable, "-c", GATEWAY, job_id], cwd=REPO, env=child_env,
+    gw = subprocess.Popen([sys.executable, "-c", code, job_id], cwd=REPO, env=child_env,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8")
     try:
         _wait(started.exists, what="the script to start in the gateway process")
@@ -229,6 +229,29 @@ def test_a_script_that_ends_before_recovery_leaves_the_slot_free(env, boot):
     assert (final["state"], final["next_run_at"]) == ("scheduled", slot)
     assert not final.get("fire_claim") and not final.get("run_claim")
     assert final["repeat"]["completed"] == 0
+    assert _records(env) == []
+    assert len(list((env / "cron" / "output" / job["id"]).glob("*.md"))) == 1
+
+
+def test_a_killed_hand_run_leaves_the_queued_run_now(env):
+    """Settling a run by hand changes nothing on the one-shot: not its queued run-now, its prompt or its slot."""
+    from datetime import timedelta
+
+    from cron.executions import is_hand_run, latest_execution
+    from cron.jobs import get_job, trigger_job, update_job
+    from hermes_time import now
+
+    job, started, release = _make_job(env, 0)
+    update_job(job["id"], {"schedule": (now() + timedelta(hours=1)).isoformat()})
+    trigger_job(job["id"], "The queued one.")
+    queued = get_job(job["id"])
+    _gateway_dies_mid_run(env, job["id"], started, "import sys, cron.scheduler as s; s.run_job_now(sys.argv[1])")
+    assert is_hand_run(latest_execution(job["id"]))
+    release.touch()
+    _wait(lambda: any(n.endswith(".rc") for n in _records(env)), what="exit status")
+    _reap_tick()
+
+    assert get_job(job["id"]) == queued
     assert _records(env) == []
     assert len(list((env / "cron" / "output" / job["id"]).glob("*.md"))) == 1
 
