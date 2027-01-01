@@ -9681,15 +9681,15 @@ def _task_rows(conn: sqlite3.Connection, table: str, task_id: str, order: str) -
     ).fetchall()
 
 
-def _journal_actor(conn, cid, author):
-    """Keep only verified operator proof, from the comment's own stamp."""
+def _journal_actor(conn, cid):
+    """Keep only verified operator proof, from the comment's own stamp: for ``apollo/operator`` it is the token only."""
     from hermes_cli import kanban_identity as ident, kanban_journal
 
     if kanban_journal.disabled():
         return {}
     from gateway.session_context import is_cron_session
 
-    if not ident.is_operator_label(author) or os.environ.get(ident.CRON_JOB_ID_ENV) or is_cron_session():
+    if os.environ.get(ident.CRON_JOB_ID_ENV) or is_cron_session():
         return {}
     proof = conn.execute("SELECT actor_proof FROM task_comments WHERE id=?", (cid,)).fetchone()[0]
     return {"actor_proof": proof} if proof in ("token", "gateway") else {}
@@ -9814,7 +9814,7 @@ def _add_comment_txn(
                 "created_at": now,
                 "comment_id": int(cur.lastrowid or 0),
                 **({} if unproven_author or grant_id or receipt else
-                   _journal_actor(conn, cur.lastrowid, signer)),
+                   _journal_actor(conn, cur.lastrowid)),
                 **({"claimed_author": claimed_author} if claimed_author else {}),
                 **({"grant_id": grant_id} if grant_id else {}),
             },
@@ -17287,7 +17287,7 @@ def request_changes(
                 {"author": comment_author, "len": len(coverage_body)},
                 run_id=int(current_run_id),
             )
-            proof_fields = _journal_actor(conn, comment_cur.lastrowid, comment_author)
+            proof_fields = _journal_actor(conn, comment_cur.lastrowid)
             posted.append((int(comment_cur.lastrowid or 0), int(current_run_id), now, proof_fields))
         reviewer = task_row["assignee"]
         if isinstance(reviewer, str) and reviewer.strip():
