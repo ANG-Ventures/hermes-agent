@@ -391,9 +391,10 @@ def claim_outcomes(board: Optional[str], task_id: str, event_ids: list) -> dict:
     from gateway import kanban_boomerang_wake as ah
 
     state = ah.BoomerangWakeState()
-    if not event_ids or not state.path.exists():
+    rows = ah._row_mode(state)   # they are on the board, also when the file is gone
+    if not event_ids or not (rows or state.path.exists()):
         return {}
-    if ah._row_mode(state):   # the closed ones are read by event
+    if rows:   # the closed ones are read by event
         claims = state.claims_of([ah.claim_key(board, task_id, i) for i in event_ids])
     else:
         with ah._LOCK:
