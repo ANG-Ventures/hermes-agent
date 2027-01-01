@@ -197,13 +197,13 @@ class Leave:
     taker: Optional[str]         # a transfer: the card that has the directory now
 
 
-def _leaves(conn: sqlite3.Connection, task_id: str) -> Iterator[Leave]:
-    """Newest first, for as long as they explain the card's path: ``_fresh_path`` names the new directory after the
-    old one. A card that an operator re-pointed since has none."""
-    path = _where(conn, task_id)[0]
+def _leaves(conn: sqlite3.Connection, task_id: str, path: Optional[str] = None, before: int = 2**62) -> Iterator[Leave]:
+    """Newest first, for as long as they explain the card's path (or ``path``, which it had up to the event ``before``):
+    ``_fresh_path`` names the new directory after the old one. A card that an operator re-pointed since has none."""
+    path = path or _where(conn, task_id)[0]
     for event_id, kind, payload in conn.execute(
             "SELECT id, kind, payload FROM task_events WHERE task_id = ? AND kind IN "
-            "('origin_dropped','workspace_transferred') ORDER BY id DESC", (task_id,)).fetchall():
+            "('origin_dropped','workspace_transferred') AND id < ? ORDER BY id DESC", (task_id, before)).fetchall():
         try:
             doc = json.loads(payload or "{}")
             taker = str(doc["to"]) if kind == "workspace_transferred" else None
@@ -244,6 +244,22 @@ def _stays(conn: sqlite3.Connection, task_id: str, path: str) -> list[tuple[str,
     if last:
         out += [(task_id, last), *(_stays(conn, taker, path) if taker else ())]
     return out or [(task_id, None)]
+
+
+def _away(conn: sqlite3.Connection, task_id: str, path: str) -> str:
+    """The card's runs, as an SQL list, that are known not to have worked at ``path`` although the card is back there:
+    all their events are between the drop or transfer that took it off ``path`` and the reset that took it off the
+    fresh directory. A run that was claimed before such a reset and went on after it is not one of them."""
+    out: list[int] = []
+    for reset, fresh in conn.execute(
+            "SELECT id, json_extract(payload, '$.previous_path') FROM task_events WHERE task_id = ? "
+            "AND kind = 'workspace_reset'", (task_id,)).fetchall():
+        left = next((x for x in _leaves(conn, task_id, fresh, reset) if same_path(x.path, path)), None) if fresh else None
+        if left:
+            out += [run for run, in conn.execute(
+                "SELECT run_id FROM task_events WHERE task_id = ? AND run_id IS NOT NULL GROUP BY run_id "
+                "HAVING MIN(id) > ? AND MAX(id) < ?", (task_id, left.event_id, reset))]
+    return ", ".join(map(str, out))
 
 
 def last_run_at(conn: sqlite3.Connection, task_id: str, path: str) -> tuple[bool, Optional[int]]:
@@ -377,7 +393,8 @@ def _told(conn: sqlite3.Connection, c: Carry) -> bool:
     since = max(w.updated_at for w in there) if row else removed_at
     for card, stay in stays:   # not known when: any run on that host can have been there
         if conn.execute("SELECT 1 FROM (SELECT started_at, (SELECT MIN(e.id) FROM task_events e WHERE e.run_id = r.id "
-                        "AND e.task_id = r.task_id) AS first FROM task_runs r WHERE task_id = ? AND LOWER(host) = ?) "
+                        "AND e.task_id = r.task_id) AS first FROM task_runs r WHERE task_id = ? AND LOWER(host) = ? "
+                        f"AND id NOT IN ({_away(conn, card, c.path)})) "
                         "WHERE COALESCE(first > ? AND first < ?, 1) AND COALESCE(first > ?, started_at > ?) LIMIT 1",
                         (card, c.host, *(stay or (0, 2**62)), removal, since)).fetchone():
             return False
@@ -458,8 +475,9 @@ def replay(conn: sqlite3.Connection, task_id: str) -> Replay:
     carried = carried_host_by_event(conn, task_id, path)
     at = origin or carried or ""   # closing a card clears its origin host; its files stay where they were carried
     pool = at.lower() if at.lower() not in ("", STUDIO) else None
-    pool_run = conn.execute("SELECT MAX(id) FROM task_runs WHERE task_id = ? AND host = ?",   # one spelling: a run
-                            (task_id, at)).fetchone()[0] if pool else None                    # sets both columns
+    pool_run = conn.execute("SELECT MAX(id) FROM task_runs WHERE task_id = ? AND host = ? "   # one spelling: a run
+                            f"AND id NOT IN ({_away(conn, task_id, path or '')})",            # sets both columns
+                            (task_id, at)).fetchone()[0] if pool else None
     left = next(_leaves(conn, task_id), None)
     left_run = _last_run_on(conn, task_id, left.host, left.path) if left and left.host else None
     why = ""
@@ -571,10 +589,11 @@ def _seed(conn: sqlite3.Connection, seen: Replay) -> bool:
     if "owner" in lacks:
         for w in _left_behind(conn, seen.task_id, seen.path):
             move(conn, w.id, host=w.host, path=w.path, owner=seen.task_id)
-    if seen.carried and "carried" in lacks and _carry_is_over(conn, seen):   # the row must not hold the place again
+    redo = bool(seen.carried) and ("carried" in lacks or "studio" in lacks)   # the Studio run was before the carry
+    if redo and _carry_is_over(conn, seen):   # the row must not hold the place again
         _ended(conn, seen, seen.carried, seen.path, seen.pool_run if seen.pool == seen.carried else None)
         lacks = [name for name in lacks if name != "studio" and (name != "pool" or seen.pool != seen.carried)]
-    elif seen.carried and ("carried" in lacks or "studio" in lacks):   # the Studio run was before the carry
+    elif redo:
         if taken or _theirs(conn, seen.task_id, STUDIO, seen.path):
             source = _past(conn, seen, STUDIO, seen.path, seen.studio_run)
             if "carried" in lacks:

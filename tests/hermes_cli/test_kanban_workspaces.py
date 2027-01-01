@@ -1224,6 +1224,57 @@ def test_a_backfill_does_not_bring_back_what_the_taker_removed_when_the_giver_is
     assert kws._at(conn, POOL, path) and kws.carry_shared(conn, asker, path)
 
 
+@pytest.mark.parametrize("switch", ["on", "off"])   # from the carry to the removal, and for the run in the fresh one
+@pytest.mark.parametrize("ran_on", [POOL, None])
+@pytest.mark.parametrize("leaves_by", ["drop", "transfer"])
+def test_a_run_in_the_fresh_directory_does_not_bring_the_old_one_back(home, conn, tmp_path, leaves_by, ran_on, switch):
+    rec.switch(home, workspaces=switch)
+    tid, path, _ = _carried_card(conn, tmp_path)
+    asker, _ = _card(conn, tmp_path, "gamma")
+    remover = tid
+    if leaves_by == "drop":
+        assert kcont.drop_origin(conn, tid, actor="op", files=[])
+    else:
+        remover = kb.create_task(conn, title="child", assignee="worker", continues=tid)
+    rec.switch(home, workspaces="on")
+    kws.removed(conn, remover, POOL, path)
+    rec.switch(home, workspaces=switch)
+    _run(conn, tid, ran_on)
+    _at_its_path_again(conn, tid, path)
+    rec.switch(home, workspaces="on")
+    for _ in range(2):
+        assert not kws.carry_shared(conn, asker, path) and kws._at(conn, POOL, path) is None
+        kws.backfill(conn, apply=True)
+    assert tid in kws.backfill(conn, apply=True)["kept"]
+    rec.switch(home, workspaces="off")
+    _run(conn, tid, POOL)   # back at its path: there are files again
+    rec.switch(home, workspaces="on")
+    assert kws.carry_shared(conn, asker, path)
+    kws.backfill(conn, apply=True)
+    assert kws._at(conn, POOL, path) and kws.carry_shared(conn, asker, path)
+
+
+def test_a_run_that_goes_on_after_the_reset_of_its_fresh_directory_counts(home, conn, tmp_path):
+    """The dispatcher resets a path that the host cannot create after the claim: the run then works at the new one."""
+    rec.switch(home, workspaces="off")
+    parent, path, _ = _carried_card(conn, tmp_path)
+    child = kb.create_task(conn, title="child", assignee="worker", continues=parent)
+    asker, _ = _card(conn, tmp_path, "gamma")
+    rec.switch(home, workspaces="on")
+    kws.removed(conn, child, POOL, path)
+    rec.switch(home, workspaces="off")
+    assert kb.claim_task(conn, parent)
+    task = kb.get_task(conn, parent)
+    assert kb.reset_foreign_scratch_workspace(conn, task, tmp_path, host=POOL)
+    with kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET workspace_path = ? WHERE id = ?", (path, parent))
+    assert kcont.record_placement(conn, parent, task.current_run_id, POOL)
+    rec.switch(home, workspaces="on")
+    assert kws.carry_shared(conn, asker, path)
+    kws.backfill(conn, apply=True)
+    assert kws._at(conn, POOL, path) and kws.carry_shared(conn, asker, path)
+
+
 @pytest.mark.parametrize("gives_again", [False, True])
 def test_a_giver_s_run_before_it_gave_the_path_away_counts_when_it_is_back(home, conn, tmp_path, gives_again):
     rec.switch(home, workspaces="off")
