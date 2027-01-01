@@ -1,0 +1,44 @@
+"""Which chat a control-socket request (``wake``, ``note``) is for."""
+from __future__ import annotations
+
+from typing import Any, NamedTuple
+
+
+class AddressRefused(ValueError):
+    """The request names no chat this gateway can reach; ``str()`` is the caller's reason."""
+
+
+class ControlAddress(NamedTuple):
+    platform: Any
+    adapter: Any
+    sub: dict       # the origin fields ``GatewayRunner._build_wake_source`` reads
+    profile: str    # "" when the request names none
+
+
+def control_address(runner: Any, params: dict) -> ControlAddress:
+    """``params``: platform, chat_id, chat_type, text (required); thread_id, user_id, user_id_alt, scope_id, profile."""
+    from gateway.config import Platform
+    from gateway.wake import adapter_supports_push
+
+    platform_str = str(params.get("platform") or "").strip().lower()
+    chat_id = str(params.get("chat_id") or "").strip()
+    chat_type = str(params.get("chat_type") or "").strip()
+    profile = str(params.get("profile") or "").strip()
+    if not platform_str or not chat_id or not str(params.get("text") or "").strip():
+        raise AddressRefused("platform, chat_id and text are required")
+    if not chat_type:
+        # A guessed chat_type keys a different session shape (DM vs
+        # group) and wakes a phantom; the caller must know it.
+        raise AddressRefused("chat_type is required")
+    try:
+        platform = Platform(platform_str)
+    except ValueError:
+        raise AddressRefused(f"unknown platform {platform_str!r}") from None
+    adapter = runner._kanban_route_adapter(platform_str, None if profile in ("", "default") else profile)
+    if adapter is None:
+        raise AddressRefused(f"no connected {platform_str} adapter for profile {profile or 'default'}")
+    if not adapter_supports_push(adapter):
+        raise AddressRefused(f"{platform_str} adapter cannot push a wake turn")
+    sub = {"chat_id": chat_id, "chat_type": chat_type,
+           **{name: str(params.get(name) or "").strip() for name in ("thread_id", "user_id", "user_id_alt", "scope_id")}}
+    return ControlAddress(platform, adapter, sub, profile)

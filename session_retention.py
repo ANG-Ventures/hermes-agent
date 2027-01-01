@@ -260,13 +260,13 @@ def _scrub_wal(store, *, settle: bool) -> None:
         logger.warning("state.db-wal still holds the text of the deleted session(s): %s", exc)
 
 
-def finish_deletes(store, *, index_budget_s: float = INDEX_SCRUB_BUDGET_S, rows_budget_s: float = ROWS_BUDGET_S) -> bool:
+def finish_deletes(store, *, index_budget_s: float = INDEX_SCRUB_BUDGET_S, rows_budget_s: float = ROWS_BUDGET_S) -> Optional[bool]:
     """Run the hooks of a delete, of any process, that died before it did, and take the text of deleted chats out of the
     API server's stores and ``state.db-wal`` when it did not get to that or was stopped by a reader or a lock, out of the
     context engine's store (for *index_budget_s* seconds too), and the message rows a large chat left behind; then their
-    words out of the search index, which no delete does itself -> whether the index is done. It also reads what an older
-    store's messages name of archived files and retained inputs, once, and removes those that waited for it. A read each
-    when nothing is due. Raises, at the end, what keeps a chat's rows or files there."""
+    words out of the search index, which no delete does itself -> whether the index is done, None when it is large and
+    waits for its weekly pass. It also reads what an older store's messages name of archived files and retained inputs,
+    once, and removes those that waited for it. A read each when nothing is due. Raises, at the end, what keeps a chat's rows or files there."""
     finish_hooks(store)
     _finish_due(store)
     with _bound_to_profile_of(store.scope.profile_dir) as (home, _profile):
@@ -286,13 +286,13 @@ def finish_deletes(store, *, index_budget_s: float = INDEX_SCRUB_BUDGET_S, rows_
         return False  # the index pass would start over once the last row is gone
     if rows_gone:  # the last row that pointed at a file is gone too
         collect_retired_media(store, store.scope.profile_dir)
-    done = False
+    done: Optional[bool] = False
     try:
         done = store.maintenance.scrub_index(budget_s=index_budget_s)
     finally:
-        if not done:  # also when the disk filled up: what the pass wrote to the log is given back
+        if done is False:  # also when the disk filled up: what the pass wrote to the log is given back
             store.maintenance.scrub_wal(settle=False)
-    if done:
+    if done is not False:
         _finish_due(store)
     if failure is not None:
         raise failure

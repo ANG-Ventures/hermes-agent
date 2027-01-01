@@ -163,6 +163,32 @@ async def test_responses_streaming_projects_real_tool_arguments_and_results(api,
     assert seen == [('call-9', 'read_file', {'path': 'a.txt'}, 'file body')] and progress == []
 
 
+@pytest.mark.asyncio
+async def test_an_api_stream_gets_the_turns_route_line(api, owner):
+    """The API adapter cannot send: the line goes to the request's own stream, and a request without one has
+    not been told (the next streamed reply tells it)."""
+    from agent.notice_text import NoticeKind, NoticeText
+    from gateway.config import Platform
+    from gateway.route_episode import _tell
+    from gateway.session_api_turn import observe_api_turn
+    line, told, seen = NoticeText("✅ back on A", NoticeKind.ROUTE_CHANGE), [], []
+
+    for sinks in ({"status_callback": lambda *a: seen.append(a)}, {}):
+        admitted = admit_api_turn(api, session_id="stream", user_message="hello", conversation_history=[])
+
+        async def handle(event, ref=admitted[1]):
+            from gateway.session_results import execution_result
+            turn = _turn_runner(owner, ref)
+            turn._ctx.source = SimpleNamespace(platform=Platform.API_SERVER)
+            turn._status_callback_sync = lambda *a: pytest.fail("given to an adapter that cannot send")
+            told.append(_tell(turn, line))
+            execution_result.get()["result"] = {"final_response": "ok"}
+            return "ok"
+        owner.runner._handle_message = handle
+        await observe_api_turn(admitted, **sinks)
+    assert seen == [("info", line)] and told == [True, False]
+
+
 async def _session_stream_tool_frames(api, owner, produce):
     """POST /api/sessions/{id}/chat/stream under the authority -> its tool.* (event, data) frames."""
     import json

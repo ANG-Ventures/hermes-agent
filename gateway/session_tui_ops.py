@@ -58,6 +58,13 @@ def _live_ref(connection, ref, params, fields, capability):
     return connection.authority.sessions[ref.session_id], ref
 
 
+def _in_file_refusal(session_id):
+    """The refusal of a ``/save`` whose session is in a file of its own. The ``detail`` is what the client shows:
+    the command comes first, it is cut at 160 characters."""
+    return AuthorityRefusal('session_in_file', detail=(
+        f'run `hermes sessions fold {session_id}` first: its last turns are in a file of its own'))
+
+
 async def save_session(connection, ref, params):
     """``/save``: main's ``session.save`` — the stored transcript as a ``/save json`` snapshot in the
     profile's ``sessions/saved/``. Reads the conversation's CURRENT physical row (a local session's
@@ -76,8 +83,8 @@ async def save_session(connection, ref, params):
             data = load_save_snapshot(store, target, 'json', persistence=store)
         except ExportTooLarge as exc:
             raise AuthorityRefusal('export_too_large') from exc
-        except SessionFileRefused as exc:  # `hermes sessions fold` checks it back in
-            raise AuthorityRefusal('session_in_file') from exc
+        except SessionFileRefused as exc:
+            raise _in_file_refusal(target) from exc
         if not data:
             raise AuthorityRefusal('not_found')
         path = (_profile_home(authority) / 'sessions' / 'saved'
@@ -117,8 +124,8 @@ async def export_session(connection, ref, params):
             data = load_save_snapshot(store, target, fmt, persistence=store)
         except ExportTooLarge as exc:
             raise AuthorityRefusal('export_too_large') from exc
-        except SessionFileRefused as exc:  # `hermes sessions fold` checks it back in
-            raise AuthorityRefusal('session_in_file') from exc
+        except SessionFileRefused as exc:
+            raise _in_file_refusal(target) from exc
         if not data:
             raise AuthorityRefusal('not_found')
         if redact:

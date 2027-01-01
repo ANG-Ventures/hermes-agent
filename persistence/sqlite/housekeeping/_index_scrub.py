@@ -15,6 +15,11 @@ That new level is there to stay: FTS5 adds one or two per merge of a whole index
 rebuilt, up to 65. Its automatic merge may write 64 pages for each of them inside one message's commit, so
 ``_drop_empty_levels`` takes the empty ones out of the index's structure record.
 
+A pass writes the whole index again, however small the deleted chat: each new page and the old one it replaces, zeroed by
+``secure_delete``, go through the log and then to scattered places of the file, 31 to 75 KB on a Mac's drive for a page of
+4 KB. So on a large index one pass a week takes the words of all deletes since the last one began (``pass_waits``), as in
+``lcm.db``: the owner's ruling for that store (2026-12-30) holds here too.
+
 FTS5's own ``secure-delete`` option is not used: it held the write lock 8 to 10 s for a 40-message chat, and an SQLite
 before 3.42 cannot read an index it touched.
 """
@@ -24,15 +29,17 @@ from __future__ import annotations
 import json
 import logging
 import shutil
+import time
 from collections.abc import Mapping
 from functools import partial
 from pathlib import Path
+from typing import Optional
 
 from .._schema import _FTS_TABLES
 from .._side_checkpoint import truncating_checkpoint
 from ..conversation._store.retirement import INDEX_SCRUB_DUE, mark_wal_scrub_due
 
-__all__ = ["CHECKPOINT_STEPS", "optimize_index", "room_for_steps", "scrub_index_step"]
+__all__ = ["CHECKPOINT_STEPS", "optimize_index", "pass_waits", "room_for_steps", "scrub_index_step", "settle_index_scrub"]
 
 logger = logging.getLogger("hermes_state")
 
@@ -42,6 +49,15 @@ PASS_KEY = "fts.scrub.pass.v1"
 #: A pass that another version of ``scrub_index_step`` left open starts again on every index: before 2, a merge began
 #: without ``spread_segments`` and could keep the markers.
 PASS_VERSION = 2
+#: When the last pass began, a Unix time. Key, week and rule are those of ``lcm.db`` (``index_pass.py`` of its engine,
+#: which the core does not import).
+BEGAN_AT_KEY = "fts.scrub.began_at.v1"
+#: From the start of one pass over a large index to the start of the next.
+PASS_EVERY_S = 7 * 86400.0
+#: An index over this size is large. A smaller one is merged on the next tick after a delete.
+WEEKLY_OVER_BYTES = 500_000_000
+#: What FTS5 fills of an index page.
+_PAGE_BYTES = 4050
 #: The structure record of an index when ``optimize_index`` was last through with it, as hex; the table's name follows.
 _OPTIMIZED_PREFIX = "fts.optimized.v1."
 #: Index pages one step writes: 12 ms of write lock at the median, 26 ms at most, on a 330 MB pair of indexes.
@@ -183,8 +199,37 @@ def optimize_index(conn, table: str) -> None:
         return
     spread_segments(conn, table)  # else 'optimize' can keep the words of deleted messages
     conn.execute(f"INSERT INTO {table}({table}) VALUES('optimize')")
-    conn.execute("INSERT INTO state_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                 (key, structure()))
+    _put(conn, key, structure())
+
+
+def _put(conn, key: str, value: str, meta: str = "state_meta") -> None:
+    conn.execute(f"INSERT INTO {meta}(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
+
+
+def _get(conn, key: str) -> Optional[str]:
+    row = conn.execute("SELECT value FROM state_meta WHERE key=?", (key,)).fetchone()
+    return row[0] if row else None
+
+
+def pass_waits(conn) -> bool:
+    """Whether the deletes that are due in ``state.db`` wait for the week to be over: its index is large, and the last
+    pass has ended and began less than seven days ago. A pass that is open goes on to its end. A few reads."""
+    if _get(conn, INDEX_SCRUB_DUE) is None or _get(conn, PASS_KEY) is not None:
+        return False
+    since = time.time() - float(_get(conn, BEGAN_AT_KEY) or 0.0)
+    if not 0 <= since < PASS_EVERY_S:  # below 0 the clock was set back: nobody knows when the week is over
+        return False
+    pages = sum(last - first + 1 for table in _present(conn, _STATE_INDEXES) for _segment, first, last in segments(conn, table))
+    return pages * _PAGE_BYTES > WEEKLY_OVER_BYTES
+
+
+def settle_index_scrub(conn, mark: Optional[str]) -> None:
+    """``optimize_index`` has merged every index since *mark* was the due mark: that was this week's pass, and an open one
+    has nothing left to do. A later delete's mark stays."""
+    if mark is not None:
+        _put(conn, BEGAN_AT_KEY, str(time.time()))
+        conn.execute("DELETE FROM state_meta WHERE key=? OR (key=? AND value=?)", (PASS_KEY, INDEX_SCRUB_DUE, mark))
+        mark_wal_scrub_due(conn)
 
 
 def room_for_steps(holder) -> bool:
@@ -212,6 +257,8 @@ def scrub_index_step(conn, indexes: Mapping[str, str] = _STATE_INDEXES, meta: st
     if (due := conn.execute(read, (INDEX_SCRUB_DUE,)).fetchone()) is None:
         return True
     saved = conn.execute(read, (PASS_KEY,)).fetchone()
+    if meta == "state_meta" and (saved is None or _get(conn, BEGAN_AT_KEY) is None):  # a plugin keeps its own clock
+        _put(conn, BEGAN_AT_KEY, str(time.time()))  # the second case: a release without this key began the pass
     present = _present(conn, indexes)
     state = json.loads(saved[0]) if saved else {}
     if state.get("version") != PASS_VERSION:
@@ -228,8 +275,7 @@ def scrub_index_step(conn, indexes: Mapping[str, str] = _STATE_INDEXES, meta: st
             before = conn.total_changes
             conn.execute(f"INSERT INTO {table}({table}, rank) VALUES('merge', ?)", (STEP_PAGES if begun else -STEP_PAGES,))
             if not begun or conn.total_changes - before >= 2:  # the INSERT itself counts as one
-                conn.execute(f"INSERT INTO {meta}(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                             (PASS_KEY, json.dumps({"mark": mark, "left": left, "begun": True, "version": PASS_VERSION})))
+                _put(conn, PASS_KEY, json.dumps({"mark": mark, "left": left, "begun": True, "version": PASS_VERSION}), meta)
                 return False
         left, begun = left[1:], False
     conn.execute(f"DELETE FROM {meta} WHERE key=?", (PASS_KEY,))

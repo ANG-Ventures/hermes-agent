@@ -110,6 +110,8 @@ platforms: [windows]          # Windows only
 
 When set, the skill is automatically hidden from the system prompt, `skills_list()`, and slash commands on incompatible platforms. If omitted or empty, the skill loads on all platforms (backward compatible).
 
+Loading it by name there is refused too, with one exception: a kanban worker on a pool host gets the text, with a line on top that says where the skill's commands run.
+
 ### Conditional Skill Activation
 
 Skills can declare dependencies on specific tools or toolsets. This controls whether the skill appears in the system prompt for a given session.

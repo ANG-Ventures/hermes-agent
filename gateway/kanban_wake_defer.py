@@ -60,7 +60,7 @@ from gateway.inbound_record import off_loop
 from gateway.kanban_home_link import CHATS, ROUTES, held_unread, held_wakes, wake_mode
 from gateway.wake import StoredRouteUnread
 from hermes_cli.kanban_identity import actor_evaluation
-from hermes_cli.kanban_db import HUMAN_REVIEWER_SENTINEL, SUBAGENT_AUTHOR_MARKER
+from hermes_cli.kanban_db import HUMAN_REVIEWER_SENTINEL, SUBAGENT_AUTHOR_MARKER, claim_pin
 from hermes_cli.kanban_wakes import legacy_key
 
 logger = logging.getLogger(__name__)
@@ -258,6 +258,8 @@ class PendingWakes:
             # clock: the owner has been waiting since then.
             "first_seen": float(existing["first_seen"]) if existing else now,
         }
+        if pin := claim_pin():
+            row["db_pin"] = pin
         if existing and (existing.get("has_legacy_wake") or bool(existing.get("wake_refs")) != bool(wake_refs)):
             # A mixed batch owes a turn independently of the recorded generations.
             row["has_legacy_wake"] = True
@@ -420,7 +422,7 @@ def owner_acted(conn: sqlite3.Connection, row: dict,
     try:
         events = conn.execute(
             "SELECT id, kind, payload, actor_profile, actor_session_id, created_at FROM task_events "
-            "WHERE task_id = ? AND id > ? ORDER BY id",
+            "WHERE task_id = ? AND id > ? AND kind != 'attachment_read' ORDER BY id",  # reading is not acting
             (task_id, int(row.get("cursor") or 0)),
         ).fetchall()
         human: dict[tuple, bool] = {}  # one provenance probe per (sid, profile)

@@ -143,8 +143,13 @@ def _apply_new_session_title(cli, title: str) -> Optional[str]:
 
 
 def _print_save_refusal(error) -> None:
-    """A gateway's ``/save`` refusal: ``not_found`` (no stored conversation yet) is main's nothing-to-save."""
-    print(t("cli.session.save_nothing") if str(error) == "not_found" else t("cli.session.save_failed", error=error))
+    """A gateway's ``/save`` refusal: ``not_found`` (no stored conversation yet) is main's nothing-to-save. Any other
+    with the detail the gateway named, if it did (``session_in_file``: the command to run)."""
+    if str(error) == "not_found":
+        print(t("cli.session.save_nothing"))
+        return
+    detail = getattr(error, "data", {}).get("detail")
+    print(t("cli.session.save_failed", error=f"{error} ({detail})" if detail else error))
 
 
 def _export_on_gateway(connection, session_id, fmt, filename, redact):

@@ -58,6 +58,7 @@ class Clock:
 
 def forward_reads(link: Any) -> None:
     """The board's read tools, answered by the home side; no other board tool is offered."""
+    from gateway.session_context import resolve_current_session_id
     from tools import kanban_tools  # noqa: F401  (registers the toolset)
     from tools.registry import registry, tool_error
     from hermes_cli.kanban_helper_record import TOOLS
@@ -66,7 +67,7 @@ def forward_reads(link: Any) -> None:
     def forwarder(name: str):
         def handler(args: dict, **_kw: Any) -> str:
             try:
-                return link.request("tool", name=name, args=args)
+                return link.request("tool", name=name, args=args, session=resolve_current_session_id())
             except LinkClosed:
                 return tool_error(f"{name}: the board connection ended, so this run is over.")
         return handler
@@ -78,6 +79,23 @@ def forward_reads(link: Any) -> None:
             entry.check_fn = (lambda: True) if reads else (lambda: False)
             entry.deadline_floor = _board_call_floor
     hold_tool_calls(link)
+
+
+def limit_agents() -> None:
+    """Every agent this process builds is a card-event helper by the gateway's own rule
+    (``agent.subagents.card_event``): a safety refusal ends it, and its fallback list is not walked; with a chain (here
+    that list) it makes one recovery cycle once no lane of the list is left."""
+    from agent.subagents.card_event import HAS_CHAIN, limit
+    from hermes_cli.cli_agent_setup_mixin import CLIAgentSetupMixin
+    build = CLIAgentSetupMixin._init_agent
+
+    def init(cli: Any, **kw: Any) -> bool:
+        built = build(cli, **kw)
+        if built:
+            HAS_CHAIN.set(bool(cli.agent._fallback_chain))
+            limit(cli.agent)
+        return built
+    setattr(CLIAgentSetupMixin, build.__name__, init)
 
 
 def argv(start: dict, card: dict) -> list[str]:
@@ -127,6 +145,7 @@ def run(link: Any, start: dict, home: Path) -> None:
         from terminal_backends.local_env_policy import LOOP_SECRET_NAMES_ENV
         os.environ[LOOP_SECRET_NAMES_ENV] = " ".join([*start["secret_names"], "HERMES_USAGE_REGISTRY"])
         forward_reads(link)
+        limit_agents()
         clock.install()
         vars(cli).update(_chat_runs_at_gateway=lambda args: False)  # so this process loads the hooks: the tool gate is one
         cli.main()

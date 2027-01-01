@@ -139,6 +139,27 @@ class Reader:
         return data
 
 
+#: All that a card-event helper's loop, its supervisor and its box are started with of this connection's environment: what
+#: ``fleet-worker-shell`` (hermes-home) and ``kanban_loop_stub.boot_remote`` set that a turn there uses. A list of what
+#: may pass, because the helper reads text people outside the fleet wrote and its shell can read the environment every
+#: process around it was STARTED with (``/proc/<pid>/environ``); unsetting a name later does not take it out of there.
+#: Not in it: the host's secrets-service token, and every name nobody thought of. Git refuses to run when
+#: ``GIT_CONFIG_COUNT`` is more than the pairs here: a sixth pair of that shell needs its two names added.
+HELPER_ENV = (
+    "HOME", "USER", "LOGNAME", "SHELL", "PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TERM", "TMPDIR", "BASH_ENV",
+    "HERMES_HOME", "HERMES_DISABLE_LAZY_INSTALLS", "FLEET_WORKER_SESSION", "FLEET_GH_WORKER_DRAFT_CONF", "FLEET_GH_REAL",
+    "TEST_GATE_POOL_CLIENT", "TEST_GATE_REMOTE", "OP_BIOMETRIC_UNLOCK_ENABLED",
+    "XDG_CACHE_HOME", "UV_CACHE_DIR", "PIP_CACHE_DIR", "PRE_COMMIT_HOME", "npm_config_cache",
+    "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "GIT_CONFIG_COUNT",
+    *(f"GIT_CONFIG_{part}_{n}" for n in range(5) for part in ("KEY", "VALUE")))
+
+
+def loop_environ(start: dict) -> dict[str, str]:
+    """What a run's supervisor, and through it the loop, is started with: a worker's has this connection's whole
+    environment, a card-event helper's only :data:`HELPER_ENV`."""
+    return {n: os.environ[n] for n in HELPER_ENV if n in os.environ} if start.get("helper") else dict(os.environ)
+
+
 def loop_argv(at: Path) -> list[str]:
     """argv of the loop for the run directory ``at``, from this process's own generation: its interpreter and the
     checkout it imports from."""
@@ -598,7 +619,7 @@ def start(root: Path, at: Path, head: dict) -> Optional[subprocess.Popen]:
         # The loop must outlive this connection. It ends itself ORPHAN_SECONDS after its stub last proved it is there.
         loop = subprocess.Popen(
             [sys.executable, "-P", "-c", _SUPERVISE, sys.path[0], str(at), *loop_argv(at)], stdin=subprocess.PIPE,
-            stdout=log, stderr=log, pass_fds=(lock,), env={**os.environ, FENCE_ENV: str(at)},
+            stdout=log, stderr=log, pass_fds=(lock,), env={**loop_environ(head["start"]), FENCE_ENV: str(at)},
             start_new_session=True)  # detached-spawn: ok — see above: outliving the connection is the point
         os.pwrite(lock, str(loop.pid).encode(), 0)
         assert loop.stdin is not None

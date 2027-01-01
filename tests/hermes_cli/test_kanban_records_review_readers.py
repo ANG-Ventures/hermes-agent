@@ -72,7 +72,7 @@ def test_unreadable_cycles_change_no_verb_in_shadow_and_refuse_it_in_on(conn, tm
     with pytest.raises(sqlite3.Error):
         run()
     assert tuple(kb.get_task(conn, tid).__dict__.items()) == before
-    rec.switch(home, reviews="shadow")
+    rec.switch(home, reviews="shadow", mandatory_writes="shadow")
     assert run() and "new=unreadable" in caplog.text
     task = kb.get_task(conn, tid)
     assert (task.status, task.assignee) == (("review", "human:one") if verb == "unblock" else ("ready", "worker"))
@@ -172,7 +172,7 @@ def test_off_does_not_access_assignment_table(tmp_path, monkeypatch):
     home = rec.isolate(tmp_path, monkeypatch)
     rec.switch(home, reviews="off")
     kb.init_db()
-    with kb.connect_closing() as c:
+    with rec.older_writers(), kb.connect_closing() as c:   # the writers need the table; the readers may not ask for it
         c.execute("DROP TABLE review_assignments")
         tid = board._in_review(c, reviewer="reviewer-a")
         assert kb.assign_task(c, tid, "reviewer-b")

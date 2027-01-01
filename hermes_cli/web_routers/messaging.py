@@ -409,12 +409,15 @@ def _whatsapp_linked_account_from_session(session_path: Path) -> tuple[str | Non
 
 def _ensure_whatsapp_bridge_dependencies(bridge_dir: Path) -> None:
     """Install bridge dependencies when the dashboard is the setup surface."""
-    if (bridge_dir / "node_modules").exists():
+    from gateway.platforms.whatsapp_common import _bridge_deps_hash, bridge_deps_current, write_bridge_deps_stamp
+
+    if bridge_deps_current(bridge_dir):
         return
 
     from utils import env_int
     import pm
 
+    deps_hash = _bridge_deps_hash(bridge_dir)
     try:
         npm, env = pm.npm_command(explicit=True)
         # npm output is UTF-8; encoding= guards the Windows ANSI-code-page
@@ -433,6 +436,7 @@ def _ensure_whatsapp_bridge_dependencies(bridge_dir: Path) -> None:
     if result.returncode != 0:
         detail = "\n".join((result.stderr or result.stdout or "").strip().splitlines()[-10:])
         raise HTTPException(status_code=500, detail=f"npm install failed for WhatsApp bridge: {detail or 'no output'}")
+    write_bridge_deps_stamp(bridge_dir, deps_hash)
 
 
 def _spawn_whatsapp_pairing_process(session_path: Path, mode: str, web_version: str = "") -> subprocess.Popen:
