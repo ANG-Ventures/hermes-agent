@@ -162,18 +162,19 @@ def lanes(req: dict, commit: str) -> tuple[list[dict], list[Any]]:
     if not hosts:
         raise NoHelper(f"no active pool host has this gateway's code ({commit[:12]})")
     routes = []
-    for route in req["routes"]:
-        login = loop.lane_login(_task(req, route))
-        if login:       # asked again with only what the helper is sent: the host has nothing else to make the address from
-            there = loop.lane_login(_task(req, route), login.env)
-            if there is None or (there.url, there.headers) != (login.url, login.headers):
-                line(Path(req["home"]), "route refused", event=req["event_id"], card=req["task_id"], provider=route["provider"],
-                     reason=json.dumps("a pool host cannot make its address or headers from what a helper is sent"))
-                continue
-        serves = klh._door_hosts(login.url) if login else frozenset()
-        here = [h for h in hosts if serves is None or h.name in serves]
-        if here:
-            routes.append({**route, "hosts": [h.name for h in here]})
+    logins = [loop.lane_login(_task(req, route)) for route in req["routes"]]
+    with loop.sent_home(req["profile"], [login for login in logins if login]) as sent:
+        for route, login in zip(req["routes"], logins):
+            if login:       # asked again of what the helper is sent: the host has nothing else to make the address from
+                there = loop.lane_login(_task(req, route), (sent, login.env))
+                if there is None or (there.url, there.headers) != (login.url, login.headers):
+                    line(Path(req["home"]), "route refused", event=req["event_id"], card=req["task_id"], provider=route["provider"],
+                         reason=json.dumps("a pool host cannot make its address or headers from what a helper is sent"))
+                    continue
+            serves = klh._door_hosts(login.url) if login else frozenset()
+            here = [h for h in hosts if serves is None or h.name in serves]
+            if here:
+                routes.append({**route, "hosts": [h.name for h in here]})
     if not routes:
         raise NoHelper("no pool host can log in to any of the helper's model lanes")
     return routes, [h for h in hosts if h.name in routes[0]["hosts"]]
@@ -238,11 +239,10 @@ def _start(req: dict, stub: HelperStub, routes: list[dict], home: Path) -> dict:
             "mcp_servers": {}, "dashboard": {}}     # servers and a login page it does not run, with their credentials
     logins = [login for route in (first, *rest) if (login := loop.lane_login(_task(req, route)))]
     secrets = {name: value for login in logins for name, value in login.env.items()}
-    keys = {*secrets.values(), *(text for login in logins for text in (login.url.rstrip("/"), *login.headers.values()))}
     registry = _usage_registry_path()
     return {"commit": stub.commit, "task": req["task_id"], "env": secrets | own,
             "secret_names": sorted(secrets.keys() - own.keys()), "masks": masks_for_loop(hermes_home_key(home)),
-            "profile": req["profile"], "home": base64.b64encode(loop.home_tar(home, over, keys)).decode(),
+            "profile": req["profile"], "home": base64.b64encode(loop.home_tar(home, over, logins)).decode(),
             "slots": slot_view(), "meta": model_meta_view(), "plugin_views": plugin_views_to_send(),
             "registry": registry.read_text(encoding="utf-8-sig") if registry.is_file() else "",
             "helper": {"goal": req["goal"], "model": first["model"], "provider": first["provider"],

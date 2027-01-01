@@ -381,69 +381,94 @@ def _sent_config(start):
         return yaml.safe_load(tar.extractfile("config.yaml").read())
 
 
-def test_no_server_and_no_credential_in_any_shape_is_in_the_config_a_helper_is_sent(req, home):  # noqa: F811
+def test_no_server_and_no_credential_in_any_shape_is_in_the_config_a_helper_is_sent(req):
     """A key's name told a credential from a setting: a cookie, a variable with a plain name, an argument and a URL with
     a token in it went along (t_66d3e058). The helper's own lane keeps the header and the address it logs in with."""
+    root = hs.Path(req["home"])
     lane = {"base_url": "http://rig.test/v1?tenant=fake-lane-url-01", "key_env": "RIG_KEY",
-            "extra_headers": {"X-Pass": "fake-lane-header-02", "Authorization": "Bearer ${RIG_KEY}"}}
+            "extra_headers": {"X-Pass": "fake-lane-header-02", "Authorization": "Bearer ${RIG_KEY}",
+                              "Cookie": "session=${RIG_KEY}; v=1"}}
     servers = {
         "http": {"url": "https://mcp.test/fake-path-token-03/mcp", "headers": {"Cookie": "fake-server-cookie-04"}},
         "query": {"url": "https://mcp.test/mcp?t=fake-query-token-05"},
         "stdio": {"command": "srv", "args": ["--pass", "fake-argument-text-06"], "env": {"DB_DSN": "fake-server-dsn-07"}}}
-    _profile(home, env="RIG_KEY=fake-rig-key-08\n", config={
+    _profile(root, env="RIG_KEY=fake-rig-key-08\n", config={
         "model": {"default": "y", "provider": "rig"}, "mcp_servers": servers,
         "dashboard": {"basic_auth": {"password_hash": "fake-login-hash-09"}},
         "providers": {"rig": lane, "other": {
             "base_url": "https://me:fake-url-password-10@other.test/v1", "key_env": "OTHER_KEY", "api_mode": "chat_completions",
-            "extra_headers": {"X-Pass": "fake-other-header-11", "X-Ref": "${OTHER_KEY}"}}},
+            "extra_headers": {"X-Pass": "fake-other-header-11", "X-Ref": "${OTHER_KEY}"}},
+            "named": {"base_url": "https://fake-user-token-16:@named.test/v1", "key_env": "OTHER_KEY"}},
         "stt": {"openai": {"base_url": "https://fake-url-user-12@stt.test/v1", "model": "w"}},
         "browser": {"cdp_url": "wss://cdp.test/?auth=fake-browser-token-13", "engine": "auto"},
         "tts": {"openai": {"api_key": ["fake-listed-key-14"], "password": 1234567890}},
         "terminal": {"docker_env": {"PLAIN": "fake-docker-value-15"}, "timeout": 60, "docker_forward_env": ["A_NAME"]},
         "model_catalog": {"url": "https://models.test/list?v=${VERSION}"}})
     start = hs._start(req, hs.HelperStub(COMMIT, req), [{"provider": "rig", "model": "y", "hosts": ["pool-1"]}],
-                      home / "profiles" / "alpha")
+                      root / "profiles" / "alpha")
     sent = _sent_config(start)
     text = json.dumps(sent)
     assert set(re.findall(r"fake-[a-z]+-[a-z]+-\d+", text)) == {"fake-lane-url-01", "fake-lane-header-02"}
     assert not sent["mcp_servers"] and "1234567890" not in text
     assert sent["providers"] == {"rig": lane, "other": {"key_env": "OTHER_KEY", "api_mode": "chat_completions",
-                                                        "extra_headers": {"X-Ref": "${OTHER_KEY}"}}}
+                                                        "extra_headers": {"X-Ref": "${OTHER_KEY}"}},
+                                 "named": {"key_env": "OTHER_KEY"}}
     assert sent["stt"]["openai"] == {"model": "w"} and sent["browser"] == {"engine": "auto"}     # the settings stay
     assert sent["terminal"]["timeout"] == 60 and sent["terminal"]["docker_forward_env"] == ["A_NAME"]
     assert sent["model_catalog"]["url"].endswith("${VERSION}")
+
+
+def _one_host(monkeypatch):
+    from hermes_cli import kanban_loop_host as klh
+    monkeypatch.setattr(klh, "green_hosts", lambda: {"pool-1"})
+    monkeypatch.setattr(klh, "commit_on", lambda _h: COMMIT)
+    host = SimpleNamespace(name="pool-1", state="active", profiles=("alpha",))
+    monkeypatch.setattr("hermes_cli.kanban_worker_pool.load_pool", lambda *_a, **_kw: ([host], []))
+    return host
 
 
 @pytest.mark.parametrize("rig, placed", [
     ({"base_url": "http://${RIG_HOST}:8000/v1"}, False),                                        # no variable is a URL
     ({"base_url": "http://rig.test:8000/v1", "extra_headers": {"X-Pass": "${RIG_PASS}"}}, False),
     ({"base_url": "${RIG_URL}/v1"}, True),
+    ({"base_url": "http://rig.test:8000/v1", "extra_headers": {"Cookie": "session=${RIG_KEY}"}}, True),
 ])
-def test_a_lane_the_host_cannot_rebuild_from_what_is_sent_takes_no_helper(req, home, monkeypatch, rig, placed):  # noqa: F811
+def test_a_lane_the_host_cannot_rebuild_from_what_is_sent_takes_no_helper(req, monkeypatch, rig, placed):
     """Placement read the address with the profile's whole ``.env``; the helper is sent the key and the variables that
     are the start of that address (t_66d3e058). A worker is sent all of them, so its loop still goes there."""
-    from hermes_cli import kanban_loop_host as klh
+    root = hs.Path(req["home"])
     env = {"RIG_KEY": "fake-rig-key-01", "RIG_HOST": "rig.test", "RIG_PASS": "fake-rig-pass-02", "RIG_URL": "http://rig.test:8000"}
-    _profile(home, env="".join(f"{k}={v}\n" for k, v in env.items()), config={
+    _profile(root, env="".join(f"{k}={v}\n" for k, v in env.items()), config={
         "model": {"default": "y", "provider": "rig"}, "providers": {
             "rig": {"key_env": "RIG_KEY", **rig}, "spare": {"base_url": "http://spare.test/v1", "key_env": "RIG_KEY"}}})
     for name, value in env.items():
         monkeypatch.setenv(name, value)     # the home side has loaded that file: the host has not
-    monkeypatch.setattr(klh, "green_hosts", lambda: {"pool-1"})
-    monkeypatch.setattr(klh, "commit_on", lambda _h: COMMIT)
-    host = SimpleNamespace(name="pool-1", state="active", profiles=("alpha",))
-    monkeypatch.setattr("hermes_cli.kanban_worker_pool.load_pool", lambda *_a, **_kw: ([host], []))
+    host = _one_host(monkeypatch)
     asked = {**req, "routes": [{"provider": "rig", "model": "y"}, {"provider": "spare", "model": "z"}]}
     routes, hosts = hs.lanes(asked, COMMIT)
     assert [r["provider"] for r in routes] == (["rig", "spare"] if placed else ["spare"]) and hosts == [host]
     assert hs.loop.login_url(hs._task(req, asked["routes"][0])) == "http://rig.test:8000/v1"
-    log = home / "logs" / hs.LOG_NAME
+    log = root / "logs" / hs.LOG_NAME
     said = log.read_text(encoding="utf-8") if log.exists() else ""
     assert ("provider=rig" in said and "cannot make its address" in said) is not placed
     assert "rig.test" not in said and "fake-" not in said
     if not placed:
         with pytest.raises(hs.NoHelper, match="no pool host can log in"):
             hs.lanes({**asked, "routes": asked["routes"][:1]}, COMMIT)
+
+
+def test_a_lane_is_judged_without_the_profiles_env_file(req, monkeypatch):
+    """LM Studio's address is rewritten (``/api/v1`` to ``/v1``), so its variable is not sent. The reader of it takes the
+    ``.env`` of the home before the variables it is given: judged in the profile's own home, the lane passed."""
+    root = hs.Path(req["home"])
+    _profile(root, env="LM_API_KEY=fake-lm-key-01\nLM_BASE_URL=http://lm.test:9000/api/v1\n", config={
+        "model": {"default": "y", "provider": "lmstudio"}})
+    task = hs._task(req, {"provider": "lmstudio", "model": "y"})
+    assert hs.loop.lane_login(task).url == "http://lm.test:9000/v1"
+    _one_host(monkeypatch)
+    with pytest.raises(hs.NoHelper, match="no pool host can log in"):
+        hs.lanes({**req, "routes": [{"provider": "lmstudio", "model": "y"}]}, COMMIT)
+    assert "route refused" in (root / "logs" / hs.LOG_NAME).read_text(encoding="utf-8")
 
 
 def test_the_time_limit_ends_the_run_on_the_host(req, tmp_path):
