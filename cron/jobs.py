@@ -52,7 +52,7 @@ from cron import jobs_time
 from cron.script_findings import failure_key, persisted_error, script_exit
 from cron import runtime_state as _rs
 from cron.scheduler_ownership import _claim_owner_is_dead
-from cron.tracked_definitions import keep_tracked_schedule, refuse_tracked_edits
+from cron.tracked_definitions import drop_unchanged_schedule, refuse_tracked_edits
 from cron import extra_fire, jobs_error_text, jobs_lock_holder, occurrence_store, quota_hold, run_outcome, script_outcome_records, skew_cuts, store_health
 from typing import Optional, Dict, List, Any, Callable, Set, Tuple, Union, Collection
 
@@ -6104,8 +6104,6 @@ def _apply_schedule_update(updated: dict[str, Any], updates: dict[str, Any], job
         updated["schedule"] = updated_schedule
     updated["schedule_display"] = updates.get(
         "schedule_display", updated_schedule.get("display", updated.get("schedule_display")))
-    if updated["schedule_display"] is None:  # the row has none; a read shows the schedule's own
-        del updated["schedule_display"]
     if updated.get("state") != "paused":
         updated["next_run_at"] = _next_run_or_reject_past_oneshot(
             updated_schedule, updated.get("name", job_id), updated_schedule, "update ",
@@ -6150,7 +6148,7 @@ def update_job(job_id: str, updates: dict[str, Any]) -> Optional[dict[str, Any]]
         raise ValueError(f"Cron job field(s) cannot be updated: {', '.join(sorted(bad_fields))}")
 
     def apply(jobs, i, job):
-        keep_tracked_schedule(job, updates)
+        drop_unchanged_schedule(job, updates)
         _rederive_repeat_for_schedule_change(job, updates)
         _normalize_job_updates(job, updates)
         if updates.get("reasoning_effort") is not None and "fallback" not in updates:

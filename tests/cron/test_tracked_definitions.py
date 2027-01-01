@@ -2,6 +2,7 @@
 everything the scheduler and an operator change live still does (t_6a4359ba)."""
 import json
 import subprocess
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -142,7 +143,8 @@ SAME_TIME = [
     (WEEKLY, "0 9 * * mon"), (WEEKLY, "every monday 9am"),
     ({"kind": "interval", "minutes": 120, "display": "every 2h"}, "every 120m"), (AT, "2099-01-01T01:00:00-08:00")]
 OTHER_TIME = [(DAILY, "31 23 * * *"), (WEEKLY, "0 9 * * 2"), ({**WEEKLY, "expr": "0 9 15W * *"}, "0 9 15 * *"),
-              (AT, "2099-01-01T09:00:00-08:00"), (AT, "every 2h")]
+              (AT, "2099-01-01T09:00:00-08:00"), (AT, "every 2h"),
+              ({**AT, "run_at": "2099-11-01T01:30:00-04:00"}, "2099-11-01T01:30:00-05:00")]
 
 
 def _store(tracked, schedule, **over):
@@ -164,6 +166,17 @@ def test_a_save_that_sends_the_same_time_along_keeps_its_live_change(tracked, sc
     assert tracked.read_bytes() == before
     edits = (tracked.parent / "edits.jsonl").read_text()
     assert '"deliver"' in edits and '"schedule' not in edits
+
+
+@pytest.mark.parametrize("schedule, sent", [SAME_TIME[0], SAME_TIME[5]])
+@pytest.mark.parametrize("due_in_min", [-1, 10])
+def test_a_save_that_sends_the_same_time_along_keeps_the_waiting_slot(tracked, schedule, sent, due_in_min):
+    _store(tracked, schedule)
+    due = (datetime.now(timezone.utc) + timedelta(minutes=due_in_min)).isoformat()
+    cj.update_job(FILE, {"next_run_at": due})
+    cj.update_job(FILE, {"pending_slot": due})
+    saved = cj.update_job(FILE, {"schedule": sent, "deliver": "origin"})
+    assert (saved["deliver"], saved["next_run_at"], saved["pending_slot"]) == ("origin", due, due)
 
 
 def test_the_cron_tool_takes_an_unchanged_schedule_with_a_new_delivery(tracked):

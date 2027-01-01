@@ -49,16 +49,16 @@ def _cron_slots(expr: Any) -> Any:
     return parsed.expanded, parsed.nth_weekday_of_month, parsed.nearest_weekday
 
 
-def _same_time(old: Any, old_zone: Any, new: Any, new_zone: Any) -> bool:
-    """Whether two stored schedules run a job at the same times, however each is written."""
+def _same_time(old: Any, new: Any, zone: Any) -> bool:
+    """Whether two stored schedules run a job in *zone* at the same times, however each is written."""
     if not (isinstance(old, dict) and isinstance(new, dict)) or old.get("kind") != new.get("kind"):
         return False
     if old.get("kind") == "interval":
         return old.get("minutes") is not None and old["minutes"] == new.get("minutes")
     if old.get("kind") == "once":
-        before, after = (jobs_time.oneshot_instant(s.get("run_at"), jobs_time.zone_for_job(zone))
-                         for s, zone in ((old, old_zone), (new, new_zone)))
-        return before is not None and before == after
+        before, after = (jobs_time.oneshot_instant(s.get("run_at"), jobs_time.zone_for_job(zone)) for s in (old, new))
+        # As timestamps: within one zone, == takes the two 01:30s of a clock change for the same.
+        return before is not None and after is not None and before.timestamp() == after.timestamp()
     if old.get("kind") != "cron" or not old.get("expr"):
         return False
     try:
@@ -67,9 +67,9 @@ def _same_time(old: Any, old_zone: Any, new: Any, new_zone: Any) -> bool:
         return False
 
 
-def keep_tracked_schedule(job: dict[str, Any], updates: dict[str, Any]) -> None:
+def drop_unchanged_schedule(job: dict[str, Any], updates: dict[str, Any]) -> None:
     """An editor sends the schedule of *job* along with every save, in its own spelling. When the time is the one the
-    job has, put the tracked spelling back in *updates*: what else they change is then no edit of the schedule.
+    job has, take it out of *updates*: the tracked spelling stays, and so does the slot the job is waiting for.
     The caller holds the jobs lock."""
     from cron.jobs import _current_cron_store, _peek_jobs_unlocked, parse_schedule
 
@@ -78,16 +78,17 @@ def keep_tracked_schedule(job: dict[str, Any], updates: dict[str, Any]) -> None:
     zone = updates.get("timezone", job.get("timezone"))
     if isinstance(updates["schedule"], str):
         updates["schedule"] = parse_schedule(updates["schedule"], timezone=zone)
-    if not _same_time(job.get("schedule"), job.get("timezone"), updates["schedule"], zone):
+    if not _same_time(job.get("schedule"), updates["schedule"], zone):
         return
     if not any(isinstance(j, dict) and j.get("id") == job.get("id") for j in _peek_jobs_unlocked() or []):
         return  # made through the tool: its definition is a record
     try:
         if _tracked_as(_current_cron_store().jobs_file) is None:
             return
-    except TrackedEditRefused:
+    except (TrackedEditRefused, OSError):
         pass  # git cannot say: the spelling on file is right either way
-    updates.update(schedule=job["schedule"], schedule_display=job.get("schedule_display"))
+    del updates["schedule"]
+    updates.pop("schedule_display", None)
 
 
 def _edited_fields(before: dict[str, Any], after: dict[str, Any], resumed: bool) -> list[str]:
