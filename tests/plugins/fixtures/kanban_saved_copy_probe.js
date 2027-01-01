@@ -118,7 +118,7 @@ function open(search) {
       page.columns().onOpen(id);
       await page.render();
       let { type, props } = page.named("TaskDrawer");
-      const pageCells = cells, own = [];
+      const pageCells = cells, own = [], editors = {};
       const draw = async () => {
         cells = own;
         for (let i = 0; i < 4; i++) { at = 0; effects = []; panel.tree = type(props); effects.forEach((run) => run()); await tick(); }
@@ -142,7 +142,24 @@ function open(search) {
         const note = page.node((x) => "data-kanban-refused" in x.props, page.again(detail));
         cells = pageCells;
         return note;
-      } };
+      },
+      // One editor of the open card, as last drawn; null when it is not on the screen (and then its state is gone).
+      async editor(name) {
+        for (let i = 0; i < 3; i++) {
+          await draw();
+          const detail = page.named("TaskDetail", panel.tree), n = detail && page.named(name, detail.type(detail.props));
+          if (!n) { delete editors[name]; return null; }
+          cells = editors[name] = editors[name] || [];
+          effects = [];
+          panel[name] = page.again(n);
+          effects.forEach((run) => run());
+          cells = pageCells;
+          await tick();
+        }
+        return panel[name];
+      },
+      async reload(eventTick) { props = Object.assign({}, props, { eventTick }); await draw(); },
+      draw };
       return panel;
     },
     writes: () => calls.filter((c) => c.method !== "GET"),
@@ -463,6 +480,93 @@ const cases = {
     note = await panel.refused();
     p.node((x) => x.type === "button", note).props.onClick();
     assert.strictEqual(await panel.refused(), null, "and it can be dismissed");
+  },
+
+  async editor_closes_only_after_a_save_that_worked() {
+    const refuse = () => Promise.reject(new Error('409: {"detail":"not now"}'));
+    const field = (p, tree) => p.node((x) => x.type === "textarea" || x.type === "Input", tree);
+    const opens = (p, tree) => p.node((x) => x.props.onClick && /edit/.test(x.props.className || "") && x.type !== "Button", tree);
+    for (const [name, typed, sent] of [["BodyEditor", "a long text", { body: "a long text" }], ["AssigneeEditor", "eve", { assignee: "eve" }],
+      ["PriorityEditor", "7", { priority: 7 }], ["ModelEditor", "some-model", { model_override: "some-model" }],
+      ["TitleEditor", "new title", { title: "new title" }]]) {
+      server.task = Object.assign(card("t_2", "ready"), { body: "old", assignee: "bob", priority: 1 });
+      const p = await opened(), panel = await p.panel("t_2");
+      const start = async () => {
+        if (name !== "TitleEditor") { opens(p, await panel.editor(name)).props.onClick(); return; }
+        await panel.draw();
+        const detail = p.named("TaskDetail", panel.tree);
+        p.node((x) => x.props.className === "hermes-kanban-drawer-title-text", detail.type(detail.props)).props.onClick();
+      };
+      const shown = async () => { const tree = await panel.editor(name), f = tree && field(p, tree); return f ? f.props.value : null; };
+      const save = async () => {
+        const tree = await panel.editor(name), button = p.node((x) => x.type === "Button" && p.text(x) === "Save", tree);
+        if (button) button.props.onClick();
+        else field(p, tree).props.onKeyDown({ key: "Enter", preventDefault() {} });
+        await p.render();
+      };
+      await start();
+      field(p, await panel.editor(name)).props.onChange({ target: { value: typed } });
+      assert.strictEqual(await shown(), typed);
+
+      server.write = refuse;
+      await save();
+      assert.strictEqual(await shown(), typed, name + " keeps what was typed after a refusal");
+      assert.match(p.text(await panel.refused()), /not now/);
+
+      // The card changes behind the editor, and then a reload of it fails.
+      server.task = Object.assign({}, server.task, { title: "t", body: "theirs", assignee: "zoe", priority: 3, model_override: "other" });
+      await panel.reload(8);
+      assert.strictEqual(await shown(), typed, name + " keeps it through a reload");
+      const answer = server.task;
+      server.task = null;
+      await panel.reload(9);
+      assert.strictEqual(await shown(), typed, name + " keeps it when a reload fails");
+      server.task = answer;
+      await panel.reload(10);
+
+      server.write = null;
+      await save();
+      assert.deepStrictEqual(JSON.parse(p.writes().pop().body), sent);
+      assert.strictEqual(await shown(), null, name + " closes after a save that worked");
+      if (name === "BodyEditor") {
+        await start();
+        assert.strictEqual(await shown(), "theirs", "opened again, it starts from the card");
+      }
+    }
+  },
+
+  // The panel moves from card to card without closing: nothing typed for one may be saved to the next.
+  async each_card_has_its_own_panel() {
+    const p = await opened(), keys = [];
+    for (const id of ["t_1", "t_2"]) { await p.panel(id); keys.push(p.named("TaskDrawer").props.key); }
+    p.named("BoardSwitcher").props.onSwitch("ops");  // the same card id on another board is another card
+    await p.render();
+    keys.push(p.named("TaskDrawer").props.key);
+    assert.strictEqual(new Set(keys).size, 3, keys.join(" "));
+  },
+
+  async only_the_newest_save_shows_its_refusal() {
+    server.task = card("t_2", "ready");
+    const p = await opened(), panel = await p.panel("t_2"), no = new Error('409: {"detail":"not now"}');
+    const two = async () => {
+      const sent = [later(), later()], left = sent.slice();
+      server.write = () => left.shift();
+      await panel.press("→ triage");
+      await panel.press("→ triage");
+      return sent;
+    };
+    let [older, newer] = await two();
+    newer.res({ linear: { status: "pending" } });
+    await p.render();
+    older.rej(no);
+    await p.render();
+    assert.strictEqual(await panel.refused(), null, "an older refusal does not show after a newer success");
+    assert.ok(p.named("TaskDetail", panel.tree).props.linearSave, "nor does it take the newer save's receipt away");
+    [older, newer] = await two();
+    older.res({});
+    newer.rej(no);
+    await p.render();
+    assert.match(p.text(await panel.refused()), /not now/, "the newest one shows");
   },
 
   // The panel can show a card the board does not: what counts is the status the panel showed.

@@ -1828,7 +1828,7 @@
         onClick: function () { setNotDone(null); },
       }, "×")) : null;
     const drawer = selectedTaskId ? h(TaskDrawer, {
-      key: "drawer",
+      key: `drawer:${board}:${selectedTaskId}`,  // a panel per card: text typed for one is never saved to another
       taskId: selectedTaskId,
       boardSlug: board,
       onClose: function () { setSelectedTaskId(null); },
@@ -4396,6 +4396,7 @@
     // Scoped to its board and card like ``lastSave``. A reload keeps it (any event on the card
     // reloads the drawer); the next save, the × or another card takes it away.
     const [patchErr, setPatchErr] = useState(null);
+    const saveSeq = useRef(0);  // the newest save: an older one's refusal says nothing about it
     // Receipt of the drawer's last write on a Linear board (pending / conflict), scoped to the
     // board and card it wrote (linearReceiptFor drops it once the drawer shows another card).
     const [lastSave, setLastSave] = useState(null);
@@ -4513,6 +4514,9 @@
     //
     // The card can move behind either question, so after the last one the page
     // checks it against the status this drawer showed when the button was pressed.
+    //
+    // Resolves to true when the save worked, and to false when it was refused or not
+    // sent. It does not reject. An editor closes only on true.
     const doPatch = function (patch, opts) {
       if (opts && opts.confirm && props.requestDialog) {
         return props.requestDialog({
@@ -4522,18 +4526,18 @@
           confirmLabel: opts.confirmLabel || tx(t, "common.confirm", "Confirm"),
           destructive: !!opts.destructive,
         }).then(function (r) {
-          if (!r.confirmed) return null;
+          if (!r.confirmed) return false;
           return applyPatch(patch);
         });
       }
       if (opts && opts.confirm && !window.confirm(opts.confirm)) {
-        return Promise.resolve();
+        return Promise.resolve(false);
       }
       return applyPatch(patch);
 
       function applyPatch(patch) {
         const finalPatch = withCompletionSummary(patch);
-        if (!finalPatch) return Promise.resolve();
+        if (!finalPatch) return Promise.resolve(false);
         if (!(opts && opts.confirm) && finalPatch === patch) return send(finalPatch);
         return new Promise(function (resolve) {
           props.whenCurrent([props.taskId], { [props.taskId]: data.task.status },
@@ -4542,15 +4546,19 @@
       }
 
       function send(finalPatch) {
+        const seq = ++saveSeq.current;
         setPatchErr(null);
         return SDK.fetchJSON(withBoard(`${API}/tasks/${encodeURIComponent(props.taskId)}`, boardSlug), {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(finalPatch),
-        }).then(function (res) { setLastSave(linearSaveReceipt(boardSlug, props.taskId, res)); load(); props.onRefresh(); })
+        }).then(function (res) { setLastSave(linearSaveReceipt(boardSlug, props.taskId, res)); load(); props.onRefresh(); return true; })
           .catch(function (e) {
-            setLastSave(null);
-            setPatchErr({ board: boardSlug || null, task: props.taskId, text: parseApiErrorMessage(e) });
+            if (seq === saveSeq.current) {
+              setLastSave(null);
+              setPatchErr({ board: boardSlug || null, task: props.taskId, text: parseApiErrorMessage(e) });
+            }
+            return false;
           });
       }
     };
@@ -4707,7 +4715,8 @@
         props.notDoneNote,
         loading ? h("div", { className: "p-4 text-sm text-muted-foreground" },
           tx(t, "loadingDetail", "Loading…")) :
-        err ? h("div", { className: "p-4 text-sm text-destructive" }, err) :
+        err ? h("div", { className: "p-4 text-sm text-destructive" }, err) : null,
+        // Stays when a reload fails: taking it away would take an open editor's text with it.
         data ? h(TaskDetail, {
           data, editing, setEditing,
           linearSave: linearReceiptFor(lastSave, { board: boardSlug || null, task: props.taskId }),
@@ -4904,7 +4913,7 @@
           ? h(TitleEditor, {
               initial: t.title || "",
               onSave: function (newTitle) {
-                return props.onPatch({ title: newTitle }).then(function () { props.setEditing(false); });
+                return props.onPatch({ title: newTitle }).then(function (saved) { if (saved) props.setEditing(false); });
               },
               onCancel: function () { props.setEditing(false); },
             })
@@ -5282,20 +5291,19 @@
   function AssigneeEditor(props) {
     const { t } = useI18n();
     const [editing, setEditing] = useState(false);
-    const [v, setV] = useState(props.task.assignee || "");
-    useEffect(function () { setV(props.task.assignee || ""); }, [props.task.assignee]);
+    const [v, setV] = useState("");  // set when the editor opens; a reload of the card leaves it alone
     if (!editing) {
       return h("div", { className: "hermes-kanban-meta-row" },
         h("span", { className: "hermes-kanban-meta-label" }, tx(t, "assignee", "Assignee")),
         h("span", {
           className: "hermes-kanban-meta-value hermes-kanban-editable",
-          onClick: function () { setEditing(true); },
+          onClick: function () { setV(props.task.assignee || ""); setEditing(true); },
           title: tx(t, "clickToEditAssignee", "Click to edit assignee"),
         }, props.task.assignee || tx(t, "unassigned", "unassigned")),
       );
     }
     const save = function () {
-      props.onPatch({ assignee: v.trim() || "" }).then(function () { setEditing(false); });
+      props.onPatch({ assignee: v.trim() || "" }).then(function (saved) { if (saved) setEditing(false); });
     };
     return h("div", { className: "hermes-kanban-meta-row" },
       h("span", { className: "hermes-kanban-meta-label" }, tx(t, "assignee", "Assignee")),
@@ -5319,20 +5327,19 @@
   function PriorityEditor(props) {
     const { t } = useI18n();
     const [editing, setEditing] = useState(false);
-    const [v, setV] = useState(String(props.task.priority || 0));
-    useEffect(function () { setV(String(props.task.priority || 0)); }, [props.task.priority]);
+    const [v, setV] = useState("");  // set when the editor opens; a reload of the card leaves it alone
     if (!editing) {
       return h("div", { className: "hermes-kanban-meta-row" },
         h("span", { className: "hermes-kanban-meta-label" }, tx(t, "priority", "Priority")),
         h("span", {
           className: "hermes-kanban-meta-value hermes-kanban-editable",
-          onClick: function () { setEditing(true); },
+          onClick: function () { setV(String(props.task.priority || 0)); setEditing(true); },
           title: tx(t, "clickToEdit", "Click to edit"),
         }, String(props.task.priority)),
       );
     }
     const save = function () {
-      props.onPatch({ priority: Number(v) || 0 }).then(function () { setEditing(false); });
+      props.onPatch({ priority: Number(v) || 0 }).then(function (saved) { if (saved) setEditing(false); });
     };
     return h("div", { className: "hermes-kanban-meta-row" },
       h("span", { className: "hermes-kanban-meta-label" }, tx(t, "priority", "Priority")),
@@ -5411,11 +5418,10 @@
 
     const apply = function (patch) {
       setBusy(true);
-      props.onPatch(patch).then(function () {
-        setEditing(false);
-      }).catch(function () {
-        // onPatch surfaces its own toast; just re-enable the control.
-      }).then(function () { setBusy(false); });
+      props.onPatch(patch).then(function (saved) {
+        if (saved) setEditing(false);
+        setBusy(false);
+      });
     };
 
     const onPick = function (value) {
@@ -5518,10 +5524,9 @@
   function BodyEditor(props) {
     const { t } = useI18n();
     const [editing, setEditing] = useState(false);
-    const [v, setV] = useState(props.task.body || "");
-    useEffect(function () { setV(props.task.body || ""); }, [props.task.body]);
+    const [v, setV] = useState("");  // set when the editor opens; a reload of the card leaves it alone
     const save = function () {
-      props.onPatch({ body: v }).then(function () { setEditing(false); });
+      props.onPatch({ body: v }).then(function (saved) { if (saved) setEditing(false); });
     };
     return h("div", { className: "hermes-kanban-section" },
       h("div", { className: "hermes-kanban-section-head-row" },
@@ -5531,13 +5536,13 @@
               h(Button, { onClick: save,
                 size: "sm",
               }, tx(t, "save", "Save")),
-              h(Button, { onClick: function () { setEditing(false); setV(props.task.body || ""); },
+              h(Button, { onClick: function () { setEditing(false); },
                 size: "sm",
               }, tx(t, "cancel", "Cancel")),
             )
           : h("button", {
               type: "button",
-              onClick: function () { setEditing(true); },
+              onClick: function () { setV(props.task.body || ""); setEditing(true); },
               className: "hermes-kanban-edit-link",
               title: "Edit description",
             }, tx(t, "edit", "edit")),

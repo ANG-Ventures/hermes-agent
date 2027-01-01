@@ -167,7 +167,7 @@ function drawer(boardSlug, taskId, routes) {
   const SDK = { fetchJSON: fakeFetch(routes) };
   const props = { taskId, onRefresh() {}, requestDialog: null };
   const env = {
-    SDK, API, boardSlug, props, t: i18n, window: { confirm: () => true },
+    SDK, API, boardSlug, props, t: i18n, window: { confirm: () => true }, saveSeq: { current: 0 },
     setData: s.data.set, setErr: s.err.set, setPatchErr: s.patchErr.set, setLastSave: s.lastSave.set,
     setLoading: s.loading.set, setNewComment: s.newComment.set,
     withCompletionSummary: (p) => p,
