@@ -78,7 +78,7 @@ class TestTickerClosesItsLedgerRows:
         """Ordering matters: 'running' must be stamped BEFORE the work starts."""
         body = _body("_process_one_job")
         mark = body.index("mark_execution_running(")
-        run = body.index("success, output, final_response, error = run_job(job)")
+        run = body.index("success, output, final_response, error = run_hand_job(run_job, job, ")
         assert mark < run, "mark_execution_running must precede run_job"
 
     def test_parity_with_the_sibling_firing_body(self):

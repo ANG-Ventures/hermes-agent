@@ -138,9 +138,9 @@ def test_reconciler_call_site_passes_unknown():
     keeps writing 'error' — the exact fake-fix shape.
     """
     src = (REPO_ROOT / "cron" / "scheduler_provider.py").read_text(encoding="utf-8")
-    idx = src.find("_reconcile_jobs_after_recovery")
+    idx = src.find("def _reconcile_jobs_after_recovery")
     assert idx != -1, "reconciler not found — did it move?"
-    body = src[idx: idx + 3000]
+    body = src[idx: src.index("\n    @property", idx)]
     assert "mark_job_run(" in body, "reconciler no longer calls mark_job_run"
     assert 'status="unknown"' in body, (
         "the recovery reconciler must record status='unknown'; recording the "
