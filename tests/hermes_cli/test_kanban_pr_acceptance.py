@@ -1,4 +1,5 @@
 """Two lifecycle invariants, using real SQLite and a local GitHub HTTP contract."""
+import argparse
 import json
 import os
 import re
@@ -866,6 +867,36 @@ def test_cli_names_the_acceptance_refusal_not_a_concurrency_guess(github, tmp_pa
     assert proc.returncode != 0
     assert "PR acceptance refused (auth at stage 'read branch protection')" in proc.stderr, proc.stderr
     assert "changed concurrently" not in proc.stderr
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("parked", [False, True], ids=["todo", "scheduled"])
+@pytest.mark.parametrize("conclusion", ["success", "failure"])
+def test_operator_closes_a_human_card_whose_worker_blocked_after_the_merge(github, capsys, parked, conclusion):
+    """t_7ccfade5: the worker's run ended ``blocked`` (capability), the card went to ``human:apollo`` and its contract
+    names a merged PR. RED on main from both statuses: "refused while status is 'todo' (state changed concurrently?)"."""
+    from hermes_cli import kanban as kcli
+    github.update(conclusion=conclusion, pr_state="MERGED")
+    with connect() as conn:
+        tid = kb.create_task(conn, title="merged", assignee="daedalus",
+                             completion_contract="https://github.com/acme/repo/pull/7")
+        run_id = kb.claim_task(conn, tid).current_run_id
+        assert kb.block_task(conn, tid, reason="cannot read statuses", kind="capability", expected_run_id=run_id)
+        assert kb.unblock_task(conn, tid)
+        assert kb.assign_task(conn, tid, "human:apollo")
+        if parked:
+            assert kb.schedule_task(conn, tid, wake_at=4102444800)
+        assert kb.get_task(conn, tid).status == ("scheduled" if parked else "todo")
+    parser = kcli.build_parser(argparse.ArgumentParser().add_subparsers(dest="_top"))
+    rc = kcli.kanban_command(parser.parse_args(["complete", tid, "--summary", "merged"]))
+    said = capsys.readouterr().err
+    with connect() as conn:
+        status = kb.get_task(conn, tid).status
+    if conclusion == "success":
+        assert (rc, status) == (0, "done"), said
+    else:  # the acceptance gate still holds the close, and says so
+        assert rc == 1 and status == ("scheduled" if parked else "todo")
+        assert "PR acceptance refused (failure)" in said
 
 
 @pytest.mark.platforms("posix")
