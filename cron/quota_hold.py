@@ -111,9 +111,9 @@ def _parked_recovery(job: dict[str, Any], next_run: Optional[str]) -> Optional[t
 
 def _first_slot_from(job: dict[str, Any], at: datetime) -> Optional[str]:
     """The job's first slot at or after *at*."""
-    from cron.jobs import compute_next_run
+    from cron.jobs import _seconds_after, compute_next_run
 
-    return compute_next_run(job["schedule"], (at - timedelta(microseconds=1)).isoformat(), timezone=job.get("timezone"))
+    return compute_next_run(job["schedule"], _seconds_after(at, -1e-6).isoformat(), timezone=job.get("timezone"))
 
 
 def deadline_before_slot(job: dict[str, Any]) -> Optional[datetime]:
@@ -325,7 +325,7 @@ def preserve_on_edit(old: dict, updated: dict) -> bool:
     """An expression edit may move the slot, not reopen the provider window. A parked recovery fire stays parked, and
     a job the hold moved to a later slot goes back to the deadline: the due scan settles there what the schedule of
     that time owes (``is_recovery_fire``, ``edited_hold``). After the deadline an edit is an ordinary one."""
-    from cron.jobs import _parse_aware, compute_next_run
+    from cron.jobs import _instant_after, _instant_before, _parse_aware, _seconds_after, compute_next_run
     from cron.occurrence_store import active_row
 
     schedule = updated.get("schedule") or {}
@@ -333,19 +333,19 @@ def preserve_on_edit(old: dict, updated: dict) -> bool:
         return False
     row = active_row(old, state="held", at=old.get("next_run_at"))
     until = _parse_aware(row.not_before) if row and row.hold_reason == "quota" else None
-    if row is None or not until or until <= _hermes_now():
+    if row is None or not until or not _instant_after(until, _hermes_now()):
         return False
     if row.cause == "retry":
         updated.update({"next_run_at": old["next_run_at"], STATE_KEY: old["next_run_at"],
                         SCHEDULE_EXPR_KEY: row.schedule_key})
         return True
     if deadline := deadline_before_slot(old):
-        if deadline <= _hermes_now():  # made now, so after it
+        if not _instant_after(deadline, _hermes_now()):  # made now, so after it
             return False
         updated.update(at_deadline(old, row.schedule_key))
         return True
-    if _parse_aware(updated["next_run_at"]) < until:
-        base = (until - timedelta(seconds=1)).isoformat()
+    if _instant_before(_parse_aware(updated["next_run_at"]), until):
+        base = _seconds_after(until, -1).isoformat()
         updated["next_run_at"] = compute_next_run(schedule, base, timezone=updated.get("timezone")) or row.not_before
     updated.pop(SCHEDULE_EXPR_KEY, None)
     updated[STATE_KEY] = updated["next_run_at"]

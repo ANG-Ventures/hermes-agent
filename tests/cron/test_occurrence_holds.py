@@ -374,3 +374,29 @@ def test_a_tool_edit_in_off_then_the_switch_to_on_runs_the_slot_of_the_closed_wi
     assert _dispatch() == []
     clock['now'] += timedelta(minutes=1)
     assert _dispatch() == [jid]
+
+
+@pytest.mark.parametrize('before, edit_at, after', [
+    ('0 * * * *', (1, 45), '50 1 * * *'),  # parked on a later slot of its schedule
+    ('0 1 * * *', (1, 45), '50 1 * * *'),  # parked on the recovery fire
+    ('every 60m', (1, 10), '40 1 * * *'),  # an interval made a cron job: 01:40 PDT is in the closed window
+])
+def test_an_edit_in_the_hour_the_clocks_go_back_keeps_the_hold(home, clock, before, edit_at, after):  # health: allow F811 -- pytest fixtures
+    """The window closes at 01:00 PDT and ends at 01:30 PST, 90 minutes later. On the wall 01:45 PDT is past 01:30."""
+    from zoneinfo import ZoneInfo
+
+    zone = ZoneInfo('America/Los_Angeles')
+    _switch(home, 'on')
+    clock['now'] = datetime(2026, 11, 1, 0, 0, tzinfo=zone)
+    jid = _job(schedule=before)
+    clock['now'] = datetime(2026, 11, 1, 1, 0, tzinfo=zone)
+    assert _dispatch() == [jid]
+    assert jobs.mark_job_run(jid, False, expected_fire_owner=_claim(jid), quota_hold_seconds=5340,
+                             recover_consumed_fire=True)
+    until = datetime(2026, 11, 1, 1, 30, tzinfo=zone, fold=1)
+    assert jobs.get_job(jid)['quota_hold_deadline']['at'] == until.isoformat()
+    clock['now'] = datetime(2026, 11, 1, *edit_at, tzinfo=zone)
+    jobs.update_job(jid, {'schedule': after})
+    job = jobs.get_job(jid)
+    assert job.get('quota_hold_until')
+    assert datetime.fromisoformat(job['next_run_at']) >= until.astimezone(timezone.utc)
