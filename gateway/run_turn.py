@@ -41,6 +41,7 @@ from gateway.response_filters import (
     reply_expected_metadata, silence_allowed, wake_chrome_muted, wake_progress_header,
 )
 from gateway.wake_kind import STEER, wake_display_metadata
+from gateway.wake_queue_fold import dequeue_next, fold_old_wakes
 from gateway.warning_notifications import diagnostic_metadata, diagnostic_turn_muted, diagnostic_wake_muted
 from gateway.run_runtime import note_turn_timeout
 from gateway.session import (
@@ -1803,12 +1804,13 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                                   path="leftover_steer")
         return True
 
-    def _select_and_dequeue(self, session_key: str, adapter: Any) -> Any:
-        """The drain's one dequeue: the first person item by position becomes the next turn (owner's
-        ruling, t_1eb0a176), then the overflow head is promoted into the slot. Both dequeue sites of
-        the drain call this, the ``drop_stale`` loop included."""
+    def _select_and_dequeue(self, session_key: str, adapter: Any, fold_after: float) -> Any:
+        """The drain's one dequeue: card wakes older than *fold_after* fold, the first person item by position
+        becomes the next turn (owner's ruling, t_1eb0a176), then the overflow head is promoted into the slot.
+        Both dequeue sites of the drain call this, the ``drop_stale`` loop included."""
         from gateway import queue_mgmt
         from gateway.run import _dequeue_pending_event
+        fold_old_wakes(self, session_key, adapter, fold_after)
         queue_mgmt.select_person_first(self, session_key, adapter)
         # /queue overflow: promote the next queued event into the consumed "next-up" slot so the
         # recursive drain sees it (a mid-chain /queue can't jump the queue).
@@ -1894,20 +1896,9 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                                                             run_generation))
         queue_mgmt.clear_steer_place(self, session_key, adapter)   # the recorded place lives one drain
         if result and adapter and session_key:
-            pending_event = self._select_and_dequeue(session_key, adapter)
-            queue_mgmt.mark_inflight(self, session_key, pending_event,   # popped: in no store now
-                                     generation=run_generation)
-            from gateway.job_wake_read import drop_handled_job
-            from gateway.kanban_wake_freshness import drop_stale
-            # A person item (an absorbed wake included) is kept even when judged stale: its text runs.
-            while (pending_event is not None
-                   and (await drop_stale(pending_event) or await drop_handled_job(pending_event, session_id))
-                   and not queue_mgmt.is_person_item(self, pending_event)):
-                if not owns_queue():
-                    pending_event = None   # superseded during the await: the stale wake is dropped, nothing popped
-                    break
-                pending_event = self._select_and_dequeue(session_key, adapter)
-                queue_mgmt.mark_inflight(self, session_key, pending_event, generation=run_generation)
+            owned, pending_event = await dequeue_next(self, session_key, adapter, session_id, owns_queue, run_generation)
+            if not owned:
+                return None, None
             if self._park_past_failed_settlement(result, adapter, source, session_key, pending_event,
                                                  channel_prompt, steer_queued=steer_queued):
                 return None, None
