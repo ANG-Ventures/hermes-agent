@@ -48,7 +48,7 @@ from agent.chat_completion_headers import _chat_completion_capturing_headers
 from agent.dispatch_route import live_route, recorded_provider
 from agent.chat_completion_stream_monitor import ProbeReceiptKey, ReceiptKey, StreamingWaitMonitor, StreamLifetimeExceeded
 from agent.transports.chat_completions import is_router_timeout_shim, router_timeout_shim_may_follow
-from agent.fallback_notice import recorded_cause, shown_failure
+from agent.fallback_notice import lane_name, recorded_cause, shown_failure
 from agent.fast_mode import effective_request_overrides
 from agent.lane_facts import pool_capabilities
 from agent.refused_routes import note_other_failure
@@ -114,7 +114,7 @@ from agent.codex_persistent_turn import apply_codex_persistent_turn
 from agent.codex_responses_adapter import classify_responses_route, downgrade_persistent_reasoning_for_toolless_request
 from agent.stream_diag import api_timed_open, api_timing_mark, note_first_output, note_model_call_started, note_refusal, note_replayed_tool
 from terminal_backends.lifecycle import is_persistent_env
-from utils import base_url_host_matches, base_url_hostname, env_float, env_int, is_unrouted_base_url
+from utils import base_url_host_matches, base_url_hostname, env_float, env_int, is_truthy_value, is_unrouted_base_url
 
 logger = logging.getLogger(__name__)
 # Pre-delivery stream failures with these statuses are recoverable capacity
@@ -3364,7 +3364,9 @@ def chat_pin_is_own(agent, pin, session_override=None) -> bool:
     """Whether the emitting session IS the pinned one, i.e. its primary route (or its persisted
     session override) is the pin, so a reply on another route is its own failover, not a
     different session's route (t_40a9186f)."""
-    return bool(pin) and (_route_matches_pin(getattr(agent, "_primary_runtime", None), pin)
+    primary = getattr(agent, "_primary_runtime", None)
+    named = {**primary, "provider": lane_name(primary)} if isinstance(primary, dict) else None
+    return bool(pin) and (_route_matches_pin(primary, pin) or _route_matches_pin(named, pin)
                           or _route_matches_pin(session_override, pin))
 
 
@@ -4110,6 +4112,7 @@ def try_activate_fallback(
                     fb_api_mode = _fallback_api_mode_resolved(agent, fb_provider, fb_model, fb_base_url)
 
             old_model, old_provider, old_base_url = agent.model, agent.provider, agent.base_url
+            old_name = lane_name(agent)
             # Snapshot the primary reasoning effort BEFORE the per-entry override
             # below mutates ``agent.reasoning_config`` — the route-change announce
             # and audit sink need the OLD (primary) effort to compare against the
@@ -4238,7 +4241,7 @@ def try_activate_fallback(
                 return True
             _announce_fallback_switch(
                 agent, _fw, _plan, reason, display_reason, error_context,
-                old_provider, old_model, fb_provider, fb_model,
+                old_provider, old_name, old_model, fb_provider, fb_model,
                 _old_reasoning_config, _old_ctx_window,
             )
             # The stale-call streak measured the OLD provider; carrying it over would
@@ -4340,7 +4343,7 @@ def _reresolve_fallback_reasoning_config(agent) -> None:
 
 def _announce_fallback_switch(
     agent, _fw, _plan, reason, display_reason, error_context,
-    old_provider, old_model, fb_provider, fb_model,
+    old_provider, old_name, old_model, fb_provider, fb_model,
     _old_reasoning_config, _old_ctx_window,
 ) -> None:
     """Always-recorded route-change AUDIT + gated chat ANNOUNCE for one failover hop.
@@ -4369,7 +4372,7 @@ def _announce_fallback_switch(
         )
         # Durable audit sink — always, gate-independent, dedupe-independent.
         _append_route_change(
-            "failover", old_provider, old_model, fb_provider, fb_model,
+            "failover", old_name, old_model, fb_provider, fb_model,
             old_effort=_old_eff, new_effort=_new_eff,
         )
         # Fallback ledger row beside the sink line (spec Phase 1): same
@@ -4406,6 +4409,7 @@ def _announce_fallback_switch(
                 reason=reason, error_context=error_context,
                 cooldown_s=_cool, extra={**(_policy_extra or {}), **_same_err},
             )
+            _ledger_row["from_provider"] = old_name or None  # classed on the runtime id, shown by its name
             if display_reason is not None and display_reason != reason:
                 # Display-only class (Codex safety text): the banner's label and
                 # rider both read it; trigger_class and the policy never do.
@@ -4416,24 +4420,25 @@ def _announce_fallback_switch(
         # a pinned route that ended up elsewhere is visible on the board.
         from hermes_cli.kanban_worker_route import record_worker_route_substitution
         record_worker_route_substitution(
-            stage="runtime", from_provider=old_provider, from_model=old_model,
+            stage="runtime", from_provider=old_name, from_model=old_model,
             to_provider=fb_provider, to_model=fb_model,
             reason=getattr(reason, "value", reason),
             cause=recorded_cause(reason, display_reason, _ledger_row),  # what the banner says
         )
-        # Chat announce — gated on model.announce_route_change (default on).
-        _announce_on = True
+        # Chat announce: only with an explicit model.announce_route_change. gateway/route_episode.py
+        # tells the chat once per episode.
+        _announce_on = False
         try:
             from hermes_cli.config import read_raw_config
             _raw = read_raw_config() or {}
             _model_cfg = _raw.get("model", {}) if isinstance(_raw, dict) else {}
-            _announce_on = bool(_model_cfg.get("announce_route_change", True))
+            _announce_on = is_truthy_value(_model_cfg.get("announce_route_change"), default=False)
         except Exception:
-            pass  # config read failure → default-on
+            pass  # config read failure → default-off
         try:
             _emit_fallback_announce(
-                agent, old_model, fb_model, fb_provider,
-                old_provider=old_provider,
+                agent, old_model, fb_model, lane_name(agent),
+                old_provider=old_name,
                 old_window=_old_ctx_window,
                 new_window=_new_ctx_window,
                 old_effort=_old_eff,

@@ -13,7 +13,8 @@ that delivers nothing posts nothing, and the next delivered one tells what is st
 
 The open episode is stored on the session entry, so an agent rebuild or a gateway restart neither repeats
 the first line nor loses the last one. ``model.announce_route_episodes: false`` switches every line of this
-module off. The per-hop 🔄 lines (``model.announce_route_change`` / ``announce_recovery``) are separate.
+module off. The per-hop 🔄 lines (``model.announce_route_change`` / ``announce_recovery``) repeat these at
+every switch and are posted only when the config turns them on.
 """
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ import logging
 import time
 from typing import Any, Optional
 
+from agent.fallback_notice import lane_name
 from agent.notice_text import NoticeKind, NoticeText
 
 logger = logging.getLogger(__name__)
@@ -47,12 +49,14 @@ def announce_served_route(turn: Any, model: Any, provider: Any, result: dict, fi
         from agent.conversation_loop import is_interrupt_placeholder
         from gateway.session_cli_turn import turn_selects_route
         agent = (ctx.agent_holder or [None])[0]
+        provider = lane_name({"provider": provider, "model": model, "base_url": getattr(agent, "base_url", None),
+                              "requested_provider": getattr(agent, "requested_provider", None)})
         _, pin = store.lookup_chat_model_pin(ctx.source)  # ty: ignore[missing-union-attribute]  # checked store
         if pin and not chat_pin_is_own(agent, pin, store.get_chat_model_pin(ctx.session_key)[1]):  # ty: ignore[missing-union-attribute]  # checked store
             # Another session's reply in a pinned chat: one line per reply, wakes included.
             notice = format_chat_pin_notice(model, provider, pin, reason=result.get("failure_reason"))
             if notice:
-                turn._status_callback_sync("info", notice)
+                _tell(turn, notice)
             return
         # A failed turn is no route's reply, and a route the turn itself asked for is the expected one.
         if agent is None or result.get("failed") or turn_selects_route(turn):
@@ -80,6 +84,17 @@ def pre_agent_notice_sent(agent: Any, fut: Any) -> None:
     agent._pre_agent_notice_told = True
     if fut is not None:
         fut.add_done_callback(_settle)
+
+
+def _tell(turn: Any, line: NoticeText) -> bool:
+    """Post one line where this turn's reply is read; False when nobody could get it. An API reply is read on
+    its request's own stream: the API adapter cannot send, so a line given to it would only queue forever."""
+    from gateway.config import Platform
+    from gateway.session_api_turn import publish_api_status
+    streamed = publish_api_status(getattr(turn, "_approval_owner", None), "info", line)
+    if turn._ctx.source.platform == Platform.API_SERVER:
+        return streamed
+    return bool(turn._status_callback_sync("info", line)) or streamed
 
 
 def is_departure_line(text: str) -> bool:
@@ -134,7 +149,7 @@ class _Episode:
     def __init__(self, turn: Any, store: Any, agent: Any, expected: dict, *, pinned: bool) -> None:
         self.turn, self.store, self.agent, self.pinned = turn, store, agent, pinned
         self.route = expected
-        self.expected = {k: expected.get(k) for k in ("provider", "model")}
+        self.expected = {"provider": lane_name(expected), "model": expected.get("model")}
 
     def step(self, served: dict) -> None:
         from agent.chat_completion_helpers import _format_model_route_label
@@ -206,7 +221,7 @@ class _Episode:
         return sticky_away(self.agent)
 
     def _post(self, line: str) -> bool:
-        return bool(self.turn._status_callback_sync("info", NoticeText(line, NoticeKind.ROUTE_CHANGE)))
+        return _tell(self.turn, NoticeText(line, NoticeKind.ROUTE_CHANGE))
 
     def _muted(self) -> bool:
         from gateway.response_filters import route_notice_muted

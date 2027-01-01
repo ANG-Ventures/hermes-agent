@@ -1242,10 +1242,12 @@ def restore_primary_runtime(agent, *, _policy_decision=None, _failed_class=None)
                     _append_route_change,
                     _emit_fallback_announce,
                 )
+                from agent.fallback_notice import lane_name
+                _to_name = lane_name(rt)
                 # Durable sink line always (gate-independent).
                 _append_route_change(
                     "recovery", _from_provider, _from_model,
-                    _to_route[0], _to_route[1],
+                    _to_name, _to_route[1],
                     old_effort=_old_reasoning_config,
                     new_effort=getattr(agent, "reasoning_config", None),
                 )
@@ -1254,7 +1256,7 @@ def restore_primary_runtime(agent, *, _policy_decision=None, _failed_class=None)
                 _recovery_row = _fbe.build_row(
                     agent, "recovery",
                     from_provider=_from_provider, from_model=_from_model,
-                    to_provider=_to_route[0], to_model=_to_route[1],
+                    to_provider=_to_name, to_model=_to_route[1],
                     consume=False, extra=_fbe.policy_fields(_policy_row),
                 )
                 agent._fallback_restore_refused_logged = False
@@ -1268,7 +1270,7 @@ def restore_primary_runtime(agent, *, _policy_decision=None, _failed_class=None)
                     pass  # config read failure → default-off (silent)
                 try:
                     _emit_fallback_announce(
-                        agent, _from_model, _to_route[1], _to_route[0],
+                        agent, _from_model, _to_route[1], _to_name,
                         old_provider=_from_provider,
                         old_effort=_old_reasoning_config,
                         new_effort=getattr(agent, "reasoning_config", None),
