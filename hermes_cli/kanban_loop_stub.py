@@ -601,13 +601,16 @@ def import_transcript(data: bytes) -> tuple[int, int, int]:
     return landed.count("imported"), landed.count("present"), len(payloads)
 
 
-def import_turns(packed: Optional[str], host: Optional[str]) -> None:
-    """Add the recorded turns of a run on ``host`` to this profile's Blackbox store, where cost reports and the usage ledger read them:
-    a Claude Duet turn has its dollars nowhere else. None: the run recorded none. Raises when they were not added."""
-    if packed is None:
+def import_turns(sent: dict, host: Optional[str]) -> None:
+    """Add the turns a run on ``host`` ``sent`` (``pack_turns``) to this profile's Blackbox store, where cost reports and
+    the usage ledger read them: a Claude Duet turn has its dollars nowhere else. Raises when they were not added, also
+    when the host could not read them: the run then still owes them."""
+    if sent.get("turns_unread"):
+        raise OSError(f"the run's turns could not be read: {sent['turns_unread']}")
+    if sent.get("turns") is None:       # the run recorded none
         return
     from plugins.blackbox.move import take
-    _log(f"turns: {take(gzip.decompress(base64.b64decode(packed, validate=True)), host)} rows added")
+    _log(f"turns: {take(gzip.decompress(base64.b64decode(sent['turns'], validate=True)), host)} rows added")
 
 
 class Stub:
@@ -716,7 +719,7 @@ class Stub:
         run's exit."""
         try:
             added, present, total = import_transcript(gzip.decompress(base64.b64decode(msg["store"], validate=True)))
-            import_turns(msg.get("turns"), self.host)
+            import_turns(msg, self.host)
         except Exception as exc:
             _log(f"transcript refused, it stays on {self.host}: {type(exc).__name__}: {exc}")
             return False

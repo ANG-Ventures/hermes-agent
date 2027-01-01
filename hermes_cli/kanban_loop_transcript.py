@@ -106,7 +106,7 @@ def _take(host: str, store: str, ssh: list[str]) -> str:
         raise OSError(f"the host ended with exit code {got.returncode}: {got.stderr.decode(errors='replace').strip()[-200:]}")
     sent = json.loads(got.stdout.splitlines()[-1])      # the last line: a login shell may print before it
     added, present, total = import_transcript(gzip.decompress(base64.b64decode(sent["packed"], validate=True)))
-    import_turns(sent["turns"], host)
+    import_turns(sent, host)
     if added + present != total:
         raise ValueError(f"{added} added, {present} present, of {total} sessions")
     return "home"
@@ -133,7 +133,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="transcript-home-") as home:
         os.environ["HERMES_HOME"] = home    # an import fills the home it finds: not the run's, which was emptied for space
         from hermes_cli.kanban_loop_remote import pack_store, pack_turns
-        out.write(json.dumps({"packed": pack_store(store), "turns": pack_turns(store.parent)}).encode() + b"\n")
+        out.write(json.dumps({"packed": pack_store(store), **pack_turns(store.parent)}).encode() + b"\n")
     out.close()
 
 

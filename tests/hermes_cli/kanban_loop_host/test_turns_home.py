@@ -110,14 +110,30 @@ def test_turns_that_were_not_taken_leave_the_run_owing_them(card, tmp_path, monk
     assert [e["transcript"] for e in _events(card, transcript.OWED)] == [str(run)]
 
 
-def test_turns_that_cannot_be_read_do_not_keep_the_transcript_on_the_host(card, home, tmp_path):
-    run = _run_store(tmp_path / "run")
-    (run.parent / "blackbox").mkdir()
-    (run.parent / "blackbox" / "turns.db").write_bytes(b"no database" * 99)
-    assert _finished(tmp_path, run) == 0
-    assert _events(card, transcript.OWED) == [] and _booked(home) == []
+def test_turns_that_could_not_be_read_are_fetched_later(card, home, tmp_path, monkeypatch, fetching):  # noqa: F811
+    """The transcript comes home at once. The turns stay owed, through a fetch that cannot read them either."""
+    run = _run_store(tmp_path / "there" / "run")
+    _record_turn(monkeypatch, run.parent)
+    _pool_host(tmp_path, monkeypatch)
+    there = run.parent / "blackbox"
+    aside = there.rename(tmp_path / "aside")    # with its WAL, which holds the rows
+    there.mkdir()
+    (there / "turns.db").write_bytes(b"no database" * 99)
+    assert _finished(tmp_path, run) == 0        # the run's own exit stands
     with contextlib.closing(sqlite3.connect(home / "profiles" / "alpha" / "state.db")) as conn:
         assert conn.execute("SELECT count(*) FROM sessions").fetchone() == (2,)
+    assert [e["transcript"] for e in _events(card, transcript.OWED)] == [str(run)]
+    with kb.connect_closing() as conn:
+        _tick(conn, fetching)
+        assert _events(card, transcript.CAME) == [] and _booked(home) == []
+        assert "could not be read: DatabaseError" in _events(card, transcript.TRIED)[-1]["why"]
+        (there / "turns.db").unlink()
+        there.rmdir()
+        aside.rename(there)
+        monkeypatch.setattr(transcript, "FETCH_SECONDS", 0)     # the next fetch is due now
+        _tick(conn, fetching)
+    assert _events(card, transcript.CAME) == [{"how": "home"}]
+    assert _booked(home) == WANT
 
 
 def test_a_row_the_store_has_is_left_as_it_is(tmp_path, monkeypatch):
