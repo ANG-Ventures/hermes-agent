@@ -288,7 +288,8 @@ def card_entry(board: Optional[str], task_id: str, kinds: Iterable[str], event_t
 
 # --- t_a5b60f4b: release log + release-time classes ---------------------------------------------
 #: One JSONL row per card and event (``event``; one row for a wake that names none) of every kanban wake: ``delivered``
-#: to a session as a turn or into its running turn (stage ``steer``), ``dropped``, ``replaced`` in a chat's queue by the
+#: to a session as a turn or into its running turn (stage ``steer``; a later ``dropped`` row of class ``unread`` when
+#: the turn was stopped before it read the wake), ``dropped``, ``replaced`` in a chat's queue by the
 #: wake ``replaced_by`` names, or ``deferred``: sent as a plain line for now (``reason``), its wake comes later.
 #: ``chat``: where it was delivered; ``message`` / ``message_cards``: the combined message it was in, none if alone;
 #: in ``<HERMES_HOME>/logs/kanban-wake-releases/<YYYY-MM-DD>.jsonl`` (local date of the release). A dropped
@@ -297,7 +298,7 @@ RELEASE_LOG_DIR = "kanban-wake-releases"
 LIVE, STALE_TERMINAL, STALE_NOTICE = "live", "stale-terminal", "stale-notice"
 STALE_SUPERSEDED, REDUNDANT = "stale-superseded", "redundant"
 REPLACED, REPEATED, EXPIRED = "replaced", "repeats-queued", "expired"
-DOWNGRADED, UNDELIVERABLE = "downgraded", "undeliverable"
+DOWNGRADED, UNDELIVERABLE, UNREAD = "downgraded", "undeliverable", "unread"
 #: Event metadata: the id of a ``[wake digest]``; its cards' entries are under :data:`META_KEY`.
 DIGEST_ID_KEY = "kanban_wake_digest_id"
 #: In a card entry: the digest shows its wake, about several cards or itself a digest, as text, not in a card's line.
@@ -454,6 +455,15 @@ def log_steered(event: Any) -> None:
     for card in cards:
         _log_card(card, metadata, action="delivered", cls=LIVE, stage="steer", now=time.time(),
                   **_message_of(event, cards))
+
+
+def log_steer_dropped(wakes: Iterable[Any], reason: str) -> None:
+    """The last rows of steered *wakes* (``SteerMetadata.wakes``) whose text was thrown away before a model read it: they
+    correct the ``delivered`` rows of ``log_steered`` (t_379c0175)."""
+    for event in wakes:
+        metadata = getattr(event, "metadata", None) or {}
+        for card in metadata.get(META_KEY) or ():
+            _log_card(card, metadata, action="dropped", cls=UNREAD, stage="steer", now=time.time(), reason=reason)
 
 
 def log_deferred(row: dict, action: str = "deferred", cls: str = DOWNGRADED, *, reason: str, events: Any = None) -> None:

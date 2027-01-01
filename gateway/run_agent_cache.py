@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional
 from agent.interrupt_compat import _accepts_keyword
 from gateway.channel_pin import pin_drops
 from gateway.config import Platform
+from gateway.kanban_wake_freshness import log_steer_dropped
 from gateway.run_shutdown import _log_suppressed
 from gateway.run_turn_setup_guard import (
     DurableCleanupKey, await_bounded_durable_cleanup, cancel_preagent_setup,
@@ -1077,6 +1078,7 @@ class GatewayAgentCacheMixin:
                     if _internal or self._held_steer_is_a_command(_text):
                         logger.info("Discarding the unread steer of %s on %s (internal or a command)",
                                     session_key, _take_reason)
+                        log_steer_dropped(getattr(_meta, "wakes", ()), f"unread at {_take_reason}")
                     else:
                         _event = self._leftover_steer_event(_text, _meta, _turn_ctx.source,
                                                             getattr(_turn_ctx, "channel_prompt", None))

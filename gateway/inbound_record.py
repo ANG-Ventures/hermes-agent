@@ -1028,12 +1028,13 @@ def _words(recorded: Any) -> tuple:
 class SteerMetadata(dict):
     """``steer_display_metadata``'s dict plus ``said``: ``(sender id, words per message)`` of each steer in the text
     that the gateway took consent words from (``run_busy._steer_consent``); None = the text was not steered through the
-    gateway. ``words``, ``shared``: ``drained_words`` and ``drained_shared`` of the text. Attributes, so they are never
-    persisted."""
+    gateway. ``words``, ``shared``: ``drained_words`` and ``drained_shared`` of the text. ``wakes``: the internal events
+    in it. Attributes, so they are never persisted."""
 
     said: Any = None
     words: Any = None
     shared: bool = False
+    wakes: tuple = ()
 
 
 def leftover_said(meta: Any, source: Any) -> Any:
@@ -1067,7 +1068,7 @@ def steer_display_metadata(drained_text: Any, entries: Any, words: Any = None, s
     entries = [e for e in entries or () if isinstance(e, tuple) and len(e) >= 2]
     out = SteerMetadata()
     out.said = [e[3][1:] for e in entries if len(e) > 3 and e[3]]
-    out.words, out.shared = words, shared
+    out.words, out.shared, out.wakes = words, shared, tuple(e[5] for e in entries if len(e) > 5 and e[5])
     recs = [e[2] for e in entries if len(e) > 2 and isinstance(e[2], dict)]
     if not recs:
         return out

@@ -29,6 +29,7 @@ from gateway.bot_peer_notices import automatic_notices_allowed
 from gateway.config import Platform
 from gateway.fabric_turn import run_off_host
 from gateway.goal_chain import droppable_goal_turn, mark_goal_chain, shed_goal_prompt
+from gateway.kanban_wake_freshness import log_steer_dropped
 from gateway.platform_registry import registered_trait
 from gateway.platforms.base_asks import reply_reached_turn
 from gateway.platforms.base import BasePlatformAdapter, ProcessingOutcome, describe_proxy_error, safe_proxy_url_for_log
@@ -1768,7 +1769,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         leftover = MessageEvent(text=text, message_type=MessageType.TEXT, source=source, metadata=dict(meta or {}),
                                 message_id=inbound_record.leftover_message_id(meta), channel_prompt=channel_prompt,
                                 _said=inbound_record.leftover_said(meta, source) or (), **inbound_record.leftover_writers(meta, source))
-        leftover._leftover_steer = True
+        leftover._leftover_steer, leftover._steered_wakes = True, getattr(meta, "wakes", ())
         return leftover
 
     def _insert_leftover_steer(self, result: Any, adapter: Any, source: SessionSource, session_key: str,
@@ -2691,6 +2692,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                             or self._held_steer_is_a_command(_stale_steer)):
                         logger.info("Discarding the leftover /steer of stale turn %s (internal or a command)",
                                     session_key)
+                        log_steer_dropped(getattr(_steer_meta, "wakes", ()), "left unread by a turn that was stopped")
                     else:
                         queue_mgmt.hold_leftover_steer(self, session_key, self._leftover_steer_event(
                             _stale_steer, _steer_meta, source, turn_ctx.channel_prompt),
