@@ -78,18 +78,19 @@ def test_a_profile_with_capture_off_does_not_hold_up_the_turns_of_another(served
     with scope:
         off = p._get_capture_pipeline()._worker
     on = served.launch._get_capture_pipeline()._worker
-    release, ran = threading.Event(), []
+    release, ran = threading.Event(), set()
 
     def loop(self, stop_event):
-        ran.append(self)
+        ran.add(self)
         release.wait(10)
     monkeypatch.setattr(CaptureDrainWorker, "_loop", loop)
     monkeypatch.setattr(CaptureDrainWorker, "start", REAL_START)
     off.start()
     on.start()
     release.set()
-    on._thread.join(10)
-    assert ran == [off, on]
+    for worker in (off, on):
+        worker._thread.join(10)
+    assert ran == {off, on}
 
 
 def test_a_turn_is_stored_under_the_agent_that_had_it(stores, make):

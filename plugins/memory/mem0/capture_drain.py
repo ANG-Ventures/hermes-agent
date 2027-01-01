@@ -55,8 +55,8 @@ _ACTIVE_DRAINS: Dict[tuple, "CaptureDrainWorker"] = {}
 # WeakSet so a provider that is garbage-collected without stop() does not pin its worker.
 _DRAIN_MEMBERS: Dict[tuple, "weakref.WeakSet"] = {}
 
-# Rows a live drain thread of this process is working on. With several workers the reaper runs while
-# a sibling is mid-row, so an expired lease alone does not mean its worker died.
+# Rows a live drain thread of this process is working on. The reaper runs while a helper, or the worker
+# of another profile, is mid-row, so an expired lease alone does not mean its worker died.
 _HELD: set = set()
 _MAX_WORKERS = 8  # Hindsight has 10 slots, shared with every other process and with recall
 
@@ -383,7 +383,7 @@ class CaptureDrainWorker:
             # reaper sweep each idle pass (cheap)
             try:
                 r = self._q.reap(backoff_s=self._backoff, max_attempts=self._max_attempts,
-                                 exclude=tuple(_HELD) if self._workers > 1 else ())
+                                 exclude=tuple(_HELD))
                 self.stats["reaped"] += r.get("requeued_env", 0) + r.get("requeued_fault", 0)
                 self.stats["dead"] += r.get("dead", 0)
             except Exception as e:
@@ -414,9 +414,10 @@ class CaptureDrainWorker:
         if kinds == ():
             return False
         # One turn of a session at a time: Hindsight compares a new turn with what is already stored
-        # (near-duplicate skip, supersession), so a later turn must not overtake an earlier one.
+        # (near-duplicate skip, supersession), so a later turn must not overtake an earlier one,
+        # here or in the worker of another profile.
         row = self._q.lease_one(lease_s=self._lease_s, kinds=kinds, target=self._target,
-                                one_per_session=self._workers > 1)
+                                one_per_session=True)
         if row is None:
             return False
         _HELD.add(row["idem_key"])
