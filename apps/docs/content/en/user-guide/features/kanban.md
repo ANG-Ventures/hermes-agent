@@ -1417,14 +1417,17 @@ hermes config set delegation.boomerang.wake_child.wide_actions.20261231_004328_3
 - **Close** asks the installation's card closer first (`scripts/kanban-review-merge-pass.py` in the Hermes root, as
   a dry run). When it says no, or is not installed, the event goes to the chat with the reason. A card
   with an open PR, a `merge-hold:` comment, `operator-read: required`, another open obligation or a
-  card that waits for it is never closed.
+  card that waits for it is never closed. Nor is one whose merged PR the board cannot tie to the card, by
+  its branch for example.
 - **Park** takes only a card in review, and needs the time it comes back. It may also end early on
   `pr_merged:<owner/repo#n>` or `card_done:<card id>`.
 - No verdict starts a worker.
 - **The chat** gets no turn for an event its helper finished. One line per event comes with the next
-  message the chat gets for any reason, and the full text is a comment on the card.
+  message the chat gets for any reason, and the full text is a comment on the card. A line stays until the
+  chat's transcript has it, for at most three messages.
 - A report type on `kanban.wake_window.straight_to_chat` keeps its helper in such a chat.
-- **Stop one action for every chat** with an empty file in `state/`: `boomerang-wake-close.disabled`,
+- **Stop one action for every chat** with an empty file in `state/` of the Hermes root (in a profile's own
+  `state/` it stops that profile's chats): `boomerang-wake-close.disabled`,
   `-park`, `-resolve-obligation`, `-drop-followup` or `-note` in the same form.
 
 The trade, measured from 2026-12-30 to 2027-01-01 on one fleet (yours will differ):
