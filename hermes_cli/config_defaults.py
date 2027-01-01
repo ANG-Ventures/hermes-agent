@@ -6,7 +6,7 @@ docs of config.yaml.
 
 from typing import Any
 from hermes_cli.config_defaults_auxiliary import _aux
-from hermes_cli.config_defaults_operator import OPERATOR_DEFAULTS
+from hermes_cli.config_defaults_operator import BOOMERANG_DEFAULTS, OPERATOR_DEFAULTS
 from hermes_cli.config_defaults_voice import VOICE_DEFAULTS
 from hermes_cli.config_schema import (
     AttachmentsSection,
@@ -1656,7 +1656,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # No host can be leased: "opt_in" runs the child here and the reply's first line says so; "default" never
         # does, waits pool_wait_seconds, then fails. A finished child's workspace stays on its host workspace_retention_days (>= 1).
         "pool_placement": "off", "pool_wait_seconds": 600, "workspace_retention_days": 3,
-        "surface_child_process_notifications": False, "storage_retry": False,
+        "surface_child_process_notifications": False, "storage_retry": False, "boomerang": BOOMERANG_DEFAULTS,
         "resumable_ttl_hours": 48, "max_resumable": 32, "auto_resume": False, "auto_resume_deadline_minutes": 360,
     },
     # Ephemeral prefill messages file — JSON list of {role, content} dicts injected at the start of
