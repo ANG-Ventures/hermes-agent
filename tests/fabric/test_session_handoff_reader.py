@@ -508,8 +508,8 @@ def _paused_under_the_mirror_lock(stack, monkeypatch, after_the_write=False):
         lock = host_pin.mirror_lock
 
         @contextlib.contextmanager
-        def held(home):
-            with lock(home):
+        def held(home, *wait_s):
+            with lock(home, *wait_s):
                 yield
                 if threading.current_thread() is not threading.main_thread():
                     stop_here()
