@@ -294,6 +294,7 @@ def _install_provider_seams(
     monkeypatch.setattr(
         "agent.auxiliary_client.set_runtime_main", lambda *_args, **_kwargs: None
     )
+    monkeypatch.setattr("hermes_cli.config.read_raw_config", lambda: {"model": {"announce_route_change": True}})
     monkeypatch.setattr("run_agent.jittered_backoff", lambda *_args, **_kwargs: 0.0)
     monkeypatch.setattr("time.sleep", lambda *_args, **_kwargs: None)
 

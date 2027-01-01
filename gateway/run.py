@@ -5338,11 +5338,17 @@ class GatewayRunner(
                     _append_route_change,
                     _emit_fallback_announce,
                 )
+                from agent.fallback_notice import lane_name, per_hop_line_on
+                applied_name = lane_name({
+                    "provider": applied_provider, "model": applied_model,
+                    "requested_provider": getattr(agent, "requested_provider", None),
+                    "base_url": getattr(agent, "base_url", None)})
+                prev_name = applied_name if prev_route == applied_route else prev_route[0]
                 # Durable sink line always (gate-independent).
                 _append_route_change(
                     "recovery",
-                    prev_route[0], prev_route[1],
-                    applied_provider, applied_model,
+                    prev_name, prev_route[1],
+                    applied_name, applied_model,
                     old_effort=old_effort,
                     new_effort=new_effort,
                 )
@@ -5354,26 +5360,18 @@ class GatewayRunner(
                 agent._sticky_recovery_row = None
                 _recovery_row = _fbe.build_row(
                     agent, "recovery",
-                    from_provider=prev_route[0], from_model=prev_route[1],
-                    to_provider=applied_provider, to_model=applied_model,
+                    from_provider=prev_name, from_model=prev_route[1],
+                    to_provider=applied_name, to_model=applied_model,
                     consume=False,
                     extra=_fbe.policy_fields(_sticky_row),
                 )
-                announce = False
-                try:
-                    from hermes_cli.config import read_raw_config
-                    raw = read_raw_config() or {}
-                    mcfg = raw.get("model", {}) if isinstance(raw, dict) else {}
-                    announce = bool(mcfg.get("announce_recovery", False))
-                except Exception:
-                    pass  # config read failure → default-off (silent)
                 try:
                     _emit_fallback_announce(
-                        agent, prev_route[1], applied_model, applied_provider,
-                        old_provider=prev_route[0],
+                        agent, prev_route[1], applied_model, applied_name,
+                        old_provider=prev_name,
                         old_effort=old_effort,
                         new_effort=new_effort,
-                        announce_enabled=announce,
+                        announce_enabled=per_hop_line_on("announce_recovery"),
                         record_event=False,
                         kind="recovery",
                         recovery_via="re-init",
