@@ -38,7 +38,7 @@ def test_flagged_verification_nudge_is_not_sent_as_a_user_turn():
     _, messages = _summarizer_messages([
         {"role": "user", "content": "REAL-ASK fix the build"},
         {"role": "assistant", "content": "done"},
-        {"role": "user", "content": "NUDGE run the tests before finishing", "_verification_stop_synthetic": True},
+        {"role": "user", "content": "NUDGE run the tests before finishing", "origin": "continuation", "_verification_stop_synthetic": True},
         {"role": "assistant", "content": "tests pass"},
     ])
     user_text = [m["content"] for m in messages if m["role"] == "user"]

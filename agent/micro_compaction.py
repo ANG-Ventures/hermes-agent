@@ -40,7 +40,7 @@ def _is_summary_marker(entry: Any) -> bool:
     from session_rules.origin import reader
     old = isinstance(entry, dict) and bool(entry.get(COMPRESSED_SUMMARY_METADATA_KEY))
     facts = reader(entry)
-    return facts.choose(entry, "micro", old, facts.summary is not None) if facts else old
+    return facts.summary is not None if facts else old
 
 
 def _is_micro_marker(entry: Any) -> bool:
@@ -196,7 +196,7 @@ class MicroCompactionMixin:
                 continue
             from session_rules.origin import reader
             facts = reader(message)
-            content = facts.content if facts and facts.mode == "on" else message.get("content")
+            content = facts.content if facts else message.get("content")
             typed = typed_ask_text(message) or cc._typed_user_text(_content_text_for_contains(content))
             if typed.strip():
                 return cc._redact_compaction_text(typed.strip())[:_LANGUAGE_REFERENCE_CHARS]

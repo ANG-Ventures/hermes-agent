@@ -547,14 +547,14 @@ def test_events_outside_the_sessions_turn_refuse_async_rewake(event):
 
 def test_the_wake_never_counts_as_words_the_user_typed():
     """Every check that tells a person's row from Hermes' own recognises the wake notice."""
-    from agent.context_compressor import ContextCompressor, _synthetic_user_row
+    from agent.context_compressor import ContextCompressor, _build_verbatim_user_section
     from agent.conversation_compression_scaffolding import is_user_role_scaffolding
-    from persistence.sqlite.conversation._store.timeline import _SYNTHETIC_PROMPT
+    from session_rules.origin import _SYNTHETIC_PROMPT
     from agent.completion_notices.rendering import format_process_notification
     text = format_process_notification({"type": "hook_wake", "command": "agent-bus ready",
                                         "hook_event": "on_session_end", "output": "ping from lex", "elapsed": 90})
     row = {"role": "user", "content": text}
-    assert _synthetic_user_row(text) and is_user_role_scaffolding(row)
+    assert not _build_verbatim_user_section([row]) and is_user_role_scaffolding(row)
     assert ContextCompressor._is_synthetic_compression_user_turn(row)
     assert _SYNTHETIC_PROMPT.match(text)
 

@@ -341,18 +341,6 @@ def test_an_ask_behind_a_tool_output_is_kept():
     assert any(i.get("content") == "memo" for i in out)
 
 
-def test_the_mismatch_log_is_capped(switch, monkeypatch, caplog):
-    from session_rules import origin
-
-    switch("shadow")
-    monkeypatch.setattr(origin, "_seen", set())
-    monkeypatch.setattr(origin, "SEEN_MAX", 3)
-    for i in range(9):
-        assert turns._is_real_user_turn(row("nudge", "wake", id=i))
-    assert len(origin._seen) == 3
-    assert sum("reader=" in r.message for r in caplog.records) == 3
-
-
 def test_old_reviews_keep_the_word_check():
     text = "Review the conversation above and update the skill library"
     assert _is_background_review_harness_message(row(text, None))
@@ -360,17 +348,11 @@ def test_old_reviews_keep_the_word_check():
     assert _is_background_review_harness_message(row("new prompt", "review"))
 
 
-def test_shadow_once_without_text(switch, caplog):
-    m = row("private wording", "wake", id=983455)
-    switch("off")
-    assert turns._is_real_user_turn(m) and not caplog.records
-    switch("shadow")
-    for _ in range(2):
-        assert turns._is_real_user_turn(m)
-    events = [r.message for r in caplog.records if "record_mismatch" in r.message]
-    assert len(events) == 1 and "983455" in events[0] and "private" not in events[0]
-    switch("on")
-    assert not turns._is_real_user_turn(m)
+@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
+def test_retired_setting_cannot_restore_word_only_reads(switch, mode, caplog):
+    switch(mode)
+    assert not turns._is_real_user_turn(row("private wording", "wake"))
+    assert not any("record_mismatch" in r.message for r in caplog.records)
 
 
 READER_PATHS = (
@@ -403,8 +385,8 @@ import importlib, sys
 for name in sys.argv[1:]:
     importlib.import_module(name)
 from gateway.platforms.api_server import _project_client_message
-from hermes_cli.record_switch import active_mode
-assert active_mode("message_origin") == "off"
+from hermes_cli.record_switch import PROFILE_NAMES
+assert "message_origin" not in PROFILE_NAMES
 row = {"role": "user", "content": "ship it"}
 assert _project_client_message(row) == row
 """, *modules],
@@ -431,10 +413,16 @@ def test_no_reader_uses_the_column_instead_of_the_parts():
 
 @pytest.fixture
 def lookups(monkeypatch):
-    """Every read of the switch from here on."""
-    from session_rules import origin
-    seen, real = [], origin._mode
-    monkeypatch.setattr(origin, "_mode", lambda *args: seen.append(args) or real(*args))
+    """A scan must never consult the retired switch, even on an old config."""
+    from hermes_cli import record_switch
+    seen, real = [], record_switch.active_mode
+
+    def track(name, *args, **kwargs):
+        if name == "message_origin":
+            seen.append(name)
+        return real(name, *args, **kwargs)
+
+    monkeypatch.setattr(record_switch, "active_mode", track)
     return seen
 
 
@@ -480,12 +468,12 @@ def _scans():
 
 
 @pytest.mark.parametrize("mode", ["off", "on"])
-def test_whole_history_scan_reads_the_switch_at_most_twice(switch, lookups, mode):
+def test_whole_history_scan_never_reads_the_switch(switch, lookups, mode):
     switch(mode)
     for name, scan in _scans().items():
         lookups.clear()
         scan(_chat(200))
-        assert 1 <= len(lookups) <= 2, (name, len(lookups))
+        assert not lookups, name
 
 
 def _store_chat(home, sid, *rows):
@@ -532,10 +520,10 @@ def test_session_resume_lookups_do_not_grow_with_the_chat(switch, lookups, monke
             counts.append(len(lookups))
         finally:
             store.close()
-    assert counts[0] == counts[1] <= 8, counts
+    assert counts == [0, 0]
 
 
-def test_api_page_reads_the_switch_once(switch, lookups, tmp_path):
+def test_api_page_never_reads_the_switch(switch, lookups, tmp_path):
     import asyncio
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, Mock
@@ -555,10 +543,10 @@ def test_api_page_reads_the_switch_once(switch, lookups, tmp_path):
     body = asyncio.run(read_session_messages_response(
         adapter, SimpleNamespace(match_info={"session_id": "s"}, query={}),
         coerce_bool=lambda value, default: default, error_response=Mock(), json_response=lambda body: body))
-    assert len(body["data"]) == 200 and len(lookups) == 1
+    assert len(body["data"]) == 200 and not lookups
 
 
-def test_a_scan_inside_a_named_profiles_read_keeps_its_switch(switch, tmp_path):
+def test_a_scan_inside_a_named_profiles_read_ignores_stale_settings(switch, tmp_path):
     from session_rules.origin import reader_batch, user_indices
     switch("off")
     (tmp_path / "work").mkdir()
@@ -566,26 +554,26 @@ def test_a_scan_inside_a_named_profiles_read_keeps_its_switch(switch, tmp_path):
     rows = [row("a new nudge", "continuation")]
     with reader_batch(tmp_path / "work"):
         assert user_indices(rows) == []
-    assert user_indices(rows) == [0]
+    assert user_indices(rows) == []
 
 
 @pytest.fixture(params=[("on", "off"), ("off", "on")], ids="-".join)
 def work(request, switch, monkeypatch, tmp_path):
-    """The home of profile ``work``, whose switch is the opposite of the server's, and whether it is on."""
+    """Contradictory stale configs must not change named-profile reads."""
     server_mode, work_mode = request.param
     monkeypatch.setattr(Path, "home", lambda: tmp_path.parent)
     home = tmp_path / "profiles" / "work"
     home.mkdir(parents=True)
     switch(server_mode)
     (home / "config.yaml").write_text(f"records: {{message_origin: '{work_mode}'}}\n")
-    return home, work_mode == "on"
+    return home
 
 
-def test_named_profile_transcript_follows_its_own_switch(work, monkeypatch, tmp_path):
+def test_named_profile_transcript_ignores_stale_settings(work, monkeypatch, tmp_path):
     from fastapi.testclient import TestClient
     from hermes_cli import web_server
 
-    work, hidden = work
+    hidden = True
     # A nudge alone, and a joined row whose parts only the stored layout tells apart.
     joined = dict(role="user", content="nudge\n\nmore", origin="continuation",
                   display_metadata={"origin_spans": [["continuation", None, 5], ["wake", None, 4]]})
@@ -636,9 +624,9 @@ def _call(method, **params):
     return reply["result"]
 
 
-def test_named_profile_warm_chat_follows_its_own_switch(work, monkeypatch, tmp_path):
+def test_named_profile_warm_chat_ignores_stale_settings(work, monkeypatch, tmp_path):
     """Reopening a chat that is still live, and its history, read the store as the first open did."""
-    work, on = work
+    on = True
     store = _store_chat(work, "wk", dict(role="user", content="question", origin="human"),
                         dict(role="assistant", content="answer"),
                         dict(role="user", content="look back", origin="review"), dict(role="assistant", content="noted"))
@@ -661,9 +649,9 @@ def _nudged(work):
                        dict(role="assistant", content="more"))
 
 
-def test_named_profile_edit_targets_a_turn_of_its_own_switch(work, monkeypatch, tmp_path):
+def test_named_profile_edit_targets_a_turn_despite_stale_settings(work, monkeypatch, tmp_path):
     from tui_gateway import server
-    work, on = work
+    on = True
     store = _nudged(work)
     try:
         with _open_chat(monkeypatch, tmp_path, store, "wk", profile="work") as chat:
@@ -679,10 +667,10 @@ def test_named_profile_edit_targets_a_turn_of_its_own_switch(work, monkeypatch, 
         store.close()
 
 
-def test_named_profile_rollback_rewinds_a_turn_of_its_own_switch(work, monkeypatch, tmp_path):
+def test_named_profile_rollback_rewinds_a_turn_despite_stale_settings(work, monkeypatch, tmp_path):
     from unittest.mock import Mock
     from tui_gateway import server
-    work, on = work
+    on = True
     store = _nudged(work)
     manager = Mock(**{"restore.return_value": {"success": True}})
     monkeypatch.setattr(server, "_with_checkpoints", lambda session, go: go(manager, str(tmp_path)))

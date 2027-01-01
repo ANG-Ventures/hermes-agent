@@ -851,9 +851,9 @@ class TestModelSwitchMarkerNotTitleable:
     def test_marker_prefix_matches_gateway_constant(self):
         """The guard must stay in sync with the gateway's marker builder."""
         from tui_gateway.server import _MODEL_SWITCH_MARKER_PREFIX
-        from agent.title_generator import _MACHINE_PREFIXES
+        from session_rules.origin import legacy_opener
 
-        assert _MODEL_SWITCH_MARKER_PREFIX in _MACHINE_PREFIXES
+        assert legacy_opener(_MODEL_SWITCH_MARKER_PREFIX, "title")
         assert self.MARKER.startswith(_MODEL_SWITCH_MARKER_PREFIX)
 
     def test_unrelated_system_bracket_text_still_titleable(self):

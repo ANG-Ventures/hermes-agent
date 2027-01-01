@@ -526,6 +526,7 @@ class TestRotationChildFlushDedup:
             {
                 "role": "user",
                 "content": "drifted neighbor",
+                "origin": "context_note",
                 "_todo_snapshot_synthetic": True,
             },
         ]
@@ -536,6 +537,7 @@ class TestRotationChildFlushDedup:
             {
                 "role": "user",
                 "content": "handoff scaffolding",
+                "origin": "context_note",
                 "_todo_snapshot_synthetic": True,
             },
         )
@@ -617,6 +619,7 @@ class TestRotationChildFlushDedup:
             {
                 "role": "user",
                 "content": "handoff scaffolding",
+                "origin": "context_note",
                 "_todo_snapshot_synthetic": True,
             },
         )
@@ -681,7 +684,7 @@ class TestRotationChildFlushDedup:
         self, tmp_path: Path
     ):
         """REAL reanchor drift: reanchor_current_turn_user_idx's last-user
-        fallback lands on a trailing production-shaped todo-snapshot row
+        fallback lands on a trailing legacy header-only snapshot row
         (index 2) while the anchor-source scan selects the rewritten carrier
         (index 1). The stamp must land on the carrier, not the todo row."""
         from agent.turn_context import reanchor_current_turn_user_idx
@@ -693,20 +696,15 @@ class TestRotationChildFlushDedup:
                       {"role": "assistant", "content": "persisted answer"})
 
         loaded = conversation(db, parent)
-        # Pinned production-shaped fixture (plan §3.5): the trailing row is
-        # the todo-snapshot shape compress_context appends at :3484-3489.
-        # The reanchor helper's last-user-originated fallback lands on it
-        # (index 2) while the anchor-source scan skips it (synthetic flag)
-        # and selects the rewritten carrier (index 1) — the drift is real.
-        # Deliberately a 3-row fixture (NOT prefixed with `loaded`): the
-        # pinned drift values below were verified against the real
-        # reanchor_current_turn_user_idx on this shape.
+        # An unstamped header alone still exercises the drift: the turn index
+        # expects a newline after the header; snapshot folding accepts EOF.
+        from tools.todo_tool import TODO_INJECTION_HEADER
         messages = [
             {"role": "user", "content": "old durable"},
             {"role": "user", "content": "current ask\n\n[merged summary]"},
             {
                 "role": "user",
-                "content": "Current todos:\n- [ ] leftover",
+                "content": TODO_INJECTION_HEADER,
                 "_todo_snapshot_synthetic": True,
             },
         ]
@@ -727,6 +725,7 @@ class TestRotationChildFlushDedup:
             {
                 "role": "user",
                 "content": "handoff scaffolding",
+                "origin": "context_note",
                 "_todo_snapshot_synthetic": True,
             },
         ]
@@ -798,6 +797,7 @@ class TestRotationChildFlushDedup:
             {
                 "role": "user",
                 "content": [{"type": "text", "text": "scaffolding"}],
+                "origin": "context_note",
                 "_todo_snapshot_synthetic": True,
             },
         )
@@ -881,6 +881,7 @@ class TestRotationChildFlushDedup:
             {
                 "role": "user",
                 "content": "handoff scaffolding",
+                "origin": "context_note",
                 "_todo_snapshot_synthetic": True,
             },
         )

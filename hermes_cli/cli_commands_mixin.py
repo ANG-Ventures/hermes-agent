@@ -845,7 +845,7 @@ class CLICommandsMixin(CLICommandsSessionToolsMixin, CLIHandoffMixin):
             _cp(_dim_line("  Persistent reasoning stays with the original session; the branch uses the config "
                           "effort (`/reasoning persistent` to opt in here)."))
         from session_rules.origin import human_count
-        msg_count = human_count(self.conversation_history, "branch")
+        msg_count = human_count(self.conversation_history)
         _cp("  " + _tn("branch.branched", msg_count, title=branch_title),
             f"  {_t('branch.original_session', session_id=parent_session_id)}",
             f"  {_t('branch.branch_session', session_id=new_session_id)}")

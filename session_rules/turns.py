@@ -219,7 +219,7 @@ FAILED_TURN_DISPLAY_KIND = "failed_turn"
 TODO_INJECTION_HEADER = "[Your active task list was preserved across context compression]"
 
 
-# Named so _is_synthetic_compression_user_turn can recognize a crash-persisted nudge by
+# Named so legacy_synthetic can recognize a crash-persisted nudge by
 # content (the store's projection strips the _length_continuation_nudge tag).
 _LENGTH_CONTINUATION_NETWORK_STUB = (
     "[System: The previous response was cut off by a network error mid-stream — a transport "
@@ -577,25 +577,6 @@ def _has_compressed_summary_metadata(message: Any) -> bool:
     return isinstance(message, dict) and bool(message.get(COMPRESSED_SUMMARY_METADATA_KEY))
 
 
-def _is_synthetic_compression_user_turn(message: Any) -> bool:
-    """Recognize internal user-role rows by content marker (the store drops metadata)."""
-    if not isinstance(message, dict) or message.get("role") != "user":
-        return False
-    if _legacy_summary(message):
-        return True
-    text = _content_text_for_contains(message.get("content")).strip()
-    return text in {
-        COMPRESSION_CONTINUATION_USER_CONTENT, _LEGACY_COMPRESSION_CONTINUATION_USER_CONTENT,
-        MAX_ITERATIONS_SUMMARY_REQUEST, _CODEX_INCOMPLETE_NUDGE, _CODEX_ACK_CONTINUATION_NUDGE,
-        _DEGENERATE_FINAL_NUDGE, _DROPPED_TOOLCALL_NUDGE_CONTENT, _EMPTY_TOOL_RESPONSE_NUDGE,
-        _LENGTH_CONTINUATION_NETWORK_STUB, _LEGACY_LENGTH_CONTINUATION_NETWORK_STUB,
-        _LENGTH_CONTINUATION_OUTPUT_LIMIT,
-    } or text.startswith((
-        _BACKGROUND_PROCESS_NOTIFICATION_PREFIX, HOOK_WAKE_PREFIX, TODO_INJECTION_HEADER + "\n",
-        _LENGTH_CONTINUATION_DROPPED_TOOLS_PREFIX,
-    ))
-
-
 def _legacy_summary(message: Any) -> bool:
     """Return True for summary handoff messages by metadata or content."""
     if not isinstance(message, dict):
@@ -714,13 +695,8 @@ def _legacy_strip(message: dict[str, Any]) -> Optional[dict[str, Any]]:
 
 
 def _legacy_real(message: dict[str, Any]) -> bool:
-    """Actionable user turn that is not synthetic scaffolding — the row test both index scans share.
-
-    Weaker than ``agent.conversation_compression._is_real_user_message``, which also rejects
-    metadata-flagged scaffolding this pair cannot see; use that one when the question is
-    "is this a genuine inbound user message".
-    """
-    return _legacy_actionable(message) and not _is_synthetic_compression_user_turn(message)
+    from session_rules.origin import legacy_synthetic
+    return _legacy_actionable(message) and not legacy_synthetic(message)
 
 
 def is_compaction_summary_message(message: Any) -> bool:
@@ -834,28 +810,25 @@ def _authored_turn(message, facts):
 def _is_context_summary_message(message):
     from session_rules import origin
     facts = origin.reader(message)
-    old = _legacy_summary(message)
-    return facts.choose(message, "summary", old, facts.summary is not None) if facts else old
+    return facts.summary is not None if facts else _legacy_summary(message)
 
 
 def _is_actionable_user_turn(message):
     from session_rules import origin
     facts = origin.reader(message)
-    old = _legacy_actionable(message)
-    return facts.choose(message, "actionable", old, _authored_turn(message, facts)) if facts else old
+    return _authored_turn(message, facts) if facts else _legacy_actionable(message)
 
 
 def _is_real_user_turn(message):
     from session_rules import origin
     facts = origin.reader(message)
-    old = _legacy_real(message)
-    return facts.choose(message, "real", old, _authored_turn(message, facts)) if facts else old
+    return _authored_turn(message, facts) if facts else _legacy_real(message)
 
 
 def _strip_context_summary_handoff_message(message):
     from session_rules import origin
     facts = origin.reader(message)
-    if not facts or facts.mode != "on":
+    if not facts:
         return _legacy_strip(message)
     if facts.summary is None:
         return message.copy()
@@ -869,19 +842,7 @@ def _strip_context_summary_handoff_message(message):
 
 def split_user_originated_turn(message):
     from session_rules import origin
-    facts = origin.reader(message)
-    if not facts:
-        return _split_turn(message)
-    new = _split_turn(message, facts)
-    if facts.mode == "on":
-        return new
-    old = _split_turn(message)
-
-    def shape(pair):
-        return tuple(None if x is None else len(flatten_message_text(x.get("content"))) for x in pair)
-
-    facts.choose(message, "split", shape(old), shape(new))
-    return old
+    return _split_turn(message, origin.reader(message))
 
 
 def user_originated_turn_view(message: Any) -> Optional[dict[str, Any]]:
@@ -1052,7 +1013,7 @@ def is_compression_continuation_marker(message: Any) -> bool:
         in (COMPRESSION_CONTINUATION_USER_CONTENT, _LEGACY_COMPRESSION_CONTINUATION_USER_CONTENT)
     )
     facts = origin.reader(message) if old else None
-    return facts.choose(message, "marker", old, not facts.human) if facts else old
+    return not facts.human if facts else old
 
 
 def project_compaction_message_for_display(message: dict[str, Any]) -> Optional[dict[str, Any]]:
@@ -1067,10 +1028,7 @@ def project_compaction_message_for_display(message: dict[str, Any]) -> Optional[
     from session_rules import origin
     facts = origin.reader(message)
     if facts:
-        if facts.mode == "shadow":
-            old = _legacy_strip(message) if not is_compression_continuation_marker(message) else None
-            facts.choose(message, "display", old is not None, facts.human)
-        elif not facts.human:
+        if not facts.human:
             return None
         elif facts.summary is None:
             return shown_without_replay_frame(message, {**message, "content": facts.content})
