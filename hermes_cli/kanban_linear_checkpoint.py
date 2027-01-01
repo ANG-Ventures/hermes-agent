@@ -709,27 +709,13 @@ def archive_local(conn, incarnation):
 _SPENT = re.compile(rf"(?:{PROOF}|{REMOVALS})_[0-9a-f]{{32}}|kanban_linear_out_unenrolled_[0-9a-f]{{32}}_excluded")
 
 
-def _never_read_back(conn, keys):
-    """Those of the comments ``keys`` that this enrollment never sends, so it never gets a receipt of them: their card is
-    out of its scope, or they hold a known secret value, which bars a text for good. A refusal the operator can release is
-    not one of them."""
-    from hermes_cli import kanban_db_capture as cap, kanban_linear_out as lo, kanban_linear_secret_release as sr
-
-    if not keys:
-        return []
-    excluded = cap.linear_excluded_cards(conn)
-    barred = {h for h, in conn.execute(f"SELECT hash FROM {sr.KNOWN_TABLE}")} if _has_table(conn, sr.KNOWN_TABLE) else ()
-    return [key for key in keys if (now := cap._state(conn, "comment", key)) and (now["task_id"] in excluded or (
-        barred and any(lo.text_hash(now[text]) in barred for text in ("body", "author") if now[text])))]
-
-
 def drop_spent(conn):
     """Drop what no code reads of the earlier enrollments once this one is active: their exact proofs, of which
     :func:`prepare` took the removals it could prove in the transaction that activated this one, and their exclusions,
     which each enrollment works out anew. Of the proofs the receipts of sent comments this enrollment has yet to read back
     stay (t_89ff1ee3), the newest of each, in one table: after a roll back only they say whose such a comment is
-    (:func:`proven_before`). Not one it never reads back (:func:`_never_read_back`). Caller holds the write lock. Returns
-    the names."""
+    (:func:`proven_before`). That this one leaves the card out or refuses the text ends none: the next enrollment works
+    both out anew. Caller holds the write lock. Returns the names."""
     if not _present(conn):   # an unenrolled board: the next activation reads the newest ones
         return []
 
@@ -743,15 +729,13 @@ def drop_spent(conn):
     proofs = sorted((name for name in spent if name.startswith(f"{PROOF}_")), key=enrolled, reverse=True)
     needed = ("kind = 'comment' AND EXISTS (SELECT 1 FROM kanban_linear_out_sent s WHERE s.kind = 'comment' AND s.key = old.key) "
               f"AND NOT EXISTS (SELECT 1 FROM {PROOF} p WHERE p.kind = 'comment' AND p.key = old.key)")
-    waiting = {key for name in proofs for key, in conn.execute(f'SELECT key FROM "{name}" AS old WHERE {needed}')}
-    needed += " AND old.key NOT IN (SELECT value FROM json_each(?))"
-    never, kept = (json.dumps(_never_read_back(conn, waiting)),), None
+    kept = None
     for name in proofs:
         if kept:
             conn.execute(f'INSERT OR IGNORE INTO "{kept}" (kind, key, generation, digest) '
-                         f'SELECT kind, key, generation, digest FROM "{name}" AS old WHERE {needed}', never)
-        elif conn.execute(f'SELECT 1 FROM "{name}" AS old WHERE {needed} LIMIT 1', never).fetchone():
-            conn.execute(f'DELETE FROM "{name}" AS old WHERE NOT ({needed})', never)
+                         f'SELECT kind, key, generation, digest FROM "{name}" AS old WHERE {needed}')
+        elif conn.execute(f'SELECT 1 FROM "{name}" AS old WHERE {needed} LIMIT 1').fetchone():
+            conn.execute(f'DELETE FROM "{name}" AS old WHERE NOT ({needed})')
             kept = name
     dropped = sorted(name for name in spent if name != kept)
     for name in dropped:

@@ -7,7 +7,7 @@ import json
 import pytest
 
 from hermes_cli import kanban_comment_archive as ca, kanban_db as kb, kanban_linear_checkpoint as cp
-from hermes_cli import kanban_linear_comment_index as ci, kanban_linear_out as lo, kanban_linear_secret_release as sr
+from hermes_cli import kanban_linear_comment_index as ci, kanban_linear_out as lo
 from hermes_cli import kanban_open_pr as op, kanban_supersede_content as sc
 from hermes_cli.kanban_archive_read import MOVED_TABLE
 from tests.hermes_cli import linear_fake as lf, test_kanban_linear_drift as dr
@@ -66,22 +66,38 @@ def test_a_close_decision_that_cannot_be_read_is_named(decided, lose):
     assert cli("archive", HELD)["exit"] == 0
 
 
-@pytest.mark.parametrize("decided", ["PR #5 SUPERSEDED-BY abc1234"], indirect=True)
-@pytest.mark.parametrize("moved", [True, False])
-def test_a_commit_named_in_a_comment_must_carry_the_content_of_the_pr(decided, monkeypatch, moved):
-    """Prism 313289343517: it was enough that the commit is on the default branch."""
-    lacks = ["a.py"]
+def _content(monkeypatch, lacks):
+    """Every commit is on the default branch, and the files ``lacks`` of a PR are not in it."""
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)   # with it the gate never asks for the ancestry of a commit
     monkeypatch.setattr(op, "sha_on_default", lambda repo, sha: True)
     monkeypatch.setattr(op, "_default_close_record", lambda: None)
     monkeypatch.setattr("hermes_cli.kanban_superseded_open.pr_thread", lambda repo, n: None)
     monkeypatch.setattr(sc, "default_content_check", lambda: lambda repo, n, sha: {"sha": sha, "default": "main", "differs": lacks})
+
+
+@pytest.mark.parametrize("decided", ["PR #5 SUPERSEDED-BY abc1234"], indirect=True)
+@pytest.mark.parametrize("moved", [True, False])
+def test_a_commit_named_in_a_comment_must_carry_the_content_of_the_pr(decided, monkeypatch, moved):
+    """Prism 313289343517: it was enough that the commit is on the default branch."""
+    lacks = ["a.py"]
+    _content(monkeypatch, lacks)
     if not moved:
         assert _run("restore", HELD)["restored"] == [HELD]
     with _open() as conn, pytest.raises(sc.SupersededContentError, match="a.py"):
         kb.archive_task(conn, HELD)
     assert _rows(f"SELECT status FROM tasks WHERE id = '{HELD}'") == [("done",)]
     lacks.clear()
+    with _open() as conn:
+        assert kb.archive_task(conn, HELD)
+
+
+@pytest.mark.parametrize("decided", ["PR #5 CLOSED: REJECTED -- the other way won\nPR #34 SUPERSEDED-BY abc1234"], indirect=True)
+@pytest.mark.parametrize("moved", [True, False])
+def test_a_commit_named_for_another_pr_is_no_reason_to_refuse(decided, monkeypatch, moved):
+    """Prism 313289343517, second round: one comment says it of #34, which is not the card's."""
+    _content(monkeypatch, ["a.py"])
+    if not moved:
+        assert _run("restore", HELD)["restored"] == [HELD]
     with _open() as conn:
         assert kb.archive_task(conn, HELD)
 
@@ -179,17 +195,7 @@ def _proofs():
     return [n for n, in _rows(f"SELECT name FROM sqlite_master WHERE name GLOB '{cp.PROOF}_*' AND type = 'table' ORDER BY rowid")]
 
 
-def _left_out(conn, bodies):
-    conn.execute("INSERT INTO kanban_linear_out_excluded VALUES (?)", (HELD,))
-
-
-def _barred(conn, bodies):
-    conn.execute(sr.KNOWN_SCHEMA)
-    conn.executemany(f"INSERT INTO {sr.KNOWN_TABLE} VALUES (?)", [(lo.text_hash(body),) for body in bodies])
-
-
-@pytest.mark.parametrize("never", [_left_out, _barred])
-def test_the_receipts_kept_for_refused_comments_are_in_one_table_and_end(fake, monkeypatch, never):
+def test_the_receipts_kept_for_refused_comments_are_in_one_table_and_end(fake, monkeypatch):
     """Prism 3bb0e368abfe: each roll back could leave one more table, for good."""
     from agent import redact
 
@@ -212,8 +218,29 @@ def test_the_receipts_kept_for_refused_comments_are_in_one_table_and_end(fake, m
     assert dict(_rows(f'SELECT key, digest FROM "{second}"')) == want
     assert _run()["dropped"] == [] and _proofs() == [second]   # the operator can still release them
     with _open(write=True) as conn:
-        never(conn, [one[1], two[1]])
+        conn.execute("INSERT INTO kanban_linear_out_excluded VALUES (?)", (HELD,))
+    assert _run()["dropped"] == [] and _proofs() == [second]   # left out by this enrolment only
+    with _open(write=True) as conn:
+        conn.execute("DELETE FROM kanban_linear_out_sent WHERE kind = 'comment' AND key IN (?, ?)", (one[0], two[0]))
     assert _run()["dropped"] == [second] and _proofs() == []
+
+
+def test_a_card_left_out_by_one_enrolment_is_restored_by_the_next(tmp_path, monkeypatch, all_assignees_spawnable):
+    """Prism 67a448df948a: the enrolment that left the card out dropped the only receipts of its comments."""
+    clock = lf.Clock.install(monkeypatch)
+    fake = _make(tmp_path, monkeypatch)
+    before = _comments()
+    _unenrol()
+    fake.drain(2)
+    cli("linear-sync")   # the second enrolment has no receipt of its own yet
+    with _open(write=True) as conn:
+        conn.execute("INSERT INTO kanban_linear_out_excluded VALUES (?)", (HELD,))
+    _run()
+    clock.sleep(7200)
+    _unenrol()
+    _take_out(HELD, archive=True)
+    _synced()
+    assert _comments() == before and len(fake.comments) == 6
 
 
 # --- c15a148ff52d: the size check ----------------------------------------------------------------------------------------------

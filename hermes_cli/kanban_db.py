@@ -18656,12 +18656,17 @@ def _archive_closed_pr_gate(conn: sqlite3.Connection, task_id: str, query_fn=Non
         said, unread = list_comments(conn, task_id), str(exc)
     comments = [c.body for c in said if c.id not in external]
     # Prism a3069816b211: archive accepted a SHA superseder on ancestry alone. The same content gate as
-    # complete_task runs over every SHA token the closed-unmerged gate below would accept, a comment's too.
-    _enforce_superseded_content(conn, task_id, None, metadata=None, survivor_pr=None, texts=[*texts, *comments])
+    # complete_task runs over every SHA token the closed-unmerged gate below would accept. Of the comments only a token
+    # that gate binds to a closed PR of this card: one about another PR is no evidence here (t_89ff1ee3).
+    query, tokens = query_fn or _open_pr.memo_query(), []
+    if named := [hit for text in comments for hit in _open_pr._bound_matches(text, _open_pr._SUPERSEDE_RE)]:
+        closed = _open_pr.closed_unmerged_refs(_open_pr.split_fleet(_open_pr.extract_pr_refs(*urls))[0], query_fn=query)
+        tokens = [m.group(0) for m, about in named if any(_open_pr._binds(c, about, sole=len(closed) == 1) for c in closed)]
+    _enforce_superseded_content(conn, task_id, None, metadata=None, survivor_pr=None, texts=[*texts, *tokens])
     try:
         _open_pr.enforce_not_closed_unmerged(
             task_id, *texts, recorded=urls,
-            query_fn=query_fn or _open_pr.memo_query(),
+            query_fn=query,
             verb="archive", decision_texts=comments,
         )
     except _open_pr.ClosedUnmergedPrError as closed_err:
