@@ -710,6 +710,10 @@ async def retire(runner: Any, d: dict) -> None:
         row = state.rows.get(key)
         if row is None:
             return
+        # After a restart it can wait for an event of *d* itself, whose receipt this delivery settles.
+        now, mine = {ev.id for ev in d["events"]}, {ref[0] for ref in (d.get("held") or {}).values()}
+        row = {**row, "events": [e for e in row.get("events") or () if e[0] not in now],
+               "wake_refs": [ref for ref in row.get("wake_refs") or () if ref[0] not in mine]}
         await finish_pending(row, "dropped")
         state.rows.pop(key, None)
         state.unimported.discard(key)
