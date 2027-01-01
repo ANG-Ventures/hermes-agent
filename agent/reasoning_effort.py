@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any, Mapping, Optional, Sequence
 
 logger = logging.getLogger(__name__)
@@ -72,6 +73,8 @@ _GROK_EFFORT_CAPABLE_PREFIXES: tuple[str, ...] = (
 )
 #: Exact, not a prefix: ``grok-4.7-build*`` are other products, not verified to take the dial.
 _GROK_EFFORT_CAPABLE_IDS: frozenset[str] = frozenset({"grok-4.7"})
+#: The one built-in Grok whose wire accepts ``none`` (verified live with the table above).
+_GROK_NONE_CAPABLE_PREFIX = "grok-4.3"
 #: ``xhigh`` rounds up to ``max`` where the row lists ``max`` and not ``xhigh`` (no effect on the built-in ladders).
 XAI_OVERRIDES: dict[str, str] = {"xhigh": "max"}
 
@@ -216,6 +219,20 @@ def xai_supported_efforts(model: Optional[str]) -> tuple[str, ...]:
     bare, row = _grok_facts(model)
     listed = tuple(level for level in _normalize_declared_efforts(row.get("efforts")) if level != "none")
     return listed or (XAI_GROK46_EFFORTS if is_grok_46_family(bare) else XAI_LEGACY_EFFORTS)
+
+
+def xai_wire_effort(effort: Optional[str], model: Optional[str], *, allow_none: bool = False) -> Optional[str]:
+    """The ``reasoning.effort`` the native xAI wire gets for a requested level, or None = send no dial: the model
+    rejects it, or the level is not on the ladder (unlike :func:`clamp_effort`, which passes bespoke names through).
+    ``allow_none`` keeps an explicit ``none`` for the built-in Grok that accepts it; a registry row never does."""
+    requested = str(effort or "").strip().lower()
+    if requested not in EFFORT_LADDER or not grok_supports_reasoning_effort(model):
+        return None
+    if allow_none and requested == "none":
+        bare, row = _grok_facts(model)
+        if bare.startswith(_GROK_NONE_CAPABLE_PREFIX) and not row.get("efforts"):
+            return "none"
+    return clamp_effort(requested, xai_supported_efforts(model), XAI_OVERRIDES)
 
 
 def _slot_bare(model: Optional[str]) -> str:
@@ -517,7 +534,12 @@ def route_effort(
     effort: Optional[str], provider: Optional[str], model: Optional[str], api_mode: Optional[str] = None,
     base_url: Optional[str] = None,
 ) -> Optional[str]:
-    """The level the (provider, model) route is sent for a requested one."""
+    """The level the (provider, model) route is sent for a requested one; None when the native xAI wire gets no dial."""
+    if effort and effort != "none" and (api_mode or "codex_responses") == "codex_responses":
+        from agent.codex_responses_adapter import classify_responses_route
+
+        if classify_responses_route(SimpleNamespace(provider=provider, base_url=base_url)).is_xai_responses:
+            return xai_wire_effort(effort, model)
     return clamp_effort(effort, route_supported_efforts(provider, model, api_mode, base_url),
                         route_effort_overrides(provider, model, base_url))
 
@@ -564,7 +586,8 @@ def effort_display_label(
     policy = custom_effort_policy(provider, model) if requested and requested != "none" else None
     clamped = (clamp_effort(requested, *policy) if policy
                else route_effort(requested, provider, model, api_mode, base_url))
-    return requested if not requested or clamped == requested else f"{requested} (sends {clamped} on this route)"
+    sent = clamped or "no effort level"
+    return requested if not requested or clamped == requested else f"{requested} (sends {sent} on this route)"
 
 
 def session_effort_wire(

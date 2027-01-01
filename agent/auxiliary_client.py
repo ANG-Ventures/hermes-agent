@@ -1663,15 +1663,15 @@ def _responses_fields_from_extra_body(extra_body: Any, model: str, host: str, ro
     if isinstance(reasoning_cfg, dict):
         # Shared per-model vocabulary with the main transport ("minimal"/"ultra" clamp to a listed level; ``()`` = no
         # ``reasoning`` field at all, #76255); ``enabled: False`` is ``effort: none`` where listed (#75227).
-        from agent.reasoning_effort import XAI_OVERRIDES, clamp_effort, xai_supported_efforts
+        from agent.reasoning_effort import clamp_effort, xai_wire_effort
         from agent.transports.codex import _codex_efforts_for_route
-        supported = xai_supported_efforts(model) if is_xai else _codex_efforts_for_route(model, host, is_codex_backend=route.is_codex_backend)
-        if supported and reasoning_cfg.get("enabled") is not False:
+        supported = () if is_xai else _codex_efforts_for_route(model, host, is_codex_backend=route.is_codex_backend)
+        if (is_xai or supported) and reasoning_cfg.get("enabled") is not False:
             # Truthy-only: Codex 400s on e.g. {"effort": null}, so falsy → default.
-            effort = clamp_effort(reasoning_cfg.get("effort") or "medium", supported, XAI_OVERRIDES if is_xai else None)
-            fields["reasoning"] = {"effort": effort, "summary": "auto"}
-            fields["include"] = ["reasoning.encrypted_content"]
-        elif "none" in supported and not is_xai:
+            asked = reasoning_cfg.get("effort") or "medium"
+            effort = xai_wire_effort(asked, model, allow_none=True) if is_xai else clamp_effort(asked, supported)
+            fields.update({"reasoning": {"effort": effort, "summary": "auto"}} if effort else {}, include=["reasoning.encrypted_content"])
+        elif "none" in supported:
             fields["reasoning"] = {"effort": "none"}
     return fields
 
