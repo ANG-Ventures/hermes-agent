@@ -344,7 +344,8 @@ def preserve_on_edit(old: dict, updated: dict) -> bool:
             return False
         updated.update(at_deadline(old, row.schedule_key))
         return True
-    if _instant_before(_parse_aware(updated["next_run_at"]), until):
+    slot = _parse_aware(updated["next_run_at"])
+    if slot and _instant_before(slot, until):
         base = _seconds_after(until, -1).isoformat()
         updated["next_run_at"] = compute_next_run(schedule, base, timezone=updated.get("timezone")) or row.not_before
     updated.pop(SCHEDULE_EXPR_KEY, None)
