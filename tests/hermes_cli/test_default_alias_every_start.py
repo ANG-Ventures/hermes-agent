@@ -313,3 +313,22 @@ def test_new_returns_the_classic_cli_to_the_aliass_provider(monkeypatch):
     host = types.SimpleNamespace(model="x/other", provider="openrouter", base_url="", api_key="")
     _reset_model_to_config_default(host, True)
     assert asked == [("deepseek-chat", "deepseek")]
+
+
+@STARTS
+@pytest.mark.parametrize("provider", ["custom", "box"])
+@pytest.mark.parametrize("tag", ["nemotron:70b", "solar:10.7b", "qwen:7b"])
+def test_a_saved_local_tag_starts_on_its_own_server(monkeypatch, start, provider, tag):
+    """``/model nemotron:70b --global`` on the user's own server saves that id; its first word also names a provider."""
+    block = {"provider": "custom", "base_url": OTHER_URL, "api_key": "${T6FDE_OTHER}"} if provider == "custom" else {
+        "provider": provider}
+    _write({"default": tag, **block}, providers=BOX)
+    assert _route(start, monkeypatch) == (tag, OTHER_URL, "sk-other")
+
+
+def test_only_a_saved_local_tag_is_read_as_a_plain_model_id(monkeypatch):
+    _write({"default": "other", "provider": "custom", "base_url": OTHER_URL, "api_key": "${T6FDE_OTHER}"})
+    monkeypatch.setenv("NVIDIA_API_KEY", "sk-nvidia")
+    assert _cli(monkeypatch, model="nemotron:70b")[0] == "70b"  # typed with -m: still provider:model
+    _write({"default": "deepseek:deepseek-chat", "provider": "anthropic"})
+    assert _route(_cli, monkeypatch) == DS  # the saved provider is not the user's own server

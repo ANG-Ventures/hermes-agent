@@ -107,7 +107,8 @@ def _read_profile() -> _Profile:
         return _Profile(None, None)
     provider, served = model.get("provider"), model.get("default")
     started = resolve_startup_model_route(served, current_provider=provider or "", alias_config=cfg,
-                                          user_providers=cfg.get("providers"), custom_providers=cfg.get("custom_providers"))
+                                          user_providers=cfg.get("providers"), custom_providers=cfg.get("custom_providers"),
+                                          saved=True)
     if started is not None:
         provider, served = started.provider or provider, started.model
     twin = twin_of(served)
