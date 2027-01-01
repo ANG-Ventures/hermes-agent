@@ -261,7 +261,7 @@ class OwnerReach:
             return ""
 
     def withdraw(self, key: str) -> None:
-        """The question is no longer open (answered, cancelled or timed out). Runs on the agent thread."""
+        """The question is no longer open: see ``Asked.closed``. Runs on the agent thread."""
         if self.questions.pop(key, None) is not None:
             self._note("cancelled", key, why="the question was closed")
 
@@ -889,7 +889,8 @@ class Asked:
 
     @_hook
     def closed(self) -> None:
-        """The question is no longer open: answered, cancelled or timed out."""
+        """The question is answered, cancelled or undelivered. One whose wait timed out is not closed: he has not seen
+        it, so its text and call still come."""
         self.questions = []
         if _active is not None:
             _active.withdraw(self.key)
