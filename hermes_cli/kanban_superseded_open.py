@@ -19,6 +19,8 @@ import sqlite3
 import subprocess
 from typing import Callable, Optional
 
+from hermes_cli import kanban_close_dry_run as _dry
+
 QUERY_TIMEOUT_SECONDS = 15
 FOLLOW = ("SUPERSEDED-BY", "RE-CARRIED-AS")
 _CLOSED_LINE = re.compile(r"^\W{0,6}CLOSED:\s*([A-Z][A-Z0-9_-]+)\b[ \t]*([^\n]*)", re.M)
@@ -342,6 +344,7 @@ def park(conn: sqlite3.Connection, task_id: str, targets: list, *, expected_run_
     from hermes_cli import kanban_records as _krec
     from hermes_cli import kanban_records_prs as _krp
     from hermes_cli import kanban_records_reviews as _krv
+    _dry.stop(f"would wait in review, not done, for {', '.join(t['successor'] for t in targets)}")
     closed = {t["closed"].lower() for t in targets}
     keep = [p for p in own_prs if str(p).lower() not in closed]
     own = list(dict.fromkeys(keep + [t["successor"] for t in targets]))

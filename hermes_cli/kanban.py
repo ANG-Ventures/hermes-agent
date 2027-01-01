@@ -57,7 +57,7 @@ from hermes_cli.kanban_parser import (
 )
 from hermes_cli.kanban_pr_freshness import DraftPrError
 from hermes_cli.kanban_branch_base import StaleBaseError
-from hermes_cli import kanban_close_receipts
+from hermes_cli import kanban_close_dry_run as _dry, kanban_close_receipts
 from hermes_cli.kanban_open_pr import ClosedUnmergedPrError, RoutedPrOpenError
 from hermes_cli.kanban_supersede_content import SupersededContentError
 from hermes_cli.kanban_receipt import EXIT_NO_RECEIPT, ReceiptRequiredError
@@ -447,7 +447,7 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
     from hermes_cli.kanban_read import is_read
     read_only = is_read(args) and action not in ("list", "ls")
     read_only = read_only and os.environ.get("HERMES_KANBAN_READ_ONLY", "1") != "0"
-    with board_scope, kbc.read_scope(read_only):
+    with board_scope, kbc.read_scope(read_only), _dry.scope(args):
         # `repair` dispatches BEFORE auto-init: on a corrupt DB init_db() itself raises
         # KanbanDbCorruptError, which would turn every repair into "could not initialize database".
         if action == "repair":
@@ -598,7 +598,8 @@ def _run_linear_verb(action: str, args: argparse.Namespace, handler) -> int:
     """Run the verb; when a linear board is configured, flush what it wrote (kanban_linear_out.after_verb) and add the
     receipt: a ``linear`` field in the --json object, or one ``linear: <status> (<reason>)`` line. Exit code unchanged.
     With no linear board configured this is the handler alone (``linear_backend_configured`` is the only cost)."""
-    if not kb.linear_backend_configured() or (action == "linear-sync" and getattr(args, "dry_run", False)):
+    if not kb.linear_backend_configured() or (
+            action in ("linear-sync", "complete") and getattr(args, "dry_run", False)):
         return int(handler(args) or 0)   # a dry run opens no board writable and flushes nothing
     from hermes_cli.kanban_linear_out import DEFERRED, PENDING, after_verb, verb_marks
     try:   # the board file the verb targets: marked even when unconfigured (an enrolled copy reports repair)
@@ -3824,7 +3825,8 @@ def _goal_gate_error(conn, tid: str, evidence: str, handoff: str, blocked_hint: 
     None to allow."""
     verdicts: dict = {}
     rejection = _goal_mode_handoff_rejection(
-        kb.SqliteRecordStore(conn).get_task(tid), evidence, conn=conn, task_id=tid, verdicts=verdicts,
+        kb.SqliteRecordStore(conn).get_task(tid), evidence, conn=None if _dry.active() else conn, task_id=tid,
+        verdicts=verdicts,
     )
     if rejection is None:
         return None
@@ -3940,7 +3942,7 @@ def _cmd_complete(args: argparse.Namespace) -> int:
                     conn, tid, (summary or args.result or "").strip(), "completion",
                     "Re-scope with kanban edit, or record the block with kanban block instead of completing.",
                     "Provide evidence matching the task's acceptance criteria."))
-            if gate_err:
+            if not _dry.begin(tid, gate_err) and gate_err:
                 print(gate_err, file=sys.stderr)
                 failed.append(tid)
                 continue
@@ -3967,6 +3969,10 @@ def _cmd_complete(args: argparse.Namespace) -> int:
                     abandon_routed_pr=abandon_routed_pr,
                     scheduled_ok=True,
                 )
+            except _dry.Ended as end:
+                print(end)
+                failed += [tid] * end.refused
+                continue
             except kb.LiveClaimError:
                 failed.append(tid)
                 print(f"cannot complete {tid}: a live worker is running it. Wait for the "

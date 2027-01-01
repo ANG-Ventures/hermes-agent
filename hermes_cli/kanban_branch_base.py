@@ -48,6 +48,7 @@ import fnmatch
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 from dataclasses import asdict, dataclass, field
@@ -324,7 +325,7 @@ def check_checkout(
             + "; ".join(rep.foreign_commits[:5])
             + (" ..." if len(rep.foreign_commits) > 5 else "")
         )
-    if scope:
+    if scope := _in_effect(repo, trunk, scope):
         rep.out_of_scope = [f for f in rep.own_files if not scope_match(f, scope)]
         if rep.out_of_scope:
             rep.failures.append(
@@ -338,6 +339,15 @@ def check_checkout(
             f"{len(rep.tree_delta_files)} files differ from trunk vs {len(rep.own_files)} this branch changed"
         )
     return rep
+
+
+def _in_effect(repo: Path, trunk: str, scope: Sequence[str]) -> Sequence[str]:
+    """Paths named in prose limit the handback only when ``trunk`` has one of them; a declared scope always does."""
+    if not isinstance(scope, attrs.ProsePaths) or not scope:
+        return scope
+    fixed = [re.split(r"[*?\[]", p)[0].rpartition("/")[0] if re.search(r"[*?\[]", p) else p for p in scope]
+    found = _out(repo, "ls-tree", "--name-only", trunk, "--", *(p or "." for p in fixed))
+    return [] if found == "" else [*scope, *scope.also]   # None: git cannot say, so the limit stands
 
 
 def _rc(repo: Path, *args: str) -> Optional[int]:

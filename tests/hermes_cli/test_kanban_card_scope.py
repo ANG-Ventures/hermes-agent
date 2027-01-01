@@ -167,14 +167,14 @@ def board(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     return home
 
 
-def _fresh_broad_workspace(tmp_path: Path) -> Path:
-    """A fresh branch (not stale) touching files far outside the prose path."""
+def _fresh_broad_workspace(tmp_path: Path, trunk=("README.md", "capabilities/device_timing.yaml")) -> Path:
+    """A fresh branch (not stale) touching files far outside the prose path, which ``trunk`` has."""
     bare = tmp_path / "origin.git"
     subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
     dev = tmp_path / "maintainer"
     subprocess.run(["git", "clone", "-q", str(bare), str(dev)], check=True, capture_output=True)
     _git(dev, "checkout", "-q", "-b", "main")
-    _commit(dev, {"README.md": "base\n"}, "init")
+    _commit(dev, dict.fromkeys(trunk, "base\n"), "init")
     _git(dev, "push", "-q", "origin", "main")
     ws = tmp_path / "ws"
     work = ws / "repo"
@@ -205,6 +205,38 @@ def test_e2e_prose_scope_still_refuses_broad_handback(board, tmp_path):
     with pytest.raises(bb.StaleBaseError) as ei:
         _create_and_complete(PROSE_BODY, ws)
     assert "outside the card's declared scope" in str(ei.value)
+
+
+# Prose of the t_9b1f298d brief: config keys, an attribute and a log file, none of them a path in the repo.
+DOTTED_BODY = "Set `model.default` and model.provider, keep `moved.model_override`, then read agent.log.\n"
+
+
+def test_dotted_names_and_bare_log_files_are_no_scope():
+    assert kb.card_declared_scope(DOTTED_BODY) == ([], "inferred")
+    assert kb.inferred_scope_warning(DOTTED_BODY) is None
+    body = DOTTED_BODY + "Fix hermes_cli/kanban.py; see ~/.hermes/logs/agent.log and /var/log/x.log.\n"
+    assert kb.card_declared_scope(body)[0] == ["hermes_cli/kanban.py"]
+    declared = DOTTED_BODY + "## Declared file scope\n- setup.py\n"
+    assert kb.card_declared_scope(declared) == (["setup.py"], "heading")
+
+
+def test_e2e_dotted_names_do_not_refuse_a_handback(board, tmp_path):
+    assert _create_and_complete(DOTTED_BODY, _fresh_broad_workspace(tmp_path)) == "done"
+
+
+def test_e2e_a_prose_path_the_repo_does_not_have_is_no_limit(board, tmp_path):
+    assert _create_and_complete(PROSE_BODY, _fresh_broad_workspace(tmp_path, trunk=("README.md",))) == "done"
+
+
+def test_e2e_a_bare_file_beside_a_real_path_stays_allowed(board, tmp_path):
+    body = PROSE_BODY + "Touch lint_timing.py and timing.yml too.\n"
+    assert _create_and_complete(body, _fresh_broad_workspace(tmp_path)) == "done"
+
+
+@pytest.mark.parametrize("glob", ["capabilities/*.yaml", "cap*/device_timing.yaml"])
+def test_e2e_a_prose_glob_limits_like_a_path(board, tmp_path, glob):
+    with pytest.raises(bb.StaleBaseError, match="outside the card's declared scope"):
+        _create_and_complete(f"Change `{glob}` only.\n", _fresh_broad_workspace(tmp_path))
 
 
 def test_e2e_scope_any_lets_broad_handback_pass(board, tmp_path):
