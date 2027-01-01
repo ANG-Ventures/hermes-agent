@@ -1,5 +1,6 @@
 """D1 A6: exercise the CLI, the hold reader and the actual snapshot restore."""
 import json
+import re
 import sqlite3
 import time
 from contextlib import closing
@@ -1420,6 +1421,51 @@ def test_undo_takes_no_verdict_of_before_an_older_rebuild_s_note_for_live_work(b
     assert [r[0] for r in c.execute('SELECT outcome FROM review_cycles')] == ['withdrawn']
 
 
+def _follow(out, tid):
+    """Run the commands the report prints for a blocked review with no history left, as they are printed."""
+    def printed(start):
+        line = next((x for x in out.splitlines() if x.startswith(start)), '')
+        return [x.removeprefix('hermes kanban ') for x in re.findall("'([^']*)'", line)]
+
+    assign, unblock, request = printed('blocked reviews with no history left')
+    around = printed(f'{tid} waits on a parent')
+    unlinks, links = ([x for x in around if x.startswith(verb)] for verb in ('unlink ', 'link '))
+    for command in (assign, unblock, *unlinks, request, *links):
+        for name, value in (('<id>', tid), ('<builder>', 'builder-b'), ('<who>', 'reviewer-a')):
+            command = command.replace(name, value)
+        assert _cli(*command.split()) == 0, command
+
+
+@pytest.mark.parametrize('policy', ['all', 'milestone_only'])
+@pytest.mark.parametrize('kinds', [(), ('blocks',), ('blocks', 'after-merge')])
+def test_the_printed_commands_restore_a_blocked_review_with_no_history_left(board, tmp_path, capsys, policy, kinds):
+    c, other = board
+    with (tmp_path / '.hermes' / 'config.yaml').open('a', encoding='utf-8') as config:
+        config.write(f'kanban:\n  review_policy: {policy}\n')
+    assert kb.configured_review_policy() == policy
+    tid = _park(c, 'needs_input')
+    parents = [kb.create_task(c, title='parent', assignee='worker') for _ in kinds]
+    for parent, kind in zip(parents, kinds):
+        kb.link_tasks(c, parent, tid, kind=kind)
+    kb.link_tasks(c, other, tid, kind='derived-from')   # holds nothing
+    before = kb.parent_links(c, tid)
+    c.execute("DELETE FROM task_events WHERE kind='blocked'")
+    assert rebuild('--open-cards') == 0
+    _follow(capsys.readouterr().out, tid)
+    card = kb.get_task(c, tid)
+    assert (card.status, card.assignee) == ('review', 'reviewer-a')
+    assert kb.parent_links(c, tid) == before
+    if parents:   # it still waits, and the end of its parents gives it to the reviewer
+        assert not kb.claim_review_task(c, tid) and kb.get_task(c, tid).status == 'todo'
+        for parent in parents:
+            assert kb.complete_task(c, parent, summary='done')
+        kb.recompute_ready(c)
+        card = kb.get_task(c, tid)
+        assert (card.status, card.assignee) == ('review', 'reviewer-a')
+    assert rebuild('--open-cards') == 0
+    assert "--reviewer <who>'): 0\n" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize('claimed', [False, True])
 @pytest.mark.parametrize('tripped', [False, True])
 def test_a_blocked_review_with_a_pruned_block_event_is_listed(board, tmp_path, capsys, claimed, tripped):
@@ -1447,8 +1493,7 @@ def test_a_blocked_review_with_a_pruned_block_event_is_listed(board, tmp_path, c
         assert 'unblock them first: 0\n' in out and f"--reviewer <who>'): 1 {tid}\n" in out
         assert not c.execute('SELECT 1 FROM review_cycles').fetchone()
     # What the report says to do puts the review back, so the switch finds it.
-    assert kb.assign_task(c, tid, 'builder-b') and kb.unblock_task(c, tid)
-    _review(c, tid, reviewer='reviewer-a')
+    _follow(out, tid)
     assert rebuild('--open-cards', '--apply') == 0
     assert "--reviewer <who>'): 0\n" in capsys.readouterr().out
     boards.switch(tmp_path / '.hermes', reviews='on')

@@ -824,6 +824,24 @@ def _fill(c, scope, states, copy, local, apply):
     return owed
 
 
+def _waiting(c, tids):
+    """What to add to the recovery of each card that waits on a parent: a card behind one cannot go into review. The
+    links go back once it is there, and the review then waits for the parents."""
+    from hermes_cli import kanban_db as kb
+
+    lines = []
+    for tid in tids:
+        unfinished = {parent for parent, _ in kb.unsatisfied_parents(c, tid)}
+        held = [(parent, kind) for parent, kind in kb.parent_links(c, tid)
+                if parent in unfinished and kind in kb.GATING_LINK_KINDS]
+        if held:
+            unlinks = ', '.join(f"'hermes kanban unlink {parent} {tid}'" for parent, _ in held)
+            links = ', '.join(f"'hermes kanban link {parent} {tid} --kind {kind}'" for parent, kind in held)
+            lines.append(f'{tid} waits on a parent: between its unblock and its request-review run {unlinks}, '
+                         f'and after its request-review run {links}')
+    return lines
+
+
 def _counts(c, default=None):
     from hermes_cli import kanban_db as kb
 
@@ -914,6 +932,7 @@ def _command(args):
             before = _counts(c, default)
             writing = args.apply
             owed = _fill(c, scope, states, copy, copy or not args.apply, args.apply)
+            waiting = _waiting(c, owed['gone'])
             after = _counts(c, default)
         print(f"{board}: {'applied' if args.apply else 'dry run'}")
         if not copy:
@@ -924,7 +943,10 @@ def _command(args):
               *owed['lost'])
         print("blocked reviews with no history left, an unblock turns them into implementation with records.reviews off too, "
               "restore the review first ('hermes kanban assign <id> <builder>', 'unblock <id>', then 'request-review <id> "
-              f"--reviewer <who>'): {len(owed['gone'])}", *owed['gone'])
+              # Without --force, kanban.review_policy milestone_only or none completes the card instead.
+              f"--force --reviewer <who>'): {len(owed['gone'])}", *owed['gone'])
+        for line in waiting:
+            print(line)
         print("reviews with no known implementer, name one with 'hermes kanban assign <id> <worker>' (in review: "
               f"--request-changes \"<reason>\"): {len(owed['unnamed'])}", *owed['unnamed'])
         return 0
