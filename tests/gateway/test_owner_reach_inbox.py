@@ -622,6 +622,29 @@ async def test_a_ledger_that_does_not_answer_means_no_reach_until_it_does(fleet)
 
 
 @pytest.mark.asyncio
+async def test_each_fault_of_the_ledger_logs_its_start_and_its_end_once(fleet, caplog):
+    caplog.set_level("INFO", logger="gateway.owner_reach")
+
+    def lines():
+        return [r.getMessage().split(";")[0] for r in caplog.records if "the filed asks" in r.getMessage()]
+
+    await _listening(fleet)
+    assert lines() == []
+    down, up = "owner reach: the filed asks could not be read", "owner reach: the filed asks can be read again, {} s after the first failed read"
+    fleet.broken = True
+    await fleet.run(4 * TICK_S)
+    assert lines() == [down]
+    fleet.broken = False
+    await fleet.run(4 * TICK_S)
+    assert lines() == [down, up.format(4 * TICK_S)]
+    fleet.broken = True
+    await fleet.run(TICK_S)
+    fleet.broken = False
+    await fleet.run(4 * TICK_S)
+    assert lines() == [down, up.format(4 * TICK_S), down, up.format(TICK_S)]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("rc,event", [(1, "text_refused"), (2, "text_refused"), (3, "texted"), (13, "text_refused")])
 async def test_a_text_that_was_not_delivered_places_no_call(fleet, rc, event):
     fleet.reply["text"] = (rc, "")
