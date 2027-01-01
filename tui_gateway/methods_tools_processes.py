@@ -28,13 +28,14 @@ def _session_processes(session: dict) -> list:
     # Ownership filter (#42674, #35652): a turn finishing in session B must not consume an event that belongs to
     # session A. This is the DISPLAYED list (``list_sessions`` hides gone records); ``process.kill`` checks
     # ``_session_process_keys`` directly so a retained record with live descendants stays stoppable.
+    from agent.redaction.url_params import url_masked_tail
     from terminal_backends.process_registry import process_registry
     keys = _session_process_keys(session)
     owned = []
     for entry in process_registry.list_sessions():
         proc = process_registry.get(entry["session_id"])
         if proc is not None and str(getattr(proc, "session_key", "") or "") in keys:
-            entry["output_tail"] = (proc.output_buffer or "")[-4000:]  # the 200-char list preview is too thin for the viewer
+            entry["output_tail"] = url_masked_tail(proc.output_buffer or "", 4000)  # the 200-char list preview is too thin for the viewer
             owned.append(entry)
     return owned
 

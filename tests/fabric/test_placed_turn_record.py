@@ -8,6 +8,7 @@ turn's result came back."""
 import asyncio
 import os
 import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -89,6 +90,69 @@ def test_a_message_sent_to_a_pool_computer_is_in_the_gateways_record_before_its_
         history = await async_wait_until(lambda: users(store.load_transcript(session_id)) and store.load_transcript(session_id))
         assert users(history) == ["the code word is BANANA"]
         assert [row.get("message_id") for row in history if row.get("role") == "user"] == ["m1"]
+    chat(tmp_path, monkeypatch, steps)
+
+
+async def stopped_while_its_send_returns(rig, turn, stop=lambda: None):
+    """host-b has the message "pay the invoice once" and its send returns after the turn was stopped."""
+    returns, there = threading.Event(), rig.conns["host-b"]
+    send = there.send
+
+    def late(message):
+        send(message)
+        if message["op"] == "turn":
+            returns.wait(30)    # a hang guard: set below
+    there.send = late
+    waiting = turn("pay the invoice once", [])
+    await sent_to(rig, waiting)
+    stop()
+    waiting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiting
+    returns.set()
+
+
+def test_a_turn_the_user_stops_while_its_send_returns_is_in_the_gateways_record(tmp_path, monkeypatch):
+    """Card t_e2cd020c. The row's write was begun only by the turn's own task, which the stop ends, and `/stop` lets
+    the waiting copy go: host-b had the message and the gateway had it nowhere."""
+    async def steps(rig, store, _key, session_id, turn):
+        current = [True]
+        monkeypatch.setattr(Runner, "_run_still_current_fn", lambda *_a: lambda: current[0])
+        await stopped_while_its_send_returns(rig, turn, lambda: current.__setitem__(0, False))
+        await async_wait_until(lambda: users(store.load_transcript(session_id)), what="the sent message's row")
+        assert users(store.load_transcript(session_id)) == ["pay the invoice once"]
+        assert fabric_turn.waiting(tmp_path, session_id) == []
+    chat(tmp_path, monkeypatch, steps)
+
+
+def test_a_late_row_that_cannot_be_written_leaves_the_waiting_copy(tmp_path, monkeypatch):
+    """The gateway's stop ended the turn, so no end of it writes the row: the copy on disk is the only one."""
+    def fails(*_args):
+        raise OSError("the disk is full")
+
+    async def steps(rig, _store, _key, session_id, turn):
+        asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(1))      # what is asked last runs last
+        monkeypatch.setattr(fabric_turn, "_write_held", fails)
+        await stopped_while_its_send_returns(rig, turn)
+        left = await asyncio.to_thread(fabric_turn.waiting, tmp_path, session_id)
+        assert [entry["message"] for entry in left] == ["pay the invoice once"]
+    chat(tmp_path, monkeypatch, steps)
+
+
+@pytest.mark.parametrize("still_waits", [False, True])
+def test_a_turn_goes_on_when_what_follows_its_send_fails(tmp_path, monkeypatch, still_waits):
+    """The row's write runs with the send: an OSError of it is not "the connection ended, nothing ran". Nor does the
+    waiting file's own fault cost the chat the reply."""
+    def fails(*_args):
+        raise OSError("the disk is full")
+
+    async def steps(rig, _store, _key, session_id, turn):
+        monkeypatch.setattr(fabric_turn, "_write_held", fails)
+        if still_waits:
+            monkeypatch.setattr(fabric_turn, "release", fails)
+        result = await answered(rig, turn("hello", []))
+        assert result["final_response"] == "host-b answers" and result["user_row_written"] is False
+        assert bool(fabric_turn.waiting(tmp_path, session_id)) is still_waits
     chat(tmp_path, monkeypatch, steps)
 
 
