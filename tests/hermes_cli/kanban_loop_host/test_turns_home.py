@@ -76,7 +76,7 @@ def test_a_finished_runs_turns_are_in_the_profiles_store_once(card, home, tmp_pa
     assert _events(card, transcript.OWED) == []
 
 
-def test_a_killed_runs_turns_are_fetched_with_its_transcript(card, home, tmp_path, monkeypatch, fetching):  # noqa: F811
+def test_a_killed_runs_turns_are_fetched_with_its_transcript(card, home, tmp_path, monkeypatch):
     run = _run_store(tmp_path / "there" / "run")
     _record_turn(monkeypatch, run.parent)
     _pool_host(tmp_path, monkeypatch)
@@ -93,7 +93,7 @@ def test_a_killed_runs_turns_are_fetched_with_its_transcript(card, home, tmp_pat
         """, Reclaimed(COMMIT))
     assert _booked(home) == []
     with kb.connect_closing() as conn:
-        _tick(conn, fetching)
+        _tick(conn, transcript._running)
     assert _events(card, transcript.CAME) == [{"how": "home"}]
     assert _booked(home) == WANT
 
@@ -110,7 +110,7 @@ def test_turns_that_were_not_taken_leave_the_run_owing_them(card, tmp_path, monk
     assert [e["transcript"] for e in _events(card, transcript.OWED)] == [str(run)]
 
 
-def test_turns_that_could_not_be_read_are_fetched_later(card, home, tmp_path, monkeypatch, fetching):  # noqa: F811
+def test_turns_that_could_not_be_read_are_fetched_later(card, home, tmp_path, monkeypatch):
     """The transcript comes home at once. The turns stay owed, through a fetch that cannot read them either."""
     run = _run_store(tmp_path / "there" / "run")
     _record_turn(monkeypatch, run.parent)
@@ -124,14 +124,14 @@ def test_turns_that_could_not_be_read_are_fetched_later(card, home, tmp_path, mo
         assert conn.execute("SELECT count(*) FROM sessions").fetchone() == (2,)
     assert [e["transcript"] for e in _events(card, transcript.OWED)] == [str(run)]
     with kb.connect_closing() as conn:
-        _tick(conn, fetching)
+        _tick(conn, transcript._running)
         assert _events(card, transcript.CAME) == [] and _booked(home) == []
         assert "could not be read: DatabaseError" in _events(card, transcript.TRIED)[-1]["why"]
         (there / "turns.db").unlink()
         there.rmdir()
         aside.rename(there)
         monkeypatch.setattr(transcript, "FETCH_SECONDS", 0)     # the next fetch is due now
-        _tick(conn, fetching)
+        _tick(conn, transcript._running)
     assert _events(card, transcript.CAME) == [{"how": "home"}]
     assert _booked(home) == WANT
 
