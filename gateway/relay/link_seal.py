@@ -20,10 +20,11 @@ whoever carries the link can still READ it, and cut it. Nothing here encrypts.
 
 from __future__ import annotations
 
-import hashlib
-import hmac
 import json
-from typing import Any, Optional
+import secrets
+from typing import Any
+
+from gateway.relay.auth import sign
 
 FORWARDED = "forwarded"
 GATEWAY, HOLDER = "gateway", "holder"
@@ -52,12 +53,12 @@ class LinkSeal:
     def __init__(self, secret: str, gateway_id: str, holder_nonce: str, gateway_nonce: str, link: str, mine: str) -> None:
         # Ends in a bracket, so it is no bearer's ``gateway:expiry`` whatever the other side chose as its nonce.
         about = "hermes-link:" + json.dumps([gateway_id, holder_nonce, gateway_nonce, link])
-        self._key = hmac.new(secret.encode("utf-8"), about.encode("utf-8"), hashlib.sha256).digest()
+        self._key = sign(about, secret)
         self._mine, self._theirs = mine, HOLDER if mine == GATEWAY else GATEWAY
         self._sent = self._taken = 0
 
     def _mac(self, side: str, what: str) -> str:
-        return hmac.new(self._key, f"{side}:{what}".encode("utf-8"), hashlib.sha256).hexdigest()
+        return sign(f"{side}:{what}", self._key)
 
     def proof(self) -> str:
         """This side's proof that it has the secret."""
@@ -87,4 +88,4 @@ class LinkSeal:
 
 
 def _same(given: str, right: str) -> bool:
-    return hmac.compare_digest(given.encode("utf-8", "replace"), right.encode("ascii"))
+    return secrets.compare_digest(given.encode("utf-8", "replace"), right.encode("ascii"))

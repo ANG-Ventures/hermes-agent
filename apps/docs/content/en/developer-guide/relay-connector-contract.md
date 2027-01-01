@@ -719,11 +719,12 @@ whoever listens on the port it dials, so a bearer alone opens no link there. Aft
    gateway sees it, `<its address>><the address it dialled>`, or `forwarded` (`platforms.discord.holder.forwarded`).
 3. connector: `{"type": "link_proven", "proof": …}`, when the proof is good and `link` is what the connector sees too.
 
-The key of the link is `HMAC(secret, "hermes-link:" + JSON [gateway id, connector nonce, gateway nonce, link])`; the
-proofs are `HMAC(key, "gateway:proof")` and `HMAC(key, "holder:proof")`. The gateway sends nothing but its proof, and
-takes nothing, before step 3. After it each frame, both ways, has one more last field, `"seal": "<n>.<mac>"`, with
-`mac = HMAC(key, "<gateway|holder>:<n>:<the line up to the seal>")` and `n` higher than in every line before it. A line
-without a good seal ends the link.
+All of it is the HMAC-SHA256 hex digest of `gateway/relay/auth.py: sign`. The key of the link is `HMAC(secret,
+"hermes-link:" + JSON [gateway id, connector nonce, gateway nonce, link])`; the proofs are `HMAC(key,
+"gateway:proof")` and `HMAC(key, "holder:proof")`. The gateway sends nothing but its proof, and takes nothing, before
+step 3. After it each frame, both ways, has one more last field, `"seal": "<n>.<mac>"`, with `mac = HMAC(key,
+"<gateway|holder>:<n>:<the line up to the seal>")` and `n` higher than in every line before it. A line without a good
+seal ends the link.
 
 The connector closes 4401 for a proof of another secret, and 4408 for none in time, one of another connection, or a line
 without a good seal, and logs each. The gateway retries after any of them: whoever took the port can send any close
