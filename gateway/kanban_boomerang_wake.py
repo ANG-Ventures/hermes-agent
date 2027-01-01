@@ -675,6 +675,7 @@ from concurrent.futures import ThreadPoolExecutor  # noqa: E402
 from gateway import kanban_boomerang_yes as _yes  # noqa: E402
 from gateway import kanban_wake_land_note as _land_note, kanban_wake_timer  # noqa: E402
 from gateway.kanban_wake_rules import rules_text, verdict_rules  # noqa: E402
+from gateway.kanban_wake_verdict import ACTIONS, VERDICT_REASONS, WHY_WAITS_FIELDS, VerdictError, _first_line, parse_verdict  # noqa: E402, F401
 import re  # noqa: E402
 import secrets  # noqa: E402
 import time as _time  # noqa: E402
@@ -704,8 +705,6 @@ STATE_CLAIMED, STATE_RUNNING, STATE_EXECUTING = "claimed", "running", "executing
 STATE_TERMINAL, STATE_CANCELLED = "terminal", "cancelled"
 OPEN_STATES = frozenset({STATE_CLAIMED, STATE_RUNNING, STATE_EXECUTING, STATE_CANCELLED})
 
-ACTIONS = frozenset({"complete", "request_changes", "redispatch", "retry", "surface", "handled",
-                     "comment_why_waits", "acknowledge", "approve"})
 # RC-2: kind × action, keyed on the row stored at claim time (pass-5 RC-A).
 ALLOWED = {
     "completed": frozenset({"complete", "request_changes", "surface"}),
@@ -735,7 +734,6 @@ ALLOWED = {
 }
 
 #: comment_why_waits: the verdict's ``why_waits`` object; each field a non-empty line, clipped.
-WHY_WAITS_FIELDS = ("pr_state", "last_operator_action", "flips_when")
 WHY_WAITS_MAX = 200
 #: Prefix of the why-waits comment; the review deadman reads it as the owner's answer (hermes-home).
 WHY_WAITS_TAG = f"{MARKER} why-waits:"
@@ -755,10 +753,6 @@ MODE_FRESH = "fresh"
 FRESH_BRIEF = ("You are a fresh subagent: you do not have the home session's conversation. Everything you "
                "need is in this task and on the card; read the card, its comments and the linked PR yourself "
                "before you decide.")
-
-_VERDICT_OPEN = "<<<BOOMERANG-VERDICT"
-_VERDICT_RE = re.compile(
-    r"<<<BOOMERANG-VERDICT\s+nonce=(?P<nonce>[0-9a-f]+)>>>\s*(?P<body>.*?)\s*<<<END-VERDICT>>>", re.S)
 
 # claim key -> asyncio.Task of the running child. A restart empties it: that is how the
 # reconciler knows a claimed child is dead.
@@ -1418,60 +1412,6 @@ def _goal_text(entry: dict, opening: str, rules: str = "") -> str:
 
 # --- verdict parsing (RC-1) ---------------------------------------------------------------
 
-class VerdictError(ValueError):
-    pass
-
-
-#: t_93adb918: the fixed reason each parse_verdict check raises (plus "<n> verdict blocks"). Parser strings
-#: only: the child's text and the nonce never reach a reason, since a reason lands in the owner's chat.
-VERDICT_REASONS = frozenset({
-    "no verdict block", "malformed verdict block", "text after the verdict block", "nonce mismatch",
-    "verdict body is not JSON", "verdict body is not a JSON object", "unknown action", "findings is not a list",
-    "send-back without findings", "why_waits incomplete"})
-
-
-def parse_verdict(entry: dict, final_message: Any) -> dict:
-    """The one verdict block of the child's OWN final message, or :class:`VerdictError`.
-    Exactly one block, last in the message, carrying this claim's nonce, valid JSON,
-    a known action (and >= 1 finding on a send-back). Each check raises its own fixed reason."""
-    text = final_message if isinstance(final_message, str) else ""
-    blocks = text.count(_VERDICT_OPEN)
-    if blocks == 0:
-        raise VerdictError("no verdict block")
-    if blocks != 1:
-        raise VerdictError(f"{blocks} verdict blocks")
-    m = _VERDICT_RE.search(text)
-    if m is None:
-        raise VerdictError("malformed verdict block")
-    if "<<<" in text[m.end():] or "```" in text[m.end():]:
-        raise VerdictError("text after the verdict block")
-    if not secrets.compare_digest(m.group("nonce"), str(entry.get("verdict_nonce") or "")):
-        raise VerdictError("nonce mismatch")
-    body = m.group("body").strip()
-    if body.startswith("```"):
-        body = body.strip("`").strip()
-        body = body[4:].strip() if body.startswith("json") else body
-    try:
-        verdict = json.loads(body)
-    except ValueError as exc:
-        raise VerdictError("verdict body is not JSON") from exc
-    # Prism 5b4459d62a74: a non-string action (unhashable) or non-list findings would raise TypeError below.
-    if not isinstance(verdict, dict):
-        raise VerdictError("verdict body is not a JSON object")
-    if not isinstance(verdict.get("action"), str) or verdict["action"] not in ACTIONS:
-        raise VerdictError("unknown action")
-    if not isinstance(verdict.get("findings") or [], list):
-        raise VerdictError("findings is not a list")
-    if verdict["action"] == "request_changes" and not [
-            f for f in verdict.get("findings") or [] if str(f).strip()]:
-        raise VerdictError("send-back without findings")
-    if verdict["action"] == "comment_why_waits":
-        ww = verdict.get("why_waits")
-        if not isinstance(ww, dict) or not all(_first_line(ww.get(k)) for k in WHY_WAITS_FIELDS):
-            raise VerdictError("why_waits incomplete")
-    return verdict
-
-
 def failure_reason(result: dict) -> str:
     """The reason a failed verdict carries: the fixed check reason, then the LENGTH of the child's final message
     when the verdict did not parse. Never the child's text (operator ruling on Prism 17dda1ef865c / 01a908bbf9b7:
@@ -1653,11 +1593,6 @@ def _state_moved(entry: dict, kb: Any, conn: Any) -> Optional[str]:
         if pr != entry.get("pr") or head != entry.get("head"):
             return "state moved"
     return None
-
-
-def _first_line(text: Any, limit: int = 300) -> str:
-    lines = str(text or "").strip().splitlines()
-    return lines[0][:limit] if lines else ""
 
 
 #: The card writes keep the 300-char first-line cap (a longer line carries child prose to proof readers that

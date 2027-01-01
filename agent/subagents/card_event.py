@@ -49,16 +49,42 @@ def is_lean(parent: Any) -> bool:
     return LEAN.get() and is_helper_of(parent)
 
 
+def toolset_cap(parent: Any, cap: Optional[list[str]]) -> Optional[list[str]]:
+    """The toolsets a child of ``parent`` is built from. Lean: its route's cap when it has one (``_make_lean`` narrows that
+    by tool name), without the delegation toolset, because a lean helper starts no subagents."""
+    if not is_lean(parent):
+        return cap
+    return [name for name in cap if name != "delegation"] or cap if cap else list(LEAN_TOOLSETS)
+
+
+def without_parent_mcp(parent: Any, resolved: list[str], cap: Optional[list[str]]) -> list[str]:
+    """``resolved``, and for a lean helper without the parent's MCP toolsets, which a narrowed child gets by default."""
+    return [name for name in resolved if name in cap] if cap and is_lean(parent) else resolved
+
+
 def limit(child: Any) -> None:
     child._card_event_helper = True   # read by try_activate_fallback
     if LEAN.get():
-        from tools.toolsets import agent_tool_surface
-
-        engine = [t for t in child.tools if t["function"]["name"] in child._context_engine_tool_names]
-        # Read by agent_tool_drops and agent_tool_surface, so a later tools[] refresh gives the same list.
-        child._lean_tool_drops = frozenset(child.valid_tool_names) - LEAN_TOOLS
-        child.tools = [t for t in [*agent_tool_surface(child, []), *engine] if t["function"]["name"] in LEAN_TOOLS]
-        child.valid_tool_names = {t["function"]["name"] for t in child.tools}
-        child._skills_index_only = LEAN_SKILLS   # read at the first prompt build
+        _make_lean(child)
     if HAS_CHAIN.get():
         child._auto_recovery_cycles = min(child._auto_recovery_cycles, 1)
+
+
+def _make_lean(child: Any) -> None:
+    """Narrow what the child was built with to LEAN_TOOLS and LEAN_SKILLS. Its toolsets are already its route's cap, so a
+    capped helper never gains a tool here; one whose cap holds no lean tool keeps the tools of its cap."""
+    from tools.toolsets import agent_tool_surface
+
+    engine = [t for t in child.tools if t["function"]["name"] in child._context_engine_tool_names]
+    # Read by agent_tool_drops and agent_tool_surface, so a later tools[] refresh gives the same list. Set empty first:
+    # the names to drop come from the full surface, which also holds the tools the search bridge defers.
+    child._lean_tool_drops = frozenset()
+    surface = [*agent_tool_surface(child, []), *engine]
+    tools = [t for t in surface if t["function"]["name"] in LEAN_TOOLS]
+    if not tools:
+        del child._lean_tool_drops
+        return
+    child._lean_tool_drops = (frozenset(child.valid_tool_names) | {t["function"]["name"] for t in surface}) - LEAN_TOOLS
+    child.tools = tools
+    child.valid_tool_names = {t["function"]["name"] for t in tools}
+    child._skills_index_only = LEAN_SKILLS   # read at the first prompt build

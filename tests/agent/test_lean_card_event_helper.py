@@ -32,13 +32,13 @@ def parent():
     agent.close()
 
 
-def _request(parent, *, lean, helper=True):
+def _request(parent, *, lean, helper=True, cap=None, config=None):
     """``(child, its system prompt)``."""
     tokens = [(v, v.set(x)) for v, x in ((CARD_EVENT_HELPER, helper), (card_event.LEAN, lean), (DETACHED_FROM_PARENT_TURN, parent))]
     try:
-        with patch("agent.subagents.config._load_config", return_value={}):
+        with patch("agent.subagents.config._load_config", return_value=config or {}):
             child = _build_child_agent(task_index=0, goal="read", context="brief", toolsets=None, model=None, max_iterations=5,
-                                       task_count=1, parent_agent=parent, inherit_parent_route=True)
+                                       task_count=1, parent_agent=parent, inherit_parent_route=True, route_toolsets=cap)
             prompt = build_system_prompt(child)
     finally:
         for var, token in tokens:
@@ -72,6 +72,37 @@ def test_a_tools_refresh_gives_a_lean_helper_nothing_back(parent):
         refresh_agent_mcp_tools(child, content_aware=True)
         assert _names(child) == before
     finally:
+        child.close()
+
+
+def test_a_refresh_does_not_bring_back_a_tool_the_search_bridge_deferred(parent):
+    from agent.tool_snapshot import refresh_agent_mcp_tools
+    from hermes_cli.config import load_config, save_config
+
+    config = load_config()
+    config.setdefault("tools", {})["tool_search"] = {"enabled": "on", "defer": ["skills_list"]}
+    save_config(config)
+    child, _prompt = _request(parent, lean=True)
+    try:
+        before = _names(child)
+        refresh_agent_mcp_tools(child, content_aware=True)
+        assert _names(child) == before and "skills_list" not in before
+    finally:
+        child.close()
+
+
+@pytest.mark.parametrize("cap", [["file"], ["file_read"], ["file", "web", "delegation"], ["web"], ["delegation"]])
+def test_a_lean_helper_never_gets_a_tool_its_route_does_not_allow(parent, cap):
+    """The cap comes first and lean narrows what it leaves; a cap without one lean tool is built as if not lean."""
+    plain, _ = _request(parent, lean=False, cap=cap)
+    child, _ = _request(parent, lean=True, cap=cap)
+    try:
+        allowed = _names(plain)
+        assert allowed and "terminal" not in allowed
+        assert _names(child) == (allowed & card_event.LEAN_TOOLS or allowed)
+        assert ("delegate_task" in _names(child)) is (cap == ["delegation"]) and "mcp-someserver" not in child.enabled_toolsets
+    finally:
+        plain.close()
         child.close()
 
 

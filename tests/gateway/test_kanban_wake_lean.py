@@ -53,7 +53,7 @@ def test_a_running_lean_helper_is_found_by_its_goal(monkeypatch):
     assert ah.is_wake_child(agent)
 
 
-def _starts(env, mode, *, wake_child, result=None):
+def _starts(env, mode, *, wake_child, result=None):  # health: allow F811 -- pytest fixture
     """``[(goal, lean mark)]`` of every child one claimed wake starts, and the claim's entry."""
     seen = []
 
@@ -70,19 +70,19 @@ def _starts(env, mode, *, wake_child, result=None):
     return seen, entry
 
 
-def test_the_key_decides_at_each_start_and_only_a_plain_true_turns_it_on(env):
+def test_the_key_decides_at_each_start_and_only_a_plain_true_turns_it_on(env):  # health: allow F811 -- pytest fixture
     for value, lean in ((True, True), (False, False), ("true", False), (None, False), (True, True)):
         [(goal, mark)], entry = _starts(env, ah.MODE_FRESH, wake_child={"lean": value})
         assert mark is lean
         assert goal == (ah.lean_goal(entry) if lean else ah.build_goal(entry))
 
 
-def test_a_copy_of_the_chat_is_the_same_with_the_key_on(env):
+def test_a_copy_of_the_chat_is_the_same_with_the_key_on(env):  # health: allow F811 -- pytest fixture
     [(goal, mark)], entry = _starts(env, "fork", wake_child={"lean": True})
     assert (goal, mark) == (ah.build_goal(entry), False)
 
 
-def test_a_lean_helper_whose_model_fails_hands_the_plain_brief_to_the_copy(env):
+def test_a_lean_helper_whose_model_fails_hands_the_plain_brief_to_the_copy(env):  # health: allow F811 -- pytest fixture
     """The rerun on the chat's own model is a fork, which must keep the chat's request."""
     failed = lambda kw: json.dumps({"error": "lane down"} if kw.get("provider")
                                    else {"results": [{"status": "completed", "summary": "no verdict"}]})
