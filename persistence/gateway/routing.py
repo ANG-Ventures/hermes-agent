@@ -353,10 +353,11 @@ class RoutingRepository(Protocol):
         chat_id: str | None = None,
         chat_type: str | None = None,
         thread_id: str | None = None,
+        scope_id: str | None = None,
     ) -> RecoveredPeerSession | None:
         """The latest recoverable session of a routing peer, one read; an empty ``session_key`` reads ``None``.
 
-        A candidate is open, ended with a reason in ``RECOVERABLE_END_REASONS``, or owned by a completed handoff; it is fenced when a peer row (itself included) ended with a :data:`PEER_RESET_END_REASONS` reason after the candidate's ``COALESCE(last_activity_at, started_at)``. Exact arm: rows with this ``session_key`` and ``source``, messages first, then the newest recency. Tuple arm, only when the exact arm found nothing and ``chat_id`` and ``chat_type`` are both given: same ``source`` and empty-string-equal ``user_id``, ``chat_id``, ``chat_type``, ``thread_id``, with messages, newest recency; inside the profile tree a candidate and a fencing row must carry the store owner's profile or none. Hidden and archived rows are candidates; equal recency has no promised order.
+        A candidate is open, ended with a reason in ``RECOVERABLE_END_REASONS``, or owned by a completed handoff; it is fenced when a peer row (itself included) ended with a :data:`PEER_RESET_END_REASONS` reason after the candidate's ``COALESCE(last_activity_at, started_at)``. Exact arm: rows with this ``session_key`` and ``source``, messages first, then the newest recency; with ``scope_id`` a row whose origin names another workspace (its ``scope_id``, else ``guild_id``) is no candidate, and one that names this workspace goes before one that names none. Tuple arm, only when the exact arm found nothing and ``chat_id`` and ``chat_type`` are both given: same ``source`` and empty-string-equal ``user_id``, ``chat_id``, ``chat_type``, ``thread_id``, with messages, newest recency; inside the profile tree a candidate and a fencing row must carry the store owner's profile or none. Hidden and archived rows are candidates; equal recency has no promised order.
         """
         ...
 

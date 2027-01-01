@@ -196,6 +196,18 @@ def test_latest_for_peer_prefers_messages_then_recency(backend, scope_a):
     assert _latest(store_a, "telegram:p").session.session_id == "gr-p-old"
 
 
+def test_latest_for_peer_of_a_workspace_skips_the_others_rows(backend, scope_a):
+    store_a = backend.open(scope_a)
+    origins = {"own": {"scope_id": "T1"}, "none": {}, "guild": {"guild_id": "T3"}, "other": {"scope_id": "T2"}}
+    for name, origin in origins.items():
+        _keyed(backend, scope_a, f"gr-w-{name}", "slack:w")
+        _peer(store_a, f"gr-w-{name}", "slack:w", origin=origin)
+        _tick()
+    found = {scope: _latest(store_a, "slack:w", scope_id=scope).session.session_id for scope in (None, "T1", "T2", "T3", "T4")}
+    # Its own row goes before a newer one that names no workspace; without one of its own it gets that one.
+    assert found == {None: "gr-w-other", "T1": "gr-w-own", "T2": "gr-w-other", "T3": "gr-w-guild", "T4": "gr-w-none"}
+
+
 def test_latest_for_peer_admits_open_recoverable_and_handed_off_rows(backend, scope_a):
     store_a = backend.open(scope_a)
     _keyed(backend, scope_a, "gr-r-closed", "telegram:r")

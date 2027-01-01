@@ -543,13 +543,14 @@ class SQLiteRoutingRepository:
     def latest_session_for_peer(
         self, *, source: str, user_id: str | None = None, session_key: str | None = None,
         chat_id: str | None = None, chat_type: str | None = None, thread_id: str | None = None,
+        scope_id: str | None = None,
     ) -> RecoveredPeerSession | None:
         if not session_key:
             return None
         with translated():
             holder = self._store.holder()
             with holder._read_ctx() as conn:
-                row = conn.execute(_PEER_BY_KEY_SQL, (session_key, source)).fetchone()
+                row = conn.execute(_PEER_BY_KEY_SQL, (session_key, source, *[scope_id] * 4)).fetchone()
                 if row is not None:
                     return self._recovered(row)
                 if chat_id is None or chat_type is None:

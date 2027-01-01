@@ -226,8 +226,12 @@ _PEER_SELECT_HEAD = """
 # ordinary way: a reset-boundary row ended after this row's last activity blocks recovery (the NOT
 # EXISTS below). ``pending``/``failed``/NULL handoffs are untouched.
 _HANDOFF_OWNED_ROW_SQL = "(s.handoff_state = 'completed')"
+# The workspace a row's origin names, NULL for none.
+_PEER_SCOPE_SQL = (f"COALESCE(NULLIF({_sql_json_extract('s.origin_json', '$.scope_id')}, ''),"
+                   f" NULLIF({_sql_json_extract('s.origin_json', '$.guild_id')}, ''))")
 _PEER_BY_KEY_SQL = f"""{_PEER_SELECT_HEAD}                  AND s.session_key = ?
                   AND s.source = ?
+                  AND (? IS NULL OR COALESCE({_PEER_SCOPE_SQL}, ?) = ?)
                   {_DELEGATE_CHILD_EXCLUSION_SQL}
                   AND (s.ended_at IS NULL OR s.end_reason IN ({_RECOVERABLE_END_REASONS_SQL})
                        OR {_HANDOFF_OWNED_ROW_SQL})
@@ -240,7 +244,8 @@ _PEER_BY_KEY_SQL = f"""{_PEER_SELECT_HEAD}                  AND s.session_key = 
                         AND b.ended_at
                             > COALESCE(s.last_activity_at, s.started_at)
                   )
-                ORDER BY _has_messages DESC,
+                ORDER BY (? IS NOT NULL AND {_PEER_SCOPE_SQL} IS NOT NULL) DESC,
+                         _has_messages DESC,
                          COALESCE(s.last_activity_at, s.started_at) DESC
                 LIMIT 1
                 """

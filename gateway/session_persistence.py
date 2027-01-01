@@ -1003,14 +1003,8 @@ class SessionPersistenceMixin(SessionStoreHost):
         except Exception as exc:  # health: allow BLE001 -- say_unread logs it; the cold load logged the traceback
             self._state.say_unread(exc)
             return
-        parsed: list[tuple[str, Any, str]] = []
-        parsed_entries = []
-        for key, entry_json in durable.items():
-            durable_entry = self._routing_entry_from_json(key, entry_json)
-            parsed.append((key, durable_entry, entry_json))
-            if durable_entry is not None:
-                parsed_entries.append(durable_entry)
-        self._heal_missing_origins(parsed_entries)
+        parsed = [(key, self._routing_entry_from_json(key, entry_json), entry_json) for key, entry_json in durable.items()]
+        self._heal_missing_origins([entry for _, entry, _ in parsed if entry is not None])
         durable_rows = self._parsed_routing_rows(durable)
         finished_file = self._loaded_a_finished_file()
         with self._lock:
@@ -1031,6 +1025,7 @@ class SessionPersistenceMixin(SessionStoreHost):
             self._promote_held_routes_locked()
             if merged and self._owes_save_after_merge_locked(durable_rows):
                 save = self._routing_save_locked()
+        self._give_back_claimed_sessions()
         if save is not None:
             # Local changes kept over the recovered rows (a /stop during the outage) reached only the
             # mirror: write them to state.db, or the next start loads the older rows back. A failed
@@ -1562,6 +1557,7 @@ class SessionPersistenceMixin(SessionStoreHost):
         parsed = [(key, self._routing_entry_from_json(key, entry_json), entry_json) for key, entry_json in durable.items()]
         if not self._merge_recovered_routing_locked(parsed, finished_file=self._loaded_a_finished_file()):
             return False
+        self._give_back_claimed_sessions()
         self._heal_missing_origins(self._entries.values())
         return self._owes_save_after_merge_locked(self._parsed_routing_rows(durable))
 

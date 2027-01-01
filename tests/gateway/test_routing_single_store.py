@@ -950,3 +950,77 @@ def test_a_new_session_under_a_disputed_slack_route_survives_the_outage(open_sto
     new = store.reset_session(key).session_id
     recover()
     assert _routes(store) == {key: new, "agent:main:slack:dm:T2:D1": session}
+
+
+def _slack_sessions(store, **sessions) -> None:
+    """Session rows by id, each ``(key, workspace)``, the last one the newest."""
+    for minute, (sid, (key, scope)) in enumerate(sessions.items()):
+        store.persistence.sessions.create(NewSession(session_id=sid, source="slack", session_key=key))
+        store._record_gateway_session_peer(sid, key, _slack(scope))
+        store.persistence.sessions.touch_activity(sid, 2e9 + 60 * minute)
+
+
+@pytest.mark.parametrize("newest", ["T1", "T2"])
+@pytest.mark.parametrize("first, second", [("T1", "T2"), ("T2", "T1")])
+def test_two_sessions_under_one_old_slack_key_each_go_to_their_workspace(open_store, newest, first, second):
+    """No outage and no route: each workspace finds the session row that names it, in whatever order they write."""
+    old, store = MOVES["slack workspace"][0], open_store()
+    _slack_sessions(store, **{team: (old, team) for team in sorted(("T1", "T2"), key=lambda team: team == newest)})
+    assert {team: store.get_or_create_session(_slack(team)).session_id for team in (first, second)} == {
+        "T1": "T1", "T2": "T2"}
+
+
+@pytest.mark.parametrize("scoped", [False, True])
+def test_an_old_files_slack_route_does_not_refuse_the_sessions_owner(open_store, unread, scoped):
+    """The file says T1, the session row T2. state.db's index cannot be read: T2 keeps its session, T1 gets another."""
+    session, old = _slack_dm_of_t2(open_store, scoped=scoped), MOVES["slack workspace"][0]
+    store = open_store()
+    _file(store).write_text(json.dumps({old: _row(old, _slack("T1"), session, datetime.now())}))
+    recover = unread(store)
+    for _ in ("in the outage", "after it"):
+        assert store.get_or_create_session(_slack("T2")).session_id == session
+        assert store.get_or_create_session(_slack("T1")).session_id != session
+        recover()
+        recover = lambda: None
+
+
+@pytest.mark.parametrize("scoped", [False, True])
+@pytest.mark.parametrize("first, second", [("T1", "T2"), ("T2", "T1")])
+@pytest.mark.parametrize("restart", [None, "start", "outage start"])
+def test_a_slack_claim_made_blind_is_undone(open_store, unread, monkeypatch, scoped, first, second, restart):
+    """Neither the index nor the session row can be read when T1 claims: once the index says the session is T2's, under
+    the old key or T2's own, T1 is off it for good, though its claim rewrote the row."""
+    session = _slack_dm_of_t2(open_store, scoped=scoped)
+    store = open_store()
+    recover = unread(store)
+
+    def unreadable(_session_id):
+        raise OSError("state.db cannot be read")
+
+    with monkeypatch.context() as blind:
+        blind.setattr(store._persistence_for_key(MOVES["slack workspace"][0]).sessions, "get", unreadable)
+        store._adopt_legacy_slack_entry(_slack("T1"), MOVES["slack workspace"][3])
+    assert store.get_or_create_session(_slack("T1")).session_id == session
+    recover()
+    _routes(store)
+    store.flush()
+    if restart:
+        store.close_all_db_handles()
+        store = open_store()
+        if restart == "outage start":
+            unread(store)
+    sessions = {team: store.get_or_create_session(_slack(team)).session_id for team in (first, second)}
+    assert sessions["T2"] == session != sessions["T1"]
+
+
+def test_an_undone_slack_claim_holds_when_the_row_could_not_be_given_back(open_store, unread, monkeypatch):
+    """The session row still names T1, which claimed it; the route of T2 decides."""
+    old = MOVES["slack workspace"][0]
+    store, recover = _outage(open_store, unread, {old: (_slack(), "s", 0)}, {old: (_slack("T2"), "s", 1)})
+    assert store.get_or_create_session(_slack("T1")).session_id == "s"
+    recover()
+    with monkeypatch.context() as failing:
+        failing.setattr(store, "_record_gateway_session_peer", lambda *_args, **_kwargs: None)
+        _routes(store)
+    assert store.get_or_create_session(_slack("T1")).session_id != "s"
+    assert store.get_or_create_session(_slack("T2")).session_id == "s"
