@@ -512,6 +512,17 @@ def _write_held(store: Any, home: Any, session_id: str, held: list) -> list:
     return new
 
 
+def _end_writes_row(home: Path, session_id: str, own: Optional[dict], recorded: dict) -> None:
+    """The turn has ended. Where the row of its message *own* could not be written when it was sent, the turn's end
+    writes it, so the message waits no more. Blocking."""
+    if own is None or recorded["user_row_written"]:
+        return
+    try:
+        release(home, session_id, {own["owner"]})
+    except OSError:     # the turn is answered: the file's fault is its own
+        logger.exception("fabric session %s: its sent message still waits in %s", session_id, WAITING_DIR)
+
+
 def _not_sent_yet(store: Any, home: Any, session_id: str, held: list, own: Optional[str]) -> list:
     """*held* without the messages whose mark the gateway's record holds; those wait no more. The turn's own
     message (mark *own*) stays: it is delivered now, and the computer is told its id whatever this record
@@ -631,11 +642,7 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
             # By the mark each message waits under, which a restart reads back from disk: the computer runs a
             # message once, whatever this gateway knows of an earlier send (it was killed before it wrote).
             deliveries=[_delivery(entry) for entry in held])
-        if result is not None and not recorded["user_row_written"]:
-            try:    # its row could not be written when it was sent: this turn's end writes it, so it waits no more
-                await refused_own()
-            except OSError:     # the turn is answered: the file's fault is its own
-                logger.exception("fabric session %s: its sent message still waits in %s", session_id, WAITING_DIR)
+        await asyncio.to_thread(_end_writes_row, home, session_id, own, recorded)
         if result is not None and result.get("left_out") and recorded.get("input_owners"):
             # A message the computer left out was run by an earlier turn: this turn's verdict (a refusal
             # takes its input out of the record) is not of it.
