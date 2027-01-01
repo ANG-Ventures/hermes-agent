@@ -1747,9 +1747,9 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         state = peek(key) if key else None
         return is_persistent_config(getattr(getattr(state, "conversation", None), "reasoning_override", None))
 
-    def _announce_served_route(self, model, provider, result, final_response) -> None:
+    def _announce_served_route(self, model, provider, result, final_response):
         from gateway.route_episode import announce_served_route
-        announce_served_route(self, model, provider, result, final_response)
+        return announce_served_route(self, model, provider, result, final_response)
 
     def _run_sync_scoped(self):
         """Executor-thread body of the turn; returns the gateway result dict.
@@ -2038,7 +2038,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             **usage,
             **({"persisted_turn": persisted_turn} if persisted_turn else {}),
         }
-        self._announce_served_route(resolved_model, resolved_provider, result, final_response)
+        final_response = self._announce_served_route(resolved_model, resolved_provider, result, final_response)
         previewed = result.get("response_previewed", False)
         viewer_meta = {}
         if local_sinks is not None:

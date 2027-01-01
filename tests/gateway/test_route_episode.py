@@ -90,6 +90,12 @@ class Chat:
         self.monkeypatch.setattr(fallback_wiring, "restore_allowed",
                                  lambda *a, **kw: fallback_policy.Decision(True, None, "test"))
 
+    def failed_turn(self, **kw):
+        """One turn that fails: its one message; it puts no line beside it."""
+        assert self.turn(reply=None, **kw) == []
+        assert self.result["failed"]
+        return self.result["final_response"]
+
     def turn(self, *, kind=None, config=None, reply="Recovered", muted=False):
         """One turn; returns the lines it put in the chat."""
         self.reply = reply
@@ -111,7 +117,8 @@ class Chat:
             ctx._status_callback_sync = runner._status_callback_sync
             result = await asyncio.to_thread(runner.run_sync)
             await _drain_scheduled_sends()
-            assert result["final_response"] == reply
+            assert reply is None or result["final_response"] == reply
+            self.result = result
 
         asyncio.run(run())
         return [text for _, text, _ in self.adapter.messages[before:]]
@@ -475,3 +482,101 @@ def test_an_identical_refusal_after_a_return_tells_the_twenty_minute_bench(chat)
     assert still.startswith(f"⚠️ still replying on {B}, not {A} — pinned seat is set aside for maintenance; next try after ")
     back_at = chat.store.get_session_metadata(KEY, route_episode.METADATA_KEY)["back_at"]
     assert back_at - time.time() == pytest.approx(1200, abs=30)
+
+
+SPARK, FABLE = "spark-ds41f/deepseek-v4.1-flash", "claude-dtlr/claude-fable-5-2"
+FLAGGED = (
+    "[safeguard_refusal: the request content was flagged; nothing was sent to another model. Rephrase it, or switch "
+    "model on purpose; model=claude-fable-5-2 category=cyber] the model safeguards flagged this turn; nothing was sent "
+    "to another model. Rephrase it, or switch model on purpose (API Error: Fable 5.2's safeguards flagged this message "
+    "(https://www.anthropic.com/legal/aup). Our intentionally broad safeguards allow us to deliver more capabi)")
+
+
+class SparkChat(Chat):
+    """The chat of fallback_events rows 104490, 104593, 104636: pinned to the Spark, Fable behind it."""
+
+    def new_agent(self):
+        super().new_agent()
+        provider, model = SPARK.split("/")
+        self.agent.provider, self.agent.model = provider, model
+        self.agent._primary_runtime.update(provider=provider, model=model)
+        provider, model = FABLE.split("/")
+        self.agent._fallback_chain = [{"provider": provider, "model": model}]
+
+    def spark_down(self):
+        self.down["deepseek-v4.1-flash"] = refusal(
+            502, {"message": "ds41f-gate: upstream unreachable: [Errno 111] Connection refused", "type": "upstream"})
+
+    def fable_refuses(self):
+        self.down["claude-fable-5-2"] = refusal(
+            400, {"type": "invalid_request_error", "code": "safeguard_refusal", "message": FLAGGED})
+
+
+@pytest.fixture
+def spark_chat(monkeypatch, tmp_path):
+    from agent import refusal_breaker
+    refusal_breaker.reset()
+    chat = SparkChat(monkeypatch, tmp_path, pinned=False)
+    pin = dict(zip(("provider", "model"), SPARK.split("/")))
+    monkeypatch.setattr(chat.store, "get_chat_model_pin", lambda key: (True, dict(pin)))
+    monkeypatch.setattr(SessionStore, "lookup_chat_model_pin", lambda store, source: (True, dict(pin)))
+    chat.spark_down()
+    chat.fable_refuses()
+    return chat
+
+
+def test_the_three_refused_turns_of_december_31_name_the_model_that_was_expected(spark_chat):
+    for _ in range(3):
+        text = spark_chat.failed_turn()
+        first, _, rest = text.partition("\n\n")
+        assert re.fullmatch(
+            rf"⚠️ {SPARK} could not answer \(connection error; (next try after {CLOCK}|back when it is available)\), "
+            rf"so {FABLE} was tried in its place and refused this message\.", first), first
+        assert rest == (
+            "⚠️  The model provider's safety filter blocked this request (not a Hermes/gateway failure).\n\n"
+            "Provider message: Fable 5.2's safeguards flagged this message (https://www.anthropic.com/legal/aup). "
+            "Our intentionally broad safeguards allow us to deliver more capabi… (category: cyber)\n\n"
+            "safeguard_refusal: the request was flagged; no other model was tried after this refusal. "
+            "Rephrase it, or switch model on purpose.")
+    # A failed turn opens no episode: the first delivered reply does, once.
+    assert spark_chat.store.get_session_metadata(KEY, route_episode.METADATA_KEY) is None
+    del spark_chat.down["claude-fable-5-2"]
+    [left] = spark_chat.turn()
+    assert left.startswith(f"⚠️ replying on {FABLE}, not {SPARK} — connection error; "), left
+    assert spark_chat.turn() == []
+    spark_chat.reopen()
+    assert spark_chat.turn() == [f"✅ back on {SPARK}"]
+
+
+def test_a_failed_turn_inside_an_episode_leaves_it_as_it_was(chat):
+    chat.down["primary/model"] = weekly_limit()
+    assert len(chat.turn()) == 1
+    episode = chat.store.get_session_metadata(KEY, route_episode.METADATA_KEY)
+    chat.down.update({"fallback/one": refusal(401, "bad key"), "fallback/two": refusal(401, "bad key")})
+    text = chat.failed_turn()
+    assert re.match(rf"⚠️ {A} could not answer \(.*(limit|quota).*; (its limit resets|next try after) {CLOCK}\), "
+                    rf"so {C} was tried in its place and failed too \(login refused\)\.\n\n", text), text
+    assert chat.store.get_session_metadata(KEY, route_episode.METADATA_KEY) == episode
+    del chat.down["fallback/one"], chat.down["fallback/two"]
+    assert chat.turn() == []
+    chat.reopen()
+    assert chat.turn() == [f"✅ back on {A}"]
+
+
+def test_a_turn_that_fails_on_its_expected_route_says_nothing_of_another(chat):
+    chat.agent._fallback_chain = []
+    chat.down["primary/model"] = refusal(401, "bad key")
+    assert "in its place" not in chat.failed_turn()
+
+
+def test_the_switch_turns_the_failed_turn_sentence_off(spark_chat):
+    text = spark_chat.failed_turn(config={"model": {"announce_route_episodes": False}})
+    assert "in its place" not in text
+
+
+def test_a_raw_provider_envelope_stays_hidden_behind_the_sentence(chat):
+    """The chat filter knows an envelope by how the text STARTS, so it must run before the sentence goes first."""
+    turn = SimpleNamespace(_ctx=SimpleNamespace(source=SimpleNamespace(platform=Platform.DISCORD)))
+    raw = "HTTP 500: {'error': 'internal detail'}"
+    text = route_episode.with_failed_route(turn, {"failed": True}, raw, "⚠️ A could not answer.")
+    assert text.startswith("⚠️ A could not answer.\n\n") and "internal detail" not in text

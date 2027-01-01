@@ -46,7 +46,7 @@ from .temporal_parse import created_at_in_window, local_now, parse_temporal_wind
 from . import attribution, conclude_gate, config_schema, confirmation
 from .dedup_embed import dedup_embed
 from . import gbrain_recall, gbrain_tools
-from .turn_search import _TurnSearch
+from .turn_search import EXCHANGE, MarksSent, _TurnSearch, host_load, mark_received
 from . import history_hint, learned_date, near_duplicate, owner_rule, save_text, source_message, tool_names
 from .rerank_guard import (
     RERANK_BUILTIN,
@@ -232,7 +232,7 @@ class _RequestDeadline:
     def connection_class(self, base: type) -> type:
         watch = self
 
-        class _Watched(base):  # type: ignore[misc, valid-type]
+        class _Watched(MarksSent, base):  # type: ignore[misc, valid-type]
             def connect(self):
                 def _create(*a, **k):
                     sock = socket.create_connection(*a, **k)
@@ -289,6 +289,7 @@ def _read_by_deadline(req: urllib.request.Request, *, deadline: float, context=N
             raise
         if watch.fired:  # a shut socket can end a body early without an error
             raise TimeoutError("request deadline passed")
+        mark_received()
         return raw
     finally:
         watch.finish()
@@ -2189,11 +2190,10 @@ class Mem0MemoryProvider(MemoryProvider):
     def _run_turn_search(self, job: "_TurnSearch") -> None:
         """Worker: fill the handle, release its in-flight slot. No breaker state is changed here.
         The store exchange ends by started + _TURN_SEARCH_DEADLINE_S whatever the store does."""
-        def _answered(late: str = "") -> None:
-            job.answered, job.late = True, late
+        EXCHANGE.set(job)   # this thread's own context: it ends with the thread
         try:
             job.rows = self._mem0_prefetch_leg(
-                job.query, on_answer=_answered,
+                job.query, on_answer=job.on_answer,
                 deadline=job.started + _TURN_SEARCH_DEADLINE_S, answer_by=job.deadline, log_qtext=False)
         except Exception as e:
             job.error = e
@@ -2227,15 +2227,15 @@ class Mem0MemoryProvider(MemoryProvider):
                 if not finished:
                     # Same as a join timeout: a store that never answers trips the breaker.
                     self._recall_side()._record_failure()
-                    self._log_turn_wait(handle, "timeout", waited)
+                    self._log_turn_wait(handle, "timeout", waited, handle.stages() + host_load())
                 elif handle.error is not None:
                     self._recall_side()._record_failure()
-                    self._log_turn_wait(handle, "error", waited, " " + _error_fields(handle.error))
+                    self._log_turn_wait(handle, "error", waited, " " + _error_fields(handle.error) + handle.stages())
                 else:
                     mem0_text = handle.result or ""
                     if handle.answered:
                         self._recall_side()._record_success()
-                    self._log_turn_wait(handle, "ok", waited, handle.marks())
+                    self._log_turn_wait(handle, "ok", waited, handle.marks() + handle.stages())
         mem0_block = f"## Fleet Memory\n{mem0_text}" if mem0_text else ""
         if handle.docs is not None:
             own = handle.query == query and handle.session_id and session_id == handle.session_id
