@@ -718,10 +718,10 @@ schedules, manual runs and interval jobs retain their natural next run.
 Otherwise, missed occurrences are coalesced and
 `next_run_at` moves to the first scheduled occurrence after the window. The
 parked instant is stored as `quota_hold_until`, and the boundary itself as
-`quota_hold_deadline`; nothing fires or alerts before the parked instant. Any run
+`quota_hold_deadline.at`; nothing fires or alerts before the parked instant. Any run
 that reaches the model clears the hold. One-shot jobs are not held.
-If you change the cron expression in `jobs.json` before the boundary, the job is
-parked until the boundary. A slot of the new schedule inside the closed window
+If you change the cron expression in `jobs.json` before the boundary (or before the
+scheduler's first look at the job after it), the job is parked until the boundary. A slot of the new schedule inside the closed window
 (the slot that failed counts, if the new schedule still has it) then runs once. In a
 dense schedule, the next slot after the boundary stands for it. Without such a slot,
 the job goes on with its first slot after the boundary.

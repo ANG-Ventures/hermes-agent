@@ -15,7 +15,7 @@ def test_quota_edit(home, clock, mode):
     clock['now'] += timedelta(minutes=5)
     assert _dispatch() == [jid]
     assert jobs.mark_job_run(jid, False, expected_fire_owner=_claim(jid), quota_hold_seconds=3600)
-    until = jobs.get_job(jid)['quota_hold_deadline']
+    until = jobs.get_job(jid)['quota_hold_deadline']['at']
     assert until < jobs.get_job(jid)['quota_hold_until']  # parked on the next slot of */5
     jobs.update_job(jid, {'schedule': '*/2 * * * *'})
     jobs._occ_brought_up.clear()
@@ -105,7 +105,7 @@ def test_registry_reanchor_respects_quota(home, clock):
     clock['now'] += timedelta(minutes=5)
     assert _dispatch() == [jid]
     assert jobs.mark_job_run(jid, False, expected_fire_owner=_claim(jid), quota_hold_seconds=3600)
-    until = jobs.get_job(jid)['quota_hold_deadline']
+    until = jobs.get_job(jid)['quota_hold_deadline']['at']
     path = home / 'cron' / 'jobs.json'
     path.write_text(path.read_text().replace('*/5 * * * *', '*/3 * * * *'))
     assert not jobs.get_due_jobs()
@@ -127,16 +127,22 @@ def test_requeue_at_natural_slot_has_one_linked_fire(home, clock):
 
 
 def _fires_after_edits(home, clock, monkeypatch, edits, *, tool=False, hold=7200, at='11:01:00', scans=None,  # health: allow F811 -- pytest fixtures
-                       schedule='0 9 * * *'):
-    """The 09:00 run ends on a quota hold with its deadline at 11:01. Then each (HH:MM, expression) edit, with a new
+                       schedule='0 9 * * *', ran=0):
+    """The 09:00 run ends (after *ran* minutes, with a scan every ten) on a quota hold with its deadline at 11:01. Then each (HH:MM, expression) edit, with a new
     process after it, and a scan every quarter of an hour until 21:00 (or only the *scans*). Returns when the job
     fired."""
     jid = _job(schedule=schedule)
     clock['now'] += timedelta(hours=1)
+    slot = clock['now'].astimezone(timezone.utc).isoformat()  # as the due scan spells it
     assert _dispatch() == [jid]
-    assert jobs.mark_job_run(jid, False, expected_fire_owner=_claim(jid), quota_hold_seconds=hold,
-                             recover_consumed_fire=True)
-    assert jobs.get_job(jid)['next_run_at'] == f'2026-12-28T{at}+00:00'
+    owner = _claim(jid)
+    for _ in range(ran // 10):
+        clock['now'] += timedelta(minutes=10)
+        jobs.heartbeat_fire_claim(jid, expected_owner=owner)
+        _dispatch()
+    assert jobs.mark_job_run(jid, False, expected_fire_owner=owner, quota_hold_seconds=hold,
+                             recover_consumed_fire=True, failed_slot=slot)
+    assert jobs.get_job(jid)['next_run_at'].startswith(f'2026-12-28T{at}')
     edits, path, fired = dict(edits), home / 'cron' / 'jobs.json', []
     clock['now'] += timedelta(minutes=1)
     while clock['now'].hour < 21:
@@ -217,6 +223,46 @@ def test_an_expression_edited_away_and_back_keeps_its_own_next_slot(home, clock,
     assert _fires_after_edits(
         home, clock, monkeypatch, [('09:01', '0 20 * * *'), ('09:31', HOURLY)], hold=hold, at='12:00:00',
         schedule=HOURLY, scans=['09:02', '09:32', deadline, '11:55', '12:00']) == ['12:00']
+
+
+@pytest.mark.parametrize('mode', ['off', 'shadow', 'on'])
+@pytest.mark.parametrize('scans, fires', [
+    (['11:59', '12:01', '12:02'], ['12:02']),  # the deadline and the 12:00 slot fall between two scans
+    (['11:59', '12:00', '12:01'], ['12:01'])])
+def test_a_slot_soon_after_the_deadline_is_not_lost_to_an_edit_away_and_back(home, clock, monkeypatch, mode, scans, fires):  # health: allow F811 -- pytest fixtures
+    """The refused recovery fire goes on with the first slot after the deadline (11:59:50), not after the scan."""
+    _switch(home, mode)
+    assert _fires_after_edits(
+        home, clock, monkeypatch, [('09:01', '0 20 * * *'), ('09:31', HOURLY)], hold=10730, at='12:00:00',
+        schedule=HOURLY, scans=['09:02', '09:32', *scans]) == fires
+
+
+@pytest.mark.parametrize('mode, tool', [('off', False), ('shadow', False), ('on', False), ('on', True)])
+@pytest.mark.parametrize('expr, fires', [
+    ('0 9 * * *', ['11:02']),  # the slot that failed
+    ('0 10 * * *', ['11:02']),  # the slot its run swallowed
+    ('0 8 * * *', [])])
+@pytest.mark.parametrize('offset', [0, -8])
+def test_the_failed_slot_is_the_one_the_run_was_for(home, clock, monkeypatch, mode, tool, expr, fires, offset):  # health: allow F811 -- pytest fixtures
+    """The hourly 09:00 run ends at 10:10, after the next slot; the provider opens at 11:02."""
+    clock['now'] = clock['now'].replace(tzinfo=timezone(timedelta(hours=offset)))
+    _switch(home, mode)
+    assert _fires_after_edits(
+        home, clock, monkeypatch, [('10:15', expr)], tool=tool, hold=3060, at='12:00:00', schedule=HOURLY,
+        ran=70, scans=['10:16', '11:01', '11:02', '11:03', '12:00']) == fires
+
+
+@pytest.mark.parametrize('mode', ['off', 'shadow', 'on'])
+@pytest.mark.parametrize('edit, scans, expr, fires', [
+    ('11:00', ['10:59', '11:01', '11:02'], '0 9 * * *', ['11:02']),
+    ('11:00', ['10:59', '11:40', '11:41'], '0 9 * * *', ['11:41']),  # the scheduler was down over the deadline
+    ('11:00', ['10:59', '11:01', '11:02', '11:16', '11:17'], '15 11 * * *', ['11:16']),  # nothing owed
+    ('11:03', ['10:59', '11:02', '11:04', '11:05'], '0 9 * * *', [])])  # the 11:02 scan saw the old expression
+def test_an_edit_no_scan_saw_before_the_deadline_is_judged_by_the_deadline(
+        home, clock, monkeypatch, mode, edit, scans, expr, fires):  # health: allow F811 -- pytest fixtures
+    _switch(home, mode)
+    assert _fires_after_edits(home, clock, monkeypatch, [(edit, expr)], at='12:00:00', schedule=HOURLY,
+                              scans=scans) == fires
 
 
 @pytest.mark.parametrize('mode, tool', [('off', False), ('shadow', False), ('on', False), ('on', True)])

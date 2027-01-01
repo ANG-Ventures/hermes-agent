@@ -28,8 +28,9 @@ logger = logging.getLogger("cron.scheduler")
 # Persisted while a hold is active: ISO instant the job was parked at.
 STATE_KEY = "quota_hold_until"
 SCHEDULE_EXPR_KEY = "quota_hold_cron_expr"
-# When the provider's window ends. The job can be parked later than that: on the next slot of its schedule, when the
-# window swallowed slots. Kept over an edit, until a run reaches the model or the next hold.
+# ``at``: when the provider's window ends. The job can be parked later than that: on the next slot of its schedule, when
+# the window swallowed slots. ``slot``: the slot of the run that failed (none: a run by hand). ``passed``: a scan after
+# ``at`` found the expression unedited (``note_passed``). Kept over an edit, until a run reaches the model or the next hold.
 DEADLINE_KEY = "quota_hold_deadline"
 # In the place of the failed run's expression when no row tells it. It is no expression, so it equals none.
 UNKNOWN_EXPR = "?"
@@ -84,6 +85,11 @@ def clear_state(job: dict[str, Any]) -> None:
     job.pop(DEADLINE_KEY, None)
 
 
+def deadline_of(job: dict[str, Any]) -> Optional[str]:
+    """When the provider's window of the last hold ends."""
+    return (job.get(DEADLINE_KEY) or {}).get("at")
+
+
 def _parked_recovery(job: dict[str, Any], next_run: Optional[str]) -> Optional[tuple[datetime, str]]:
     """The provider's deadline and the expression of the off-lattice cron fire ``plan_hold`` parked at *next_run*.
     None: the job is not parked there, or on a slot of its schedule."""
@@ -115,11 +121,31 @@ def deadline_before_slot(job: dict[str, Any]) -> Optional[datetime]:
     hold, or one from before the deadline was stored."""
     from cron.jobs import _instant_before, _parse_aware
 
-    parked, deadline = job.get(STATE_KEY), _parse_aware(job.get(DEADLINE_KEY))
+    parked, deadline = job.get(STATE_KEY), _parse_aware(deadline_of(job))
     if (job.get("schedule") or {}).get("kind") != "cron" or not parked or parked != job.get("next_run_at"):
         return None
     slot = _parse_aware(parked)
     return deadline if deadline and slot and _instant_before(deadline, slot) else None
+
+
+def deadline_to_settle(job: dict[str, Any], now: datetime) -> Optional[datetime]:
+    """``deadline_before_slot`` while an edit found at *now* is judged by it: before the deadline, and after it until a
+    scan has noted that the job was unedited then. Nothing tells when such an edit was made, so no run is lost to it."""
+    from cron.jobs import _instant_after
+
+    deadline = deadline_before_slot(job)
+    return deadline if deadline and (_instant_after(deadline, now) or not job[DEADLINE_KEY].get("passed")) else None
+
+
+def note_passed(job: dict[str, Any], now: datetime, held_expr: Optional[str]) -> Optional[dict[str, Any]]:
+    """The fields that say the deadline went by with the expression unedited: an edit from now on is an ordinary one.
+    *held_expr*: the expression of the slot the job waits for. None: nothing to say."""
+    from cron.jobs import _instant_after
+
+    deadline = deadline_to_settle(job, now)
+    if not deadline or _instant_after(deadline, now) or held_expr != job["schedule"].get("expr"):
+        return None
+    return {DEADLINE_KEY: {**job[DEADLINE_KEY], "passed": True}}
 
 
 def at_deadline(job: dict[str, Any], failed_expr: str) -> dict[str, Any]:
@@ -127,7 +153,7 @@ def at_deadline(job: dict[str, Any], failed_expr: str) -> dict[str, Any]:
     the due scan then settles what the new schedule owes."""
     from cron.jobs import NEXT_RUN_EXPR_KEY
 
-    return {"next_run_at": job[DEADLINE_KEY], STATE_KEY: job[DEADLINE_KEY], SCHEDULE_EXPR_KEY: failed_expr,
+    return {"next_run_at": deadline_of(job), STATE_KEY: deadline_of(job), SCHEDULE_EXPR_KEY: failed_expr,
             NEXT_RUN_EXPR_KEY: failed_expr}
 
 
@@ -139,7 +165,7 @@ def park_edited_slot(job: dict[str, Any], failed_expr: Optional[str]) -> bool:
     from cron.jobs import _instant_after, _instant_before, _parse_aware
 
     schedule = job.get("schedule") or {}
-    slot, deadline = _parse_aware(job.get("next_run_at") or ""), _parse_aware(job.get(DEADLINE_KEY) or "")
+    slot, deadline = _parse_aware(job.get("next_run_at") or ""), _parse_aware(deadline_of(job) or "")
     if (schedule.get("kind") != "cron" or job.get(STATE_KEY) or job.get("manual_run_at") or job.get("unreachable_retry")
             or not slot or not deadline
             or not (_instant_before(slot, deadline) or failed_expr and _instant_after(deadline, _hermes_now()))):
@@ -148,23 +174,28 @@ def park_edited_slot(job: dict[str, Any], failed_expr: Optional[str]) -> bool:
     return True
 
 
-def _slot_since_run(job: dict[str, Any], until: datetime) -> bool:
-    """The schedule has a slot between the end of the failed run and the deadline."""
+def _failed_at(job: dict[str, Any]) -> Optional[str]:
+    """The slot of the run that failed, else when that run ended. The two differ when a run outlasts its next slot."""
+    return (job.get(DEADLINE_KEY) or {}).get("slot") or job.get("last_run_at")
+
+
+def _slot_between(job: dict[str, Any], since: Optional[str], until: datetime) -> bool:
+    """The schedule has a slot after *since* and before *until*."""
     from cron.jobs import _instant_before, _parse_aware, compute_next_run
 
-    slot = _parse_aware(compute_next_run(job["schedule"], job.get("last_run_at"), timezone=job.get("timezone")))
+    slot = _parse_aware(compute_next_run(job["schedule"], since, timezone=job.get("timezone")))
     return bool(slot) and _instant_before(slot, until)
 
 
 def _keeps_failed_slot(job: dict[str, Any], failed_expr: str) -> bool:
-    """The slot whose run failed, the last one of *failed_expr* before that run ended, is also one of the edited
+    """The slot whose run failed, the last one of *failed_expr* up to ``_failed_at``, is also one of the edited
     schedule. Wall clocks without an offset, as in ``compute_next_run``."""
     from cron import jobs
 
-    ended = jobs._parse_aware(job.get("last_run_at") or "")
-    if ended is None or not jobs._ensure_croniter() or jobs.croniter is None:
+    failed = jobs._parse_aware(_failed_at(job) or "")
+    if failed is None or not jobs._ensure_croniter() or jobs.croniter is None:
         return False
-    wall = jobs._ensure_aware(ended, jobs.jobs_time.zone_for_job(job)).replace(tzinfo=None)
+    wall = jobs._ensure_aware(failed, jobs.jobs_time.zone_for_job(job)).replace(tzinfo=None)
     try:
         slot = jobs.croniter(failed_expr, wall + timedelta(seconds=1)).get_prev(datetime)
     except ValueError:  # croniter's errors; the old expression came from the registry
@@ -179,7 +210,7 @@ def _edit_owes_slot(job: dict[str, Any], until: datetime, failed_expr: str) -> b
 
     after, cadence = _parse_aware(_first_slot_from(job, until)), _schedule_cadence_seconds(job["schedule"])
     return bool(after and cadence and _elapsed_seconds(after, until) >= cadence / 2
-                and (_slot_since_run(job, until) or _keeps_failed_slot(job, failed_expr)))
+                and (_slot_between(job, _failed_at(job), until) or _keeps_failed_slot(job, failed_expr)))
 
 
 def is_recovery_fire(job: dict[str, Any], next_run: str) -> bool:
@@ -194,7 +225,7 @@ def is_recovery_fire(job: dict[str, Any], next_run: str) -> bool:
         return False
     until, failed_expr = parked
     if failed_expr == job["schedule"].get("expr"):
-        return not (job.get("last_run_at") and _slot_since_run(job, until))
+        return not (job.get("last_run_at") and _slot_between(job, job["last_run_at"], until))
     return _edit_owes_slot(job, until, failed_expr)
 
 
@@ -233,11 +264,12 @@ def _recovery_worthwhile(
 
 def plan_hold(
     job: dict[str, Any], hold_seconds: float, *, recover_consumed_fire: bool = False,
+    failed_slot: Optional[str] = None,
 ) -> bool:
     """Called under the jobs lock AFTER ``_advance_after_run`` computed the schedule's natural
     ``next_run_at`` for a failed run. A scheduled sparse cron may retry its consumed fire at the
     recovery boundary; manual runs keep the natural schedule. Otherwise coalesce fires through
-    the closed window. Returns True when parked."""
+    the closed window. *failed_slot*: the slot of the failed run, for an edit made later. Returns True when parked."""
     from cron.jobs import _instant_before, _parse_aware, compute_next_run
 
     schedule = job.get("schedule") or {}
@@ -268,7 +300,7 @@ def plan_hold(
         job.pop(SCHEDULE_EXPR_KEY, None)
     extra_fire.reschedule(job, parked)
     job[STATE_KEY] = parked
-    job[DEADLINE_KEY] = window_end.isoformat()
+    job[DEADLINE_KEY] = {"at": window_end.isoformat(), **({"slot": failed_slot} if failed_slot else {})}
     logger.warning(
         "Job '%s': provider usage window closed for %.0fs — holding fires until %s instead of "
         "failing on every cadence tick",
@@ -308,7 +340,7 @@ def preserve_on_edit(old: dict, updated: dict) -> bool:
                         SCHEDULE_EXPR_KEY: row.schedule_key})
         return True
     if deadline := deadline_before_slot(old):
-        if deadline <= _hermes_now():
+        if deadline <= _hermes_now():  # made now, so after it
             return False
         updated.update(at_deadline(old, row.schedule_key))
         return True
