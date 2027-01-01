@@ -116,6 +116,7 @@ class RoutingIndexState:
     outage_moves: dict[str, list[str]] = field(default_factory=dict)
     outage_moved_keys: set[str] = field(default_factory=set)  # every key in those lists: each row has one owner
     disputed_file_routes: dict[str, SessionEntry] = field(default_factory=dict)  # the session's row names another workspace
+    file_yolo_offs: set[str] = field(default_factory=set)  # keys that the loaded sessions.json itself has a /yolo off for
     # Sessions given back whose rows still name the claimer, each with its owner's route once that is known.
     undone_claims: dict[str, Optional[SessionEntry]] = field(default_factory=dict)
     reconcile_in_progress: bool = False
@@ -199,8 +200,8 @@ class RoutingIndexState:
             self.db_retirements |= set(keys) - current.keys() - left
             if left:  # sessions.json has the move that is undone here: the next save rewrites it
                 self.db_retirements.add(key)
-            if self._is_another_workspaces(key, live, parsed):
-                self.undone_claims.setdefault(live["session_id"], None)
+            if (owner := self._other_workspaces_route(key, live, parsed)) is not None:
+                self.undone_claims.setdefault(live["session_id"], owner)
                 if not found:
                     self.db_retirements.add(key)
                     self.drop_routes_locked([key])
@@ -220,14 +221,50 @@ class RoutingIndexState:
         for old in stay.keys() - self.outage_moves.keys():
             followed[old] = stay[old]
             self.routing_fallback_baseline.pop(old, None)  # the route loaded under that name is the one that moved
+        self._follow_to_workspace_keys(followed, current, parse)
+        self._undo_loaded_claims(current, parsed, followed.keys() | self.outage_moves.keys())
         return list(followed.values())
 
+    def _follow_to_workspace_keys(
+        self, followed: dict[str, tuple[str, Any, str]], current: dict[str, Any], parse: Callable[[str, str], Any],
+    ) -> None:
+        """Give each Slack row still under its chat's old key to the live route under the key with the row's workspace,
+        where no move says so: another workspace's route had left the old key first, or the move was before a restart in
+        the outage. Only a route on the row's session, or one the user made here (a /new) in its place. state.db has no
+        row under the new key, so the file's is from this outage: a /yolo off in it is newer than the old key's row."""
+        for old in [key for key in followed if key.split(":")[2:3] == ["slack"]]:
+            row, parts = _json_object(followed[old][2]) or {}, old.split(":")
+            key = ":".join((*parts[:4], _scope(row) or "", *parts[4:]))
+            if key in followed or key not in self.entries or key not in current:
+                continue
+            touched = self.entries[key].touched
+            if current[key]["session_id"] == row.get("session_id") or touched is None:
+                if key in self.file_yolo_offs and touched is not None and "yolo" not in touched:
+                    self.entries[key].yolo = False  # now it counts as set here, and the row does not replace it
+                del followed[old]
+                followed[key] = self._row_under_new_key(key, row, current[key], {}, parse)
+                self.db_retirements |= {old} - current.keys()
+
+    def _undo_loaded_claims(self, current: dict[str, Any], parsed: list[tuple[str, Any, str]], known: Collection[str]) -> None:
+        """Undo the Slack claims made blind before a restart in the outage: no move is noted of them here, only
+        sessions.json has the route. *known*: the keys that a row of state.db or a noted move already decides. One the
+        user chose here (a /resume, which is not tracked) stays."""
+        for key in current.keys() - known:
+            if key in self.entries and self.entries[key].touched is None:
+                continue
+            owner = self._other_workspaces_route(key, current[key], parsed) if _scope(current[key]) is not None else None
+            if owner is not None:
+                self.undone_claims.setdefault(current[key]["session_id"], owner)
+                self.db_retirements.add(key)
+                self.drop_routes_locked([key])
+
     @staticmethod
-    def _is_another_workspaces(key: str, live: dict[str, Any], parsed: list[tuple[str, Any, str]]) -> bool:
-        """Whether state.db's rows (*parsed*) give the session of the *live* Slack route *key* to another workspace."""
-        return key.split(":")[2] == "slack" and any(
-            entry is not None and entry.session_id == live.get("session_id")
-            and _scope(_json_object(raw) or {}) not in (None, _scope(live)) for _, entry, raw in parsed)
+    def _other_workspaces_route(key: str, live: dict[str, Any], parsed: list[tuple[str, Any, str]]) -> Optional[SessionEntry]:
+        """The route by which state.db's rows (*parsed*) give the session of the *live* Slack route *key* to another
+        workspace, if any."""
+        return next((entry for _, entry, raw in parsed if key.split(":")[2:3] == ["slack"]
+                     and entry is not None and entry.session_id == live.get("session_id")
+                     and _scope(_json_object(raw) or {}) not in (None, _scope(live))), None)
 
     @staticmethod
     def _take_rows_left_behind(key: str, live: dict[str, Any], found: dict[str, dict[str, Any]]) -> set[str]:
@@ -376,6 +413,9 @@ class SessionStoreHost:
         index. Only the key is kept: no route becomes routable again."""
         if self._routing_file_is_only_copy:
             return
+        if isinstance(in_file, dict):  # the file's own words: the import reads an on, or no choice, as off too
+            self._state.file_yolo_offs = {key for key, row in in_file.items() if isinstance(row, dict)
+                                          and row.get("yolo_toggle", row.get("yolo")) is False}
         found = self._routing_file.only_here.union(key for key in in_file if key.split(":")[2:3] == ["local"])
         if db_read and (store := self._routing_persistence) is not None:
             meta_key = f"gateway.sessions_json_only_routes.v1.{Path(self.sessions_dir).resolve()}"
