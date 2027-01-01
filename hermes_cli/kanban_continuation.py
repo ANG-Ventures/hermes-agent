@@ -10,7 +10,7 @@ import time
 from typing import Optional
 
 from hermes_cli.kanban_studio_capability import placement_requirements
-from hermes_cli.kanban_records import RecordsUnreadable
+from hermes_cli.kanban_records import RecordsUnreadable, one_card
 from hermes_cli import kanban_workspaces as _kws
 
 STUDIO = "studio"
@@ -194,8 +194,9 @@ def origin_route(conn, row, pool, *, config: dict, states: dict, caps=None,
     if reason:
         message = f"{reason}; requeue --drop-origin starts fresh (files stay behind); workspace migrate is not yet available"
         if not dry_run:
-            if kb.block_task(conn, tid, kind="needs_input", reason=message):
-                kb.add_comment(conn, tid, "dispatcher", message)
+            with one_card(conn, tid, "lost origin host"):
+                if kb.block_task(conn, tid, kind="needs_input", reason=message):
+                    kb.add_comment(conn, tid, "dispatcher", message)
         return "wait", message
     return "origin", host
 
@@ -357,7 +358,7 @@ def interrupt_lost_hosts(conn, states: dict, *, hosts=None, now=None) -> list:
         )
         if not termination.get('terminated'):
             continue
-        with kb.write_txn(conn):
+        with one_card(conn, row['id'], "lost pool host"), kb.write_txn(conn):
             retry = kb._retry_status_for_run(conn, row['id'])
             changed = conn.execute(
                 "UPDATE tasks SET status=? "

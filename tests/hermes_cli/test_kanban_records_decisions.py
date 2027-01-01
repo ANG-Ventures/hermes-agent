@@ -114,7 +114,10 @@ def test_failure_boundary(home, conn, mode, caplog):
     tid = kb.create_task(conn, title="atomicity")
     conn.execute("CREATE TRIGGER reject_second BEFORE INSERT ON decisions WHEN NEW.kind='waiver' "
                  "BEGIN SELECT RAISE(ABORT, 'no waiver'); END")
-    with pytest.raises(sqlite3.IntegrityError) if mode == "on" else contextlib.nullcontext():
+    with pytest.raises(sqlite3.IntegrityError):
+        kb.add_comment(conn, tid, "bot", CAP + "\nungraded-run: step")
+    assert rows(conn) == [] and kb.list_comments(conn, tid) == []
+    with rec.older_writers(), pytest.raises(sqlite3.IntegrityError) if mode == "on" else contextlib.nullcontext():
         kb.add_comment(conn, tid, "bot", CAP + "\nungraded-run: step")
     assert rows(conn) == []
     assert len(kb.list_comments(conn, tid)) == int(mode != "on")

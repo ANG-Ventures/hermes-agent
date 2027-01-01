@@ -7,7 +7,7 @@
 A drill is a separate process: no gateway takes part or needs a restart. It ignores what the owner does and whether
 the gateways listen. The rest is ``gateway/owner_reach.py``: ``<root>/state/owner-reach/OFF`` stops it before each
 send, the call needs a text proven as received, and the door may refuse (a text to him in the last 10 minutes is
-tried again every minute for 15 minutes; a text or call by hand in the last 30 minutes refuses the call).
+tried again every minute for 15 minutes; a text or call by hand with the drill's own words in the last 30 minutes refuses the call).
 Its ledger rows are named ``drill_*``, so they do not count as texts of the day. After 8 real texts
 in a day the drill is refused, like any text.
 

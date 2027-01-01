@@ -36,6 +36,10 @@ def keep(conn: sqlite3.Connection, job_ids: Iterable[str]) -> None:
     if not database:  # an in-memory copy: nothing is replaced
         return
     path = Path(database).with_name(FILE_NAME)
+    if path.is_symlink():  # Hermes never makes one; root would read and write wherever the folder's owner points it
+        logger.warning("cron runtime-state: the damaged row of job(s) %s is replaced, and its text is not kept: %s is "
+                       "a link", ", ".join(sorted(damaged)), path)
+        return
     kept = read_json_or_empty(path)
     now = datetime.now(timezone.utc).isoformat()
     for job_id, text in damaged.items():
