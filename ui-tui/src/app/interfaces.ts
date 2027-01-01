@@ -453,6 +453,9 @@ export interface ComposerActions {
   isRowData: (text: string) => boolean
   /** The input line's undo history ended: no earlier text can come back. */
   lineUndoReset: () => void
+  /** Call before `text`, which the user did not type, goes into the draft: with a `!` in it the draft is not read
+   *  for shell until it is sent or emptied. */
+  markInserted: (text: string) => void
   /** Composer text for queue-edit slot `index` (local items first, then server-queued rows). */
   queueDraft: (index: number) => string
   /** Show history entry `index` with its chips; null brings back the draft that was there before. */
@@ -568,6 +571,7 @@ export interface InputHandlerResult {
 export interface GatewayEventHandlerContext {
   composer: {
     enqueue?: ComposerActions['enqueue']
+    markInserted: ComposerActions['markInserted']
     setInput: StateSetter<string>
   }
   gateway: GatewayServices

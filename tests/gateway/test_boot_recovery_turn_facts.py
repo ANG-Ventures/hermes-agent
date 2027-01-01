@@ -50,9 +50,9 @@ async def _boot(home, phase):
         return SendResult(success=True, message_id='sent')
 
     async def handle(event):
-        turn = db.turn_facts.get(claimed_turn.get()[0])
-        log(f'run {event.text} {turn.attempt} {turn.turn_id} {turn.resume_of}')
-        if phase == 'finish' and (home / 'model').exists() and turn.resume_of:
+        turn = db.turn_facts.get(claimed_turn.get()[0]) if claimed_turn.get() else None
+        log(f'run {event.text} ' + (f'{turn.attempt} {turn.turn_id} {turn.resume_of}' if turn else 'unrecorded'))
+        if phase == 'finish' and (home / 'model').exists() and turn and turn.resume_of:
             log('model ' + _model_input(runner, event, turn.session_id))
         if phase == 'finish' and (home / 'redelivery').exists():
             log(f'redelivered {runner._is_telegram_boot_redelivered_duplicate(event, turn)} reply_to {event.message_id}')
@@ -144,6 +144,8 @@ async def _boot(home, phase):
             db.messages.append_batch(receipt.ref.session_id, [
                 NewMessage(role='user', content='old question', platform_message_id=edits, **held),
                 NewMessage(role='assistant', content='old answer')])
+        if phase == 'waiting':
+            os.kill(os.getpid(), signal.SIGKILL)  # both messages are committed and neither was claimed
         owner._schedule = schedule
         schedule(receipt.ref)
     await asyncio.gather(*(s.task for s in owner.sessions.values() if s.task))
@@ -382,6 +384,22 @@ def test_private_reply_is_not_recovered_into_the_channel(tmp_path, phase):
     assert _runs(events) == ['question', 'next']
     assert not any('stored answer' in line for line in events)
     assert sum('not be run again' in line for line in events) == 1
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize('turn_facts', ['on', 'off'])
+@pytest.mark.parametrize('private', [True, False])
+def test_private_command_still_queued_at_a_restart_is_dropped(tmp_path, turn_facts, private):
+    """Its private lane died with the process that received it, so it never runs in the next one: the chat is told
+    once and the queue moves on. A public message that waited beside it runs as before."""
+    (tmp_path / 'config.yaml').write_text(f'records: {{turn_facts: "{turn_facts}"}}\n')
+    if private:
+        (tmp_path / 'private').touch()
+    _process(tmp_path, 'waiting')
+    _process(tmp_path, 'finish')
+    events = (tmp_path / 'events').read_text().splitlines()
+    assert _runs(events) == (['next'] if private else ['question', 'next'])
+    assert sum('not be run again' in line for line in events) == private
 
 
 @pytest.mark.platforms("posix")
