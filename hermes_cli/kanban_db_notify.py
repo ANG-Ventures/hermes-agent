@@ -29,6 +29,7 @@ if TYPE_CHECKING:
 
 # The three plain modes are the only STORED modes.
 from hermes_cli.kanban_constants import BOOMERANG_REQUEST_MODES, NOTIFY_DELIVERY_MODES as _NOTIFY_DELIVERY_MODES
+from hermes_cli.kanban_records_schema import _CLOSED
 # Modes that start an agent turn in the subscriber's session.
 NOTIFY_WAKE_MODES = ("notify+wake", "wake")
 
@@ -1194,6 +1195,16 @@ def write_helper_answer(task_id: str, event_id: int, kind: str, record: dict, *,
     return True
 
 
+def record_attachment_read(conn: sqlite3.Connection, task_id: str, attachment_id: int, *, by: str) -> None:
+    """One ``attachment_read`` event: who was handed the bytes, never what they are or where they lie (t_4948f32a).
+    A delegate child may read, so it may also leave this row: fixed payload, no card state."""
+    _, session_id = _kb._task_actors.event_writer("attachment_read")
+    lift = _kb.delegated_child_write(conn) if _kb._is_delegated_child() else nullcontext()
+    with lift, _kb.write_txn(conn, journals=True):
+        _kb._append_event(conn, task_id, "attachment_read",
+                          {"attachment_id": attachment_id, "by": by, "session": session_id})
+
+
 def board_events_after(cursor: Optional[int], *, board: Optional[str] = None,
                        conn: Optional[sqlite3.Connection] = None) -> list:
     """``[new cursor, events]`` of a board's ``task_events`` with ``id > cursor``, at most 200, payloads decoded
@@ -1875,7 +1886,7 @@ def backfill_homes(conn: sqlite3.Connection, *, apply: bool) -> tuple[dict[str, 
                             "creators", "subs", "subs_without", "wakes_without"), 0)
     lines: list[str] = []
     for task_id, session_id in conn.execute(
-            "SELECT id, session_id FROM tasks WHERE status NOT IN ('done', 'archived') ORDER BY id").fetchall():
+            f"SELECT id, session_id FROM tasks WHERE status NOT IN {_CLOSED} ORDER BY id").fetchall():
         counts["cards"] += 1
         counts["creators"] += _fill_creator(conn, task_id, apply=apply)
         try:

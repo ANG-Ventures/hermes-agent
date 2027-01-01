@@ -12,7 +12,7 @@ from typing import NamedTuple, Optional
 from urllib.parse import urlsplit
 
 from agent.duet_receipt import PROVIDER as DUET_PROVIDER   # one spelling of the claude-duet lane (t_71ff9a79)
-from agent.duet_receipt import note_shim
+from agent.duet_receipt import is_duet_provider, note_shim
 from agent.lane_facts import WITHOUT_A_TABLE, ever_pools, lane_of, pool_words, pools
 from agent.relay_lanes import SEAT_PIN_RE, _LANE_RE
 from hermes_constants import hermes_home_key
@@ -1339,6 +1339,11 @@ def _lane_name(agent) -> str:
     return name
 
 
+def on_duet_lane(agent) -> bool:
+    """claude-duet by its resolved lane name, so a ``custom`` runtime named by ``requested_provider`` counts too."""
+    return is_duet_provider(_lane_name(agent))
+
+
 def _active_url(agent):
     url = getattr(agent, "base_url", None)
     if getattr(agent, "api_mode", None) == "anthropic_messages":
@@ -1557,7 +1562,7 @@ def duet_shim_dial(name, url) -> bool:
 def _on_duet_shim(agent) -> bool:
     """claude-duet by its resolved name (a ``custom`` runtime named by ``requested_provider`` too) AND dialing a
     loopback shim: the session ids never leave the host (Prism 77854dd3e7c3)."""
-    return duet_shim_dial(_lane_name(agent), _active_url(agent))
+    return on_duet_lane(agent) and duet_shim_dial(DUET_PROVIDER, _active_url(agent))
 
 
 def _compression_parent_of(agent, sid):

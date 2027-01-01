@@ -431,6 +431,7 @@ def stage_local_session(authority, actor, params, *, trusted_policy=None, truste
     from gateway.session_local_recovery import local_source
     source = local_source(authority, sid, actor.subject)
     route = authority.runner.session_store._generate_session_key(source)
+    authority.runner.session_store._state.staged_here(route)
     # Same clock as every other routing entry: the recovery sweeps compare against a
     # naive cutoff, and one aware entry aborts the whole iteration.
     now = _now()

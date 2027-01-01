@@ -626,6 +626,14 @@ def _refuse_in_files(store, session_ids) -> None:
         store.maintenance.assert_export_safe(session_id, sys.maxsize - 1)
 
 
+def _read_for(store, session_ids, lineage: bool) -> list[str]:
+    """Every session an export of *session_ids* reads: with *lineage* each one's compression ancestors and
+    continuations too, which no filter of the export need have chosen."""
+    if not lineage:
+        return list(session_ids)
+    return list(dict.fromkeys(sid for session_id in session_ids for sid in store.lineage.lineage(session_id) or [session_id]))
+
+
 def _export_trace(store, args, filters):
     """Claude Code JSONL trace export — local file or HF upload. Redaction is ON by default (traces
     leave the machine with --upload); --no-redact opts out."""
@@ -729,7 +737,7 @@ def _export_markdown(store, args, filters, redact):
     candidates = store.maintenance.list_prune_candidates(**bounds, criteria=criteria)
     if args.dry_run:
         return _print_dry_run_preview(candidates, filters)
-    _refuse_in_files(store, [row.session_id for row in candidates])
+    _refuse_in_files(store, _read_for(store, [row.session_id for row in candidates], lineage_is_logical))
     exported = 0
     for row in candidates:
         try:
@@ -751,6 +759,7 @@ def _export_markdown_single(store, args, export_one, output_dir, lineage_is_logi
         list(store.sessions.delete_targets(resolved_session_id)) or [resolved_session_id] if args.delete_after_verified
         else [resolved_session_id]
     )
+    _refuse_in_files(store, [*_read_for(store, [resolved_session_id], lineage_is_logical), *delete_target_ids])
     exported_items = []
     for target_id in delete_target_ids:
         try:
@@ -1653,6 +1662,11 @@ def _cmd_set_model(args):
     return cmd_set_model(args)
 
 
+def _cmd_message_id(args):
+    from hermes_cli.sessions_message_id import cmd_message_id
+    return cmd_message_id(args)
+
+
 _PRE_DB_HANDLERS = {
     "repair": _cmd_repair, "recover": _cmd_recover, "import": _cmd_import,
     "repair-profiles": _cmd_repair_profiles,  # opens every profile's store itself
@@ -1661,6 +1675,7 @@ _PRE_DB_HANDLERS = {
     "import-unit": _cmd_import_unit,  # opens the unit's store and the profile's itself
     "set-model": _cmd_set_model,  # the running gateway does it, over its control socket
     "adopt": _cmd_adopt,  # native resumes on the owner; reads its own store read-only
+    "message-id": _cmd_message_id,  # opens the store read-only itself: only an id may reach stdout
     # a session's own file: each opens the profile-repair door itself
     "prepare": _cmd_session_files, "heat": _cmd_session_files, "fold": _cmd_session_files, "release": _cmd_session_files,
     "restore-file": _cmd_session_files,

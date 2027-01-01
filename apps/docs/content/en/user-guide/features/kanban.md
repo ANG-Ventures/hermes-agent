@@ -1401,7 +1401,8 @@ With `delegation.boomerang.wake_child.lean: true` (default `false`) a separate h
   skill for that
 - it has ten tools (`terminal`, `process_manage`, `read_file`, `write_file`, `patch`, `search_files`,
   `execute_code`, `skill_view`, `skill_search`, `lcm_status`), less any the chat or a toolset cap on
-  its route leaves out, and no MCP tools. A cap that holds none of the ten is kept as it is
+  its route leaves out, and no MCP tools. A cap that holds none of the ten is kept,
+  without the tool that starts subagents
 - its skills index lists the skills such helpers load; it can still find and load every other one with
   `skill_search` and `skill_view`
 
@@ -1485,10 +1486,13 @@ delegation:
     wake_child:
       placement:
         main_train: pool     # results of a main-branch train; the only type that can say pool
-      pool_profile: helper   # required for pool: the worker profile whose settings and logins the host is sent
+      pool_profile: helper   # required for pool: the worker profile whose settings the host is sent, and the login of the child's model routes
 ```
 
 Both settings are read from the gateway's own `config.yaml`, also for a chat of another profile.
+Nothing else of the profile's `.env` is sent, so a pool child has no memory store, and a web
+search backend that needs a key does not work in it. Its processes start with a fixed list of the
+host's environment variables.
 A pool child reads the card first, in code. Its only board tools are `kanban_show`,
 `kanban_attachments` and `kanban_attachment_read`, and its answer
 is one record on the card (`boomerang_helper_answer`) that names the newest card event it saw.
@@ -2458,6 +2462,7 @@ Every transition appends a row to `task_events`. Each row carries an optional `r
 | `assigned` | `{assignee}` | Assignee changed (including unassignment). |
 | `edited` | `{fields}` | Title or body updated. |
 | `reprioritized` | `{priority}` | Priority changed. |
+| `attachment_read` | `{attachment_id, by, session}` | `kanban_attachment_read` returned an attachment's bytes (one event per call, so one per range). `by` is the reader's profile, `session` its session id or `null`. A refused read writes none, and neither does a download from the dashboard. |
 | `status` | `{status}` | Dashboard drag-drop wrote a status directly (e.g. `todo → ready`). Carries the `run_id` of the run that was reclaimed when dragging off `running`; otherwise `run_id` is NULL. |
 
 **Worker telemetry** (about the execution process, not the logical task):

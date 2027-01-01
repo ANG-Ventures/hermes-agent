@@ -140,6 +140,24 @@ def test_a_note_saved_before_a_crash_is_written_once_after_it(tmp_path):
             second.gw.stop()
 
 
+@pytest.mark.slow_test(240, reason="boots a real gateway")
+def test_retry_sends_the_note_that_came_after_the_question(tmp_path):
+    with FakeLLMServer(responder) as srv:
+        chat = Chat(tmp_path, srv)
+        try:
+            chat.ask(1)
+            assert chat.note("[job ok] AFTER") == {"written": True}
+            chat.landed("[job ok] AFTER")
+            chat.gw.send_user("/retry")
+            srv.wait_for_requests(2, timeout=60)
+            wait_until(lambda: chat.rows()[-1] == ("assistant", "reply 1"), timeout=60)
+            assert [text for _role, text in chat.rows()].count("[job ok] AFTER") == 1
+        finally:
+            chat.gw.stop()
+        sent = str(_bodies(srv)[1]["messages"])
+        assert "[job ok] AFTER" in sent and sent.count("question 1") == 1 and "reply 1" not in sent
+
+
 if __name__ == "__main__":
     out = run(Path(sys.argv[1]))
     for i, body in enumerate(out["bodies"], 1):

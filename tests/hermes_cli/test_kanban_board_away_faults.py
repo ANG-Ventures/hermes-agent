@@ -1232,8 +1232,10 @@ def test_new_rows_and_owed_rows_take_turns_when_one_row_takes_the_boards_whole_p
     assert state["row_failures"] == {}
 
 
-def test_a_pinned_gateways_deferred_wake_fires_at_the_ceiling_while_the_board_is_away(hosts, monkeypatch):
-    """Prism e30ac1527a8d: the home was sent this computer's pin with the wake, and refused its own board each tick."""
+@pytest.mark.parametrize("deferred", ["while away", "before the move"])
+def test_a_pinned_gateways_deferred_wake_fires_at_the_ceiling_while_the_board_is_away(hosts, monkeypatch, deferred):
+    """Prism e30ac1527a8d: the home was sent this computer's pin with the wake, and refused its own board each tick.
+    A wake deferred before the board moved keeps its pin here, and the home is not sent it."""
     import asyncio
     from types import SimpleNamespace
 
@@ -1269,10 +1271,14 @@ def test_a_pinned_gateways_deferred_wake_fires_at_the_ceiling_while_the_board_is
     monkeypatch.setattr(kwn, "_adapter_for_subscription", lambda *_a: object())
     monkeypatch.setattr(kanban_wakes, "gateway_op", lambda _op, _board, *, refs, **_kw: {"1": refs[0]})
     runner = SimpleNamespace()
-    wd._state(runner).add(
-        board="default", sub={"task_id": task, "platform": "discord", "chat_id": "c1", "conversation_id": "conv"},
-        sub_profile=None, cursor=10**6, kinds=["review_requested"], text="t", reason="gate", owner="owner", home_sid=None,
-        session_key="", event_ts=1, now=1000.0, wake_refs=[["w1", 1, 1]])
+    with monkeypatch.context() as then:
+        if deferred == "before the move":
+            then.setattr(kco, "away", lambda *_a: None)
+        row = wd._state(runner).add(
+            board="default", sub={"task_id": task, "platform": "discord", "chat_id": "c1", "conversation_id": "conv"},
+            sub_profile=None, cursor=10**6, kinds=["review_requested"], text="t", reason="gate", owner="owner",
+            home_sid=None, session_key="", event_ts=1, now=1000.0, wake_refs=[["w1", 1, 1]])
+    assert ("db_pin" in row) == (deferred == "before the move")
     for now, fired in ((1001.0, 0), (1000.0 + wd.ceiling_seconds(), 1)):
         assert asyncio.run(wd._fire_due(runner, now, lambda _row: "still busy")) == fired
     assert asked == ["notify-wake-drop-reason"] * 2

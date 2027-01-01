@@ -32,6 +32,8 @@ def _add_rename_and_discard(sessions_subparsers) -> None:
     add_import_unit_parser(sessions_subparsers)
     from hermes_cli.sessions_set_model import add_set_model_parser
     add_set_model_parser(sessions_subparsers)
+    from hermes_cli.sessions_message_id import add_message_id_parser
+    add_message_id_parser(sessions_subparsers)
 
 
 def _add_refresh_prompts(sessions_subparsers) -> None:

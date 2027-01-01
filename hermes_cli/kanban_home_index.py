@@ -112,7 +112,8 @@ SELECT t.id, t.session_id, t.status, t.title, t.home_kind, t.home_conversation_i
        (SELECT c.body FROM task_comments c WHERE c.task_id = t.id
          ORDER BY c.created_at DESC, c.id DESC LIMIT 1) AS last_comment,
        MAX(t.created_at,
-           COALESCE((SELECT MAX(e.created_at) FROM task_events e WHERE e.task_id = t.id), 0),
+           COALESCE((SELECT MAX(e.created_at) FROM task_events e
+                      WHERE e.task_id = t.id AND e.kind != 'attachment_read'), 0),
            COALESCE((SELECT MAX(c.created_at) FROM task_comments c WHERE c.task_id = t.id), 0)
        ) AS last_activity,
        COALESCE((SELECT MAX(e.id) FROM task_events e WHERE e.task_id = t.id), 0) AS ev

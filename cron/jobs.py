@@ -3295,7 +3295,7 @@ def _write_definitions_file(defs: list[dict[str, Any]], *, removed_ids: Collecti
         _unlink_quiet(tmp_path)
         raise
     fsync_directory(replaced.parent)
-    _secure_file(jobs_file)
+    _secure_file(replaced)
     _preserve_file_ownership(replaced, stat_before)
     _record_load_stamp(None)
 
@@ -4787,7 +4787,7 @@ def _save_jobs_unlocked(
                 return False  # a newer mirror, or not the file of *over*; _publish_jobs_json dropped tmp
             tmp_path = None
             fsync_directory(replaced.parent)
-            _secure_file(jobs_file)
+            _secure_file(replaced)
             _preserve_file_ownership(replaced, _stat_before)
             # Invalidate (never refresh) the stamp: a refresh would let a nested save certify disk
             # against an OUTER caller's stale payload. Later saves take the full merge (fail-safe).
@@ -5106,7 +5106,7 @@ def _publish_runtime_mirror(jobs: list[Any], mirror_mark: Optional[tuple[float, 
         _unlink_quiet(tmp_path)
         raise
     fsync_directory(replaced.parent)
-    _secure_file(path)
+    _secure_file(replaced)
     _preserve_file_ownership(replaced, stat_before)
     return True
 
@@ -7923,7 +7923,10 @@ def _retire_expired_oneshot(d: _DueJob, manual_run: bool = False) -> bool:
         d.job[LATE_FIRE_KEY] = int(overdue_s)
         return False
     catchup_s = _oneshot_catchup_seconds()
-    if (unclaimed and not manual_run and overdue_s <= catchup_s and not d.job.get("last_run_at")
+    # A run before this slot (a run-now, ``extra_fire.settle``) is not a run of it.
+    last_run = _parse_aware(d.job.get("last_run_at"))
+    ran = last_run is not None and _instant_after(last_run, d.next_run_dt)
+    if (unclaimed and not manual_run and overdue_s <= catchup_s and not ran
             and d.job.get("catch_up") is not False):
         d.job[LATE_FIRE_KEY] = int(overdue_s)
         logger.warning(
@@ -7942,6 +7945,12 @@ def _retire_expired_oneshot(d: _DueJob, manual_run: bool = False) -> bool:
         logger.info("Job '%s' missed its one-shot time %s; firing it once now (catch_up on).",
                     d.label, d.next_run)
         return False
+    if unclaimed and (raw := d.scan.find(d.job["id"])) and extra_fire.drop_expired(raw):
+        logger.warning("Job '%s': the run-now asked for at %s was not started within its grace; dropped. The job is "
+                       "still due at %s", d.label, d.next_run, raw["next_run_at"])
+        _note_occurrence(d.job["id"], ended="missed")
+        d.scan.needs_save = True
+        return True
     if unclaimed:
         from cron.jobs_oneshot_diagnostics import write_missed
 

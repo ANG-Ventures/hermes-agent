@@ -301,3 +301,29 @@ def test_a_line_nobody_could_take_is_kept_as_a_dead_letter(env):
     env.state.put_handback("n1", {"session_key": "gone", "text": LINE, "created_at": time.time() - sn.GIVE_UP_S - 1})
     assert _write_owed(env) is False
     assert env.state.handbacks() == {} and env.state.dead_letters()["n1"]["text"] == LINE
+
+
+def test_a_line_that_cannot_be_written_is_looked_at_less_often_until_a_new_line_comes(env, monkeypatch):
+    fast, slow, clock, pauses, real = 0.021, 0.031, [0.0], [], asyncio.wait_for
+    monkeypatch.setattr(sn, "RETRY_S", fast)
+    monkeypatch.setattr(sn, "SLOW_RETRY_S", slow)
+    monkeypatch.setattr(sn, "time", SimpleNamespace(time=time.time, monotonic=lambda: clock[0]))
+
+    async def wait_for(awaitable, timeout):
+        if timeout in (fast, slow):
+            pauses.append(timeout)
+        return await real(awaitable, timeout)
+
+    monkeypatch.setattr(asyncio, "wait_for", wait_for)
+    env.state.put_handback("gone", {"session_key": "gone", "text": LINE, "created_at": time.time()})
+
+    async def body(send):
+        await async_wait_until(lambda: len(pauses) >= 3)
+        assert set(pauses) == {fast}
+        clock[0] = sn.FAST_FOR_S + 1
+        await async_wait_until(lambda: pauses[-1] == slow)
+        assert await send() == {"written": True}
+        await async_wait_until(lambda: pauses[-1] == fast)
+        await async_wait_until(lambda: set(env.state.handbacks()) == {"gone"})
+    _with_verb(env, body)
+    assert _rows(env)[-1] == ("user", LINE)

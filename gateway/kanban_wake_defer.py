@@ -60,7 +60,7 @@ from gateway.inbound_record import off_loop
 from gateway.kanban_home_link import CHATS, ROUTES, held_unread, held_wakes, wake_mode
 from gateway.wake import StoredRouteUnread
 from hermes_cli.kanban_identity import actor_evaluation
-from hermes_cli.kanban_db import HUMAN_REVIEWER_SENTINEL, SUBAGENT_AUTHOR_MARKER
+from hermes_cli.kanban_db import HUMAN_REVIEWER_SENTINEL, SUBAGENT_AUTHOR_MARKER, claim_pin
 from hermes_cli.kanban_wakes import legacy_key
 
 logger = logging.getLogger(__name__)
@@ -231,7 +231,6 @@ class PendingWakes:
             kinds: Iterable[str], text: str, reason: str, owner: str, home_sid: Optional[str],
             session_key: str, event_ts: Any, now: Optional[float] = None, wake_refs=None) -> dict:
         from hermes_cli.kanban_coordinator import away
-        from hermes_cli.kanban_db import claim_pin
 
         now = time.time() if now is None else now
         key = row_key(board, sub)
@@ -426,7 +425,7 @@ def owner_acted(conn: sqlite3.Connection, row: dict,
     try:
         events = conn.execute(
             "SELECT id, kind, payload, actor_profile, actor_session_id, created_at FROM task_events "
-            "WHERE task_id = ? AND id > ? ORDER BY id",
+            "WHERE task_id = ? AND id > ? AND kind != 'attachment_read' ORDER BY id",  # reading is not acting
             (task_id, int(row.get("cursor") or 0)),
         ).fetchall()
         human: dict[tuple, bool] = {}  # one provenance probe per (sid, profile)
@@ -491,7 +490,8 @@ def _recorded_drop_reason(row: dict) -> Optional[str]:
 
     pointer = kanban_coordinator.away()
     if pointer is not None:
-        return kanban_coordinator.at_home("notify-wake-drop-reason", pointer, board=row["board"], row=row)
+        sent = {k: v for k, v in row.items() if k != "db_pin"}     # deferred before the board moved: see ``add``
+        return kanban_coordinator.at_home("notify-wake-drop-reason", pointer, board=row["board"], row=sent)
     return home_drop_reason(row["board"], row)
 
 

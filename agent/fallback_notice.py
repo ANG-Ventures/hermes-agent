@@ -23,6 +23,36 @@ def fallback_reason_text(reason: FailoverReason | None) -> str:
     return failover_phrase(reason) or UNEXPLAINED
 
 
+def lane_name(route) -> str | None:
+    """The name the config gives the lane of ``route`` (an agent, or a route dict). A ``providers:`` entry runs
+    as provider ``custom``; its own name survives only in ``requested_provider`` and the endpoint. The menu key
+    ``custom:<name>`` is that name too."""
+    def read(key):
+        return route.get(key) if isinstance(route, dict) else getattr(route, key, None)
+    provider, requested = read("provider"), str(read("requested_provider") or "").strip()
+    if str(provider or "").strip().lower() != "custom":
+        return provider.removeprefix("custom:") if isinstance(provider, str) else provider
+    try:
+        from hermes_cli.runtime_provider_custom import session_provider_identity
+        name = session_provider_identity(provider, requested, read("base_url"), read("model"))
+    except Exception:  # health: allow BLE001 -- an unreadable config must not cost the switch or its line
+        logger.debug("no configured name for a custom lane", exc_info=True)
+        name = provider
+    name = requested if name == "custom" and requested.lower() not in ("", "auto", "custom") else name
+    return name.removeprefix("custom:")
+
+
+def per_hop_line_on(key: str) -> bool:
+    """``model.announce_route_change`` / ``announce_recovery``: a 🔄 line at every switch, only when the config asks.
+    gateway/route_episode.py tells the chat once per episode; an unreadable config adds nothing to that."""
+    try:
+        from hermes_cli.config import read_raw_config
+        from utils import is_truthy_value
+        return is_truthy_value(read_raw_config()["model"][key], default=False)
+    except Exception:  # health: allow BLE001 -- an unreadable or absent setting is the default, off
+        return False
+
+
 def shown_failure(reason: FailoverReason | None, ledger_row: dict | None) -> FailoverReason | None:
     """The failure a notice names. An attempt that ended on our own timer after a recorded error
     (``cause_wait``) names that error, never the timer (t_94a2b0e4)."""

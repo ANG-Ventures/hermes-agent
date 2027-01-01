@@ -47,8 +47,7 @@ Consumers — keep them on this one helper: `kanban list --home`, `kanban show`'
 - **`unhomed`** (cron/script/shell births) is foreign to every chat session;
   it loads as `Task.session_id=None, unhomed=True`, so notification/wake
   routing is unchanged. Raw-SQL readers of `tasks.session_id` must treat it
-  like NULL: `backfill_notify_sub_user_ids` (`kanban notify-repair`) maps it to
-  "no creator provenance", so a user-less card never adopts the lone human in
+  like NULL: a card with no creator provenance never adopts the lone human in
   its chat.
 - **`--home operator`** stamps the pseudo-session `operator:apollo`, which has no
   chat and wakes nobody. Exception: with `--created-by <agent>`, where the agent is an
@@ -68,9 +67,18 @@ Consumers — keep them on this one helper: `kanban list --home`, `kanban show`'
 - **`--takeover REASON`** (alias of `--foreign-ok`) acts on a foreign or
   unhomed card; it writes a `takeover` event and a `takeover:` comment.
   `comment` is never guarded. Sessionless callers (cron sweeps) stay unguarded.
-- **`kanban home-lint`** prints nothing and exits 0 when every open card has a
-  home. Otherwise it lists the ids and exits 1. `--backfill [--dry-run]` stamps
-  them `unhomed` and adds a comment.
+- **A board from before the home columns.** `python -m hermes_cli.kanban_db_notify
+  backfill-homes [--board <slug>]` counts the open cards without a recorded home
+  and the waking subscriptions without a conversation; `--apply` fills them. Done,
+  archived and cancelled cards are not read.
+- **`kanban home-lint --open-prs`** lists the cards done in the last 7 days whose
+  result names a PR that is still open, and exits 1 when there is one. An operator
+  runs it by hand; no scheduled job does. Without `--open-prs` the command is
+  removed: it prints what replaced it and exits 2.
+- **`kanban notify-repair --dedupe`** leaves one subscriber chat per card and
+  platform (a dry run without `--apply`). The weekly job `notify-sub-dedupe-weekly`
+  runs it with `--apply --all-boards --json`. Without `--dedupe` the command, which
+  filled in missing subscriber identity, is removed in the same way.
 
 ## Foreign status/timing changes (t_4b826d5c)
 
@@ -101,3 +109,5 @@ kanban:
   exact session id.
 - 2026-09-24: birth stamping (never NULL, `unhomed` sentinel, origin line),
   session-first `list`, `--takeover` + `takeover` event, `home-lint`.
+- 2027-01-01: removed `home-lint` without `--open-prs` (with `--backfill`) and
+  `notify-repair` without `--dedupe`; both counts are 0 on every live board.

@@ -15,6 +15,7 @@ import time
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import suppress
 from copy import deepcopy
+from functools import partial
 from io import StringIO
 from pathlib import Path
 from typing import Any
@@ -131,22 +132,32 @@ def _restore_file_metadata(path: Path, owner: tuple[int, int] | None, mode: int 
             os.chown(path, owner[0], owner[1], follow_symlinks=False)
     if mode is not None:
         with suppress(OSError):
-            _chmod_no_follow(path, mode)
+            chmod_no_follow(path, mode)
 
 
-def _chmod_no_follow(path: Path, mode: int) -> None:
-    """``os.chmod`` that leaves a link's target alone. Linux has no such call, so there it goes through
-    an ``O_PATH`` handle: unlike a readable one it needs no read permission, and closing it does not
-    drop this process's locks on the file (SQLite's)."""
+def _link_error(path: str | Path) -> OSError:
+    return OSError(errno.ELOOP, "is a link", str(path))
+
+
+def chmod_no_follow(path: str | Path, mode: int) -> None:
+    """``os.chmod`` that refuses a link (``ELOOP``) and leaves its target alone. Linux has no such call,
+    so there it goes through an ``O_PATH`` handle: unlike a readable one it needs no read permission,
+    and closing it does not drop this process's locks on the file (SQLite's)."""
     if os.chmod in os.supports_follow_symlinks:
+        if os.path.islink(path):  # a link planted after this gets its own mode set, never its target's
+            raise _link_error(path)
         os.chmod(path, mode, follow_symlinks=False)
     elif hasattr(os, "O_PATH"):
-        fd = os.open(path, os.O_PATH | os.O_NOFOLLOW)
+        fd = os.open(path, os.O_PATH | os.O_NOFOLLOW)  # opens a link itself
         try:
-            os.chmod(f"/proc/self/fd/{fd}", mode)
+            if stat.S_ISLNK(os.fstat(fd).st_mode):
+                raise _link_error(path)
+            os.chmod(f"/proc/self/fd/{fd}", mode)  # fchmod refuses an O_PATH handle
         finally:
             os.close(fd)
     else:
+        if os.path.islink(path):
+            raise _link_error(path)
         os.chmod(path, mode)
 
 
@@ -252,7 +263,7 @@ def _copy_fallback(tmp_str: str, real_path: str) -> os.stat_result:
 
 
 def atomic_replace(tmp_path: str | Path, target: str | Path, *,
-                   on_rewrite: Callable[[os.stat_result], None] | None = None) -> str:
+                   on_rewrite: Callable[[os.stat_result], None] | None = None, follow_symlinks: bool = True) -> str:
     """Atomically move *tmp_path* onto *target*, preserving symlinks.
 
     Resolves a symlink first so ``os.replace`` writes the real file in place and the symlink
@@ -264,9 +275,13 @@ def atomic_replace(tmp_path: str | Path, target: str | Path, *,
     A rename keeps the staged file's inode and mtime; a copy or rewrite keeps the target's inode.
     *on_rewrite* is called with the written file's stat in the second case, for a caller that must
     recognise what it published.
+
+    ``follow_symlinks=False`` is for a target in a directory a less privileged user can write: a link
+    there is replaced, its target untouched, and a rename that fails is raised, because the copy and
+    the rewrite open the target by name.
     """
     target_str = str(target)
-    real_path = _publish_path(target_str)
+    real_path = _publish_path(target_str) if follow_symlinks else target_str
     tmp_str = str(tmp_path)
     try:
         os.replace(tmp_str, real_path)
@@ -288,6 +303,8 @@ def atomic_replace(tmp_path: str | Path, target: str | Path, *,
                         break
                     if not _is_contended_windows_replace_error(retry_exc):
                         raise
+        if not follow_symlinks:
+            raise exc
         logger.debug("atomic_replace: %s -> %s failed with %s; falling back to %s", tmp_str, real_path,
                      getattr(exc, "winerror", None) or errno.errorcode.get(exc.errno or 0, exc.errno),
                      "in-place rewrite" if contended else "copy")
@@ -303,18 +320,19 @@ def _publish_path(target_str: str) -> str:
     return os.path.realpath(target_str) if os.path.islink(target_str) else target_str
 
 
-def mkstemp_beside(target: str | Path, **kw: Any) -> tuple[int, str]:
+def mkstemp_beside(target: str | Path, *, follow_symlinks: bool = True, **kw: Any) -> tuple[int, str]:
     """``tempfile.mkstemp`` in the directory :func:`atomic_replace` will rename into.
 
     A temp staged next to a symlink whose target lives on another filesystem turns the publish
     rename into EXDEV, and atomic_replace's copy fallback then rewrites the file in place (torn on
     a crash). Staging beside the resolved target keeps the rename atomic. If that directory is not
     writable to us (the file itself may still be), stage beside the link instead: the save keeps
-    working through the non-atomic copy fallback, exactly as before.
+    working through the non-atomic copy fallback, exactly as before. ``follow_symlinks=False``
+    always stages in *target*'s own directory.
     """
     target_str = str(target)
     link_dir = str(Path(target_str).parent)
-    stage_dir = os.path.dirname(_publish_path(target_str)) or link_dir
+    stage_dir = (os.path.dirname(_publish_path(target_str)) if follow_symlinks else "") or link_dir
     try:
         return tempfile.mkstemp(dir=stage_dir, **kw)
     except PermissionError:
@@ -458,7 +476,8 @@ def rmtree_readonly(path: str | Path, *, ignore_errors: bool = False) -> None:
 
 
 def _atomic_write(path: Path, write, *, prefix: str, encoding: str = "utf-8", mode: int | None = None,
-                  preserve_owner: bool = True, binary: bool = False, fsync_dir: bool = False) -> None:
+                  preserve_owner: bool = True, binary: bool = False, fsync_dir: bool = False,
+                  follow_symlinks: bool = True) -> None:
     """Temp file + fsync + :func:`atomic_replace`, then re-apply owner/mode.
 
     *write(f)* emits the payload into the open handle (text, or bytes when *binary*). The temp file
@@ -471,7 +490,8 @@ def _atomic_write(path: Path, write, *, prefix: str, encoding: str = "utf-8", mo
     volume mounts; an existing target with no *mode* keeps mkstemp's bits, as before. *fsync_dir*
     also fsyncs the resolved target's parent so the rename itself is durable. The temp file is
     removed on any failure — ``BaseException`` on purpose, so KeyboardInterrupt / SystemExit still
-    clean up.
+    clean up. ``follow_symlinks=False`` (see :func:`atomic_replace`) carries over no mode or owner,
+    which could be a link target's: the file is the writer's, at *mode* or 0600.
     """
     # A profile delete leaves a tombstone beside its removed home.  Background
     # writers may retain that home in a context variable, so a plain mkdir here
@@ -479,10 +499,11 @@ def _atomic_write(path: Path, write, *, prefix: str, encoding: str = "utf-8", mo
     from hermes_constants import mkdir_under_hermes_home
 
     mkdir_under_hermes_home(path.parent)
-    if mode is None and not path.exists():
+    if mode is None and follow_symlinks and not path.exists():
         mode = default_new_file_mode()
-    original_owner = preserve_file_owner(path) if preserve_owner else None
-    fd, tmp_path = mkstemp_beside(path, prefix=prefix, suffix=".tmp")
+    original_owner = preserve_file_owner(path) if preserve_owner and follow_symlinks else None
+    replace = atomic_replace if follow_symlinks else partial(atomic_replace, follow_symlinks=False)
+    fd, tmp_path = mkstemp_beside(path, follow_symlinks=follow_symlinks, prefix=prefix, suffix=".tmp")
     try:
         with os.fdopen(fd, "wb" if binary else "w", encoding=None if binary else encoding) as f:
             if mode is not None and hasattr(os, "fchmod"):
@@ -490,7 +511,7 @@ def _atomic_write(path: Path, write, *, prefix: str, encoding: str = "utf-8", mo
             write(f)
             f.flush()
             os.fsync(f.fileno())
-        replaced = Path(atomic_replace(tmp_path, path))  # symlink-preserving actual destination
+        replaced = Path(replace(tmp_path, path))  # symlink-preserving actual destination
         _restore_file_metadata(replaced, original_owner, mode)
         if fsync_dir:
             fsync_directory(replaced.parent)
@@ -550,29 +571,48 @@ def _dump_json(data: Any, f, *, indent: int | None, ensure_ascii: bool, dump_kwa
 
 def atomic_json_write(
     path: str | Path, data: Any, *, indent: int | None = 2, mode: int | None = None,
-    ensure_ascii: bool = False, fsync_dir: bool = False, **dump_kwargs: Any,
+    ensure_ascii: bool = False, fsync_dir: bool = False, follow_symlinks: bool = True, **dump_kwargs: Any,
 ) -> None:
     """Write JSON to *path* atomically (temp file + fsync + replace).
 
     Surrogate-escaped strings (non-UTF-8 argv/paths) are always persisted: the write falls back
     to ``ensure_ascii=True`` escapes for that payload only, so normal content keeps its raw UTF-8
     bytes. ``mode=0o600`` is the private-credential form: the temp file is 0600 from creation
-    (mkstemp), so the payload is never umask-readable.
+    (mkstemp), so the payload is never umask-readable. ``follow_symlinks=False`` replaces a link at
+    *path* instead of writing through it, and keeps no mode or owner of what was there.
     """
     path = Path(path)
+    if mode is None and follow_symlinks:
+        mode = preserve_file_mode(path)
     _atomic_write(path, lambda f: _dump_json(data, f, indent=indent, ensure_ascii=ensure_ascii, dump_kwargs=dump_kwargs),
-                  prefix=f".{path.stem}_", mode=mode if mode is not None else preserve_file_mode(path),
-                  fsync_dir=fsync_dir)
+                  prefix=f".{path.stem}_", mode=mode, fsync_dir=fsync_dir, follow_symlinks=follow_symlinks)
 
 
-def read_json_or_empty(path: str | Path) -> dict:
+def _open_no_follow(path: str, flags: int) -> int:
+    """An ``open`` *opener* that raises :func:`_link_error` for a link."""
+    if not hasattr(os, "O_NOFOLLOW") and os.path.islink(path):  # Windows
+        raise _link_error(path)
+    try:
+        return os.open(path, flags | getattr(os, "O_NOFOLLOW", 0))
+    except OSError as exc:
+        raise (_link_error(path) if exc.errno == errno.ELOOP else exc) from None
+
+
+def read_json_or_empty(path: str | Path, *, follow_symlinks: bool = True) -> dict:
     """The JSON object at *path*, or ``{}`` when the file is missing, unreadable, malformed or
     not an object. The read half of every ``read → merge → atomic_json_write`` config store
     (memory-provider ``save_config``), so a corrupt sidecar degrades to defaults instead of
-    taking the provider down."""
+    taking the provider down. ``follow_symlinks=False`` raises ``OSError`` (``ELOOP``) for a link."""
     try:
-        data = json.loads(Path(path).read_text(encoding="utf-8-sig"))  # utf-8-sig: a Windows-editor BOM must not wipe the config
-    except (OSError, ValueError):
+        if follow_symlinks:
+            text = Path(path).read_text(encoding="utf-8-sig")  # utf-8-sig: a Windows-editor BOM must not wipe the config
+        else:
+            with open(path, encoding="utf-8-sig", opener=_open_no_follow) as f:
+                text = f.read()
+        data = json.loads(text)
+    except (OSError, ValueError) as exc:
+        if not follow_symlinks and getattr(exc, "errno", None) == errno.ELOOP:
+            raise
         return {}
     return data if isinstance(data, dict) else {}
 
