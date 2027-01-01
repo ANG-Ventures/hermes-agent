@@ -76,13 +76,46 @@ def test_a_wake_of_a_busy_session_never_says_failed_and_its_line_is_logged(env, 
     assert [t.text for t in env["adapter"].handled] == [f"Task {tid} wake"]   # the wake carried on either way
 
 
+@pytest.mark.parametrize("reason, cause", [
+    ("child failed: dispatch failed: no usable lane", "no usable lane"),
+    ("child failed: rate_limit", "rate_limit"),
+    ("child timeout: 900 s", "child timeout: 900 s"),
+    ("child failed: ", "no reason given"),
+])
+@pytest.mark.parametrize("turn", ["accepted", "accepted, line for another chat", "still owed", "given up on"])
+def test_a_helper_that_failed_is_a_failed_wake_only_once_the_wake_was_given_up_on(env, reason, cause, turn):
+    """t_24fbef58: the chat got "boomerang-wake failed" and then the original wake, so the work carried on."""
+    tid = boom._card(env)
+    boom._worker_close(tid)
+    entry = boom._claimed_entry(env, tid, state=ah.STATE_RUNNING)
+    env["adapter"].fail_turns = int(turn == "still owed")
+    if turn == "given up on":
+        async def refuse(*_args):
+            ah._SEND_FAILURE.get({}).update(error="no", permanent=True)
+            return False
+        env["monkeypatch"].setattr(ah, "resurface", refuse)
+    if turn == "accepted, line for another chat":
+        env["monkeypatch"].setattr(wq, "_route_is_home", lambda *_a: False)
+    asyncio.run(ah._fail(env["runner"], entry, reason, ah.BoomerangWakeState(), fork_died=True))
+    why, unknown = f"boomerang-wake {tid}: no helper handled it ({cause}); ", "; whether a turn ran on it is not known"
+    assert env["adapter"].sent == [{
+        "accepted": why + "the wake was handed over here instead" + unknown,
+        "accepted, line for another chat": why + "the wake was handed over to the card's owner session, not to this chat"
+                                           + unknown,
+        "still owed": why + "the wake is not handed over yet",
+        "given up on": f"⚠️ boomerang-wake failed {tid}: {reason}"}[turn]]
+    asyncio.run(ah.reconcile(env["runner"]))
+    assert [t.text for t in env["adapter"].handled] == ([] if turn == "given up on" else [f"Task {tid} wake"])
+    assert len(env["adapter"].sent) == 1
+
+
 @pytest.mark.parametrize("why", ["ended", "permanent", "busy"])
 def test_a_busy_sessions_line_says_failed_once_the_wake_can_no_longer_be_handed_over(env, why):
     """The line goes out in the same pass that learns the turn has nowhere to land."""
     tid = boom._card(env)
     row = {"task_id": tid, "board": None, "route": {"platform": "discord", "chat_id": "c1"}, "parts": ["turn", "line"],
            "home_sid": "gone", "turn": "wake", "action": "land", "created_at": time.time(),
-           "line": f"⚠️ boomerang-wake failed {tid}: busy", **wq.busy_lines(tid, 300.0)}
+           "line": f"⚠️ boomerang-wake failed {tid}: busy", **wq.no_helper_lines(tid, "busy", 300.0)}
 
     async def refuse(*_args):
         ah._SEND_FAILURE.get({}).update(error="no", permanent=why == "permanent")
@@ -238,6 +271,8 @@ ROWS = {
     "stored before t_b43bcc62": {**wq.lost_lines("t_1", "gateway restart, retry spent"),
                                  "delivered_line": OLD + "this session",
                                  "delivered_away_line": OLD + "the card's owner session, not to this chat"},
+    "busy": wq.no_helper_lines("t_1", "child failed: dispatch failed: busy", 300.0),
+    "not handled": wq.no_helper_lines("t_1", "child failed: rate_limit"),
     "busy, stored before t_b43bcc62": {
         "line": "⚠️ boomerang-wake failed t_1: busy",
         "delivered_line": "boomerang-wake t_1: no helper ran (this session was busy for 300 s); the wake was delivered "

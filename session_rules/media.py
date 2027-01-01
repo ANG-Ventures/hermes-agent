@@ -81,16 +81,25 @@ def retirement_candidates_in_text(*texts) -> set:
 
 #: Stands in a copied message for the path of a file that went with the chat the message was copied from.
 FILE_GONE = '[file deleted with the original chat]'
-_KEPT_FILE_RE = re.compile(  # not the tail of another folder's name (``backup-native-inputs``)
-    r"(?<![\w.+@-])(?:spillover(?:/|\\+)(?P<spilled>[A-Za-z0-9_.-]+)|cache/pruned/(?P<pruned>[A-Za-z0-9_.-]+)"
+_KEPT_FILE_RE = re.compile(  # from the start of a folder's name: not the tail of another's (``backup!native-inputs``)
+    r"(?<![^\s/\\\"'`<>()\[\]|,;])(?:spillover(?:/|\\+)(?P<spilled>[A-Za-z0-9_.-]+)|cache/pruned/(?P<pruned>[A-Za-z0-9_.-]+)"
     r"|native-inputs(?:/|\\+)(?P<digest>[0-9a-f]{64})(?:/|\\+)(?P<input>[^\s/\\\"'\]|,]+))")
-# Where something says how far a name with spaces goes: a note of ours (``[The user sent ... saved at: <path>. Its``;
-# a full stop in the name does not end it, the note's next words do), or quotes, where a colon starts what is said of the file.
-_NOTE_BEFORE_PATH = re.compile(
-    r"\[(?:Shared attachment\] file|(?:The user|User|Replied-to|Image|Audio|Video|image|audio|video|document|voice message|"
-    r"If you need|Examine it)\b[^\n\[\]]*\b(?:at|file|audio|image|video|image_url)): $")
-_NAME_IN_NOTE = re.compile(r"[^\n/\\\]]+?(?=\]| ~\]| \| |\. (?:Its|Do not) | instead of asking |\.?(?:\n|$))")
-_NAME_IN_QUOTES = re.compile(r"[^\n/\\\"'`:]+(?=\\*[\"'`])")
+# How a message can name a kept file. What opens the path decides what ends the name; add no fourth shape.
+#   note   = "[" our words ": " path, then our fixed next words ("]", ". Its text is not inlined here", a line end, ...)
+#   quoted = quote path the same quote; a colon in it starts what is said of the file, so that text is free
+#   free   = any other path: no spaces in its folders, and a kept name that begins the text there counts as the name
+# In a note and in quotes, folders and name can have spaces; a second path (a space, then a root) opens anew. A kept
+# name counts there only when the end mark follows it, so it can hold an end mark (``scan [1].pdf``) but not reach past.
+_ROOT = r"(?:[~/\\]|\.\.?[/\\]|[A-Za-z]:[/\\])"
+_PATH_OPENS = re.compile(
+    r"(?:\[(?:Shared attachment\] file|(?:It is|The user|User|Replied-to|Image|Audio|Video|image|audio|video|document"
+    r"|voice message|If you need|Examine it)\b[^\n\[\]]*\b(?:at|file|audio|image|video|image_url)): |(?P<quote>[\"`]|(?<!\w\w)'|'(?=[~/\\])))"
+    rf"(?P<folder>(?!\\*[\"'`])(?={_ROOT}|\S*$)(?:(?!(?P=quote)|\s{_ROOT})[^\n\[\]])*)$")
+_NAME_ENDS: dict[str | None, str] = {quote: rf"(?=\\*{quote})" for quote in "\"'`"}
+_NAME_ENDS[None] = (  # in a note
+    r"(?=\]| ~\]| \| |\. (?:Its (?:text|content) is not inlined here|Do not)\b| instead of asking |\.?(?:\n|$)"
+    r"|\. Its (?:text|content)\b[^\n\]]*\Z)")  # the last: a note cut short
+_NAME_IN = {quote: re.compile((r"[^\n/\\:]+?" if quote else r"[^\n/\\\]]+?") + ends) for quote, ends in _NAME_ENDS.items()}
 _KEPT_FILE_MARKERS = (*ARCHIVE_POINTER_MARKERS, 'native-inputs')
 _NOT_IN_A_PATH = frozenset(' \t\r\n"\'`<>()[]|')
 
@@ -109,17 +118,25 @@ def without_gone_files(content: Any, exists: Callable[[str], bool], inputs: Call
     kept, at, before = [], 0, 0  # *before*: the end of the path before this one
     for match in _KEPT_FILE_RE.finditer(content):
         start, floor, end = match.start(), before, match.end()
-        while start > floor and content[start - 1] not in _NOT_IN_A_PATH:
-            start -= 1
+        near = max(0, start - 1000)
+        if content[start - 1:start] in tuple(',;)]') and re.search(  # after another path, or in a folder's name: ``/tmp/a,native-inputs/``
+                r"[/\\][^\s\"'`]*$", content[max(near, floor):start]):
+            continue
+        opened = _PATH_OPENS.search(content[max(near, content.rfind('\n', near, start) + 1):start])
+        if opened and len(opened['folder']) <= start - floor:
+            if opened['folder'] and opened['folder'][-1] not in '/\\':  # another folder: ``"/tmp/old native-inputs/``
+                continue
+            start -= len(opened['folder'])
+        else:
+            opened = None
+            while start > floor and content[start - 1] not in _NOT_IN_A_PATH:
+                start -= 1
         if match['digest']:  # a name can have spaces, and a full stop after it
-            whole = (_NAME_IN_NOTE if _NOTE_BEFORE_PATH.search(content[max(0, start - 600):start]) else
-                     _NAME_IN_QUOTES if content[start - 1:start] in ('"', "'", '`') else None)
-            whole = whole and whole.match(content, match.start('input'))
-            length = len(whole[0]) if whole else 0
+            whole = opened and _NAME_IN[opened['quote']].match(content, match.start('input'))
+            ends = _NAME_ENDS[opened['quote']] if whole else r'(?![\w-]|\.\w)'
             named = content[match.start('input'):]
-            there = any(len(name) >= length and re.match(re.escape(name) + r'(?![\w-]|\.\w)', named)
-                        for name in inputs(match['digest']))
-            end = max(end, match.start('input') + length)
+            there = any(re.match(re.escape(name) + ends, named) for name in inputs(match['digest']))
+            end = whole.end() if whole else end
         else:  # a full stop may end the sentence, not the name
             path = f"{SPILLOVER_SUBDIR}/{match['spilled']}" if match['spilled'] else f"{PRUNED_SUBDIR}/{match['pruned']}"
             there = exists(path) or exists(path.rstrip('.'))
