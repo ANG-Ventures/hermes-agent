@@ -521,6 +521,17 @@ async def test_a_hand_contact_that_does_not_name_the_question_leaves_its_timer(f
 
 
 @pytest.mark.asyncio
+async def test_a_hand_call_about_one_question_of_a_message_leaves_the_timer_of_the_others(fleet):
+    reach = fleet.start()
+    await fleet.run(60)
+    asks = [{"question": "Ship X?"}, {"question": "Ship Y?"}]
+    await reach.arm("k1", owner_reach._summary(asks), SOURCE, since=fleet.clock(), message_id="55", asks=asks, session_key="")
+    fleet.door_row("call", "Ship X?")
+    await fleet.run(TEXT_AFTER_S + 60)
+    assert [text for _, text, _ in fleet.sent] == ["Ship X? (and 1 more)"]
+
+
+@pytest.mark.asyncio
 async def test_a_hand_call_stops_only_the_question_it_is_about(fleet):
     fleet.start()
     await fleet.run(60)

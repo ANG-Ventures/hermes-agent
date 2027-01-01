@@ -387,8 +387,7 @@ class OwnerReach:
             return True
         if link and q.link and (link == q.link or q.ask_id and link.startswith(f"{q.link}/")):  # an ask has its own forum post
             return True
-        words = {_one_line(text, limit) for text in (q.text, *(ask["question"] for ask in q.asks))}
-        return bool(said) and _one_line(said, limit) in words
+        return bool(said) and _one_line(said, limit) == _one_line(q.text, limit)  # one of several in a message: not the others
 
     def _reserve(self, kind: str, q: _Question, text: str, send: str, asks: Sequence[_Question] = ()) -> str:
         """Write the send down first, under today's text cap across gateways. Returns why not, or ``""``."""
