@@ -1103,9 +1103,6 @@ def _cmd_create(args: argparse.Namespace) -> int:
         problems = [] if (args.title or "").strip() else ["title: missing or empty"]
         if not getattr(args, "assignee", None):
             problems.append("assignee: none (the card sits in ready until assigned)")
-        from hermes_cli import kanban_operator_read as _kor
-        if (operator_read := _kor.refusal(args.body, getattr(args, "assignee", None), args.created_by)):
-            problems.append(f"body: {operator_read}")
         # The body the write checks: create_task may first mint a worktree as scratch with a `Repo:` line.
         _scratch = kb.mint_scratch_rewrite(ws_kind, ws_path, branch_name, args.body,
                                            project_id=getattr(args, "project", None),
@@ -1154,9 +1151,6 @@ def _cmd_create(args: argparse.Namespace) -> int:
     retired = _krr.refusal(args.body)
     if retired and not retired_ok:
         return _err(f"kanban create: {retired}", 2)
-    from hermes_cli import kanban_operator_read as _kor
-    if (operator_read := _kor.refusal(args.body, getattr(args, "assignee", None), args.created_by)):
-        return _err(f"kanban create: {operator_read}", 2)
     max_retries = getattr(args, "max_retries", None)
     if max_retries is not None and max_retries < 1:
         print(
