@@ -1179,7 +1179,7 @@ class GatewayAgentCacheMixin:
                     and self._session_state(session_key).persistent.run_generation == _generation_at_interrupt):
                 # Catch arrivals during the interrupt awaits; no runnable wake survives /stop.
                 from gateway import queue_mgmt
-                queue_mgmt.hold_user_items(self, session_key, adapter)
+                await queue_mgmt.hold_and_save(self, session_key, adapter)
             elif adapter and not _reason.startswith("stop_command") and hasattr(adapter, "get_pending_message"):
                 # Discard a stale human follow-up (the slot held only user text when /stop started doing
                 # this, 59575d6a917) — but an internal wake (async-delegation completion, notify+wake)

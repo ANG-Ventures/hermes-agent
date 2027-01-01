@@ -236,6 +236,9 @@ class MessageEvent:
     # The restart follow-up files whose messages this event holds: its own, and those of messages merged into it.
     # Not annotated, so not a field: the paths mean nothing to the next process and are never stored.
     _followup_files = ()
+    # ``(reason, text, time it sorts by)`` as ``queue_mgmt.save_queue`` has it on disk: held by /stop, or changed by /queue edit.
+    _queue_saved = None
+    _queue_edited = False  # /queue edit changed the text and it is not on disk yet
     # The files of the platform updates it is made of (``gateway.update_files``), in the same way.
     _update_files = ()
     _spooled_updates = ()  # ids of those it was made of before the restart spool took it over

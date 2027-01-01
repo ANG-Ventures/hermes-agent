@@ -5937,7 +5937,7 @@ class GatewayRunner(
         """The ``spool_followup`` arguments for one follow-up; None when it cannot be stored.
         ``kept``: its sender is told nothing (``gateway.drain_notice``), so the limits apply."""
         from gateway import inbound_record
-        from gateway.drain_notice import spool_time, update_ids
+        from gateway.drain_notice import EDITED, spool_time, update_ids
         from gateway.fork_ext.restart_followups import admission_fields, event_fields
         from gateway.session_identity import transport_profile_of
 
@@ -5994,7 +5994,7 @@ class GatewayRunner(
             "session_key": session_key or "",
             "text": text,
             "source": src_dict,
-            "reason": reason or self._status_action_label(),
+            "reason": reason or (EDITED if getattr(pending_event, "_queue_saved", None) else self._status_action_label()),
             # Masked by the call that writes it: a cancel between the two would lose the follow-up.
             "event": lambda text: inbound_record.spooled(self, fields, src, text),
             # Adapter-granted admission (is_bot / role_authorized /
@@ -7553,7 +7553,7 @@ class GatewayRunner(
                 restored_admission,
                 restored_transport_profile,
             )
-            from gateway.drain_notice import load_kept, mark_loaded
+            from gateway.drain_notice import load_kept, mark_loaded, restore_held
             from gateway.session_identity import restore_identity
 
             records, stale = await load_kept(self, called_off=called_off)
@@ -7590,15 +7590,7 @@ class GatewayRunner(
                 # message as "absent" and re-inject it (one /queue became two, 2026-10-20 23:57).
                 # Noted only once the gateway really holds it (held store / startup queue): a record
                 # that fails to load stays recoverable by backfill in this process.
-                if record.get("reason") == "queue_held":
-                    # A /queue item held by /stop before the restart: back into the held store,
-                    # never replayed as a turn (spec 2026-10-12 D22/I13).
-                    from gateway.fork_ext.restart_followups import acknowledge_followup
-                    self._session_state(record["session_key"]).conversation.held_queue.append(event)
-                    from gateway import queue_mgmt
-                    queue_mgmt.log_items(self, "restart_restore", record["session_key"], [event], with_preview=False)
-                    self._note_held_platform_message(source, source._restart_followup_message_id)
-                    await asyncio.to_thread(acknowledge_followup, record["_spool_path"])
+                if await restore_held(self, record, event):
                     held_restored += 1
                     continue
                 self._queue_startup_restore_event(event)

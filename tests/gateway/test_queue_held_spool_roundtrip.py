@@ -11,10 +11,13 @@ from types import SimpleNamespace
 
 import pytest
 
+from gateway import drain_notice, queue_mgmt
 from gateway.config import Platform, PlatformConfig
 from gateway.fork_ext import restart_followups as rf
 from gateway.platforms.base import BasePlatformAdapter, MessageEvent, MessageType, SendResult
 from gateway.session import SessionSource
+from tests.gateway.test_queue_verbs_durable import chat, decisions  # noqa: F401
+from tests.waiting import async_wait_until
 
 KEY = "agent:main:telegram:dm:99"
 
@@ -77,8 +80,7 @@ async def test_held_queue_spool_roundtrip(tmp_path, monkeypatch):
     await after._load_restart_followups()
     assert [e.text for e in after._session_state(KEY).conversation.held_queue] == ["a", "b"]
     assert [e.text for e in after._restore_queue] == ["active-1"]                # replays as a turn
-    assert len(sorted(rf.spool_dir().glob("*.json"))) == 1                       # held acked; active
-                                                                                 # acked on replay
+    assert len(sorted(rf.spool_dir().glob("*.json"))) == 3, "a hard kill from here on loses nothing either"
 
 
 @pytest.mark.asyncio
@@ -122,3 +124,90 @@ async def test_held_items_spool_before_drain_survive_forced_exit(tmp_path, monke
     assert [e.text for e in after._session_state(KEY).conversation.held_queue] == ["voice", "link"]
     assert after._restore_queue == []                                             # never a turn
     assert await before._spool_held_queues_for_restart() == 0                     # late sweep no-op
+
+
+async def _next_process():
+    """What a start after a hard kill makes of the spool: ``(runner, held texts, texts that run)``."""
+    runner, _ = _runner()
+    runner.session_store = SimpleNamespace(lookup_by_session_key=lambda key: None)  # no transcript row of it
+    await runner._load_restart_followups()
+    [key] = {k for k, held in runner._held_queues.items() if held} or {None}
+    held = [e.text for e in runner._held_queues[key]] if key else []
+    return runner, held, [e.text for e in runner._restore_queue]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("busy", [True, False])
+async def test_an_edit_and_a_stop_are_on_disk_when_they_are_acknowledged(monkeypatch, busy):
+    """A hard kill right after the reply (t_dc907dc1): the next start ran the prompt as first typed, also one /stop
+    had held. Real runner, real Discord adapter; the next process reads what the reply left on disk."""
+    async with chat(monkeypatch, True) as (runner, adapter, _authority, _owner, key, send):
+        for text in ("one", "two"):
+            await send(f"/queue {text}")
+        assert "two again" in str(await send("/queue edit 2 two again"))
+        after, held, runs = await _next_process()
+        assert (held, runs) == ([], ["two again"]), "the edited text runs; the other is not stored: it is as typed"
+        assert after._held_platform_message_ids == {Platform.DISCORD: {"/queue two"}}, "no sweep gives it as first typed"
+
+        if not busy:
+            runner._session_state(key).turn.agent = None
+        await send("/stop")
+        assert (await _next_process())[1:] == (["one", "two again"], [])
+        await send("/queue edit 1 one again")
+        assert (await _next_process())[1:] == (["one again", "two again"], []), "an edit keeps its place"
+        assert (await _next_process())[1:] == (["one again", "two again"], []), "nor does a second kill release them"
+
+        await send("/queue move 2 1")
+        assert (await _next_process())[1:] == (["two again", "one again"], [])
+        await send("/queue rm 2")
+        assert (await _next_process())[1:] == (["two again"], [])
+        await send("/queue rm all")
+        assert list(rf.spool_dir().glob("*.json")) == []
+
+
+@pytest.mark.asyncio
+async def test_a_released_prompt_runs_after_a_kill_until_it_is_answered(tmp_path, monkeypatch):
+    """/queue run took it out of the held store: a kill while it waits behind another turn has the next start run
+    it, and its file goes with its answer."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    before, adapter = _runner()
+    answered = []
+    monkeypatch.setattr(drain_notice, "SETTLE_POLL_S", 0.01)
+    monkeypatch.setattr(drain_notice, "_model_got", lambda _runner, _path, work: work.event.text in answered)
+    before._is_session_running = lambda key: not answered
+    before._holds_unreleased_turn_lease = lambda key: False
+    before._adapter_for_source = lambda source: adapter
+    before._session_key_for_source = lambda source: KEY
+    before._mute_drops = lambda event: False
+    adapter._pending_messages[KEY] = _ev("held")
+    queue_mgmt.hold_user_items(before, KEY, adapter)
+    await queue_mgmt.save_queue(before, KEY, adapter)
+    assert (await _next_process())[1:] == (["held"], [])
+
+    assert queue_mgmt.restage_held(before, KEY, adapter) == 1
+    await async_wait_until(lambda: list(rf.spool_dir().glob("*.work-*.json")), what="marked as in work")
+    assert (await _next_process())[1:] == ([], ["held"])
+
+    adapter._pending_messages.clear()
+    answered.append("held")
+    await async_wait_until(lambda: not list(rf.spool_dir().glob("*.json")), what="deleted once answered")
+
+
+@pytest.mark.asyncio
+async def test_prompts_released_as_one_turn_are_one_file(tmp_path, monkeypatch):
+    """``display.queue_release_mode: merged``: with a file each, a kill during their turn ran the later ones twice,
+    once in that turn and once alone."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    before, adapter = _runner()
+    before._queue_release_mode = "merged"
+    before._session_key_for_source = lambda source: KEY
+    before._is_session_running = lambda key: True
+    adapter._pending_messages[KEY] = _ev("one")
+    before._enqueue_fifo(KEY, _ev("two"), adapter)
+    queue_mgmt.hold_user_items(before, KEY, adapter)
+    await queue_mgmt.save_queue(before, KEY, adapter)
+    assert len(list(rf.spool_dir().glob("*.json"))) == 2
+
+    assert queue_mgmt.restage_held(before, KEY, adapter) == 2
+    await async_wait_until(lambda: list(rf.spool_dir().glob("*.work-*.json")), what="stored as one")
+    assert (await _next_process())[1:] == ([], ["one\n\ntwo"])

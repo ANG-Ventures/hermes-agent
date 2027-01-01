@@ -1144,6 +1144,40 @@ async def test_messages_joined_in_a_stored_turn_are_not_run_beside_it(home):
 
 
 @pytest.mark.asyncio
+async def test_a_message_joined_in_a_turn_of_the_durable_queue_is_not_run_beside_it(home):
+    """``gateway.chat_queue_in_process: false``: the two messages of a burst are one row of the durable queue, under
+    the first one's id. That row runs after the restart; once it is gone without a transcript row, the message does."""
+    from gateway import inbound_record
+    from gateway.platforms.event import MessageEvent
+    from tests.fixtures.storage_seed import seed_session
+
+    adapter, _store, db = _build_adapter_with_store(home)
+    chat = _Chat(987173)
+    _admits(adapter)
+    first, second = chat.say(_id(30), "one line"), chat.say(_id(29), "and the next")
+    turn, joined = (MessageEvent(text=m.content, message_id=str(m.id), raw_message=m) for m in (first, second))
+    for message in (first, second):
+        await adapter._heard_message(message)
+    inbound_record.mark_merged(turn, joined)
+    await adapter.note_joined(turn)
+    seed_session(db, "s", "discord")
+    epoch = db.runtime.begin_epoch(instance_id="a")
+    row, _new = db.admissions.admit(epoch=epoch, principal_id="p", session_id="s", request_id=str(first.id),
+                                    payload={"text": "one line\nand the next"})
+    adapter.gateway_runner = SimpleNamespace(session_authority=SimpleNamespace(persistence=db))
+    _restarted(adapter).settled([first.id])
+    _client(adapter, [chat])
+
+    await adapter._backfill_missed_messages()
+    assert _texts(adapter)[2:] == []
+
+    db.admissions.cancel(epoch=epoch, admission_id=row.admission_id)
+    _restarted(adapter)
+    await adapter._backfill_missed_messages()
+    assert _texts(adapter)[2:] == ["and the next"]
+
+
+@pytest.mark.asyncio
 async def test_a_chat_first_heard_live_after_the_restart_still_has_its_earlier_messages_read(home):
     adapter, _store, _db = _build_adapter_with_store(home)
     known, early, during = _Chat(987124), _Chat(987125, name="early"), _Chat(987126, name="during")

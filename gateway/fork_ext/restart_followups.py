@@ -13,7 +13,9 @@ silent until he re-sent by hand.
 This module is the durable carrier: one JSON file per follow-up under
 ``<home>/gateway/restart_followups/``, written by the draining process, loaded
 by the next boot into the existing startup-restore inbound queue and deleted
-only when the follow-up is answered (``gateway.drain_notice``). While a process
+only when the follow-up is answered (``gateway.drain_notice``). A prompt that
+/stop holds or /queue edit changed is here as well, from then on
+(``gateway.queue_mgmt.save_queue``): a hard kill would lose both. While a process
 works on one, its name says so (``mark_in_work``): a process that dies leaves it
 to the next one, which offers it again. Best-effort: a spool failure is logged
 LOUDLY by the caller, never raised into the turn.

@@ -896,7 +896,7 @@ class GatewaySlashCommandsMixin(
         )
         _persistent.run_generation += 1
         self._session_state(session_key).conversation.automatic_turns_paused = True
-        queue_mgmt.hold_idle_stop(self, session_key, self._delivery_adapter_for(source), reply_stopped=reply_stopped)
+        await queue_mgmt.hold_and_save(self, session_key, self._delivery_adapter_for(source), reply_stopped=reply_stopped)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
         # Same contract as the busy path (run_agent_cache): a marker write failure must not abort
         # /stop before detached delegations are cancelled and the typing status is cleared.
         try:
