@@ -62,9 +62,7 @@ from datetime import datetime, timezone
 from functools import lru_cache
 import os
 import shlex
-import shutil
 import sqlite3
-import tempfile
 import threading
 import time
 from pathlib import Path
@@ -596,77 +594,19 @@ def _schema_is_current(conn: sqlite3.Connection) -> bool:
     return wanted <= tables and {col for col, _ in _LATER_PENDING_COLUMNS} <= cols
 
 
-def _open_uri(path: Path, query: str) -> sqlite3.Connection:
-    """A connection that has read once: SQLite opens the file, its journal and its shared memory only then."""
-    conn = sqlite3.connect(f"{path.resolve().as_uri()}?{query}", uri=True, timeout=30.0, isolation_level=None)
-    try:
-        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
-    except BaseException:
-        conn.close()
-        raise
-    return conn
-
-
-def _in_memory(source: sqlite3.Connection) -> sqlite3.Connection:
-    """*source* (closed here) as a private copy."""
-    copied = sqlite3.connect(":memory:", isolation_level=None)
-    try:
-        with contextlib.closing(source):
-            source.backup(copied)
-    except BaseException:
-        copied.close()
-        raise
-    return copied
-
-
-def _open_copy(path: Path) -> Optional[sqlite3.Connection]:
-    """The database at *path* from a copy of its files: SQLite recovers those instead.
-    None when somebody opened or changed it meanwhile."""
-    files = [path, *(Path(f"{path}{end}") for end in ("-wal", "-journal"))]
-
-    def seen() -> list:
-        stats = [f.stat() if f.exists() else None for f in files]
-        return [Path(f"{path}-shm").exists(), *(st and (st.st_ino, st.st_size, st.st_mtime_ns) for st in stats)]
-
-    before = seen()
-    with tempfile.TemporaryDirectory(prefix="cron-read-") as tmp:
-        for f in files:
-            if f.exists():
-                shutil.copyfile(f, Path(tmp) / f.name)
-        if seen() != before:
-            return None
-        return _in_memory(_open_uri(Path(tmp) / path.name, "mode=rw"))
-
-
-def _open_traceless(path: Path) -> Optional[sqlite3.Connection]:
-    """``_open_unchanged`` without a trace, or None when the files changed under it."""
-    wal, shm = Path(f"{path}-wal"), Path(f"{path}-shm")
-    if wal.exists() and shm.exists():  # open in another process, or left by a killed one
-        try:
-            return _in_memory(_open_uri(path, "mode=ro&readonly_shm=1"))
-        except sqlite3.OperationalError as exc:
-            if getattr(exc, "sqlite_errorcode", 0) & 0xFF != sqlite3.SQLITE_PROTOCOL:
-                raise  # a copy could open without the rows this error is about: a log cut short under its writer
-            return _open_copy(path)  # a damaged header in a log nobody has open: empty to any reader
-    try:  # fails before it creates anything: a WAL database cannot be read without locks, nor one to recover
-        _open_uri(path, "mode=ro&nolock=1").close()
-    except sqlite3.OperationalError:
-        return _open_copy(path)
-    return _open_uri(path, "mode=ro")
-
-
 def _open_unchanged(path: Path) -> sqlite3.Connection:
     """Read-only, and no file beside *path* appears or changes: a plain read-only connection to a WAL database nobody
     has open creates its -wal and -shm, and rebuilds the -shm a killed process left. Once this process has the
     database open (``_anchors``), its shared memory is in use anyway and a plain connection is the cheap one.
     ``_opening``: a writer that opens the file while this process has the shared memory read-only could not write."""
+    from cron import traceless_db  # late: readers load this file by path
     with _opening.setdefault(str(path), threading.Lock()):
         with _anchors_lock:
             entry = _anchors.get(str(path))
         if entry is None or entry[1:] != (os.getpid(), _file_identity(path)):
             for _ in range(3):
                 try:
-                    if (conn := _open_traceless(path)) is not None:
+                    if (conn := traceless_db.open_traceless(path)) is not None:
                         return conn
                 except (OSError, sqlite3.OperationalError) as exc:
                     if getattr(exc, "sqlite_errorcode", 0) & 0xFF == sqlite3.SQLITE_BUSY:
@@ -674,7 +614,7 @@ def _open_unchanged(path: Path) -> sqlite3.Connection:
     # ``rw`` only when SQLite must first recover the file (a hot journal), which ``ro`` cannot.
     for mode in ("ro", "rw"):
         try:
-            return _open_uri(path, f"mode={mode}")
+            return traceless_db.open_uri(path, f"mode={mode}")
         except sqlite3.Error as exc:
             if mode == "rw" or not isinstance(exc, sqlite3.OperationalError):
                 raise
