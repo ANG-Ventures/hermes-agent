@@ -401,3 +401,36 @@ def test_a_stale_file_does_not_replace_the_owner_checkpoint(request, monkeypatch
     state = owner.runner_state(board.runner())
     state.prepare_checkpoint("default")
     assert state.cursors == {"default": 45} and not state.pending
+
+
+def test_reimport_does_not_revive_a_retired_report(request):
+    from tests.hermes_cli.kanban_records_board import switch
+
+    board = request.getfixturevalue("rig")
+    _retire_report(board, "ops", _named_board("ops"))   # the file still has it as a handback to send
+    switch(board.home, owed_wakes="off")
+    here = entry(board)
+    assert bw.BoomerangWakeState().claim(here["key"], here)
+    switch(board.home, owed_wakes="on")
+    for _ in range(2):
+        state = bw.BoomerangWakeState()
+        assert not state.handbacks()
+        assert set(state.claims()) == {here["key"]} and set(state.dead_letters()) == {"kept"}
+
+
+def test_control_goes_by_the_mode_of_the_boards_home(request, monkeypatch):
+    import asyncio
+    from gateway.kanban_home_link import home_link
+    from tests.hermes_cli.kanban_records_board import switch
+    from hermes_cli import kanban_coordinator
+
+    board = request.getfixturevalue("rig")
+    switch(board.home, owed_wakes="off")
+    runner = board.runner()
+    pointer = kanban_coordinator.Pointer("away", home="the-home")
+    monkeypatch.setattr(kanban_coordinator, "away", lambda: pointer)
+    home_link(runner).said_mode(pointer, "on")
+    params = dict(platform="telegram", chat_id="missing", chat_type="group", text="hello", user_id="member")
+    answer = asyncio.run(runner._deliver_control_wake(params))
+    assert not answer["delivered"] and "no live conversation" in answer["error"], answer
+    assert not board.adapter.handled

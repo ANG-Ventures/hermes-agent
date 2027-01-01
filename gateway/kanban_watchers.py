@@ -1922,9 +1922,10 @@ class GatewayKanbanWatchersMixin:
     def _control_source(self, plat, adapter, sub, profile):
         from gateway.routing_identity import StoredRouteGone
         from gateway.session import SessionSource
-        from hermes_cli import conversations, record_switch
+        from gateway.kanban_home_link import wake_mode
+        from hermes_cli import conversations
 
-        if record_switch.mode("owed_wakes") != "on":
+        if wake_mode(self)[0] != "on":
             return self._build_wake_source(plat, adapter, sub, profile=profile)
         profile = profile or self._wake_route_profile(plat, sub)
         owner = profile or self._active_profile_name() or "default"

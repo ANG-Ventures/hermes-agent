@@ -432,11 +432,16 @@ def _boom_read(conn, *, profile, closed=None, events=None):
         # A closed claim can be recorded beside a delivery that somebody else settled: the holder is not asked.
         return [rows("json_extract(detail,'$.handbacks') IS NOT NULL AND task_id=? AND cause_event_id=?", *key)
                 for key in closed]
-    retired = []
-    if conn.execute("SELECT 1 FROM sqlite_master WHERE name='retired_reports'").fetchone():
-        retired = [json.loads(r[0]) for r in conn.execute(
-            "SELECT detail FROM retired_reports WHERE json_extract(detail,'$.gateway_profile')=?", (profile,))]
-    return [json.loads(marker[0] or '[]'), rows(_BOOM_HOT), _checkpoint(conn, profile, "budgets"), retired]
+    return [json.loads(marker[0] or '[]'), rows(_BOOM_HOT), _checkpoint(conn, profile, "budgets"),
+            _retired(conn, profile)]
+
+
+def _retired(conn, profile):
+    """The undelivered reports of deleted cards."""
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='retired_reports'").fetchone():
+        return []
+    return [json.loads(row[0]) for row in conn.execute(
+        "SELECT detail FROM retired_reports WHERE json_extract(detail,'$.gateway_profile')=?", (profile,))]
 
 
 def _boom_hot(conn, profile):
@@ -474,7 +479,12 @@ def _boom_write(conn, *, profile, boot, changes, importing=False, again=False, b
         _checkpoint(conn, profile, "budgets", budgets)
     counts = dict(open=0, handbacks=0, dead_letters=0)
     left = _boom_hot(conn, profile) if again else {}
+    # The files may still have the report of a deleted card as one to send: it stays retired.
+    retired = {tuple(report["claim_key"].split("|")[1:]) for item in _retired(conn, profile)
+               for part in ("handbacks", "dead_letters") for report in item[part].values()} if importing else ()
     for task, event, ref, detail in changes:
+        if (task, str(event)) in retired:
+            continue
         ref = ref or left.pop((task, event), None)
         claim_data = detail.get('claim') or {}
         pending, dead = detail['handbacks'], detail['dead_letters']
