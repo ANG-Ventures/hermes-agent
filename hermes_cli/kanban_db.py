@@ -17288,8 +17288,13 @@ def request_changes(
                 _krc.commented(conn, task_id, gate, comment_cur.lastrowid, now)
             _krstate.record_comment(conn, task_id, comment_author, coverage_body, run_id=int(current_run_id))
             _krp.record_comment(conn, task_id, coverage_body, run_id=int(current_run_id))
-            _krd.record_comment(conn, task_id, _krd.read_comment(comment_author, coverage_body, run_id=int(current_run_id),
-                                                                 grant_id=None), comment_cur.lastrowid, now)
+            rulings = _krd.read_comment(comment_author, coverage_body, run_id=int(current_run_id), grant_id=None)
+            if rulings is not None and rulings.proof == "operator" and conn.execute(
+                    "SELECT actor_proof FROM task_comments WHERE id = ?", (comment_cur.lastrowid,)).fetchone()[0] == "none":
+                # The dashboard's process holds the proof, not the name it passes on: as the comment's stamp has it.
+                from dataclasses import replace
+                rulings = replace(rulings, proof="unverified")
+            _krd.record_comment(conn, task_id, rulings, comment_cur.lastrowid, now)
             _append_event(
                 conn, task_id, "commented",
                 {"author": comment_author, "len": len(coverage_body)},

@@ -9,6 +9,7 @@ import pytest
 
 from tests.hermes_cli import kanban_records_board as rec
 from tests.hermes_cli.test_kanban_records_prs import _cli
+from tests.hermes_cli.test_kanban_records_reviews import LENSES
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as dbc
 from hermes_cli import kanban_identity as ident
@@ -344,3 +345,23 @@ def test_a_denied_commit_leaves_no_line_in_the_journal(home, conn):
     assert len(list(journal.read_entries(None))) == lines
     kb.add_comment(conn, tid, "worker", APPROVE)
     assert len(list(journal.read_entries(None))) > lines
+
+
+def test_a_board_is_complete_after_a_send_back_with_its_own_coverage(home, conn):
+    """The check must find what the break-glass left out, not what every send-back leaves."""
+    ok, why = kb.request_changes(conn, _card(conn), reason="fix", claimer="reviewer", coverage=json.dumps(LENSES))
+    assert ok, why
+    assert _counts(conn)["pr_verdicts"] == 1
+    assert _cli("--board", "default", "records", "rebuild", "--check") == 0
+
+
+def test_a_ruling_in_a_send_back_has_the_proof_of_its_comment(home, conn, monkeypatch):
+    """The dashboard's route: a display name inside a process that holds every operator proof."""
+    monkeypatch.setattr(ident, "operator_label_proven", lambda name: True)
+    monkeypatch.setattr(ident, "_runs_under_operator_gateway", lambda name: True)
+    monkeypatch.setattr(kb, "_operator_token_state", lambda: "ok")
+    said = {**LENSES, "items": ["APOLLO quotes ACE msg 1585592084897988680"]}
+    ok, why = kb.request_changes(conn, _card(conn), reason="fix", claimer="default", coverage=json.dumps(said))
+    assert ok, why
+    assert [tuple(r) for r in conn.execute("SELECT c.actor_proof, d.proof FROM decisions d JOIN task_comments c "
+                                           "ON c.id = d.comment_id")] == [("none", "unverified")]
