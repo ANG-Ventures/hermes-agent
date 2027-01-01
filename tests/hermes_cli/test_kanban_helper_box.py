@@ -2,6 +2,7 @@
 bwrap, with a shell that looks for a way out."""
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import json
 import os
@@ -81,7 +82,7 @@ def opens(family):
     return False
 def moves(path):
     try:
-        path.rename(path.with_name("moved"))
+        path.rename(path.with_name("moved")).rename(path)
         return True
     except OSError:
         return False
@@ -180,9 +181,10 @@ def test_a_helpers_shell_finds_no_login_and_still_answers(req, tmp_path):  # hea
 
     def asked():
         held.append(_free(gate))
-        for pid in set().union(*attach.carried().values()):
-            own = Path("/sys/fs/cgroup" + Path(f"/proc/{pid}/cgroup").read_text().strip().removeprefix("0::"))
-            limits.add(tuple((own / name).read_text().strip() for name in ("memory.max", "memory.swap.max", "pids.max")))
+        for pid in set() if limits else attach.carried()[str(host / ".hermes-worker" / "loops" / stub.fence)]:
+            with contextlib.suppress(OSError):      # one of its short-lived processes, gone since
+                own = Path("/sys/fs/cgroup" + Path(f"/proc/{pid}/cgroup").read_text(encoding="ascii").strip().removeprefix("0::"))
+                limits.add(tuple((own / name).read_text(encoding="ascii").strip() for name in ("memory.max", "memory.swap.max", "pids.max")))
     lane, other = _door(asked), _door(lambda: held.append("another door was asked"))
     env = {k: v for k, v in os.environ.items() if not k.startswith(("HERMES_KANBAN_", "KANBAN_"))}
     env |= {"SSH_AUTH_SOCK": "/s", "XDG_RUNTIME_DIR": "/run/user/1", "DBUS_SESSION_BUS_ADDRESS": "unix:path=/b",
