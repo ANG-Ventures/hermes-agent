@@ -256,11 +256,12 @@ def _plan_close(kb: Any, conn: Any, entry: dict, verdict: dict, task: Any) -> Pl
     from gateway.kanban_wake_queue import merge_hold
     from hermes_cli import kanban_work_obligations as obligations
     from hermes_cli.kanban_operator_read import REQUIRED_RE
+    from hermes_cli.kanban_records_pr_state import card_held
 
     tid = task.id
     if task.status != "review":
         raise Refused(f"the card closer closes cards in review; this one is {task.status}")
-    if merge_hold(tid, lambda: kb.list_comments(conn, tid)):
+    if merge_hold(tid, lambda: kb.list_comments(conn, tid), lambda: card_held(conn, tid)):
         raise Refused(_yes.MERGE_HOLD_REFUSAL)
     if REQUIRED_RE.search(task.body or ""):
         raise Refused("the card says operator-read: required")

@@ -256,6 +256,13 @@ def test_close_refuses_an_operators_marks(rig):
     assert _status(tid) == "review" and not rig.calls(CLOSER)
 
 
+def test_close_refuses_a_card_whose_hold_row_is_open(rig):
+    tid, entry = rig.mechanical()
+    rig.mp.setattr("hermes_cli.kanban_records_pr_state.card_held", lambda _conn, card: card == tid)
+    _passed_on(_do(entry, "close"), tid, "merge-hold")
+    assert not rig.calls(CLOSER)
+
+
 def test_close_takes_only_a_card_in_review(rig):
     tid, entry = rig.mechanical(status="blocked")
     _passed_on(_do(entry, "close"), tid, "this one is blocked", status="blocked")
