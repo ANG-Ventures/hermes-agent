@@ -60,6 +60,9 @@ _DEFAULTS = {
     # outbound request and post to #logs once per session when already-sent
     # history / system prompt / tools change between consecutive requests.
     "prefix_guard": True,
+    # Loopback URLs (…/v1) of the other relay hosts' Duet shims, asked for late amounts beside the one the door picks
+    # (duet_late.py, t_a2386618).
+    "duet_late_urls": [],
 }
 
 _lock = Lock()
