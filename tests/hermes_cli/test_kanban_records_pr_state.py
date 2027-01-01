@@ -898,6 +898,70 @@ def test_a_release_under_the_operators_other_name_survives_a_restore(home, tmp_p
         assert restored.execute(stands).fetchall() == live
 
 
+@pytest.fixture
+def journaled(home, tmp_path, monkeypatch):
+    """Operators under both names, and a journal. Gives (take the snapshot, restore onto it and read one query)."""
+    monkeypatch.setenv('HERMES_KANBAN_JOURNAL_DIR', str(tmp_path / 'journal'))
+    monkeypatch.setenv('HERMES_KANBAN_JOURNAL', '1')
+    monkeypatch.setattr(ident, '_runs_under_operator_gateway', lambda name: True)
+    monkeypatch.setattr(kb, '_operator_token_state', lambda *a, **k: 'ok')
+    boards.switch(home, holds='on', changes='on', links='on', prs='on', close='on', reviews='on')
+    snapshot, target = tmp_path / 'before', tmp_path / 'after'
+
+    def take(c):
+        with closing(sqlite3.connect(snapshot)) as before:
+            c.backup(before)
+
+    def restore(query):
+        result = kanban_journal_replay.replay_into(None, snapshot, target, since=0)
+        assert (result.comments_restored, result.comment_record_failures) == (1, 0)
+        with closing(sqlite3.connect(target)) as c:
+            return c.execute(query).fetchall()
+    return take, restore
+
+
+@pytest.mark.parametrize('body, stands', [('    merge-hold: release', True), ('\n\tmerge-hold: release', True),
+                                          ('\n\nmerge-hold: release', False)])
+def test_an_indented_release_reads_the_same_after_a_restore(journaled, body, stands):
+    """0bf6d8a0726c: the line is an example, not a release. The journal had it without its indent."""
+    take, restore = journaled
+    query = 'SELECT reason, lifted_at IS NULL FROM pr_holds'
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='held')
+        kb.add_comment(c, tid, 'apollo', 'merge-hold: read first')
+        take(c)
+        kb.add_comment(c, tid, 'apollo/operator', body)
+        live = [tuple(r) for r in c.execute(query)]
+        stored = [tuple(r) for r in c.execute('SELECT body FROM task_comments')]
+    assert live == [('read first', stands)]
+    assert restore(query) == live
+    assert restore('SELECT body FROM task_comments') == stored
+
+
+@pytest.mark.parametrize('kind', ['machine', 'human'])
+@pytest.mark.parametrize('close_when', ['manual', None])   # cfe93a6df617, 9c900c092ae0
+def test_a_send_back_leaves_the_same_close_condition_after_a_restore(journaled, monkeypatch, close_when, kind):
+    from tests.hermes_cli.test_kanban_request_changes_coverage_journal import _coverage
+    take, restore = journaled
+    monkeypatch.setattr(kb, '_operator_caller_profiles', lambda: {'apollo'})
+    closes = 'SELECT kind, detail, state, set_by FROM close_conditions'
+    verdicts = 'SELECT kind, verdict, by_actor FROM pr_verdicts WHERE event_id IS NULL ORDER BY id'
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='review', assignee='builder', close_when=close_when)
+        run = kb.claim_task(c, tid).current_run_id
+        assert kb.request_review(c, tid, summary='ready', reviewer='human', expected_run_id=run)
+        take(c)
+        before = [tuple(r) for r in c.execute(closes)]
+        ok, why = kb.request_changes(c, tid, reason='CI red', claimer='apollo/operator', operator='Apollo: CI red',
+                                     operator_kind=kind, session_ref='0123456789ab', coverage=_coverage(close_on='merged'))
+        assert ok, why
+        live = [tuple(r) for r in c.execute(closes)]
+        said = [tuple(r) for r in c.execute(verdicts)]
+    assert live == (before if kind == 'machine' else [('merge', None, 'open', 'apollo/operator')])
+    assert restore(closes) == live
+    assert said and restore(verdicts) == said
+
+
 @pytest.mark.parametrize('author', ['apollo', 'default', 'apollo/operator'])
 @pytest.mark.parametrize('line', [
     'merge-hold: release -- read by the operator at c69e5cdc',
