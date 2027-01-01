@@ -38,7 +38,7 @@ from gateway.relay.egress import (
     is_egress_decline,
     log_decline,
 )
-from gateway.relay.holder_link import SendOnce, answer_missing, framed, part_posted
+from gateway.relay.holder_link import SendOnce, framed, may_ask_again, part_posted
 from gateway.relay.holder_switch import discord_holder
 from gateway.relay.inbound_admission import AdmissionLanes, admit_relay_delivery, on_inbound
 from gateway.relay.media import RelayMediaClient, document_name
@@ -456,7 +456,7 @@ class RelayAdapter(SendOnce, RelayAuthLifecycleMixin, RelayDiscordInteractionMix
             return None
         if not result.get("success"):
             # Frame sent, outcome unknown. A card's lost link carries no flag (only a holder's host asks).
-            if surface_ambiguous and (result.get("ambiguous") or (op == "prompt" and answer_missing(result))):
+            if surface_ambiguous and (result.get("ambiguous") or may_ask_again(action, result)):
                 return result
             # P5(b): an AUTHORIZATION decline is not lane unavailability. This
             # helper's `None` means "lane absent — do your fallback", and the
@@ -1678,14 +1678,14 @@ class RelayAdapter(SendOnce, RelayAuthLifecycleMixin, RelayDiscordInteractionMix
         }
         if shown_name := filename or (document_name(source) if media_kind == "document" else ""):
             action["filename"] = shown_name
-        result = await self._gated_op(
-            chat_id, action, platform=platform, surface_declines=True, surface_ambiguous=True,
-        )
+        behind_holder = discord_holder() is not None
+        send = partial(self._gated_op, chat_id, action, platform=platform, surface_declines=True, surface_ambiguous=True)
+        result = await (self._file_posted_once(action, send) if behind_holder and source_is_path else send())
         if result is None:
             return _MediaNotDelivered("connector did not deliver the attachment") if source_is_path else None
         if result.get("ambiguous"):  # ack lost: possibly delivered (as cron's live-send timeout); no notice/re-send
             logger.warning("relay send_media to %s unconfirmed (ack lost): %s", chat_id, result.get("error"))
-            if discord_holder() is not None:
+            if behind_holder:
                 return await self._attachment_unconfirmed(chat_id, action, result, caption, reply_to, metadata)
             return SendResult(success=True, raw_response={"ambiguous": True, "error": result.get("error")})
         if not result.get("success"):

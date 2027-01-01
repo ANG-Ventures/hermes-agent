@@ -30,6 +30,7 @@ from fabric.connector.core.auth import LinkRefused
 from fabric.connector.core.server import ConnectorServer, Frame, Link
 from fabric.connector.discord.inbound import InboundEvent, Sink
 from gateway.config import Platform
+from gateway.platforms._shared import request_never_left
 from gateway.platforms.base import SendResult, _prefix_within_utf16_limit, unauthorized_action_notice
 from gateway.platforms.event import MessageType
 from gateway.relay.adapter_discord_interaction import RelayDiscordInteractionMixin
@@ -104,12 +105,22 @@ _SENT_KEPT = 512
 def _answer(result: SendResult) -> dict[str, Any]:
     error = _DISCORD_DOWN if result.error == "send_path_degraded" else result.error
     answer = {"success": result.success, "message_id": result.message_id, "error": error}
-    if not result.success and isinstance(result.raw_response, dict) and result.raw_response.get("undelivered_chunks"):
+    raw = result.raw_response if isinstance(result.raw_response, dict) else {}
+    if not result.success and (raw.get("undelivered_chunks") or raw.get("post_unconfirmed")):
         # Some parts of the reply are posted and the rest certainly is not: the host must not count it
         # delivered, and must not send it again as one cut plain-text message under the same key. (After a
         # timeout nothing is known: the host sends the reply again under its key, and the nonces sort it out.)
         answer["partial_overflow"] = True
+    if _uncertain(result):
+        # Discord never answered for a file: it may be in the chat. The host must not send it again, nor say that
+        # it was not delivered. (A reply's text it does send again: the nonces sort that out, and a file has none.)
+        answer.update(ambiguous=True, delivery_uncertain=True)
     return answer
+
+
+def _uncertain(result: SendResult) -> bool:
+    raw = result.raw_response
+    return not result.success and isinstance(raw, dict) and bool(raw.get("delivery_uncertain"))
 
 
 @dataclass
@@ -142,7 +153,12 @@ class DiscordOutbound:
         self._sent: OrderedDict[str, asyncio.Future[SendResult]] = OrderedDict()  # by send_key
         self._typing_at: dict[str, float] = {}
         self._heard: Any = None
-        self._uploads = Path(tempfile.mkdtemp(prefix="connector-uploads-"))
+        #: Files waiting to be sent, beside the holder's own file, which names them (``KeptShelf``): the next holder
+        #: sends one its gateway had uploaded, and clears what is past its time. In the temp directory each killed
+        #: holder left a folder no later one knew.
+        kept_in = self._chats.path
+        self._uploads = (kept_in.with_name(f"{kept_in.name}.uploads") if kept_in is not None
+                         else Path(tempfile.gettempdir()) / f"connector-uploads-{secrets.token_hex(8)}")
         receipt = adapter._archived_thread_receipt
 
         async def receipt_in_our_chat(channel: Any, target: str, content: str, reply_to: Optional[str],
@@ -246,7 +262,8 @@ class DiscordOutbound:
         if not result.success and raw.get("undelivered_chunks"):
             logger.error("connector: %d of %d parts of a reply to chat %s were not posted: %s",
                          len(raw["undelivered_chunks"]), raw.get("total_chunks"), _target(action), result.error)
-            thread = {"thread_id": metadata["thread_id"]} if metadata.get("thread_id") else None
+            where = raw.get("thread_id") or metadata.get("thread_id")  # a forum reply is in the thread it opened
+            thread = {"thread_id": where} if where else None
             told = await adapter.send(chat_id, INCOMPLETE_LINE, metadata=thread)
             if not told.success:
                 logger.error("connector: not said in chat %s that the reply is incomplete: %s", _target(action),
@@ -264,7 +281,8 @@ class DiscordOutbound:
             result = await asyncio.shield(posting)
         finally:
             done = posting.done() and not posting.cancelled() and posting.exception() is None
-            if not (done and posting.result().success) and posting.done() and self._sent.get(key) is posting:
+            settled = done and (posting.result().success or _uncertain(posting.result()))
+            if not settled and posting.done() and self._sent.get(key) is posting:
                 del self._sent[key]  # not posted: the next try posts
         return _answer(result)
 
@@ -419,6 +437,7 @@ class DiscordOutbound:
         return web.json_response({"id": self._server.media.put(path), "size": len(data)})
 
     def _store(self, name: str, data: bytes) -> Path:
+        self._uploads.mkdir(mode=0o700, exist_ok=True)
         for old in self._uploads.iterdir():  # uploads that were never sent
             with contextlib.suppress(FileNotFoundError):  # sent, and removed, since it was listed
                 if old.stat().st_mtime < time.time() - _UPLOAD_KEEP_S:
@@ -429,6 +448,19 @@ class DiscordOutbound:
         return folder / name
 
     async def _send_media(self, action: Frame) -> dict[str, Any]:
+        """A file the host names with a key is posted once, whatever try of it this is: the host asks again when it
+        never heard the answer."""
+        key = str(action.get("send_key") or "")
+        if not key:
+            return await self._post_media(action)
+
+        async def post() -> SendResult:
+            answer = await self._post_media(action)
+            return SendResult(success=answer["success"], message_id=answer.get("message_id"), error=answer.get("error"),
+                              raw_response=answer)
+        return await self._once(f"media:{key}", post)
+
+    async def _post_media(self, action: Frame) -> dict[str, Any]:
         source, kind = action["source_url"], action["media_kind"]
         _, uploaded, media_id = urlsplit(source).path.rpartition(_MEDIA_PATH)
         if not uploaded:
@@ -449,9 +481,13 @@ class DiscordOutbound:
     async def _send_file(self, action: Frame, kind: str, path: Path) -> dict[str, Any]:
         adapter, target, caption = self._adapter, _target(action), action.get("content") or None
         album = self._albums.pop(target, None)
-        if kind == "image" and album is not None and not caption and await self._add_to(album, target, path):
-            self._albums[target] = _Album(album.message_id, album.files + 1, self._now())
-            return {"success": True, "message_id": album.message_id}
+        if kind == "image" and album is not None and not caption:
+            added = await self._add_to(album, target, path)
+            if added:
+                self._albums[target] = _Album(album.message_id, album.files + 1, self._now())
+                return {"success": True, "message_id": album.message_id}
+            if added is None:
+                return _answer(SendResult(success=False, error="timed out", raw_response={"delivery_uncertain": True}))
         where: dict[str, Any] = {"metadata": action.get("metadata")}
         if kind == "image":
             result = await adapter.send_image_file(action["chat_id"], str(path), caption, **where)
@@ -466,8 +502,8 @@ class DiscordOutbound:
                                                  file_name=action.get("filename"), **where)
         return _answer(result)
 
-    async def _add_to(self, album: _Album, target: str, path: Path) -> bool:
-        """Put *path* into the message of the image before it. A host sends an album's images one frame after the
+    async def _add_to(self, album: _Album, target: str, path: Path) -> Optional[bool]:
+        """Put *path* into the message of the image before it. None: Discord did not say whether it is there. A host sends an album's images one frame after the
         other; the adapter alone would post them as one message."""
         import discord
 
@@ -478,7 +514,12 @@ class DiscordOutbound:
             if await asyncio.to_thread(os.path.getsize, path) > self._adapter._discord_upload_limit_bytes(channel):
                 return False  # the adapter's own send says so in the channel
             message = await channel.fetch_message(int(album.message_id))
-            await message.edit(attachments=[*message.attachments, discord.File(str(path), filename=path.name)])
+            try:
+                await message.edit(attachments=[*message.attachments, discord.File(str(path), filename=path.name)])
+            except TimeoutError as unanswered:
+                if request_never_left(unanswered):
+                    raise
+                return None
         except Exception as exc:  # health: allow BLE001 -- it then goes out as a message of its own
             logger.warning("connector: image not added to message %s: %s", album.message_id, exc)
             return False

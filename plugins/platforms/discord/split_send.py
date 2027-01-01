@@ -179,7 +179,8 @@ class DiscordSplitSendMixin:
         if not owed:
             return None
         delivered: list[str] = list(raw.get("delivered_message_ids") or ())
-        target = str((metadata or {}).get("thread_id") or chat_id)
+        post = raw.get("thread_id")  # a reply to a forum goes on in the post it opened
+        target = str(post or (metadata or {}).get("thread_id") or chat_id)
         channel = None
         failure = SendResult(success=False, error="send_path_degraded", retryable=True)
         if self._client:
@@ -192,8 +193,12 @@ class DiscordSplitSendMixin:
                 failure = await self._failed_send(e, target)
         if channel is None:
             self._name_owed_chunks(failure, owed, delivered, unknown=False)
+            if post:
+                failure.raw_response = {**(failure.raw_response or {}), "thread_id": post}
             return failure
         resumed = await self._send_chunks(
             channel, target, owed, delivered, reply_to=reply_to, metadata=metadata, content=owed[0])
+        if post:
+            resumed.raw_response = {**(resumed.raw_response or {}), "thread_id": post}
         return await self._record_response_async(
             reply_to, resumed, "", bool(metadata and metadata.get("notify")), metadata)

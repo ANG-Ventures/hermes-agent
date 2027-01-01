@@ -6,6 +6,7 @@ same action, the test runs both and compares what Discord was left with.
 
 import asyncio
 import json
+import os
 import shutil
 import sqlite3
 import subprocess
@@ -1276,6 +1277,7 @@ async def test_an_attachment_with_no_answer_from_the_holder_is_said_to_be_unconf
     """M6: written into a link that had gone dark, it was lost and reported as sent. The second reader's N5: it was
     then said to be not delivered, also when it is in the chat and only the answer was lost."""
     monkeypatch.setattr("gateway.relay.adapter.discord_holder", lambda: object())  # this host is behind a holder
+    monkeypatch.setattr("gateway.relay.holder_link.SEND_AGAIN_S", 0.2)
     carry_out = host._gated_op
 
     async def answer_lost(chat_id, action, **more):
@@ -1299,6 +1301,7 @@ async def test_a_batch_goes_on_after_an_attachment_the_holder_did_not_answer_for
     from gateway.outbound.send import _send_live_adapter_media
 
     monkeypatch.setattr("gateway.relay.adapter.discord_holder", lambda: object())  # this host is behind a holder
+    monkeypatch.setattr("gateway.relay.holder_link.SEND_AGAIN_S", 0.2)
     carry_out = host._gated_op
 
     async def first_answer_lost(chat_id, action, **more):
@@ -1354,3 +1357,261 @@ async def test_a_reply_waits_when_discord_cannot_say_whose_chat_it_is(held, host
     client.fetch_channel = fetch_channel
     assert (await host._send_with_retry("99", LONG, base_delay=0.01)).success
     assert len(asked) == 2 and _missing(held) == 0
+
+
+# ---- t_4cd9a2b8: the second reader's smaller faults ------------------------------------------------------------------
+
+def test_a_note_of_a_settled_message_needs_no_new_room_on_the_disk(tmp_path):
+    """b8ba3df58988: on a full disk the sender was told to send again, the note of it could not be written either,
+    and after a restart both copies ran."""
+    path = tmp_path / "holder.db"
+    buffer = Buffer(path=path)
+    notes = path.with_name("holder.db.settled")
+    reserved = notes.stat()
+    assert reserved.st_size >= 64 * 1024 and reserved.st_blocks * 512 >= 64 * 1024  # written, not a hole
+    full = sqlite3.connect(path, isolation_level=None)
+    full.execute("BEGIN IMMEDIATE")  # the database takes no write, as on a full disk
+    buffer.note_taken(["111", "222"])
+    buffer.note_taken(["333"])
+    assert notes.stat().st_size == reserved.st_size  # overwritten in place
+    full.execute("ROLLBACK")
+    full.close()
+    again = Buffer(path=path)
+    assert [again.has_taken(one) for one in ("111", "222", "333", "444")] == [True, True, True, False]
+    assert notes.read_bytes().strip() == b"" and notes.stat().st_size == reserved.st_size  # room for the next ones
+
+
+def test_a_holder_starts_on_a_disk_that_is_still_full_and_keeps_its_notes(tmp_path, monkeypatch):
+    path = tmp_path / "holder.db"
+    with Buffer(path=path)._db as db:
+        db.execute("INSERT INTO taken VALUES ('old', 0)")  # past its time: the start deletes it, which needs room too
+    notes = path.with_name("holder.db.settled")
+    notes.write_bytes(b"111\n" + b" " * 1000)
+
+    class Full(sqlite3.Connection):
+        def execute(self, sql, *values):
+            if sql.startswith("DELETE FROM taken"):
+                raise sqlite3.OperationalError("database or disk is full")
+            return super().execute(sql, *values)
+
+        def executemany(self, sql, rows):
+            rows = list(rows)
+            if "INTO taken" in sql and rows:
+                raise sqlite3.OperationalError("database or disk is full")
+            return super().executemany(sql, rows)
+    connect = sqlite3.connect
+    with monkeypatch.context() as full:
+        full.setattr(sqlite3, "connect", lambda *args, **more: connect(*args, factory=Full, **more))
+        started = Buffer(path=path)
+        started.note_taken(["222"])
+        assert started.has_taken("111") and started.has_taken("222")
+    again = Buffer(path=path)
+    assert again.has_taken("111") and again.has_taken("222") and notes.read_bytes().strip() == b""
+
+
+def test_two_holders_on_one_file_keep_both_their_notes(tmp_path):
+    """One that starts while the other still runs: each wrote its note at the same place in the file."""
+    path = tmp_path / "holder.db"
+    first, second = Buffer(path=path), Buffer(path=path)
+    locked = sqlite3.connect(path, isolation_level=None)
+    locked.execute("BEGIN IMMEDIATE")
+    first.note_taken(["111"])
+    second.note_taken(["222"])
+    first.note_taken(["333"])
+    locked.execute("ROLLBACK")
+    locked.close()
+    again = Buffer(path=path)
+    assert [again.has_taken(one) for one in ("111", "222", "333")] == [True] * 3
+
+
+@pytest.mark.asyncio
+async def test_a_killed_holders_uploads_are_kept_for_the_next_one_and_not_in_the_temp_folder(held, tmp_path, monkeypatch):
+    """Each killed holder left an empty ``connector-uploads-*`` folder in the temp directory."""
+    (tmp_path / "temp").mkdir()
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path / "temp"))
+    path = tmp_path / "holder.db"
+    killed = DiscordOutbound(held, ConnectorServer(lambda _: []), chats=Buffer(path=path))
+    uploaded, old = killed._store("report.txt", b"data"), killed._store("never-sent.txt", b"1")
+    os.utime(old.parent, (1, 1))
+    after = DiscordOutbound(held, ConnectorServer(lambda _: []), chats=Buffer(path=path))
+    after._store("new.txt", b"2")
+    assert uploaded.read_bytes() == b"data" and not old.exists() and not any((tmp_path / "temp").iterdir())
+    after._server.media = {"id": uploaded}  # the gateway names the file it gave the holder before this one
+    answer = await after._send_media({"op": "send_media", "chat_id": CHAT, "media_kind": "document", "content": "",
+                                      "source_url": "http://holder/relay/media/id", "metadata": {}, "send_key": "k"})
+    assert answer["success"] and not uploaded.parent.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["approval", "clarify"])
+async def test_a_card_whose_answer_never_came_keeps_its_buttons(kind, server, held, host, monkeypatch):
+    """07d87f9c73d3: with the link away past ``SEND_AGAIN_S`` the prompt was taken down. The card in the chat had
+    dead buttons, and the turn went on with no answer."""
+    monkeypatch.setattr("gateway.relay.holder_link.discord_holder", lambda: object())  # this host is behind a holder
+    monkeypatch.setattr("gateway.relay.adapter.discord_holder", lambda: object())
+    monkeypatch.setattr("gateway.relay.holder_link.SEND_AGAIN_S", 0.2)
+    carry_out = server.outbound
+
+    async def answer_lost(link, frame):
+        answer = await carry_out(link, frame)
+        host._transport.hold_redial()
+        await link.ws.close()
+        return answer
+    server.outbound = answer_lost
+    if kind == "approval":
+        asked = await host.send_exec_approval(CHAT, "rm -rf build", "key", request_id="r1")
+    else:
+        asked = await host.send_clarify(CHAT, "Which one?", ["red", "blue"], "q1", "key")
+    assert asked.success, "taken for no buttons here, it is asked again as text or the turn goes on"
+    [card] = [m for m in held._client.channels[13].posted.values() if m.view is not None]
+    prompt_id = card.view.children[0].custom_id.split(":")[1]
+    assert prompt_id in host._pending_prompts
+
+
+@pytest.mark.asyncio
+async def test_a_card_that_never_left_is_not_counted_as_asked(host, monkeypatch):
+    monkeypatch.setattr("gateway.relay.holder_link.discord_holder", lambda: object())
+    monkeypatch.setattr("gateway.relay.adapter.discord_holder", lambda: object())
+    monkeypatch.setattr("gateway.relay.holder_link.SEND_AGAIN_S", 0.2)
+    monkeypatch.setattr(host._transport, "send_outbound", AsyncMock(
+        return_value={"success": False, "error": "relay transport not connected"}))
+    asked = await host.send_exec_approval(CHAT, "rm -rf build", "key", request_id="r1")
+    assert not asked.success and not host._pending_prompts
+
+
+@pytest.mark.asyncio
+async def test_a_file_that_arrived_is_asked_about_again_and_posted_once(server, held, host, monkeypatch, tmp_path):
+    """The file was in the chat, its answer was lost with the link, and the chat was told that it may not be."""
+    monkeypatch.setattr("gateway.relay.adapter.discord_holder", lambda: object())  # this host is behind a holder
+    monkeypatch.setattr(host._transport._redial, "next_delay", lambda: 0.01)
+    carry_out, lost = server.outbound, []
+
+    async def answer_lost(link, frame):
+        answer = await carry_out(link, frame)
+        if not lost:
+            lost.append(frame)
+            await link.ws.close()
+        return answer
+    server.outbound = answer_lost
+    (tmp_path / "report.txt").write_text("data")
+    result = await host.send_document(CHAT, str(tmp_path / "report.txt"))
+    assert lost and result.success and not (result.raw_response or {}).get("ambiguous")
+    assert [m["files"] for m in held._client.shown()] == [[("report.txt", b"data")]]
+
+
+@pytest.mark.asyncio
+async def test_a_forum_reply_with_a_refused_part_is_not_counted_as_delivered(server, held, host, monkeypatch):
+    """a49e15dec867: part of the text was missing, the send reported success, and nobody was told."""
+    client = held._client
+    monkeypatch.setattr(type(held), "_is_forum_parent", lambda self, channel: channel.id == 12)
+    monkeypatch.setattr(outbound_module, "_PART_AGAIN_S", (0, 0))
+    refuse = ["middle"] * 2
+    post = fake_channel(client, Thread, 77)
+    client.channels[77] = post
+    send = post.send
+
+    async def refusing(content=None, **more):
+        if refuse and "middle" in (content or ""):
+            refuse.pop()
+            raise RuntimeError("503 Service Unavailable")
+        return await send(content, **more)
+    post.send = refusing
+
+    async def create_thread(*, name, content, **_):
+        return SimpleNamespace(id=77, thread=post, message=await send(content))
+    client.channels[12].create_thread = create_thread
+    text = "a" * 1900 + "\n" + "middle " * 250 + "\n" + "z" * 1900
+    direct = await held._send_to_forum(client.channels[12], text)
+    assert not direct.success and direct.raw_response["undelivered_chunks"]
+    post.posted.clear()
+    refuse[:] = ["middle"] * 2
+    answer = await _raw(host, op="send", chat_id="12", content=text)  # the holder posts the refused part again
+    shown = "".join(m["text"] for m in client.shown())
+    assert answer["success"] and shown.count("middle") == 250 and "z" * 1900 in shown
+    assert {m["in"] for m in client.shown()} == {77}
+    post.posted.clear()
+    refuse[:] = ["middle"] * 50
+    answer = await _raw(host, op="send", chat_id="12", content=text)
+    assert not answer["success"] and answer["partial_overflow"]
+    assert client.shown()[-1] == {**client.shown()[-1], "in": 77, "text": outbound_module.INCOMPLETE_LINE}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("where", ["channel", "forum"])
+async def test_a_file_discord_never_answered_for_is_posted_once(held, host, monkeypatch, tmp_path, where):
+    """The holder said "timed out", which the host took for a lost answer of the holder's own: it asked again under the
+    same key, and the file was posted a second time."""
+    monkeypatch.setattr("gateway.relay.adapter.discord_holder", lambda: object())  # this host is behind a holder
+    channel, tries = held._client.channels[13 if where == "channel" else 12], []
+    monkeypatch.setattr(type(held), "_is_forum_parent", lambda self, one: where == "forum" and one is channel)
+
+    async def no_answer(*_, **more):
+        tries.append(more)
+        raise TimeoutError
+    channel.send = channel.create_thread = no_answer
+    (tmp_path / "report.txt").write_text("data")
+    held._client.channels[13].send = no_answer if where == "channel" else held._client.channels[13].send
+    result = await asyncio.wait_for(host.send_document(str(channel.id), str(tmp_path / "report.txt")), 20)
+    assert len([one for one in tries if "file" in one or "files" in one]) == 1
+    assert result.success and result.raw_response["ambiguous"]  # "could not confirm", not "was not delivered"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("behind_holder", [True, False])
+async def test_a_forum_reply_with_an_unanswered_part_opens_one_post(held, host, monkeypatch, behind_holder):
+    """The next try of the key opened a second post with the same beginning. A local connection makes no second try."""
+    monkeypatch.setattr("gateway.relay.holder_link.discord_holder", lambda: object())
+    monkeypatch.setattr("gateway.relay.adapter.discord_holder", lambda: object())
+    monkeypatch.setattr(type(held), "_is_forum_parent", lambda self, channel: channel.id == 12)
+    client, opened, by_nonce = held._client, [], {}
+    post = client.channels[77] = fake_channel(client, Thread, 77)
+    send = post.send
+
+    async def first_unanswered(content=None, *, nonce=None, **more):  # Discord posts a nonce once
+        if nonce is None or nonce not in by_nonce:
+            by_nonce[nonce] = await send(content, **more)
+            if len(by_nonce) == 1:
+                raise TimeoutError
+        return by_nonce[nonce]
+    post.send = first_unanswered
+
+    async def create_thread(*, name, content, **_):
+        opened.append(name)
+        return SimpleNamespace(id=77, thread=post, message=await send(content))
+    client.channels[12].create_thread = create_thread
+    text = "a" * 1900 + "\n" + "b" * 1900 + "\n" + "c" * 1900
+    result = await (host if behind_holder else held)._send_with_retry("12", text, base_delay=0.01)
+    assert len(opened) == 1 and result.success is behind_holder
+    assert [m["text"][:1] for m in client.shown()] == (["a", "b", "c"] if behind_holder else ["a", "b"])
+
+
+@pytest.mark.asyncio
+async def test_an_album_image_discord_never_answered_for_is_posted_once(held, host, monkeypatch, tmp_path):
+    monkeypatch.setattr("gateway.relay.adapter.discord_holder", lambda: object())
+    for name in ("one.png", "two.png"):
+        (tmp_path / name).write_bytes(b"image")
+    assert (await host.send_image_file(CHAT, str(tmp_path / "one.png"))).success
+    edit = Posted.edit
+
+    async def unanswered(self, **changes):
+        await edit(self, **changes)
+        raise TimeoutError
+    monkeypatch.setattr(Posted, "edit", unanswered)
+    result = await host.send_image_file(CHAT, str(tmp_path / "two.png"))
+    assert result.raw_response["ambiguous"]
+    assert sum(name == "two.png" for m in held._client.shown() for name, _ in m["files"]) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("behind_holder", [True, False])
+async def test_a_forum_post_discord_never_answered_for_is_opened_once(held, host, monkeypatch, behind_holder):
+    monkeypatch.setattr("gateway.relay.holder_link.discord_holder", lambda: object())
+    monkeypatch.setattr(type(held), "_is_forum_parent", lambda self, channel: channel.id == 12)
+    opened = []
+
+    async def unanswered(**post):
+        opened.append(post)
+        raise TimeoutError
+    held._client.channels[12].create_thread = unanswered
+    sent = (host if behind_holder else held)._send_with_retry("12", "a" * 1900 + "\n" + "b" * 1900, base_delay=0.01)
+    assert not (await asyncio.wait_for(sent, 20)).success and len(opened) == 1
