@@ -260,12 +260,16 @@ def _forget_saved(runner: Any, event: Any) -> None:
 
 def _unsaved(runner: Any, key: str, adapter: Any) -> Optional[tuple[Any, str]]:
     """The next ``(event, reason)`` whose state in the queue is not on disk. Those of one store get rising times in
-    their order, by which the next process restores them."""
-    for reason, events in ((HELD, held_list(runner, key) or ()), (EDITED, active_items(runner, key, adapter))):
+    their order, by which the next process restores them. A prompt ahead of an edited one is stored with it: given
+    again by its platform, or stored at the stop, it would come after that one."""
+    active = active_items(runner, key, adapter)
+    while active and not (getattr(active[-1], "_queue_edited", False) or getattr(active[-1], "_queue_saved", None)):
+        active.pop()
+    for reason, events in ((HELD, held_list(runner, key) or ()), (EDITED, active)):
         last = 0.0
         for event in events:
             edited, saved = getattr(event, "_queue_edited", False), getattr(event, "_queue_saved", None)
-            if is_person_item(runner, event) if reason == HELD else edited or saved:
+            if is_person_item(runner, event) or (reason == EDITED and (edited or saved)):
                 last = event._hermes_kept_ts = max(getattr(event, "_hermes_kept_ts", None) or time.time(), last + 2e-6)
                 if edited or saved != (reason, event.text, last):
                     return event, reason
@@ -287,12 +291,19 @@ async def _save(runner: Any, key: str, adapter: Any, event: Any, reason: str) ->
         logger.error("queue_mgmt op=save_failed session=%s reason=%s: a hard kill would run the prompt as first typed",
                      key, reason)
         return
-    stored_again(runner, event, path)
-    if any(e is event for e in held_list(runner, key) or ()):
-        return
+    held = any(e is event for e in held_list(runner, key) or ())
     inflight = runner._session_state(key).conversation.inflight_followup
+    waits = held or any(e is event for e in (*active_items(runner, key, adapter), inflight))
+    if not waits and event._followup_files:  # its turn began while it was written, and its row names the files it had
+        kept(runner).queued.discard(str(path))
+        path.unlink(missing_ok=True)
+        await waits_in_queue(runner, key, event)
+        return
+    stored_again(runner, event, path)
+    if held:
+        return
     event._queue_saved = (EDITED, text, since)
-    if any(e is event for e in (*active_items(runner, key, adapter), inflight)):
+    if waits:
         await waits_in_queue(runner, key, event)
     else:
         _forget_saved(runner, event)  # dropped, or its turn began, while it was written

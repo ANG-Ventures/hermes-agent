@@ -146,8 +146,8 @@ async def test_an_edit_and_a_stop_are_on_disk_when_they_are_acknowledged(monkeyp
             await send(f"/queue {text}")
         assert "two again" in str(await send("/queue edit 2 two again"))
         after, held, runs = await _next_process()
-        assert (held, runs) == ([], ["two again"]), "the edited text runs; the other is not stored: it is as typed"
-        assert after._held_platform_message_ids == {Platform.DISCORD: {"/queue two"}}, "no sweep gives it as first typed"
+        assert (held, runs) == ([], ["one", "two again"]), "the edited text runs, after the one ahead of it"
+        assert after._held_platform_message_ids == {Platform.DISCORD: {"/queue one", "/queue two"}}, "no sweep gives them"
 
         if not busy:
             runner._session_state(key).turn.agent = None
@@ -244,3 +244,85 @@ async def test_edited_prompts_run_in_the_order_the_queue_shows(monkeypatch):
         await send("/queue move 2 1")
         assert (await _next_process())[1:] == ([], ["two again", "one again"])
         assert len(list(rf.spool_dir().glob("*.json"))) == 2
+
+
+@pytest.mark.asyncio
+async def test_an_edited_prompt_stays_behind_an_untouched_one_over_a_restart(tmp_path, monkeypatch):
+    """Only the edited one had a file with an early time: the stop stored the one ahead of it as the younger."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    before, adapter = _runner()
+    before._session_key_for_source = lambda source: KEY
+    before._is_session_running = lambda key: True
+    adapter._pending_messages[KEY] = _ev("one")
+    for text in ("two", "three"):
+        before._enqueue_fifo(KEY, _ev(text), adapter)
+    queue_mgmt._retype(queue_mgmt.active_items(before, KEY, adapter)[1], "two again", None)
+    await queue_mgmt.save_queue(before, KEY, adapter)
+    assert (await _next_process())[1:] == ([], ["one", "two again"]), "killed: the one behind it is not stored"
+    assert await before._spool_queued_for_restart() == 3
+    assert (await _next_process())[1:] == ([], ["one", "two again", "three"])
+
+
+@pytest.mark.asyncio
+async def test_a_turn_that_begins_while_its_joined_file_is_written_keeps_its_files(tmp_path, monkeypatch):
+    """Every file was deleted, so a kill before the turn was in the transcript lost the prompts. The files it had
+    stay, not the new one: the turn's row may name them already."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    before, adapter = _runner()
+    before._queue_release_mode = "merged"
+    before._session_key_for_source = lambda source: KEY
+    before._is_session_running = lambda key: True
+    adapter._pending_messages[KEY] = _ev("one")
+    before._enqueue_fifo(KEY, _ev("two"), adapter)
+    queue_mgmt.hold_user_items(before, KEY, adapter)
+    await queue_mgmt.save_queue(before, KEY, adapter)
+    row = []
+    write = queue_mgmt.spool_followup
+
+    def begins_meanwhile(**call):
+        row.extend(drain_notice.followup_metadata(adapter._pending_messages.pop(KEY))[drain_notice.FOLLOWUPS_KEY])
+        return write(**call)
+
+    monkeypatch.setattr(queue_mgmt, "spool_followup", begins_meanwhile)
+    assert queue_mgmt.restage_held(before, KEY, adapter) == 2
+    await async_wait_until(lambda: row and not drain_notice.kept(before).queue_lock.locked(), what="written")
+    assert sorted(map(drain_notice.followup_id, rf.spool_dir().glob("*.json"))) == sorted(row)
+    assert (await _next_process())[1:] == ([], ["one", "two"])
+
+
+@pytest.mark.asyncio
+async def test_a_joined_prompt_is_as_old_as_its_release(tmp_path, monkeypatch):
+    """Held for longer than ``MAX_REPLAY_AGE_S``, then released as one turn: its new file was stale at once."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    before, adapter = _runner()
+    before._queue_release_mode = "merged"
+    before._session_key_for_source = lambda source: KEY
+    before._is_session_running = lambda key: True
+    adapter._pending_messages[KEY] = _ev("one")
+    adapter._pending_messages[KEY]._hermes_kept_ts = time.time() - rf.MAX_REPLAY_AGE_S - 3600
+    before._enqueue_fifo(KEY, _ev("two"), adapter)
+    queue_mgmt.hold_user_items(before, KEY, adapter)
+    await queue_mgmt.save_queue(before, KEY, adapter)
+    assert queue_mgmt.restage_held(before, KEY, adapter) == 2
+    await async_wait_until(lambda: list(rf.spool_dir().glob("*.work-*.json")), what="stored as one")
+    assert (await _next_process())[1:] == ([], ["one\n\ntwo"])
+
+
+@pytest.mark.asyncio
+async def test_a_stored_prompt_is_not_read_as_a_command(tmp_path, monkeypatch):
+    """/queue edit took the words as a prompt; typed in a DM they are /restart, which is what the replay made of them."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    before, adapter = _runner()
+    before._session_key_for_source = lambda source: KEY
+    before._is_session_running = lambda key: True
+    adapter._pending_messages[KEY] = _ev("one")
+    queue_mgmt._retype(adapter._pending_messages[KEY], "restart gateway", None)
+    await queue_mgmt.save_queue(before, KEY, adapter)
+    after, _, _ = await _next_process()
+    [event] = after._restore_queue
+    seen = []
+    adapter._message_handler = object()
+    monkeypatch.setattr(adapter, "_drop_unresolved", lambda ev: seen.append(ev.text) or True)
+    await adapter.handle_message(event)
+    await adapter.handle_message(_ev("restart gateway"))
+    assert seen == ["restart gateway", "/restart"]

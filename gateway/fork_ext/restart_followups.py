@@ -562,7 +562,9 @@ def take_followups(
                 continue
             if only is not None and not only(record):
                 continue
-            age = current - float(record.get("ts", 0.0))
+            # ``ts`` is its place in the queue. One that /queue stored is as old as its file: a prompt that waited
+            # for hours behind a /stop or a long turn is not stale the moment it is released.
+            age = current - (path.stat().st_mtime if record.get("reason") == "queue_edited" else float(record.get("ts", 0.0)))
             # A /queue item held by /stop never auto-runs (it is restored to the held store), so
             # downtime cannot make it stale (spec 2026-10-12 D22).
             taken = _IN_WORK.search(path.name)

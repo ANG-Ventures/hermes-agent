@@ -4951,7 +4951,7 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
             return
 
         defuse_pasted_origin(event)
-        if event.allow_gateway_control:
+        if event.allow_gateway_control and event._queue_saved is None:  # /queue took that one as a prompt
             coerce_plaintext_gateway_command(event)
         # Identity FIRST: every key below (routing check, guard lookup, batch lane) derives from it.
         if self._drop_unresolved(event):
