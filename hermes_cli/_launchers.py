@@ -867,7 +867,7 @@ def _current_store_spelling(target: Path, store_python: Path, repo_root: Path) -
 
     A stand-in HERMES_HOME whose tools/ links to the real store resolves the same store
     under a private path. Rewriting the shared launcher with that spelling exits 127 once
-    the stand-in is removed (ci-box 11-25, 2 h 50 min, t_926efa60). The direction is
+    the stand-in is removed (a CI host 11-25, 2 h 50 min, t_926efa60). The direction is
     decided by who owns the store, with one check on this run's own store path:
 
     - it is a symlink (this home borrows another home's store): it never writes its own

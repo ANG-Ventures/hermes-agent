@@ -44,7 +44,7 @@ _READY_SQL = "SELECT 1 FROM tasks WHERE status = 'ready' AND claim_lock IS NULL 
 # Demand = cards a worker would actually be spawned for. no_worker=1 (operator-only) cards are dropped before spawn
 # (Prism 8d48747ae751), and so are unassigned and human-lane cards (``human`` / ``human:<name>``, any case/space):
 # the same rule as kanban_db.is_worker_assignee. t_365e5753 (2026-10-30): 135 ready human:apollo review cards were
-# published as kanban demand 163 and held ~110 CI runners back on ci-box while 146 workflow runs queued.
+# published as kanban demand 163 and held ~110 CI runners back on a CI host while 146 workflow runs queued.
 _READY_COUNT_SQL = ("SELECT COUNT(*) FROM tasks WHERE status = 'ready' AND claim_lock IS NULL"
                     " AND COALESCE(no_worker, 0) = 0"
                     " AND TRIM(COALESCE(assignee, '')) <> ''"

@@ -1,7 +1,7 @@
 """A kind=capability block on pool host H keeps H out of the card's next placement (t_ab345afe).
 
-t_fad10d6b, 2026-12-21: a run placed on msa2-3 blocked kind=capability (the host lacked what the card
-needed), the operator ruled and unblocked, and the next placement chose msa2-3 again by
+t_fad10d6b, 2026-12-21: a run placed on a pool host blocked kind=capability (the host lacked what the card
+needed), the operator ruled and unblocked, and the next placement chose that host again by
 ``points:continuity``: :func:`kanban_headroom.previous_host` feeds ``Job.continuity`` from the last
 ``worker_allocated`` event and nothing on the placement path read the block. ``kanban_placement_block``
 reads such blocks only to re-route a still-blocked card by a ``host:`` line in the reason.

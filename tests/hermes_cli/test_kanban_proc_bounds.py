@@ -45,7 +45,7 @@ def _track(*pids: int) -> None:
 
 
 #: load1 / online threads above which the timing drills cannot prove anything.
-#: ci-box at load1 > ~250 on 256 threads red-flaked them in 37/243 receipts
+#: a CI host at load1 > ~250 on 256 threads red-flaked them in 37/243 receipts
 #: (t_fc88c6ff). The drills SKIP as a named prerequisite, never pass green, and
 #: the caps and timeouts they test stay as they are.
 _SATURATED_LOAD_RATIO = 0.9

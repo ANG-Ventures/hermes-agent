@@ -19,7 +19,7 @@ Layout (spec 3.1)::
 
 ``<kanban.workspaces_root>/.templates`` is the default root. A host whose checkouts land on
 another volume lists a root there in ``worktree_cache.templates_roots``; each create uses the
-root on its destination's volume (t_259301d7: nas-fleet's card workspaces are on /srv/fleet,
+root on its destination's volume (t_259301d7: a ZFS host's card workspaces are on /srv/fleet,
 a different ZFS dataset from the default root on the container rootfs).
 
 Rules this module keeps:
@@ -95,7 +95,7 @@ REASONS = (
 
 # Learned repos (t_d153df52): a fleet repo cloned on this host in the last LEARN_WINDOW_S (a row in the per-create
 # log, any caller, cow or not) that is not in ``worktree_cache.repos`` gets a template on the next ``refresh --all``,
-# so the repos the fleet actually clones in a normal week stop falling back ``no_template``. On 2026-12-09 ace-ai's
+# so the repos the fleet actually clones in a normal week stop falling back ``no_template``. On 2026-12-09 a pool host's
 # log held 31 such repos in 7 days (mem0-selfhost-deploy 56, hermes-browsers 30, claude-pool 29, ...). At most
 # LEARN_MAX, most-cloned first. Only ``refresh --all`` learns; ``refresh --repo`` never opts a repo in.
 LEARN_WINDOW_S = 7 * 86400
@@ -103,7 +103,7 @@ LEARN_MAX = 48
 LEARNED_MARKER = "learned"     # <root>/<owner>__<repo>/learned: the repo is eligible though not configured
 
 # Learned-repo cooldown (t_22f84468). A learned repo GitHub refuses on every transport (ANG-Ventures/claude-bridge
-# on ACE-AI, 2026-12-16: 404 to the fleet bot) was retried over HTTPS and SSH on every timer pass. ``refresh --all``
+# on a pool host, 2026-12-16: 404 to the fleet bot) was retried over HTTPS and SSH on every timer pass. ``refresh --all``
 # now skips it until <rdir>/LEARNED_COOLDOWN's ``until``: 15 min after the first failure, doubling, never more
 # than an hour after the last failure nor past the time the repo stops being learned. A skipped repo prints a
 # ``cooldown`` row and keeps rc 1 (never a silent success). Configured repos and ``refresh --repo`` are never
@@ -820,7 +820,7 @@ _ERRNO_TEXT = (
     ("Resource temporarily unavailable", errno.EAGAIN),
 )
 # OpenZFS block cloning refuses EAGAIN for blocks still dirty in the open txg (zfs_bclone_wait_dirty=0, the
-# default): a file written a moment ago clones once its txg syncs (zfs_txg_timeout, 5 s). Measured on nas-fleet
+# default): a file written a moment ago clones once its txg syncs (zfs_txg_timeout, 5 s). Measured on a ZFS host
 # 2026-11-26 (ZFS 2.3.4, block_cloning active): cp --reflink=always of a fresh file -> EAGAIN, the same file
 # 12 s later -> rc 0 (t_877a0b28). Retried a bounded number of times; anything else fails at once.
 EAGAIN_TRIES = 4

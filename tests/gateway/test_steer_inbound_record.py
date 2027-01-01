@@ -180,7 +180,7 @@ def _correction_row(agent):
 
 @pytest.mark.asyncio
 async def test_a_redirect_while_the_model_writes_keeps_the_record():
-    """Live 2026-12-29 05:21, ACE-AI: "you have my approval for the restart" (msg 4617) was stored without one."""
+    """Live 2026-12-29 05:21, a pool host: "you have my approval for the restart" (msg 4617) was stored without one."""
     runner, agent = _runner(), _agent()
     _, ev = _event(text="place it")
     await _redirect(runner, agent, ev)
@@ -371,7 +371,7 @@ def _naming(name):
     """``(rel, text)`` of each source whose text spells ``name``. Only those are parsed: a call,
     an import or a ``getattr`` literal of ``name`` spells it out (a string assembled from pieces
     does not, and neither scan was written to chase one). Parsing all ~2,300 sources, twice per
-    case, ran each case past the 60 s wall under CI load (t_14e8da2e; 40 CPU-s a pass on ci-box)."""
+    case, ran each case past the 60 s wall under CI load (t_14e8da2e; 40 CPU-s a pass on a CI host)."""
     for path in _sources():
         rel = path.relative_to(REPO).as_posix()
         if "/node_modules/" in rel:

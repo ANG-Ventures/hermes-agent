@@ -1,7 +1,7 @@
 """A kind=capability block on pool host H keeps H out of that card's next placement (t_ab345afe).
 
 t_fad10d6b, 2026-12-21: run on msa2-3 blocked kind=capability ("re-dispatch placed on ci-box"); the operator
-ruled and unblocked; the next run went to msa2-3 again by ``points:continuity``. Here: a card whose last run
+ruled and unblocked; the next run went to the same host again by ``points:continuity``. Here: a card whose last run
 blocked kind=capability on ace-media, continuity favouring ace-media, must land on another host.
 """
 
