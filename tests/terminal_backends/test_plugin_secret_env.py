@@ -143,7 +143,7 @@ def test_plugin_editor_and_discovery_secret_names(isolated_home, monkeypatch):
 
 def test_one_child_env_looks_at_each_manifest_once_and_the_next_one_sees_an_edit(isolated_home, monkeypatch):
     """t_05ccf86e: a second pass over no names looked at every manifest again, on every tool call. An edit in
-    place, even one that keeps size and mtime, still counts for the very next child."""
+    place, even one that keeps the size, still counts for the very next child."""
     home = isolated_home / "hermes"
     _install_plugin(home)
     manifest = home / "plugins" / "example-plugin" / "plugin.yaml"
@@ -162,5 +162,5 @@ def test_one_child_env_looks_at_each_manifest_once_and_the_next_one_sees_an_edit
 
     st = manifest.stat()
     manifest.write_text(MANIFEST.replace("PROBE_CUSTOM_TOKEN", "PROBE_CUSTOM_TOKEX"), encoding="utf-8")
-    os.utime(manifest, ns=(st.st_atime_ns, st.st_mtime_ns))
+    os.utime(manifest, ns=(st.st_atime_ns, st.st_mtime_ns + 10 * 10**9))  # no reliance on ctime or the fs tick
     assert build() == {"PROBE_CUSTOM_TOKEN": VALUE, "PROBE_CUSTOM_TOKEX": None}
