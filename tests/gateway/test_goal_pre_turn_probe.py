@@ -190,6 +190,32 @@ async def test_work_continues_with_the_items_in_the_prompt(rig):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("edit", ["before", "queued", "judging"])
+async def test_the_items_survive_an_edit_of_the_goal(rig, monkeypatch, edit):
+    """An edit in place rebuilds every later continuation of the round on the new objective."""
+    def reword():
+        goals.GoalManager(SID).edit("ship the other feature", expected_title="ship the feature")
+
+    def judge(*a, **k):
+        if edit == "judging" and rig.goal.goal == "ship the feature":
+            reword()
+        return "continue", "more to do", False, None, False
+
+    monkeypatch.setattr(goals, "judge_goal", judge)
+    rig.says("work", ITEMS)
+    if edit == "before":
+        reword()
+    (text,) = await rig.turn_ends()
+    if edit == "queued":
+        reword()
+    event = MessageEvent(text=text, message_type=MessageType.TEXT, source=rig.source, internal=True)
+    event._goal_round, event.wake_kind = goals.goal_round_key(rig.goal), "goal"
+    assert await rig.runner._goal_continuation_is_current(event, rig.entry)
+    assert "Goal: ship the other feature\n" in event.text
+    assert event.text.endswith("\n".join(f"- {item}" for item in ITEMS)) and event.text.count(ITEMS[0]) == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("code", [
     "print(json.dumps({'verdict': 'unknown', 'items': ['x']}))",
     "print(json.dumps({'verdict': 'nothing'})); sys.exit(1)",
@@ -381,6 +407,31 @@ async def test_a_scheduled_turn_that_worked_and_parked_starts_the_schedule_over(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("verdict", ["nothing", "work"])
+async def test_a_silent_turn_that_parks_the_goal_again_still_counts(rig, verdict):
+    goals.GoalManager(SID).set("ship the feature", max_turns=3)
+    assert await rig.turn_ends() == []
+    assert rig.goal.turns_used == 1
+    rig.says(verdict, ITEMS if verdict == "work" else ())
+    for used in (2, 3):
+        (event,) = await _next_scheduled(rig) or await _next_scheduled(rig)  # the agent's park, then the schedule
+        _park(1)
+        await rig.turn_ends("", event=event, effect="none")
+        assert rig.goal.turns_used == used
+    assert rig.goal.status == "paused" and rig.wait_left() == 0
+
+
+@pytest.mark.asyncio
+async def test_only_the_scheduled_turn_itself_is_counted(rig):
+    event = await _backed_off(rig)
+    _park(12)
+    await rig.turn_ends("still running", event=event, effect="read")
+    used = rig.goal.turns_used
+    await rig.turn_ends("", event=event, effect="none")  # a later silent turn of the goal
+    assert rig.goal.turns_used == used
+
+
+@pytest.mark.asyncio
 async def test_a_scheduled_turn_carries_the_work_found_at_its_deadline(rig):
     event = await _backed_off(rig)
     await rig.turn_ends("", event=event, effect="none")
@@ -446,6 +497,37 @@ async def test_a_waiting_goal_is_probed_every_recheck_and_woken_by_new_work(rig,
     rig.pass_time(11)
     assert len(await rig.scan()) == 1
     assert left > 0
+
+
+@pytest.mark.asyncio
+async def test_the_same_items_in_another_order_are_not_news(rig):
+    rig.configure(quiet_schedule_minutes=[])
+    assert await rig.turn_ends() == []
+    rig.says("work", ITEMS)
+    rig.pass_time(11)
+    (event,) = await rig.scan()
+    await rig.turn_ends("", event=event, effect="none")
+    for items in (ITEMS[::-1], ITEMS, ITEMS[::-1] + ITEMS[:1]):
+        rig.says("work", items)
+        rig.pass_time(11)
+        assert await rig.scan() == []
+
+
+@pytest.mark.asyncio
+async def test_a_silent_recheck_turn_leaves_the_deadline_where_it_was(rig):
+    goals.GoalManager(SID).wait_on_events(["card:t_1234abcd"], 1800)
+    for left, item in ((19, "t_3 merged"), (8, "t_4 merged")):
+        rig.says("work", [item])
+        rig.pass_time(11)
+        (event,) = await rig.scan()
+        assert item in event.text
+        await rig.turn_ends("", event=event, effect="none")
+        assert rig.goal.waiting_on_events == ["card:t_1234abcd"] and rig.wait_left() == left
+    rig.says("nothing")
+    rig.pass_time(9)
+    (event,) = await rig.scan()  # the maximum wait, 31 min after the park was set
+    await rig.turn_ends("", event=event, effect="none")
+    assert rig.wait_left() == 30  # a turn at the deadline starts the wait over
 
 
 @pytest.mark.asyncio

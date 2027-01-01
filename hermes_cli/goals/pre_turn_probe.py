@@ -12,6 +12,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import time
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal, NamedTuple, Optional
@@ -27,6 +28,8 @@ Place = Literal["1", "2", "3", "recheck"]  # after a turn, an expired park, a qu
 RECHECK: Place = "recheck"
 _MAX_ITEMS = 20
 _MAX_ITEM_CHARS = 200
+_FOUND = "\n\nA check just found this to do:\n"
+_FOUND_LINES = re.compile(re.escape(_FOUND) + r"- .*(?:\n- .*)*")
 # What one goal may set for itself beside its schedule (``GoalState.quiet_schedule_minutes``); the command, its time
 # limit and the session list stay with the config.
 GOAL_SETTINGS = ("mode", "max_wait_minutes", "recheck_minutes")
@@ -45,7 +48,7 @@ class ProbeAnswer:
             return ""
         more = len(self.items) - _MAX_ITEMS
         lines = [f"- {item}" for item in self.items[:_MAX_ITEMS]] + ([f"- and {more} more"] if more > 0 else [])
-        return "\n\nA check just found this to do:\n" + "\n".join(lines)
+        return _FOUND + "\n".join(lines)
 
 
 @dataclass(frozen=True)
@@ -53,6 +56,7 @@ class ProbeMemory:
     """What a goal row remembers about its probe. Frozen: wake snapshots compare and restore it whole."""
     step: int = 0                  # timed turns started since work was last found (index into the schedule)
     parked: bool = False           # the current wait is the probe's own, not one the agent or the judge set
+    timed: bool = False            # the turn now running is one ``max_turns`` bounds, see ``is_timed``
     seen: str = ""                 # digest of the last ``work`` items a turn was started or continued with
     settings: dict[str, Any] = field(default_factory=dict)  # this goal's own GOAL_SETTINGS
 
@@ -61,7 +65,8 @@ class ProbeMemory:
         data = data if isinstance(data, dict) else {}
         settings = data.get("settings")
         return cls(step=int(data.get("step") or 0), parked=data.get("parked") is True,
-                   seen=str(data.get("seen") or ""), settings=settings if isinstance(settings, dict) else {})
+                   timed=data.get("timed") is True, seen=str(data.get("seen") or ""),
+                   settings=settings if isinstance(settings, dict) else {})
 
 
 class WakeStart(NamedTuple):
@@ -191,11 +196,17 @@ def found_work(state: Any, answer: ProbeAnswer) -> bool:
     """Note a ``work`` answer on the goal. True when it is news: these items did not already get a turn. Only news
     goes back to the start of the schedule or wakes a parked goal, so an item the agent leaves alone cannot start
     a turn at every recheck."""
-    digest = hashlib.sha256(json.dumps(answer.items).encode()).hexdigest()[:16]
+    digest = hashlib.sha256(json.dumps(sorted(set(answer.items))).encode()).hexdigest()[:16]
     if digest == state.probe.seen:
         return False
     state.probe = replace(state.probe, step=0, seen=digest)
     return True
+
+
+def found_lines(prompt: str) -> str:
+    """The found items in an already written prompt, for the prompt that replaces it ("" when it has none)."""
+    found = _FOUND_LINES.findall(prompt)
+    return found[-1] if found else ""
 
 
 def forget_work(state: Any) -> bool:
@@ -216,11 +227,18 @@ def quiet_park(state: Any, now: float, until: float, reason: Optional[str]) -> N
     state.probe = replace(state.probe, parked=True)
 
 
+def is_timed(wait: Optional[dict[str, Any]], answer: Optional[ProbeAnswer]) -> bool:
+    """Whether the turn that takes ``wait`` off counts against ``max_turns`` even if it says nothing and parks the
+    goal itself. Without an answer a wait the agent set is as without a probe."""
+    return wait is not None and bool(
+        wait["scheduled"] or (wait["waiting_until"] and answer is not None and answer.verdict != "unknown"))
+
+
 def rest_again(state: Any, wait: dict[str, Any], now: float, probe: Optional[PreTurnProbe]) -> None:
     """After a silent turn: the wait its wake took off goes back, or the next entry of the quiet schedule for a
-    scheduled turn (nothing when the probe no longer acts)."""
+    scheduled turn (nothing when the probe no longer acts). A wait taken off ``early``, by a recheck, keeps its deadline."""
     if not wait.get("scheduled"):
-        wait_again(state, wait, now)
+        wait_again(state, wait, wait["waiting_since"] if wait.get("early") else now)
     elif probe is not None and probe.mode == "on":
         quiet_park(state, now, now + probe.wait_s(state.probe.step), wait["waiting_reason"] or "nothing new at the last check")
 
@@ -286,9 +304,10 @@ def note_turn(state: Any, *, event: bool, changed: bool, now: float) -> bool:
     """A turn that said something ended. One that did work (``changed``), or that a real ``event`` started, starts the
     schedule over, also when it parked the goal itself. A message, a handback or a finished job is also what a probe's
     park waits for: it lifts the park, so the goal is judged again. True when the goal changed."""
+    timed, state.probe = state.probe.timed, replace(state.probe, timed=False)
     lifts = event and state.probe.parked
     if not lifts and not (state.probe.step and (event or changed)):
-        return False
+        return timed
     if lifts:
         state.clear_wait()
         # A read-only turn leaves last_turn_at alone: without this its check-in could already be due.

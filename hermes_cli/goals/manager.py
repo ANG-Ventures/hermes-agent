@@ -1861,7 +1861,7 @@ class GoalManager:
         if current.turns_used >= current.max_turns:
             return self._budget_pause(current, "continue", "goal edited")
         self._save()
-        return _decision("active", True, self.next_continuation_prompt(), "continue", "goal edited", "")
+        return _decision("active", True, self.next_continuation_prompt(queued=decision.get("continuation_prompt") or ""), "continue", "goal edited", "")
 
     def set_contract(self, contract: GoalContract) -> Optional[GoalState]:
         """Attach or replace the completion contract on the active goal."""
@@ -2785,13 +2785,14 @@ class GoalManager:
         turn restores nothing: it is news. ``max_turns`` bounds a timed wait's cycle, the check-in cap a process's.
         A silent turn of the quiet schedule found nothing: the goal waits for the next entry."""
         wait, state.woken_from = state.woken_from, None
+        timed, state.probe = state.probe.timed or bool(wait and wait["waiting_until"]), replace(state.probe, timed=False)
+        state.turns_used += timed and not real_event
+        if timed and not real_event and state.turns_used >= state.max_turns:
+            state.clear_wait()
+            return self._budget_pause(state, "skipped", "still waiting")
         if wait and not real_event:
-            timed = bool(wait["waiting_until"] or wait.get("scheduled"))
-            state.turns_used += timed
-            if timed and state.turns_used >= state.max_turns:
-                return self._budget_pause(state, "skipped", "still waiting")
             pre_turn_probe.rest_again(state, wait, time.time(), self._probe_for(probe))
-        if wait:
+        if wait or timed:
             self._save()
         return _decision("active", False, None, "skipped", "empty completed response", "")
 
@@ -2890,7 +2891,7 @@ class GoalManager:
         capped = s.idle_wakes >= max(0, int(max_checkins))
         if wait and (prompt := self._probe_recheck(now, probe, answer)):
             s.clear_wait()
-            counted = False
+            wait["early"], counted = True, False
         elif s.waiting_until:
             if now < s.waiting_until:
                 return None
@@ -2935,6 +2936,7 @@ class GoalManager:
                 s.idle_wakes += 1
             s.last_idle_wake_at = now
             s.idle_wake_attempt, s.woken_from = _new_retry_claim() if retry_wake else "idle:" + uuid4().hex, wait
+            s.probe = replace(s.probe, timed=pre_turn_probe.is_timed(wait, answer))
         if orphan:
             # The dead claimant may have executed before dying. Charge once and
             # back off, never immediately replay a potentially crashing turn.
@@ -3009,14 +3011,15 @@ class GoalManager:
         if queued.startswith(CONTINUATION_PROMPT_GATE_FAILED_TEMPLATE.partition("{goal}")[0]):
             if failed := next((gate for gate in s.gates if gate.attempts), None):
                 return failed.failure_prompt(s.goal)
+        found = pre_turn_probe.found_lines(queued)
         if s.has_contract():
             contract_block = s.contract.render_block()
             if s.subgoals:
                 contract_block = f"{contract_block}\n{_render_extra_criteria(s.display_subgoals())}"
-            return CONTINUATION_PROMPT_WITH_CONTRACT_TEMPLATE.format(goal=s.goal, contract_block=contract_block)
+            return CONTINUATION_PROMPT_WITH_CONTRACT_TEMPLATE.format(goal=s.goal, contract_block=contract_block) + found
         if s.subgoals:
-            return CONTINUATION_PROMPT_WITH_SUBGOALS_TEMPLATE.format(goal=s.goal, subgoals_block=s.render_subgoals_block())
-        return CONTINUATION_PROMPT_TEMPLATE.format(goal=s.goal)
+            return CONTINUATION_PROMPT_WITH_SUBGOALS_TEMPLATE.format(goal=s.goal, subgoals_block=s.render_subgoals_block()) + found
+        return CONTINUATION_PROMPT_TEMPLATE.format(goal=s.goal) + found
 
     def render_contract(self) -> str:
         """Public helper for the /goal show + /goal draft slash commands."""
