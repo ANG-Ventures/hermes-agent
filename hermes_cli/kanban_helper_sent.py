@@ -51,7 +51,7 @@ def config(derived: dict, route: dict) -> dict:
     for block, name in TEXTS:
         if isinstance(text := (derived.get(block) or {}).get(name), str):
             sent.setdefault(block, {})[name] = text
-    model = derived.get("model") if isinstance(derived.get("model"), dict) else {}
+    model = own if isinstance(own := derived.get("model"), dict) else {}
     # The profile's own address and wire are those of its own provider only; its headers go to every provider.
     names = MODEL_HEADERS + (MODEL_ROUTE if coerce_provider_id(model.get("provider")) == coerce_provider_id(route["provider"]) else ())
     sent["model"] = {k: model[k] for k in names if k in model} | {"provider": route["provider"], "default": route["model"]}

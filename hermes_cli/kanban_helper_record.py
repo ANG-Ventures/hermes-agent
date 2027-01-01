@@ -10,7 +10,7 @@ the home looks it up each time (``check``, and inside the write of the answer). 
 card it was minted on, and nothing after the event has its answer, or its time is over, or a newer one was minted.
 
 The answer is one ``task_events`` row of kind :data:`KIND` on the card, at most one per wake event
-(``kanban_db_notify.write_helper_answer``). It holds the helper's whole final message, or why there is none. It is a
+(``kanban_db_helper.write_helper_answer``). It holds the helper's whole final message, or why there is none. It is a
 record, not an action: the gateway reads it and its own executor decides (``gateway.kanban_wake_pool``), so a restarted
 gateway finds the answer of a helper that outlived it.
 
@@ -78,12 +78,12 @@ def home_op(op: str, board: Optional[str] = None, *, task_id: str, event_id: int
     """``kanban_coordinator.READERS["helper"]``: one of the calls, on the computer that holds the board. ``task_id`` and
     ``event_id`` are the wake event's; ``card`` is the card a helper asks about. ``check`` answers why not, or None."""
     if op == "mint":
-        from hermes_cli.kanban_db_notify import mint_helper_grant
+        from hermes_cli.kanban_db_helper import mint_helper_grant
         token = secrets.token_urlsafe(32)
         mint_helper_grant(task_id, int(event_id), GRANT, KIND, _digest(token), seconds, board=board)
         return token
     if op == "check":
-        from hermes_cli.kanban_db_notify import helper_grant_refusal
+        from hermes_cli.kanban_db_helper import helper_grant_refusal
         if command not in COMMANDS:
             return f"a card-event helper has no {command or 'such command'}"
         if card != task_id:
@@ -93,7 +93,7 @@ def home_op(op: str, board: Optional[str] = None, *, task_id: str, event_id: int
         return _state(board, task_id)
     if op == "write":
         from hermes_cli.kanban_db import redact_review_value
-        from hermes_cli.kanban_db_notify import write_helper_answer
+        from hermes_cli.kanban_db_helper import write_helper_answer
         value = {**redact_review_value(record or {}), "claim_event_id": int(event_id)}      # it stays on the card
         if isinstance(value.get("final"), str):
             value["final"] = value["final"][-FINAL_MAX:]

@@ -161,7 +161,7 @@ def test_a_hook_cannot_move_a_read_to_another_card(req):
     assert "look at PR 7" in stub.on_tool(show)
 
 
-def test_the_runs_transcript_comes_once_with_the_grant_and_names_no_chat(req, home, tmp_path, monkeypatch):  # noqa: F811
+def test_the_runs_transcript_comes_once_with_the_grant_and_names_no_chat(req, home, tmp_path, monkeypatch):  # health: allow F811 -- a pytest fixture, imported by its name
     """A box's shell can write its own request lines, and in its run's store."""
     import sqlite3
     at = home / "profiles" / "alpha"

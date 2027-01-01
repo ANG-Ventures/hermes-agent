@@ -138,9 +138,10 @@ def boxed(at: Path, command: list[str]) -> list[str]:
         argv += ["--bind", str(at / name), str(at / name)]
     argv += ["--ro-bind", str(at / PROOF), f"{GATE}.proof",
              "--remount-ro", str(worker), "--remount-ro", "/"]      # last: nothing is mounted after them
+    account = os.getuid()  # windows-footgun: ok — a box is made on Linux only
     limits = [word for limit in LIMITS for word in ("-p", limit)]
     # Each of these becomes the next one: the supervisor's child stays one process, and bwrap inherits no more than it.
-    return ["/usr/bin/env", f"XDG_RUNTIME_DIR=/run/user/{os.getuid()}", "/usr/bin/systemd-run", "--user", "--scope", "--quiet", "--collect", *limits,
+    return ["/usr/bin/env", f"XDG_RUNTIME_DIR=/run/user/{account}", "/usr/bin/systemd-run", "--user", "--scope", "--quiet", "--collect", *limits,
             "--", "/bin/sh", "-c", _LAUNCH, str(at / FILTER),
             # no-tmp: ok — as above; the login shell's scratch directory is not in the box
             *argv, "--setenv", "TMPDIR", "/tmp", "--chdir", str(home), "--", *command]
