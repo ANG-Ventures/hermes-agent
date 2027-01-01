@@ -358,6 +358,103 @@ def test_a_file_that_could_not_be_sent_runs_when_it_comes_again_and_can(tmp_path
     there(tmp_path, monkeypatch, steps)
 
 
+def test_a_file_that_ran_and_cannot_be_sent_now_is_nothing_new(tmp_path, monkeypatch):
+    """Prism 02237485a9aa: an older message that waited took the room of the turn, and the message whose clip had run
+    counted as one with something new."""
+    path = picture(tmp_path / "cache")
+    message = entry("look", Sent("m1", words="look", files=(path,)), pictures=[path])
+
+    async def steps(say, asked):
+        await say(message)
+        monkeypatch.setattr(fabric_turn, "MEDIA_MAX_BYTES", len(PNG) - 1)
+        assert (await say(message))["already_ran"] is True and len(asked) == 1
+    there(tmp_path, monkeypatch, steps)
+
+
+def test_a_file_the_computer_could_not_use_runs_when_it_can(tmp_path, monkeypatch):
+    """Prism ada9041cd3aa: no ffmpeg there, and the clip was kept as given. While it still cannot be used the message
+    is nothing new; once it can, it runs."""
+    import agent.media_input as media_input
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(b"a clip")
+    message = fabric_turn._entry("s", "watch", "m1", {"sent": (Sent("m1", words="watch", files=(str(clip),)),)},
+                                 [{"kind": "video", "path": str(clip), "with_audio": True}])
+
+    def no_ffmpeg(path, **_more):
+        raise media_input.MediaUnavailable("ffmpeg is not installed")
+
+    async def steps(say, asked):
+        monkeypatch.setattr(media_input, "prepare_video", no_ffmpeg)
+        await say(message)
+        assert "ffmpeg is not installed" in str(asked[0]) and str(asked[0]).count("watch") == 1
+        assert (await say(message))["already_ran"] is True and len(asked) == 1
+        monkeypatch.setattr(media_input, "prepare_video", lambda path, **_more: media_input.PreparedMedia(
+            "video", path, [{"type": "text", "text": "[frames]"}], "[Video attached]"))
+        await say(message)
+        assert asked[1][-1]["text"] == "[frames]" and "Do not do again" in asked[1][0]["text"]
+        assert (await say(message))["already_ran"] is True and len(asked) == 2
+    there(tmp_path, monkeypatch, steps)
+
+
+def test_a_message_that_waits_has_the_files_of_its_last_delivery(tmp_path):
+    """Prism 6c086199009a: a restart cleared the cache; the message came again with a good copy, and the old path was
+    sent. It keeps its place."""
+    def message(folder):
+        path = picture(tmp_path / folder, f"{folder}.png")
+        return entry("look", Sent("m1", words="look", files=(path,)), pictures=[path])
+    fabric_turn.hold(tmp_path, "s", message("one"))
+    fabric_turn.hold(tmp_path, "s", entry("and this", Sent("m2", words="and this")))
+    (tmp_path / "one" / "one.png").unlink()
+    held = fabric_turn.hold(tmp_path, "s", message("two"))
+    assert [one["message"] for one in held] == ["look", "and this"]
+    [look, _] = fabric_turn._loaded(held)
+    assert [item["name"] for item in look["media"]] == ["two.png"] and look["message"] == "look"
+
+
+@pytest.mark.parametrize("kind", ["image", "audio", "video"])
+def test_a_files_name_shows_no_card_number(tmp_path, monkeypatch, kind):
+    """Prism a2954926f577, ab6ce7e28462: the row, the line of a file that is not sent, and its name there."""
+    from tests.gateway.test_card_mask_stores import VISA, _setting
+    number = "".join(filter(str.isdigit, VISA))
+    path = picture(tmp_path / "cache", f"{number}.png")
+    with _setting(True):
+        kept = fabric_turn._entry("s", "look", "m1", {"sent": (Sent("m1", words="look", files=(path,)),)},
+                                  [{"kind": kind, "path": path}])
+        sent = fabric_turn._loaded([kept])
+        monkeypatch.setattr(fabric_turn, "MEDIA_MAX_BYTES", 1)
+        unsent = fabric_turn._loaded([kept])
+    assert number[-4:] in kept["row"]["content"] and "could not be sent" in unsent[0]["message"]
+    assert number not in json.dumps([kept["row"], sent, unsent])
+    assert kept["deliveries"][0]["media"][0]["path"] == path     # where the file is opened
+
+
+def test_an_edit_of_a_hidden_number_has_the_name_its_stored_copy_has():
+    """Prism 3c9dd35ac239 asks for a name by the words as typed. The durable queue and the restart spool keep them
+    masked, so the same message read back from there would be another one and run twice."""
+    from tests.gateway.test_card_mask_stores import VISA, _setting
+    event = MessageEvent(text=f"Card: {VISA}\nCVC: 817", source=DM, message_id="m1")
+    with _setting(True):
+        stored = inbound_record.admitted(None, event)
+        assert "817" not in stored.text
+        assert ids(stored) == ids(event)
+
+
+def test_a_transcribed_clip_still_names_its_message_beside_a_photo(tmp_path, monkeypatch):
+    """Prism 800940ba2850: the clip has left ``media_urls`` once it is transcribed; the replay dropped its name."""
+    from gateway.run_inbound_media import rehome_inbound_media
+    monkeypatch.setattr("gateway.run_inbound_media.get_routing_process_hermes_home", lambda: tmp_path)
+    monkeypatch.setattr("gateway.run_inbound_media.get_hermes_home", lambda: tmp_path)
+    note, photo = tmp_path / "note.ogg", picture(tmp_path / "cache")
+    note.write_bytes(b"OggS")
+    event = MessageEvent(text="", source=DM, delivery_id="d1", message_type=MessageType.PHOTO,
+                         media_urls=[str(note), photo], media_types=["audio/ogg", "image/png"])
+    before = ids(event)
+    inbound_record.note_sent(event)
+    event.media_urls, event.media_types = [photo], ["image/png"]
+    rehome_inbound_media(event)
+    assert ids(event) == before
+
+
 def test_no_name_of_a_part_shows_what_the_turn_hides(tmp_path):
     """Prism 3c9dd35ac239: a CVC is one only beside its card, which another of the joined messages holds."""
     from tests.gateway.test_card_mask_stores import VISA, _setting

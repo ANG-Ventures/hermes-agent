@@ -72,7 +72,7 @@ from typing import Any, Optional
 
 from fabric.lease import LeaseClient, http_post
 from fabric.receiver.service import call
-from fabric.session.deliveries import left_to_run, user_message
+from fabric.session.deliveries import to_ask
 from fabric.sync import arrive, home_lock
 from fabric.sync.__main__ import _admin
 from fabric.sync.pull import _acked, _unpushed
@@ -536,7 +536,7 @@ class SessionHost:
                 # The messages of the turn whose turn did not begin here before: a gateway that was killed after
                 # its send sends the message again, and it is not run a second time.
                 named = message.get("deliveries") or []
-                new, names = left_to_run(named, ran_before(self.home, session_id))
+                new, names, asked = to_ask(self.home, named, ran_before(self.home, session_id))
                 if message["turn"] in self.stops:    # stopped while the conversation was pulled
                     ran = {"interrupted": True}
                 elif named and not new:
@@ -548,7 +548,6 @@ class SessionHost:
                     # After the rows as repaired, not as stored: a dropped call leaves the message before it last.
                     if new and history and history[-1].get("role") == "user":
                         history.append(self._close_unanswered(session_id, after_calls))
-                    asked = user_message(self.home, new)
                     if new:     # the last step before the agent: a turn that fails before it began nothing
                         note_ran(self.home, session_id, names)
                     ran = agent.run_conversation(

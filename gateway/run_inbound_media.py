@@ -138,9 +138,10 @@ def rehome_inbound_media(event: MessageEvent) -> None:
             continue
         rewritten[i] = str(dest)
         _render_attachment(event, raw, str(dest))
-    moved = {raw: path for i, (raw, path) in enumerate(zip(event.media_urls, rewritten)) if i not in failed}
-    if getattr(event, "_made_of", None):
-        event._made_of = tuple(one._replace(files=tuple(moved[path] for path in one.files if path in moved)) for one in inbound_record.sent(event))
+    if getattr(event, "_made_of", None):    # a clip that was transcribed has left ``media_urls`` and still names its message
+        moved, lost = dict(zip(event.media_urls, rewritten)), {event.media_urls[i] for i in failed}
+        event._made_of = tuple(one._replace(files=tuple(moved.get(path, path) for path in one.files if path not in lost))
+                               for one in inbound_record.sent(event))
     event.media_urls = rewritten
     # Keep the parallel arrays aligned when a source cannot be used.
     if failed:

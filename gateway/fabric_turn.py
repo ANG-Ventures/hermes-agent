@@ -148,9 +148,14 @@ def hold(home: Path, session_id: str, entry: Optional[dict]) -> list[dict]:
     """*entry* is on disk before its turn waits for a computer; the answer is every message that waits, it last.
     None adds nothing: the turn a restart resumes brings no message of its own."""
     with _waiting_lock:
-        # An event that is delivered again while its first delivery still waits (same owner) is one message.
-        if entry is not None and entry["owner"] not in {kept["owner"] for kept in waiting(home, session_id)}:
-            path = _waiting_file(home, session_id)
+        # An event that is delivered again while its first delivery still waits (same owner) is one message. It keeps
+        # its place, and its files are those of now: the first delivery's can be gone from the cache.
+        before = waiting(home, session_id)
+        path = _waiting_file(home, session_id)
+        if entry is not None and entry["owner"] in {kept["owner"] for kept in before}:
+            if any(delivery.get("media") for delivery in entry["deliveries"]):
+                _rewrite(path, [entry if kept["owner"] == entry["owner"] else kept for kept in before])
+        elif entry is not None:
             path.parent.mkdir(mode=0o700, exist_ok=True)
             held = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
             try:    # on a line of its own, also after a line a kill cut short
@@ -174,9 +179,16 @@ def release(home: Path, session_id: str, owners: Any) -> None:
         if not left:
             path.unlink(missing_ok=True)
             return
-        fresh = path.with_name(path.name + ".new")
-        fresh.write_text("".join(json.dumps(entry) + "\n" for entry in left), encoding="utf-8")
-        os.replace(fresh, path)
+        _rewrite(path, left)
+
+
+def _rewrite(path: Path, entries: list[dict]) -> None:
+    fresh = path.with_name(path.name + ".new")
+    with fresh.open("w", encoding="utf-8") as file:
+        file.write("".join(json.dumps(entry) + "\n" for entry in entries))
+        file.flush()
+        os.fsync(file.fileno())     # it is the only copy of what waits
+    os.replace(fresh, path)
 
 
 #: The most bytes of pictures and clips one turn sends a pool computer: they travel in the turn's one line.
@@ -281,9 +293,8 @@ def _entry(session_id: str, message: Any, inbound_message_id: Optional[str], per
     persist = persist or {}
     shown = message if persist.get("message") is None else persist["message"]
     raw = message
-    content, message = inbound_record.row_content(shown, turn=message), inbound_record.row_content(message, turn=shown)
-    if media:
-        content = _shown_media(content or "", media)
+    row_text = _shown_media(shown or "", media) if media else shown     # masked with the files' names in it
+    content, message = inbound_record.row_content(row_text, turn=message), inbound_record.row_content(message, turn=shown)
     sent = persist.get("sent") or (inbound_record.Sent(inbound_message_id),)
     around = inbound_record.said_words(raw, shown)
     parts = [_parts(session_id, one, "its text" if len(sent) == 1 else f"the text of message {number} of {len(sent)}", around)
@@ -324,11 +335,12 @@ def _deliveries(entry: dict) -> list[dict]:
 
 def _loaded(held: list[dict]) -> list[dict]:
     """The deliveries of *held* as they are sent: each picture and clip with its bytes, as the computer has no file of
-    this one. What cannot be read, or is too much for one turn, is said in the text, and named as not sent: the file
-    itself has not run, and does when the message comes again and it can be sent. Blocking."""
+    this one. What cannot be read, or is too much for one turn, is said in the text, and its part is ``not_given``: the
+    file itself has not run, and does when the message comes again and it can be sent. Blocking."""
     left, loaded = MEDIA_MAX_BYTES, []
     for delivery in (delivery for entry in held for delivery in _deliveries(entry)):
         media, lost, kept = [], [], set()
+        names = {part["path"]: part["id"] for part in delivery.get("parts") or () if part.get("path")}
         for item in delivery.get("media") or ():
             path = Path(item["path"])
             try:
@@ -337,16 +349,16 @@ def _loaded(held: list[dict]) -> list[dict]:
                 data = path.read_bytes()
             except OSError as error:
                 logger.warning("fabric: the %s of a message is not sent: %s", item["kind"], error.strerror or error)
-                lost.append(f"[The {item['kind']} {path.name} that came with this message could not be sent to this "
-                            f"computer: {error.strerror or error}.]")
+                lost.append(f"[The {item['kind']} {inbound_record.masked_name(path.name)} that came with this message "
+                            f"could not be sent to this computer: {error.strerror or error}.]")
                 continue
             kept.add(item["path"])
             left -= len(data)
-            media.append({**{name: value for name, value in item.items() if name != "path"}, "name": path.name,
+            media.append({**{name: value for name, value in item.items() if name != "path"},
+                          "name": inbound_record.masked_name(path.name), "part": names.get(item["path"]),
                           "data": base64.b64encode(data).decode("ascii")})
         gone = {item["path"] for item in delivery.get("media") or ()} - kept
-        parts = [{"id": _digest(f"{part['id']}\nnot sent"), "what": f"that {part['what']} could not be sent"}
-                 if part.get("path") in gone else {"id": part["id"], "what": part["what"]}
+        parts = [{"id": part["id"], "what": part["what"], **({"not_given": True} if part.get("path") in gone else {})}
                  for part in delivery.get("parts") or ()]
         loaded.append({**delivery, **({"parts": parts} if parts else {}), "message": "\n\n".join(filter(None, [*lost, delivery["message"]])),
                        **({"media": media} if "media" in delivery else {})})
