@@ -4355,9 +4355,7 @@ async def dispatch(runner: Any, *, board: Optional[str], task: Any, event_id: in
         "child_session": None, "subagent_id": None, "state": STATE_CLAIMED,
         "claimed_at": _time.time(), "max_minutes": MAX_MINUTES, "resurfaced": False,
     }
-    # A chat with wide actions keeps the helper of every ``mechanical_wake`` type, listed or not.
-    keeps = disposition.row == ROW_MECHANICAL_WAKE and await asyncio.to_thread(wake_wide.on, entry)
-    straight = None if keeps else await asyncio.to_thread(
+    straight = None if await wake_wide.at_dispatch(runner, entry) else await asyncio.to_thread(
         wake_route.straight_event, board, task_id, event_id, disposition.row)
     pooled = None
     if straight is None:

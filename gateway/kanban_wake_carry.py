@@ -84,6 +84,11 @@ async def keep(runner: Any, handback: dict) -> bool:
         return False
 
 
+def _shown(line_id: str, text: str) -> str:
+    """One line of the note. Its id tells it from an earlier event of the card with the same words."""
+    return f"- {text} ({line_id})"
+
+
 def _read(key: str, history: Any = ()) -> Carry:
     """The chat's kept lines, without those its transcript has and those that rode often enough (both are forgotten)."""
     from gateway.run_turn_persistence import GatewayTurnPersistenceMixin
@@ -93,14 +98,14 @@ def _read(key: str, history: Any = ()) -> Carry:
         return Carry()
     rows = [row for row in history or () if isinstance(row, dict) and row.get("role") == "user"]
     over = {i for i, (text, rides) in lines.items() if rides >= RIDES_MAX or any(
-        GatewayTurnPersistenceMixin._row_carries_note(row, f"- {text}") for row in rows)}  # noqa: SLF001
+        GatewayTurnPersistenceMixin._row_carries_note(row, _shown(i, text)) for row in rows)}  # noqa: SLF001
     if over:
         _change(key, lambda now: {i: line for i, line in now.items() if i not in over})
     left = {i: text for i, (text, _rides) in lines.items() if i not in over}
     if not left:
         return Carry()
     return Carry("[Card events a helper finished since your last message. Nothing to do; the full text is on each card.\n"
-                 + "\n".join(f"- {text}" for text in left.values()) + "]", key, tuple(left))
+                 + "\n".join(_shown(i, text) for i, text in left.items()) + "]", key, tuple(left))
 
 
 async def peek(session_key: str | None, history: Any) -> Carry:

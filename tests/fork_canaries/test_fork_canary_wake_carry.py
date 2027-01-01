@@ -51,7 +51,7 @@ async def test_a_queued_follow_up(tmp_path, monkeypatch):
         calls = []
 
         def run_conversation(self, message, **kwargs):
-            saved = {"role": "user", "content": message, "api_content": f"{message}\n\n- {told}"}
+            saved = {"role": "user", "content": message, "api_content": f"{message}\n\n- {told} (del-2)"}
             return {**super().run_conversation(message, **kwargs), "messages": [saved]}
 
     followup._install_fake_agent(monkeypatch, tmp_path, Agent)

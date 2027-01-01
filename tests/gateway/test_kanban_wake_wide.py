@@ -167,6 +167,25 @@ def test_an_absent_block_or_another_chats_key_is_off(rig):
     assert wide.on({"home_sid": rig.sid}) and not wide.on({"home_sid": "another"}) and not wide.on({})
 
 
+def test_a_config_that_is_broken_now_is_off(rig):
+    tid, entry = rig.mechanical()
+    assert wide.on(entry)
+    (get_hermes_home() / "config.yaml").write_text("delegation: [")
+    assert not wide.on(entry) and not _do(entry, "note")["ok"] and not _comments(tid)
+
+
+def test_a_card_that_holds_its_chats_session_key_follows_the_chats_switch(rig):
+    rig.switch(True, straight_to_chat=["detached-run-ok"])
+    key, tid = rig.env["group"].session_key, _card(rig.env)
+    with kb.connect_closing() as conn, kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET session_id = ? WHERE id = ?", (key, tid))
+    _raw_event(tid, "mechanical_wake", {"source": "detached-run", "episode": "detached:r1", "rc": "0", "text": "job"})
+    tick(rig.env)
+    [entry] = rig.env["dispatched"]
+    assert entry["home_sid"] == key
+    assert "- close: " in ah.build_goal(entry) and _do(entry, "note")["ok"]
+
+
 @pytest.mark.parametrize("row", sorted(wide.ADDED))
 def test_the_brief_names_what_the_switch_adds(rig, row):
     goal = ah.build_goal({"row": row, "home_sid": rig.sid, "task_id": "t_1", "delegation_id": "d", "verdict_nonce": "n"})
@@ -367,6 +386,21 @@ def test_park_needs_an_end_the_board_takes(rig, park, needle):
     _passed_on(_do(entry, "park", park=park), tid, needle)
 
 
+def test_park_has_no_early_end_that_the_helper_may_not_choose(rig):
+    from hermes_cli.kanban_db_waits import _early_exits
+
+    tid, entry = rig.mechanical()
+    with kb.connect_closing() as conn:
+        said = {"action": "park", "summary": "soak; unblock_when\t: event:ready", "park": {"until": "+6h"}}
+        made = wide.plan(kb, conn, entry, said)
+        assert not _early_exits(int(time.time()), made.reason, None)
+    with kb.connect_closing() as conn, kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET body = 'unblock_when: event:ready' WHERE id = ?", (tid,))
+    with kb.connect_closing() as conn, pytest.raises(wide.Refused, match="would end this park on event"):
+        wide.plan(kb, conn, entry, said)
+    assert _status(tid) == "review"
+
+
 def test_park_never_takes_a_card_that_would_return_to_a_worker(rig):
     tid, entry = rig.mechanical(status="blocked")
     _passed_on(_do(entry, "park", park={"until": "+6h"}), tid, "could come back to a worker", status="blocked")
@@ -541,6 +575,13 @@ def test_a_line_is_kept_until_the_transcript_has_it(rig):
     carry.add("chat", "del-2", "two")
     assert carry._read("chat", [_row(first.note)]).ids == ("del-2",)
     assert carry._read("chat", []).ids == ("del-2",)
+
+
+def test_a_second_event_with_the_same_words_is_not_taken_for_the_first(rig):
+    carry.add("chat", "del-1", "helper acknowledged an event of t_1: nothing owed")
+    first = carry._read("chat", [])
+    carry.add("chat", "del-2", "helper acknowledged an event of t_1: nothing owed")
+    assert carry._read("chat", [_row(first.note)]).ids == ("del-2",)
 
 
 def test_a_runtime_that_saves_no_notes_repeats_a_line_a_few_times_only(rig):

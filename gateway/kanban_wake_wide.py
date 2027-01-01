@@ -16,6 +16,7 @@ comes back to review.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import re
@@ -80,15 +81,36 @@ class Refused(RuntimeError):
 # --- the switch ---------------------------------------------------------------------------------------------------
 
 def on(entry: dict) -> bool:
-    """The switch of the event's home chat (blocking)."""
+    """The switch of the event's home chat (blocking). The config is read strictly: of a file that is broken now, the
+    last good copy may still say true."""
     from gateway.kanban_wake_child_route import wake_child_cfg
+    from hermes_cli.config_store import ConfigLayer, ConfigStore, OnReadError
 
     try:
-        chats = wake_child_cfg().get("wide_actions")
+        config = ConfigStore.active().read(ConfigLayer.MERGED, on_error=OnReadError.RAISE, readonly=True)
+        chats = wake_child_cfg(config.get("delegation") or {}).get("wide_actions")
     except Exception as exc:  # health: allow BLE001 -- an unreadable switch is off
         logger.warning("kanban wide actions: switch not read, off: %s", type(exc).__name__)
         return False
-    return isinstance(chats, dict) and chats.get(str(entry.get("home_sid") or "")) is True
+    return isinstance(chats, dict) and any(
+        chats.get(str(sid)) is True for sid in (entry.get("home_chat_sid"), entry.get("home_sid")) if sid)
+
+
+async def at_dispatch(runner: Any, entry: dict) -> bool:
+    """Note the session id of the event's chat on the claim: a card may hold a session key, an older session of the chat
+    or an operator's name instead. True: the chat keeps its helper for a ``mechanical_wake`` type that is listed on
+    ``straight_to_chat``."""
+    from gateway import kanban_boomerang_wake as ah
+
+    if entry.get("row") not in ADDED:
+        return False
+    try:
+        home = await asyncio.to_thread(ah._entry_home, getattr(runner, "session_store", None), entry,  # noqa: SLF001
+                                       entry.get("home_sid") or "")
+        entry["home_chat_sid"] = str(getattr(home, "session_id", "") or "")
+    except Exception as exc:  # health: allow BLE001 -- the card's own id still decides
+        logger.warning("kanban wide actions: chat of %s not read: %s", entry.get("task_id"), type(exc).__name__)
+    return entry["row"] == ah.ROW_MECHANICAL_WAKE and await asyncio.to_thread(on, entry)
 
 
 def added(entry: dict) -> frozenset:
@@ -172,7 +194,7 @@ def _job_obligation(kb: Any, conn: Any, entry: dict) -> Any:
 
 
 def _plan_park(kb: Any, verdict: dict, task: Any) -> Plan:
-    from hermes_cli.kanban_db_waits import parse_spec
+    from hermes_cli.kanban_db_waits import _early_exits, parse_spec
 
     if task.status != "review":
         raise Refused(f"only a card in review can be parked; this one is {task.status} and could come back to a worker")
@@ -192,6 +214,10 @@ def _plan_park(kb: Any, verdict: dict, task: Any) -> Plan:
         if kind not in PARK_PREDICATES or re.search(r"\s", target or ""):
             raise Refused(f"a helper's park ends on {' or '.join(PARK_PREDICATES)}, not on {_line(event)!r}")
         reason += f"\nunblock_when: {kind}:{target}"
+    # The board also reads the reason and, when that names nothing, the card's body.
+    ends = {spec[0] for spec in _early_exits(at, reason, task.body)}
+    if ends - set(PARK_PREDICATES):
+        raise Refused(f"the board would end this park on {', '.join(sorted(ends))}, which a helper may not choose")
     return Plan(until=at, reason=reason)
 
 
@@ -202,7 +228,7 @@ def _reason(verdict: dict) -> str:
     said = _comment_text(verdict.get("summary"))
     if not said:
         raise Refused("the verdict gives no reason")
-    return f"{MARKER} {re.sub(r'(?i)unblock_when[ ]*:', 'unblock_when', said)}"
+    return f"{MARKER} {re.sub(r'(?i)unblock_when', 'unblock-when', said)}"
 
 
 # --- drop_followup ------------------------------------------------------------------------------------------------
