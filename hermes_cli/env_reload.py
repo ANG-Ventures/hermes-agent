@@ -105,9 +105,12 @@ class LoadAgain(NamedTuple):
     def refill_sources(self, home: Path) -> None:
         """Give a name the files left blank, or at the inherited value, which is below every source, what a source that
         fills gaps wrote there: it is asked only once."""
+        from hermes_cli.env_loader import get_secret_source_values
+
         fills = _source_writes(home)[0] if self.refill else {}
+        supplied = get_secret_source_values(home).keys() | fills.keys()  # this load may have asked the sources again
         for name, (_values, seen, base) in self.beneath.items():
-            if seen != base and os.environ.get(name) == seen:
+            if name in supplied and seen != base and os.environ.get(name) == seen:
                 if (value := base or fills.get(name)) is None:
                     del os.environ[name]
                 else:
