@@ -1066,7 +1066,7 @@ def _load_dotenv_with_fallback(
         lookup_env = _dotenv_lookup_env(load_pass)
         resolved = _resolve_dotenv_assignments(assignments, lookup_env, override=override)
         for name, value in resolved.items():
-            if value is None or (not override and name in (lookup_env if refill else os.environ)):
+            if value is None or (not override and (process_env_key(name) in lookup_env if refill else name in os.environ)):
                 continue
             if is_launch_only_env_key(name):
                 _warn_launch_only_key(f"dotenv {path}", name)
@@ -1501,6 +1501,7 @@ def load_hermes_dotenv(
         _apply_external_secret_sources(home_path)
         if released := held - _retained_source_writes(home_path):  # no source supplies these any more
             publish_inherited_env(home_path, load_pass=load_pass, elsewhere=elsewhere, only=released)
+    again.refill_sources(home_path)
     _apply_managed_env(load_pass=load_pass)
 
     # config.yaml owns terminal.*, but the override=True loads above let a stale TERMINAL_ENV=docker in

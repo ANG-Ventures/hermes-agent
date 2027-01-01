@@ -17,20 +17,16 @@ from hypothesis import HealthCheck, given, settings, strategies as st
 
 from agent.secret_sources import registry
 from agent.secret_sources.base import FetchResult
-from hermes_cli import env_loader
+from terminal_backends.local import restore_managed_env
+from hermes_cli import env_loader, env_reload
 from hermes_cli.config import reload_env
-
-try:
-    from hermes_cli import env_reload
-except ImportError:  # the recording below was made on a commit without it
-    env_reload = None
 
 NAME, PIN, OTHER = NAMES = "OPENROUTER_API_KEY", "XAI_API_KEY", "GROQ_API_KEY"
 LAYERS = ("root", ".env", ".op.env", "project")
 LABELS = dict(zip(LAYERS, ("root", "env", "openv", "project")))
 STATE = ("_DOTENV_PUBLISHED", "_INHERITED_SEEN", "_INHERITED_LIVE", "_SECRET_SOURCE_VALUES_BY_HOME",
          "_SECRET_SOURCE_RESTORE_BY_HOME", "_SECRET_SOURCE_WRITES_BY_HOME", "_DOTENV_SEEN", "_APPLIED_HOMES",
-         "_LOADED_DOTENV_KEYS", "_RELOAD_RECEIPTS")
+         "_LOADED_DOTENV_KEYS", "_MANAGED_DOTENV_KEYS", "_RELOAD_RECEIPTS")
 SEQUENCES = ((True,), (False,), (True, False), (False, True), (True, True))  # each load: with the project file or not
 UNLISTED = Path(__file__).parents[1] / "fixtures" / "env_reload_unlisted.json"
 
@@ -71,8 +67,7 @@ class Rig:
     def start(self, values, *loads, shell=None, **launch):
         for state in STATE:
             getattr(env_loader, state).clear()
-        if env_reload is not None:
-            env_reload._RECEIPTS.clear()
+        env_reload._RECEIPTS.clear()
         env_loader._LAUNCH_ENVIRON = None
         environ = {**self.clean, "HERMES_HOME": str(self.home), **({NAME: shell} if shell else {}), **launch}
         os.environ.clear()
@@ -110,8 +105,7 @@ def _process(monkeypatch):
     for state in STATE:
         monkeypatch.setattr(env_loader, state, type(getattr(env_loader, state))())
     monkeypatch.setattr(env_loader, "_LAUNCH_ENVIRON", None)
-    if env_reload is not None:
-        monkeypatch.setattr(env_reload, "_RECEIPTS", {})
+    monkeypatch.setattr(env_reload, "_RECEIPTS", {})
     yield
     os.environ.clear()
     os.environ.update(saved)
@@ -305,6 +299,94 @@ def test_a_load_between_a_deletion_and_reload_does_not_hide_the_deletion(tmp_pat
     rig.load()
     rig.load()
     assert rig.reloaded() == [None, None]
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.skipif(getattr(os, "geteuid", lambda: 1)() == 0, reason="root reads any file")
+@pytest.mark.parametrize("token", ["launcher", None])
+def test_an_unreadable_op_env_matters_only_where_a_load_reads_it(tmp_path, monkeypatch, token):  # 351d0cf85d94
+    rig = Rig(tmp_path, monkeypatch)
+    rig.start({".env": "old", ".op.env": "op"}, True, **({"OP_SERVICE_ACCOUNT_TOKEN": token} if token else {}))
+    rig.files[".op.env"].chmod(0)
+    rig.set(".env", "new")
+    assert rig.reloaded() == ["new" if token else "old", None]
+
+
+@pytest.mark.parametrize("line", ["", "${UNSET_NAME}"])
+def test_a_second_load_keeps_a_fill_sources_value_over_a_blank_own_line(tmp_path, monkeypatch, line):  # 17ba8e9650c1
+    rig = Rig(tmp_path, monkeypatch, pin=True, source="fill")
+    rig.start({".env": line}, True, True)
+    assert rig.now() == rig.reloaded() == ["vault", "vault"]
+
+
+def test_a_line_sees_the_inherited_value_a_source_overrides(tmp_path, monkeypatch):  # 3fcfb0c850d8
+    rig = Rig(tmp_path, monkeypatch, source="override")
+    rig.start({"root": "root"}, True)
+    assert rig.now() == ["vault", None]
+    rig.files[".env"].write_text(f"{PIN}=${{{NAME}:-missing}}\n")
+    assert rig.reloaded() == ["vault", "root"]
+    rig.start({"root": "root"})
+    rig.files[".env"].write_text(f"{PIN}=${{{NAME}:-missing}}\n")
+    rig.load()
+    assert rig.now() == ["vault", "root"]
+
+
+def test_a_deleted_managed_value_does_not_return_as_a_launch_value(tmp_path, monkeypatch):  # aa0ddff950ef
+    rig = Rig(tmp_path, monkeypatch)
+    rig.managed.write_text(f"{NAME}=managed\n")
+    rig.start({}, True, shell="managed")
+    rig.managed.write_text("")
+    assert rig.reloaded() == rig.reloaded() == [None, None]
+
+
+@pytest.mark.platforms("windows")
+def test_a_line_sees_a_lower_case_name_of_its_own_file(tmp_path, monkeypatch):  # 6651c9a04805
+    """Names fold in the process environment there, not inside one file."""
+    rig = Rig(tmp_path, monkeypatch)
+    rig.start({})
+    for part in ("example", "rotated"):
+        rig.files[".env"].write_text(f"key_part={part}\n{NAME}=${{key_part}}\n")
+        (reload_env if part == "rotated" else rig.load)()
+        assert rig.now() == [part, None]
+    rig.files[".op.env"].write_text(f"{NAME.lower()}=op\n")
+    rig.load()
+    assert rig.now() == ["rotated", None]
+
+
+def test_a_deleted_managed_pin_is_no_longer_policy_for_a_routed_child(tmp_path, monkeypatch):  # dada3a7549f0
+    rig = Rig(tmp_path, monkeypatch)
+    rig.start({".env": "launch"}, True)
+    for text, child in ((f"{NAME}=managed\n", "managed"), ("", "routed")):
+        rig.managed.write_text(text)
+        reload_env()
+        assert restore_managed_env({NAME: "routed"}) == {NAME: child}
+
+
+@pytest.mark.parametrize("config", ["", "terminal:\n  cwd: /configured\n"])
+def test_reload_keeps_the_working_directory_the_cli_selected(tmp_path, monkeypatch, config):  # c86774c24b6a
+    """Also when another line was edited, and after one more load."""
+    rig = Rig(tmp_path, monkeypatch)
+    with (rig.home / "config.yaml").open("a") as file:
+        file.write(config)
+    rig.start({".env": "env"})
+    rig.files["project"].write_text("TERMINAL_CWD=/project\n")
+    rig.load()
+    os.environ["TERMINAL_CWD"] = "/workspace"  # as hermes_cli.cli_config_load does after the load
+    for edit in (None, "first", "second"):
+        if edit:
+            rig.set(".env", edit)
+        reload_env()
+        assert os.environ["TERMINAL_CWD"] == "/workspace"
+
+
+def test_reload_with_no_file_changed_restores_only_what_it_restored_before(tmp_path, monkeypatch):
+    """A value code of this process set since the load: the profile's own line takes it back, another file's does not."""
+    rig = Rig(tmp_path, monkeypatch)
+    rig.start({".env": "env"})
+    rig.files["project"].write_text(f"{PIN}=project\n")
+    rig.load()
+    os.environ.update({NAME: "code", PIN: "code"})
+    assert rig.reloaded() == rig.reloaded() == ["env", "code"]
 
 
 def _unlisted(tmp_path, monkeypatch):
