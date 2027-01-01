@@ -15,8 +15,12 @@ relay door (no ``-N``); an ``x`` face with ``-N`` is a pin onto one seat.
 
 from __future__ import annotations
 
+import json
+import os
 import re
 from typing import Optional
+
+from hermes_constants import hermes_home_text
 
 _LANE_RE = re.compile(r"^claude-([abcd])([thsa]?)([pl])([xr])([fs]?)(?:-(\d+))?$")
 # The pins whose -N names the sub that serves them, so the name alone attributes a call (modes per
@@ -61,28 +65,26 @@ def is_relay_backed(provider: Optional[str]) -> bool:
     return is_relay_pooled(provider) or is_relay_pinned(provider)
 
 
+_TABLE_TAIL = os.sep + os.path.join("plugins", "model-providers", "lane-names.json")
 _TABLE_MEMO: dict = {}      # path -> (mtime, table): one process serves several profile homes
 
 
 def _lane_table() -> Optional[dict]:
-    """``$HERMES_HOME/plugins/model-providers/lane-names.json`` (hermes-home), memoised on mtime; None
-    when absent or unreadable."""
-    import json
-
+    """``$HERMES_HOME/plugins/model-providers/lane-names.json`` (hermes-home), memoised on mtime: one stat
+    per call, and the same object while the file is unchanged. None when absent or unreadable."""
     try:
-        from hermes_constants import get_hermes_home
-
-        path = get_hermes_home() / "plugins" / "model-providers" / "lane-names.json"
-        stamp = path.stat().st_mtime_ns
+        path = hermes_home_text() + _TABLE_TAIL     # as the home is bound now: it may be a link that moves
+        stamp = os.stat(path).st_mtime_ns
     except Exception:
         return None
-    memo = _TABLE_MEMO.get(str(path))
+    memo = _TABLE_MEMO.get(path)
     if memo is None or memo[0] != stamp:
         try:
-            table = json.loads(path.read_text(encoding="utf-8-sig"))
+            with open(path, encoding="utf-8-sig") as file:
+                table = json.load(file)
         except Exception:
             table = None
-        memo = _TABLE_MEMO[str(path)] = (stamp, table if isinstance(table, dict) else None)
+        memo = _TABLE_MEMO[path] = (stamp, table if isinstance(table, dict) else None)
     return memo[1]
 
 

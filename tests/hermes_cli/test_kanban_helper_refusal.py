@@ -1,5 +1,6 @@
-"""A card-event helper on a pool host ends on a safety refusal (t_c8e96ae5): the pool host's own code from ``run`` to its
-answer, in a process of its own, with two model lanes on this computer. Its owner moves the job, never its list."""
+"""A card-event helper on a pool host ends on a safety refusal (t_c8e96ae5) and, with a chain, waits for an overloaded
+provider once (t_e3667fc9): the pool host's own code from ``run`` to its answer, in a process of its own, with two model
+lanes on this computer. After a refusal its owner moves the job, never its list."""
 from __future__ import annotations
 
 import json
@@ -20,6 +21,8 @@ import json, sys
 from pathlib import Path
 sys.path.insert(0, @REPO@)      # the pinned test environment has no installed hermes_cli
 from hermes_cli import kanban_helper_remote as remote, kanban_loop_remote as loop
+from agent import turn_recovery_autorecover as ladder
+ladder.ladder_wait_seconds = lambda *_a: 0.0        # the cycles are counted here, not waited for
 loop.send_transcript_home = lambda *_a: None
 home, out = map(Path, sys.argv[1:])
 
@@ -82,21 +85,15 @@ def lanes():
     server.server_close()
 
 
-@pytest.mark.parametrize("first, ends", [
-    ((200, "content_filter"), True),
-    ((400, "Content Exists Risk"), True),
-    ((401, "bad key"), False),          # the list is still there for everything else
-])
-def test_a_refused_helper_asks_no_other_lane(lanes, tmp_path, first, ends):
-    port, asked, answers = lanes
-    answers["first"] = first
+def _helper(port, tmp_path, chain=("second",), **config):
+    """The answer of one helper whose route is ``first`` and whose list is ``chain``."""
     home, out = tmp_path / "run" / "profiles" / "p", tmp_path / "answer.json"
     home.mkdir(parents=True)
     (home / "config.yaml").write_text(json.dumps({
         "model": {"provider": "first", "default": "first-model"},
         "providers": {n: {"base_url": f"http://127.0.0.1:{port}/{n}/v1", "api_key": "k", "model": f"{n}-model",
                           "models": {f"{n}-model": {"context_length": 200000}}} for n in ("first", "second")},
-        "fallback_providers": [{"provider": "second", "model": "second-model"}]}), encoding="utf-8")
+        "fallback_providers": [{"provider": n, "model": f"{n}-model"} for n in chain], **config}), encoding="utf-8")
     script = tmp_path / "pool_side.py"
     script.write_text(_POOL_SIDE.replace("@REPO@", repr(str(REPO))), encoding="utf-8")
     env = {k: v for k, v in os.environ.items() if not k.startswith(("HERMES_KANBAN_", "KANBAN_"))}
@@ -105,8 +102,33 @@ def test_a_refused_helper_asks_no_other_lane(lanes, tmp_path, first, ends):
     ran = subprocess.run([sys.executable, str(script), str(home), str(out)], env=env, cwd=tmp_path, capture_output=True,
                          text=True, timeout=240)
     assert out.exists(), ran.stderr[-3000:]
-    said = json.loads(out.read_text(encoding="utf-8"))
+    return json.loads(out.read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("first, ends", [
+    ((200, "content_filter"), True),
+    ((400, "Content Exists Risk"), True),
+    ((401, "bad key"), False),          # the list is still there for everything else
+])
+def test_a_refused_helper_asks_no_other_lane(lanes, tmp_path, first, ends):
+    port, asked, answers = lanes
+    answers["first"] = first
+    said = _helper(port, tmp_path)
     assert ("second" in asked) is not ends, (asked, said)
     assert "first" in asked
     assert (said["final"] == "") is ends and ("read by second" in said["final"]) is not ends, said
     assert bool(said["error"]) is ends
+
+
+@pytest.mark.parametrize("chain, second, calls", [
+    (["second"], 200, ["first", "second"]),                 # the list comes before any recovery cycle
+    (["second"], 503, ["first", "second", "second"]),       # no lane left: one cycle, as a gateway helper with a chain
+    ([], 200, ["first"] * 6),                               # no chain: the configured five
+])
+def test_a_helper_with_a_chain_makes_one_recovery_cycle(lanes, tmp_path, chain, second, calls):
+    """Five cycles held a helper about 300 s of its 600 when every lane of its chain was overloaded."""
+    port, asked, answers = lanes
+    answers.update(first=(503, "Overloaded"), second=(second, "stop" if second == 200 else "Overloaded"))
+    said = _helper(port, tmp_path, chain, agent={"api_max_retries": 1})
+    assert asked == calls, said
+    assert bool(said["error"]) is (calls[-1] == "first" or second != 200), said

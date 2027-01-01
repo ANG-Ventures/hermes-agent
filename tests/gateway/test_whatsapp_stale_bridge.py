@@ -136,14 +136,12 @@ def _setup_bridge_dir(tmp_path: Path) -> Path:
 
 
 def _fresh_node_modules(bridge_dir: Path) -> None:
-    """Create node_modules with a stamp matching the current package.json."""
-    from plugins.platforms.whatsapp.adapter import _file_content_hash
+    """Create node_modules with a stamp matching the current package.json and lock."""
+    from plugins.platforms.whatsapp.adapter import _bridge_deps_hash
 
     nm = bridge_dir / "node_modules"
     nm.mkdir()
-    (nm / ".hermes-pkg-hash").write_text(
-        _file_content_hash(bridge_dir / "package.json")
-    )
+    (nm / ".hermes-pkg-hash").write_text(_bridge_deps_hash(bridge_dir))
 
 
 class TestStaleBridgeHandshake:
