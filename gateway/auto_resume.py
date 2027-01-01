@@ -346,6 +346,28 @@ def _turn_segment(messages: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
     return rows[start:]
 
 
+async def read_wire_rows(db: Any, session_id: str, *, last_turn: bool = False, **page: Any) -> list[dict[str, Any]]:
+    """Stored rows as wire dicts; *page* is ``TranscriptRead`` paging. ``last_turn`` reads only the rows
+    ``_turn_segment`` keeps: sqlite3 gives up the GIL on every row, so with one busy thread a whole transcript
+    costs about 10 ms a row (18.7 s of a 50 s stop for 19 resumed chats, t_046f5a98)."""
+    from persistence.conversation.messages import TranscriptRead
+
+    async def read(**paging: Any) -> list[dict[str, Any]]:
+        rows = await db.aio.messages.read_transcript(
+            session_id, TranscriptRead(preserve_unparseable_tool_calls=True, **paging))
+        return [row.as_wire_row() for row in rows]
+
+    # The store also counts a steer and a blank line as user text: step back over those, then read it all.
+    for offset in range(3 if last_turn else 0):
+        start = await db.aio.messages.latest_row_id(session_id, offset=offset)
+        if start is None:
+            break
+        rows = await read(after_id=start - 1)
+        if rows and rows[0].get("display_kind") != STEER_DISPLAY_KIND and _is_nonempty_human_message(rows[0]):
+            return rows
+    return await read(**page)
+
+
 def _real_resume_result(row: dict[str, Any]) -> bool:
     """Synthetic repairs, timeouts and interrupted calls are not receipts."""
     content = row.get("content")

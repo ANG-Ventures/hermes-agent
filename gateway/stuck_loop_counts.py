@@ -163,6 +163,7 @@ async def credit_interrupted_progress(runner: Any, *, draining: set[str] | None 
         keys = draining
     if not keys:
         return
+    due = []
     for entry in await runner.async_session_store.snapshot_entries():
         key = entry.session_key
         if (key not in keys or (draining is None and not entry.resume_pending)
@@ -171,14 +172,21 @@ async def credit_interrupted_progress(runner: Any, *, draining: set[str] | None 
                 or getattr(runner, "_session_initiated_restart", {}).get(key)
                 or not _is_messaging_resume_source(entry.origin)):
             continue
+        due.append(entry)
+
+    async def credit(entry: Any) -> None:
+        key = entry.session_key
         try:
-            rows = await runner._stored_message_rows(entry.session_id, session_key=key)
+            rows = await runner._stored_message_rows(entry.session_id, session_key=key, last_turn=True)
             checkpoint = resume_progress_checkpoint(rows)
             if checkpoint:
                 await asyncio.to_thread(_credit_progress, path, runner._get_auto_resume_attempt_store(),
                                         key, checkpoint, draining is not None)
         except Exception:
             logger.debug("Cannot verify interrupted progress for %s", key, exc_info=True)
+
+    # Together: on a busy gateway each read mostly waits for the GIL, and a stop cannot pay that once per chat.
+    await asyncio.gather(*map(credit, due))
 
 
 def _credit_progress(path: Path, store: Any, key: str, checkpoint: int, draining: bool) -> None:

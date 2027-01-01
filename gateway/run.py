@@ -5774,8 +5774,8 @@ class GatewayRunner(
 
     async def _stored_message_rows(self, session_id: str, *, session_key: str | None = None, **page: Any) -> list[dict[str, Any]]:
         """A session's active stored rows as wire dicts, read off the loop. Damaged ``tool_calls`` text reads
-        ``{"unparseable": True}`` so the resume gates can fail closed; *page* is ``TranscriptRead`` paging."""
-        from persistence.conversation.messages import TranscriptRead
+        ``{"unparseable": True}`` so the resume gates can fail closed; *page* goes to ``read_wire_rows``."""
+        from gateway.auto_resume import read_wire_rows
         # Recovery runs outside the turn's profile scope. Never fall back to a
         # launch-profile transcript with the same id if the owner is unavailable.
         if session_key and getattr(self.config, "multiplex_profiles", False):
@@ -5784,9 +5784,7 @@ class GatewayRunner(
             db = self._session_db
         if db is None:
             raise RuntimeError("session transcript store unavailable")
-        rows = await db.aio.messages.read_transcript(
-            session_id, TranscriptRead(preserve_unparseable_tool_calls=True, **page))
-        return [row.as_wire_row() for row in rows]
+        return await read_wire_rows(db, session_id, **page)
 
     async def _prepare_boot_resume_work_check(self, platform=None) -> int:
         """Record which resume-pending sessions still have UNFINISHED work.
