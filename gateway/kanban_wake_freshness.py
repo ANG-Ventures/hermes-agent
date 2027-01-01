@@ -533,7 +533,8 @@ def filter_event(event: Any, *, now: Optional[float] = None, stage: str = "deque
         memo_key = (card.get("board") or "", card.get("task_id"), card.get("delegation_id"))
         if card.get("delegation_id") and not digest:
             if not drop:
-                _remember(_RELEASED, memo_key, wake_id)
+                if stage != "fold":   # it still waits: its newer copy may take its slot (Prism c057d5e6ac72)
+                    _remember(_RELEASED, memo_key, wake_id)
             elif _RELEASED.get(memo_key) == wake_id:
                 _RELEASED.pop(memo_key, None)   # never released after all: a later wake is not redundant
         if stage in ("window", "fold") and not drop:

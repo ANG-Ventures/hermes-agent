@@ -15,6 +15,7 @@ import yaml
 
 from gateway import kanban_wake_freshness as fresh
 from gateway import queue_mgmt as qm
+from gateway.platforms.base import MessageEvent, MessageType, merge_pending_message_event
 from gateway.run_busy import digest_released_wakes
 from gateway.wake import deliver_wake
 from gateway.wake_kind import DELEGATION, KANBAN, wake_meta
@@ -28,6 +29,7 @@ def _statuses(monkeypatch):
     statuses: dict = {}
     monkeypatch.setattr(fresh, "read_status", lambda board, tid: statuses.get(tid))
     fresh._LOGGED.clear()
+    fresh._RELEASED.clear()
     return statuses
 
 
@@ -58,10 +60,10 @@ async def _turns(runner, adapter, source, key):
     return out
 
 
-async def _card_wake(adapter, source, card, text, **meta):
+async def _card_wake(adapter, source, card, text, *, entry=None, **meta):
     await deliver_wake(adapter, text=text, source=source, wake_kind=KANBAN, metadata={
         **wake_meta(sub="review", card_id=card), **meta,
-        fresh.META_KEY: [fresh.card_entry(None, card, ["review_requested"], 1, text)]})
+        fresh.META_KEY: [fresh.card_entry(None, card, ["review_requested"], 1, text, **(entry or {}))]})
 
 
 def _rows():
@@ -231,6 +233,77 @@ async def test_a_stop_during_the_check_leaves_the_queue_as_it_was(monkeypatch):
         monkeypatch.setattr(fresh, "read_status", lambda *_a: current.__setitem__(0, False))
         assert await runner._run_agent_drain_pending({"final_response": "ok"}, adapter, source, key, "sess") == (None, None)
         assert [e.text for e in _queued(runner, adapter, key)] == ["W0", "W1", "W2"]
+    finally:
+        release.set()
+        await adapter.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_the_fold_waits_for_a_persons_turn_so_its_digest_is_fresh_and_ahead_of_the_goal(_statuses):
+    runner, adapter, source, key = _route()
+    release = await _busy(runner, adapter, source)
+    try:
+        for i in range(3):
+            await _card_wake(adapter, source, f"t_{i:08x}", f"W{i}")
+        runner._enqueue_fifo(key, _goal(runner, source), adapter)
+        _user(runner, key, source, "person")
+        _waited(_queued(runner, adapter, key), 31)
+        assert (await _next(runner, adapter, source, key)).text == "person"
+        _statuses["t_00000001"] = "done"   # closed while the person's turn ran
+        digest, goal = await _turns(runner, adapter, source, key)
+        assert digest.text.startswith("[wake digest] 2 more cards") and "t_00000001" not in digest.text
+        assert goal.wake_kind == "goal"
+    finally:
+        release.set()
+        await adapter.disconnect()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("closed", [{"t_0000000a"}, {"t_0000000a", "t_0000000b"}], ids=["one-closed", "all-closed"])
+async def test_a_persons_text_that_joins_a_wake_during_the_check_is_kept(monkeypatch, closed):
+    """The busy-text debounce appends to the head wake while the worker thread reads the board."""
+    runner, adapter, source, key = _route()
+    release = await _busy(runner, adapter, source)
+    try:
+        await _card_wake(adapter, source, "t_0000000a", "A1\n\nB1")
+        await _card_wake(adapter, source, "t_0000000c", "C1")
+        head = adapter._pending_messages[key]
+        head.metadata[fresh.META_KEY] = [fresh.card_entry(None, f"t_0000000{c}", ["review_requested"], 1, f"{c.upper()}1")
+                                         for c in "ab"]
+        _waited(_queued(runner, adapter, key), 31)
+        person = MessageEvent(text="person", message_type=MessageType.TEXT, source=source)
+
+        def read_status(_board, card):
+            if not getattr(head, "_absorbed_person_input", False):
+                merge_pending_message_event(adapter._pending_messages, key, person, merge_text=True)
+            return "done" if card in closed else "review"
+
+        monkeypatch.setattr(fresh, "read_status", read_status)
+        first, second = await _turns(runner, adapter, source, key)
+        assert first is head and "person" in first.text
+        assert second.text == "C1"
+    finally:
+        release.set()
+        await adapter.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_a_read_the_fold_leaves_waiting_does_not_count_as_released(_statuses):
+    """Its newer copy takes its slot, and would be dropped as a repeat of a read that never ran."""
+    runner, adapter, source, key = _route()
+    release = await _busy(runner, adapter, source)
+    child = {"entry": {"delegation_id": "del-1", "action": "surface"}}
+    try:
+        await _card_wake(adapter, source, "t_0000000a", "A1", gateway_session_id="sess-1")
+        await _card_wake(adapter, source, "t_0000000b", "B1", gateway_session_id="sess-1")
+        await _card_wake(adapter, source, "t_0000000c", "READ", **child)
+        await _card_wake(adapter, source, "t_0000000d", "D1")
+        _statuses.update({"t_0000000c": "review", "t_0000000d": "done"})
+        _waited(_queued(runner, adapter, key), 31)
+        assert "t_0000000a, t_0000000b" in (await _next(runner, adapter, source, key)).text
+        await _card_wake(adapter, source, "t_0000000c", "READ", **child)
+        [turn] = await _turns(runner, adapter, source, key)
+        assert turn.text.startswith("READ")
     finally:
         release.set()
         await adapter.disconnect()
