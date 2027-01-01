@@ -50,7 +50,7 @@ derive_config``). ``register_gate`` registers it before the first turn; a proces
 across its own restart, and the text). The ids whose turn began here are kept in the profile home (``RAN_DIR``),
 written before the agent is asked. A gateway that was killed after its send cannot tell whether the message
 arrived, and sends it again: a message whose id is kept is left out of the turn, and a turn with no other message
-runs nothing and answers ``already_ran``. A session process that was killed leaves the file: the next one here
+runs nothing and answers ``already_ran``; every answer names the ids it left out (``left_out``). A session process that was killed leaves the file: the next one here
 refuses the same id. An id is kept on the computer that began its turn, and does not move with the conversation.
 """
 from __future__ import annotations
@@ -502,11 +502,12 @@ class SessionHost:
                                    session_id)
                     ran = {"already_ran": True}
                 else:
-                    if new:
+                    history = self._history(session_id)
+                    if new:     # the last step before the agent: a turn that fails before it began nothing
                         note_ran(self.home, session_id, [delivery["id"] for delivery in new])
                     ran = agent.run_conversation(
                         user_message="\n\n".join(delivery["message"] for delivery in new) if new else message["message"],
-                        conversation_history=self._history(session_id))
+                        conversation_history=history)
             finally:
                 self.fence.agents.pop(session_id, None)
             if ran.get("failure_reason") == "content_policy_blocked":
@@ -514,7 +515,9 @@ class SessionHost:
             result = {name: ran.get(name) for name in ("api_calls", "completed", "interrupted", "failed", "error",
                                                        "failure_reason", "compression_exhausted",
                                                        "context_overflow", "already_ran")}
-            result.update(pulled=pulled, stopped=self.fence.stopped.pop(session_id, None))
+            # ``left_out``: the turn's verdict is not of these messages (the gateway's cleanup after a refusal).
+            result.update(pulled=pulled, stopped=self.fence.stopped.pop(session_id, None),
+                          left_out=[delivery["id"] for delivery in named if delivery not in new])
             reply = ran.get("final_response") or ""
             if reply and not ran.get("interrupted") and self.lease.may_work(session_id):
                 action = {"op": "send", "session_id": session_id, "message_uid": message["turn"], "part": 0,
