@@ -597,24 +597,25 @@ def _replay_cancels(conn, live: Dict[str, str]) -> None:
 def _tell_failed_children(conn, running: Dict[str, str]) -> None:
     """Tell the parent of each running unit which children failed since the last pass. Steady state is one indexed read
     per running unit."""
-    from agent.subagents import background as ad
+    from agent.subagents import background as ad  # health: allow PLC0415 -- background imports this module
+    from hermes_cli.kanban_db_graph import events_of_kind  # health: allow PLC0415 -- as _kb: loaded on first use
 
     kb = _kb()
     for delegation_id, task_id in running.items():
         try:
-            # ``+kind``: per card, as in ``_ended_cards``.
-            rows = conn.execute(
-                "SELECT id, payload FROM task_events WHERE task_id = ? AND +kind = ? AND id > COALESCE((SELECT MAX(id) "
-                "FROM task_events WHERE task_id = ? AND +kind = ?), 0) ORDER BY id",
-                (task_id, CHILD_FAILED_EVENT, task_id, CHILD_FAILED_TOLD_EVENT)).fetchall()
-            if not rows:
+            failed = events_of_kind(conn, task_id, CHILD_FAILED_EVENT)
+            if not failed:
+                continue
+            told = max((e.id for e in events_of_kind(conn, task_id, CHILD_FAILED_TOLD_EVENT)), default=0)
+            failed = [e for e in failed if e.id > told]
+            if not failed:
                 continue
             with ad._records_lock:
                 n_tasks = len((ad._records.get(delegation_id) or {}).get("goals") or [])
             with kb.write_txn(conn):
                 kb._append_event(conn, task_id, CHILD_FAILED_TOLD_EVENT, {"delegation_id": delegation_id})
-            for row in rows:
-                ad.push_task_failure_notice(delegation_id, json.loads(row["payload"]), n_tasks=n_tasks)
+            for event in failed:
+                ad.push_task_failure_notice(delegation_id, event.payload or {}, n_tasks=n_tasks)
         except Exception:
             logger.warning("async_delegation_kanban_child_failure_untold task_id=%s", task_id, exc_info=True)
 

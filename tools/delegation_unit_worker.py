@@ -32,7 +32,7 @@ import psutil
 
 from agent.execution import enter_process_from_env
 from agent.subagents.auth_lock_retry import with_auth_lock_retry
-from agent.subagents.redaction import stored_error
+from agent.subagents.redaction import redact_child_result, stored_error
 from tools.delegation_store import spill
 from hermes_cli.env_loader import launch_environ
 
@@ -106,15 +106,13 @@ def complete_card(task_id: str, summary: str, metadata: Optional[Dict[str, Any]]
 def report_failed_child(task_id: str, entry: Dict[str, Any]) -> None:
     """Put one failed child on this run's card while its siblings run. The gateway's drain tells the parent
     (``async_delegation_kanban._tell_failed_children``); the unit's result still carries the whole entry."""
-    from agent.subagents.redaction import redact_child_result
-    from tools import async_delegation_kanban as akb
+    from tools import async_delegation_kanban as akb  # health: allow PLC0415 -- as read_unit: a timed start step loads it
+    from hermes_cli import kanban_db_graph  # health: allow PLC0415 -- as _kb: loaded after the process start is timed
 
     kept = redact_child_result({k: entry[k] for k in akb.NOTICE_FIELDS if entry.get(k) is not None})
-    kb = _kb()
     try:
-        with kb.connect_closing(board=_board()) as conn, kb.write_txn(conn):
-            kb._append_event(conn, task_id, akb.CHILD_FAILED_EVENT, kept, run_id=_run_id())
-    except Exception as exc:
+        kanban_db_graph.add_run_event(str(_kb().kanban_db_path(board=_board())), task_id, _run_id() or 0, akb.CHILD_FAILED_EVENT, **kept)
+    except Exception as exc:  # health: allow BLE001 -- the unit's result still reports the child; logged in one line
         _log(f"failed child {entry.get('task_index')} not reported early ({type(exc).__name__}: {exc})")
 
 
@@ -452,7 +450,7 @@ def run(*, runner_factory: Optional[Callable[[Dict[str, Any], Any], Callable[[],
     beat.start()
     status = "error"
     exit_code = 0
-    from agent.subagents import dispatch_state
+    from agent.subagents import dispatch_state  # health: allow PLC0415 -- as the imports below: a timed start step
     from tools import delegate_pool_placement
     from hermes_cli.cron import _restore_signal_handlers
 

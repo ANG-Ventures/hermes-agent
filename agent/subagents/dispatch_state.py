@@ -62,14 +62,15 @@ class FailureNotices:
 
     def __init__(self, enabled: bool, unit_id: str, task_list: list[dict[str, Any]], *, live_paths: list,
                  show_paths: bool, refused: Sequence[dict[str, Any]] = (),
-                 send: Optional[Callable[[dict[str, Any]], None]] = None) -> None:
-        """``send``: this is a background unit in its own process, so a failure goes out through it (``unit_child_failed``)."""
-        self.send = send
+                 recovered: bool = False) -> None:
+        """``recovered``: the call runs a recorded unit. In a process of its own, its failures go out through
+        ``unit_child_failed``; a batch that one of its children starts is not the unit and sends nothing."""
+        self._send = unit_child_failed if recovered else None
         self.unit_id, self.n_tasks, self.live_paths = unit_id, len(task_list), live_paths if show_paths else []
         self._refused = refused  # the caller's live list: these tasks get no child
         self._lock, self._reported, self._watched = threading.Lock(), set(), set()
         self._joining = threading.Event()
-        self._enabled = (enabled or send is not None) and self.n_tasks > 1
+        self._enabled = (enabled or self._send is not None) and self.n_tasks > 1
 
     def watch(self, started: dict[int, Any]) -> None:
         """Report each child in ``started`` (index -> future, the caller's live dict) that fails before the join."""
@@ -107,8 +108,8 @@ class FailureNotices:
             self._reported.add(index)
             path = self.live_paths[index] if isinstance(index, int) and index < len(self.live_paths) else None
             entry = {**entry, **({"live_transcript": path} if path else {})}
-            if self.send is not None:
-                self.send(entry)
+            if self._send is not None:
+                self._send(entry)
                 return
             from agent.subagents.background import push_task_failure_notice
             push_task_failure_notice(self.unit_id, entry, n_tasks=self.n_tasks)

@@ -51,7 +51,6 @@ from agent.subagents.config import (
 from agent.subagents import batch as _batch_mod
 from agent.subagents.batch import _Batch, _announce_batch, _capture_origin, _resolve_async_wake_sid, _run_batch, _settle_refused_transcripts
 from agent.subagents.child_starter import ChildStarter
-from agent.subagents import dispatch_state
 from agent.subagents.dispatch_state import FailureNotices, dispatch_note, drop_queued_child
 from agent.subagents.hang import ChildHung, NoFirstCall, calls_made, first_call_seconds, last_step, started_no_call, time_first_call
 from agent.subagents.progress import (
@@ -4979,9 +4978,8 @@ def _delegate_task_impl(
         durable=_batch_owned and not _backend_routed and _durable_intent_expected(cfg),
         model=creds.get("model"), task_transcripts=_task_transcripts,
         context=context, role=top_role, origin_session_id=_wake_sid)
-    failures = starter.notices = FailureNotices(
-        _batch_owned, starter.unit_id, task_list, live_paths=live_paths, show_paths=_show_paths, refused=refused,
-        send=dispatch_state.unit_child_failed if _recovery_spec else None)  # never for a batch a child starts itself
+    failures = starter.notices = FailureNotices(_batch_owned, starter.unit_id, task_list, recovered=bool(_recovery_spec),
+                                                live_paths=live_paths, show_paths=_show_paths, refused=refused)
     for i, t in enumerate(task_list):
         route = routes[i]
         if route.error:
@@ -5220,10 +5218,8 @@ def _delegate_task_impl(
             # Upstream #116000: a finished child of a detached unit is on the unit's row before the join, so an
             # owner death loses only the children still running. Boot recovery reads it.
             unit_id = getattr(children[0][2], "_delegation_unit_id", None)
-            if not honor_parent_interrupt and isinstance(unit_id, str) and entry.get("status") != TIMED_OUT_RUNNING:
-                if _batch_mod.record_unit_child(unit_id, entry) != "dropped" and siblings_live:
-                    failures.report(entry)
-            elif failures.send is not None and siblings_live:
+            detached = not honor_parent_interrupt and isinstance(unit_id, str) and entry.get("status") != TIMED_OUT_RUNNING
+            if not (detached and _batch_mod.record_unit_child(unit_id, entry) == "dropped") and siblings_live:
                 failures.report(entry)
 
         if n_tasks == 1:

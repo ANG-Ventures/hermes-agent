@@ -1007,9 +1007,10 @@ def test_a_failed_child_reaches_the_parent_while_its_siblings_run(home, unit, mo
 
     monkeypatch.setattr(dt, "_build_child_agent", build)
     monkeypatch.setattr(dt, "_run_single_child", run_child)
-    monkeypatch.setattr("agent.subagents.routes._resolve_delegation_credentials", lambda *a, **k: {
-        "model": "m", "provider": None, "base_url": None, "api_key": None, "api_mode": None, "command": None,
-        "args": None})
+    creds = {"model": "m", "provider": None, "base_url": None, "api_key": None, "api_mode": None, "command": None,
+             "args": None}
+    monkeypatch.setattr("agent.subagents.routes._resolve_delegation_credentials", lambda *a, **k: creds)
+    monkeypatch.setattr(dt, "_resolve_delegation_credentials", lambda *a, **k: creds)
     ad._records[unit.did] = {
         "delegation_id": unit.did, "status": "running", "goals": goals, "goal": "2 parallel subagents",
         "session_key": "k", "parent_session_id": "parent-1", "dispatched_at": time.time(), "kanban_unit": True,
@@ -1035,4 +1036,6 @@ def test_a_failed_child_reaches_the_parent_while_its_siblings_run(home, unit, mo
     finally:
         release.set()
         runner.join(30)
-    assert [r["status"] for r in _record(unit.did)["terminal"]["execution_result"]["results"]] == ["failed", "completed"]
+    akb.drain_profile(home, BOOT, scan=lambda _t: [])
+    final = process_registry.completion_queue.get_nowait()
+    assert not final.get("task_failure_notice") and [r["status"] for r in final["results"]] == ["failed", "completed"]

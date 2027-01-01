@@ -339,15 +339,15 @@ def _pool_hosts() -> List[object]:
     return [h for h in cfg.pool_hosts if h.enabled and h.state == "active"]
 
 
-def _capable(hosts: List[object], brief: str):
+def _capable(hosts: List[Any], brief: str):
     """The ``hosts`` that have what ``brief`` needs, or a :class:`Refusal` when none does.
 
     Read from the map cards are placed by (``fleet/host-capabilities.json``) and off with it. Needed: every word of a
     ``requires:`` line, and each capability whose term in the brief is a path (a mount). Its other terms are prose, and
     a child without a host fails where a card waits, so prose does not narrow a child. ``requires: none`` drops the paths."""
-    from hermes_cli import kanban_db as kb
-    from hermes_cli import kanban_db_dispatch as kbd
-    from hermes_cli import kanban_host_capabilities as khc
+    from hermes_cli import kanban_db as kb  # health: allow PLC0415 -- as in _pool_hosts: loaded at the first lease
+    from hermes_cli import kanban_db_dispatch as kbd  # health: allow PLC0415 -- same
+    from hermes_cli import kanban_host_capabilities as khc  # health: allow PLC0415 -- same
     tick = khc.tick(kb.kanban_home() / "fleet", kbd._root_kanban_cfg(), [h.name for h in hosts]) if brief else None
     if tick is None:
         return hosts

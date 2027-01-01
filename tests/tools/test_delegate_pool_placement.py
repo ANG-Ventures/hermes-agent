@@ -929,6 +929,7 @@ def mounts(by_default, monkeypatch, tmp_path):
     """Two active hosts, ace-ai first; only ci-box has the mount. ``asked`` holds the hosts each ask was given."""
     import hermes_cli.kanban_db as kb
     import hermes_cli.kanban_db_dispatch as kbd
+    import hermes_cli.kanban_host_capabilities as khc
 
     hosts = [_HOST, types.SimpleNamespace(**{**vars(_HOST), "name": "ci-box", "ssh_host": "192.0.2.17"})]
     asked = []
@@ -943,6 +944,8 @@ def mounts(by_default, monkeypatch, tmp_path):
         "capabilities": {"files": {"what": "a mount", "sniff": [r"(?<![\w:/.-])/mnt/files(?![\w-])"], "soft": False},
                          "docker": {"what": "docker", "sniff": [r"\bdocker run\b"], "soft": False}},
         "hosts": {"ace-ai": {"capabilities": []}, "ci-box": {"capabilities": ["files", "docker"]}}}))
+    # Without a verified skill index the layer only warns, for cards too: stand in for the generator's output.
+    monkeypatch.setattr(khc, "effective_mode", lambda mode, cmap: mode)
     monkeypatch.setattr(kb, "kanban_home", lambda: tmp_path)
     monkeypatch.setattr(kbd, "_root_kanban_cfg", lambda: {"placement": {"capabilities": "enforce"}})
     monkeypatch.setattr(dpp, "_pool_hosts", lambda: hosts)
@@ -958,7 +961,8 @@ def mounts(by_default, monkeypatch, tmp_path):
     ({"goal": "explain /mnt/files\nrequires: none"}, ["ace-ai", "ci-box"]),
     ({"goal": "g"}, ["ace-ai", "ci-box"]),
 ])
-def test_a_child_is_offered_only_hosts_that_have_what_its_brief_needs(fleet_home, mounts, task, offered):
+@pytest.mark.usefixtures("fleet_home")
+def test_a_child_is_offered_only_hosts_that_have_what_its_brief_needs(mounts, task, offered):
     import agent.subagents.spawn as dt
 
     parent = _Agent(None, depth=0)
@@ -983,7 +987,8 @@ def test_a_brief_no_host_can_serve_fails_at_once_and_names_what_is_missing(mount
     ("Blocked on ace-ai-2, which is not this host.", "completed"),
     ("Done. Earlier I was blocked on ace-ai.", "completed"),
 ])
-def test_an_answer_that_the_host_blocked_the_task_is_a_failure(fleet_home, by_default, answer, status):
+@pytest.mark.usefixtures("fleet_home", "by_default")
+def test_an_answer_that_the_host_blocked_the_task_is_a_failure(answer, status):
     import agent.subagents.spawn as dt
 
     parent = _Agent(None, depth=0)
