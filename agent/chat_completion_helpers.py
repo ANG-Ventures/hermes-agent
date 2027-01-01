@@ -3834,12 +3834,12 @@ def _note_pool_exhausted_model(agent) -> None:
 from agent.route_snapshot import route_mutation
 
 
-@route_mutation
 def _refusal_ends_helper(agent, reason) -> bool:
     """A safety refusal of a card-event helper: its owner moves the job to another route, never a list (t_c5b7a0f1)."""
     return reason is FailoverReason.content_policy_blocked and getattr(agent, "_card_event_helper", False) is True
 
 
+@route_mutation
 def try_activate_fallback(
     agent,
     reason: FailoverReason | None = None,
