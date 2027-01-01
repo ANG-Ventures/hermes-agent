@@ -94,7 +94,8 @@ class _BoundedOutputCollector:
         self._pending: str | None = "" if control_marker else None
         self.control_value: str | None = None
         self._head_limit = int(self.max_chars * 0.4)
-        self._tail_limit = self.max_chars - self._head_limit
+        # Past the render's cut, so ``url_masked_tail`` sees the start of a URL the cut lands in.
+        self._tail_limit = self.max_chars - self._head_limit + (2048 if scrubber is not None else 0)
         self._head: list[str] = []
         self._tail: deque[str] = deque()
         self._head_chars = 0

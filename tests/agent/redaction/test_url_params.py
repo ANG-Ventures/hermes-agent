@@ -153,15 +153,16 @@ def test_background_process_tails_mask_a_url_the_cut_lands_in(monkeypatch):
 
 
 def test_a_capture_limit_that_cuts_a_url_shows_no_credential(monkeypatch):
+    from agent.redaction.exact_stream import ExactValueStreamScrubber
     from terminal_backends.environment_output import _BoundedOutputCollector
     from terminal_backends.process_registry import ProcessSession
     monkeypatch.setattr("agent.redact._REDACT_ENABLED", True)
-    url = f"ws://h/p?token={FAKE}\n"
+    url = f"ws://h/p?room={'r' * 200}&token={FAKE}\n"
     for shown in range(1, len(url) + 1):  # how much of the URL is left of the cut's right side
         session = ProcessSession(id="p", command="cat notes.txt", max_output_chars=1000)
         session.append_output("line\n" + url)
         session.append_output("x" * (1000 - shown))
-        collector = _BoundedOutputCollector(1000)
+        collector = _BoundedOutputCollector(1000, scrubber=ExactValueStreamScrubber())  # the foreground one
         collector.append("y" * 5000 + "\n" + url)
         collector.append("x" * (1000 - 400 - shown))
         for output in (session.output_buffer, collector.render()):
