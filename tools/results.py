@@ -322,8 +322,9 @@ def referenced_spillover_names(spill_dir, names) -> set | None:
     ``set()`` when no database exists (no sessions → nothing references anything), ``None``
     when that is UNKNOWN (unreadable database/query, or an older store whose messages are not all read yet:
     ``maintenance.index_archives``) so callers fail closed and keep the files; a read-only handle is enough."""
+    # health: allow PLC0415 -- every turn imports this module; the store is asked only when a file is to go
     from persistence.core.errors import STORE_FAILURES
-    from persistence_assembly import open_persistence_reader
+    from persistence_assembly import open_persistence_reader  # health: allow PLC0415 -- as above
 
     db_path = spill_dir.parent.parent / "state.db"
     if not db_path.exists():

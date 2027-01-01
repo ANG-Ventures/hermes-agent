@@ -1138,9 +1138,7 @@ def _init_schema(holder: StoreHolder, *, for_fts_repair: bool = False):
     # ``active`` column can lack its NOT NULL DEFAULT 1 (older reconciler builds reconstructed the type
     # without the default — see #51646: PRAGMA shows (17,'active','INTEGER',0,None,0) in the wild), so
     # INSERTs that omitted the column wrote NULL and the ``WHERE active = 1`` transcript loaders hid the
-    # whole history. The INSERTs now set active=1 explicitly; this idempotent repair un-hides rows
-    # written before the fix. It was previously gated at ``current_version < 12`` which never re-ran for
-    # already-v12+ databases.
+    # whole history. The INSERTs now set active=1 explicitly; the repair below un-hides older rows.
     try:
         cursor.execute(PLATFORM_MSG_ID_INDEX_SQL)
     except sqlite3.OperationalError as exc:

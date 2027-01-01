@@ -1057,6 +1057,10 @@ CREATE INDEX IF NOT EXISTS idx_sessions_model_config_key_live
     ON sessions(started_at DESC)
     WHERE json_extract((CASE WHEN json_valid(model_config) THEN model_config ELSE json_object() END), '$.cron_inbox') IS NOT NULL
       AND COALESCE(end_reason, '') != 'compression';
+-- A delete looks for the chat's subagent rows inside its write; without this it reads the model_config of every session.
+CREATE INDEX IF NOT EXISTS idx_sessions_delegate_from
+    ON sessions({_sql_json_extract('model_config', '$._delegate_from')})
+    WHERE {_sql_json_extract('model_config', '$._delegate_from')} IS NOT NULL;
 """
 
 

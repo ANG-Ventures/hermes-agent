@@ -17,11 +17,12 @@ from persistence.conversation.messages import (
     HeldMessage,
     NewMessage,
     PrunedRowChange,
+    ReplaceMode,
     RewindPlan,
     RewindTargetUnavailable,
     TranscriptRead,
     TranscriptView,
-    Watermark, ReplaceMode,
+    Watermark,
 )
 from persistence.conversation.sessions import END_REASON_COMPRESSION, NewSession
 from tests.contracts._scopes import MEDIA_ROOT

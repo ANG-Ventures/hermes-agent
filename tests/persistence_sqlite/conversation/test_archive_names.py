@@ -172,3 +172,18 @@ def test_a_delete_command_leaves_a_long_chats_rows_to_a_running_gateway(store, t
     monkeypatch.setattr(session_retention, "finish_deletes", lambda _store, **budget: budgets.append(budget["rows_budget_s"]))
     sessions_cmd._clear_search_index(store)
     assert budgets == [2.0 if running else float("inf")]
+
+
+def test_a_deletes_first_write_does_not_read_every_session(store, tmp_path):
+    """Its subagents go with it, found by the marker alone or by the parent."""
+    holder, seen = raw_holder(store), []
+    holder._execute_write(lambda conn: conn.executemany(
+        "INSERT INTO sessions(id, source, started_at, parent_session_id, model_config) VALUES(?, 'subagent', 1, ?, ?)",
+        [("by-marker", None, '{"_delegate_from": "gone"}'), ("by-parent", "gone", '{"_delegate_from": "by-marker"}'), ("damaged", None, "{")]))
+    holder._conn.set_trace_callback(seen.append)
+    removed = store.sessions.delete("gone", media_root=str(tmp_path / "media"))
+    holder._conn.set_trace_callback(None)
+    assert set(removed) == {"gone", "by-marker", "by-parent"}
+    with closing(sqlite3.connect(tmp_path / "state.db")) as conn:
+        plans = [plan[3] for sql in seen if sql.startswith("SELECT id FROM sessions") for plan in conn.execute(f"EXPLAIN QUERY PLAN {sql}")]
+    assert plans and not [plan for plan in plans if plan.startswith("SCAN sessions")]

@@ -115,8 +115,8 @@ def path_for(home: Path, session_id: str) -> Path:
 def schema_statements() -> tuple[tuple[str, ...], tuple[str, ...]]:
     """``(tables and indexes, triggers)`` of a session file, those on ``messages`` each as the home file's DDL
     declares it: no index on ``sessions``, no full-text table or trigger, no list-revision trigger, no control
-    table, no list of the archives its messages name. The last five triggers are the file's own: two keep the ids of its rows inside its block, three move
-    its version on at a write of a tool attempt (``_ATTEMPT_TICK_SQL``)."""
+    table, no list of the archives its messages name. The last five triggers are the file's own: two keep the ids of
+    its rows inside its block, three move its version on at a write of a tool attempt (``_ATTEMPT_TICK_SQL``)."""
     reference = sqlite3.connect(":memory:")
     try:
         reference.executescript(SCHEMA_SQL)
