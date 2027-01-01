@@ -37,9 +37,11 @@ Every hang verdict on this path reads progress. None of them reads liveness.
   `_touch_activity` call, including the periodic tickers that run while one
   call blocks: the non-streaming and streaming wait tickers, the local-model
   loading ticker, `_emit_wait_notice` and a stale-call kill (all `progress=False`; the retry after
-  a kill is progress), an Anthropic `ping` / Codex keepalive
-  frame, a content-free Chat Completions chunk (`{"delta": {}}` with no
-  finish_reason or usage, `_chat_chunk_is_progress`), the tool-activity
+  a kill is progress), an Anthropic `ping`, a Codex keepalive,
+  `created`, `queued` or `in_progress` frame or empty delta
+  (`_codex_event_is_progress`), a content-free Chat Completions chunk
+  (`{"delta": {}}` with no finish_reason or usage,
+  `_chat_chunk_is_progress`), the tool-activity
   heartbeat, and `touch_activity_if_due` inside a running tool
   (`heartbeat=True`). The gateway inactivity watchdog and the parent heartbeat
   read this clock.
@@ -82,6 +84,11 @@ stopped counting as progress. Send to first byte in `agent.log` (66,158 calls):
 longest 749 s, on `claude-alr` in the 2026-12-26 host overload; 302 s on any
 other lane. Send to first content passed 900 s in 3 calls, all in that same hour:
 a child in such a call is now ended.
+
+Measured for t_8c42c17d (2026-12-18 to 2027-01-01), when a Codex keepalive
+stopped counting as progress. Time from one finished Codex call to the next in
+`turns.db`, an upper bound on any stretch of keepalives: 5,254 calls, longest
+515 s, none over 900 s.
 
 ## Actors
 

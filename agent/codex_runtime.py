@@ -1077,6 +1077,18 @@ def _codex_event_has_content(event: Any) -> bool:
     return False
 
 
+_CODEX_LIVENESS_TYPES = frozenset({"keepalive", "response.created", "response.queued", "response.in_progress"})
+
+
+def _codex_event_is_progress(event: Any) -> bool:
+    """Whether a frame resets the delegate hung-child clock (docs/dev/delegate-child-lifecycle.md). Wider than
+    ``_codex_event_has_content``: item, hosted-tool and terminal frames count, and so does a type not known here."""
+    event_type = str(_event_field(event, "type") or "")
+    if event_type.endswith(".delta"):
+        return bool(_event_field(event, "delta"))
+    return bool(event_type) and event_type not in _CODEX_LIVENESS_TYPES
+
+
 def _codex_wire_output_kind(event: Any) -> str | None:
     """First-output kind of an event no delivery seam surfaces: a function call starting (``tool``), or
     a refusal (``refusal``: a non-empty refusal delta, or a done message item carrying a refusal part,
@@ -1520,7 +1532,7 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
         if first_progress:
             logger.info("Codex stream first substantive progress at %.3f (attempt=%s/%s, model=%s)",
                 now, attempt + 1, max_stream_retries + 1, model)
-        agent._touch_activity("receiving stream response")
+        agent._touch_activity("receiving stream response", heartbeat=not _codex_event_is_progress(event))
 
     def _interrupt_or_superseded() -> bool:
         # A retired request must NOT break out of the consume loop (that returns a partial ``final`` with
