@@ -7,7 +7,7 @@ Hosts come from two files under the fleet root (``<kanban_home>/fleet``):
 * ``fleet-roles.json``: role ``kanban-worker`` = ``{"slots": N}`` (schema 1,
   the same validators as the CI and Prism readers), each host's ``state`` and
   ``last_change`` from ``<kanban_home>/state/fleet-roles-runtime.json``
-  (``roles_runtime.load``, t_7652703f);
+  (``roles_runtime.overlay``, t_7652703f);
 * ``kanban-pool.json``: the kanban sidecar (``priority``, ``capacity_pct``,
   ``studio_only`` (deny-list: every other profile is a pool profile) or the
   legacy ``profiles`` allow-list, ``studio_bound_skills``, ``hosts.<id>.{enabled, absence,
@@ -435,7 +435,9 @@ def read_pool(fleet_dir: Path, *, kanban_cfg: Optional[Mapping] = None) -> PoolC
     fleet_dir = Path(fleet_dir)
     try:
         roles_path = fed(fleet_dir / ROLES_FILE)
-        roles_doc = roles_runtime.load(roles_path) if roles_path.exists() else None
+        roles_doc = _read_json(roles_path)          # takes a BOM, which roles_runtime.load refuses; read before the state
+        if isinstance(roles_doc, dict) and isinstance(roles_doc.get("hosts"), dict):
+            roles_doc = roles_runtime.overlay(roles_path, roles_doc)
         sidecar = _read_json(fleet_dir / SIDECAR_FILE)
     except (OSError, ValueError) as exc:
         return PoolConfig(warnings=(f"kanban pool: unreadable pool file: {exc}",),

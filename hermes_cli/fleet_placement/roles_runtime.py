@@ -8,7 +8,8 @@
 
     load(roles_path)          one document, the shape the file always had: the tracked rows with the runtime fields on
                               them. Raises OSError / ValueError when either file is present and unreadable: a drained
-                              host is never read as active because its record is damaged.
+                              host is never read as active because its record is damaged. Its `lost` names the hosts
+                              that only the state file knows: their row is missing from the tracked file, or no object.
     store(roles_path, doc)    splits that document again. The caller holds the fleet-host lock around load + store (the
                               resume compare-and-set lives there); the state file has its own lock as well.
 
@@ -52,10 +53,23 @@ def _rows(doc) -> dict:
     return hosts if isinstance(hosts, dict) else {}
 
 
-def _valid(doc, path) -> dict:
+def _there(doc) -> dict:
+    """The rows `doc` has. A null or a list in place of a row is a lost row, to a reader and to store()."""
+    return {h: r for h, r in _rows(doc).items() if isinstance(r, dict)}
+
+
+class Roles(dict):
+    """load()'s document. `lost` = {host: state-file fields} of one and the same read as the rows, for each host the
+    tracked file has no row for. Such a host is not active when its fields say so. A copy made with {**doc} or json
+    drops `lost`: give the readers the document itself.
+    A record nobody ended stays: a host in the state file alone is out until `fleet-host add` (f57dffbb3c41)."""
+    lost: dict = {}
+
+
+def _valid(doc, path, lost_ok=False) -> dict:
     """`doc`, or ValueError: read as "no hosts", a malformed document would delete every drain record."""
     hosts = doc.get("hosts") if isinstance(doc, dict) and doc.get("schema", 1) == 1 else None
-    if not isinstance(hosts, dict) or not all(isinstance(r, dict) for r in hosts.values()):
+    if not isinstance(hosts, dict) or not (lost_ok or len(_there(doc)) == len(hosts)):
         raise ValueError(f"{path}: not a fleet-roles document; nothing written")
     return doc
 
@@ -125,7 +139,9 @@ def _join(tracked: dict, state: dict | None) -> dict:
         if isinstance(row, dict):
             row = {**{k: v for k, v in row.items() if k not in FIELDS}, **_pick(_fields(ours.get(h)), _fields(row), mirror)}
         out[h] = row
-    return {**tracked, "hosts": out}
+    doc = Roles({**tracked, "hosts": out})
+    doc.lost = {h: _fields(r) for h, r in ours.items() if h not in _there(tracked)}
+    return doc
 
 
 def overlay(roles_path, tracked: dict) -> dict:
@@ -175,10 +191,14 @@ def _lock(roles_path):
     return _lib("file_lock").file_lock(state_path(roles_path).with_suffix(".lock"))
 
 
-def _drains_first(doc: dict, now: dict) -> dict:
-    """The tracked file as it is, with only the not-active rows of `doc` put in."""
-    return {**now, "hosts": {**now["hosts"], **{h: r for h, r in doc["hosts"].items()
-                                                if r.get("state", "active") != "active"}}}
+def _drains_first(doc: dict, now: dict, was: dict | None) -> dict:
+    """The tracked file as it is, with only the not-active rows put in: those of `doc`, and for a host `doc` resumes its
+    drain as it reads now, which a reset file or a lost row left in the state file alone."""
+    def out(row):
+        return row.get("state", "active") != "active"
+    read = _join({"hosts": {**strip(doc)["hosts"], **_there(now)}}, was)["hosts"]
+    return {**now, "hosts": {**now["hosts"], **{h: r if out(r) else read[h] for h, r in doc["hosts"].items()
+                                                if out(r) or out(read[h])}}}
 
 
 def store(roles_path, doc: dict, mirror: bool | None = None, write=_write) -> None:
@@ -187,13 +207,16 @@ def store(roles_path, doc: dict, mirror: bool | None = None, write=_write) -> No
 
     While the mirror is on, a kill or a failed rollback at any point leaves no reader, on old code or new, with a drained
     host active: drains go to the tracked file first, then the state file, then the rest of the tracked file. So a resume
-    still reads as drained until its tracked row is written, the last step that matters."""
+    still reads as drained until its tracked row is written, the last step that matters, also when the tracked file did
+    not have the drain (reset to the commit, or the row lost).
+
+    A hand edit of the tracked file made during this call, without the fleet-host lock, can be lost (d22e864eb299)."""
     roles_path, sp = Path(roles_path), state_path(roles_path)
     _valid(doc, roles_path)
 
     def on_disk() -> dict | None:
         try:
-            return _valid(json.loads(roles_path.read_text(encoding="utf-8")), roles_path)
+            return _valid(json.loads(roles_path.read_text(encoding="utf-8")), roles_path, lost_ok=True)
         except (OSError, ValueError):
             return None
     with _lock(roles_path):
@@ -201,11 +224,11 @@ def store(roles_path, doc: dict, mirror: bool | None = None, write=_write) -> No
         old = was or {"schema": 1, "mirror": True, "hosts": {}}
         now = on_disk()
         # Only a host this call removes loses its record: one the tracked file did not have was lost from it, not removed.
-        kept = {h: r for h, r in old["hosts"].items() if h not in _rows(now)}
+        kept = {h: r for h, r in old["hosts"].items() if h not in _there(now)}
         new = {**old, "mirror": old["mirror"] if mirror is None else mirror,
                "hosts": {**kept, **{h: _fields(r) for h, r in _rows(doc).items() if _fields(r)}}}
         tracked = doc if new["mirror"] else strip(doc)
-        first = _drains_first(doc, now) if new["mirror"] and now else now
+        first = _drains_first(doc, now, was) if new["mirror"] and now else now
         tried = wrote_first = False
         try:
             if first != now:

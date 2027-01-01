@@ -214,6 +214,14 @@ def test_a_drain_by_old_code_after_the_mirror_went_off_is_read(tmp_path):
     assert {h.name: h.state for h in kwp.read_pool(fleet).pool_hosts} == {"ace-ai": "draining", "ace-media": "active"}
 
 
+def test_a_roles_file_saved_with_a_bom_is_read_with_its_drain(tmp_path):
+    fleet = _drain_pool(tmp_path, tracked={}, state=("draining", 2))
+    path = fleet / kwp.ROLES_FILE
+    path.write_text(path.read_text(encoding="utf-8"), encoding="utf-8-sig")
+    cfg = kwp.read_pool(fleet)
+    assert cfg.refused is None and {h.name: h.state for h in cfg.pool_hosts} == {"ace-ai": "draining", "ace-media": "active"}
+
+
 @pytest.mark.parametrize("damage", ["{nope", "[]", '{"schema": 1, "hosts": {}}', None])
 def test_an_unreadable_state_file_refuses_the_pool(tmp_path, damage):
     """Also where the tracked copy says active: the newer drain may be what cannot be read."""
