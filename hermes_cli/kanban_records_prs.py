@@ -195,7 +195,7 @@ def record_edited(conn: sqlite3.Connection, task_id: str, was: Optional[dict], m
     """An operator replaced the metadata ``was`` of the finished run. A PR that only it named was never the card's: its
     row ends as a mistake, and the card that had claimed the PR after this one implements it. A row that a correction by
     hand, the PR's own branch or another run stands behind stays."""
-    if metadata is None:
+    if metadata is None:   # the author rows can know more than what is left of the metadata
         return
     from hermes_cli import kanban_db as kb
 
@@ -223,6 +223,7 @@ def record_edited(conn: sqlite3.Connection, task_id: str, was: Optional[dict], m
     for card in given:
         _link_declared(conn, card)
     record_handback(conn, task_id, metadata, run_id=run_id)
+    record_authors(conn, run_id)
 
 
 def authors_of(metadata: Optional[dict]) -> dict[tuple[str, int], bool]:
@@ -238,6 +239,9 @@ def authors_of(metadata: Optional[dict]) -> dict[tuple[str, int], bool]:
 
 def record_authors(conn: sqlite3.Connection, run_id: Optional[int]) -> None:
     """The PRs the run handed back, from its row as stored: call it after the write of the metadata."""
+    if run_id is None:
+        return
+
     def rows() -> None:
         from hermes_cli.kanban_db import _json_dict
 
@@ -246,8 +250,7 @@ def record_authors(conn: sqlite3.Connection, run_id: Optional[int]) -> None:
             return
         conn.execute("DELETE FROM pr_authors WHERE run_id = ?", (run_id,))   # edited: the new hand-back is what counts
         write_authors(conn, run_id, run[0], run[1], _json_dict(run[2]), source="handback", at=int(time.time()))
-    if run_id is not None:
-        rec.write(conn, "prs", rows)
+    rec.write(conn, "prs", rows)
 
 
 def write_authors(conn: sqlite3.Connection, run_id: int, task_id: str, profile: Optional[str], metadata: dict, *,
@@ -266,7 +269,7 @@ def own_work(conn: sqlite3.Connection, task_id: str) -> list[str]:
 
 def authored(conn: sqlite3.Connection, profiles: list[str], task_id: Optional[str], prs: list[tuple[str, int]]) -> set:
     """``(card, repo, number)`` of every PR that a run of one of ``profiles`` handed back, on the card or among ``prs``."""
-    asked = [("task_id = ?", (task_id,))] if task_id else []
+    asked: list[tuple[str, tuple]] = [("task_id = ?", (task_id,))] if task_id else []
     asked += [("repo = ? AND number = ?", key) for key in prs]
     with rec._reading(task_id or str(prs)):
         return {tuple(r) for which, params in asked for r in conn.execute(
