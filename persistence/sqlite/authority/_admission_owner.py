@@ -133,6 +133,7 @@ def _retry_rewrite(holder, conn, rewrite):
             from ..conversation._store.messages import replace_messages_in_transaction
             replace_messages_in_transaction(holder, conn, rewrite.session_id, [dict(m) for m in rewrite.messages],
                                             active_only=True, reject_active_turn_lease=True,
+                                            archive_dropped=rewrite.archive_dropped,
                                             expected_active_ids=list(rewrite.expected_active_ids))
     except (AuthorityRefusal, sqlite3.OperationalError):
         raise  # gate refusals and writer contention keep their own handling
