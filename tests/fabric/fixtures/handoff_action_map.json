@@ -121,6 +121,9 @@
    "placement:Tick"
   ]
  },
+ "from-session asks: began": {
+  "none": "It moves no lease and no chat: only which messages the gateway sends again after its restart, and those go the way of any other turn."
+ },
  "from-session asks: done": {
   "actions": [
    "placement:TurnDone",
@@ -182,6 +185,9 @@
    "fence:Frame",
    "placement:TurnDone"
   ]
+ },
+ "from-session answered: op == 'began'": {
+  "none": "It moves no lease and no chat: only which messages the gateway sends again after its restart, and those go the way of any other turn."
  },
  "from-session answered: op == 'done'": {
   "actions": [

@@ -146,16 +146,57 @@ def test_a_message_waits_no_more_once_its_row_is_written_and_it_began(tmp_path, 
     chat(tmp_path, monkeypatch, steps)
 
 
-def test_the_computer_says_that_a_message_began_once_it_has_noted_it_and_before_the_agent_is_asked(tmp_path, monkeypatch):
+def test_a_message_began_with_its_turns_first_model_call(tmp_path, monkeypatch):
+    """Card t_b2ef8857: it was noted before the agent was built up for its turn, and a kill in that time (3 of 50 of the
+    rig) left it refused as "already ran" though nothing had. The gateway is told once it is noted."""
     async def run():
         stack = Stack(tmp_path, monkeypatch)
         try:
             there = Computer(stack, "host-b")
-            seen = []
-            for _ in range(2):      # the second time it is left out: nothing begins
-                await stack.say("host-b", A["message"], has_history=bool(seen), deliveries=[A], on_began=lambda: seen.append(
-                    (session_host.ran_before(there.home, SID), there.rows())))
-            assert seen == [(["placed-a"], [])]
+            far, told, seen = there.process(connect=True), threading.Event(), []
+            answer, ask = far.run, far.far.fence.before_model_call
+
+            def killed(**_turn):
+                raise RuntimeError("the process is killed while it prepares the turn")
+
+            def noted(**call):
+                seen.append(session_host.ran_before(there.home, SID))
+                ask(**call)
+                seen.append(session_host.ran_before(there.home, SID))
+            far.run = killed
+            assert (await stack.say("host-b", A["message"], has_history=False, deliveries=[A], on_began=told.set))["failed"]
+            assert not told.is_set()
+            far.run, far.far.fence.before_model_call = answer, noted
+            ran = await stack.say("host-b", A["message"], has_history=False, deliveries=[A], on_began=told.set)
+            assert ran["final_response"] == "host-b answers: buy one ticket" and seen == [[], ["placed-a"]]
+            assert told.wait(30)
+            told.clear()
+            assert (await stack.say("host-b", A["message"], deliveries=[A], on_began=told.set))["already_ran"] is True
+            assert len(seen) == 2 and not told.is_set()
+        finally:
+            stack.close()
+    asyncio.run(run())
+
+
+def test_a_turn_whose_begin_cannot_be_written_down_asks_no_model(tmp_path, monkeypatch):
+    """Unnoted it would run a second time when the gateway sends it again."""
+    async def run():
+        stack = Stack(tmp_path, monkeypatch)
+        try:
+            there = Computer(stack, "host-b")
+            far, stopped = there.process(connect=True), []
+            agent = far.far._agent
+            monkeypatch.setattr(session_host, "note_ran", lambda *_a: (_ for _ in ()).throw(OSError("disk full")))
+
+            def watched(*args):
+                one = agent(*args)
+                one.interrupt = lambda reason, **_how: stopped.append(reason)
+                one.run_conversation = lambda **turn: (
+                    far.far.fence.before_model_call(session_id=SID), {"interrupted": bool(stopped)})[1]
+                return one
+            far.far._agent = watched
+            ran = await stack.say("host-b", A["message"], has_history=False, deliveries=[A])
+            assert stopped and "cannot be written down" in ran["stopped"]
         finally:
             stack.close()
     asyncio.run(run())

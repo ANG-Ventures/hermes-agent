@@ -786,7 +786,8 @@ def _has_earlier(store: Any, session_id: str, held: list) -> bool:
         mark = row.get("display_metadata") or {}
         return bool(owner := mark.get("gateway_input_owner")) and ids.issuperset(mark.get(ROW_PARTS) or [owner])
     try:
-        return _spoken(row for row in store.load_transcript(session_id, repair_alternation=False) if not of_held(row)) > 0
+        rows = store.load_transcript(session_id, repair_alternation=False)
+        return not any(map(of_held, rows)) or _spoken(row for row in rows if not of_held(row)) > 0
     except TranscriptReadError:
         return True
 

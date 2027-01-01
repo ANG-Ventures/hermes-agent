@@ -214,6 +214,7 @@ def host(root: Path) -> None:
     far.turn = slow
 
     def run(user_message, conversation_history):
+        far.fence.before_model_call(session_id=next(iter(far.fence.agents)))    # the real agent's hook
         from session_rules.turns import repair_message_sequence
         request = [dict(row) for row in conversation_history] + [{"role": "user", "content": user_message}]
         repair_message_sequence(None, request)

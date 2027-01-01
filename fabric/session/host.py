@@ -48,7 +48,8 @@ derive_config``). ``register_gate`` registers it before the first turn; a proces
 
 **A message runs here once.** The gateway names each message of a turn and what is in it (``fabric.session.
 deliveries``: ids it gives again after its own restart). The ids whose turn began here are kept in the profile home
-(``RAN_DIR``), written before the agent is asked. A gateway that was killed after its send cannot tell whether the message
+(``RAN_DIR``), written before the turn's first model call: until then it spent nothing, and a kill leaves the message to
+run. A gateway that was killed after its send cannot tell whether the message
 arrived, and sends it again: a message of which every id is kept is left out of the turn, and a turn with no other message
 runs nothing and answers ``already_ran``; every answer names the ids it left out (``left_out``). A session process that was killed leaves the file: the next one here
 refuses the same id. An id is kept on the computer that began its turn, and does not move with the conversation.
@@ -66,7 +67,7 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, Optional
 
@@ -108,7 +109,7 @@ def ran_before(home: Path, session_id: str) -> list[str]:
 
 
 def note_ran(home: Path, session_id: str, ids: list[str]) -> None:
-    """The turn of *ids* begins: they are on disk before the agent is asked. Called under the session's turn
+    """The turn of *ids* begins: they are on disk before a model is asked. Called under the session's turn
     lock, so one writer; the file is replaced whole, so a kill leaves the old list or the new one."""
     path = _ran_file(home, session_id)
     path.parent.mkdir(mode=0o700, exist_ok=True)
@@ -155,6 +156,7 @@ class Fence:
         self.lease = lease
         self.agents: dict[str, Any] = {}     # session id -> the agent whose turn runs now
         self.stopped: dict[str, str] = {}    # session id -> why the lease stopped its running turn
+        self.begins: dict[str, Callable[[], None]] = {}     # session id -> what notes that its turn's messages began
 
     def _turn_of(self, session_id: str) -> Optional[str]:
         """The session whose running turn a call under *session_id* is part of: itself, or the turn it is a delegate
@@ -178,8 +180,21 @@ class Fence:
         # Every owner is asked: ``may_work`` is also what stops a session whose time ran out.
         return bool(owners) and all([self.lease.may_work(sid) for sid in owners])
 
+    def begin(self, session_id: str) -> None:
+        """The running turn of *session_id* spends from now on. Once a turn."""
+        note = self.begins.pop(session_id, None)
+        if note is not None:
+            note()
+
     def before_model_call(self, session_id: str = "", **_: Any) -> None:
-        if not self.allows(session_id):
+        if self.allows(session_id):
+            for owner in self.owners(session_id):
+                try:
+                    self.begin(owner)
+                except (OSError, ValueError):   # unnoted it could run a second time: it asks no model
+                    logger.exception("fabric session %s: that its turn began cannot be written down", owner)
+                    self.stop(owner, "what ran here cannot be written down")
+        else:
             for owner in self.owners(session_id):
                 if not self.lease.may_work(owner):
                     self.stop(owner, "the lease does not allow a model call")
@@ -502,6 +517,17 @@ class SessionHost:
         except Exception:   # health: allow BLE001 -- the refusal's text still goes to the user
             logger.warning("fabric session %s: the refused turn stays in the transcript", session_id, exc_info=True)
 
+    def _began(self, session_id: str, names: list[str], turn: str) -> None:
+        """The messages *names* of the turn begin: noted here, then told the gateway, which keeps them no more. The turn
+        does not wait for that: one that is not heard is sent again, and left out."""
+        note_ran(self.home, session_id, names)
+
+        def tell() -> None:
+            with contextlib.suppress(LinkClosed):
+                self.link.request("began", turn=turn)
+        # health: allow HX012 -- this process serves one profile home for its whole life
+        threading.Thread(target=tell, name="fabric-began", daemon=True).start()
+
     def turn(self, message: dict) -> None:
         session_id, grant, result = message["session_id"], message["grant"], {"failed": True}
         mine = None
@@ -548,14 +574,15 @@ class SessionHost:
                     # After the rows as repaired, not as stored: a dropped call leaves the message before it last.
                     if new and history and history[-1].get("role") == "user":
                         history.append(self._close_unanswered(session_id, after_calls))
-                    if new:     # the last step before the agent: a turn that fails before it began nothing
-                        note_ran(self.home, session_id, names)
-                        with contextlib.suppress(LinkClosed):   # not heard: it sends them again, and they are left out
-                            self.link.request("began", turn=message["turn"])
+                    if new:     # a turn that fails or is killed before its first model call began nothing
+                        self.fence.begins[session_id] = lambda: self._began(session_id, names, message["turn"])
                     ran = agent.run_conversation(
                         user_message=asked if new else message["message"],
                         conversation_history=history)
+                    if not ran.get("interrupted"):      # it answered without a model call
+                        self.fence.begin(session_id)
             finally:
+                self.fence.begins.pop(session_id, None)
                 self.fence.agents.pop(session_id, None)
             if ran.get("failure_reason") == "content_policy_blocked":
                 self._retain_refused(session_id, ran.get("refused_turn_boundary_row_id"))
