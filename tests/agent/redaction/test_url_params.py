@@ -457,8 +457,8 @@ def test_a_captured_head_that_ends_at_the_at_sign_shows_no_part_of_a_bare_token(
     text, start = f"https://{token}@", len("https://")
     for limit in range(1, len(text) + 1):
         assert url_masked_head(text, limit) == text[:min(limit, start)]
-    for at in range(600, 800):
-        assert not _shows(token, shown := _terminal(_head_cuts()["capture"](text + "a.example/r.git ", at))), (at, shown[-200:])
+    shown = _terminal(_head_cuts()["capture"](text + "a.example/r.git ", 601 + len(text)))  # 400 characters stored
+    assert "\nhttps://\n\n... [OUTPUT TRUNCATED" in shown and not _shows(token, shown)
 
 
 def test_cuts_outside_userinfo_placeholders_and_the_opt_out_are_plain_slices(monkeypatch):

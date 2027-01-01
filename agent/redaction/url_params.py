@@ -116,6 +116,8 @@ _SCHEME_AFTER_CUT_RE = re.compile(r"[\w+.-]*+:(?=//)")
 # Userinfo with nothing after it, so no ``@`` tells it from a host: what follows a colon, or a run that is no
 # dotted name. In a database URL a password can hold ``/``, ``?`` and ``#``.
 _OPEN_USERINFO_RE = re.compile(r"//(?:[^/\s?#@\":]*+:([^/\s?#@\"]*+)|([^/\s?#@\":.]{8,}+))\Z")
+# A bare token whose ``@`` is the last character kept: agent.redact's pattern needs one more after it.
+_OPEN_BARE_TOKEN_RE = re.compile(r"(?:https?|wss?|git|ssh|ftps?|sftp)://([^\s:@/\"]{8,}+)@\Z", re.I)
 _OPEN_DB_USERINFO_RE = re.compile(r"(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?|amqps?)://[^:\s\"<>]*+:([^@\s\"<>]*+)\Z", re.I)
 
 
@@ -128,7 +130,7 @@ def _cut_userinfo(text: str, cut: int, *, open_ended: bool = False) -> tuple[int
     if slashes <= 0:
         return None
     starts = range(max(0, slashes - 12), slashes)  # the patterns name their schemes; the longest has 11 characters
-    for pattern in (_DB_CONNSTR_RE, _URL_BARE_TOKEN_RE, *((_OPEN_DB_USERINFO_RE,) if open_ended else ())):
+    for pattern in (_DB_CONNSTR_RE, _URL_BARE_TOKEN_RE, *((_OPEN_DB_USERINFO_RE, _OPEN_BARE_TOKEN_RE) if open_ended else ())):
         if m := next(filter(None, (pattern.match(text, at) for at in starts)), None):
             return m.span(min(2, pattern.groups))
     if m := _URL_USERINFO_PAIR_RE.match(text, slashes):
