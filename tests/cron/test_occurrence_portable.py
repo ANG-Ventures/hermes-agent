@@ -463,6 +463,56 @@ def test_a_key_part_in_a_longer_prompt_refuses_and_names_the_job(tmp_path, monke
         _scrubbed(tmp_path, [KEY_PARTS[0], f"sign with {KEY_PARTS[1]} and report", KEY_PARTS[2]])
 
 
+SHORT_KEY_LINE = "w40P3rNup7Rh"
+
+
+@pytest.mark.parametrize("limit", [None, 300])
+@pytest.mark.parametrize("parts", [
+    ["\n".join(KEY_PARTS[:2]), f"{SHORT_KEY_LINE}\n{KEY_PARTS[2]}"],
+    [f"{KEY_PARTS[0]}\n{SHORT_KEY_LINE}", "\n".join(KEY_PARTS[1:])],
+    [f"{SHORT_KEY_LINE}\n{KEY_PARTS[2]}", "\n".join(KEY_PARTS[:2])],
+    ["\n".join(KEY_PARTS[:2]), {"script": f"{SHORT_KEY_LINE}\n{KEY_PARTS[2]}"}],
+])
+def test_a_short_key_line_beside_an_end_of_a_split_key_is_masked_with_it(tmp_path, monkeypatch, limit, parts):
+    _limit(monkeypatch, limit)
+    made, kept = _scrubbed(tmp_path, [*parts, "say hello"])
+    for job, left, part in zip(made, kept, parts):
+        masked = part if isinstance(part, dict) else {"prompt": part}
+        assert left == {**job, **dict.fromkeys(masked, "[REDACTED PRIVATE KEY]")}
+    assert kept[2] == made[2]
+
+
+@pytest.mark.parametrize("limit", [None, 300])
+@pytest.mark.parametrize("order", [1, -1])
+def test_a_short_key_line_in_a_longer_prompt_beside_an_end_refuses_and_names_the_job(tmp_path, monkeypatch, limit, order):
+    _limit(monkeypatch, limit)
+    with pytest.raises(ValueError, match=rf"losing part of job\(s\) job{(order + 1) // 2};"):
+        _scrubbed(tmp_path, ["\n".join(KEY_PARTS[:2]), f"sign with\n{SHORT_KEY_LINE}\n{KEY_PARTS[2]}"][::order])
+
+
+@pytest.mark.parametrize("name", ["AWS_SECRET_ACCESS_KEY", "API_TOKEN"])
+def test_whole_secrets_of_two_jobs_in_a_large_store_with_a_url_are_no_split_secret(tmp_path, monkeypatch, name):
+    """A URL anywhere in a text turns passes of the redactor off for all of it, which changes the look of a mask."""
+    _limit(monkeypatch, 300)
+    key = "Ab3dEf6hIj9kLm2nOp5qRs8tUv1wXy4zAb3dEf6h"
+    prompts = ["log in with DB_PASSWORD=abcdef12", "read https://example.com/a and report", f"use {name}={key} now"]
+    made, kept = _scrubbed(tmp_path, prompts)
+    assert [{**job, "prompt": ""} for job in kept] == [{**job, "prompt": ""} for job in made]
+    assert kept[1] == made[1]
+    assert not any(secret in job["prompt"] for job in kept for secret in (key, "abcdef12"))
+
+
+@pytest.mark.parametrize("limit", [None, 1500])
+def test_a_short_key_line_beside_the_end_in_a_queued_run_is_masked(home, clock, monkeypatch, tmp_path, limit):
+    _limit(monkeypatch, limit)
+    made = [_job(name="n0", prompt="\n".join(KEY_PARTS[:2])), _job(name="n1", prompt="say hello")]
+    jobs.trigger_job(made[1], extra_prompt=f"{SHORT_KEY_LINE}\n{KEY_PARTS[2]}")
+    target = _by_profile(monkeypatch, home, tmp_path)
+    assert len(_table(target)[0]) == len(_table(home)[0])
+    for name in ("jobs.json", rs.DB_NAME):
+        assert SHORT_KEY_LINE.encode() not in (target / "cron" / name).read_bytes()
+
+
 # A short piece of a key reads like any word, so a key whose ends are in different fields is never masked in place.
 @pytest.mark.parametrize("limit", [None, 300])
 @pytest.mark.parametrize("split, named", [
