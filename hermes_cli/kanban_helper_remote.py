@@ -128,6 +128,7 @@ def run(link: Any, start: dict, home: Path) -> None:
         os.environ[LOOP_SECRET_NAMES_ENV] = " ".join([*start["secret_names"], "HERMES_USAGE_REGISTRY"])
         forward_reads(link)
         clock.install()
+        vars(cli).update(_chat_runs_at_gateway=lambda args: False)  # so this process loads the hooks: the tool gate is one
         cli.main()
     except SystemExit as exc:
         error = "" if exc.code in (None, 0) else f"its turn ended with exit code {exc.code}"

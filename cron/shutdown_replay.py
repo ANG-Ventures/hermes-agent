@@ -17,7 +17,8 @@ after a crash cannot know whether the work survived, so it never replays.
    runner owns their lifecycle and the child may outlive the gateway.
 4. A hard kill (SIGKILL, OOM, power loss) has no drain and no marker. At boot a claim whose owner
    process on this host is gone, and which has no marker, is released and paged once. It is
-   never replayed (``release_orphaned_claims``, before execution recovery).
+   never replayed (``release_orphaned_claims``, before execution recovery). A one-shot is retired
+   in the same save: the page asks for its re-run by hand, so no later scan may run it too.
 """
 
 from __future__ import annotations
@@ -266,7 +267,7 @@ def release_orphaned_claims() -> List[str]:
     Otherwise release and page, never replay. Runs before recovery because recovery clears these claims
     itself (``mark_job_run``) and would hide the episode.
     """
-    from cron import jobs as J
+    from cron import extra_fire, jobs as J
 
     released: List[str] = []
     pages: List[Tuple[str, str]] = []
@@ -282,6 +283,7 @@ def release_orphaned_claims() -> List[str]:
             claim = job.get("fire_claim") or job.get("run_claim") or {}
             owner = claim.get("by")
             unstarted = _unstarted_slot(job, owner)
+            extra = extra_fire.is_extra(job)  # a run-now ahead of the slot: the slot is still to come
             job["fire_claim"] = None
             if job.get("run_claim") is not None:
                 job["run_claim"] = None
@@ -303,6 +305,11 @@ def release_orphaned_claims() -> List[str]:
                 name, job_id, owner)
             # Nothing ends this page, so its key names the one stop; without a readable time, the boot that found it.
             key = _cutoff_key(f"orphaned-{job_id}", _parse(claim.get("at")) or J._hermes_now())
+            if _is_once(job) and not extra:
+                _retire_unreplayed(
+                    J, job, J._hermes_now().isoformat(),
+                    f"Interrupted: {owner} died without a shutdown drain; not replayed, its outcome is unknown.",
+                    status="unknown")
             pages.append((key, (
                 f"cron job '{name}' ({job_id}) was claimed by {owner}, which died without a "
                 f"shutdown drain (hard kill). Its claim was released; the run was NOT replayed "
@@ -369,7 +376,7 @@ def consume_replay_markers() -> Dict[str, List[str]]:
                 kind = "uncertain" if verdict == "uncertain" else "stale"
                 why = detail if kind == "uncertain" else (
                     f"the next boot came after its replay window ({int(_max_age_s() // 60)} min)")
-                _retire_unreplayed(J, job, stamp, why)
+                _retire_unreplayed(J, job, stamp, f"Interrupted by gateway shutdown; not replayed: {why}.")
                 out[kind].append(job_id)
                 logger.warning(
                     "cron.shutdown_replay.%s job='%s' id=%s run_id=%s age=%s: %s; retired, "
@@ -394,12 +401,13 @@ def consume_replay_markers() -> Dict[str, List[str]]:
     return out
 
 
-def _retire_unreplayed(J, job: Dict[str, Any], stamp: str, why: str) -> None:
-    """Close a marked one-shot that will not be replayed: record the interruption, take back the
-    dispatch slot the marker gave back and retire the record. ``hermes cron resume <id>
+def _retire_unreplayed(
+    J, job: Dict[str, Any], stamp: str, error: str, *, status: Optional[str] = None,
+) -> None:
+    """Close a one-shot that will not be replayed: record the interruption, take back the
+    dispatch slot a marker gave back and retire the record. ``hermes cron resume <id>
     --run-now`` (``rearm_oneshot``) re-arms it by hand."""
-    J._record_run_outcome(
-        job, False, f"Interrupted by gateway shutdown; not replayed: {why}.", None, None, stamp)
+    J._record_run_outcome(job, False, error, None, status, stamp)
     repeat = job.get("repeat")
     if isinstance(repeat, dict) and isinstance(repeat.get("times"), int) and repeat["times"] > 0:
         repeat["completed"] = repeat["times"]

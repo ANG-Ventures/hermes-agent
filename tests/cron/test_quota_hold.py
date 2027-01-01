@@ -133,6 +133,15 @@ def _tick(job, home, deliveries, resolve):
     return open_store
 
 
+def test_a_real_run_records_the_slot_it_was_for(tmp_cron_home, cron_owner):
+    """Not the time it ended: a run can outlast its next slot, and an edit is judged by the slot that failed."""
+    (tmp_cron_home / "config.yaml").write_text("{}\n", encoding="utf-8")
+    job_id = create_job("triage", "0 * * * *", deliver="local")["id"]
+    slot = "2026-12-28T09:00:00+00:00"
+    _tick(dict(get_job(job_id), _scheduled_instant=slot), tmp_cron_home, [], _raise_quota)
+    assert get_job(job_id)[qh.DEADLINE_KEY]["slot"] == slot
+
+
 def test_quota_hold_parks_past_window_survives_stale_rearm_and_clears_on_model_reach(tmp_cron_home, cron_owner):
     """A 30-minute job whose provider resolve raises the Codex quota AuthError ('retry after
     123518s') is parked by the real scheduler tick: preflight lets the rate-limited AuthError
