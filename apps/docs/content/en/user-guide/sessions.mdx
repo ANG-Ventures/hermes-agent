@@ -1331,8 +1331,11 @@ platform you'll see only those (e.g. `agent:main:whatsapp:dm:...`).
 
 A `/yolo` that is on in this file is never restored from it, whatever
 `gateway.write_sessions_json` says: the file may be older than the `/yolo` that
-turned it off. After a start that could not read `state.db`, `/yolo` is off until
-`state.db` answers; if `state.db` was deleted or moved, send `/yolo` again.
+turned it off. After a start that could not read `state.db`, such a chat has
+`/yolo` off at least until `state.db` answers; if `state.db` was deleted or moved,
+send `/yolo` again. If the file records no `/yolo` choice for a session, the way the
+session was launched decides: a local session started with `--yolo` has it on, even
+if you turned it off after the file was written. Send `/yolo` to turn it off again.
 
 This is **expected** and does **not** mean your CLI sessions are missing.
 `hermes sessions list`, `/resume`, and the dashboard all read `state.db`,
