@@ -418,35 +418,61 @@ def test_a_store_over_the_size_the_redactor_keeps_whole_is_masked_and_imports(ho
 KEY_PARTS = ("-----BEGIN RSA " + "PRIVATE KEY-----", "Zm9vYmFyYmF6cXV4" * 4, "-----END RSA " + "PRIVATE KEY-----")
 
 
-@pytest.mark.parametrize("limit", [None, 100])
-def test_a_secret_split_over_jobs_is_masked(tmp_path, monkeypatch, limit):
-    from agent import redact
+def _scrubbed(tmp_path, prompts):
+    """The jobs of a store without occurrences after the export's secret scrub."""
     from hermes_cli.profiles_export_scrub import scrub_export_secrets
 
-    if limit:
-        monkeypatch.setattr(redact, "_JSON_GUARD_MAX_BYTES", limit)
     path = tmp_path / "cron" / "jobs.json"
     path.parent.mkdir()
-    path.write_text(json.dumps({"jobs": [{"id": str(n), "prompt": part} for n, part in enumerate(KEY_PARTS)]}, indent=2))
+    made = [{"id": f"job{n}", "name": f"n{n}", "prompt": prompt, "schedule": {"kind": "cron", "expr": "0 8 * * *"}}
+            for n, prompt in enumerate(prompts)]
+    path.write_text(json.dumps({"jobs": made}, indent=2))
     scrub_export_secrets(tmp_path, tmp_path)
-    json.loads(path.read_text())
-    assert KEY_PARTS[1] not in path.read_text()
+    return made, json.loads(path.read_text())["jobs"]
 
 
-@pytest.mark.parametrize("more", ["", "use DB_PASSWORD=abcdef12"])
-@pytest.mark.parametrize("limit", [None, 1500])
-def test_a_secret_split_over_jobs_with_occurrences_refuses_the_export(home, clock, monkeypatch, tmp_path, limit, more):
-    """Masking it takes the jobs between its ends out of the file, and their occurrences could not be imported."""
+def _limit(monkeypatch, limit):
     from agent import redact
-    from hermes_cli import profiles
 
     if limit:
         monkeypatch.setattr(redact, "_JSON_GUARD_MAX_BYTES", limit)
-    for part in (*KEY_PARTS, more):
-        _job(name="part", prompt=part or "nothing")
-    with pytest.raises(ValueError, match="more than one job"):
-        profiles.export_profile("p", str(tmp_path / "out.tar.gz"))
-    assert not (tmp_path / "out.tar.gz").exists()
+
+
+@pytest.mark.parametrize("last", ["say hello", "use DB_PASSWORD=abcdef12"])
+@pytest.mark.parametrize("limit", [None, 300])
+def test_a_key_split_over_three_jobs_is_masked_and_every_job_stays(tmp_path, monkeypatch, limit, last):
+    _limit(monkeypatch, limit)
+    made, kept = _scrubbed(tmp_path, [*KEY_PARTS, last])
+    assert [{**job, "prompt": ""} for job in kept] == [{**job, "prompt": ""} for job in made]
+    assert [job["prompt"] for job in kept] == ["[REDACTED PRIVATE KEY]"] * 3 + [last.replace("abcdef12", "***")]
+
+
+@pytest.mark.parametrize("limit", [None, 300])
+def test_a_job_between_the_parts_of_a_key_keeps_its_prompt(tmp_path, monkeypatch, limit):
+    _limit(monkeypatch, limit)
+    _, kept = _scrubbed(tmp_path, [KEY_PARTS[0], "say hello", *KEY_PARTS[1:]])
+    assert [job["prompt"] for job in kept] == ["[REDACTED PRIVATE KEY]", "say hello", *["[REDACTED PRIVATE KEY]"] * 2]
+
+
+@pytest.mark.parametrize("limit", [None, 300])
+def test_a_key_part_in_a_longer_prompt_refuses_and_names_the_job(tmp_path, monkeypatch, limit):
+    _limit(monkeypatch, limit)
+    with pytest.raises(ValueError, match=r"losing part of job\(s\) job1;"):
+        _scrubbed(tmp_path, [KEY_PARTS[0], f"sign with {KEY_PARTS[1]} and report", KEY_PARTS[2]])
+
+
+@pytest.mark.parametrize("limit", [None, 1500])
+def test_a_key_split_over_jobs_and_a_queued_run_imports_with_every_row(home, clock, monkeypatch, tmp_path, limit):
+    _limit(monkeypatch, limit)
+    made = [_job(name=f"n{n}", prompt=part) for n, part in enumerate(KEY_PARTS[:2])]
+    jobs.trigger_job(made[1], extra_prompt=KEY_PARTS[2])
+    before = [row[:12] + row[13:] for row in _table(home)[0]]  # all but the prompt
+    target = _by_profile(monkeypatch, home, tmp_path)
+    assert [row[:12] + row[13:] for row in _table(target)[0]] == before
+    _enter(monkeypatch, target)
+    assert {job["id"] for job in jobs.load_jobs()} == set(made)
+    for name in ("jobs.json", rs.DB_NAME):
+        assert KEY_PARTS[1].encode() not in (target / "cron" / name).read_bytes()
 
 
 def test_a_large_store_with_a_secret_before_more_lines_exports(home, clock, monkeypatch, tmp_path):
