@@ -296,18 +296,31 @@ def give_back(root: Path) -> list[str]:
 
 def _pool_rows(root: Path, sent: dict) -> dict:
     """``{host: row}`` as this home's pool would read them once ``sent`` is written: the state file over the tracked
-    roles. ValueError when the state file sent is one that the pool refuses."""
-    texts = {unit: base64.b64decode(sent["content"][unit]["b64"]) for unit in (FILES[0], ROLES_STATE) if unit in sent["content"]}
-    if FILES[0] not in texts and sent["digests"].get(FILES[0]) and (root / FILES[0]).is_file():
-        texts[FILES[0]] = (root / FILES[0]).read_bytes()        # not sent again: this home has it
+    roles, without the rows it drops. ValueError when it would refuse the files."""
+    from hermes_cli import kanban_worker_pool as kwp
+    texts = {unit: base64.b64decode(sent["content"][unit]["b64"])
+             for unit in (FILES[0], ROLES_STATE) if unit in sent["content"]}
+    if FILES[0] not in texts and (root / FILES[0]).is_file():
+        here = (root / FILES[0]).read_bytes()
+        if _sha(here) == sent["digests"].get(FILES[0]):     # changed on this home, it says nothing of the first one
+            texts[FILES[0]] = here
     with tempfile.TemporaryDirectory(prefix="kanban-home-files-") as tmp:
         for unit, data in texts.items():
             _write(Path(tmp) / unit, data)
         try:
-            doc = roles_runtime.overlay(Path(tmp) / FILES[0], json.loads(texts.get(FILES[0], b"{}").decode("utf-8-sig")))
+            tracked = json.loads(texts.get(FILES[0], b'{"schema": 1, "hosts": {}}').decode("utf-8-sig"))
+            doc = roles_runtime.overlay(Path(tmp) / FILES[0], tracked)
+            kwp.parse_roles({**doc, "hosts": {}})
         except ValueError as exc:
             raise ValueError(f"the first home's file is damaged: {str(exc).replace(tmp + os.sep, '')}") from None
-    return {**getattr(doc, "lost", {}), **doc["hosts"]}
+    rows = dict(getattr(doc, "lost", {}))
+    for host, row in doc["hosts"].items():
+        try:
+            kwp.parse_roles({**doc, "hosts": {host: row}})
+        except kwp.PoolError:
+            continue
+        rows[host] = row
+    return rows
 
 
 def _drops_a_drain(root: Path, sent: dict) -> str:

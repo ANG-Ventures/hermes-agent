@@ -165,6 +165,44 @@ def test_a_sent_drain_counts_only_as_the_pool_would_read_it(homes, incoming, tra
     assert ((moved / khf.ROLES_STATE).read_text(encoding="utf-8") == own) is kept
 
 
+def _own_drain(moved: Path, *, mirror: bool) -> str:
+    own = json.dumps({"schema": 1, "mirror": mirror, "hosts": {"ace-ai": {"state": "draining"}}})
+    khf._write(moved / khf.ROLES_STATE, own.encode())
+    return own
+
+
+def test_a_drain_mirrored_on_the_destination_is_not_taken_for_the_first_homes(homes):
+    """Prism ad5af2cee57f: the roles come as a digest only, and this home's copy of them is not that file any more."""
+    first, moved, use = homes
+    khf.take(moved, khf.bundle(use(first)))
+    drained = json.loads(json.dumps(ROLES))
+    drained["hosts"]["ace-ai"]["state"] = "draining"
+    (moved / "fleet" / kwp.ROLES_FILE).write_text(json.dumps(drained), encoding="utf-8")
+    own = _own_drain(moved, mirror=True)
+    (first / khf.ROLES_STATE).write_text(json.dumps(
+        {"schema": 1, "mirror": False, "hosts": {"ace-media": {"state": "active"}}}), encoding="utf-8")
+    sent = khf.bundle(use(first), khf.read_stamp(moved)["units"])
+    assert list(sent["content"]) == [khf.ROLES_STATE]
+    use(moved)
+    assert "ace-ai" in khf.take(moved, sent)["want"][khf.ROLES_STATE]
+    assert (moved / khf.ROLES_STATE).read_text(encoding="utf-8") == own
+
+
+@pytest.mark.parametrize("schema,state", [(2, "draining"), (1, "drianing")])
+def test_tracked_roles_the_pool_refuses_prove_no_drain(homes, schema, state):
+    """Prism b08078e63ed6: the whole file, or the host's row in it."""
+    first, moved, use = homes
+    sent = khf.bundle(use(first))
+    doc = {"schema": schema, "hosts": {"ace-ai": {"roles": {"kanban-worker": {}}, "state": state}}}
+    data = json.dumps(doc).encode()
+    sent["digests"][khf.FILES[0]] = khf._sha(data)
+    sent["content"][khf.FILES[0]] = {"b64": khf.base64.b64encode(data).decode()}
+    own = _own_drain(moved, mirror=False)
+    use(moved)
+    assert khf.ROLES_STATE in khf.take(moved, sent)["want"]
+    assert (moved / khf.ROLES_STATE).read_text(encoding="utf-8") == own
+
+
 def test_a_move_judges_the_new_home_by_the_state_it_was_sent(homes):
     first, moved, use = homes
     _mirror_off(first, "draining")
