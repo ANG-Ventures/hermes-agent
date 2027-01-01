@@ -216,6 +216,19 @@ def held_wakes(runner: Any, store: str) -> HeldWakes:
     return held[store]
 
 
+def held_unread(runner: Any, exc: Exception) -> bool:
+    """Whether *exc* is the fault of one of the two stores. If so the wake it stopped is counted as held, which
+    :meth:`HeldWakes.ticked` reports once for all of them; the caller logs nothing and tries again."""
+    from gateway.wake import StoredRouteUnread
+    from hermes_cli.conversations import ConversationStoreUnavailable
+
+    for fault, store in ((StoredRouteUnread, ROUTES), (ConversationStoreUnavailable, CHATS)):
+        if isinstance(exc, fault) or isinstance(exc.__cause__, fault):
+            held_wakes(runner, store).hold()
+            return True
+    return False
+
+
 def _held_message(held: int, store: str, path: Any, seconds: int) -> str:
     return (f"🛑 **Kanban notifier** · {held} wake(s) held for {seconds // 60} min: the {store} in `{path}` "
             "cannot be read\n"

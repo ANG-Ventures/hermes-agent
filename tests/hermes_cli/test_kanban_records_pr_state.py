@@ -877,7 +877,8 @@ def test_the_operators_other_name_holds_a_card_when_the_token_proves_it(home, mo
     'Merge-Hold: Release. Lands now.',
     '  merge-hold: release wave 3 drafts stay held until their parent has merged',   # stored without the indent
     'Read whole.\nmerge-hold: release for x/y#7 only',
-    '```\nmerge-hold: release -- quoted\n```'])   # the lander reads inside a code block
+    '```\nmerge-hold: release -- quoted\n```',   # the lander reads inside a code block
+    'merge-hold: release\u2028Read by the operator.'])   # one line for the lander
 def test_an_operators_release_with_text_on_its_line_is_refused(home, monkeypatch, author, line):
     monkeypatch.setattr(kb, '_operator_token_state', lambda *a, **k: 'ok')
     with kb.connect_closing() as c:
@@ -920,6 +921,17 @@ def test_what_is_no_operators_release_line_is_still_stored(home):
             kb.add_comment(c, tid, author, body)
         assert [r[0] for r in c.execute('SELECT reason FROM pr_holds WHERE lifted_at IS NULL')] == [
             'released only after the roll']
+
+
+@pytest.mark.parametrize('body, holds', [('Read whole.\u2028merge-hold: release -- quoted', False),
+                                         ('merge-hold: wait\u2028merge-hold: release', True)])
+def test_a_hold_is_recorded_from_the_lines_the_lander_reads(home, body, holds):
+    from gateway.kanban_wake_queue import merge_hold
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='held')
+        kb.add_comment(c, tid, 'apollo', body)
+        assert merge_hold(tid, lambda: kb.list_comments(c, tid)) is holds
+        assert bool(c.execute('SELECT 1 FROM pr_holds WHERE lifted_at IS NULL').fetchall()) is holds
 
 
 def _live(c):

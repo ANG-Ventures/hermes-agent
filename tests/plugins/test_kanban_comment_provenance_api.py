@@ -141,3 +141,17 @@ def test_bundle_renders_author_display():
     # The comment-thread renderer specifically (not just the child-results
     # block that reuses the same CSS class).
     assert "c.author_display || c.author" in src
+
+
+@pytest.mark.parametrize("author, status", [("apollo/operator", 200), ("apollo", 400)])
+def test_a_quoted_release_is_saved_or_visibly_refused(client, author, status):
+    """Without the fleet library only ``apollo`` can hold by its label. The registry's ``apollo/operator`` proves nothing
+    on the dashboard, so that note changes no hold and is saved."""
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="held")
+    res = client.post(f"/api/plugins/kanban/tasks/{tid}/comments",
+                      json={"author": author, "body": "merge-hold: release -- quoted"})
+    assert res.status_code == status, res.text
+    assert status == 200 or "nothing was posted" in res.json()["detail"]
+    with kb.connect_closing() as conn:
+        assert len(kb.list_comments(conn, tid)) == (status == 200)

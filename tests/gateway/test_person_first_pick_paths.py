@@ -632,15 +632,16 @@ async def test_p1_1_merged_release_after_queue_move_keeps_the_leftover_behind_ea
     assert order == ["B\n\nP0", x]
 
 
-def test_p2_1_inflight_slot_treats_an_absorbed_wake_as_main_does(rig):
-    """The in-flight slot is main's: a wake (one that absorbed person text included) is never marked,
-    and its claim passes even when the slot holds something else."""
+def test_p2_1_an_absorbed_wake_in_flight_goes_back_to_the_queue_as_a_wake(rig):  # health: allow F811 -- rig is the imported fixture
+    """A wake (one that absorbed person text included) is marked like a person's item, and goes back to the
+    queue's front, where a /new keeps it; the turn that popped it can then not claim it."""
     runner, adapter, *_ = rig
     runner._is_goal_continuation_event = lambda e: False
     absorbed = _absorbed("[wake] w\n\nplease check")
     qm.mark_inflight(runner, SK, absorbed)
-    assert runner._session_state(SK).conversation.inflight_followup is None
-    assert qm.claim_inflight(runner, SK, absorbed)
+    assert qm.reclaim_inflight(runner, SK) == 1
+    assert qm.active_items(runner, SK, adapter) == [absorbed] and not qm.held_list(runner, SK)
+    assert not qm.claim_inflight(runner, SK, absorbed)
 
 def test_p2_4_merged_release_with_an_absorbed_wake_merges_the_people_main_merges(rig):
     """P2-4: merged release merges the set main merges, the plain person items, when an absorbed wake

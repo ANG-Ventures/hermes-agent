@@ -45,7 +45,7 @@ from ..conversation._store.deleted_rows import (
 )
 from ..conversation._store.retirement import (
     CONTEXT_FORGET_PREFIX, FILE_STORES, INDEX_SCRUB_DUE, RETIRED_PREFIX, WAL_SCRUB_DUE, _local_conversations,
-    mark_context_forget_due, retire_prunable,
+    mark_context_forget_due, refuse_in_files, retire_prunable,
 )
 from ..conversation._store.sessions import _cwd_prefix_clause, _end_and_bump, _set_lineage_column_in_transaction
 from ..conversation._store.sql_common import _CONTINUATION_EDGE_SQL, _not_pinned_sql
@@ -882,6 +882,8 @@ class SQLiteSessionMaintenance(SessionPortability):
         message_count = int(row[0] if row else 0)
         if message_count > max_messages:
             raise ExportTooLarge(session_id, message_count, max_messages)
+        with translated():
+            refuse_in_files(self._store.holder(), [session_id])
         return message_count
 
     def session_projection_revision(self, *, busy_timeout_s: float = 0.05) -> Optional[tuple[int, int]]:

@@ -1595,8 +1595,9 @@ async def test_a_forum_reply_with_an_unanswered_part_opens_one_post(held, host, 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("error", [TimeoutError(), aiohttp.ServerDisconnectedError()], ids=["timeout", "disconnected"])
-@pytest.mark.parametrize("key", [{}, {"send_key": "k"}], ids=["no key", "key"])
+@pytest.mark.parametrize("key, error", [({}, TimeoutError()), ({"send_key": "k"}, TimeoutError()),
+                                        ({"send_key": "k"}, aiohttp.ServerDisconnectedError())],
+                         ids=["no key-timeout", "key-timeout", "key-disconnected"])
 async def test_the_holder_does_not_post_an_unanswered_forum_part_again(held, host, monkeypatch, key, error):
     """Discord took the part and the connection ended: the holder took it for a refused one and posted it again."""
     monkeypatch.setattr(type(held), "_is_forum_parent", lambda self, channel: channel.id == 12)
@@ -1618,6 +1619,45 @@ async def test_the_holder_does_not_post_an_unanswered_forum_part_again(held, hos
     client.channels[12].create_thread = create_thread
     answer = await _raw(host, op="send", chat_id="12", content="a" * 1900 + "\n" + "b" * 1900 + "\n" + "c" * 1900, **key)
     assert tries == ["b"] and not answer["success"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lost", [1, 99], ids=["once", "always"])
+@pytest.mark.parametrize("arrived", [True, False])
+async def test_a_forum_report_without_a_key_is_whole_after_a_disconnect(held, host, monkeypatch, arrived, lost):
+    """A cron report has no key, so no host sends it again: one disconnect on a part lost that part and all after it."""
+    monkeypatch.setattr(type(held), "_is_forum_parent", lambda self, channel: channel.id == 12)
+    monkeypatch.setattr(outbound_module, "_PART_AGAIN_S", (0, 0, 0))
+    client, by_nonce, hits = held._client, {}, []
+    post = client.channels[77] = fake_channel(client, Thread, 77)
+    send = post.send
+
+    async def disconnecting(content=None, *, nonce=None, **more):  # Discord posts a nonce once
+        hit = content.startswith("b") and len(hits) < lost
+        if hit:
+            hits.append(nonce)
+        if hit and not arrived:
+            raise aiohttp.ServerDisconnectedError
+        if nonce is None or nonce not in by_nonce:
+            by_nonce[nonce] = await send(content, **more)
+        if hit:
+            raise aiohttp.ServerDisconnectedError
+        return by_nonce[nonce]
+    post.send = disconnecting
+
+    async def create_thread(*, name, content, **_):
+        return SimpleNamespace(id=77, thread=post, message=await send(content))
+    client.channels[12].create_thread = create_thread
+    text = "\n".join(letter * 1900 for letter in "abcd")
+    for _ in range(2):  # the same report the next day is a post of its own
+        hits.clear()
+        post.posted.clear()
+        answer = await _raw(host, op="send", chat_id="12", content=text)
+        shown = [m["text"] for m in client.shown()]
+        assert [one[:1] for one in shown if one != outbound_module.INCOMPLETE_LINE] == (
+            ["a", "b", "c", "d"] if arrived or lost == 1 else ["a", "c", "d"])
+        assert answer["success"] is (lost == 1)
+        assert (outbound_module.INCOMPLETE_LINE in shown) is (lost == 99)
 
 
 @pytest.mark.asyncio

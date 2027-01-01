@@ -14,14 +14,14 @@ import stat
 import time
 import zipfile
 from pathlib import Path
-from typing import Callable, Iterator, NamedTuple, Optional
+from typing import IO, Callable, Iterator, NamedTuple, Optional
 
 from persistence.core.errors import PersistenceError
-from hermes_cli.sqlite_safe_read import SQLITE_SIDECARS
+from hermes_cli.sqlite_safe_read import SQLITE_SIDECARS, same_content
 from hermes_cli.archive_safe import archive_parts_or_empty
 from hermes_cli.backup_atomic import _ZIP_MEMBER_READ_ERRORS
 from hermes_cli.backup_restore import (
-    _FOLDED, _file_door, folded_into_copy, restorable_store_copy, run_started_ns, session_file_place)
+    _FOLDED, _file_door, _restore_snapshot_entry, folded_into_copy, restorable_store_copy, run_started_ns, session_file_place)
 
 logger = logging.getLogger(__name__)
 
@@ -66,48 +66,94 @@ def _taken_in_trash(rel: str, dst: Path) -> bool:
     return parts[-3:-1] == ("sessions", ".trash") and of_a_home and os.path.lexists(dst)
 
 
-def _same_bytes(path: Path, zf: zipfile.ZipFile, member: str) -> bool:
-    """Whether the file at ``path`` is byte for byte the archive's ``member``. Not one with a WAL or a journal that
-    holds bytes: what it holds is not in the file alone. False when either cannot be read."""
+def _same_bytes(path: Path, size: int, opened: Callable[[], IO[bytes]]) -> bool:
+    """Whether the file at ``path`` holds what the file of ``size`` bytes that ``opened`` opens holds (``same_content``).
+    Not one with a WAL or a journal that holds bytes: what it holds is not in the file alone. False when either cannot be
+    read."""
     try:
-        if not stat.S_ISREG((found := os.lstat(path)).st_mode) or found.st_size != zf.getinfo(member).file_size:
+        if not stat.S_ISREG((found := os.lstat(path)).st_mode) or found.st_size != size or _written_beside(path):
             return False
-        if any(os.path.lexists(side := f"{path}{end}") and os.lstat(side).st_size for end in ("-wal", "-journal")):
-            return False
-        with open(path, "rb") as live, zf.open(member) as archived:
-            while (chunk := archived.read(1 << 20)) == live.read(len(chunk) or 1):
-                if not chunk:
-                    return True
+        with open(path, "rb") as live, opened() as other:
+            return same_content(live, other)
     except (OSError, *_ZIP_MEMBER_READ_ERRORS) as exc:
-        logger.debug("%s was not compared with the archive's %s: %s", path, member, exc)
+        logger.debug("%s was not compared with the copy: %s", path, exc)
     return False
 
 
-def held_in_trash(rel: str, dst: Path, zf: zipfile.ZipFile, member: str) -> Optional[Path]:
-    """The file of a home's ``sessions/.trash`` that already is the archive's ``member``, when the name ``dst`` is
-    taken there: ``dst`` itself, or the copy an earlier import of the archive put beside it (``beside_live``). Without
-    this each import of one archive would add a copy of its every ``.trash`` file."""
+def _written_beside(path: Path) -> bool:
+    return any(os.path.lexists(side := f"{path}{end}") and os.lstat(side).st_size for end in ("-wal", "-journal"))
+
+
+#: The files of each ``sessions/.trash`` one import or restore looked in, by what is around the time in their names. Read
+#: once: what the run itself puts there is not looked for again, and every file is looked at when it is compared.
+Listed = dict[Path, dict[tuple[str, str], list[Path]]]
+
+
+def _around_the_time(name: str) -> tuple[str, str]:
+    """What ``name`` shares with each copy of it that ``beside_live`` names: what is before the time in it and after."""
+    named = _ASIDE.fullmatch(name)
+    return (name[:named.start("stamp")], name[named.end("stamp"):]) if named else (f"{name}.", "")
+
+
+def _listing(folder: Path) -> dict[tuple[str, str], list[Path]]:
+    found: dict[tuple[str, str], list[Path]] = {}
+    try:
+        names = sorted(os.listdir(folder))
+    except OSError as exc:
+        print(f"  ⚠ {folder} cannot be listed ({exc.strerror}): a file that is in it under another name is written again")
+        return found
+    for name in names:
+        if _ASIDE.fullmatch(name):
+            found.setdefault(_around_the_time(name), []).append(folder / name)
+    return found
+
+
+def _held(dst: Path, listed: Listed, size: int, opened: Callable[[], IO[bytes]]) -> Optional[Path]:
+    """The file of ``sessions/.trash`` that holds what ``opened`` opens, when the name ``dst`` is taken there: ``dst``
+    itself, or the copy an earlier run put beside it (``beside_live``). Without this each import of one archive and each
+    restore of one snapshot would add a copy of its every ``.trash`` file."""
+    if _same_bytes(dst, size, opened):
+        return dst
+    if dst.parent not in listed:
+        listed[dst.parent] = _listing(dst.parent)
+    return next((path for path in listed[dst.parent].get(_around_the_time(dst.name), ())
+                 if path != dst and _same_bytes(path, size, opened)), None)
+
+
+def held_in_trash(rel: str, dst: Path, zf: zipfile.ZipFile, member: str, listed: Optional[Listed] = None) -> Optional[Path]:
+    """The file of a home's ``sessions/.trash`` that already is the archive's ``member`` (``_held``)."""
     if not _taken_in_trash(rel, dst):
         return None
-    named = _ASIDE.fullmatch(dst.name)
-    before, after = (dst.name[:named.start("stamp")], dst.name[named.end("stamp"):]) if named else (f"{dst.name}.", "")
-    copies = re.compile(rf"{re.escape(before)}\d{{15,}}{re.escape(after)}")
-    beside = sorted(path for path in dst.parent.iterdir() if path != dst and copies.fullmatch(path.name))
-    return next((path for path in (dst, *beside) if _same_bytes(path, zf, member)), None)
+    return _held(dst, {} if listed is None else listed, zf.getinfo(member).file_size, lambda: zf.open(member))
 
 
 def not_in_trash_yet(zf: zipfile.ZipFile, members: list[str], prefix: str, root: Path) -> Iterator[str]:
     """The ``members`` an import into ``root`` has to write, each looked at when its turn comes: all but those a home's
-    ``sessions/.trash`` holds already (``held_in_trash``). How many were left out is printed after the last."""
-    held = 0
+    ``sessions/.trash`` holds already (``held_in_trash``). How many were left out is printed after the last. Nothing is
+    read in a folder that a link leads to out of ``root``: the import says of such a member that it is blocked."""
+    held, listed, inside = 0, {}, root.resolve()
     for member in members:
         parts = archive_parts_or_empty(member.removeprefix(prefix))  # none: the import says what is wrong with it
-        if parts and held_in_trash("/".join(parts), root.joinpath(*parts), zf, member) is not None:
+        rel, dst = "/".join(parts), root.joinpath(*parts)
+        if (parts and _taken_in_trash(rel, dst) and dst.parent.resolve().is_relative_to(inside)
+                and held_in_trash(rel, dst, zf, member, listed) is not None):
             held += 1
         else:
             yield member
     if held:
-        print(f"  {held} file(s) of sessions/.trash are in the home already, byte for byte, and were not written again")
+        print(f"  {held} file(s) of sessions/.trash are in the home already and were not written again")
+
+
+def restore_beside(rel: str, entry: tuple[Path, Path], state, snap_dir: Path) -> bool:
+    """Restore the file ``rel`` of a snapshot (``entry``: where it lies there, its place in the home) from the source
+    ``state`` (``restored_snapshot_state``) names; whether the home has it. One of ``sessions/.trash`` never goes over a
+    file there (``beside_live``), and not beside it a second time."""
+    src, dst = state.source(rel, entry[0]), entry[1]
+    if _taken_in_trash(rel, dst) and src.is_file() and not _written_beside(src) and _held(
+            dst, state.listed, src.stat().st_size, lambda: open(src, "rb")):
+        logger.info("Restore: the snapshot's %s is in the home already", rel)
+        return True
+    return _restore_snapshot_entry(rel, src, beside_live(rel, dst), snap_dir)
 
 
 def beside_live(rel: str, dst: Path, whose: str = "snapshot") -> Path:

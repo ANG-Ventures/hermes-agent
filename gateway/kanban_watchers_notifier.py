@@ -25,10 +25,11 @@ from agent.i18n import t
 
 from gateway import kanban_operator_home as _oph
 from gateway.inbound_record import off_loop, share_as_stored
-from gateway.kanban_home_link import unit_key
+from gateway.kanban_home_link import held_unread, unit_key
 from gateway.kanban_notify_failures import format_timed_out_notice, is_capped_error
 from gateway.kanban_watchers_common import _to_thread_process_service, logger
 from gateway.wake import session_owned_by_profile
+from hermes_cli.conversations import ConversationStoreUnavailable
 from hermes_cli.kanban_db_busy_cap import busy_wait_capped
 
 
@@ -1157,13 +1158,12 @@ class _Collector:
             # A home on older code does not say: this gateway's own config is what is left.
             link.said_mode(pointer, listed.get("owed_wakes") or record_switch.mode("owed_wakes"))
             kanban_wake_defer.prepare(self.runner)      # the first answer is the first time it may import
-            from hermes_cli.conversations import ConversationStoreUnavailable
             requests, wanted = [], []
             for item in self._wanted(pending):
                 try:
                     wake = _wake_plan(item["sub"], item.get("wake_mode", "off"), item.get("candidates", ()))
                 except ConversationStoreUnavailable as exc:
-                    logger.warning("kanban notifier: keeping %s for conversation retry: %s", item["sub"]["task_id"], exc)
+                    held_unread(self.runner, exc)
                     continue
                 requests.append({"board": item["board"], **_sub_key(item["sub"]), "how": item["how"], "wake": wake})
                 wanted.append(item)
@@ -1415,7 +1415,13 @@ class _Collector:
         if how is None:
             return None
         mode = _wake_mode(sub)
-        plan = _wake_plan(sub, mode, _wake_candidates(conn, sub, mode))
+        candidates = _wake_candidates(conn, sub, mode)
+        try:
+            plan = _wake_plan(sub, mode, candidates)
+        except ConversationStoreUnavailable as exc:
+            if candidates or sub.get("open_claim") or _has_news(conn, sub):
+                held_unread(self.runner, exc)
+            return None
         old_cursor, cursor, events, wake = _claim_batch(conn, sub, how, plan)
         if not events:
             return None

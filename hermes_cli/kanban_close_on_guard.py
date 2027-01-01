@@ -310,7 +310,7 @@ class ApproveStampRefused(ValueError):
 APPROVE_WRITER_ENV = "OPERATOR_APPROVE_WRITER"
 APPROVE_STAMP_OFF = ("state", "approve-stamp-guard-off")   # the hook's marker, under the fleet root
 APPROVE_WRITER_CMD = ("python3 scripts/lib/operator_approve.py --card <c> --head <40hex> --pr <owner/repo#N> "
-                      "--by apollo/operator [--hold|--refresh]")
+                      "--by apollo/operator --caught <nothing|what your read caught> [--hold|--refresh]")
 
 
 def _approve_records(body: str):
