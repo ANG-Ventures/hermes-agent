@@ -213,18 +213,22 @@ def stage_export_tree(profile_dir: Path, staged: Path, ignore) -> None:
 
 def _stage_tree(profile_dir: Path, staged: Path, ignore) -> None:
     """:func:`_stage_whole` as one run, then the session files that were moved while it ran: ValueError for one that is
-    not found again."""
+    not found again. One that ``ignore`` names, or a folder it lies in, is left out as the walk leaves it out."""
     from hermes_cli.backup_restore import copy_out_run
     from hermes_cli.backup_session_files import SessionFiles
 
     def staged_at(path: Path) -> Path:
         return staged / path.relative_to(profile_dir)
 
+    def left_out(path: Path) -> bool:
+        parts = path.relative_to(profile_dir).parts
+        return any(part in ignore(str(profile_dir.joinpath(*parts[:at])), [part]) for at, part in enumerate(parts))
+
     def take(path: Path) -> str | None:
         staged_at(path).parent.mkdir(parents=True, exist_ok=True)
         return _snapshot_database(path, staged_at(path))
 
-    files = SessionFiles(profile_dir, take, lambda path: staged_at(path).exists())
+    files = SessionFiles(profile_dir, take, lambda path: left_out(path) or staged_at(path).exists())
     with copy_out_run() as folded:
         _stage_whole(profile_dir, staged, ignore, files, folded)
         if faults := files.second_look():

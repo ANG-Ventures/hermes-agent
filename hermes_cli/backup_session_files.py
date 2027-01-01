@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import time
 import zipfile
 from pathlib import Path
 from typing import Callable, NamedTuple, Optional
@@ -52,6 +53,20 @@ def whose_side(path: Path, parts: tuple[str, ...]) -> Optional[Path]:
 def in_a_shard(parts: tuple[str, ...]) -> bool:
     """Whether a path under an install root is a session's file, at its place or still being made by a heat."""
     return session_file_place(parts) or is_heating(parts)
+
+
+def beside_live(rel: str, dst: Path) -> Path:
+    """Where a snapshot restore writes its file ``rel``: ``dst``, but for a file of ``sessions/.trash`` whose name is
+    taken in the home a new name beside it, of the same session by its name. Either may hold the only copy of a turn."""
+    if Path(rel).parts[:-1] != ("sessions", ".trash") or not os.path.lexists(dst):
+        return dst
+    named, stamp, new = _ASIDE.fullmatch(dst.name), time.time_ns(), dst
+    while os.path.lexists(new):
+        new = dst.with_name(f"{dst.name[:named.start('stamp')]}{stamp}{dst.name[named.end('stamp'):]}" if named
+                            else f"{dst.name}.{stamp}")
+        stamp += 1
+    print(f"  {rel} is in the home already and stays as it is; the snapshot's copy goes beside it as {new.name}")
+    return new
 
 
 def _which(path: Path) -> Optional[tuple[int, int]]:

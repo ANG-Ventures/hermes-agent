@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import stat
 from contextlib import closing
+from itertools import chain
 from pathlib import Path
 from typing import Optional
 
@@ -23,8 +25,19 @@ from ._base import AdminFile
 from .moved_session import _put_moved_row, _session_row_payload
 
 
+def _refuse_links(home: Path) -> None:
+    """Refuse a home whose ``sessions/``, a shard, ``.trash`` or a file in one is a symbolic link, wherever it leads:
+    the file behind it may be another profile's, and a restore would write to it and move it away."""
+    sessions, shard = home / "sessions", "[0-9a-f][0-9a-f]"
+    for path in chain((sessions, sessions / ".trash"), sessions.glob(shard), sessions.glob(f"{shard}/*.db"), sessions.glob(".trash/*")):
+        if session_file._itself(path, stat.S_ISLNK):
+            raise SessionFileRefused("linked", f"{path} is a symbolic link: session files must live inside the home; "
+                                               "nothing was changed. Put the folder or file itself there")
+
+
 def _candidates(home: Path) -> list[tuple[Path, str]]:
     """``(path, session id)`` of each file set aside in ``sessions/.trash``, and of each at a session's place."""
+    _refuse_links(home)
     trash, found = home / "sessions" / ".trash", []
     if session_file.made(trash):
         found += [(path, session_id) for path, session_id, _why in session_move._set_aside(trash) if session_id]
@@ -76,10 +89,11 @@ def _ids_free(conn: sqlite3.Connection, file: sqlite3.Connection, session_id: st
 
 def _moved_whole(home: Path, path: Path, session_id: str) -> None:
     """Refuse a file of ``.trash`` whose WAL is still in the shard it was moved from (a kill between the renames of
-    ``session_file.to_trash``): the turns only the WAL holds would be left out, and a second run refused."""
+    ``session_file.to_trash``): the turns only the WAL holds would be left out, and a second run refused. A shard that
+    is not there holds no WAL (a snapshot restored into a new home makes ``.trash`` alone)."""
     named = session_file._ASIDE_NAME.fullmatch(path.name)
     was = session_file.path_for(home, session_id).with_name(named["name"] if named else f"{session_id}.db")
-    if session_file.look(was) is None and (side := session_move._beside(was)):
+    if session_file.made(was.parent) and session_file.look(was) is None and (side := session_move._beside(was)):
         raise SessionFileRefused("in_use", f"{was}{side} is there without its file and may hold turns that {path} does not; nothing "
                                            "was changed. It belongs to one file, the one last moved from there: it must never be "
                                            "put beside another copy of the session")
@@ -99,7 +113,7 @@ def restore(admin: AdminFile, which: str) -> SessionFileRestored:
     undone unless ``state.db`` then holds all the file holds. Messages keep their ids, or all get new ones when another
     session has one of them. The file is only read; one at the session's place is then set aside, as nothing names it.
     ``SessionFileRefused``: ``several`` files of the session, ``present`` (``state.db`` has its row: ``heat`` or ``fold``
-    is the way), ``deleting``, ``damaged``, ``in_use`` (a WAL beside it that holds turns), ``differs``."""
+    is the way), ``deleting``, ``damaged``, ``linked``, ``in_use`` (a WAL beside it that holds turns), ``differs``."""
     path, session_id = _chosen(admin, which)
     at_place = path.parent.name != ".trash"
     if at_place:

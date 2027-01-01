@@ -1,6 +1,8 @@
 """What the first review round of hermes-agent#2823 found (card t_fb791c68), each by the layout it was reported with."""
 from __future__ import annotations
 
+import os
+import shutil
 import sqlite3
 import time
 from contextlib import closing
@@ -9,16 +11,18 @@ from pathlib import Path
 import pytest
 
 from hermes_cli import backup, profile_transfer, profiles
-from hermes_cli.backup import create_quick_snapshot
+from hermes_cli.backup import create_quick_snapshot, restore_quick_snapshot
 from hermes_cli.backup_restore import copy_out_run
 from hermes_cli.backup_session_files import SessionFiles
+from hermes_cli.profiles_export_scrub import stage_export_tree
 from persistence.sqlite.admin import session_file
 from tests.hermes_cli import test_backup_session_files as shared
 from tests.hermes_cli import test_sessions_restore_file as restoring
 from tests.hermes_cli.test_backup_session_file_identity import _fixture_of
 from tests.hermes_cli.test_backup_session_files import (  # noqa: F401 -- fixtures, the lab among them
     ALL, _manifest, session_files_lab)
-from tests.hermes_cli.test_session_files_moved_mid_run import NAMED, _out, _swept, _unnamed_in_its_shard
+from tests.hermes_cli.test_session_files_moved_mid_run import (
+    NAMED, _before_the_file_is_read, _out, _swept, _unnamed_in_its_shard)
 from tests.hermes_cli.test_sessions_cmd_files import _run
 
 home, root = shared.home, shared.root
@@ -266,3 +270,80 @@ def test_messages_that_get_new_ids_keep_the_order_they_were_shown_in(orders, res
     assert code == 0 and "got new ones" in out[2]
     assert restoring._rows(restore_home / "state.db", SHOWN) == shown
     assert restoring._rows(restore_home / "state.db", slots) == [(len(set(orders)), 1)]
+
+
+# 382ad87d4c9c again, 8faba983af7e, a5583f7d4f6b and b573e62088fc: the operator's last round
+
+
+def test_a_carried_file_is_restored_into_a_home_without_its_shard(restore_home, capsys):
+    _kept, held = restoring._carried(restore_home, capsys)
+    session_file.path_for(restore_home, "a").parent.rmdir()
+    assert _run(capsys, "restore-file", which="a")[0] == 0
+    assert restoring._rows(restore_home / "state.db", restoring.MESSAGES, "a") == held
+
+
+@pytest.mark.platforms("posix")
+def test_a_carried_file_is_not_restored_while_its_shard_cannot_be_read(restore_home, capsys):
+    restoring._carried(restore_home, capsys)
+    shard = session_file.path_for(restore_home, "a").parent
+    shard.chmod(0)
+    try:
+        if os.access(shard, os.X_OK):
+            pytest.skip("this user reads every folder")
+        code, out = _run(capsys, "restore-file", which="a")
+    finally:
+        shard.chmod(0o700)
+    assert code == 1 and "cannot tell whether" in out[0]
+    assert restoring._rows(restore_home / "state.db", "SELECT 1 FROM sessions WHERE id = 'a'") == []
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("linked", ["sessions", "shard", "file", ".trash"])
+def test_restore_file_refuses_a_link_and_leaves_what_is_behind_it(linked, restore_home, tmp_path, capsys):
+    kept, _held = restoring._carried(restore_home, capsys)
+    place = session_file.path_for(restore_home, "a")
+    if linked != ".trash":
+        kept.rename(place)
+    at = {"sessions": restore_home / "sessions", "shard": place.parent, "file": place, ".trash": kept.parent}[linked]
+    theirs = tmp_path / "theirs"
+    shutil.move(at, theirs)
+    at.symlink_to(theirs)
+    before = {path: path.read_bytes() for path in (theirs, *theirs.rglob("*")) if path.is_file()}
+    for which in ("a", None):
+        code, out = _run(capsys, "restore-file", which=which)
+        assert code == 1 and f"{at} is a symbolic link" in out[0]
+    assert before and {path: path.read_bytes() for path in (theirs, *theirs.rglob("*")) if path.is_file()} == before
+    assert restoring._rows(restore_home / "state.db", "SELECT 1 FROM sessions WHERE id = 'a'") == []
+
+
+def test_a_snapshot_restore_keeps_the_live_file_of_the_same_name_in_the_trash(home, monkeypatch, capsys):
+    _unnamed_in_its_shard(home)
+    _before_the_file_is_read(monkeypatch, home, lambda: _swept(home))
+    snapshot = create_quick_snapshot(hermes_home=home)
+    trash = home / "sessions" / ".trash"
+    (live,) = trash.glob("one.db.*[0-9]")
+    assert live.relative_to(home).as_posix() in _manifest(home, snapshot)["files"]
+    with closing(sqlite3.connect(live)) as conn:
+        conn.execute("INSERT INTO messages (session_id, role, content, timestamp, message_uid) "
+                     "VALUES ('one', 'user', 'since the snapshot', 11.0, 'u3')")
+        conn.commit()
+    assert restore_quick_snapshot(snapshot, hermes_home=home) is True
+    assert _contents(live) == [*ALL, "since the snapshot"]
+    (beside,) = set(trash.glob("one.db.*[0-9]")) - {live}
+    assert _contents(beside) == ALL and beside.name in capsys.readouterr().out
+    assert [place.name for path, place in session_file.aside_since(home, 0) if path == beside] == ["one.db"]
+
+
+@pytest.mark.parametrize("excluded", [".trash", "one.db.*", "sessions"])
+def test_an_export_leaves_out_a_moved_file_that_its_ignore_names(excluded, home, tmp_path):
+    _unnamed_in_its_shard(home)
+    rules, swept = shutil.ignore_patterns(excluded), []
+
+    def ignore(directory, contents):
+        if not swept:
+            swept.append(_swept(home))
+        return rules(directory, contents)
+
+    stage_export_tree(home, tmp_path / "out", ignore)
+    assert list((home / "sessions" / ".trash").glob("one.db.*"))
+    assert not list((tmp_path / "out").rglob("one.db.*"))

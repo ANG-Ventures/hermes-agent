@@ -65,7 +65,7 @@ from hermes_cli.backup_restore import (
     _safe_restore_db, _set_config_path_value,
     _validate_backup_zip, _is_database_member, quick_walk, without_listed_sidecars,
 )
-from hermes_cli.backup_session_files import SnapshotSessionFiles, ZippedSessionFiles, in_a_shard, whose_side
+from hermes_cli.backup_session_files import SnapshotSessionFiles, ZippedSessionFiles, beside_live, in_a_shard, whose_side
 
 logger = logging.getLogger(__name__)
 
@@ -2337,7 +2337,7 @@ def _restore_quick_snapshot_exclusive(snapshot_id: str, home: Path) -> bool:
             if rel in (_CRON_JOBS_REL, _CRON_RUNTIME_REL) or is_session_file(rel):
                 continue  # a session file is never written into a home: restored_snapshot_state folded it into state.db
             entry = _entry_paths(rel)  # None, or a failure below, only for what changed after snapshot_restorable passed it
-            if entry and _restore_snapshot_entry(rel, state.source(rel, entry[0]), entry[1], snap_dir):
+            if entry and _restore_snapshot_entry(rel, state.source(rel, entry[0]), beside_live(rel, entry[1]), snap_dir):
                 restored += 1
                 state_restored = state_restored or rel == "state.db"
             else:
