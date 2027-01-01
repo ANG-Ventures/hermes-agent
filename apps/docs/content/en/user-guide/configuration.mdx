@@ -1541,6 +1541,22 @@ gateway:
 
 Only the root agent's `config.yaml` sets it. A change takes effect at once, without a restart.
 
+## Notes From Scripts
+
+A script on the gateway's computer can leave one line, at most 400 characters, in a chat's record without starting a
+turn. The agent reads it at the chat's next turn. The line goes in once the chat has no running and no queued turn; until
+then the gateway keeps it on disk, also across a restart.
+
+```yaml
+gateway:
+  control_note: false   # default; true lets local scripts use it
+```
+
+Only the root agent's `config.yaml` sets it. A change takes effect at once, without a restart. Scripts send it with the
+internal verb `note` of the [local control socket](../developer-guide/gateway-internals.md#local-control-socket-public-client-contract),
+which takes the same address as `wake`. The reply is `{"written": true}`, or `{"written": false, "error": "<reason>"}`
+when nothing was kept: the switch is off, the gateway has no session for the chat, or the chat runs on another computer.
+
 ## Gateway Restart Drain
 
 When the gateway stops or restarts (SIGTERM, `hermes update`, `hermes gateway stop`, or the final

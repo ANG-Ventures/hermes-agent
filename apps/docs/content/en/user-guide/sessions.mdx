@@ -557,6 +557,7 @@ These places can still hold text of a deleted chat. The list was made by reading
 |---|---|---|
 | `.hermes_history` | Every prompt typed in the CLI, the TUI or Desktop, until you delete the file | It is one list for all chats, used to recall and complete what you type. An entry does not say which chat it was typed in |
 | `gateway/session_ask.json` | A question one session asked another, and the answer: until delivered, 24 hours at most. The last 500 that could not be delivered stay | Only the running gateway may write this file. A delete from another process could lose a question that is still open |
+| `gateway/session_note.json` | Lines a script left for a chat (`gateway.control_note`): until the chat is free to take them, 7 days at most. The last 500 that were never taken stay | Only the running gateway may write this file |
 | `lcm.db`, `lcm-archive.db` | The rows go, but their text stays in free pages until SQLite reuses the space. In the search indexes of `lcm.db` it stays until the next weekly pass, and for good in an index that the pass leaves out because [its most common word is too large](./configuration.mdx#context-engine) | Overwriting each freed page would add about a quarter to everything the context engine writes |
 | `backups/lcm/` | Copies of `lcm.db` from before a repair or a clean-up, until you delete them | They are backups |
 | The LCM extraction notes, if you switched them on | What was noted from the chat | They are files of yours, in a folder you chose |

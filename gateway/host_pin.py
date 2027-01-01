@@ -301,6 +301,19 @@ def _on_pool_computer(home: Path, session_id: str) -> Optional[str]:
     return "" if place == LEFT else str(place)
 
 
+def placed_on(home: Path, session_id: str) -> Optional[str]:
+    """The pool computer the session is on ("" for one that cannot be named); None when it is the gateway's.
+    Raises ``OSError`` when that cannot be read. A look only: a writer asks again in ``writing_outside_a_turn``."""
+    return _on_pool_computer(home, session_id) if placed_once(home) else None
+
+
+def pinned_to(home: Path, store, session_key: str) -> Optional[str]:
+    """The pool computer the conversation's next message goes to by its pin, or None. Raises ``ValueError`` for a
+    pin that cannot be read. Blocking."""
+    config = load_user_config_effective(home / "config.yaml")
+    return resolve(store, session_key, config).host if sessions_mode(config) == FABRIC else None
+
+
 def was_mirrored(home: Path, session_id: str) -> bool:
     """Whether a message that is no turn's may be in the gateway's transcript of *session_id*: its marker is
     there. The marker is written first, and a message is not written without it (``gateway.mirror``). False
