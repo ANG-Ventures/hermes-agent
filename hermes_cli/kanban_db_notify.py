@@ -1144,6 +1144,16 @@ def read_wake_card(task_id: str, event_id: int, *, board: Optional[str] = None) 
                         comments=_kb.list_comments(conn, task_id))
 
 
+def write_helper_answer(task_id: str, event_id: int, kind: str, record: dict, *, board: Optional[str] = None) -> bool:
+    """Append the one ``kind`` event that answers the wake on ``event_id``. False when it has one: the first stands."""
+    with _kbc.connect_closing(board=board) as conn, _kb.write_txn(conn):
+        for row in conn.execute("SELECT payload FROM task_events WHERE task_id = ? AND kind = ?", (task_id, kind)):
+            if json.loads(row["payload"] or "{}").get("claim_event_id") == event_id:
+                return False
+        _kb._append_event(conn, task_id, kind, record)
+    return True
+
+
 def board_events_after(cursor: Optional[int], *, board: Optional[str] = None,
                        conn: Optional[sqlite3.Connection] = None) -> list:
     """``[new cursor, events]`` of a board's ``task_events`` with ``id > cursor``, at most 200, payloads decoded
@@ -1320,6 +1330,7 @@ def notifier_wakes(conn, *, task_id, platform, chat_id, thread_id, action, refs=
         if action == "claim":
             held = {}
             waiting = False
+            wakes.reopen_unstarted(conn, task_id=task_id, recipient=recipient, event_ids=event_ids)
             for row in wakes.open_for(conn, recipient=recipient, task_id=task_id):
                 if row.cause_event_id not in event_ids or row.state == "deferred":
                     continue

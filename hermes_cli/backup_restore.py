@@ -469,8 +469,8 @@ def folded_into_copy(path: Path, *, place: Optional[Path] = None, live: Optional
     heat's file a restore or a heat put at the place meanwhile, and a later version of the folded one may each hold
     turns the copy lacks. True too when the place was folded and no file is at ``path`` any more (a fold and the
     sweep after it, or a new heat, took it away meanwhile): nothing is there to carry, and that is no fault of the
-    run. False outside a run and while nothing was folded, which is every home with no session in a file: no file
-    is opened to tell. ``live``: whether ``path`` lies in the home (by default: when no ``place`` is given)."""
+    run (one moved by hand is: ``backup_session_files.folded_and_lost``). False outside a run and while nothing was
+    folded, which is every home with no session in a file: no file is opened to tell. ``live``: whether ``path`` lies in the home (by default: when no ``place`` is given)."""
     folded = (_FOLDED.get() or {}).get(place or path)
     if folded is None:
         return False

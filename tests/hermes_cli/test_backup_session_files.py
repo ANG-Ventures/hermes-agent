@@ -42,6 +42,9 @@ def root(monkeypatch):
 
 
 def _prepared(home, monkeypatch):
+    # A pack lists the profiles with their aliases, which reads this folder: on a real machine its wrappers can lead
+    # into the real install.
+    monkeypatch.setattr(profiles, "_get_wrapper_dir", lambda: home / "no-wrappers")
     (home / "config.yaml").write_text("persistence:\n  provider: sqlite-sessions\n", encoding="utf-8")
     monkeypatch.setenv("HERMES_HOME", str(home))
     store, door = _opened(home)
@@ -547,12 +550,13 @@ def test_a_snapshot_whose_copy_of_state_db_no_restore_could_read_is_not_a_captur
     persistence_assembly.close_all_stores()
     with closing(sqlite3.connect(plain / "state.db")) as conn:
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        roots = [root for (root,) in conn.execute("SELECT rootpage FROM sqlite_master WHERE tbl_name = 'runtime_epoch' AND rootpage > 0")]
     readable = create_quick_snapshot(label="pre-update", keep=1, hermes_home=plain)
     assert _manifest(plain, readable)["failed_dbs"] == []
     persistence_assembly.close_all_stores()
     damaged = bytearray((plain / "state.db").read_bytes())
-    middle = len(damaged) // 2 // 4096 * 4096
-    damaged[middle:middle + 8192] = b"\xff" * 8192
+    for root in roots:  # the pages of the table a restore reads the epoch from
+        damaged[(root - 1) * 4096:root * 4096] = b"\xff" * 4096
     (plain / "state.db").write_bytes(damaged)
     capsys.readouterr()
     snapshot = create_quick_snapshot(label="pre-update", keep=1, hermes_home=plain)

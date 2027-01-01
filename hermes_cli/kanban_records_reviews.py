@@ -457,10 +457,11 @@ def _assignment(conn: sqlite3.Connection, task_id: str, seen: _Seen, in_review: 
     )
 
 
-def assignment_stamp(conn: sqlite3.Connection, task_id: str) -> Optional[int]:
+def assignment_stamp(conn: sqlite3.Connection, task_id: str, before: int = sys.maxsize) -> Optional[int]:
     """Was the card given to its assignee in review: 1, 0, or None when its last cycle has no stamp. A later cycle must
     not inherit an older stamp. When the card was given to somebody after the stamp (the switch was off), the events
-    tell: from the newest hand-off, or from the stamp when no hand-off came after it (its own may be gone)."""
+    tell: from the newest hand-off, or from the stamp when no hand-off came after it (its own may be gone). Events from
+    ``before`` on are not read."""
     from hermes_cli.kanban_db import _review_cycle_scan
 
     row = conn.execute("SELECT a.in_review, a.event_id FROM review_cycles c LEFT JOIN review_assignments a "
@@ -468,16 +469,22 @@ def assignment_stamp(conn: sqlite3.Connection, task_id: str) -> Optional[int]:
                        (task_id,)).fetchone()
     if row is None or row[0] is None:
         return None
-    handed = conn.execute(f"SELECT max(kind = 'review_requested') {_EVENTS} ('assigned', 'review_requested') AND id > ? "
+    handed = conn.execute(f"SELECT max(kind = 'review_requested') {_EVENTS} ('assigned', 'review_requested') AND id > ? AND id < ? "
                           "AND NOT (json_valid(payload) AND json_extract(payload, '$.source') IS 'lifecycle_entry_repair')",
-                          (task_id, row[1])).fetchone()[0]
+                          (task_id, row[1], before)).fetchone()[0]
     if handed is None:
         return row[0]
     if handed:
-        return int(_review_cycle_scan(conn, task_id)[1])
+        return int(_review_cycle_scan(conn, task_id, before)[1])
     # A rebuild can stamp the hand-off of a wake: the card is in review then, whoever was named before it.
     woke = conn.execute("SELECT 1 FROM task_events WHERE id = ? AND kind = 'review_requested'", (row[1],)).fetchone()
-    return int(_review_cycle_scan(conn, task_id, stamp=(row[1], bool(row[0]), bool(row[0] or woke)))[1])
+    return int(_review_cycle_scan(conn, task_id, before, stamp=(row[1], bool(row[0]), bool(row[0] or woke)))[1])
+
+
+def is_builder(name: Optional[str]) -> bool:
+    from hermes_cli import kanban_db as kb
+
+    return kb.is_worker_assignee(name) and not kb.is_review_hold_assignee(name)
 
 
 def sendback_target(conn: sqlite3.Connection, task_id: str, assignee: Optional[str]) -> Optional[str]:
@@ -485,7 +492,7 @@ def sendback_target(conn: sqlite3.Connection, task_id: str, assignee: Optional[s
     the implementer of the hand-off. With no stamp, nobody is known to have been named outside review."""
     from hermes_cli import kanban_db as kb
 
-    if (kb.is_worker_assignee(assignee) and not kb.is_review_hold_assignee(assignee) and not kb._review_answer(
+    if (is_builder(assignee) and not kb._review_answer(
             task_id, "assignment", lambda: kb._review_cycle_scan(conn, task_id)[1],
             lambda: assignment_stamp(conn, task_id) != 0)):
         return assignee
@@ -630,7 +637,8 @@ def record_resume(conn: sqlite3.Connection, task_id: str) -> None:
 
 
 def record_reopened(conn: sqlite3.Connection, task_id: str, to_status: str, reviewer: Optional[str]) -> None:
-    """``reopen_task`` voided a completion: the cycle it closed goes on, or was withdrawn."""
+    """``reopen_task`` voided a completion: the cycle it closed goes on, or was withdrawn. One that goes on is from then
+    on about the work of the builder an operator had named while the review was parked, if he still had the card."""
     def read() -> tuple[_Seen, Optional[int], Optional[int], dict]:
         asked = _newest(conn, task_id, "review_requested")
         row = conn.execute("SELECT payload FROM task_events WHERE id = ?", (asked,)).fetchone()
@@ -641,11 +649,23 @@ def record_reopened(conn: sqlite3.Connection, task_id: str, to_status: str, revi
         return
     seen, done, asked, handed = now
 
+    def named() -> Optional[str]:
+        if to_status != "review" or asked is None or assignment_stamp(conn, task_id, asked) != 0:
+            return None
+        row = conn.execute(f"SELECT json_extract(payload, '$.assignee'), id {_EVENTS} ('assigned') AND id < ? "
+                           "ORDER BY id DESC LIMIT 1", (task_id, asked)).fetchone()
+        if row and row[1] > (done or 0):   # named on the finished card: he built nothing of it
+            return None
+        name = row[0] if row else None if reviewer else handed.get("reviewer")   # with nobody named, the card's assignee
+        return name if is_builder(name) else None
+
     def rows() -> None:
-        cycle = _current(conn, task_id, seen)
+        builder, cycle = named(), _current(conn, task_id, seen)
         if cycle is not None:   # the completion was a raw move that no row knows
             if to_status != "review":
                 _close(conn, task_id, cycle, WITHDRAWN, seen, None)
+            elif builder:
+                conn.execute("UPDATE review_cycles SET implementer = ? WHERE id = ?", (builder, cycle[0]))
             return
         row = conn.execute("SELECT id FROM review_cycles WHERE task_id = ? AND close_event = ?", (task_id, done)).fetchone()
         if to_status != "review":
@@ -653,6 +673,7 @@ def record_reopened(conn: sqlite3.Connection, task_id: str, to_status: str, revi
                 conn.execute("UPDATE review_cycles SET outcome = ? WHERE id = ?", (WITHDRAWN, row[0]))
         elif row:
             _reopen(conn, row[0], reviewer)
+            conn.execute("UPDATE review_cycles SET implementer = COALESCE(?, implementer) WHERE id = ?", (builder, row[0]))
         else:   # closed without a review: the reopen's own hand-off event names the implementer it bound
             _insert(conn, task_id, handed.get("implementer"), handed.get("reviewer"), asked)
         if to_status == "review" and reviewer:

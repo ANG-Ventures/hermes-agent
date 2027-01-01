@@ -1600,7 +1600,7 @@ def _import_members_exclusive(
                 skipped_runtime.append(rel)
             continue
 
-        target = hermes_root.joinpath(*parts)
+        target = beside_live("/".join(parts), hermes_root.joinpath(*parts), "archive")
 
         try:
             target.resolve().relative_to(hermes_root.resolve())

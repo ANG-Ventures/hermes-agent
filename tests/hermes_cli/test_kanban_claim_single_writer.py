@@ -154,3 +154,48 @@ def test_migration_preserves_orphan_owner(board):
         assert len(kb.list_runs(reopened, tid)) == 1
         assert kb.complete_task(reopened, tid, summary='done')
         assert kb.get_task(reopened, tid).claim_lock is None
+
+
+def _lose_run(conn, tid):
+    """A restored board that has the card's claim and not its run: the worker still names the run it started with."""
+    run_id = kb.claim_task(conn, tid).current_run_id
+    with kb.write_txn(conn):
+        conn.execute("DELETE FROM task_runs WHERE id=?", (run_id,))
+    return run_id
+
+
+@pytest.mark.parametrize('counts_from_before', [False, True])   # the next new id is one of the lost ones
+def test_a_lost_run_comes_back_under_the_id_its_worker_uses(board, counts_from_before):
+    conn, burnt = board
+    conn.execute("INSERT INTO task_runs (task_id, status, started_at, ended_at) VALUES (?, 'done', 1, 2)", (burnt,))
+    cards = [kb.create_task(conn, title=title, assignee="worker") for title in ("one", "two")]
+    lost = {tid: _lose_run(conn, tid) for tid in cards}
+    no_id = kb.create_task(conn, title="from before runs", assignee="worker")
+    conn.execute("UPDATE tasks SET status='running', claim_lock='old' WHERE id=?", (no_id,))
+    if counts_from_before:
+        conn.execute("UPDATE sqlite_sequence SET seq=1 WHERE name='task_runs'")
+    kb.init_db()
+    assert kb.get_task(conn, no_id).current_run_id not in (None, *lost.values())
+    for tid, run_id in lost.items():
+        assert dispatch.heartbeat_worker(conn, tid, expected_run_id=run_id)
+        assert kb.block_task(conn, tid, reason="unblock_when: after:+6h", expected_run_id=run_id)
+        assert [(r.id, r.outcome) for r in kb.list_runs(conn, tid)] == [(run_id, 'blocked')]
+
+
+@pytest.mark.parametrize('taken_by', ['a run', 'events', 'another pointer'])
+def test_a_lost_run_does_not_take_an_id_of_another_card(board, taken_by):
+    conn, tid = board
+    lost = _lose_run(conn, tid)
+    other = kb.create_task(conn, title='other', assignee='worker')
+    if taken_by == 'a run':
+        conn.execute("INSERT INTO task_runs (id, task_id, status, started_at, ended_at) VALUES (?, ?, 'done', 1, 2)",
+                     (lost, other))
+    elif taken_by == 'events':
+        with kb.write_txn(conn):
+            kb._append_event(conn, other, 'spawned', {'pid': 1}, run_id=lost)
+    else:
+        conn.execute("UPDATE tasks SET status='running', claim_lock='x', current_run_id=? WHERE id=?", (lost, other))
+    kb.init_db()
+    run, = kb.list_runs(conn, tid)
+    assert run.id != lost and kb.get_task(conn, tid).current_run_id == run.id
+    assert kb.heartbeat_claim(conn, tid, claimer=run.claim_lock)

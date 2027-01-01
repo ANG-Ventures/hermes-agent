@@ -107,11 +107,36 @@ def test_operator_released_human_ask(board, kind):
     assert scan('on') == [(wait.opened_event_id, wake.TRIGGER_NEEDS_INPUT)]
 
 
+@pytest.mark.parametrize('kind, trigger', [('needs_input', wake.TRIGGER_NEEDS_INPUT),
+                                           ('transient', wake.TRIGGER_PRECONDITION)])
+def test_only_a_question_that_names_a_pr_is_a_question(board, kind, trigger):
+    """The PR may release the card first; a needs_input block still asks the operator."""
+    conn, task, _, scan = board
+    assert scan('on') == []
+    assert kb.block_task(conn, task, kind=kind, reason='Need: approve it\nunblock_when: pr_merged:org/repo#1')
+    wait, = waits.open_waits(conn, task, scope='park')
+    assert wait.kind == 'pr_merged'
+    assert scan('on') == [(wait.opened_event_id, trigger)]
+
+
 def test_initial_hold_does_not_name_a_precondition(board):
     conn, task, event, scan = board
     eid = event('blocked', source='initial_status', reason='created with initial_status=blocked')
     waits.open_wait(conn, task, scope='park', kind='start_hold', event_id=eid)
     assert scan('on') == []
+
+
+def test_a_date_that_passes_under_a_start_hold_wakes_the_owner(board):
+    conn, _, _, scan = board
+    assert scan('on') == []
+    due = int(time.time()) + 600
+    task = kb.create_task(conn, title='held', assignee='worker', session_id='home', boomerang_wake=False,
+                          initial_status='blocked')
+    assert kb.schedule_task(conn, task, wake_at=due)
+    assert scan('on') == []
+    kb.wake_due_scheduled(conn, now=due)
+    assert kb.get_task(conn, task).status == 'blocked'
+    assert wake.TRIGGER_NEEDS_INPUT in [trigger for _, trigger in scan('on')]
 
 
 @pytest.mark.parametrize('decision', [True, False])

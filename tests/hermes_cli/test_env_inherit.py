@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent.secret_sources.base import FetchResult
-from hermes_cli import env_inherit, env_loader
+from hermes_cli import env_inherit, env_loader, env_reload
 from hermes_cli.config import get_env_value_prefer_dotenv, reload_env
 from hermes_cli.secret_snapshot import Layer, build_profile_secret_snapshot
 from hermes_constants import reset_hermes_home_override, set_hermes_home_override
@@ -24,9 +24,9 @@ FAKE_ON = "\n  fake:\n    enabled: true"
 def _loader_state(monkeypatch):
     saved = dict(os.environ)
     for name in ("_DOTENV_PUBLISHED", "_INHERITED_SEEN", "_INHERITED_LIVE", "_SECRET_SOURCE_VALUES_BY_HOME",
-                 "_SECRET_SOURCE_RESTORE_BY_HOME", "_SECRET_SOURCE_WRITES_BY_HOME", "_DOTENV_SEEN",
-                 "_DOTENV_LAYERS", "_LAST_LOAD"):
+                 "_SECRET_SOURCE_RESTORE_BY_HOME", "_SECRET_SOURCE_WRITES_BY_HOME", "_DOTENV_SEEN"):
         monkeypatch.setattr(env_loader, name, {}, raising=False)
+    monkeypatch.setattr(env_reload, "_RECEIPTS", {})
     for name in ("_APPLIED_HOMES", "_LOADED_DOTENV_KEYS"):
         monkeypatch.setattr(env_loader, name, set())
     monkeypatch.setattr(env_loader, "_LAUNCH_ENVIRON", None)
@@ -512,8 +512,9 @@ def test_reload_with_no_file_changed_is_a_no_op_whatever_layers_set_a_name(root,
         for loads, token in itertools.product((1, 2), (None, "launcher") if others[1] else (None,)):
             for state in ("_DOTENV_PUBLISHED", "_INHERITED_SEEN", "_INHERITED_LIVE", "_SECRET_SOURCE_VALUES_BY_HOME",
                           "_SECRET_SOURCE_RESTORE_BY_HOME", "_SECRET_SOURCE_WRITES_BY_HOME", "_DOTENV_SEEN",
-                          "_DOTENV_LAYERS", "_LAST_LOAD", "_APPLIED_HOMES", "_LOADED_DOTENV_KEYS"):
+                          "_APPLIED_HOMES", "_LOADED_DOTENV_KEYS"):
                 getattr(env_loader, state, {}).clear()
+            env_reload._RECEIPTS.clear()
             env_loader._LAUNCH_ENVIRON = None
             launch = {**clean, "HERMES_HOME": str(home), **({name: shell} if shell else {}),
                       **({"OP_SERVICE_ACCOUNT_TOKEN": token} if token else {})}
@@ -538,24 +539,17 @@ def test_reload_with_no_file_changed_is_a_no_op_whatever_layers_set_a_name(root,
 
 
 @pytest.mark.parametrize("file", [".op.env", "project.env"])
-def test_reload_drops_a_line_deleted_from_a_file_it_does_not_load_again(root, monkeypatch, file):
+def test_reload_reads_the_files_beside_the_profiles_own_again(root, monkeypatch, file):
     home = _profile(root, "a", "[XAI_API_KEY]")
-    (home / file).write_text("OPENROUTER_API_KEY=beside\n")
     monkeypatch.setenv("HERMES_HOME", str(home))
+    (home / file).write_text("OPENROUTER_API_KEY=beside\n")
     env_loader.load_hermes_dotenv(hermes_home=home, project_env=home / "project.env")
-    reload_env()
-    assert os.environ["OPENROUTER_API_KEY"] == "beside"
-    (home / ".env").write_text("OPENROUTER_API_KEY=own\n")
-    reload_env()
-    assert os.environ["OPENROUTER_API_KEY"] == "own"
-    (home / ".env").write_text("")
-    reload_env()
-    assert "OPENROUTER_API_KEY" not in os.environ  # the next load sets it from *file* again
-    env_loader.load_hermes_dotenv(hermes_home=home, project_env=home / "project.env")
-    assert os.environ["OPENROUTER_API_KEY"] == "beside"
-    (home / file).write_text("")
-    reload_env()
-    assert "OPENROUTER_API_KEY" not in os.environ
+    for own, beside, expected in (("", "beside", "beside"), ("own", "beside", "own"), ("", "beside", "beside"),
+                                  ("", "edited", "edited"), ("", "", None)):
+        (home / ".env").write_text(f"OPENROUTER_API_KEY={own}\n" if own else "")
+        (home / file).write_text(f"OPENROUTER_API_KEY={beside}\n" if beside else "")
+        reload_env()
+        assert os.environ.get("OPENROUTER_API_KEY") == expected
 
 
 @pytest.mark.parametrize("launch", ["local", None])  # a parent's load of the same line, or none and /reload read it

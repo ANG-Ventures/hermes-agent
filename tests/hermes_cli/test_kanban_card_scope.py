@@ -65,7 +65,7 @@ def test_heading_scope_is_only_its_entries():
 @pytest.mark.parametrize("body", [
     PROSE_BODY + "\nscope: any\n",
     PROSE_BODY + "\n## Declared file scope\nany\n",
-    PROSE_BODY + "\n## Declared file scope\n- any (exploratory)\n",
+    PROSE_BODY + "\n## Declared file scope\n- `Any`\n",
 ])
 def test_scope_any_is_unrestricted(body):
     assert kb.card_declared_scope(body) == ([], "any")
@@ -501,13 +501,43 @@ def test_a_heading_with_a_slash_is_no_path(heading):
 def test_a_bare_any_below_a_nested_heading_does_not_lift_the_limit(example):
     body = f"## Declared file scope\n- src/a.py\n{example}- src/b.py\n"
     assert kb.card_declared_scope(body) == (["src/a.py", "src/b.py"], "heading")
-    # what says it in full still does: a bullet of the section, or the `scope: any` line
-    assert kb.card_declared_scope(body + "- any\n") == ([], "any")
+    # what says it in full still does: a bullet at the section's own level, or the `scope: any` line
+    assert kb.card_declared_scope(body + "- any\n") == (kb.card_declared_scope(body) if "\n###" in body else ([], "any"))
     assert kb.card_declared_scope(body.replace("\nany\n", "\nscope: any\n")) == ([], "any")
 
 
 def test_a_margin_line_that_goes_on_with_a_bullet_stays_a_line_of_the_card():
     assert kb.card_declared_scope("## Declared file scope\n- src/a.py\nany\n") == ([], "any")
+
+
+@pytest.mark.parametrize("line", [
+    "### Out of scope\n- Any other file", "Any other file is out of scope.", "- Any other file is out of scope.",
+    "- any (exploratory)", "- Any change outside these files needs a ruling", "src/x.py notes\n---\n- Any reader may skip this",
+])
+def test_any_lifts_the_limit_only_as_the_whole_entry(line):
+    """t_bccf0b7c: a line or bullet whose first word is `any` lifted it, whatever followed."""
+    scope, source = kb.card_declared_scope(f"## Declared file scope\n- src/a.py\n\n{line}\n")
+    assert source == "heading" and "src/a.py" in scope
+
+
+@pytest.mark.parametrize("heading", [
+    "**Options**", "__Options__", "**Options:**", "*Options*", "Options:", "Valid options:", "##Options", "####### Options",
+    "<h2>Options</h2>", "<h2>\nOptions\n</h2>", '<h3 id="o">Options</h3>\n', "### Options", "### src/b.py", "**src/b.py**",
+])
+@pytest.mark.parametrize("gap", ["", "\n"])
+@pytest.mark.parametrize("entry", ["any", "- any"])
+def test_any_below_whatever_reads_as_a_heading_does_not_lift_the_limit(heading, gap, entry):
+    """t_bccf0b7c: only the headings of CommonMark counted, and below those a bullet still lifted it."""
+    body = f"## Declared file scope\n- src/a.py\n{gap}{heading}\n{gap}{entry}\n"
+    scope, source = kb.card_declared_scope(body)
+    assert source == "heading" and "src/a.py" in scope
+    assert kb.card_declared_scope(body + "\nscope: any\n") == ([], "any")
+
+
+@pytest.mark.parametrize("above", ["- src/a.py", "src/a.py", "Files: src/a.py", "Makefile", "**/tests/**", "- **src/a.py**",
+                                   "- Files:\n  - src/a.py"])
+def test_any_beside_the_entries_of_the_section_still_lifts_the_limit(above):
+    assert kb.card_declared_scope(f"## Declared file scope\n{above}\n- any\n") == ([], "any")
 
 
 @pytest.mark.parametrize("heading", ["## Delivery", "Delivery\n  ---"])
