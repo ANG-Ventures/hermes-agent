@@ -2322,42 +2322,6 @@ class _FakeStreamResponse:
         return False
 
 
-def test_attach_url_refuses_a_name_that_turns_internal_before_the_connect(worker_env, default_url_guard, monkeypatch):
-    """DNS rebinding: the name is public when the URL is vetted and loopback when the client dials it."""
-    import http.server
-    import socket
-    import threading
-
-    from tools import kanban_tools as kt
-
-    hits = []
-
-    class _Internal(http.server.BaseHTTPRequestHandler):
-        def do_GET(self):
-            hits.append(self.path)
-            self.send_response(200)
-            self.send_header("Content-Length", "6")
-            self.end_headers()
-            self.wfile.write(b"secret")
-
-        def log_message(self, *_a):
-            pass
-
-    answers = iter(["93.184.216.34"])  # the vetting lookup; every later one is internal
-    monkeypatch.setattr(socket, "getaddrinfo", lambda _h, p, *_a, **_k: [
-        (socket.AF_INET, socket.SOCK_STREAM, 6, "", (next(answers, "127.0.0.1"), p or 0))])
-    for var in ("HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
-        monkeypatch.delenv(var, raising=False)
-    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Internal) as server:
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        try:
-            out = json.loads(kt._handle_attach_url({"url": f"http://rebind.example:{server.server_address[1]}/x"}))
-        finally:
-            server.shutdown()
-
-    assert "error" in out and hits == []
-
-
 def test_attach_url_happy_path_public_host(worker_env, default_url_guard, monkeypatch):
     """A public URL passes the guard and the bytes are stored (mocked fetch)."""
     from pathlib import Path

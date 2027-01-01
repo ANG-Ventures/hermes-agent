@@ -2747,8 +2747,8 @@ class GatewayKanbanWatchersMixin:
                         if kind in ("completed", "review_requested") and not d.get("files_elsewhere"):
                             try:
                                 _art_paths = await asyncio.to_thread(
-                                    self._kanban_artifact_paths, send_adapter, getattr(ev, "payload", None), task,
-                                )
+                                    self._kanban_artifact_paths, send_adapter, getattr(ev, "payload", None),
+                                    task if d.get("result_files", True) else None)
                             except Exception as art_exc:
                                 logger.debug(
                                     "kanban notifier: artifact scan for %s failed: %s",
@@ -3453,12 +3453,12 @@ class GatewayKanbanWatchersMixin:
 
     @staticmethod
     def _kanban_artifact_paths(adapter, event_payload: Optional[dict], task) -> list:
-        """Existing, delivery-safe artifact paths of a handoff: the payload
-        ``artifacts`` list, then paths in the summary, then the legacy
-        ``task.result``. Deduplicated; missing files are skipped."""
+        """Existing, delivery-safe artifact paths of a handoff: the payload ``artifacts`` list, then paths in the
+        summary, then the legacy ``task.result``. Deduplicated; missing files are skipped. A payload a chat member
+        typed (``deliver_files`` False) names none."""
         raw_paths: list[str] = []
         prose_paths: list[str] = []
-        if isinstance(event_payload, dict):
+        if isinstance(event_payload, dict) and event_payload.get("deliver_files") is not False:
             raw = event_payload.get("artifacts")
             if isinstance(raw, (list, tuple)):
                 raw_paths += [item for item in raw if isinstance(item, str)]

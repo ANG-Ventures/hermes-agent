@@ -1409,6 +1409,31 @@ def claim_text(old_cursor: int, new_cursor: int, stamp: Optional[str]) -> Option
     return f"{old_cursor}:{new_cursor}:{stamp}" if stamp else None
 
 
+def _result_names_files(conn: sqlite3.Connection, task_id: str) -> bool:
+    """False when the card's current ``result`` was written by a chat member who may not name files of this machine
+    (``kanban_slash_surface.handoff_payload``): the notifier reads the result when it sends, whoever wrote it last."""
+    for row in conn.execute("SELECT kind, payload FROM task_events WHERE task_id = ? AND kind IN ('completed', 'edited') "
+                            "ORDER BY id DESC", (task_id,)):
+        payload = _kb._json_dict(row["payload"])
+        if row["kind"] == "completed" or "result_len" in payload:   # a title edit leaves the result alone
+            return payload.get("deliver_files") is not False
+    return True
+
+
+def task_and_result_files(conn: sqlite3.Connection, task_id: str) -> tuple[Any, bool]:
+    """The card, and whether files its result names may be sent, from one snapshot: a result written in between would
+    vouch for the text read before it."""
+    own = not conn.in_transaction
+    if own:
+        conn.execute("BEGIN")
+    try:
+        task = _kb.get_task(conn, task_id)
+        return task, not (task and task.result) or _result_names_files(conn, task_id)
+    finally:
+        if own and conn.in_transaction:
+            conn.execute("ROLLBACK")
+
+
 def give_up_claim(
     conn: sqlite3.Connection, *, task_id: str, platform: str, chat_id: str, thread_id: Optional[str] = None,
     claim: str, kinds: Iterable[str],

@@ -52,10 +52,12 @@ for _name in ("_cmd_daemon", "_kanban_config", "_cmd_dispatch", "_cmd_gc", "_cmd
 from hermes_cli import kanban_verb_input as kvi
 from hermes_cli.kanban_close_on_guard import check_comment as check_close_on_comment
 from hermes_cli.kanban_close_on_guard import HoldAuthorRefused, ReleaseSuperseded
+from hermes_cli.kanban_host_forms import host_form, host_form_refusal
 from hermes_cli.kanban_parser import build_parser
 from hermes_cli.kanban_parser import (
     HUMAN_CREATED_BY, _LIVE_BAND_OPERATORS, create_default_priority, live_band_default,
 )
+from hermes_cli.kanban_slash_surface import WRITER_NAMES_FILES
 from hermes_cli.kanban_pr_freshness import DraftPrError
 from hermes_cli.kanban_branch_base import StaleBaseError
 from hermes_cli import kanban_close_dry_run as _dry, kanban_close_receipts
@@ -6454,12 +6456,9 @@ WEB_CHAT_SURFACE: contextvars.ContextVar[bool] = contextvars.ContextVar("kanban_
 
 
 def run_slash(rest: str, *, session_id: Optional[str] = None, chat_admin: Optional[bool] = None,
-              chat_admin_key: Optional[str] = "allow_admin_from") -> str:
-    """Execute a ``/kanban …`` string and return captured stdout/stderr.
-
-    ``rest`` is everything after ``/kanban`` (may be empty).  Used from
-    both the interactive CLI (``self._handle_kanban_command``) and the
-    gateway (``_handle_kanban_command``) so formatting is identical.
+              chat_admin_key: Optional[str] = "allow_admin_from", host_paths: bool = True) -> str:
+    """Execute a ``/kanban …`` string (``rest``: everything after ``/kanban``) and return captured
+    stdout/stderr. Used from the interactive CLI and the gateway so formatting is identical.
 
     ``session_id`` is the invoking chat session. The gateway passes it
     explicitly so ``create`` stamps it and the home-session guard sees it;
@@ -6471,6 +6470,8 @@ def run_slash(rest: str, *, session_id: Optional[str] = None, chat_admin: Option
     ``_CHAT_ADMIN_ONLY_ACTIONS``. ``None`` (the interactive CLI) is a shell.
     ``chat_admin_key`` is the admin-list key for the sender's scope, named in
     the refusal (``group_allow_admin_from`` for a group chat).
+    ``host_paths=False`` (a non-admin in a chat that has an admin list) refuses the forms that act on
+    this computer (``kanban_host_forms``) and marks a handoff so that no file it names is attached.
     """
     if chat_admin is None and WEB_CHAT_SURFACE.get():
         chat_admin, chat_admin_key = False, None
@@ -6478,10 +6479,11 @@ def run_slash(rest: str, *, session_id: Optional[str] = None, chat_admin: Option
     # A typed CLI/TUI ``/kanban`` is hand-typed (D-O2, t_6281f908); the
     # gateway's in-process call is classified as ``gateway`` before this.
     hand = kb.HAND_TYPED_SLASH.set(True)
-    in_slash = kvi.IN_SLASH.set(True)
+    in_slash, files = kvi.IN_SLASH.set(True), WRITER_NAMES_FILES.set(host_paths)
     try:
         return _run_slash(rest, chat_admin=chat_admin, chat_admin_key=chat_admin_key)
     finally:
+        WRITER_NAMES_FILES.reset(files)
         kvi.IN_SLASH.reset(in_slash)
         kb.HAND_TYPED_SLASH.reset(hand)
         _SLASH_SESSION_ID.reset(token)
@@ -6532,14 +6534,10 @@ def slash_action(rest: str) -> Optional[str]:
 
 def _run_slash(rest: str, *, chat_admin: Optional[bool] = None,
                chat_admin_key: Optional[str] = "allow_admin_from") -> str:
-    import io
-
     tokens = _slash_tokens(rest)
 
-    # Bare ``/kanban`` or ``/kanban help`` / ``--help`` / ``-h`` / ``?``:
-    # show the curated short-help block instead of dumping argparse's full
-    # usage tree (which is enormous and reads as garbage in a chat
-    # bubble).  Per-subcommand help still works via ``/kanban foo -h``.
+    # Bare ``/kanban`` or ``/kanban help`` / ``--help`` / ``-h`` / ``?``: show the curated short-help block instead of
+    # argparse's full usage tree (garbage in a chat bubble). Per-subcommand help still works via ``/kanban foo -h``.
     if not tokens or tokens[0] in {"help", "--help", "-h", "?"}:
         return _SLASH_KANBAN_HELP
     kanban_parser, subparsers = _slash_parser()
@@ -6576,6 +6574,8 @@ def _run_slash(rest: str, *, chat_admin: Optional[bool] = None,
     action = getattr(args, "kanban_action", None)
     if chat_admin is False and action in _CHAT_ADMIN_ONLY_ACTIONS:
         return chat_admin_refusal(action, chat_admin_key)
+    if not WRITER_NAMES_FILES.get() and (form := host_form(args)):
+        return host_form_refusal(form)
     # t_043d310e (Prism 34dced7ff3b4): a non-admin chat may set/clear only its OWN
     # session's setting; the shell CLI keeps --session for any session.
     if (chat_admin is False and action == "session-orchestrator"
