@@ -383,7 +383,7 @@ async def test_a_file_discord_did_not_take_can_be_sent_again(server, held, host,
     server.outbound = seen
     (tmp_path / "a.pdf").write_bytes(b"a")
     with monkeypatch.context() as down:
-        down.setattr(held._client.channels[13], "send", AsyncMock(side_effect=ConnectionResetError("reset by peer")))
+        down.setattr(held._client.channels[13], "send", AsyncMock(side_effect=ConnectionRefusedError("refused")))
         assert not (await host.send_document(CHAT, str(tmp_path / "a.pdf"))).success
     again = await host._transport.send_outbound(frames[0])
     assert again["success"], again["error"]
@@ -1537,9 +1537,16 @@ async def test_a_forum_reply_with_a_refused_part_is_not_counted_as_delivered(ser
     assert "z" * 1900 in client.shown()[-2]["text"], "given up, the refused part does not keep back the one after it"
 
 
+#: Discord may have the message: no answer in time, or a connection that ended before the answer.
+NO_ANSWER = pytest.mark.parametrize(
+    "error", [TimeoutError(), aiohttp.ServerDisconnectedError(), aiohttp.ClientOSError(32, "gone")],
+    ids=["timeout", "disconnected", "broken"])
+
+
 @pytest.mark.asyncio
+@NO_ANSWER
 @pytest.mark.parametrize("where", ["channel", "forum"])
-async def test_a_file_discord_never_answered_for_is_posted_once(held, host, monkeypatch, tmp_path, where):
+async def test_a_file_discord_never_answered_for_is_posted_once(held, host, monkeypatch, tmp_path, where, error):
     """The holder said "timed out", which the host took for a lost answer of the holder's own: it asked again under the
     same key, and the file was posted a second time."""
     monkeypatch.setattr("gateway.relay.adapter.discord_holder", lambda: object())  # this host is behind a holder
@@ -1548,7 +1555,7 @@ async def test_a_file_discord_never_answered_for_is_posted_once(held, host, monk
 
     async def no_answer(*_, **more):
         tries.append(more)
-        raise TimeoutError
+        raise error
     channel.send = channel.create_thread = no_answer
     (tmp_path / "report.txt").write_text("data")
     held._client.channels[13].send = no_answer if where == "channel" else held._client.channels[13].send
@@ -1587,7 +1594,24 @@ async def test_a_forum_reply_with_an_unanswered_part_opens_one_post(held, host, 
 
 
 @pytest.mark.asyncio
-async def test_an_album_image_discord_never_answered_for_is_posted_once(held, host, monkeypatch, tmp_path):
+@NO_ANSWER
+async def test_images_discord_never_answered_for_are_posted_once(held, tmp_path, error):
+    """One message with all of them; they are not uploaded one by one after it."""
+    tries = []
+
+    async def no_answer(*_, **more):
+        tries.append(more)
+        raise error
+    held._client.channels[13].send = no_answer
+    for name in ("one.png", "two.png"):
+        (tmp_path / name).write_bytes(b"image")
+    result = await held.send_multiple_images(CHAT, [(f"file://{tmp_path / name}", "") for name in ("one.png", "two.png")])
+    assert len(tries) == 1 and not result.success and len(result.raw_response["undelivered_images"]) == 2
+
+
+@pytest.mark.asyncio
+@NO_ANSWER
+async def test_an_album_image_discord_never_answered_for_is_posted_once(held, host, monkeypatch, tmp_path, error):
     monkeypatch.setattr("gateway.relay.adapter.discord_holder", lambda: object())
     for name in ("one.png", "two.png"):
         (tmp_path / name).write_bytes(b"image")
@@ -1596,7 +1620,7 @@ async def test_an_album_image_discord_never_answered_for_is_posted_once(held, ho
 
     async def unanswered(self, **changes):
         await edit(self, **changes)
-        raise TimeoutError
+        raise error
     monkeypatch.setattr(Posted, "edit", unanswered)
     result = await host.send_image_file(CHAT, str(tmp_path / "two.png"))
     assert result.raw_response["ambiguous"]
@@ -1681,8 +1705,9 @@ async def test_a_file_discord_refused_is_posted_by_the_next_try_of_its_key(held,
 @pytest.mark.asyncio
 @pytest.mark.parametrize("unanswered", ["native", "file"])
 @pytest.mark.parametrize("behind_holder", [True, False])
+@NO_ANSWER
 async def test_a_voice_message_discord_never_answered_for_is_posted_once(held, host, monkeypatch, tmp_path, unanswered,
-                                                                         behind_holder):
+                                                                         behind_holder, error):
     """It was posted again as a file, so the chat had it twice."""
     monkeypatch.setattr("gateway.relay.adapter.discord_holder", lambda: object())
     monkeypatch.setattr(held, "_ogg_opus_voice_payload", AsyncMock(
@@ -1691,7 +1716,7 @@ async def test_a_voice_message_discord_never_answered_for_is_posted_once(held, h
 
     async def no_answer(*_, **more):
         tries.append(more)
-        raise TimeoutError
+        raise error
     held._client.request = no_answer
     channel, send = held._client.channels[13], held._client.channels[13].send
     channel.send = lambda *args, **more: (no_answer if "file" in more else send)(*args, **more)

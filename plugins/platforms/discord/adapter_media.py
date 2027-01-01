@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from agent.i18n import t
-from gateway.platforms._shared import merge_undelivered, request_never_left
+from gateway.platforms._shared import answer_lost, merge_undelivered
 from gateway.platforms.base import SendResult
 
 logger = logging.getLogger("plugins.platforms.discord.adapter")
@@ -251,8 +251,8 @@ class DiscordMediaMixin:
                 result = await self._forum_post_file(channel, content=(content or "").strip(), files=files)
                 return None if result.success else str(result.error or "")
             await channel.send(content=content, files=files)
-        except TimeoutError as e:
-            if request_never_left(e):
+        except Exception as e:
+            if not answer_lost(e):
                 raise
             logger.warning("[%s] No answer to an upload of %d image(s); not sending them again", self.name, len(files))
             return ""
@@ -462,7 +462,7 @@ class DiscordMediaMixin:
                 try:
                     return await self._post_voice_message(channel, *voice, reply_to=reply_to, reference=reference)
                 except Exception as voice_err:
-                    if isinstance(voice_err, TimeoutError) and not request_never_left(voice_err):
+                    if answer_lost(voice_err):
                         raise  # it may be in the chat: as a file it would be there twice
                     logger.debug("Voice message flag failed, falling back to file: %s", voice_err)
             else:
@@ -481,7 +481,7 @@ class DiscordMediaMixin:
             return SendResult(success=True, message_id=str(msg.id))
         except Exception as e:  # pragma: no cover - defensive logging
             logger.error("[%s] Failed to send audio: %s", self.name, e, exc_info=True)
-            if isinstance(e, TimeoutError) and not request_never_left(e):
+            if answer_lost(e):
                 return SendResult(success=False, error=str(e) or "timed out", raw_response={"delivery_uncertain": True})
             return SendResult(success=False, error=str(e))
 
@@ -540,7 +540,7 @@ class DiscordMediaMixin:
             return SendResult(success=False, error=f"{not_found}: {path}")
         except Exception as e:  # pragma: no cover - defensive logging
             logger.error("[%s] Failed to send %s: %s", self.name, kind, e, exc_info=True)
-            if isinstance(e, TimeoutError) and not request_never_left(e):  # the file may be in the chat
+            if answer_lost(e):  # the file may be in the chat
                 return SendResult(success=False, error=str(e) or "timed out", raw_response={"delivery_uncertain": True})
             return SendResult(success=False, error=str(e) or type(e).__name__)
 

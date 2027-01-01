@@ -30,7 +30,7 @@ from fabric.connector.core.auth import LinkRefused
 from fabric.connector.core.server import ConnectorServer, Frame, Link
 from fabric.connector.discord.inbound import InboundEvent, Sink
 from gateway.config import Platform
-from gateway.platforms._shared import request_never_left
+from gateway.platforms._shared import answer_lost
 from gateway.platforms.base import SendResult, _prefix_within_utf16_limit, unauthorized_action_notice
 from gateway.platforms.event import MessageType
 from gateway.relay.adapter_discord_interaction import RelayDiscordInteractionMixin
@@ -526,8 +526,8 @@ class DiscordOutbound:
             message = await channel.fetch_message(int(album.message_id))
             try:
                 await message.edit(attachments=[*message.attachments, discord.File(str(path), filename=path.name)])
-            except TimeoutError as unanswered:
-                if request_never_left(unanswered):
+            except Exception as unanswered:  # health: allow BLE001 -- raised again unless the answer was lost
+                if not answer_lost(unanswered):
                     raise
                 return None
         except Exception as exc:  # health: allow BLE001 -- it then goes out as a message of its own
