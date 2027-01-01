@@ -834,9 +834,10 @@ def _chats_unread() -> tuple[Path, bool]:
     return conversations.conversations_db_path(), False
 
 
-async def _tell_pin_left(runner, state, now) -> None:
+async def _tell_pin_left(runner, state, now, on) -> None:
     """One plain line to the chat of each wake that has waited :data:`PIN_NOTICE_S` for the file it was deferred on. The
-    wake stays. ``pin_told`` is written at once after the send, so a restart does not repeat the line."""
+    wake stays. ``pin_told`` is written at once after the send, so a restart does not repeat the line. Off and shadow import
+    nothing and send every row, so there no wake waits for its file."""
     import asyncio
     from gateway.config import Platform
     from gateway.kanban_wake_queue import bounded
@@ -845,7 +846,7 @@ async def _tell_pin_left(runner, state, now) -> None:
     from gateway.wake_kind import KANBAN
     from hermes_cli import kanban_wakes
 
-    for key in sorted(state.unimported & state.rows.keys()):
+    for key in sorted(state.unimported & state.rows.keys()) if on else ():
         row = state.rows[key]
         age = now - float(row.get("first_seen") or now)
         if row.get("pin_told") or age < PIN_NOTICE_S or now < state.pin_notice_after.get(key, 0):
@@ -999,8 +1000,7 @@ async def _fire_due(runner: Any, now: Optional[float], downgrade: Optional[Calla
                     task_id, platform_str, chat_id, int(age // 60), why)
         state.rows.pop(key, None)
         dirty = True
-    if on:
-        await _tell_pin_left(runner, state, now)
+    await _tell_pin_left(runner, state, now, on)
     if dirty or state.unsaved:
         try:
             await asyncio.to_thread(state.write)

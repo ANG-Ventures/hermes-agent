@@ -493,6 +493,12 @@ def test_owner_is_told_once_that_the_pin_of_its_wake_stays_away(rig, monkeypatch
         assert restarted(rig, now) == (0, [{**row, "pin_told": True}])
         text, = told
         assert all(name in text for name in (rig.tid, str(first), str(second)))
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(first))
+    rig.sql("UPDATE kanban_notify_subs SET last_event_id=0")
+    deferred_under(rig, monkeypatch, first)     # a later event joins the row
+    told.clear()
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(second))
+    assert restarted(rig, due + 90000)[0] == 0 and not told
     for path in (second, first):
         monkeypatch.setenv("HERMES_KANBAN_DB", str(path))
         assert not rig.states()
