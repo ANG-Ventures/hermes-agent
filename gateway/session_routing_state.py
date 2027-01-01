@@ -72,6 +72,19 @@ def _updated_at(row: dict[str, Any]) -> float:
         return float("-inf")
 
 
+def _scope(row: dict[str, Any]) -> Optional[str]:
+    """The workspace that routing *row*'s origin names, if any."""
+    origin = row.get("origin") or {}
+    return origin.get("scope_id") or origin.get("guild_id")
+
+
+def _respelled(old: str, key: str) -> bool:
+    """Whether *old* -> *key* only respells one chat (an alias fold, where the newest row wins). A profile rename and
+    a Slack workspace's claim are the other moves: neither is made onto a key that is taken."""
+    lane = key.split(":")[:3]
+    return old.split(":")[:3] == lane and lane[-1] != "slack"
+
+
 class RoutingLock(Protocol):
     def acquire(self, blocking: bool = ..., timeout: float = ...) -> bool: ...
     def release(self) -> None: ...
@@ -98,8 +111,9 @@ class RoutingIndexState:
     loaded: bool = False
     routing_db_loaded: bool = False
     routing_fallback_baseline: Optional[dict[str, Any]] = None  # a fallback-only load, until reconciled
-    outage_moves: dict[str, set[str]] = field(default_factory=dict)  # key -> the keys its route's row may be under
-    outage_moved_keys: set[str] = field(default_factory=set)  # every key in those sets: each row has one owner
+    # key -> the keys its route's row may be under, first the one the surviving route was loaded under
+    outage_moves: dict[str, list[str]] = field(default_factory=dict)
+    outage_moved_keys: set[str] = field(default_factory=set)  # every key in those lists: each row has one owner
     reconcile_in_progress: bool = False
     retired_during_load: set[str] = field(default_factory=set)
     rows_pending: set[str] = field(default_factory=set)  # routed ids whose state.db row is not live yet
@@ -132,15 +146,16 @@ class RoutingIndexState:
                 index.pop(key, None)
 
     def route_moved_locked(self, key: str, old_keys: Iterable[str]) -> None:
-        """The route of *old_keys* is now *key*'s. Noted while state.db's index is unread: its row for that route
-        is still under an old key. A key one route has left is not the row of the next route to use that name."""
+        """The route of *old_keys* (the surviving one's first) is now *key*'s. Noted while state.db's index is unread:
+        its row for that route is still under an old key. A key one route has left is not the row of the next route to
+        use that name."""
         if not self.routing_db_loaded:
-            keys: set[str] = set()
-            for old in {key, *old_keys}:
-                keys |= self.outage_moves.pop(old, set() if old in self.outage_moved_keys else {old})
-            if keys - {key}:
+            keys: list[str] = []
+            for old in dict.fromkeys((*old_keys, key)):
+                keys += self.outage_moves.pop(old, [] if old in self.outage_moved_keys else [old])
+            if set(keys) - {key}:
                 self.outage_moves[key] = keys
-                self.outage_moved_keys |= keys
+                self.outage_moved_keys.update(keys)
 
     def forget_moves_locked(self) -> None:
         self.outage_moves.clear()
@@ -150,20 +165,27 @@ class RoutingIndexState:
         self, parsed: list[tuple[str, Any, str]], current: dict[str, Any], parse: Callable[[str, str], Any],
     ) -> list[tuple[str, Any, str]]:
         """state.db's rows (*parsed*: key, entry, JSON) with each route that moved since the outage start under the
-        key it has in the *current* index, so that it is reconciled with its own row; its loaded row moves too."""
+        key it has in the *current* index, so that it is reconciled with its own row; its loaded row moves too. A row
+        that is another chat's, or whose new key state.db had given away, stays where it is."""
         assert self.routing_fallback_baseline is not None
         rows = {row[0]: row for row in parsed}
         loaded = dict(self.routing_fallback_baseline)  # read here, written there: one route's new key can be another's old
         followed = {key: row for key, row in rows.items() if key not in self.outage_moved_keys}
+        stay: dict[str, tuple[str, Any, str]] = {}
         for key, keys in self.outage_moves.items():
             if (live := current.get(key)) is None:
                 continue  # dropped here since
-            self.db_retirements |= keys - current.keys()
-            found = {old: data for old in keys & rows.keys() if (data := _json_object(rows[old][2])) is not None}
+            found = {old: data for old in keys if old in rows and (data := _json_object(rows[old][2])) is not None}
+            left = self._take_rows_left_behind(key, live, found)
+            stay.update((old, rows[old]) for old in left)
+            self.db_retirements |= set(keys) - current.keys() - left
+            if not found and live.get("session_id") in {getattr(rows[old][1], "session_id", None) for old in left}:
+                self.drop_routes_locked([key])  # the session itself is the other workspace's
+                self.db_retirements.add(key)  # sessions.json has the claim: the next save rewrites it
+                continue
             newest = max(found, key=lambda old: (_updated_at(found[old]), old == key), default=None)
             row = found[newest] if newest is not None else live
-            was = max((loaded[old] for old in keys & loaded.keys()), default={}, key=lambda was: (
-                was.get("session_id") == row.get("session_id"), _updated_at(was)))
+            was = loaded.get(keys[0], {})
             if newest is not None and newest != key:
                 followed[key] = self._row_under_new_key(key, row, live, was, parse)
             elif newest is not None:
@@ -173,7 +195,27 @@ class RoutingIndexState:
             elif newest is None and (touched := self.entries[key].touched) is not None and not touched:
                 was = live  # nothing but its key changed: a finished file's route still goes
             self.routing_fallback_baseline[key] = was
+        for old in stay.keys() - self.outage_moves.keys():
+            followed[old] = stay[old]
+            self.routing_fallback_baseline.pop(old, None)  # the route loaded under that name is the one that moved
         return list(followed.values())
+
+    @staticmethod
+    def _take_rows_left_behind(key: str, live: dict[str, Any], found: dict[str, dict[str, Any]]) -> set[str]:
+        """Take from *found* (state.db's rows by key) what does not follow the *live* route to *key*. Returns the keys
+        whose rows stay as they are."""
+        scope = _scope(live) if key.split(":")[2] == "slack" else None
+        left = {old for old, row in found.items()
+                if old != key and scope in key.split(":") and _scope(row) not in (None, scope)}
+        for old in left:
+            del found[old]
+        moved = [old for old in found if key in found and not _respelled(old, key) and old != key]
+        newest = max(moved, key=lambda old: _updated_at(found[old]), default=key)
+        if newest != key and found[newest].get("session_id") != found[key].get("session_id"):
+            left.add(newest)
+            for old in moved:
+                del found[old]
+        return left
 
     @staticmethod
     def _row_under_new_key(
@@ -183,6 +225,10 @@ class RoutingIndexState:
         origin, old = live.get("origin") or {}, was.get("origin") or {}
         kept = {name: value for name, value in (row.get("origin") or origin).items() if name in origin or name not in old}
         kept.update((name, value) for name, value in origin.items() if name not in old or old[name] != value)
+        # The address is the live route's also where the old file already had it: the row may still have the old one.
+        kept.update((name, origin[name]) for name in ("scope_id", "guild_id", "profile") if origin.get(name))
+        if origin and (row.get("origin") or origin).get("chat_type") != origin.get("chat_type"):
+            kept.update((name, origin.get(name)) for name in ("chat_type", "thread_id", "prospective_thread_id"))
         raw = json.dumps({**row, **{name: live[name] for name in ("session_key", "platform", "chat_type")}, "origin": kept})
         return key, parse(key, raw), raw
 

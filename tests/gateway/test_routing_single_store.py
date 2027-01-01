@@ -650,3 +650,129 @@ def test_the_newest_of_two_folded_rows_is_picked_by_instant(open_store, unread):
     recover = unread(store)
     assert _routes(store) == {canonical: "s"}
     assert _after(open_store, store, canonical, recover).reasoning_override == {"effort": "group"}
+
+
+def _outage(open_store, unread, file: dict, rows: dict):
+    """A start that reads *file* and cannot read *rows*, each ``{key: (source, session, minute)}``."""
+    day = datetime(2026, 12, 31, 9)
+    _seed_rows(open_store(), *(
+        {key: _row(key, source, sid, day + timedelta(minutes=minute)) for key, (source, sid, minute) in index.items()}
+        for index in (file, rows)))
+    store = open_store()
+    return store, unread(store)
+
+
+@pytest.mark.parametrize("kind, scope", [("dm", None), ("dm", "T1"), ("group", "T1")])
+def test_another_slack_workspaces_row_stays_under_the_old_key(open_store, unread, kind, scope):
+    """One old key, two workspaces: the file says T1's (or nobody's), state.db says T2's. Each chat gets its own."""
+    def source(scope):
+        return SessionSource(platform=Platform.SLACK, chat_id="C1", chat_type=kind, user_id="U1", scope_id=scope)
+
+    old = open_store()._generate_session_key(source(None))
+    store, recover = _outage(open_store, unread, {old: (source(scope), "s1", 0)}, {old: (source("T2"), "s2", 1)})
+    key = store.get_or_create_session(source("T1")).session_key
+    recover()
+    assert _routes(store) == {key: "s1", old: "s2"}
+    store.flush()
+    assert _rows(store) == _routes(open_store()) == {key: "s1", old: "s2"}
+    assert store.get_or_create_session(source("T2")).session_id == "s2"
+    assert store.get_or_create_session(source("T1")).session_id == "s1"
+
+
+@pytest.mark.parametrize("first, second", [("T1", "T2"), ("T2", "T1")])
+@pytest.mark.parametrize("scope", [None, "T1"])
+def test_a_slack_session_state_db_gives_another_workspace_leaves_the_claiming_chat(
+        open_store, unread, scope, first, second):
+    """The file and state.db name one session, state.db says it is T2's: T1's chat does not stay on it."""
+    old = MOVES["slack workspace"][0]
+    store, recover = _outage(open_store, unread, {old: (_slack(scope), "s", 0)}, {old: (_slack("T2"), "s", 1)})
+    store.get_or_create_session(_slack("T1"))
+    recover()
+    assert _routes(store) == {old: "s"}
+    store.flush()
+    assert _rows(store) == _routes(open_store()) == {old: "s"}
+    sessions = {team: store.get_or_create_session(_slack(team)).session_id for team in (first, second)}
+    assert sessions["T2"] == "s" != sessions["T1"]
+
+
+def test_a_rejected_slack_claim_does_not_come_back_at_the_next_outage(open_store, unread):
+    """The claim was saved to sessions.json, which the next start that cannot read state.db loads again."""
+    old = MOVES["slack workspace"][0]
+    store, recover = _outage(open_store, unread, {old: (_slack(), "s", 0)}, {old: (_slack("T2"), "s", 1)})
+    store.get_or_create_session(_slack("T1"))
+    recover()
+    assert _routes(store) == {old: "s"}
+    store.flush()
+    store.close_all_db_handles()
+    store = open_store()
+    recover = unread(store)
+    assert store.get_or_create_session(_slack("T1")).session_id != "s"
+    recover()
+    assert store.get_or_create_session(_slack("T2")).session_id == "s"
+    assert store.get_or_create_session(_slack("T1")).session_id != "s"
+
+
+@pytest.mark.parametrize("newer", ["A", "B"])
+@pytest.mark.parametrize("move", ["profile rename", "slack workspace"])
+def test_a_move_onto_a_key_state_db_had_given_away_loses_neither_session(open_store, unread, move, newer):
+    """With state.db readable the move is not made: the new key has a session of its own."""
+    old, source, make, new = MOVES[move]
+    rows = {old: (source, "A", 1 + (newer == "A")), new: (source, "B", 1 + (newer == "B"))}
+    store, recover = _outage(open_store, unread, {old: (source, "A", 0)}, rows)
+    make(store)
+    assert _routes(store) == {new: "A"}
+    recover()
+    assert _routes(store) == {old: "A", new: "B"}
+    store.flush()
+    assert _rows(store) == _routes(open_store()) == {old: "A", new: "B"}
+
+
+def test_the_newest_folded_row_wins_over_the_files_choice(open_store, unread):
+    """The file's newest was the other spelling's session: that choice was the old file's, not one made here."""
+    alias, canonical = "agent:main:discord:channel:9", "agent:main:discord:group:9"
+    sources = {alias: _discord("channel"), canonical: _discord("group")}
+    store, recover = _outage(open_store, unread,
+                             {alias: (sources[alias], "s1", 0), canonical: (sources[canonical], "s2", 60)},
+                             {alias: (sources[alias], "s1", 120), canonical: (sources[canonical], "s2", 60)})
+    assert _routes(store) == {canonical: "s2"}
+    assert _after(open_store, store, canonical, recover).session_id == "s1"
+    assert _rows(open_store()) == {canonical: "s1"}
+
+
+@pytest.mark.parametrize("alias, kind, canonical, chat_type", [
+    ("agent:main:discord:channel:9", "channel", "agent:main:discord:group:9", "group"),
+    ("agent:main:discord:thread:9:9", "thread", "agent:main:discord:dm:9", "dm"),
+])
+def test_a_row_folded_after_the_outage_names_the_chat_of_its_new_key(open_store, unread, alias, kind, canonical, chat_type):
+    """The file's newest already had the new address, so the fold changed nothing of it: the row still needs it."""
+    was = SessionSource(platform=Platform.DISCORD, chat_id="9", chat_type=kind, thread_id="9" if kind == "thread" else None)
+    store, recover = _outage(open_store, unread,
+                             {alias: (was, "s1", 0), canonical: (_discord(chat_type), "s2", 1)}, {alias: (was, "s3", 2)})
+    _routes(store)
+    store.migrate_discord_session_keys({"9": chat_type})
+    assert _routes(store) == {canonical: "s2"}
+    entry = _after(open_store, store, canonical, recover)
+    assert (entry.session_id, entry.chat_type, entry.origin.chat_type) == ("s3", chat_type, chat_type)
+    assert store._generate_session_key(entry.origin) == canonical
+
+
+def test_a_scopeless_row_claimed_in_the_outage_names_its_workspace(open_store, unread):
+    """The file's row had the workspace already, state.db's has not."""
+    old, _, _, key = MOVES["slack workspace"]
+    store, recover = _outage(open_store, unread, {old: (_slack("T1"), "s", 0)}, {old: (_slack(), "s", 1)})
+    store.get_or_create_session(_slack("T1"))
+    entry = _after(open_store, store, key, recover)
+    assert (entry.session_id, entry.origin.scope_id) == ("s", "T1")
+
+
+def test_a_dm_session_of_another_slack_workspace_is_not_recovered(open_store):
+    """No outage needed: the old key finds T2's session row, which names T2. Two workspaces never share a transcript."""
+    old = open_store()
+    entry = old.get_or_create_session(_slack())
+    entry.origin = _slack("T2")
+    old._record_gateway_session_peer(entry.session_id, entry.session_key, entry.origin)
+    old.flush()
+    old.close_all_db_handles()
+    store = open_store()
+    assert store.get_or_create_session(_slack("T1")).session_id != entry.session_id
+    assert store.get_or_create_session(_slack("T2")).session_id == entry.session_id
