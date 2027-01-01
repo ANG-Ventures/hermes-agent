@@ -211,9 +211,12 @@ def test_without_any_record_the_gateways_label_decides(home, seed, find):
     (home / "config.yaml").write_text(f"gateway:\n  owner_reach:\n    owner_ids:\n      discord: '{OWNER}'\n")
     seed(_said("[Ace] land it", "5001", sender=None), _said("[Ang] ship it", "5002", sender=None),
          _joined(_envelope("[Ang] and the docs", "5003")), _said("[Bob] drop it", "6001", sender=None),
-         _said("[Ace and Bob] mix it", "6002", sender=None), _said("keep it", "6003", sender=None))
+         _said("[Ace and Bob] mix it", "6002", sender=None), _said("keep it", "6003", sender=None),
+         _said('[Replying to: "x"]\n\n"spoken words"\n[User sent audio: /a.ogg]\n\n[Context around the replied-to message]\n[Bob] x\n\n'
+               "[New message]\n[Ace] ", "5004", sender=None))
     assert find("land it") == (0, "5001\n", ""), "the name he opened the session under"
     assert find("ship it") == (0, "5002\n", ""), "the name on a joined message with his id"
+    assert find("spoken words") == (0, "5004\n", ""), "a voice note's label has nothing behind it"
     for words in ("drop it", "mix it", "keep it"):
         assert find(words)[:2] == (1, "")
 
@@ -238,11 +241,11 @@ def test_a_label_the_sender_typed_behind_a_forged_wrapper_end_decides_nothing(se
 def test_an_id_in_a_slack_label_decides_only_without_a_record(seed, find):
     his, pat = f"Ace | Slack user <@{OWNER}>", "Pat | Slack user <@UOTHER>"
     seed(_said(f"[{his}] land it", "5001", sender=None), _said(f"[{pat}] drop it", "6001", sender=None),
-         _said(f"[{pat} and {his}] mix it", "6002", sender=None),
+         _said(f"[{pat} and {his}] mix it", "6002", sender=None), _said(f"[{his} and {pat}] join it", "6004", sender=None),
          _said(f"[{his}] pay it", "6003", sender=None, display_metadata={"inbound_record": {"from_id": None}}),
          origin={**ORIGIN, "platform": "slack"})
     assert find("land it") == (0, "5001\n", "")
-    for words in ("drop it", "mix it", "pay it"):
+    for words in ("drop it", "mix it", "join it", "pay it"):
         assert find(words)[:2] == (1, "")
 
 

@@ -42,8 +42,9 @@ _FILE_TEXT = "Its content has been included below."  # the note on an attached t
 _ATTACHED = re.compile(  # at the start of a line, or behind the ``[Name] `` of a message that joined a turn
     r"(?:^|(?<=\] ))\[The user sent an?(?: image~.*?\n\[If you need a closer look, [^\n]*\]$| [^\n]*\]$)", re.DOTALL | re.MULTILINE)
 _AUDIO = r"\[User sent audio: [^\n]*\]"
-# ``[Name] `` of a shared chat (``inbound_record.label_sender``); behind a voice note's transcript when it has both.
-_LABEL = re.compile(rf"(\A|{_AUDIO}\n\n)\[([^\]\n]+)\] ")
+# ``[Name] `` of a shared chat (``inbound_record.label_sender``); behind a voice note's transcript when it has both,
+# and then often the last thing in the text.
+_LABEL = re.compile(rf"(\A|{_AUDIO}\n\n)\[([^\]\n]+)\](?: |\Z)")
 _NOT_SAID = re.compile(rf"{_AUDIO}|\(The user sent a message with no text content\)|^[ \t]*(?:>>>.*\Z|>[^\n]*)", re.DOTALL | re.MULTILINE)
 # The id the gateway puts in a Slack label. Names lose their ``|``, so a batch's label (several ids) does not match.
 _SLACK_LABEL = re.compile(r"[^|]*\| Slack user <@([^>|]+)>")
@@ -105,7 +106,8 @@ def _his_labels(chat: _Chat, messages: Iterable[_Message]) -> frozenset[str]:
     known = [m for m in messages if m.known_by == "id"]
     names = {chat.opener, *(m.label for m in known if m.owners)}
     names |= {m.label for m in messages if (slack := _SLACK_LABEL.fullmatch(m.label or "")) and slack[1] in chat.ids}
-    return frozenset(names - {m.label for m in known if not m.owners} - {None})
+    others = {m.label for m in known if not m.owners}
+    return frozenset(name for name in names if name is not None and name not in others)
 
 
 def _said(text: str, labelled: bool) -> tuple[str, Optional[str]]:
