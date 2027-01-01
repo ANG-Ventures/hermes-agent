@@ -3,10 +3,13 @@ import contextlib
 import json
 import shutil
 import sqlite3
+import subprocess
+import sys
 import tarfile
 import uuid
 from argparse import Namespace
 from datetime import datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -463,7 +466,7 @@ def test_a_key_part_in_a_longer_prompt_refuses_and_names_the_job(tmp_path, monke
         _scrubbed(tmp_path, [KEY_PARTS[0], f"sign with {KEY_PARTS[1]} and report", KEY_PARTS[2]])
 
 
-SHORT_KEY_LINE = "w40P3rNup7Rh"
+SHORT_KEY_LINE = "Zm9vYmFyYmF6"
 
 
 @pytest.mark.parametrize("limit", [None, 300])
@@ -490,11 +493,25 @@ def test_a_short_key_line_in_a_longer_prompt_beside_an_end_refuses_and_names_the
         _scrubbed(tmp_path, ["\n".join(KEY_PARTS[:2]), f"sign with\n{SHORT_KEY_LINE}\n{KEY_PARTS[2]}"][::order])
 
 
+def test_many_key_lines_beside_other_text_refuse_in_linear_time(tmp_path):
+    # Each line of 64 characters could be cut in 188 ways: three lines and a word took 6 s, four take 20 minutes.
+    # A subprocess with a hard timeout, because an in-process regex cannot be interrupted.
+    prompts = ["\n".join([KEY_PARTS[0], *[KEY_PARTS[1]] * 50, "and report"]), KEY_PARTS[2]]
+    (tmp_path / "cron").mkdir()
+    (tmp_path / "cron" / "jobs.json").write_text(
+        json.dumps({"jobs": [{"id": f"job{n}", "prompt": prompt} for n, prompt in enumerate(prompts)]}))
+    code = ("import sys; from pathlib import Path; from hermes_cli.profiles_export_scrub import scrub_export_secrets; "
+            "scrub_export_secrets(Path(sys.argv[1]), Path(sys.argv[1]))")
+    ran = subprocess.run([sys.executable, "-c", code, str(tmp_path)], capture_output=True, text=True, timeout=60,
+                         cwd=Path(__file__).resolve().parents[2])
+    assert "losing part of job(s) job0;" in ran.stderr
+
+
 @pytest.mark.parametrize("name", ["AWS_SECRET_ACCESS_KEY", "API_TOKEN"])
 def test_whole_secrets_of_two_jobs_in_a_large_store_with_a_url_are_no_split_secret(tmp_path, monkeypatch, name):
     """A URL anywhere in a text turns passes of the redactor off for all of it, which changes the look of a mask."""
     _limit(monkeypatch, 300)
-    key = "Ab3dEf6hIj9kLm2nOp5qRs8tUv1wXy4zAb3dEf6h"
+    key = "Ab3dEf6h" * 5
     prompts = ["log in with DB_PASSWORD=abcdef12", "read https://example.com/a and report", f"use {name}={key} now"]
     made, kept = _scrubbed(tmp_path, prompts)
     assert [{**job, "prompt": ""} for job in kept] == [{**job, "prompt": ""} for job in made]
@@ -606,10 +623,11 @@ def test_one_masked_id_still_exports_and_imports(home, clock, monkeypatch, tmp_p
 
 
 def test_an_export_from_another_profile_masks_what_only_the_source_knows(home, clock, monkeypatch, tmp_path):
-    (home / ".env").write_text("DB_PASSWORD=River_mint_x9Quartz\n")
+    ours = "River_mint_x9Quartz"
+    (home / ".env").write_text(f"DB_PASSWORD={ours}\n")
     (tmp_path / "other").mkdir()
     (tmp_path / "other" / ".env").write_text("DB_PASSWORD=Stone_fern_k4Basalt\n")
-    jobs.trigger_job(_job(), extra_prompt="log in with River_mint_x9Quartz, not Stone_fern_k4Basalt")
+    jobs.trigger_job(_job(), extra_prompt=f"log in with {ours}, not Stone_fern_k4Basalt")
     _enter(monkeypatch, tmp_path / "other")
     target = _by_profile(monkeypatch, home, tmp_path)
     prompt, = (row[12] for row in _table(target)[0] if row[12])

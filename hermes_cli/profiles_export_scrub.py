@@ -66,7 +66,7 @@ def _mask_secret_envelopes(text: str) -> str:
 
 # One part of a private key: its armor lines and base64 lines, and nothing else. The prose beside a part is not one.
 _KEY_PART_RE = re.compile(
-    r"(?:\s*(?:-----(?:BEGIN|END) [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|[A-Za-z0-9+/=]{16,}))+\s*")
+    r"(?:\s*(?:-----(?:BEGIN|END) [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|[A-Za-z0-9+/=]{16,}+))+\s*")
 # One line of such a part where an armor line stands in the same text: a key line beside it can have any length.
 _KEY_TEXT_LINE_RE = re.compile(
     r"[ \t]*(?:-----(?:BEGIN|END) [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|[A-Za-z0-9+/=]*)[ \t]*")
