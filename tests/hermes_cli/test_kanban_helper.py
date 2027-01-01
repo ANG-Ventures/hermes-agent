@@ -1,0 +1,280 @@
+"""The home side of a card-event helper on a pool host (t_3357eb3d): what it lets the helper do to the board, its lease,
+its end, and one run over the real attach with a scripted loop in the helper's place."""
+from __future__ import annotations
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import textwrap
+import threading
+from types import SimpleNamespace
+
+import pytest
+
+from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_helper_remote as remote
+from hermes_cli import kanban_helper_stub as hs
+from hermes_cli import kanban_loop_attach as attach
+from hermes_cli.kanban_helper_record import TOOLS
+from tests.hermes_cli.test_kanban_loop_host import COMMIT, REPO, _FAKE_LOOP, attach_argv
+from tests.hermes_cli.test_kanban_pause_hold import _no_real_spawn, home  # noqa: F401
+
+pytestmark = pytest.mark.platforms("posix")
+
+
+@pytest.fixture
+def req(home, monkeypatch):  # noqa: F811
+    for name in ("HERMES_KANBAN_TASK", "HERMES_KANBAN_RUN_ID"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("KANBAN_WORKER_PLACEMENT", json.dumps({"host": "pool-1"}))
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="c", assignee="alpha", body="look at PR 7")
+    return {"home": str(home), "board": None, "task_id": tid, "event_id": 41, "event_at": 1.0, "profile": "alpha",
+            "delegation_id": "del-1", "goal": "GOAL", "routes": [{"provider": "p", "model": "m"}], "effort": None}
+
+
+def _count(tid):
+    with kb.connect_closing() as conn:
+        return len(kb.list_events(conn, tid)), len(kb.list_comments(conn, tid))
+
+
+def test_every_board_tool_but_the_three_reads_is_refused_on_this_side(req, monkeypatch):
+    """``kanban_list`` is refused too: it promotes cards."""
+    import tools.kanban_tools  # noqa: F401  (registers the toolset)
+    from tools.registry import registry
+    names = {e.name for e in registry.get_all_entries() if e.toolset == "kanban"}
+    assert len(names) >= 16 and TOOLS < names and "kanban_list" not in TOOLS
+    called = []
+    for name in names:
+        monkeypatch.setattr(registry.get_entry(name), "handler", lambda args, _n=name, **kw: called.append((_n, args)) or "{}")
+    stub = hs.HelperStub(COMMIT, req)
+    for name in sorted(names | {"terminal"}):
+        answer = stub.on_tool({"name": name, "args": {"board": "other"}})
+        assert ("refused" in answer) is (name not in TOOLS)
+    assert {n for n, _ in called} == TOOLS
+    assert all(args["board"] == "default" for _n, args in called)      # never another board
+    assert all(args.get("task_id") == req["task_id"] for _n, args in called)
+
+
+def test_it_reads_no_file_of_another_card(req):
+    import tools.kanban_tools  # noqa: F401  (registers the toolset)
+    with kb.connect_closing() as conn:
+        other = kb.create_task(conn, title="o", assignee="alpha")
+        ours, theirs = (kb.store_attachment_bytes(conn, tid, "a.txt", b"hello") for tid in (req["task_id"], other))
+    stub = hs.HelperStub(COMMIT, req)
+
+    def read(att, **args):
+        return stub.on_tool({"name": "kanban_attachment_read", "args": {"attachment_id": att, **args}})
+    assert "hello" in read(ours)
+    assert "is not an attachment of" in read(theirs, task_id=other)
+
+
+@pytest.mark.parametrize("said, why", [
+    ({"error": "kanban_show refused by the gate"}, "the card could not be read: kanban_show refused by the gate"),
+    ({"task": {}, "worker_context": "worker context unavailable: archived history unreadable (x)"}, "could not be read"),
+    ({"task": {}}, "could not be read"),
+])
+def test_a_card_that_could_not_be_read_is_no_text_for_the_helper(req, monkeypatch, said, why):
+    import tools.kanban_tools  # noqa: F401  (registers the toolset)
+    from tools.registry import registry
+    stub = hs.HelperStub(COMMIT, req)
+    assert "look at PR 7" in stub.on_card({})["text"]
+    if "error" in said:         # the home side's gate, as a policy hook answers
+        stub.gates = [lambda **_kw: {"action": "block", "message": said["error"]}]
+    else:
+        monkeypatch.setattr(registry.get_entry("kanban_show"), "handler", lambda *_a, **_kw: json.dumps(said))
+    card = stub.on_card({})
+    assert card["text"] == "" and why in card["why"]
+
+
+def test_a_helper_without_the_card_makes_no_model_call_and_gives_no_answer(tmp_path, monkeypatch):
+    """The pool host's own code, up to its last word: no turn is started."""
+    sent, home = {}, tmp_path / "run" / "profiles" / "p"
+    home.mkdir(parents=True)
+    monkeypatch.chdir(tmp_path)
+    for name in ("HERMES_HOME", "HERMES_KANBAN_DB", "TERMINAL_ENV", "TERMINAL_CWD", "HERMES_USAGE_REGISTRY"):
+        monkeypatch.setenv(name, os.environ.get(name, ""))
+    from hermes_cli.quiet_single_query import TURN_REPORT_FILE_ENV
+    monkeypatch.setenv(TURN_REPORT_FILE_ENV, "")
+    monkeypatch.setattr("agent.redact_home_files.take_masks", lambda *_a: None)
+    monkeypatch.setattr(remote, "argv", lambda *_a: pytest.fail("a turn was started"))
+
+    class Link:
+        def watch(self):
+            pass
+
+        def request(self, op, **msg):
+            sent[op] = msg
+            return {"text": "", "why": "the card could not be read: refused"} if op == "card" else None
+    remote.run(Link(), {"env": {}, "secret_names": [], "helper": {"seconds": 600}}, home)
+    assert sent["answer"]["final"] == "" and "refused" in sent["answer"]["error"] and sent["answer"]["model_calls"] == 0
+
+
+def test_its_name_on_the_host_ends_no_run_of_the_card(req):
+    """A start ends every older numbered run of its board and card: this one has no number and a board part of its own."""
+    fence = hs.HelperStub(COMMIT, req).fence
+    assert attach.FENCE.fullmatch(fence) and req["task_id"] in fence
+    worker = f"{'a' * 12}-{req['task_id']}-7"
+    assert not attach.older(worker, fence) and not attach.older(fence, worker)
+    assert fence != hs.HelperStub(COMMIT, {**req, "delegation_id": "del-2"}).fence
+
+
+class _Clock:
+    def __init__(self):
+        self.now = 0.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+@pytest.fixture
+def allocator(monkeypatch):
+    """``answers``: what each ask gets, the last one again and again. ``asks`` and ``released`` are what it saw."""
+    from hermes_cli.fleet_placement import alloc_client
+    seen = SimpleNamespace(answers=[], asks=[], released=[])
+
+    def admit(consumer, **kw):
+        seen.asks.append({"consumer": consumer, **kw})
+        answer = seen.answers.pop(0) if len(seen.answers) > 1 else seen.answers[0]
+        if isinstance(answer, Exception):
+            raise answer
+        return SimpleNamespace(host=answer, reservation_id="rid" if answer else None, reason="no_capacity")
+    monkeypatch.setattr(alloc_client, "admit", admit)
+    monkeypatch.setattr(alloc_client, "release", lambda rid, **_kw: seen.released.append(rid) or True)
+    clock = _Clock()
+    monkeypatch.setattr(hs, "time", SimpleNamespace(monotonic=clock.monotonic, sleep=clock.sleep, time=lambda: 0.0,
+                                                   strftime=lambda *_a: "now"))
+    seen.clock = clock
+    return seen
+
+
+HOST = SimpleNamespace(name="pool-1")
+
+
+def test_the_lease_is_its_own_small_class_and_ends_by_itself(req, allocator):
+    allocator.answers = [None, "pool-1"]
+    assert hs.lease(req, [HOST]) == (HOST, "rid")
+    first, second = allocator.asks
+    assert first["job_id"] == second["job_id"] and first["job"] == {"job_class": "kanban-helper"}
+    assert first["footprint"]["ram_gb"] == 1.0 and first["ttl_s"] == hs.LIMIT_SECONDS + hs.LEASE_SPARE
+
+
+@pytest.mark.parametrize("answers, why", [([None], "no host was free within 60 s"),
+                                          ([RuntimeError("bad token")], "the allocator refused"),
+                                          (["elsewhere"], "which cannot run it")])
+def test_no_host_is_an_answer_within_a_minute(req, allocator, answers, why):
+    allocator.answers = answers
+    with pytest.raises(hs.NoHelper, match=why):
+        hs.lease(req, [HOST])
+    assert allocator.clock.now <= hs.HOST_SECONDS
+    assert allocator.released == (["rid"] if answers == ["elsewhere"] else [])
+
+
+@pytest.mark.parametrize("ends", [hs.NoHelper("refused"), hs._Over("over"), RuntimeError("bug")])
+def test_the_lease_is_released_however_the_run_ends(req, allocator, monkeypatch, tmp_path, ends):
+    allocator.answers = ["pool-1"]
+    monkeypatch.setattr(hs, "lanes", lambda *_a: ([{"provider": "p", "model": "m", "hosts": ["pool-1"]}], [HOST]))
+    monkeypatch.setattr("hermes_cli.kanban_worker_hosts.apply_placement", lambda *_a: None)
+    monkeypatch.setattr(hs, "_start", lambda *_a: {})
+
+    def serve(*_a):
+        assert json.loads((tmp_path / "x.at").read_text())["rid"] == "rid"      # what a killed one leaves to clean up
+        raise ends
+    monkeypatch.setattr(hs.loop, "serve", serve)
+    if isinstance(ends, RuntimeError):
+        with pytest.raises(RuntimeError):
+            hs._run(req, COMMIT, tmp_path / "x.at")
+    else:
+        assert hs._run(req, COMMIT, tmp_path / "x.at")["why"] == str(ends)
+    assert allocator.released == ["rid"] and not (tmp_path / "x.at").exists()
+
+
+def test_a_killed_one_is_ended_on_its_host_before_its_lease_goes(monkeypatch, allocator):
+    from hermes_cli import kanban_loop_host as klh
+    side = {"host": "pool-1", "commit": COMMIT, "fence": "f", "rid": "rid"}
+    monkeypatch.setattr(klh, "_ask_stop", lambda *_a: None)
+    hs.clean(side, "t_1")
+    assert not allocator.released           # the host was not even asked
+    monkeypatch.setattr(klh, "_ask_stop", lambda *_a: SimpleNamespace(wait=lambda _s: 0))
+    monkeypatch.setattr(klh, "_answer", lambda _p: ({"dead": False}, ""))
+    hs.clean(side, "t_1")
+    assert not allocator.released           # it still runs there: its place stays taken until the lease ends
+    monkeypatch.setattr(klh, "_answer", lambda _p: ({"dead": True}, ""))
+    hs.clean(side, "t_1")
+    assert allocator.released == ["rid"]
+
+
+def test_its_connection_has_the_lease_and_the_login_of_this_process(monkeypatch):
+    monkeypatch.setenv("SSH_AUTH_SOCK", "/s")
+    said = "import json, os; print(json.dumps(dict(os.environ)))"
+    monkeypatch.setattr(hs.loop, "ssh_argv", lambda *_a: [sys.executable, "-c", said])
+    env = json.loads(hs.connection(COMMIT, "t_1", "rid").communicate(timeout=60)[0])
+    assert env["ALLOC_RESERVATION"] == "rid"
+    assert (env["SSH_AUTH_SOCK"], env["HOME"]) == ("/s", os.environ["HOME"])
+
+
+def _serve(req, tmp_path, script, stub):
+    path = tmp_path / "loop.py"
+    path.write_text(_FAKE_LOOP.replace("@REPO@", repr(str(REPO))) + textwrap.dedent(script), encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("HERMES_KANBAN_", "KANBAN_"))}
+    return hs.loop.serve(lambda: subprocess.Popen(attach_argv(path, tmp_path / "host-home"), stdin=subprocess.PIPE,
+                                                  stdout=subprocess.PIPE, env=env),
+                         {"env": {}, "out": str(tmp_path / "seen.json")}, stub)
+
+
+def test_one_run_over_the_real_attach_reads_and_answers_and_writes_nothing(req, tmp_path):
+    before = _count(req["task_id"])
+    stub = hs.HelperStub(COMMIT, req)
+    assert _serve(req, tmp_path, """
+        link.request("hello", home="/h", transcript="/h/state.db")
+        card = link.request("card")
+        said = link.request("tool", name="kanban_comment", args={"body": "from a helper"})
+        link.request("answer", final=card["text"] + said, error="", model_calls=2, model_s=3.0, tool_calls=1, tool_s=0.5)
+    """, stub) == 0
+    assert "look at PR 7" in stub.said["final"] and "refused" in stub.said["final"]
+    assert stub.card["as_of"] and stub.card["status"] == "ready"
+    assert _count(req["task_id"]) == before
+    log = (hs.Path(req["home"]) / "logs" / hs.LOG_NAME).read_text()
+    assert "helper start event=41" in log and "host=pool-1" in log and "s_to_start=" in log
+
+
+def test_the_time_limit_ends_the_run_on_the_host(req, tmp_path):
+    stub = hs.HelperStub(COMMIT, req)
+    timer = threading.Timer(0, lambda: None)
+
+    def hello(msg, real=stub.on_hello):
+        nonlocal timer
+        real(msg)
+        stub.limit = True
+        timer = threading.Timer(0.2, os.kill, (os.getpid(), signal.SIGTERM))
+        timer.start()
+    stub.on_hello = hello
+    with pytest.raises(hs._Over, match="10 minutes"):
+        _serve(req, tmp_path, """
+            import time
+            link.request("hello", home="/h", transcript="/h/state.db")
+            time.sleep(600)
+        """, stub)
+    timer.join()
+    assert not attach.carried().get(str(tmp_path / "host-home" / ".hermes-worker" / "loops" / stub.fence))
+
+
+def test_the_end_line_says_what_the_time_went_to(req, tmp_path):
+    hs.end_line(tmp_path, req, {"ok": True, "host": "pool-1", "model_calls": 4, "model_s": 30.0, "tool_calls": 0,
+                                "ran_s": 61.5})
+    said = (tmp_path / "logs" / hs.LOG_NAME).read_text()
+    for part in ("event=41", "host=pool-1", "s_per_model_call=7.5", "s_per_tool_call=-", 'reason="answered"'):
+        assert part in said
+
+
+def test_the_helper_is_told_the_card_and_its_model():
+    start = {"helper": {"goal": "GOAL", "model": "opus", "provider": "lane", "effort": "low"}}
+    argv = remote.argv(start, {"text": "THE CARD", "as_of": 9})
+    assert argv[argv.index("-m") + 1] == "opus" and argv[argv.index("--provider") + 1] == "lane"
+    assert argv[argv.index("--reasoning") + 1] == "low" and "-Q" in argv
+    assert "GOAL" in argv[argv.index("-q") + 1] and "THE CARD" in argv[argv.index("-q") + 1]
