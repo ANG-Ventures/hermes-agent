@@ -1013,11 +1013,12 @@ def follow_up_typed(event: Any) -> str | None:
 
 
 def delivery_name(event: Any) -> str | None:
-    """*event*'s ``delivery_id``, told apart by whether it brought a file. SimpleX hands on the caption alone when the
-    file is late, and after a restart the whole message under the same id: that one was not run yet. Not in
-    ``delivery_id`` itself: a typed ``/approve`` is used up by it, with or without its file."""
+    """*event*'s ``delivery_id``, told apart by how many files it brought. SimpleX hands on the caption alone when the
+    file is late, and Signal a message without the file it could not fetch; after a restart the whole message comes
+    under the same id, and that one was not run yet. Not in ``delivery_id`` itself: a typed ``/approve`` is used up by
+    it, with or without its file."""
     delivery_id = getattr(event, "delivery_id", None)
-    return f"{delivery_id} with a file" if delivery_id and event.media_urls else delivery_id
+    return f"{delivery_id} with {len(event.media_urls)} files" if delivery_id and event.media_urls else delivery_id
 
 
 def _words(recorded: Any) -> tuple:

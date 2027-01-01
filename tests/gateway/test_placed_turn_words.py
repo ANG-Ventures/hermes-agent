@@ -148,12 +148,17 @@ async def _as_follow_up(monkeypatch, event, prepare=None):
     return handed
 
 
-async def _signal(monkeypatch, sent_at, text=QUESTION):
-    """The event the Signal adapter makes of a message (signal-cli gives it again with the same sender and time)."""
+async def _signal(monkeypatch, sent_at, text=QUESTION, photos=None):
+    """The event the Signal adapter makes of a message (signal-cli gives it again with the same sender and time).
+    *photos*: the id of each photo of the message -> the path it was fetched to, None when the fetch failed."""
     from tests.gateway.test_signal import _make_dm_envelope, _make_signal_adapter
     adapter, events = _make_signal_adapter(monkeypatch), []
     adapter.handle_message = AsyncMock(side_effect=events.append)
-    envelope = _make_dm_envelope("+15550001111", [], text=text)
+    photos = photos or {}
+    adapter._is_sender_authorized = lambda *_args, **_kwargs: True
+    adapter._fetch_attachment = AsyncMock(side_effect=lambda photo: (photos[photo], ".jpg"))
+    attachments = [{"id": photo, "contentType": "image/jpeg", "size": 3} for photo in photos]
+    envelope = _make_dm_envelope("+15550001111", attachments, text=text)
     envelope["envelope"]["timestamp"] = sent_at
     await adapter._handle_envelope(envelope)
     return events[0]
@@ -228,6 +233,20 @@ async def test_a_simplex_file_that_comes_after_its_caption_ran_is_not_skipped(tm
     assert await name(late=False, waited=True) == whole
     # A typed /approve is used up by the id, so the id itself stays the same.
     assert (await _simplex_file(tmp_path, late=True)).delivery_id == (await _simplex_file(tmp_path, late=False)).delivery_id
+
+
+@pytest.mark.asyncio
+async def test_a_signal_photo_that_could_not_be_fetched_the_first_time_is_not_skipped(tmp_path, monkeypatch):
+    """Prism bba7a53c4406: a message of two photos runs with the one that was fetched. Delivered again with both, it
+    had the same name and the second photo reached nobody. With the same photos it is the same message, wherever
+    they were kept."""
+    async def name(**photos):
+        event = await _signal(monkeypatch, 1700000000000, photos=photos)
+        assert len(event.media_urls) == sum(path is not None for path in photos.values())
+        return _name(await _handed_over(tmp_path, monkeypatch, event=event))
+    both = await name(a="/cache/1.jpg", b="/cache/2.jpg")
+    assert await name(a="/cache/1.jpg", b=None) != both
+    assert await name(a="/cache/3.jpg", b="/cache/4.jpg") == both
 
 
 @pytest.mark.asyncio
