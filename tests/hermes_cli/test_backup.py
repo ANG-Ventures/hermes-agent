@@ -1929,7 +1929,7 @@ class TestImportAtomicWrites:
         )
         monkeypatch.setattr(
             "utils.files.os.chown",
-            lambda path, uid, gid: chown_calls.append((Path(path), uid, gid)),
+            lambda path, uid, gid, **_: chown_calls.append((Path(path), uid, gid)),
         )
 
         from hermes_cli.backup import run_import
