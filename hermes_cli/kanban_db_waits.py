@@ -1061,10 +1061,16 @@ def _kept_holds(conn, task_id):
 
 
 def _with_hold(conn, task_id, specs, eid, waits):
-    """``(specs, the hold's own park, ids of its rows)`` for a parked card, with the start hold that is still on."""
+    """``(specs, the hold's own park, ids of its rows)`` for a parked card, with the start hold that is still on.
+    Done parents release it, so beside another wait it is dropped. Alone it stays: recompute_ready promotes the card."""
+    from hermes_cli import kanban_db as kb
+
     rows = [w[0] for w in waits if w[1] == 'start_hold' and not _left(conn, task_id, w[2], w[3])]
     hold = _creation_park(conn, task_id)
     if (hold or any(w[0] in rows and w[4] == 'open' for w in waits)) and START_HOLD not in specs:
+        others = [w[4] for w in waits if w[1] != 'start_hold' and w[2] == eid]
+        if eid and (not others or 'open' in others) and kb._parents_release_hold(conn, task_id):
+            return specs, None, ()
         specs = [*(specs if eid else ()), START_HOLD]
     return specs, hold, rows
 

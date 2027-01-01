@@ -199,3 +199,50 @@ def test_parents_still_release_a_hold_that_had_a_date(c):
     assert kb.complete_task(c, parent, summary='done')
     tick(c, due)
     assert status(c, tid) == 'ready'
+
+
+@pytest.mark.parametrize('assignee', ['worker', 'human:apollo'])
+@pytest.mark.parametrize('moment', ['date', 'merge', 'host'])
+@pytest.mark.parametrize('written', ['on', 'off'])   # the switch while the card was made and parked again
+def test_done_parents_released_the_hold_before_the_card_moves(c, home, monkeypatch, moment, assignee, written):
+    """Prism 5a3961e75e40: a hold its parents released holds nothing back and asks the operator for nothing."""
+    due = int(time.time()) + 600
+    rec.switch(home, waits=written)
+    parent = kb.create_task(c, title='parent')
+    tid = kb.create_task(c, title='held', assignee=assignee, initial_status='blocked', parents=[parent])
+    if moment == 'date':
+        assert kb.schedule_task(c, tid, wake_at=due)
+    elif moment == 'merge':
+        assert kb.block_task(c, tid, kind='capability', reason=PR)
+    else:
+        assert kb.block_task(c, tid, kind='transient', reason='out of process slots')
+    rec.switch(home, waits='on')
+    assert kb.complete_task(c, parent, summary='done')
+    if moment != 'date':
+        tick(c)   # the tick repairs the waits after these two gates
+        assert status(c, tid) == 'blocked'
+    if moment == 'merge':
+        merge(c, monkeypatch)
+    elif moment == 'host':
+        assert kb.requeue_host_transient_blocks(c, note='ok', now=due) == [tid]
+    else:
+        assert kb.wake_due_scheduled(c, now=due) == [tid]
+    assert (status(c, tid), kinds(c, tid)) == ('ready' if assignee == 'worker' else 'todo', [])
+    tick(c, due)
+    assert waits.reconcile(c, apply=False) == []
+    assert not c.execute("SELECT 1 FROM task_events WHERE task_id=? AND payload LIKE '%\"asks\"%'", (tid,)).fetchall()
+
+
+def test_a_parent_opened_again_puts_the_hold_back(c):
+    due = int(time.time()) + 600
+    parent = kb.create_task(c, title='parent')
+    tid = held(c, parents=[parent])
+    assert kb.schedule_task(c, tid, wake_at=due)
+    assert kb.complete_task(c, parent, summary='done')
+    tick(c)
+    assert kinds(c, tid) == ['time']
+    c.execute("UPDATE tasks SET status='ready', completed_at=NULL WHERE id=?", (parent,))
+    tick(c)
+    assert kinds(c, tid) == ['start_hold', 'time']
+    tick(c, due)
+    assert (status(c, tid), kinds(c, tid)) == ('blocked', ['start_hold'])

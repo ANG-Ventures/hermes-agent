@@ -10481,13 +10481,18 @@ def _forget_release(conn, parent_id, child_id):
     conn.execute("DELETE FROM task_link_releases WHERE parent_id=? AND child_id=?", (parent_id, child_id))
 
 
+def _parents_release_hold(conn: sqlite3.Connection, task_id: str) -> bool:
+    """A creation hold with parents goes when they are all done; a parentless one waits for its operator."""
+    parents = any(kind in GATING_LINK_KINDS for _, kind in parent_links(conn, task_id))
+    return (parents or _creation_dependency_released(conn, task_id)) and _parents_satisfied(conn, task_id)
+
+
 def _has_sticky_block(conn: sqlite3.Connection, task_id: str) -> bool:
     def sticky():
         source = _kwaits.block_source(conn, task_id)
         if source != 'initial_status':
             return source is not None
-        parents = any(kind in GATING_LINK_KINDS for _, kind in parent_links(conn, task_id))
-        return not ((parents or _creation_dependency_released(conn, task_id)) and _parents_satisfied(conn, task_id))
+        return not _parents_release_hold(conn, task_id)
 
     return _kwaits.answer('sticky', task_id, lambda: _legacy_has_sticky_block(conn, task_id), sticky, hold=True)
 
