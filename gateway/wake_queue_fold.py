@@ -3,51 +3,45 @@
 The queue gives one item per turn, and a digest made past the wake budget starts behind the wakes that filled it: on
 12-31 two of them waited over 3 h 40 min. ``kanban.wake_queue.fold_after``, seconds, read at every turn end: once the
 oldest waiting card wake is older and no person's message waits, all waiting wakes become one digest per destination,
-where the first of them waited, so what came before it and cannot fold runs first. 0 = off. A goal continuation goes
-last, and one that a fold went ahead of runs before the next (``_fold_passed``): with turns longer than ``fold_after``
-a wake is old at every turn end, and the continuation would never run.
+where the first of them waited. 0 = off. The fold only regroups, without an await: each digest is checked at its own
+dequeue, as every queued item is. A goal continuation goes last, and runs next once a digest had its turn ahead of it
+(``_fold_passed``): with turns longer than ``fold_after`` a wake is old at every turn end.
 """
 from __future__ import annotations
 
-import asyncio
-import copy
 import logging
 import math
 import time
 from types import SimpleNamespace
-from typing import Any, Callable, Optional
+from typing import Any
 
 from gateway import queue_mgmt, wake_digest
 from gateway.dead_home_wake import wake_cards
-from gateway.job_wake_read import filter_job
-from gateway.kanban_wake_freshness import filter_event
 from gateway.kanban_watchers_common import _run_in_fresh_context
 from gateway.wake_kind import DIGEST, KANBAN
 from hermes_cli.goals import is_goal_synthetic_event
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_FOLD_AFTER = 1800
-
 
 def read_fold_after() -> float:
-    """``kanban.wake_queue.fold_after`` as the gateway's own config has it now (blocking). A bad value is the default."""
+    """``kanban.wake_queue.fold_after`` as the gateway's own config has it now (blocking). A bad value is 0, off."""
     from hermes_cli.config import load_config_readonly
 
     try:
         kanban = (_run_in_fresh_context(load_config_readonly) or {}).get("kanban") or {}
-        value = (kanban.get("wake_queue") or {}).get("fold_after", DEFAULT_FOLD_AFTER)
+        value = (kanban.get("wake_queue") or {}).get("fold_after", 0)
     except Exception as exc:  # health: allow BLE001 -- an unreadable config must not stop a turn end
-        logger.warning("kanban.wake_queue not read (%s); using the default", exc)
-        return DEFAULT_FOLD_AFTER
-    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0:
+        logger.warning("kanban.wake_queue not read (%s); the fold is off", exc)
+        return 0
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value < math.inf:
         return value
-    logger.warning("kanban.wake_queue.fold_after=%r is not usable; using the default", value)
-    return DEFAULT_FOLD_AFTER
+    logger.warning("kanban.wake_queue.fold_after is not a usable number; the fold is off")
+    return 0
 
 
 def _is_card_wake(event: Any) -> bool:
-    return event.wake_kind in (KANBAN, DIGEST) or bool(wake_cards(event))
+    return event.internal and (event.wake_kind in (KANBAN, DIGEST) or bool(wake_cards(event)))
 
 
 def _among(event: Any, events: list) -> bool:
@@ -63,7 +57,7 @@ def show_whole(event: Any) -> None:
 def join_fold(digest: Any, event: Any) -> None:
     """Before *event*, which arrives, takes its card's line in a waiting *digest*. One that the fold made exists below
     the wake budget too, where the card's own slot would have shown all of *event* (Prism 23196fd1dd41)."""
-    if digest._wake_digest.get("whole"):
+    if queue_mgmt.is_fold_digest(digest):
         show_whole(event)
 
 
@@ -79,70 +73,47 @@ def foldable_wakes(events: list[Any]) -> list[Any]:
     return [e for e, binding in zip(able, bindings) if bindings.count(binding) >= 2]
 
 
-async def fold_old_wakes(runner: Any, key: str, adapter: Any, session_id: Optional[str],
-                         owns_queue: Callable[[], bool]) -> bool:
-    """At a turn end, before the dequeue. The queue stays as it is when nothing is due. False, and untouched, when a
-    /stop, /new or newer turn took it over during the check: the caller may not dequeue from it."""
+def fold_old_wakes(runner: Any, key: str, adapter: Any, fold_after: float) -> None:
+    """At a turn end, before the dequeue. The queue stays as it is when nothing is due."""
     from gateway.run_busy import digest_released_wakes
 
-    def queue() -> list:
-        return queue_mgmt.active_items(runner, key, adapter)
-
-    def person_waits() -> bool:   # their turn is next: a digest made now would go stale behind it
-        return any(queue_mgmt.is_person_item(runner, e) for e in queue())
-
-    def handled(event: Any) -> bool:   # what a wake that takes its own turn is asked before it
-        return filter_event(event, stage="fold") or filter_job(event, session_id)
-
-    if person_waits():
-        return owns_queue()
-    passed = [e for e in queue() if getattr(e, "_fold_passed", False)]
+    queued = queue_mgmt.active_items(runner, key, adapter)
+    if not fold_after or any(queue_mgmt.is_person_item(runner, e) for e in queued):   # a person's turn is next
+        return
+    passed = [e for e in queued if getattr(e, "_fold_passed", False)]
     if passed:
-        if owns_queue():
-            others = [e for e in queue() if not _among(e, passed)]
-            queue_mgmt.rewrite_active(runner, key, adapter, passed + others, arm=None)
-        return owns_queue()
-    waiting = [e.timestamp.timestamp() for e in queue() if e.internal and _is_card_wake(e)]
-    if not waiting:
-        return owns_queue()
-    fold_after, oldest = await asyncio.to_thread(read_fold_after), time.time() - min(waiting)
-    if not fold_after or oldest <= fold_after:
-        return owns_queue()
-    waited, answers = queue(), []
-    for event in foldable_wakes(waited):   # asked of a copy: text can join the queue's own event during the board read
-        if not owns_queue():
-            return False
-        seen, text = copy.copy(event), event.text
-        seen.metadata = {k: dict(v) if isinstance(v, dict) else v for k, v in (event.metadata or {}).items()}
-        answers.append((event, text, seen, await asyncio.to_thread(handled, seen)))
-    if not owns_queue():
-        return False
-    if person_waits():   # came during the check
-        return True
-    gone = []
-    for event, text, seen, drop in answers:
-        if event.text != text:   # a wake joined it during the check: the answer is not about what it says now
-            continue
-        if drop:
-            gone.append(event)
-        else:
-            event.text, event.metadata = seen.text, seen.metadata
-    # The queue as it is now: a wake that came during the check has not had it, and keeps its own turn.
-    queued = [e for e in queue() if not _among(e, gone)]
-    goals = [e for e in queued if is_goal_synthetic_event(e)]
-    late = [e for e in queued if not _among(e, waited + goals)]
-    older = [e for e in queued if not _among(e, late + goals)]
-    fold = foldable_wakes(older)
+        queue_mgmt.rewrite_active(runner, key, adapter, passed + [e for e in queued if not _among(e, passed)], arm=None)
+        return
+    fold = foldable_wakes(queued)
+    oldest = max((time.time() - e.timestamp.timestamp() for e in queued if _is_card_wake(e)), default=0)
+    if not fold or oldest <= fold_after:
+        return
     for event in fold:
         if getattr(event, "_wake_digest", None) is None and wake_cards(event):
             show_whole(event)
-    older = digest_released_wakes(older)   # each digest where its first wake waited: no newer wake passes an older one
-    digests = [e for e in older if getattr(e, "_wake_digest", None) is not None]
+    goals = [e for e in queued if is_goal_synthetic_event(e)]
+    items = digest_released_wakes([e for e in queued if not _among(e, goals)])
+    digests = [e for e in items if _among(e, fold) or not _among(e, queued)]
     for digest in digests:
-        digest._wake_digest["whole"] = True
-    if queue_mgmt.rewrite_active(runner, key, adapter, older + late + goals, arm=None):
-        for event in goals:
-            event._fold_passed = True
-        logger.info("queue_mgmt op=fold_wakes session=%s folded=%d digests=%d dropped=%d oldest_s=%.0f fold_after=%g",
-                    key, len(fold), len(digests), len(gone), oldest, fold_after)
+        digest._fold_digest = True
+    queue_mgmt.rewrite_active(runner, key, adapter, items + goals, arm=None)
+    logger.info("queue_mgmt op=fold_wakes session=%s folded=%d digests=%d oldest_s=%.0f fold_after=%g",
+                key, len(fold), len(digests), oldest, fold_after)
+
+
+def start_turn(runner: Any, key: str, adapter: Any, event: Any) -> bool:
+    """*event* is dequeued and checked, and takes the next turn. False: a /stop or /new during the check put this
+    digest back into the queue. From here on a digest is handed back as any wake is (``_followup_superseded``)."""
+    if event is None:
+        return True
+    event._fold_passed = False
+    if not queue_mgmt.is_fold_digest(event):
+        return True
+    conversation = runner._session_state(key).conversation
+    if conversation.inflight_followup is not event:
+        return False
+    conversation.inflight_followup = None
+    for waiting in queue_mgmt.active_items(runner, key, adapter):
+        if is_goal_synthetic_event(waiting):
+            waiting._fold_passed = True
     return True

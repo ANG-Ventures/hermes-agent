@@ -41,7 +41,7 @@ from gateway.response_filters import (
     reply_expected_metadata, silence_allowed, wake_chrome_muted, wake_progress_header,
 )
 from gateway.wake_kind import STEER, wake_display_metadata
-from gateway.wake_queue_fold import fold_old_wakes
+from gateway.wake_queue_fold import fold_old_wakes, read_fold_after, start_turn
 from gateway.warning_notifications import diagnostic_metadata, diagnostic_turn_muted, diagnostic_wake_muted
 from gateway.run_runtime import note_turn_timeout
 from gateway.session import (
@@ -1804,13 +1804,13 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                                   path="leftover_steer")
         return True
 
-    async def _select_and_dequeue(self, session_key: str, adapter: Any, session_id: Optional[str], owns_queue: Any) -> Any:
-        """The drain's one dequeue, at both its sites: old card wakes fold, the first person item by position becomes the
-        next turn (owner's ruling, t_1eb0a176), the overflow head is promoted. None once *owns_queue* says no."""
+    def _select_and_dequeue(self, session_key: str, adapter: Any, fold_after: float) -> Any:
+        """The drain's one dequeue: card wakes older than *fold_after* fold, the first person item by position
+        becomes the next turn (owner's ruling, t_1eb0a176), then the overflow head is promoted into the slot.
+        Both dequeue sites of the drain call this, the ``drop_stale`` loop included."""
         from gateway import queue_mgmt
         from gateway.run import _dequeue_pending_event
-        if not await fold_old_wakes(self, session_key, adapter, session_id, owns_queue):
-            return None
+        fold_old_wakes(self, session_key, adapter, fold_after)
         queue_mgmt.select_person_first(self, session_key, adapter)
         # /queue overflow: promote the next queued event into the consumed "next-up" slot so the
         # recursive drain sees it (a mid-chain /queue can't jump the queue).
@@ -1896,7 +1896,11 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                                                             run_generation))
         queue_mgmt.clear_steer_place(self, session_key, adapter)   # the recorded place lives one drain
         if result and adapter and session_key:
-            pending_event = await self._select_and_dequeue(session_key, adapter, session_id, owns_queue)
+            # Behind the steer's insert: a /stop during this read finds the steer in the queue and holds it.
+            fold_after = await asyncio.to_thread(read_fold_after)
+            if not owns_queue():
+                return None, None
+            pending_event = self._select_and_dequeue(session_key, adapter, fold_after)
             queue_mgmt.mark_inflight(self, session_key, pending_event,   # popped: in no store now
                                      generation=run_generation)
             from gateway.job_wake_read import drop_handled_job
@@ -1905,11 +1909,14 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             while (pending_event is not None
                    and (await drop_stale(pending_event) or await drop_handled_job(pending_event, session_id))
                    and not queue_mgmt.is_person_item(self, pending_event)):
-                # Superseded during the await: the stale wake is dropped, nothing popped.
-                pending_event = await self._select_and_dequeue(session_key, adapter, session_id, owns_queue)
+                if not owns_queue():
+                    return None, None   # superseded during the await: the stale wake is dropped, nothing popped
+                pending_event = self._select_and_dequeue(session_key, adapter, fold_after)
                 queue_mgmt.mark_inflight(self, session_key, pending_event, generation=run_generation)
-            if (pending_event is None and not owns_queue()) or self._park_past_failed_settlement(   # lost: park nothing
-                    result, adapter, source, session_key, pending_event, channel_prompt, steer_queued=steer_queued):
+            if not start_turn(self, session_key, adapter, pending_event):
+                return None, None
+            if self._park_past_failed_settlement(result, adapter, source, session_key, pending_event,
+                                                 channel_prompt, steer_queued=steer_queued):
                 return None, None
             if result.get("interrupted") and not pending_event and result.get("interrupt_message"):
                 interrupt_message = result.get("interrupt_message")
