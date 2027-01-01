@@ -209,7 +209,10 @@ class AdmissionWritesMixin:
             row = rows.admission(staged.authority, admission_id)
             if row["status"] != "queued" or row["target_session_id"] != session_id:
                 raise AuthorityRefusal("stale_generation")
-            row["payload"] = rows.encode({**row["payload"], "text": text})
+            payload = {**row["payload"], "text": text}
+            if "native_text_v1" in payload:
+                payload["native_text_v1"] = {k: v for k, v in payload["native_text_v1"].items() if k != "one_message"}
+            row["payload"] = rows.encode(payload)
 
     def cancel(self, *, epoch: int, admission_id: str) -> AdmissionRecord:
         state = self._state()

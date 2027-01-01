@@ -625,7 +625,9 @@ def words_mixed(event: Any) -> bool:
 
 def mark_edited(event: Any) -> None:
     """``/queue edit`` replaced the text of a queued *event*: its record keeps the original words, ``edited``, so they
-    approve nothing. Rebinds a fresh ``metadata`` dict, as ``mark_merged`` does."""
+    approve nothing, and no message said the new text (``one_message``). Rebinds a fresh ``metadata`` dict, as
+    ``mark_merged`` does."""
+    event._one_message = False
     meta = getattr(event, "metadata", None)
     if isinstance(meta, dict) and isinstance(rec := meta.get(KEY), dict):
         event.metadata = {**meta, KEY: {**rec, "edited": True}}
@@ -710,7 +712,8 @@ def _senders(event: Any) -> tuple:
 
 
 def one_message(event: Any) -> bool:
-    """Whether *event* is one platform message: not a batch, nor a stored row that does not say so."""
+    """Whether *event* is one platform message: not a batch, an edited queue item, nor a stored row or a connector's
+    frame that does not say so."""
     return event._one_message and not event.inbound_merged
 
 

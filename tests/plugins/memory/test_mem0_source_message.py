@@ -10,10 +10,13 @@ from types import SimpleNamespace
 import pytest
 
 from agent.agent_runtime_helpers import note_steer_injected
+from fabric.connector.core import encode_frame, event_to_wire
 from gateway import session_queue_batch
 from gateway.config import Platform
 from gateway.inbound_record import KEY, mark_merged, turn_message
 from gateway.platforms.base import MessageEvent
+from gateway.relay.ws_transport import _event_from_wire
+from gateway.run import GatewayRunner
 from gateway.session import SessionSource
 from gateway.session_context import _SESSION_TURN_EVENT
 from gateway.session_envelope import _snapshot_native, restore_native
@@ -94,6 +97,25 @@ async def test_a_steer_nobody_read_is_a_turn_with_its_own_message(documents, sto
     assert _source_keys(stores[1]) == [_named("501"), _named("502")]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", ["accepted", "no answer"])
+async def test_a_turn_codex_took_a_correction_into_names_none(documents, stores, monkeypatch, answer):
+    """Codex gets the words itself (``turn/steer``); without an answer nobody knows whether the turn read them."""
+    sent = []
+
+    def request_steer(text):
+        sent.append(text)
+        if answer == "no answer":
+            raise TimeoutError
+        return True
+
+    def correct(agent, _runner):
+        monkeypatch.setattr("agent.interrupt_control._ic_codex_method", lambda *_a: request_steer)
+        assert agent.redirect("no, the shed")
+    await documents("steer", opener=_dana("the NAS is in the garage", "501"), during=correct, **ON)
+    assert sent == ["no, the shed"] and _source_keys(stores[1]) == [{}]
+
+
 def test_a_steer_the_model_reads_ends_the_turns_one_message():
     agent = SimpleNamespace(_turn_message=NAMED)
     note_steer_injected(agent, "no, the shed")
@@ -153,6 +175,23 @@ def test_a_stored_row_says_whether_it_is_one_message(monkeypatch):
     assert _turn(restore_native(plain), DISCORD) == NAMED
     assert _turn(restore_native(batch), DISCORD) is None   # also a row an earlier build wrote: it says nothing
     assert retry_input(plain) == retry_input(batch) and ingress_fingerprint(plain) == ingress_fingerprint(batch)
+
+
+def _crossed(event):
+    """*event* as the session host gets it from a connector."""
+    return json.loads(encode_frame(event_to_wire(event, str)))
+
+
+def test_a_connector_says_whether_it_sends_one_message():
+    batch = _discord()
+    mark_merged(batch, _discord("1588222964715753493"))
+    one = _crossed(_discord())
+    assert _turn(_event_from_wire(one), DISCORD) == NAMED
+    assert _turn(_event_from_wire(_crossed(batch)), DISCORD) is None
+    del one["one_message"]   # a connector of an earlier build does not say
+    unknown = _event_from_wire(one)
+    assert _turn(unknown, DISCORD) is None
+    assert _turn(GatewayRunner._queued_turn_event(unknown, "words", False), DISCORD) is None   # its /queue
 
 
 def test_queued_messages_that_run_as_one_turn_name_none(monkeypatch):

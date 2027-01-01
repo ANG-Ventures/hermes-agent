@@ -288,7 +288,8 @@ class MessageEvent:
     _written: Optional[tuple] = field(default=None, kw_only=True, repr=False, compare=False)
     # ``(id, name)`` of each sender once several messages merged into this one (``inbound_record.mark_merged``).
     _senders: Optional[tuple] = field(default=None, kw_only=True, repr=False, compare=False)
-    # False: replayed from a stored row that does not say it holds one platform message (``inbound_record.one_message``).
+    # False: from a stored row or a connector's frame that does not say it holds one platform message, or its text was
+    # replaced by ``/queue edit`` (``inbound_record.one_message``).
     _one_message: bool = field(default=True, kw_only=True, repr=False, compare=False)
     # ``(senders, text)`` of each unread steer this event's text joins (``inbound_record.leftover_writers``).
     _parts: Optional[tuple] = field(default=None, kw_only=True, repr=False, compare=False)
