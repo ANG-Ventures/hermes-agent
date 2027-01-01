@@ -826,3 +826,138 @@ async def test_profile_progress(tmp_path, monkeypatch, owner):
     assert runner._auto_resume_decisions[key].turn_rowid == (ids[3] if owner == "progress" else None)
     launch.close()
     db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tail", [[], ["steer"], ["blank"], ["steer"] * 4], ids=["plain", "steer", "blank", "steers"])
+async def test_last_turn_read_gives_the_rows_the_checkpoint_uses(tmp_path, monkeypatch, tail):
+    from gateway.auto_resume import _turn_segment
+
+    runner, _, db = dispatch_runner(tmp_path, monkeypatch)
+    entry = _entry(runner)
+    sid = entry.session_id
+    _seed_session(db, entry, [{"role": "user", "content": "old"}, {"role": "assistant", "content": "old answer"}])
+    if tail != ["blank"]:  # also: a blank line with a real turn further back
+        db.append_message(sid, "user", "work")
+    for kind in tail:
+        steer = steer_user_row("use the other file", agent=None) if kind == "steer" else {"content": "\n", "display_kind": None}
+        db.append_message(sid, "user", steer["content"], display_kind=steer["display_kind"])
+        db.append_message(sid, "assistant", "", tool_calls=[_tool_call("read_file", "step")])
+    whole = await runner._stored_message_rows(sid)
+    last = await runner._stored_message_rows(sid, last_turn=True)
+    assert _turn_segment(last) == _turn_segment(whole)
+    assert last[0]["content"] == ("old" if tail == ["blank"] else "work")  # never the whole transcript for a steer
+    db.close()
+
+
+@pytest.mark.asyncio
+async def test_crediting_a_resumed_chat_does_not_read_its_earlier_turns(tmp_path, monkeypatch):
+    """12-31: a stop spent 18.7 s here. sqlite3 gives up the GIL on every row, so each old row is a wait."""
+    from persistence.sqlite.conversation._store import transcript_paging
+    from gateway.stuck_loop_counts import _load, add_restart_failure_counts, credit_interrupted_progress
+
+    runner, _, db = dispatch_runner(tmp_path, monkeypatch)
+    entry = _entry(runner)
+    key = entry.session_key
+    old = [{"role": "user", "content": "old"}, {"role": "assistant", "content": "answer"}] * 40
+    ids = _seed_session(db, entry, old + [
+        {"role": "user", "content": "work"}, {"role": "assistant", "finish_reason": "interrupt_close"},
+        {"role": "user", "content": ""}, {"role": "assistant", "tool_calls": [_tool_call("read_file", "read")]},
+        {"role": "tool", "tool_call_id": "read", "content": "receipt"},
+    ])
+    add_restart_failure_counts(runner._stuck_loop_counts_path(), {key: (entry.session_id, "cut")})
+    runner._get_auto_resume_attempt_store().record_session_attempt(key)
+    read, real = [], transcript_paging._read_plain_page
+    monkeypatch.setattr(transcript_paging, "_read_plain_page",
+                        lambda *a, **k: (page := real(*a, **k), read.append(len(page[0])))[0])
+    await credit_interrupted_progress(runner, draining={key})
+    assert _load(runner._stuck_loop_counts_path())[key]["progress_rowid"] == ids[-2]
+    assert sum(read) == 5
+    db.close()
+
+
+@pytest.mark.asyncio
+async def test_a_stop_credits_every_chat_and_leaves_the_store_readers_for_turns(tmp_path, monkeypatch):
+    """Twenty reads at once overran the store's 8 readers; the rest failed after 5 s with no credit (t_d4b54307)."""
+    import asyncio
+    from dataclasses import replace
+    from unittest.mock import AsyncMock
+
+    from gateway import stuck_loop_counts as slc
+
+    runner, _, db = dispatch_runner(tmp_path, monkeypatch)
+    entry = _entry(runner)
+    entries = [replace(entry, session_key=f"{entry.session_key}{i}") for i in range(20)]
+    monkeypatch.setattr(runner.async_session_store, "snapshot_entries", AsyncMock(return_value=entries))
+    running, most, read = 0, 0, []
+
+    async def rows(_sid, *, session_key, last_turn):
+        nonlocal running, most
+        running += 1
+        most = max(most, running)
+        await asyncio.sleep(0)
+        running -= 1
+        read.append(session_key)
+        return []
+
+    monkeypatch.setattr(runner, "_stored_message_rows", rows)
+    await slc.credit_interrupted_progress(runner, draining={e.session_key for e in entries})
+    assert len(read) == 20
+    assert most <= 4
+    db.close()
+
+
+@pytest.mark.asyncio
+async def test_a_stop_gives_up_a_credit_read_that_hangs_and_names_the_chat(tmp_path, monkeypatch, caplog):
+    import asyncio
+
+    from gateway import stuck_loop_counts as slc
+
+    runner, _, db = dispatch_runner(tmp_path, monkeypatch)
+    key = _entry(runner).session_key
+    monkeypatch.setattr(slc, "STOP_CREDIT_LIMIT_S", 0.05)
+    hang = asyncio.Event()
+
+    async def hung(*_a, **_k):
+        await hang.wait()
+
+    monkeypatch.setattr(runner, "_stored_message_rows", hung)
+    await asyncio.wait_for(slc.credit_interrupted_progress(runner, draining={key}), 5)
+    assert "1 of 1" in caplog.text and key in caplog.text
+    db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tail", ["open", "finished", "voice_note", "stopped", "after_stop"])
+async def test_boot_checks_read_the_last_turn_and_decide_as_the_whole_transcript(tmp_path, monkeypatch, tail):
+    from gateway.auto_resume import UNANSWERED_VOICE_NOTE_KEY, assess_interrupted_turn, has_resumable_work
+    from persistence.sqlite.conversation._store import transcript_paging
+
+    runner, _, db = dispatch_runner(tmp_path, monkeypatch)
+    entry = _entry(runner)
+    sid, key = entry.session_id, entry.session_key
+    _seed_session(db, entry, [{"role": "user", "content": "old"}, {"role": "assistant", "content": "answer"}] * 40)
+    db.append_message(sid, "user", "work")
+    if tail in ("open", "after_stop"):
+        db.append_message(sid, "assistant", "", tool_calls=[_tool_call("read_file", "a")])
+    else:
+        db.append_message(sid, "assistant", "done", finish_reason="stop")
+    if tail == "voice_note":  # a later message, but no turn: the finished one before it decides
+        db.append_message(sid, "user", "note", display_metadata={UNANSWERED_VOICE_NOTE_KEY: True})
+    if tail in ("stopped", "after_stop"):
+        assert await runner._mark_user_stopped(key, expected_session_id=sid)
+    if tail == "after_stop":
+        db.append_message(sid, "user", "go on")
+    runner.session_store._entries[key].resume_pending = True
+    whole = await runner._stored_message_rows(sid)
+    monkeypatch.setenv("HERMES_RESUME_INTERRUPTED_TURNS", "always")
+    read, real = [], transcript_paging._read_plain_page
+    monkeypatch.setattr(transcript_paging, "_read_plain_page",
+                        lambda *a, **k: (page := real(*a, **k), read.append(len(page[0])))[0])
+    assert await runner._prepare_auto_resume_decisions() == 1
+    assert runner._boot_resume_has_work[key] is (tail in ("open", "after_stop"))
+    if tail != "stopped":
+        assert runner._boot_resume_has_work[key] is has_resumable_work(whole)
+    assert runner._auto_resume_decisions[key] == assess_interrupted_turn(whole)
+    assert tail == "voice_note" or sum(read) < 10
+    db.close()
