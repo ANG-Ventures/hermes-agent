@@ -9,12 +9,14 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
 
 from cron import jobs as cj
 from cron import runtime_state as rs
+from cron import traceless_db
 
 RAN = {"next_run_at": "2099-01-01T00:00:00+00:00", "last_run_at": "2026-01-01T00:00:00+00:00"}
 MODES = [("only", "1"), ("both", "1"), ("both", "0")]
@@ -265,7 +267,7 @@ def test_a_log_that_cannot_be_read_in_place_is_read_from_a_copy(tmp_path, monkey
     _write(tmp_path, {rs.DB_NAME + end: data for end, data in left.items()})
     _write(tmp_path / "plain", {rs.DB_NAME + end: data for end, data in left.items()})
     before = _everything(tmp_path / "cron")
-    open_uri = rs._open_uri
+    open_uri = traceless_db.open_uri
 
     def refuses_in_place(path, query):
         if "readonly_shm" in query:  # it takes SQLite 10 s to say so
@@ -273,12 +275,52 @@ def test_a_log_that_cannot_be_read_in_place_is_read_from_a_copy(tmp_path, monkey
             exc.sqlite_errorcode = sqlite3.SQLITE_PROTOCOL
             raise exc
         return open_uri(path, query)
-    monkeypatch.setattr(rs, "_open_uri", refuses_in_place)
+    monkeypatch.setattr(traceless_db, "open_uri", refuses_in_place)
     with rs.reading(tmp_path / "cron") as conn:
         assert set(rs._rows_of(conn)) == (set() if header_damaged else {"job-a"})
         with contextlib.closing(sqlite3.connect(tmp_path / "plain" / "cron" / rs.DB_NAME)) as plain:
             assert rs._rows_of(plain) == rs._rows_of(conn)
     assert _everything(tmp_path / "cron") == before
+
+
+def _killed_with_a_damaged_log_header(home: Path, tmp: Path):
+    """A store whose row of job-a is only in the log, and the log cannot be read."""
+    def log_only(conn):
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        _row(conn, "job-a")
+    left = _database(tmp / "made", log_only, "wal-log-and-index-left")
+    left["-wal"] = b"XXXX" + left["-wal"][4:]
+    _write(home, {"jobs.json": _text({"jobs": [A, B]}), **{rs.DB_NAME + end: data for end, data in left.items()}})
+
+
+def test_a_load_waits_once_for_a_log_with_a_damaged_header(tmp_path, records_on):
+    """SQLite takes 10 s to give up on such a log, and a load reads the database five times: it took 50 s."""
+    _killed_with_a_damaged_log_header(tmp_path / "home", tmp_path)
+    records_on(tmp_path / "home")
+    started = time.monotonic()
+    assert {j["id"] for j in cj.load_jobs()} == AB
+    assert time.monotonic() - started < 19  # two waits are 20 s
+
+
+def test_the_answer_about_a_log_ends_with_any_change_of_it(tmp_path, monkeypatch):
+    _killed_with_a_damaged_log_header(tmp_path, tmp_path)
+    path, open_uri, asked = rs.db_path(tmp_path / "cron"), traceless_db.open_uri, []
+
+    def refuses_in_place(opened, query):
+        if "readonly_shm" in query:
+            asked.append(query)
+            exc = sqlite3.OperationalError("locking protocol")
+            exc.sqlite_errorcode = sqlite3.SQLITE_PROTOCOL
+            raise exc
+        return open_uri(opened, query)
+    monkeypatch.setattr(traceless_db, "open_uri", refuses_in_place)
+    for waits in (1, 1, 2):
+        if waits == 2:
+            with Path(f"{path}-wal").open("ab") as log:
+                log.write(b"more")
+        with rs.reading(path.parent) as conn:
+            assert rs._rows_of(conn) == {}
+        assert len(asked) == waits
 
 
 def test_a_log_cut_short_while_its_writer_lives_is_an_error(tmp_path):

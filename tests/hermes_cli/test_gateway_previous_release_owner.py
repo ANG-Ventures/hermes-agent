@@ -300,7 +300,7 @@ def test_a_numeric_user_line_publishes_the_launcher_by_uid(service_account, monk
     monkeypatch.setattr("hermes_cli._launchers.publishes_service_launcher", lambda root: True)
     monkeypatch.setattr(gw, "_system_service_identity", lambda run_as_user=None: account_identity(run_as_user))
     chowned, signalled = [], []
-    monkeypatch.setattr(os, "chown", lambda path, u, g: chowned.append((u, g)))
+    monkeypatch.setattr(os, "chown", lambda path, u, g, **_: chowned.append((u, g)))
     monkeypatch.setattr("gateway.status.get_running_pid", lambda *a, **k: None)
     monkeypatch.setattr(gw, "_systemd_main_pid", lambda **k: 5151)
     monkeypatch.setattr(gw, "probe_gateway_loop_liveness", lambda pid: "alive")

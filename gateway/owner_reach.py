@@ -25,7 +25,7 @@ Off as well while ``gateway.owner_reach.owner_ids`` in the root config is empty 
 With ``gateway.owner_inbox.reach`` the default profile's gateway also times the blocking asks filed in the approvals
 ledger (``<root>/scripts/approvals/approve.py``), each from its filing or, when it was filed before
 this process listened, from the moment it did: after a restart an open ask gets a new silent window. Whatever he did, and
-any text or call by hand, since the filing still cancels it. One that was texted
+any text or call by hand about it (``_names``), since the filing still cancels it. One that was texted
 or that something other than an "unknown" ended (his event, a hand call) stays ended. One that a call
 read out before its text still gets the text, but no call of its own. The ledger is read on every tick
 and says which are open; ``approve.py text`` words and sends the text, and one call reads out every open blocking ask
@@ -171,7 +171,7 @@ class OwnerReach:
         self._tasks: set[asyncio.Task] = set()
         self.inbox = inbox and self.profile == "default"  # the asks are the host's: one gateway alone reaches him
         self._inbox_seen: set[str] = set()
-        self._inbox_down = False  # the last read of the asks failed
+        self._inbox_down_since: Optional[float] = None  # monotonic: when the asks could first not be read, until they can
         self._inbox_calling = False
 
     def _event_before_the_start(self) -> Optional[dict]:
@@ -261,7 +261,7 @@ class OwnerReach:
             return ""
 
     def withdraw(self, key: str) -> None:
-        """The question is no longer open (answered, cancelled or timed out). Runs on the agent thread."""
+        """The question is no longer open: see ``Asked.closed``. Runs on the agent thread."""
         if self.questions.pop(key, None) is not None:
             self._note("cancelled", key, why="the question was closed")
 
@@ -370,13 +370,24 @@ class OwnerReach:
         return float(beat["heard_until"])
 
     def _hand_contact(self, q: _Question) -> str:
-        """Somebody texted or called him by hand since the question: never add to that."""
+        """Somebody texted or called him by hand about this question since it was asked: never add to that."""
         contacts = [r for r in _rows(self.root / "state" / "ace-attention" / "ledger.jsonl") if r["ts"] >= q.since]
         ours = {row["send"] for row in _rows(self.ledger) if "send" in row}
         for row in contacts:
-            if row.get("send_id") not in ours:
+            if row.get("send_id") not in ours and self._names(row, q):
                 return f"hand {row.get('kind')} since the question"
         return ""
+
+    @staticmethod
+    def _names(row: dict, q: _Question) -> bool:
+        """This row of the door's ledger is about ``q``: it holds its ask id, its link or its words. A row with no
+        question and no link (an old one) is about none."""
+        said, link, limit = row.get("question") or "", row.get("link") or "", MAX_CHARS.get(row.get("kind"), MAX_CHARS["text"])
+        if q.ask_id and re.search(rf"(?<![\w-]){re.escape(q.ask_id)}(?!\w)", said):  # "MS-A2" is not ask A2
+            return True
+        if link and q.link and (link == q.link or q.ask_id and link.startswith(f"{q.link}/")):  # an ask has its own forum post
+            return True
+        return bool(said) and _one_line(said, limit) == _one_line(q.text, limit)  # one of several in a message: not the others
 
     def _reserve(self, kind: str, q: _Question, text: str, send: str, asks: Sequence[_Question] = ()) -> str:
         """Write the send down first, under today's text cap across gateways. Returns why not, or ``""``."""
@@ -415,11 +426,14 @@ class OwnerReach:
                         if ask["blocking"] and f"inbox-{ask_id}" not in ended:
                             await self._time_ask(ask, listening, f"inbox-{ask_id}" in called)
         except (OSError, RuntimeError, ValueError, KeyError, TypeError):  # TimeoutError is an OSError
-            if not self._inbox_down:
+            if self._inbox_down_since is None:
                 logger.warning("owner reach: the filed asks could not be read; none is sent until they can", exc_info=True)
-            self._inbox_down = True
+                self._inbox_down_since = self.monotonic()
             return False
-        self._inbox_down = False
+        if self._inbox_down_since is not None:
+            logger.info("owner reach: the filed asks can be read again, %.0f s after the first failed read",
+                        self.monotonic() - self._inbox_down_since)
+            self._inbox_down_since = None
         for q in list(self.questions.values()):
             if q.ask_id and q.ask_id not in open_ids:
                 await self._drop(q, "the ask is no longer open")
@@ -889,7 +903,8 @@ class Asked:
 
     @_hook
     def closed(self) -> None:
-        """The question is no longer open: answered, cancelled or timed out."""
+        """The question is answered, cancelled or undelivered. One whose wait timed out is not closed: he has not seen
+        it, so its text and call still come."""
         self.questions = []
         if _active is not None:
             _active.withdraw(self.key)

@@ -13,7 +13,7 @@ import sys
 import threading
 import time
 from contextlib import closing, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 from typing import Callable
@@ -29,6 +29,7 @@ if TYPE_CHECKING:
 
 # The three plain modes are the only STORED modes.
 from hermes_cli.kanban_constants import BOOMERANG_REQUEST_MODES, NOTIFY_DELIVERY_MODES as _NOTIFY_DELIVERY_MODES
+from hermes_cli.kanban_records_schema import _CLOSED
 # Modes that start an agent turn in the subscriber's session.
 NOTIFY_WAKE_MODES = ("notify+wake", "wake")
 
@@ -1129,10 +1130,13 @@ class WakeCard:
     subs: list[dict]
     waker: Optional[dict]
     comments: list[Comment]
+    hold_open: bool           # its operator merge-hold row (``card_held``)
 
 
 def read_wake_card(task_id: str, event_id: int, *, board: Optional[str] = None) -> WakeCard:
     """The card of the wake on ``event_id``, on a read-only open of ``board``. Raises when it cannot be read."""
+    from hermes_cli.kanban_records_pr_state import card_held
+
     with closing(_kb.connect_readonly(board=board)) as conn:
         conn.row_factory = sqlite3.Row
         # Events first: whatever changes after this read has a newer event than all of these.
@@ -1141,7 +1145,44 @@ def read_wake_card(task_id: str, event_id: int, *, board: Optional[str] = None) 
         return WakeCard(task=_kb.get_task(conn, task_id), events=events,
                         run=_kb.get_run(conn, run_id) if run_id is not None else None,
                         subs=list_notify_subs(conn, task_id), waker=card_waker(conn, task_id),
-                        comments=_kb.list_comments(conn, task_id))
+                        comments=_kb.list_comments(conn, task_id), hold_open=card_held(conn, task_id))
+
+
+@dataclass(frozen=True)
+class Sendback:
+    """A send-back event, its card, and the newest run a worker started on the card since (:func:`read_sendback`)."""
+
+    kind: str
+    payload: dict
+    status: Optional[str]           # None: the card is gone
+    run_id: Optional[int] = None    # None: no worker run since
+    run_open: bool = False
+    run_outcome: Optional[str] = None
+
+
+def read_sendback(task_id: str, event_id: int, *, board: Optional[str] = None) -> Sendback:
+    """The send-back ``event_id`` as the board has it now, on a read-only open. Raises when it cannot be read.
+
+    "Since" is the order of the board's events, not a clock: the run's ``claimed`` event comes after the event that
+    returned the card, which for a reviewer's notice is the ``sendback`` event right before it. A claim out of
+    ``review`` is a reviewer's run."""
+    with closing(_kb.connect_readonly(board=board)) as conn:
+        event = conn.execute("SELECT kind, payload FROM task_events WHERE id = ? AND task_id = ?",
+                             (event_id, task_id)).fetchone()
+        if event is None:
+            raise LookupError(f"{task_id} has no event {event_id}")
+        card = conn.execute("SELECT status, current_run_id FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        returned = conn.execute("SELECT MAX(id) FROM task_events WHERE task_id = ? AND id <= ? "
+                                "AND kind IN ('changes_requested', 'sendback')", (task_id, event_id)).fetchone()[0]
+        runs = conn.execute("SELECT r.id, r.ended_at, r.outcome, e.payload FROM task_events e "
+                            "JOIN task_runs r ON r.id = e.run_id WHERE e.task_id = ? AND e.kind = 'claimed' AND e.id > ? "
+                            "ORDER BY e.id DESC", (task_id, returned or event_id)).fetchall()
+    found = Sendback(event[0], json.loads(event[1] or "{}"), card[0] if card else None)
+    for run_id, ended_at, outcome, claim in runs:
+        if json.loads(claim or "{}").get("source_status") != "review":
+            is_open = ended_at is None and card is not None and tuple(card) == ("running", run_id)
+            return replace(found, run_id=run_id, run_open=is_open, run_outcome=outcome)
+    return found
 
 
 def write_helper_answer(task_id: str, event_id: int, kind: str, record: dict, *, board: Optional[str] = None) -> bool:
@@ -1152,6 +1193,18 @@ def write_helper_answer(task_id: str, event_id: int, kind: str, record: dict, *,
                 return False
         _kb._append_event(conn, task_id, kind, record)
     return True
+
+
+def record_attachment_read(conn: sqlite3.Connection, task_id: str, attachment_id: int, *, by: str,
+                           user: str = "") -> None:
+    """One ``attachment_read`` event: who was handed the bytes, never what they are or where they lie (t_4948f32a).
+    ``user``: who is signed in to ``by``, if known. A delegate child may read, so it may also leave this row:
+    fixed payload, no card state."""
+    _, session_id = _kb._task_actors.event_writer("attachment_read")
+    lift = _kb.delegated_child_write(conn) if _kb._is_delegated_child() else nullcontext()
+    with lift, _kb.write_txn(conn, journals=True):
+        _kb._append_event(conn, task_id, "attachment_read",
+                          {"attachment_id": attachment_id, "by": by, "session": session_id, **({"user": user} if user else {})})
 
 
 def board_events_after(cursor: Optional[int], *, board: Optional[str] = None,
@@ -1368,6 +1421,31 @@ def notifier_wakes(conn, *, task_id, platform, chat_id, thread_id, action, refs=
 def claim_text(old_cursor: int, new_cursor: int, stamp: Optional[str]) -> Optional[str]:
     """The ``open_claim`` that ``claim_unseen_events_for_sub`` recorded for ``stamp`` with these cursors."""
     return f"{old_cursor}:{new_cursor}:{stamp}" if stamp else None
+
+
+def _result_names_files(conn: sqlite3.Connection, task_id: str) -> bool:
+    """False when the card's current ``result`` was written by a chat member who may not name files of this machine
+    (``kanban_slash_surface.handoff_payload``): the notifier reads the result when it sends, whoever wrote it last."""
+    for row in conn.execute("SELECT kind, payload FROM task_events WHERE task_id = ? AND kind IN ('completed', 'edited') "
+                            "ORDER BY id DESC", (task_id,)):
+        payload = _kb._json_dict(row["payload"])
+        if row["kind"] == "completed" or "result_len" in payload:   # a title edit leaves the result alone
+            return payload.get("deliver_files") is not False
+    return True
+
+
+def task_and_result_files(conn: sqlite3.Connection, task_id: str) -> tuple[Any, bool]:
+    """The card, and whether files its result names may be sent, from one snapshot: a result written in between would
+    vouch for the text read before it."""
+    own = not conn.in_transaction
+    if own:
+        conn.execute("BEGIN")
+    try:
+        task = _kb.get_task(conn, task_id)
+        return task, not (task and task.result) or _result_names_files(conn, task_id)
+    finally:
+        if own and conn.in_transaction:
+            conn.execute("ROLLBACK")
 
 
 def give_up_claim(
@@ -1836,7 +1914,7 @@ def backfill_homes(conn: sqlite3.Connection, *, apply: bool) -> tuple[dict[str, 
                             "creators", "subs", "subs_without", "wakes_without"), 0)
     lines: list[str] = []
     for task_id, session_id in conn.execute(
-            "SELECT id, session_id FROM tasks WHERE status NOT IN ('done', 'archived') ORDER BY id").fetchall():
+            f"SELECT id, session_id FROM tasks WHERE status NOT IN {_CLOSED} ORDER BY id").fetchall():
         counts["cards"] += 1
         counts["creators"] += _fill_creator(conn, task_id, apply=apply)
         try:

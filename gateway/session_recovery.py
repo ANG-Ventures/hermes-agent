@@ -362,7 +362,7 @@ class SessionRecoveryMixin(SessionStoreHost):
             return None, False
         if not self._recovered_row_matches_source_scope(recovered, source):
             return None, False
-        if legacy_key and self._routed_to_another_workspace(legacy_key, recovered["id"], source):
+        if legacy_key and self._routed_to_another_workspace(recovered, source):
             return None, False
         if not self._recovered_row_allowed_for_active_profile(
             requested_session_key=session_key, recovered=recovered):
@@ -445,16 +445,24 @@ class SessionRecoveryMixin(SessionStoreHost):
             return False
         return True
 
-    def _routed_to_another_workspace(self, legacy_key: str, session_id: str, source: SessionSource) -> bool:
-        """Whether a route has *session_id* for another workspace than *source*: a claim made while state.db's index was
-        unread rewrote the session's row. An old file's route under *legacy_key* does not outrank that row until the
-        index can be read: nobody is on it, since a claim of it reads the row first. A session still to be given back
-        is its owner's, also when the owner's route is gone."""
-        unproven = legacy_key if self._state.awaits_db_reconcile else None
-        owners = [entry for key, entry in list(self._entries.items()) if entry.session_id == session_id and key != unproven]
-        if (owed := self._state.undone_claims.get(session_id)) is not None:
-            owners.append(owed)
-        return any(getattr(entry.origin, "scope_id", None) not in (None, source.scope_id) for entry in owners)
+    def _routed_to_another_workspace(self, recovered: dict[str, Any], source: SessionSource) -> bool:
+        """Whether a route has the session of the row *recovered* for another workspace than *source*: a claim made while
+        state.db's index was unread rewrote that row. Until the index can be read no route, under whatever key, outranks
+        a row that names *source*'s workspace: only an old file vouches for it. It is disputed then, for the reconcile.
+        A session still to be given back is its owner's, also when the owner's route is gone."""
+        session_id = recovered["id"]
+
+        def others(entry: Optional[SessionEntry]) -> bool:
+            return getattr(getattr(entry, "origin", None), "scope_id", None) not in (None, source.scope_id)
+
+        if others(self._state.undone_claims.get(session_id)):
+            return True
+        # No lock: a load that prunes may hold it.
+        routes = {key: entry for key, entry in list(self._entries.items()) if entry.session_id == session_id and others(entry)}
+        if self._state.awaits_db_reconcile and self._recovered_row_scope(recovered) == source.scope_id:
+            self._state.disputed_file_routes.update(routes)
+            return False
+        return bool(routes)
 
     def _give_back_claimed_sessions(self) -> None:
         """Name the owner in the row of each session whose Slack claim a reconcile undid: the claim had rewritten it,
@@ -501,8 +509,10 @@ class SessionRecoveryMixin(SessionStoreHost):
     def _parsed_durable_routes(self, durable: dict[str, str]) -> list[tuple[str, Any, str]]:
         """state.db's routes (*durable*: JSON by key) as (key, entry, JSON) for a reconcile. A Slack route that names no
         workspace, or has no origin, gets what its session's row names: one old key may have routes of two workspaces.
-        A key that names a workspace outranks the row, which a claim made blind may have rewritten."""
+        A key that names a workspace outranks the row, which a claim made blind may have rewritten. One whose session
+        was compressed in the outage gets the child that a live route is on, so the two are seen to be one conversation."""
         parsed = []
+        live = {entry.session_id for key, entry in list(self._entries.items()) if key.split(":")[2:3] == ["slack"]}
         for key, raw in durable.items():
             entry = self._routing_entry_from_json(key, raw)
             origin = entry.origin if entry is not None else None
@@ -515,6 +525,11 @@ class SessionRecoveryMixin(SessionStoreHost):
                     data = json.loads(raw)
                     raw = json.dumps({**data, "origin": {**data["origin"], "scope_id": workspace}})
                     entry = self._routing_entry_from_json(key, raw)
+            if live and entry is not None and key.split(":")[2:3] == ["slack"]:
+                tip = self._compression_tip_for_session_id(entry.session_id, session_key=key)
+                if tip and tip != entry.session_id and tip in live:
+                    entry.session_id = tip
+                    raw = json.dumps({**json.loads(raw), "session_id": tip})
             parsed.append((key, entry, raw))
         return parsed
 
@@ -525,7 +540,7 @@ class SessionRecoveryMixin(SessionStoreHost):
         disputed = bool(origin is not None and origin.platform == Platform.SLACK and origin.scope_id
                         and self._names_another_workspace(key, entry.session_id, origin))
         if disputed:
-            self._state.disputed_file_routes.add(key)
+            self._state.disputed_file_routes[key] = entry
         return disputed
 
     def _adopt_legacy_slack_entry(self, source: SessionSource, session_key: str) -> None:

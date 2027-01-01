@@ -64,6 +64,22 @@ def test_backfill_then_write_path_tracks_create_and_status(home):
     assert hi.resync(check_only=True)["drift"] == 0
 
 
+def test_reading_a_file_is_not_recent_activity(home):
+    """An ``attachment_read`` row moves the index's event mark, not the card's place in the list (t_4948f32a)."""
+    with _conn(home) as conn:
+        tid = kb.create_task(conn, title="x", session_id=SID)
+        att = kb.add_attachment(conn, tid, filename="a", stored_path="/a")
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET created_at=1000 WHERE id=?", (tid,))
+            conn.execute("UPDATE task_events SET created_at=1000 WHERE task_id=?", (tid,))
+        hi.resync()
+        kb.record_attachment_read(conn, tid, att, by="default")
+        newest = kb.max_event_id(conn)
+    assert [c["last_activity"] for c in hi.open_cards([SID])] == [1000]
+    with sqlite3.connect(hi.index_path()) as idx:
+        assert idx.execute("SELECT ev FROM cards").fetchall() == [(newest,)]
+
+
 def test_cards_on_every_board_one_read(home):
     hi.resync()
     made = set()

@@ -168,10 +168,10 @@ def test_a_card_closed_lately_stays(fake):
 
 def test_the_age_is_one_setting(fake, monkeypatch):
     with _open(write=True) as conn:
-        conn.execute("UPDATE tasks SET completed_at = ? WHERE id IN (?, ?)", (int(time.time()) - 3 * 86400, HELD, ALSO))
+        conn.execute("UPDATE tasks SET completed_at = ? WHERE id IN (?, ?)", (int(time.time()) - 36 * 3600, HELD, ALSO))
     _synced()
     assert _run("run", "--dry-run")["eligible"] == 0
-    monkeypatch.setattr(ca, "MIN_DAYS", 2)
+    monkeypatch.setattr(ca, "MIN_DAYS", 1)
     assert _run("run")["cards"] == 2 and _moved() == [HELD, ALSO]
 
 

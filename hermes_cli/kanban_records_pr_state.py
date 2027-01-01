@@ -124,6 +124,18 @@ def _default_rows(cls, table, tail, args):
                     c.execute(f'SELECT * FROM {table} WHERE repo=? AND number=? {tail}', args)]
 
 
+def card_held(c, tid):
+    """An operator's ``merge-hold:`` comment holds the card: its row is open. Always False while ``records.holds`` is not
+    on, and on a board that has no rows yet."""
+    from hermes_cli import record_switch
+
+    if record_switch.mode('holds') != 'on' or not c.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pr_holds'").fetchone():
+        return False
+    return c.execute("SELECT 1 FROM pr_holds WHERE task_id=? AND repo IS NULL AND blocks='derived' AND cause='operator' "
+                     'AND lifted_at IS NULL', (tid,)).fetchone() is not None
+
+
 def change_of(repo, number, head):
     rows = _default_rows(Change, 'pr_changes', 'AND head_sha=?', (*_key(repo, number), head.lower()))
     return rows[0] if rows else None
@@ -395,8 +407,8 @@ class _Row(NamedTuple):
     end, so its PR counts from the start of its run. ``pr-link`` gives the card the PR when it runs. ``given`` is when it
     got the PR: a rebuilt row has the start of the run as ``created_at``, and the hand-back was at the run's end."""
     pr: tuple
-    given: int
-    since: int
+    given: float
+    since: float
     ended: Optional[int]
     reason: Optional[str]
 
@@ -428,6 +440,26 @@ def _parks(c, tid):
     return parks
 
 
+def _from_parks(rows, parks):
+    """``rows`` with a park's successor counted from the park. Its hand-back is of the run that the park ended, so
+    :func:`_history` counts it from the start of that run, next to the PR it replaced or even before it (296b8c5694d5).
+    Half a second after: what the same hand-back gave, and a line of that second, come first. Not when the card has no
+    row for the closed PR, one in the same repo: nothing then leads from the line to the park, and its wait would go to
+    another PR."""
+    had = {row.pr for row in rows}
+
+    def dated(row):
+        # The park writes its event after the row: it can be of the next second.
+        first = min((when for old, new, when in parks if new == row.pr and (old in had or old[0] != new[0])
+                     and row.since < when <= row.given + 1), default=None)
+        if first is None or row.since == row.given:   # the card's own record says when it got the PR
+            return row
+        at = min(first, row.given) + .5
+        return row._replace(since=at, given=at)
+
+    return [dated(row) for row in rows]
+
+
 def _had(rows, at):
     """Those of ``rows`` that the card can have had at ``at``, or when it had none, the first it got after that."""
     rows = [row for row in rows if row.ended is None or row.ended >= at]
@@ -442,9 +474,10 @@ def _child(every, repo, at, sources, parks):
     """The one PR of ``sources`` that a line without its child is about: the card's only one of then, or when that left
     the card, the one after it: the successor its park names, or without a park (it was reassigned, or the event is
     pruned) the only one the card had then or got next. Once the PR has merged, no later one takes up its wait.
-    ``repo``: the line is about a PR of that one, but a park can name a successor in another."""
+    ``repo``: the line is about a PR of that one, but a park can name a successor in another. The one after that is
+    then looked for in both, and of PRs the card had at the same time the one in the successor's repo counts."""
     rows = [row for row in every if repo in (None, row.pr[0])]
-    prs = {row.pr for row in _had(rows, at)}
+    prs, near = {row.pr for row in _had(rows, at)}, []
     while len(prs) == 1:
         pr, = prs
         if pr in sources:
@@ -456,10 +489,13 @@ def _child(every, repo, at, sources, parks):
         named = next((i for i, (closed, _, when) in enumerate(parks) if closed == pr and when >= at), None)
         at = left.ended
         if left.reason == 'superseded' and named is not None:
-            prs, parks = {parks[named][1]}, parks[named + 1:]   # only later parks: two PRs can replace each other
+            successor, parks = parks[named][1], parks[named + 1:]   # only later parks: two PRs can replace each other
+            prs = {successor}
+            near = [row for row in every if row.pr[0] == successor[0] != repo] if repo else []
         else:
-            rows = [row for row in rows if row.pr != pr]
-            prs = {row.pr for row in _had(rows, at)}
+            rows, near = ([row for row in some if row.pr != pr] for some in (rows, near))
+            prs = {row.pr for row in _had(near + rows, at)}
+            prs = prs & {row.pr for row in near} or prs
     return None
 
 
@@ -491,7 +527,9 @@ def _comment_links(c, tid, body, by, proof, *, local=False, said_at=None, change
                                             'AND ended_at IS NULL', (tid,)) if tuple(r) not in merged]
     # What a line without a repo, or without its child, is about: the card can have been given other PRs since.
     history = [] if said_at is None else _history(c, tid, merged)
-    repos = {repo for repo, _ in (sources if said_at is None else [row.pr for row in _had(history, said_at)])}
+    parks = [] if said_at is None else _parks(c, tid)
+    dated = _from_parks(history, parks)   # not for _spent: the later date would end waits
+    repos = {repo for repo, _ in (sources if said_at is None else [row.pr for row in _had(dated, said_at)])}
     for value in _markers(body, 'lands-after', 'stacked-on'):
         parts, parent = value.split(), _PARENT_AT.fullmatch(value)
         if not sources and (parent or len(parts) == 1 or proof != 'operator'):
@@ -519,7 +557,7 @@ def _comment_links(c, tid, body, by, proof, *, local=False, said_at=None, change
                     children = [s for s in sources if s != target and repo in (None, s[0])]
                     source = children[0] if len(children) == 1 else None
                 else:
-                    source = _child([row for row in history if row.pr != target], repo, said_at, sources, _parks(c, tid))
+                    source = _child([row for row in dated if row.pr != target], repo, said_at, sources, parks)
                 if source is None:
                     continue
             else:
@@ -679,7 +717,7 @@ def link_declared(c, tid):
         _write_links(c, declared, when=lines)
         on_commit(c, lambda: _end_closed(made))
 
-    if record_switch.mode('prs') == 'shadow':   # its row is written after the commit, whatever the mode of links
+    if record_switch.write_mode('prs') == 'shadow':   # its row is written after the commit, whatever the mode of links
         on_commit(c, write)
     else:
         write()

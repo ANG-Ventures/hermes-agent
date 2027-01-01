@@ -109,10 +109,10 @@ def parse_holder(discord: Mapping[str, Any]) -> Optional[Holder]:
 
 def keep_secret_private() -> None:
     """The home's ``.env``, which has the secret of the link, made readable by its owner only."""
-    from hermes_cli.config import _secure_file
+    from hermes_cli.config import _secure_user_file
     from hermes_constants import get_hermes_home
 
-    _secure_file(get_hermes_home() / ".env")
+    _secure_user_file(get_hermes_home() / ".env")
 
 
 def platform_blocks(home: Any, name: str) -> tuple[dict, dict]:

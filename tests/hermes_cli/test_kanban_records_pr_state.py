@@ -9,10 +9,11 @@ from types import SimpleNamespace
 import pytest
 
 from hermes_cli import kanban_actors, kanban_db as kb, kanban_identity as ident, kanban_records as rec
-from hermes_cli import kanban_journal_replay, kanban_linear_in as lin, kanban_linear_out as lo, kanban_open_pr
+from hermes_cli import kanban_journal_replay, kanban_linear_in as lin, kanban_linear_out as lo, kanban_open_pr, kanban_superseded_open
 from tests.hermes_cli import kanban_records_board as boards, test_kanban_records_prs as prs
 
 REPO, PR = 'Ang-Ventures/hermes-agent', 'Ang-Ventures/hermes-agent#11'
+HOME = 'ang-ventures/hermes-home'
 A, B = 'a' * 40, 'b' * 40
 CALLER_PROOF, LABEL_PROVEN = rec.caller_proof, ident.operator_label_proven   # before `home` stubs them
 
@@ -898,6 +899,112 @@ def test_a_release_under_the_operators_other_name_survives_a_restore(home, tmp_p
         assert restored.execute(stands).fetchall() == live
 
 
+@pytest.fixture
+def journaled(home, tmp_path, monkeypatch):
+    """Operators under both names, and a journal. Gives (take the snapshot, restore onto it and read one query)."""
+    monkeypatch.setenv('HERMES_KANBAN_JOURNAL_DIR', str(tmp_path / 'journal'))
+    monkeypatch.setenv('HERMES_KANBAN_JOURNAL', '1')
+    monkeypatch.setattr(ident, '_runs_under_operator_gateway', lambda name: True)
+    monkeypatch.setattr(kb, '_operator_token_state', lambda *a, **k: 'ok')
+    boards.switch(home, holds='on', changes='on', links='on', prs='on', close='on', reviews='on')
+    snapshot, target = tmp_path / 'before', tmp_path / 'after'
+
+    def take(c):
+        with closing(sqlite3.connect(snapshot)) as before:
+            c.backup(before)
+
+    def restore(query):
+        result = kanban_journal_replay.replay_into(None, snapshot, target, since=0)
+        assert (result.comments_restored, result.comment_record_failures) == (1, 0)
+        with closing(sqlite3.connect(target)) as c:
+            return c.execute(query).fetchall()
+    return take, restore
+
+
+@pytest.mark.parametrize('body, stands', [('    merge-hold: release', True), ('\n\tmerge-hold: release', True),
+                                          ('\n\nmerge-hold: release', False)])
+def test_an_indented_release_reads_the_same_after_a_restore(journaled, body, stands):
+    """0bf6d8a0726c: the line is an example, not a release. The journal had it without its indent."""
+    take, restore = journaled
+    query = 'SELECT reason, lifted_at IS NULL FROM pr_holds'
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='held')
+        kb.add_comment(c, tid, 'apollo', 'merge-hold: read first')
+        take(c)
+        kb.add_comment(c, tid, 'apollo/operator', body)
+        live = [tuple(r) for r in c.execute(query)]
+        stored = [tuple(r) for r in c.execute('SELECT body FROM task_comments')]
+    assert live == [('read first', stands)]
+    assert restore(query) == live
+    assert restore('SELECT body FROM task_comments') == stored
+
+
+@pytest.mark.parametrize('kind', ['machine', 'human'])
+@pytest.mark.parametrize('close_when', ['manual', None])   # cfe93a6df617, 9c900c092ae0
+def test_a_send_back_leaves_the_same_close_condition_after_a_restore(journaled, monkeypatch, close_when, kind):
+    from tests.hermes_cli.test_kanban_request_changes_coverage_journal import _coverage
+    take, restore = journaled
+    monkeypatch.setattr(kb, '_operator_caller_profiles', lambda: {'apollo'})
+    closes = 'SELECT kind, detail, state, set_by FROM close_conditions'
+    verdicts = 'SELECT kind, verdict, by_actor, proof FROM pr_verdicts WHERE event_id IS NULL ORDER BY id'
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='review', assignee='builder', close_when=close_when)
+        run = kb.claim_task(c, tid).current_run_id
+        assert kb.request_review(c, tid, summary='ready', reviewer='human', expected_run_id=run)
+        take(c)
+        before = [tuple(r) for r in c.execute(closes)]
+        ok, why = kb.request_changes(c, tid, reason='CI red', claimer='apollo/operator', operator='Apollo: CI red',
+                                     operator_kind=kind, session_ref='0123456789ab', coverage=_coverage(close_on='merged'))
+        assert ok, why
+        live = [tuple(r) for r in c.execute(closes)]
+        said = [tuple(r) for r in c.execute(verdicts)]
+    assert live == (before if kind == 'machine' else [('merge', None, 'open', 'apollo/operator')])
+    assert restore(closes) == live
+    # An operator's own proof is not kept: a restored row of his is only `rebuilt`.
+    assert said and restore(verdicts) == (said if kind == 'machine' else [(*row[:3], 'rebuilt') for row in said])
+
+
+@pytest.mark.parametrize('claimer, session, live, kept', [
+    ('apollo/operator', '0123456789ab', 'machine', 'machine'), ('ci-watch', '0123456789ab', 'machine', 'machine'),
+    ('apollo/operator', None, 'unverified', 'rebuilt')])
+def test_a_restored_machine_send_back_has_the_proof_machine_only_where_the_live_row_has(
+        journaled, monkeypatch, claimer, session, live, kept):
+    from tests.hermes_cli.test_kanban_request_changes_coverage_journal import _coverage
+    take, restore = journaled
+    monkeypatch.setattr(kb, '_operator_caller_profiles', lambda: {'apollo'})
+    proofs = 'SELECT proof FROM pr_verdicts WHERE event_id IS NULL'
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='review', assignee='builder')
+        run = kb.claim_task(c, tid).current_run_id
+        assert kb.request_review(c, tid, summary='ready', reviewer='human', expected_run_id=run)
+        take(c)
+        ok, why = kb.request_changes(c, tid, reason='CI red', claimer=claimer, operator='Apollo: CI red',
+                                     operator_kind='machine', session_ref=session, coverage=_coverage())
+        assert ok, why
+        assert [r[0] for r in c.execute(proofs)] == [live]
+    assert restore(proofs) == [(kept,)]
+
+
+def test_a_restored_machine_send_back_gives_its_proof_to_no_other_row(journaled, monkeypatch):
+    """41168923832b: the restore also ends the review there, and nothing in the comment proves who ended it."""
+    from tests.hermes_cli.test_kanban_request_changes_coverage_journal import _coverage
+    take, restore = journaled
+    monkeypatch.setattr(kb, '_operator_caller_profiles', lambda: {'apollo'})
+    monkeypatch.setattr(kb, '_operator_token_state', lambda: 'absent')
+    monkeypatch.setattr(rec, 'caller_proof', lambda: ('apollo', 'unverified'))   # as it reads a caller with no token
+    proofs = 'SELECT event_id IS NOT NULL, proof FROM pr_verdicts ORDER BY 1'
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='review', assignee='builder')
+        run = kb.claim_task(c, tid).current_run_id
+        assert kb.request_review(c, tid, summary='ready', reviewer='human', expected_run_id=run)
+        take(c)
+        ok, why = kb.request_changes(c, tid, reason='CI red', claimer='ci-watch', operator='Apollo: CI red',
+                                     operator_kind='machine', session_ref='0123456789ab', coverage=_coverage())
+        assert ok, why
+        assert [tuple(r) for r in c.execute(proofs)] == [(0, 'machine'), (1, 'unverified')]
+    assert restore(proofs) == [(0, 'machine'), (1, 'rebuilt')]
+
+
 @pytest.mark.parametrize('author', ['apollo', 'default', 'apollo/operator'])
 @pytest.mark.parametrize('line', [
     'merge-hold: release -- read by the operator at c69e5cdc',
@@ -958,7 +1065,7 @@ def test_a_hold_is_recorded_from_the_lines_the_lander_reads(home, body, holds):
     with kb.connect_closing() as c:
         tid = kb.create_task(c, title='held')
         kb.add_comment(c, tid, 'apollo', body)
-        assert merge_hold(tid, lambda: kb.list_comments(c, tid)) is holds
+        assert merge_hold(tid, lambda: kb.list_comments(c, tid), lambda: False) is holds
         assert bool(c.execute('SELECT 1 FROM pr_holds WHERE lifted_at IS NULL').fetchall()) is holds
 
 
@@ -1070,6 +1177,159 @@ def test_rebuild_reads_a_short_line_of_a_card_that_has_the_parent_too(home, monk
         _give(tid, 12)
         assert prs._cli('--board', 'default', 'records', 'rebuild', '--apply') == 0
         assert _live(c) == [(11, 12)]
+
+
+@pytest.mark.parametrize('later, waits', [
+    ([(HOME, 14, 30)], [(HOME, 14)]),
+    ([(HOME, 14, 30), (REPO.lower(), 12, 30)], [(HOME, 14)]),   # both at once: the successor's repo comes first
+    ([(REPO.lower(), 12, 30)], [(REPO.lower(), 12)]),           # nothing there: the repo of the line, as before
+    ([(HOME, 14, 30), (HOME, 15, 30)], []),
+    ([(REPO.lower(), 12, 25), (HOME, 14, 50)], [(REPO.lower(), 12)]),   # 8651c143b844: it had #12 when #13 left
+    ([(REPO.lower(), 12, 40), (HOME, 14, 50)], [(REPO.lower(), 12)]),   # it had none then: the next one it got
+    ([(HOME, 14, 40), (REPO.lower(), 12, 50)], [(HOME, 14)]),
+])
+def test_the_wait_stays_in_the_repo_of_a_named_successor_that_is_reassigned(home, monkeypatch, later, waits):
+    """Prism da017ce7ffdd: after a park into another repo, the next PR was looked for in the repo of the line only."""
+    boards.switch(home, links='off', prs='on')
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c)
+        _said(c, tid, run, 10, 'lands-after: #7')
+        for (repo, number), at, ended, reason in [((REPO.lower(), 11), 5, 20, 'superseded'), ((HOME, 13), 20, 30, 'reassigned'),
+                                                  *((pr[:2], pr[2], None, None) for pr in later)]:
+            c.execute("INSERT INTO card_prs(task_id,repo,number,role,source,created_at,ended_at,end_reason) "
+                      "VALUES(?,?,?,'implements','handback',?,?,?)", (tid, repo, number, at, ended, reason))
+        c.execute("INSERT INTO task_events(task_id,kind,payload,created_at) VALUES(?,'routed_pr_superseded',?,20)",
+                  (tid, json.dumps({'targets': [dict(closed=PR, successor=f'{HOME}#13')]})))
+        c.commit()
+        assert prs._cli('--board', 'default', 'records', 'rebuild', '--apply', '--rate', '60000') == 0
+        assert [tuple(r) for r in c.execute('SELECT repo,number FROM pr_links WHERE to_repo=? AND to_number=7',
+                                            (REPO.lower(),))] == waits
+
+
+@pytest.mark.parametrize('line', ['lands-after: #7', f'lands-after: {REPO}#7', f'stacked-on: #7@{SHA}'])
+@pytest.mark.parametrize('recorded, ended, waits', [
+    (20, None, [(HOME, 13)]),
+    (20, 30, [(REPO.lower(), 12)]),   # the history of the finding: #13 is reassigned
+    (1, None, [(HOME, 13)]),          # as `records rebuild` stores it: from the start of the run
+    (8, None, []),                    # the card had both when the line was written: it can be about either
+])
+def test_a_successor_recorded_on_the_declaring_run_keeps_the_wait(home, monkeypatch, line, recorded, ended, waits):
+    """Prism 296b8c5694d5: the park ends the run that wrote the line, and its hand-back dated the successor from the
+    run's start, so the card seemed to have two PRs when the line was written."""
+    if line.startswith('stacked-on'):   # a branch is cut from its own repo
+        waits = [pr for pr in waits if pr[0] == REPO.lower()]
+    boards.switch(home, links='off', prs='on')
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c)
+        c.execute('UPDATE task_runs SET started_at=1,ended_at=20 WHERE id=?', (run,))
+        _said(c, tid, run, 10, line)
+        for repo, number, source, run_id, at, end, reason in [
+                (REPO.lower(), 11, 'opened', None, 5, 20, 'superseded'),
+                (HOME, 13, 'handback', run, recorded, ended, ended and 'reassigned'),
+                *([(REPO.lower(), 12, 'opened', None, 25, None, None)] if ended else [])]:
+            c.execute("INSERT INTO card_prs(task_id,repo,number,role,source,run_id,created_at,ended_at,end_reason) "
+                      "VALUES(?,?,?,'implements',?,?,?,?,?)", (tid, repo, number, source, run_id, at, end, reason))
+        c.execute("INSERT INTO task_events(task_id,kind,payload,created_at) VALUES(?,'routed_pr_superseded',?,20)",
+                  (tid, json.dumps({'targets': [dict(closed=PR, successor=f'{HOME}#13')]})))
+        c.commit()
+        assert prs._cli('--board', 'default', 'records', 'rebuild', '--apply', '--rate', '60000') == 0
+        assert [tuple(r) for r in c.execute('SELECT repo,number FROM pr_links WHERE to_repo=? AND to_number=7',
+                                            (REPO.lower(),))] == waits
+
+
+@pytest.mark.parametrize('line', ['lands-after: #7', f'lands-after: {REPO}#7'])
+@pytest.mark.parametrize('recorded', [20, 1])   # by the hand-back; as `records rebuild` stores it, from the run's start
+def test_a_successor_in_the_same_repo_recorded_on_the_declaring_run_keeps_the_wait(home, monkeypatch, line, recorded):
+    boards.switch(home, links='off', prs='on')
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c)
+        c.execute('UPDATE task_runs SET started_at=1,ended_at=20 WHERE id=?', (run,))
+        _said(c, tid, run, 10, line)
+        for number, source, run_id, at, end in [(11, 'opened', None, 5, 20), (12, 'handback', run, recorded, None)]:
+            c.execute("INSERT INTO card_prs(task_id,repo,number,role,source,run_id,created_at,ended_at,end_reason) "
+                      "VALUES(?,?,?,'implements',?,?,?,?,?)",
+                      (tid, REPO.lower(), number, source, run_id, at, end, end and 'superseded'))
+        c.execute("INSERT INTO task_events(task_id,kind,payload,created_at) VALUES(?,'routed_pr_superseded',?,20)",
+                  (tid, json.dumps({'targets': [dict(closed=PR, successor=f'{REPO}#12')]})))
+        c.commit()
+        assert prs._cli('--board', 'default', 'records', 'rebuild', '--apply', '--rate', '60000') == 0
+        assert [tuple(r) for r in c.execute('SELECT repo,number,to_repo,to_number FROM pr_links')] == [
+            (REPO.lower(), 12, REPO.lower(), 7)]
+
+
+@pytest.mark.parametrize('line', ['lands-after: #7', f'lands-after: {REPO}#7'])
+@pytest.mark.parametrize('links, merged, live', [('off', False, []), ('off', True, []), ('shadow', False, [12, 13])])
+def test_a_successor_keeps_the_wait_when_the_closed_pr_has_no_row(home, monkeypatch, line, links, merged, live):
+    """ea0d35c0aa67: the delivery of #11 was missed, and the card got #13 after the line. The wait went to #13."""
+    clock = [1000]
+    monkeypatch.setattr(time, 'time', lambda: float(clock[0]))
+    states = {11: {'state': 'CLOSED'}, **({13: {'state': 'MERGED', 'merged_at': '1970-01-01T00:16:58Z'}} if merged else {})}
+    monkeypatch.setattr(kanban_open_pr, 'query_pr_state', lambda repo, n, **_: states.get(n, {'state': 'OPEN'}))
+    monkeypatch.setattr(kanban_open_pr, '_default_query', lambda: kanban_open_pr.query_pr_state)   # None under pytest
+    monkeypatch.setattr(kanban_superseded_open, '_default_thread', lambda: lambda repo, n: {
+        'body': f'for {tid}', 'comments': [{'body': f'CLOSED: SUPERSEDED-BY #12 [card {tid}]',
+                                           'login': 'ang-fleet-interactive[bot]', 'assoc': 'NONE'}] if n == 11 else []})
+    boards.switch(home, links=links, prs='on')
+
+    def waiting():
+        return [n for n, in c.execute('SELECT number FROM pr_links WHERE to_number=7 AND ended_at IS NULL ORDER BY number')]
+
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='x', assignee='builder')
+        assert kb.claim_task(c, tid)
+        run = _run_here(c, tid)
+        clock[0] = 1010
+        kb.add_comment(c, tid, 'builder', line, run_id=run)
+        clock[0] = 1015
+        assert cli('pr-opened', REPO, '13', '--head-ref', f'builder/{tid}-x') == 0
+        clock[0] = 1020
+        kb.complete_task(c, tid, summary='done', superseded_by=f'{REPO}#12', expected_run_id=run, metadata={
+            'pr_urls': [f'https://github.com/{REPO}/pull/{n}' for n in ((11, 13) if merged else (11,))]})
+        assert c.execute("SELECT count(*) FROM task_events WHERE kind='routed_pr_superseded'").fetchone()[0] == 1
+        assert waiting() == live
+        if links == 'off':
+            assert prs._cli('--board', 'default', 'records', 'rebuild', '--apply', '--rate', '60000') == 0
+            assert waiting() == [12]
+
+
+@pytest.mark.parametrize('first, successor, parked, line, waits', [
+    # d40bde7308d7: the line came before the first PR, so a bare number is of that one's repo, not the successor's.
+    (('opened', 15), ('handback', 20), 20, 'lands-after: #7', [(HOME, 13, REPO.lower(), 7)]),
+    (('opened', 15), ('handback', 20), 20, f'lands-after: {REPO}#7', [(HOME, 13, REPO.lower(), 7)]),
+    (('handback', 20), ('handback', 20), 20, 'lands-after: #7', [(HOME, 13, REPO.lower(), 7)]),   # one hand-back gave both
+    (('handback', 20), ('handback', 20), 21, 'lands-after: #7', [(HOME, 13, REPO.lower(), 7)]),
+    # 164987d23dae: `pr-link` gave the card the successor before the line, and the park came a second later.
+    (('opened', 5), ('verb', 10), 11, f'lands-after: {REPO}#7', []),
+])
+def test_a_line_is_about_the_pr_that_the_card_had_first(home, monkeypatch, first, successor, parked, line, waits):
+    boards.switch(home, links='off', prs='on')
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c)
+        c.execute('UPDATE task_runs SET started_at=1,ended_at=20 WHERE id=?', (run,))
+        _said(c, tid, run, 10, line)
+        for (repo, number), (source, at), end in [((REPO.lower(), 11), first, parked), ((HOME, 13), successor, None)]:
+            c.execute("INSERT INTO card_prs(task_id,repo,number,role,source,run_id,created_at,ended_at,end_reason) "
+                      "VALUES(?,?,?,'implements',?,?,?,?,?)",
+                      (tid, repo, number, source, None if source == 'opened' else run, at, end, end and 'superseded'))
+        c.execute("INSERT INTO task_events(task_id,kind,payload,created_at) VALUES(?,'routed_pr_superseded',?,?)",
+                  (tid, json.dumps({'targets': [dict(closed=PR, successor=f'{HOME}#13')]}), parked))
+        c.commit()
+        assert prs._cli('--board', 'default', 'records', 'rebuild', '--apply', '--rate', '60000') == 0
+        assert [tuple(r) for r in c.execute('SELECT repo,number,to_repo,to_number FROM pr_links')] == waits
+
+
+def test_a_rebuild_asks_github_only_about_the_prs_of_a_card_with_a_link_line(home, monkeypatch):
+    """Prism b1145ece1a6b: a mention in prose or a fence counted, so a failed lookup of its card's PR stopped the rebuild."""
+    boards.switch(home, links='off', prs='on')
+    asked = []
+    monkeypatch.setattr(kanban_open_pr, 'query_pr_state', lambda repo, n: asked.append(n) or {'state': 'MERGED', 'merged_at': '1970-01-01T00:00:09Z'})
+    with kb.connect_closing() as c:
+        for number, body in (11, 'lands-after: #7'), (12, '```\nlands-after: #7\n```'), (13, 'not lands-after: #7'):
+            tid, run = _builder(home, monkeypatch, c, number)
+            _said(c, tid, run, 10, body)
+        c.commit()
+        assert prs._cli('--board', 'default', 'records', 'rebuild') == 0
+    assert set(asked) == {11}
 
 
 @pytest.mark.parametrize('line, first', [('lands-after: #12', []), (f'stacked-on: #7@{SHA}', [(REPO.lower(), 12, 7)])])

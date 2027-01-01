@@ -17,7 +17,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping, Optional
 from utils import file_signature
 
-from gateway.session_routing_state import SessionStoreHost, file_version, write_routing_file
+from gateway.session_routing_state import RESUME_RESET, SessionStoreHost, file_version, reconciled_route, write_routing_file
 from hermes_cli import conversations, record_switch
 from hermes_cli.conversations import Installed, Moved, Renamed, Route, Transition
 from hermes_constants import profile_name_for_home
@@ -34,9 +34,6 @@ _DB_UNPINNED = object()
 
 # Turn state a delegate route drops when it is handed back to its chat session (``_owner_route_entry``),
 # and every field that hand-back rewrites.
-RESUME_RESET: dict[str, Any] = dict(
-    resume_pending=False, resume_reason=None, last_resume_marked_at=None, resume_turn_started_at=None,
-    resume_kind=None, resume_handoff=None, resume_request_id=None)
 OWNER_HAND_BACK_RESET: dict[str, Any] = dict(
     active_turn_token=None, active_turn_started_at=None, **RESUME_RESET, suspended=False)
 _HAND_BACK_FIELDS = ("session_id", *OWNER_HAND_BACK_RESET)
@@ -73,7 +70,7 @@ class RoutingFile:
     loaded: Optional[str] = None  # the version the routing load read
     on_disk: Optional[str] = None  # the version last read or written here; None when not known
     finished: Optional[str] = None  # the version state.db is recorded to have replaced (``_finish_routing_file``)
-    only_here: frozenset[str] = frozenset()  # the routes the load found in the file and not in state.db
+    only_here: frozenset[str] = frozenset()  # local routes state.db lost (``_note_file_only_routes``)
 
 
 def authority_persistence(authority):
@@ -1003,6 +1000,7 @@ class SessionPersistenceMixin(SessionStoreHost):
         except Exception as exc:  # health: allow BLE001 -- say_unread logs it; the cold load logged the traceback
             self._state.say_unread(exc)
             return
+        self._note_file_only_routes((), durable)
         parsed = self._parsed_durable_routes(durable)
         self._heal_missing_origins([entry for _, entry, _ in parsed if entry is not None])
         durable_rows = self._parsed_routing_rows(durable)
@@ -1087,18 +1085,18 @@ class SessionPersistenceMixin(SessionStoreHost):
                 continue
             live = self._entries.get(key)
             if live is not None:
-                self._entries[key] = kept = live.reconciled(durable_entry, baseline.get(key) or {})
+                self._entries[key] = kept = reconciled_route(live, durable_entry, baseline.get(key) or {})
                 if kept is not live:  # a turn may still be writing to the session that gave way
                     self.hint_session_owner(live.session_id, key)
             elif key not in baseline or key in held:
                 self._entries[key] = durable_entry
                 held.pop(key, None)
-        state.drop_file_routes_locked({key for key, _, _ in parsed}, current, finished_file=finished_file)
+        state.drop_file_routes_locked(
+            {key for key, _, _ in parsed}, current, self._routing_file.only_here, finished_file=finished_file)
         for entry in self._entries.values():
             entry.stop_tracking()
         retired_ids.clear()
-        state.routing_db_loaded = True
-        state.routing_fallback_baseline = None
+        state.routing_db_loaded, state.routing_fallback_baseline = True, None
         state.forget_moves_locked()
         # Snapshots numbered up to here were taken before these rows were merged in.
         state.db_replace_floor = state.routing_generation
@@ -1188,12 +1186,15 @@ class SessionPersistenceMixin(SessionStoreHost):
         """Hold a row that fails to parse ONLY because its platform's plugin is not registered (installed
         after boot, a secondary profile's, not installed yet), so the next full save writes it back instead
         of deleting it and a later start that has the plugin loads it. A row broken any other way is not
-        held: it stays skipped and a valid sessions.json copy can still replace it."""
+        held: it stays skipped and a valid sessions.json copy can still replace it, but it is noted: a ``/yolo``
+        off may be in it (``assume_yolo_off_locked``)."""
         with contextlib.suppress(ValueError):
             data = json.loads(entry_json)
             if isinstance(data, dict) and data.get("session_id") and _fails_only_on_platform(data):
                 target = held if held is not None else self._unparsed_routes
                 target[key] = data
+                return
+        self._state.broken_rows.add(key)
 
     def _promote_held_routes_locked(self) -> None:
         """Move a held row into the live index once its platform resolves (a multiplexed profile's plugin
@@ -1332,12 +1333,12 @@ class SessionPersistenceMixin(SessionStoreHost):
         """Legacy import: sessions.json fills only keys *entries*/*held* lack. Returns how many mirror entries it
         skipped as retired routes. A finished file (``_finish_routing_file``) is not imported again, unless state.db
         could not be read (*db_loaded* false). A ``/yolo`` ON in the file always reads as OFF, and so does no choice (a
-        ``--yolo`` launch is ON then) unless the file is the only copy: it may be older than the OFF that revoked it, and
-        a state.db that cannot be read, or has no such route (made new, or it lost the route), cannot say so. That holds
-        for a route not imported or pruned again too (``RoutingFile.only_here``). ``write_sessions_json`` proves nothing."""
+        ``--yolo`` launch is ON then) unless the file is the only copy: it may be older than the OFF that revoked it, which
+        a state.db that is unread, new, or without the route cannot tell (so too later: ``_note_file_only_routes``)."""
         from gateway.session import SessionEntry
         sessions_file = self.sessions_dir / "sessions.json"
-        retired = 0
+        retired, in_db = 0, {*entries, *held}
+        self._note_file_only_routes((), in_db, db_read=db_loaded)  # an earlier load's, also without a file now
         if not sessions_file.exists():
             return retired
         try:
@@ -1345,7 +1346,7 @@ class SessionPersistenceMixin(SessionStoreHost):
             file = self._routing_file
             file.loaded = file.on_disk = file_version(raw)
             data = json.loads(raw.decode("utf-8-sig"))
-            file.only_here = frozenset() if self._routing_file_is_only_copy else frozenset(data) - {*entries, *held}
+            self._note_file_only_routes(data, in_db, db_read=db_loaded)
             if db_loaded and self._loaded_a_finished_file():
                 return retired
             imported = 0
@@ -1556,6 +1557,7 @@ class SessionPersistenceMixin(SessionStoreHost):
         except Exception as exc:  # health: allow BLE001 -- say_unread logs it; the cold load logged the traceback
             self._state.say_unread(exc)
             return False
+        self._note_file_only_routes((), durable)
         parsed = self._parsed_durable_routes(durable)
         if not self._merge_recovered_routing_locked(parsed, finished_file=self._loaded_a_finished_file()):
             return False

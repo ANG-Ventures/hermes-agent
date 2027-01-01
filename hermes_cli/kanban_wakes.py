@@ -12,6 +12,7 @@ import secrets
 import sqlite3
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Iterable, Optional
 
 _log = logging.getLogger(__name__)
@@ -305,9 +306,13 @@ def _take(conn, action, *, task_id, boot_id, recipient=None, events=(), refs=(),
 
 def _save_pending(conn, *, row, profile, refs):
     # first_seen is the first eligible gate check, not the ceiling: a clear gate fires immediately.
+    # "owner-only": the owner side may claim it meanwhile (:func:`_take`), and then it is not this payload's any more.
+    reason = "owner-only" if row.get("owner_may_claim") else row["reason"]
     for wid, gen, _ in refs:
-        if not defer(conn, wid, expected_gen=gen, not_before=int(row["first_seen"]), reason=row["reason"]):
+        if not defer(conn, wid, expected_gen=gen, not_before=int(row["first_seen"]), reason=reason):
             raise RuntimeError("wake generation changed before defer")
+    for wid, gen, _ in row.get("replaced_refs", ()):    # a later event of the card took this wake's place
+        settle(conn, wid, expected_gen=gen, state="dropped", outcome="replaced")
     for wid, gen, _ in row["wake_refs"]:    # beside the claim of a helper that never started: no second one starts
         conn.execute("UPDATE owed_wakes SET detail=json_set(COALESCE(detail, '{}'), '$.gateway_profile', ?, '$.pending', "
                      "json(?)) WHERE id=? AND gen=? AND state='deferred'", (profile, _json(row), wid, gen))
@@ -331,10 +336,25 @@ def legacy_key(row):
     return row.get("legacy_session_key", "" if "_wake_key" in row["sub"] else row.get("session_key")) or ""
 
 
+def _refuse_other_board(row):
+    """Raise when :func:`gateway_op` would open another file than the one the payload was deferred under. A payload
+    without a pin is not checked, nor one whose board is on another computer: no pin of this one decides its file."""
+    from hermes_cli import kanban_coordinator, kanban_db as kb
+
+    pin = row.get("db_pin")
+    if not pin or kanban_coordinator.away() is not None:
+        return
+    with kb.pin_first_board_resolution():
+        opened = kb.kanban_db_path(board=row["board"] or None).expanduser().resolve(strict=False)
+    if not kb._pin_file_agrees(opened, Path(pin)):
+        raise kb.KanbanPinDivergenceError(f"deferred on {pin}, and board {row['board']!r} now opens {opened}")
+
+
 def import_pending(row, profile):
     # The conversation store belongs to the gateway, not the board coordinator.
     from hermes_cli import conversations, kanban_db_notify
 
+    _refuse_other_board(row)    # before both calls below: each opens the board by the pin of now
     row = row.copy()  # publish only after commit
     sub = row["sub"] = dict(row["sub"])
     row["legacy_session_key"] = legacy_key(row)     # the import ends has_legacy_wake, not the need for a route

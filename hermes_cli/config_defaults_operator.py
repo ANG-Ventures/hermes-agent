@@ -1,4 +1,5 @@
-"""``gateway.*`` defaults for the person who runs the gateway: reaching him, and his off switches. Pure data, like ``config_defaults``."""
+"""``gateway.*`` defaults for the person who runs the gateway: reaching him, and his off switches.
+Also ``delegation.boomerang.*``. Pure data, like ``config_defaults``."""
 
 from typing import Any
 
@@ -30,6 +31,10 @@ OPERATOR_DEFAULTS: dict[str, Any] = {
     # call_wake: when he answers the call of reach, the session that filed each ask the call named is woken with his words
     # and the command that closes the ask. Read at each answered call from the root config only.
     "owner_inbox": {"note": True, "fast_close": True, "reach": False, "steer_answers": True, "call_wake": True},
+    # Let a local script leave one line (up to 400 characters) in a chat's record without starting a turn: the
+    # control-socket verb ``note`` (gateway/session_note.py). False = the verb refuses. Read on every request from
+    # the root config only, so a change needs no restart.
+    "control_note": False,
     # Keep each profile's resolved secrets between uses and build them again only when a file or secret source they come
     # from changed (hermes_cli/secret_snapshot.py). False builds them on every use. Read before each reuse from the root
     # config only, so a change needs no restart.
@@ -39,3 +44,28 @@ OPERATOR_DEFAULTS: dict[str, Any] = {
     # pass from the root config only, so a change needs no restart.
     "skin_watch_stat_first": True,
 }
+
+# Board-wake children (``delegation.boomerang.wake_child``): the helper that reads a card event for a chat
+# (gateway/kanban_wake_child_route.py). Each value is what its reader uses for an absent key. Docs: user-guide/features/kanban.md, Board-wake children.
+BOOMERANG_DEFAULTS: dict[str, Any] = {"wake_child": {
+    # Slot name, model id or provider/model: a separate helper on that model. "" or "inherit" = the chat's own
+    # model (a copy of the chat while it is live). A card's `wake-model:` line and `sessions` win over it.
+    "model": "",
+    "provider": "",  # provider a slot name or bare model id runs on, not "auto" (empty = the chat's, else model.aliases)
+    # Routes tried in order once the override fails (same values as model), never on a flagship model.
+    # None = one rerun on the chat's model; [] = no other route (a non-flagship chat still gets its rerun).
+    "fallback": None,
+    "sessions": {},  # <home session id>: same values as model, for that chat only
+    "effort": "",  # reasoning effort word, "none" included (empty or "inherit" = the chat's)
+    "effort_sessions": {},  # <home session id>: same values as effort, for that chat only
+    # <home session id>: true = helpers of that chat's card events may also close, park, resolve a job's obligation, drop
+    # a follow-up and leave a note (gateway/kanban_wake_wide.py). Anything but true = they may not.
+    "wide_actions": {},
+    "max_concurrent": 10,  # children running at once per gateway, the rest wait; 0 = no cap. limit-reason: the value of DEFAULT_MAX_CONCURRENT (kanban_wake_queue.py)
+    "brief_facts": False,  # true = the gateway reads the card, its PR, checks and diff into the child's brief
+    "brief_diff_lines": 400,  # with brief_facts: a PR with more changed lines gets its file list, not its diff
+    "lean": False,  # true = a separate helper starts with the verdict rules in its brief, ten tools and a short skills index
+    "normal_priority": False,  # macOS: true = the child's shell commands leave the background (efficiency-core) tier
+    "placement": {},  # <event type>: "studio" (a gateway thread, every type not named) | "pool" (main_train only)
+    "pool_profile": "",  # worker profile a pool child runs as; required for placement "pool"
+}}

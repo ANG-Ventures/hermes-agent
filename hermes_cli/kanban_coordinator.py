@@ -1772,16 +1772,15 @@ def run_slash(rest: str, **kw: Any) -> str:
 
 
 def run_slash_created(rest: str, *, session_id: Optional[str] = None, chat_admin: Optional[bool] = None,
-                      chat_admin_key: Optional[str] = "allow_admin_from") -> tuple[str, Optional[str]]:
+                      chat_admin_key: Optional[str] = "allow_admin_from", host_paths: bool = True) -> tuple[str, Optional[str]]:
     """``/kanban <rest>``: :func:`slash_created_here`, or the same on the board's home when the board is away. The verbs sent are those of :data:`FORWARDED_VERBS`, as for ``hermes kanban``. ``(text, card id)``: the id
     of the card a ``create`` made, None for anything else, a refusal included whatever its text repeats."""
     from hermes_cli import kanban
     pointer = away()
     action = kanban.slash_action(rest) if pointer is not None else None
     if pointer is None or action is None or action == "coordinator" or action in LOCAL_VERBS:    # None: help, usage error
-        text, made = slash_created_here(rest, session_id=session_id, chat_admin=chat_admin,
-                                        chat_admin_key=chat_admin_key)
-        return text, made
+        return tuple(slash_created_here(rest, session_id=session_id, chat_admin=chat_admin,
+                                        chat_admin_key=chat_admin_key, host_paths=host_paths))
     # First: what is refused for the board's sake is refused in a terminal too, so no terminal command is named.
     from hermes_cli.kanban_read import READ_ACTIONS
     refusal = _not_forwarded(pointer, action, reads=action in READ_ACTIONS and action != "placement-holds")
@@ -1798,10 +1797,9 @@ def run_slash_created(rest: str, *, session_id: Optional[str] = None, chat_admin
     if chat_admin is None and surface == WEB_CHAT:
         chat_admin, chat_admin_key = False, None
     try:
-        text, made = at_home("slash-created", pointer, rest=rest, surface=surface,
-                             session_id=session_id or kanban._caller_session_id(),
-                             chat_admin=chat_admin, chat_admin_key=chat_admin_key)
-        return text, made
+        return tuple(at_home("slash-created", pointer, rest=rest, surface=surface,
+                             session_id=session_id or kanban._caller_session_id(), chat_admin=chat_admin,
+                             chat_admin_key=chat_admin_key, **({} if host_paths else {"host_paths": False})))
     except KanbanBoardAway as exc:
         return f"kanban: {exc}", None
 

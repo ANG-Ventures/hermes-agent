@@ -134,6 +134,9 @@ def main() -> int:
             from cron.store_pair import capture
 
             assert capture(args.seed, seed), f"no cron store in {args.seed}"
+            retired = args.seed / "cron" / "retired.json"  # without it a removed job's row reads as a lost job
+            if retired.is_file():
+                shutil.copy2(retired, seed)
         for mode in ROUNDS:
             pids, holds = bench_round(mode, seed)
             samples[mode] += holds

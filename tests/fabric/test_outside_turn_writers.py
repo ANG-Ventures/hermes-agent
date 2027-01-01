@@ -4,7 +4,13 @@ computer never sees such a row, so each is owed a line, as a cron delivery is (`
 three wrote with no marker: on two real pool hosts `/merge` answered "a summary of this session is now in its
 context" and the target, on its pool computer, answered without it and said nothing."""
 import asyncio
+import contextlib
 import json
+import os
+import signal
+import subprocess
+import sys
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -147,7 +153,6 @@ def test_a_merge_into_a_conversation_of_the_gateway_adds_nothing_to_its_confirma
 def test_an_observed_message_that_finds_the_lock_busy_on_the_event_loop_is_written_once_it_is_free(store):
     """Prism e744921b1977: an adapter observes on the event loop, where the lock is taken at once or not at all. A
     delivery held it, the append raised, and the update, which the adapter had accepted, was lost with its line."""
-    import threading
     from gateway.run_exit_backstop import wait_for_shutdown_writes
     session_id = store.get_or_create_session(
         SessionSource(platform=Platform.TELEGRAM, chat_id="-100", chat_type="group", user_id="4242")).session_id
@@ -175,6 +180,213 @@ def test_an_observed_message_that_finds_the_lock_busy_on_the_event_loop_is_writt
     wait_for_shutdown_writes()                          # what a gateway that stops waits for before it exits
     assert _owed(home, session_id) == [HOST]
     assert len([row for row in transcript_rows(store.persistence, session_id) if row.get("observed")]) == 1
+
+
+#: A gateway that observes a message on its event loop and is killed before anything else of it runs.
+_OBSERVE_AND_DIE = """
+import asyncio, os, signal, sys
+from pathlib import Path
+import hermes_state
+home, session_id = Path(sys.argv[1]), sys.argv[2]
+hermes_state.DEFAULT_DB_PATH = home / "state.db"
+from gateway.config import GatewayConfig
+from gateway.session import SessionStore
+store = SessionStore(sessions_dir=home, config=GatewayConfig())
+
+async def observe():
+    store.append_to_transcript(session_id, {"role": "user", "content": "moved to 15:00", "observed": True})
+    os.kill(os.getpid(), signal.SIGKILL)
+asyncio.run(observe())
+"""
+
+
+def _killed_in_the_gap(home: Path, session_id: str) -> None:
+    """A gateway process on *home* observes a message while the lock is busy, and is killed before its late look."""
+    _switched_on(home)
+    with host_pin.mirror_lock(home):                    # a delivery or a placement holds it
+        killed = subprocess.run([sys.executable, "-c", _OBSERVE_AND_DIE, str(home), session_id], timeout=120,
+                                env={**os.environ, "HERMES_HOME": str(home)}, capture_output=True, text=True)
+    assert killed.returncode == -signal.SIGKILL, killed.stderr
+    assert _owed(home, session_id) == []                # no line was written
+
+
+@pytest.mark.platforms("posix")
+def test_a_gateway_killed_before_its_late_look_says_the_line_after_its_restart(tmp_path, monkeypatch):
+    """Card t_bfb084ff; model ``look-dies-with-gateway``. The lock was busy, the message was written, and the
+    gateway was killed while the look for the chat's computer waited. The record had the message, host-a never saw
+    it, and nothing on the disk said that a line was owed: no reply after the restart told the owner."""
+    from tests.fabric.handoff_rig import Computer
+    from tests.fabric.test_session_handoff_reader import a_chat_with_no_placed_file
+    from tests.fabric.test_session_handoff_unsaid import go
+    from tests.fabric.test_session_host import SID, holder
+
+    async def steps(stack):
+        record = a_chat_with_no_placed_file(stack, monkeypatch)
+        Computer(stack, "host-a")
+        await stack.say("host-a", "m1", has_history=False)
+        await asyncio.to_thread(_killed_in_the_gap, stack.home, SID)
+        assert [row["content"] for row in transcript_rows(record, SID) if row.get("observed")] == ["moved to 15:00"]
+        stack.restarted(holder(stack.home))
+        said = await stack.say("host-a", "when is the meeting?")
+        assert "1 message was delivered into this chat while it ran on host-a, which does not have it" in said["owed_line"]
+        assert (await stack.say("host-a", "thanks"))["owed_line"] == ""         # once
+    go(tmp_path, monkeypatch, steps)
+
+
+@pytest.mark.platforms("posix")
+def test_new_after_a_gateway_killed_before_its_late_look_says_the_line(store):
+    from gateway.fabric_turn import owed_on_leaving
+    session_id = store.get_or_create_session(
+        SessionSource(platform=Platform.TELEGRAM, chat_id="-100", chat_type="group", user_id="4242")).session_id
+    home = _on_a_pool_computer(store, session_id)
+    _killed_in_the_gap(home, session_id)
+    assert f"delivered into the conversation that just ended while it ran on {HOST}" in owed_on_leaving(home, session_id)
+
+
+def test_a_late_look_is_made_once_whoever_comes_first(tmp_path):
+    """The chat's next turn and the waiting thread both look: one message is owed one line, and another chat's
+    look stays due."""
+    (tmp_path / host_pin.PLACED_FILE).write_text(json.dumps({"s1": HOST, "s2": HOST}), encoding="utf-8")
+    host_pin.note_look(tmp_path, "s1")
+    host_pin.note_look(tmp_path, "s2")
+    host_pin.look_late(tmp_path, "s1")
+    host_pin.look_late(tmp_path, "s1")
+    assert _owed(tmp_path, "s1") == [HOST] and _owed(tmp_path, "s2") == []
+    host_pin.look_late(tmp_path, "s2")
+    assert _owed(tmp_path, "s2") == [HOST]
+
+
+def test_an_observed_message_is_written_when_its_look_cannot_be_noted(store):
+    """Prism 34bf7b25a01e: the adapter has accepted the update, so a folder of looks that cannot be written must not
+    cost the message. Its line is then owed as soon as the lock is free, and only a kill before that loses it."""
+    from gateway.run_exit_backstop import wait_for_shutdown_writes
+    session_id = store.get_or_create_session(
+        SessionSource(platform=Platform.TELEGRAM, chat_id="-100", chat_type="group", user_id="4242")).session_id
+    home = _on_a_pool_computer(store, session_id)
+    (home / host_pin.LOOKS_DIR).write_text("a file where the folder goes", encoding="utf-8")
+
+    async def observe():
+        store.append_to_transcript(session_id, {"role": "user", "content": "moved to 15:00", "observed": True})
+    with host_pin.mirror_lock(home):
+        asyncio.run(observe())
+    assert [row["content"] for row in transcript_rows(store.persistence, session_id)
+            if row.get("observed")] == ["moved to 15:00"]
+    wait_for_shutdown_writes()
+    assert _owed(home, session_id) == [HOST]
+
+
+@contextlib.contextmanager
+def _lock_held_elsewhere(home: Path):
+    """Another writer holds the mirror lock until the block ends or the event it gives is set."""
+    held, free = threading.Event(), threading.Event()
+
+    def holder():
+        with host_pin.mirror_lock(home):
+            held.set()
+            free.wait(60)
+    thread = threading.Thread(target=holder, daemon=True)
+    thread.start()
+    assert held.wait(30)
+    try:
+        yield free
+    finally:
+        free.set()
+        thread.join(30)
+
+
+@pytest.mark.platforms("posix")
+def test_a_turn_does_not_wait_for_a_look_whose_lock_stays_busy(tmp_path, monkeypatch):
+    """Prism 9a947cd1c1e7: a look was due, and the chat's next turn waited for the lock as long as its holder, which
+    can work for another chat, kept it. The turn runs, the look stays due, and the next reply says the line."""
+    from tests.fabric.handoff_rig import Computer
+    from tests.fabric.test_session_handoff_reader import a_chat_with_no_placed_file
+    from tests.fabric.test_session_handoff_unsaid import go
+    from tests.fabric.test_session_host import SID
+    monkeypatch.setattr(host_pin, "LOOK_WAIT_S", 0.2, raising=False)
+
+    async def steps(stack):
+        a_chat_with_no_placed_file(stack, monkeypatch)
+        Computer(stack, "host-a")
+        await stack.say("host-a", "m1", has_history=False)
+        host_pin.note_look(stack.home, SID)
+        write_place = stack.hosts._write_place
+        with _lock_held_elsewhere(stack.home) as free:
+            async def once_it_is_there(*args):      # the turn is past the look: the holder lets go
+                free.set()
+                await write_place(*args)
+            monkeypatch.setattr(stack.hosts, "_write_place", once_it_is_there)
+            said = await asyncio.wait_for(stack.say("host-a", "when is the meeting?"), 20)
+        assert said["final_response"] and said["owed_line"] == ""
+        assert len(list((stack.home / host_pin.LOOKS_DIR).iterdir())) == 1
+        assert "1 message was delivered into this chat" in (await stack.say("host-a", "thanks"))["owed_line"]
+    go(tmp_path, monkeypatch, steps)
+
+
+@pytest.mark.platforms("posix")
+def test_a_turn_whose_place_cannot_be_written_for_a_busy_lock_is_refused(tmp_path, monkeypatch):
+    """The other wait of the same turn for the same lock: the place has to be written before the send, so the turn
+    is not sent. The user hears that nothing ran, and the next message runs."""
+    from fabric.session import stub
+    from tests.fabric.handoff_rig import Computer
+    from tests.fabric.test_session_handoff_reader import a_chat_with_no_placed_file
+    from tests.fabric.test_session_handoff_unsaid import go
+    monkeypatch.setattr(stub, "PLACE_WAIT_S", 0.2, raising=False)
+
+    async def steps(stack):
+        a_chat_with_no_placed_file(stack, monkeypatch)
+        Computer(stack, "host-a")
+        await stack.say("host-a", "m1", has_history=False)
+        with _lock_held_elsewhere(stack.home):
+            with pytest.raises(stub.HostUnavailable, match="holds fabric-mirror.lock.* Nothing ran"):
+                await asyncio.wait_for(stack.say("host-a", "m2"), 20)
+        assert (await stack.say("host-a", "m2 again"))["final_response"]
+    go(tmp_path, monkeypatch, steps)
+
+
+@pytest.mark.platforms("posix")
+def test_new_does_not_wait_for_a_look_whose_lock_stays_busy(tmp_path, monkeypatch):
+    """Prism 9a947cd1c1e7 and cdaa29b18760: `/new` is used once and no turn of the conversation follows, so its one
+    reply says the line of the look too. The look stays due, and `/resume` finds one line for it, not two."""
+    from gateway.fabric_turn import owed_on_leaving
+    monkeypatch.setattr(host_pin, "LOOK_WAIT_S", 0.2, raising=False)
+    (tmp_path / host_pin.PLACED_FILE).write_text(json.dumps({"s1": HOST}), encoding="utf-8")
+    with host_pin.writing_outside_a_turn(tmp_path, "s1"):
+        pass
+    host_pin.note_look(tmp_path, "s1")
+
+    async def new():
+        return await asyncio.wait_for(asyncio.to_thread(owed_on_leaving, tmp_path, "s1"), 20)
+    with _lock_held_elsewhere(tmp_path) as free:
+        rescue = threading.Timer(25, free.set)      # a wait with no limit fails here, and does not hang the suite
+        rescue.start()
+        line = asyncio.run(new())
+        rescue.cancel()
+    assert f"2 messages were delivered into the conversation that just ended while it ran on {HOST}" in line
+    assert len(_owed(tmp_path, "s1")) == 1 and len(list((tmp_path / host_pin.LOOKS_DIR).iterdir())) == 1
+    host_pin.look_late(tmp_path, "s1")
+    assert _owed(tmp_path, "s1") == [HOST, HOST]
+
+
+@pytest.mark.platforms("posix")
+def test_new_owes_no_line_for_a_look_of_a_chat_that_runs_in_the_gateway(tmp_path, monkeypatch):
+    from gateway.fabric_turn import owed_on_leaving
+    monkeypatch.setattr(host_pin, "LOOK_WAIT_S", 0.0)
+    (tmp_path / host_pin.PLACED_FILE).write_text(json.dumps({"s1": ""}), encoding="utf-8")
+    host_pin.note_look(tmp_path, "s1")
+    with _lock_held_elsewhere(tmp_path):
+        assert owed_on_leaving(tmp_path, "s1") == ""
+
+
+def test_new_says_what_is_owed_when_the_folder_of_looks_is_broken(tmp_path, caplog):
+    """Prism e7c2eee3102d: the looks that are due and the ledger were read in one ``try``, so a folder of looks that
+    cannot be read took every line of the ledger from the reply of `/new`."""
+    from gateway.fabric_turn import owed_on_leaving
+    (tmp_path / host_pin.PLACED_FILE).write_text(json.dumps({"s1": HOST}), encoding="utf-8")
+    with host_pin.writing_outside_a_turn(tmp_path, "s1"):
+        pass
+    (tmp_path / host_pin.LOOKS_DIR).write_text("a file where the folder goes", encoding="utf-8")
+    assert "1 message was delivered into the conversation that just ended" in owed_on_leaving(tmp_path, "s1")
+    assert "observed message" in caplog.text
 
 
 def test_new_reads_the_ledger_of_the_home_it_is_given(tmp_path):
@@ -217,7 +429,7 @@ def off(store, monkeypatch):
     home = _home(store)
     (home / "config.yaml").write_text("placement:\n  sessions: local\n", encoding="utf-8")
     for name in ("writing_outside_a_turn", "mirror_lock", "note_mirrored", "note_unseen", "note_when_free",
-                 "placed_once", "_note_outside"):
+                 "note_look", "look_late", "placed_once", "_note_outside"):
         monkeypatch.setattr(host_pin, name, _never, raising=False)
     monkeypatch.setattr(fabric_turn, "with_owed_on_leaving", _never)
     return home
@@ -228,7 +440,8 @@ def _named_on_a_computer(home: Path, *session_ids: str) -> None:
 
 
 def _nothing_of_the_hand_over(home: Path) -> bool:
-    return not any((home / name).exists() for name in (host_pin.UNSEEN_DIR, host_pin.MIRRORED_DIR, host_pin.MIRROR_LOCK))
+    return not any((home / name).exists() for name in (
+        host_pin.UNSEEN_DIR, host_pin.LOOKS_DIR, host_pin.MIRRORED_DIR, host_pin.MIRROR_LOCK))
 
 
 @pytest.mark.parametrize("config", ["placement:\n  sessions: local\n", "", None, ": not yaml ["],

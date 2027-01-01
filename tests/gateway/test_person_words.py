@@ -36,6 +36,8 @@ NOT_HIS_WORDS = {
     "gateway/wake.py::_self_post_chat_completion": "a card's wake, to this gateway's own API, whose admission masks it",
     "gateway/owner_reach.py::_append": "the question an agent asks him",
     "gateway/owner_reach.py::_call_wake_text -> gateway/owner_reach.py::_wake_agent": "the options of that question",
+    "gateway/session_note.py::accept": "a local script's line",
+    "gateway/session_note.py::_write": "the same line, as it was saved",
     # What the agent wrote: ``mask_card_numbers_replies`` is its setting.
     "gateway/rich_sent_store.py::_update": "messages the bot sent",
     "plugins/platforms/matrix/adapter_html.py::get_html": "the bot's reply as HTML",
@@ -47,6 +49,7 @@ NOT_HIS_WORDS = {
     "gateway/platforms/event.py::get_command_args -> gateway/host_pin.py::append_outside_a_turn": "/merge: as above",
     "gateway/platforms/event.py::_command_text -> gateway/host_pin.py::append_outside_a_turn": "/merge: as above",
     "gateway/session_ingress_media.py::_committed_arrival_context": "the committed copy of a redelivered message",
+    "gateway/session_envelope.py::_native_notes": "the places of a message's files among the input's, and masked words",
     "gateway/written.py::envelope_spans": "only where each writer's part of the text begins and ends",
     # Masked by the call that ``_followup_to_spool`` hands to the writer: the second half of this file writes it.
     "gateway/fork_ext/restart_followups.py::_write": "inbound_record.spooled",
@@ -209,6 +212,7 @@ def _filled(tmp_path):
     known = {
         "text": _CARD, "media_urls": [str(cached)], "media_filenames": [cached.name], "_parts": (((), _CARD),),
         "_written": (written.Part("human", None, _CARD),), "_said": (inbound_record.Said(_CARD, (cached.name,), (_CARD,)),),
+        "_made_of": (inbound_record.Sent("m1", words=_CARD, files=(str(cached),)),),
         "metadata": {inbound_record.KEY: {"text": _CARD}, "whatsapp_native": {"poll": {"question": _CARD}}},
     }
     fields = [f for f in dataclasses.fields(MessageEvent) if f.init and (f.name in words() or f.name in known)

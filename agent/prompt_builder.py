@@ -1525,7 +1525,7 @@ def _current_session_platform_hint() -> str:
 def build_skills_system_prompt(
     available_tools: set[str] | None = None, available_toolsets: set[str] | None = None,
     compact_categories: frozenset[str] | None = None, promoted_skills: frozenset[str] | None = None,
-    skills_dir_override: Path | None = None, include_gateway_guides: bool = False,
+    skills_dir_override: Path | None = None, include_gateway_guides: bool = False, only_skills: frozenset[str] | None = None,
 ) -> str:
     """Compact skill index for the system prompt.
 
@@ -1539,7 +1539,7 @@ def build_skills_system_prompt(
     ``skills_dir_override`` makes home resolution EXPLICIT: a build thread that never bound the HERMES_HOME
     ContextVar would otherwise leak the default profile's skills into a bot's prompt.
     ``include_gateway_guides`` lists managed gateway guides; only a session that can reach the connector
-    bridge sets it, because a guide names tools only the bridge reaches.
+    bridge sets it, because a guide names tools only the bridge reaches. ``only_skills`` lists just these names.
     """
     if not can_read_skills():
         return ""
@@ -1559,7 +1559,7 @@ def build_skills_system_prompt(
             return ""
         return _build_skills_system_prompt_inner(
             skills_dir, extra_roots, available_tools, available_toolsets, compact_categories,
-            promoted_skills=promoted_skills, include_gateway_guides=include_gateway_guides)
+            promoted_skills=promoted_skills, include_gateway_guides=include_gateway_guides, only_skills=only_skills)
     finally:
         _SKILL_PARSE_DISK_TARGET.reset(_disk_token)
         _flush_skill_parse_disk(disk_path)
@@ -1791,7 +1791,7 @@ def _skill_catalog(skills_dir: Path, extra_roots: list[tuple[int, Path]], manife
 def _build_skills_system_prompt_inner(
     skills_dir: Path, extra_roots: list[tuple[int, Path]], available_tools: set[str] | None,
     available_toolsets: set[str] | None, compact_categories: frozenset[str] | None,
-    promoted_skills: frozenset[str] | None = None, include_gateway_guides: bool = False,
+    promoted_skills: frozenset[str] | None = None, include_gateway_guides: bool = False, only_skills: frozenset[str] | None = None,
 ) -> str:
     # The resolved platform is part of the key: per-platform disabled-skill lists need distinct cache entries.
     _platform_hint = _current_session_platform_hint()
@@ -1817,7 +1817,7 @@ def _build_skills_system_prompt_inner(
         tuple(sorted(str(t) for t in (available_tools or set()))),
         tuple(sorted(str(ts) for ts in (available_toolsets or set()))),
         _platform_hint, tuple(sorted(disabled)), tuple(sorted(compact_categories or ())),
-        tuple(sorted(promoted_skills or ())), _oneshot_prompt_variant(), tuple(plugin_rows), tuple(gateway_rows),
+        tuple(sorted(promoted_skills or ())), tuple(sorted(only_skills or ())), _oneshot_prompt_variant(), tuple(plugin_rows), tuple(gateway_rows),
         get_skill_desc_limit(), hide_redirects, wording, skill_matches_environment({"environments": ["kanban"]}),
     )
     # An app-gated skill (``requires_apps``) is re-evaluated on every build: app presence is a host fact
@@ -1842,20 +1842,20 @@ def _build_skills_system_prompt_inner(
                     or is_disabled_entry(entry, disabled) or not _skill_fits_host(gate))
 
     skills_by_category: dict[str, list[tuple[str, str]]] = {}
-    visible_entries = [entry for entry, gate in catalog.rows if shows(entry, gate)]
+    visible_entries = [entry for entry, gate in catalog.rows if shows(entry, gate) and (not only_skills or entry["name"] in only_skills)]
     _label_visible_entries(visible_entries, skills_by_category)
     # Qualified names (gateway:guide, plugin:skill) cannot collide with on-disk load_names. Gateway rows go
     # first because skill_view resolves a managed gateway name before a plugin skill of the same name.
     listed = {name for entries in skills_by_category.values() for name, _ in entries}
     for category, name, desc in [("gateway", *row) for row in gateway_rows] + [("plugin", *row) for row in plugin_rows]:
-        if name not in listed:
+        if name not in listed and (not only_skills or name in only_skills):
             listed.add(name)
             skills_by_category.setdefault(category, []).append((name, desc))
     unloadable = sorted({e["name"] for e in visible_entries if not e["load_name"]})
-    result = _render_skills_index(
-        skills_by_category, compact_categories, available_tools, unloadable, promoted_skills=promoted_skills,
-        wording=wording,
-    )
+    result = _render_skills_index(skills_by_category, compact_categories, available_tools, unloadable,
+                                  promoted_skills=promoted_skills, wording=wording)
+    if only_skills and result and "skill_search" in (available_tools or ()):
+        result += "\n(Only the skills this kind of task uses are listed. Find any other with skill_search(query).)"
     with _SKILLS_PROMPT_CACHE_LOCK:
         _SKILLS_PROMPT_CACHE[cache_key] = (result, catalog.app_gated)
         _SKILLS_PROMPT_CACHE.move_to_end(cache_key)

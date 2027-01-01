@@ -551,7 +551,7 @@ def requeue_refused(conn: sqlite3.Connection) -> None:
     to another host, so nothing is waited for: no failure, no cooldown. Runs before the crash sweep, which would book
     the stub's exit code as ``infra_unavailable``. Then, in the same place of the tick, :func:`settle_stops`."""
     from hermes_cli import kanban_db as kb
-    from hermes_cli.kanban_db_dispatch import _record_task_failure
+    from hermes_cli.kanban_records import count_failure
     from hermes_cli.kanban_loop_stub import REFUSED
     for task in kb.list_tasks(conn, status="running"):
         run_id = task.current_run_id
@@ -561,7 +561,7 @@ def requeue_refused(conn: sqlite3.Connection) -> None:
         if refused is None or kb._recorded_worker_alive(conn, task.id, task.worker_pid, run_id):
             continue
         said = kb._json_dict(refused["payload"])
-        _record_task_failure(
+        count_failure(
             conn, task.id, f"{said.get('host')} refused the worker loop (rc {said.get('rc')}); the next run "
             "leaves that host out. No failure counted.", outcome="reclaimed", infrastructure=True, release_claim=True, end_run=True,
             expected_run_id=run_id)
@@ -591,12 +591,16 @@ def infra_exit(conn: sqlite3.Connection, task_id: str, run_id: Optional[int], pi
 def around_crash_sweep(sweep: _Sweep) -> _Sweep:
     """The crash sweep, between the two looks at stubs: :func:`requeue_refused` before it, and after it
     :func:`settle_stops` once more. A stub the sweep has just found dead left a run on its host: that host is asked
-    in this tick, not in the next one, and :func:`stop_wait` takes its answer when the tick comes to the card."""
+    in this tick, not in the next one, and :func:`stop_wait` takes its answer when the tick comes to the card. Then
+    the transcripts that killed runs left on their hosts (``kanban_loop_transcript``)."""
+    from hermes_cli.kanban_loop_transcript import bring_home
+
     @functools.wraps(sweep)
     def swept(conn: sqlite3.Connection, *args: Any, **how: Any) -> list[str]:
         requeue_refused(conn)
         crashed = sweep(conn, *args, **how)
         settle_stops(conn)
+        bring_home(conn)
         return crashed
     return cast(_Sweep, swept)
 
@@ -943,16 +947,21 @@ def after_stop_wait(guard: _Guard) -> _Guard:
     return cast(_Guard, checked)
 
 
-def _ask_stop(start: dict, task_id: str) -> Optional[subprocess.Popen]:
-    """Open one connection that has the host of ``start`` end that run and prove it; None when it cannot be made."""
+def pool_host_named(name: Any) -> Any:
+    """The ``PoolHost`` of that name; None when the pool has none."""
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_dispatch import _root_kanban_cfg
+    from hermes_cli.kanban_worker_pool import load_pool
+    hosts = load_pool(kb.kanban_home() / "fleet", kanban_cfg=_root_kanban_cfg())[0]
+    return next((h for h in hosts if h.name == name), None)
+
+
+def _ask_stop(start: dict, task_id: str) -> Optional[subprocess.Popen]:
+    """Open one connection that has the host of ``start`` end that run and prove it; None when it cannot be made."""
     from hermes_cli.kanban_loop_attach import FENCE
     from hermes_cli.kanban_loop_stub import boot_remote, host_ssh_argv
-    from hermes_cli.kanban_worker_pool import load_pool
     fence, commit = str(start.get("fence")), str(start.get("commit"))
-    host = next((h for h in load_pool(kb.kanban_home() / "fleet", kanban_cfg=_root_kanban_cfg())[0]
-                 if h.name == start.get("host")), None)
+    host = pool_host_named(start.get("host"))
     if host is None or not FENCE.fullmatch(fence) or not re.fullmatch(r"[0-9a-f]{40}", commit):
         return None
     remote = boot_remote(commit, entry="hermes_cli.kanban_loop_attach", before=f"export HERMES_KANBAN_TASK={task_id}; ")
@@ -1055,32 +1064,41 @@ def _ask_operator(conn: sqlite3.Connection, run: Any, start: dict, why: str) -> 
     machines make too, or the wake of a card that was scheduled) is no answer, and the question is asked again."""
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_graph import block_that_says
+    from hermes_cli.kanban_records import one_card
     tid = run["task_id"]
     ended = block_that_says(conn, tid, _question(run["id"]))[1]
     if ended is not None and (ended.payload or {}).get("start_beside") == run["id"]:
         return True
     task = kb.get_task(conn, tid)
     if task is not None and task.status in ("ready", "review") and not task.claim_lock:
-        kb.block_task(conn, tid, kind="needs_input", loop_breaker=False, reason=(
-            f"{_question(run['id'])}{start.get('host')}, so the next run waits.\n"
-            f"Need: end what is left of run {run['id']} on {start.get('host')}, or say that the next run may start beside it.\n"
-            f"Why: the host answers and cannot prove it: {why}. {_by_hand(start)}.\n"
-            f"How to reply: `hermes kanban unblock --start-beside {run['id']} {tid}` starts the next run without the "
-            "proof; any other unblock does not, and the question comes back. If the host proves the run dead first, "
-            "the card unblocks itself."))
+        with one_card(conn, tid, "unproven stop"):
+            kb.block_task(conn, tid, kind="needs_input", loop_breaker=False, reason=(
+                f"{_question(run['id'])}{start.get('host')}, so the next run waits.\n"
+                f"Need: end what is left of run {run['id']} on {start.get('host')}, or say that the next run may start beside it.\n"
+                f"Why: the host answers and cannot prove it: {why}. {_by_hand(start)}.\n"
+                f"How to reply: `hermes kanban unblock --start-beside {run['id']} {tid}` starts the next run without the "
+                "proof; any other unblock does not, and the question comes back. If the host proves the run dead first, "
+                "the card unblocks itself."))
     return False
 
 
 def _settle(conn: sqlite3.Connection, run: Any, word: dict) -> None:
     """Write ``word`` on the run: its card's next run may start. A card still blocked with the question about this
     run (:func:`_ask_operator`), and by nothing since, is unblocked: it is answered. That goes first: a dispatcher
-    that ends between the two finds the run unsettled and does the rest, while the run without its word holds the card."""
+    that ends between the two finds the run unsettled and does the rest, while the run without its word holds the card.
+    Its stub died before it could say whether the transcript came home: it is fetched, which changes nothing if it did."""
     from hermes_cli import kanban_db as kb
-    from hermes_cli.kanban_loop_stub import ENDED
+    from hermes_cli.kanban_db_graph import newest_run_event
+    from hermes_cli.kanban_loop_stub import ENDED, STARTED
+    from hermes_cli.kanban_loop_transcript import OWED
     if block := question_block(conn, run["task_id"], run["id"]):
         kb.unblock_task(conn, run["task_id"], expect_block_event=block, comment=(
             "dispatcher", f"Run {run['id']} is over on its host now ({word['how']}): the question above is answered.", None, None))
+    started = newest_run_event(conn, run["id"], STARTED)
     with kb.write_txn(conn, allow_nested=True):     # the guard may settle inside a caller's transaction
+        if started:
+            kb._append_event(conn, run["task_id"], OWED, {k: started[k] for k in ("host", "commit", "transcript")},
+                             run_id=run["id"])
         kb._append_event(conn, run["task_id"], ENDED, {**word, "by": "dispatcher"}, run_id=run["id"])
 
 
@@ -1106,6 +1124,7 @@ def settle_stops(conn: sqlite3.Connection, ask: Callable[[dict, str], Optional[s
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_graph import host_runs_settled_below
     from hermes_cli.kanban_loop_stub import ENDED, SENT, previous_commit, runtime_commit
+    from hermes_cli.kanban_records import one_card
     board = conn.execute("PRAGMA database_list").fetchone()[2]
     before = {key: _asking.pop(key) for key in [k for k in _asking if k[0] == board]}
     _settled_below[board] = host_runs_settled_below(conn, SENT, ENDED, _settled_below.get(board, 0), int(time.time()))
@@ -1126,7 +1145,8 @@ def settle_stops(conn: sqlite3.Connection, ask: Callable[[dict, str], Optional[s
         elif state.told and dead_for > ASK_SECONDS and _ask_operator(conn, run, start, state.told):
             word = {"how": "operator"}
         if word is not None:
-            _settle(conn, run, word)
+            with one_card(conn, run["task_id"], "ended loop"):
+                _settle(conn, run, word)
             continue
         if state.proc is None:
             idle.append((run, start, state))

@@ -248,6 +248,8 @@ async def prepare_native(runner, event):
     frozen = _adapter_event(event, source=copy(event.source))
     async with _role_checked_scopes(runner, frozen.source, provenance) as fresh_roles:
         encoded_source = _validate_native(runner, frozen, provenance, fresh_roles)
+    if inbound_record.sender_typed(frozen) not in (None, frozen.text):  # the row keeps no other copy of what he typed
+        inbound_record.note_sent(frozen)
     if inbound_record.may_hold_card(frozen):
         frozen = await asyncio.to_thread(inbound_record.admitted, runner, frozen)
     # Copy + SHA-256 + fsyncs of up to max_inbound_media_bytes stay off the owner loop; the
@@ -283,6 +285,15 @@ def _kept_media(event):
     """``capture_native_media``'s arguments: the files, and the names of their copies where the mask changed one."""
     names = inbound_record.kept_names(event)
     return (event.media_urls,) if names is None else (event.media_urls, names)
+
+
+def _native_notes(event):
+    """Whether the input is one message, what its adapter names the delivery by, and the messages it is made of
+    where its text does not say so, each with the places of its files among the input's."""
+    places = {path: place for place, path in enumerate(event.media_urls)}
+    notes = {'one_message': bool(inbound_record.one_message(event)), 'delivery_id': event.delivery_id,
+             'sent': [[*one[:-1], [places[path] for path in one.files if path in places]] for one in (inbound_record.sent(event) if event._made_of else ())]}
+    return {name: note for name, note in notes.items() if note}
 
 
 def _snapshot_native(runner, event, provenance, fresh_roles=False, encoded_source=None, media=None):
@@ -334,8 +345,7 @@ def _snapshot_native(runner, event, provenance, fresh_roles=False, encoded_sourc
             envelope['event']['media_filenames'] = list(event.media_filenames)
     if spans := written.envelope_spans(event):  # not part of the retry identity (``vocabulary.retry_input``)
         envelope['written'] = spans
-    if inbound_record.one_message(event):  # nor is this
-        envelope['one_message'] = True
+    envelope.update(_native_notes(event))  # nor are these
     # Keep the private dispatch key so previously committed text-only rows recover
     # under the same authority; optional media/context fields extend that envelope.
     payload = {'text': event.text, 'native_text_v1': envelope}
@@ -387,6 +397,9 @@ def restore_native(payload, runner=None):
     if 'written' in envelope:
         event._written = written.from_spans(event.text, envelope['written'])
     event._one_message = envelope.get('one_message') is True
+    event.delivery_id = envelope.get('delivery_id')
+    event._made_of = tuple(inbound_record.Sent(*named, tuple(event.media_urls[place] for place in places))
+                        for *named, places in envelope.get('sent', ())) or None
     from gateway.session_moa_turn import restore_moa_turn
     restore_moa_turn(envelope, event)
     if 'webhook_delivery' in envelope:

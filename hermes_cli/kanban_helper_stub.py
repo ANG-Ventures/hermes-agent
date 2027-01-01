@@ -10,6 +10,11 @@ holds already, so :class:`HelperStub` leaves out the owner grant, the heartbeat,
 The host's name for the run (:meth:`HelperStub.named`) is made from the event and has no run number: a start ends every
 older numbered run of the same board and card on its host, and that would be the card's own worker.
 
+Right after a deploy the pool hosts are on two commits, the new one and the one before it, and a helper may use either
+(:func:`builds`). Both ends of a run are one commit, so when the allocator picks a host on the other one this process
+starts itself again at that commit (:class:`_OtherCommit`): same pid, same lock, and the same lease, which the allocator
+hands back to the job that holds it.
+
 The request file's directory holds, per helper: ``<id>.json`` (the request, mode 600: it holds the verdict nonce),
 ``<id>.lock`` (held by this process for as long as it lives, so "is it still there" needs no pid), ``<id>.at`` (host,
 commit, fence, lease and start, once there is one: what :func:`clean` ends when this process was killed) and ``<id>.log``.
@@ -28,9 +33,10 @@ import subprocess
 import sys
 import threading
 import time
+from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 from hermes_cli import kanban_loop_stub as loop
 from hermes_cli.kanban_helper_record import TOOLS, ask
@@ -44,6 +50,8 @@ FOOTPRINT = {"ram_gb": 1.0, "threads": 1.0, "scratch_gb": 1.0, "gpu_mb": 0.0}
 JOB_CLASS = "kanban-helper"
 RECORD_TRIES = 8            # writes of the record, 2 to 16 s apart, while the board is busy or away
 LOG_NAME = "kanban-helpers.log"
+#: No helper runs at a commit without this one: a helper's credential limits, its config's too (hermes-agent 3031 and 3054).
+LIMITS_COMMIT = "91bfb4d99202c43bfda52e78a6ecbf2a64742b5e"
 
 
 class NoHelper(Exception):
@@ -52,6 +60,14 @@ class NoHelper(Exception):
 
 class _Over(Exception):
     """The time limit, or a signal, ended the run."""
+
+
+class _OtherCommit(Exception):
+    """The host this helper got runs ``commit``, not this process's: start again there. The lease is held."""
+
+    def __init__(self, commit: str):
+        super().__init__(commit)
+        self.commit = commit
 
 
 def line(home: Path, what: str, **fields: Any) -> None:
@@ -125,7 +141,7 @@ class HelperStub(loop.Stub):
         args = {"task_id": self.task, **dict(msg.get("args") or {}), "board": self.req["board"] or "default"}
         if msg["name"] == "kanban_attachment_read":
             args["task_id"] = self.task         # a file of another card is then refused, as for a worker
-        return super().on_tool({"name": msg["name"], "args": args})
+        return super().on_tool({"name": msg["name"], "args": args, "session": msg.get("session")})
 
     def on_tick(self, msg: dict) -> list[str]:
         return []
@@ -150,32 +166,73 @@ def _task(req: dict, route: dict) -> Any:
                            provider_override=route["provider"], goal_mode=False)
 
 
+def builds(own: str = "") -> dict[str, str]:
+    """Each green pool host a helper may run on, and the commit its loop runs: the newest deployed here or, right after
+    a deploy, the one before it. A commit not proven to have :data:`LIMITS_COMMIT` is left out; ``own``, the one this
+    process was started at, was asked about by the gateway."""
+    from hermes_cli import kanban_loop_host as klh
+    found = {h: klh.commit_on(h) for h in klh.green_hosts()}
+    return {h: c for h, c in found.items() if c and (c == own or klh._has_commit(c, LIMITS_COMMIT))}
+
+
+def _counts(commits: Iterable[str]) -> str:
+    """``10 on c813d0d97ba5, 1 on c41a835c3a27``"""
+    return ", ".join(f"{n} on {commit[:12]}" for commit, n in Counter(commits).most_common()) or "none"
+
+
+def _rebuilt(req: dict, logins: dict[int, loop.Login]) -> dict[int, loop.Login]:
+    """Of these lanes, by their place in the request, those a helper that is sent all of them can make the address and
+    headers of: the host has nothing else to make them from. Asked again without one that cannot, whose variables are
+    then not sent either."""
+    while logins:
+        env = {name: value for login in logins.values() for name, value in login.env.items()}
+        with loop.sent_home(req["profile"], logins.values()) as sent:
+            there = {n: loop.lane_login(_task(req, req["routes"][n]), (sent, env)) for n in logins}
+        good = {n: login for n, login in logins.items()
+                if (got := there[n]) and (got.url, got.headers) == (login.url, login.headers)}
+        if len(good) == len(logins):
+            break
+        logins = good
+    return logins
+
+
 def lanes(req: dict, commit: str) -> tuple[list[dict], list[Any]]:
-    """The routes of the request a pool host can log in to, and the active hosts that run ``commit`` and serve the
+    """The routes of the request a pool host can log in to, and the active hosts of :func:`builds` that serve the
     first of them. Both from what the worker loops' own placement reads."""
     from hermes_cli import kanban_db as kb, kanban_loop_host as klh
     from hermes_cli.kanban_db_dispatch import _root_kanban_cfg
     from hermes_cli.kanban_worker_pool import load_pool
-    green = {h for h in klh.green_hosts() if klh.commit_on(h) == commit}
+    green = builds(commit)
     hosts = [h for h in load_pool(kb.kanban_home() / "fleet", kanban_cfg=_root_kanban_cfg())[0]
              if h.name in green and h.state == "active" and req["profile"] in h.profiles]
     if not hosts:
-        raise NoHelper(f"no active pool host has this gateway's code ({commit[:12]})")
+        raise NoHelper(f"no active pool host for {req['profile']} (ready hosts: {_counts(green.values())})")
+    logins = {n: login for n, route in enumerate(req["routes"]) if (login := loop.lane_login(_task(req, route)))}
+    doors = {n: klh._door_hosts(login.url) for n, login in logins.items()}
+    made: dict[tuple[int, ...], dict[int, loop.Login]] = {}       # the lanes that open on a host -> those it can make
+    on = {h.name: tuple(n for n, serves in doors.items() if serves is None or h.name in serves) for h in hosts}
+    for opens in on.values():
+        if opens not in made:
+            made[opens] = _rebuilt(req, {n: logins[n] for n in opens})
     routes = []
-    for route in req["routes"]:
-        url = loop.login_url(_task(req, route))
-        serves = klh._door_hosts(url) if url else frozenset()
-        here = [h for h in hosts if serves is None or h.name in serves]
+    for n, route in enumerate(req["routes"]):
+        here = [name for name, opens in on.items() if n in made[opens]]
+        refused = [name for name, opens in on.items() if n in opens and n not in made[opens]]
+        if refused:
+            line(Path(req["home"]), "route refused", event=req["event_id"], card=req["task_id"], provider=route["provider"],
+                 hosts=",".join(refused),
+                 reason=json.dumps("a pool host cannot make its address or headers from what a helper is sent"))
         if here:
-            routes.append({**route, "hosts": [h.name for h in here]})
+            routes.append({**route, "hosts": here})
     if not routes:
         raise NoHelper("no pool host can log in to any of the helper's model lanes")
     return routes, [h for h in hosts if h.name in routes[0]["hosts"]]
 
 
-def lease(req: dict, hosts: list[Any]) -> tuple[Any, str]:
+def lease(req: dict, hosts: list[Any], asked: str) -> tuple[Any, str]:
     """``(host, reservation id)`` from the allocator: consumer ``kanban``, the class of its own, one lease that is
-    never renewed. Asked again until :data:`HOST_SECONDS` are over."""
+    never renewed. Asked again until :data:`HOST_SECONDS` are over; ``asked``, for the refusal, is how many of the hosts
+    have which commit."""
     from hermes_cli import kanban_db as kb, kanban_headroom as kh
     from hermes_cli.fleet_placement import alloc_client
     table = kh.load_table(kb.kanban_home())
@@ -199,7 +256,7 @@ def lease(req: dict, hosts: list[Any]) -> tuple[Any, str]:
         last = got.reason or last
         pause = random.uniform(2.0, 5.0)
         if time.monotonic() + pause > until:
-            raise NoHelper(f"no host was free within {HOST_SECONDS} s ({str(last)[:160]})")
+            raise NoHelper(f"no host was free within {HOST_SECONDS} s ({str(last)[:160]}; hosts asked: {asked})")
         time.sleep(pause)
 
 
@@ -215,21 +272,27 @@ def _release(rid: str) -> None:
 
 
 def _start(req: dict, stub: HelperStub, routes: list[dict], home: Path) -> dict:
-    """The start line's content: the worker loop's, with the helper's route and chain in place of the profile's."""
+    """The start line's content: the worker loop's, with the helper's route and chain in place of the profile's, and of
+    the profile's ``.env`` only what logs in to those: a helper reads text people outside the fleet wrote. Its config
+    holds no other credential either and no MCP server (its tools are the host's and three board reads), and it has no
+    memory store."""
     from agent.redact_home_files import masks_for_loop
     from hermes_cli.kanban_provider_health import _usage_registry_path
     from hermes_cli.model_registry import model_meta_view, plugin_views_to_send, slot_view
     from hermes_constants import hermes_home_key
-    secrets = loop.profile_env(home) | loop.memory_env(home)
     own = {"HERMES_PROFILE": req["profile"], "HERMES_SESSION_SOURCE": "kanban", "HERMES_GATEWAY_INSTALL_DISABLED": "1",
            "GH_CALLER": f"card:{req['task_id']}:helper"}
     first, *rest = routes
-    over = {"fallback_providers": [{"provider": r["provider"], "model": r["model"]} for r in rest
-                                   if stub.host in r["hosts"]], "fallback_model": None}
+    rest = [r for r in rest if stub.host in r["hosts"]]
+    over = {"fallback_providers": [{"provider": r["provider"], "model": r["model"]} for r in rest], "fallback_model": None,
+            "memory": {"provider": "", "memory_enabled": False, "user_profile_enabled": False},    # no key for its store is sent
+            "mcp_servers": {}, "dashboard": {}}     # servers and a login page it does not run, with their credentials
+    logins = [login for route in (first, *rest) if (login := loop.lane_login(_task(req, route)))]
+    secrets = {name: value for login in logins for name, value in login.env.items()}
     registry = _usage_registry_path()
     return {"commit": stub.commit, "task": req["task_id"], "env": secrets | own,
             "secret_names": sorted(secrets.keys() - own.keys()), "masks": masks_for_loop(hermes_home_key(home)),
-            "profile": req["profile"], "home": base64.b64encode(loop.home_tar(home, over)).decode(),
+            "profile": req["profile"], "home": base64.b64encode(loop.home_tar(home, over, logins)).decode(),
             "slots": slot_view(), "meta": model_meta_view(), "plugin_views": plugin_views_to_send(),
             "registry": registry.read_text(encoding="utf-8-sig") if registry.is_file() else "",
             "helper": {"goal": req["goal"], "model": first["model"], "provider": first["provider"],
@@ -246,11 +309,14 @@ def connection(commit: str, task_id: str, reservation: str) -> subprocess.Popen:
 
 
 def _run(req: dict, commit: str, at: Path) -> dict:
-    """The helper from the allocator to its answer. Every way out gives the lease back."""
+    """The helper from the allocator to its answer. Every way out gives the lease back, but for :class:`_OtherCommit`."""
     from hermes_cli.kanban_worker_hosts import apply_placement
     home = Path(os.environ["HERMES_HOME"])
     routes, hosts = lanes(req, commit)
-    host, rid = lease(req, hosts)
+    on = builds(commit)
+    host, rid = lease(req, hosts, _counts(on.get(h.name, commit) for h in hosts))
+    if on.get(host.name, commit) != commit:
+        raise _OtherCommit(on[host.name])
     began, timer = time.monotonic(), None
 
     def ended(**more: Any) -> dict:
@@ -332,6 +398,7 @@ def main() -> int:
     ``<id>.lock`` for as long as it lives: it inherited the descriptor."""
     commit, path = sys.argv[2], Path(sys.argv[3])
     req = json.loads(path.read_text(encoding="utf-8-sig"))
+    started_with = dict(os.environ)     # before the profile's secrets are loaded into it
     signal.signal(signal.SIGTERM, _signalled)
     from hermes_cli.config import load_config_readonly
     from hermes_cli.env_loader import load_hermes_dotenv
@@ -340,6 +407,9 @@ def main() -> int:
     apply_process_env_files(load_config_readonly())
     try:
         result = _run(req, commit, path.with_suffix(".at"))
+    except _OtherCommit as other:
+        loop._log(f"its host runs {other.commit[:12]}, not {commit[:12]}: started again there")
+        os.execve(sys.orig_argv[0], [*sys.orig_argv[:-2], other.commit, str(path)], started_with)
     except (_Over, NoHelper) as exc:
         result = {"ok": False, "why": str(exc)}
     except Exception as exc:  # health: allow BLE001 -- any fault here is one event with no helper, said to the chat

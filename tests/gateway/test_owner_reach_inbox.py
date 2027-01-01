@@ -174,7 +174,7 @@ async def test_a_contact_between_the_filing_and_the_new_window_cancels(fleet, co
     fleet.clock.now += TICK_S
     await reach.tick("discord is retrying")
     if contact == "a hand call":
-        fleet.door_row("call", "Something else?")
+        fleet.door_row("call", "About A47: which one?")
     elif contact == "his message":
         reach.saw("discord", "message")
     elif contact == "his message on another gateway":
@@ -184,6 +184,21 @@ async def test_a_contact_between_the_filing_and_the_new_window_cancels(fleet, co
     await reach.tick("discord is retrying")
     await fleet.run(3600)
     assert fleet.sent == [] and fleet.why()[1:] == [why]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("row,named", [
+    ({"question": "A47: which one?"}, True), ({"question": "This is ask A47."}, True), ({"question": "Which disk?"}, True),
+    ({"question": "Look here", "link": "https://discord.com/channels/9/7/1234"}, True),
+    ({"question": "The UPS beeps, is it on?"}, False), ({"question": "A471: which one?"}, False),
+    ({"question": "The MS-A47 is ready"}, False), ({"question": "Look", "link": "https://discord.com/channels/9/71/1"}, False)])
+async def test_a_hand_contact_ends_the_timer_of_the_ask_it_names_and_of_no_other(fleet, row, named):
+    await _listening(fleet)
+    fleet.file("A47")
+    fleet.door_row("call", **row)
+    await fleet.run(TEXT_AFTER_S + 60)
+    assert fleet.sent == ([] if named else [("text", "A47")])
+    assert fleet.why() == (["hand call since the question"] if named else [])
 
 
 class _Discord(BasePlatformAdapter):
@@ -286,7 +301,7 @@ async def test_a_restart_times_only_what_was_neither_texted_nor_ended(fleet, end
     if end == "his message":
         reach.saw("discord", "typing_start")
     elif end == "a hand call":
-        fleet.door_row("call", "Something else?")
+        fleet.door_row("call", "About A47: which one?")
     elif end != "texted":
         reach._append("would_text", "inbox-A47", send="s1")
         if end == "held back":  # just before the send, for a gateway that went quiet
@@ -604,6 +619,29 @@ async def test_a_ledger_that_does_not_answer_means_no_reach_until_it_does(fleet)
     fleet.broken = False
     await fleet.run(60)
     assert fleet.sent == [("text", "A47")]
+
+
+@pytest.mark.asyncio
+async def test_each_fault_of_the_ledger_logs_its_start_and_its_end_once(fleet, caplog):
+    caplog.set_level("INFO", logger="gateway.owner_reach")
+
+    def lines():
+        return [r.getMessage().split(";")[0] for r in caplog.records if "the filed asks" in r.getMessage()]
+
+    await _listening(fleet)
+    assert lines() == []
+    down, up = "owner reach: the filed asks could not be read", "owner reach: the filed asks can be read again, {} s after the first failed read"
+    fleet.broken = True
+    await fleet.run(4 * TICK_S)
+    assert lines() == [down]
+    fleet.broken = False
+    await fleet.run(4 * TICK_S)
+    assert lines() == [down, up.format(4 * TICK_S)]
+    fleet.broken = True
+    await fleet.run(TICK_S)
+    fleet.broken = False
+    await fleet.run(4 * TICK_S)
+    assert lines() == [down, up.format(4 * TICK_S), down, up.format(TICK_S)]
 
 
 @pytest.mark.asyncio

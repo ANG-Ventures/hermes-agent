@@ -13,8 +13,8 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
-from gateway.session_persistence import RESUME_RESET, _apply_to_held_row, _held_row_entry
-from gateway.session_routing_state import SessionStoreHost
+from gateway.session_persistence import _apply_to_held_row, _held_row_entry
+from gateway.session_routing_state import RESUME_RESET, SessionStoreHost
 from persistence.conversation.sessions import parse_model_config
 from session_rules.session_ids import new_session_id
 from hermes_constants import get_hermes_home

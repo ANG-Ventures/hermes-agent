@@ -4346,6 +4346,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
                 normalized_event[key] = event.get(key)
         if changed_event_ts:
             normalized_event["_slack_changed_event_ts"] = changed_event_ts
+        if edited_ts:  # a link preview has none: it is the message as it was sent, not a new input
+            normalized_event["_slack_edit_ts"] = edited_ts
         return normalized_event
 
     @staticmethod
@@ -4877,6 +4879,10 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             source=source,
             raw_message=event,
             message_id=ts,
+            # Not ``edit_revision``: an edit of an answered message is no new admission (#149150).
+            # Every version of the message is named, so no text is asked which one it is: a link preview has the
+            # preview in its text, and is the message it came with (``fabric_turn._parts``).
+            delivery_id=f"edit {event['_slack_edit_ts']}" if event.get("_slack_edit_ts") else "as sent",
             media_urls=media_urls,
             media_types=media_types,
             media_text_inlined=media_text_inlined,

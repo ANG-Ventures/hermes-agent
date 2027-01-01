@@ -8,9 +8,13 @@ import functools
 import os
 import sys
 
+from hermes_cli.closed_stdout import ends_quietly_on_closed_stdout
+
 
 def survives_full_disk(entry):
     """Wrap the CLI entry point."""
+    entry = ends_quietly_on_closed_stdout(entry)
+
     @functools.wraps(entry)
     def run():
         # Not at load: what ``hermes_cli.main`` imports at load must stay within the cold ``pm install``

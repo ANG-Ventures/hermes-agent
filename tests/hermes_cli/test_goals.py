@@ -463,9 +463,10 @@ class TestJudgeDrivenWait:
         mgr.set("g")
         mgr.wait_for_seconds(120, reason="backoff")
         assert mgr.is_waiting() is True
-        # Force the deadline into the past → barrier auto-clears.
+        # Force the deadline into the past → no barrier, and the caller that resumes the goal clears it.
         mgr.state.waiting_until = time.time() - 1
         assert mgr.is_waiting() is False
+        assert mgr.is_waiting(resuming=True) is False
         assert mgr.state.waiting_until == 0.0
 
 

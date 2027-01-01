@@ -28,7 +28,6 @@ CANONICAL_HOME = REPO / "gateway" / "routing_identity.py"
 # appears — the sweep below also scans these for inlined shape tests.
 CONSUMERS = [
     REPO / "gateway" / "kanban_watchers.py",
-    REPO / "hermes_cli" / "kanban.py",
 ]
 
 # Variable-name fragments that indicate a creator/session stamp operand.
@@ -88,20 +87,10 @@ def test_no_inlined_stamp_shape_tests_outside_canonical_home():
     An inlined ``":" in creator_...`` in a consumer is exactly how two
     copies drift apart (the class behind the original regression). If this
     fails, replace the inline test with a call to the canonical helper.
-    (The guarded ImportError fallback in _cmd_notify_repair is allowed: it
-    duplicates behavior only when the canonical home is unimportable, and
-    is marked pragma no-cover.)
     """
     offenders: list[str] = []
     for path in CONSUMERS:
-        for hit in _inlined_shape_tests(path):
-            src_line = path.read_text().splitlines()[
-                int(hit.rsplit(":", 1)[1]) - 1
-            ]
-            # The sanctioned fallback shadow inside the ImportError guard.
-            if "def _stamp_is_key" in src_line or '":" in str(stamp' in src_line:
-                continue
-            offenders.append(hit)
+        offenders.extend(_inlined_shape_tests(path))
     assert not offenders, (
         "inlined creator-stamp shape test(s) found — use "
         f"creator_stamp_is_session_key instead: {offenders}"
@@ -109,7 +98,7 @@ def test_no_inlined_stamp_shape_tests_outside_canonical_home():
 
 
 def test_consumers_actually_import_the_canonical_helper():
-    """Both stamp consumers must reference the canonical helper by name —
+    """Every stamp consumer must reference the canonical helper by name —
     guards against someone deleting the call while keeping behavior via a
     local copy."""
     for path in CONSUMERS:

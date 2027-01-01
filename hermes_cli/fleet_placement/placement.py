@@ -1,8 +1,8 @@
 """placement -- ONE placement scorer: balance by measured HEADROOM and reservations, never by rank.
 
 Card t_499e107f (Ace 2026-10-12 16:34: "ace ai doesn't need to be last pick, we just need load balancing
-instead"). PR #3925 made ace-ai the last pick for remote test-gate runs and the allocation handoff
-(plans/2026-10-12_fleet-work-allocation-handoff.md, mechanism 4) proposed ci-box > ace-media > ace-ai.
+instead"). PR #3925 made one host the last pick for remote test-gate runs and the allocation handoff
+(plans/2026-10-12_fleet-work-allocation-handoff.md, mechanism 4) proposed a fixed order of three hosts.
 Both were rank pins. This module replaces them for every consumer that places work (test-gate local +
 remote, kanban dispatch, Prism router admission, babysit launch):
 
@@ -10,7 +10,7 @@ remote, kanban dispatch, Prism router admission, babysit launch):
     table = placement.load_hosts()                         # config/fleet-hosts.json, rank-free by construction
     samples = placement.samples_from_pressure(doc, now=time.time())   # var/fleet-pressure.json rows
     d = placement.choose(table, "test-gate", samples)      # Decision
-    d.host, d.reason, d.lines()                            # "ci-box", "" / "no_headroom", human rows
+    d.host, d.reason, d.lines()                            # "host-a", "" / "no_headroom", human rows
 
 THE RULE (Ace 2026-10-12 17:08, via Apollo 17:10; supersedes the card body's "no ordinal preference
 anywhere"): "load balancing AND priority are both important. Generally saturate the CI box first, but load
@@ -19,14 +19,14 @@ wanting a faster core."
 
   1. HARD GATE = headroom: measured available minus the host's reservation minus the job's footprint, on
      memory and on cores. A host that fails it is never picked. Stale / absent / unmeasured sampler = closed.
-  2. DEFAULT PREFERENCE among the eligible: ci-box FIRST, saturated up to its comfortable ceiling
+  2. DEFAULT PREFERENCE among the eligible: the CI box FIRST, saturated up to its comfortable ceiling
      (`saturate_to` x physical cores of load; the big box is the cheap one), then the most headroom. The
      expensive / latency-sensitive boxes stay free by default, not by rank: nothing is "last pick".
   3. PER-JOB OVERRIDES that beat the default (Job): `affinity` (the work lives there: files, a running
      service, a GPU) and `continuity` (the previous run of this card ran there, its caches are warm) pin to
-     that host when it is eligible; `priority` 0/1 claims the fastest eligible core class even if ci-box has
+     that host when it is eligible; `priority` 0/1 claims the fastest eligible core class even if the CI box has
      room; `core_class` "fast" -> the highest single-core clock among eligible, "wide" -> the most threads.
-  ACE-AI is gated by its RESERVATION for the voice/ML stack and picked when headroom and the job's needs say so.
+  A host with resident services is gated by its RESERVATION for them and picked when headroom and the job's needs say so.
   Ace 18:1x (operative wording): "load balance but give priority to all the under-utilized workhorse resources on
   the ci box, unless something needs the faster cores or continuity/affinity of the other boxes in the fleet."
   The Mac Studio is NOT excluded: it is a host with `default_preference: low` (the coordination device) and a
@@ -35,8 +35,8 @@ wanting a faster core."
 
 Per host the inputs are the sampler's MemAvailable, load (load1, and load5 when the caller has it: the
 LARGER of the two counts, so a box clears only when its 5-minute queue has), PSI cpu/mem some10, %system,
-PLUS the reservation table: memory and cores held back for the host's residents (ace-ai: the voice hub +
-ML services; ci-box: the runner pool burst; ace-media: the media stack). Headroom on each axis =
+PLUS the reservation table: memory and cores held back for the host's residents (voice and
+ML services, the runner pool burst, a media stack). Headroom on each axis =
 available - reserve - the job's declared footprint; the score is the BINDING axis as a fraction of the
 host's capacity, so a 16-core and a 128-core box compare on the same scale. choose() applies the three
 layers above with hysteresis (a previous pick is kept unless another host beats it by `margin`), refuses when
@@ -114,7 +114,7 @@ RANK_KEYS = frozenset({"prio", "ladder", "order", "rank", "last", "last_pick", "
 DEFAULT_SATURATE_TO = 1.0   # the default-first host is "comfortable" while load <= saturate_to x physical cores
 DEFAULT_STALE_AFTER_S = 60.0
 # A reservation older than this is a RUNNING process, already inside the host's load1 (the 1-minute load average):
-# its threads are not subtracted again on the cpu axis (t_bfb88c23: ace-ai 16 - 4 reserve - 7.7 load - 5 reserved
+# its threads are not subtracted again on the cpu axis (t_bfb88c23: one host 16 - 4 reserve - 7.7 load - 5 reserved
 # thr - 1 = -1.7 on a box with 8 idle cores). Memory keeps the full promise (MemAvailable lags allocation).
 LOAD1_WINDOW_S = 60.0
 DEFAULT_MARGIN = 0.10
@@ -139,14 +139,14 @@ REQUIRED_AXES = ("mem_available_gb", "load1", "load5", "psi_mem_some10", "system
 SCORERS = ("v1", "v2")
 DEFAULT_SCORER = "v1"
 SPEED_REL = Path("var") / "placement" / "host-speed.json"     # written by R2b (host-speed-derive); read-only here
-SEED_MT_YIELD_SMT2 = 1.3     # Ace 10-18 09:48: ci-box 166 = 128 x 1.3 until measured; SMT2 hosts only, else 1.0
+SEED_MT_YIELD_SMT2 = 1.3     # Ace 10-18 09:48: the CI box 166 = 128 x 1.3 until measured; SMT2 hosts only, else 1.0
 # t_aeb2c1f8: the table's top-level ``ramp_by_sample_age`` (true|false, absent = false) prices a ramp-listed lease at
 # its ramp for settle_s + the sample's age instead of settle_s of its own age (admission.Limits.ramp_by_sample_age).
 RAMP_BY_SAMPLE_AGE_KEY = "ramp_by_sample_age"
 # t_e25aa78b: the table's top-level ``ram_settle_s`` ({consumer: seconds}): a start of that consumer stops being charged
 # its booked RAM once the host reading is this much newer than the start (admission.Limits.ram_settle). Absent = 90 s.
 RAM_SETTLE_KEY = "ram_settle_s"
-# Intermittent hosts (t_58366dea, MBP-2026; Apollo ruling 2026-11-06 09:15): ``hosts.<h>.power_policy: ac_only`` closes
+# Intermittent hosts (t_58366dea, a laptop; Apollo ruling 2026-11-06 09:15): ``hosts.<h>.power_policy: ac_only`` closes
 # the host unless its CURRENT sample says it runs on AC and sleep is disabled. The sampler measures both (macOS IOKit
 # power source + pmset SleepDisabled); unmeasured = closed, like every other safety axis.
 POWER_POLICIES = ("ac_only",)
@@ -158,7 +158,7 @@ SERVING_POLICIES = ("closed_while_serving",)
 ALPHA_DEFAULT, ALPHA_FAST, ALPHA_WIDE = 0.5, 1.0, 0.0     # D2: P0/P1 or core_class fast = 1, wide = 0
 # FWA E2E F5 (t_e3384bea): the P0/P1 / core_class fast leg under v2 with a measured st_speed. "speed" (default) takes
 # the FASTEST eligible host (st_speed first, score as the tie-break), the docstring's rule; "score" is the kill switch
-# back to the pre-F5 pick (max headroom_fraction x st_speed), which sent 49/199 fast picks to the slower ace-media.
+# back to the pre-F5 pick (max headroom_fraction x st_speed), which sent 49/199 fast picks to the slower host.
 FAST_PICKS = ("speed", "score")
 OCCUPANCY_TAU_S = 60.0       # the sampler's EWMA time constant for procs_running - 1
 # ── the points score (t_b01ab307, Ace msgs 1573974283267350589 / 1573979972475949168) ─────────────────────────────
@@ -322,8 +322,8 @@ class HostSpec:
     st_speed: float = 1.0
     speed_src: str = "seed"              # mt_yield: measured | seed
     st_speed_src: str = "seed"           # st_speed: measured | seed (Prism e0c016b8: tracked apart from mt_yield)
-    # a guest on another host's box with no sampler of its own (t_59943ed5: the Studio's OrbStack Prism member
-    # studio-arm): admission reads THAT host's sample (sample_for), and v1 cpu_saturable is inherited from it
+    # a guest on another host's box with no sampler of its own (t_59943ed5: the Studio's OrbStack Prism
+    # member): admission reads THAT host's sample (sample_for), and v1 cpu_saturable is inherited from it
     pressure_from: Optional[str] = None
     machine: Optional[str] = None        # the other row this host runs on (machine_of); None = its own machine
     # a guest (``machine`` set) is DEFAULT-DENY (Prism ae77b59991cb, t_59943ed5 r7): eligible only for consumers its
@@ -332,7 +332,7 @@ class HostSpec:
     enrolled: frozenset = frozenset()
     # {consumer: card id or ""} for every row that says ``eligible: false``; the id is the first one in _ceiling_reason
     not_eligible: Mapping[str, str] = dataclasses.field(default_factory=dict)
-    # a pressure_from guest's OWN size in CPUs (its VM: OrbStack studio-arm is 12 vCPU while it is judged on the
+    # a pressure_from guest's OWN size in CPUs (its VM: the OrbStack one is 12 vCPU while it is judged on the
     # Studio's 24P/32T): a discovered hardware fact only. It is no longer a cap (t_31911eb0): the guest's measured use
     # is fleet use, bounded by hosts.<id>.fleet_cap inside admission.admit().
     vm_cpus: Optional[int] = None
@@ -871,8 +871,8 @@ def active_scorer(doc_scorer=None) -> str:
 
 def _admitted_to_no_work(h: Mapping) -> bool:
     """A row registered for management only: lifecycle state ``prepared``, no lanes, no consumer eligible (the
-    dell-rugged row, t_4122a76d). It takes no placement, so its missing cores/threads are not a table defect.
-    Lanes alone are not the test: mac-studio, studio-arm and nas carry lanes [] and are active candidates."""
+    one such row: t_4122a76d). It takes no placement, so its missing cores/threads are not a table defect.
+    Lanes alone are not the test: the operator host, its guest and the NAS carry lanes [] and are active candidates."""
     lc = h.get("lifecycle")
     if not isinstance(lc, dict) or lc.get("state") != "prepared" or lc.get("lanes"):
         return False
@@ -943,7 +943,7 @@ def load_hosts(path=None, inventory=None, *, speed_path=None, scorer: Optional[s
         # reads its kanban ceiling through that alias, so dropping it turns `eligible: false` into no ceiling at all
         local = "local" in {hid.lower(), *(str(a).lower() for a in h.get("aliases") or [])}
         if _admitted_to_no_work(h) and hid not in parents and not local:
-            continue        # a managed-only host (dell-rugged) is no candidate: left out silently (t_3f0eaa24)
+            continue        # a managed-only host is no candidate: left out silently (t_3f0eaa24)
         f = host_facts(hid, h, inv)
         machine = machines[hid]
         vm_cpus = None
@@ -1084,7 +1084,7 @@ class Sample:
     procs: Optional[float] = None
     maxproc: Optional[float] = None
     gpu_free_mib: Optional[float] = None
-    slo_breach: Optional[bool] = None         # a latency-SLO guard (ACE-AI voice hub): True = saturated
+    slo_breach: Optional[bool] = None         # a latency-SLO guard (a voice service): True = saturated
     # t_58366dea: the darwin sampler's ``power`` block; read only for a ``power_policy`` host (power_refusal)
     power_source: Optional[str] = None        # "ac" | "battery" | "ups"; None = unmeasured
     sleep_disabled: Optional[bool] = None     # pmset SleepDisabled (clamshell stays awake); None = unmeasured
@@ -1113,7 +1113,7 @@ class Sample:
 
 
 def sample_for(table: "HostTable", samples: Mapping[str, Optional[Sample]], hid: str) -> Optional[Sample]:
-    """``hid``'s sample (any of its names). For a guest (``machine_of``; t_59943ed5: studio-arm has no sampler and
+    """``hid``'s sample (any of its names). For a guest (``machine_of``; t_59943ed5: one such guest has no sampler and
     must be refused by the whole Studio's load like any worker) the source's sample, unless the guest's own (the
     mirror) is at least as new: a mirror is never fresher than the sample it copied, so an older mirror left by a
     failed write never masks newer source pressure (Prism 901e6ec92ac9 / f50e486852d3).
@@ -1265,7 +1265,7 @@ REACH_CONSUMERS = tuple(c for c, kind in CONSUMER_KIND.items() if kind == "kanba
 
 def reach_refusal(consumer: str, sample: Sample) -> Optional[str]:
     """A worker host that cannot reach the operator host is not admissible (t_89e21f3d). 2026-12-04 09:05-09:24 the
-    laptop sat on another network that also uses 192.168.1.0/24, its sample still arrived over Tailscale (fresh, band
+    laptop sat on another network that also uses the home LAN's subnet, its sample still arrived over Tailscale (fresh, band
     ok), and 17 worker runs placed there could not open the Studio's ssh (credential mint rc 255) and blocked. The
     member loop measures the host->operator direction each tick; ``ok: false`` closes the worker consumers until a
     tick reads it back. Not measured (None) = no gate: Linux hosts and older member bundles do not publish it."""
@@ -1451,7 +1451,7 @@ def fwa_hold(host: str, consumer: str, *, now: float, root=None, memo=None) -> O
     is the consumer's work kind (CONSUMER_KIND: athena and factory are kanban workers), else the consumer name itself (§5.1: the
     may_start consumer names ARE fwa lanes). Fails CLOSED on an unreadable hold file, like the exclusions file.
     Kill switch FWA_READERS=0 (scripts/lib/fwa_readers.py): None, the legacy reads alone decide. A copy installed
-    WITHOUT fwa (fleet/placement/install.sh -> /usr/local/lib/placement on ace-ai/ace-media) is a REMOTE consumer
+    WITHOUT fwa (fleet/placement/install.sh -> /usr/local/lib/placement on a pool host) is a REMOTE consumer
     (§5.3: it reads its projections, never a Studio hold file): None there too.
     B4c (t_fec4e1a6, spec §14.1 F5/F6): a fleet-pause FENCE hold closes the host to every consumer name, read first
     and independent of FWA_READERS (the exclusions row it replaces ignored the switch too)."""
@@ -1832,7 +1832,7 @@ class AdmitContext:
     def need(self, host: str) -> "admission.Estimate":
         """The shared estimate for admission and bands, its CPU never below the
         class's measured first-90-s CPU on ``host`` (t_19ad08c2: the CI allocator's per_runner floor 0.25 let 39 starts
-        through on nas-fleet that used ~0.69 CPU each). A lease's CPU only counts while it is unsettled, so that is
+        through on one host that used ~0.69 CPU each). A lease's CPU only counts while it is unsettled, so that is
         the number a start costs."""
         est = work_estimate.estimate(self.job_class, host, self.history, seed=self.seed)
         floor = dict(self.start_cpus).get(host)
@@ -2131,12 +2131,16 @@ def no_reading(host: str, now: Optional[float], stale_after_s: Optional[float], 
         return head + f"the last pushed file is {_ago(age)} old too"
     why = "it is not among the readings this caller was given"
     try:
-        row = json.loads((base / ROLES_REL).read_text(encoding="utf-8"))["hosts"][host]
+        try:
+            from . import roles_runtime  # noqa: PLC0415
+        except ImportError:
+            import roles_runtime  # noqa: PLC0415
+        row = roles_runtime.load(base / ROLES_REL)["hosts"][host]
         if row.get("state", "active") != "active":
             lc = row.get("last_change") or {}
             why = (f"the host is {row['state']} in {ROLES_REL} since {lc.get('at') or '?'} (card "
                    f"{lc.get('card') or 'none'}) and the kanban dispatcher does not probe such a host")
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+    except (ImportError, OSError, ValueError, KeyError, TypeError, AttributeError):
         pass
     return head + f"pushed file {_ago(age)} old not accepted because {why}"
 
@@ -2665,7 +2669,7 @@ def choose(table: HostTable, consumer: str, samples: Mapping[str, Optional[Sampl
                               lambda why: done(Decision(None, why, rows, consumer, fp)))
 
     # layer 3: per-job overrides (an ineligible target falls through; the gate always wins). A yields_overrides host
-    # (mbp-2026) never wins by continuity or the fast pick while an unflagged host is eligible (Ace msg
+    # (a laptop) never wins by continuity or the fast pick while an unflagged host is eligible (Ace msg
     # 1573943702118998158, t_6388e879: lower the MacBook's priority); affinity still wins anywhere
     unflagged = [r for r in eligible if not table.hosts[r.host].yields_overrides]
     for field in ("affinity", "continuity"):
@@ -3102,7 +3106,7 @@ def edit_update(reservation_id: str, *, owner: str, used=None, for_s: Optional[f
 # admission.live_leases charges such a row commit_gb minus the latest reading taken at or before the sample, at any
 # age (an ordinary row's RAM drops out after settle_s). It ends like any row: /release (materialized, failed launch,
 # cancelled) or its TTL (the producer stopped renewing). Only hosts listed in placement-policy ``vm_commit.hosts``
-# accept a NEW claim (trial: ci-box); a claim already booked stays counted wherever it is.
+# accept a NEW claim (trial: one host); a claim already booked stays counted wherever it is.
 #
 # A reading is credited only while it is fresh: taken in [sample_at - admission.SAMPLE_STALE_AFTER_S, sample_at] (the
 # host-sample freshness bound, 60 s). A stale, future or absent reading credits nothing: the full claim is charged.
@@ -4345,7 +4349,7 @@ class ActualRefused(PlacementError):
 
 def _same_host(measured, lease_host) -> bool:
     """A host-bound actual names the host it was measured on; it must be the lease's host id (case-insensitive:
-    a Linux hostname reads ACE-MEDIA for the table's ace-media). Absent / not a string = refused."""
+    a Linux hostname can read HOST-A for the table's host-a). Absent / not a string = refused."""
     return isinstance(measured, str) and bool(measured) and measured.strip().lower() == str(lease_host or "").lower()
 
 

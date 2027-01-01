@@ -16,7 +16,7 @@ reads its two inputs from disk and gives every caller the same kill switch.
                                                      ``unified``), for a reader in another process
 
 Demand file (one per class, atomic replace; the class's own scheduler writes it every tick):
-  {"schema": 1, "workload": "prism", "at": <epoch>, "queued": 64, "hosts": ["ci-box", "ace-ai"] | null,
+  {"schema": 1, "workload": "prism", "at": <epoch>, "queued": 64, "hosts": ["host-a", "host-b"] | null,
    "unit": {"cpus": 1.0, "ram_gb": 4.0, "gpu_mib": 0}, "unified": true}
 ``unified`` = the publisher's <WORKLOAD>_UNIFIED_ADMIT switch (absent in a file from an older publisher).
 ``hosts`` null = may run anywhere. A file older than demand_max_age_s, unreadable, or malformed holds nothing back
@@ -936,14 +936,23 @@ def _owned(path, workload, root=None, *, uid=...):
 
 
 def _owner_uid(workload, root=None):
-    """The configured filesystem owner of ``workload``'s store (UID), None when the policy names no resolvable one."""
+    """The configured filesystem owner of ``workload``'s store (UID): the policy's UID or login; when that login is
+    not one of this computer, the owner of the fleet root. None when neither resolves."""
     if pwd is None:  # native Windows: no POSIX owner, so no store is ever 'owned' (reads hold nothing back)
         return None
     owners = _read_policy(_root(root) / PRIORITY_REL).get("owners", {})
     owner = owners.get(workload, os.getuid()) if isinstance(owners, dict) else os.getuid()
     try:
         return owner if type(owner) is int else pwd.getpwnam(owner).pw_uid
-    except (KeyError, TypeError):
+    except KeyError:
+        # t_d199e751: the table may name a login this computer does not have. Its stores then belong to whoever owns
+        # this fleet root, the login that provisioned it and runs its allocator; with no owner every /demand/publish
+        # and /demand/authorize answered 503. A login that IS on this computer is never replaced by this rule.
+        try:
+            return os.stat(_root(root)).st_uid
+        except OSError:
+            return None
+    except TypeError:
         return None
 
 

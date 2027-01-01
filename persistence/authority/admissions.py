@@ -495,11 +495,12 @@ class CarrierRewind:
 
 @dataclass(frozen=True, slots=True)
 class ActiveReplace:
-    """The ``/retry`` replacement of the active transcript: the active rows become ``messages``, when the active ids are still ``expected_active_ids``."""
+    """The ``/retry`` replacement of the active transcript: the active rows become ``messages``, when the active ids are still ``expected_active_ids``. ``archive_dropped`` keeps the replaced rows as rewound ones instead of deleting them."""
 
     session_id: str
     messages: tuple[Mapping[str, Any], ...]
     expected_active_ids: tuple[int, ...]
+    archive_dropped: bool = False
 
 
 #: The ``/retry`` transcript rewrite ``admit`` runs inside the admission write.

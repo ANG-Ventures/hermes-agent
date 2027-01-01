@@ -913,6 +913,219 @@ def test_close_events_keep_their_order_when_the_clock_was_set_back(conn, monkeyp
     assert _close_events(conn) == before
 
 
+def _rewrite_lines(change):
+    """Put the journal file down again as ``change`` leaves the list of its records."""
+    path = journal.journal_path("default")
+    lines = change([json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line])
+    path.write_text("".join(json.dumps(r) + "\n" for r in lines), encoding="utf-8")
+
+
+def test_a_line_that_reached_the_file_late_does_not_hide_the_close_after_it(conn, monkeypatch, tmp_path, clock):
+    """Prism 758c7225212a: event A is in the snapshot, and its line got into the file behind the one of close B."""
+    monkeypatch.setattr(records, "caller_proof", lambda: ("apollo", "operator"))
+    clock(10.5)
+    tid = kb.create_task(conn, title="live", close_when="evidence: page loads")
+    late = kb.create_task(conn, title="its line is late")
+    snapshot = _snapshot(conn, tmp_path)
+    clock(0.5)
+    assert _cli("records", "close", "met", tid, "page loaded") == 0
+    before, events = close.close_condition(tid), _close_events(conn)
+    _rewrite_lines(lambda lines: sorted(lines, key=lambda r: r["task_id"] == late))
+    _recover(conn, snapshot)
+    assert (close.close_condition(tid), _close_events(conn)) == (before, events) and before.state == "met"
+
+
+def test_a_lost_close_stays_lost_when_its_time_is_ahead_of_the_board(conn, monkeypatch, tmp_path, clock):
+    """Prism a55a7f73c9fc: restored without its journal, then used with the clock set back."""
+    monkeypatch.setattr(records, "caller_proof", lambda: ("apollo", "operator"))
+    clock(0.5)
+    tid = kb.create_task(conn, title="live", close_when="manual")
+    old = _snapshot(conn, tmp_path)
+    clock(10.5)
+    assert _cli("records", "close", "met", tid, "read") == 0
+    _back_to(conn, old)
+    clock(-9.5)
+    kb.add_comment(conn, tid, "worker", "still working on it")
+    snapshot = _snapshot(conn, tmp_path)
+    later = kb.add_comment(conn, tid, "worker", "after the snapshot")
+    _recover(conn, snapshot)
+    assert close.close_condition(tid).state == "open" and not _close_events(conn)
+    assert kb.list_comments(conn, tid)[-1].id == later
+
+
+@pytest.mark.parametrize("in_snapshot", [False, True])
+def test_close_events_of_a_build_without_line_ids_all_come_back(conn, monkeypatch, tmp_path, clock, in_snapshot):
+    """Prism d5d46a849bd9: one second has a ``set``, a comment and the ``met`` that covers it."""
+    monkeypatch.setattr(records, "caller_proof", lambda: ("apollo", "operator"))
+    clock(0.5)
+    tid = kb.create_task(conn, title="live", close_when="manual")
+    snapshot = _snapshot(conn, tmp_path)
+    clock(5.5)
+    assert _cli("records", "close", "set", tid, "evidence: page loads") == 0
+    conn.execute("UPDATE task_events SET line_id=NULL")
+    if in_snapshot:
+        snapshot = _snapshot(conn, tmp_path)
+    kb.add_comment(conn, tid, "worker", "it loads")
+    assert _cli("records", "close", "met", tid, "page loaded") == 0
+    before = _close_events(conn)
+    assert [e["action"] for e in before] == ["set", "met"]
+    _rewrite_lines(lambda lines: [{k: v for k, v in r.items() if k not in ("line_id", "mono")} for r in lines])
+    for _ in range(2):   # the recovered board is a good snapshot too
+        _recover(conn, snapshot)
+        assert _close_events(conn) == before
+        snapshot = _snapshot(conn, tmp_path)
+
+
+def test_a_post_whose_id_another_card_has_is_not_a_copy_of_an_equal_one(conn, tmp_path, clock):
+    """Prism 5b1cd543fcc7: id 1 is on the other card, and an equal comment, with its own event, has id 2."""
+    clock(0.5)
+    tid, other = kb.create_task(conn, title="live"), kb.create_task(conn, title="other")
+    old = _snapshot(conn, tmp_path)
+    clock(5.5)
+    lost = kb.add_comment(conn, tid, "worker", "looks fine")
+    _back_to(conn, old)
+    assert kb.add_comment(conn, other, "worker", "unrelated") == lost
+    second = kb.add_comment(conn, tid, "worker", "looks fine")
+    snapshot = _snapshot(conn, tmp_path)
+    # A build without ``mono`` wrote them, so the time brings the lost post back.
+    _rewrite_lines(lambda lines: [{k: v for k, v in r.items() if k != "mono"} for r in lines])
+    for _ in range(2):
+        _recover(conn, snapshot)
+        assert [c.body for c in kb.list_comments(conn, tid)] == ["looks fine"] * 2
+        assert second in [c.id for c in kb.list_comments(conn, tid)]
+        snapshot = _snapshot(conn, tmp_path)
+
+
+def test_each_post_of_one_second_keeps_its_event(conn, tmp_path, clock):
+    """Prism 0274ec72c300: the second post is in the second of the first one, which the snapshot has."""
+    clock(0.2)
+    tid = kb.create_task(conn, title="live")
+    kb.add_comment(conn, tid, "worker", "first")
+    clock(10.5)
+    kb.create_task(conn, title="other")
+    snapshot = _snapshot(conn, tmp_path)
+    clock(0.7)
+    kb.add_comment(conn, tid, "worker", "second")
+    ids = [c.id for c in kb.list_comments(conn, tid)]
+    sql = "SELECT json_extract(payload, '$.comment_id') FROM task_events WHERE kind='commented' ORDER BY id"
+    for _ in range(2):
+        _recover(conn, snapshot)
+        assert [c.id for c in kb.list_comments(conn, tid)] == ids
+        assert [r[0] for r in conn.execute(sql)] == ids
+        snapshot = _snapshot(conn, tmp_path)
+
+
+def test_a_close_line_that_waited_for_the_commit_does_not_hide_a_later_comment(conn, monkeypatch, tmp_path, clock):
+    """Prism 29f10c01edb7: another process writes between the COMMIT of a close and the write of its line."""
+    from hermes_cli import kanban_db_connect as dbc
+
+    monkeypatch.setattr(records, "caller_proof", lambda: ("apollo", "operator"))
+    clock(0.5)
+    tid, other = kb.create_task(conn, title="live", close_when="manual"), kb.create_task(conn, title="other")
+    run, taken = dbc._post_commit_run, []
+
+    def paused(c):
+        if c is not conn and not taken:
+            taken.append(_snapshot(conn, tmp_path))
+            clock(1.5)
+            kb.add_comment(conn, other, "worker", "after the snapshot")
+        run(c)
+
+    monkeypatch.setattr(dbc, "_post_commit_run", paused)
+    assert _cli("records", "close", "met", tid, "read") == 0
+    events = [e.kind for e in kb.list_events(conn, other)]
+    _recover(conn, taken[0])
+    assert [c.body for c in kb.list_comments(conn, other)] == ["after the snapshot"]
+    assert [e.kind for e in kb.list_events(conn, other)] == events
+    assert close.close_condition(tid).state == "met"
+
+
+def test_the_event_of_a_renumbered_comment_names_its_new_id(conn, tmp_path, clock):
+    """Prism dd14857b159d: two posts of one id on one card, and the id on another card."""
+    clock(0.5)
+    tid, other = kb.create_task(conn, title="live"), kb.create_task(conn, title="other")
+    old = _snapshot(conn, tmp_path)
+    clock(5.5)
+    ids = []
+    for card, body in ((tid, "one"), (tid, "two"), (other, "three")):
+        _back_to(conn, old)
+        ids.append(kb.add_comment(conn, card, "worker", body))
+    assert len(set(ids)) == 1
+    snapshot = old
+    for _ in range(2):   # the recovered board is a good snapshot too
+        _recover(conn, snapshot)
+        assert [[c.body for c in kb.list_comments(conn, t)] for t in (tid, other)] == [["one", "two"], ["three"]]
+        for card in (tid, other):
+            assert [e.payload["comment_id"] for e in kb.list_events(conn, card) if e.kind == "commented"] == [
+                c.id for c in kb.list_comments(conn, card)]
+        snapshot = _snapshot(conn, tmp_path)
+
+
+@pytest.mark.parametrize("second", [1.2, -3600])
+def test_events_keep_their_order_when_the_clock_was_set_back(conn, tmp_path, clock, second):
+    """Prism 2365e8fb297a: the clock goes back between two posts, within one second or by an hour."""
+    clock(0.5)
+    tid = kb.create_task(conn, title="live")
+    snapshot = _snapshot(conn, tmp_path)
+    clock(1.8)
+    first = kb.add_comment(conn, tid, "worker", "first")
+    clock(second)
+    again = kb.add_comment(conn, tid, "worker", "second")
+    _recover(conn, snapshot)
+    rows = conn.execute("SELECT json_extract(payload, '$.comment_id') FROM task_events WHERE kind='commented' ORDER BY id")
+    assert [r[0] for r in rows] == [first, again]
+
+
+@pytest.mark.parametrize("again", [("set", "evidence: page loads"), ("met", "read again")])
+def test_a_close_of_the_same_version_in_another_history_is_not_the_end_of_the_snapshot(
+        conn, monkeypatch, tmp_path, clock, again):
+    """Prism 0826817851d2: restored without its journal, and closed again with the clock set back."""
+    monkeypatch.setattr(records, "caller_proof", lambda: ("apollo", "operator"))
+    clock(10.5)
+    tid = kb.create_task(conn, title="live", close_when="manual")
+    old = _snapshot(conn, tmp_path).rename(tmp_path / "old.db")
+    clock(5.5)
+    assert _cli("records", "close", "met", tid, "read") == 0
+    snapshot, version = _snapshot(conn, tmp_path), close.close_condition(tid).seq
+    _back_to(conn, old)
+    clock(7.5)
+    kb.add_comment(conn, tid, "worker", "between the two closes")
+    assert _cli("records", "close", again[0], tid, again[1]) == 0
+    before = close.close_condition(tid)
+    if before.seq != version:
+        raise RuntimeError("the two closes must have the same version")   # not the expected failure
+    for _ in range(2):   # the recovered board is a good snapshot too
+        _recover(conn, snapshot)
+        assert [c.body for c in kb.list_comments(conn, tid)] == ["between the two closes"]
+        assert [e["action"] for e in _close_events(conn)] == ["met", again[0]]
+        assert close.close_condition(tid) == before
+        snapshot = _snapshot(conn, tmp_path)
+
+
+def test_replay_into_a_board_with_the_linear_checkpoint_triggers(conn, monkeypatch, tmp_path):
+    """SQLite cannot even prepare a write on such a board without the function its triggers call."""
+    from hermes_cli import kanban_linear_checkpoint as checkpoint
+    from hermes_cli.kanban_journal_replay import replay_into
+
+    monkeypatch.setattr(records, "caller_proof", lambda: ("apollo", "operator"))
+    tid = kb.create_task(conn, title="live", close_when="manual")
+    snapshot = _snapshot(conn, tmp_path)
+    with sqlite3.connect(snapshot) as db:
+        db.execute(f"CREATE TABLE {checkpoint.TABLE}(incarnation TEXT, scope TEXT)")
+        db.execute(f"INSERT INTO {checkpoint.TABLE} VALUES('one', '[]')")
+        tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        made = [db.execute(sql) for name, sql in checkpoint.TRIGGERS.items()
+                if name.removeprefix("kanban_checkpoint_").rpartition("_")[0] in tables]
+        assert made
+        with pytest.raises(sqlite3.OperationalError, match="checkpoint_dirty"):
+            db.execute("DELETE FROM task_comments")
+    db.close()
+    kb.add_comment(conn, tid, "worker", "after the snapshot")
+    assert _cli("records", "close", "met", tid, "read") == 0
+    result = replay_into("default", snapshot, tmp_path / "recovered.db")
+    assert (result.comments_restored, result.closes_restored) == (1, 1)
+
+
 def test_an_older_build_reads_a_board_a_newer_one_opened(conn, monkeypatch):
     from hermes_cli import kanban_db_waits as waits, kanban_records_decisions as decisions
     from hermes_cli import kanban_records_pr_state as state, kanban_records_prs as prs, kanban_run_workers as workers

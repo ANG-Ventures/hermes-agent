@@ -81,6 +81,7 @@ def test_a_delegation_wait_lifts_when_a_batch_returns_not_only_when_the_timer_ru
         assert mgr.is_waiting() is True                     # all four still live: parked
     with patch.object(goals, "count_active_delegations", return_value=3):
         assert mgr.is_waiting() is False                    # one returned: barrier lifted early
+        assert mgr.evaluate_after_turn("batch 1 is back")["verdict"] == "subagents"  # its turn takes the park off
     assert mgr.state.waiting_until == 0.0 and mgr.state.waiting_on_delegations == 0
     # a plain timed wait (no delegations) is unaffected by the delegation count
     mgr.wait_for_seconds(1200, reason="cooldown")

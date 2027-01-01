@@ -62,9 +62,7 @@ from datetime import datetime, timezone
 from functools import lru_cache
 import os
 import shlex
-import shutil
 import sqlite3
-import tempfile
 import threading
 import time
 from pathlib import Path
@@ -90,9 +88,10 @@ DEFAULT_MIRROR_INTERVAL_S = 30.0
 #       last_outcome, canonical_completions, manual_run_at, manual_run_prompt, preflight_alerted, last_fire_error,
 #       restart_requeue_count, interval_fire_at, interval_fire_tick, repeat.completed
 #   cron/unreachable_retry.py plan_retry / clear_state           unreachable_retry
-#   cron/quota_hold.py plan_hold / clear_state                   quota_hold_until, quota_hold_cron_expr
+#   cron/quota_hold.py plan_hold / clear_state                   quota_hold_until, quota_hold_cron_expr, quota_hold_deadline
 #   request_restart_requeue / _apply_restart_requeue             restart_requeue, restart_requeue_count
-#   trigger_job                                                  manual_run_at, manual_run_prompt
+#   trigger_job                                                  manual_run_at, manual_run_prompt, manual_run_restore_at
+#   cron/extra_fire.py, cron/occurrence_store.py, _apply_restart_requeue  manual_run_restore_at (null: no slot under it)
 #   cron/scheduler_delivery.py (update_job per delivery)         last_delivery_unverified,
 #                                                                last_delivery_queued
 #   cron/monitor.py check_monitor                                monitor_state
@@ -106,10 +105,10 @@ RUNTIME_FIELDS = frozenset({
     "fire_claim", "run_claim", "pending_slot", "last_dispatch",
     "last_run_at", "next_run_at", "last_status", "last_error", "last_failure", "last_delivery_error",
     "last_delivery_unverified", "last_delivery_queued", "last_fire_error",
-    "failure_streak", "error_repeat_streak", "manual_run_at", "manual_run_prompt",
+    "failure_streak", "error_repeat_streak", "manual_run_at", "manual_run_prompt", "manual_run_restore_at",
     "preflight_alerted", "restart_requeue", "restart_requeue_count", "interval_fire_at",
     "interval_fire_tick",
-    "unreachable_retry", "quota_hold_until", "quota_hold_cron_expr", "monitor_state",
+    "unreachable_retry", "quota_hold_until", "quota_hold_cron_expr", "quota_hold_deadline", "monitor_state",
     "replay_pending", "next_run_expr",
     # per-run fields of the merged upstream scheduler (hermes-home 19632)
     "last_run_silent", "last_delivery_reached_none", "last_delivery_reached_none_execution_id",
@@ -596,77 +595,19 @@ def _schema_is_current(conn: sqlite3.Connection) -> bool:
     return wanted <= tables and {col for col, _ in _LATER_PENDING_COLUMNS} <= cols
 
 
-def _open_uri(path: Path, query: str) -> sqlite3.Connection:
-    """A connection that has read once: SQLite opens the file, its journal and its shared memory only then."""
-    conn = sqlite3.connect(f"{path.resolve().as_uri()}?{query}", uri=True, timeout=30.0, isolation_level=None)
-    try:
-        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
-    except BaseException:
-        conn.close()
-        raise
-    return conn
-
-
-def _in_memory(source: sqlite3.Connection) -> sqlite3.Connection:
-    """*source* (closed here) as a private copy."""
-    copied = sqlite3.connect(":memory:", isolation_level=None)
-    try:
-        with contextlib.closing(source):
-            source.backup(copied)
-    except BaseException:
-        copied.close()
-        raise
-    return copied
-
-
-def _open_copy(path: Path) -> Optional[sqlite3.Connection]:
-    """The database at *path* from a copy of its files: SQLite recovers those instead.
-    None when somebody opened or changed it meanwhile."""
-    files = [path, *(Path(f"{path}{end}") for end in ("-wal", "-journal"))]
-
-    def seen() -> list:
-        stats = [f.stat() if f.exists() else None for f in files]
-        return [Path(f"{path}-shm").exists(), *(st and (st.st_ino, st.st_size, st.st_mtime_ns) for st in stats)]
-
-    before = seen()
-    with tempfile.TemporaryDirectory(prefix="cron-read-") as tmp:
-        for f in files:
-            if f.exists():
-                shutil.copyfile(f, Path(tmp) / f.name)
-        if seen() != before:
-            return None
-        return _in_memory(_open_uri(Path(tmp) / path.name, "mode=rw"))
-
-
-def _open_traceless(path: Path) -> Optional[sqlite3.Connection]:
-    """``_open_unchanged`` without a trace, or None when the files changed under it."""
-    wal, shm = Path(f"{path}-wal"), Path(f"{path}-shm")
-    if wal.exists() and shm.exists():  # open in another process, or left by a killed one
-        try:
-            return _in_memory(_open_uri(path, "mode=ro&readonly_shm=1"))
-        except sqlite3.OperationalError as exc:
-            if getattr(exc, "sqlite_errorcode", 0) & 0xFF != sqlite3.SQLITE_PROTOCOL:
-                raise  # a copy could open without the rows this error is about: a log cut short under its writer
-            return _open_copy(path)  # a damaged header in a log nobody has open: empty to any reader
-    try:  # fails before it creates anything: a WAL database cannot be read without locks, nor one to recover
-        _open_uri(path, "mode=ro&nolock=1").close()
-    except sqlite3.OperationalError:
-        return _open_copy(path)
-    return _open_uri(path, "mode=ro")
-
-
 def _open_unchanged(path: Path) -> sqlite3.Connection:
     """Read-only, and no file beside *path* appears or changes: a plain read-only connection to a WAL database nobody
     has open creates its -wal and -shm, and rebuilds the -shm a killed process left. Once this process has the
     database open (``_anchors``), its shared memory is in use anyway and a plain connection is the cheap one.
     ``_opening``: a writer that opens the file while this process has the shared memory read-only could not write."""
+    from cron import traceless_db  # late: readers load this file by path
     with _opening.setdefault(str(path), threading.Lock()):
         with _anchors_lock:
             entry = _anchors.get(str(path))
         if entry is None or entry[1:] != (os.getpid(), _file_identity(path)):
             for _ in range(3):
                 try:
-                    if (conn := _open_traceless(path)) is not None:
+                    if (conn := traceless_db.open_traceless(path)) is not None:
                         return conn
                 except (OSError, sqlite3.OperationalError) as exc:
                     if getattr(exc, "sqlite_errorcode", 0) & 0xFF == sqlite3.SQLITE_BUSY:
@@ -674,7 +615,7 @@ def _open_unchanged(path: Path) -> sqlite3.Connection:
     # ``rw`` only when SQLite must first recover the file (a hot journal), which ``ro`` cannot.
     for mode in ("ro", "rw"):
         try:
-            return _open_uri(path, f"mode={mode}")
+            return traceless_db.open_uri(path, f"mode={mode}")
         except sqlite3.Error as exc:
             if mode == "rw" or not isinstance(exc, sqlite3.OperationalError):
                 raise
@@ -730,8 +671,7 @@ def _rows_of(conn: sqlite3.Connection) -> Dict[str, Dict[str, Any]]:
 
 
 def _stored_fields(conn: sqlite3.Connection, where: str = "", args: tuple = ()) -> List[tuple]:
-    """``[(job_id, fields)]`` of job_runtime; fields None: not a JSON object, or a text that is not UTF-8, which would
-    otherwise fail the read of every row."""
+    """``[(job_id, fields, stored text)]``; fields None: no JSON object, or not UTF-8, which would fail every row."""
     conn.text_factory = _text_or_bytes
     try:
         stored = conn.execute(f"SELECT job_id, fields FROM job_runtime {where}", args).fetchall()
@@ -743,9 +683,9 @@ def _stored_fields(conn: sqlite3.Connection, where: str = "", args: tuple = ()) 
             raise sqlite3.OperationalError("Could not decode to UTF-8 column 'job_id' of job_runtime")
         try:  # not the bytes: json.loads guesses their encoding
             value = None if isinstance(text, _NotUtf8) else json.loads(text)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, RecursionError):
             value = None
-        out.append((str(job_id), value if isinstance(value, dict) else None))
+        out.append((str(job_id), value if isinstance(value, dict) else None, text))
     return out
 
 
@@ -753,7 +693,7 @@ def _rows_and_unreadable(conn: sqlite3.Connection) -> tuple:
     """``(rows, unreadable_ids)``: every row that parses to a JSON object, and the ids of the rows
     that do not (counted, never silently dropped by a caller that deletes afterwards)."""
     stored = _stored_fields(conn)
-    return {jid: row for jid, row in stored if row is not None}, sorted(jid for jid, row in stored if row is None)
+    return {jid: row for jid, row, _ in stored if row is not None}, sorted(jid for jid, row, _ in stored if row is None)
 
 
 def row_texts(conn: sqlite3.Connection) -> Dict[str, str]:
@@ -789,7 +729,7 @@ def published_token(conn: sqlite3.Connection) -> Optional[int]:
 
 
 def read_row(conn: sqlite3.Connection, job_id: str) -> Optional[Dict[str, Any]]:
-    return next((row for _, row in _stored_fields(conn, "WHERE job_id=?", (str(job_id),))), None)
+    return next((row for _, row, _ in _stored_fields(conn, "WHERE job_id=?", (str(job_id),))), None)
 
 
 def read_all(cron_dir: Path) -> Dict[str, Dict[str, Any]]:
@@ -810,10 +750,11 @@ def upsert_rows(
     current: Optional[Dict[str, Dict[str, Any]]] = None,
     dirty: bool = True,
 ) -> int:
-    """Upsert *rows* and delete *delete_ids* on *conn* (caller owns the transaction). Rows equal to
-    *current* (when given) are skipped. Returns the number of rows written. Any write marks the
-    jobs.json mirror dirty unless *dirty* is False (rows adopted FROM the file)."""
+    """Upsert *rows* and delete *delete_ids* on *conn* (caller owns the transaction), skipping rows equal to *current*;
+    the number written. Any write marks the mirror dirty unless *dirty* is False (rows adopted FROM the file)."""
     global UPSERT_COUNT
+    from cron import damaged_rows  # late: readers load this file by path
+    damaged_rows.keep(conn, rows)
     now = time.time()
     written = 0
     for job_id, fields in rows.items():

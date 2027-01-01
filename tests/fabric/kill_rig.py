@@ -1,6 +1,6 @@
 """A kill rig for a chat turn on a pool computer: real processes, a real ``kill -9`` of the gateway.
 
-``python -m tests.fabric.kill_rig drive --root DIR --runs 50 --then redeliver|next|batch`` runs, per run and in a
+``python -m tests.fabric.kill_rig drive --root DIR --runs 50 --then redeliver|next|batch|voice`` runs, per run and in a
 directory of its own:
 
 1. a gateway process that sends message A to its pinned computer and is killed (SIGKILL, by itself, from a timer)
@@ -12,6 +12,11 @@ directory of its own:
 A's row, so A still waits; the second sends B with it (the batch [A, B]) and is killed after both rows are
 written and before they are released from the waiting file; to the third the platform delivers B again. The
 count is of B.
+
+``--then voice`` (Prism 9a590d41b3f1) is ``redeliver`` for a voice note with no caption, by the gateway's two paths to
+a turn: in one process the note waited behind a running turn (``_run_agent_queued_followup``), in the other it did not
+(``_handle_message_with_agent``); which comes first changes with the run. What is heard in the note and the path it is
+kept under differ between the two.
 
 ``--kill host`` kills the session process instead (the gateway lives, and answers that the turn gave no reply);
 the second step is then a new gateway process with the same message id.
@@ -55,6 +60,7 @@ HOST = "host-b"
 TURN_S = 0.3
 A, B = "message A: the code word is BANANA", "message B: and the other one is CHERRY"
 C = "message C: and the last one is DAMSON"
+VOICE = "voice note: the code word is ELDER"
 TOOL = "KILL_RIG_TOOL_CALL"   # set by ``--tool`` for the processes of a run
 
 
@@ -68,6 +74,38 @@ def _grant(session_id):
 class _Now:
     def __getitem__(self, _index):
         return time.monotonic()
+
+
+async def _voice_note(root: Path, path: str) -> dict:
+    """What the gateway's turn path hands to ``run_off_host`` for the voice note mV (*path*: waited, idle)."""
+    import pytest
+    from gateway import inbound_record
+    from gateway.platforms.event import MessageEvent, MessageType
+    from gateway.run import GatewayRunner
+    from tests.fabric.test_session_host import ALICE
+    from tests.gateway.test_placed_turn_words import _as_follow_up, _handed_over
+    clip = root / f"voice-{uuid.uuid4().hex}.ogg"
+    clip.write_bytes(b"OggS the same note")
+    event = MessageEvent(text="", source=ALICE, message_id="mV", media_urls=[str(clip)], media_types=["audio/ogg"],
+                         message_type=MessageType.VOICE)
+    if path == "waited":    # one that is read back from the durable queue has no such note
+        event.record_said("", [str(clip)])
+    heard = f"{VOICE}, as heard {path}"
+
+    async def transcribe(_runner, event, **_more):
+        inbound_record.heard(event, [{"path": str(clip), "transcript": heard}])
+        return heard
+
+    async def follow_up(_runner, event):
+        return await transcribe(_runner, event)
+    with pytest.MonkeyPatch.context() as patch:
+        if path == "waited":
+            handed = await _as_follow_up(patch, event, prepare=follow_up)
+        else:
+            patch.setattr(GatewayRunner, "_prepare_inbound_message_text",
+                          lambda self, *, event, **_more: transcribe(self, event))
+            handed = await _handed_over(root, patch, event=event)
+    return {name: handed[name] for name in ("message", "inbound_message_id", "persist")}
 
 
 def gateway(root: Path, text: str, message_id: str, kill_after_ms: float, slow_record_ms: float, kill: str) -> None:
@@ -109,6 +147,8 @@ def gateway(root: Path, text: str, message_id: str, kill_after_ms: float, slow_r
     fabric_turn.release = killed_at_release
 
     async def run():
+        turn = (await _voice_note(root, text) if message_id == "mV" else
+                {"message": text, "inbound_message_id": message_id})
         store = SessionStore(home / "sessions", GatewayConfig())
         entry = store.get_or_create_session(ALICE)
         host_pin.set_session_pin(store, entry.session_key, HOST)
@@ -130,7 +170,7 @@ def gateway(root: Path, text: str, message_id: str, kill_after_ms: float, slow_r
         hosts._started -= 60    # as a gateway that has run for a minute: its word on a chat with no lease counts
         result = await fabric_turn.run_off_host(
             Runner(store, hosts), history=store.load_transcript(entry.session_id), event_message_id=None,
-            scheduled_heartbeat=False, message=text, inbound_message_id=message_id, source=ALICE,
+            scheduled_heartbeat=False, **turn, source=ALICE,
             session_id=entry.session_id, session_key=entry.session_key, run_generation=1, context_prompt="")
         print(json.dumps({"reply": result["final_response"], "failed": bool(result.get("failed")),
                           "record": [r["content"] for r in store.load_transcript(entry.session_id)
@@ -197,7 +237,9 @@ def host(root: Path) -> None:
 
 
 def _role(root: Path, *args: str) -> subprocess.CompletedProcess:
-    env = {**os.environ, "HERMES_HOME": str(root / "gw"), "PYTHONPATH": os.getcwd()}
+    # The caller's own entries stay: where the dependencies come by PYTHONPATH, a child without them cannot start.
+    path = os.pathsep.join(filter(None, [os.getcwd(), os.environ.get("PYTHONPATH")]))
+    env = {**os.environ, "HERMES_HOME": str(root / "gw"), "PYTHONPATH": path}
     with open(root / "stderr.log", "ab") as errors:
         return subprocess.run([sys.executable, "-m", "tests.fabric.kill_rig", *args], env=env, stdout=subprocess.PIPE,
                               stderr=errors, timeout=300)
@@ -209,9 +251,14 @@ def one(root: Path, then: str, max_delay_ms: float, seed: int, slow_record_ms: f
     (root / "far").mkdir()
     (root / "keys.json").write_text(json.dumps({"k1": KEY.hex()}))
     delay = random.Random(seed).uniform(0, max_delay_ms)
-    counted = B if then == "batch" else A
+    counted = {"batch": B, "voice": VOICE}.get(then, A)
+    first, second = (A, "mA"), (B, "mB")
+    if then == "redeliver":
+        second = first
+    elif then == "voice":
+        first, second = [(path, "mV") for path in (("waited", "idle") if seed % 2 else ("idle", "waited"))]
     # batch: A must still wait when B is sent, so the first gateway dies between A's send and A's row
-    killed = _role(root, "gateway", str(root), A, "mA", str(delay), str(500.0 if then == "batch" else slow_record_ms), kill)
+    killed = _role(root, "gateway", str(root), *first, str(delay), str(500.0 if then == "batch" else slow_record_ms), kill)
     assert killed.returncode == (-signal.SIGKILL if kill == "gateway" else 0), (killed.returncode, killed.stdout)
     _far_process_gone(root)
     if then == "batch":
@@ -219,7 +266,7 @@ def one(root: Path, then: str, max_delay_ms: float, seed: int, slow_record_ms: f
         assert killed.returncode == -signal.SIGKILL, (killed.returncode, killed.stdout)
         _far_process_gone(root)
     ran_first = _runs(root, counted)
-    again = _role(root, "gateway", str(root), *((A, "mA") if then == "redeliver" else (B, "mB")), "-1", "0", kill)
+    again = _role(root, "gateway", str(root), *second, "-1", "0", kill)
     # Prism 2050fec56d25: a restart that failed before it sent anything is no trial, not "ran once"
     valid = again.returncode == 0 and bool(again.stdout.strip())
     said = json.loads(again.stdout.splitlines()[-1]) if valid else {"reply": f"(no result, rc {again.returncode})"}
@@ -268,7 +315,7 @@ def drive(root: Path, runs: int, then: str, max_delay_ms: float, workers: int, s
     with ThreadPoolExecutor(workers) as pool:
         results = list(pool.map(lambda index: one(root / f"{then}-{index:03d}", then, max_delay_ms, index,
                                                   slow_record_ms, kill), range(runs)))
-    name = "B" if then == "batch" else "A"
+    name = {"batch": "B", "voice": "the note"}.get(then, "A")
     for index, result in enumerate(results):
         print(f"run {index:03d} delay={result['delay_ms']:>6} ms  {name} ran {result['ran_before_restart']} -> "
               f"{result['ran']}  A asked in {result['asked']} turn(s)  reply={result['reply'][:70]!r}")
@@ -291,7 +338,7 @@ if __name__ == "__main__":
         parser = argparse.ArgumentParser(prog="python -m tests.fabric.kill_rig drive")
         parser.add_argument("--root", required=True, type=Path)
         parser.add_argument("--runs", type=int, default=50)
-        parser.add_argument("--then", choices=("redeliver", "next", "batch"), default="redeliver")
+        parser.add_argument("--then", choices=("redeliver", "next", "batch", "voice"), default="redeliver")
         parser.add_argument("--max-delay-ms", type=float, default=150.0)
         parser.add_argument("--workers", type=int, default=4)
         parser.add_argument("--slow-record-ms", type=float, default=0.0)
