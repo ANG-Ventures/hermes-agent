@@ -5,7 +5,7 @@ The incident (t_69572750, 2026-10-12): ``tests/hermes_cli/test_kanban_pr_owner.p
 tree a0fe4e9410 did ``monkeypatch.setattr(os, "kill", lambda pid, sig: signals.append(...))``.
 The file's own ``_dead_pid()`` is ``while True: try: os.kill(pid, 0) except ProcessLookupError:
 return pid``; under a recorder that never raises it never returns, the recorder list grew to
-34.6 GiB and ACE-AI hard-reset. Every poll-until-exception loop in the tree has the same
+34.6 GiB and a pool host hard-reset. Every poll-until-exception loop in the tree has the same
 shape, so a non-raising stand-in for one of these primitives is a latent hang, not a stub:
 
 * ``os.kill``            - ``kill(pid, 0)`` raising ``ProcessLookupError`` is how the tree

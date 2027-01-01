@@ -251,7 +251,7 @@ _EXCLUDED_ROOT_PATH_GLOBS = (
 # ROOT-anchored FILE globs: one fnmatch pattern per path component and the same length as the path, so
 # ``var/oneshot/*.tgz`` matches only files directly in var/oneshot/. 2026-10-25 (t_7da95544):
 _EXCLUDED_ROOT_FILE_PATH_GLOBS = (
-    ("var", "oneshot", "*.tgz"),            # land-home-pr.sh `git archive` exports shipped to ACE-AI (~190 MB each,
+    ("var", "oneshot", "*.tgz"),            # land-home-pr.sh `git archive` exports shipped to a pool host (~190 MB each,
                                             # 176 of them = 28 GiB); regenerable from the PR ref
     ("state", "gitconfig-watch", "*.ndjson"),  # gcw_es / backstop_poller append-only event logs (22 GiB); the
                                             # restic machine lane excludes them for the same reason

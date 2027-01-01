@@ -218,7 +218,7 @@ def test_model_options_cold_pricing_fetch_runs_off_the_request_path(monkeypatch)
     monkeypatch.setattr(inv, "_pricing_prewarm_threads", {})
     # Hermetic models.dev: with a cold registry, _strip_aggregator_overlaps -> is_routing_aggregator
     # -> get_provider fetched https://models.dev/api.json on this thread (2.65 s in a cProfile on
-    # ci-box, t_5ed2f92b). A warm registry keeps the picker on its cache path; the seam records
+    # a CI host, t_5ed2f92b). A warm registry keeps the picker on its cache path; the seam records
     # any fetch that still gets through.
     from agent import models_dev as mdev
 

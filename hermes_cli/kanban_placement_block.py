@@ -63,7 +63,7 @@ PLACEMENT_REASON_RE = re.compile(
     r"(?im)^[ \t]*host:[ \t]*[A-Za-z0-9]|\bhost:[ \t]*(?:studio|mac-studio)\b|studio[- ]placed|"
     r"(?:re-?run|re-?dispatch|re-?place)\w*\s+(?:it\s+|this\s+(?:card\s+)?)?on\s+(?:the\s+)?"
     r"(?:mac[- ]?)?studio|spilled to|placed on (?:ci-box|ace-ai|ace-media)|landed on (?:ci-box|ace-ai|ace-media)")
-# Sentence punctuation is not part of a host id ("host: studio." / "host: ace-ai,").
+# Sentence punctuation is not part of a host id ("host: studio." / "host: host-a,").
 _REASON_PIN_RE = re.compile(r"\bhost:[ \t]*([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)", re.IGNORECASE)
 # t_dde97120: the verdict for a scratch card whose block is "repo path missing on the pool host". The cure
 # is a task-private clone on whatever host runs it next, so the card goes back in the queue UNPINNED

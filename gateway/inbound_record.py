@@ -18,6 +18,9 @@ the steer row the agent writes (``steer_display_metadata``, t_b8fbfc54); a row b
 command (``/queue``, ``/moa``, ``/goal``, a ``/steer`` too late for the turn) makes of its message: ``text`` is the
 message as sent, command included (t_a93e8c07). With ``security.mask_card_numbers_user_messages`` on, a stored
 record that held a card number is masked, ``redacted`` and ``edited`` (``_stored``, t_aeb0267c).
+A Discord message that opens a turn carries one too (``event_record``, t_dd6ceb09); its ``text`` is without the bot's
+mention, and its ``transcript`` is of every clip of his own, never of one on the message he replied to. One steered into a
+running turn does not (``steer_record``).
 """
 
 from __future__ import annotations
@@ -100,6 +103,13 @@ def telegram_record(message: Any) -> dict:
             "message_id": ident(getattr(message, "message_id", None)), "date": date,
             "kind": kind, "text": text if isinstance(text, str) else None, "forwarded": bool(forwarded),
             "edited": getattr(message, "edit_date", None) is not None, "quoted": _quoted(message, bool(forwarded))}
+
+
+def event_record(event: Any, *, from_id: str, chat_id: str, text: str, kind: str, forwarded: bool, edited: bool) -> dict:
+    """The record of an *event* whose adapter reads these off the platform's message (``MessageEvent.record_sender``)."""
+    return {"platform": event.source.platform.value, "from_id": from_id, "chat_id": chat_id, "message_id": event.message_id,
+            "date": event.timestamp.timestamp(), "kind": kind, "text": text or None, "forwarded": forwarded,
+            "edited": edited, "quoted": forwarded or _own_text(text) != text}
 
 
 # Record fields that hold what the sender said; the gateway's inbound card mask applies to each.
@@ -259,6 +269,7 @@ def spooled(runner: Any, fields: Any, source: Any, text: str) -> tuple:
     held = fields or {}
     around = (held.get("channel_context"), held.get("reply_to_text"))
     said = [words for one in held.get("_said") or () for words in (one[0], *one[2])]
+    joined = [one[3] for one in held.get("_made_of") or ()]
     prompt, parts = held.get("_goal_prompt"), held.get("_parts") or ()
     steers = "\n\n".join(words for _who, words in parts)
     writers = [written.Part(*part) for part in held.get("_written") or ()]
@@ -275,7 +286,7 @@ def spooled(runner: Any, fields: Any, source: Any, text: str) -> tuple:
     repeats = wake_digest.repeats(meta)
     _each(repeats, names.append)
     turn_text = said_words(*said, *around, text)   # his words may hold a number the queued text lost to the mask
-    copies = said_words(*said, prompt, steers, *(rec.get(k) for k in _SAID), *names, *kept)
+    copies = said_words(*said, *joined, prompt, steers, *(rec.get(k) for k in _SAID), *names, *kept)
     # A cached file is named as its sender named it; a transcribed clip has left ``media_urls`` but not his words.
     files = [os.path.basename(path) for path in held.get("media_urls") or () if isinstance(path, str)]
     files += [clip for one in held.get("_said") or () for clip in one[1]]
@@ -309,6 +320,13 @@ def spooled(runner: Any, fields: Any, source: Any, text: str) -> tuple:
                for old, new in zip(held.get("media_urls") or (), out.get("media_urls") or ()) if isinstance(old, str)}
         said = [Said(one[0], tuple(now.get(clip) or hide(clip) for clip in one[1]), one[2]) for one in held["_said"]]
         out["_said"] = _masked_said(said, turn_text, numbers, masked_before)
+    if held.get("_made_of"):   # as ``_said``, and its files as ``media_urls``
+        words = _masked_said([Said(one[3]) for one in held["_made_of"]], turn_text, numbers, masked_before)
+        moved = dict(zip(held.get("media_urls") or (), out.get("media_urls") or ()))
+        out["_made_of"] = tuple(
+            Sent(*one[:3], kept.typed, tuple(moved.get(path, path) for path in one[4]
+                                             if path in moved or hide(os.path.basename(path)) == os.path.basename(path)))
+            for one, kept in zip(held["_made_of"], words))
     if prompt:   # it stays the start of the text, so an ended goal can still cut it
         starts = text.startswith(prompt) and len(masked) == len(text)
         out["_goal_prompt"] = masked[:len(prompt)] if starts else hide(prompt, json_quoting=True)
@@ -370,7 +388,7 @@ def spooled_file(path: Any) -> Any:
 _KEPT_NAMES = "_kept_names"
 
 # The event fields a durable admission commits beside the text (``session_envelope``), and the two that tell of a number.
-_ADMITTED = ("reply_to_text", "channel_context", "media_filenames", "metadata", "_said", "_written")
+_ADMITTED = ("reply_to_text", "channel_context", "media_filenames", "metadata", "_said", "_written", "_made_of")
 
 
 def _admitted_fields(event: Any) -> dict:
@@ -412,6 +430,13 @@ def row_content(content: Any, runner: Any = None, source: Any = None, turn: Any 
     if not _MAY_HOLD_CARD.search(said_words(around, content)) or not masking_on(runner, source):
         return content
     return mask_said_content(content, around, numbers)
+
+
+def words_to_name(words: str) -> str:
+    """The *words* of a message as its name holds them (``fabric_turn._parts``): the same whether they come from the
+    platform, from a joined turn or from a store, which hides a CVC by the card number of another message."""
+    from agent.redact_cards import mask_every_value
+    return mask_every_value(row_content(words)) if masking_on() else words
 
 
 def log_preview(words: Any, runner: Any = None, source: Any = None) -> str:
@@ -590,6 +615,40 @@ def event_words(words: Any, event: Any, runner: Any = None, turn: Any = "") -> A
     return row_content(words, runner, getattr(event, "source", None), said_words(*around, turn))
 
 
+class Sent(NamedTuple):
+    """One platform message of a turn, by what names it when the platform delivers it again
+    (``fabric_turn._parts``): its id, its edit, its adapter's ``delivery_id``, what its sender wrote, and the paths of
+    the files the turn has of it. ``MessageEvent._made_of`` holds one per message, in the order of the turn's text."""
+    message_id: str | None
+    revision: str | None = None
+    delivery_id: str | None = None
+    words: str = ""
+    files: tuple = ()
+
+
+def sent(event: Any) -> tuple:
+    """The platform messages *event* is made of. Of one that was joined with no other it is read from the event, so
+    it is asked before a skill, a transcript or a file's text is put into the text (``note_sent``)."""
+    if noted := getattr(event, "_made_of", None):
+        return tuple(Sent(*one[:-1], tuple(one[-1])) for one in noted)     # lists, from a restart's spool
+    typed = sender_typed(event)
+    message_id = getattr(event, "message_id", None)
+    return (Sent(str(message_id) if message_id else None, getattr(event, "edit_revision", None),
+                 getattr(event, "delivery_id", None), (getattr(event, "text", None) or "") if typed is None else typed,
+                 tuple(getattr(event, "media_urls", None) or ())),)
+
+
+def note_sent(event: Any) -> None:
+    """*event*'s turn is about to be prepared: what it is made of is kept as it came."""
+    event._made_of = sent(event)
+
+
+def _sent_together(target: Any, others: tuple) -> tuple:
+    """``_made_of`` of *target* once it absorbs *others*. Asked before their text and files are joined, or *target* was
+    noted before (``note_sent``: Telegram's batches)."""
+    return (*sent(target), *(one for other in others for one in sent(other)))
+
+
 def mark_merged(target: Any, *others: Any) -> None:
     """``target`` absorbed ``others`` (text or media batching): its record no longer names one message, and its
     ``_said`` is that of the batch. Rebinds a fresh ``metadata`` dict, so a shallow copy's source
@@ -602,6 +661,7 @@ def mark_merged(target: Any, *others: Any) -> None:
             getattr(e, "message_id", None), *(getattr(e, "_constituent_message_ids", None) or ()), *getattr(e, "merged_message_ids", ()))]
         target.merged_message_ids = tuple(dict.fromkeys(str(mid) for mid in ids if mid is not None))
     try:  # every merge site calls this, also on Discord (no record): session_model consent reads it (t_bd8162f6)
+        target._made_of = _sent_together(target, others)   # before ``_said`` is the batch's
         target.inbound_merged, target._said_apart = True, False
         target._maybe_answered = any(getattr(e, "_maybe_answered", False) for e in (target, *others))
         for files in ("_followup_files", "_update_files", "_spooled_updates"):
@@ -630,8 +690,13 @@ def words_mixed(event: Any) -> bool:
 def mark_edited(event: Any) -> None:
     """``/queue edit`` replaced the text of a queued *event*: its record keeps the original words, ``edited``, so they
     approve nothing, and no message said the new text (``one_message``). Rebinds a fresh ``metadata`` dict, as
-    ``mark_merged`` does."""
-    event._one_message = False
+    ``mark_merged`` does. The new text is another input than the message (``Sent``), so no adapter's name of the
+    message's version stands for it beside the id."""
+    message_id = getattr(event, "message_id", None)
+    event._one_message, event._made_of = False, (Sent(
+        str(message_id) if message_id else None, getattr(event, "edit_revision", None),
+        None if message_id else getattr(event, "delivery_id", None), getattr(event, "text", None) or "",
+        tuple(getattr(event, "media_urls", None) or ())),)
     meta = getattr(event, "metadata", None)
     if isinstance(meta, dict) and isinstance(rec := meta.get(KEY), dict):
         event.metadata = {**meta, KEY: {**rec, "edited": True}}
@@ -743,11 +808,19 @@ def _sender(source: Any, sender_id: Any, name: Any) -> tuple:
     return (sender_id, name, True) if is_bot else (sender_id, name)
 
 
+def steer_record(event: Any) -> dict | None:
+    """The record *event* keeps when it is steered into a running turn. None on Discord: the steer's envelope names its
+    sender there, and by the record's message id a turn made of an unread steer would get another prompt text (the
+    triggering-message note) and quote that message."""
+    rec = display_metadata(event).get(KEY)
+    return None if rec is None or rec.get("platform") == Platform.DISCORD.value else rec
+
+
 def steering(event: Any, internal: bool) -> Any:
     """``interrupt_control.steer_senders`` of the words *event* steers into a running turn, with its record: unknown
     without an event."""
     return steer_senders(NOTICE if internal else _senders(event), shared=event is not None and shared_chat(event.source),
-                         record=display_metadata(event).get(KEY))
+                         record=steer_record(event))
 
 
 def steered_record() -> Any:
@@ -802,13 +875,14 @@ def leftover_source(meta: Any, source: Any) -> Any:
 
 
 def leftover_writers(meta: Any, source: Any) -> dict[str, Any]:
-    """The ``MessageEvent`` fields that say who wrote the turn an unread steer becomes. None of them (it is *source*'s own
-    user's) in a DM of one person. In a ``shared_chat`` words nobody recorded a sender for are an unknown sender's, and
+    """The ``MessageEvent`` fields that say of which messages the turn an unread steer becomes is made, and who wrote it:
+    none of the latter (it is *source*'s own user's) in a DM of one person. In a ``shared_chat`` words nobody recorded a sender for are an unknown sender's, and
     notices alone are nobody's (``NOTICE``)."""
+    made_of = {"_made_of": getattr(meta, "made_of", None) or None}
     if not shared_chat(source):
-        return {}
+        return made_of
     words = getattr(meta, "words", None) or ()
-    return {"_senders": joint_senders(who for who, _text in words) or UNKNOWN, "_parts": words}
+    return {**made_of, "_senders": joint_senders(who for who, _text in words) or UNKNOWN, "_parts": words}
 
 
 def client_writers(source: Any, text: Any) -> dict[str, Any]:
@@ -915,15 +989,23 @@ def attach_transcript(event: Any, audio_paths: Any, clips: Any) -> None:
     ``{"path", "transcript", "provider"}`` per clip the STT step finished. Only a message with exactly one clip and
     one non-empty transcript of it gets ``transcript``; anything else (several clips, a failed or empty STT, a
     record that is not voice/audio) writes ``transcript: None``, so a re-run cannot leave a stale one behind.
-    Rebinds a fresh ``metadata`` dict, as ``mark_merged`` does."""
+    Rebinds a fresh ``metadata`` dict, as ``mark_merged`` does.
+    On Discord a turn also gets the clips of the message its sender replied to, and a message can hold several files:
+    ``transcript`` is there what was heard in all clips of his own (``_said``), whatever its first file is."""
     meta = getattr(event, "metadata", None)
     rec = meta.get(KEY) if isinstance(meta, dict) else None
-    if not isinstance(rec, dict) or rec.get("kind") not in TRANSCRIBED_KINDS:
+    by_clip = isinstance(rec, dict) and rec.get("platform") == Platform.DISCORD.value and not rec.get("merged")
+    if not isinstance(rec, dict) or not (by_clip or rec.get("kind") in TRANSCRIBED_KINDS):
         return
     paths = list(dict.fromkeys(audio_paths or []))
     done = [c for c in clips or [] if isinstance(c, dict) and c.get("path") in paths]
     text, source = None, None
-    if len(paths) == 1 and len(done) == 1:
+    if by_clip:
+        own = {name for one in getattr(event, "_said", None) or () for name in one[1]}
+        his = [c for c in done if c.get("transcript") and os.path.basename(c["path"]) in own]
+        if his:
+            text, source = "\n".join(c["transcript"] for c in his), his[0].get("provider")
+    elif len(paths) == 1 and len(done) == 1:
         tx = done[0].get("transcript")
         if isinstance(tx, str) and tx.strip():
             text, source = tx, (str(done[0].get("provider")) if done[0].get("provider") else None)
@@ -999,26 +1081,9 @@ def sender_words(event: Any) -> tuple:
 
 def sender_typed(event: Any) -> str | None:
     """What the sender of *event* typed in it, and nothing heard in a clip: the same for the same message
-    however often it is transcribed (``fabric_turn._entry`` names a message by it). None when nothing is
-    recorded as his."""
+    however often it is transcribed (``sent``). None when nothing is recorded as his."""
     recorded = None if getattr(event, "internal", False) else getattr(event, "_said", None)
     return "\n".join(typed for typed, _clips, _heard in recorded) if recorded else None
-
-
-def follow_up_typed(event: Any) -> str | None:
-    """``sender_typed`` of a follow-up's *event*, else its text: a first turn of the same message is named by it too
-    (``title_user_message``). Called before the turn's preparation puts a transcript or a file into the text."""
-    typed = sender_typed(event)
-    return (getattr(event, "text", None) or None) if typed is None else typed
-
-
-def delivery_name(event: Any) -> str | None:
-    """*event*'s ``delivery_id``, told apart by how many files it brought. SimpleX hands on the caption alone when the
-    file is late, and Signal a message without the file it could not fetch; after a restart the whole message comes
-    under the same id, and that one was not run yet. Not in ``delivery_id`` itself: a typed ``/approve`` is used up by
-    it, with or without its file."""
-    delivery_id = getattr(event, "delivery_id", None)
-    return f"{delivery_id} with {len(event.media_urls)} files" if delivery_id and event.media_urls else delivery_id
 
 
 def _words(recorded: Any) -> tuple:
@@ -1034,6 +1099,7 @@ class SteerMetadata(dict):
     said: Any = None
     words: Any = None
     shared: bool = False
+    made_of: tuple = ()    # the messages it is made of (``Sent``); empty when one was steered with no event
     wakes: tuple = ()
 
 
@@ -1057,6 +1123,11 @@ def followup_words(event: Any, meta: Any, source: Any) -> tuple:
     return sender_words(event) if event is not None else _words(leftover_said(meta, source))
 
 
+def leftover_sent(meta: Any, source: Any) -> tuple:
+    """``sent`` of the turn an unread steer becomes with no event of its own."""
+    return getattr(meta, "made_of", None) or (Sent(leftover_message_id(meta), words="\n".join(followup_words(None, meta, source))),)
+
+
 def leftover_message_id(meta: Any) -> str | None:
     """The platform message id a leftover steer's row carries (``platform_message_id``: restart dedup and the
     chat-buy gate's ``telegram:<id>`` lookup), from its record; ``None`` when the row merged several messages."""
@@ -1076,6 +1147,8 @@ def steer_display_metadata(drained_text: Any, entries: Any, words: Any = None, s
     out = SteerMetadata()
     out.said = [e[3][1:] for e in entries if len(e) > 3 and e[3]]
     out.words, out.shared, out.wakes = words, shared, steered_wakes(entries)
+    made_of = [e[6] if len(e) > 6 else () for e in entries]
+    out.made_of = tuple(one for its in made_of for one in its) if all(made_of) else ()
     recs = [e[2] for e in entries if len(e) > 2 and isinstance(e[2], dict)]
     if not recs:
         return out

@@ -97,16 +97,30 @@ def _said(text: str, labelled: bool) -> str:
 
 
 def _may_quote(record: Mapping[str, Any]) -> bool:
-    """Whether *record*'s message can hold a native Telegram quote, which its text does not show. ``quoted`` is None when
-    the update could not say; a voice note has no text to quote in."""
+    """Whether *record*'s message can hold another's words that its text does not show as such: a forward's, or a native
+    Telegram quote. ``quoted`` is None when the update could not say; a voice note has no text to quote in."""
+    if record.get("forwarded"):
+        return True
     if record.get("platform") != "telegram" or "quoted" not in record or record["quoted"] is False:
         return False
     return bool(record["quoted"]) or record.get("kind") not in ("voice", "audio")
 
 
+def _recorded_words(record: Mapping[str, Any]) -> str:
+    """What the sender of a Discord message typed and said in it, by the adapter's account (``gateway.inbound_record``).
+    The row's text also has what was heard in a voice note on the message he replied to, and does not say whose it is."""
+    from gateway.inbound_record import said
+
+    own = said(record.get("text") or "", forwarded=record.get("forwarded"))
+    return " ".join(" ".join((record.get("transcript") or "", *(one.typed for one in own))).split())
+
+
 def _row_words(row: Mapping[str, Any], metadata: Mapping[str, Any], quotes: bool, labelled: bool) -> str:
     """The sender's words in a row of one message. Of one that *quotes*, what the adapter told apart as typed by him; ""
     when the row does not say. A row that is ``human`` as a whole quotes in its reply pointer only."""
+    record = metadata.get("inbound_record") or {}
+    if record.get("platform") == "discord" and not record.get("merged"):
+        return _recorded_words(record)
     text = flatten_message_text(row["content"])
     if not quotes or row["origin"] == "human":
         return _said(text, labelled)

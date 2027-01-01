@@ -3,7 +3,7 @@
 # `github-staff` three times on 10-08 (GitHub Support #4838502); a disabled workflow never
 # triggers, so no PR on this repo gets CI. This file is NOT active by default: it ships with
 # its triggers commented out. To arm (one click, operator only, and ONLY if Support has not
-# answered): (1) set repo var CI_RUNNER_LABELS to ["self-hosted","ace-ai"] so the copy runs on
+# answered): (1) set repo var CI_RUNNER_LABELS to ["self-hosted","<pool label>"] so the copy runs on
 # our iron, not hosted minutes (the likely trigger); (2) uncomment the `on:` block below;
 # (3) merge. The gate job keeps the name `all-checks-pass`, which is what branch protection and
 # the merge queue require, so no ruleset change is needed. Disarm = delete this file.
@@ -42,7 +42,7 @@ name: CI (local fallback)
 # below. Any PR touching ``.github/workflows/**`` also needs the ``ci-reviewed``
 # label or the Review label gate hard-blocks it.
 #
-# OVERFLOW (2026-09-20). The pool has 17 slots (ace-ai 8 + ace-media 8 +
+# OVERFLOW (2026-09-20). The pool has 17 slots (8 + 8 on two hosts +
 # studio 1) and a PR/merge_group run wanted 26 of them — 16 test slices plus
 # 10 non-test jobs — so jobs queued 4.6 min on average (max 14.4) to run for
 # 3.3. GitHub cannot spill a full self-hosted pool onto hosted runners by
@@ -143,7 +143,7 @@ concurrency:
   # merge_group was previously excluded, which stranded a full 44-job run every
   # time the queue reshuffled: GitHub creates a NEW gh-readonly-queue/... branch
   # per batch candidate, the old batch's run stays queued forever, and those
-  # orphans keep competing for the self-hosted ACE-AI pool. Measured 2026-09-19:
+  # orphans keep competing for the self-hosted pool. Measured 2026-09-19:
   # 17 orphaned merge_group runs across PRs 711/712/715/716 (already evicted from
   # the queue) starved a seconds-long `all-checks-pass` rollup job for 3.5 hours,
   # blocking PR #713 behind head-of-line contention on a pool that was otherwise

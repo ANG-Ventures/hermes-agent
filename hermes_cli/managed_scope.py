@@ -12,8 +12,10 @@ import copy
 import logging
 import os
 import threading
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, Iterator, Optional
 
 
 # Stale-module bridge: this module binds ``utils`` names at import time, so a fresh
@@ -71,6 +73,20 @@ def _under_pytest() -> bool:
     return _in_test_context()
 
 
+_SCOPE_OFF: ContextVar[bool] = ContextVar("_SCOPE_OFF", default=False)
+
+
+@contextmanager
+def without_managed_scope() -> Iterator[None]:
+    """Read config as a machine without this one's managed scope does: for a caller that asks what another host makes
+    of a home it is sent. Never for a decision about this machine, where the scope is policy."""
+    token = _SCOPE_OFF.set(True)
+    try:
+        yield
+    finally:
+        _SCOPE_OFF.reset(token)
+
+
 def get_managed_dir() -> Optional[Path]:
     """Resolve the managed-scope directory, or None when no scope is present.
 
@@ -79,6 +95,8 @@ def get_managed_dir() -> Optional[Path]:
     (``default_managed_dir``: none on Windows). A missing directory resolves to None — the common
     case, so it must be cheap + side-effect-free.
     """
+    if _SCOPE_OFF.get():
+        return None
     override = os.environ.get("HERMES_MANAGED_DIR", "").strip()
     if override:
         p = Path(override)

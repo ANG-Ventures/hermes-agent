@@ -268,7 +268,7 @@ _startup_fast.ensure_project_root_on_path()
 
 # ``hermes --run-module <mod> [args]``: the store launcher's verb, also served by the venv console
 # script. Service hooks (systemd ExecStop/ExecStopPost, the launchd stderr wrapper) persist it, and a
-# unit repointed at ``<checkout>/venv/bin/hermes`` (ACE-AI single-venv contract) used to fail every
+# unit repointed at ``<checkout>/venv/bin/hermes`` (one host's single-venv contract) used to fail every
 # stop with "'gateway.systemd_stop_mark' is not a `hermes` command" (t_d9e5d1c2). Before profile
 # resolution and heavy imports, exactly as ``_launchers._launcher_script`` does it.
 if sys.argv[1:2] == ["--run-module"]:

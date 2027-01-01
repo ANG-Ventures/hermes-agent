@@ -6,7 +6,7 @@ registration run end to end with no network.
 
 Copy-on-write: tests marked ``real_cow`` need a clone-capable filesystem (APFS,
 XFS reflink=1, btrfs, ZFS block cloning). pytest's tmp dir is used when it can
-clone; otherwise ``HERMES_WORKTREE_CACHE_TEST_DIR`` names one (on ACE-AI /tmp
+clone; otherwise ``HERMES_WORKTREE_CACHE_TEST_DIR`` names one (on a pool host /tmp
 is ext4, the workspace volume is XFS). With neither, the real-clone tests skip
 and the guard tests run against an injected copy primitive.
 """
@@ -707,7 +707,7 @@ def test_kanban_clone_on_copies_from_the_template(env, cow, monkeypatch):
 
 
 def test_kanban_clone_blob_none_filter_is_served_from_the_template(env, cow, monkeypatch):
-    """5 of 11 ci-box card checkouts fell back on ``--filter=blob:none`` (t_ef5e004a): a full
+    """5 of 11 card checkouts on a CI host fell back on ``--filter=blob:none`` (t_ef5e004a): a full
     template copy holds every blob that filter would fetch lazily, so the cache serves it."""
     built(env)
     want = snapshot(plain(env, "plain", branch="feat"))
@@ -850,7 +850,7 @@ def test_kanban_clone_options_the_cache_cannot_make_run_plain_with_a_row(env, co
 
 
 # --------------------------------------------------------------------------- ZFS: EAGAIN on a dirty block (t_877a0b28)
-# nas-fleet (OpenZFS 2.3.4, block_cloning active, zfs_bclone_wait_dirty=0): cp --reflink=always of a file written
+# a ZFS host (OpenZFS 2.3.4, block_cloning active, zfs_bclone_wait_dirty=0): cp --reflink=always of a file written
 # in the open txg fails "Resource temporarily unavailable"; the same file clones once the txg syncs. The probe wrote
 # a fresh file every time, so the host read as no_cow_fs on every create.
 
@@ -973,7 +973,7 @@ def test_a_card_loop_run_home_reads_the_pool_host_switch(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     (tmp_path / "fleet-drive").mkdir()
     worker = tmp_path / ".hermes-worker"
-    worker.symlink_to(tmp_path / "fleet-drive")                     # ace-ai and ace-media: the root is a link
+    worker.symlink_to(tmp_path / "fleet-drive")                     # some pool hosts: the root is a link
     (worker / "config.yaml").write_text("worktree_cache:\n  enabled: true\n  scopes: [kanban_clone]\n")
     buf = io.BytesIO()
     tarfile.open(fileobj=buf, mode="w:gz").close()
@@ -992,7 +992,7 @@ def test_a_card_loop_run_home_reads_the_pool_host_switch(tmp_path, monkeypatch):
 
 
 # --------------------------------------------------------------------------- templates root per volume (t_259301d7)
-# nas-fleet: card workspaces on /srv/fleet (ZFS dataset nas-fleet-scratch), the default templates root
+# a ZFS host: card workspaces on /srv/fleet (its own ZFS dataset), the default templates root
 # on the container rootfs (another dataset): every real kanban_clone fell back cross_volume.
 
 
