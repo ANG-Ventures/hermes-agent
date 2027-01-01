@@ -1740,22 +1740,24 @@ def _handle_attachment_read(args: dict, **kw) -> str:
         _check(path.is_relative_to(base) and path.is_file(),
                f"attachment {att_id} of {tid}: stored file is not inside the card's attachments "
                "directory; refusing to read it")
-    # One pass: hash the whole file, keep only the requested range.
-    whole = hashlib.sha256()
-    data = b""
-    size = 0
-    with open(path, "rb") as fh:
-        for block in iter(lambda: fh.read(1 << 20), b""):
-            lo, hi = max(offset - size, 0), min(offset + length - size, len(block))
-            if lo < hi:
-                data += block[lo:hi]
-            whole.update(block)
-            size += len(block)
-    _check(ranged or size <= cap,
-           f"attachment {att_id} ({att.filename}) is {size} bytes, over the "
-           f"{cap}-byte kanban_attachment_read cap; nothing returned. Read it in ranges "
-           f"with offset/length (each at most {cap} bytes)")
-    _check(offset <= size, f"offset {offset} is past the end of attachment {att_id} ({size} bytes)")
+        # One pass: hash the whole file, keep only the requested range.
+        whole = hashlib.sha256()
+        data = b""
+        size = 0
+        with open(path, "rb") as fh:
+            for block in iter(lambda: fh.read(1 << 20), b""):
+                lo, hi = max(offset - size, 0), min(offset + length - size, len(block))
+                if lo < hi:
+                    data += block[lo:hi]
+                whole.update(block)
+                size += len(block)
+        _check(ranged or size <= cap,
+               f"attachment {att_id} ({att.filename}) is {size} bytes, over the "
+               f"{cap}-byte kanban_attachment_read cap; nothing returned. Read it in ranges "
+               f"with offset/length (each at most {cap} bytes)")
+        _check(offset <= size, f"offset {offset} is past the end of attachment {att_id} ({size} bytes)")
+        # Last, so a refused read leaves none; before the reply, so no bytes go out unrecorded.
+        kb.record_attachment_read(conn, att, by=_persisted_identity())
     out: dict[str, Any] = {
         "task_id": tid, "attachment_id": att_id, "filename": att.filename,
         "content_type": att.content_type, "size_bytes": size,

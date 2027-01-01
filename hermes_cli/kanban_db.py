@@ -436,7 +436,8 @@ def _assert_not_delegated_child_mutation(path: str | Path | None = None) -> None
 
     Reads are allowed: a child's :func:`connect` opens the existing DB with
     ``PRAGMA query_only=ON`` and skips schema/migration writes. The only write
-    exception is :func:`add_comment` (append-only, author marked as subagent).
+    exceptions are :func:`add_comment` (append-only, author marked as subagent)
+    and the audit row of a read it was served (:func:`record_attachment_read`).
     """
     if _DELEGATED_CHILD_COMMENT_GRANT.get():
         return
@@ -10077,6 +10078,16 @@ def list_attachments(conn: sqlite3.Connection, task_id: str) -> list[Attachment]
 def get_attachment(conn: sqlite3.Connection, attachment_id: int) -> Optional[Attachment]:
     r = conn.execute("SELECT * FROM task_attachments WHERE id = ?", (attachment_id,)).fetchone()
     return None if r is None else Attachment.from_row(r)
+
+
+def record_attachment_read(conn: sqlite3.Connection, att: Attachment, *, by: str) -> None:
+    """One ``attachment_read`` event: who was handed the bytes, never what they are or where they lie (t_4948f32a).
+    A delegate child may read, so it may also leave this row: fixed payload, no card state."""
+    _, session_id = _task_actors.event_writer("attachment_read")
+    lift = delegated_child_write(conn) if _is_delegated_child() else contextlib.nullcontext()
+    with lift, write_txn(conn):
+        _append_event(conn, att.task_id, "attachment_read",
+                      {"attachment_id": att.id, "by": by, "session": session_id})
 
 
 def delete_attachment(conn: sqlite3.Connection, attachment_id: int) -> Optional[Attachment]:
@@ -19966,7 +19977,7 @@ def idle_apollo_todos(conn: sqlite3.Connection, cutoff: int, limit: int,
     sql = """
         SELECT t.id, max(t.created_at, coalesce((
             SELECT max(e.created_at) FROM task_events e WHERE e.task_id = t.id
-            AND e.kind NOT IN ('mechanical_wake', 'needs_operator')
+            AND e.kind NOT IN ('mechanical_wake', 'needs_operator', 'attachment_read')
         ), t.created_at)) AS quiet_since
         FROM tasks t WHERE t.status = 'todo' AND t.assignee = 'human:apollo'
         AND t.next_eligible_at IS NULL AND t.created_at <= ?

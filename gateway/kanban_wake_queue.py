@@ -72,6 +72,7 @@ HOUSEKEEPING_KINDS = frozenset({
     "allocation_wait",                                              # no host is free yet: the card stays ready
     "dispatch_scope_partial", "dispatch_scope_unknown", "dispatch_collision_warning",   # the file overlap check's notes
     "boomerang_helper_answer",                                      # another event's helper answered
+    "attachment_read",                                              # someone was handed a file's bytes
     "notify_suppressed"})                                           # a chat line was withheld
 #: An unreadable board is tried this often before the wake goes to the home its claim names.
 _CHECK_TRIES, _CHECK_RETRY_S = 3, 2.0

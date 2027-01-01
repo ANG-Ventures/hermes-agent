@@ -80,6 +80,7 @@
    "hermes_cli.kanban_db.list_lane_model_overrides",
    "hermes_cli.kanban_db.own_cards",
    "hermes_cli.kanban_db.pin_flagship_reason",
+   "hermes_cli.kanban_db.record_attachment_read",
    "hermes_cli.kanban_db.reset_stranded_workspace",
    "hermes_cli.kanban_db.review_awaiting_human",
    "hermes_cli.kanban_db.review_claim_run_for_session",
@@ -301,6 +302,7 @@
   "hermes_cli.kanban_db.reassign_task": "record",
   "hermes_cli.kanban_db.reclaim_task": "claim_liveness",
   "hermes_cli.kanban_db.recompute_ready": "record",
+  "hermes_cli.kanban_db.record_attachment_read": "local_only",
   "hermes_cli.kanban_db.release_unbound_review_claim": "claim_liveness",
   "hermes_cli.kanban_db.reopen_review_task": "record",
   "hermes_cli.kanban_db.reopen_task": "record",
@@ -2717,6 +2719,12 @@
    "_handle_attachment_read": [
     {
      "callee": "hermes_cli.kanban_db.SqliteRecordStore",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
+     "callee": "hermes_cli.kanban_db.record_attachment_read",
      "count": 1,
      "kind": "handle",
      "mode": "positional"

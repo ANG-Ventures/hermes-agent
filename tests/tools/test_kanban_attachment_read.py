@@ -199,3 +199,106 @@ def test_worker_context_points_at_the_read_tool(pool_worker):
         conn.close()
     assert "kanban_attachment_read" in ctx
     assert f"id {att}" in ctx
+
+
+def _read_events() -> list:
+    """Every ``attachment_read`` event on the board, whichever card it is on."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    conn = kbc.connect()
+    try:
+        return [kb.Event.from_row(r) for r in conn.execute(
+            "SELECT * FROM task_events WHERE kind = 'attachment_read' ORDER BY id")]
+    finally:
+        conn.close()
+
+
+def test_a_read_leaves_one_event_that_names_the_reader(pool_worker, monkeypatch):
+    """t_4948f32a: who read a leaked file is answered from the board, and the event does not leak it again."""
+    monkeypatch.setenv("HERMES_SESSION_ID", "20270101_000000_reader")
+    att = _store(pool_worker["parent"], "leaked-name.txt", b"hunter2\n")
+    assert _read({"attachment_id": att, "task_id": pool_worker["parent"]})["text"] == "hunter2\n"
+    (event,) = _read_events()
+    assert event.task_id == pool_worker["parent"] and event.created_at > 0
+    # The whole payload: no content, no file name, no path.
+    assert event.payload == {"attachment_id": att, "by": "test-worker", "session": "20270101_000000_reader"}
+    assert (event.actor_profile, event.actor_session_id) == ("test-worker", "20270101_000000_reader")
+
+
+def test_a_refused_read_leaves_no_event(pool_worker, tmp_path):
+    from tools import kanban_tools as kt
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    own, other = pool_worker["tid"], pool_worker["other"]
+    theirs = _store(other, "secret.txt", b"not yours\n")
+    small = _store(own, "small.txt", b"ok\n")
+    big = _store(own, "big.log", b"x" * (kt.KANBAN_ATTACHMENT_READ_MAX_BYTES + 1))
+    outside = tmp_path / "outside.txt"
+    outside.write_bytes(b"outside\n")
+    conn = kbc.connect()
+    try:
+        escaped = kb.add_attachment(conn, own, filename="o.txt", stored_path=str(outside), size=8)
+        missing = kb.add_attachment(conn, own, filename="m.txt", stored_path=str(tmp_path / "gone"), size=1)
+    finally:
+        conn.close()
+    for args in ({"attachment_id": theirs, "task_id": other}, {"attachment_id": theirs}, {"attachment_id": 9999},
+                 {"attachment_id": big}, {"attachment_id": small, "offset": 99},
+                 {"attachment_id": escaped}, {"attachment_id": missing}):
+        assert _read(args).get("ok") is not True, args
+    assert _read_events() == []
+
+
+def test_a_delegate_child_still_reads_and_its_read_is_recorded(pool_worker):
+    from agent.delegation_context import delegated_child_context
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    att = _store(pool_worker["tid"], "a.txt", b"hello\n")
+    with delegated_child_context("child"):
+        assert _read({"attachment_id": att, "task_id": pool_worker["tid"]}).get("text") == "hello\n"
+        conn = kbc.connect()
+        try:
+            with pytest.raises(PermissionError):  # the fence is back for every other write
+                kb.delete_attachment(conn, att)
+        finally:
+            conn.close()
+    assert [e.payload["attachment_id"] for e in _read_events()] == [att]
+
+
+def test_a_read_that_cannot_be_recorded_returns_no_bytes(pool_worker, monkeypatch):
+    from hermes_cli import kanban_db as kb
+    att = _store(pool_worker["tid"], "a.txt", b"hunter2\n")
+
+    def locked(*_a, **_kw):
+        raise kb.sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(kb, "record_attachment_read", locked)
+    got = _read({"attachment_id": att})
+    assert "locked" in got["error"] and "hunter2" not in json.dumps(got)
+
+
+def test_a_read_is_not_the_owner_acting_and_not_activity(pool_worker, monkeypatch):
+    """The owner's own session reading a file must not drop a wake he still owes, nor restart an idle card's clock."""
+    from gateway import kanban_wake_defer as defer
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    monkeypatch.setattr(defer, "_session_is_owner", lambda *_a: True)
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(conn, title="idle", assignee="someone")
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET status='todo', assignee='human:apollo', created_at=1000 WHERE id=?", (tid,))
+            conn.execute("UPDATE task_events SET created_at=1000 WHERE task_id=?", (tid,))
+        att = kb.get_attachment(conn, kb.add_attachment(conn, tid, filename="a", stored_path="/a"))
+        with kb.write_txn(conn):
+            conn.execute("UPDATE task_events SET created_at=1000 WHERE task_id=?", (tid,))
+        row = {"task_id": tid, "owner": "human:apollo", "cursor": kb.max_event_id(conn)}
+        kb.record_attachment_read(conn, att, by="default")
+        assert [e.kind for e in kb.list_events(conn, tid)][-1] == "attachment_read"
+        assert defer.owner_acted(conn, row) is None
+        assert kb.idle_apollo_todos(conn, 2000, 10) == [tid]
+        with kb.write_txn(conn):
+            kb._append_event(conn, tid, "edited", {})
+        assert "wrote edited" in defer.owner_acted(conn, row)
+        assert kb.idle_apollo_todos(conn, 2000, 10) == []
+    finally:
+        conn.close()

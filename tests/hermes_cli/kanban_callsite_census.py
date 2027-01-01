@@ -117,7 +117,7 @@ _cls("local_only", _KB,
      "backfill_unhomed", "card_home_fields", "card_records", "clear_all_lane_model_overrides", "clear_lane_model_override",
      "clear_pin_flagship_reason", "created_skills_auto_added", "find_homeless_open_tasks",
      "find_stranded_by_triage", "get_lane_model_override", "list_lane_model_overrides", "own_cards",
-     "pin_flagship_reason", "reset_stranded_workspace", "review_awaiting_human",
+     "pin_flagship_reason", "record_attachment_read", "reset_stranded_workspace", "review_awaiting_human",
      "review_claim_run_for_session", "set_lane_model_override", "set_needs_input_page", "set_no_worker",
      "set_schedule_wake", "set_task_boomerang_wake", "set_task_model", "set_task_session",
      "set_task_skills", "stranded_workspace_candidates", "workspace_refusal_state")
