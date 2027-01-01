@@ -41,7 +41,8 @@ from persistence.core.errors import NotFound, PersistenceError, SessionFileDamag
 from storage_errors import is_sqlite_lock_error
 
 from .._last_active import _recompute_effective_last_active_for_session
-from .._schema_ddl import DELETED_ROWS_PREFIX, TURN_OWNED_COLUMNS, has_session_file_guards
+from .._schema_ddl import (
+    DELETED_ROWS_PREFIX, TURN_OWNED_COLUMNS, add_session_file_home, has_session_file_guards, has_session_file_tables)
 from ..conversation._store.sessions import _insert_session_row
 from . import session_blocks, session_copy, session_file
 from ._base import AdminFile
@@ -101,6 +102,17 @@ def state_of(admin: AdminFile, session_id: str) -> Optional[str]:
     """The registry's word for a session: None (the home file holds it), ``file`` or ``folding``."""
     with admin._reader() as holder:
         return holder._read_retrying_ioerr(lambda conn: _state(conn, session_id))
+
+
+def _brought_up(admin: AdminFile, session_id: str) -> None:
+    """Give a store that says ``session_id`` is in a file the pieces a later release added, as ``prepare`` would. Under
+    a provider that was set back nothing else adds them, and the ways back (``fold``, ``release``) must run there."""
+    with admin._reader() as holder:
+        if holder._read_retrying_ioerr(has_session_file_tables):
+            return
+    if session_id in sessions_in_files(admin):
+        with admin._writer("bring_up_session_files") as holder:
+            holder._execute_write(add_session_file_home)
 
 
 def _registered(conn: sqlite3.Connection, session_id: str) -> Optional[int]:
@@ -926,6 +938,7 @@ def fold(admin: AdminFile, session_id: str, *, offline: bool = False, give_up: b
     ``TRASH_GRACE_S`` later."""
     started = time.monotonic()
     path = session_file.path_for(admin.db_path.parent, session_id)
+    _brought_up(admin, session_id)
     if (state := state_of(admin, session_id)) != "file":
         raise SessionFileRefused("state", f"session {session_id!r} is {state!r}, not in a file of its own")
     busy = SessionFileMove(session_id, "busy", 0, 0.0)
@@ -1071,9 +1084,10 @@ def release(admin: AdminFile, session_id: str, *, dry_run: bool = False,
     is not empty is not moved: the two are renamed one after the other, and a kill between them would leave the
     kept file without what was only in its WAL. With ``discard_file`` also a session the home file holds whose
     path has a file no registry row names (one the sweep keeps, ``_kept``): that file is kept the same way and the
-    registry is not changed. With ``dry_run`` nothing changes: the answer is what the release would leave, after
-    the same refusals."""
+    registry is not changed. With ``dry_run`` no row and no file changes: the answer is what the release would leave,
+    after the same refusals."""
     path = session_file.path_for(admin.db_path.parent, session_id)
+    _brought_up(admin, session_id)
     aside: list[tuple[int, int]] = []
 
     def give_back(conn: sqlite3.Connection) -> SessionFileRelease:
