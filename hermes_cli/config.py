@@ -502,7 +502,7 @@ def _secure_file(path):
 
 def _secure_user_file(path: Path) -> None:
     """``_secure_file`` for a config.yaml or .env, which the user may keep as a link into a dotfiles folder."""
-    _secure_file(path.resolve() if path.is_symlink() else path)
+    _secure_file(os.path.realpath(path) if path.is_symlink() else path)
 
 
 def seed_config_file(config_path: Path, template: Optional[Path] = None) -> bool:
