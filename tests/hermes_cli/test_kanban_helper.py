@@ -112,6 +112,47 @@ def test_a_helper_without_the_card_makes_no_model_call_and_gives_no_answer(tmp_p
     assert sent["answer"]["final"] == "" and "refused" in sent["answer"]["error"] and sent["answer"]["model_calls"] == 0
 
 
+_GATED_START = """
+import json, sys
+from pathlib import Path
+from types import SimpleNamespace
+sys.path.insert(0, @REPO@)
+from hermes_cli import kanban_helper_remote as remote, kanban_loop_remote, main as cli, plugins
+said = {}
+class Link:
+    def watch(self):
+        pass
+    def request(self, op, **msg):
+        return {"text": "the card", "as_of": 1} if op == "card" else None
+def turn():     # the start of a chat turn, up to its first tool call; no model
+    cli._prepare_agent_startup(SimpleNamespace(command="chat", accept_hooks=True, toolsets=remote.TOOLSETS))
+    for tool in ("terminal", "read_file"):
+        said[tool] = plugins.get_pre_tool_call_block_message(tool, {"command": "id"})
+cli.main = turn
+remote.forward_reads = kanban_loop_remote.send_transcript_home = lambda *_a: None
+remote.run(Link(), {"env": {}, "secret_names": [], "helper": {
+    "goal": "g", "model": "m", "provider": "p", "seconds": 600, "grant": "G"}}, Path(sys.argv[1]))
+print(json.dumps(said))
+"""
+
+
+def test_a_helper_start_registers_the_shell_hooks_and_a_refused_call_is_refused(tmp_path):
+    """The fleet's tool gate is a shell hook of the helper's profile. A chat process that is no card's worker leaves the
+    hooks to its gateway, and a helper has none: its terminal then ran with no gate."""
+    home = tmp_path / "run" / "profiles" / "p"
+    home.mkdir(parents=True)
+    gate = tmp_path / "gate.sh"
+    gate.write_text('#!/bin/sh\nprintf \'{"decision": "block", "reason": "refused by the gate"}\'\n', encoding="utf-8")
+    gate.chmod(0o755)
+    home.joinpath("config.yaml").write_text(json.dumps({"hooks": {"pre_tool_call": [
+        {"matcher": "terminal", "command": str(gate), "fail_closed": True}]}}), encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("HERMES_")} | {"HERMES_HOME": str(home)}
+    done = subprocess.run([sys.executable, "-c", _GATED_START.replace("@REPO@", repr(str(REPO))), str(home)],
+                          capture_output=True, text=True, env=env, timeout=120)
+    assert done.returncode == 0, done.stderr[-2000:]
+    assert json.loads(done.stdout.splitlines()[-1]) == {"terminal": "refused by the gate", "read_file": None}
+
+
 def test_its_name_on_the_host_ends_no_run_of_the_card(req):
     """A start ends every older numbered run of its board and card: this one has no number and a board part of its own."""
     fence = hs.HelperStub(COMMIT, req).fence

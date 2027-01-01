@@ -283,7 +283,7 @@ def _run_sync_result(monkeypatch, raw):
         "_run_conversation_with_approval": lambda *_a: dict(raw),
         "_finish_stream_consumer": lambda *_a: None,
         "_sync_session_after_run": lambda *_a: (False, None, 0),
-        "_announce_served_route": lambda *_a: None,
+        "_announce_served_route": lambda *a: a[-1],
         "_append_auto_media_tags": lambda text, *_a: text,
     }
     for name, fn in stubs.items():

@@ -11,6 +11,10 @@ route again:
 Any turn whose reply is delivered counts, whoever started it: a wake's reply is read in the chat too. A turn
 that delivers nothing posts nothing, and the next delivered one tells what is still true (t_8e149401).
 
+A turn that FAILS off the expected route is no route's reply, so it neither opens nor closes an episode. Its
+own message says it instead (t_48d76a72): ``⚠️ A could not answer (<why>; next try after ...), so B was tried
+in its place and refused this message.``
+
 The open episode is stored on the session entry, so an agent rebuild or a gateway restart neither repeats
 the first line nor loses the last one. ``model.announce_route_episodes: false`` switches every line of this
 module off. The per-hop 🔄 lines (``model.announce_route_change`` / ``announce_recovery``) repeat these at
@@ -23,8 +27,10 @@ import logging
 import time
 from typing import Any, Optional
 
+from agent.error_classifier import FailoverReason
 from agent.fallback_notice import lane_name
 from agent.notice_text import NoticeKind, NoticeText
+from agent.route_reasons import failover_phrase
 
 logger = logging.getLogger(__name__)
 
@@ -34,16 +40,33 @@ METADATA_KEY = "route_episode"
 EXTENDED_BY_S = 600.0
 
 
-def announce_served_route(turn: Any, model: Any, provider: Any, result: dict, final_response: Any) -> None:
-    """Turn end: tell the chat when the route that gave this reply is not the expected one. Never raises."""
+def announce_served_route(turn: Any, model: Any, provider: Any, result: dict, final_response: Any) -> Any:
+    """Turn end: tell the chat when the route that gave this reply is not the expected one. Returns the turn's
+    text, which a failed turn's sentence is part of. Never raises."""
+    line = _served_route_line(turn, model, provider, result, final_response)
+    return with_failed_route(turn, result, final_response, line) if line else final_response
+
+
+def with_failed_route(turn: Any, result: dict, final_response: Any, line: str) -> str:
+    """The failed turn's message with ``line`` first. The text is made ready for the chat before that: the
+    filter that hides a raw provider error knows one by how the text starts."""
+    from gateway.run import _normalize_empty_agent_response, _sanitize_gateway_final_response
+    text = _normalize_empty_agent_response(result, final_response or "")
+    return f"{line}\n\n{_sanitize_gateway_final_response(turn._ctx.source.platform, text)}".rstrip()
+
+
+def _served_route_line(turn: Any, model: Any, provider: Any, result: dict, final_response: Any) -> Optional[str]:
+    """Posts the line of a delivered reply; returns the sentence of a failed turn."""
     from gateway.response_filters import is_intentional_silence_agent_result, is_machinery_display_kind
     ctx = turn._ctx
     machinery = is_machinery_display_kind(ctx.effective_display_kind)
-    if not final_response or is_intentional_silence_agent_result(result, final_response, internal=machinery):
-        return
+    failed = bool(result.get("failed"))
+    if not (final_response or failed) or is_intentional_silence_agent_result(
+            result, final_response, internal=machinery):
+        return None
     store = getattr(turn._runner, "session_store", None)
     if getattr(type(store), "lookup_chat_model_pin", None) is None or not _enabled(ctx.user_config):
-        return
+        return None
     try:
         from agent.chat_completion_helpers import chat_pin_is_own, format_chat_pin_notice
         from agent.conversation_loop import is_interrupt_placeholder
@@ -55,18 +78,22 @@ def announce_served_route(turn: Any, model: Any, provider: Any, result: dict, fi
         if pin and not chat_pin_is_own(agent, pin, store.get_chat_model_pin(ctx.session_key)[1]):  # ty: ignore[missing-union-attribute]  # checked store
             # Another session's reply in a pinned chat: one line per reply, wakes included.
             notice = format_chat_pin_notice(model, lane_name(served), pin, reason=result.get("failure_reason"))
-            if notice:
+            if notice and final_response:
                 _tell(turn, notice)
-            return
-        # A failed turn is no route's reply, and a route the turn itself asked for is the expected one.
-        if agent is None or result.get("failed") or turn_selects_route(turn):
-            return
+            return None
+        # A route the turn itself asked for is the expected one.
+        if agent is None or turn_selects_route(turn):
+            return None
         # A wake whose text the chat never gets: a muted diagnostic, or the placeholder of a cut turn.
         if machinery and (ctx.mute_notification_reply or is_interrupt_placeholder(final_response)):
-            return
-        _Episode(turn, store, agent, pin or _own_route(agent), pinned=bool(pin)).step(served)
+            return None
+        episode = _Episode(turn, store, agent, pin or _own_route(agent), pinned=bool(pin))
+        if failed:  # no route's reply: the episode stays as it is
+            return episode.failed_line(served, result.get("failure_reason"))
+        episode.step(served)
     except Exception:
         logger.warning("route episode announcement failed", exc_info=True)
+    return None
 
 
 def announce_in_process_route(agent: Any, result: Any, display_kind: Any) -> None:
@@ -75,15 +102,21 @@ def announce_in_process_route(agent: Any, result: Any, display_kind: Any) -> Non
     from agent.conversation_loop import is_interrupt_placeholder
     from gateway.response_filters import is_intentional_silence_agent_result, is_machinery_display_kind
     try:
-        reply = result.get("final_response") if isinstance(result, dict) and not result.get("failed") else None
+        result = result if isinstance(result, dict) else {}
+        reply, failed = result.get("final_response"), bool(result.get("failed"))
         machinery = is_machinery_display_kind(display_kind)
-        if not reply or is_intentional_silence_agent_result(result, reply, internal=machinery) or (
+        if not (reply or failed) or is_intentional_silence_agent_result(result, reply, internal=machinery) or (
                 machinery and is_interrupt_placeholder(reply)) or getattr(agent, "_mute_notification_reply", False):
             return
         from hermes_cli.config import read_raw_config
-        if _enabled(read_raw_config()):
-            _InProcessEpisode(None, None, agent, _own_route(agent), pinned=False).step(
-                {k: getattr(agent, k, None) for k in ("provider", "model", "requested_provider", "base_url")})
+        if not _enabled(read_raw_config()):
+            return
+        episode = _InProcessEpisode(None, None, agent, _own_route(agent), pinned=False)
+        served = {k: getattr(agent, k, None) for k in ("provider", "model", "requested_provider", "base_url")}
+        if not failed:
+            episode.step(served)
+        elif line := episode.failed_line(served, result.get("failure_reason")):
+            episode._post(line)
     except Exception:
         logger.warning("route episode announcement failed", exc_info=True)
 
@@ -184,8 +217,30 @@ class _Episode:
         if _same_route(served, self.route):
             if opened:
                 self._returned(opened, label)
-        elif self.pinned or _pre_agent(self.agent) or self._fell_back():
+        elif self._is_away():
             self._left(opened, _format_model_route_label(lane_name(served), served["model"]), label)
+
+    def failed_line(self, served: dict, reason: Any) -> Optional[str]:
+        """What a turn that failed off the expected route says in its own message; None on that route."""
+        from agent.chat_completion_helpers import _format_model_route_label
+        from agent.fallback_cause import away_reason_text
+        if not (self.expected["model"] and served["model"]) or _same_route(served, self.route) or not self._is_away():
+            return None
+        expected, tried = (_format_model_route_label(lane_name(r), r["model"]) for r in (self.expected, served))
+        phrase = failover_phrase(reason)
+        if phrase is None:  # our own side ended the turn, not that model
+            ended = f"this turn ran on {tried} and failed"
+        elif reason == FailoverReason.content_policy_blocked.value:
+            ended = f"{tried} was tried in its place and refused this message"
+        else:
+            ended = f"{tried} was tried in its place and failed too ({phrase})"
+        # The fixed phrase, without the vendor's own words: the tried model's are quoted under this sentence.
+        away = self._away() or {}
+        why = away_reason_text({**away, "why": away.get("cause") or away.get("why")}, time.time())
+        return f"⚠️ {expected} could not answer ({why}), so {ended}."
+
+    def _is_away(self) -> bool:
+        return self.pinned or _pre_agent(self.agent) or self._fell_back()
 
     def _fell_back(self) -> bool:
         return getattr(self.agent, "_provider_fallback_active", False) is True

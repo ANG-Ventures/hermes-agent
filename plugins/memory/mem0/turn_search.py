@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextvars
 import logging
 import math
+import os
 import threading
 import time
 from typing import Any, Callable, Iterator, Optional
@@ -25,6 +27,9 @@ _LATE_POLL_S = 0.25   # how soon a join that waits for its own search sees that 
 _LATE_JOINS = threading.BoundedSemaphore(4)   # at once in this process, so a hung store holds no more threads than that
 LATE_JOIN_LABEL = "(Recalled for the user's last message above; it arrived after that turn had begun.)"
 
+# The turn search whose worker thread this is, so the HTTP layer can stamp its exchange. Unset everywhere else.
+EXCHANGE: contextvars.ContextVar[Optional[_TurnSearch]] = contextvars.ContextVar("mem0_turn_exchange", default=None)
+
 
 class _TurnSearch:
     """The handle on_turn_start() returns for one turn. The provider keeps no table of these:
@@ -36,7 +41,8 @@ class _TurnSearch:
     ``breaker_open``. The worker never touches the breaker; only the consuming turn does."""
 
     __slots__ = ("provider", "session_id", "query", "status", "reason", "started", "deadline",
-                 "done", "rows", "error", "answered", "consumed", "late", "docs", "in_grace", "missed", "asked")
+                 "done", "rows", "error", "answered", "consumed", "late", "docs", "in_grace", "missed", "asked",
+                 "sent", "received", "woke_late_s")
 
     def __init__(self, provider: Any, session_id: str, query: str, wait_s: float,
                  status: str = "started", reason: str = ""):
@@ -56,21 +62,33 @@ class _TurnSearch:
         self.in_grace = False   # the result came after the deadline, inside the grace
         self.asked = False   # its turn came for it with the same text
         self.missed = False   # the turn stopped waiting before this search ended
+        self.sent: Optional[float] = None   # time.monotonic() when the first request was written to the store
+        self.received: Optional[float] = None   # and when the store's answer had been read whole; an HTTP error is none
+        self.woke_late_s = 0.0   # how long after the time it asked for the waiting thread was running again
         self.docs: Optional[TurnDocs] = None   # text_chars > 0: this message's own documents
 
     def wait(self, grace_ms: Any = None) -> bool:
         """Wait until the deadline, then ``grace_ms`` more (mem0.json ``prefetch_grace_ms``; absent or not a number above
         0 = none); whether the search is done. The grace runs from when this thread is awake again, not from the
         deadline: in a busy process both threads are held up together, and the answer is read just after (t_1816c4cb)."""
-        if self.done.wait(timeout=max(0.0, self.deadline - time.monotonic())):
+        if self._timed_wait(max(0.0, self.deadline - time.monotonic())):
             return True
         try:
             grace_s = float(grace_ms or 0) / 1000
         except (TypeError, ValueError):
             grace_s = 0.0
-        self.in_grace = math.isfinite(grace_s) and grace_s > 0 and self.done.wait(timeout=min(grace_s, _GRACE_MAX_S))
+        self.in_grace = math.isfinite(grace_s) and grace_s > 0 and self._timed_wait(min(grace_s, _GRACE_MAX_S))
         self.missed = not self.in_grace
         return self.in_grace
+
+    def on_answer(self, late: str = "") -> None:
+        self.answered, self.late = True, late
+
+    def _timed_wait(self, timeout: float) -> bool:
+        t0 = time.monotonic()
+        finished = self.done.wait(timeout=timeout)
+        self.woke_late_s += max(0.0, time.monotonic() - t0 - timeout)
+        return finished
 
     @property
     def result(self) -> str:
@@ -143,3 +161,34 @@ class _TurnSearch:
     def marks(self) -> str:
         """What the log line of an answered turn adds."""
         return (f" late={self.late}" if self.late else "") + (" grace=1" if self.in_grace else "")
+
+    def stages(self) -> str:
+        """Where the time of a turn that waited went, last on its log line: ms from the search start to the request
+        sent and to the answer read (``-`` = not by now), and how late the waiter woke."""
+        def ms(at: Optional[float]) -> str:
+            return "-" if at is None else str(int((at - self.started) * 1000))
+        return f" sent_ms={ms(self.sent)} recv_ms={ms(self.received)} woke_late_ms={int(self.woke_late_s * 1000)}"
+
+
+class MarksSent:
+    """In front of an HTTP connection class: its request is on the wire. The first one of a search counts: a 401 retry
+    or the other store comes after it."""
+
+    def request(self, *args: Any, **kwargs: Any) -> None:
+        super().request(*args, **kwargs)   # ty: ignore[unresolved-attribute]
+        if (handle := EXCHANGE.get()) is not None and handle.sent is None:
+            handle.sent = time.monotonic()
+
+
+def mark_received() -> None:
+    if (handle := EXCHANGE.get()) is not None:
+        handle.received = time.monotonic()
+
+
+def host_load() -> str:
+    """What a timeout line adds about the machine and this process."""
+    try:
+        load = f"{os.getloadavg()[0]:.1f}"  # admission-lint: not-a-decider diagnostic text for the log line
+    except (AttributeError, OSError):   # Windows has none
+        load = "-"
+    return f" loadavg_1m={load} threads={threading.active_count()}"

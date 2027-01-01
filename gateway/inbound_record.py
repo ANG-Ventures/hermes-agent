@@ -1005,6 +1005,22 @@ def sender_typed(event: Any) -> str | None:
     return "\n".join(typed for typed, _clips, _heard in recorded) if recorded else None
 
 
+def follow_up_typed(event: Any) -> str | None:
+    """``sender_typed`` of a follow-up's *event*, else its text: a first turn of the same message is named by it too
+    (``title_user_message``). Called before the turn's preparation puts a transcript or a file into the text."""
+    typed = sender_typed(event)
+    return (getattr(event, "text", None) or None) if typed is None else typed
+
+
+def delivery_name(event: Any) -> str | None:
+    """*event*'s ``delivery_id``, told apart by how many files it brought. SimpleX hands on the caption alone when the
+    file is late, and Signal a message without the file it could not fetch; after a restart the whole message comes
+    under the same id, and that one was not run yet. Not in ``delivery_id`` itself: a typed ``/approve`` is used up by
+    it, with or without its file."""
+    delivery_id = getattr(event, "delivery_id", None)
+    return f"{delivery_id} with {len(event.media_urls)} files" if delivery_id and event.media_urls else delivery_id
+
+
 def _words(recorded: Any) -> tuple:
     return tuple("\n".join([*spoken, typed]).strip() for typed, _c, spoken in recorded or ())
 

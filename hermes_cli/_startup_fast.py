@@ -302,5 +302,6 @@ def try_fast_version(argv: list[str] | None = None) -> bool:
     if container_mode_may_be_active():
         return False
 
-    print_fast_version_info()
+    from hermes_cli.closed_stdout import ends_quietly_on_closed_stdout
+    ends_quietly_on_closed_stdout(print_fast_version_info)()  # answered before main(), which wraps the rest
     return True
