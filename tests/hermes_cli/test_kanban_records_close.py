@@ -1081,6 +1081,7 @@ def test_a_close_of_the_same_version_in_another_history_is_not_the_end_of_the_sn
         conn, monkeypatch, tmp_path, clock, again):
     """Prism 0826817851d2: restored without its journal, and closed again with the clock set back."""
     monkeypatch.setattr(records, "caller_proof", lambda: ("apollo", "operator"))
+    monkeypatch.setattr(close.secrets, "randbelow", lambda n: 0)   # as a build without the random step wrote it
     clock(10.5)
     tid = kb.create_task(conn, title="live", close_when="manual")
     old = _snapshot(conn, tmp_path).rename(tmp_path / "old.db")
@@ -1100,6 +1101,133 @@ def test_a_close_of_the_same_version_in_another_history_is_not_the_end_of_the_sn
         assert [e["action"] for e in _close_events(conn)] == ["met", again[0]]
         assert close.close_condition(tid) == before
         snapshot = _snapshot(conn, tmp_path)
+
+
+def test_an_equal_settlement_in_another_history_is_not_the_end_of_the_snapshot(conn, monkeypatch, tmp_path, clock):
+    """Prism f48e47653003: same words, same second, and the clock is behind the row both histories start from."""
+    monkeypatch.setattr(records, "caller_proof", lambda: ("apollo", "operator"))
+    clock(10.5)
+    tid = kb.create_task(conn, title="live", close_when="manual")
+    old = _snapshot(conn, tmp_path).rename(tmp_path / "old.db")
+    clock(0.1)
+    assert _cli("records", "close", "met", tid, "verified") == 0
+    snapshot = _snapshot(conn, tmp_path)
+    _back_to(conn, old)
+    clock(0.8)
+    kb.add_comment(conn, tid, "worker", "second check")
+    assert _cli("records", "close", "met", tid, "verified") == 0
+    before = close.close_condition(tid)
+    _recover(conn, snapshot)
+    assert [c.body for c in kb.list_comments(conn, tid)] == ["second check"]
+    assert close.close_condition(tid) == before
+
+
+def test_a_later_close_with_a_lower_version_replaces_the_snapshots(conn, monkeypatch, tmp_path, clock):
+    """Prism 0e4814557cb4: restored without its journal, and the clock set back before the other close."""
+    monkeypatch.setattr(records, "caller_proof", lambda: ("apollo", "operator"))
+    clock(10.5)
+    tid = kb.create_task(conn, title="live", close_when="manual")
+    old = _snapshot(conn, tmp_path).rename(tmp_path / "old.db")
+    clock(110.5)
+    assert _cli("records", "close", "met", tid, "yes") == 0
+    snapshot, version = _snapshot(conn, tmp_path), close.close_condition(tid).seq
+    _back_to(conn, old)
+    clock(0.5)
+    assert _cli("records", "close", "waive", tid, "no") == 0
+    before = close.close_condition(tid)
+    assert before.state == "waived" and before.seq < version
+    for _ in range(2):   # the recovered board is a good snapshot too
+        _recover(conn, snapshot)
+        assert close.close_condition(tid) == before
+        snapshot = _snapshot(conn, tmp_path)
+
+
+def _raw_event(conn, tid):
+    """As the scripts outside this repository write one."""
+    conn.execute("INSERT INTO task_events(task_id, kind, payload, created_at) VALUES(?, 'mechanical_wake', '{}', ?)",
+                 (tid, int(kb.time.time())))
+
+
+def test_an_event_without_a_line_does_not_hide_what_came_after_it(conn, monkeypatch, tmp_path, clock):
+    """Prism 32b51a38797e: it is the snapshot's newest event, and then the clock is set back."""
+    monkeypatch.setattr(records, "caller_proof", lambda: ("apollo", "operator"))
+    clock(10.5)
+    tid = kb.create_task(conn, title="live", close_when="manual")
+    _raw_event(conn, tid)
+    snapshot = _snapshot(conn, tmp_path)
+    clock(0.5)
+    kb.add_comment(conn, tid, "worker", "late")
+    assert _cli("records", "close", "waive", tid, "no") == 0
+    before = close.close_condition(tid)
+    _recover(conn, snapshot)
+    assert [c.body for c in kb.list_comments(conn, tid)] == ["late"]
+    assert close.close_condition(tid) == before and before.state == "waived"
+
+
+def test_an_event_without_a_line_does_not_bring_back_a_lost_close(conn, monkeypatch, tmp_path, clock):
+    """Only the second of that event tells the lost close from a new one."""
+    monkeypatch.setattr(records, "caller_proof", lambda: ("apollo", "operator"))
+    mono = iter(range(0, 10**12, 10**10))   # ten seconds from line to line
+    monkeypatch.setattr(journal, "monotonic", lambda: ["boot", next(mono)])
+    clock(0.5)
+    tid = kb.create_task(conn, title="live", close_when="manual")
+    old = _snapshot(conn, tmp_path).rename(tmp_path / "old.db")
+    clock(20.5)
+    assert _cli("records", "close", "met", tid, "read") == 0
+    _back_to(conn, old)
+    clock(300.5)
+    _raw_event(conn, tid)
+    _recover(conn, _snapshot(conn, tmp_path))
+    assert close.close_condition(tid).state == "open" and not _close_events(conn)
+
+
+def _status_move(conn, tid):
+    from hermes_cli.kanban_status_move import _set_status_direct
+
+    assert _set_status_direct(conn, tid, "todo")
+
+
+def _raw_entry_into_review(conn, tid):
+    with kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET status='review' WHERE id=?", (tid,))
+
+
+def _raw_entry_in_a_verb_that_writes_records(conn, tid):
+    with records.journal_at_commit(conn), kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET status='review' WHERE id=?", (tid,))
+
+
+def _raw_ready_for_a_person(conn, tid):
+    with kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET status='ready', assignee='human:apollo' WHERE id=?", (tid,))
+
+
+def _repair(conn, tid):
+    from hermes_cli.kanban_lifecycle_repair import repair
+
+    conn.execute("UPDATE tasks SET status='blocked', block_kind=NULL WHERE id=?", (tid,))
+    assert repair(conn, apply=True)["before"] == 1
+
+
+@pytest.mark.parametrize("write, kinds", [
+    (_status_move, ["status"]), (_raw_entry_into_review, ["review_requested"]),
+    (_raw_entry_in_a_verb_that_writes_records, ["review_requested"]),
+    (_raw_ready_for_a_person, ["needs_operator"]), (_repair, ["blocked", "lifecycle_repaired"])])
+def test_an_event_from_raw_sql_has_a_journal_line(conn, tmp_path, write, kinds):
+    """Prism 32b51a38797e: the writers here that do not go through ``_append_event``."""
+    tid = kb.create_task(conn, title="live", assignee="worker")
+    snapshot, last = _snapshot(conn, tmp_path), conn.execute("SELECT max(id) FROM task_events").fetchone()[0]
+    write(conn, tid)
+
+    def events():
+        return [tuple(r) for r in conn.execute("SELECT kind, payload, created_at, line_id FROM task_events WHERE id > ? "
+                                               "ORDER BY id", (last,))]
+    before = events()
+    assert [e[0] for e in before] == kinds
+    lines = [r["line_id"] for r in journal.read_entries("default") if r.get("line_id")]
+    assert [e[3] for e in before] == lines[-len(kinds):]
+    _recover(conn, snapshot)
+    assert [(k, json.loads(p), *rest) for k, p, *rest in events()] == [(k, json.loads(p), *rest) for k, p, *rest in before]
 
 
 def test_replay_into_a_board_with_the_linear_checkpoint_triggers(conn, monkeypatch, tmp_path):
@@ -1223,7 +1351,7 @@ def test_a_full_disk_ends_the_recovery(conn, tmp_path):
     tid = kb.create_task(conn, title="live", close_when="manual")
     with sqlite3.connect(_snapshot(conn, tmp_path)) as db:
         replay = close.Replay(db, [])
-        assert replay.took("close_condition", tid, {**_ROW, "evidence": "x" * 10**6})
+        assert replay.took("close_condition", tid, {**_ROW, "evidence": "x" * 10**6}, {})
         db.execute(f"PRAGMA max_page_count={db.execute('PRAGMA page_count').fetchone()[0]}")
         with pytest.raises(sqlite3.OperationalError, match="full"):
             replay.finish()

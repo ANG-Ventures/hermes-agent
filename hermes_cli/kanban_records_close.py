@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import sqlite3
 import time
 from collections.abc import Iterable
@@ -21,6 +22,7 @@ _DONE = re.compile(r"^[ \t#>*_-]*done[ \t]+when\b", re.I | re.M)
 _CLOSERS = {"c6c86efd0ac8", "1cd274c546db"}
 JOURNAL_KIND = "close_condition"
 EVENT_KIND = "close_record"
+_NEWEST_EVENTS = 10_000   # among so many of a snapshot's newest events replay looks for one that has a journal line
 _KINDS, _STATES = ("merge", "manual", "evidence"), ("open", "met", "waived")
 # What one odd row can raise: a constraint, a value SQLite cannot take, text that is not UTF-8 (a ValueError). Anything
 # else is a fault of the file or the disk.
@@ -148,8 +150,11 @@ def _set(conn, tid, gate, now, cid=None):
 
 
 def _version(conn, tid):
-    """Give the row its next ``seq``: later than its last one, whatever the clock says."""
-    conn.execute("UPDATE close_conditions SET seq=max(?, coalesce(seq, 0) + 1) WHERE task_id=?", (time.time_ns(), tid))
+    """Give the row its next ``seq``: later than its last one, whatever the clock says. With the clock behind that one
+    the step is random: a board restored without its journal goes on from the same ``seq`` a second time, and two equal
+    settlements must not become one and the same row (f48e47653003)."""
+    conn.execute("UPDATE close_conditions SET seq=CASE WHEN seq >= ?1 THEN seq + ?2 ELSE ?1 END WHERE task_id=?3",
+                 (time.time_ns(), 1 + secrets.randbelow(10**9), tid))
     return conn.execute("SELECT seq FROM close_conditions WHERE task_id=?", (tid,)).fetchone()[0]
 
 
@@ -193,34 +198,42 @@ class Replay:
         self._keeps_lines = bool(conn.execute(
             "SELECT 1 FROM pragma_table_info('task_events') WHERE name='line_id'").fetchone())
         self._line = "line_id" if self._keeps_lines else "NULL"
-        self._last_event, self._newest = conn.execute(
-            f"SELECT id, {self._line} FROM task_events ORDER BY id DESC LIMIT 1").fetchone() or (0, None)
+        newest = conn.execute(f"SELECT id, {self._line}, created_at FROM task_events ORDER BY id DESC LIMIT ?",
+                              (_NEWEST_EVENTS,)).fetchall()
+        self._last_event, _, self._newest_at = newest[0] if newest else (0, None, 0)
+        self._lined = {line: event_id for event_id, line, _ in newest if line is not None}
         self._matched: set[int] = set()   # close events of the snapshot that have found their line
         self.restored_comments: set[int | None] = set()
         self._posted = {(tid, cid) for tid, *ids in conn.execute(
             "SELECT task_id, json_extract(payload, '$.comment_id'), json_extract(payload, '$.journal_comment_id') "
             "FROM task_events WHERE kind='commented' AND json_valid(payload)") for cid in ids}
         self._post_events: dict[tuple, int | None] = {}   # the restored event of a post whose text has yet to come
-        self._anchored = False   # is the newest event's line in the file
-        self._end: dict = {}     # the last line the snapshot has
+        self._anchor: tuple[int, dict] = (0, {})     # the snapshot's newest event that has a line, and that line
+        self._row_lines: dict[str, dict] = {}        # the lines of the snapshot's close rows
         last_id = 0
         for record in entries:
             last_id = max(last_id, self._named_id(record))
             self._look(record)
+        self._end = self._anchor[1]     # the last line the snapshot has
+        for line in self._row_lines.values():
+            if self._end and self._follows(line, self._end):
+                self._end = line
         if not conn.execute("UPDATE sqlite_sequence SET seq=max(seq, ?) WHERE name='task_comments'", (last_id,)).rowcount:
             conn.execute("INSERT INTO sqlite_sequence(name, seq) VALUES('task_comments', ?)", (last_id,))
-        self._rows: dict[str, dict] = {}
+        self._rows: dict[str, tuple[dict, dict]] = {}    # the row, and its line
         self._dropped = 0
 
     def _look(self, record: dict) -> None:
         """Find where in the file the snapshot ends."""
-        tid, payload = record.get("task_id"), record.get("payload")
-        newest = self._newest is not None and record.get("line_id") == self._newest
-        self._anchored |= newest
-        if newest or (record.get("kind") == JOURNAL_KIND and isinstance(payload, dict) and isinstance(tid, str)
-                      and self._is_had(tid, payload)):
-            if not self._end or self._follows(record, self._end)[0]:
-                self._end = record
+        tid, payload, line = record.get("task_id"), record.get("payload"), record.get("line_id")
+        event_id = self._lined.get(line, 0) if isinstance(line, str) else 0
+        if event_id > self._anchor[0]:
+            self._anchor = event_id, record
+        elif (record.get("kind") == JOURNAL_KIND and isinstance(payload, dict) and isinstance(tid, str)
+              and self._is_had(tid, payload)):
+            earlier = self._row_lines.get(tid)
+            if earlier is None or self._follows(record, earlier):
+                self._row_lines[tid] = record
 
     def _is_had(self, tid: str, row: dict) -> bool:
         """Is it the snapshot's row? The whole row says so: after a restore without the journal another close can get
@@ -229,23 +242,29 @@ class Replay:
         return had is not None and "seq" in row and all(row[c] == had[c] for c in had.keys() & row.keys())
 
     @staticmethod
-    def _follows(record: dict, end: dict) -> tuple[bool, bool]:
-        """Was ``record`` written after ``end``, and is that certain? Without ``mono`` there is only the place in the
-        file, and a line can reach the file before an older one."""
+    def _follows(record: dict, end: dict) -> bool:
+        """Was ``record`` written after ``end``? Without ``mono`` there is only the place in the file, and a line can
+        reach the file before an older one."""
         gap = kanban_journal.mono_gap(record, end)
-        if gap is None:
-            return record.get("pos", -1) > end.get("pos", -1), False
-        return gap > 0, True
+        return record.get("pos", -1) > end.get("pos", -1) if gap is None else gap > 0
 
     def after_snapshot(self, record: dict, later: bool, since: float | None = None) -> bool:
         """Was the line written after the last one the snapshot has? ``later``: its time says so. A clock that was set
         back does not hide a line, and a write that a restore without the journal took away stays away: it came before
-        what the board did next. The time decides alone when the snapshot's newest event has no line (the journal was
-        off, or an older build wrote it), and when the caller gave it, ``since``."""
-        if since is not None or not self._anchored:
+        what the board did next. The time decides alone when none of the snapshot's newest events has a line, and when
+        the caller gave it, ``since``."""
+        anchor_id, anchor = self._anchor
+        if since is not None or not anchor:
             return later
-        follows, certain = self._follows(record, self._end)
-        return follows or (later and not certain)
+        certain = kanban_journal.mono_gap(record, self._end) is not None
+        follows = self._follows(record, self._end)
+        if anchor_id == self._last_event or (certain and not follows):
+            return follows or (later and not certain)
+        # Events without a line came after the anchor (raw SQL, an older build, the journal off), and the line can be from
+        # before or after them. Their second is known: what did the clock say at this line, had nobody set it since the
+        # anchor? No answer when it was set back before those events: their second is then from another clock.
+        at, gap = kanban_journal.stamp(anchor), kanban_journal.mono_gap(record, anchor)
+        return later or (gap is not None and int(at) <= self._newest_at < at + gap / 10**9)
 
     def had_event(self, record: dict, kind: str, second: int) -> bool:
         """Is the event on the board? ``line_id`` says so. A line without one, or a board without the column, has only
@@ -308,14 +327,23 @@ class Replay:
         return self.comment_id(payload) is None and any(
             i not in self.restored_comments and (tid, i) not in self._posted for i in equal)
 
-    def took(self, kind: str, tid: str | None, payload: dict) -> bool:
+    def took(self, kind: str, tid: str | None, payload: dict, line: dict) -> bool:
         if kind != JOURNAL_KIND:
             return False
         if not (isinstance(payload.get("seq"), int) and payload.get("kind") in _KINDS and payload.get("state") in _STATES):
             self._drop(tid, "not a row")
         elif tid:
-            self._rows[tid] = payload   # a line has the whole row: the last one is what was lost
+            self._rows[tid] = payload, line   # a line has the whole row: the last one is what was lost
         return True
+
+    def _is_newer(self, tid: str, row: dict, line: dict) -> bool:
+        """Is it newer than the snapshot's row? The two lines say so. ``seq`` does only where that row has no line, or
+        one has no ``mono``: after a restore without the journal and with the clock set back, a newer row can have the
+        lower ``seq``."""
+        if tid not in self._had or self._is_had(tid, row):
+            return tid not in self._had
+        gap = kanban_journal.mono_gap(line, self._row_lines.get(tid, {}))
+        return row["seq"] >= self._had[tid]["seq"] if gap is None else gap > 0
 
     def _drop(self, tid: str | None, why: object) -> None:
         self._dropped += 1
@@ -329,8 +357,7 @@ class Replay:
                 logging.getLogger(__name__).warning(
                     "journal replay: %d close condition(s) lost (snapshot predates close_conditions)", len(self._rows))
             return 0, len(self._rows) + self._dropped
-        newer = {tid: row for tid, row in self._rows.items() if tid not in self._had
-                 or (row["seq"] >= self._had[tid]["seq"] and not self._is_had(tid, row))}
+        newer = {tid: row for tid, (row, line) in self._rows.items() if self._is_newer(tid, row, line)}
         restored = 0
         for tid, row in newer.items():
             self._conn.execute("SAVEPOINT close_row")

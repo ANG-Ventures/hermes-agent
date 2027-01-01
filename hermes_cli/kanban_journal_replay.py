@@ -38,8 +38,11 @@ Which lines are replayed: those written after the line of the snapshot's newest
 event, whatever the wall clock said. The event and its line have the same random
 ``line_id``, and ``mono`` orders two lines. Where one of the two has no ``mono`` (an
 older build wrote it), a line counts as later by its place in the file or by its time.
-When that event has no line at all, only the time is left: later than the snapshot's
-newest second.
+When that event has no line at all (raw SQL wrote it, or the journal was off), the newest
+event that has one takes its place, and ``mono`` says whether a line came after the second
+of the event without a line. Two cases are left to the time alone, later than the snapshot's
+newest second: none of the newest 10,000 events has a line, or the clock was set back between
+the two events.
 
 Replay is idempotent: re-running against the same snapshot and journal produces
 the same DB. A comment is present when its id is taken and (task_id, author,
@@ -336,7 +339,7 @@ def replay_into(
                     ).rowcount
                 continue
 
-            if closes.took(kind, task_id, payload):
+            if closes.took(kind, task_id, payload, record):
                 continue
 
             # Every other kind is a lifecycle event: replay it so the audit

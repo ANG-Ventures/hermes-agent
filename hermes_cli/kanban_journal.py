@@ -69,6 +69,7 @@ module adds (``comment_body``, ``task_body``, ``result``).
 from __future__ import annotations
 
 import errno
+import functools
 import json
 import logging
 import math
@@ -215,12 +216,18 @@ class OpenJournal:
     __del__ = close
 
 
-def monotonic() -> list:
-    """``mono`` of a line, as of now; empty when the boot has no id."""
+@functools.lru_cache(maxsize=1)
+def _boot() -> str:
+    """Asked once: every line needs it under the board's lock, and no process outlives its boot."""
     # Not at module top: it loads kanban_db, and the CLI parser imports this module.
     from hermes_cli.kanban_db_connect import _boot_id
 
-    boot = _boot_id()
+    return _boot_id()
+
+
+def monotonic() -> list:
+    """``mono`` of a line, as of now; empty when the boot has no id."""
+    boot = _boot()
     return [boot, time.monotonic_ns()] if boot else []
 
 
