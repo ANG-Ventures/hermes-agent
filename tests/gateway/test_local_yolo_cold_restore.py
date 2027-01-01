@@ -5,12 +5,14 @@ import pytest
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('mirrored', [True, False])
-@pytest.mark.parametrize('chosen', [None, False, True])
-async def test_an_outage_start_saves_no_off_over_the_choice_state_db_has(tmp_path, monkeypatch, chosen, mirrored):
+@pytest.mark.parametrize('chosen, kept', [(None, 'file'), (False, 'file'), (True, 'file'),
+                                          (None, 'receipt'), (False, 'receipt'), (True, 'receipt'), (None, 'no row')])
+async def test_an_outage_start_saves_no_off_over_the_choice_state_db_has(tmp_path, monkeypatch, chosen, kept):
     """The start restores a ``--yolo`` session while state.db's routing index cannot be read: off until it answers,
-    then what state.db says, also at the next start. None: nobody switched it, so the launch decides. Not *mirrored*:
-    there is no sessions.json, as by default, so only the creation receipt is left."""
+    then what state.db says, also at the next start. None: nobody switched it, so the launch decides. *kept*: what
+    the broken start can read. By default there is no sessions.json, so only the creation receipt; 'no row': state.db
+    turns out to have no route either, so no choice is recorded anywhere."""
+    mirrored = kept == 'file'
     from gateway import run
     from gateway.config import GatewayConfig
     from gateway.session import SessionStore
@@ -52,6 +54,8 @@ async def test_an_outage_start_saves_no_off_over_the_choice_state_db_has(tmp_pat
     try:
         second, _ = await start('second')
         second.set_session_yolo(route, chosen)
+        if kept == 'no row':
+            assert second.persistence.routing.sweep_routing_entries_for_sessions([sid])
         second.close_all_db_handles()
 
         with monkeypatch.context() as outage:

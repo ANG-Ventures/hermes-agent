@@ -156,6 +156,7 @@ class RoutingIndexState:
     rows_pending: set[str] = field(default_factory=set)  # routed ids whose state.db row is not live yet
     session_owner_hints: dict[str, str] = field(default_factory=dict)  # proven ids not yet in ``entries``
     made_at: float = field(default_factory=time.time)
+    receipt_entries: list[SessionEntry] = field(default_factory=list)  # ``assume_yolo_off_locked``'s, until reconciled
     routing_generation: int = 0  # one counter for fast AND full saves: they are totally ordered
     last_full_snapshot_generation: int = 0
     db_replace_floor: int = 0
@@ -178,6 +179,7 @@ class RoutingIndexState:
         if self.awaits_db_reconcile and entry.created_at.timestamp() < self.made_at:
             entry.yolo = False
             entry.yolo_unconfirmed = True
+            self.receipt_entries.append(entry)
 
     def route_keys_for_sessions_locked(self, session_ids: Collection[str]) -> list[str]:
         live = [key for key, entry in self.entries.items() if entry.session_id in session_ids]
@@ -201,6 +203,10 @@ class RoutingIndexState:
                      and not getattr(self.entries.get(key), "touched", None)]
         self.drop_routes_locked(disputed + unchanged)
         self.disputed_file_routes.clear()
+        for entry in self.receipt_entries:
+            if entry.yolo_unconfirmed:  # no row either: nobody's choice is recorded, so the launch decides
+                entry.yolo = None
+        self.receipt_entries.clear()
 
     def route_moved_locked(self, key: str, old_keys: Iterable[str]) -> None:
         """The route of *old_keys* (the surviving one's first) is now *key*'s. Noted while state.db's index is unread:
