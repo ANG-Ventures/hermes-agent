@@ -163,15 +163,16 @@ def _tell(end: End, *pointer: str) -> dict:
 
 def _again(end: End, ask: Callable[[], dict], lost: tuple, once: float = ASK_ONCE_S) -> dict:
     """``ask()``, over a fresh connection until :data:`ASK_S` is over when it raises one of ``lost``: the connection that
-    hung or broke says nothing about the next. Nothing waits past that, the last question included. Asked of this
-    computer: once."""
-    with within(ASK_S):
+    hung or broke says nothing about the next. Nothing waits past that, the last question included. Asked at least once,
+    and of this computer only once."""
+    until = time.monotonic() + (ASK_S if end.ssh else 0)
+    with within(max(ASK_S, once)):
         while True:
             try:
                 with within(once):
                     return ask()
             except lost:
-                if not end.ssh or left(ASK_S) <= ASK_PAUSE_S:
+                if time.monotonic() + ASK_PAUSE_S >= until:
                     raise
                 time.sleep(ASK_PAUSE_S)   # health: allow HX002 -- a wait for a link to come back, bounded by ASK_S
 
