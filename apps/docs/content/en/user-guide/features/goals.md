@@ -203,6 +203,8 @@ A goal can carry its own interval (`GoalManager.set_checkin_minutes(n)`; `0` = o
 
 ### Quiet check-ins
 
+Two calls let an agent space these out. `note_report_read(changed)` records what the read behind a status found: each unchanged read doubles the interval (at most 480 minutes), a change or a real event sets it back. `wait_on_owner(items, next_dated_at)` is for a goal whose every open item waits on you, an outside party or a date: it asks for one status that lists `items`, then starts no status, check-in or park-expiry turn until a real event or `next_dated_at`. A file `state/goal-adaptive-wakes.off` under the Hermes root turns both off, also for goals already waiting.
+
 Between statuses, a check-in or an expired timed park that finds nothing new posts nothing: its prompt tells the agent to reply with only `NO_REPLY`, which is not delivered. After a silent expired park the same wait starts again and one goal turn is counted, so `max_turns` still ends an endless wait.
 
 ### Continuations follow changes, not turns (gateway)
