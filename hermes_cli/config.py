@@ -485,14 +485,14 @@ def _secure_dir(path):
     return apply_secure_dir_policy(path)
 
 
-def _secure_file(path):
-    """chmod a file 0600. Skipped when managed (activation sets 0640 group-readable) or in a
-    container (mounts often need broader permissions). A link is refused and logged: whoever can write the
-    folder could point it at another user's file. A caller that wrote through a link passes the real file."""
+def _secure_file(path, *, follow_symlinks=False):
+    """chmod a file 0600. Skipped when managed (activation sets 0640 group-readable) or in a container (mounts
+    often need broader permissions). A link is refused and logged: whoever can write the folder could point it at
+    another user's file. ``follow_symlinks`` secures its target, under the policy of the home *path* is in."""
     if file_mode_manager(Path(path)) or _container_or_chmod_skipped():
         return
     try:
-        chmod_no_follow(path, 0o600)
+        chmod_no_follow(os.path.realpath(path) if follow_symlinks else path, 0o600)
     except OSError as exc:
         if exc.errno == errno.ELOOP:
             logger.warning("Not made owner-only (0600): %s is a link", path)
@@ -502,7 +502,7 @@ def _secure_file(path):
 
 def _secure_user_file(path: Path) -> None:
     """``_secure_file`` for a config.yaml or .env, which the user may keep as a link into a dotfiles folder."""
-    _secure_file(os.path.realpath(path) if path.is_symlink() else path)
+    _secure_file(path, follow_symlinks=True)
 
 
 def seed_config_file(config_path: Path, template: Optional[Path] = None) -> bool:

@@ -116,6 +116,8 @@ logger = logging.getLogger(__name__)
 
 GRANT_PATH = "/session/grant"
 HELLO_WAIT_S = 90.0
+#: How long a turn waits for ``host_pin.MIRROR_LOCK`` to write its place down before it is refused.
+PLACE_WAIT_S = 30.0
 LEAVE_WAIT_S = 90.0     # the far side waits 60 s for its rows to be copied before it gives the lease back
 ENTRY = "fabric.session.host"
 PLACED_FILE = host_pin.PLACED_FILE
@@ -431,9 +433,10 @@ async def _late(config: Mapping[str, Any], home: Path, session_id: str, host: st
 
 async def _looked(home: Path, session_id: str) -> None:
     """``host_pin.look_late`` before a turn: a gateway that was killed left the look of a message undone, and the
-    chat is still where that message found it. One that fails stays due, and the next turn makes it."""
+    chat is still where that message found it. One that fails, or whose lock stays busy for ``LOOK_WAIT_S``, stays
+    due, and the next turn makes it: this one is not held for a line."""
     try:
-        await asyncio.to_thread(host_pin.look_late, home, session_id)
+        await asyncio.to_thread(host_pin.look_late, home, session_id, host_pin.LOOK_WAIT_S)
     except OSError:
         logger.exception("fabric session %s: what it is owed of an observed message was not noted", session_id)
 
@@ -1064,11 +1067,11 @@ class SessionHosts:
         it, so a delivery that waits for it cannot stop the gateway. A stop that lands meanwhile withdraws a
         write that has not begun and puts back one that was made, before it is answered: the file then never
         names a computer that is sent nothing. The next place a stop can land is the send, which it can
-        withdraw."""
+        withdraw. A lock that stays busy for ``PLACE_WAIT_S`` refuses the turn: nothing was sent."""
         gate, wrote = threading.Lock(), []      # ``wrote``: [withdrawn] or [what the file said before *host*]
 
         def place() -> bool:
-            with host_pin.mirror_lock(home):
+            with host_pin.mirror_lock(home, PLACE_WAIT_S):
                 before = was_placed(home).get(session_id)
                 history = before in (None, FRESH) and (self._mirrored(home, session_id) or grew())
                 with gate:
