@@ -117,8 +117,8 @@ class MessageEvent:
     source: SessionSource = _UNSET_SOURCE
     raw_message: Any = None
     message_id: Optional[str] = None
-    # What the platform names this delivery by, from an adapter that sets no ``message_id``; beside one, which edit of
-    # that message it is (Slack). Only to know the same one again (``gateway.typed_restart_approval``,
+    # What the platform names this delivery by, from an adapter that sets no ``message_id``; beside one, which version
+    # of that message it is (Slack: as sent, or which edit). Only to know the same one again (``gateway.typed_restart_approval``,
     # ``gateway.fabric_turn``): never a message to reply or react to.
     delivery_id: Optional[str] = field(default=None, kw_only=True)
     # Delivery-ledger identity for the final send, when it differs from ``message_id``. A queued
@@ -284,6 +284,8 @@ class MessageEvent:
     # What its sender said in this message, for session_model's consent (``inbound_record.Said``, t_73b5f25b). An
     # init field, so every copy (``dataclasses.replace``, a restart replay) keeps it.
     _said: Optional[tuple] = field(default=None, kw_only=True, repr=False, compare=False)
+    # The platform messages this event is made of (``inbound_record.Sent``); None: itself alone, not noted yet.
+    _made_of: Optional[tuple] = field(default=None, kw_only=True, repr=False, compare=False)
     # ``inbound_merged``, yet ``_said`` still holds each message's own words in order (``join_message``), so consent
     # reads them one by one (``inbound_record.words_mixed``).
     _said_apart: bool = field(default=False, kw_only=True, repr=False, compare=False)
@@ -382,6 +384,10 @@ class MessageEvent:
             event = getattr(event, "_rewritten_from", None)
         return None
 
+    def record_sender(self, **sent: Any) -> None:
+        """The adapter's account of who sent this message (``inbound_record.event_record``), for its transcript row."""
+        self.metadata = {**self.metadata, inbound_record.KEY: inbound_record.event_record(self, **sent)}
+
     def record_said(self, typed: Any, own_media: Any = (), *, forwarded: Any = False) -> None:
         """The adapter's note of what this message's sender said in it (``inbound_record.said``). *typed* may be a
         function that reads it. A failure here records nothing (no consent) and never costs the message."""
@@ -400,6 +406,9 @@ class MessageEvent:
         said = (*(first._said or ()), *(second._said or ()))   # each message's own words; a forward has none
         parts = written.merged(first, (second,))
         inbound_record.mark_merged(self, other)
+        if leads and self._made_of:
+            own = len(self._made_of) - len(inbound_record.sent(other))
+            self._made_of = (*self._made_of[own:], *self._made_of[:own])
         self._said, self._written, self._said_apart = said, parts, True
 
     def accept_interrupt(self) -> None:
