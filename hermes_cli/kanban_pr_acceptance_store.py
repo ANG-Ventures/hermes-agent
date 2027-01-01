@@ -1,6 +1,8 @@
 """Persist acceptance with the same ownership snapshot as the terminal write."""
 from __future__ import annotations
 
+import json
+
 from hermes_cli import kanban_close_dry_run as _dry
 from hermes_cli.kanban_db_connect import write_txn
 from hermes_cli.kanban_open_pr import RoutedPrOpenError
@@ -57,8 +59,10 @@ def unrouted_bind(conn, task_id, metadata, routed):
 
 
 def prepare_acceptance(conn, task_id, expected_run_id, metadata, superseded=(), routed=(), abandoned=False,
-                       query_fn=None):
-    """``superseded``: survivor refs ``complete_task``'s content gate verified this run (never caller metadata).
+                       query_fn=None, closable=("running", "ready", "blocked", "review")):
+    """``closable``: the statuses this close may start from; ``complete_task`` passes its own list, so an operator's
+    close of a ``scheduled`` or human ``todo`` card reaches the PR read too (t_7ccfade5).
+    ``superseded``: survivor refs ``complete_task``'s content gate verified this run (never caller metadata).
     A contract PR among them was closed unmerged and superseded on main, so its own head has no checks to read
     (t_1b2322fe): the receipt records the verified superseder instead.
     ``routed``: the card's routed own PRs; a bare contract binds only to one of them unless ``abandoned``
@@ -72,7 +76,7 @@ def prepare_acceptance(conn, task_id, expected_run_id, metadata, superseded=(), 
     run_id, status, contract = snapshot
     if not contract or contract == "local-only":
         return None
-    if status not in {"running", "ready", "blocked", "review"} or (expected_run_id is not None and run_id != expected_run_id):
+    if status not in closable or (expected_run_id is not None and run_id != expected_run_id):
         return False
     published_pr = metadata.get("published_pr") if isinstance(metadata, dict) else None
     match = _PR.fullmatch(published_pr) if isinstance(published_pr, str) else None
@@ -116,6 +120,24 @@ def prepare_acceptance(conn, task_id, expected_run_id, metadata, superseded=(), 
     from hermes_cli.kanban_db import has_checks_wait
     options = {'checks_wait': True} if has_checks_wait(conn, task_id) else {}
     return (snapshot, collect_acceptance(contract, published_pr, assignee=assignee, **options)) + ((bind,) if bind else ())
+
+
+def recorded_refusal(last):
+    """The reason a refused close left as ``last``, the card's newest event row (t_b5b407c8), else None: the PR
+    acceptance receipt, or why the card could not go to review."""
+    if last is None or last["kind"] not in ("pr_acceptance", "completion_route_refused"):
+        return None
+    try:
+        data = json.loads(last["payload"] or "{}")
+    except (TypeError, ValueError):
+        data = {}
+    if last["kind"] == "completion_route_refused":
+        return data.get("reason")
+    if data.get("ok"):
+        return None
+    stage = f" at stage '{data['stage']}'" if data.get("stage") else ""
+    return (f"PR acceptance refused ({data.get('classification', 'unknown')}{stage}): "
+            f"{data.get('detail') or ''} {data.get('recovery') or ''}").strip()
 
 
 def record_acceptance(conn, task_id, acceptance):
