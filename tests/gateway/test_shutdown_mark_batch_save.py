@@ -267,3 +267,17 @@ def test_cancel_while_the_closing_save_is_queued_still_closes_the_batch(tmp_path
     reloaded = SessionStore(sessions_dir=tmp_path, config=GatewayConfig())
     reloaded._ensure_loaded()
     assert all(reloaded._entries[k].resume_pending for k in keys)
+
+
+@pytest.mark.asyncio
+async def test_a_stop_waits_less_for_busy_threads():
+    """A stop is thousands of short waits for the GIL while turns still run (t_046f5a98)."""
+    import sys
+
+    runner, _adapter = make_restart_runner()
+    before = sys.getswitchinterval()
+    try:
+        await runner.stop()
+        assert sys.getswitchinterval() < before / 5
+    finally:
+        sys.setswitchinterval(before)
