@@ -188,6 +188,15 @@ after 30 seconds, then less and less often (every 16 minutes at the least), unti
 there and cannot be read either, the gateway opens no Discord connection until one of the two can. An empty or missing `config.yaml` counts as one that cannot be read, so to go
 back write `connection: local`; removing the file does not do it.
 
+A gateway that is killed during a turn runs that turn's message again at its next start, whatever
+`records.turn_facts` says. It does not when you stopped the turn, when the turn had already run a tool that changes
+something, or after the attempts of `agent.auto_resume_max_attempts` (four times as many while the model was never
+asked the message): the chat is then told. A command that waited for a running turn is not run again.
+
+Before you go back to `connection: local` after a kill, start the gateway once more behind the holder and let it
+answer. A message it took from the holder is bound to that connection: with `connection: local` it stays stored and
+is not run, and no notice says so, until the gateway is behind the holder again.
+
 A message the gateway fails to take is kept by the holder and given again each time the gateway connects. When the
 gateway has reported five failures for the same message, over ten minutes or more, and has taken another message
 meanwhile, the holder writes it to `connector/holder-<bot_id>.dead.jsonl` (one JSON line: the message and the error

@@ -1351,7 +1351,8 @@ async def test_a_message_its_sender_was_told_to_send_again_is_not_run_by_the_nex
     other.execute("ROLLBACK")                      # the lock outlives this holder: it never wrote to the file
     for _ in range(2):                             # and the start after the next
         assert Buffer(path=tmp_path / "holder.db").has_taken("1") is told
-    assert [one.name for one in tmp_path.glob("holder.db*")] == ["holder.db"]
+    assert sorted(one.name for one in tmp_path.glob("holder.db*")) == ["holder.db", "holder.db.settled"]
+    assert (tmp_path / "holder.db.settled").read_bytes().strip() == b""  # only the room kept for the next notes
 
 
 @pytest.mark.asyncio

@@ -167,6 +167,18 @@ def loaded_holder(home: Any, cfg: Optional[dict], asked: tuple) -> tuple[Optiona
     return holder, was_read
 
 
+def process_has_holder() -> bool:
+    """Whether a holder has this gateway process's Discord connection, whichever profile's scope asks: a chat routed
+    to another profile runs in that profile's home, whose settings name no holder. Blocking when this process has
+    no answer yet."""
+    from hermes_constants import get_routing_process_hermes_home
+
+    home = get_routing_process_hermes_home()
+    known = _answers.get(str(home))
+    holder = known[1] if known is not None else _read_last_answer(Path(home) / LAST_ANSWER_FILE)
+    return holder is not None and holder != NOT_KNOWN
+
+
 class _Last:
     """The holder the settings last named to the asker, read when it is first needed: a load whose config.yaml
     names no holder and is not empty never opens the kept answer, so a damaged one left by a holder that is

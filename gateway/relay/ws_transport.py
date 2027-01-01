@@ -63,6 +63,8 @@ class _TlsOrLoopbackHops(_ClientConnection):  # type: ignore[misc,valid-type]
         await super().handshake(*args, **kwargs)
 
 _HANDSHAKE_TIMEOUT_S = 30.0
+#: How often a held ACK asks whether the turn that took its message in has ended.
+_TURN_POLL_S = 0.25
 _OUTBOUND_TIMEOUT_S = 30.0
 _WAKE_RECONNECT_WAIT_S = 5.0
 # Bridge a restart only for user-facing deliveries. Control traffic (typing,
@@ -1338,12 +1340,12 @@ class WebSocketRelayTransport:
                 admitting.cancel()
                 return
             # Admitted off this reader (plugin hooks may await a send only this reader answers).
-            admitting.add_done_callback(lambda done: self._ack_admitted(done, buffer_id, event.source, link))
+            admitting.add_done_callback(lambda done: self._ack_admitted(done, buffer_id, event.source, link, event))
         elif buffer_id:
             await self._send_inbound_ack(str(buffer_id))
 
     def _ack_admitted(self, admission: asyncio.Task, buffer_id: Optional[str], source: SessionSource,
-                      link: Any = None) -> None:
+                      link: Any = None, event: Any = None) -> None:
         """ACK a frame once its off-reader admission committed (or was permanently refused); a
         cancelled or failed one stays unacknowledged, as above, so the connector redelivers it. A holder is told
         of every such end of a buffered frame, with its reason, on the frame's own *link*."""
@@ -1367,9 +1369,24 @@ class WebSocketRelayTransport:
                 told.add_done_callback(self._inbound_acks.discard)
             return
         if buffer_id:
-            ack = asyncio.create_task(self._send_inbound_ack(str(buffer_id)))
+            ack = asyncio.create_task(self._ack_when_kept(str(buffer_id), event, link))
             self._inbound_acks.add(ack)
             ack.add_done_callback(self._inbound_acks.discard)
+
+    async def _ack_when_kept(self, buffer_id: str, event: Any, link: Any) -> None:
+        """ACK a frame, but not while its text is only in a running turn's memory: a holder keeps no copy after the
+        ACK, and a gateway killed then lost the message. The chat's later frames do not wait for this. Once its
+        *link* has ended a holder is sent no ACK: it gives the frame again on the next link, which ACKs it, and a holder
+        with a new file may use this id for another message."""
+        from gateway.session_ingress_live_turn import in_running_turn
+
+        while event is not None and in_running_turn(event):
+            if self._closing:
+                return  # the holder gives it to the next process, which asks the transcript first
+            await asyncio.sleep(_TURN_POLL_S)
+        if link is not self._ws and discord_holder() is not None:
+            return
+        await self._send_inbound_ack(buffer_id)
 
     async def _report_failed(self, buffer_id: Optional[str], failure: BaseException | str, link: Any,
                              drop: Any) -> None:
