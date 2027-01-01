@@ -238,7 +238,7 @@ def log_stale(board: Optional[str], task_id: str, kind: str, event: int, stage: 
 
 async def live_kinds(board: Optional[str], task_id: str, events: list, waking: dict) -> set:
     """t_07ffc6cb: the notifier re-reads the card at SEND time. The kinds of *waking* (event id -> kind) that are still
-    news; the others are dropped."""
+    news; the others are dropped, and their rows wait in :data:`PARKED` for the owner side's pass."""
     if not waking:
         return set()
     try:
@@ -249,7 +249,7 @@ async def live_kinds(board: Optional[str], task_id: str, events: list, waking: d
     for ev in events:
         if ev.id in waking and is_stale_notice(status, ev.kind):
             log_dropped(task_id, ev.kind, ev.created_at, "notifier", status)
-            await asyncio.to_thread(log_stale, board, task_id, ev.kind, ev.id, "notifier", status)
+            PARKED[(board or "default", task_id, ev.id)] = (ev.kind, status, time.time())
     return {kind for kind in waking.values() if not is_stale_notice(status, kind)}
 
 
@@ -295,6 +295,11 @@ _FOLD_NOTE = re.compile(r"\n\n\[\d+ earlier notices? for this card(?: folded int
 # (board, card, delegation) -> wake_id of the boomerang wake released as a turn; wake ids already logged.
 _RELEASED: dict = {}
 _LOGGED: dict = {}
+# (card, event) of every wake a chat, its wake window or a helper took: that wake writes the event's row.
+_HANDED: dict = {}
+#: (board, card, event) -> (kind, status, time) of the notifier's drops. The owner side may still send a turn for the
+#: event, so ``kanban_owner_wake_rows.settle_parked`` decides on the row (t_a4cb9b28).
+PARKED: dict = {}
 _MEMO_MAX = 4096
 
 
@@ -353,9 +358,23 @@ def _log_card(card: dict, metadata: dict, *, action: str, cls: str, stage: str, 
             _remember(_LOGGED, (wake_id, event), action)
 
 
+def note_handed(task_id: Any, events: Iterable[Any]) -> None:
+    for event in events:
+        _remember(_HANDED, (task_id, event), True)
+
+
+def note_accepted(event: Any) -> None:
+    """A chat, or its wake window, took the wake *event*."""
+    for card in (getattr(event, "metadata", None) or {}).get(META_KEY) or ():
+        note_handed(card.get("task_id"), card.get("events") or ())
+
+
 def log_unsent(board: Optional[str], task_id: str, kind: str, event: int, *, cls: str, stage: str,
                status: Optional[str] = None, now: Optional[float] = None) -> None:
-    """The row of an event dropped before a wake was sent for it, once per event."""
+    """The row of an event dropped before a wake was sent for it, once per event. None when another wake of the event
+    was handed on: that one has the row."""
+    if (task_id, event) in _HANDED:
+        return
     now = time.time() if now is None else now
     _log_card({"wake_id": f"{board or 'default'}|{event}", "board": board, "task_id": task_id, "kinds": [kind],
                "events": [event], "enqueued_at": now}, {}, action="dropped", cls=cls, stage=stage, now=now, status=status)

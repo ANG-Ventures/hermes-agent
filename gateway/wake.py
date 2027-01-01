@@ -179,11 +179,12 @@ async def offer(adapter: Any, event: Any) -> bool:
     """Hand *event* to the adapter; whether it was accepted. ``WakeRefused``: the chat is alive, its saved queue
     refused the wake, and the caller keeps it. A card wake a drain overtakes is stored here, before the answer: the
     drain gates store it only after an idle chat has accepted it, too late to tell the caller that the write failed."""
-    from gateway import kanban_wake_window
+    from gateway import kanban_wake_freshness, kanban_wake_window
     from gateway.drain_notice import keeps_card_wake, store_card_wake
     from persistence.core.errors import STORE_FAILURES, AuthorityRefusal
     event._gateway_accepted = False
     if await kanban_wake_window.take(adapter, event):
+        kanban_wake_freshness.note_accepted(event)
         return True
     runner: Any = getattr(adapter, "gateway_runner", None)
     overtaken = False
@@ -203,6 +204,7 @@ async def offer(adapter: Any, event: Any) -> bool:
             raise WakeRefused("gateway is draining and could not store the wake", reason="runtime_draining")
     if event._gateway_accepted is True:
         kanban_wake_window.note_direct(adapter, event)
+        kanban_wake_freshness.note_accepted(event)
     return event._gateway_accepted is True
 
 

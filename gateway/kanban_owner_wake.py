@@ -1827,6 +1827,7 @@ async def _claim_owner(runner, state, key, card, items, entry, mode, now, auto_o
         before = items
         items = await _ah.owner_wake_filter(runner, card, items, entry, dispatch_on=auto_on)
         _log_needs_input_cut(key, before, items, "a boomerang-wake claim owns it")
+        _fresh.note_handed(card["task_id"], [i["event_id"] for i in before if i not in items])
         if mode == "shadow" and any(str(i["event_id"]) not in (held or {}) for i in items):
             logger.warning("record_mismatch name=owed_wakes key=%s owner claim differs", key)   # of what is left to send
         if refs:
