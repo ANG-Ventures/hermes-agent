@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import sqlite3
 import sys
-import time
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +19,7 @@ from tests.e2e.core.chaos._gateway_fake_platform import PLATFORM_NAME
 from tests.e2e.core.chaos._gateway_harness import GatewayProc
 from tests.e2e.core.chaos._helpers import new_tag
 from tests.fakes.fake_llm_provider import FakeLLMServer, Text
+from tests.waiting import wait_until
 
 CONFIG = "display:\n  busy_input_mode: queue\ngateway:\n  control_note: true\n"
 SLOW = ("4", "7")
@@ -65,10 +65,7 @@ class Chat:
             return [(r, c or "") for r, c in conn.execute("SELECT role, content FROM messages ORDER BY id")]
 
     def landed(self, text: str) -> list[tuple[str, str]]:
-        deadline = time.monotonic() + 30
-        while ("user", text) not in self.rows():
-            assert time.monotonic() < deadline, f"{text!r} is not in the record: {self.rows()}\n{self.gw.log_tail()}"
-            time.sleep(0.1)
+        wait_until(lambda: ("user", text) in self.rows(), timeout=30)
         return self.rows()
 
 
