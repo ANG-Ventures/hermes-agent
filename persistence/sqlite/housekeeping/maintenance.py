@@ -37,13 +37,15 @@ from .._last_active import _collect_orphan_effective_last_active_targets, _recom
 from .._schema_ddl import SESSIONS_LIST_REVISION_KEY, SESSIONS_LIST_REVISION_TRIGGERS
 from .._side_checkpoint import truncating_checkpoint
 from .._state.keys import prefix_range
+from ..conversation._store.archive_names import index_archives
+from ..conversation._store.input_names import index_inputs
 from ..conversation._store.core import _delete_unreferenced_system_prompts
 from ..conversation._store.deleted_rows import (
     drop_deleted_rows, leave_rows_behind, owe_hooks, owed_deletes, retire_archives, settle_deletes, while_gone,
 )
 from ..conversation._store.retirement import (
     CONTEXT_FORGET_PREFIX, FILE_STORES, INDEX_SCRUB_DUE, RETIRED_PREFIX, WAL_SCRUB_DUE, _local_conversations,
-    mark_context_forget_due, retire_prunable,
+    mark_context_forget_due, refuse_in_files, retire_prunable,
 )
 from ..conversation._store.sessions import _cwd_prefix_clause, _end_and_bump, _set_lineage_column_in_transaction
 from ..conversation._store.sql_common import _CONTINUATION_EDGE_SQL, _not_pinned_sql
@@ -662,6 +664,11 @@ class SQLiteSessionMaintenance(SessionPortability):
         with translated():
             return retire_archives(self._store.holder(), session_ids)
 
+    def index_archives(self, *, budget_s: float) -> bool:
+        with translated():
+            holder, deadline = self._store.holder(), time.monotonic() + budget_s
+            return index_archives(holder, deadline) and index_inputs(holder, deadline)
+
     def drop_deleted_rows(self, *, budget_s: float) -> Optional[bool]:
         with translated():
             return drop_deleted_rows(self._store.holder(), budget_s)
@@ -875,6 +882,8 @@ class SQLiteSessionMaintenance(SessionPortability):
         message_count = int(row[0] if row else 0)
         if message_count > max_messages:
             raise ExportTooLarge(session_id, message_count, max_messages)
+        with translated():
+            refuse_in_files(self._store.holder(), [session_id])
         return message_count
 
     def session_projection_revision(self, *, busy_timeout_s: float = 0.05) -> Optional[tuple[int, int]]:

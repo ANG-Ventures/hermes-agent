@@ -63,6 +63,15 @@ def _ask(conn, tid, assignee, host=None, lane=None):
     return duet.selection(conn, tid, assignee, host, lane=lane, cache={}, now=time.time(), banned=lambda *a: False)
 
 
+def _provider(monkeypatch, name, url, keyless_door=True):
+    """Answer for provider ``name`` in this test only. ``register_provider`` would put it in the process-wide registry
+    and picker catalog, which cannot drop a row: test_provider_parity.py, next in the same worker, then fails."""
+    import providers
+    from providers.base import ProviderProfile
+    real, fake = providers.get_provider_profile, ProviderProfile(name=name, base_url=url, keyless_door=keyless_door)
+    monkeypatch.setattr(providers, "get_provider_profile", lambda asked: fake if asked == name else real(asked))
+
+
 ON_ITS_OWN_ROUTE = (None, None)
 
 
@@ -240,6 +249,38 @@ def test_a_card_whose_duet_run_failed_is_retried_on_its_own_route(home, doors):
         assert _tick(conn) == {tid: ON_ITS_OWN_ROUTE}
 
 
+def test_a_start_held_at_the_door_does_not_use_up_the_move(home, doors):
+    """t_934ff55f: no worker started, so the next start may still move, and the held one takes no place under the cap.
+    The run that then starts and dies does use it up."""
+    from hermes_cli.kanban_priority_door import DoorHeld
+
+    def held(task, workspace, **kwargs):
+        raise DoorHeld("capacity")
+    _config(home)
+    _worker(home)
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="x", assignee="w")
+        for _ in range(2):
+            kb.dispatch_once(conn, spawn_fn=held, max_spawn=50, max_in_progress=50)
+        assert [(r.outcome, r.worker_pid) for r in kb.list_runs(conn, tid)] == [("door_held", None)] * 2
+        assert _tick(conn) == {tid: ("opus-t", "claude-duet")}
+        assert [e["on_duet"] for e in _events(conn, tid, "dispatch_provider_fallback")] == [1, 1, 1]
+        assert kb.reclaim_task(conn, tid, reason="test: the run died")
+        assert _tick(conn) == {tid: ON_ITS_OWN_ROUTE}
+
+
+def test_a_held_row_that_has_a_worker_counts_as_a_run(home, doors):
+    _config(home)
+    _worker(home)
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="x", assignee="w")
+        _tick(conn)
+        assert kb.reclaim_task(conn, tid, reason="test: the run died")
+        conn.execute("UPDATE task_runs SET outcome = 'door_held', worker_pid = 424242 WHERE task_id = ?", (tid,))
+        conn.commit()
+        assert _ask(conn, tid, "w") is None
+
+
 @pytest.mark.parametrize("served, moves", [(True, True), (False, False)])
 def test_a_host_that_cannot_run_the_duet_loop_keeps_the_card_on_its_route(home, doors, monkeypatch, served, moves):
     """Else the loop would leave the pool host the card was placed on."""
@@ -254,14 +295,37 @@ def test_a_host_that_cannot_run_the_duet_loop_keeps_the_card_on_its_route(home, 
         assert (got is not None) is moves
 
 
+@pytest.mark.parametrize("host, moves", [("ace-ai", True), ("gpu-box", False), ("msa2-1", False)])
+def test_the_readiness_table_says_which_hosts_take_a_duet_start(request, doors, monkeypatch, caplog, host, moves):
+    """t_081f71eb: every green host has the profile's own door, only some have Duet's. Nothing is stubbed between the
+    table and the choice; a host without the door leaves the card on its route and the log says so."""
+    from hermes_cli import kanban_loop_host, kanban_loop_stub
+    root, commit = request.getfixturevalue("home"), "a" * 40
+    monkeypatch.setattr(kanban_loop_stub, "runtime_commit", lambda: commit)
+    _config(root, kanban={"worker_loop_default": "host"})
+    _worker(root, providers={"claude-alr": {"base_url": "http://127.0.0.1:18818/v1", "key_env": "RIG_KEY"}})
+    (root / "profiles" / "w" / ".env").write_text("RIG_KEY=sk-rig...cdef\n")
+    _provider(monkeypatch, duet.PROVIDER, "http://127.0.0.1:18824/v1")
+    (root / "state").mkdir(exist_ok=True)
+    (root / "state" / kanban_loop_host.READINESS_FILE).write_text(
+        f"Dispatcher commit: {commit}\nRelay door asked: 18818 (daedalus)\nAlso answers: 18824 (duet) on ace-ai\n\n"
+        "Green in every column: ace-ai, gpu-box, msa2-1 (3 of 3)\n")
+    placed = SimpleNamespace(name=host)
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="x", assignee="w")
+        assert kanban_loop_host.stays(conn, kb.get_task(conn, tid), placed) is None     # its own route loops there
+        with caplog.at_level("INFO", logger=duet.__name__):
+            got = _ask(conn, tid, "w", host=placed)
+    assert (got and got[0]) == (("opus-t", duet.PROVIDER) if moves else None)
+    assert (f"{tid} stays on claude-alr, {host} cannot run a Duet loop" in caplog.text) is not moves
+
+
 @pytest.mark.parametrize("keyless", [True, False])
-def test_a_keyless_door_needs_no_login_sent_to_a_pool_host(home, keyless):
+def test_a_keyless_door_needs_no_login_sent_to_a_pool_host(home, monkeypatch, keyless):
     """claude-duet's key is a placeholder its plugin sets where it loads: without this no pool host could run its loop."""
-    from providers import register_provider
-    from providers.base import ProviderProfile
     from hermes_cli.kanban_loop_stub import login_url
-    _worker(home)
     door = "http://127.0.0.1:18824/v1"
-    register_provider(ProviderProfile(name="keyless-door-test", base_url=door, keyless_door=keyless))
+    _worker(home, providers={"keyless-door-test": {"base_url": door}})      # not keyless: resolved, and no key found
+    _provider(monkeypatch, "keyless-door-test", door, keyless)
     task = SimpleNamespace(id="t_1", assignee="w", model_override="opus-t", provider_override="keyless-door-test")
     assert login_url(task) == (door if keyless else None)

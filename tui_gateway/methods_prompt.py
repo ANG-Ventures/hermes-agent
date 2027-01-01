@@ -784,7 +784,8 @@ def _submit_to_ledger_owner(rid, sid, session, text, params, refusal) -> dict:
             why = "an image cannot join its queue, so it was removed from this message"
     else:
         try:
-            receipt = owner_forward.forward_prompt(sid, session, text, goal_resume=params.get("goal_resume"))
+            receipt = owner_forward.forward_prompt(sid, session, text, goal_resume=params.get("goal_resume"),
+                                                   host_prompt=_forwarded_host_prompt(session, text, params))  # ty: ignore[unresolved-reference]  # server globals
         except owner_forward.OwnerNotRunning:
             return not_owned  # no gateway runs the ledger's work: it will not end on its own
         except owner_forward.OwnerUnconfirmed:
@@ -796,6 +797,8 @@ def _submit_to_ledger_owner(rid, sid, session, text, params, refusal) -> dict:
                         session.get("session_key") or sid, exc, exc_info=True)
             why = str(exc) if isinstance(exc, owner_forward.OwnerUnavailable) else "the gateway refused it"
         else:
+            from gateway.written import take_host_prompt
+            take_host_prompt(session.get("_host_prompts"), text)
             if receipt.get("voice_stopped") is True:
                 return _ok(rid, {"voice_stopped": True})  # the owner ended its voice chat; nothing queued
             return _ok(rid, {"status": "queued", "admission_id": receipt.get("admission_id"),
@@ -1705,6 +1708,9 @@ def _side_agent_args(rid, params, prefix):
     text, parent = params.get("text", ""), params.get("session_id", "")
     if not text:
         return None, None, None, None, _err(rid, 4012, "text required")
+    from agent.redact_cards import mask_user_message_content
+    with _session_home_scope(session):  # ty: ignore[unresolved-reference]  # method_ctx binds server globals
+        text = mask_user_message_content(text)
     return session, text, parent, f"{prefix}_{uuid.uuid4().hex[:6]}", None
 
 

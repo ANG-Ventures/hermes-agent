@@ -168,7 +168,8 @@ def _put_back(rows):
 
 
 def test_a_comment_that_left_the_board_while_out_is_refused_by_name(tmp_path, monkeypatch, all_assignees_spawnable):
-    """t_48f28107: no checkpoint of such an enrolment could ever confirm. KEEP's are in the archive, HOT's nowhere."""
+    """t_48f28107: no checkpoint of such an enrolment could ever confirm. HOT's are nowhere; KEEP's are in the archive, so
+    they are no reason to refuse, and the enrolment writes them back (t_938f87d7)."""
     fake = _board(tmp_path, monkeypatch, [3, 2, 1], extra=SWITCHES + CONTINUES)
     assert "checkpoint: confirmed" in cli("linear-sync")["stdout"]
     _status(KEEP, "done")
@@ -176,19 +177,17 @@ def test_a_comment_that_left_the_board_while_out_is_refused_by_name(tmp_path, mo
     kept, lost = _take_out(KEEP, archive=True), _take_out(HOT, archive=False)
     tables, requests = _rows("SELECT name FROM sqlite_master ORDER BY name"), len(fake.http)
     for step in (cli("linear-sync", "--dry-run"), cli("linear-sync")):
-        assert step["exit"] == 2 and "refused (linear_enrol_comment_missing): 5 comment(s) " in step["stderr"], step
-        assert "nothing enrolled, nothing sent. kanban-archive.db has 3 of them: " in step["stderr"], step
+        assert step["exit"] == 2 and "refused (linear_enrol_comment_missing): 2 comment(s) " in step["stderr"], step
+        assert "nothing enrolled, nothing sent. kanban-archive.db does not hold them " in step["stderr"], step
         assert [line for line in step["stderr"].splitlines() if line.startswith(ca.ENROL_MISSING)] == [
-            f"linear_enrol_comment_missing:{KEEP}/{kept[0]['id']} and 2 more",
             f"linear_enrol_comment_missing:unknown/{lost[0]['id']} and 1 more"], step
     assert "WriteBatch" not in fake.http[requests:] and len(fake.comments) == 6
     assert _rows("SELECT name FROM sqlite_master ORDER BY name") == tables
 
-    _put_back(kept)
-    assert "missing): 2 comment(s) " in cli("linear-sync")["stderr"]
     _put_back(lost)
     step = cli("linear-sync")
     assert step["exit"] == 0 and "checkpoint: confirmed" in step["stdout"] and len(fake.comments) == 6, step
+    assert _do(exact_rows, "SELECT * FROM task_comments WHERE task_id = ? ORDER BY id", (KEEP,)) == kept
     assert _cold(tmp_path, monkeypatch, KEEP, HOT)[0]["exit"] == 0
 
 
@@ -214,8 +213,9 @@ def test_the_missing_comments_of_many_cards_are_counted(tmp_path, monkeypatch, a
     assert "checkpoint: confirmed" in cli("linear-sync")["stdout"] and _unenrol() == []
     for n in range(23):
         _take_out(f"t_{n:08x}", archive=True)
+        _delete_the_row(f"t_{n:08x}")
     said = cli("linear-sync")["stderr"].splitlines()
-    assert len([line for line in said if line.startswith(ca.ENROL_MISSING)]) == 20 and said[-1] == "and 3 more card(s)", said
+    assert len([line for line in said if line.startswith(ca.ENROL_MISSING)]) == 20 and "and 3 more card(s)" in said, said
 
 
 def test_a_card_deleted_while_out_is_named(rolled_back):

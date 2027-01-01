@@ -9,7 +9,7 @@ from dataclasses import replace
 import pytest
 
 from persistence import AuthorityRefusal, FenceStale, SessionId
-from persistence.authority.admissions import AdmissionHold, GateRefusal, QueuedFold, QueuedReplacement
+from persistence.authority.admissions import AdmissionFacts, AdmissionHold, GateRefusal, QueuedFold, QueuedReplacement
 from persistence.conversation.sessions import NewSession
 
 from tests.contracts._scopes import MEDIA_ROOT
@@ -315,3 +315,58 @@ def test_kept_reports_the_fence_even_when_no_hold_was_stored(backend, scope_a):
     released = AdmissionHold()
     _admit(store, rotated, "later", resumes_hold=True, hold_result=released)
     assert (released.held, released.kept) == (False, False)
+
+
+def _chat_input(store, epoch, request_id, facts="person", principal="messaging:chat"):
+    record, created = store.admissions.admit(
+        epoch=epoch, principal_id=principal, session_id=SESSION, request_id=request_id, payload={"text": request_id},
+        facts=facts and AdmissionFacts(facts))
+    assert created
+    return record
+
+
+def test_only_a_persons_chat_message_passes_the_hold(backend, scope_a):
+    store = backend.open(scope_a)
+    epoch = _seed(store)
+    _chat_input(store, epoch, "held")
+    store.admissions.hold_queue(epoch=epoch, session_id=SESSION, request_ids=["held"])
+    between = _chat_input(store, epoch, "between", facts=None, principal="automation:chat")
+    wake = _chat_input(store, epoch, "wake", facts="wake")
+    fresh = _chat_input(store, epoch, "fresh")
+    for row in (between, wake):
+        assert store.admissions.claim(epoch=epoch, session_id=SESSION, head=row.admission_id, past_hold=True) is False
+    assert store.admissions.claim(epoch=epoch, session_id=SESSION, past_hold=True) is False
+    # CONTRACT: the named message starts from behind rows that are not held, and they keep their places.
+    claimed = store.admissions.claim(epoch=epoch, session_id=SESSION, head=fresh.admission_id, past_hold=True)
+    assert claimed.request_id == "fresh" and store.admissions.queue_hold(session_id=SESSION) == {"held"}
+    assert [r.request_id for r in store.admissions.list(session_id=SESSION)] == ["held", "between", "wake", "fresh"]
+
+
+@pytest.mark.parametrize("stopped", [False, True])
+def test_a_cut_turn_hands_its_release_to_its_continuation(backend, scope_a, stopped):
+    store = backend.open(scope_a)
+    epoch = _seed(store)
+    _chat_input(store, epoch, "held")
+    store.admissions.hold_queue(epoch=epoch, session_id=SESSION, request_ids=["held"])
+    fresh = _chat_input(store, epoch, "fresh")
+    claimed = store.admissions.claim(epoch=epoch, session_id=SESSION, head=fresh.admission_id, past_hold=True,
+                                     turn_cause="person")
+    assert store.admissions.hold_releaser(session_id=SESSION) == fresh.admission_id
+    epoch = store.runtime.begin_epoch(instance_id="next")
+    store.admissions.recover(epoch=epoch)
+    store.admissions.resolve_unknown(epoch=epoch, admission_id=fresh.admission_id, generation=claimed.generation)
+    record, _ = store.admissions.admit(epoch=epoch, principal_id="recovery", session_id=SESSION, request_id="again",
+                                       payload={"text": "fresh"}, intent="redirect", facts=AdmissionFacts("resume"))
+    if stopped:  # CONTRACT: a Stop after the cut outranks the release, also when it holds nothing new.
+        store.admissions.hold_queue(epoch=epoch, session_id=SESSION, request_ids=["held"])
+    for _ in range(2):  # a returned claim keeps what it took over
+        again = store.admissions.claim(epoch=epoch, session_id=SESSION, head=record.admission_id, turn_cause="resume",
+                                       resume_of=claimed.turn_id)
+        assert store.admissions.hold_releaser(session_id=SESSION) == (None if stopped else record.admission_id)
+        store.admissions.return_claim(epoch=epoch, admission_id=record.admission_id, generation=again.generation,
+                                      queued_owner_epoch=again.queued_owner_epoch)
+    release = store.admissions.release_queue_hold
+    assert release(epoch=epoch, session_id=SESSION, turn=fresh.admission_id) is False
+    assert release(epoch=epoch, session_id=SESSION, turn=record.admission_id) is not stopped
+    assert store.admissions.queue_hold(session_id=SESSION) == ({"held"} if stopped else frozenset())
+    assert store.admissions.hold_releaser(session_id=SESSION) is None

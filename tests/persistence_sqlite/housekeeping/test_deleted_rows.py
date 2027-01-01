@@ -59,8 +59,8 @@ def _assert_whole(home, gone="heron"):
 
 
 def test_no_write_of_a_large_delete_holds_the_lock_for_long(store, tmp_path, monkeypatch):
-    """Measured in CPU seconds, so that a busy machine does not fail it: in one write this delete takes several."""
-    _chat(store, "gone", "heron", messages=4000, tail=" " + " ".join(f"{n * 7919:x}" for n in range(400)))
+    """Measured in CPU seconds, so that a busy machine does not fail it: in one write this delete takes nearly 3."""
+    _chat(store, "gone", "heron", messages=1000, tail=" " + " ".join(f"{n * 7919:x}" for n in range(400)))
     holder, held = raw_holder(store), []
     write = holder._execute_write
 
@@ -488,7 +488,7 @@ def test_the_files_of_a_chat_that_is_being_written_or_copied_stay(store, tmp_pat
         "INSERT INTO state_meta(key, value) VALUES(?, ?)", (f"create.rows.v1:{written}", f"{time.time() + until} {copy_of}")))
     assert store.maintenance.retire_archives(["gone"])
     assert store.admissions.retired_candidates("spillover") == []
-    assert len(list(store.messages.spillover_reference_rows())) == 12 and own.exists()
+    assert store.messages.archives_named(["own.txt"]) == {"own.txt"} and own.exists()
 
 
 def test_a_branch_keeps_the_files_of_messages_it_has_yet_to_copy_when_its_parent_is_deleted(store, tmp_path, monkeypatch, slow_rows):

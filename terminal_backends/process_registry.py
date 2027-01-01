@@ -30,6 +30,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from hermes_cli.config import get_hermes_home
 from agent.redaction.exact_stream import ExactValueStreamScrubber
+from agent.redaction.url_params import url_masked_head, url_masked_tail
 
 from gateway.systemd_scope import (
     _IS_LINUX, _build_systemd_scope_argv, _is_supervised_gateway_process, _stop_systemd_unit,
@@ -44,7 +45,7 @@ from terminal_backends.process_registry_output_log import ProcessOutputLogMixin,
 from terminal_backends.process_registry_ownership import ProcessOwnershipMixin
 from terminal_backends.process_registry_termination import ProcessTerminationMixin
 from terminal_backends.process_registry_results import (
-    completion_handoff, continued_result, load_completed_results, output_tail, save_completed_result)
+    completion_handoff, continued_result, load_completed_results, log_tail, output_tail, save_completed_result)
 from terminal_backends.process_registry_env_log import (
     fallback_exit_code, log_delta_command, parse_log_delta_reply, unreachable_tick)
 from terminal_backends.process_registry_wsl import _is_wsl_launcher_command
@@ -266,10 +267,8 @@ class ProcessSession:
 
     def _append_locked(self, text: str, *, final: bool = False) -> None:
         text = self._scrubber.feed(text) + (self._scrubber.flush() if final else "")  # final: stream ended
-        self.output_buffer += text
+        self.output_buffer = url_masked_tail(self.output_buffer + text, self.max_output_chars)
         self.total_output_chars += len(text)
-        if len(self.output_buffer) > self.max_output_chars:
-            self.output_buffer = self.output_buffer[-self.max_output_chars:]
 
     def mark_exited(self, exit_code, reason: str = "exited", source: str = "") -> bool:
         """Record an exit unless one is already recorded: the first observer's result (a raced kill,
@@ -405,7 +404,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         session._heartbeat_last = now
         with session._lock:
             delta = session.total_output_chars - session._heartbeat_total_at_last
-            output = session.output_buffer[-delta:] if delta > 0 else ""
+            output = output_tail(session, delta) if delta > 0 else ""
             session._heartbeat_total_at_last = session.total_output_chars
         if not output:
             return
@@ -503,7 +502,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                 session.completion_required = True
         output = "\n".join(matched_lines[:20])
         if len(output) > 2000:
-            output = output[:2000] + "\n...(truncated)"
+            output = url_masked_head(output, 2000) + "\n...(truncated)"
         if self._global_watch_admit(now):
             notification = {
                 **self._watch_event_base(session),
@@ -1176,14 +1175,11 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
     def _load_durable_output(session: ProcessSession) -> None:
         """Refresh a detached ``durable_output`` session's buffer from its log tail."""
         try:
-            size = os.path.getsize(session.output_log)
-            with open(session.output_log, "rb") as fh:
-                fh.seek(max(0, size - session.max_output_chars))
-                data = fh.read()
+            output = log_tail(session.output_log, session.max_output_chars)
         except OSError:
             return
         with session._lock:
-            session.output_buffer = data.decode("utf-8", errors="replace")
+            session.output_buffer = output
 
     @staticmethod
     def _read_durable_exit_code(exit_path: str) -> Optional[int]:
@@ -2166,7 +2162,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                 "started_at": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(s.started_at)),
                 "uptime_seconds": int(time.time() - s.started_at),
                 "status": "exited" if s.exited else "running",
-                "output_preview": s.output_buffer[-200:] if s.output_buffer else "",
+                "output_preview": output_tail(s, 200),
             }
             # Flag processes surfaced only because they share the gateway session (not the current task) —
             # these are the long-lived background processes a user may have forgotten about (#29177).

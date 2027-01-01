@@ -12,12 +12,15 @@ import secrets
 import sqlite3
 import time
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 _log = logging.getLogger(__name__)
 
 OPEN_STATES = ("owed", "deferred", "claimed")
 SETTLED_STATES = ("delivered", "handled", "dropped", "dead")
+#: Outcome of a delivered wake of the notifier that went to the card's home instead of the subscriber: the claim is an
+#: owner's, the turn is the notifier's.
+MOVED = "moved_to_home"
 
 
 @dataclass(frozen=True)
@@ -94,6 +97,16 @@ def settle(conn: sqlite3.Connection, wake_id: str, *, expected_gen: int, state: 
                 "state NOT IN ('handled','dropped','dead')")
 
 
+def reopen_unstarted(conn: sqlite3.Connection, *, task_id: str, recipient: Optional[str],
+                     event_ids: Iterable[int]) -> None:
+    """A helper took the recipient's own row and never started: the wake is owed still. Its claim stays in ``detail``,
+    so no second helper starts. Only for events that the caller is about to deliver."""
+    conn.executemany("UPDATE owed_wakes SET state='owed', gen=gen+1, holder=NULL, holder_boot_id=NULL, outcome=NULL, "
+                     "updated_at=? WHERE task_id=? AND cause_event_id=? AND recipient=? AND state='handled' "
+                     "AND holder='boomerang' AND outcome='dispatch_failed'",
+                     [(int(time.time()), task_id, event_id, recipient) for event_id in event_ids])
+
+
 def open_for(conn: sqlite3.Connection, *, recipient: Optional[str] = None,
              task_id: Optional[str] = None) -> list[OwedWake]:
     """Oldest first."""
@@ -157,6 +170,26 @@ def _board_slug(board):
     return None if _board_gone(board) else kb.resolve_board_alias(board or kb.DEFAULT_BOARD)
 
 
+def _card(conn, task_id):
+    from hermes_cli import kanban_db_notify
+
+    row = conn.execute("SELECT session_id, body, title, status, assignee, home_conversation_id "
+                       "FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    if row is None:
+        return None
+    home = kanban_db_notify.inherited_home(conn, task_id) if kanban_db_notify.homes_mode() == "on" else {}
+    return {**dict(row), "subs": kanban_db_notify.list_notify_subs(conn, task_id), **home}
+
+
+def _delivered(conn, task_id):
+    """The ids of the card's events that a delivered wake carried, to any chat."""
+    return [row[0] for row in conn.execute(
+        "SELECT DISTINCT cause_event_id FROM owed_wakes WHERE task_id = ? AND state = 'delivered'", (task_id,))]
+
+
+_CARD_READS = {"card": _card, "delivered": _delivered}
+
+
 def gateway_op(action, board=None, **args):
     """Run the same transaction on the authoritative board for local and away gateways."""
     from hermes_cli import kanban_coordinator as coordinator, kanban_db as kb, kanban_db_connect as db
@@ -177,16 +210,9 @@ def gateway_op(action, board=None, **args):
         return slug is None if action == "gone" else slug
     if action == "pending":
         return _pending_rows(args["profile"])
-    if action == "card":
-        from hermes_cli import kanban_db_notify
+    if action in _CARD_READS:
         with db.connect_closing(board=board, readonly=True) as conn:
-            task_id = args["task_id"]
-            row = conn.execute("SELECT session_id, body, title, status, assignee, home_conversation_id "
-                               "FROM tasks WHERE id = ?", (task_id,)).fetchone()
-            if row is None:
-                return None
-            home = kanban_db_notify.inherited_home(conn, task_id) if kanban_db_notify.homes_mode() == "on" else {}
-            return {**dict(row), "subs": kanban_db_notify.list_notify_subs(conn, task_id), **home}
+            return _CARD_READS[action](conn, args["task_id"])
     with kb.pin_first_board_resolution(), db.connect_closing(board=board or None) as conn, kb.write_txn(conn):
         if action == "boom_write":
             return _boom_write(conn, **args)
@@ -200,6 +226,8 @@ def gateway_op(action, board=None, **args):
             for event_id, kind in args["events"]:
                 owe(conn, task_id=args["task_id"], cause_event_id=event_id,
                     recipient=args["recipient"], trigger=kind)
+            reopen_unstarted(conn, task_id=args["task_id"], recipient=args["recipient"],
+                             event_ids=[event_id for event_id, _ in args["events"]])
         if action in ("owner", "take"):
             return _take(conn, action, **args)
         if action == "release":
@@ -209,7 +237,8 @@ def gateway_op(action, board=None, **args):
             return
         if action == "finish":
             for wid, gen, _ in args["refs"]:
-                settle(conn, wid, expected_gen=gen, state=args["state"], outcome=args["state"])
+                settle(conn, wid, expected_gen=gen, state=args["state"],
+                       outcome=args.get("outcome", args["state"]))
             return
         raise ValueError(action)
 
@@ -219,12 +248,14 @@ def _same_deferral(row, generation):
     return any(wid == row.id and gen == generation for wid, gen, _ in pending.get("wake_refs", ()))
 
 
-def _take(conn, action, *, task_id, boot_id, recipient=None, events=(), refs=(), protected=()):
-    for event_id in protected:
-        # The notifier took these for an echo and admitted no turn: they are the owner's still.
+def _take(conn, action, *, task_id, boot_id, recipient=None, events=(), refs=(), protected=(), red=()):
+    # The notifier took the protected ones for an echo and admitted no turn: they are the owner's still. Its wake for a
+    # red one did not say that the PR cannot land; the owner's own turn, once delivered, does.
+    for event_id, settled in [*((i, "state='dropped'") for i in protected),
+                              *((i, f"state='delivered' AND (holder='notifier' OR outcome='{MOVED}')") for i in red)]:
         conn.execute("UPDATE owed_wakes SET state='owed', gen=gen+1, holder=NULL, holder_boot_id=NULL, "
                      "claim_expires=NULL, outcome=NULL WHERE task_id=? AND cause_event_id=? AND recipient=? "
-                     "AND state='dropped'", (task_id, event_id, recipient))
+                     f"AND {settled}", (task_id, event_id, recipient))
     # Never split a coalesced payload between two deliveries. A live lease holds the batch.
     ids = {i for i, _ in events}
     wanted = {wid: gen for wid, gen, _ in refs}
@@ -258,9 +289,9 @@ def _save_pending(conn, *, row, profile, refs):
     for wid, gen, _ in refs:
         if not defer(conn, wid, expected_gen=gen, not_before=int(row["first_seen"]), reason=row["reason"]):
             raise RuntimeError("wake generation changed before defer")
-    detail = _json({"gateway_profile": profile, "pending": row})
-    for wid, gen, _ in row["wake_refs"]:
-        conn.execute("UPDATE owed_wakes SET detail=? WHERE id=? AND gen=? AND state='deferred'", (detail, wid, gen))
+    for wid, gen, _ in row["wake_refs"]:    # beside the claim of a helper that never started: no second one starts
+        conn.execute("UPDATE owed_wakes SET detail=json_set(COALESCE(detail, '{}'), '$.gateway_profile', ?, '$.pending', "
+                     "json(?)) WHERE id=? AND gen=? AND state='deferred'", (profile, _json(row), wid, gen))
 
 
 def _import_identity(conn, row):
@@ -349,7 +380,7 @@ def _import_pending(conn, *, row, profile):
 _BOOM_HOT = "holder='boomerang' AND state IN ('claimed','deferred','delivered','dead')"
 
 
-def _boom_read(conn, *, profile, event=None, events=None):
+def _boom_read(conn, *, profile, closed=None, events=None):
     if events is not None:   # the comparison of shadow: one detail or None for each event asked for
         if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='boomerang_shadow'").fetchone():
             return [None] * len(events)
@@ -362,12 +393,17 @@ def _boom_read(conn, *, profile, event=None, events=None):
     marker = conn.execute("SELECT boards FROM boomerang_imports WHERE profile=?", (profile,)).fetchone()
     if not marker:
         return None
-    # A closed claim can be recorded beside a delivery that somebody else settled: by event, the holder is not asked.
-    where = ("json_extract(detail,'$.handbacks') IS NOT NULL AND task_id=? AND cause_event_id=?" if event else
-             _BOOM_HOT)
-    rows = conn.execute("SELECT id,gen,attempts,detail FROM owed_wakes WHERE "
-                        + where + " AND json_extract(detail,'$.gateway_profile')=?", (*(event or ()), profile))
-    return [json.loads(marker[0] or '[]') if marker else [], [[wid, gen, n, json.loads(detail)] for wid, gen, n, detail in rows]]
+
+    def rows(where, *args):
+        return [[wid, gen, n, json.loads(detail)] for wid, gen, n, detail in conn.execute(
+            "SELECT id,gen,attempts,json_remove(detail,'$.pending') FROM owed_wakes WHERE " + where
+            + " AND json_extract(detail,'$.gateway_profile')=?", (*args, profile))]
+
+    if closed is not None:   # the rows of each of these events
+        # A closed claim can be recorded beside a delivery that somebody else settled: the holder is not asked.
+        return [rows("json_extract(detail,'$.handbacks') IS NOT NULL AND task_id=? AND cause_event_id=?", *key)
+                for key in closed]
+    return [json.loads(marker[0] or '[]'), rows(_BOOM_HOT)]
 
 
 def _boom_hot(conn, profile):

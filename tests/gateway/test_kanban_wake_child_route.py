@@ -222,17 +222,20 @@ def test_slot_leaves_a_seat_reserved_for_fable_for_its_alias_lane(reserved_seat)
     _write_aliases(opus="claude-alr/opus")
     for _wake in range(3):
         assert wcr.resolve_route("opus", _SEAT, source="global")["provider"] == "claude-alr"
-    assert len(reserved_seat) == 1   # one relay read, not one per wake
-    assert wcr.resolve_route("fable", _SEAT, source="global")["provider"] == _SEAT   # the seat serves Fable
-    assert wcr.resolve_route("opus", "claude-alx-26", source="global")["provider"] == "claude-alx-26"
+    assert reserved_seat == []   # another model's pin: the relay is not even asked about the seat
+    assert wcr.resolve_route("fable", _SEAT, source="global", parent=_parent(_SEAT))["provider"] == _SEAT   # serves Fable
+
+
+@pytest.mark.parametrize("value", ["opus", "claude-opus-5-5"])
+def test_with_no_alias_a_wake_leaves_a_reserved_seat_for_its_family_pool(reserved_seat, value):
+    """t_afe3da49, owner ruling 2026-12-19: as if the seat was in the pool."""
+    assert wcr.resolve_route(value, _SEAT, source="global", parent=_parent(_SEAT))["provider"] == "claude-alr"
 
 
 @pytest.mark.parametrize("value, parent_lane, wc, alias", [
-    ("opus", _SEAT, {}, {}),                                          # no other lane named
     ("opus", "claude-duet", {}, {"opus": f"{_SEAT}/opus"}),           # the alias names the reserved seat
     ("opus", "claude-alr", {"provider": _SEAT}, {"opus": "claude-alr/opus"}),   # so does wake_child.provider
     (f"{_SEAT}/claude-opus-5-5", "claude-alr", {}, {}),
-    ("claude-opus-5-5", _SEAT, {}, {}),
 ])
 def test_no_override_form_starts_on_a_reserved_seat(reserved_seat, value, parent_lane, wc, alias):
     _write_aliases(**alias)
@@ -242,7 +245,24 @@ def test_no_override_form_starts_on_a_reserved_seat(reserved_seat, value, parent
 
 def test_reserved_seat_is_named_as_the_reason(reserved_seat):
     with pytest.raises(wcr.Unusable, match=f"fable_reserved: claude-opus-5-5 on {_SEAT}"):
-        wcr.resolve_route("opus", _SEAT, source="global")
+        wcr.resolve_route(f"{_SEAT}/opus", "claude-alr", source="global")
+
+
+def test_reserved_alias_lane_is_the_one_named_in_the_reason(reserved_seat):
+    """Prism a9562ba7e7a9: the home's lane never listed Opus; the lane that was held is the alias's."""
+    _write_aliases(opus=f"{_SEAT}/opus")
+    with pytest.raises(wcr.Unusable, match=f"^fable_reserved: claude-opus-5-5 on {_SEAT}$"):
+        wcr.resolve_route("opus", "claude-duet", source="global")
+
+
+@pytest.mark.parametrize("meta", ["on", ["claude-fable"], 1, True, {"fable_class_families": "claude-fable"}])
+def test_malformed_relay_metadata_never_breaks_a_wake(monkeypatch, reserved_seat, meta):
+    """Prism 2caad942316e: an unreadable ``fable_reserve`` block means the default Fable families."""
+    from hermes_cli import kanban_provider_health as ph
+
+    monkeypatch.setattr(ph, "_fetch", lambda *_a: {"fable_enforced_keys": ["sub-vps-27"], "fable_reserve": meta})
+    assert ph.seat_fable_reserved(_SEAT, "claude-opus-5-5")
+    assert not ph.seat_fable_reserved(_SEAT, "claude-fable-5-2")
 
 
 def test_unread_relay_table_and_a_lifted_reservation_keep_the_seat(monkeypatch, reserved_seat):
@@ -253,10 +273,54 @@ def test_unread_relay_table_and_a_lifted_reservation_keep_the_seat(monkeypatch, 
     assert ph.seat_fable_reserved(_SEAT, "claude-opus-5-5")
     monkeypatch.setattr(ph, "_fetch", lambda *_a: {"fable_enforced_keys": []})
     now[0] += ph._SEAT_TABLE_TTL_S
-    assert wcr.resolve_route("opus", _SEAT, source="global")["provider"] == _SEAT
+    assert wcr.resolve_route(f"{_SEAT}/opus", "claude-alr", source="global")["provider"] == _SEAT
     monkeypatch.setattr(ph, "_fetch", lambda *_a: None)
     now[0] += ph._SEAT_TABLE_TTL_S
-    assert wcr.resolve_route("opus", _SEAT, source="global")["provider"] == _SEAT
+    assert wcr.resolve_route(f"{_SEAT}/opus", "claude-alr", source="global")["provider"] == _SEAT
+
+
+def _write_model_config(**model):
+    import yaml
+    from hermes_constants import get_hermes_home
+
+    (get_hermes_home() / "config.yaml").write_text(yaml.safe_dump({"model": model}))
+
+
+@pytest.mark.parametrize("alias", ["opus", {"model": "opus"}])
+@pytest.mark.parametrize("default_list", [_OPUS_LIST, ()])
+def test_alias_with_no_provider_names_no_lane(monkeypatch, alias, default_list):
+    """Prism f75a7bc17581: the loader fills a providerless alias in with ``model.provider``. The operator
+    named no lane for the slot, so the wake is not sent to the profile's default one."""
+    _write_model_config(provider="claude-alr", aliases={"opus": alias})
+    _lists(monkeypatch, claude_duet=_DUET_LIST, claude_alr=default_list)
+    with pytest.raises(wcr.Unusable, match="unknown: claude-opus-5-5 on claude-duet"):
+        wcr.resolve_route("opus", "claude-duet", source="global")
+    # the same words with the lane written out do name it
+    _write_model_config(provider="cpa", aliases={"opus": "claude-alr/opus"})
+    assert wcr.resolve_route("opus", "claude-duet", source="global")["provider"] == "claude-alr"
+
+
+@pytest.mark.parametrize("alias, lane", [("opus", None), ({"model": "opus"}, None), ("auto/opus", None),
+                                         ("claude-alr/opus", "claude-alr")])
+def test_cold_wake_does_not_inherit_the_default_provider_either(monkeypatch, alias, lane):
+    """The cold swap reads the same alias row (``_configured_slot_runtime``)."""
+    _write_model_config(provider="cpa", aliases={"opus": alias})
+    _lists(monkeypatch, claude_duet=_DUET_LIST)
+    monkeypatch.setattr("gateway.run._resolve_runtime_agent_kwargs_for_provider", lambda p, **_k: {"provider": p})
+    if lane:
+        assert wcr.cold_route("fable", {"provider": "claude-duet"}, None)[1] == {"provider": lane}
+    else:
+        with pytest.raises(wcr.NoColdLane, match="names no lane for opus"):
+            wcr.cold_route("fable", {"provider": "claude-duet"}, None)
+
+
+@pytest.mark.parametrize("auto", ["auto", " Auto "])
+def test_wake_child_provider_auto_is_not_a_named_lane(monkeypatch, auto):
+    """Prism cfdbf7db2a60: only a lane the operator named is used while its model list cannot be read."""
+    _write_aliases(opus="claude-alr/opus")
+    _lists(monkeypatch)
+    with pytest.raises(wcr.Unusable, match="unverifiable: claude-opus-5-5 on auto"):
+        wcr.resolve_route("opus", "claude-duet", source="global", delegation_cfg=_cfg(provider=auto))
 
 
 def test_provider_slash_model():
@@ -475,6 +539,91 @@ def test_busy_live_parent_with_model_override_runs_fresh_never_a_fold(env):
     assert kw["parent_agent"] is busy_view and kw["model"] == "claude-opus-5-5"
     assert not ({"inherit_context", "inherit_mode", "parent_route_only"} & set(kw)), kw
     assert kw["context"] == ah.FRESH_BRIEF
+
+
+def _busy_uncuttable(provider, history, **extra):
+    """A mid-turn agent ``_busy_fork_parent`` finds no cut in, with the attributes AIAgent declares."""
+    return _parent(provider, base_url="http://chat", api_key="synthetic", client=None, _client_kwargs={},
+                   _fallback_chain=[], _session_messages=history, _fork_compaction_pending=False,
+                   _cached_system_prompt="prompt", **extra)
+
+
+_MID_TURN = [{"role": "user", "content": "q"},
+             {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "function": {"name": "t"}}]}]
+
+
+def _no_turn_yet():
+    return _busy_uncuttable("claude-elr", list(_MID_TURN))
+
+
+def _duet_after_a_compaction():
+    """claude-duet names no seat, so its answers stamp no ``last_served_at``: after a compaction nothing ever says
+    the new rows are cached (``served_since_compaction``), although the chat has finished turns."""
+    from agent.fork_ext.relay_headers import note_main_turn_served_by
+
+    agent = _busy_uncuttable("claude-duet", [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}],
+                             _fork_compacted_at=1.0)
+    note_main_turn_served_by(agent, "claude-duet", {"x-duet-seat": "sub-vps-14"})
+    return agent
+
+
+def _run_on_busy_chat(rig, agent, **wake_child):
+    """The real resolver, dispatcher and child runner on a chat whose turn never ends. Each poll of the parent wait
+    moves the clock 100 s. Returns ``(polls, delegate calls, claim)``."""
+    import time
+
+    tid = _card(rig, body="do the thing")
+    _worker_close(tid)
+    entry = _claimed_entry(rig, tid)
+    mp, runner, polls, real_sleep = rig["monkeypatch"], rig["runner"], [], asyncio.sleep
+
+    async def sleep(seconds, *a):
+        if seconds == 1.0:
+            polls.append(seconds)
+        await real_sleep(0)
+
+    mp.setattr(ah, "_time", SimpleNamespace(**{**vars(time), "monotonic": lambda: 100.0 * len(polls)}))
+    mp.setattr(asyncio, "sleep", sleep)
+    mp.setattr(wcr, "_delegation_cfg", lambda: _cfg(**wake_child))
+    runner._running_agents, runner._provider_routing = {rig["group"].session_key: agent}, {}
+    calls, running = _capture_delegate(mp), {}
+
+    def child(*args):
+        running.update(ah.BoomerangWakeState().get_claim(entry["key"]))   # the closed claim keeps fewer fields
+        return ah._run_child_delegate(*args)
+
+    mp.setattr(ah, "run_child", child)
+    asyncio.run(_REAL_RUN_ENTRY(runner, entry, ah.BoomerangWakeState()))
+    return polls, calls, {**running, **ah.BoomerangWakeState().get_claim(entry["key"])}
+
+
+@pytest.mark.parametrize("busy", [_no_turn_yet, _duet_after_a_compaction])
+def test_helper_on_its_own_model_does_not_wait_for_a_chat_it_cannot_fork(env, busy):  # health: allow F811 -- pytest fixture
+    """t_cb78318b: it waited 300 s for a fork parent it never uses, then failed (276 events in 24 h)."""
+    from tools.delegate_tool_fork import _parent_history, fork_cut
+
+    agent = busy()
+    history = list(agent._session_messages)
+    assert ah._busy_fork_parent(agent) is None
+    polls, calls, claim = _run_on_busy_chat(env, agent, model="claude-alr/opus")
+    assert polls == []
+    [kw] = calls
+    assert (kw["provider"], kw["model"], kw["context"]) == ("claude-alr", "claude-opus-5-5", ah.FRESH_BRIEF)
+    assert not ({"inherit_context", "inherit_mode", "parent_route_only"} & set(kw)), kw
+    assert claim["inherit_mode"] == ah.MODE_FRESH and claim["wake_model_override"] == "claude-alr/claude-opus-5-5"
+    assert "not forkable" not in str(claim.get("reason"))
+    # What the fresh child reads of its parent is the chat's; the history is left out, so no later fork can use it.
+    parent = kw["parent_agent"]
+    assert (parent.session_id, parent.provider) == (agent.session_id, agent.provider)
+    assert fork_cut(parent, _parent_history(parent)) == (None, False)
+    assert agent._session_messages == history
+
+
+@pytest.mark.parametrize("wake_child", [{}, {"model": "no-such-model"}])
+def test_helper_on_the_chats_model_still_waits_for_a_fork_and_fails(env, wake_child):  # health: allow F811 -- pytest fixture
+    polls, calls, claim = _run_on_busy_chat(env, _no_turn_yet(), **wake_child)
+    assert len(polls) == 3 and calls == []   # 300 s at 100 s a poll
+    assert "live parent not forkable after 300 s" in claim["reason"] and claim["outcome"] == "failed"
 
 
 def test_default_unchanged_through_dispatch(env):
@@ -813,6 +962,64 @@ def test_filter_in_the_gateway_memory_copy_is_enough(env):
     _, turns = _run_entry_with(env, "wake-model: opus", _parent_only(calls), routing={"sort": "price"})
     assert len(calls) == 1 and "provider" not in calls[0]
     _surfaced(turns, f"wake-model opus not usable ({_FILTERED})")
+
+
+# t_5f9a53d4: the parent's fork is refused (22 claims on 2026-12-31, claude-duet): no helper ran, and every line says so
+
+
+def _refuses_the_fork(calls):
+    from tools.delegate_tool_fork import refuse_live_parent_fork
+
+    def fake(**kw):
+        calls.append(kw)
+        if kw.get("inherit_mode") != "fork":
+            return json.dumps({"error": "lane down"})
+        try:
+            refuse_live_parent_fork(kw["parent_agent"], "same_lane")
+        except ValueError as exc:
+            return json.dumps({"error": str(exc)})
+    return fake
+
+
+@pytest.mark.parametrize("body, tried, note", [
+    ("wake-model: opsu", ["fork"],
+     "wake-model opsu not usable (the card line takes a model-routing slot name only); "
+     "no helper ran, the home chat took the wake"),
+    ("wake-effort: hgih", ["fork"], "; no helper ran, the home chat took the wake"),
+    ("wake-model: opsu\nwake-effort: hgih", ["fork"], "; no helper ran, the home chat took the wake"),
+    ("wake-model: opus", [None, "fork"],   # the override's helper did run, and failed
+     "wake-model opus failed (lane down); no helper ran on parent claude-elr/claude-fable-5-2, "
+     "the home chat took the wake"),
+])
+def test_refused_fork_line_says_no_helper_ran(env, caplog, body, tried, note):
+    calls = []
+    with caplog.at_level(logging.WARNING, logger=ah.logger.name):
+        entry, turns = _run_entry_with(env, body, _refuses_the_fork(calls))
+    assert [c.get("inherit_mode") for c in calls] == tried
+    logged = [r.getMessage() for r in caplog.records if r.name == ah.logger.name]
+    _surfaced(turns, note)
+    assert any(entry["task_id"] in line and line.endswith(note) for line in logged), logged
+    for line in (turns[0], *logged):
+        assert "ran on parent" not in line.replace("no helper ran on parent", "") and "ran at the" not in line, line
+        assert line.count("no helper ran") <= 1, line
+
+
+def test_refused_rerun_does_not_hide_the_interrupted_helper(env):
+    """Prism ee7004fc3c16: the parent's helper ran and was interrupted; only its one rerun was refused."""
+    calls = []
+    refuse = _refuses_the_fork([])
+
+    def fake(**kw):
+        calls.append(kw)
+        if len(calls) == 1:
+            return json.dumps({"results": [{"status": "interrupted", "interrupt_message": "watchdog"}]})
+        return refuse(**kw)
+
+    _, turns = _run_entry_with(env, "wake-model: opsu", fake)
+    assert len(calls) == 2
+    _surfaced(turns, "ran on parent claude-elr/claude-fable-5-2; that helper was interrupted and not run again, "
+                     "the home chat took the wake")
+    assert "no helper ran" not in turns[0]
 
 
 def test_unreadable_routing_config_makes_the_model_override_unusable(env):

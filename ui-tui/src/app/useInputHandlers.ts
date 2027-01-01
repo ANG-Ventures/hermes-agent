@@ -167,7 +167,7 @@ function runDoubleEsc(o: {
       cActions.pushHistory(cState.input)
     }
 
-    cActions.clearIn()
+    cActions.clearIn(true)
     // Esc Esc over the prefilled prompt also drops the armed edit.
     cancelPendingRewind(actions.sys)
 
@@ -859,14 +859,14 @@ export function useInputHandlers(ctx: InputHandlerContext): InputHandlerResult {
     // explicitly promises "Esc cancel", so honoring it takes priority over the
     // implicit selection-dismissal convention. Without an active edit, fall through.
     if (key.escape && cState.queueEditIdx !== null) {
-      return cActions.clearIn()
+      return cActions.clearIn(true)
     }
 
     if (key.escape && terminal.hasSelection) {
       return clearSelection()
     }
 
-    if (key.upArrow && !cState.inputBuf.length) {
+    if (key.upArrow && !cRefs.inputBufRef.current.length) {
       const inputSel = getInputSelection()
       const cursor = inputSel && inputSel.start === inputSel.end ? inputSel.start : null
 
@@ -880,7 +880,7 @@ export function useInputHandlers(ctx: InputHandlerContext): InputHandlerResult {
       }
     }
 
-    if (key.downArrow && !cState.inputBuf.length) {
+    if (key.downArrow && !cRefs.inputBufRef.current.length) {
       const inputSel = getInputSelection()
       const cursor = inputSel && inputSel.start === inputSel.end ? inputSel.start : null
       const noLineBelow = !cState.input || (cursor !== null && cState.input.indexOf('\n', cursor) < 0)
@@ -917,7 +917,7 @@ export function useInputHandlers(ctx: InputHandlerContext): InputHandlerResult {
     if (isCtrl(key, ch, 'x') && cState.queueEditIdx !== null) {
       cActions.removeQueue(cState.queueEditIdx)
 
-      return cActions.clearIn()
+      return cActions.clearIn(true)
     }
 
     if (isCtrl(key, ch, 'x')) {
@@ -954,7 +954,7 @@ export function useInputHandlers(ctx: InputHandlerContext): InputHandlerResult {
       if (ctrlC === 'clear') {
         cancelPendingRewind(actions.sys)
 
-        return cActions.clearIn()
+        return cActions.clearIn(true)
       }
 
       if (ctrlC === 'interrupt' && live.sid) {
@@ -1043,6 +1043,7 @@ export function useInputHandlers(ctx: InputHandlerContext): InputHandlerResult {
       const row = cState.completions[cState.compIdx]
 
       if (row?.text) {
+        cActions.markInserted(row.text)
         cActions.setInput(applyCompletion(cState.input, row.text, cState.compReplace))
       }
 

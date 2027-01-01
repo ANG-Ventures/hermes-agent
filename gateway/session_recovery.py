@@ -188,17 +188,16 @@ class SessionRecoveryMixin(SessionStoreHost):
         recovered: dict[str, Any], source: SessionSource
     ) -> bool:
         """Reject recovered rows whose origin belongs to another workspace: a workspace-scoped Slack
-        lookup adopts a row only if its origin_json names the same scope_id; rows without a
-        parseable origin are rejected (an unattributable transcript is exactly the ambiguity)."""
-        if source.platform != Platform.SLACK or source.chat_type == "dm" or not source.scope_id:
+        lookup adopts a row only if its origin_json names the same scope_id. A row that names none is
+        rejected too (an unattributable transcript is exactly the ambiguity), but for a DM."""
+        if source.platform != Platform.SLACK or not source.scope_id:
             return True
         try:
             origin = json.loads(recovered.get("origin_json") or "")
         except (TypeError, ValueError):
-            return False
-        if not isinstance(origin, dict):
-            return False
-        return origin.get("scope_id", origin.get("guild_id")) == source.scope_id
+            origin = None
+        scope = origin.get("scope_id", origin.get("guild_id")) if isinstance(origin, dict) else None
+        return scope == source.scope_id or (scope is None and source.chat_type == "dm")
 
     def _create_entry_from_recovered_row(
         self, *, row: dict[str, Any], session_key: str, source: SessionSource, now: datetime,
@@ -331,20 +330,23 @@ class SessionRecoveryMixin(SessionStoreHost):
         if entry is not None and migrated_legacy:
             self._record_gateway_session_peer(
                 entry.session_id, session_key, source, display_name=entry.display_name)
+            with self._lock:
+                self._state.route_moved_locked(session_key, [self._legacy_slack_session_key(source) or session_key])
         return entry
 
     def _query_recoverable_row(
         self, *, session_key, source, now, raise_on_lookup_error=False,
     ) -> tuple[Optional[SessionEntry], bool]:
         """Find and gate a recoverable row -> (entry or None, migrated_legacy). The legacy
-        (pre-workspace) Slack key fallback lives here: exact-key lookup, claimed once per process;
+        (pre-workspace) Slack key fallback lives here: exact-key lookup, claimed once per process, and only
+        by a source that gets the row: a refused one must not use up its owner's claim;
         ``migrated_legacy`` tells the caller to rewrite the peer row to the scoped key."""
         legacy_key = self._legacy_slack_session_key(source)
         recovered = self._find_gateway_session_row(
             session_key=session_key, source=source, allow_peer_fallback=legacy_key is None,
             raise_on_lookup_error=raise_on_lookup_error)
         migrated_legacy = False
-        if not recovered and legacy_key and self._claim_legacy_slack_key(legacy_key):
+        if not recovered and legacy_key:
             recovered = self._find_gateway_session_row(
                 session_key=legacy_key, source=source, allow_peer_fallback=False,
                 raise_on_lookup_error=raise_on_lookup_error)
@@ -353,11 +355,18 @@ class SessionRecoveryMixin(SessionStoreHost):
             return None, False
         if not self._recovered_row_matches_source_scope(recovered, source):
             return None, False
+        # A claim made while state.db's index was unread rewrote the row's peer: the route it was reconciled with decides.
+        routed = self._entries.get(legacy_key) if legacy_key else None
+        if (routed is not None and routed.session_id == recovered["id"]
+                and getattr(routed.origin, "scope_id", None) not in (None, source.scope_id)):
+            return None, False
         if not self._recovered_row_allowed_for_active_profile(
             requested_session_key=session_key, recovered=recovered):
             logger.warning(
                 "Gateway session DB recovery ignored %s for %s because the row belongs to a "
                 "different profile", recovered.get("session_key"), session_key)
+            return None, False
+        if migrated_legacy and not self._claim_legacy_slack_key(legacy_key):
             return None, False
         entry = self._create_entry_from_recovered_row(
             row=recovered, session_key=session_key, source=source, now=now)
@@ -429,6 +438,29 @@ class SessionRecoveryMixin(SessionStoreHost):
         except Exception as exc:
             logger.debug("Gateway session peer record failed for %s: %s", session_key, exc)
 
+    def _names_another_workspace(self, session_key: str, session_id: str, source: SessionSource) -> bool:
+        """Whether *session_id*'s own row is of another workspace than *source*. The route may not say so: after a
+        start that could not read state.db's index it is an old file's. False when the row cannot be read or names
+        none: the route then decides, and ``follow_moves_locked`` once the index can be read."""
+        store = self._persistence_for_key(session_key)
+        try:
+            row = store.sessions.get(session_id) if store is not None else None
+        except Exception as exc:
+            logger.debug("Slack workspace check of session %s failed: %s", session_id, exc, exc_info=True)
+            return False
+        origin = (row.origin if row is not None else None) or {}
+        return (origin.get("scope_id") or origin.get("guild_id")) not in (None, source.scope_id)
+
+    def _disputed_file_route(self, key: str, entry: SessionEntry) -> bool:
+        """Whether sessions.json gives a Slack session to another workspace than the session's own row does. Noted for
+        the reconcile: a start that cannot read state.db's index keeps the route until then."""
+        origin = entry.origin
+        disputed = bool(origin is not None and origin.platform == Platform.SLACK and origin.scope_id
+                        and self._names_another_workspace(key, entry.session_id, origin))
+        if disputed:
+            self._state.disputed_file_routes.add(key)
+        return disputed
+
     def _adopt_legacy_slack_entry(self, source: SessionSource, session_key: str) -> None:
         """One-time migration of pre-workspace-scope Slack keys: MOVE (not copy) the legacy entry so
         a second workspace with identical Slack ids cannot attach to the same transcript. Adopt when
@@ -441,14 +473,24 @@ class SessionRecoveryMixin(SessionStoreHost):
         save = None
         self._ensure_loaded()
         with self._lock:
+            legacy_entry = self._entries.get(legacy_key) if session_key not in self._entries else None
+            legacy_id = legacy_entry.session_id if legacy_entry is not None else None
+            # A route that names its workspace is proof once state.db's index is read: an undone claim may have
+            # rewritten the row, and a file's route that the row disputes is gone by then (``_disputed_file_route``).
+            proven = self._routing_db_loaded and getattr(getattr(legacy_entry, "origin", None), "scope_id", None) is not None
+        # Before the claim, which rewrites the session's row to name the claimer, and off the lock.
+        if legacy_id is None or (not proven and self._names_another_workspace(legacy_key, legacy_id, source)):
+            return
+        with self._lock:
             legacy_entry = self._entries.get(legacy_key)
-            if session_key not in self._entries and legacy_entry is not None:
+            if session_key not in self._entries and legacy_entry is not None and legacy_entry.session_id == legacy_id:
                 origin_scope = getattr(legacy_entry.origin, "scope_id", None)
                 if origin_scope is not None:
                     adopt = origin_scope == source.scope_id
                 else:
                     adopt = source.chat_type == "dm"
-                if adopt and self._claim_legacy_slack_key(legacy_key):
+                # Claimed either way; a route that names its workspace is that workspace's also after another's claim.
+                if adopt and (self._claim_legacy_slack_key(legacy_key) or origin_scope is not None):
                     migrated = legacy_entry
                     # Drops the legacy key's revision too: a fast save still running for it is superseded.
                     self._state.drop_routes_locked([legacy_key])

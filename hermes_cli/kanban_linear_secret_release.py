@@ -265,13 +265,21 @@ def triage(copy: sqlite3.Connection, *, keep_sent: bool = False) -> list[dict]:
     masked (:mod:`hermes_cli.kanban_linear_mask`: Linear gets it up to a mark). ``known``: the classes of
     the known secret values in it (``recorded``: refused for one that is gone from the stores). ``copy`` is a disposable
     clone of the board (``kanban_db_connect.linear_dry_run_copy``): a board not enrolled gets a fresh enrollment's cohort in it
-    (``keep_sent``: of a ``reenrol_continues`` board)."""
+    (``keep_sent``: of a ``reenrol_continues`` board), with the moved comments that one writes back; refused as it would be
+    when the archive lacks one."""
     from agent.redact import REDACTOR_FAILED, egress_rules, known_secret_classes
-    from hermes_cli import kanban_linear_mask as km, kanban_linear_out as lo
+    from hermes_cli import kanban_comment_archive as ca, kanban_linear_mask as km, kanban_linear_out as lo
     with kb.write_txn(copy):
         if lo._owner_row(copy) is None:
-            copy.execute("CREATE TABLE IF NOT EXISTS kanban_linear_out_excluded (card TEXT PRIMARY KEY)")
-            cap.seed_linear_exclusions(copy, keep_sent=keep_sent and _has(copy, "kanban_linear_out_sent"))
+            for sql in (s for s in lo._SCHEMA if "kanban_linear_out_excluded" in s or "kanban_linear_out_confirmed" in s):
+                copy.execute(sql)
+            keep_sent = keep_sent and _has(copy, "kanban_linear_out_sent")
+            try:
+                if keep_sent:
+                    ca.enrol_restore(copy, None)
+                cap.seed_linear_exclusions(copy, keep_sent=keep_sent)
+            except ca.CommentsNotMoved as exc:
+                raise lo.LinearOutRefused("linear_comments_not_restored", str(exc)) from exc
         if not _has(copy, "kanban_capture_retained"):
             copy.execute(next(s for s in cap._SCHEMA if "kanban_capture_retained" in s))
         source, excluded = cap.checkpoint_projection(copy), lo.excluded_cards(copy)

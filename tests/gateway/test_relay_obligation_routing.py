@@ -128,6 +128,31 @@ async def test_failed_send_snapshot_survives_cold_cache_and_session_origin(origi
 
 
 @pytest.mark.asyncio
+async def test_a_reply_stored_before_a_crash_replays_with_its_routing(tmp_path, monkeypatch):
+    """Killed before the ledger write: boot ledgers the stored reply, before any adapter exists."""
+    from tests.gateway.test_active_turn_recovery import _close_store_handles, _db_runner, _entry_for
+
+    monkeypatch.setattr(dl, "_scope", lambda: profile_scope(home=tmp_path))
+    booted, store = _db_runner(tmp_path)
+    source = SessionSource(platform=Platform.SLACK, chat_id="C1", chat_type="group", thread_id="171.001", **ROUTING)
+    try:
+        entry = store.get_or_create_session(source)
+        store.mark_turn_active(entry.session_key)
+        store.append_to_transcript(entry.session_id, {"role": "user", "content": "question"})
+        store.append_to_transcript(entry.session_id, {"role": "assistant", "content": "stored answer"})
+        assert await booted._recover_unclean_sessions() == (0, 1)
+        assert _entry_for(store, source).active_turn_token is None
+
+        replacement, connector = relay()
+        runner = _ReplayHarness._runner()
+        runner.adapters = {Platform.RELAY: replacement}
+        assert await runner._redeliver_pending_obligations() == 1
+    finally:
+        _close_store_handles(store)
+    assert ["stored answer" in sent["content"] for sent in connector.sent] == [True]
+
+
+@pytest.mark.asyncio
 async def test_a_streamed_final_saved_without_a_send_replays_with_its_routing():
     original, _ = relay()
     source = SessionSource(

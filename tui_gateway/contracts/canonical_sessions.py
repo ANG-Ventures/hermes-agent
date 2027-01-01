@@ -308,6 +308,12 @@ class CanonicalModelOverride(Params):
     reasoning: str | None = None
 
 
+class CanonicalHostPrompt(Params):
+    """Who wrote a text no person typed (``gateway.written.COMMAND_ORIGINS``); null: nobody can be named."""
+
+    origin: str | None = None
+
+
 class CanonicalSubmitParams(CanonicalSessionParams):
     text: str
     submission_id: str | None = None
@@ -339,6 +345,9 @@ class CanonicalSubmitParams(CanonicalSessionParams):
     turn_author: CanonicalTurnAuthor | None = None
     api_text: str | None = None
     goal_resume: str | None = None
+    # fork: a backend of the same user forwards a text one of its commands wrote (``tui_gateway/owner_forward.py``).
+    # Refused from any other client: a client does not name who wrote its text.
+    host_prompt: CanonicalHostPrompt | None = None
     model_override: CanonicalModelOverride | None = None
     # The submitter answers the clarify tool's whole batch in one ``clarify`` server request (main's
     # batch panel); without it the turn's viewers get one ``clarify.request`` card per question.

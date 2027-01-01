@@ -1017,7 +1017,11 @@ export function useMainApp(gw: GatewayClient) {
   const onEvent = useMemo(
     () =>
       createGatewayEventHandler({
-        composer: { setInput: composerActions.setInput, enqueue: composerActions.enqueue },
+        composer: {
+          enqueue: composerActions.enqueue,
+          markInserted: composerActions.markInserted,
+          setInput: composerActions.setInput
+        },
         gateway,
         session: {
           STARTUP_RESUME_ID,
@@ -1043,6 +1047,7 @@ export function useMainApp(gw: GatewayClient) {
       bellOnComplete,
       bellOnPrompt,
       composerActions.enqueue,
+      composerActions.markInserted,
       composerActions.setInput,
       gateway,
       panel,
@@ -1536,6 +1541,7 @@ export function useMainApp(gw: GatewayClient) {
       handleTextPaste: composerActions.handleTextPaste,
       input: composerState.input,
       inputBuf: composerState.inputBuf,
+      lineUndoReset: composerActions.lineUndoReset,
       liveInputRef,
       pagerPageSize,
       pasteHint: composerState.pasteExpanded

@@ -42,6 +42,8 @@ import sqlite3
 import subprocess
 from typing import Callable, Iterable, Optional
 
+from hermes_cli import kanban_close_dry_run as _dry
+
 EVENT = "completion_no_new_head"
 OUTCOME = "no_new_head"
 # Bounces per send-back before the completion routes to review anyway (a worker that cannot move the PR).
@@ -402,6 +404,7 @@ def bounce(conn: sqlite3.Connection, task_id: str, no_new: dict, *,
 
     if expected_run_id is None:
         return False
+    _dry.stop("would go back to its worker, not done: no new PR head since the send-back")
     summary, metadata = kb.redact_review_handoff(summary, metadata)
     with kb.write_txn(conn):
         row = conn.execute(
@@ -414,8 +417,7 @@ def bounce(conn: sqlite3.Connection, task_id: str, no_new: dict, *,
             return False
         new_status = kb._landing_status_after_parents(conn, task_id)  # noqa: SLF001
         conn.execute(
-            "UPDATE tasks SET status = ?, claim_lock = NULL, claim_expires = NULL, "
-            "worker_pid = NULL, worker_started_at = NULL WHERE id = ? AND current_run_id = ?",
+            "UPDATE tasks SET status = ? WHERE id = ? AND current_run_id = ?",
             (new_status, task_id, run_id),
         )
         text = comment(no_new["seen"])

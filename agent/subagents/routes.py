@@ -17,6 +17,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Optional, cast
 
+from agent.primary_auth_fallback import AWAY_KEY
 from agent.delegation_provider import (
     RESERVED_TASK_PARAMETERS, ROUTE_KEYS, DelegationProvider, DelegationRouteError, RouteContext,
 )
@@ -183,7 +184,7 @@ def _profile_model_request(cfg: Mapping[str, Any]) -> dict[str, Any]:
         return request
     startup = resolve_startup_model_route(
         model, current_provider=cfg_provider.lower(), user_providers=cfg.get("providers"),
-        custom_providers=cfg.get("custom_providers"), alias_config=dict(cfg))
+        custom_providers=cfg.get("custom_providers"), alias_config=dict(cfg), saved=True)
     if startup is not None:
         request = {"target_model": startup.model, "requested": startup.provider or None,
                    "explicit_base_url": startup.base_url or None, "explicit_api_key": startup.api_key or None}
@@ -231,6 +232,7 @@ def _profile_route(home: Path) -> TaskRoute:
         model, provider, rt.get("base_url"),
         rt.get("api_key") or "no-key-required", rt.get("api_mode"), dict(rt.get("request_overrides") or {}),
         command=rt.get("command"), args=list(rt.get("args") or []),
+        **({"fallback_reason": rt[AWAY_KEY]["why"]} if backup else {}),
     )
     return TaskRoute(creds, {"fallback_providers": fallback},
                      ResolvedReasoning(resolve_reasoning_config(cfg, model or "")), home)

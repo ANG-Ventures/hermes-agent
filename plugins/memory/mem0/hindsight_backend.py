@@ -66,6 +66,8 @@ _FACT = "fact:"         # what the id of one fact starts with (hindsight/ext/fle
 # the 409 of a retain whose document lost a fact (hindsight/ext/fleet_tables.py, CLOSED)
 _LOST_A_FACT = re.compile(r"document .+ lost a fact to a delete and takes no new text; delete the document to write it again", re.S)
 NOT_FOUND = "no live stored fact has that text"  # find_superseded
+SEVERAL = ("that text holds several facts: call again with the same fact and, as supersedes, "
+           "the id in live_facts of the one that is wrong")   # also printed by a window's close, so never with a text
 
 
 def _bank(config: Dict[str, Any], user_id: str) -> str:
@@ -276,6 +278,7 @@ class HindsightClient(_DirectRestMem0Client):
                 # A version of the route from before ``note``: it did nothing.
                 error.no_route = e.code == 400 and self._detail(e).endswith(" that this route does not read")   # ty: ignore[unresolved-attribute]
             error.rejected = 300 <= e.code < 500 and e.code != 408   # answered, and nothing was done
+            e.close()   # the error keeps it, and an unread body would keep its socket open
             error.http = e   # ty: ignore[unresolved-attribute]
             raise error from None
 
@@ -862,13 +865,17 @@ class HindsightClient(_DirectRestMem0Client):
 
     # ---- a correction and the fact it replaces ------------------------------
     def find_superseded(self, text: str) -> Tuple[List[dict], str]:
-        """(the live facts to retire, "") when ``text`` names exactly one stored memory of this agent,
-        else ([], why). It names one fact by its text, with or without the " | When: ..." details the
-        extraction appends; or one saved statement, by what was saved or by its facts joined as a
-        search returns them, and then all its facts go. A captured turn is many statements: only one
-        of its facts can be named."""
+        """([the live fact to retire], "") when ``text`` names exactly one of this agent, else ([], why). It names it
+        by its ``fact:`` id, by its text, with or without the " | When: ..." details the extraction appends, or by
+        the saved statement that it is the only fact of. A statement (or captured turn) that holds or held other facts,
+        named by what was saved or by its facts joined as a search returns them, says nothing of which one is wrong:
+        (its live facts, SEVERAL), and none may go."""
         want = " ".join(text.split())
         mine = {"tags": f"agent_id:{self._agent_id}", "tags_match": "any_strict"}
+        if want.startswith(_FACT):
+            fact = self._fact(want) or {}
+            live = [f for f in self._facts(document_id=fact["document_id"], **mine)[0] if f["id"] == fact["id"]] if fact else []
+            return live, "" if live else NOT_FOUND
         # The filter is an ILIKE: spaces match any run, the text's own wildcards match themselves.
         like = "%".join(re.sub(r"([\\%_])", r"\\\1", w) for w in want.split())
         facts, all_facts = self._facts(cap=_NAMED_CAP, page=_NAMED_CAP, q=like, **mine)
@@ -882,17 +889,20 @@ class HindsightClient(_DirectRestMem0Client):
             live = self._facts(document_id=doc, **mine)[0]
             if live and (_is_joined(want, live) or " ".join(self._saved_text(doc).split()) == want):
                 saved[doc] = live
-        turns = [doc for doc, live in saved.items() if len(live) > 1
-                 and live[0]["metadata"].get("capture_idem") and not live[0]["metadata"].get("mem_id")]
+
+        def has_that_text(f):
+            return (" ".join(f["text"].split()) + " | ").startswith(want + " | ")
         named = list(saved.values())
-        named += [[f] for f in facts if f.get("document_id") not in saved
-                  and (" ".join(f["text"].split()) + " | ").startswith(want + " | ")]
+        named += [[f] for f in facts if f.get("document_id") not in saved and has_that_text(f)]
         if len(named) != 1:
             return [], (f"{len(named)} stored memories have that text" if named
                         else NOT_FOUND)
-        if turns:
-            return [], "that text joins several facts of one captured turn: name the one fact"
-        return named[0], ""
+        live, = named
+        # One fact is left of a statement whose others were hidden: the whole text may mean one of those.
+        if len(live) > 1 or not has_that_text(live[0]) and self._facts(
+                document_id=live[0]["document_id"], state="invalidated", cap=1, page=1, **mine)[0]:
+            return live, SEVERAL
+        return live, ""
 
     def retire(self, facts: List[dict], by: str) -> int:
         """Forget ``facts``, all of one document, and record the document that replaced them.
@@ -952,7 +962,10 @@ class HindsightClient(_DirectRestMem0Client):
 
 def retire_superseded(provider: Mem0MemoryProvider, client: HindsightClient, old: list, why: str, saved: list) -> Dict[str, Any]:
     """Forget what a stored correction replaces; the reply's fields. The correction is stored by
-    now, so a failure here is reported and never raised."""
+    now, so a failure here is reported and never raised. ``old`` with a ``why``: find_superseded's SEVERAL."""
+    if old and why:
+        return {"result": f"Fact stored. Nothing was retired: {why}.", "not_retired": why,
+                "live_facts": [{"id": f"{_FACT}{f['id']}", "memory": f["text"]} for f in old]}
     if old and not saved:
         why = "no fact could be extracted from the new one"
     elif old:

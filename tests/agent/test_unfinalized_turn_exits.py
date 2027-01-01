@@ -17,6 +17,8 @@ import ast
 import os
 import re
 import signal
+import subprocess
+import sys
 import time
 from collections import Counter
 from pathlib import Path
@@ -276,34 +278,32 @@ def test_a_dispatched_plain_steer_is_saved_before_the_provider_is_called(db, max
     assert sum(PLAIN in (row["content"] or "") for row in db.get_messages(agent.session_id)) == 1
 
 
+def _turn_killed_during_the_rebuilt_request(path):
+    """A process of its own, not a fork of pytest: on macOS a forked child died of SIGSEGV in the system's proxy read."""
+    agent, calls = _agent(SessionDB(path)), []
+
+    def model_call(_api_kwargs):
+        calls.append(1)
+        if len(calls) == 3:
+            os.kill(os.getpid(), signal.SIGKILL)
+        if len(calls) == 2:
+            assert agent.steer(PLAIN) and agent.redirect("new direction", ticket="adm-1")
+            raise InterruptedError("request cancelled by the redirect")
+        call = SimpleNamespace(id="c1", type="function", function=SimpleNamespace(name=_PROBE, arguments="{}"))
+        return _mock_response(content=None, finish_reason="tool_calls", tool_calls=[call])
+
+    agent._interruptible_api_call = model_call
+    agent.run_conversation("do the task")
+
+
 @pytest.mark.platforms("posix")
 def test_a_kill_during_the_rebuilt_request_keeps_the_plain_steer_ahead_of_a_ticketed_redirect(tmp_path):
     """The redirect's checkpoint held the steer back, and the next save came only once the call returned. The
     ticketed redirect stays out of the transcript: its owner runs it again."""
     path = tmp_path / "state.db"
-    pid = os.fork()
-    if pid == 0:
-        signal.signal(signal.SIGALRM, signal.SIG_DFL)
-        signal.alarm(60)  # a stuck child dies of SIGALRM, so the wait below ends and its assertion fails
-        try:
-            agent, calls = _agent(SessionDB(path)), []
-
-            def model_call(_api_kwargs):
-                calls.append(1)
-                if len(calls) == 3:
-                    os.kill(os.getpid(), signal.SIGKILL)
-                if len(calls) == 2:
-                    assert agent.steer(PLAIN) and agent.redirect("new direction", ticket="adm-1")
-                    raise InterruptedError("request cancelled by the redirect")
-                call = SimpleNamespace(id="c1", type="function", function=SimpleNamespace(name=_PROBE, arguments="{}"))
-                return _mock_response(content=None, finish_reason="tool_calls", tool_calls=[call])
-
-            agent._interruptible_api_call = model_call
-            agent.run_conversation("do the task")
-        finally:
-            os._exit(3)
-    _pid, status = os.waitpid(pid, 0)
-    assert os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGKILL
+    child = subprocess.run([sys.executable, "-m", __name__, str(path)], cwd=Path(__file__).parents[2],
+                           capture_output=True, text=True, timeout=60)
+    assert child.returncode == -signal.SIGKILL, child.stderr
     store = SessionDB(path)
     try:
         rows = [row["content"] or "" for row in store.get_messages(SESSION)]
@@ -519,3 +519,7 @@ _SETTLING_DONE = ("def other_exit(agent, messages):\n    def _done(result):\n"
 def test_a_planted_exit_that_skips_the_helper_is_refused(planted, offence):
     offences, _marks = _check({**_turn_sources(), "turn_planted": _EXIT + planted})
     assert len(offences) == 1 and offence in offences[0], offences
+
+
+if __name__ == "__main__":
+    _turn_killed_during_the_rebuilt_request(Path(sys.argv[1]))

@@ -64,6 +64,14 @@ def test_send_back_and_fence_boundaries(conn, body, count):
     assert rows(conn) == [("round_cap", "card", "lifted", "machine", None)] * count
 
 
+def test_send_back_is_not_a_ruling(conn):
+    tid = kb.create_task(conn, title="one more round")
+    kb.add_comment(conn, tid, "bot", "changes requested (human review lane): OPERATOR OVERRIDE: one more round")
+    assert rows(conn) == []
+    kb.add_comment(conn, tid, "bot", "changes requested (human review lane): redo\nOPERATOR CUT RULING: stop here")
+    assert rows(conn) == [("ruling", "card", "answered", "machine", None)]
+
+
 def test_ruling_waivers_and_proof(conn):
     tid = kb.create_task(conn, title="question")
     assert kb.claim_task(conn, tid)

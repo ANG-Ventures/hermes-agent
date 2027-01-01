@@ -7,6 +7,8 @@ adapter admission (``deliver_wake`` -> ``handle_message`` -> runner busy handler
 """
 import asyncio
 import json
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -16,7 +18,7 @@ from gateway.config import Platform, PlatformConfig
 from gateway.platforms.event import MessageEvent
 from gateway.run import GatewayRunner
 from gateway.session import SessionSource, build_session_key
-from gateway.wake import WakeNotAccepted, deliver_wake
+from gateway.wake import WakeNotAccepted, deliver_wake, record_deadman_suppression, record_wake_refusal
 from gateway.wake_kind import KANBAN, WATCHER, wake_meta
 
 CARDS = [f"t_{i:08x}" for i in (0xa1, 0xb2, 0xc3, 0xd4, 0xe5)]
@@ -114,8 +116,13 @@ def _fake_fleet_root(tmp_path: Path) -> Path:
         "import json\nfrom pathlib import Path\n"
         "def inbox_dir(root):\n    return Path(root) / 'state' / 'agent-inbox'\n"
         "def stamp_key(k):\n    return 'k-' + ''.join(c if c.isalnum() else '_' for c in k)\n"
+        "def family_key(m):\n    return m.split('fault=')[1].split()[0]\n"
+        "def item_id(producer, family):\n    return family\n"
         "class Inbox:\n"
         "    def __init__(self, d):\n        self.d = Path(d)\n"
+        "    def get(self, iid):\n"
+        "        p = self.d / 'item.json'\n"
+        "        return json.loads(p.read_text()).get(iid) if p.exists() else None\n"
         "    def record(self, producer, sev, message):\n"
         "        self.d.mkdir(parents=True, exist_ok=True)\n"
         "        with open(self.d / 'calls.jsonl', 'a') as f:\n"
@@ -127,6 +134,9 @@ def _fake_fleet_root(tmp_path: Path) -> Path:
 
 
 def _inbox_calls(home: Path):
+    for thread in threading.enumerate():  # an item is filed on its own thread
+        if thread.name == "wake-agent-inbox":
+            thread.join(10)
     p = home.parents[1] / "state" / "agent-inbox" / "calls.jsonl"
     return [json.loads(line) for line in p.read_text().splitlines()] if p.exists() else []
 
@@ -169,6 +179,52 @@ async def test_cap_refusal_files_one_inbox_item_per_episode(tmp_path, monkeypatc
     finally:
         release.set()
         await adapter.disconnect()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("file_item", [
+    lambda: record_deadman_suppression("agent:main:x", "t_00000001"),
+    lambda: record_wake_refusal("agent:main:x", 3, 3, MessageEvent(text="wake")),
+])
+async def test_a_slow_agent_inbox_does_not_hold_the_event_loop(tmp_path, monkeypatch, file_item):
+    """t_ab37987a: the inbox took over 20 s on 2026-12-31 and the gateway answered nobody meanwhile."""
+    home = _fake_fleet_root(tmp_path)
+    lib = home.parents[1] / "scripts" / "lib" / "agent_inbox.py"
+    lib.write_text(lib.read_text() + (
+        "import threading\n_record = Inbox.record\n"
+        "def _slow(self, *a):\n"
+        "    if not threading.loop_ran.wait(5):\n        raise RuntimeError('the event loop waited for the inbox')\n"
+        "    return _record(self, *a)\n"
+        "Inbox.record = _slow\n"))
+    monkeypatch.setattr("hermes_constants.get_hermes_home", lambda: home)
+    loop_ran = threading.Event()
+    monkeypatch.setattr(threading, "loop_ran", loop_ran, raising=False)
+    asyncio.get_running_loop().call_soon(loop_ran.set)
+    file_item()
+    await asyncio.wait_for(asyncio.to_thread(loop_ran.wait), 10)
+    assert len(_inbox_calls(home)) == 1
+
+
+@pytest.mark.parametrize("item,sends", [
+    ({"state": "open", "age": 60}, 0),
+    ({"state": "acked", "age": 23 * 3600}, 0),
+    ({"state": "acked", "age": 25 * 3600}, 1),    # still not reading a day later: said again
+    ({"state": "resolved", "age": 60}, 1),
+])
+def test_deadman_suppressions_of_one_session_share_its_open_item(tmp_path, monkeypatch, item, sends):
+    """t_181fc8cd: 12-31, one busy thread filed six items for six cards."""
+    home = _fake_fleet_root(tmp_path)
+    monkeypatch.setattr("hermes_constants.get_hermes_home", lambda: home)
+    record_deadman_suppression("agent:main:x", "t_00000001")
+    [first] = _inbox_calls(home)
+    key = first[2].split("fault=")[1].split()[0]
+    assert "t_00000001" in first[2] and "00000001" not in key
+    (home.parents[1] / "state" / "agent-inbox" / "item.json").write_text(json.dumps(
+        {key: {"state": item["state"], "counted_ts": time.time() - item["age"]}}))
+    record_deadman_suppression("agent:main:x", "t_00000002")
+    assert len(_inbox_calls(home)) == 1 + sends
+    record_deadman_suppression("agent:main:y", "t_00000003")   # another session has its own item
+    assert len(_inbox_calls(home)) == 2 + sends
 
 
 @pytest.mark.asyncio

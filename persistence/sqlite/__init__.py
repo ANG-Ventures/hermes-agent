@@ -27,11 +27,19 @@ __all__ = [
 _PACKAGE_DIR = Path(__file__).parent
 
 
+def _module_files() -> list[Path]:
+    """Every module file of this package, relative to it. A process pinned to a commit (``hermes_cli.pinned_imports``)
+    names the commit's: a deploy under it may have added one here that needs names the held modules lack, and the
+    first store it opened then failed (228 worker transcripts, 12-25 to 12-31, t_702019c3)."""
+    pinned = getattr(__spec__.loader, "package_files", None)
+    return pinned() if pinned else [p.relative_to(_PACKAGE_DIR) for p in _PACKAGE_DIR.rglob("*.py")]
+
+
 def __getattr__(name: str) -> Any:
     if name not in __all__:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    for module in sorted(_PACKAGE_DIR.rglob("*.py")):
-        parts = module.relative_to(_PACKAGE_DIR).with_suffix("").parts
+    for module in sorted(_module_files()):
+        parts = module.with_suffix("").parts
         if not any(part.startswith("_") for part in parts):
             importlib.import_module(".".join((__name__, *parts)))
     from . import _backend

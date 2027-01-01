@@ -24,6 +24,8 @@ import time
 import socket
 from dataclasses import dataclass, field
 from agent.deadline import poll_until
+from hermes_cli.kanban_archive_read import link_beside
+from hermes_cli import kanban_close_dry_run as _dry
 from hermes_cli.kanban_board_ref import BoardRef, check_pin
 from hermes_cli.kanban_db_busy_cap import capped_ms, capped_seconds
 from hermes_cli.kanban_db_header import _validate_sqlite_header
@@ -127,11 +129,8 @@ def _sqlite_connect(path: Path) -> sqlite3.Connection:
 
 @contextlib.contextmanager
 def linear_dry_run_copy(source: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
-    """Yield a disposable board clone without the live checkpoint wiring.
-
-    Own the destination here so cleanup cannot be applied to a caller's board.
-    Keep capture and enrollment data to exercise the ordinary sync logic.
-    """
+    """Yield a disposable board clone without the live checkpoint wiring. Own the destination here so cleanup cannot be
+    applied to a caller's board. Keep capture and enrollment data to exercise the ordinary sync logic."""
     from hermes_cli.kanban_linear_checkpoint import detach
     from hermes_cli.sqlite_safe_read import connect_tracked
 
@@ -139,6 +138,7 @@ def linear_dry_run_copy(source: sqlite3.Connection) -> Iterator[sqlite3.Connecti
         path = Path(tmp) / "kanban.db"
         with contextlib.closing(connect_tracked(path)) as dst:
             source.backup(dst)
+        link_beside(next(r[2] for r in source.execute("PRAGMA database_list") if r[1] == "main"), path)
         with contextlib.closing(connect(path)) as copy:
             with write_txn(copy):
                 detach(copy)
@@ -1562,9 +1562,7 @@ def init_db(
 # Nullable/defaulted columns of the v1 ``tasks`` CREATE TABLE that external
 # harnesses seeding a board with a reduced schema have omitted. Hermes's own
 # DBs always carry them, so this is a no-op there; without it a board that
-# also has ``task_runs`` fails every ``connect()`` inside
-# ``_backfill_legacy_inflight_runs`` ("no such column: claim_lock") — before
-# ``_INITIALIZED_PATHS`` caches, so the dispatcher re-raises each tick (#112953).
+# also has ``task_runs`` can fail during claim migration before initialization is cached (#112953).
 # DDL must match SCHEMA_SQL exactly.
 _BASE_TASK_COLUMNS = (
     ("body", "body TEXT"),
@@ -1847,9 +1845,7 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
 
     if "origin_host" not in cols:
         # After no_worker: a migrated legacy table keeps the fresh column order.
-        if _add_column_if_missing(conn, "tasks", "origin_host", "origin_host TEXT"):
-            from hermes_cli import kanban_continuation as _kcont
-            _kcont.backfill_origin_hosts(conn)
+        _add_column_if_missing(conn, "tasks", "origin_host", "origin_host TEXT")
 
     if "workspace_of" not in cols:
         # After origin_host (fresh column order). Phase 2b-i, t_6d5bc652.
@@ -1965,47 +1961,31 @@ def backfill_workspace_of(conn: sqlite3.Connection) -> int:
 def _settle_open_runs(conn: sqlite3.Connection) -> None:
     if _table_exists(conn, "task_runs"):   # not on a partial board
         from hermes_cli import kanban_records_schema as _krs
+        lost = _krs.lost_run_ids(conn)   # before the cleanup clears pointers
         _krs.end_finished_runs(conn)
-        _backfill_legacy_inflight_runs(conn)
+        # A restored board may have lost a run without losing its worker. Preserve
+        # ownership until the normal process checks prove it safe to reclaim. The runs
+        # that get their old id back go in first, so that no new id takes one.
+        conn.execute("""INSERT INTO task_runs (id, task_id, profile, status, started_at, max_runtime_seconds,
+                                              claim_lock, claim_expires, worker_pid, worker_started_at, last_heartbeat_at)
+                        SELECT (SELECT value FROM json_each(?) WHERE key = tasks.id) AS lost_id,
+                               id, assignee, status, COALESCE(started_at, ?), max_runtime_seconds,
+                               claim_lock, claim_expires, worker_pid, worker_started_at, last_heartbeat_at
+                        FROM tasks WHERE status = 'running' AND claim_lock IS NOT NULL
+                        AND NOT EXISTS (SELECT 1 FROM task_runs WHERE task_id = tasks.id AND ended_at IS NULL)
+                        ORDER BY lost_id IS NULL""",
+                     (json.dumps(lost), int(time.time())))
+        conn.execute("UPDATE tasks SET current_run_id = (SELECT MAX(id) FROM task_runs "
+                     "WHERE task_id = tasks.id AND ended_at IS NULL) "
+                     "WHERE status IN ('running') AND NOT EXISTS "
+                     "(SELECT 1 FROM task_runs WHERE id = tasks.current_run_id AND task_id = tasks.id AND ended_at IS NULL) "
+                     "AND id IN (SELECT task_id FROM task_runs WHERE ended_at IS NULL)")
         _krs.enforce_one_open_run(conn, _kb._stamp_no_worker_class)
-
-
-def _backfill_legacy_inflight_runs(conn: sqlite3.Connection) -> None:
-    """One-shot backfill: tasks 'running' before runs existed carried
-    claim_lock / claim_expires / worker_pid on the task row; synthesize a
-    matching task_runs row so end-run / heartbeat have something to write.
-    write_txn serializes against concurrent dispatchers."""
-    with write_txn(conn, allow_nested=True):
-        inflight = conn.execute(
-            "SELECT id, assignee, claim_lock, claim_expires, worker_pid, worker_started_at, "
-            "       max_runtime_seconds, last_heartbeat_at, started_at "
-            "FROM tasks "
-            "WHERE status = 'running' AND current_run_id IS NULL"
-        ).fetchall()
-        for row in inflight:
-            unlinked = conn.execute("SELECT MAX(id) FROM task_runs WHERE task_id = ? AND ended_at IS NULL",
-                                    (row["id"],)).fetchone()[0]
-            if unlinked is not None:   # a second open run is refused: the card gets its pointer back
-                conn.execute("UPDATE tasks SET current_run_id = ? WHERE id = ?", (unlinked, row["id"]))
-                continue
-            started = row["started_at"] or int(time.time())
-            cur = conn.execute(
-                """
-                INSERT INTO task_runs (
-                    task_id, profile, status,
-                    claim_lock, claim_expires, worker_pid, worker_started_at,
-                    max_runtime_seconds, last_heartbeat_at,
-                    started_at
-                ) VALUES (?, ?, 'running', ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    row["id"], row["assignee"], row["claim_lock"],
-                    row["claim_expires"], row["worker_pid"], row["worker_started_at"],
-                    row["max_runtime_seconds"], row["last_heartbeat_at"],
-                    started,
-                ),
-            )
-            conn.execute("UPDATE tasks SET current_run_id = ? WHERE id = ?", (cur.lastrowid, row["id"]))
+        # No end-run trigger fires for an orphan. Reclaim can also write ready -> ready.
+        conn.execute(f"""CREATE TRIGGER IF NOT EXISTS trg_tasks_orphan_claim AFTER UPDATE OF status ON tasks
+                         WHEN NEW.status <> 'running' AND NEW.claim_lock IS NOT NULL
+                         AND NOT EXISTS (SELECT 1 FROM task_runs WHERE task_id = NEW.id AND ended_at IS NULL)
+                         BEGIN {_krs._CLEAR_CLAIM} WHERE id = NEW.id; END""")
 
 # Legacy DBs used a ``TEXT PRIMARY KEY`` id (nullable ``TEXT last_event_id``
 # for ``kanban_notify_subs``); the additive migrations can't change a column
@@ -2109,6 +2089,9 @@ def _rebuild_drifted_tables(conn: sqlite3.Connection) -> None:
     # savepoint also remains atomic when this helper is called standalone.
     conn.execute("SAVEPOINT rebuild_drifted_tables")
     try:
+        if "task_runs" in drifted:
+            # Otherwise SQLite retargets the card trigger to task_runs_legacy on rename.
+            conn.execute("DROP TRIGGER IF EXISTS trg_tasks_orphan_claim")
         for table in drifted:
             create_sql, index_sqls = _REBUILD_SPECS[table]
             old_cols = [c["name"] for c in conn.execute(f"PRAGMA table_info({table})")]
@@ -2311,6 +2294,7 @@ def write_txn(conn: sqlite3.Connection, *, allow_nested: bool = False, journals:
             yield conn
             if guarded_before is not None:
                 _kb._record_pending_foreign_action(conn, guarded_before)
+            _dry.discard()
         except BaseException as exc:    # a Ctrl-C too: the next write on this connection needs it closed
             # SQLite may already have auto-rolled-back (EIO, contention, corruption): that must not hide the real error.
             with contextlib.suppress(sqlite3.OperationalError):
@@ -2337,6 +2321,8 @@ def write_txn(conn: sqlite3.Connection, *, allow_nested: bool = False, journals:
             # Cross-board home index (t_11f2cf60): mirror the cards this board's commits touched, from the committed
             # rows. Every guarded mutator and execution-lane writer commits here. Best-effort, never raises.
             _kb._sync_home_index(conn)
+    except _dry.Discarded:
+        pass    # a dry run: rolled back above
     finally:
         clock.detach()      # a KeyboardInterrupt can come between the branches above
 

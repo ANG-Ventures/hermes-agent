@@ -443,7 +443,8 @@ async def test_gate_fails_open_when_the_transcript_cannot_be_read(
     assert runner.session_store.mark_resume_pending(entry.session_key, "shutdown_timeout")
 
     boom = AsyncMock(side_effect=RuntimeError("transcript unavailable"))
-    runner._session_db = SimpleNamespace(aio=SimpleNamespace(messages=SimpleNamespace(read_transcript=boom)))
+    messages = SimpleNamespace(latest_row_id=AsyncMock(return_value=1), read_transcript=boom)
+    runner._session_db = SimpleNamespace(aio=SimpleNamespace(messages=messages))
     assert await runner._prepare_boot_resume_work_check() == 0
     boom.assert_awaited_once()
     assert runner._boot_resume_has_work == {}

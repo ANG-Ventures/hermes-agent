@@ -59,7 +59,7 @@ def test_mute_intervals_judge_arrival_expire_and_fail_open(tmp_path):
 async def test_a_text_batch_never_spans_a_mute_toggle():
     """Telegram-style batching holds text a moment but runs /mute at once: /mute dispatches the text
     still waiting, on its own, so it and the text after the toggle get their own verdicts."""
-    from plugins.platforms.discord.adapter import DiscordAdapter
+    from plugins.platforms.discord.adapter import DiscordAdapter, _DiscordRestartRecoveryState
     from tests.waiting import async_wait_until
 
     adapter = object.__new__(DiscordAdapter)
@@ -69,6 +69,7 @@ async def test_a_text_batch_never_spans_a_mute_toggle():
     adapter._pending_text_batches, adapter._pending_text_batch_tasks = {}, {}
     adapter._text_batch_delay_seconds = adapter._text_batch_split_delay_seconds = 30.0
     adapter._active_sessions, adapter._pending_messages, adapter._background_tasks = {}, {}, set()
+    adapter._restart_recovery = _DiscordRestartRecoveryState()
     adapter.handle_message = AsyncMock()
     runner = _runner()
     runner._intake_adapter_for = lambda source: adapter
@@ -91,7 +92,7 @@ async def test_mute_from_one_member_splits_every_members_text_batch():
     """In a shared group session text batches are per sender; /mute from one member still splits
     another member's waiting text from what that member sends after the toggle, and each batch
     gets its own verdict (the earlier text runs, the later text is dropped)."""
-    from plugins.platforms.discord.adapter import DiscordAdapter
+    from plugins.platforms.discord.adapter import DiscordAdapter, _DiscordRestartRecoveryState
     from tests.waiting import async_wait_until
 
     adapter = object.__new__(DiscordAdapter)
@@ -101,6 +102,7 @@ async def test_mute_from_one_member_splits_every_members_text_batch():
     adapter._pending_text_batches, adapter._pending_text_batch_tasks = {}, {}
     adapter._text_batch_delay_seconds = adapter._text_batch_split_delay_seconds = 30.0
     adapter._active_sessions, adapter._pending_messages, adapter._background_tasks = {}, {}, set()
+    adapter._restart_recovery = _DiscordRestartRecoveryState()
     adapter.handle_message = AsyncMock()
     runner = _runner()
     runner._intake_adapter_for = lambda source: adapter

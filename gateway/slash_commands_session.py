@@ -224,6 +224,8 @@ class ManualCompressionOutcome:
     text: str
     status: Literal["compressed", "noop", "no_provider", "failed"]
     message_count: Optional[int] = None
+    before_tokens: Optional[int] = None  # estimated request size, when a compaction ran
+    after_tokens: Optional[int] = None
 
 
 async def _compress_codex_app_server_outcome(
@@ -397,7 +399,7 @@ class GatewaySessionCommandsMixin:
         header = await asyncio.to_thread(self._telegram_topic_new_header, source) or default_header
         _title_arg = event.get_command_args().strip()
         if _title_arg and self.persistence is not None and new_entry:
-            header = await self._reset_titled_header(header, new_entry.session_id, _title_arg)
+            header = await self._reset_titled_header(header, new_entry.session_id, _title_arg, source)
         # Telegram DM topic lane: rebind (chat_id, thread_id) → session_id so the next message uses
         # the fresh session instead of switching back to the old one.
         if await asyncio.to_thread(self._is_telegram_topic_lane, source) and new_entry is not None:
@@ -420,12 +422,11 @@ class GatewaySessionCommandsMixin:
                       session_id=active_authority(self).logical_owner(_old_sid))
         return EphemeralReply(f"{body}{_tip_line}")
 
-    async def _reset_titled_header(self, header: str, session_id: str, title_arg: str) -> str:
+    async def _reset_titled_header(self, header: str, session_id: str, title_arg: str, source: Any = None) -> str:
         """``/new <title>``: titled header on success, else the header plus a rejection note."""
-        from persistence.conversation.sessions import sanitize_title
         note = ""
         try:
-            sanitized = sanitize_title(inbound_record.row_content(title_arg))
+            sanitized = inbound_record.titled(title_arg, self, source)
         except ValueError as e:
             sanitized = None
             note = t("gateway.reset.title_rejected", error=str(e))
@@ -987,7 +988,8 @@ class GatewaySessionCommandsMixin:
             # Off-loop + bounded: teardown can block on subprocess/network/SQLite.
             await self._cleanup_agent_resources_off_loop(tmp_agent, context="manual compression",  # ty: ignore[missing-attribute]  # GatewayRunner mixin
                                                          session_key=session_key)
-        return ManualCompressionOutcome(reply_text, "compressed", message_count=after_count)
+        return ManualCompressionOutcome(reply_text, "compressed", message_count=after_count,
+                                        before_tokens=result.before_tokens, after_tokens=result.after_tokens)
 
     async def _build_manual_compression_agent(self, session_id: str, model, runtime_kwargs: dict):
         """Build the throwaway AIAgent that performs a manual /compress rewrite of *session_id*."""
@@ -1187,11 +1189,11 @@ class GatewaySessionCommandsMixin:
         # Never trust path separators from chat input; the filename is only echoed to the platform.
         filename = parts[1] if len(parts) > 1 else default_save_filename(session_id, fmt)
         filename = os.path.basename(filename) or default_save_filename(session_id, fmt)
-        from persistence.core.errors import ExportTooLarge
+        from persistence.core.errors import ExportTooLarge, SessionFileRefused
         try:
             # One off-loop hop for the cap check + read; the helper is shared with the CLI and TUI /save.
             export_data = await asyncio.to_thread(load_save_snapshot, store, session_id, fmt, persistence=store)
-        except ExportTooLarge as e:
+        except (ExportTooLarge, SessionFileRefused) as e:
             return str(e)
         if not export_data:
             return t("gateway.save.no_messages", session_id=session_id)
@@ -1230,7 +1232,7 @@ class GatewaySessionCommandsMixin:
         session_id = session_entry.session_id
         if (store := self.persistence) is None:
             return self._session_db_unavailable_reply()
-        from persistence.conversation.sessions import NewSession, sanitize_title
+        from persistence.conversation.sessions import NewSession
 
         # The session may only exist in session_store so far (first command in a new session).
         # The messaging origin is persisted so a later /resume of this titled-but-inactive session
@@ -1242,14 +1244,14 @@ class GatewaySessionCommandsMixin:
                     source=source.platform.value if source.platform else "unknown",
                     user_id=source.user_id, chat_id=source.chat_id, chat_type=source.chat_type,
                     thread_id=source.thread_id))
-        title_arg = inbound_record.row_content(event.get_command_args().strip(), self, source)
+        title_arg = event.get_command_args().strip()
         if not title_arg:
             title = await store.aio.sessions.get_title(session_id)
             if title:
                 return t("gateway.title.current_with_title", session_id=session_id, title=title)
             return t("gateway.title.current_no_title", session_id=session_id)
         try:
-            sanitized = sanitize_title(title_arg)
+            sanitized = inbound_record.titled(title_arg, self, source)
         except ValueError as e:
             return t("gateway.shared.warn_passthrough", error=e)
         if not sanitized:
@@ -1486,8 +1488,8 @@ class GatewaySessionCommandsMixin:
         if not history:
             return t("gateway.branch.no_conversation")
         new_session_id = f"{_dt.now().strftime('%Y%m%d_%H%M%S')}_{_uuid.uuid4().hex[:6]}"
-        stay_here, fresh, branch_title = parse_branch_flags(event.get_command_args())
-        branch_title = inbound_record.row_content(branch_title, self, source)
+        stay_here, fresh, branch_title = parse_branch_flags(inbound_record.row_content(event.get_command_args(), self, source))
+        branch_title = inbound_record.typed_title(branch_title, self, source)
         if not branch_title:
             current_title = await store.aio.sessions.get_title(current_entry.session_id)
             branch_title = await store.aio.sessions.next_title_in_lineage(current_title or "branch")

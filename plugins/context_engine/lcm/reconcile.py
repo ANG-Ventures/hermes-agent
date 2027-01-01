@@ -1254,7 +1254,7 @@ class ReconcileMixin(host_uid.HostUidMixin):
         with_id = [idx for idx in with_id if not ignored[idx]]
         new = {with_id[at] for at in host_uid.new_rows([messages[idx] for idx in with_id], known)}
         again = [idx for idx in with_id if idx not in new]
-        self._count_changed_texts(replay_messages, [idx for idx in again if idx >= start], known)
+        self._count_changed_texts(messages, replay_messages, [idx for idx in again if idx >= start], known)
         return sorted(new.union(todays).difference(again))
 
     def _log_id_differences(
@@ -1280,7 +1280,7 @@ class ReconcileMixin(host_uid.HostUidMixin):
         with_id = [idx for idx in with_id if not ignored[idx]]
         new = {with_id[at] for at in host_uid.new_rows([messages[idx] for idx in with_id], known)}
         again = [idx for idx in with_id if idx >= start and idx not in new]
-        self._count_changed_texts(replay_messages, again, known)
+        self._count_changed_texts(messages, replay_messages, again, known)
         for idx in sorted([*again, *new.intersection(missed)]):
             uid = uids[idx][0]
             if host_uid.first_time(self._store, "mismatch", self._session_id, uid):
@@ -1295,7 +1295,8 @@ class ReconcileMixin(host_uid.HostUidMixin):
             seen.compared.update(own)
 
     def _count_changed_texts(
-        self: LCMEngine, replay_messages: List[Dict[str, Any]], again: list[int], known: dict[str, host_uid.Known]
+        self: LCMEngine, messages: List[Dict[str, Any]], replay_messages: List[Dict[str, Any]], again: list[int],
+        known: dict[str, host_uid.Known],
     ) -> None:
         """Count rows of ``again`` whose text differs from the first row with their id, once per id. The first text
         stays: the host shortens old tool results in place, and the store exists to keep the original. A merged row
@@ -1305,6 +1306,7 @@ class ReconcileMixin(host_uid.HostUidMixin):
             return
         with self._comparison_guard("text comparison"):  # only the count is lost, never a new row
             stored = self._store.get_batch([hit.store_id for hit in hits.values() if hit and hit.via == "uid"])
+            self._put_results_over_notes(messages, replay_messages, hits, stored)
             with self._replay_identity_memo_scope():
                 for idx, hit in hits.items():
                     self._count_changed_text(replay_messages, idx, hit, stored)
@@ -1818,7 +1820,7 @@ class ReconcileMixin(host_uid.HostUidMixin):
         # Callers re-map the whole uncompacted backlog several times per turn,
         # so stored-row identities are kept across calls (see
         # _cached_stored_row_identities); the dict is rebuilt from this call's
-        # candidates so it never outgrows the live backlog.
+        # candidates, and compress() drops it when a compaction ends.
         previous_stored_cache = getattr(self, "_stored_row_identity_cache", None) or {}
         next_stored_cache: dict[int, tuple[tuple[Any, ...], tuple[Any, ...], Optional[tuple[Any, ...]]]] = {}
         for place, stored in enumerate(candidates):

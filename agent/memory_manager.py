@@ -28,8 +28,11 @@ from session_rules.turns import sanitize_context
 from agent.memory_manager_tools import (inject_memory_provider_tools, memory_provider_tools_enabled,
                                         memory_provider_tools_exposed, normalize_tool_schema, resolve_memory_tool_alias)
 from agent.memory_provider import MemoryProvider, PRE_COMPRESS_CHECKPOINT_API_VERSION, SessionMemory, ctx_bound, spawn_context_thread
+from agent.plugin_live_notes import TurnNotes
 from agent.redact import redact_for_egress
+from agent.route_note_ingest import relabel_route_note_text
 from agent.secret_served import on_one_reading
+from agent.tool_dispatch_helpers import mask_tool_row_content
 from session_rules.shared_turns import without_shared_turns
 from session_rules.turns import extract_user_instruction_from_skill_message
 from hermes_constants import hermes_home_key
@@ -544,6 +547,28 @@ class MemoryManager:
         )
         return "\n\n".join(p for p in parts if p and p.strip())
 
+    def follow_late_recall(self, turn_handles: dict[Any, Any], notes: TurnNotes, *,
+                           session_id: str = "") -> None:
+        """After prefetch_all(): a handle with ``on_late(deliver, ended)`` may still hand over, from its own
+        thread, what its search found after the turn had stopped waiting."""
+        if self._fork_turn_hooks_suppressed() or not turn_handles or not self._owner_allows("prefetch"):
+            return
+
+        def _follow(p: MemoryProvider) -> None:
+            on_late = getattr(turn_handles.get(id(p)), "on_late", None)
+
+            def _deliver(text: str) -> bool:
+                if notes.ended.is_set():
+                    return False
+                # The tool row was masked before this joins it, and the spill file never is: the row's masks, here.
+                text = relabel_route_note_text(mask_tool_row_content("memory", text))
+                return notes.put(build_memory_context_block(self._spill_prefetch(p, text, session_id), drop_repeats=False))
+
+            if callable(on_late):
+                on_late(ctx_bound(_deliver), notes.ended)   # any thread: the profile is this turn's
+
+        self._each_provider("late recall failed (non-fatal)", _follow)
+
     def _prefetch_provider(self, provider: MemoryProvider, query: str, *, session_id: str = "",
                            turn_handle: Any = None) -> str:
         """Run one provider's prefetch; external providers are bounded by a timeout. A stuck external
@@ -653,7 +678,8 @@ class MemoryManager:
                  turn_author: Optional[dict[str, Any]] = None,
                  turn_user_at: Optional[float] = None, turn_is_machinery: Optional[bool] = None,
                  turn_speakers: Optional[list[dict[str, Any]]] = None, turn_shared: Optional[bool] = None,
-                 turn_labelled: Optional[bool] = None, turn_uncounted: Optional[bool] = None) -> None:
+                 turn_labelled: Optional[bool] = None, turn_uncounted: Optional[bool] = None,
+                 turn_message: Optional[dict[str, Any]] = None) -> None:
         """Sync a completed turn to all providers on the background worker.
 
         Never inline: a provider's ``sync_turn`` may block for minutes, which kept ``run_conversation``
@@ -661,7 +687,8 @@ class MemoryManager:
         ``turn_author``, ``turn_user_at`` (when this turn's user message arrived), ``turn_is_machinery`` (the
         runtime wrote the user side, not ``turn_author``), ``turn_speakers`` (``agent.turn_author.turn_speakers``:
         each message of a user side that several people of a shared chat wrote) and ``turn_shared`` (several people
-        write in the chat, a group DM's too) reach only providers whose ``sync_turn`` accepts them. ``turn_labelled``:
+        write in the chat, a group DM's too) reach only providers whose ``sync_turn`` accepts them, as does ``turn_message``
+        (``gateway.inbound_record.turn_message``: the one chat message the user side is). ``turn_labelled``:
         whether the gateway put a ``[Name]`` in front of the user side (``_strip_harness_metadata``).
         ``turn_uncounted``: ``note_turn``.
 
@@ -689,7 +716,8 @@ class MemoryManager:
             clean_user_content, assistant_content, turn_author, turn_speakers = _redact_for_provider(
                 clean_user_content, assistant_content, unsent=messages, labels=labels)
         optional_kwargs = {"messages": redacted_messages, "turn_author": turn_author, "turn_user_at": turn_user_at,
-                           "turn_is_machinery": turn_is_machinery, "turn_speakers": turn_speakers, "turn_shared": turn_shared}
+                           "turn_is_machinery": turn_is_machinery, "turn_speakers": turn_speakers, "turn_shared": turn_shared,
+                           "turn_message": turn_message}
 
         def _sync(provider: MemoryProvider) -> None:
             kwargs: dict[str, Any] = {"session_id": session_id}

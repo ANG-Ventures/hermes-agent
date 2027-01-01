@@ -13,7 +13,7 @@ import hashlib
 import json
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Callable, ContextManager, Iterator, Mapping, MutableMapping, Optional, Protocol, Sequence, runtime_checkable
+from typing import Any, Callable, Collection, ContextManager, Iterator, Mapping, MutableMapping, Optional, Protocol, Sequence, runtime_checkable
 
 from ..core.conventions import RowVisibility
 from ..core.errors import PersistenceError
@@ -305,7 +305,7 @@ class RowDisposition(Enum):
 
 @dataclass(frozen=True, slots=True)
 class RowOutcome:
-    """Per-row result of ``append_batch`` in batch order: the row's stamp, what happened to it, and ``canonical_row``, the durable row (or lent metadata) the caller takes into its live dict, ``None`` when there is nothing to take."""
+    """Per-row result of ``append_batch`` in batch order: the row's stamp, what happened to it, and ``canonical_row``, the durable row (or lent metadata, or the content of a copied row whose files were gone) the caller takes into its live dict, ``None`` when there is nothing to take."""
 
     id: MessageId
     disposition: RowDisposition
@@ -1496,8 +1496,8 @@ class MessageRepository(Protocol):
         """Whether the scope holds any transcript row (False when the store has no transcript table yet)."""
         ...
 
-    def spillover_reference_rows(self) -> Iterator[tuple[Optional[str], Optional[str]]]:
-        """``(content, api_content)`` of every row that references spilled-over tool results or proactive-prune originals (``session_rules.media.ARCHIVE_POINTER_MARKERS``) and is not of a deleted session, in no defined order, streamed in batches inside one read that ends when the iterator is exhausted or closed: no row cap, so memory is bounded by what the caller keeps."""
+    def archives_named(self, names: Collection[str]) -> Optional[frozenset[str]]:
+        """Those of ``names``, archives of tool output as ``retired_candidates("spillover")`` gives them, that a message which is not of a deleted session points at (``session_rules.media.retirement_candidates_in_text``). None while the store cannot tell yet (``SessionMaintenance.index_archives``): then any of them may be."""
         ...
 
     def read_snapshot(self) -> ContextManager[ReadCheck]:

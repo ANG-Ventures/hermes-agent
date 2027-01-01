@@ -57,12 +57,12 @@ from hermes_cli.kanban_parser import (
 )
 from hermes_cli.kanban_pr_freshness import DraftPrError
 from hermes_cli.kanban_branch_base import StaleBaseError
-from hermes_cli import kanban_close_receipts
+from hermes_cli import kanban_close_dry_run as _dry, kanban_close_receipts
 from hermes_cli.kanban_open_pr import ClosedUnmergedPrError, RoutedPrOpenError
 from hermes_cli.kanban_supersede_content import SupersededContentError
 from hermes_cli.kanban_receipt import EXIT_NO_RECEIPT, ReceiptRequiredError
 from hermes_cli.kanban_handback_head import StaleHandbackHeadError
-from hermes_cli.kanban_identity import ask_once, is_operator_label, safe_comment_provenance
+from hermes_cli.kanban_identity import ask_once, needs_operator_proof, safe_comment_provenance
 from hermes_constants import get_default_hermes_root
 
 
@@ -488,7 +488,7 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
             or action in kb.OPERATOR_ONLY_GATED_ACTIONS
         ):
             try:
-                with kbc.connect_closing() as gate_conn:
+                with _dry.scope(args), kbc.connect_closing() as gate_conn:
                     kb.enforce_operator_flag_gate(
                         gate_conn, _lifecycle_target_ids(args), action,
                         flags=gated_flags,
@@ -548,7 +548,7 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
             # the same gate inside every write transaction the handler opens,
             # so a run claimed in between is never closed by a tokenless
             # override (t_920c6b4a).
-            with kb.operator_flag_gate_scope(
+            with _dry.scope(args), kb.operator_flag_gate_scope(
                 _lifecycle_target_ids(args), action, flags=gated_flags,
             ), actor_scope, event_actor_scope:
                 rc = _dispatch_verb(action, args)
@@ -598,7 +598,8 @@ def _run_linear_verb(action: str, args: argparse.Namespace, handler) -> int:
     """Run the verb; when a linear board is configured, flush what it wrote (kanban_linear_out.after_verb) and add the
     receipt: a ``linear`` field in the --json object, or one ``linear: <status> (<reason>)`` line. Exit code unchanged.
     With no linear board configured this is the handler alone (``linear_backend_configured`` is the only cost)."""
-    if not kb.linear_backend_configured() or (action == "linear-sync" and getattr(args, "dry_run", False)):
+    if not kb.linear_backend_configured() or (
+            action in ("linear-sync", "complete") and getattr(args, "dry_run", False)):
         return int(handler(args) or 0)   # a dry run opens no board writable and flushes nothing
     from hermes_cli.kanban_linear_out import DEFERRED, PENDING, after_verb, verb_marks
     try:   # the board file the verb targets: marked even when unconfigured (an enrolled copy reports repair)
@@ -3542,7 +3543,7 @@ def _cmd_comment(args: argparse.Namespace) -> int:
     if grant_id is not None:
         return _granted_comment(args, body, grant_id)
     author, claimed = _comment_author(args.author)
-    if claimed is not None and is_operator_label(claimed):
+    if claimed is not None and needs_operator_proof(claimed):
         # A silent downgrade exited 0 while every operator-trust reader
         # ignored the row (182 in 24 h, t_6572add1): refuse, write nothing.
         token_file = str(kb.operator_token_path()).replace(str(Path.home()), "~", 1)
@@ -3612,8 +3613,8 @@ def _comment_author(requested: Optional[str]) -> tuple[str, Optional[str]]:
     wrote an operator-labelled comment from any worker shell (Prism gate spec
     §8b). ``--author`` may never raise a caller above its own identity:
 
-    * an OPERATOR label (``is_operator_label``: ruling authors, operator
-      profiles, ``human:*``) other than the caller's own name needs the
+    * an OPERATOR label (``needs_operator_proof``: ruling authors, operator
+      profiles, ``human:*``, ``apollo/operator``) other than the caller's own name needs the
       operator token from EVERY caller. The caller's profile is env-derived and
       its worker ancestry cannot be proven in every topology (a reparented,
       setsid'd helper), so missing ancestry never grants it (Prism
@@ -3632,14 +3633,14 @@ def _comment_author(requested: Optional[str]) -> tuple[str, Optional[str]]:
     Otherwise the caller writes as itself; the requested label survives only
     as ``claimed_author`` on the ``commented`` event, for forensics.
     """
-    from hermes_cli.kanban_identity import is_operator_label, worker_ancestor_profile
+    from hermes_cli.kanban_identity import worker_ancestor_profile
     from hermes_cli.kanban_worker_policy import RULING_AUTHORS
 
     caller = _profile_author()
     want = (requested or "").strip()
     if not want or want == caller or kb._operator_token_state() == "ok":
         return want or caller, None
-    if (caller.strip().lower() in RULING_AUTHORS and not is_operator_label(want)
+    if (caller.strip().lower() in RULING_AUTHORS and not needs_operator_proof(want)
             and worker_ancestor_profile() is None):
         return want, None
     return caller, want
@@ -3940,7 +3941,7 @@ def _cmd_complete(args: argparse.Namespace) -> int:
                     conn, tid, (summary or args.result or "").strip(), "completion",
                     "Re-scope with kanban edit, or record the block with kanban block instead of completing.",
                     "Provide evidence matching the task's acceptance criteria."))
-            if gate_err:
+            if not _dry.begin(tid, gate_err) and gate_err:
                 print(gate_err, file=sys.stderr)
                 failed.append(tid)
                 continue
@@ -3965,8 +3966,12 @@ def _cmd_complete(args: argparse.Namespace) -> int:
                     external=external,
                     watcher=watcher,
                     abandon_routed_pr=abandon_routed_pr,
-                    scheduled_ok=True,
+                    scheduled_ok=True, expect_status=getattr(args, "expect_status", None),
                 )
+            except _dry.Ended as end:
+                print(end)
+                failed += [tid] * end.refused
+                continue
             except kb.LiveClaimError:
                 failed.append(tid)
                 print(f"cannot complete {tid}: a live worker is running it. Wait for the "
@@ -6013,9 +6018,8 @@ def _linear_attribution_upgrade(conn, board: str, enr: dict, capture, tr, checkp
     receipt agrees. rc 0: every eligible comment is attributed; rc 3: something was refused or uncertain (re-run:
     idempotent). Prints codes and counts, never a label."""
     import sqlite3
-    from hermes_cli import kanban_linear_checkpoint as checkpoint, kanban_linear_out as lo
-    from hermes_cli import kanban_linear_rebuild as klr, kanban_linear_transport as klt, linear_client as lc
-    from hermes_cli import kanban_linear_say as say
+    from hermes_cli import kanban_comment_archive as ca, kanban_linear_checkpoint as checkpoint, kanban_linear_out as lo
+    from hermes_cli import kanban_linear_rebuild as klr, kanban_linear_say as say, kanban_linear_transport as klt, linear_client as lc
 
     counts = {"upgraded": 0, "already": 0, "refused": 0, "uncertain": 0}
     confirmed = {}
@@ -6031,8 +6035,9 @@ def _linear_attribution_upgrade(conn, board: str, enr: dict, capture, tr, checkp
         confirmed.update(conn.execute("SELECT key, generation FROM kanban_linear_out_confirmed WHERE kind='comment'"))
         if checkpoint_on:
             try:
+                ca.require_attributed(conn)
                 polled = checkpoint.invalidate(conn)
-            except (checkpoint.CheckpointError, OSError) as exc:
+            except (checkpoint.CheckpointError, OSError, ca.CommentsNotMoved) as exc:
                 print(f"attribution: refused: checkpoint: {exc}")
                 return 3
         for card, keys in tr.attribution_cards():
@@ -6102,7 +6107,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     try:
         lo.enroll(conn, enr["namespace"], board=board, large=tr.large,   # idempotent for the same namespace and board
                   compact=tr.compact_index, attribution=tr.attribution,   # t_eb9d3edf: format + label preflight
-                  split=tr.split_index, continues=bool(enr.get(kbs.REENROL_KEY) or lsw.continues(board)))
+                  split=tr.split_index, continues=lsw.continues(board, enr))
         person.keep_proof(conn, tr)
         capture = lsw.still_enrolled(conn, board, dry_run)
     except lo.LinearOutRefused as exc:
@@ -6150,7 +6155,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
               f"comments={len(rep.comments)} rejected={len(rep.rejected)} out_of_scope={len(rep.out_of_scope)}")
     except QuotaPaced as exc:
         paced, polled, rep = exc, None, li.PollReport()
-    except (klt.LinearError, lc.TokenRefused, lc.TokenPaced, OSError, li.LinearInError) as exc:
+    except (klt.LinearError, lc.TokenRefused, lc.TokenPaced, OSError, li.LinearInError, li.CommentsNotMoved) as exc:
         held, polled = held + 1, None
         print(f"poll: failed: {type(exc).__name__}: {exc}")
         rep = li.PollReport()
@@ -6283,7 +6288,7 @@ def _cmd_linear_unenrol(args: argparse.Namespace) -> int:
             archived = klr.unenrol(conn, named=args.name or (), poll=poll)
         except klr.SyncError as exc:
             return _err(f"kanban: {exc}", 2)
-        except (klt.LinearError, lc.TokenRefused, lc.TokenPaced, OSError, li.LinearInError) as exc:
+        except (klt.LinearError, lc.TokenRefused, lc.TokenPaced, OSError, li.LinearInError, li.CommentsNotMoved) as exc:
             print(f"poll: failed: {type(exc).__name__}: {exc}; nothing unenrolled")
             return 3
     for name in archived:
@@ -6328,12 +6333,12 @@ def _cmd_linear_secrets(args: argparse.Namespace) -> int:
     if refusal:
         return _err(refusal)
     from hermes_cli import kanban_backend_setting as kbs, kanban_linear_mask as km, kanban_linear_out as lo
-    from hermes_cli import kanban_linear_secret_release as sr
+    from hermes_cli import kanban_linear_secret_release as sr, kanban_linear_switch as lsw
     if not kb.kanban_db_path().exists():
         return _err("kanban: linear-secrets: no board database to read", 2)
     try:
         with kbc.connect_closing(readonly=True) as conn, kbc.linear_dry_run_copy(conn) as copy:
-            texts = sr.triage(copy, keep_sent=bool((kbs.linear_enrollment(kb.get_current_board()) or {}).get(kbs.REENROL_KEY)))
+            texts = sr.triage(copy, keep_sent=lsw.continues(b := kb.get_current_board(), kbs.linear_enrollment(b)))
     except lo.LinearOutRefused as exc:
         return _err(f"kanban: linear-secrets: {exc.code}: {exc}", 2)
     counts = {s: sum(t["state"] == s for t in texts) for s in (sr.RELEASED, sr.REFUSED, km.MASKED)}

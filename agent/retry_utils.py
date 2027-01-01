@@ -163,13 +163,19 @@ def format_reset_window(seconds: float) -> str:
 
 def reset_delay_from_message(message: str) -> Optional[float]:
     """Seconds-until-reset parsed from free-text provider error messages, or None."""
+    found = message_reset(message)
+    return found[0] if found else None
+
+
+def message_reset(message: str) -> Optional[tuple[float, bool]]:
+    """``(seconds, stated)``: *stated* when the text names a reset ("resets in 3h"), not only when to retry."""
     if not message:
         return None
     for pattern, to_seconds in RETRY_DELAY_PATTERNS:
         # finditer: "try again in a moment ... resets in 8 hours" names its window in the second match.
         for m in pattern.finditer(message):
             if (seconds := to_seconds(m)) is not None and math.isfinite(seconds):
-                return seconds
+                return seconds, "reset" in m.group(0).lower()
     return None
 
 

@@ -116,9 +116,10 @@ def _link(conn: sqlite3.Connection, task_id: str, ref, *, role: str, source: str
         conn.execute("INSERT INTO card_prs (task_id, repo, number, role, source, run_id, created_at) "
                      "VALUES (?, ?, ?, ?, ?, ?, ?)", (task_id, repo, number, role, source, run_id, int(time.time())))
     elif have == WORKS_ON and role == IMPLEMENTS and (source == "verb" or set_by != "verb"):
-        conn.execute("UPDATE card_prs SET role = ?, source = ?, run_id = ? "
+        # ``created_at``: a line read again asks since when the card implements the PR.
+        conn.execute("UPDATE card_prs SET role = ?, source = ?, run_id = ?, created_at = ? "
                      "WHERE task_id = ? AND repo = ? AND number = ? AND ended_at IS NULL",
-                     (role, source, run_id, task_id, repo, number))
+                     (role, source, run_id, int(time.time()), task_id, repo, number))
     else:
         role = have
     if holder:
@@ -272,6 +273,7 @@ def _correct(conn: sqlite3.Connection, task_id: str, ref, role: str, base: str, 
         if taken:
             conn.execute("UPDATE card_prs SET ended_at = ?, end_reason = 'reassigned' WHERE task_id = ? AND repo = ? "
                          "AND number = ? AND ended_at IS NULL", (int(time.time()), taken, repo, number))
+            _link_declared(conn, taken)   # its line can pass to a PR it already has
     if have == IMPLEMENTS and role == WORKS_ON:
         # The ended row stays: whoever implemented the PR once may not sign for it later.
         now = int(time.time())

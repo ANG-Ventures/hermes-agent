@@ -386,7 +386,8 @@ def create_room(
     With ``owner`` (``placement='profile'`` only), the owner claim runs first inside the write transaction (after
     payload validation), so the claim commits only together with this create."""
     room_id = _room_id(room_id)
-    name = _validate_room_name(name)
+    from gateway.inbound_record import row_content
+    name = row_content(_validate_room_name(name))
     normalized_members, _ = _validate_members(members)
     authority_gateway_id = _actor_id(authority_gateway_id, "authority_gateway_id")
     now = _now(now)
@@ -412,7 +413,8 @@ def rename_room(
     """Rename a live room and append its replay event atomically."""
     room_id = _room_id(room_id)
     event_id = _event_id(event_id)
-    name = _validate_room_name(name)
+    from gateway.inbound_record import row_content
+    name = row_content(_validate_room_name(name))
     now = _now(now)
     return store.hosted_rooms.rename_room(placement=placement, room_id=room_id, event_id=event_id, name=name, now=now)
 

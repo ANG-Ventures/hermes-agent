@@ -91,16 +91,20 @@ def test_unproven_default(board):
     assert not actors.may_rule(actors.resolve('default'), rows(c)[0][3])
 
 
-def test_switch(home, board):
+CONFIGS = ["records: {actors: 'off'}", "records: {actors: shadow}", "records: {actors: 'on'}", 'records: {actors: on}',
+           'records: {actors: bogus}', 'records: [', 'records: []', '- records', '[]', 'records', '0', 'null', '', None]
+
+
+@pytest.mark.parametrize('config', CONFIGS)
+def test_every_comment_is_stamped_whatever_the_config_says(home, board, monkeypatch, config):
     c, tid = board
-    for value in ('on', 'yes', 'bogus', '[', 'off'):
-        (home / 'config.yaml').write_text('records:\n  actors: ' + value)
-        assert record_switch.mode('actors') == 'off'
-        kb.add_comment(c, tid, 'default', value)
-        assert rows(c)[-1][1:] == (None,) * 4
-    rec.switch(home, actors='on')
-    kb.add_comment(c, tid, 'default', 'enabled')
-    assert rows(c)[-1][3] == 'none'
+    path = home / 'config.yaml'
+    path.unlink() if config is None else path.write_text(config)
+    kb.add_comment(c, tid, 'default', 'unproven')
+    kb.add_comment(c, tid, 'default', 'dashboard', unproven_author=True)
+    monkeypatch.setattr(kb, '_operator_token_state', lambda: 'ok')
+    kb.add_comment(c, tid, 'default', 'proven')
+    assert rows(c) == [('default', 'apollo', 'operator_agent', proof, 0) for proof in ('none', 'none', 'token')]
 
 
 def test_proofs_and_child(board, monkeypatch):
@@ -162,7 +166,7 @@ def test_local_after_import(home, board):
     rec.switch(home, actors='off')
     archive = transfer.export_board('default', str(home / 'export'))['archive']
     target = transfer.import_board(archive)['board']
-    with kb.connect_closing(board=target) as c, kb.event_actor('worker', session_id='local'):
+    with kb.connect_closing(board=target) as c, kb.event_actor('worker', session_id='local'), rec.older_build():
         tid = kb.create_task(c, title='local')
         kb.add_comment(c, tid, 'worker', 'local', run_id=worker_run(c, tid))
         assert actors.backfill(c) == {'unknown/run': 1}
@@ -172,7 +176,8 @@ def test_old_replay_run(home, board):
     from hermes_cli import kanban_actors as actors
     c, tid = board
     rec.switch(home, actors='off')
-    kb.add_comment(c, tid, 'worker', 'old replay', run_id=7)
+    with rec.older_build():
+        kb.add_comment(c, tid, 'worker', 'old replay', run_id=7)
     c.execute("UPDATE task_events SET actor_session_id=NULL, actor_profile=NULL WHERE kind='commented'")
     rec.switch(home, actors='shadow')
     assert actors.backfill(c, apply=True) == {'unknown/none': 1}
@@ -199,7 +204,7 @@ def test_backfill_copied_grant(home, board, monkeypatch, copy):
     grant = grants._mint(tid)
     with sqlite3.connect(home / 'snap') as snapshot:
         c.backup(snapshot)
-    with kb.event_actor('apollo', session_id=grants.CHILD_SID):
+    with kb.event_actor('apollo', session_id=grants.CHILD_SID), rec.older_build():
         grants._child_comment(tid, grants._approve(), grant['grant_id'])
     assert actors.backfill(c) == {'operator_agent/grant': 1}
     if copy == 'import':
@@ -211,7 +216,8 @@ def test_backfill_copied_grant(home, board, monkeypatch, copy):
         entries = [dict(ts=1, task_id=tid, kind='commented', payload=payload),
                    dict(ts=2, task_id=tid, kind='comment_body', payload=dict(payload, body=grants._approve()))]
         monkeypatch.setattr(replay.kanban_journal, 'read_entries', lambda _: entries)
-        assert replay.replay_into(None, home / 'snap', home / 'copy', since=0).comments_restored == 1
+        with rec.older_build():
+            assert replay.replay_into(None, home / 'snap', home / 'copy', since=0).comments_restored == 1
         from contextlib import closing
         restored = closing(sqlite3.connect(home / 'copy', isolation_level=None))
     rec.switch(home, actors='shadow')
@@ -298,9 +304,12 @@ def test_send_back_of_a_run_no_worker_had(board, monkeypatch, author):
     assert last(c) == (author, 'none', run)
 
 
-def test_send_back_by_nobody_identified(board, monkeypatch):
+@pytest.mark.parametrize('config_out', [False, True])
+def test_send_back_by_nobody_identified(home, board, monkeypatch, config_out):
     """The dashboard's route: a display name, no session, inside a process that holds every operator proof."""
     c, _ = board
+    if config_out:
+        (home / 'config.yaml').write_text('[]')
     monkeypatch.setattr(ident, '_runs_under_operator_gateway', lambda name: True)
     monkeypatch.setattr(kb, '_operator_token_state', lambda: 'ok')
     for name in ('default', 'Ace', 'human:ace'):
@@ -337,7 +346,7 @@ def test_backfill_review_link(home, board, monkeypatch, how):
         if how == 'reviewer':
             assert kbd._set_worker_pid(c, tid, os.getpid())
             c.execute('UPDATE task_runs SET worker_pid=NULL WHERE id=?', (run,))    # reaped: the event stays
-    with kb.event_actor('default', session_id='review-session'):
+    with kb.event_actor('default', session_id='review-session'), rec.older_build():
         kb.add_comment(c, tid, 'default', 'note', run_id=run)
     rec.switch(home, actors='shadow')
     actors.backfill(c, apply=True)
@@ -439,13 +448,39 @@ def looks(board, monkeypatch):
     return seen
 
 
-@pytest.mark.parametrize('mode', ['shadow', 'on', 'off'])      # off: the journal's line keeps an operator's proof
+@pytest.mark.parametrize('mode', ['shadow', 'on', 'off'])
 def test_first_comment_looks_before_the_write_lock(home, board, looks, mode):
     c, tid = board
     rec.switch(home, actors=mode)
     kb.add_comment(c, tid, 'default', 'note')
     assert looks == [('worker', False), ('gateway', False)]
-    assert last(c)[1] == (None if mode == 'off' else 'gateway')
+    assert last(c)[1] == 'gateway'
+
+
+@pytest.mark.parametrize('author', ['coder', 'kanban', 'unverified:default'])
+@pytest.mark.parametrize('config', ["records: {actors: 'off'}", 'records: ['])
+def test_switched_off_a_label_that_cannot_rule_opens_no_board(home, board, looks, config, author):
+    """With 48 boards the look took 80 ms a comment, and under a caller's transaction it held the write lock."""
+    c, tid = board
+    (home / 'config.yaml').write_text(config)
+    kb.add_comment(c, tid, author, 'note')
+    with kb.write_txn(c):
+        kb.add_comment(c, tid, author, 'in a transaction')
+        kb._insert_comment(c, tid, author, 'kernel note', 1)
+    assert not looks
+    assert [r[3] for r in rows(c)] == ['none'] * 3
+
+
+@pytest.mark.parametrize('author', ['default', 'ace'])
+def test_switched_off_a_worker_with_the_token_is_still_no_operator(home, board, monkeypatch, author):
+    c, tid = board
+    rec.switch(home, actors='off')
+    monkeypatch.setattr(ident, 'worker_ancestor_profile', lambda: 'daedalus')
+    monkeypatch.setattr(kb, '_operator_token_state', lambda: 'ok')
+    kb.add_comment(c, tid, author, 'ruling')
+    with kb.write_txn(c):
+        kb.add_comment(c, tid, author, 'ruling in a transaction')
+    assert [r[3] for r in rows(c)] == ['run'] * 2
 
 
 @pytest.mark.parametrize('surface', ['tool', 'cli'])
@@ -574,13 +609,15 @@ def test_backfill(home, board, monkeypatch):
     c, tid = board
     rec.switch(home, actors='off')
     run = worker_run(c, tid)
-    with kb.event_actor('worker', session_id='local'):
+    with kb.event_actor('worker', session_id='local'), rec.older_build():
         kb.add_comment(c, tid, 'default', 'run', run_id=run)
-    lost = kb.add_comment(c, tid, 'default', 'pruned', run_id=run)
+    with rec.older_build():
+        lost = kb.add_comment(c, tid, 'default', 'pruned', run_id=run)
     c.execute("DELETE FROM task_events WHERE json_extract(payload,'$.comment_id')=?", (lost,))
     for status in ('done', 'archived'):
         other = kb.create_task(c, title=status)
-        kb.add_comment(c, other, 'default', 'closed')
+        with rec.older_build():
+            kb.add_comment(c, other, 'default', 'closed')
         c.execute('UPDATE tasks SET status=? WHERE id=?', (status, other))
     rec.switch(home, actors='shadow')
     monkeypatch.setattr(ident, '_runs_under_operator_gateway', lambda name: True)
@@ -660,10 +697,12 @@ def test_failure_modes_and_rollback(home, board):
     c.execute("CREATE TEMP TRIGGER reject_stamp BEFORE UPDATE OF actor_id ON task_comments "
               "BEGIN SELECT RAISE(ABORT, 'no stamp'); END")
     kb.add_comment(c, tid, 'default', 'shadow')
+    rec.switch(home, actors='off')
+    kb.add_comment(c, tid, 'default', 'off')
     rec.switch(home, actors='on')
     with pytest.raises(sqlite3.IntegrityError, match='no stamp'):
         kb.add_comment(c, tid, 'default', 'on')
-    assert rows(c) == [('default', None, None, None, None)]
+    assert rows(c) == [('default', None, None, None, None)] * 2
 
 
 def test_backfill_does_not_report_failed_reads_as_empty(home):

@@ -28,6 +28,7 @@ from agent.redact_control_split import mask_control_split_tokens, mask_prefix_ma
 from agent.redact_db_url import _DSN_PW_PLACEHOLDER_RE, _is_userinfo_placeholder, redact_db_url_query_passwords
 from agent.redact_discord import _redact_discord_tokens
 from agent.redaction.field_dumps import _YAML_ASSIGN_RE, _YAML_CFG_NAMES, _YAML_FILE_ASSIGN_RE, redact_labelled_fields
+from agent.redaction.url_params import mask_url_param_secrets
 from agent.redact_credential_stores import (
     _LINE_NUMBER_GUTTER, _SECRET_CFG_NAMES, aws_credential_process_keys, outside_spans,
     outside_url_lines, may_have_assignment_key, redact_credential_store_lines,
@@ -365,8 +366,12 @@ _CFG_DOTTED_RE = re.compile(
 # ``read_file`` emits ``5|      ADS_API_TOKEN: …``, ``grep -n`` emits ``6:      ADS_API_TOKEN: …``
 # and ``cat -n`` emits ``     7\tADS_API_TOKEN: …``. Anchored at ``^`` without it, none of those
 # matched, so the rendered read of a secret-bearing file leaked what the raw text masked.
+# The key is ``K* NAME K*``, linear for the reasons given at _CFG_DOTTED_RE: the run must reach ``=`` before
+# a NAME is looked for, and the first NAME decides. ``api.key`` / ``api key`` alone end the run, so they
+# are spelled out.
 _CFG_ANCHORED_RE = re.compile(
-    rf"(^[ \t]*{_LINE_NUMBER_GUTTER}(?:export[ \t]+)?[A-Za-z0-9_\-]*{_SECRET_CFG_NAMES}[A-Za-z0-9_\-]*)={_CFG_VALUE}",
+    rf"(^[ \t]*{_LINE_NUMBER_GUTTER}(?:export[ \t]+)?"
+    rf"(?:(?={_K}++=)(?>{_K}*?{_SECRET_CFG_NAMES}){_K}*+|{_K}*+(?<=api)[ .]key{_K}*+))={_CFG_VALUE}",
     re.IGNORECASE | re.MULTILINE,
 )
 
@@ -2015,14 +2020,14 @@ def _json_walk_redact(value, leaf, field_mask, ssn_on: bool, pair=None, key=None
         if pair is not None and key is not None:
             return pair(key, value)
         return leaf(value) if isinstance(value, str) else value
-    out = {}
+    out, suffixes = {}, {}
     for k, v in value.items():
         new_k = leaf(k)
         if new_k in out:  # two keys masked to the same text: suffix rather than drop one (as redact_sensitive_json)
-            n = 2
-            while f"{new_k}#{n}" in out or f"{new_k}#{n}" in value:
+            base, n = new_k, suffixes.get(new_k, 2)
+            while (new_k := f"{base}#{n}") in out or new_k in value:
                 n += 1
-            new_k = f"{new_k}#{n}"
+            suffixes[base] = n + 1  # do not count up from 2 for each key under one mask
         ssn_key = under_ssn or (ssn_on and _SSN_KEY_RE.search(k) is not None)
         if ssn_key and isinstance(v, str):
             # every nine-digit / 3-2-4 run inside the string, not only a full match (Prism 041192829ba4)
@@ -2304,9 +2309,9 @@ def redact_sensitive_text(text: str, *, force: bool = False, code_file: bool = F
     disables); ``force=True`` is for safety boundaries that must never return
     raw secrets regardless.
 
-    ``redact_url_credentials=True``: also redact credential-named query params
-    and the entire URL userinfo (``***:***@``) — off by default because OAuth-callback /
-    magic-link / pre-signed URLs must survive ordinary tool flows unchanged.
+    ``redact_url_credentials=True``: also redact credential-named query params and the entire URL
+    userinfo — off by default: OAuth-callback / magic-link / pre-signed URLs must survive replies and
+    browser flows. Terminal, code and file output mask some on non-public URLs (agent/redaction/url_params.py).
     ``code_file=True``: skip the ENV/JSON assignment passes for known source
     code (``MAX_TOKENS=***``, ``"apiKey": "test"`` fixtures). ``file_read=True``
     (implies code_file unless ``secret_file``): prefix-matched credentials become a
@@ -2351,7 +2356,7 @@ def redact_sensitive_text(text: str, *, force: bool = False, code_file: bool = F
               "redact_url_credentials": redact_url_credentials, "keep_phone_numbers": keep_phone_numbers}
     text = redact_credential_shapes(text, file_read=file_read, **kwargs)
     if file_read:  # file content keeps its bytes; a re-serialised document would be written back by an edit
-        return text
+        return mask_url_param_secrets(text, _mask_token_nonreusable(""))
     return _json_structural_guard(
         raw, text, lambda s: redact_sensitive_text(s, **kwargs),
         None if code_file and not secret_file else _json_key_field_mask)
@@ -2459,15 +2464,9 @@ def redact_credential_shapes(text: str, *, force: bool = False, code_file: bool 
         text = _WEBAPP_LINK_CREDENTIAL_RE.sub(lambda m: m.group(1) + "***", text)
 
     if redact_url_credentials:  # opt-in; known credential shapes in URLs are caught above
-        # NOTE: Web-URL redaction (query params + userinfo + HTTP access-log request targets) is
-        # intentionally OFF. Many legitimate workflows pass opaque tokens through query strings — magic-link
-        # checkouts, OAuth callbacks the agent is meant to follow, pre-signed share URLs — and
-        # blanket-redacting param values by name breaks those skills mid-flow. DB connection-string
-        # passwords are still caught by _DB_CONNSTR_RE. The ONE userinfo case still redacted is the
-        # colon-less bare-token form ``scheme://TOKEN@host`` (#6396, handled by _URL_BARE_TOKEN_RE in the
-        # ``://`` block above): a bare credential in userinfo is never a round-trip workflow token (those
-        # live in the query string), so masking it can't break a skill. The ``user:pass@`` form is left to
-        # pass through per #34029.
+        # Off by default: magic-link checkouts, OAuth callbacks the agent is meant to follow and pre-signed
+        # share URLs pass opaque tokens through query strings, and masking them by name breaks those skills
+        # mid-flow (#34029). Userinfo credentials never round-trip, so the ``://`` block above masks them.
         text = _redact_strict_url_credentials(text)
 
     if "&" in text and "=" in text:
@@ -2790,6 +2789,7 @@ def redact_terminal_output(output: str, command: str | None = None, *, force: bo
         redacted = _redact_python_diagnostic_repr_fields(redacted)
     if not (force or _redact_enabled()):
         return redacted
+    redacted = mask_url_param_secrets(redacted, "***")
     return _json_structural_guard(
         output, redacted, lambda s: redact_terminal_output(s, command, force=force),
         _tracker_field_mask if code_file else _json_key_field_mask)
@@ -2891,6 +2891,8 @@ def redact_code_output(output: str, *, force: bool = False) -> str:
     redacted = redact_sensitive_text(output, force=force, code_file=True)
     if not redacted or "=" not in redacted or not (force or _redact_enabled()):
         return redacted
+    if (masked := mask_url_param_secrets(redacted, "***")) != redacted:  # object keys can become equal
+        redacted = _json_structural_guard(output, masked, lambda s: redact_code_output(s, force=force), None)
     mask_env = _env_assignment_sub(_mask_token)
     return _ENV_DUMP_LINE_RE.sub(lambda m: _mask_env_dump_line(m, mask_env), redacted)
 

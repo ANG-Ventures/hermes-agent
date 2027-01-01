@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import IO, Callable
 
 from agent.redaction.exact_stream import ExactValueStreamScrubber
+from agent.redaction.url_params import url_masked_head, url_masked_tail
 from agent.terminal_env_provider import ProcessHandle
 from hermes_constants import get_hermes_home
 from terminal_backends.environment_session_env import _GIT_ENV_TAG
@@ -93,7 +94,8 @@ class _BoundedOutputCollector:
         self._pending: str | None = "" if control_marker else None
         self.control_value: str | None = None
         self._head_limit = int(self.max_chars * 0.4)
-        self._tail_limit = self.max_chars - self._head_limit
+        # Past the render's cut, so ``url_masked_tail`` sees the start of a URL the cut lands in.
+        self._tail_limit = self.max_chars - self._head_limit + (2048 if scrubber is not None else 0)
         self._head: list[str] = []
         self._tail: deque[str] = deque()
         self._head_chars = 0
@@ -357,10 +359,10 @@ class _BoundedOutputCollector:
 
             content_budget = max(0, available - len(notice))
             head_chars, tail_chars = head_tail_split(content_budget)
-            rendered_tail = tail[-tail_chars:] if tail_chars else ""
+            rendered_tail = url_masked_tail(tail, tail_chars) if tail_chars else ""
             if final:
-                self._settle_seen(head_chars, self._total_chars - len(rendered_tail))
-            return head[:head_chars] + notice[:available] + rendered_tail + suffix
+                self._settle_seen(head_chars, self._total_chars - min(len(tail), tail_chars))
+            return url_masked_head(head, head_chars) + notice[:available] + rendered_tail + suffix
 
     def held_back(self) -> str:
         """The partial secret prefix a ``final=False`` render left out (raw; '' when none)."""

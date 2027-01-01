@@ -60,12 +60,14 @@ KEYS: Dict[str, Tuple[type, ...]] = {
     "prefetch_on_current_turn": _BOOL + _STR,  # default false: absent = previous-message lookup
     "prefetch_wait_s": _NUM,
     "prefetch_grace_ms": _NUM,  # default 0 = off: a turn that would get no memory waits this much longer
+    "prefetch_late_join": _BOOL + _STR,  # default false; true = a late full answer joins the turn at its next tool result
     "prefetch_query_chars": _NUM,  # default 0: the whole message (up to 4,000 characters) is sent
     "temporal_search": _BOOL + _STR,
     "temporal_tz": _STR,
     "temporal_overfetch": _NUM,
     "owner_rule_label": _BOOL + _STR,  # default true; false = uncited owner rules are recalled without a label
     "show_learned_date": _BOOL + _STR,  # default false; README "When a fact was learned"
+    "show_source_message": _BOOL + _STR,  # default false; README "Which message a fact came from"
     "retrieval_kill": _DICT,
     "hindsight_kill": _DICT,
     "prefetch_relevance_floor": _DICT,

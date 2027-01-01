@@ -15,7 +15,9 @@ import ctypes
 import hashlib
 import logging
 import os
+import re
 import sqlite3
+import stat
 import sys
 import tempfile
 import threading
@@ -38,7 +40,7 @@ from sqlite_support import (
 from storage_errors import is_sqlite_lock_error
 
 from .._holder import _ensure_test_isolation
-from .._schema_ddl import DEFERRED_INDEX_SQL, PLATFORM_MSG_ID_INDEX_SQL, SCHEMA_SQL
+from .._schema_ddl import DEFERRED_INDEX_SQL, MESSAGE_ARCHIVE_TRIGGERS, MESSAGE_INPUT_TRIGGERS, PLATFORM_MSG_ID_INDEX_SQL, SCHEMA_SQL
 from .._state import readpool
 from .._state.dbfile import _connect_tracked_db
 from ..conversation._store.uid_projection import UID_INDEX_SQL
@@ -115,8 +117,8 @@ def path_for(home: Path, session_id: str) -> Path:
 def schema_statements() -> tuple[tuple[str, ...], tuple[str, ...]]:
     """``(tables and indexes, triggers)`` of a session file, those on ``messages`` each as the home file's DDL
     declares it: no index on ``sessions``, no full-text table or trigger, no list-revision trigger, no control
-    table. The last five triggers are the file's own: two keep the ids of its rows inside its block, three move
-    its version on at a write of a tool attempt (``_ATTEMPT_TICK_SQL``)."""
+    table, no list of the files its messages name. The last five triggers are the file's own: two keep the ids of
+    its rows inside its block, three move its version on at a write of a tool attempt (``_ATTEMPT_TICK_SQL``)."""
     reference = sqlite3.connect(":memory:")
     try:
         reference.executescript(SCHEMA_SQL)
@@ -128,8 +130,8 @@ def schema_statements() -> tuple[tuple[str, ...], tuple[str, ...]]:
         reference.close()
     declared = {name: sql for _, name, _, sql in rows}
     return (tuple(declared[name] for name in (*_TABLES, *_INDEXES)),
-            (*(sql for kind, _, table, sql in rows if kind == "trigger" and table == "messages"), _BLOCK_TRIGGER_SQL,
-             _BLOCK_UPDATE_TRIGGER_SQL, *_ATTEMPT_TICK_SQL))
+            (*(sql for kind, name, table, sql in rows if kind == "trigger" and table == "messages"
+               and name not in (*MESSAGE_ARCHIVE_TRIGGERS, *MESSAGE_INPUT_TRIGGERS)), _BLOCK_TRIGGER_SQL, _BLOCK_UPDATE_TRIGGER_SQL, *_ATTEMPT_TICK_SQL))
 
 
 def table_names() -> frozenset[str]:
@@ -174,6 +176,55 @@ def made(directory: Path) -> bool:
     except OSError as exc:
         raise SessionFileRefused("unknown", f"cannot tell whether {directory} is there ({exc}); nothing was changed") from exc
     return True
+
+
+def _itself(path: Path, kind: Callable[[int], bool]) -> bool:
+    """Whether what is at ``path`` is of ``kind`` (``stat.S_ISDIR``, ``stat.S_ISREG``) itself, not a link to one."""
+    try:
+        return kind(os.lstat(path).st_mode)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise SessionFileRefused("unknown", f"cannot tell whether {path} is there ({exc}); nothing was changed") from exc
+
+
+def _linkable(home: Path) -> Iterator[Path]:
+    """Each place of ``home`` a session file is reached through or lies at: ``sessions/``, ``.trash`` and the shards in
+    it, every file of ``.trash`` and every database of a shard. Names are matched in any case: a Mac's disk opens a
+    shard ``E8`` as ``e8``. A folder is listed only after it was given, so a caller that stops at a link lists nothing
+    behind one. What may not be listed holds nothing to look at."""
+    def entries(folder: Path) -> list[Path]:
+        try:
+            return sorted(folder.iterdir())
+        except OSError:
+            return []
+
+    yield (sessions := home / "sessions")
+    for folder in entries(sessions):
+        trash = (name := folder.name.casefold()) == ".trash"
+        if trash or re.fullmatch("[0-9a-f]{2}", name):
+            yield folder
+            yield from (path for path in entries(folder) if trash or path.name.casefold().endswith(".db"))
+
+
+def _leads_somewhere(path: Path) -> bool:
+    """Whether ``path`` is a symbolic link and what it leads to is there."""
+    try:
+        return stat.S_ISLNK(os.lstat(path).st_mode) and bool(os.stat(path))
+    except OSError:
+        return False
+
+
+def refuse_links(home: Path, *, broken: bool = False) -> None:
+    """Refuse a home where one of these places (``_linkable``) is a symbolic link that leads somewhere: what is behind it
+    may be another home's, and a verb that makes, moves or deletes a session's file would do that there. Every such verb
+    asks this first but ``fold``, the way back to ``state.db``. A link to nothing (a volume that is not mounted), and a
+    place that may not be looked at, are refused only with ``broken``: nothing can be done through either, and the verb
+    that meets one answers ``unknown`` for that session and goes on with the others."""
+    for path in _linkable(home):
+        if _itself(path, stat.S_ISLNK) if broken else _leads_somewhere(path):
+            raise SessionFileRefused("linked", f"{path} is a symbolic link: session files must live inside the home; "
+                                               "nothing was changed. Put the folder or file itself there")
 
 
 def refuse_unsupported_system() -> None:
@@ -414,6 +465,37 @@ def trash_name(trash: Path, name: str, suffix: str = "") -> Path:
     while look(target := trash / f"{name}.{stamp}{suffix}") is not None:
         stamp += 1
     return target
+
+
+_ASIDE_NAME = re.compile(r"(?P<name>.+\.db|\..+\.db\.\d+\.heating)\.(?P<stamp>\d{15,})(?:\.[a-z]+)*", re.DOTALL)
+
+
+def aside_since(home: Path, since_ns: int) -> list[tuple[Path, Path]]:
+    """``(where it is, where it was)`` for each file moved into ``sessions/.trash`` from ``since_ns`` on, the last one
+    first, by the time in its name (``trash_name``). The second is the session's own place, or for a heat's staging file
+    its name in that shard. No link is followed: what lies behind one is not this home's. ``SessionFileRefused`` (``in_use``) when one is there and its WAL is still at the place: the
+    two are renamed one after the other (``to_trash``), so without it the file may lack its last turns."""
+    trash, found = home / "sessions" / ".trash", []
+    if not (_itself(trash.parent, stat.S_ISDIR) and _itself(trash, stat.S_ISDIR)):
+        return []
+    for path in trash.iterdir():
+        match = _ASIDE_NAME.fullmatch(path.name)
+        if match is None or int(match["stamp"]) < since_ns or not _itself(path, stat.S_ISREG):
+            continue
+        name = match["name"]
+        session_id = name[:-len(".db")] if name.endswith(".db") else name[1:].rpartition(".db.")[0]
+        try:
+            place = path_for(home, session_id).with_name(name)
+        except SessionFileRefused:
+            continue  # not a session's file by its name
+        deadline = time.monotonic() + 1.0
+        while look(place) is None and (wal := look(Path(f"{place}-wal"))) is not None and wal.st_size:
+            if time.monotonic() > deadline:
+                raise SessionFileRefused("in_use", f"{place}-wal is still there and its file is {path}: a move of the "
+                                                   "two did not end")
+            time.sleep(0.01)
+        found.append((int(match["stamp"]), path, place))
+    return [(path, place) for _stamp, path, place in sorted(found, reverse=True)]
 
 
 def to_trash(path: Path, *, suffix: str = "") -> Path:

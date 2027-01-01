@@ -65,7 +65,7 @@ def test_heading_scope_is_only_its_entries():
 @pytest.mark.parametrize("body", [
     PROSE_BODY + "\nscope: any\n",
     PROSE_BODY + "\n## Declared file scope\nany\n",
-    PROSE_BODY + "\n## Declared file scope\n- any (exploratory)\n",
+    PROSE_BODY + "\n## Declared file scope\n- `Any`\n",
 ])
 def test_scope_any_is_unrestricted(body):
     assert kb.card_declared_scope(body) == ([], "any")
@@ -167,14 +167,14 @@ def board(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     return home
 
 
-def _fresh_broad_workspace(tmp_path: Path) -> Path:
-    """A fresh branch (not stale) touching files far outside the prose path."""
+def _fresh_broad_workspace(tmp_path: Path, trunk=("README.md", "capabilities/device_timing.yaml")) -> Path:
+    """A fresh branch (not stale) touching files far outside the prose path, which ``trunk`` has."""
     bare = tmp_path / "origin.git"
     subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
     dev = tmp_path / "maintainer"
     subprocess.run(["git", "clone", "-q", str(bare), str(dev)], check=True, capture_output=True)
     _git(dev, "checkout", "-q", "-b", "main")
-    _commit(dev, {"README.md": "base\n"}, "init")
+    _commit(dev, dict.fromkeys(trunk, "base\n"), "init")
     _git(dev, "push", "-q", "origin", "main")
     ws = tmp_path / "ws"
     work = ws / "repo"
@@ -205,6 +205,38 @@ def test_e2e_prose_scope_still_refuses_broad_handback(board, tmp_path):
     with pytest.raises(bb.StaleBaseError) as ei:
         _create_and_complete(PROSE_BODY, ws)
     assert "outside the card's declared scope" in str(ei.value)
+
+
+# Prose of the t_9b1f298d brief: config keys, an attribute and a log file, none of them a path in the repo.
+DOTTED_BODY = "Set `model.default` and model.provider, keep `moved.model_override`, then read agent.log.\n"
+
+
+def test_dotted_names_and_bare_log_files_are_no_scope():
+    assert kb.card_declared_scope(DOTTED_BODY) == ([], "inferred")
+    assert kb.inferred_scope_warning(DOTTED_BODY) is None
+    body = DOTTED_BODY + "Fix hermes_cli/kanban.py; see ~/.hermes/logs/agent.log and /var/log/x.log.\n"
+    assert kb.card_declared_scope(body)[0] == ["hermes_cli/kanban.py"]
+    declared = DOTTED_BODY + "## Declared file scope\n- setup.py\n"
+    assert kb.card_declared_scope(declared) == (["setup.py"], "heading")
+
+
+def test_e2e_dotted_names_do_not_refuse_a_handback(board, tmp_path):
+    assert _create_and_complete(DOTTED_BODY, _fresh_broad_workspace(tmp_path)) == "done"
+
+
+def test_e2e_a_prose_path_the_repo_does_not_have_is_no_limit(board, tmp_path):
+    assert _create_and_complete(PROSE_BODY, _fresh_broad_workspace(tmp_path, trunk=("README.md",))) == "done"
+
+
+def test_e2e_a_bare_file_beside_a_real_path_stays_allowed(board, tmp_path):
+    body = PROSE_BODY + "Touch lint_timing.py and timing.yml too.\n"
+    assert _create_and_complete(body, _fresh_broad_workspace(tmp_path)) == "done"
+
+
+@pytest.mark.parametrize("glob", ["capabilities/*.yaml", "cap*/device_timing.yaml"])
+def test_e2e_a_prose_glob_limits_like_a_path(board, tmp_path, glob):
+    with pytest.raises(bb.StaleBaseError, match="outside the card's declared scope"):
+        _create_and_complete(f"Change `{glob}` only.\n", _fresh_broad_workspace(tmp_path))
 
 
 def test_e2e_scope_any_lets_broad_handback_pass(board, tmp_path):
@@ -380,6 +412,138 @@ def test_an_example_under_a_scope_bullet_is_no_entry(item):
     assert kb.card_declared_scope("## Declared file scope\n" + item) == (["src/a.py"], "heading")
     more = "## Declared file scope\n" + item + "- src/b.py\n## Acceptance\n- docs/x.md\n"
     assert kb.card_declared_scope(more) == (["src/a.py", "src/b.py"], "heading")
+
+
+@pytest.mark.parametrize("heading", ["Any options\n===========", "Any options\n---", "Any\n===", "Any src/x.py\n---",
+                                     "All of\nany options\n==="])
+def test_an_underlined_heading_ends_the_section(heading):
+    """Prism 4f625f16da08: its text was read as entries, and `any` lifted the limit."""
+    body = f"## Declared file scope\n- src/a.py\n\n{heading}\n"
+    assert kb.card_declared_scope(body) == (["src/a.py"], "heading")
+    assert kb.card_declared_scope(body + "- docs/x.md\n\nany\n") == (["src/a.py"], "heading")   # Prism d75f132bc07e
+    # under a `#` section a `---` heading is a sub-heading
+    assert kb.card_declared_scope("# Declared file scope\n- src/a.py\n\nAny repo\n---\n- src/b.py\n\nany\n") == (
+        ["src/a.py", "src/b.py"], "heading")
+
+
+def test_a_rule_right_under_the_paths_keeps_them():
+    """CommonMark reads it as an underline; the author wrote a list of paths and a rule."""
+    body = "Read docs/x.md\n## Declared file scope\nsrc/a.py\nsrc/b.py\n---\n- src/c.py\n## Notes\n- docs/y.md\n"
+    assert kb.card_declared_scope(body) == (["src/a.py", "src/b.py", "src/c.py"], "heading")
+
+
+@pytest.mark.parametrize("last", ["scripts/", "`scripts/`", "evals/**", "repo: src/x.py", "src/x.py (the parser)"])
+def test_a_rule_right_under_any_kind_of_entry_keeps_the_section_open(last):
+    """Prism 800b618e0893: `scripts/` over `---` read as a heading, so it and what follows were dropped."""
+    entry = last.strip("`").removeprefix("repo: ").split()[0]
+    body = f"## Declared file scope\nsrc/a.py\n{last}\n---\n- docs/x.md\n"
+    assert kb.card_declared_scope(body) == (sorted(["src/a.py", entry, "docs/x.md"]), "heading")
+    # for CommonMark it is a heading, so a bare `any` below it stays too little, also as a bullet's continuation line
+    assert kb.card_declared_scope(body + "\nany\n") == kb.card_declared_scope(body)
+    assert kb.card_declared_scope(body + "any\n") == kb.card_declared_scope(body)
+
+
+@pytest.mark.parametrize("rule", ["---", "==="])
+def test_an_underline_does_not_end_a_section_that_has_no_entry_yet(rule):
+    """The scope came out empty, which is unrestricted."""
+    for mark in ("#", "##"):
+        assert kb.card_declared_scope(f"{mark} Declared file scope\nMakefile\n{rule}\n") == (["Makefile"], "heading")
+
+
+@pytest.mark.parametrize("label", ["Files:", "The parser", "Any of"])
+def test_a_rule_is_judged_by_the_line_right_above_it(label):
+    """Prism 19baad2fbbed: the label over the path read as a heading, so the path and what follows were dropped."""
+    body = f"## Declared file scope\n- src/a.py\n\n{label}\nsrc/b.py\n---\n- src/c.py\n"
+    scope, source = kb.card_declared_scope(body)
+    assert {"src/a.py", "src/b.py", "src/c.py"} <= set(scope) and source == "heading"
+    assert kb.card_declared_scope(body + "\nany\n") == (scope, source)
+
+
+@pytest.mark.parametrize("first", ["Makefile\n===", "Makefile\nREADME\n===", "Makefile\nREADME\n---"])
+def test_the_underline_of_the_first_entries_does_not_end_the_section(first):
+    """Prism 800b618e0893: the entry was taken, then its own underline ended the section."""
+    names = first.split("\n")[:-1]
+    body = f"## Declared file scope\n{first}\n- src/a.py\n"
+    assert kb.card_declared_scope(body) == (sorted([*names, "src/a.py"]), "heading")
+    # the next underlined heading does end it, also right below
+    assert kb.card_declared_scope(body + "\nAny options\n===\n- docs/x.md\n") == kb.card_declared_scope(body)
+    assert kb.card_declared_scope(f"## Declared file scope\n{first}\nAny options\n===\n- docs/x.md\n- any\n") == (
+        sorted(names), "heading")
+
+
+@pytest.mark.parametrize("heading", ["Any options\n===", "Any options\n---", "Options:\n==="])
+def test_no_any_below_a_heading_that_comes_before_the_first_entry_lifts_the_limit(heading):
+    """Prism e04899409601: the section stays open there, so a bullet of the next section lifted the limit."""
+    body = f"## Declared file scope\n\n{heading}\n- docs/example.md\n- any\n"
+    assert kb.card_declared_scope(body) == (["docs/example.md"], "heading")
+    assert kb.card_declared_scope(body + "\nscope: any\n") == ([], "any")
+    # a path over a rule is no such heading
+    assert kb.card_declared_scope("## Declared file scope\nsrc/a.py\n---\n- any\n") == ([], "any")
+
+
+@pytest.mark.parametrize("heading", ["Input/Output", "**Input/Output**", "Read/write access"])
+def test_a_heading_with_a_slash_is_no_path(heading):
+    """Prism 2f407f19c4f7: it was kept as an entry, and so were the files of the next section."""
+    body = f"## Declared file scope\n- src/a.py\n\n{heading}\n---\n- docs/example.md\n"
+    assert kb.card_declared_scope(body) == (["src/a.py"], "heading")
+
+
+@pytest.mark.parametrize("example", [
+    "  ## Example\n  Valid arguments:\nany\n",   # Prism d9b2e2411550: CommonMark's lazy continuation line
+    "  Example\n  ---\n  Valid arguments:\nany\n",
+    "  - ## Example\n    Valid arguments:\nany\n",
+    "  ## Example\n\nany\n",
+    "\n> ## Example\n> Valid arguments:\nany\n",
+    "\n> ## Example\n> Valid arguments:\n\nany\n\n",   # Prism a27957f003c6: no line of the quote is left
+    "\n> Example\n> ---\n\nany\n\n",
+    "\n### Example\nany\n",
+])
+def test_a_bare_any_below_a_nested_heading_does_not_lift_the_limit(example):
+    body = f"## Declared file scope\n- src/a.py\n{example}- src/b.py\n"
+    assert kb.card_declared_scope(body) == (["src/a.py", "src/b.py"], "heading")
+    # what says it in full still does: a bullet at the section's own level, or the `scope: any` line
+    assert kb.card_declared_scope(body + "- any\n") == (kb.card_declared_scope(body) if "\n###" in body else ([], "any"))
+    assert kb.card_declared_scope(body.replace("\nany\n", "\nscope: any\n")) == ([], "any")
+
+
+def test_a_margin_line_that_goes_on_with_a_bullet_stays_a_line_of_the_card():
+    assert kb.card_declared_scope("## Declared file scope\n- src/a.py\nany\n") == ([], "any")
+
+
+@pytest.mark.parametrize("line", [
+    "### Out of scope\n- Any other file", "Any other file is out of scope.", "- Any other file is out of scope.",
+    "- any (exploratory)", "- Any change outside these files needs a ruling", "src/x.py notes\n---\n- Any reader may skip this",
+])
+def test_any_lifts_the_limit_only_as_the_whole_entry(line):
+    """t_bccf0b7c: a line or bullet whose first word is `any` lifted it, whatever followed."""
+    scope, source = kb.card_declared_scope(f"## Declared file scope\n- src/a.py\n\n{line}\n")
+    assert source == "heading" and "src/a.py" in scope
+
+
+@pytest.mark.parametrize("heading", [
+    "**Options**", "__Options__", "**Options:**", "*Options*", "Options:", "Valid options:", "##Options", "####### Options",
+    "<h2>Options</h2>", "<h2>\nOptions\n</h2>", '<h3 id="o">Options</h3>\n', "### Options", "### src/b.py", "**src/b.py**",
+])
+@pytest.mark.parametrize("gap", ["", "\n"])
+@pytest.mark.parametrize("entry", ["any", "- any"])
+def test_any_below_whatever_reads_as_a_heading_does_not_lift_the_limit(heading, gap, entry):
+    """t_bccf0b7c: only the headings of CommonMark counted, and below those a bullet still lifted it."""
+    body = f"## Declared file scope\n- src/a.py\n{gap}{heading}\n{gap}{entry}\n"
+    scope, source = kb.card_declared_scope(body)
+    assert source == "heading" and "src/a.py" in scope
+    assert kb.card_declared_scope(body + "\nscope: any\n") == ([], "any")
+
+
+@pytest.mark.parametrize("above", ["- src/a.py", "src/a.py", "Files: src/a.py", "Makefile", "**/tests/**", "- **src/a.py**",
+                                   "- Files:\n  - src/a.py"])
+def test_any_beside_the_entries_of_the_section_still_lifts_the_limit(above):
+    assert kb.card_declared_scope(f"## Declared file scope\n{above}\n- any\n") == ([], "any")
+
+
+@pytest.mark.parametrize("heading", ["## Delivery", "Delivery\n  ---"])
+def test_no_pr_below_a_heading_in_a_list_item_is_still_declared(heading):
+    """Prism ab96cf543eb0: the rule for scope entries (#2694) dropped it."""
+    assert attrs.declared_no_pr(f"- notes\n  {heading}\n  no-pr: report only\n") == "report only"
 
 
 def test_a_heading_in_a_quote_hides_nothing_of_the_item_around_it():

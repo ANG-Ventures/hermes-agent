@@ -78,6 +78,18 @@ LOST_CHAT_TURN_NOTICE = (
 )
 
 
+def lost_chat_turn_text(messages: int) -> str:
+    """:data:`LOST_CHAT_TURN_NOTICE` as the chat reads it. The transcript keeps the constant (its exact text is the
+    row's marker); a turn that had taken in several messages is one line, which must say how many were dropped."""
+    if messages < 2:
+        return LOST_CHAT_TURN_NOTICE
+    return (
+        f"Hermes restarted before it finished your last {messages} messages, so those {messages} requests were "
+        "stopped and will not be run again. They may have partly run: check what they did before you send them "
+        "again. The conversation is not paused, so your next message runs normally."
+    )
+
+
 # ---- safety-refused turn, retained for display only -------------------------------------------
 # A content-policy refusal is deterministic for the unchanged conversation (the filter judges the
 # whole thread), so the whole refused turn leaves the MODEL's context — otherwise every later

@@ -6,12 +6,12 @@ import logging
 import time
 import uuid
 import weakref
-from persistence.core.errors import AuthorityRefusal
+from persistence.core.errors import AuthorityRefusal, SessionFileRefused
 from persistence.conversation.sessions import PROVIDER_OUTAGE_PREFIX, SESSION_TEXT_PREFIXES
 from persistence.sqlite._last_active import _recompute_effective_last_active_for_session
 from persistence.sqlite._state.keys import admission_fingerprint, prefix_range
 from persistence.core.canonical import canonical_json as _json
-from persistence.sqlite.authority._queue_hold import QUEUE_HOLD_PREFIX
+from persistence.sqlite.authority._queue_hold import HOLD_RELEASE_PREFIX, QUEUE_HOLD_PREFIX
 from persistence.sqlite.conversation._store.messages_sql import _RESET_COUNTERS_SQL
 
 
@@ -214,6 +214,23 @@ def _in_files(conn, session_ids):
         (json.dumps(list(session_ids)),))]
 
 
+def refuse_in_files(holder, session_ids):
+    """Raise ``SessionFileRefused`` (``state``) when one of *session_ids* is in a file of its own: the store's rows of it
+    are those from before the heat, so an export of them leaves turns out. Asked AFTER they were read: a session that is
+    at home then was at home while it was read. Under any provider (one may be set back with a session still in its file);
+    a store that was never prepared has no such column and costs one look."""
+    if holder._read_one("SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'file_state'") is None:
+        return
+    found = holder._read_all("SELECT id FROM sessions WHERE file_state IS NOT NULL AND id IN (SELECT value FROM json_each(?)) "
+                             "ORDER BY id", (json.dumps(list(session_ids)),))
+    if found:
+        named = ", ".join(row[0] for row in found[:10]) + (f" and {len(found) - 10} more" if len(found) > 10 else "")
+        raise SessionFileRefused("state", (
+            f"{len(found)} session(s) cannot be exported, they are in a file of their own and an export does not hold the "
+            f"turns that are only there: {named}. Run `hermes sessions fold {found[0][0] if len(found) == 1 else '--all'}` "
+            "first, then export again"))
+
+
 def roots_at_home(holder, conn, roots, expand, skipped_ids, keep_in_files):
     """Those of *roots* a prune may delete (``delete_sessions(keep_in_files=True)``): a root is left out, and added
     to *skipped_ids*, when it, a member of its lineage (*expand*) or a delegate child its delete would take along
@@ -386,7 +403,7 @@ def retire_routes(conn, session_ids, *, expiring=(), swept=False):
         _mark_retired(conn, RETIRED_PREFIX + sid, expires=sid in expiring, own=True,
                       **({} if swept or sid in expiring else {'deleted': True}))
         conn.execute('DELETE FROM state_meta WHERE key=?', ('gateway.api.settings.v1.' + sid,))
-        conn.execute('DELETE FROM state_meta WHERE key=?', (QUEUE_HOLD_PREFIX + sid,))
+        conn.executemany('DELETE FROM state_meta WHERE key=?', [(QUEUE_HOLD_PREFIX + sid,), (HOLD_RELEASE_PREFIX + sid,)])
         conn.execute('DELETE FROM state_meta WHERE key=?', ('codex.persistent_turn.v1.' + sid,))
         conn.execute('DELETE FROM state_meta WHERE key=?', (VIEWER_CLOSE_PREFIX + sid,))
         conn.execute('DELETE FROM state_meta WHERE key=?', ('gateway.prompts.v1.' + sid,))

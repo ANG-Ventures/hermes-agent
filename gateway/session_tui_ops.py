@@ -70,12 +70,14 @@ async def save_session(connection, ref, params):
     def write():
         from hermes_cli.session_export import load_save_snapshot, render_session_for_save
         from gateway.session_persistence import authority_persistence
-        from persistence.core.errors import ExportTooLarge
+        from persistence.core.errors import ExportTooLarge, SessionFileRefused
         try:
             store = authority_persistence(authority)
             data = load_save_snapshot(store, target, 'json', persistence=store)
         except ExportTooLarge as exc:
             raise AuthorityRefusal('export_too_large') from exc
+        except SessionFileRefused as exc:  # `hermes sessions fold` checks it back in
+            raise AuthorityRefusal('session_in_file') from exc
         if not data:
             raise AuthorityRefusal('not_found')
         path = (_profile_home(authority) / 'sessions' / 'saved'
@@ -109,12 +111,14 @@ async def export_session(connection, ref, params):
     def render():
         from hermes_cli.session_export import load_save_snapshot, render_session_for_save
         from gateway.session_persistence import authority_persistence
-        from persistence.core.errors import ExportTooLarge
+        from persistence.core.errors import ExportTooLarge, SessionFileRefused
         try:
             store = authority_persistence(authority)
             data = load_save_snapshot(store, target, fmt, persistence=store)
         except ExportTooLarge as exc:
             raise AuthorityRefusal('export_too_large') from exc
+        except SessionFileRefused as exc:  # `hermes sessions fold` checks it back in
+            raise AuthorityRefusal('session_in_file') from exc
         if not data:
             raise AuthorityRefusal('not_found')
         if redact:

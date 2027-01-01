@@ -9,7 +9,6 @@ import os
 import re
 import shutil
 import tempfile
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -17,6 +16,7 @@ import pytest
 from tools import browser_tool as bt, browser_use_cli as bu, browser_vault_tool as vault
 from browser.supervisor import CDPSupervisor, SUPERVISOR_REGISTRY
 from tests.vault_page_binding import SyntheticBackend
+from tests.tools.test_browser_vault_target import devtools_endpoint
 
 TASK = "fixture-task"
 VALUE = "NONSECRET FIXTURE STREET"
@@ -40,7 +40,7 @@ def bu_pages(monkeypatch):
         current.goto("https://site.example.test/current")
         line = browser.new_browser_cdp_session().send("Browser.getBrowserCommandLine")["arguments"]
         profile = next(a.split("=", 1)[1] for a in line if a.startswith("--user-data-dir="))
-        port, ws_path = (Path(profile) / "DevToolsActivePort").read_text().splitlines()[:2]
+        port, ws_path = devtools_endpoint(profile, browser)   # Chromium may write its port file after the pages load
         ws = f"ws://127.0.0.1:{port}{ws_path}"
         sup = CDPSupervisor(TASK, ws)
         sup.start()

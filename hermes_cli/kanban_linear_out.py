@@ -63,6 +63,7 @@ from typing import Any, Optional, Protocol
 
 from hermes_cli import kanban_db as kb, kanban_db_capture as cap, kanban_linear_mask as km, kanban_linear_parts as pt
 from hermes_cli import kanban_comment_archive as ca, kanban_linear_secret_release as sr, kanban_linear_switch as lsw
+from hermes_cli import kanban_linear_refusal as rf
 from hermes_cli.kanban_linear_identity import recoverable_task_id
 from hermes_cli.kanban_linear_quota import PACED
 
@@ -276,16 +277,19 @@ def left_behind_text(conn: sqlite3.Connection) -> str:
 
 
 def _size_refusal(conn: sqlite3.Connection, *, large: bool = False, compact: bool = False,
-                  attribution: bool = False, split: bool = False, continues: bool = False) -> Optional[str]:
-    """Refuse a fresh enrollment over its profile's active-first count limits. A card with more comments than Linear
-    takes is no reason: no profile could hold it, so what is past the cap stays local (:func:`comments_past_cap`).
-    The tentative exclusion rows used to count the cohort are rolled back."""
+                  attribution: bool = False, split: bool = False, continues: bool = False,
+                  board: Optional[str] = None) -> Optional[str]:
+    """Refuse a fresh enrollment over its profile's active-first count limits; what is written to count is rolled back. A card
+    with more comments than Linear takes is no reason: what is past the cap stays local (:func:`comments_past_cap`)."""
     from hermes_cli import kanban_mirror_egress as eg
     conn.execute("BEGIN IMMEDIATE")
     try:
-        conn.execute(next(s for s in _SCHEMA if "kanban_linear_out_excluded" in s))
+        for sql in (s for s in _SCHEMA if "kanban_linear_out_excluded" in s or "kanban_linear_out_confirmed" in s):
+            conn.execute(sql)
         keep_sent = continues and bool(_unenrolled_boards(conn))
-        cap.seed_linear_exclusions(conn, keep_sent=keep_sent)
+        if keep_sent:   # the comments the enrolment will write back count too, with their labels
+            ca.enrol_restore(conn, board)
+        cap.seed_linear_exclusions(conn, keep_sent=keep_sent, whole=compact and attribution)   # moved ones: for the labels
         cards, most = cap.linear_enrollment_size(conn)
         labels = 0
         if compact or split:
@@ -301,7 +305,7 @@ def _size_refusal(conn: sqlite3.Connection, *, large: bool = False, compact: boo
                 "GROUP BY task_id)").fetchone()
         without, kept = cards, []
         if keep_sent:   # what the switch adds, to say it in the refusal
-            cap.seed_linear_exclusions(conn)
+            cap.seed_linear_exclusions(conn, whole=False)
             without, _ = cap.linear_enrollment_size(conn)
             kept = [card for card, status in cap.linear_left_behind(conn).items() if status != "deleted"]
     finally:
@@ -371,6 +375,12 @@ def text_hash(text: Optional[str]) -> str:
     decided on the exact bytes; Linear's own stored form of our write is recognised by the W7 stored row, never by
     :func:`normalize` (it folds real edits: ``+ x`` to ``- x`` in a fenced diff, a trailing blank line)."""
     return hashlib.sha256((text or "").encode("utf-8")).hexdigest()
+
+
+def title_form(title: Any) -> Any:
+    """t_a56ff25e: ``title`` as Linear stores it, each run of spaces one space (measured live 2026-12-31). Never a line break:
+    egress reads a secret by where its line starts."""
+    return re.sub(" {2,}", " ", title) if isinstance(title, str) else title
 
 
 def origin_led(text: Optional[str]) -> bool:
@@ -491,7 +501,7 @@ def enroll(conn: sqlite3.Connection, namespace: str, *, board: Optional[str] = N
     """Create the OUT tables, then enroll capture (every card starts pending). ``board``: the slug in the owner row (default:
     the board owning the file); a file of another board, or another enrollment, is refused. ``compact`` / ``split``: the
     ci2 / ci3 comment index, stored with a fresh enrollment; a file whose records (live or retained) are in another format
-    is refused before a write. ``continues``: the board's ``reenrol_continues``; refused while a sent comment is gone."""
+    is refused before a write. ``continues``: the board's ``reenrol_continues``; refused while a sent comment is lost."""
     if conn.in_transaction:
         raise cap.CaptureError("enroll needs a connection with no open transaction")
     board = board or _board_of(conn) or ""
@@ -514,13 +524,13 @@ def enroll(conn: sqlite3.Connection, namespace: str, *, board: Optional[str] = N
                                    f"{stored} comment index, the configuration asks for {index_format(compact, split)}; "
                                    "the format of existing records never changes; nothing changed")
         if current is None and (too_large := _size_refusal(conn, large=large, compact=compact, attribution=attribution,
-                                                           split=split, continues=continues)):
+                                                           split=split, continues=continues, board=board)):
             raise LinearOutRefused(REFUSE_TOO_LARGE, too_large)
-        if current is None and continues and kept and (gone := ca.enrol_refusal(conn, board)):
-            raise LinearOutRefused(ca.ENROL_MISSING, gone)
         with _txn(conn):   # one commit: linear_gate refuses a board whose tables are there without their owner row
             for sql in _SCHEMA:
                 conn.execute(sql)
+            if current is None and continues and kept:   # refuses what is neither here nor in the archive
+                ca.enrol_restore(conn, board)
             enr = cap.enroll_in_txn(conn, namespace)
             conn.execute("INSERT OR IGNORE INTO kanban_linear_out_meta (singleton, enrollment_id, board) "
                          "VALUES (1, ?, ?)", (enr.enrollment_id, board))
@@ -581,13 +591,6 @@ def unconfirmed(conn: sqlite3.Connection, card: str) -> list[tuple[str, str, int
     return [(str(k), str(key), int(g)) for k, key, g in rows
             if (k != "link" or link_scope(conn, str(key), allow_removed=True) != LINK_WITHHELD)
             and (k != "comment" or key not in past)]
-
-
-def _holds_claim(conn: sqlite3.Connection, card: str, real_text: bool) -> bool:
-    """t_1e895c38: something of ``card`` is :func:`unconfirmed`, other than a comment the send filter withholds.
-    ``real_text``: the board's approval, which decides the size cap."""
-    from hermes_cli.kanban_linear_holds import comment_withheld
-    return any(kind != "comment" or not comment_withheld(conn, key, real_text) for kind, key, _ in unconfirmed(conn, card))
 
 
 def _conflicted(conn: sqlite3.Connection, card: str) -> bool:
@@ -680,7 +683,11 @@ def _guard(field: str, value: Any) -> str:
     """What the store keeps of a guarded value: the exact text's hash, or the priority's Linear bucket. Two values
     with the same guard are equal for every send, hold and import decision (a same-bucket priority is equal). A
     stored body guard is over Linear's text, never the local header (:func:`split_body`)."""
-    return value if field == LINEARS_PRIORITY else str(priority_bucket(value)) if field == "priority" else text_hash(value)
+    if field == LINEARS_PRIORITY:
+        return value
+    if field == "priority":
+        return str(priority_bucket(value))
+    return text_hash(title_form(value) if field == "title" else value)
 
 
 def _matches(remote: Optional[dict], sent: dict, loose: Any = ()) -> bool:
@@ -1081,7 +1088,7 @@ def _refusal(conn: sqlite3.Connection, transport: Transport, rev: Revision) -> s
         texts = _text_values(texts)   # H1: the body as Linear's text, the local header off
         if wired:   # a card taken in from Linear is stored encoded: what leaves is the text itself
             sent = lambda: _text_values(_texts(leaves()))   # noqa: E731
-        if all(held.get(f) == text_hash(texts[f]) for f in TEXT_FIELDS):   # E1: a send still carries the text
+        if all(held.get(f) == _guard(f, texts[f]) for f in TEXT_FIELDS):   # E1: a send still carries the text
             return sr._secret_remembered(conn, rev, texts, sent) or decide(rev, texts=False) or ""
     elif rev.kind == "comment":
         # t_d94d416c: the author label is a text too (it leaves on a comment_attribution board), so a secret_pattern
@@ -1677,6 +1684,7 @@ class Gate:
     completed_blockers: tuple = ()
     claim_denied: Optional[str] = None
     claim_denied_detail: str = ""   # LinearOutRefused.detail of that refusal
+    claim_denied_why: Optional[dict] = None   # kanban_linear_refusal.why of that refusal
 
     def _enrollment(self, conn: sqlite3.Connection) -> cap.Enrollment:
         enr = cap.enrollment(conn)
@@ -1703,14 +1711,16 @@ class Gate:
             return CARD_ID
         if not all(recoverable_task_id(p) for p in parents):
             return PARENT_CARD_ID
-        if _holds_claim(conn, task_id, self.real_text):
+        if rf.holds_claim(conn, task_id, self.real_text):
             return REFUSE_PENDING
-        return REFUSE_PARENT_PENDING if any(_holds_claim(conn, p, self.real_text) for p in parents) else None
+        return REFUSE_PARENT_PENDING if any(rf.holds_claim(conn, p, self.real_text) for p in parents) else None
 
-    def rejection(self, refusal: str) -> dict:
-        """The ``claim_rejected`` payload for ``refusal``: the fixed reason, plus the exception behind it if any."""
-        detail = self.claim_denied_detail if refusal == self.claim_denied else ""
-        return {"reason": refusal, **({"detail": detail} if detail else {})}
+    def rejection(self, conn: sqlite3.Connection, task_id: str, refusal: str) -> dict:
+        """The ``claim_rejected`` payload for ``refusal``: the fixed reason, plus the exception behind it if any, plus
+        what was unsent (``kanban_linear_refusal.why``)."""
+        detail, why = (self.claim_denied_detail, self.claim_denied_why) if refusal == self.claim_denied else ("", None)
+        why = rf.why(conn, task_id, refusal, self.real_text) if why is None else why
+        return {"reason": refusal, **({"detail": detail} if detail else {}), **why}
 
 
 FLUSH_BUDGET_SECONDS = 15.0  # the total a verb or a claim waits for its flush; the local change stands either way
@@ -1898,7 +1908,7 @@ def _blocker_refusal(conn, blockers, real_text) -> Optional[str]:
         if not recoverable_task_id(parent):
             return PARENT_CARD_ID
         if (cap._state(conn, "card", parent) or {}).get("status") != "done" or conflict_hold(conn, parent) \
-                or _holds_claim(conn, parent, real_text):
+                or rf.holds_claim(conn, parent, real_text):
             return "linear_native_blocked"
     return None
 
@@ -1947,12 +1957,13 @@ def gated_claim(conn: sqlite3.Connection, task_id: str, claim: Any, *, build: An
         return claim(conn, task_id, **kw)
     from hermes_cli.kanban_db import _assert_not_delegated_child_mutation
     _assert_not_delegated_child_mutation(board_path(conn))  # no pre-claim I/O from a fenced caller
-    paced = ""
+    paced, left = "", None
     if gate.claim_refusal(conn, task_id) in (REFUSE_PENDING, REFUSE_PARENT_PENDING):
         cards = [c for c in (task_id, *_gating_parents(conn, task_id)) if card_state(conn, c) == PENDING]
         left = _flush_bounded(board_path(conn), gate, cards)
         paced = next((why.partition(f"{PACED}: ")[2] for _, why in left if f"{PACED}: " in why), "")
     refusal, detail = gate.claim_refusal(conn, task_id), ""
+    why = rf.why(conn, task_id, refusal, gate.real_text, left)
     if paced and refusal in (REFUSE_PENDING, REFUSE_PARENT_PENDING):
         refusal, detail = PACED, paced
     if not refusal:
@@ -1961,7 +1972,7 @@ def gated_claim(conn: sqlite3.Connection, task_id: str, claim: Any, *, build: An
         except LinearOutRefused as exc:
             refusal, detail = exc.code, exc.detail
     if refusal:  # keep the rejection event in the normal atomic claim, even if a concurrent sync settles
-        gate = replace(gate, claim_denied=refusal, claim_denied_detail=detail)
+        gate = replace(gate, claim_denied=refusal, claim_denied_detail=detail, claim_denied_why=why)
     task = claim(conn, task_id, linear_out=gate, **kw)
     refusal = None if task is not None else gate.claim_refusal(conn, task_id)
     if refusal:

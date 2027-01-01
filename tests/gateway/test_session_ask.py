@@ -512,3 +512,22 @@ def test_fork_tools_hold_no_verb_that_changes_anything():
     bad = ("write", "patch", "terminal", "execute", "send", "comment", "complete", "block", "create", "manage",
            "tool_call", "delegate", "navigate", "click", "attach_url", "call_service", "doctor")
     assert not [t for t in sa.FORK_TOOLS if any(b in t for b in bad)]
+
+
+def test_an_ask_still_waits_for_a_fork_when_wake_helpers_have_their_own_model(env):
+    """t_cb78318b: ``wake_child.model`` lets a card-event helper start on a busy chat; an ask needs the chat's history."""
+    vars(env.agent).update(base_url="http://chat", api_key="synthetic", _session_messages=[{"role": "user", "content": "q"}])
+    env.runner._running_agents = {env.target.session_key: env.agent}
+    env.mp.setattr(ah, "_wake_route", lambda *_a: {"provider": "claude-alr", "model": "claude-opus-5-5"})
+    polls, real_sleep = [], asyncio.sleep
+
+    async def sleep(seconds, *a):
+        if seconds == 1.0:   # the parent wait: the turn ends while the ask waits
+            polls.append(seconds)
+            env.runner._running_agents.clear()
+        await real_sleep(0)
+
+    env.mp.setattr(asyncio, "sleep", sleep)
+    _ask(env)
+    assert polls == [1.0]
+    assert [(c.parent, c.mode) for c in env.calls] == [(env.agent, "fork")]

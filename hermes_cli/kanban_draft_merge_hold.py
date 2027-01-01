@@ -36,6 +36,7 @@ import re
 import time
 from typing import Callable, Iterable, Optional
 
+from hermes_cli import kanban_close_dry_run as _dry
 from hermes_cli.kanban_pr_freshness import DraftPrError
 
 _log = logging.getLogger(__name__)
@@ -222,6 +223,8 @@ def apply(keys: Iterable[str], *, why: str, by: str, hold: Optional[HoldFn] = No
 
     The hold is written first and the flip runs only after it succeeded: a ready PR with no hold is exactly what
     the derived approver merges. ``ok`` = held AND ready (CI and Prism will run)."""
+    if _dry.active():
+        return {key: {"ok": _dry.ready(*key.rsplit("#", 1)) == 0} for key in keys}
     if hold is None:
         hold = _default_hold()
     if ready is None:

@@ -31,6 +31,8 @@ import tempfile
 from pathlib import Path
 from typing import Callable, Optional
 
+from hermes_cli import kanban_close_dry_run as _dry
+
 _log = logging.getLogger(__name__)
 
 INTENT_MAX = 2000
@@ -381,7 +383,7 @@ def for_handback(conn, task_id: str, summary: Optional[str], metadata: Optional[
 
 def applier_for_task(conn, task_id: str, summary: Optional[str], metadata: Optional[dict]) -> Optional[IntentFn]:
     """The handback's applier from the board row; None (logged) on any failure."""
-    if not enabled():
+    if not enabled() or _dry.active():
         return None
     try:
         return applier(card_from_board(conn, task_id), verification_lines(summary, metadata))

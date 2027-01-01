@@ -14,9 +14,11 @@ import logging
 import os
 
 from gateway import inbound_record, written
+from gateway.platforms.base_delivery_ledger import reply_is_private
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session import SessionSource
 from gateway.session_ingress_media import capture_native_media, restore_native_media
+from persistence.authority.vocabulary import retry_input
 from persistence.core.errors import AuthorityRefusal
 
 logger = logging.getLogger(__name__)
@@ -305,6 +307,9 @@ def _snapshot_native(runner, event, provenance, fresh_roles=False, encoded_sourc
         envelope['reauthorize'] = 'roles'
     if provenance is not None:
         envelope['provenance'] = provenance
+    if reply_is_private(runner._adapter_for_source(event.source), event):
+        # Its reply lane dies with this process: boot recovery must not answer it in the channel.
+        envelope['reply_private'] = True
     # Omit new defaults so an identical retry of an older text admission retains
     # its fingerprint. Explicit context (including an empty skill list) is exact.
     envelope['event'].update({name: deepcopy(getattr(event, name)) for name in _CONTEXT_FIELDS
@@ -329,6 +334,8 @@ def _snapshot_native(runner, event, provenance, fresh_roles=False, encoded_sourc
             envelope['event']['media_filenames'] = list(event.media_filenames)
     if spans := written.envelope_spans(event):  # not part of the retry identity (``vocabulary.retry_input``)
         envelope['written'] = spans
+    if inbound_record.one_message(event):  # nor is this
+        envelope['one_message'] = True
     # Keep the private dispatch key so previously committed text-only rows recover
     # under the same authority; optional media/context fields extend that envelope.
     payload = {'text': event.text, 'native_text_v1': envelope}
@@ -342,9 +349,9 @@ def _snapshot_native(runner, event, provenance, fresh_roles=False, encoded_sourc
         if entry is not None:
             legacy = deepcopy(payload)
             legacy['native_text_v1'].pop('provenance')
-            legacy['native_text_v1'].pop('written', None)
+            legacy = retry_input(legacy)
             for row in authority_persistence(authority).admissions.list(session_id=entry.session_id, pending_only=False):
-                if row.request_id == event.message_id and row.payload == legacy:
+                if row.request_id == event.message_id and retry_input(row.payload) == legacy:
                     return legacy
     return payload
 
@@ -379,6 +386,7 @@ def restore_native(payload, runner=None):
                         **deepcopy(envelope['event']))
     if 'written' in envelope:
         event._written = written.from_spans(event.text, envelope['written'])
+    event._one_message = envelope.get('one_message') is True
     from gateway.session_moa_turn import restore_moa_turn
     restore_moa_turn(envelope, event)
     if 'webhook_delivery' in envelope:

@@ -487,6 +487,7 @@ const normalizeSubagentStatus = (status: unknown, fallback: SubagentStatus): Sub
 interface VoiceTranscriptDeps {
   enqueue: GatewayEventHandlerContext['composer']['enqueue']
   getFullConfigOnce: () => Promise<ConfigFullResponse | null>
+  markInserted: GatewayEventHandlerContext['composer']['markInserted']
   setInput: GatewayEventHandlerContext['composer']['setInput']
   setVoiceEnabled: GatewayEventHandlerContext['voice']['setVoiceEnabled']
   setVoiceProcessing: GatewayEventHandlerContext['voice']['setProcessing']
@@ -502,6 +503,7 @@ function handleVoiceTranscript(
   const {
     enqueue,
     getFullConfigOnce,
+    markInserted,
     setInput,
     setVoiceEnabled,
     setVoiceProcessing,
@@ -551,6 +553,7 @@ function handleVoiceTranscript(
     const submitMode = normalizeVoiceSubmitMode(cfg?.config?.voice?.submit_mode)
 
     if (submitMode === 'draft') {
+      markInserted(text)
       setInput(current => (current.trim() ? `${current.trimEnd()} ${text}` : text))
 
       return
@@ -565,6 +568,7 @@ function handleVoiceTranscript(
         // Only a transcript submitted where it was spoken is a voice turn;
         // one re-routed to its own session's queue lands as typed text.
         markNextSubmitVoice(text)
+        markInserted(text)
         submitRef.current(text)
       } else {
         enqueue?.(text, text, destination)
@@ -865,7 +869,7 @@ export function createGatewayEventHandler(ctx: GatewayEventHandlerContext): (ev:
   }
 
   const { appendMessage, panel, setHistoryItems } = ctx.transcript
-  const { setInput, enqueue } = ctx.composer
+  const { enqueue, markInserted, setInput } = ctx.composer
   const { submitLiteralRef, submitRef } = ctx.submission
   const { setProcessing: setVoiceProcessing, setRecording: setVoiceRecording, setVoiceEnabled } = ctx.voice
 
@@ -1496,6 +1500,7 @@ export function createGatewayEventHandler(ctx: GatewayEventHandlerContext): (ev:
         handleVoiceTranscript(ev.payload, {
           enqueue,
           getFullConfigOnce,
+          markInserted,
           setInput,
           setVoiceEnabled,
           setVoiceProcessing,

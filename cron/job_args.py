@@ -5,6 +5,7 @@ import contextlib
 import logging
 import urllib.parse
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
 from cron.inbox import is_inbox_token
@@ -517,16 +518,10 @@ def _validate_cron_script_path(script: Optional[str]) -> Optional[str]:
         # Same exception as the fire-time guard (cron.scheduler_script._resolve_script_path): an
         # in-dir symlink into the fleet-shared <root>/scripts is a legitimate shared script
         # (fork #1066, profile un-nesting).
-        import os
-        from pathlib import Path
-
-        from cron.scheduler import _script_path_admitted
+        from cron.scheduler import _judge_script_path
 
         try:
-            if _script_path_admitted(
-                resolved_script.resolve(), Path(os.path.abspath(resolved_script)),
-                scripts_dir, get_hermes_home(),
-            ):
+            if _judge_script_path(Path(raw), scripts_dir, get_hermes_home())[2]:
                 containment_error = None
         except (OSError, RuntimeError, ValueError):
             pass

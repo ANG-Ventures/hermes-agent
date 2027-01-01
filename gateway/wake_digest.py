@@ -13,7 +13,9 @@ import hashlib
 import re
 from typing import Any, Callable, Iterable, Optional
 
-from gateway.kanban_wake_freshness import _FOLD_NOTE, META_KEY
+from agent.i18n import t
+from agent.redact_cards import _card_spans, cut_like
+from gateway.kanban_wake_freshness import _FOLD_NOTE, META_KEY, OBLIGATION_META_KEY
 
 #: Event metadata: the line a digest shows for this wake instead of the first line of its text.
 DIGEST_LINE_KEY = "wake_digest_line"
@@ -38,7 +40,13 @@ _SENTENCE_END = re.compile(r"[.!?](?=\s+[A-Z`\"(])")
 
 
 def _clip(text: str, limit: int) -> str:
-    return text if len(text) <= limit else text[:limit - 1] + "…"
+    """*text* cut to *limit*, before a card number the cut would go through: no mask knows a part of one, and another copy
+    of these words, masked, shows the four digits it lacks (Prism e430f3a0a9f7)."""
+    if len(text) <= limit:
+        return text
+    cut = limit - 1
+    numbers = ((groups[0][0], groups[-1][1]) for groups in _card_spans(text, strict=True, said=True))
+    return text[:min((start for start, end in numbers if start < cut < end), default=cut)] + "…"
 
 
 def _first_line(text: Any) -> str:
@@ -93,6 +101,34 @@ def line_text(event: Any) -> str:
     return meta.get(DIGEST_LINE_KEY) or _clip(_first_line(event.text), _LINE_MAX)
 
 
+def whole_line(event: Any) -> dict:
+    """Metadata: all that *event* says, as one line. Its handoff, review reason, red PR and unblocked children stand
+    below its first line, and a combined message is the only turn that carries them (Prism 2af0fa818d3f). A line its
+    producer built (PR first) leads. A child's read stands whole below the card lines: its first line is enough."""
+    if is_child_read(event.metadata):
+        return {DIGEST_LINE_KEY: _clip(_first_line(event.text), _ACTION_LINE_MAX)}
+    text = event.text or ""
+    # The paragraph the notifier ends every wake with; a deferred wake has a line below it. A quote of it stays.
+    before, guidance, after = text.rpartition("\n\n" + t("gateway.kanban.wake.guidance"))
+    if guidance and after[:1] in ("", "\n"):
+        text = before + after
+    said = " · ".join(ln.strip() for ln in text.splitlines() if ln.strip())
+    built = event.metadata.get(DIGEST_LINE_KEY)
+    return {DIGEST_LINE_KEY: f"{built} · {said}" if built else said}
+
+
+def set_line(line: dict, event: Any, *, keep_older: Any) -> None:
+    """*event* becomes the card's *line*. *keep_older*: the one it replaces is listed after it, newest first."""
+    if keep_older and line["text"]:
+        line["also"] = [line["text"], *line.get("also", ())]
+    line["text"] = line_text(event)
+
+
+def why_combined(state: dict) -> str:
+    return ("These wakes waited a short time to reach you as one message" if state.get("waited")
+            else "These wakes arrived past the session's wake budget")
+
+
 def as_reads(stored: Any) -> list:
     """Stored reads as a list. A saved row or digest line from before t_649f0706 holds them as one text: one read."""
     return [stored] if stored and isinstance(stored, str) else list(stored or [])
@@ -130,15 +166,10 @@ def child_read_meta(items: Iterable[dict]) -> dict:
 
 def is_child_read(meta: dict) -> bool:
     """THE test for a child's read, in every store: the producer's marker; without one, the sub-kind ``boomerang``.
-    That is an owner wake queued before the marker existed, or a control-socket wake that names itself so.
-
-    Last, for the read of a deadman page queued before the marker (Prism 834aafa0f49a): its card entry, which a saved
-    row holds under ``wake_freshness``, names the child. Delete this fallback one release after every gateway has
-    restarted on hermes-agent#2619: no wake without the marker waits then."""
+    That is an owner wake queued before the marker existed, or a control-socket wake that names itself so."""
     if CHILD_READ_KEY in meta:
         return bool(meta[CHILD_READ_KEY])
-    cards = meta.get(META_KEY) or (meta.get("wake_freshness") or {}).get(META_KEY) or []
-    return meta.get("wake_sub") == "boomerang" or any(card.get("delegation_id") for card in cards)
+    return meta.get("wake_sub") == "boomerang"
 
 
 def base_text(event: Any) -> str:
@@ -183,6 +214,26 @@ def with_reads(text: str, card: Any, reads: list) -> str:
     return f"{text}\n\n{reads_block(card, reads)}" if reads else text
 
 
+def repeats(meta: dict) -> dict:
+    """What *meta* repeats of a wake's words, beside the reads it keeps: of a card entry its text, not its ids."""
+    found = {key: meta[key] for key in (OBLIGATION_META_KEY, DIGEST_LINE_KEY) if meta.get(key)}
+    if cards := meta.get(META_KEY):
+        found[META_KEY] = [card.get("text") for card in cards]
+    return found
+
+
+def masked_cards(meta: dict, text: str, masked: str, hide: Callable[[str], str]) -> dict:
+    """Metadata: the card entries with their texts as *masked* shows them, *text* masked at the same length. So the
+    replay still finds the two equal and drops a wake that went stale (``kanban_wake_freshness.filter_event``). Where
+    *text* does not start with them (a combined message), each goes through *hide*."""
+    cards = meta.get(META_KEY)
+    if not cards:
+        return {}
+    texts = [card.get("text") or "" for card in cards]
+    shown = cut_like(masked, texts) if text.startswith("\n\n".join(texts)) else [hide(one) for one in texts]
+    return {META_KEY: [{**card, "text": one} for card, one in zip(cards, shown, strict=True)]}
+
+
 def masked_reads(meta: dict, text: str, masked: str, hide: Callable[[str], str]) -> list:
     """The reads *meta* keeps, as *masked* shows them: *text*, which ends with them, masked at the same length. So the
     replay still finds its block (``base_text``). In a text that does not end with them, each goes through *hide*."""
@@ -214,11 +265,12 @@ def keep_reads(meta: dict, old: Any, text: str) -> list:
 
 
 def merge_card_line(cards: dict, card: str, line: dict) -> None:
-    """Fold another digest's *line* for *card* into *cards*. ``full`` holds the children's reads, the only full
-    copies: the merge never replaces one (Prism 4fbb1ac36284)."""
-    mine = cards.setdefault(card, {"text": line["text"], "kinds": []})
+    """Fold another digest's *line* for *card* into *cards*: what the earlier digest says, then what the later one
+    adds, since a line can be the only turn that says it (Prism dce53bd1a16a). ``full`` holds the children's reads,
+    the only full copies: the merge never replaces one (Prism 4fbb1ac36284)."""
+    mine = cards.setdefault(card, {"text": "", "kinds": []})
     mine["kinds"].extend(line["kinds"])
+    said = [*dict.fromkeys(text for one in (mine, line) for text in (one["text"], *one.get("also", ())))]
+    mine["text"], *mine["also"] = [text for text in said if text] or [""]
     if line.get("full"):
-        if not mine.get("full"):
-            mine["text"] = line["text"]
         mine["full"] = join_reads(mine.get("full"), line["full"])

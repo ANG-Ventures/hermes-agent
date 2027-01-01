@@ -12,6 +12,8 @@ from gateway.run_turn import GatewayTurnMixin
 from gateway.session import Platform, SessionSource
 from gateway.turn_context import TurnContext
 from agent.primary_auth_fallback import set_pending_fallback, take_pending_fallback
+import pytest
+
 from hermes_cli.auth import AuthError
 
 
@@ -65,7 +67,11 @@ def _runner_with_real_runtime_resolution():
     return runner
 
 
-def test_credential_resolution_fallback_reaches_agent_notice_not_agent_kwargs():
+@pytest.mark.parametrize("primary, why", [
+    (AuthError("token expired", code="refresh_failed", relogin_required=True), "its login expired or was revoked"),
+    ({"provider": "openai-codex", "api_key": "", "base_url": "u"}, "no API key or login is set up"),
+])
+def test_credential_resolution_fallback_reaches_agent_notice_not_agent_kwargs(primary, why):
     from gateway.run_turn_runner import TurnRunner
 
     fb = {"provider": "anthropic", "model": "claude-sonnet-5", "api_key": "backup-key", "base_url": "u"}
@@ -78,7 +84,9 @@ def test_credential_resolution_fallback_reaches_agent_notice_not_agent_kwargs():
     )
     def primary_auth_fails(**kw):
         if kw.get("requested") is None:  # the primary, resolved from config.yaml
-            raise AuthError("expired")
+            if isinstance(primary, Exception):
+                raise primary
+            return dict(primary)
         return dict(fb)  # the fallback entry, walked by resolve_runtime_with_fallback
 
     with patch("hermes_cli.runtime_provider.resolve_runtime_provider", side_effect=primary_auth_fails), \
@@ -93,7 +101,7 @@ def test_credential_resolution_fallback_reaches_agent_notice_not_agent_kwargs():
     assert result["final_response"] == "ok"
     agent = ctx.agent_holder[0]
     notice = agent._pending_fallback_notice
-    assert "openai-codex/gpt-5.6-sol" in notice and "anthropic/claude-sonnet-5" in notice
+    assert f"openai-codex/gpt-5.6-sol unavailable ({why})" in notice and "anthropic/claude-sonnet-5" in notice
     assert "_fallback_notice" not in _RecordingAgent.built_kwargs
     # Consumed by the turn: a later resolution without fallback must not re-attach a stale notice.
     assert take_pending_fallback() == (None, None)

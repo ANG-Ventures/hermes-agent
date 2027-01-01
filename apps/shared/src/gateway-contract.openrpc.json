@@ -10309,6 +10309,26 @@
         "title": "CanonicalGroupsPeerRevokeParams",
         "type": "object"
       },
+      "CanonicalHostPrompt": {
+        "additionalProperties": false,
+        "description": "Who wrote a text no person typed (``gateway.written.COMMAND_ORIGINS``); null: nobody can be named.",
+        "properties": {
+          "origin": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Origin"
+          }
+        },
+        "title": "CanonicalHostPrompt",
+        "type": "object"
+      },
       "CanonicalInterruptParams": {
         "additionalProperties": false,
         "properties": {
@@ -13393,6 +13413,17 @@
             ],
             "default": null,
             "title": "Goal Resume"
+          },
+          "host_prompt": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CanonicalHostPrompt"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           },
           "model_override": {
             "anyOf": [

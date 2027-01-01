@@ -111,6 +111,7 @@ except ImportError:
 
 from gateway.config import Platform, PlatformConfig
 from gateway.display_config import resolve_display_setting
+from gateway.inbound_record import off_loop_if_long, row_content, titled, typed_title
 from gateway.owner_reach import reports_admitted
 from gateway.platforms import (
     api_server_room_dispatch as _room_dispatch, api_server_room_grants as _room_grants, api_server_runs as _api_runs)
@@ -2648,8 +2649,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 "updated_at": time.time()}}
         try:  # one write: a racing create sees the row, and a held title keeps nothing
             session = _session_row(await store.aio.sessions.create_exclusive(
-                session_id, source=source, model=model_name, model_config=model_config, system_prompt=system_prompt,
-                title=None if (title := body.get("title")) is None else str(title)))
+                session_id, source=source, model=model_name, model_config=model_config, title=None if (title := body.get("title")) is None else typed_title(str(title)),
+                system_prompt=await off_loop_if_long(system_prompt, None, None, row_content, system_prompt)))
         except SessionExists as exc:  # a live row, or a deleted id's fence: refused now, not on every turn
             return _error_response(f"{exc}: {session_id}", 409, code=exc.code)
         except RetiredSessionError:
@@ -2691,7 +2692,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         sessions = store.aio.sessions
         if "title" in body:
             try:
-                await sessions.set_title(session_id, "" if body["title"] is None else str(body["title"]))
+                await sessions.set_title(session_id, "" if body["title"] is None else titled(str(body["title"])) or "")
             except ValueError as exc:
                 return _error_response(str(exc), 400, code="invalid_title")
         # Pinned last: set_pinned clears hidden, so a pin in the same request
@@ -2792,14 +2793,13 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         except Conflict:  # a second fork to this id got in first, or is still being written
             return _error_response(f"Session already exists: {fork_id}", 409, code="session_exists")
         await sessions.end(source_id, "branched")
-        title = body.get("title")
-        if title is None:
+        if (title := body.get("title")) is None:
             base = source.get("title") or "fork"
             title = f"{base} fork"
             with suppress(Exception):
                 title = await sessions.next_title_in_lineage(base)
         try:
-            await sessions.set_title(fork_id, str(title))
+            await sessions.set_title(fork_id, titled(str(title)) or "")
         except ValueError as exc:
             return _error_response(str(exc), 400, code="invalid_title")
         fork = _session_row(f) if (f := await sessions.get(fork_id)) else {"id": fork_id, "parent_session_id": source_id}

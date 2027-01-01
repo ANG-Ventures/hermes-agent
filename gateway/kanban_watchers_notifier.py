@@ -25,10 +25,11 @@ from agent.i18n import t
 
 from gateway import kanban_operator_home as _oph
 from gateway.inbound_record import off_loop, share_as_stored
-from gateway.kanban_home_link import unit_key
+from gateway.kanban_home_link import held_unread, unit_key
 from gateway.kanban_notify_failures import format_timed_out_notice, is_capped_error
 from gateway.kanban_watchers_common import _to_thread_process_service, logger
 from gateway.wake import session_owned_by_profile
+from hermes_cli.conversations import ConversationStoreUnavailable
 from hermes_cli.kanban_db_busy_cap import busy_wait_capped
 
 
@@ -646,8 +647,8 @@ def home_pending(profiles: list, include_unowned: bool, gc_days: int = 0) -> dic
     """On the board's home: ``items``, the subscriptions of ``profiles`` that have unseen events (``news``) or a claim
     nobody settled, as ``{board, sub, news}``, and ``left_out``, ``{board: why}`` for each board that could not be
     listed. Nothing is claimed: the asking gateway first drops those it has no adapter for. ``gc_days`` runs the
-    stale-sub sweep."""
-    from hermes_cli import kanban_db as kb
+    stale-sub sweep. ``owed_wakes``: this home's switch, for the wakes the asking gateway has deferred."""
+    from hermes_cli import kanban_db as kb, record_switch
     out: list[dict] = []
     with _pin_first(), contextlib.ExitStack() as stack:
         slugs = list(_board_slugs_once(kb))
@@ -666,7 +667,7 @@ def home_pending(profiles: list, include_unowned: bool, gc_days: int = 0) -> dic
                             item = {"board": slug, "sub": sub, "news": news, "wake_mode": mode, "candidates": candidates}
                             json.dumps(item)    # a value that cannot be sent is this subscription's fault, found here
                             out.append(item)
-    return {"items": out, "left_out": boards.left_out}
+    return {"items": out, "left_out": boards.left_out, "owed_wakes": record_switch.mode("owed_wakes")}
 
 
 def _note_old_caller(profile: str) -> None:
@@ -1140,7 +1141,9 @@ class _Collector:
 
     def _collect_at_home(self, pointer: Any) -> list[dict]:
         """The board is on another computer: its home lists and claims, this gateway routes and delivers."""
+        from gateway import kanban_wake_defer
         from gateway.kanban_home_link import home_link
+        from hermes_cli import record_switch
         from hermes_cli.kanban_coordinator import MOVING, KanbanBoardAway, at_home
         link = home_link(self.runner)
         _HomeQuiet.since.clear()
@@ -1149,16 +1152,18 @@ class _Collector:
             return self.deliveries
         left_out: dict = {}
         try:
-            pending = _home_answer(at_home("notify-pending", pointer, profiles=list(self.notifier_profiles),
-                                           include_unowned=self.include_unowned,
-                                           gc_days=self.gc_retention_days if self.gc_due else 0), "items", left_out)
-            from hermes_cli.conversations import ConversationStoreUnavailable
+            listed = at_home("notify-pending", pointer, profiles=list(self.notifier_profiles),
+                             include_unowned=self.include_unowned, gc_days=self.gc_retention_days if self.gc_due else 0)
+            pending = _home_answer(listed, "items", left_out)
+            # A home on older code does not say: this gateway's own config is what is left.
+            link.said_mode(pointer, listed.get("owed_wakes") or record_switch.mode("owed_wakes"))
+            kanban_wake_defer.prepare(self.runner)      # the first answer is the first time it may import
             requests, wanted = [], []
             for item in self._wanted(pending):
                 try:
                     wake = _wake_plan(item["sub"], item.get("wake_mode", "off"), item.get("candidates", ()))
                 except ConversationStoreUnavailable as exc:
-                    logger.warning("kanban notifier: keeping %s for conversation retry: %s", item["sub"]["task_id"], exc)
+                    held_unread(self.runner, exc)
                     continue
                 requests.append({"board": item["board"], **_sub_key(item["sub"]), "how": item["how"], "wake": wake})
                 wanted.append(item)
@@ -1410,7 +1415,13 @@ class _Collector:
         if how is None:
             return None
         mode = _wake_mode(sub)
-        plan = _wake_plan(sub, mode, _wake_candidates(conn, sub, mode))
+        candidates = _wake_candidates(conn, sub, mode)
+        try:
+            plan = _wake_plan(sub, mode, candidates)
+        except ConversationStoreUnavailable as exc:
+            if candidates or sub.get("open_claim") or _has_news(conn, sub):
+                held_unread(self.runner, exc)
+            return None
         old_cursor, cursor, events, wake = _claim_batch(conn, sub, how, plan)
         if not events:
             return None

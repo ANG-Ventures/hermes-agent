@@ -204,6 +204,7 @@ class SummaryDAG:
         self._conn = guard_connection(sqlite3.connect(str(self.db_path), timeout=5.0, check_same_thread=False))
         assert self._conn is not None
         conn = self._conn
+        self.opened_path = os.path.realpath(self.db_path)  # a relative path means another file after a chdir
         opening, index = Opening(conn, self.db_path, "nodes"), build_nodes_fts_spec()
         configure_connection(conn)
         if opening.known and not index_wants_a_look(conn, index):
@@ -645,16 +646,16 @@ class SummaryDAG:
             on_deleted_batch=on_deleted_batch,
         )
 
-    def reassign_session_nodes(self, old_session_id: str, new_session_id: str) -> int:
-        """Move all nodes from one session_id to another.
+    def reassign_session_nodes(self, old_session_id: str, new_session_id: str, *, min_depth: int = 0) -> int:
+        """Move the nodes of at least *min_depth* from one session_id to another.
 
         Used for /new carry-over where retained summaries should become part of
         the fresh session while preserving node IDs and node-to-node links.
         """
         with self._db_lock:
             cur = self._conn.execute(
-                "UPDATE summary_nodes SET session_id = ? WHERE session_id = ?",
-                (new_session_id, old_session_id),
+                "UPDATE summary_nodes SET session_id = ? WHERE session_id = ? AND depth >= ?",
+                (new_session_id, old_session_id, min_depth),
             )
             moved = cur.rowcount
             self._conn.commit()

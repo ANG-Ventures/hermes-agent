@@ -1587,6 +1587,8 @@ def _get_pre_tool_call_directive_details(
         if action == "block" and not message:
             continue
         if action == "block":
+            if any(isinstance(other, dict) and other.get("action") == "approve" for other in hook_results):
+                message = ApprovalRefused(message)
             return _PreToolCallDirective(action="block", message=message, modified_args=modified_args)
         # approve is held back until the whole list has been scanned for a veto.
         if first_approve is None:
@@ -1633,6 +1635,11 @@ def _connector_effect(tool_name: str, details: _PreToolCallDirective, args: Opti
     return effect_summary(tool_name, details.modified_args if details.modified_args is not None else args)
 
 
+class ApprovalRefused(str):
+    """The block message of a call that needed a human's yes and did not get it: the approval gate denied, timed out or
+    failed, or a veto won over another hook's ``approve``. A veto alone stays a plain str."""
+
+
 def _resolve_block_from_details(
     details: _PreToolCallDirective, tool_name: str, *, turn_id: str = "", tool_call_id: str = "",
     session_id: str = "", args: Optional[dict[str, Any]] = None,
@@ -1661,9 +1668,9 @@ def _resolve_block_from_details(
     except Exception:
         # Fail-closed: if the gate itself errors, block rather than silently execute an action a
         # plugin flagged for approval.
-        return f"BLOCKED: plugin approval gate failed for {tool_name}"
+        return ApprovalRefused(f"BLOCKED: plugin approval gate failed for {tool_name}")
     if not result.get("approved"):
-        return str(result.get("message") or f"BLOCKED: plugin approval required for {tool_name}")
+        return ApprovalRefused(result.get("message") or f"BLOCKED: plugin approval required for {tool_name}")
     if effect is not None:
         # The caller freezes this before execution middleware runs (tools/calls.py).
         from tools.connectors.effects import note_approved

@@ -112,6 +112,10 @@ FORK SURFACE PRESERVED (do not "clean up" — each is deliberate):
     `held_sessions` names deleted chats that still have rows. moved_rows.py takes its steps in 0.02 s. config.py has the
     two settings, `weekly_cleanup` and `weekly_cleanup_max_word_mb`.
     Canary: tests/context_engine/test_lcm_index_pass.py.
+    Whose the file is (t_a031365f, 2026-12-31): own_store.py (fork-only). Every path that deletes messages, summaries or
+    lifecycle rows asks its `is_own_store`: `forget_sessions`, `held_sessions`, engine.py (/new, the lifecycle clean-up)
+    and command.py (`doctor clean ... apply`). A merge that brings a new delete fails the canary until it asks too.
+    Canary: tests/context_engine/test_lcm_own_store.py.
   - A lock, an interrupt or a full disk is no sign of index damage (t_01b29a43): sqlite_util.py
     `says_nothing_about_the_data`, used by fts_index.py, fts_integrity.py and command.py. Same canary.
   - A refused write leaves no transaction open (t_18e89bb6): sqlite_util.py `_no_half_open_transaction`, inside
@@ -165,6 +169,7 @@ FORK SURFACE PRESERVED (do not "clean up" — each is deliberate):
     old sessions on text for ever; canary tests/context_engine/test_lcm_host_uid_bind.py fails.
     Its cost (t_378b8346, 2026-12-29): user rows are looked up by reconcile.py `_user_row_lookup_key` (the whole text, not
     the first paragraph), and a resume waits `_BIND_BUSY_MS` for the write lock, not the connection's 30 s.
+    Notes (t_f623e02d, 2026-12-31): host_uid.py `_put_results_over_notes`, called from reconcile.py `_count_changed_texts`.
     Origin (t_5204e295, 2026-12-28): compaction.py `CompactionMixin._emit_row` runs before reconcile.py's and puts the
     host's `origin` on a user row the engine writes: `summary`, or `context_note` for a kept objective or a note. A
     refresh that drops it leaves those rows without one; canary tests/agent/test_origin_producers.py fails.
