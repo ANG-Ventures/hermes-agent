@@ -427,7 +427,7 @@ def _build_index(scope: tuple, signature: tuple, all_dirs: List[Path]) -> "_Inde
         while len(_index_cache) > _INDEX_CACHE_MAX:
             _index_cache.popitem(last=False)
         _stats["index_builds"] += 1
-    if computed:
+    if computed and _disk_memo_due(home, len(computed), len(used)):
         _save_disk_memo(home, used)
     return index
 
@@ -437,11 +437,35 @@ def _build_index(scope: tuple, signature: tuple, all_dirs: List[Path]) -> "_Inde
 # file. Entries are keyed exactly like the in-memory memo (path, inode, mtime, size, linked files,
 # authorized roots), so a changed or swapped file is simply a miss. Lives under the profile's
 # own home; holds term counts only. Any read/write problem just means a slower build.
+# The file is 21 MB for 1,300 skills, so it is not written for each changed one: a process that finds
+# an older file re-reads only the skills that changed since.
 _DISK_MEMO_NAME = "skill_search_terms.v1.json"
+_DISK_MEMO_MAX_AGE_S = 6 * 3600
+_DISK_MEMO_NEW_SHARE = 0.1
+_DISK_MEMO_LEFTOVER_S = 24 * 3600
 
 
 def _disk_memo_path(home: str) -> Path:
     return Path(home) / "cache" / _DISK_MEMO_NAME
+
+
+def _disk_memo_due(home: str, new: int, total: int) -> bool:
+    """Whether the build that read *new* of its *total* skills itself is worth a write of the file."""
+    if new >= total * _DISK_MEMO_NEW_SHARE:
+        return True
+    try:
+        age = time.time() - _disk_memo_path(home).stat().st_mtime
+    except OSError:
+        return True
+    return not 0 <= age < _DISK_MEMO_MAX_AGE_S
+
+
+def _remove_disk_memo_leftovers(folder: Path) -> None:
+    """The staging files of processes that were killed during a write."""
+    for left in folder.glob(f".{_DISK_MEMO_NAME}.*.tmp"):
+        with contextlib.suppress(OSError):
+            if time.time() - left.lstat().st_mtime > _DISK_MEMO_LEFTOVER_S:
+                left.unlink()
 
 
 def _load_disk_memo(home: str) -> None:
@@ -485,6 +509,7 @@ def _save_disk_memo(home: str, keys: List[str]) -> None:
             with contextlib.suppress(OSError):
                 os.unlink(tmp)
             raise
+        _remove_disk_memo_leftovers(path.parent)
     except Exception:
         logger.debug("skill_search: term cache not written", exc_info=True)
 

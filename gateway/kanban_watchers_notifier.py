@@ -507,20 +507,21 @@ def _wake_candidates(conn, sub, mode):
                    if r.state != "deferred"})
 
 
-def _wake_plan(sub, mode, candidates):
+def _wake_plan(sub, mode, candidates, chat_of=None):
     # Only the gateway owns conversations. Resolve both the subscription and
     # outstanding recipients before the board takes its writer lock.
     from hermes_cli import conversations
 
+    chat_of = chat_of or conversations.get
     if mode == "off":
         return {}
     cid = sub["conversation_id"]
-    chat = conversations.get(cid)
+    chat = chat_of(cid)
     plan = dict(mode=mode, original=cid, delivery_mode=sub["delivery_mode"], kinds=_WAKE_KINDS)
     if chat and chat.state == "live":
         plan.update(recipient=chat.conversation_id, key=chat.session_key, sid=chat.current_session_id)
         plan["aliases"] = [c for c in candidates if c != chat.conversation_id and
-                           (target := conversations.get(c)) and target.conversation_id == chat.conversation_id]
+                           (target := chat_of(c)) and target.conversation_id == chat.conversation_id]
     return plan
 
 
@@ -1043,6 +1044,7 @@ class _Collector:
         # several profiles from this one loop and each subscription's owner sets its own policy (Prism P1
         # dc5a880e1f16).
         self._suppress_cfgs: dict[str, Any] = {}
+        self._chats: dict[str, Any] = {}
         self.tick = _TickFacts(getattr(runner, "_kanban_close_gate_query", None))
         self.auto_on = _ah.enabled()
         self.include_unowned = runner._owns_kanban_dispatcher_lock()
@@ -1065,6 +1067,16 @@ class _Collector:
         # and no rewind applies to an unclaimed event.
         self.active_platforms = live_platform_names(runner).union(
             *(_platform_names(m) for m in self.profile_adapters.values()))
+
+    def _chat_of(self, cid: str) -> Any:
+        """``conversations.get``, once per chat in a tick: 882 subscriptions named 72 chats, and each asked anew."""
+        from hermes_cli import conversations
+        if cid not in self._chats:
+            chat = conversations.get(cid)
+            if chat is None:
+                return None
+            self._chats[cid] = chat
+        return self._chats[cid]
 
     def collect(self) -> list[dict]:
         if not self.active_platforms:
@@ -1161,7 +1173,7 @@ class _Collector:
             requests, wanted = [], []
             for item in self._wanted(pending):
                 try:
-                    wake = _wake_plan(item["sub"], item.get("wake_mode", "off"), item.get("candidates", ()))
+                    wake = _wake_plan(item["sub"], item.get("wake_mode", "off"), item.get("candidates", ()), self._chat_of)
                 except ConversationStoreUnavailable as exc:
                     held_unread(self.runner, exc)
                     continue
@@ -1417,7 +1429,7 @@ class _Collector:
         mode = _wake_mode(sub)
         candidates = _wake_candidates(conn, sub, mode)
         try:
-            plan = _wake_plan(sub, mode, candidates)
+            plan = _wake_plan(sub, mode, candidates, self._chat_of)
         except ConversationStoreUnavailable as exc:
             if candidates or sub.get("open_claim") or _has_news(conn, sub):
                 held_unread(self.runner, exc)
