@@ -6180,7 +6180,9 @@ def update_job(job_id: str, updates: dict[str, Any]) -> Optional[dict[str, Any]]
                 updates["model"], allow_flagship_reason=updates.get("allow_flagship_reason")
             )
 
-        updated = _apply_skill_fields({**job, **updates})
+        updated = {**job, **updates}
+        if {"skill", "skills"}.intersection(updates):  # else a fill is an edit of the tracked jobs.json
+            updated = _apply_skill_fields(updated)
         # A legacy row persisted before this guard may still hold "auto"; any update of
         # it heals the MERGED record so the write cannot carry the sentinel forward
         # (e.g. a no_agent=False flip).
@@ -6233,7 +6235,7 @@ def update_job(job_id: str, updates: dict[str, Any]) -> Optional[dict[str, Any]]
                 updated.get("monitor_url") or None,
                 bool(updated.get("no_agent")),
                 _normalize_job_optional_text(updated.get("script")))
-        if any(k in updates for k in _PAYLOAD_FIELDS) and job_payload_is_empty(updated):
+        if any(k in updates for k in _PAYLOAD_FIELDS) and job_payload_is_empty(_apply_skill_fields(updated)):
             raise ValueError(EMPTY_PAYLOAD_ERROR)
         if {"timezone", "grace_minutes"}.intersection(updates):
             validate_schedule_knobs(
