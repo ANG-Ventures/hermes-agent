@@ -2014,7 +2014,14 @@ def _refuse_unanswered_name(st: _Switch) -> Optional[ModelSwitchResult]:
     if not st.unanswered_name or st.explicit_provider or st.resolved_alias or st.target_provider != st.current_provider:
         return None
     from hermes_cli.models import _model_in_provider_catalog, _provider_keys
-    if (st.validation.get("recognized")
+    name = st.unanswered_name
+    # OpenCode ids lose any ``prefix/``: what vouches for the rest says nothing about a prefix nobody knows.
+    unknown_prefix_dropped = (
+        name != st.raw_input.strip() and not st.new_model.lower().startswith(name.lower())
+        and not is_known_vendor_namespace(name)
+        and resolve_provider_full(name, st.user_providers, st.custom_providers) is None)
+    if not unknown_prefix_dropped and (
+            st.validation.get("recognized")
             or _model_in_provider_catalog(st.new_model.lower(), _provider_keys(st.target_provider))
             or _config_declares_model(
                 st.new_model, st.target_provider, st.base_url, st.user_providers, st.custom_providers)):

@@ -632,6 +632,25 @@ def test_switch_model_on_a_loop_never_reads_an_unanswered_name_as_a_model_id(mon
         _drain_refresh()
 
 
+def test_switch_model_on_a_loop_refuses_an_unanswered_prefix_opencode_drops(monkeypatch):
+    # t_ad106364: OpenCode ids lose any ``prefix/``, so the catalog vouched for the model behind a name
+    # the plugin refuses.
+    release = _late_refusal(monkeypatch, read_s=60.0, wait_s=0.05)
+    monkeypatch.setenv("OPENCODE_GO_API_KEY", "***")
+    listed = models.static_catalog("opencode-go")[0]
+    try:
+        for raw in (f"seam-undeclared-0/{listed}", f"seam-undeclared-0:{listed}"):
+            res = asyncio.run(_switch_in_loop(raw, "opencode-go"))
+            assert res.success is False and "No model switch was made" in res.error_message, (raw, res.new_model)
+        # A prefix the committed table knows, as a vendor or as the provider itself, still switches.
+        for raw in (listed, f"anthropic/{listed}", f"opencode-go/{listed}"):
+            res = asyncio.run(_switch_in_loop(raw, "opencode-go"))
+            assert res.success and res.new_model == listed, (raw, res.error_message)
+    finally:
+        release.set()
+        _drain_refresh()
+
+
 def test_switch_model_on_a_loop_refuses_when_every_pass_is_slower_than_the_wait(monkeypatch):
     # t_ad106364 fault 2: healthy disk, but a CPU-busy thread makes each pass outlast the wait, every time.
     _late_refusal(monkeypatch, read_s=0.2, wait_s=0.01)
