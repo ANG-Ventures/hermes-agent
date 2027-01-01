@@ -29,7 +29,7 @@ logger = logging.getLogger(__name__)
 # ``agent.subagents.config``. Mutable flag globals live only in their owning module.
 from agent.subagents import child_run as _child_run  # a run's knobs are read, and patched, there
 from agent.subagents import config as delegate_tool_config
-from agent.subagents import auth_lock_retry, results_folder
+from agent.subagents import auth_lock_retry, card_event, results_folder
 from agent.subagents import live_log  # called through its owner so a rebinding of live_log.create_live_transcripts applies
 from agent.subagents.auto_resume import refuse_waiting_duplicates
 from agent.subagents.dispatch_receipts import admit
@@ -2261,6 +2261,8 @@ def _build_child_agent(
             rt = _fork_rt
         if reasoning_override is not None:
             rt = {**rt, "reasoning_config": copy.deepcopy(reasoning_override)}
+        if card_event.is_helper_of(parent_agent):
+            rt = {**rt, "fallback_model": card_event.without_flagships(rt.get("fallback_model"))}
         # Default path (no fork) is byte-identical: keep the historical boot-attr forward (INV-5).
         child_prefill_messages: Any = getattr(parent_agent, "prefill_messages", None)
         # Which inheritance construction ACTUALLY delivered (None = none): a sign grant needs it (Prism 8283ee6dbefe).
@@ -2317,6 +2319,8 @@ def _build_child_agent(
             rt["provider"], None if profile_home is not None else parent_agent, rt["base_url"],
             effective_requested_provider=rt.get("requested_provider"),
         )
+    if card_event.is_helper_of(parent_agent):
+        card_event.limit(child)
     child._print_fn = getattr(parent_agent, "_print_fn", None)
     # An inherited launch key stays the child's credential too (#142362); a different key never matches it.
     child._launch_api_key = getattr(parent_agent, "_launch_api_key", None)

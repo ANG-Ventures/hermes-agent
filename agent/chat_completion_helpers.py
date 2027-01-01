@@ -3866,6 +3866,8 @@ def try_activate_fallback(
 
     if is_persistent_config(getattr(agent, "reasoning_config", None)):
         return False  # an explicit persistent session never fails over to another route (t_470c9456)
+    if reason is FailoverReason.content_policy_blocked and getattr(agent, "_card_event_helper", False) is True:
+        return False  # a refused helper's job is moved by its owner, never by a list (t_c5b7a0f1)
     from agent import fallback_wiring as _fw
     from agent.fallback_cooldown import (
         _RATE_LIMIT_FAILOVER_REASONS, _fallback_chain_exhausted, _on_primary_route, _provider_reset_delay,
