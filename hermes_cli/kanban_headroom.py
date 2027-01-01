@@ -41,6 +41,7 @@ decide. A dry run never consults allocd.
 
 from __future__ import annotations
 
+import atexit
 import contextvars
 import dataclasses
 import json
@@ -971,6 +972,19 @@ def reservation_for_run(conn, task_id: str, run_id: Optional[int]) -> Optional[s
     return run_reservation(conn, task_id, run_id)[0]
 
 
+#: How long a process that ends waits, in all, for the start reports it has not sent yet.
+START_REPORT_EXIT_WAIT_S = 5.0
+_START_REPORT_THREAD = "alloc-started-"
+_EXIT_WAIT_LOCK = threading.Lock()
+
+
+def _finish_start_reports() -> None:
+    deadline = time.monotonic() + START_REPORT_EXIT_WAIT_S
+    for thread in threading.enumerate():
+        if thread.name.startswith(_START_REPORT_THREAD):
+            thread.join(max(0.0, deadline - time.monotonic()))
+
+
 def report_started(conn, task_id: str, run_id: Optional[int], door: Optional[Mapping] = None) -> None:
     """Tell the ledger that booked the run that its worker has a pid (D6-18): the row then reads ``started`` with
     ``<task>:<run>``. The route is the one renew and release follow: a row booked in-process (a local start, a pin, a
@@ -983,7 +997,9 @@ def report_started(conn, task_id: str, run_id: Optional[int], door: Optional[Map
     that dies ends the run, which releases the row, so a false ``started`` lasts no longer than the launcher.
 
     Call it outside the board's write transaction. The report runs on its own thread, so neither a dead allocator nor a
-    held ledger lock holds the tick; that thread is not a daemon, so a one-shot ``kanban`` command still sends it.
+    held ledger lock holds the tick. ``placement.started`` waits for that lock without a limit, so the thread is a
+    daemon and the exit of a one-shot ``kanban`` command waits :data:`START_REPORT_EXIT_WAIT_S` for it: a report lost
+    then leaves the row ``booked`` (the ledger is replaced whole or not at all).
     Saying it twice changes nothing. Never raises: a failure is one debug line, the worker runs."""
     from hermes_cli.fleet_placement import alloc_client
     ref = f"{task_id}:{run_id}"
@@ -1009,7 +1025,11 @@ def report_started(conn, task_id: str, run_id: Optional[int], door: Optional[Map
                 _log.debug("kanban: the ledger of %s did not record %s as started (reservation %s): %s",
                            own or "allocd", ref, rid, why)
 
-        threading.Thread(target=contextvars.copy_context().run, args=(tell,), name=f"alloc-started-{ref}").start()
+        with _EXIT_WAIT_LOCK:       # registered once, however many starts this process reports, also at the same time
+            atexit.unregister(_finish_start_reports)
+            atexit.register(_finish_start_reports)
+        threading.Thread(target=contextvars.copy_context().run, args=(tell,), name=f"{_START_REPORT_THREAD}{ref}",
+                         daemon=True).start()
     except Exception:  # health: allow BLE001 -- a report must never fail the start it reports
         _log.debug("kanban: start of %s not reported", ref, exc_info=True)
 
