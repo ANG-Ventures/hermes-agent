@@ -12,7 +12,7 @@ import secrets
 import sqlite3
 import time
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 _log = logging.getLogger(__name__)
 
@@ -95,6 +95,16 @@ def settle(conn: sqlite3.Connection, wake_id: str, *, expected_gen: int, state: 
     return _cas(conn, wake_id, expected_gen, "state = ?, outcome = ?, detail = COALESCE(?, detail), "
                 "claim_expires = NULL", (state, outcome, _json(detail)),
                 "state NOT IN ('handled','dropped','dead')")
+
+
+def reopen_unstarted(conn: sqlite3.Connection, *, task_id: str, recipient: Optional[str],
+                     event_ids: Iterable[int]) -> None:
+    """A helper took the recipient's own row and never started: the wake is owed still. Its claim stays in ``detail``,
+    so no second helper starts. Only for events that the caller is about to deliver."""
+    conn.executemany("UPDATE owed_wakes SET state='owed', gen=gen+1, holder=NULL, holder_boot_id=NULL, outcome=NULL, "
+                     "updated_at=? WHERE task_id=? AND cause_event_id=? AND recipient=? AND state='handled' "
+                     "AND holder='boomerang' AND outcome='dispatch_failed'",
+                     [(int(time.time()), task_id, event_id, recipient) for event_id in event_ids])
 
 
 def open_for(conn: sqlite3.Connection, *, recipient: Optional[str] = None,
@@ -216,6 +226,8 @@ def gateway_op(action, board=None, **args):
             for event_id, kind in args["events"]:
                 owe(conn, task_id=args["task_id"], cause_event_id=event_id,
                     recipient=args["recipient"], trigger=kind)
+            reopen_unstarted(conn, task_id=args["task_id"], recipient=args["recipient"],
+                             event_ids=[event_id for event_id, _ in args["events"]])
         if action in ("owner", "take"):
             return _take(conn, action, **args)
         if action == "release":
