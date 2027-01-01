@@ -369,11 +369,12 @@ def _may_reuse_session_credential(session_base_url: str, alias_base_url: str) ->
     return scheme == "https" or hostname in _LOOPBACK_HOSTS
 
 
-def _maybe_local_tag(model: str, provider: str, user_providers: Optional[dict]) -> bool:
+def _maybe_local_tag(model: str, provider: str, user_providers: Optional[dict], custom_providers: Optional[list]) -> bool:
     """Whether *model* is shaped like an Ollama tag (``solar:10.7b``) and *provider* is the user's own server."""
     from hermes_cli.models_validate import _is_self_hosted_provider
     return model.count(":") == 1 and "/" not in model and (
-        _is_self_hosted_provider(provider) or provider in (user_providers or {}))
+        _is_self_hosted_provider(provider) or provider in (user_providers or {})
+        or f"custom:{provider.strip().lower()}" in custom_provider_ids(user_providers, custom_providers))
 
 
 class StartupModelRoute(NamedTuple):
@@ -431,7 +432,7 @@ def resolve_startup_model_route(
         if prefix.strip().lower() in custom_ids and model.strip():
             return None if is_aggregator(current_provider) else StartupModelRoute(model=model.strip(), provider=prefix.strip().lower())
     if (saved and qualified_provider.partition(":")[0] != "custom"
-            and _maybe_local_tag(raw, current_provider, user_providers)):
+            and _maybe_local_tag(raw, current_provider, user_providers, custom_providers)):
         return None
     if qualified_provider:
         return StartupModelRoute(model=qualified_model, provider=qualified_provider)
@@ -2133,7 +2134,8 @@ def _listed_local_tag(st: _Switch) -> Optional[_Switch]:
     """The switch that keeps an Ollama-style tag (``solar:10.7b``, ``mistral:7b``) on the user's own server when that
     server lists it, although its first word also names a provider. None: it is ``provider:model``."""
     from hermes_cli.models import fetch_api_models
-    if not st.probe_catalog or not _maybe_local_tag(st.new_model, st.current_provider, st.user_providers):
+    if not st.probe_catalog or not _maybe_local_tag(
+            st.new_model, st.current_provider, st.user_providers, st.custom_providers):
         return None
     # A short first look (the probe makes up to four tries): a switch away from a server that hangs must not wait long.
     try:

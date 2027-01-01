@@ -316,13 +316,14 @@ def test_new_returns_the_classic_cli_to_the_aliass_provider(monkeypatch):
 
 
 @STARTS
-@pytest.mark.parametrize("provider", ["custom", "box"])
+@pytest.mark.parametrize("provider", ["custom", "box", "listed"])
 @pytest.mark.parametrize("tag", ["nemotron:70b", "solar:10.7b", "qwen:7b"])
 def test_a_saved_local_tag_starts_on_its_own_server(monkeypatch, start, provider, tag):
     """``/model nemotron:70b --global`` on the user's own server saves that id; its first word also names a provider."""
     block = {"provider": "custom", "base_url": OTHER_URL, "api_key": "${T6FDE_OTHER}"} if provider == "custom" else {
         "provider": provider}
-    _write({"default": tag, **block}, providers=BOX)
+    _write({"default": tag, **block}, providers=BOX,
+           custom_providers=[{"name": "listed", "base_url": OTHER_URL, "api_key": "${T6FDE_OTHER}"}])
     assert _route(start, monkeypatch) == (tag, OTHER_URL, "sk-other")
 
 
