@@ -733,7 +733,7 @@ def _write_ended(store: Any, home: Path) -> None:
     those follows that would write them. A conversation a chat is in is left to its own turns. Blocking."""
     try:
         for path in (home / WAITING_DIR).iterdir():
-            for session_id in {entry.get("session") for entry in _entries(path)} - {None}:
+            for session_id in {str(entry["session"]) for entry in _entries(path) if entry.get("session")}:
                 if path == _waiting_file(home, session_id) and store.lookup_by_session_id(session_id) is None:
                     _write_late(store, home, session_id)
     except FileNotFoundError:
