@@ -13,9 +13,9 @@ import sys
 import tempfile
 
 
-# Where a kill meets the fresh message that follows a Stop: in its turn, with its answer stored and the send just
-# begun, and with the answer out but the stopped messages not released yet.
-HELLO_CUTS = ('hello-turn', 'hello-send', 'hello-release')
+# Where a kill meets the fresh message that follows a Stop: in its turn, with its answer in the transcript but the
+# turn not settled, settled with the send just begun, and with the answer out but the stopped messages not released yet.
+HELLO_CUTS = ('hello-turn', 'hello-answered', 'hello-send', 'hello-release')
 
 
 def read_day(lines, day):
@@ -207,8 +207,11 @@ async def worker(home, phase):
         if claimed_turn.get():
             fact = db.turn_facts.get(claimed_turn.get()[0])
             trace['runs'].append([event.text, fact.attempt, fact.turn_id, fact.resume_of])
-            if phase == 'hello-turn':
+            if phase in ('hello-turn', 'hello-answered') and event.text == 'hello':
                 db.messages.append(fact.session_id, NewMessage(role='user', content=event.text))
+                if phase == 'hello-answered':
+                    db.messages.append(fact.session_id, NewMessage(
+                        role='assistant', content='reply to hello', finish_reason='stop'))
                 os.kill(os.getpid(), signal.SIGKILL)
             if phase in ('cut', 'stop'):
                 db.messages.append(fact.session_id, NewMessage(role='user', content=event.text))
@@ -340,7 +343,7 @@ def hello_cut(root, phase):
     result = child(home, 'recover')
     five = [f'item{i}x' for i in range(5)]
     assert result['sent'] == (['hello'] if phase == 'hello-turn' else []) + five, result
-    assert [text.endswith('reply to hello') for text in result['resent']] == [True] * (phase == 'hello-send'), result
+    assert [text.endswith('reply to hello') for text in result['resent']] == [True] * (phase in ('hello-answered', 'hello-send')), result
     assert not result['pending'] and not result['hold'], result
 
 
@@ -399,5 +402,7 @@ if __name__ == '__main__':
         delta = differences(a, b)
         for mid, fields in sorted(delta.items()):
             print('msg_id=', mid, *sorted(fields))
-        print(args.day, 'events', len(day), 'turns', len(a['turns']), len(b['turns']), 'differences', len(delta))
+        print(args.day, 'events', len(day), 'ticks', sum(row[3] == 'advance' for row in day), *(
+            f'{field} {len(a[field])} {len(b[field])}' for field in ('turns', 'steers', 'held', 'refused', 'verbs')),
+              'differences', len(delta))
         sys.exit(bool(delta))
