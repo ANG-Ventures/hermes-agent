@@ -519,7 +519,7 @@ def delete_card_rows(conn: sqlite3.Connection, task_id: str) -> None:
     if reports:
         conn.execute("CREATE TABLE IF NOT EXISTS retired_reports (id TEXT PRIMARY KEY, detail TEXT)")
         conn.executemany("INSERT INTO retired_reports VALUES (?, json_set(json_remove(?, '$.claim'), "
-                         "'$.removed_at', unixepoch()))", reports)
+                         "'$.removed_at', CAST(strftime('%s','now') AS INTEGER)))", reports)
     for table in CARD_TABLES:
         conn.execute(f"DELETE FROM {table} WHERE task_id = ?", (task_id,))
     conn.execute("DELETE FROM task_link_releases WHERE parent_id = ? OR child_id = ?", (task_id, task_id))

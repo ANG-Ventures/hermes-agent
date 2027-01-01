@@ -471,3 +471,82 @@ def test_a_given_up_line_leaves_the_failed_helpers_wake_to_the_owner(request, mo
     assert board.sql(row) == [("handled", "boomerang", "dispatch_failed")] and not board.adapter.handled
     assert asyncio.run(owner.tick(runner, use_default_pr_health=False)) == 1
     assert len(board.adapter.handled) == 1 and board.states() == [("delivered",)]
+
+
+def test_a_locked_read_of_the_checkpoint_keeps_the_scan_position(request, monkeypatch):
+    """The event is older than the lookback of a first scan: only the saved position still finds it."""
+    import sqlite3
+    from gateway import kanban_owner_wake as owner
+    from tests.gateway.test_kanban_owed_wake_restart import block, scan
+    from hermes_cli import kanban_db as kb
+
+    board = request.getfixturevalue("rig")
+    block(board)
+    board.sql("UPDATE task_events SET created_at=created_at-3600")
+    state = owner.runner_state(board.runner())
+    state.prepare_checkpoint("default")
+    state.cursors["default"] = 0
+    state.write_owner_wake_state(10)
+    state.path.unlink()
+    runner = board.runner()
+    holder = sqlite3.connect(kb.kanban_db_path("default"), isolation_level=None)
+    with monkeypatch.context() as m:
+        m.setenv("HERMES_KANBAN_BUSY_TIMEOUT_MS", "50")
+        holder.execute("BEGIN IMMEDIATE")
+        try:
+            assert scan(board, runner) == 0
+        finally:
+            holder.execute("ROLLBACK")
+            holder.close()
+    assert not state.path.exists()
+    assert scan(board, runner) == 1
+
+
+def test_a_failed_read_does_not_let_a_stale_file_replace_the_checkpoint(request, monkeypatch):
+    import sqlite3
+    from gateway import kanban_owner_wake as owner
+    from hermes_cli import kanban_wakes
+
+    board = request.getfixturevalue("rig")
+    state = owner.runner_state(board.runner())
+    state.prepare_checkpoint("default")
+    state.cursors["default"] = 42
+    state.write_owner_wake_state(10)
+    state.cursors["default"], state.pending["held"] = 50, {"items": [{"event_id": 50}]}
+
+    def full(*args):
+        raise OSError("no space")
+
+    def locked(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+    with monkeypatch.context() as m:
+        m.setattr(owner.os, "replace", full)
+        state.write_owner_wake_state(11)
+    state = owner.runner_state(board.runner())
+    with monkeypatch.context() as m:
+        m.setattr(kanban_wakes, "local_owner_checkpoint", locked)
+        state.prepare_checkpoint("default")
+        state.comment_floor["default"] = 2
+        state.write_owner_wake_state(12)
+    state.prepare_checkpoint("default")
+    assert state.cursors == {"default": 50} and "held" in state.pending
+
+
+def test_a_card_with_a_report_is_deleted_without_unixepoch(request):
+    """SQLite before 3.38 has no such function."""
+    import sqlite3
+    from hermes_cli import kanban_db as kb, kanban_db_connect as db
+
+    board = request.getfixturevalue("rig")
+    state, claim = bw.BoomerangWakeState(), entry(board)
+    assert state.claim(claim["key"], claim)
+    report = dict(claim_key=claim["key"], parts=["turn"], turn="undelivered")
+    state.update_claim(claim["key"], state="terminal", handback=("report", report))
+
+    def absent():
+        raise sqlite3.OperationalError("no such function: unixepoch")
+    with db.connect_closing() as conn:
+        conn.create_function("unixepoch", 0, absent)
+        assert kb.delete_task(conn, board.tid)
+        removed, = conn.execute("SELECT json_extract(detail, '$.removed_at') FROM retired_reports").fetchone()
+    assert isinstance(removed, int)

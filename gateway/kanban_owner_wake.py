@@ -853,6 +853,7 @@ class WakeState:
         # card it read last. The next scan starts after it, so no owed row or held card waits behind the same one.
         self.resume: dict[str, Any] = {}
         self.checkpoint_profile = None
+        self.checkpoint_unread = False   # the board's copy could not be read: no scan and no write until it is
         self._file_sha: Optional[str] = None  # of the file as this process last read or wrote it
         self._persisted: Optional[str] = None
         self._load()
@@ -872,16 +873,21 @@ class WakeState:
         return json.dumps({**json.loads(snapshot or self._serialize()), "supersedes": self._file_sha}, sort_keys=True)
 
     def prepare_checkpoint(self, profile):
-        """Import the owner's held scan before the first pass, off the event loop."""
+        """Import the owner's held scan before the first pass, off the event loop. A copy that cannot be read holds the
+        owner's wakes (``checkpoint_unread``): a file written from a scan without it would replace it."""
         from hermes_cli import kanban_wakes
 
+        self.checkpoint_unread = False
         if self.checkpoint_profile == profile:
             return
         self.checkpoint_profile = None
         try:
             self._prepare_local_checkpoint(kanban_wakes, profile)
+        except (ValueError, TypeError, AttributeError):   # read, but no checkpoint: waiting does not mend it
+            logger.warning("owner checkpoint unusable; keeping file state", exc_info=True)
         except Exception:
-            logger.warning("owner checkpoint unavailable; keeping file state", exc_info=True)
+            self.checkpoint_unread = True
+            logger.warning("owner checkpoint unavailable; owner wakes wait for the next tick", exc_info=True)
 
     def _prepare_local_checkpoint(self, kanban_wakes, profile):
         snapshot = self.checkpoint()
@@ -936,6 +942,8 @@ class WakeState:
 
     def write_owner_wake_state(self, now: float) -> None:
         """Checkpoint changed state. Blocking: call via ``asyncio.to_thread``."""
+        if self.checkpoint_unread:
+            return
         self.last_wake = {k: v for k, v in self.last_wake.items() if now - v < COALESCE_SECONDS * 6}
         _ns.note_red_seen(self.red_seen, (), now)
         self.comment_wake = {k: v for k, v in self.comment_wake.items() if now - v < COMMENT_DEBOUNCE_SECONDS * 6}
@@ -1821,8 +1829,10 @@ def _scan_inputs(state, now, pr_health, default_health, runner):
     mode, known = wake_mode(runner)
     if known and mode == "on":
         state.prepare_checkpoint(_active_profile(runner))
+        if state.checkpoint_unread:
+            return None, mode
     else:
-        state.checkpoint_profile = None
+        state.checkpoint_profile, state.checkpoint_unread = None, False
     board = _scan_boards(state, now, pr_health, default_health, runner)
     mode, known = wake_mode(runner)
     if not known or mode != "on":
