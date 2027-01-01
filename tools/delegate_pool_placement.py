@@ -16,6 +16,9 @@ terminal backend on a fleet pool host, the same way a spilled kanban worker's do
   ``TERMINAL_*`` values with ``kanban_worker_hosts.placement_env`` and binds them as a terminal scope inside the
   child's own turn only. Its environment is keyed by its own task id (:func:`bound_env_key`), never the
   parent's ``session:<key>``, so parent and child never share an environment object.
+- A brief with a ``requires: <capability>`` line, or that names a path the fleet's capability map knows (``/mnt/...``),
+  is leased only on hosts that have it (:func:`_capable`, t_c524f8b0). A placed child whose final answer starts with
+  ``Blocked on <its host>`` failed (:func:`mark_blocked`).
 - The lease is released when the child's handles are released (every exit path, the late-completion path too).
 - The workspace outlives the child by ``delegation.workspace_retention_days`` (t_0aab7067). :func:`hand_back` writes the
   delete date to ``<workspace>.keep.json`` and returns the line the parent reads; nothing here deletes files. The pool
@@ -71,6 +74,9 @@ NOTE_PREFIX = "[pool placement]"
 NOT_STARTED = "none"
 #: Refusal code: the administrator pins another terminal backend. Waiting for a host does not change it.
 MANAGED_BACKEND = "managed_backend"
+#: Refusal code: no active pool host has what the brief needs. Nor does waiting change this one.
+MISSING_CAPABILITY = "missing_capability"
+_FINAL_REFUSALS = frozenset({MANAGED_BACKEND, MISSING_CAPABILITY})
 #: The marker beside a finished child's workspace. Beside, not inside: ``git clone <url> .`` needs an empty directory.
 KEEP_SUFFIX = ".keep.json"
 _HAND_BACK_TIMEOUT_S = 15  # limit-reason: ssh connect 4 s + the 6 s count below, with room for a loaded host
@@ -222,7 +228,9 @@ def _clean_reason(value) -> str:
 
 
 def attach_placement(child: Any, task: object) -> None:
-    """Carry the task's ``placement``, ``studio_reason`` and ``results_folder`` onto the built child for ``_run_single_child``."""
+    """Carry the task's brief, ``placement``, ``studio_reason`` and ``results_folder`` onto the built child for ``_run_single_child``."""
+    if isinstance(task, dict):
+        child._delegate_brief = "\n".join(t for t in (task.get("context"), task.get("goal")) if isinstance(t, str))
     if isinstance(task, dict) and task.get("results_folder"):
         child._delegate_results_name = task["results_folder"]
     if isinstance(task, dict) and task.get("placement") is not None:
@@ -329,6 +337,36 @@ def _pool_hosts() -> List[object]:
     from hermes_cli import kanban_worker_pool as kwp
     cfg = kwp.read_pool(kb.kanban_home() / "fleet", kanban_cfg=kbd._root_kanban_cfg())
     return [h for h in cfg.pool_hosts if h.enabled and h.state == "active"]
+
+
+def _capable(hosts: List[object], brief: str):
+    """The ``hosts`` that have what ``brief`` needs, or a :class:`Refusal` when none does.
+
+    Read from the map cards are placed by (``fleet/host-capabilities.json``) and off with it. Needed: every word of a
+    ``requires:`` line, and each capability whose term in the brief is a path (a mount). Its other terms are prose, and
+    a child without a host fails where a card waits, so prose does not narrow a child. ``requires: none`` drops the paths."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_dispatch as kbd
+    from hermes_cli import kanban_host_capabilities as khc
+    tick = khc.tick(kb.kanban_home() / "fleet", kbd._root_kanban_cfg(), [h.name for h in hosts]) if brief else None
+    if tick is None:
+        return hosts
+    reqs, none = khc.derive(brief, (), tick.cmap)
+    need = {r.cap for r in reqs if tick.mode_of(r.cap) == khc.ENFORCE and (
+        r.matched_by == khc.DECLARED or (r.matched_by == khc.BODY and r.term.startswith("/") and not none))}
+    fit = [h for h in hosts if need <= khc.mapped_caps(tick.cmap, h.name.lower())]
+    return fit or Refusal(MISSING_CAPABILITY, f"no active pool host has {', '.join(sorted(need))}, which the brief needs")
+
+
+def mark_blocked(lease: object, result: Dict[str, Any]) -> Dict[str, Any]:
+    """``result`` as a failure when a pool-placed child's final answer starts with ``Blocked on <its host>``, the words
+    its placement note asks for; else ``result`` itself."""
+    text = result.get("final_response")
+    if not isinstance(lease, PoolLease) or not isinstance(text, str) or result.get("failed") or result.get("interrupted"):
+        return result
+    if not re.match(rf"[\W_]*blocked on[\W_]+{re.escape(lease.host)}(?![\w-])", text, re.I):
+        return result
+    return {**result, "failed": True, "error": " ".join(text.split())[:400]}
 
 
 def _workspace_for(slug: str) -> str:
@@ -654,7 +692,7 @@ def _tell_wait(child_task_id: str, why: str, on_wait: Callable[[str, bool], None
 
 
 def _wait_while_paused(child_task_id: str, placement, cancelled: Callable[[], bool],
-                       on_wait: Callable[[str, bool], None],
+                       on_wait: Callable[[str, bool], None], brief: str = "",
                        ) -> Optional[Tuple[Optional[PoolLease], Optional[str], Outcome]]:
     """Hold one child while the Studio agent pause is on: its lease once a pool host takes it, or None when the pause
     is off (the child then starts the ordinary way). ``on_wait(text, report)`` runs on every pass, with ``report``
@@ -673,7 +711,7 @@ def _wait_while_paused(child_task_id: str, placement, cancelled: Callable[[], bo
             elif placement == PLACEMENT_STUDIO:
                 why = "waiting: Studio paused, this child runs only there"
             else:
-                got = _try_place(child_task_id, cancelled)
+                got = _try_place(child_task_id, cancelled, None, brief)
                 if not isinstance(got, Refusal):
                     return got
                 full = got.code in _DEFERRED or got.code in ("lane_busy", "no_capacity")
@@ -685,7 +723,7 @@ def _wait_while_paused(child_task_id: str, placement, cancelled: Callable[[], bo
 
 
 def _wait_for_pool(child_task_id: str, cancelled: Callable[[], bool], on_wait: Callable[[str, bool], None],
-                   ) -> Tuple[Optional[PoolLease], str, Outcome]:
+                   brief: str = "") -> Tuple[Optional[PoolLease], str, Outcome]:
     """``default`` mode: a lease within ``delegation.pool_wait_seconds``, else a child that never starts
     (``Outcome.host`` is ``NOT_STARTED`` and the note is its error line). Never this host."""
     budget = _pool_wait_s()
@@ -693,7 +731,7 @@ def _wait_for_pool(child_task_id: str, cancelled: Callable[[], bool], on_wait: C
     last = Refusal("lane_busy", "the allocator gave no answer in time")
     bad: set = set()  # hosts whose probe failed: the allocator would pick the same one again
     while True:
-        got = _try_place(child_task_id, lambda: cancelled() or time.monotonic() >= deadline, bad)
+        got = _try_place(child_task_id, lambda: cancelled() or time.monotonic() >= deadline, bad, brief)
         if not isinstance(got, Refusal):
             with _lane_lock:
                 _tally.placed += 1
@@ -703,7 +741,7 @@ def _wait_for_pool(child_task_id: str, cancelled: Callable[[], bool], on_wait: C
                 _unplaced_host(), True, "cancelled")
         if got.code != "cancelled":  # else the deadline cut this ask short: the refusal before it is the reason
             last = got
-        if last.code == MANAGED_BACKEND or time.monotonic() + PAUSE_POLL_S >= deadline:
+        if last.code in _FINAL_REFUSALS or time.monotonic() + PAUSE_POLL_S >= deadline:
             break
         logger.info("delegate pool placement: child %s waits for a pool host: %s", child_task_id, last.detail)
         next_report = _tell_wait(child_task_id, f"waiting: no pool host yet ({last.code})", on_wait, next_report)
@@ -711,7 +749,7 @@ def _wait_for_pool(child_task_id: str, cancelled: Callable[[], bool], on_wait: C
     _count(f"not_started:{last.code}")
     with _lane_lock:
         _tally.fell[last.code] += 1
-    why = "" if last.code == MANAGED_BACKEND else f"no pool host took this child within {budget:.0f} s: "
+    why = "" if last.code in _FINAL_REFUSALS else f"no pool host took this child within {budget:.0f} s: "
     line = (f"Not started: {why}{last.detail}."
             + (f" Hosts: {last.hosts}." if last.hosts else "")
             + " It never runs on this host instead; dispatch it again later, or, only if it needs this host, with "
@@ -723,17 +761,18 @@ def _wait_for_pool(child_task_id: str, cancelled: Callable[[], bool], on_wait: C
 
 def acquire(child_task_id: str, placement, cancelled: Callable[[], bool] = lambda: False,
             on_wait: Callable[[str, bool], None] = lambda _text, _report: None,
-            studio_reason: Optional[str] = None,
+            studio_reason: Optional[str] = None, brief: str = "",
             ) -> Tuple[Optional[PoolLease], Optional[str], Outcome]:
     """Lease a pool host for one child: ``(lease, note, outcome)``.
 
     ``lease`` is None when the child runs unplaced; ``note`` is the transcript line, None when the task neither asked
     nor gave a ``studio_reason``.
     ``outcome.host`` is ``NOT_STARTED`` when the child must not run at all; ``note`` is then its error line.
+    ``brief`` is the task's text: it narrows the hosts (:func:`_capable`).
     Waits at most ``ASK_BUDGET_S`` for the lease (``default`` mode: ``delegation.pool_wait_seconds``) plus the bounded
     probe, less once ``cancelled()``; with no time budget while the Studio agent pause is on. Never raises.
     """
-    paused = _wait_while_paused(child_task_id, placement, cancelled, on_wait)
+    paused = _wait_while_paused(child_task_id, placement, cancelled, on_wait, brief)
     if paused is not None:
         lease, note, outcome = paused
     elif not _wants_pool(placement):
@@ -744,9 +783,9 @@ def acquire(child_task_id: str, placement, cancelled: Callable[[], bool] = lambd
     else:
         with _tallied():
             if mode() == MODE_DEFAULT:
-                lease, note, outcome = _wait_for_pool(child_task_id, cancelled, on_wait)
+                lease, note, outcome = _wait_for_pool(child_task_id, cancelled, on_wait, brief)
             else:
-                lease, note, outcome = _place(child_task_id, placement, cancelled)
+                lease, note, outcome = _place(child_task_id, placement, cancelled, brief)
     if child_host_recorder is not None:
         try:
             child_host_recorder(outcome)
@@ -755,7 +794,7 @@ def acquire(child_task_id: str, placement, cancelled: Callable[[], bool] = lambd
     return lease, note, outcome
 
 
-def _place(child_task_id: str, placement: str, cancelled: Callable[[], bool],
+def _place(child_task_id: str, placement: str, cancelled: Callable[[], bool], brief: str = "",
            ) -> Tuple[Optional[PoolLease], str, Outcome]:
     def _fallback(reason: str, detail: str) -> Tuple[None, str, Outcome]:
         _count(f"fallback:{reason}")
@@ -773,7 +812,7 @@ def _place(child_task_id: str, placement: str, cancelled: Callable[[], bool],
 
     if placement != PLACEMENT_POOL:
         return _fallback("invalid_value", f"unknown placement value {placement!r} (\"pool\" or \"studio\")")
-    got = _try_place(child_task_id, cancelled)
+    got = _try_place(child_task_id, cancelled, None, brief)
     if isinstance(got, Refusal):
         return _fallback(got.code, got.detail)
     with _lane_lock:
@@ -781,8 +820,8 @@ def _place(child_task_id: str, placement: str, cancelled: Callable[[], bool],
     return got
 
 
-def _usable_hosts():
-    """The active pool hosts, or the :class:`Refusal` that says why there are none."""
+def _usable_hosts(brief: str = ""):
+    """The active pool hosts that have what ``brief`` needs, or the :class:`Refusal` that says why there are none."""
     if mode() == MODE_OFF:
         return Refusal("knob_off", "delegation.pool_placement is off")
     pinned = pinned_terminal_backend()
@@ -792,14 +831,14 @@ def _usable_hosts():
         hosts = _pool_hosts()
     except Exception as exc:
         return Refusal("no_pool", f"pool unreadable ({type(exc).__name__}: {exc})")
-    return hosts or Refusal("no_pool", "no active pool host")
+    return _capable(hosts, brief) if hosts else Refusal("no_pool", "no active pool host")
 
 
-def _try_place(child_task_id: str, cancelled: Callable[[], bool], bad: Optional[set] = None):
+def _try_place(child_task_id: str, cancelled: Callable[[], bool], bad: Optional[set] = None, brief: str = ""):
     """One lease attempt of at most ``ASK_BUDGET_S``: ``(lease, note, outcome)`` or a :class:`Refusal`. Never raises.
     ``bad`` names hosts whose probe failed: the first ask leaves them out. Once the others refuse that ask they are
     asked again, so a host that recovers is taken."""
-    hosts = _usable_hosts()
+    hosts = _usable_hosts(brief)
     if isinstance(hosts, Refusal):
         return hosts
     try:
@@ -839,7 +878,9 @@ def _try_place(child_task_id: str, cancelled: Callable[[], bool], bad: Optional[
             f"are swept too. Data a test keeps rewriting (databases, crash tests, a tree copy per case) goes in $TMPDIR, "
             # One such test in its starting directory wrote 149 GB to a host's drive in 48 minutes (t_adae3036).
             f"which is RAM on a pool host and shared: under 4 GB at once, delete each case as it ends. "
-            f"Give the absolute path or the branch in your final answer.")
+            f"Give the absolute path or the branch in your final answer. If this host lacks something the task cannot do "
+            f"without (a mount, a program, a sign-in), stop and start your final answer with \"Blocked on {host.name}:\" "
+            f"and what is missing: your caller is then told at once that the task failed.")
     return lease, note, Outcome(host.name, True)
 
 

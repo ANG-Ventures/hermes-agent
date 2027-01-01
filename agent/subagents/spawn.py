@@ -51,6 +51,7 @@ from agent.subagents.config import (
 from agent.subagents import batch as _batch_mod
 from agent.subagents.batch import _Batch, _announce_batch, _capture_origin, _resolve_async_wake_sid, _run_batch, _settle_refused_transcripts
 from agent.subagents.child_starter import ChildStarter
+from agent.subagents import dispatch_state
 from agent.subagents.dispatch_state import FailureNotices, dispatch_note, drop_queued_child
 from agent.subagents.hang import ChildHung, NoFirstCall, calls_made, first_call_seconds, last_step, started_no_call, time_first_call
 from agent.subagents.progress import (
@@ -2905,7 +2906,7 @@ def _run_single_child(
             child_task_id, getattr(child, "_delegate_placement", None),
             cancelled=lambda: getattr(child, "_interrupt_requested", False) is True,
             on_wait=lambda text, report: _note_placement_wait(child, child_progress_cb, text, report),
-            studio_reason=getattr(child, "_delegate_studio_reason", None))
+            studio_reason=getattr(child, "_delegate_studio_reason", None), brief=getattr(child, "_delegate_brief", ""))
         child._placement_label = _pool_outcome.label
         child._placement_outcome = _pool_outcome
         if _pool_outcome.host == _dpp.NOT_STARTED:
@@ -3329,7 +3330,7 @@ def _run_single_child(
         # it instead of silently accepting zero-content "success". A returned
         # failed=True (non-retryable API error) is failed/error, not
         # completed/max_iterations; see _classify_child_outcome.
-        status, exit_reason = _classify_child_outcome(result)
+        status, exit_reason = _classify_child_outcome(result := _dpp.mark_blocked(_pool_lease, result))
         # Upstream: an interrupted child reports what it had so far; the loop's placeholder becomes the error.
         interrupt_note = ""
         if status == "interrupted" and (_partial := _child_run._interrupted_partial(child, result)):
@@ -4979,7 +4980,8 @@ def _delegate_task_impl(
         model=creds.get("model"), task_transcripts=_task_transcripts,
         context=context, role=top_role, origin_session_id=_wake_sid)
     failures = starter.notices = FailureNotices(
-        _batch_owned, starter.unit_id, task_list, live_paths=live_paths, show_paths=_show_paths, refused=refused)
+        _batch_owned, starter.unit_id, task_list, live_paths=live_paths, show_paths=_show_paths, refused=refused,
+        send=dispatch_state.unit_child_failed if _recovery_spec else None)  # never for a batch a child starts itself
     for i, t in enumerate(task_list):
         route = routes[i]
         if route.error:
@@ -5221,6 +5223,8 @@ def _delegate_task_impl(
             if not honor_parent_interrupt and isinstance(unit_id, str) and entry.get("status") != TIMED_OUT_RUNNING:
                 if _batch_mod.record_unit_child(unit_id, entry) != "dropped" and siblings_live:
                     failures.report(entry)
+            elif failures.send is not None and siblings_live:
+                failures.report(entry)
 
         if n_tasks == 1:
             # Single task -- run directly (no thread pool overhead)

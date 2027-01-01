@@ -42,6 +42,12 @@ logger = logging.getLogger("agent.subagents.background")
 #: Card event that marks a unit's record drained (delivered, settled); the card status alone is not
 #: the marker, so a ``/stop`` that archives a card whose runner already wrote ``done`` still drains.
 DRAINED_EVENT = "delegation_drained"
+#: Card events of a child that failed while its siblings run: written by the unit's process, then by the gateway that
+#: told the parent (so a restarted gateway does not tell it again).
+CHILD_FAILED_EVENT = "delegation_child_failed"
+CHILD_FAILED_TOLD_EVENT = "delegation_child_failed_told"
+#: What the early notice shows of the child's result entry.
+NOTICE_FIELDS = ("task_index", "status", "error", "failure_reason", "duration_seconds", "live_transcript")
 #: Card statuses that end a unit: the runner completed it, K2 parked it, or a cancel archived it.
 ENDED_STATUSES = ("done", "blocked", "archived")
 #: The ``delegations`` card of a unit whose record is terminal or missing is archived after this.
@@ -588,6 +594,31 @@ def _replay_cancels(conn, live: Dict[str, str]) -> None:
             logger.warning("async_delegation_kanban_cancel_replay_failed task_id=%s", task_id, exc_info=True)
 
 
+def _tell_failed_children(conn, running: Dict[str, str]) -> None:
+    """Tell the parent of each running unit which children failed since the last pass. Steady state is one indexed read
+    per running unit."""
+    from agent.subagents import background as ad
+
+    kb = _kb()
+    for delegation_id, task_id in running.items():
+        try:
+            # ``+kind``: per card, as in ``_ended_cards``.
+            rows = conn.execute(
+                "SELECT id, payload FROM task_events WHERE task_id = ? AND +kind = ? AND id > COALESCE((SELECT MAX(id) "
+                "FROM task_events WHERE task_id = ? AND +kind = ?), 0) ORDER BY id",
+                (task_id, CHILD_FAILED_EVENT, task_id, CHILD_FAILED_TOLD_EVENT)).fetchall()
+            if not rows:
+                continue
+            with ad._records_lock:
+                n_tasks = len((ad._records.get(delegation_id) or {}).get("goals") or [])
+            with kb.write_txn(conn):
+                kb._append_event(conn, task_id, CHILD_FAILED_TOLD_EVENT, {"delegation_id": delegation_id})
+            for row in rows:
+                ad.push_task_failure_notice(delegation_id, json.loads(row["payload"]), n_tasks=n_tasks)
+        except Exception:
+            logger.warning("async_delegation_kanban_child_failure_untold task_id=%s", task_id, exc_info=True)
+
+
 def cancelled_during_launch(delegation_id: str, attempt_id: str, profile_home: Path) -> bool:
     """The record left ``running`` on *attempt_id* (cancelled) while the card was being spawned."""
     try:
@@ -943,6 +974,7 @@ def drain_profile(profile_home: Path, boot_id: str, *,
                 ended.append((row, body))
         lost = []
         seen = {body["delegation_id"] for _, body in ended}
+        _tell_failed_children(conn, {d: t for d, t in live.items() if t and d not in seen})
         for delegation_id, task_id in live.items():
             if delegation_id in seen or not task_id:
                 continue

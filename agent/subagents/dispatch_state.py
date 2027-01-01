@@ -5,14 +5,18 @@ from __future__ import annotations
 
 import contextvars
 import threading
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from functools import partial
-from typing import Any
+from typing import Any, Optional
 
 from agent.subagents.batch import _waiting_on_resume
 from agent.subagents.child_run import _fabricated_entry
 from agent.subagents.progress import SUBAGENT_FAILURE_STATUSES, _quiet
 from agent.subagents.registry import _active_subagents, _active_subagents_lock
+
+#: Set by the process that runs one background unit (tools/delegation_unit_worker.py): takes a failed child's entry to
+#: the gateway, which holds the parent's queue. None in every other process.
+unit_child_failed: Optional[Callable[[dict[str, Any]], None]] = None
 
 
 def drop_queued_child(child: Any) -> None:
@@ -57,12 +61,15 @@ class FailureNotices:
     record its unit got before the first child started (``child_starter``). From then on the join does."""
 
     def __init__(self, enabled: bool, unit_id: str, task_list: list[dict[str, Any]], *, live_paths: list,
-                 show_paths: bool, refused: Sequence[dict[str, Any]] = ()) -> None:
+                 show_paths: bool, refused: Sequence[dict[str, Any]] = (),
+                 send: Optional[Callable[[dict[str, Any]], None]] = None) -> None:
+        """``send``: this is a background unit in its own process, so a failure goes out through it (``unit_child_failed``)."""
+        self.send = send
         self.unit_id, self.n_tasks, self.live_paths = unit_id, len(task_list), live_paths if show_paths else []
         self._refused = refused  # the caller's live list: these tasks get no child
         self._lock, self._reported, self._watched = threading.Lock(), set(), set()
         self._joining = threading.Event()
-        self._enabled = enabled and self.n_tasks > 1
+        self._enabled = (enabled or send is not None) and self.n_tasks > 1
 
     def watch(self, started: dict[int, Any]) -> None:
         """Report each child in ``started`` (index -> future, the caller's live dict) that fails before the join."""
@@ -98,7 +105,10 @@ class FailureNotices:
             if not self._enabled or index in self._reported:
                 return
             self._reported.add(index)
-            from agent.subagents.background import push_task_failure_notice
             path = self.live_paths[index] if isinstance(index, int) and index < len(self.live_paths) else None
-            push_task_failure_notice(self.unit_id, {**entry, **({"live_transcript": path} if path else {})},
-                                     n_tasks=self.n_tasks)
+            entry = {**entry, **({"live_transcript": path} if path else {})}
+            if self.send is not None:
+                self.send(entry)
+                return
+            from agent.subagents.background import push_task_failure_notice
+            push_task_failure_notice(self.unit_id, entry, n_tasks=self.n_tasks)

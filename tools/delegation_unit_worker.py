@@ -103,6 +103,21 @@ def complete_card(task_id: str, summary: str, metadata: Optional[Dict[str, Any]]
         return False
 
 
+def report_failed_child(task_id: str, entry: Dict[str, Any]) -> None:
+    """Put one failed child on this run's card while its siblings run. The gateway's drain tells the parent
+    (``async_delegation_kanban._tell_failed_children``); the unit's result still carries the whole entry."""
+    from agent.subagents.redaction import redact_child_result
+    from tools import async_delegation_kanban as akb
+
+    kept = redact_child_result({k: entry[k] for k in akb.NOTICE_FIELDS if entry.get(k) is not None})
+    kb = _kb()
+    try:
+        with kb.connect_closing(board=_board()) as conn, kb.write_txn(conn):
+            kb._append_event(conn, task_id, akb.CHILD_FAILED_EVENT, kept, run_id=_run_id())
+    except Exception as exc:
+        _log(f"failed child {entry.get('task_index')} not reported early ({type(exc).__name__}: {exc})")
+
+
 class _Beat(threading.Thread):
     """§5.3.5: pure liveness beat (independent of child activity) + the cancel read."""
 
@@ -437,6 +452,7 @@ def run(*, runner_factory: Optional[Callable[[Dict[str, Any], Any], Callable[[],
     beat.start()
     status = "error"
     exit_code = 0
+    from agent.subagents import dispatch_state
     from tools import delegate_pool_placement
     from hermes_cli.cron import _restore_signal_handlers
 
@@ -448,6 +464,7 @@ def run(*, runner_factory: Optional[Callable[[Dict[str, Any], Any], Callable[[],
             steps.done("first_child")  # built, and its host leased; its turn starts next
 
     delegate_pool_placement.child_host_recorder = _child_placed
+    dispatch_state.unit_child_failed = lambda entry: report_failed_child(task_id, entry)
     replaced = _record_lanes_on_signal(parent_box)
     try:
         _isolate_process_checkpoint(task_id)
@@ -512,6 +529,7 @@ def run(*, runner_factory: Optional[Callable[[Dict[str, Any], Any], Callable[[],
         beat.stop.set()
         _restore_signal_handlers(replaced)
         delegate_pool_placement.child_host_recorder = None
+        dispatch_state.unit_child_failed = None
     complete_card(task_id, status, {"delegation_id": delegation_id, "status": status,
                                     "child_placement": [o._asdict() for o in child_hosts]})
     return exit_code
