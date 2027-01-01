@@ -6102,7 +6102,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     try:
         lo.enroll(conn, enr["namespace"], board=board, large=tr.large,   # idempotent for the same namespace and board
                   compact=tr.compact_index, attribution=tr.attribution,   # t_eb9d3edf: format + label preflight
-                  split=tr.split_index, continues=bool(enr.get(kbs.REENROL_KEY) or lsw.continues(board)))
+                  split=tr.split_index, continues=lsw.continues(board, enr))
         person.keep_proof(conn, tr)
         capture = lsw.still_enrolled(conn, board, dry_run)
     except lo.LinearOutRefused as exc:
@@ -6328,12 +6328,12 @@ def _cmd_linear_secrets(args: argparse.Namespace) -> int:
     if refusal:
         return _err(refusal)
     from hermes_cli import kanban_backend_setting as kbs, kanban_linear_mask as km, kanban_linear_out as lo
-    from hermes_cli import kanban_linear_secret_release as sr
+    from hermes_cli import kanban_linear_secret_release as sr, kanban_linear_switch as lsw
     if not kb.kanban_db_path().exists():
         return _err("kanban: linear-secrets: no board database to read", 2)
     try:
         with kbc.connect_closing(readonly=True) as conn, kbc.linear_dry_run_copy(conn) as copy:
-            texts = sr.triage(copy, keep_sent=bool((kbs.linear_enrollment(kb.get_current_board()) or {}).get(kbs.REENROL_KEY)))
+            texts = sr.triage(copy, keep_sent=lsw.continues(b := kb.get_current_board(), kbs.linear_enrollment(b)))
     except lo.LinearOutRefused as exc:
         return _err(f"kanban: linear-secrets: {exc.code}: {exc}", 2)
     counts = {s: sum(t["state"] == s for t in texts) for s in (sr.RELEASED, sr.REFUSED, km.MASKED)}
