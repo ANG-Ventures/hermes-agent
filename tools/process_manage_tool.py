@@ -6,6 +6,7 @@ import json
 from terminal_backends.process_registry import _not_found, _redact_process_result, process_registry
 from terminal_backends.process_registry_wait import process_deadline_floor
 from tools.registry import registry, tool_error
+from tools.terminal_hints import process_limit_note
 
 PROCESS_SCHEMA = {
     "name": "process_manage",
@@ -83,6 +84,16 @@ _SESSION_ACTIONS = {
 }
 
 
+def _with_limit_note(session_id: str, result: dict) -> dict:
+    """*result* with the foreground tool's process-limit note when the output shows a refused fork. Only for a process in this
+    session's own cgroup: one on another machine, in a container or in its own systemd unit has another limit."""
+    session = process_registry.get(session_id)
+    if session is not None and session.pid_scope == "host" and not session.systemd_unit:
+        if note := process_limit_note(str(result.get("output") or result.get("output_preview") or "")):
+            result["hint"] = note
+    return result
+
+
 def _handle_process(args, **kw):
     action = args.get("action", "")
     # Coerce to string — some models send session_id as an integer
@@ -108,7 +119,8 @@ def _handle_process(args, **kw):
             # Fork: the policy just promised a completion turn, so deliver it even where
             # display.background_process_agent_notify suppresses model-requested ones.
             process_registry.require_completion(session_id)
-        return json.dumps(_redact_process_result(result) if redact else result, ensure_ascii=False)
+        return json.dumps(_with_limit_note(session_id, _redact_process_result(result)) if redact else result,
+                          ensure_ascii=False)
     return tool_error(f"Unknown process action: {action}. Use: list, poll, log, wait, kill, write, submit, close, handoff")
 
 

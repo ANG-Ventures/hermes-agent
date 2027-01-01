@@ -181,14 +181,14 @@ def test_a_review_the_fleet_pause_holds_is_bound_to_its_origin_and_its_origin_is
         assert loop_host.origin_bound(conn, row, _plan(), None, {}) is True and asked == [review]
 
 
-def _door_7002_only_on_ace_ai(moved, monkeypatch) -> None:
+def _door_7002_only_on_one_host(moved, monkeypatch) -> None:
     """Both pool hosts can run a loop; the relay door alpha's provider calls answers on ace-ai only."""
     _switch(moved, monkeypatch, "ci-box", "ace-ai", default="studio", also="Also answers: 7002 (cpa) on ace-ai\n")
     _profile(moved, config=_provider(key_env="RIG_KEY", base_url="http://127.0.0.1:7002/v1"))
 
 
 def test_a_review_bound_to_a_host_without_its_providers_door_holds_no_budget(moved, monkeypatch):
-    _door_7002_only_on_ace_ai(moved, monkeypatch)
+    _door_7002_only_on_one_host(moved, monkeypatch)
     monkeypatch.setattr(kbd, "_root_kanban_cfg", lambda: {"placement": {"continuation": "enforce"}})
     with kb.connect_closing() as conn:
         review = kb.create_task(conn, title="r", assignee="alpha", body=HOSTED, priority=9)
@@ -204,7 +204,7 @@ def test_a_review_bound_to_a_host_without_its_providers_door_holds_no_budget(mov
 def test_a_review_holds_budget_for_a_host_exactly_when_its_launch_there_runs_the_loop(moved, monkeypatch):
     """The reservation (``review_start_wait``, the pre-filter's one rule) and the launch check
     (``passes_start_line``) for one card and the host it is bound to, on a home the board moved to."""
-    _door_7002_only_on_ace_ai(moved, monkeypatch)
+    _door_7002_only_on_one_host(moved, monkeypatch)
     seen = []
     with kb.connect_closing() as conn:
         host_loop = functools.partial(loop_host.passes_start_line, conn, lane_of=lambda assignee: None, now=0, capped=False)

@@ -3,7 +3,7 @@
 A card pinned ``host:<id>`` to a pool member that is draining (fleet-roles.json
 ``state``) or disabled (kanban-pool.json ``enabled: false``) waits until an
 operator re-pins it or re-admits the host; nothing else moves it. 2026-10-11:
-t_d69f0790 / t_b83edbdc sat 25 min on a draining ci-box reading
+t_d69f0790 / t_b83edbdc sat 25 min on a draining CI host reading
 ``pin_host_full``. After ``DRAINED_PIN_NOTIFY_SECONDS`` of one wait episode
 (the ``since`` of its latest ``placement_wait`` event) the dispatcher posts ONE
 line, latched per ``(task_id, since)`` in the board state dir, and only once the

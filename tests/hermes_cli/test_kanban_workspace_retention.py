@@ -34,7 +34,7 @@ def _scan_ignores_real_home_cwds(monkeypatch):
 
     The scan is machine-wide by design, so on a fleet host it lists live gateway
     and worker cwds under ``~/.hermes``; ``_process_cwds`` then stats each one and
-    the home-IO guard fails the test (rc=1 on ace-ai at base 9c6148e79f and head
+    the home-IO guard fails the test (rc=1 on a pool host at base 9c6148e79f and head
     alike, depending only on which processes were running). No candidate here
     lives under the real root, so those entries cannot change any verdict.
     """

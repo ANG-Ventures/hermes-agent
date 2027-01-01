@@ -59,15 +59,14 @@ def _is_wal(conn: sqlite3.Connection) -> bool:
 
 
 def append_journal_line(conn: sqlite3.Connection, board: Optional[str], task_id, kind: str, payload, **kw) -> None:
-    """Take the line under the lock, so its ``seq`` is the commit order. On a WAL board the lines go to the file once
-    the lock is free (:func:`commit`), and their fsync, one per transaction, runs before the board call returns. A
-    rollback-journal board writes and syncs the line before COMMIT: there a power loss just after COMMIT can still
-    undo the commit, and the line is what is left."""
+    """Take the line under the lock, so its ``seq`` is the commit order. The lines go to the file once the lock is free
+    (:func:`commit`), and their fsync, one per transaction, runs before the board call returns. So a write that COMMIT
+    refuses leaves no line, and one whose call has returned has its line on the disk: also on a rollback-journal board,
+    where a power loss just after COMMIT can still undo the commit."""
     if _dry.active():
-        return      # its write is rolled back, and a rollback-journal board would sync the line first
-    into = _open_journal(conn, board) if _is_wal(conn) else None
+        return      # its write is rolled back
     with journal_step(conn):
-        kanban_journal.append(board, task_id, kind, payload, into=into, **kw)
+        kanban_journal.append(board, task_id, kind, payload, into=_open_journal(conn, board), **kw)
 
 
 def _write_journal(conn: sqlite3.Connection, clock: TxnClock) -> None:

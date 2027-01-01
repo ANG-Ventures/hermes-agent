@@ -1,7 +1,7 @@
 """``refresh --all`` cooldown for a learned repo that fails over every transport (t_22f84468).
 
 A learned repo (cloned here this week, not in ``worktree_cache.repos``) that GitHub refuses on every
-transport (ANG-Ventures/claude-bridge on ACE-AI, 2026-12-16) was retried over HTTPS and SSH on every
+transport (ANG-Ventures/claude-bridge on a pool host, 2026-12-16) was retried over HTTPS and SSH on every
 timer pass. ``refresh --all`` now skips it for a bounded cooldown, and says so on every pass.
 
 Hermetic: HOME, HERMES_HOME, TMPDIR, the mirrors root, the templates root, the ledger, the create log
@@ -146,7 +146,7 @@ def _cooldown_file():
 
 
 def test_learned_repo_failing_every_transport_is_not_retried_on_the_next_pass(scratch, capsys):
-    """Base behaviour (the ACE-AI claude-bridge case): every --all pass re-tries HTTPS and SSH. Now the
+    """Base behaviour (the claude-bridge case): every --all pass re-tries HTTPS and SSH. Now the
     second pass inside the cooldown makes no clone/fetch, reports status=cooldown, and still exits 1."""
     _learn(scratch, T0 - 60)
     _reach(scratch, False)

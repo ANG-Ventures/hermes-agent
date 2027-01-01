@@ -55,13 +55,14 @@ class _Chat:
         gate.resolve_gateway_approval_card(self.key, self.answer, data["request_id"], actor_id=self.answerer,
                                            extra=self.extra)
 
-    def call(self, reason="load the new config", cron_session="", **session):
+    def call(self, reason="load the new config", cron_session="", owner_message=None, **session):
         tokens = set_session_vars(platform=self.source.platform.value, chat_id="123", chat_type=self.chat_type, user_id=self.user, user_name="Ace",
                                   actor_id=self.user, actor_name="Ace", session_key=self.key,
                                   cron_session=cron_session, **session)
         gate.register_gateway_notify(self.key, self._ask)
         try:
-            return json.loads(registry.dispatch("gateway_restart", {"reason": reason}))
+            return json.loads(registry.dispatch("gateway_restart", {
+                "reason": reason, **({} if owner_message is None else {"owner_message": owner_message})}))
         finally:
             gate.unregister_gateway_notify(self.key)
             clear_session_vars(tokens)
@@ -72,7 +73,8 @@ class _Chat:
 
 # The host's restart gate as the tool calls it: one record file, judged and spent as fleet/restart-approval.py (repo
 # hermes-home) does, with its environment overrides. ``verified`` is the key of the message the gate read back from the
-# chat as the owner's, None when it read none.
+# chat as the owner's, None when it read none. ``record`` takes any message unless a file ``refuses`` says why not; like
+# the real gate, a check reads the message back only for the gateway ``default``.
 _GATE = """import json, os, sys, time
 here, env = os.path.dirname(os.path.abspath(__file__)), os.environ
 args = sys.argv[1:]
@@ -82,6 +84,17 @@ with open(os.path.join(here, "calls.jsonl"), "a") as log:
     log.write(json.dumps({"args": args, "session": env.get("HERMES_SESSION_KEY")}) + "\\n")
 root = env.get("HERMES_HOME_ROOT") or os.path.join(os.path.expanduser("~"), ".hermes")
 path = os.path.join(env.get("RESTART_APPROVALS_DIR") or os.path.join(root, "state", "restart-approvals"), "record.json")
+if args[0] == "record":
+    given = dict(a[2:].split("=", 1) for a in args if a.startswith("--") and "=" in a)
+    refuses = os.path.join(here, "refuses")
+    if os.path.exists(refuses):
+        sys.exit(f"restart-approval: refused: --message {given['message']}: {open(refuses).read()}")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    json.dump({"scope": [arg("--scope")], "expires": time.time() + 600, "consumed": [], "given": given,
+               "owner": env.get("HERMES_SESSION_KEY"), "message": {"ref": given["message"]}, "source": "quote",
+               "verified": given["message"] if arg("--scope") == "default" else None}, open(path, "w"))
+    print(path)
+    sys.exit(0)
 if "--peek" not in args and os.path.exists(os.path.join(here, "swap.json")):  # recorded since the peek, same file name
     os.replace(os.path.join(here, "swap.json"), path)
 dies = os.path.join(here, "dies")  # how the spending call dies, when it does: "before" or "after" the spend
@@ -108,7 +121,7 @@ if "--peek" not in args:
         json.dump(rec, open(path, "w"))
         if die:
             sys.exit(1)
-row = {"file": path, "consumed": {s: rec.get("by", {"caller": "another", "pid": 1}) for s in rec["consumed"]},
+row = {"file": path, "message": rec.get("message"), "source": rec.get("source"), "consumed": {s: rec.get("by", {"caller": "another", "pid": 1}) for s in rec["consumed"]},
        **({"verified": {"id": "1", "key": rec["verified"]}} if rec["verified"] else {})}
 print(json.dumps({"approved": ok, "records": [row] if ok or "--expect-id" in args else []}))
 if not ok:
@@ -140,9 +153,86 @@ class _Gate:
     def consumed(self):
         return json.loads(self.record.read_text(encoding="utf-8"))["consumed"]
 
-    def spends(self):
+    def _calls(self, verb):
         calls = [json.loads(line)["args"] for line in (self.dir / "calls.jsonl").read_text(encoding="utf-8").splitlines()]
-        return [args for args in calls if "--peek" not in args]
+        return [args for args in calls if args[0] == verb]
+
+    def spends(self):
+        return [args for args in self._calls("check") if "--peek" not in args]
+
+    def records(self):
+        return self._calls("record")
+
+
+@pytest.fixture
+def no_prompt(monkeypatch):
+    """Any approval prompt of the tool fails the test, also one nobody could be shown."""
+    def asked(*_args, **_kw):
+        raise AssertionError("the tool prompted for a restart")
+    monkeypatch.setattr("tools.gateway_restart_tool.request_elicitation_consent", asked)
+
+
+@pytest.mark.parametrize("chat_args", [{}, {"admins": (), "chat_type": "group"}])
+def test_the_message_the_call_names_is_recorded_and_spent_with_no_prompt(tmp_path, monkeypatch, no_prompt, chat_args):
+    chat = _Chat(tmp_path, monkeypatch, **chat_args)
+    gate_file = _Gate(chat)
+    gate_file.record.unlink()
+    out = chat.call("--no-interrupt", owner_message=" telegram:42 ")  # a reason that looks like a flag is still a reason
+    assert out.get("status") == "filed", out
+    assert len(chat.requests()) == 1 and gate_file.consumed() == ["default"]
+    record = json.loads(gate_file.record.read_text(encoding="utf-8"))
+    assert record["given"] == {"message": "telegram:42", "reason": "--no-interrupt", "recorded-by": "Ace (telegram:77)"}
+    assert record["owner"] == chat.key and len(gate_file.records()) == 1
+
+
+def test_with_no_record_and_no_message_the_call_asks_for_the_message_and_prompts_nobody(tmp_path, monkeypatch, no_prompt):
+    chat = _Chat(tmp_path, monkeypatch)
+    gate_file = _Gate(chat)
+    gate_file.record.unlink()
+    error = chat.call()["error"]
+    assert "owner_message" in error and "Nothing was filed" in error
+    assert chat.requests() == [] and gate_file.records() == []
+
+
+def test_a_message_the_gate_refuses_files_nothing_and_its_reason_reaches_the_agent(tmp_path, monkeypatch, no_prompt):
+    chat = _Chat(tmp_path, monkeypatch)
+    gate_file = _Gate(chat)
+    gate_file.record.unlink()
+    (gate_file.dir / "refuses").write_text("it is over 24 hours old", encoding="utf-8")
+    error = chat.call(owner_message="telegram:42")["error"]
+    assert "restart-approval: refused: --message telegram:42: it is over 24 hours old" in error
+    assert "venue: telegram" in error and "Nothing was filed" in error
+    assert chat.requests() == [] and not gate_file.record.exists()
+
+
+def test_an_unspent_record_is_spent_once_and_the_named_message_is_not_recorded_too(tmp_path, monkeypatch, no_prompt):
+    chat = _Chat(tmp_path, monkeypatch)
+    gate_file = _Gate(chat)
+    assert chat.call(owner_message="telegram:42").get("status") == "filed"
+    assert len(chat.requests()) == len(gate_file.spends()) == 1 and gate_file.records() == []
+
+
+def test_a_gateway_whose_messages_the_gate_does_not_read_back_restarts_on_the_named_message(tmp_path, monkeypatch, no_prompt):
+    """The gate reads a message back at a check only for the gateway that needs his word. A retry finds the record."""
+    from hermes_constants import get_default_hermes_root
+
+    chat = _Chat(tmp_path, monkeypatch)
+    gate_file = _Gate(chat)
+    gate_file.record.unlink()
+    home = get_default_hermes_root() / "profiles" / "aegis"
+    home.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    (gate_file.dir / "dies").write_text("before", encoding="utf-8")
+    assert "still unspent" in chat.call(owner_message="telegram:42")["error"]
+    (gate_file.dir / "dies").unlink()
+    assert chat.call(owner_message="telegram:42").get("status") == "filed"
+    assert gate_file.consumed() == ["aegis"] and len(gate_file.records()) == 1
+
+
+def test_a_host_with_no_restart_gate_still_prompts(tmp_path, monkeypatch):
+    chat = _Chat(tmp_path, monkeypatch, answer="deny")
+    assert "it was not approved" in chat.call(owner_message="telegram:42")["error"]
+    assert len(chat.prompts) == 1 and chat.requests() == []
 
 
 @pytest.mark.parametrize("chat_args", [
@@ -164,24 +254,23 @@ def test_the_owners_recorded_word_restarts_with_no_prompt_and_is_spent_once(tmp_
 
 @pytest.mark.parametrize("record", [
     {"scope": ["aegis"]}, {"expires": 1.0}, {"consumed": ["default"]}, {"owner": "another-session"},
-    {"verified": None},  # a quote or a standing policy: the gate read no message of his
+    {"verified": None},  # a quote: the gate read no message of his
+    {"verified": None, "source": "policy:auto-window.json", "message": {"ref": "telegram:1"}},
 ])
-def test_a_record_that_is_not_his_unspent_word_for_this_gateway_changes_nothing(tmp_path, monkeypatch, record):
-    chat = _Chat(tmp_path, monkeypatch, answer="deny")
+def test_a_record_that_is_not_his_unspent_word_for_this_gateway_files_nothing(tmp_path, monkeypatch, no_prompt, record):
+    chat = _Chat(tmp_path, monkeypatch)
     gate_file = _Gate(chat, **record)
-    assert "it was not approved" in chat.call()["error"]
-    assert len(chat.prompts) == 1 and chat.requests() == [] and gate_file.spends() == []
-
-    chat.answer = "once"
-    assert chat.call()["status"] == "filed" and len(chat.prompts) == 2
+    assert "owner_message" in chat.call()["error"]
+    assert chat.requests() == [] and gate_file.spends() == []
 
 
 @pytest.mark.parametrize("script", ["import sys; sys.exit(1)", "print('{}')", "raise SystemExit('{')"])
-def test_a_gate_that_gives_no_answer_leaves_the_prompt(tmp_path, monkeypatch, script):
-    chat = _Chat(tmp_path, monkeypatch, answer="deny")
+@pytest.mark.parametrize("owner_message", [None, "telegram:42"])
+def test_a_gate_that_gives_no_answer_files_nothing_and_prompts_nobody(tmp_path, monkeypatch, no_prompt, script, owner_message):
+    chat = _Chat(tmp_path, monkeypatch)
     (_Gate(chat).dir / "restart-approval.py").write_text(script, encoding="utf-8")
-    assert "it was not approved" in chat.call()["error"]
-    assert len(chat.prompts) == 1 and chat.requests() == []
+    assert "othing was filed" in chat.call(owner_message=owner_message)["error"]
+    assert chat.requests() == []
 
 
 def test_a_recorded_word_the_gate_does_not_release_files_nothing_and_asks_nobody(tmp_path, monkeypatch):
@@ -202,25 +291,25 @@ def test_a_record_that_took_the_place_of_the_one_read_is_not_spent(tmp_path, mon
 
 @pytest.mark.parametrize("override", [
     "RESTART_APPROVAL_SESSION", "RESTART_APPROVAL_HOLDER", "RESTART_APPROVAL_TAKEOVER", "WINDOW_CALLER_KEY"])
-def test_a_variable_the_gateway_inherited_does_not_spend_another_sessions_word(tmp_path, monkeypatch, override):
-    chat = _Chat(tmp_path, monkeypatch, answer="deny")
+def test_a_variable_the_gateway_inherited_does_not_spend_another_sessions_word(tmp_path, monkeypatch, no_prompt, override):
+    chat = _Chat(tmp_path, monkeypatch)
     gate_file = _Gate(chat, owner="another-session")
     monkeypatch.setenv(override, "another-session")
-    assert "it was not approved" in chat.call()["error"]
+    assert "owner_message" in chat.call()["error"]
     assert gate_file.spends() == [] and chat.requests() == []
 
 
 @pytest.mark.parametrize("override", [None, "HERMES_HOME_ROOT", "RESTART_APPROVALS_DIR"])
-def test_a_word_recorded_in_another_installation_is_not_spent(tmp_path, monkeypatch, override):
+def test_a_word_recorded_in_another_installation_is_not_spent(tmp_path, monkeypatch, no_prompt, override):
     """Both installations call their gateway ``default``."""
-    chat = _Chat(tmp_path, monkeypatch, answer="deny")
+    chat = _Chat(tmp_path, monkeypatch)
     gate_file = _Gate(chat)
     gate_file.record.unlink()
     monkeypatch.setenv("HOME", str(tmp_path / "other"))
     gate_file.record = gate_file.place(tmp_path / "other" / ".hermes")
     if override:
         monkeypatch.setenv(override, str(gate_file.record.parents[2 if override == "HERMES_HOME_ROOT" else 0]))
-    assert "it was not approved" in chat.call()["error"]
+    assert "owner_message" in chat.call()["error"]
     assert gate_file.consumed() == [] and chat.requests() == []
 
 
@@ -241,12 +330,12 @@ def test_a_nested_installation_spends_only_its_own_word(tmp_path, monkeypatch, n
     if own_gate:
         (nested / "fleet").mkdir()
         (nested / "fleet" / "restart-approval.py").write_text(_GATE, encoding="utf-8")
-    assert "it was not approved" in chat.call()["error"]
-    assert outer.consumed() == [] and chat.requests() == [] and len(chat.prompts) == 1
+    assert ("owner_message" if own_gate else "it was not approved") in chat.call()["error"]
+    assert outer.consumed() == [] and chat.requests() == [] and len(chat.prompts) == int(not own_gate)
 
     if own_gate:
         inner = outer.place(nested, scope=[name])
-        assert chat.call()["status"] == "filed" and len(chat.prompts) == 1
+        assert chat.call()["status"] == "filed" and chat.prompts == []
         assert json.loads(inner.read_text(encoding="utf-8"))["consumed"] == [name] and outer.consumed() == []
 
 

@@ -190,7 +190,7 @@ def _plan(home, fleet):
     return plan
 
 
-def test_d7_prism_queue_on_ci_box_holds_the_kanban_take_there(home):
+def test_d7_prism_queue_on_a_host_holds_the_kanban_take_there(home):
     t0 = time.time()
     f = Fleet(t0)
     f.busy["ci-box"] = 0.885                                      # alone: 0.885 + 2/256 = 0.893 fits; with 2 prism seats: 0.901

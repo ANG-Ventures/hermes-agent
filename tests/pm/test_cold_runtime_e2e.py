@@ -141,7 +141,7 @@ def test_cold_cli_builds_own_runtime_discovers_plugins_and_repairs_app(tmp_path,
         "UV_CACHE_DIR": str(tmp_path / "seed-cache"),
         # the hand-built env drops the session-wide MALLOC_ARENA_MAX (tests/_fixtures/bounds.py); uv needs it
         # under the harness RLIMIT_AS on many-core hosts or `uv sync` aborts "memory allocation of 15 bytes
-        # failed" (rc -6, ACE-AI 32t)
+        # failed" (rc -6, a pool host 32t)
         "MALLOC_ARENA_MAX": "2",
     }
     # Keep TLS functional on Nix without inheriting any application settings.

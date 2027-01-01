@@ -10,7 +10,10 @@ from types import SimpleNamespace
 import pytest
 
 from gateway import inbound_record
+from gateway.config import Platform
 from gateway.platforms.base import merge_pending_message_event
+from gateway.platforms.event import MessageEvent
+from gateway.session import SessionSource
 from tests.agent.test_redact_cards import VISA, _cfg
 from tests.gateway.test_discord_turn_prompt_parity import _DM, _USER, _Text, _Thread, _adapter
 from tests.gateway.test_inbound_record_card_mask import KNOB, _opened_turn_metadata, _spool
@@ -88,3 +91,20 @@ async def test_a_message_steered_into_a_turn_is_handled_as_before(monkeypatch):
     from gateway.run_busy import leftover_steer_display_metadata
     meta = leftover_steer_display_metadata(agent, text := agent._drain_pending_steer())
     assert meta == {} and runner._carry_over_event("key", event.source, text, meta).message_id is None
+
+
+@pytest.mark.parametrize(("own", "heard", "transcript"), [
+    ((), {"bob.ogg": "purple plan"}, None),
+    (("a.ogg",), {"a.ogg": "ship it", "bob.ogg": "purple plan"}, "ship it"),
+    (("a.ogg",), {"a.ogg": None, "bob.ogg": "purple plan"}, None),
+    (("pic.png", "a.ogg", "b.ogg"), {"a.ogg": "ship it", "b.ogg": "today"}, "ship it\ntoday"),
+], ids=["typed reply", "spoken reply", "his clip failed", "several files"])
+def test_the_transcript_is_of_the_senders_own_clips(own, heard, transcript):
+    """A turn also gets the clips of the message its sender replied to (t_ae5e5e2d)."""
+    event = MessageEvent(text="", message_id="123", source=SessionSource(platform=Platform.DISCORD, chat_id="9"))
+    event.record_sender(from_id="42", chat_id="9", text="", kind="photo" if "pic.png" in own else "voice" if own else "text",
+                        forwarded=False, edited=False)
+    event.record_said("", [f"/cache/{name}" for name in own])
+    clips = [{"path": f"/cache/{name}", "transcript": words, "provider": "fake"} for name, words in heard.items()]
+    inbound_record.attach_transcript(event, [clip["path"] for clip in clips], clips)
+    assert _record(event)["transcript"] == transcript
