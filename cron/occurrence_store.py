@@ -500,10 +500,18 @@ def _project(job, rows):
         job['quota_hold_until'] = job['next_run_at']  # this instant, and spelled alike: readers compare the text
 
 
+def _last_run_key(conn, jid):
+    """The schedule the last run of *jid* came from. None: no row of it, or a run by hand, which has no slot."""
+    row = conn.execute("SELECT schedule_key, cause FROM occurrences WHERE job_id=? AND state='done' "
+                       "ORDER BY updated_at DESC, rowid DESC LIMIT 1", (jid,)).fetchone()
+    return row[0] if row and row[1] != 'manual' else None
+
+
 def _adopt(conn, job, jid):
     """The fields decided until now: bring the rows of *job* in step with them. Returns where open rows were not
     (a write the mirror skipped), as ``jobs._occurrence_mismatches`` does."""
     from cron.jobs import _follow_slots, _occurrence_mismatches, _slots_of
+    from cron.quota_hold import park_edited_slot
     slots = _slots_of(job)
     rows = open_for(conn, jid)
     behind = _occurrence_mismatches(conn, jid, slots, job) if rows else []
@@ -515,7 +523,7 @@ def _adopt(conn, job, jid):
                 continue
         if row.state == 'held' and row.hold_reason != 'quota' and not job.get('unreachable_retry'):
             move(conn, row.id, expect='held', to='due')
-    _follow_slots(conn, jid, slots, {}, job)
+    _follow_slots(conn, jid, _slots_of(job) if park_edited_slot(job, _last_run_key(conn, jid)) else slots, {}, job)
     return behind
 
 

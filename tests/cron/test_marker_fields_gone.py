@@ -190,11 +190,104 @@ def test_boot_restores_only_an_exact_unstarted_attempt(home, clock, monkeypatch,
     assert len(pages) == (case != 'none')
     job = jobs.get_job(jid)
     assert not job.get('fire_claim')
+    if case == 'one-shot':  # its page asks for a re-run by hand, so the same save retires it
+        ahead = None
+        assert (job['state'], job['last_status']) == ('completed', 'unknown')
     assert job['next_run_at'] == (SLOT if case == 'none' else ahead)
     monkeypatch.setattr(executions, '_PROCESS_ID', 'the next boot')
     executions.recover_interrupted_executions()
-    if case not in ('restart_requeue', 'one-shot'):  # run again by its own request; still on the slot it never used
+    if case != 'restart_requeue':  # run again by its own request; still on the slot it never used
         assert _dispatch() == ([jid] if case == 'none' else [])
+
+
+@pytest.mark.parametrize('mode', ['off', 'shadow', 'on'])
+@pytest.mark.parametrize('started', [False, True])
+def test_a_one_shot_paged_for_a_re_run_by_hand_does_not_also_run_by_itself(home, clock, monkeypatch, pages, mode, started):  # health: allow F811 -- pytest fixtures
+    from cron.scheduler_provider import InProcessCronScheduler
+
+    _switch(home, mode)
+    jid = _job(schedule=SLOT)
+    clock['now'] += timedelta(hours=1)
+    assert _dispatch() == [jid]
+    attempt = _die_after_claim(monkeypatch, jid)
+    if started:
+        executions.mark_execution_running(attempt)
+    monkeypatch.setattr(executions, '_PROCESS_ID', 'the next boot')
+    monkeypatch.setattr(jobs, '_occ_brought_up', set())
+    assert InProcessCronScheduler().recover_interrupted() == 1
+    assert len(pages) == 1
+    job = jobs.get_job(jid)
+    assert (job['state'], job['last_status']) == ('completed', 'unknown')
+    assert _dispatch() == []
+    clock['now'] += timedelta(minutes=5)
+    jobs.rearm_oneshot(jid, clock['now'].isoformat())  # what the page says: cron resume --run-now
+    assert _dispatch() == [jid]
+
+
+def _boot(monkeypatch, name):
+    monkeypatch.setattr(executions, '_PROCESS_ID', name)
+    monkeypatch.setattr(jobs, '_occ_brought_up', set())
+
+
+def _reap_from_the_cli():
+    from tools import cronjob_tools
+
+    cronjob_tools._reap_stale_executions('another job')  # the first step of `hermes cron run <any job>`
+
+
+@pytest.mark.parametrize('mode', ['off', 'shadow', 'on'])
+@pytest.mark.parametrize('case', ['reconcile raises', 'killed before reconcile', '200 newer attempts', 'handoff pending',
+                                  'swept before boot', 'swept by the cli'])
+def test_a_paged_one_shot_is_retired_whatever_the_rest_of_the_boot_does(home, clock, monkeypatch, pages, mode, case):  # health: allow F811 -- pytest fixtures
+    """The retire is in the save of the page, so it needs neither the ledger sweep nor the reconcile after it."""
+    from cron.scheduler_provider import InProcessCronScheduler
+
+    _switch(home, mode)
+    jid = _job(schedule=SLOT)
+    clock['now'] += timedelta(hours=1)
+    assert _dispatch() == [jid]
+    attempt = _die_after_claim(monkeypatch, jid)
+    clock['now'] += timedelta(minutes=1)
+    if case == '200 newer attempts':  # the reconcile reads the newest 200
+        for _ in range(201):
+            executions.finish_execution(executions.create_execution('other', source='builtin')['id'], success=True)
+    if case == 'handoff pending':
+        executions.mark_execution_handoff_pending(attempt)
+    _boot(monkeypatch, 'boot 1')
+    if case == 'swept before boot':
+        executions.recover_interrupted_executions()
+    if case == 'swept by the cli':
+        _reap_from_the_cli()
+    died = {'reconcile raises': OSError, 'killed before reconcile': KeyboardInterrupt}.get(case)
+    if died:
+        def reconcile():
+            raise died
+
+        with monkeypatch.context() as patch:
+            patch.setattr(InProcessCronScheduler, '_reconcile_jobs_after_recovery', staticmethod(reconcile))
+            if died is OSError:
+                InProcessCronScheduler().recover_interrupted()
+            else:
+                with pytest.raises(KeyboardInterrupt):
+                    InProcessCronScheduler().recover_interrupted()
+        _boot(monkeypatch, 'boot 2')
+    InProcessCronScheduler().recover_interrupted()
+    clock['now'] += timedelta(minutes=1)
+    assert len(pages) == 1
+    assert _dispatch() == []
+    job = jobs.get_job(jid)
+    assert (job['state'], job['last_status']) == ('completed', 'unknown')
+
+
+def test_a_run_now_that_died_before_its_one_shot_was_due_leaves_the_slot(home, clock, monkeypatch, pages):  # health: allow F811 -- pytest fixtures
+    _switch(home, 'on')
+    jid = _job(schedule=SLOT)
+    assert jobs.claim_job_for_fire(jid, manual=True, return_job=True)
+    assert shutdown_replay.release_orphaned_claims() == [jid]
+    assert len(pages) == 1
+    assert jobs.get_job(jid)['next_run_at'] == SLOT
+    clock['now'] += timedelta(hours=1)
+    assert _dispatch() == [jid]
 
 
 def test_boot_leaves_a_claim_whose_newest_attempt_is_live(home, clock, monkeypatch, pages):
