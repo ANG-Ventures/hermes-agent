@@ -17807,6 +17807,7 @@ def reopen_task(
             bring_back(conn, [task_id])
         except ValueError as exc:
             return False, f"not reopened: {exc}"
+        seen, = conn.execute("SELECT COALESCE(MAX(id), 0) FROM task_events WHERE task_id = ?", (task_id,)).fetchone()
         candidate_run = conn.execute(
             "SELECT id FROM task_runs WHERE task_id = ? AND outcome IN " + _SUCCESS_RUN_OUTCOMES_SQL + " "
             "ORDER BY COALESCE(ended_at, started_at, 0) DESC, id DESC LIMIT 1", (task_id,)).fetchone()
@@ -17825,6 +17826,7 @@ def reopen_task(
         if upd.rowcount != 1:
             return False, f"task {task_id} changed state concurrently; retry"
         sync_reopened(conn, task_id)
+        _kbn.resubscribe_home(conn, task_id, seen=seen)   # the review request above is owed to the chat
         _landing.record_close(conn, task_id, None)
         if dead_scratch is not None:
             conn.execute(
@@ -17839,10 +17841,7 @@ def reopen_task(
             })
         voided_run = int(candidate_run["id"]) if candidate_run else None
         if voided_run is not None:
-            conn.execute(
-                "UPDATE task_runs SET outcome = 'voided' WHERE id = ?",
-                (voided_run,),
-            )
+            conn.execute("UPDATE task_runs SET outcome = 'voided' WHERE id = ?", (voided_run,))
         _append_event(
             conn,
             task_id,
@@ -18349,6 +18348,7 @@ def invalidate_descendants_for_parent_reopen(
             bring_back(conn, [row["id"]])
             if previous_status == "done":
                 _landing.record_close(conn, row["id"], None)
+                _kbn.resubscribe_home(conn, row["id"])
             # consecutive_failures = 0: deliberate operator reset — see
             # docstring for why this diverges from reopen_review_task.
             conn.execute(
