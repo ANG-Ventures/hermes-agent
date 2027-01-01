@@ -3889,7 +3889,7 @@ class OrchestratorHomeRequired(ValueError):
 # Set by cron/scheduler_script.py on every script-job child (HERMES_CRON_SCRIPT
 # is also set there when the gh shim is installed).
 CRON_JOB_ID_ENV = "HERMES_CRON_JOB_ID"
-from hermes_cli.kanban_slash_surface import FORWARDED_GATEWAY_SLASH, HAND_TYPED_SLASH, handoff_payload  # noqa: E402
+from hermes_cli.kanban_slash_surface import FORWARDED_GATEWAY_SLASH, HAND_TYPED_SLASH, handoff_metadata, handoff_payload  # noqa: E402
 
 
 def asked_from_gateway() -> bool:
@@ -10373,6 +10373,7 @@ def _end_or_synthesize_run(
     ``profile`` overrides the profile read off the task row for the synthesized
     run — transitions that reassign the task (e.g. review handoff) pass the
     acting profile captured before the rewrite."""
+    metadata = handoff_metadata(metadata)
     run_id = _end_run(conn, task_id, outcome=outcome, status=status, summary=summary, metadata=metadata)
     if run_id is None and synthesize:
         run_id = _synthesize_ended_run(conn, task_id, outcome=outcome, summary=summary, metadata=metadata, profile=profile)

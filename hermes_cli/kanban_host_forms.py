@@ -45,8 +45,9 @@ def host_form(args: argparse.Namespace) -> Optional[str]:
         return _boards_form(args)
     if action in _VERBS:
         return action
-    if action == "resource" and getattr(args, "resource_action", None) == "release":
-        return "resource release"
+    # ``add`` too: the dispatcher stops what it recorded, by name, on any fleet host, once the card is done.
+    if action == "resource" and getattr(args, "resource_action", None) in {"add", "mark", "release"}:
+        return f"resource {args.resource_action}"
     if getattr(args, "body_file", None) is not None:
         return f"{action} --body-file"
     if action == "create" and (getattr(args, "workspace", None) or "").strip().startswith(("dir:", "worktree:")):

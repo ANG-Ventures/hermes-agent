@@ -35,6 +35,14 @@ def handoff_payload(kind: str, payload: Optional[dict]) -> Optional[dict]:
     return {**{key: value for key, value in (payload or {}).items() if key != "artifacts"}, "deliver_files": False}
 
 
+def handoff_metadata(metadata: Optional[dict]) -> Optional[dict]:
+    """A run's ``metadata`` without the files an approval would send on (``routed_artifacts``), when its writer may
+    not name files: the approver's ``completed`` event would vouch for them."""
+    if WRITER_NAMES_FILES.get() or not isinstance(metadata, dict):
+        return metadata
+    return {key: value for key, value in metadata.items() if key != "routed_artifacts"}
+
+
 def slash_surface() -> Optional[str]:
     """The surface of a ``/kanban`` being run in this process: ``gateway``, ``web_chat`` or None (a terminal)."""
     from hermes_cli import kanban, kanban_db as kb

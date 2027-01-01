@@ -23,6 +23,8 @@ REFUSED = [
     "daemon --force --pidfile {path}", "dispatch", "dispatch --dry-run", "dispatch --max 3", "admit {task} --host any --reason r",
     "reclaim {task}", "reassign {task} other --reclaim", "set-model {task} --model m --reclaim",
     "gc --log-retention-days 1", "reclaim-workspaces", "resource release",
+    "resource add {task} --kind container --id victim --host local",
+    "resource mark {task} --kind container --id victim --host local --state kept --reason r",
     "clone https://example.invalid/r.git {path}", "base-check {path}", "coordinator status",
     "comment-archive whole {path} --archive {path}", "allocation --gate {path}",
     "session-closeout s --out {path}", "session-closeout s --root {path}",

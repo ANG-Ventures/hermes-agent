@@ -138,6 +138,21 @@ async def test_a_member_handoff_is_announced_without_files(host_file, monkeypatc
     assert chat.adapter.files == ([str(host_file)] if attaches else [])
 
 
+@pytest.mark.parametrize("sender, attaches", [(MEMBER, False), (ADMIN, True)])
+@pytest.mark.asyncio
+async def test_an_approval_does_not_send_a_file_the_member_asked_review_with(host_file, monkeypatch, sender, attaches):
+    """``routed_artifacts`` of the review run rides on the approver's ``completed`` event."""
+    chat = _Chat(monkeypatch, GATED)
+    card = await chat.new_card(ADMIN)
+    meta = json.dumps({"routed_artifacts": [str(host_file)], "tests": 3})
+    await chat.say(f"/kanban request-review {card} --summary ready --metadata '{meta}'", sender)
+    await chat.say(f"/kanban complete {card} --summary approved", ADMIN)
+    chat.adapter.files.clear()
+
+    assert any(card in sent for sent in await chat.tick())
+    assert chat.adapter.files == ([str(host_file)] if attaches else [])
+
+
 @pytest.mark.parametrize("editor, attaches", [(MEMBER, False), (ADMIN, True)])
 @pytest.mark.asyncio
 async def test_a_member_edit_adds_no_file_to_a_pending_notice(host_file, monkeypatch, editor, attaches):
