@@ -1102,6 +1102,7 @@ def _init_schema(holder: StoreHolder, *, for_fts_repair: bool = False):
     """Create tables and FTS, reconcile columns declaratively; schema_version tracks data migrations only."""
     # I/O-bound migrations need a single bounded startup lease (OOF-298 / PR #89750).
     report_startup_progress(600.0, phase="state_db_init_schema")
+    from persistence.sqlite.conversation._store import archive_names
     from persistence.sqlite.conversation._store.legacy_refusal import (
         LEGACY_REFUSAL_REPAIR_DONE, advance_legacy_refusal_repair,
     )
@@ -1137,14 +1138,13 @@ def _init_schema(holder: StoreHolder, *, for_fts_repair: bool = False):
     # ``active`` column can lack its NOT NULL DEFAULT 1 (older reconciler builds reconstructed the type
     # without the default — see #51646: PRAGMA shows (17,'active','INTEGER',0,None,0) in the wild), so
     # INSERTs that omitted the column wrote NULL and the ``WHERE active = 1`` transcript loaders hid the
-    # whole history. The INSERTs now set active=1 explicitly; this idempotent repair un-hides rows
-    # written before the fix. It was previously gated at ``current_version < 12`` which never re-ran for
-    # already-v12+ databases.
+    # whole history. The INSERTs now set active=1 explicitly; the repair below un-hides older rows.
     try:
         cursor.execute(PLATFORM_MSG_ID_INDEX_SQL)
     except sqlite3.OperationalError as exc:
         logger.debug("idx_messages_platform_msg_id create skipped: %s", exc)
     _execute_ddl_skipping_settled_triggers(cursor, DEFERRED_INDEX_SQL)  # same ordering constraint (``active``)
+    archive_names.begin_if_empty(cursor)  # after its triggers
     # A missing list-revision trigger is (re)created here; that DDL moves the schema cookie
     # session_projection_revision() returns with the revision, so no stamp read before the gap matches.
     _execute_ddl_skipping_settled_triggers(cursor, SESSIONS_LIST_REVISION_SQL)

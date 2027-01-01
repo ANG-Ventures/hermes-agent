@@ -10,15 +10,18 @@ from __future__ import annotations
 import logging
 import os
 import re
+import stat
 import time
 import zipfile
 from pathlib import Path
-from typing import Callable, NamedTuple, Optional
+from typing import Callable, Iterator, NamedTuple, Optional
 
 from persistence.core.errors import PersistenceError
 from hermes_cli.sqlite_safe_read import SQLITE_SIDECARS
+from hermes_cli.archive_safe import archive_parts_or_empty
+from hermes_cli.backup_atomic import _ZIP_MEMBER_READ_ERRORS
 from hermes_cli.backup_restore import (
-    _file_door, folded_into_copy, restorable_store_copy, run_started_ns, session_file_place)
+    _FOLDED, _file_door, folded_into_copy, restorable_store_copy, run_started_ns, session_file_place)
 
 logger = logging.getLogger(__name__)
 
@@ -55,17 +58,70 @@ def in_a_shard(parts: tuple[str, ...]) -> bool:
     return session_file_place(parts) or is_heating(parts)
 
 
-def beside_live(rel: str, dst: Path) -> Path:
-    """Where a snapshot restore writes its file ``rel``: ``dst``, but for a file of ``sessions/.trash`` whose name is
-    taken in the home a new name beside it, of the same session by its name. Either may hold the only copy of a turn."""
-    if Path(rel).parts[:-1] != ("sessions", ".trash") or not os.path.lexists(dst):
+def _taken_in_trash(rel: str, dst: Path) -> bool:
+    """Whether ``rel`` (under the install root) is a file of a home's ``sessions/.trash`` whose name ``dst`` is taken.
+    The folders' names are matched in any case, as a Mac's disk opens them: ``sessions/.TRASH`` is ``.trash`` there."""
+    parts = tuple(part.casefold() for part in Path(rel).parts)
+    of_a_home = len(parts) == 3 or (len(parts) == 5 and parts[0] == "profiles")
+    return parts[-3:-1] == ("sessions", ".trash") and of_a_home and os.path.lexists(dst)
+
+
+def _same_bytes(path: Path, zf: zipfile.ZipFile, member: str) -> bool:
+    """Whether the file at ``path`` is byte for byte the archive's ``member``. Not one with a WAL or a journal that
+    holds bytes: what it holds is not in the file alone. False when either cannot be read."""
+    try:
+        if not stat.S_ISREG((found := os.lstat(path)).st_mode) or found.st_size != zf.getinfo(member).file_size:
+            return False
+        if any(os.path.lexists(side := f"{path}{end}") and os.lstat(side).st_size for end in ("-wal", "-journal")):
+            return False
+        with open(path, "rb") as live, zf.open(member) as archived:
+            while (chunk := archived.read(1 << 20)) == live.read(len(chunk) or 1):
+                if not chunk:
+                    return True
+    except (OSError, *_ZIP_MEMBER_READ_ERRORS) as exc:
+        logger.debug("%s was not compared with the archive's %s: %s", path, member, exc)
+    return False
+
+
+def held_in_trash(rel: str, dst: Path, zf: zipfile.ZipFile, member: str) -> Optional[Path]:
+    """The file of a home's ``sessions/.trash`` that already is the archive's ``member``, when the name ``dst`` is
+    taken there: ``dst`` itself, or the copy an earlier import of the archive put beside it (``beside_live``). Without
+    this each import of one archive would add a copy of its every ``.trash`` file."""
+    if not _taken_in_trash(rel, dst):
+        return None
+    named = _ASIDE.fullmatch(dst.name)
+    before, after = (dst.name[:named.start("stamp")], dst.name[named.end("stamp"):]) if named else (f"{dst.name}.", "")
+    copies = re.compile(rf"{re.escape(before)}\d{{15,}}{re.escape(after)}")
+    beside = sorted(path for path in dst.parent.iterdir() if path != dst and copies.fullmatch(path.name))
+    return next((path for path in (dst, *beside) if _same_bytes(path, zf, member)), None)
+
+
+def not_in_trash_yet(zf: zipfile.ZipFile, members: list[str], prefix: str, root: Path) -> Iterator[str]:
+    """The ``members`` an import into ``root`` has to write, each looked at when its turn comes: all but those a home's
+    ``sessions/.trash`` holds already (``held_in_trash``). How many were left out is printed after the last."""
+    held = 0
+    for member in members:
+        parts = archive_parts_or_empty(member.removeprefix(prefix))  # none: the import says what is wrong with it
+        if parts and held_in_trash("/".join(parts), root.joinpath(*parts), zf, member) is not None:
+            held += 1
+        else:
+            yield member
+    if held:
+        print(f"  {held} file(s) of sessions/.trash are in the home already, byte for byte, and were not written again")
+
+
+def beside_live(rel: str, dst: Path, whose: str = "snapshot") -> Path:
+    """Where a snapshot restore or an import writes its file ``rel`` (under the install root): ``dst``, but for a file
+    of a home's ``sessions/.trash`` whose name is taken there a new name beside it, of the same session by its name.
+    Either may hold the only copy of a turn."""
+    if not _taken_in_trash(rel, dst):
         return dst
     named, stamp, new = _ASIDE.fullmatch(dst.name), time.time_ns(), dst
     while os.path.lexists(new):
         new = dst.with_name(f"{dst.name[:named.start('stamp')]}{stamp}{dst.name[named.end('stamp'):]}" if named
                             else f"{dst.name}.{stamp}")
         stamp += 1
-    print(f"  {rel} is in the home already and stays as it is; the snapshot's copy goes beside it as {new.name}")
+    print(f"  {rel} is in the home already and stays as it is; the {whose}'s copy goes beside it as {new.name}")
     return new
 
 
@@ -75,6 +131,22 @@ def _which(path: Path) -> Optional[tuple[int, int]]:
     except OSError:
         return None
     return info.st_dev, info.st_ino
+
+
+def folded_and_lost(home: Path) -> list[Path]:
+    """The places in ``home`` this run folded a file from where none is any more while the home's ``state.db`` still says
+    a session's file is there. No command leaves a home so: a fold lets the session go before the file is moved, and a
+    heat puts the file there before it names it. Somebody moved the file by hand, and what was written to it after the
+    run's fold is in nothing the run writes. Each place that is empty when ``state.db`` cannot say."""
+    gone = [place for place in _FOLDED.get() or {} if place.parents[2] == home and not os.path.lexists(place)]
+    if not gone:
+        return []
+    door = _file_door(home / "state.db")
+    try:
+        named = set(map(door.session_place, door.sessions_named_in_files(live=True)))
+    except (PersistenceError, OSError):
+        return gone
+    return [place for place in gone if place in named and not os.path.lexists(place)]
 
 
 class SessionFiles:
@@ -131,10 +203,13 @@ class SessionFiles:
     def second_look(self) -> list[Fault]:
         """After the last file: carry what was moved into ``sessions/.trash`` since the run began, and answer with every
         moved file the run could not copy. A file the run never listed is looked for too: ``.trash`` may have been listed
-        before the move and the shard after it. Nothing is read for a home that lists none and has no ``.trash``."""
+        before the move and the shard after it. Nothing is read for a home that lists none and has no ``.trash``. A file
+        the run folded into its copy of ``state.db`` and that the home lost since is a fault too: it may have been
+        written after the fold, and no later version of it was carried. That is asked before the files of ``.trash``
+        are copied and again after the last one: the copies take time, and a file may be lost meanwhile."""
+        faults = [Fault(path, MOVED) for path in folded_and_lost(self.home) if path not in self.moved]
         if not self.listed and not os.path.lexists(self.home / "sessions" / ".trash"):
-            return []
-        faults: list[Fault] = []
+            return faults
         found: set[str] = set()
         done: set[Path] = set()
         for _look in range(_LOOKS):
@@ -162,7 +237,9 @@ class SessionFiles:
                 logger.info("%s, which a heat was making, is there no more", path)
                 continue
             faults.append(Fault(path, MOVED))
-        return faults
+        named = {fault.path for fault in faults}
+        return faults + [Fault(path, MOVED) for path in folded_and_lost(self.home)
+                         if path not in named and path not in self.moved]
 
 
 class ZippedSessionFiles(SessionFiles):

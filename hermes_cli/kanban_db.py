@@ -3727,6 +3727,7 @@ def _resolve_stored_model_pair(
 # ``--force-model`` audit comment: a pin the lane's model list did not know, admitted
 # on purpose (t_d564a8dd: an unknown id otherwise 404s on every dispatch for hours).
 MODEL_FORCE_COMMENT_PREFIX = "model force:"
+MODEL_FORCE_PAIR_PREFIX = "model force pair:"   # the kernel's last line when the id holds a space: where it ends
 
 
 def _require_known_model(
@@ -3765,7 +3766,9 @@ def _model_registry_valid_ids(provider: Optional[str]) -> tuple[str, ...]:
 
 
 def _model_force_comment(provider: Optional[str], model: Optional[str], reason: str) -> str:
-    return f"{MODEL_FORCE_COMMENT_PREFIX} {provider or '?'}/{model} not on the lane list; reason={reason.strip()}"
+    pair = f"{provider or '?'}/{model}"
+    body = f"{MODEL_FORCE_COMMENT_PREFIX} {pair} not on the lane list; reason={reason.strip()}"
+    return f"{body}\n{MODEL_FORCE_PAIR_PREFIX} {pair}" if " " in pair else body
 
 
 def _trusted_decisions(conn, task_id, kind, subject=None):
@@ -3777,12 +3780,13 @@ def _trusted_decisions(conn, task_id, kind, subject=None):
 
 
 def _recorded_route(conn, task_id, subject):
-    row = next(_trusted_decisions(conn, task_id, "model_route", subject), None)
+    row = next((row for row in _trusted_decisions(conn, task_id, "model_route", subject)
+                if _krd.opens_its_comment(conn, row)), None)
     return row is not None and row.value == "allowed"
 
 
 def _route_allowed(conn, task_id, subject, legacy):
-    return _record_answer("decisions", task_id, subject, legacy, lambda: _recorded_route(conn, task_id, subject))
+    return _krec.answer("decisions", task_id, subject, legacy, lambda: _recorded_route(conn, task_id, subject))
 
 
 def model_force_comment_present(
@@ -5081,8 +5085,8 @@ def home_ruling_msg_id(
     def newest(msg):
         return max((mid for mid in (msg, event_msg) if mid is not None), default=None)
 
-    return _record_answer("decisions", task_id, "home_ruling_msg_id",
-                          lambda: newest(legacy()), lambda: newest(recorded()))
+    return _krec.answer("decisions", task_id, "home_ruling_msg_id",
+                        lambda: newest(legacy()), lambda: newest(recorded()))
 
 
 def _origin_channel(conn: sqlite3.Connection, task_id: str) -> str:
@@ -5742,7 +5746,7 @@ def _ruled_since_block(conn: sqlite3.Connection, task_id: str) -> bool:
                               lambda: _answered_after(conn, task_id, _kwaits.question_event(conn, task_id)),
                               hold=False)
 
-    return _record_answer("decisions", task_id, "answered", legacy, lambda: _recorded_answer(conn, task_id, latest()))
+    return _krec.answer("decisions", task_id, "answered", legacy, lambda: _recorded_answer(conn, task_id, latest()))
 
 
 def _recorded_answer(conn, task_id, block):
@@ -5752,6 +5756,9 @@ def _recorded_answer(conn, task_id, block):
     # The writer's proof is its process's, which a person typing in a chat borrows; the comment's stamp is not.
     stamped = actor_mode() == "on"
     for row in _trusted_decisions(conn, task_id, "ruling", str(block)):
+        # An OPERATOR OVERRIDE / CUT RULING line is a ruling too, but not the answer to the card's question.
+        if row.value == "answered" and not _krd.opens_its_comment(conn, row):
+            continue
         try:
             if not stamped or _ruling_is_proven(conn, row.comment_id):
                 return row.value == "answered"
@@ -5892,15 +5899,13 @@ def needs_input_page_candidates(
             and not _ruled_since_block(conn, tid)}
 
     def answered(tid, eid):
-        def recorded():
-            try:
-                return _recorded_answer(conn, tid, eid)
-            except _krec.RecordsUnreadable as exc:
-                # waits.answer converts unreadable waits into a hold. A failed
-                # decisions read must escape that handler, not silence the pager.
-                raise RuntimeError(f"cannot read ruling for {tid}") from exc
-
-        return _record_answer("decisions", tid, "answered", lambda: _answered_after(conn, tid, eid), recorded)
+        try:
+            return _krec.answer("decisions", tid, "answered", lambda: _answered_after(conn, tid, eid),
+                                lambda: _recorded_answer(conn, tid, eid))
+        except _krec.RecordsUnreadable as exc:
+            # waits.answer converts unreadable waits into a hold. A failed
+            # decisions read must escape that handler, not silence the pager.
+            raise RuntimeError(f"cannot read ruling for {tid}") from exc
 
     def typed_questions():
         return {tid: (reason or '').strip() for tid, reason, eid in conn.execute(
@@ -8185,6 +8190,13 @@ def _flagship_comment(conn, task_id):
     )
 
 
+def _owes_flagship_row(conn, task_id):
+    """Shadow still admits legacy routes, but an explicit renewal must produce the missing decision before cutover."""
+    with contextlib.suppress(_krec.RecordsUnreadable):
+        return record_switch.mode("decisions") == "shadow" and not _recorded_route(conn, task_id, "flagship")
+    return False
+
+
 def _route_flagship_reason(
     conn: sqlite3.Connection,
     task_id: str,
@@ -8215,11 +8227,8 @@ def _route_flagship_reason(
         if not reason and _card_flagship_authorized(conn, task_id):
             return None
         raise FlagshipAssigneeRefused(f"cannot {verb} {task_id}: {exc}") from None
-    if allowed and _card_flagship_authorized(conn, task_id):
-        # Shadow still admits legacy routes, but an explicit renewal must
-        # produce the missing decision before cutover.
-        if record_switch.mode("decisions") != "shadow" or _recorded_route(conn, task_id, "flagship"):
-            return None
+    if allowed and _card_flagship_authorized(conn, task_id) and not _owes_flagship_row(conn, task_id):
+        return None
     # The override comment this reason will be written as, judged with every
     # add_comment refusal before the caller's first write (Prism 8b7984d6e364 r14).
     flagship_override_comment(actor, allowed, conn=conn, task_id=task_id)
@@ -10481,13 +10490,18 @@ def _forget_release(conn, parent_id, child_id):
     conn.execute("DELETE FROM task_link_releases WHERE parent_id=? AND child_id=?", (parent_id, child_id))
 
 
+def _parents_release_hold(conn: sqlite3.Connection, task_id: str) -> bool:
+    """A creation hold with parents goes when they are all done; a parentless one waits for its operator."""
+    parents = any(kind in GATING_LINK_KINDS for _, kind in parent_links(conn, task_id))
+    return (parents or _creation_dependency_released(conn, task_id)) and _parents_satisfied(conn, task_id)
+
+
 def _has_sticky_block(conn: sqlite3.Connection, task_id: str) -> bool:
     def sticky():
         source = _kwaits.block_source(conn, task_id)
         if source != 'initial_status':
             return source is not None
-        parents = any(kind in GATING_LINK_KINDS for _, kind in parent_links(conn, task_id))
-        return not ((parents or _creation_dependency_released(conn, task_id)) and _parents_satisfied(conn, task_id))
+        return not _parents_release_hold(conn, task_id)
 
     return _kwaits.answer('sticky', task_id, lambda: _legacy_has_sticky_block(conn, task_id), sticky, hold=True)
 
@@ -10595,20 +10609,7 @@ RESUME_PHASE_KEYS: tuple[str, ...] = ("resume_status", "retry_status", "source_s
 
 
 def _review_answer(key, field, legacy, recorded):
-    return _record_answer("reviews", key, field, legacy, recorded)
-
-
-def _record_answer(name, key, field, legacy, recorded):
-    mode = record_switch.mode(name)
-    if mode == "off":
-        return legacy()
-    answer = recorded()
-    if mode == "on":
-        return answer
-    old = legacy()
-    if old != answer:
-        _log.warning("record_mismatch name=%s key=%s field=%s old=%r new=%r", name, key, field, old, answer)
-    return old
+    return _krec.answer("reviews", key, field, legacy, recorded)
 
 
 def _last_cycle(conn, task_id):
@@ -11462,7 +11463,7 @@ def claim_task(
     expires = now + _resolve_claim_ttl_seconds(ttl_seconds)
     with write_txn(conn, journals=True):
         if linear_out is not None and (refusal := linear_out.claim_refusal(conn, task_id)):
-            _append_event(conn, task_id, "claim_rejected", linear_out.rejection(refusal))
+            _append_event(conn, task_id, "claim_rejected", linear_out.rejection(conn, task_id, refusal))
             return None
         # Single enforcement point: never ready -> running with an undone
         # parent, whichever writer set 'ready'. Demote to 'todo';
@@ -11623,7 +11624,7 @@ def claim_review_task(
     with write_txn(conn):
         if linear_out is not None and (refusal := linear_out.claim_refusal(conn, task_id)):
             _append_event(conn, task_id, "claim_rejected",
-                          {**linear_out.rejection(refusal), "source_status": "review"})
+                          {**linear_out.rejection(conn, task_id, refusal), "source_status": "review"})
             return None
         if not _parents_satisfied(conn, task_id):
             demoted = conn.execute(
@@ -18032,6 +18033,9 @@ def _unblock_expectation_holds(
     status = _task_status(conn, task_id)
     if status not in ("blocked", "scheduled"):
         return False
+    # A start hold can have no row yet: repaired first, it is a wait the caller did not see.
+    if expect_waits is not None and not _kwaits.recheck(conn, [task_id]):
+        return False
     if expect_waits is not None and {w.id for w in _kwaits.open_waits(conn, task_id, scope="park")} != {
             int(n) for n in expect_waits.split(",") if n.strip()}:
         return False
@@ -18118,14 +18122,14 @@ def unblock_task(
             if not conn.execute("SELECT 1 FROM tasks WHERE id=? AND status='scheduled' AND next_eligible_at<=?",
                                 (task_id, scheduled_due)).fetchone():
                 return False
-            if _kwaits.mode() == 'on':
-                # next_eligible_at is the timer. What the board read from text is an early exit, never an extra gate.
-                # Its rows can be gone (undone while the switch was off): repair them before they answer.
-                if not _kwaits.recheck(conn, [task_id]) or any(
-                        w.source == 'declared' and w.kind != 'time' for w in _kwaits.open_waits(conn, task_id, scope='park')):
-                    return False
+            if _kwaits.mode() == 'on' and (held := _kwaits.held_past_date(conn, task_id)):
+                if held == 'start_hold':   # back to its hold; the event wakes its owner
+                    conn.execute("UPDATE tasks SET status='blocked', block_kind=NULL, next_eligible_at=NULL WHERE id=?",
+                                 (task_id,))
+                    _append_event(conn, task_id, "blocked", _kwaits.PAST_DATE)
+                return held == 'start_hold'
         if expect_host_wait is not None:
-            if _kwaits.mode() != 'on' or _task_status(conn, task_id) != 'blocked':
+            if _kwaits.mode() != 'on' or _task_status(conn, task_id) != 'blocked' or not _kwaits.recheck(conn, [task_id]):
                 return False
             current = _kwaits.answer('host_check', task_id, lambda: None,
                                      lambda: _kwaits.host_wait(conn, task_id), hold=None)

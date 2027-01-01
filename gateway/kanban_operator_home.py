@@ -21,13 +21,15 @@ import logging
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
+from gateway import kanban_wake_freshness as _fresh
 from gateway.platforms.base import classify_send_error
 
 logger = logging.getLogger(__name__)
 
 OFF = ("state", "kanban-operator-home-events-off")
 LINE_KEY = "|line"   # suffix of a WakeState.pending key: a held line never waits for, or delays, the card's turn
-INBOX_KINDS = frozenset({"blocked", "review_requested", "changes_requested", "crashed"})
+INBOX_KINDS = frozenset({"blocked", "review_requested", "changes_requested", "crashed", "gave_up", "timed_out", "stalled",
+                         "block_loop_detected", "schedule_elapsed"})
 LINE_MAX = 600
 RETRY_FIRST_S, RETRY_MAX_S = 30.0, 600.0   # the wait after a card's second failed try, doubled up to the max
 _PERMANENT = frozenset({"forbidden", "not_found"})   # SEND_ERROR_KINDS no later try of the same bot and chat mends
@@ -79,7 +81,7 @@ def _file(kb: Any, slug: str, r: Any) -> None:
     fault = lib.stamp_key(f"card-event-{slug}-{int(r['id'])}")
     title = " ".join(str(card["title"]).split())[:160]
     text = (f"kanban: {r['task_id']} \"{title}\" (board {slug}): {r['kind']}, and no chat is subscribed to the card "
-            f"(home {r['home_sid']})\n{_why(r['payload'])}\n"
+            f"(home {r['home_sid']})\n{_why(slug, r)}\n"
             f"-# fault={fault}\n-# family=gateway:card-event")
     if inbox.get(lib.item_id(INBOX_PRODUCER, lib.family_key(text))) is None:
         item = inbox.record(INBOX_PRODUCER, "warn", text)
@@ -87,13 +89,27 @@ def _file(kb: Any, slug: str, r: Any) -> None:
                     r["kind"], r["task_id"], r["id"], item["id"])
 
 
-def _why(payload: Any) -> str:
+def _why(slug: str, r: Any) -> str:
     """What the event says of its cause, on one line: a quoted ``-# fault=`` line would be read as the item's own."""
-    p = json.loads(payload or "{}")
+    p = json.loads(r["payload"] or "{}")
     why = p.get("reason") or p.get("summary") or p.get("error")
+    if r["kind"] == "schedule_elapsed":     # the event names no cause: a park ended, or a todo got its daily reminder
+        why = "a todo with no date has been quiet for 24 hours" if p.get("idle_todo") else _parked_for(slug, r)
     if not why and p.get("exit_kind"):     # a crash the reaper found says it in these two only
         why = f"{p['exit_kind']} {p.get('exit_code')}"
     return " ".join(str(why or "(no reason given)").split())[:LINE_MAX]
+
+
+def _parked_for(slug: str, r: Any) -> Any:
+    """The reason of the park that the timer end ``r`` ended, as ``kanban_owner_wake.park_facts`` picks it."""
+    from hermes_cli.kanban_db_notify import read_wake_card
+
+    reason = None
+    for e in read_wake_card(r["task_id"], r["id"], board=slug).events:
+        said = (e.payload or {}).get("reason")
+        if e.id < r["id"] and (e.kind == "scheduled" or (e.kind == "schedule_wake_set" and said)):
+            reason = said
+    return reason
 
 
 def is_handback(actor_profile: Any, home_sid: Any) -> bool:
@@ -166,6 +182,10 @@ async def post_lines(runner: Any, card: dict, current: dict, now: float) -> list
         if not why:
             logger.info("kanban operator-home: posted %s line for %s to %s/%s", item.get("trigger"),
                         card["task_id"], sub["platform"], sub["chat_id"])
+            if item["kind"] == "schedule_elapsed":   # t_ab4a0ffa: no wake has a row for this timer
+                raw = getattr(res, "raw_response", None)
+                fell_back = isinstance(raw, dict) and raw.get("thread_fallback")   # a deleted topic: sent to the chat
+                await _log_line(card, item, sub, None if fell_back else metadata.get("thread_id"))
         elif kind in _PERMANENT:
             logger.warning("kanban operator-home: %s/%s refuses the lines of %s (%s); %d event(s) dropped",
                            sub["platform"], sub["chat_id"], card["task_id"], why, len(owed) + len(news) - n)
@@ -181,6 +201,16 @@ async def post_lines(runner: Any, card: dict, current: dict, now: float) -> list
     else:
         card.pop("line_retry", None)
     return owed
+
+
+async def _log_line(card: dict, item: dict, sub: dict, thread_id: Any) -> None:
+    """The line's row, in this gateway's own log: entering the sender's profile scope can raise a config outage, a
+    ``SystemExit``. The line is out: no fault here may send it again."""
+    try:
+        await asyncio.to_thread(_fresh.log_line, card, item, sub, thread_id)
+    except Exception as exc:  # health: allow BLE001 -- see above
+        logger.warning("kanban operator-home: no release-log row for the line of %s (event %s): %r",
+                       card["task_id"], item.get("event_id"), exc)
 
 
 def _failure(res: Any) -> tuple[Optional[str], Optional[str]]:

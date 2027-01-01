@@ -519,6 +519,9 @@ def main() -> None:
     protect_loop()      # before this process starts anything
     carry_fence()
     home = make_home(start, Path.home() / ".hermes-worker" / "runs")
+    if start.get("helper"):     # a card-event helper: no card is its own
+        from hermes_cli.kanban_helper_remote import run
+        return run(link, start, home)
     os.environ.update(start["env"])
     # Set here, not sent: the marker only tells this process apart from its children. The grant is the stub's.
     os.environ.update(HERMES_HOME=str(home), HERMES_KANBAN_OWNER_PID=str(os.getpid()), HERMES_KANBAN_DB=NO_BOARD,

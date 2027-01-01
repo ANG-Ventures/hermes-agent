@@ -63,6 +63,7 @@ from typing import Any, Optional, Protocol
 
 from hermes_cli import kanban_db as kb, kanban_db_capture as cap, kanban_linear_mask as km, kanban_linear_parts as pt
 from hermes_cli import kanban_comment_archive as ca, kanban_linear_secret_release as sr, kanban_linear_switch as lsw
+from hermes_cli import kanban_linear_refusal as rf
 from hermes_cli.kanban_linear_identity import recoverable_task_id
 from hermes_cli.kanban_linear_quota import PACED
 
@@ -590,13 +591,6 @@ def unconfirmed(conn: sqlite3.Connection, card: str) -> list[tuple[str, str, int
     return [(str(k), str(key), int(g)) for k, key, g in rows
             if (k != "link" or link_scope(conn, str(key), allow_removed=True) != LINK_WITHHELD)
             and (k != "comment" or key not in past)]
-
-
-def _holds_claim(conn: sqlite3.Connection, card: str, real_text: bool) -> bool:
-    """t_1e895c38: something of ``card`` is :func:`unconfirmed`, other than a comment that holds no claim.
-    ``real_text``: the board's approval, which decides the size cap."""
-    from hermes_cli.kanban_linear_holds import comment_holds_claim
-    return any(kind != "comment" or comment_holds_claim(conn, key, real_text) for kind, key, _ in unconfirmed(conn, card))
 
 
 def _conflicted(conn: sqlite3.Connection, card: str) -> bool:
@@ -1690,6 +1684,7 @@ class Gate:
     completed_blockers: tuple = ()
     claim_denied: Optional[str] = None
     claim_denied_detail: str = ""   # LinearOutRefused.detail of that refusal
+    claim_denied_why: Optional[dict] = None   # kanban_linear_refusal.why of that refusal
 
     def _enrollment(self, conn: sqlite3.Connection) -> cap.Enrollment:
         enr = cap.enrollment(conn)
@@ -1716,14 +1711,16 @@ class Gate:
             return CARD_ID
         if not all(recoverable_task_id(p) for p in parents):
             return PARENT_CARD_ID
-        if _holds_claim(conn, task_id, self.real_text):
+        if rf.holds_claim(conn, task_id, self.real_text):
             return REFUSE_PENDING
-        return REFUSE_PARENT_PENDING if any(_holds_claim(conn, p, self.real_text) for p in parents) else None
+        return REFUSE_PARENT_PENDING if any(rf.holds_claim(conn, p, self.real_text) for p in parents) else None
 
-    def rejection(self, refusal: str) -> dict:
-        """The ``claim_rejected`` payload for ``refusal``: the fixed reason, plus the exception behind it if any."""
-        detail = self.claim_denied_detail if refusal == self.claim_denied else ""
-        return {"reason": refusal, **({"detail": detail} if detail else {})}
+    def rejection(self, conn: sqlite3.Connection, task_id: str, refusal: str) -> dict:
+        """The ``claim_rejected`` payload for ``refusal``: the fixed reason, plus the exception behind it if any, plus
+        what was unsent (``kanban_linear_refusal.why``)."""
+        detail, why = (self.claim_denied_detail, self.claim_denied_why) if refusal == self.claim_denied else ("", None)
+        why = rf.why(conn, task_id, refusal, self.real_text) if why is None else why
+        return {"reason": refusal, **({"detail": detail} if detail else {}), **why}
 
 
 FLUSH_BUDGET_SECONDS = 15.0  # the total a verb or a claim waits for its flush; the local change stands either way
@@ -1911,7 +1908,7 @@ def _blocker_refusal(conn, blockers, real_text) -> Optional[str]:
         if not recoverable_task_id(parent):
             return PARENT_CARD_ID
         if (cap._state(conn, "card", parent) or {}).get("status") != "done" or conflict_hold(conn, parent) \
-                or _holds_claim(conn, parent, real_text):
+                or rf.holds_claim(conn, parent, real_text):
             return "linear_native_blocked"
     return None
 
@@ -1960,12 +1957,13 @@ def gated_claim(conn: sqlite3.Connection, task_id: str, claim: Any, *, build: An
         return claim(conn, task_id, **kw)
     from hermes_cli.kanban_db import _assert_not_delegated_child_mutation
     _assert_not_delegated_child_mutation(board_path(conn))  # no pre-claim I/O from a fenced caller
-    paced = ""
+    paced, left = "", None
     if gate.claim_refusal(conn, task_id) in (REFUSE_PENDING, REFUSE_PARENT_PENDING):
         cards = [c for c in (task_id, *_gating_parents(conn, task_id)) if card_state(conn, c) == PENDING]
         left = _flush_bounded(board_path(conn), gate, cards)
         paced = next((why.partition(f"{PACED}: ")[2] for _, why in left if f"{PACED}: " in why), "")
     refusal, detail = gate.claim_refusal(conn, task_id), ""
+    why = rf.why(conn, task_id, refusal, gate.real_text, left)
     if paced and refusal in (REFUSE_PENDING, REFUSE_PARENT_PENDING):
         refusal, detail = PACED, paced
     if not refusal:
@@ -1974,7 +1972,7 @@ def gated_claim(conn: sqlite3.Connection, task_id: str, claim: Any, *, build: An
         except LinearOutRefused as exc:
             refusal, detail = exc.code, exc.detail
     if refusal:  # keep the rejection event in the normal atomic claim, even if a concurrent sync settles
-        gate = replace(gate, claim_denied=refusal, claim_denied_detail=detail)
+        gate = replace(gate, claim_denied=refusal, claim_denied_detail=detail, claim_denied_why=why)
     task = claim(conn, task_id, linear_out=gate, **kw)
     refusal = None if task is not None else gate.claim_refusal(conn, task_id)
     if refusal:

@@ -305,7 +305,7 @@ _STARTUP_SWEEPS_LOCK = threading.Lock()
 
 
 def _collect_unheld_api_images_off_loop(store, authority):
-    """Startup's retained-image sweep reads every transcript row (``_history_mentions``): on a large
+    """Startup's retained-image sweep reads every transcript row (``history_mentions``): on a large
     store that is minutes of CPU, and run inline it blocked the event loop past the liveness
     watchdog, so every restart was killed with exit 75 and retried until the page cache was warm.
     Run it on a daemon thread instead, in the caller's owner scope (``copy_context`` carries the

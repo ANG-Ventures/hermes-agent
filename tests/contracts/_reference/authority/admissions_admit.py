@@ -130,8 +130,11 @@ class AdmitMixin:
                 rows.add_held(authority, session_id, (request_id,))
             for previous in coalesced:
                 authority["admissions"][previous].update(status="terminal", outcome="cancelled")
+            past_hold = resumes_hold and principal_id.startswith('messaging:') and any(
+                r.request_id in held and rows.admission(authority, r.admission_id)['principal_id'].startswith('messaging:')
+                for r in queue)
             kept = resumes_hold
-            if (resumes_hold and not any(row["status"] == "unknown" for row in rows.session_rows(authority, session_id))
+            if (resumes_hold and not past_hold and not any(row["status"] == "unknown" for row in rows.session_rows(authority, session_id))
                     and "unknown" not in self._worker_states(authority, self._tables(), rows._bound_id(session_id))):
                 rows.release_hold(authority, session_id)
                 kept = False
@@ -148,7 +151,8 @@ class AdmitMixin:
                                        coalesce_key=facts.coalesce_key, rank=same_key[0].order[2] if same_key else None)
             new = QueuedRow(admission_id, request_id, intent, 0, facts and facts.author_kind)
             before = before_admission(queue, (*named, *coalesced), new, rows.held_requests(authority, session_id))
-            turn_facts.hold_overtaking(self._tables(), authority, session_id, before)
+            if not past_hold:
+                turn_facts.hold_overtaking(self._tables(), authority, session_id, before)
             if hold_result is not None:
                 hold_result.held, hold_result.kept = request_id in rows.held_requests(authority, session_id), kept
                 hold_result.coalesced = coalesced

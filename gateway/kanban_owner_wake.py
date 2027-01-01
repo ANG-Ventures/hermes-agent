@@ -55,6 +55,7 @@ history nor drops held events. A first run with no state starts
 """
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import json
 import logging
@@ -196,8 +197,8 @@ def classify_block(legacy: Optional[str], *, conn: sqlite3.Connection, task_id: 
     if legacy == TRIGGER_NEEDS_INPUT and any(
             w.release_by == "operator" and w.kind in ("capability", "external") for w in linked):
         return legacy
-    if kinds & {"ruling", "person_step"}:
-        typed = TRIGGER_NEEDS_INPUT
+    if kinds & {"ruling", "person_step"} or any(w.on_actor == waits.ASKED for w in linked):
+        typed = TRIGGER_NEEDS_INPUT   # a needs_input block asks the operator, whatever may release it first
     elif not deferred and kinds - {"unknown", "start_hold"}:
         typed = TRIGGER_PRECONDITION
     else:
@@ -213,7 +214,7 @@ def classify_block(legacy: Optional[str], *, conn: sqlite3.Connection, task_id: 
 
 def _legacy_block(payload: Optional[dict]) -> Optional[str]:
     p = payload or {}
-    if str(p.get("kind") or "") == "needs_input":
+    if str(p.get("kind") or "") == "needs_input" or p.get("asks") == "release":   # kanban_db_waits.PAST_DATE
         return TRIGGER_NEEDS_INPUT
     if names_precondition(str(p.get("reason") or "")):
         return TRIGGER_PRECONDITION
@@ -1683,7 +1684,6 @@ async def deliver_turn(runner: Any, entry: Any, text: str,
 
     Returns the adapter's admission receipt (``event._gateway_accepted is True``): False when the
     turn was not taken, e.g. a busy session whose queue is at ``_BUSY_QUEUE_MAX_PENDING``."""
-    import asyncio
 
     from gateway.platforms.base import MessageEvent, MessageType
     from gateway.wake_kind import KANBAN, kanban_wake_sub, single_card, wake_meta
@@ -1746,7 +1746,8 @@ async def deliver_turn(runner: Any, entry: Any, text: str,
                                          for i in c.get("items") or []),
                                   delegation_id=c.get("delegation_id"), status=statuses.get(c["task_id"]),
                                   action=c.get("handback_action"), fork_died=bool(c.get("fork_died")),
-                                  events=c.get("event_ids") or [i.get("event_id") for i in c.get("items") or []])
+                                  events=c.get("event_ids") or [i.get("event_id") for i in c.get("items") or []],
+                                  claim_key=c.get("claim_key"))
                 for c in cards or []
             ],
         },
@@ -1799,7 +1800,6 @@ async def _posted_as_lines(runner, state, key, card, current, now):
 
 
 async def _claim_owner(runner, state, key, card, items, entry, mode, now, auto_on, finish):
-    import asyncio
     from gateway import kanban_boomerang_wake as _ah
 
     refs = []
@@ -1827,6 +1827,7 @@ async def _claim_owner(runner, state, key, card, items, entry, mode, now, auto_o
         before = items
         items = await _ah.owner_wake_filter(runner, card, items, entry, dispatch_on=auto_on)
         _log_needs_input_cut(key, before, items, "a boomerang-wake claim owns it")
+        _fresh.note_handed(card["task_id"], [i["event_id"] for i in before if i not in items])
         if mode == "shadow" and any(str(i["event_id"]) not in (held or {}) for i in items):
             logger.warning("record_mismatch name=owed_wakes key=%s owner claim differs", key)   # of what is left to send
         if refs:
@@ -1845,9 +1846,8 @@ async def tick(runner: Any, *, now: Optional[float] = None,
                pr_health: Optional[PrHealthFn] = None, use_default_pr_health: bool = True,
                state: Optional[WakeState] = None) -> int:
     """One owner-wake pass. Returns the number of turns enqueued."""
-    import asyncio
 
-    from gateway import kanban_home_route as _hr
+    from gateway import kanban_home_route as _hr, kanban_wake_window
     from hermes_cli import kanban_db as kb
 
     enabled, profiles = resolve_settings()
@@ -1881,6 +1881,8 @@ async def tick(runner: Any, *, now: Optional[float] = None,
             logger.warning("record_mismatch name=owed_wakes key=%s shadow finish: %s", board, exc)
 
     auto_on = board.boomerang_on()
+    # With ``kanban.wake_window.min_wait`` above 0 the wakes wait in the chat's window, and a blocked one not at all.
+    windowed = bool(state.pending) and (await asyncio.to_thread(kanban_wake_window.read_settings)).min_wait > 0
     by_session: dict[str, tuple[Any, list[tuple[str, dict]]]] = {}
     for key, card in list(state.pending.items()):
         if mode != "on":
@@ -1888,7 +1890,7 @@ async def tick(runner: Any, *, now: Optional[float] = None,
         if not card.get("items"):
             state.pending.pop(key, None)
             continue
-        if now - state.last_wake.get(key, 0.0) < COALESCE_SECONDS:
+        if not windowed and now - state.last_wake.get(key, 0.0) < COALESCE_SECONDS:
             continue  # held: the next turn after the window lists it
         try:
             if mode == "on":
@@ -1991,8 +1993,6 @@ async def tick(runner: Any, *, now: Optional[float] = None,
 
 
 async def _deliver_sessions(runner, by_session, state, now, finish):
-    import asyncio
-
     turns = 0
     for session_key, (entry, cards) in by_session.items():
         text = render_prompt([c for _k, c in cards])

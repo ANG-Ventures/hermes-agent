@@ -357,6 +357,11 @@ def claim_order(*, intent: str | None, author_kind: str | None, rank: float | No
     return intent != "redirect", author_kind not in (None, "person"), seq if rank is None else rank, seq
 
 
+def passes_hold(*, principal_id: str, author_kind: str | None) -> bool:
+    """Whether a queued row may start while a Stop holds older rows of its chat (``claim``'s ``past_hold``): only a person's chat message. Every other row that arrived after the Stop waits behind the held ones."""
+    return principal_id.startswith("messaging:") and author_kind in (None, "person")
+
+
 def moved_places(queue: Sequence[tuple[str, tuple[bool, bool, float, int]]], admission_id: str, before: str | None) -> dict[str, float] | None:
     """The new ``rank`` of each row a move changes, ``None`` when either id is not in ``queue`` (admission id and :func:`claim_order`, sorted by it).
 
@@ -551,7 +556,7 @@ class AdmissionRepository(Protocol):
     def admit(self, *, epoch: int, principal_id: str, session_id: str, request_id: str, payload: Mapping[str, Any], intent: Literal['queue', 'steer', 'redirect'] = 'queue', gate: AdmissionGate = None, replaces: QueuedReplacement | None = None, supersedes: str | None = None, api_target: ApiTargetClaim | None = None, rewrite: TranscriptRewrite | None = None, hosted: HostedMemberGuard | None = None, fold: QueuedFold | None = None, resumes_hold: bool = False, moves: str | None = None, hold_result: AdmissionHold | None = None, facts: AdmissionFacts | None = None) -> tuple[AdmissionRecord, bool]:
         """Admit one input; the bool is ``created``.
 
-        The session's queue hold (:meth:`hold_queue`) changes only in the write that creates the row: a ``replaces``, ``supersedes`` or ``fold`` of a held request holds this request too, as does ``moves`` when the hold of the session that row leaves names this request id, and ``resumes_hold`` (a person's new input) releases the hold unless an ``unknown`` admission is pending on the session or an ``unknown`` worker on its runtime lineage. An exact replay changes neither. ``hold_result`` (:class:`AdmissionHold`) receives that write's hold outcome.
+        The session's queue hold (:meth:`hold_queue`) changes only in the write that creates the row: a ``replaces``, ``supersedes`` or ``fold`` of a held request holds this request too, as does ``moves`` when the hold of the session that row leaves names this request id, and ``resumes_hold`` (a person's new input) releases the hold unless an ``unknown`` admission is pending on the session or an ``unknown`` worker on its runtime lineage. A messaging input passing a stopped messaging row keeps the hold until successful completion. An exact replay changes neither. ``hold_result`` (:class:`AdmissionHold`) receives that write's hold outcome.
 
         ``moves`` is the queued row of another session that this input moves here (a route wake after a reset): it is cancelled in this write, also when the input is an exact replay, so a refusal leaves it queued where it was. A row of another principal or request, or already on this session, is ``admission_conflict``; one no longer queued is ``stale_generation``. The queue limit does not refuse a moved row.
 
@@ -563,7 +568,7 @@ class AdmissionRepository(Protocol):
         """
         ...
 
-    def claim(self, *, epoch: int, session_id: str, gate: AdmissionGate = None, head: str | None | AnyHead = ANY_HEAD, batch: tuple[str, ...] = (), turn_cause: str | None = None, resume_of: str | None = None) -> ClaimedAdmission | Literal[False] | None:
+    def claim(self, *, epoch: int, session_id: str, gate: AdmissionGate = None, head: str | None | AnyHead = ANY_HEAD, batch: tuple[str, ...] = (), turn_cause: str | None = None, resume_of: str | None = None, past_hold: bool = False) -> ClaimedAdmission | Literal[False] | None:
         """Start the first queued row in :func:`claim_order` with its ``batch`` siblings (:func:`batch_after`): a redirect starts alone, but in a queue without any facts takes the rows admitted after it.
 
         ``batch`` is the exact ordered ids of the queued admissions right after ``head`` that this execution takes too; a non-empty ``batch`` needs ``head`` to name an admission, distinct ids and no ``head`` among them, else ``invalid_params`` (checked before the epoch).
@@ -571,6 +576,7 @@ class AdmissionRepository(Protocol):
 
         ``turn_cause`` (who caused the turn, one of ``AUTHOR_KINDS``, else ``invalid_params``) also begins the execution's one turn record (``TurnFactsRepository``) in this write, and the claimed head names it (``turn_id``). A record that cannot be written is logged and never refuses the claim: ``turn_id`` is then ``None``. ``None`` begins none.
 
+        ``past_hold`` claims ``head`` alone (no ``batch``), wherever it stands in the queue, when :func:`passes_hold` allows it, else ``False``: the rows before it keep their places and the hold stays. The claim records it as the hold's releaser (:meth:`hold_releaser`), and a ``resume_of`` claim that continues the releaser takes that over.
         ``resume_of`` requires a resume claim and a prior epoch's interrupted execution on this session,
         resolved without a reply, result or personal stop. Otherwise refuse ``invalid_params``. The store
         derives the attempt from that turn, never from the caller.
@@ -598,11 +604,11 @@ class AdmissionRepository(Protocol):
         ...
 
     def hold_queue(self, *, epoch: int, session_id: str, request_ids: Iterable[str]) -> frozenset[str]:
-        """Add ``request_ids`` to the session's durable queue hold (a person's Stop): :meth:`claim` refuses ``queue_held`` for a head or sibling it names, across owner restarts, until :meth:`release_queue_hold` or an ``admit`` with ``resumes_hold``. Order: each id (``invalid_params``), epoch, session (``not_found``). Returns the whole hold."""
+        """Add ``request_ids`` to the session's durable queue hold (a person's Stop): :meth:`claim` refuses ``queue_held`` for a head or sibling it names, across owner restarts, until :meth:`release_queue_hold` or an ``admit`` with ``resumes_hold``. Forgets the hold's releaser. Order: each id (``invalid_params``), epoch, session (``not_found``). Returns the whole hold."""
         ...
 
-    def release_queue_hold(self, *, epoch: int, session_id: str) -> bool:
-        """Clear the session's queue hold (a person's Resume); epoch first. True when a hold was cleared."""
+    def release_queue_hold(self, *, epoch: int, session_id: str, turn: str | None = None) -> bool:
+        """Clear the session's queue hold (a person's Resume) and its releaser; epoch first. With ``turn`` (an admission id) only while that admission is the releaser. True when a hold was cleared."""
         ...
 
     def steer(self, *, epoch: int, admission_id: str, generation: int) -> tuple[AdmissionRecord, bool]:
@@ -691,6 +697,10 @@ class AdmissionRepository(Protocol):
         """The request ids of the session's queue hold (:meth:`hold_queue`); empty when nothing is held."""
         ...
 
+    def hold_releaser(self, *, session_id: str) -> str | None:
+        """The admission whose completed turn is to release the session's queue hold (``claim``'s ``past_hold``), across restarts; ``None`` after a later :meth:`hold_queue` or a release."""
+        ...
+
     def steer_evidence(self, *, admission_id: str) -> SteerEvidence | None:
         """The delivery evidence a transfer that reached the claim's agent and then ended ``interrupted`` settled with (``settle``/``mark_unknown`` take it as the truthy ``transfers`` value; a bare ``True`` is ``unknown``): ``consumed`` when a model response came back from a request carrying it, ``needs_confirmation`` when it was sent and none came back. ``None`` for any other admission. It never changes the outcome."""
         ...
@@ -748,7 +758,7 @@ class AdmissionRepository(Protocol):
         ...
 
     def history_mentions(self, references: Sequence[Mapping[str, Any]]) -> tuple[int, frozenset[str]]:
-        """One read: the highest ``messages.id`` and the reference paths a transcript row mentions by their ``<sha256>/<name>`` tail, raw or JSON-escaped."""
+        """The highest ``messages.id`` and the reference paths a transcript row up to it mentions by their ``<sha256>/<name>`` tail, raw or JSON-escaped."""
         ...
 
     def settled_media(self) -> builtins.list[Sequence[Mapping[str, Any]]]:

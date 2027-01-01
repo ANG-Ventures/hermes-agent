@@ -71,6 +71,7 @@ HOUSEKEEPING_KINDS = frozenset({
     "continuation_observed", "placement_affinity_warn", "retention_shadow",   # a log of what a switched-off rule would do
     "allocation_wait",                                              # no host is free yet: the card stays ready
     "dispatch_scope_partial", "dispatch_scope_unknown", "dispatch_collision_warning",   # the file overlap check's notes
+    "boomerang_helper_answer",                                      # another event's helper answered
     "notify_suppressed"})                                           # a chat line was withheld
 #: An unreadable board is tried this often before the wake goes to the home its claim names.
 _CHECK_TRIES, _CHECK_RETRY_S = 3, 2.0
@@ -390,9 +391,10 @@ def claim_outcomes(board: Optional[str], task_id: str, event_ids: list) -> dict:
     from gateway import kanban_boomerang_wake as ah
 
     state = ah.BoomerangWakeState()
-    if not event_ids or not state.path.exists():
+    rows = ah._row_mode(state)   # they are on the board, also when the file is gone
+    if not event_ids or not (rows or state.path.exists()):
         return {}
-    if ah._row_mode(state):   # the closed ones are read by event
+    if rows:   # the closed ones are read by event
         claims = state.claims_of([ah.claim_key(board, task_id, i) for i in event_ids])
     else:
         with ah._LOCK:

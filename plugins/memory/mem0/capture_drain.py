@@ -22,6 +22,7 @@ custom_instructions) — same as mem0 cloud. The worker is the client-side relia
 
 from __future__ import annotations
 
+import contextvars
 import logging
 import os
 import re as _re
@@ -56,8 +57,8 @@ _ACTIVE_DRAINS: Dict[tuple, "CaptureDrainWorker"] = {}
 # WeakSet so a provider that is garbage-collected without stop() does not pin its worker.
 _DRAIN_MEMBERS: Dict[tuple, "weakref.WeakSet"] = {}
 
-# Rows a live drain thread of this process is working on. With several workers the reaper runs while
-# a sibling is mid-row, so an expired lease alone does not mean its worker died.
+# Rows a live drain thread of this process is working on. The reaper runs while a helper, or the worker
+# of another profile, is mid-row, so an expired lease alone does not mean its worker died.
 _HELD: set = set()
 _MAX_WORKERS = 8  # Hindsight has 10 slots, shared with every other process and with recall
 
@@ -188,9 +189,10 @@ class CaptureDrainWorker:
         # Every profile on the machine shares one queue file, but a worker can only land rows in
         # its own mem0 host. So leasing, the outstanding count and drain ownership are all scoped
         # to (queue file, target host): a worker never holds another host's rows, and one host's
-        # owner never keeps another host's standby from taking its rows.
+        # owner never keeps another host's standby from taking its rows. Ownership is per home too:
+        # a profile with capture off leases no turns, and must not keep one with capture on waiting.
         self._target = target
-        self._queue_key = (os.path.realpath(os.path.abspath(queue.db_path)), target or "")
+        self._queue_key = (os.path.realpath(os.path.abspath(queue.db_path)), target or "", self._home_real)
         self._add = add_fn
         self._recall_idem = recall_idem_fn
         self._scrub = scrub_fn
@@ -222,6 +224,9 @@ class CaptureDrainWorker:
         # with a capped backoff, and escalate once at this attempt threshold.
         self._scrub_backoff_cap_s = 3600.0
         self._scrub_alert_after = max(self._max_attempts, 3)
+        # The drain threads run as the profile that built this worker, whoever starts them: without
+        # its scope they would read the launch profile's `capture` and lease turns this one must not.
+        self._context = contextvars.copy_context()
         self._thread: Optional[threading.Thread] = None
         self._thread_lock = threading.Lock()
         self._accepting_work = False
@@ -276,8 +281,8 @@ class CaptureDrainWorker:
             self._stop = stop_event
             self._accepting_work = True
             self._thread = threading.Thread(
-                target=self._loop,
-                args=(stop_event,),
+                target=self._context.copy().run,
+                args=(self._loop, stop_event),
                 daemon=True,
                 name="mem0-capture-drain",
             )
@@ -349,7 +354,7 @@ class CaptureDrainWorker:
         """Bring the helper threads (workers - 1) up to number, replacing any that died."""
         self._helpers = [t for t in self._helpers if t.is_alive()]
         while len(self._helpers) < self._workers - 1:
-            t = threading.Thread(target=self._helper_loop, args=(stop_event,), daemon=True,
+            t = threading.Thread(target=self._context.copy().run, args=(self._helper_loop, stop_event), daemon=True,
                                  name="mem0-capture-drain-helper")
             try:
                 t.start()
@@ -380,7 +385,7 @@ class CaptureDrainWorker:
             # reaper sweep each idle pass (cheap)
             try:
                 r = self._q.reap(backoff_s=self._backoff, max_attempts=self._max_attempts,
-                                 exclude=tuple(_HELD) if self._workers > 1 else ())
+                                 exclude=tuple(_HELD))
                 self.stats["reaped"] += r.get("requeued_env", 0) + r.get("requeued_fault", 0)
                 self.stats["dead"] += r.get("dead", 0)
             except Exception as e:
@@ -411,9 +416,10 @@ class CaptureDrainWorker:
         if kinds == ():
             return False
         # One turn of a session at a time: Hindsight compares a new turn with what is already stored
-        # (near-duplicate skip, supersession), so a later turn must not overtake an earlier one.
+        # (near-duplicate skip, supersession), so a later turn must not overtake an earlier one,
+        # here or in the worker of another profile.
         row = self._q.lease_one(lease_s=self._lease_s, kinds=kinds, target=self._target,
-                                one_per_session=self._workers > 1)
+                                one_per_session=True)
         if row is None:
             return False
         _HELD.add(row["idem_key"])
@@ -490,7 +496,9 @@ class CaptureDrainWorker:
             return True
 
         # SERVER-SIDE extraction + gate. Stamp capture_idem so the reconcile can find the rows.
-        kwargs = dict(self._write_filters)
+        # The agent, lane and sender are the turn's own (stamped at enqueue), not this worker's: the
+        # queue is shared by every profile. A row queued before the stamp keeps the worker's.
+        kwargs: Dict[str, Any] = {**self._write_filters, **(payload.get("stamp") or {})}
         md = dict(kwargs.get("metadata") or {})
         md["capture_idem"] = key
         # capture_provenance (default off): the turn's session and arrival time,

@@ -43,6 +43,7 @@ def db(tmp_path):
 
 
 def _history(db_path):
+    lockowners._publish_deferred()  # the watchdog's tick
     path = Path(lockowners._ledger_dir(db_path)) / lockowners._HISTORY_NAME
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
 
@@ -108,6 +109,7 @@ def test_history_is_bounded_to_one_rotation(db, monkeypatch, portable):
     monkeypatch.setattr(lockowners, "_HISTORY_MAX_BYTES", 600)
     for _ in range(12):
         _sleeping_write(db, 0.0)
+    lockowners._publish_deferred()
     ledger = Path(lockowners._ledger_dir(db.db_path))
     current, backup = ledger / "history.jsonl", ledger / "history.jsonl.1"
     assert backup.exists() and current.stat().st_size <= 600 and backup.stat().st_size <= 600
@@ -118,10 +120,12 @@ def test_history_is_bounded_to_one_rotation(db, monkeypatch, portable):
 
 def test_broken_history_never_fails_the_write(db, monkeypatch, tmp_path):
     ledger = Path(lockowners._ledger_dir(db.db_path))
-    _sleeping_write(db, 0.0)  # creates the ledger dir
+    _sleeping_write(db, 0.0)
+    lockowners._publish_deferred()  # creates the ledger dir
     (ledger / "blocked-history").mkdir()
     monkeypatch.setattr(lockowners, "_HISTORY_NAME", "blocked-history")  # open() -> EISDIR
     db.set_meta("k", "v")
+    lockowners._publish_deferred()
     assert db.get_meta("k") == "v"
 
 

@@ -3401,7 +3401,7 @@ class GatewayKanbanWatchersMixin:
             # last-blocker-done and red handbacks wake the OWNING operator
             # session with a handoff turn; the lines above still post.
             try:
-                from gateway import kanban_owner_wake as _owner_wake
+                from gateway import kanban_owner_wake_rows as _owner_wake
 
                 await _owner_wake.tick(self)
             except Exception as exc:

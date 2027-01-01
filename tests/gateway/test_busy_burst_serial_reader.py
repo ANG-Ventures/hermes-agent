@@ -158,11 +158,11 @@ async def test_new_waits_for_a_burst_still_committing(monkeypatch, tmp_path):
     assert await owner.settle(1) == []
 
 
-@pytest.mark.parametrize('sender, runs', [('+155****0002', [('B', 0)]), ('+155****0001', [])])
+@pytest.mark.parametrize('sender, accepted', [('+155****0002', False), ('+155****0001', True)])
 @pytest.mark.asyncio
-async def test_held_burst_survives_a_refused_stop_in_a_shared_group(monkeypatch, sender, runs):
+async def test_held_burst_survives_a_refused_stop_in_a_shared_group(monkeypatch, sender, accepted):
     """A shared Signal group: the owner's held follow-up B, then /stop. A stranger's /stop is refused
-    by the runner and must not drop B (#136759); the owner's /stop still cancels it."""
+    by the runner and must not drop B (#136759); the owner's /stop parks it until /queue run."""
     from plugins.platforms.signal.adapter import SignalAdapter
     monkeypatch.setenv('SIGNAL_ALLOWED_USERS', '+155****0001')
     monkeypatch.setenv('SIGNAL_GROUP_ALLOWED_USERS', '*')
@@ -176,7 +176,13 @@ async def test_held_burst_survives_a_refused_stop_in_a_shared_group(monkeypatch,
     await adapter.handle_message(MessageEvent(text='B', source=member('+155****0001'), message_id='B'))
     assert owner.key in adapter._shared_bursts
     await adapter.handle_message(MessageEvent(text='/stop', source=member(sender), message_id='S'))
-    assert await owner.settle(1 + len(runs)) == runs
+    if accepted:
+        sid = owner.runner.session_store.peek_session_id(owner.key)
+        store = owner.authority.persistence.admissions
+        await async_wait_until(lambda: store.queue_hold(session_id=sid) == {'B'}, what='B to be held')
+        assert [(r.request_id, r.status) for r in store.list(session_id=sid) if r.request_id == 'B'] == [('B', 'queued')]
+        await adapter.handle_message(MessageEvent(text='/queue run', source=member(sender), message_id='R'))
+    assert await owner.settle(2) == [('B', 0)]
 
 
 @pytest.mark.asyncio

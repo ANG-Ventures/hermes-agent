@@ -18,6 +18,7 @@ from typing import Any, Collection, Iterator, Mapping, Optional, Sequence
 from hermes_startup_watchdog import report_startup_progress
 from persistence.core.admin import AdminUnsupported, StoreAdmin
 from persistence.core.artifacts import SessionArtifacts
+from persistence.core.errors import STORE_FAILURES
 from persistence.core.identity import SessionId
 from persistence.housekeeping.maintenance import AUTO_PRUNE_STALE_OPEN_SOURCES, PruneCriteria
 
@@ -32,6 +33,10 @@ CALLER_ROWS_BUDGET_S = 2.0
 
 #: Seconds one gateway tick spends on the message rows a deleted chat left behind; half of it is spent waiting.
 ROWS_BUDGET_S = 10.0
+
+#: Seconds a delete itself spends on finding out which archives other chats name, in a store that cannot tell yet. The
+#: gateway's tick does the rest, and the files wait for it.
+CALLER_ARCHIVES_BUDGET_S = 1.0
 
 #: Seconds one gateway tick spends on the words deleted chats left in the search index; half of it is spent waiting.
 INDEX_SCRUB_BUDGET_S = 10.0
@@ -259,13 +264,19 @@ def finish_deletes(store, *, index_budget_s: float = INDEX_SCRUB_BUDGET_S, rows_
     """Run the hooks of a delete, of any process, that died before it did, and take the text of deleted chats out of the
     API server's stores and ``state.db-wal`` when it did not get to that or was stopped by a reader or a lock, out of the
     context engine's store (for *index_budget_s* seconds too), and the message rows a large chat left behind; then their
-    words out of the search index, which no delete does itself -> whether the index is done. A read each when nothing is
-    due. Raises, at the end, what keeps a chat's rows there."""
+    words out of the search index, which no delete does itself -> whether the index is done. It also reads what an older
+    store's messages name of archived files, once, and removes those that waited for it. A read each when nothing is
+    due. Raises, at the end, what keeps a chat's rows or files there."""
     finish_hooks(store)
     _finish_due(store)
     with _bound_to_profile_of(store.scope.profile_dir) as (home, _profile):
         _forget_in_context_engine(store, home, budget_s=index_budget_s)
     failure = None
+    try:
+        if store.maintenance.index_archives(budget_s=index_budget_s):
+            collect_retired_spillover(store, store.scope.profile_dir)
+    except Exception as exc:  # health: allow BLE001 -- the files stay, and that holds up nothing else
+        failure = exc
     try:
         rows_gone = store.maintenance.drop_deleted_rows(budget_s=rows_budget_s)
     except Exception as exc:  # health: allow BLE001 -- raised below: it holds up neither the other chats nor the index
@@ -285,6 +296,22 @@ def finish_deletes(store, *, index_budget_s: float = INDEX_SCRUB_BUDGET_S, rows_
     if failure is not None:
         raise failure
     return done
+
+
+def finish_archives(store, *, budget_s: float) -> int:
+    """Remove the files of deleted chats that wait until it is known which archives the other chats name; what is left to
+    read for that is read for about *budget_s* seconds -> ``waiting_archives`` after it. What was read stays read."""
+    if store.maintenance.index_archives(budget_s=budget_s):
+        collect_retired_spillover(store, store.scope.profile_dir)
+    return waiting_archives(store)
+
+
+def waiting_archives(store) -> int:
+    """How many files of deleted chats are still to be checked and removed, whoever noted them, older releases included."""
+    from session_rules.media import PRUNED_SUBDIR, SPILLOVER_SUBDIR
+    home = Path(store.scope.profile_dir)
+    return sum((home / (ref if ref.startswith(PRUNED_SUBDIR + "/") else f"{SPILLOVER_SUBDIR}/{ref}")).exists()
+               for _key, ref in store.admissions.retired_candidates("spillover"))
 
 
 def finish_hooks(store) -> None:
@@ -440,22 +467,34 @@ def sweep_session_stores(store) -> None:
 
 
 def collect_retired_spillover(store, store_home) -> None:
-    """Unlink retired archives (spillover, and the proactive prune's originals) no surviving message references (a branch or compression sibling sharing the pointer keeps it until it dies too), then drop the collected candidates. A candidate is a spillover basename or a ``cache/pruned/<name>`` reference. Unknown reference set for a directory: keep its files and candidates."""
+    """Unlink retired archives (spillover, and the proactive prune's originals) no surviving message references (a branch or compression sibling sharing the pointer keeps it until it dies too), then drop the collected candidates. A candidate is a spillover basename or a ``cache/pruned/<name>`` reference. Not known for a directory: keep its files and candidates, and ``finish_deletes`` comes back to them."""
     from session_rules.media import PRUNED_SUBDIR, SPILLOVER_SUBDIR
     from tools.results import referenced_spillover_names
     by_dir: dict[str, list[tuple[str, str]]] = {}
-    for key, ref in store.admissions.retired_candidates("spillover"):
+    if not (candidates := store.admissions.retired_candidates("spillover")):
+        return
+    try:
+        store.maintenance.index_archives(budget_s=CALLER_ARCHIVES_BUDGET_S)  # at once in a store that is through with it
+    except STORE_FAILURES as exc:  # the tick says so (``finish_deletes``)
+        logger.debug("what other chats name of the retired archives is not known: %s", exc)
+        return
+    key_ref = dict(candidates)
+    for key, ref in candidates:
         subdir, name = (PRUNED_SUBDIR, ref[len(PRUNED_SUBDIR) + 1:]) if ref.startswith(PRUNED_SUBDIR + "/") else (SPILLOVER_SUBDIR, ref)
         by_dir.setdefault(subdir, []).append((key, name))
     done = []
     for subdir, rows in by_dir.items():
         archive_dir = Path(store_home) / subdir
-        if (referenced := referenced_spillover_names(archive_dir)) is None:
+        if (referenced := referenced_spillover_names(archive_dir, [name for _key, name in rows])) is None:
             continue
         for key, name in rows:
             try:
                 if name not in referenced:
-                    (archive_dir / name).unlink(missing_ok=True)
+                    # Asked again for this one file: a chat may have come to name it since. An index lookup.
+                    if (named := store.messages.archives_named([key_ref[key]])) is None:
+                        continue
+                    if not named:
+                        (archive_dir / name).unlink(missing_ok=True)
             except OSError:
                 continue  # stays a candidate for the next delete/prune pass
             done.append(key)

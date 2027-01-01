@@ -11,7 +11,7 @@ from persistence.conversation.sessions import PROVIDER_OUTAGE_PREFIX, SESSION_TE
 from persistence.sqlite._last_active import _recompute_effective_last_active_for_session
 from persistence.sqlite._state.keys import admission_fingerprint, prefix_range
 from persistence.core.canonical import canonical_json as _json
-from persistence.sqlite.authority._queue_hold import QUEUE_HOLD_PREFIX
+from persistence.sqlite.authority._queue_hold import HOLD_RELEASE_PREFIX, QUEUE_HOLD_PREFIX
 from persistence.sqlite.conversation._store.messages_sql import _RESET_COUNTERS_SQL
 
 
@@ -386,7 +386,7 @@ def retire_routes(conn, session_ids, *, expiring=(), swept=False):
         _mark_retired(conn, RETIRED_PREFIX + sid, expires=sid in expiring, own=True,
                       **({} if swept or sid in expiring else {'deleted': True}))
         conn.execute('DELETE FROM state_meta WHERE key=?', ('gateway.api.settings.v1.' + sid,))
-        conn.execute('DELETE FROM state_meta WHERE key=?', (QUEUE_HOLD_PREFIX + sid,))
+        conn.executemany('DELETE FROM state_meta WHERE key=?', [(QUEUE_HOLD_PREFIX + sid,), (HOLD_RELEASE_PREFIX + sid,)])
         conn.execute('DELETE FROM state_meta WHERE key=?', ('codex.persistent_turn.v1.' + sid,))
         conn.execute('DELETE FROM state_meta WHERE key=?', (VIEWER_CLOSE_PREFIX + sid,))
         conn.execute('DELETE FROM state_meta WHERE key=?', ('gateway.prompts.v1.' + sid,))
