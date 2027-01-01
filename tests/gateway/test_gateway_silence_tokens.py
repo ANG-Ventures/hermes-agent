@@ -10,6 +10,7 @@ import pytest
 import gateway.run as gateway_run
 from gateway.config import GatewayConfig, Platform
 from gateway.platforms.event import MessageEvent
+from gateway.queue_mgmt import mark_inflight
 from gateway.session import SessionEntry, SessionSource
 from gateway.turn_context import TurnContext
 from gateway.response_filters import (
@@ -231,6 +232,7 @@ async def test_queued_terminal_turn_owns_the_silence_verdict(monkeypatch, tmp_pa
         context_prompt=None, result_holder=[None])
     pending_event = SimpleNamespace(source=_source(), message_id="43", channel_prompt=None,
                                     message_type=None, internal=True, metadata={}, reply_expected=True)
+    mark_inflight(runner, turn_ctx.session_key, pending_event)   # as the drain does after its pop
 
     merged = await gateway_run.GatewayRunner._run_agent_queued_followup(
         runner, turn_ctx, adapter=None, pending="hi again", pending_event=pending_event,
