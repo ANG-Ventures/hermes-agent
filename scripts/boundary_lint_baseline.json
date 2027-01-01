@@ -817,6 +817,8 @@
     "hermes_cli/dashboard_password.py plugins.dashboard_auth.basic": 1,
     "hermes_cli/kanban_cost.py plugins.blackbox.cost": 1,
     "hermes_cli/kanban_cost.py plugins.blackbox.store": 1,
+    "hermes_cli/kanban_loop_remote.py plugins.blackbox.move": 1,
+    "hermes_cli/kanban_loop_stub.py plugins.blackbox.move": 1,
     "hermes_cli/main_platform_setup.py plugins.platforms.whatsapp_cloud.setup_wizard": 1,
     "hermes_cli/web_routers/cron.py plugins.cron_providers.chronos.verify": 1,
     "hermes_cli/web_routers/tools.py plugins.web.firecrawl.provider": 1,

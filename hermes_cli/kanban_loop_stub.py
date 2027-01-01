@@ -278,7 +278,8 @@ def derive_config(cfg: dict) -> dict:
     """The loop's config: the profile's without cron, gateway, platform and persistence blocks, on the local terminal,
     behind the host's gate. That gate judges every call but the board's, whatever the profile's own hooks match: the
     Studio's gate judges the board calls here. Without ``persistence`` a run home never puts sessions in files of their
-    own: ``send_transcript_home`` brings back only its ``state.db``, and the hosts' backups read run homes raw."""
+    own: ``send_transcript_home`` brings back only its ``state.db`` and its turns, and the hosts' backups read run homes
+    raw."""
     from gateway.config import Platform, platform_value
     platforms = {p.value for p in Platform} | Platform._bundled_plugin_platforms()[0]
     out = {k: v for k, v in cfg.items()
@@ -511,6 +512,15 @@ def import_transcript(data: bytes) -> tuple[int, int, int]:
     return landed.count("imported"), landed.count("present"), len(payloads)
 
 
+def import_turns(packed: Optional[str]) -> None:
+    """Add a run's recorded turns to this profile's Blackbox store, where cost reports and the usage ledger read them:
+    a Claude Duet turn has its dollars nowhere else. None: the run recorded none. Raises when they were not added."""
+    if packed is None:
+        return
+    from plugins.blackbox.move import take
+    _log(f"turns: {take(gzip.decompress(base64.b64decode(packed, validate=True)))} rows added")
+
+
 class Stub:
     def __init__(self, commit: str, task: Optional[str] = None):
         from hermes_cli.config import load_config
@@ -613,9 +623,11 @@ class Stub:
         _record_kanban_budget_exhausted(self.task, msg["used"], msg["max"], logging.getLogger(__name__))
 
     def on_transcript(self, msg: dict) -> bool:
-        """Whether every session of the run's store is in the profile's store now. False never changes the run's exit."""
+        """Whether every session and every turn of the run is in the profile's stores now. False never changes the
+        run's exit."""
         try:
             added, present, total = import_transcript(gzip.decompress(base64.b64decode(msg["store"], validate=True)))
+            import_turns(msg.get("turns"))
         except Exception as exc:
             _log(f"transcript refused, it stays on {self.host}: {type(exc).__name__}: {exc}")
             return False

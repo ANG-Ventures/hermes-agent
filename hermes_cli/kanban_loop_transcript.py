@@ -10,7 +10,7 @@ dispatcher fetches what is owed (:func:`bring_home`), in processes of their own,
   stub's own importer, which leaves a session that is here already as it is. So a fetch can be made twice. It writes
   :data:`CAME` on the run itself, which ends it: the dispatcher that started it may be gone by then
   (``hermes kanban dispatch`` makes one tick);
-- :func:`main`, on the pool host, packs the store as the loop would have. It only reads the store.
+- :func:`main`, on the pool host, packs the store and the run's turns as the loop would have. It only reads them.
 
 Each start is a :data:`TRIED` on the run, so every dispatcher knows when the next one is due: later each time, until the
 run ended :data:`KEPT_SECONDS` ago: a pool host removes a run's home after seven idle days.
@@ -95,17 +95,18 @@ def bring_home(conn: sqlite3.Connection, start: Callable[..., subprocess.Popen] 
 
 
 def _take(store: str, ssh: list[str]) -> str:
-    """Read ``store`` of a pool host over the connection ``ssh`` and import it into this process's profile: the word
-    for :data:`CAME`. Raises unless every session of it is here now."""
-    from hermes_cli.kanban_loop_stub import import_transcript
+    """Read ``store`` of a pool host, and the turns beside it, over the connection ``ssh`` and import them into this
+    process's profile: the word for :data:`CAME`. Raises unless every session and every turn of it is here now."""
+    from hermes_cli.kanban_loop_stub import import_transcript, import_turns
     got = subprocess.run(ssh, input=json.dumps({"store": store}).encode() + b"\n", stdout=subprocess.PIPE,
                          stderr=subprocess.PIPE, timeout=SSH_SECONDS)
     if got.returncode == NO_STORE:
         return "no store"
     if got.returncode:
         raise OSError(f"the host ended with exit code {got.returncode}: {got.stderr.decode(errors='replace').strip()[-200:]}")
-    packed = json.loads(got.stdout.splitlines()[-1])["packed"]      # the last line: a login shell may print before it
-    added, present, total = import_transcript(gzip.decompress(base64.b64decode(packed, validate=True)))
+    sent = json.loads(got.stdout.splitlines()[-1])      # the last line: a login shell may print before it
+    added, present, total = import_transcript(gzip.decompress(base64.b64decode(sent["packed"], validate=True)))
+    import_turns(sent["turns"])
     if added + present != total:
         raise ValueError(f"{added} added, {present} present, of {total} sessions")
     return "home"
@@ -131,8 +132,8 @@ def main() -> None:
         sys.exit(NO_STORE)
     with tempfile.TemporaryDirectory(prefix="transcript-home-") as home:
         os.environ["HERMES_HOME"] = home    # an import fills the home it finds: not the run's, which was emptied for space
-        from hermes_cli.kanban_loop_remote import pack_store
-        out.write(json.dumps({"packed": pack_store(store)}).encode() + b"\n")
+        from hermes_cli.kanban_loop_remote import pack_store, pack_turns
+        out.write(json.dumps({"packed": pack_store(store), "turns": pack_turns(store.parent)}).encode() + b"\n")
     out.close()
 
 

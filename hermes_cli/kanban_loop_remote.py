@@ -474,14 +474,26 @@ def pack_store(store: Path) -> str:
         return base64.b64encode(gzip.compress(copy.read_bytes())).decode()
 
 
+def pack_turns(home: Path) -> Optional[str]:
+    """The run's recorded turns (tokens and dollars per call) as the stub takes them (``import_turns``), packed for a
+    JSON line; None when it has none. Never raises: what cannot be read must not keep the transcript here."""
+    try:
+        from plugins.blackbox.move import pack
+        data = pack(home)
+        return None if data is None else base64.b64encode(gzip.compress(data)).decode()
+    except Exception as exc:  # health: allow BLE001 -- said here; the transcript still goes
+        print(f"loop host: turns not sent home ({type(exc).__name__}: {exc})", file=sys.stderr, flush=True)
+        return None
+
+
 def send_transcript_home(link: Link, home: Path) -> None:
-    """Send a snapshot of the per-run store over ``link`` for the stub to import. Never raises: a store that was not
-    imported stays on this host, and the dispatcher fetches it (``kanban_loop_transcript``)."""
+    """Send a snapshot of the per-run store, and the run's turns, over ``link`` for the stub to import. Never raises: a
+    store that was not imported stays on this host, and the dispatcher fetches it (``kanban_loop_transcript``)."""
     store = home / "state.db"
     if not store.exists():
         return
     try:
-        why = "" if link.request("transcript", store=pack_store(store)) else "the stub refused it"
+        why = "" if link.request("transcript", store=pack_store(store), turns=pack_turns(home)) else "the stub refused it"
     except Exception as exc:
         why = f"{type(exc).__name__}: {exc}"
     if why:
