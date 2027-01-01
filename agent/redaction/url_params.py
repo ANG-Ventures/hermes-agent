@@ -137,7 +137,7 @@ def _cut_userinfo(text: str, cut: int, *, open_ended: bool = False) -> tuple[int
         user, colon, password = m.group(2).partition(":")
         return (m.end(2) - len(password), m.end(2)) if colon and not _is_userinfo_placeholder(password) else None
     m = _OPEN_USERINFO_RE.match(text, slashes) if open_ended else None
-    return m.span(m.lastindex) if m else None
+    return m.span(m.lastindex or 0) if m else None
 
 
 def url_masked_tail(text: str, limit: int) -> str:
