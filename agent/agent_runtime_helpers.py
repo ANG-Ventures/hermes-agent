@@ -3759,11 +3759,11 @@ def note_steer_injected(agent, text) -> None:
 
     The agent loop calls this at its two injection sites. With an inject sink
     (a delegate_task child's steer ledger) the drained batch is bound to its
-    acceptances now and settled by ``note_steer_consumed`` after the next
-    model response. A turn that exits first (an interrupt right after the
-    tool batch) leaves it unsettled, so it is reported as ``missed_steer``.
+    acceptances now and settled by ``note_steer_consumed`` after the next model response. A turn that
+    exits first (an interrupt right after the tool batch) leaves it unsettled: a ``missed_steer``.
     Agents without an inject sink keep the immediate delivery note.
     """
+    agent._turn_message = None   # the turn is no longer one message's (``gateway.inbound_record.turn_message``)
     sink = getattr(agent, "_steer_inject_sink", None)
     if not callable(sink):
         note_steer_delivered(agent, text)

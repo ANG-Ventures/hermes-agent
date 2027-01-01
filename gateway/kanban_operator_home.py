@@ -7,14 +7,18 @@ t_6444442e and t_be90fbdb). Now, for such a card:
 
 * a handback to review (``review_requested``) is a turn in the subscribed session, the hold lane included
   (``kanban_owner_wake.TRIGGER_HANDBACK``; the notifier's own wake when that one was delivered);
-* every other owner-wake event the notifier has no line for is ONE line in the subscribed chat, never a turn.
+* every other owner-wake event the notifier has no line for is ONE line in the subscribed chat, never a turn;
+* an event that needs a reader (:data:`INBOX_KINDS`) while NO chat is subscribed is one agent-inbox item (t_39664f57:
+  the handback of t_f6417f62 reached nobody for 4 h, 2026-12-29).
 
 Off switch, read per event (no restart): while :data:`OFF` exists under the fleet root, both are as before.
 """
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from gateway.platforms.base import classify_send_error
@@ -23,6 +27,7 @@ logger = logging.getLogger(__name__)
 
 OFF = ("state", "kanban-operator-home-events-off")
 LINE_KEY = "|line"   # suffix of a WakeState.pending key: a held line never waits for, or delays, the card's turn
+INBOX_KINDS = frozenset({"blocked", "review_requested", "changes_requested", "crashed"})
 LINE_MAX = 600
 RETRY_FIRST_S, RETRY_MAX_S = 30.0, 600.0   # the wait after a card's second failed try, doubled up to the max
 _PERMANENT = frozenset({"forbidden", "not_found"})   # SEND_ERROR_KINDS no later try of the same bot and chat mends
@@ -40,6 +45,55 @@ def is_line(kind: Any) -> bool:
     from gateway.kanban_watchers_notifier import TERMINAL_KINDS
 
     return kind not in TERMINAL_KINDS
+
+
+def file_unread_event(kb: Any, slug: str, r: Any) -> None:
+    """File a scanned event of an operator-homed card that no chat is subscribed to as one agent-inbox item. Blocking.
+
+    One try, beside the owner-wake: nothing is held, nothing is raised, and an event the inbox did not take is lost
+    with a warning. The item's key is the board and the event id, and all gateways share the inbox: an event that has
+    an item, open or resolved, is not sent again by a later scan or by another gateway."""
+    try:
+        if r["kind"] in INBOX_KINDS and routes(r["home_sid"]):
+            _file(kb, slug, r)
+    except Exception as exc:  # health: allow BLE001 -- one event's item must not cost the scan its wakes
+        logger.warning("kanban operator-home: %s of %s (board %s, event %s) reached nobody, inbox item not filed: %r",
+                       r["kind"], r["task_id"], slug, r["id"], exc)
+
+
+def _file(kb: Any, slug: str, r: Any) -> None:
+    from cron.fork_ext.alerts_audience_gate import _fleet_root, _load_lib
+    from gateway.dead_home_wake import INBOX_PRODUCER
+    from gateway.kanban_owner_wake import read_card, wake_off
+    from hermes_constants import get_hermes_home
+
+    card = read_card(kb, slug, r["task_id"])
+    if (card is None or card["subs"] or card.get("home_conversation_id") or wake_off(card["body"])
+            or card["status"] in ("done", "archived")):
+        return
+    root = _fleet_root(Path(get_hermes_home()))
+    lib = _load_lib(root) if root is not None else None
+    if lib is None:
+        raise LookupError("no agent inbox library")
+    inbox = lib.Inbox(lib.inbox_dir(root))
+    fault = lib.stamp_key(f"card-event-{slug}-{int(r['id'])}")
+    title = " ".join(str(card["title"]).split())[:160]
+    text = (f"kanban: {r['task_id']} \"{title}\" (board {slug}): {r['kind']}, and no chat is subscribed to the card "
+            f"(home {r['home_sid']})\n{_why(r['payload'])}\n"
+            f"-# fault={fault}\n-# family=gateway:card-event")
+    if inbox.get(lib.item_id(INBOX_PRODUCER, lib.family_key(text))) is None:
+        item = inbox.record(INBOX_PRODUCER, "warn", text)
+        logger.info("kanban operator-home: %s of %s (event %s) has no subscribed chat; agent inbox item %s",
+                    r["kind"], r["task_id"], r["id"], item["id"])
+
+
+def _why(payload: Any) -> str:
+    """What the event says of its cause, on one line: a quoted ``-# fault=`` line would be read as the item's own."""
+    p = json.loads(payload or "{}")
+    why = p.get("reason") or p.get("summary") or p.get("error")
+    if not why and p.get("exit_kind"):     # a crash the reaper found says it in these two only
+        why = f"{p['exit_kind']} {p.get('exit_code')}"
+    return " ".join(str(why or "(no reason given)").split())[:LINE_MAX]
 
 
 def is_handback(actor_profile: Any, home_sid: Any) -> bool:

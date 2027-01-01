@@ -57,7 +57,7 @@ from hermes_cli.kanban_parser import (
 )
 from hermes_cli.kanban_pr_freshness import DraftPrError
 from hermes_cli.kanban_branch_base import StaleBaseError
-from hermes_cli import kanban_close_receipts
+from hermes_cli import kanban_close_dry_run as _dry, kanban_close_receipts
 from hermes_cli.kanban_open_pr import ClosedUnmergedPrError, RoutedPrOpenError
 from hermes_cli.kanban_supersede_content import SupersededContentError
 from hermes_cli.kanban_receipt import EXIT_NO_RECEIPT, ReceiptRequiredError
@@ -488,7 +488,7 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
             or action in kb.OPERATOR_ONLY_GATED_ACTIONS
         ):
             try:
-                with kbc.connect_closing() as gate_conn:
+                with _dry.scope(args), kbc.connect_closing() as gate_conn:
                     kb.enforce_operator_flag_gate(
                         gate_conn, _lifecycle_target_ids(args), action,
                         flags=gated_flags,
@@ -548,7 +548,7 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
             # the same gate inside every write transaction the handler opens,
             # so a run claimed in between is never closed by a tokenless
             # override (t_920c6b4a).
-            with kb.operator_flag_gate_scope(
+            with _dry.scope(args), kb.operator_flag_gate_scope(
                 _lifecycle_target_ids(args), action, flags=gated_flags,
             ), actor_scope, event_actor_scope:
                 rc = _dispatch_verb(action, args)
@@ -598,7 +598,8 @@ def _run_linear_verb(action: str, args: argparse.Namespace, handler) -> int:
     """Run the verb; when a linear board is configured, flush what it wrote (kanban_linear_out.after_verb) and add the
     receipt: a ``linear`` field in the --json object, or one ``linear: <status> (<reason>)`` line. Exit code unchanged.
     With no linear board configured this is the handler alone (``linear_backend_configured`` is the only cost)."""
-    if not kb.linear_backend_configured() or (action == "linear-sync" and getattr(args, "dry_run", False)):
+    if not kb.linear_backend_configured() or (
+            action in ("linear-sync", "complete") and getattr(args, "dry_run", False)):
         return int(handler(args) or 0)   # a dry run opens no board writable and flushes nothing
     from hermes_cli.kanban_linear_out import DEFERRED, PENDING, after_verb, verb_marks
     try:   # the board file the verb targets: marked even when unconfigured (an enrolled copy reports repair)
@@ -3940,7 +3941,7 @@ def _cmd_complete(args: argparse.Namespace) -> int:
                     conn, tid, (summary or args.result or "").strip(), "completion",
                     "Re-scope with kanban edit, or record the block with kanban block instead of completing.",
                     "Provide evidence matching the task's acceptance criteria."))
-            if gate_err:
+            if not _dry.begin(tid, gate_err) and gate_err:
                 print(gate_err, file=sys.stderr)
                 failed.append(tid)
                 continue
@@ -3965,8 +3966,12 @@ def _cmd_complete(args: argparse.Namespace) -> int:
                     external=external,
                     watcher=watcher,
                     abandon_routed_pr=abandon_routed_pr,
-                    scheduled_ok=True,
+                    scheduled_ok=True, expect_status=getattr(args, "expect_status", None),
                 )
+            except _dry.Ended as end:
+                print(end)
+                failed += [tid] * end.refused
+                continue
             except kb.LiveClaimError:
                 failed.append(tid)
                 print(f"cannot complete {tid}: a live worker is running it. Wait for the "
@@ -6102,7 +6107,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     try:
         lo.enroll(conn, enr["namespace"], board=board, large=tr.large,   # idempotent for the same namespace and board
                   compact=tr.compact_index, attribution=tr.attribution,   # t_eb9d3edf: format + label preflight
-                  split=tr.split_index, continues=bool(enr.get(kbs.REENROL_KEY) or lsw.continues(board)))
+                  split=tr.split_index, continues=lsw.continues(board, enr))
         person.keep_proof(conn, tr)
         capture = lsw.still_enrolled(conn, board, dry_run)
     except lo.LinearOutRefused as exc:
@@ -6328,12 +6333,12 @@ def _cmd_linear_secrets(args: argparse.Namespace) -> int:
     if refusal:
         return _err(refusal)
     from hermes_cli import kanban_backend_setting as kbs, kanban_linear_mask as km, kanban_linear_out as lo
-    from hermes_cli import kanban_linear_secret_release as sr
+    from hermes_cli import kanban_linear_secret_release as sr, kanban_linear_switch as lsw
     if not kb.kanban_db_path().exists():
         return _err("kanban: linear-secrets: no board database to read", 2)
     try:
         with kbc.connect_closing(readonly=True) as conn, kbc.linear_dry_run_copy(conn) as copy:
-            texts = sr.triage(copy, keep_sent=bool((kbs.linear_enrollment(kb.get_current_board()) or {}).get(kbs.REENROL_KEY)))
+            texts = sr.triage(copy, keep_sent=lsw.continues(b := kb.get_current_board(), kbs.linear_enrollment(b)))
     except lo.LinearOutRefused as exc:
         return _err(f"kanban: linear-secrets: {exc.code}: {exc}", 2)
     counts = {s: sum(t["state"] == s for t in texts) for s in (sr.RELEASED, sr.REFUSED, km.MASKED)}

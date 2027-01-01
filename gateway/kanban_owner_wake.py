@@ -30,8 +30,8 @@ default/aegis), these events enqueue one handoff turn into it:
 (g) ``home_moved`` to a session other than the one that moved it, whatever the card's status (t_acf9069c):
     one wake per move, deduped on the event id.
 
-A card homed to ``operator:<name>`` has no home session: its handbacks are turns in the subscribed session and its
-other events lines in that chat (``kanban_operator_home``, t_f4e8ecde).
+A card homed to ``operator:<name>`` has no home session: its handbacks are turns in the subscribed session, its other
+events lines in that chat, and with no chat subscribed they go to the agent inbox (``kanban_operator_home``).
 
 Not on: heartbeats, a review handback whose PR is green or pending (the merge
 pass owns it), a ``completed`` with no gated children (the digest covers it),
@@ -93,7 +93,7 @@ SCAN_KINDS = (
     "blocked", "stalled", "crashed", "gave_up", "timed_out", "reclaimed",
     "completed", "review_requested", "skipped_nonspawnable", "review_deadman",
     "mechanical_wake", "scheduled", "schedule_elapsed", "commented", "block_loop_detected",
-    "home_moved",
+    "home_moved", "changes_requested",
 )
 STUCK_KINDS = frozenset({"stalled", "crashed", "gave_up", "timed_out"})
 # Kinds the per-subscription notify+wake path turns into a wake. The owner-wake
@@ -1140,8 +1140,8 @@ def scan(state: WakeState, now: float, pr_health: Optional[PrHealthFn],
             again = late.rows(state, slug, stop, kbn.rows_one_by_one(conn, one, ids=owed), owed=True) if owed else ()
             waits = False   # a new row failed: the new rows after it wait for it, the owed rows do not
             for r in late.in_turn(state, slug, fresh, again) if owed else fresh:
-                # The cursor moves past a row only once it is classified and
-                # queued; a failure leaves it for the next tick (Prism P1).
+                _oph.file_unread_event(kb, slug, r)     # never raises, holds nothing
+                # The cursor passes a row only once it is classified and queued; a failure leaves it for the next tick.
                 fkey = f"{slug}|{r['id']}"
                 passed = each is not None or int(r["id"]) <= cursor     # a row the cursor goes past, or went past
                 if waits and not passed:

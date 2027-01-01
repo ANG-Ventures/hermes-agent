@@ -309,7 +309,7 @@ class CanonicalModelOverride(Params):
 
 
 class CanonicalHostPrompt(Params):
-    """Who wrote a text no person typed (``session_rules.origin.ORIGINS``); null: nobody can be named."""
+    """Who wrote a text no person typed (``gateway.written.COMMAND_ORIGINS``); null: nobody can be named."""
 
     origin: str | None = None
 

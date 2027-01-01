@@ -47,7 +47,7 @@ from . import attribution, conclude_gate, config_schema, confirmation
 from .dedup_embed import dedup_embed
 from . import gbrain_recall, gbrain_tools
 from .turn_search import _TurnSearch
-from . import history_hint, learned_date, near_duplicate, owner_rule, save_text, tool_names
+from . import history_hint, learned_date, near_duplicate, owner_rule, save_text, source_message, tool_names
 from .rerank_guard import (
     RERANK_BUILTIN,
     RERANK_OFF,
@@ -2186,7 +2186,7 @@ class Mem0MemoryProvider(MemoryProvider):
         def _answered(late: str = "") -> None:
             job.answered, job.late = True, late
         try:
-            job.result = self._mem0_prefetch_leg(
+            job.rows = self._mem0_prefetch_leg(
                 job.query, on_answer=_answered,
                 deadline=job.started + _TURN_SEARCH_DEADLINE_S, answer_by=job.deadline, log_qtext=False)
         except Exception as e:
@@ -2207,11 +2207,12 @@ class Mem0MemoryProvider(MemoryProvider):
             if handle.consumed:
                 return ""
             handle.consumed = True
+        handle.asked = handle.query == query
         if handle.status == "busy":
             return ""
         mem0_text = ""
         if handle.status == "started":
-            if handle.query != query:
+            if not handle.asked:
                 self._log_turn_wait(handle, "mismatch")
             else:
                 t0 = time.monotonic()
@@ -2282,9 +2283,9 @@ class Mem0MemoryProvider(MemoryProvider):
 
     def _mem0_prefetch_leg(self, query: str, *, on_answer: Optional[Callable[[str], None]] = None,
                            deadline: Optional[float] = None, answer_by: Optional[float] = None,
-                           log_qtext: bool = True) -> str:
+                           log_qtext: bool = True) -> List[str]:
         """The mem0 half of a prefetch: Gate A, one /search, L2, L3. Returns the memory
-        lines to inject ("" = inject nothing). A store error raises; the caller records it.
+        entries to inject, each whole, however many lines it has ([] = inject nothing). A store error raises; the caller records it.
         ``on_answer`` replaces the breaker reset when the store answered (current-turn jobs); it gets the
         store's ``late`` mark. ``answer_by``: when the turn stops waiting, told to Hindsight only.
         ``deadline`` (current-turn jobs): the absolute time.monotonic() by which the self-host
@@ -2304,7 +2305,7 @@ class Mem0MemoryProvider(MemoryProvider):
             # No request was made, so this is NOT evidence the store is up: never touch
             # the breaker here (an ack turn used to reset the failure count, and in the
             # half-open state it would have closed the breaker without a probe).
-            return ""   # inject nothing (D-4)
+            return []   # inject nothing (D-4)
         client = self._get_recall_client()
         # INV-8(ii) PREFETCH profile (the every-turn hot path). Ace's call
         # (2026-06-24): rerank RIDES prefetch too (the cross-encoder's +40
@@ -2353,7 +2354,7 @@ class Mem0MemoryProvider(MemoryProvider):
         # by a preceding prefetch() (a double queue_prefetch could otherwise leave a
         # prior query's stale block; Greptile #212 P2).
         lines = learned_date.lines(results, self._config, self._temporal_tz)
-        text = "\n".join(f"- {l}" for l in lines)
+        entries = [f"- {l}" for l in lines]
         _injected = len(lines)
         # Final "what recall actually injected this turn" line — fires on EVERY
         # substantive turn (past Gate A). `injected` is the number of memory lines
@@ -2379,7 +2380,7 @@ class Mem0MemoryProvider(MemoryProvider):
             on_answer(str(response.get("late") or "") if isinstance(response, dict) else "")
         else:
             self._recall_side()._record_success()
-        return text
+        return entries
 
     def queue_prefetch(self, query: str, *, session_id: str = "") -> None:
         if not self._auto_recall or self._recall_side()._is_breaker_open():
@@ -2406,7 +2407,7 @@ class Mem0MemoryProvider(MemoryProvider):
             t_start = time.monotonic()
             if not current:
                 try:
-                    text = self._mem0_prefetch_leg(run_query)
+                    text = "\n".join(self._mem0_prefetch_leg(run_query))
                     # INV-3a: commit the mem0 block FIRST — it is never dropped because the
                     # document leg is slow. The document leg is strictly additive and runs after.
                     with self._prefetch_lock:
@@ -2732,7 +2733,7 @@ class Mem0MemoryProvider(MemoryProvider):
     def sync_turn(self, user_content: str, assistant_content: str, *, session_id: str = "",
                   turn_user_at: Optional[float] = None, turn_author: Optional[Dict[str, Any]] = None,
                   turn_is_machinery: bool = False, turn_speakers: Optional[List[Dict[str, Any]]] = None,
-                  turn_shared: bool = False) -> None:
+                  turn_shared: bool = False, turn_message: Optional[Dict[str, Any]] = None) -> None:
         """Enqueue the completed turn for durable, salience-gated, server-side auto-capture.
 
         A-lite: the ONLY synchronous step is a tiny durable enqueue (INV-3, never blocks the turn);
@@ -2769,7 +2770,7 @@ class Mem0MemoryProvider(MemoryProvider):
             # a stable per-turn ordinal so the idempotency key is deterministic across retries
             self._capture_turn_ordinal = getattr(self, "_capture_turn_ordinal", 0) + 1
             try:
-                provenance = self._turn_provenance(session_id, turn_user_at)
+                provenance = source_message.added(self._turn_provenance(session_id, turn_user_at), turn_message if self._capture_provenance else None)
             except Exception as e:  # provenance never costs a capture: enqueue exactly as without it
                 logger.debug("mem0 capture provenance skipped: %s", e)
                 provenance = None
@@ -3034,7 +3035,7 @@ class Mem0MemoryProvider(MemoryProvider):
         shown = r.get("facts") or [{"id": self._mem_id(r), "memory": r.get("memory", "")}]
         best, *others = (owner_rule.noted(f, r.get("metadata"), self._config) for f in shown)
         return {**best, "score": r.get("score", 0), **({"document_id": self._mem_id(r)} if r.get("facts") else {}),
-                **learned_date.field(r, self._config, self._temporal_tz), **({"same_document": others} if others else {})}
+                **learned_date.field(r, self._config, self._temporal_tz), **source_message.field(r, self._config), **({"same_document": others} if others else {})}
 
     @staticmethod
     def _part_of(m: dict) -> dict:

@@ -497,6 +497,24 @@ async def test_commands_reach_what_stop_holds(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_an_edited_row_names_no_message(monkeypatch):
+    """The message did not say the new text, so a memory of the turn must not cite it."""
+    from gateway.inbound_record import one_message
+    from gateway.session_envelope import restore_native
+
+    async with chat(monkeypatch, False) as (_, _, authority, owner, _, send):
+        def queued():
+            [row] = authority.persistence.admissions.list(session_id=owner)
+            return row
+        before = queued()
+        assert one_message(restore_native(before.payload))
+        await send('/queue edit 1 B2')
+        after = queued()
+        assert after.payload['text'] == 'B2' and not one_message(restore_native(after.payload))
+        assert (after.admission_id, after.request_id) == (before.admission_id, before.request_id)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('verb', ['clear', 'rm 1'])
 async def test_a_saved_message_dropped_by_a_queue_verb_is_settled(monkeypatch, verb):
     """No turn runs it and no transcript row will say so: the start after a restart ran the dropped message."""

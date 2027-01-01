@@ -63,6 +63,7 @@ import time
 from pathlib import Path
 from typing import Callable, Optional
 
+from hermes_cli import kanban_close_dry_run as _dry
 from hermes_cli.kanban_pr_status_kinds import REVIEW_CONTEXT, ci_state, ci_statuses, is_review_run, newest_is_review
 
 _log = logging.getLogger(__name__)
@@ -138,6 +139,8 @@ def _one_line(text: str) -> str:
 def gh_api(*args: str, errors: Optional[list] = None) -> Optional[dict]:
     """``gh api <args>`` parsed as JSON, or None on any failure (fail-open); ``errors`` collects why."""
     errors = [] if errors is None else errors
+    if "-X" in args and _dry.active():
+        return None
     try:
         proc = subprocess.run(
             ["gh", "api", *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -293,7 +296,7 @@ def spawn_evaluate(repo: str, number: int, sha: str, task_id: str) -> Optional[s
     from hermes_constants import get_default_hermes_root
     root = get_default_hermes_root()
     script = root / "scripts" / "lib" / "land_evaluator.py"
-    if not script.is_file():
+    if _dry.active() or not script.is_file():
         return None
     log_dir = root / "logs" / "handoff-automerge"
     log_path = log_dir / f"{task_id}-{repo.replace('/', '_')}-{number}.log"
@@ -418,6 +421,8 @@ def ace_gate_ready(repo: str, number: int) -> Optional[int]:
 
 
 def _default_ready() -> Optional[ReadyFn]:
+    if _dry.active():
+        return _dry.ready
     # Same seam as _default_gh: never un-draft a live PR from pytest.
     if os.environ.get("PYTEST_CURRENT_TEST"):
         return None

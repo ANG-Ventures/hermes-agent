@@ -42,6 +42,16 @@ def _soft_accept(message: Optional[str]) -> dict[str, Any]:
     return _verdict(True, True, False, message)
 
 
+def verdict_or_typed(ask: Callable[[str], dict[str, Any]], slug: str, typed: str) -> tuple[dict[str, Any], str]:
+    """The verdict on ``slug``, or on the ``typed`` id it was made from (``qwen:7b`` -> ``qwen/7b``) when the
+    endpoint knows only that one: ``qwen`` is a provider's name and also an Ollama-style model name.
+    The second value is ``typed`` when it won, else empty."""
+    verdict = ask(slug)
+    if typed and not verdict.get("recognized") and (as_typed := ask(typed)).get("recognized"):
+        return as_typed, typed
+    return verdict, ""
+
+
 # ── Catalog matching ─────────────────────────────────────────────────────
 
 @dataclass
