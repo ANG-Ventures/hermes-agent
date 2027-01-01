@@ -249,6 +249,24 @@ def _markers(body, *names):
             yield m[2].strip()
 
 
+def check_release(author, body):
+    """Refuse an operator's ``merge-hold: release <more text>`` line. Only the bare word lifts a hold, so that line was
+    stored as a new one, whether it meant a release or a hold (31 open rows on 2027-01-01). Judged on the text as it is
+    stored, and inside code blocks too: the lander (``land_on_approve.merge_hold_reason``) reads those lines."""
+    from hermes_cli import kanban_actors
+    from hermes_cli.kanban_close_on_guard import comment_can_hold
+
+    for line in (body or '').strip().splitlines():
+        m = _MARKER.fullmatch(line)
+        if not m or m[1].lower() != 'merge-hold' or not re.match(r'release\b\s*\S', m[2], re.I):
+            continue
+        if comment_can_hold(author, body) or kanban_actors.resolve(author).operator:
+            raise ValueError(
+                f'comment refused, nothing was posted: `{line.strip()[:160]}` would be stored as a new hold, because '
+                'text follows `release` on its line. To lift the hold, post `merge-hold: release` alone on its line '
+                'and put the reason on the next line. To set a hold, begin its reason with another word than `release`.')
+
+
 def _pr_key(text):
     from hermes_cli.kanban_pr_gate import _QUALIFIED_RE, _URL_RE
 

@@ -425,6 +425,8 @@ About 60% of ledger holds (4,810 of 8,041 `set` rows since 9 Dec) have a reason 
 
 **Writers.** `hermes kanban records hold set|lift`. `lib/pr_hold.py` keeps its command line and calls the verb. The kernel writes the row
 for a `merge-hold:` line and for an approval that carries `hold`. Workers may set a hold; only `operator` or a live `grant` may lift one.
+A card hold is lifted by `merge-hold: release` alone on its line; the reason goes on the next line. The comment write refuses an
+operator's line with more text after `release`, because it would be stored as a new hold.
 
 **Rule for "is it held at this head".** Held if any row matches the PR (or a card that has the PR), has `blocks='all'` or
 matches the approval kind, and is not lifted, or was lifted for a different head.
