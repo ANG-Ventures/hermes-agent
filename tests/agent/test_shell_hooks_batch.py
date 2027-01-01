@@ -220,6 +220,38 @@ def test_dead_warm_dispatcher_is_replaced(manager, monkeypatch, hook_dir: Path) 
     assert spawns == [shell_hooks_batch.DISPATCHER, shell_hooks_batch.DISPATCHER], spawns
 
 
+def test_a_slow_dispatcher_start_holds_only_its_own_call(manager, monkeypatch, hook_dir: Path) -> None:
+    """t_13c54766: the start ran under one process-wide lock, so on a loaded gateway every session's gate
+    queued behind other sessions' starts, timed out at 30 s unjudged, and the cooldown refused the rest."""
+    import threading
+    _register(hook_dir, ["block_json"], batch=True)
+    starting, release, first = threading.Event(), threading.Event(), threading.Lock()
+    real = shell_hooks_batch._take_dispatcher
+
+    def take(python, env):
+        if first.acquire(blocking=False):  # only the first call's start is slow
+            starting.set()
+            release.wait(30)
+        return real(python, env)
+
+    monkeypatch.setattr(shell_hooks_batch, "_take_dispatcher", take)
+    slow: list = []
+    fast: list = []
+    a = threading.Thread(target=lambda: slow.append(_fire(manager)))
+    b = threading.Thread(target=lambda: fast.append(manager.invoke_hook(
+        "pre_tool_call", tool_name="terminal", args={"command": "ls é"}, session_id="s2", tool_call_id="c2", turn_id="t2")))
+    a.start()
+    assert starting.wait(30)
+    b.start()
+    b.join(15)
+    done_while_held = list(fast)
+    release.set()
+    a.join(30)
+    b.join(30)
+    assert done_while_held == [[{"action": "block", "message": "no é"}]]
+    assert slow == done_while_held
+
+
 def test_concurrent_batches_do_not_share_a_busy_dispatcher(manager, hook_dir: Path) -> None:
     import threading
     slow = hook_dir / "slow_ok.py"
