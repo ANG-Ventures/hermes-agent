@@ -495,7 +495,7 @@ def test_a_deferred_wake_waits_while_the_pin_is_another_boards(boards, monkeypat
     first.write()
     if pin:
         monkeypatch.setenv("HERMES_KANBAN_DB", pin)
-    runner = SimpleNamespace()
+    runner = SimpleNamespace(_wake_gate_profile=lambda *_a: "default")
     asked = []
     asyncio.run(wd._fire_due(runner, None, lambda row: asked.append(row["task_id"]) or "gate"))
     assert [row["task_id"] for row in runner._kanban_pending_wakes.rows.values()] == [card]
@@ -548,7 +548,7 @@ def test_a_deferred_wake_waits_when_its_pin_is_a_symlink_to_another_board_now(bo
     for target, reads in (("default", []), ("second", [card])):
         link.unlink()
         link.symlink_to(boards.paths[target])
-        runner = SimpleNamespace()
+        runner = SimpleNamespace(_wake_gate_profile=lambda *_a: "default")
         asyncio.run(wd._fire_due(runner, None, lambda row: asked.append(row["task_id"]) or "gate"))
         assert [row["task_id"] for row in runner._kanban_pending_wakes.rows.values()] == [card]
         assert asked == reads

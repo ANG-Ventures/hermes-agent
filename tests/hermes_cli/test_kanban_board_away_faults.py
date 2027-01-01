@@ -1270,7 +1270,7 @@ def test_a_pinned_gateways_deferred_wake_fires_at_the_ceiling_while_the_board_is
     monkeypatch.setattr(kwn, "finish_pending", finish)
     monkeypatch.setattr(kwn, "_adapter_for_subscription", lambda *_a: object())
     monkeypatch.setattr(kanban_wakes, "gateway_op", lambda _op, _board, *, refs, **_kw: {"1": refs[0]})
-    runner = SimpleNamespace()
+    runner = SimpleNamespace(_wake_gate_profile=lambda *_a: "default")
     with monkeypatch.context() as then:
         if deferred == "before the move":
             then.setattr(kco, "away", lambda *_a: None)
