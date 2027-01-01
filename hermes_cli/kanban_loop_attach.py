@@ -417,7 +417,7 @@ def supervise() -> None:
     adopts, alarm = _adopt(at), _Alarm()
     source, sink = os.pipe()
     with contextlib.suppress(FileNotFoundError):
-        if port := int((at / "port").read_text(encoding="utf-8")):      # its own process: what the box sends it breaks only it
+        if port := int((at / "port").read_text(encoding="utf-8-sig")):      # its own process: what the box sends it breaks only it
             subprocess.Popen(kanban_helper_box.lane_argv(port), cwd=at, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL)
     # The loop leads its own group: it ends that group itself on a stop. Its input is this process's: the start.

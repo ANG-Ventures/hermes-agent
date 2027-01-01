@@ -86,7 +86,7 @@ saw = {
     "code": writes(home / ".hermes-worker" / "hermes-cli" / "x"),
     "run": writes(home / ".hermes-worker" / "runs" / "mine"),
     "root": [p for p in ("/opt/x", "/etc/ld.so.preload", "/x") if writes(Path(p))],
-    "gate": [Path(start["gate"] + ".proof").read_text(), "{0.st_dev}:{0.st_ino}".format(os.stat(start["gate"]))],
+    "gate": [Path(start["gate"] + ".proof").read_text().strip(), "{0.st_dev}:{0.st_ino}".format(os.stat(start["gate"]))],
     "interfaces": sorted(os.listdir("/proc/sys/net/ipv4/conf")),
     "links": [n for n in ("log", "relay", "cgroup", "why", "req", "ans") if links(n)],
 }
@@ -94,7 +94,7 @@ link.request("answer", final=json.dumps(saw), error="", grant=os.environ["GRANT"
 """
 
 
-def _gate(tmp_path, says="import os; s = os.stat(sys.argv[0] + '/../..'); print(f'{s.st_dev}:{s.st_ino}')"):
+def _gate(tmp_path, says="import os; s = os.stat(os.path.dirname(os.path.dirname(sys.argv[0]))); print(f'{s.st_dev}:{s.st_ino}')"):
     """A stand-in for the host's gate: root's own cannot be made here."""
     gate = tmp_path / "gate"
     (gate / "hooks").mkdir(parents=True)
@@ -127,7 +127,7 @@ def _door(asked) -> int:
 
 
 @needs_bwrap
-def test_a_helpers_shell_finds_no_login_and_still_answers(req, tmp_path):  # noqa: F811
+def test_a_helpers_shell_finds_no_login_and_still_answers(req, tmp_path):  # health: allow F811 -- a pytest fixture, imported by its name
     host = tmp_path / "host-home"
     for secret in (".ssh/id_board", ".hermes-worker/ssh/id_board", ".hermes-worker/runs/other/env"):
         (host / secret).parent.mkdir(parents=True, exist_ok=True)
@@ -180,7 +180,7 @@ def test_a_host_without_bwrap_starts_nothing(tmp_path, monkeypatch):
 @pytest.mark.parametrize("says", [
     "print('the gate files are writable')",
     "print()",
-    "import os; s = os.stat(sys.argv[0] + '/../..'); print(f'{s.st_dev}:{s.st_ino}'); sys.exit(1)",
+    "import os; s = os.stat(os.path.dirname(os.path.dirname(sys.argv[0]))); print(f'{s.st_dev}:{s.st_ino}'); sys.exit(1)",
     "print('1:2')",         # of another directory than the one that is mounted
 ])
 def test_a_gate_that_gives_no_proof_starts_nothing(tmp_path, monkeypatch, says):

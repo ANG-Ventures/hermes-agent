@@ -13,9 +13,11 @@ import sys
 import tarfile
 import textwrap
 import threading
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import yaml
 
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_helper_remote as remote
@@ -279,6 +281,7 @@ def two_builds(req, home, monkeypatch):  # noqa: F811
     _profile(home, env="RIG_KEY=fake-rig-key-01\n", config={
         "model": {"default": "m", "provider": "rig"}, "providers": {"rig": {"base_url": "http://rig.test/v1", "key_env": "RIG_KEY"}}})
     monkeypatch.setitem(req, "routes", [{"provider": "rig", "model": "m"}])
+    monkeypatch.setitem(req, "boxed", False)        # the lane is no door of the host's own
     names = ("full", "behind-1", "behind-2")
     monkeypatch.setattr(klh, "green_hosts", lambda: frozenset(names))
     monkeypatch.setattr(klh, "commit_on", lambda host: NEW if host == "full" else OLD)
@@ -314,6 +317,8 @@ def test_the_refusal_says_how_many_hosts_had_which_commit(req, two_builds, alloc
     allocator.answers = [None]
     with pytest.raises(hs.NoHelper, match=f"no_capacity; hosts asked: 2 on {OLD[:12]}, 1 on {NEW[:12]}"):
         hs._run(req, NEW, tmp_path / "x.at")
+    with pytest.raises(hs.NoHelper, match="from a box"):
+        hs.lanes({**req, "boxed": True}, NEW)
 
 
 def test_no_helper_runs_at_a_commit_without_the_credential_limits(two_builds, monkeypatch):
@@ -538,7 +543,7 @@ def test_a_helper_is_sent_the_login_of_its_model_lanes_and_no_other_secret(req, 
     at = home / "profiles" / "alpha"
     (at / "mem0.json").write_text(json.dumps({"api_key": "fake-memory-key-0006", "host": "http://mem.test"}), encoding="utf-8")
     routes = [{"provider": "rig", "model": "y", "hosts": ["pool-1"]}, {"provider": "spare", "model": "z", "hosts": hosts}]
-    start = hs._start(req, hs.HelperStub(COMMIT, req), routes, at)
+    start = hs._start({**req, "boxed": False}, hs.HelperStub(COMMIT, req), routes, at)
     assert set(start["secret_names"]) == names
     assert {n: start["env"][n] for n in names} == {n: lane[n] for n in names}
     sent = json.dumps({**start, "home": None})
@@ -556,16 +561,16 @@ def _sent(start) -> dict:
         return {m.name: tar.extractfile(m).read() for m in tar.getmembers() if m.isfile()}
 
 
-def _boxed_profile(home):
+def _boxed_profile(root):
     """A profile with made-up credentials where no filter knows them: in a prompt, a command and a URL's path."""
-    _profile(home, env="RIG_KEY=fake-rig-key-0001-abcdef\nHASS_TOKEN=fake-hass-token-0002-abcdef\n", config={
+    _profile(root, env="RIG_KEY=fake-rig-key-0001-abcdef\nHASS_TOKEN=fake-hass-token-0002-abcdef\n", config={
         "model": {"default": "y", "provider": "rig"}, "agent": {"max_turns": 7, "system_prompt": "log in with fake-text-0003"},
         "command_allowlist": ["curl -H 'X: fake-command-0004'"], "approvals": {"mode": "off"}, "pin": {"password": 1234},
         "browser": {"cdp_url": "http://cdp.test/fake-path-0005/devtools"}, "mcp_servers": {"m": {"command": "fake-server-0006"}},
         "plugins": {"enabled": ["mine"]},
         "providers": {"rig": {"base_url": "http://127.0.0.1:18812/v1", "key_env": "RIG_KEY"},
                       "far": {"base_url": "http://far.test/fake-far-0007", "key_env": "RIG_KEY"}}})
-    at = home / "profiles" / "alpha"
+    at = root / "profiles" / "alpha"
     for name in ("mine/x.py", "model-providers/p/__init__.py", "model-providers/tools/notes.py"):
         (at / "plugins" / name).parent.mkdir(parents=True)
         (at / "plugins" / name).write_text("# fake-plugin-0008" if "__init__" not in name else "# code", encoding="utf-8")
@@ -573,8 +578,8 @@ def _boxed_profile(home):
     return at
 
 
-def test_a_boxed_helper_is_sent_only_what_is_named(req, home):  # noqa: F811
-    at = _boxed_profile(home)
+def test_a_boxed_helper_is_sent_only_what_is_named(req):
+    at = _boxed_profile(Path(req["home"]))
     routes = [{"provider": "rig", "model": "y", "hosts": ["pool-1"]}, {"provider": "far", "model": "z", "hosts": ["pool-1"]}]
     stub = hs.HelperStub(COMMIT, req)
     stub.host = "pool-1"
@@ -590,8 +595,8 @@ def test_a_boxed_helper_is_sent_only_what_is_named(req, home):  # noqa: F811
     assert {"SOUL.md", "plugins/mine/x.py"} <= set(_sent(unboxed)) and unboxed["helper"]["lane"] == 0
 
 
-def test_a_known_credential_in_a_file_of_a_boxed_helper_starts_nothing(req, home):  # noqa: F811
-    at = _boxed_profile(home)
+def test_a_known_credential_in_a_file_of_a_boxed_helper_starts_nothing(req):
+    at = _boxed_profile(Path(req["home"]))
     (at / "plugins" / "model-providers" / "p" / "__init__.py").write_text("T = 'fake-hass-token-0002-abcdef'", encoding="utf-8")
     routes = [{"provider": "rig", "model": "y", "hosts": ["pool-1"]}]
     with pytest.raises(hs.NoHelper, match="written out in plugins/model-providers/p/__init__.py") as refused:
