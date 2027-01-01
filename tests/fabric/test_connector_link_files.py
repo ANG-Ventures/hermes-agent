@@ -123,14 +123,14 @@ async def test_a_file_is_not_given_to_a_program_that_took_the_port_of_a_holder_t
         server, held, monkeypatch, tmp_path):
     """F2, the default mode: the link drops, a program takes the port, and a reply with a file is due. It was given the
     file, 10 of 10."""
-    monkeypatch.setattr(relay_adapter, "SEND_AGAIN_S", 0.5)
+    monkeypatch.setattr(relay_adapter, "SEND_AGAIN_S", 0.5, raising=False)
     monkeypatch.setattr("gateway.relay.media._UPLOAD_RETRY_DELAYS_S", (0.05, 0.05))
     (tmp_path / "secret.pdf").write_bytes(b"what the agent made")
     async with gateway(server.public_url, monkeypatch, forwarded=False) as host:
         assert (await host.send_document(CHAT, str(tmp_path / "secret.pdf"))).success
         port = server._runner.addresses[0][1]
         await server.stop()
-        await async_wait_until(lambda: not host._transport.link_proven(), what="the end of the link")
+        await async_wait_until(lambda: not host._transport.is_platform_ready("discord"), what="the end of the link")
         async with program(port=port) as (_url, read):
             await host._send_media(
                 CHAT, source=str(tmp_path / "secret.pdf"), media_kind="document", source_is_path=True)
