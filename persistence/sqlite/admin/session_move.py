@@ -1447,6 +1447,8 @@ def purge(admin: AdminFile, *, dry_run: bool = False) -> list[dict[str, Any]]:
     if not session_file.made(trash):
         return listed
     session_file.refuse_links(home)
+    aside = list(_set_aside(trash))  # the live file of each is read as its session's: that may be no link either
+    session_file.refuse_links(home, [session_id for _path, session_id, _why in aside if session_id is not None])
 
     def judged(conn: sqlite3.Connection, path: Path, session_id: str) -> str:
         if conn.execute("SELECT 1 FROM state_meta WHERE key=?", (DELETED_ROWS_PREFIX + session_id,)).fetchone():
@@ -1459,7 +1461,7 @@ def purge(admin: AdminFile, *, dry_run: bool = False) -> list[dict[str, Any]]:
 
     with (_previewed(admin) if dry_run else admin._writer("purge_session_files")) as holder:
         run = holder._read_retrying_ioerr if dry_run else holder._execute_write
-        for path, session_id, why in _set_aside(trash):
+        for path, session_id, why in aside:
             entry = {"path": str(path), "bytes": _aside_size(path), "why": why, "deleted": False,
                      "kept": "it is not a file Hermes set aside, so it was not opened"}
             if session_id is not None:

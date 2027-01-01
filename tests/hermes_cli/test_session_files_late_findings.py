@@ -112,6 +112,31 @@ def test_a_link_is_found_in_a_folder_that_may_not_be_listed(verb, where, command
     assert cleaned == 0
 
 
+@pytest.mark.platforms("posix")
+@NOT_ROOT
+def test_a_purge_takes_no_other_homes_file_for_the_live_one(command_home, tmp_path, capsys):
+    """The live file is a link to an equal file elsewhere, in a shard that may not be listed: what it holds is no reason
+    to delete the last copy this home has."""
+    home = command_home
+    commands._run(capsys, "prepare")
+    assert commands._run(capsys, "heat", session_id="a")[0] == 0
+    place = session_file.path_for(home, "a")
+    with closing(sqlite3.connect(place)) as conn:
+        conn.execute("INSERT INTO messages (session_id, role, content, timestamp, message_uid) "
+                     "VALUES ('a', 'user', 'only in the file', 9.0, 'u1')")
+        conn.commit()
+    kept = home / "sessions" / ".trash" / "a.db.1234567890123456789.replaced"
+    written_in._copy(place, kept)
+    shutil.move(place, tmp_path / "a.db")
+    place.symlink_to(tmp_path / "a.db")
+    place.parent.chmod(0o311)
+    try:
+        code, out = commands._run(capsys, "purge", dry_run=False)
+    finally:
+        place.parent.chmod(0o700)
+    assert kept.exists() and code == 1 and f"{place} is a symbolic link" in out[-1]
+
+
 # 3. a session's file an archive spells ``.DB``
 
 
@@ -246,6 +271,22 @@ def test_a_second_spelling_is_held_with_the_first_and_still_refused_to_anyone_el
         owner.close()
     other.reserve([upper])
     other.close()
+
+
+@pytest.mark.platforms("posix")
+def test_a_folder_put_in_the_place_of_a_held_home_is_not_held_under_its_second_spelling(two_spellings):
+    lower, upper = two_spellings / "profiles" / "lab", two_spellings / "Profiles" / "lab"
+    owner, other = runtime_ownership.ProfileOwnership(), runtime_ownership.ProfileOwnership()
+    owner.reserve([lower])
+    try:
+        lower.rename(lower.with_name("aside"))
+        other.reserve([upper])
+        assert not owner.owns(upper)
+        with pytest.raises(runtime_ownership.OwnershipConflict):
+            owner.reserve([upper])
+    finally:
+        owner.close()
+        other.close()
 
 
 def test_two_folders_that_differ_in_case_only_stay_two_homes(tmp_path):
