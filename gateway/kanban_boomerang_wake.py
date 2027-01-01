@@ -4325,21 +4325,13 @@ async def dispatch(runner: Any, *, board: Optional[str], task: Any, event_id: in
     state = state or await _state_off_loop()
     task_id = _field(task, "id")
     redispatch = key is not None
-    from hermes_cli.kanban_db import pin_first_board_resolution
-
-    async def read(func: Any, *args: Any) -> Any:
-        """On the board by its name: one just claimed means the pinned file, one from the wake file means itself. Only
-        for these reads: the child started below must not inherit the scope."""
-        with contextlib.nullcontext() if redispatch else pin_first_board_resolution():
-            return await asyncio.to_thread(func, *args)
-
     key = key or claim_key(board, task_id, event_id)
     if held and getattr(state, 'mode', None):
         state.held[key] = held
     if not (redispatch and _row_mode(state)) and await asyncio.to_thread(state.has_claim, key):
         return False
     if (disposition.row == ROW_REVIEW_DEADMAN and not redispatch
-            and await read(review_episode_answered, state, board, task_id, event_id)):
+            and await wake_queue.read_board(redispatch, review_episode_answered, state, board, task_id, event_id)):
         # t_efb6f435: one review episode gets one child. The handoff child already surfaced its read
         # (or acted), so this deadman page is owned here: no second child, no turn.
         skip = {"key": key, "board": board, "task_id": task_id, "event_id": int(event_id), "kind": kind,
@@ -4351,7 +4343,7 @@ async def dispatch(runner: Any, *, board: Optional[str], task: Any, event_id: in
                     "handoff child answered this episode", task_id, disposition.row, path)
         return True
     if (disposition.row == ROW_REVIEW_DEADMAN and not redispatch
-            and await read(review_episode_running, state, board, task_id, event_id)):
+            and await wake_queue.read_board(redispatch, review_episode_running, state, board, task_id, event_id)):
         # t_ff6f4be4 B: the episode's first-read child is still reading the same head. The page waits here as
         # a ``deferred`` claim (owned, so neither wake path turns it into a turn); reconcile re-fires it as
         # today's deadman child once that child ends without answering, or closes it when it answered.
@@ -4367,7 +4359,7 @@ async def dispatch(runner: Any, *, board: Optional[str], task: Any, event_id: in
         return True
     from gateway.kanban_wake_child_route import card_wake_effort, card_wake_model
 
-    snap = await read(card_snapshot, board, task_id)
+    snap = await wake_queue.read_board(redispatch, card_snapshot, board, task_id)
     entry = {
         "key": key, "board": board, "task_id": task_id, "event_id": int(event_id), "kind": kind,
         "event_ts": event_ts, "row": disposition.row, "mode": disposition.mode or "fork",
@@ -4383,10 +4375,10 @@ async def dispatch(runner: Any, *, board: Optional[str], task: Any, event_id: in
         "child_session": None, "subagent_id": None, "state": STATE_CLAIMED,
         "claimed_at": _time.time(), "max_minutes": MAX_MINUTES, "resurfaced": False,
     }
-    straight = await read(wake_route.straight_event, board, task_id, event_id, disposition.row)
+    straight = await wake_queue.read_board(redispatch, wake_route.straight_event, board, task_id, event_id, disposition.row)
     pooled = None
     if straight is None:
-        pooled = await read(wake_pool.claim_fields, board, task_id, int(event_id), kind)
+        pooled = await wake_queue.read_board(redispatch, wake_pool.claim_fields, board, task_id, int(event_id), kind)
         entry.update(pooled or await wake_queue.claim_fields(runner, entry, redispatch, queued_at))
     if redispatch:
         entry["restart_redispatch"] = True

@@ -1802,11 +1802,7 @@ def _kanban_write_guard(_hermetic_environment, monkeypatch):
         if named is not None:
             resolved = Path(named).expanduser().resolve()
         else:
-            resolved = (
-                _kdb.kanban_db_path(board=kwargs.get("board"))
-                .expanduser()
-                .resolve()
-            )
+            resolved = _kdb.kanban_db_path(board=kwargs.get("board")).expanduser().resolve()
         try:
             resolved.relative_to(_REAL_KANBAN_ROOT)
         except ValueError:

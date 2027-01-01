@@ -3324,10 +3324,9 @@ class GatewayKanbanWatchersMixin:
                                           _fresh.META_KEY: [_fresh.card_entry(
                                     board_slug, sub["task_id"], _wake_kinds,
                                     max((ev.created_at for ev in d["events"]), default=None),
-                                    _synth,
+                                    _synth, db_pin=_kb.claim_pin(),
                                     events=[i for i, kind in _wake_evs.items()
                                             if kind in _wake_kinds and i not in (d.get("suppressed") or ())],
-                                    db_pin=_kb.claim_pin(),
                                 )]},
                                 # The receipt an idle classic CLI needs to open the turn (LOCAL only).
                                 display_text=_synth.partition("\n")[0],

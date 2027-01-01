@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import asyncio
 import bisect
+import contextlib
 import contextvars
 import hashlib
 import itertools
@@ -315,6 +316,16 @@ def _home_key(runner: Any, entry: dict) -> Optional[str]:
         logger.debug("kanban boomerang-wake: home of %s not resolved: %s", entry["task_id"], exc)
         return None
     return f"{home.session_key}|{home.session_id}" if home is not None else None
+
+
+async def read_board(redispatch: bool, func: Callable, *args: Any) -> Any:
+    """``func(*args)`` on a thread, for a new claim's reads of its board by name. A name the notifier claimed in this
+    tick means the pinned file; one from an older claim (``redispatch``) means its own board. The scope ends with the
+    read: the helper started next must not inherit it."""
+    from hermes_cli.kanban_db import pin_first_board_resolution
+
+    with contextlib.nullcontext() if redispatch else pin_first_board_resolution():
+        return await asyncio.to_thread(func, *args)
 
 
 async def claim_fields(runner: Any, entry: dict, redispatch: bool, queued_at: Optional[float]) -> dict:
