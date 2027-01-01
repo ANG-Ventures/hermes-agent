@@ -245,10 +245,10 @@ def person_message_rows(holder: ReadHolder, session_id: str) -> list[dict[str, A
     """The session's user rows that a person wrote and that name a platform message, oldest first: by
     ``platform_message_id``, or by a steer's origin envelope in the content or, on a steer row, in ``api_content``.
     Compaction-archived rows count, rewound ones do not. Keys: ``content`` (decoded), ``api_content`` (steer rows
-    only), ``timestamp``, ``platform_message_id``, ``display_metadata`` (the stored text)."""
+    only), ``timestamp``, ``platform_message_id``, ``display_metadata`` (the stored text), ``origin``."""
     rows = holder._read_all(
         "SELECT content, CASE WHEN display_kind = ?2 THEN api_content END AS api_content, timestamp, "
-        "platform_message_id, display_metadata FROM messages WHERE session_id = ?1 AND role = 'user' "
+        "platform_message_id, display_metadata, origin FROM messages WHERE session_id = ?1 AND role = 'user' "
         "AND (active = 1 OR compacted = 1) AND observed = 0 AND _compressed_summary = 0 "
         "AND (origin IS NULL OR origin IN ('human', 'steer')) "
         "AND (display_kind IS NULL OR display_kind IN ('', ?2, ?4)) "
