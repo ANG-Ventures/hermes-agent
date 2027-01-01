@@ -63,6 +63,7 @@ from hermes_cli import placement_ledger as _ledger
 from hermes_cli import allocation_policy as _policy
 from hermes_cli.config_backend import config_exists
 from hermes_cli.kanban_coordinator import fed, key_here
+from hermes_cli.kanban_home_files import retired
 from hermes_cli.kanban_host_capabilities import read_ssh_skills, skill_host_bound
 
 logger = logging.getLogger(__name__)
@@ -414,11 +415,8 @@ def _read_json(path: Path):
 
 
 def derived_profiles(profiles_dir: Path, studio_only: Iterable[str]) -> Tuple[str, ...]:
-    """Pool profiles under the deny-list (t_7b1eca07): every named profile with a
-    ``config.yaml`` under ``profiles_dir``, minus ``studio_only``, sorted. A
-    native-command lane in the result is still refused by ``portable()``. On a home
-    the board moved to, one the first home no longer sends is left out."""
-    from hermes_cli.kanban_home_files import retired
+    """Pool profiles under the deny-list (t_7b1eca07), sorted: every named profile with a ``config.yaml``, minus
+    ``studio_only`` and what the board's first home stopped sending. ``portable()`` still refuses a native lane."""
     deny = {s.strip().lower() for s in studio_only or ()}
     try:
         names = sorted(p.name for p in Path(profiles_dir).iterdir()

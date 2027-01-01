@@ -51,11 +51,6 @@ class MoveUnsettled(MoveRefused):
     """The move stopped and one end was not told how it ended: ``coordinator recover`` concludes it."""
 
 
-def _run(argv: list, *, timeout: float, capture: bool = True, stdin: Optional[str] = None) -> subprocess.CompletedProcess:
-    return subprocess.run(argv, input=stdin, capture_output=capture, timeout=timeout, text=True, encoding="utf-8",
-                          errors="replace", check=False)
-
-
 @contextlib.contextmanager
 def within(seconds: float) -> Iterator[None]:
     """Inside, no step is waited for past ``seconds`` from now, and none starts after that."""
@@ -76,7 +71,8 @@ def _step(argv: list, what: str, limit: float, stdin: Optional[str] = None) -> s
     if not wait:
         raise MoveRefused(f"{what} was not started: the steps before it used up the time")
     try:
-        return _run(argv, timeout=wait, stdin=stdin)
+        return subprocess.run(argv, input=stdin, capture_output=True, timeout=wait, text=True, encoding="utf-8",
+                              errors="replace", check=False)
     except subprocess.TimeoutExpired:
         raise MoveRefused(f"{what} gave no answer within {wait:.0f} s") from None
 
@@ -146,3 +142,23 @@ def _copy(src: End, dst: End, src_root: str, dst_root: str, token: str) -> None:
            rules=(f"--compare-dest={dst_root}/kanban/boards", *BOARD_ATTACHMENTS))
     _rsync(src, dst, f"{src_root}/kanban/boards", f"{inbox}/boards", rules=BOARD_FILES, staged=True)
     _rsync(src, dst, f"{src_root}/kanban/{STAGING}/out", f"{inbox}/db", staged=True)
+
+
+def _tell(end: End, *pointer: str) -> dict:
+    """Tell one computer where the board is (``kanban_coordinator.point``)."""
+    with within(TELL_S):
+        return end.call("point", *pointer)
+
+
+def _ask(dst: End, token: str) -> dict:
+    """Whether the new home took the board of move ``token``, asked over a fresh connection until ``ASK_S`` is over:
+    the one that hung or broke says nothing about the next."""
+    until = time.monotonic() + (ASK_S if dst.ssh else 0)
+    while True:
+        try:
+            with within(ASK_ONCE_S):
+                return dst.call("settle", "--token", token)
+        except (MoveRefused, OSError, ValueError, subprocess.SubprocessError):
+            if time.monotonic() + ASK_PAUSE_S >= until:
+                raise
+            time.sleep(ASK_PAUSE_S)   # health: allow HX002 -- a wait for a link to come back, bounded by ASK_S

@@ -74,7 +74,7 @@ from hermes_cli import kanban_identity
 from hermes_cli import kanban_move_guard as guard
 from hermes_cli import kanban_move_steps as steps
 from hermes_cli import kanban_verb_input as kvi
-from hermes_cli.kanban_move_steps import End, MoveRefused, MoveUnsettled, _copy, _rsync, _run
+from hermes_cli.kanban_move_steps import End, MoveRefused, MoveUnsettled, _ask, _copy, _rsync, _tell
 
 POINTER = "coordinator.json"
 STAGING = "coordinator-move"
@@ -152,6 +152,11 @@ READERS = {
 _own_move: ContextVar[bool] = ContextVar("kanban_coordinator_own_move", default=False)
 _served = False            # this process answers a forwarded call: it never forwards again
 vouched_sessions: frozenset = frozenset()      # sessions of the caller's computer, checked in its own state.db
+
+
+def _run(argv: list, *, timeout: float, capture: bool = True, stdin: Optional[str] = None) -> subprocess.CompletedProcess:
+    return subprocess.run(argv, input=stdin, capture_output=capture, timeout=timeout, text=True, encoding="utf-8",
+                          errors="replace", check=False)
 
 
 class KanbanBoardAway(RuntimeError):
@@ -1158,25 +1163,6 @@ def _carry(plan: MovePlan, src: End, dst: End, ends: tuple, token: str, reach: s
             "board_away_s": round(t2 - t1, 2), "runs_released": packed["released"], "dbs": taken["dbs"],
             "repointed": list(plan.also), "written_on_the_old_home_after_the_copy_so_far": pointed["late_writes"],
             **({"profile_env_left_on_the_old_home": pointed["left"]} if pointed.get("left") else {})}
-
-
-def _tell(end: End, *pointer: str) -> dict:
-    with steps.within(steps.TELL_S):
-        return end.call("point", *pointer)
-
-
-def _ask(dst: End, token: str) -> dict:
-    """Whether the new home took the board of move ``token``, asked over a fresh connection until ``ASK_S`` is over:
-    the one that hung or broke says nothing about the next."""
-    until = time.monotonic() + (steps.ASK_S if dst.ssh else 0)
-    while True:
-        try:
-            with steps.within(steps.ASK_ONCE_S):
-                return dst.call("settle", "--token", token)
-        except (MoveRefused, OSError, ValueError, subprocess.SubprocessError):
-            if time.monotonic() + steps.ASK_PAUSE_S >= until:
-                raise
-            time.sleep(steps.ASK_PAUSE_S)   # health: allow HX002 -- a wait for a link to come back, bounded by ASK_S
 
 
 def _undo(src: End, dst: End, new: dict, token: str, back: tuple, pointed: str, why: BaseException) -> None:

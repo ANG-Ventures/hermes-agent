@@ -251,7 +251,7 @@
       "class": "fixed-host"
     },
     {
-      "path": "hermes_cli/kanban_coordinator.py",
+      "path": "hermes_cli/kanban_move_steps.py",
       "scope": "End.call",
       "kind": "ssh",
       "count": 1,
@@ -259,7 +259,7 @@
       "class": "fixed-host"
     },
     {
-      "path": "hermes_cli/kanban_coordinator.py",
+      "path": "hermes_cli/kanban_move_steps.py",
       "scope": "End.shell",
       "kind": "ssh",
       "count": 1,
