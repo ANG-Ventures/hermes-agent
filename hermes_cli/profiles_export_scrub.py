@@ -10,8 +10,9 @@ import re
 import shutil
 import stat
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
+from agent.redact_partial_keys import _PRIVATE_KEY_ARMOR_RE
 from hermes_cli.sqlite_safe_read import SQLITE_SIDECARS, has_live_connection, read_header_bytes_preopen
 
 # The machine's saved-gateways list and its OAuth sign-ins (``hermes_cli.gateway_connections``), with
@@ -155,10 +156,35 @@ def _kept_whole(node: Any, left: Any) -> bool:
     return not isinstance(left, (dict, list))
 
 
+def _texts(node: Any) -> Iterator[str]:
+    if isinstance(node, str):
+        yield node
+    elif isinstance(node, (dict, list)):
+        for value in node.values() if isinstance(node, dict) else node:
+            yield from _texts(value)
+
+
+def _refuse_split_key(fields: dict[str, Any], what: str) -> None:
+    """ValueError that names *what* and the fields when the BEGIN and the END of a private key are in different texts
+    of *fields*, one entry of the cron ``jobs.json``, in either order. A short piece of the key may then stand alone in
+    any other text of it, where it reads like a word: what would have to be masked cannot be told."""
+    begins, ends = [], []  # (field, number of the text) of a BEGIN with no END after it, of an END with no BEGIN before it
+    for at, (field, text) in enumerate((field, text) for field, value in fields.items() for text in _texts(value)):
+        marks = [mark[1] for mark in _PRIVATE_KEY_ARMOR_RE.finditer(text)]
+        if marks and marks[-1] == "BEGIN":
+            begins.append((field, at))
+        if marks and marks[0] == "END":
+            ends.append((field, at))
+    if begins and ends and len({*begins, *ends}) > 1:
+        split = {field for field, _ in (*begins, *ends)}
+        raise ValueError(f"refusing export: a private key in {what} in cron/jobs.json is split, and a piece of it cannot "
+                         f"be told from other text; its BEGIN and END are in field(s) "
+                         f"{', '.join(field for field in fields if field in split)}; take the key out and export again")
+
+
 def _masked_entry(node: Any, what: str, redact: Callable[[str], str], columns: list[str] | None = None) -> Any:
     """*node*, one entry of the cron ``jobs.json`` (an occurrence: its values under *columns*), with its secrets masked
-    and every field still there: the mask of a private key that is split over several fields takes those between its
-    ends out, so each part is masked in its own field. ValueError that names *what* and the fields when that fails."""
+    and every field still there. ValueError that names *what* and the fields when that fails."""
     def masked(entry: Any) -> Any:
         try:
             left = json.loads(redact(_dumped(entry)))
@@ -173,16 +199,8 @@ def _masked_entry(node: Any, what: str, redact: Callable[[str], str], columns: l
         raise ValueError(f"refusing export: {what} in cron/jobs.json cannot be masked without losing part of it")
     names = list(fields)
     touched = _in_split_secret([{name: fields[name]} for name in names], redact) or []
-    parts, lost = dict(fields), {names[n] for n in (*touched[:1], *touched[-1:])}  # where the secret starts and ends
-    for name in (names[n] for n in touched):
-        try:
-            parts[name] = _without_key_parts(fields[name], name)
-        except ValueError:
-            lost.add(name)
-            touched = []
-    if touched and (left := masked(parts if fields is node else list(parts.values()))) is not None:
-        return left
-    lost = lost or {name for name in names if masked({name: fields[name]}) is None}
+    lost = ({names[n] for n in (*touched[:1], *touched[-1:])}  # where the secret starts and ends
+            or {name for name in names if masked({name: fields[name]}) is None})
     raise ValueError(f"refusing export: a secret in {what} in cron/jobs.json cannot be masked without losing part of "
                      f"its field(s) {', '.join(name for name in names if name in lost) or 'unknown'}; take it out of "
                      "them and export again")
@@ -203,8 +221,8 @@ def _redacted_cron_jobs(text: str, whole: str, redact: Callable[[str], str]) -> 
     """*whole*, the cron ``jobs.json`` *text* redacted in one pass, when it is still JSON with every job, every
     occurrence and every field of them in it. Else *text* with each of them redacted by itself: the redactor keeps the
     syntax of a document only up to a size, which a store with its occurrences can pass, and the mask of a secret that
-    is split over several jobs or fields takes those between its ends out of the file. Raises ValueError when that
-    cannot be done."""
+    is split over several jobs takes those between its ends out of the file. Raises ValueError when that cannot be
+    done, and for a private key that is split over the texts of one job or occurrence."""
     from cron.occurrence_store import SNAPSHOT_KEY
 
     try:
@@ -214,6 +232,15 @@ def _redacted_cron_jobs(text: str, whole: str, redact: Callable[[str], str]) -> 
     if (entries := _cron_entries(doc)) is None:
         return whole
     jobs, rows = entries
+    columns = doc[SNAPSHOT_KEY].get("columns") or [] if rows else []
+    job_names = [f"job {job.get('id', n) if isinstance(job, dict) else n}" for n, job in enumerate(jobs, 1)]
+    row_names = [f"a queued run of job {row[1]}" if isinstance(row, list) and len(row) > 1 else f"queued run {n}"
+                 for n, row in enumerate(rows, 1)]
+    for entry, what in (*zip(jobs, job_names), *zip(rows, row_names)):
+        if isinstance(entry, list) and len(entry) == len(columns):
+            entry = dict(zip(columns, entry))
+        if isinstance(entry, dict):
+            _refuse_split_key(entry, what)
     try:
         if _kept_whole(doc, json.loads(whole)):
             return whole
@@ -222,15 +249,11 @@ def _redacted_cron_jobs(text: str, whole: str, redact: Callable[[str], str]) -> 
     doc["jobs"] = []
     if rows:
         doc[SNAPSHOT_KEY]["rows"] = []
-    columns = doc[SNAPSHOT_KEY].get("columns") or [] if rows else []
     jobs, rows = _mask_split_secret(jobs, rows, columns, doc, redact)
     doc = _masked_entry(doc, "the header", redact)
-    doc["jobs"] = [_masked_entry(job, f"job {job.get('id', n) if isinstance(job, dict) else n}", redact)
-                   for n, job in enumerate(jobs, 1)]
+    doc["jobs"] = [_masked_entry(job, what, redact) for job, what in zip(jobs, job_names)]
     if rows:
-        doc[SNAPSHOT_KEY]["rows"] = [_masked_entry(
-            row, f"a queued run of job {row[1]}" if isinstance(row, list) and len(row) > 1 else f"queued run {n}",
-            redact, columns) for n, row in enumerate(rows, 1)]
+        doc[SNAPSHOT_KEY]["rows"] = [_masked_entry(row, what, redact, columns) for row, what in zip(rows, row_names)]
     return json.dumps(doc, indent=2)
 
 
@@ -263,10 +286,10 @@ def scrub_export_secrets(staged: Path, home: Path) -> None:
             continue
         enveloped = _mask_secret_envelopes(text)
         redacted = redact(enveloped)
-        if redacted == text:
-            continue
         if path.name == "jobs.json" and path.parent.name == "cron":
             redacted = _redacted_cron_jobs(enveloped, redacted, redact)
+        if redacted == text:
+            continue
         if is_link:
             path.unlink()
         path.write_text(redacted, encoding="utf-8")

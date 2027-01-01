@@ -461,30 +461,33 @@ def test_a_key_part_in_a_longer_prompt_refuses_and_names_the_job(tmp_path, monke
         _scrubbed(tmp_path, [KEY_PARTS[0], f"sign with {KEY_PARTS[1]} and report", KEY_PARTS[2]])
 
 
-@pytest.mark.parametrize("limit", [None, 300])
-@pytest.mark.parametrize("split", [
-    {"name": KEY_PARTS[0], "prompt": KEY_PARTS[2]},
-    {"name": "\n".join(KEY_PARTS[:2]), "prompt": KEY_PARTS[2]},
-    {"name": KEY_PARTS[0], "prompt": "\n".join(KEY_PARTS[1:])},
-])
-def test_a_key_split_over_two_fields_of_one_job_is_masked_and_every_field_stays(tmp_path, monkeypatch, limit, split):
-    _limit(monkeypatch, limit)
-    made, kept = _scrubbed(tmp_path, [{**split, "deliver": "local"}, "say hello"])
-    assert kept == [{**made[0], **dict.fromkeys(split, "[REDACTED PRIVATE KEY]")}, made[1]]
-
-
+# A short piece of a key reads like any word, so a key whose ends are in different fields is never masked in place.
 @pytest.mark.parametrize("limit", [None, 300])
 @pytest.mark.parametrize("split, named", [
+    ({"name": KEY_PARTS[0], "prompt": "Zm9vYmFy", "script": KEY_PARTS[2]}, "name, script"),
+    ({"name": KEY_PARTS[2], "prompt": "Zm9vYmFy", "script": KEY_PARTS[0]}, "name, script"),
+    ({"name": "\n".join(KEY_PARTS[1:]), "prompt": "Zm9vYmFy", "script": "\n".join(KEY_PARTS[:2])}, "name, script"),
+    ({"name": KEY_PARTS[0], "prompt": KEY_PARTS[2]}, "name, prompt"),
+    ({"name": "\n".join(KEY_PARTS[:2]), "prompt": KEY_PARTS[2]}, "name, prompt"),
+    ({"name": KEY_PARTS[0], "prompt": "\n".join(KEY_PARTS[1:])}, "name, prompt"),
     ({"name": f"starts with {KEY_PARTS[0]}", "prompt": f"ends with {KEY_PARTS[2]}"}, "name, prompt"),
-    ({"name": KEY_PARTS[0], "prompt": f"{KEY_PARTS[1]} and report", "script": KEY_PARTS[2]}, "name, prompt, script"),
+    ({"name": KEY_PARTS[0], "prompt": f"{KEY_PARTS[1]} and report", "script": KEY_PARTS[2]}, "name, script"),
     ({"skills": [KEY_PARTS[0], "other", KEY_PARTS[2]], "prompt": "say hello"}, "skills"),
+    ({"skills": [KEY_PARTS[2], "Zm9vYmFy", KEY_PARTS[0]], "prompt": "say hello"}, "skills"),
     ({"script": "\n".join(KEY_PARTS[:2]), "prompt": f"ends with {KEY_PARTS[2]}"}, "script, prompt"),
 ])
-def test_a_split_key_that_would_take_a_field_along_refuses_and_names_job_and_fields(
-        tmp_path, monkeypatch, limit, split, named):
+def test_a_key_split_over_texts_of_one_job_refuses_and_names_job_and_fields(tmp_path, monkeypatch, limit, split, named):
     _limit(monkeypatch, limit)
     with pytest.raises(ValueError, match=rf"job job1 in cron/jobs\.json .* field\(s\) {named};"):
         _scrubbed(tmp_path, ["say hello", split])
+
+
+@pytest.mark.parametrize("limit", [None, 300])
+def test_a_whole_key_in_one_field_is_masked_there_and_every_field_stays(tmp_path, monkeypatch, limit):
+    _limit(monkeypatch, limit)
+    made, kept = _scrubbed(tmp_path, [{"prompt": "\n".join(KEY_PARTS), "script": KEY_PARTS[2]}, "say hello"])
+    assert kept[1] == made[1] and [*kept[0]] == [*made[0]]
+    assert kept[0]["prompt"] == "[REDACTED PRIVATE KEY]"
 
 
 @pytest.mark.parametrize("limit", [None, 1500])
