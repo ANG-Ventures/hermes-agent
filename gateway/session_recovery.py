@@ -455,13 +455,13 @@ class SessionRecoveryMixin(SessionStoreHost):
         def others(entry: Optional[SessionEntry]) -> bool:
             return getattr(getattr(entry, "origin", None), "scope_id", None) not in (None, source.scope_id)
 
-        with self._lock:
-            if others(self._state.undone_claims.get(session_id)):
-                return True
-            routes = [key for key, entry in self._entries.items() if entry.session_id == session_id and others(entry)]
-            if self._state.awaits_db_reconcile and self._recovered_row_scope(recovered) == source.scope_id:
-                self._state.disputed_file_routes.update(routes)
-                return False
+        if others(self._state.undone_claims.get(session_id)):
+            return True
+        # No lock: a load that prunes may hold it.
+        routes = {key: entry for key, entry in list(self._entries.items()) if entry.session_id == session_id and others(entry)}
+        if self._state.awaits_db_reconcile and self._recovered_row_scope(recovered) == source.scope_id:
+            self._state.disputed_file_routes.update(routes)
+            return False
         return bool(routes)
 
     def _give_back_claimed_sessions(self) -> None:
@@ -533,7 +533,7 @@ class SessionRecoveryMixin(SessionStoreHost):
         disputed = bool(origin is not None and origin.platform == Platform.SLACK and origin.scope_id
                         and self._names_another_workspace(key, entry.session_id, origin))
         if disputed:
-            self._state.disputed_file_routes.add(key)
+            self._state.disputed_file_routes[key] = entry
         return disputed
 
     def _adopt_legacy_slack_entry(self, source: SessionSource, session_key: str) -> None:

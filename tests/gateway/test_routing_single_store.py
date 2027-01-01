@@ -1015,10 +1015,12 @@ def _set_durable_route(store, session: str, route) -> None:
 @pytest.mark.parametrize("durable", ["T2", "absent"])
 @pytest.mark.parametrize("scoped", [False, True])
 @pytest.mark.parametrize("restarted", [False, True])
+@pytest.mark.parametrize("compressed", [False, True])
 def test_a_slack_claim_saved_in_the_old_file_does_not_refuse_the_sessions_owner(
-        open_store, unread, monkeypatch, durable, scoped, restarted):
+        open_store, unread, monkeypatch, durable, scoped, restarted, compressed):
     """T1 claims while state.db cannot be used at all, so the gateway itself saves T2's session under T1's own key. The
-    session row still names T2: once it can be read, T2 is on its session, and T1 is off it when the index answers."""
+    session row still names T2: once it can be read, T2 is on its session, and T1 is off it when the index answers,
+    also where a turn of T1 *compressed* it meanwhile."""
     session, old = _slack_dm_of_t2(open_store, scoped=scoped), MOVES["slack workspace"][0]
     store = open_store()
     if durable == "absent":
@@ -1040,6 +1042,12 @@ def test_a_slack_claim_saved_in_the_old_file_does_not_refuse_the_sessions_owner(
         store = open_store()
         recover = unread(store)
     assert store.get_or_create_session(_slack("T2")).session_id == session
+    if compressed:
+        parent, session, sessions = session, "child", store.persistence.sessions
+        sessions.end(parent, "compression")
+        sessions.create(NewSession(session_id=session, source="slack", parent_session_id=parent))
+        assert store.adopt_compression_child("agent:main:slack:dm:T1:D1", parent, session)
+        assert store.get_or_create_session(_slack("T2")).session_id == session
     recover()
     for _ in ("after the outage", "after a restart"):
         assert store.get_or_create_session(_slack("T1")).session_id != session
