@@ -465,8 +465,10 @@ class SessionRecoveryMixin(SessionStoreHost):
         with self._lock:
             legacy_entry = self._entries.get(legacy_key) if session_key not in self._entries else None
             legacy_id = legacy_entry.session_id if legacy_entry is not None else None
-            # state.db's own route that names a workspace is proof; an old file's is not.
-            proven = self._routing_db_loaded and getattr(getattr(legacy_entry, "origin", None), "scope_id", None) is not None
+            # A route that names its workspace is proof once state.db's index is read, unless another route has the
+            # session too: then this one may be an old file's.
+            proven = (self._routing_db_loaded and getattr(getattr(legacy_entry, "origin", None), "scope_id", None) is not None
+                      and self._state.route_keys_for_sessions_locked({legacy_id}) == [legacy_key])
         # Before the claim, which rewrites the session's row to name the claimer, and off the lock.
         if legacy_id is None or (not proven and self._names_another_workspace(legacy_key, legacy_id, source)):
             return

@@ -903,3 +903,13 @@ def test_a_profile_rename_leaves_each_slack_row_its_own_workspace(open_store, un
     _rename(store)
     entry = _after(open_store, store, new, recover)
     assert (entry.session_id, entry.origin.scope_id) == ("B", "T2")
+
+
+def test_an_old_files_slack_route_is_no_proof_when_the_index_can_be_read(open_store):
+    """No outage: the unfinished file says the old key is T1's, state.db routes that session under T2's own key."""
+    session = _slack_dm_of_t2(open_store, scoped=True)
+    old, later = MOVES["slack workspace"][0], open_store()
+    _file(later).write_text(json.dumps({old: _row(old, _slack("T1"), session, datetime.now())}))
+    assert _routes(later) == {old: session, "agent:main:slack:dm:T2:D1": session}
+    assert later.get_or_create_session(_slack("T1")).session_id != session
+    assert later.get_or_create_session(_slack("T2")).session_id == session
