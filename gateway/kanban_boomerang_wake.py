@@ -37,7 +37,7 @@ from typing import Optional
 
 from gateway import (
     kanban_wake_facts as wake_facts, kanban_wake_pool as wake_pool, kanban_wake_queue as wake_queue,
-    kanban_wake_route as wake_route, wake_digest,
+    kanban_wake_receipt as wake_receipt, kanban_wake_route as wake_route, wake_digest,
 )
 from gateway.kanban_wake_live_parent import ParentStillBusy, ParentWaitStopped, _live_agent, route_view
 from utils.jsonl import read_keyed_jsonl
@@ -1838,26 +1838,10 @@ def _write_action(kb: Any, conn: Any, entry: dict, verdict: dict) -> Optional[st
                 raise RuntimeError(f"requeue refused: {detail}")
         else:
             raise RuntimeError(f"{action} on a {status} card")
-        payload = {"operator_kind": "machine", "via": VIA, "delegation_id": entry["delegation_id"],
+        payload: dict[str, Any] = {"operator_kind": "machine", "via": VIA, "delegation_id": entry["delegation_id"],
                    "child_session": entry.get("child_session") or None, "action": action,
                    "claim_event_id": int(entry["event_id"])}
-        with kb.write_txn(conn):
-            if action == "comment_why_waits":
-                # Prism 19efbd980406: the comment IS this action, so it commits with its receipt (both or
-                # neither). A refused comment rolls back its own savepoint; the receipt records why and the
-                # three fields, and the deadman reads a receipt from this episode as the answer either way.
-                text = why_waits_text(entry, verdict)
-                try:
-                    payload["comment_id"] = kb.add_comment(conn, tid, AUTHOR, text)
-                except Exception as exc:
-                    payload["comment_failed"] = f"{type(exc).__name__}: {exc}"[:300]
-                    payload["why_waits"] = text.removeprefix(f"{WHY_WAITS_TAG} ").removesuffix(
-                        f" (delegation {entry['delegation_id']})")
-                    logger.warning("kanban boomerang-wake: %s why-waits comment refused: %s",
-                                   tid, payload["comment_failed"])
-            kb._append_event(conn, tid, RECEIPT_KIND, payload)  # noqa: SLF001 -- the one event writer
-        if action != "comment_why_waits":
-            kb.add_comment(conn, tid, AUTHOR, _action_comment(entry, verdict, summary))
+        wake_receipt.commit(kb, conn, entry, verdict, payload, summary)
     return payload.get("why_waits")
 
 
@@ -2158,11 +2142,14 @@ def _execute_verdict(entry: dict, child_final_message: Any, *, state: Optional[B
         return _surface_result(live, summary, finding)
     conn = kb.connect(board=live.get("board"))
     try:
-        if _receipt_exists(conn, live["task_id"], live["delegation_id"]):
+        def on_board() -> dict:
             state.update_claim(key, state=STATE_TERMINAL, outcome=action, reason=wake_queue.ON_BOARD,
                                handback=handback_row(live, {"summary": summary, "action": action})
                                if handback else None)
             return {"ok": False, "action": action, "reason": "replay", "summary": summary, "noop": True}
+
+        if _receipt_exists(conn, live["task_id"], live["delegation_id"]):
+            return on_board()
         why = _moved(live, kb, conn, action)
         if why:
             findings = [_first_line(f, 300) for f in verdict.get("findings") or [] if str(f).strip()][:5]
@@ -2204,6 +2191,8 @@ def _execute_verdict(entry: dict, child_final_message: Any, *, state: Optional[B
         state.update_claim(key, state=STATE_EXECUTING, action=action)               # RC-5 (1)
         try:
             why_waits = _write_action(kb, conn, live, verdict)                      # RC-5 (2)
+        except wake_receipt.Applied:
+            return on_board()
         except _YesRefused as exc:
             state.update_claim(key, state=STATE_RUNNING)
             return _yes_surface(live, action, str(exc), summary, finding)
@@ -2211,12 +2200,8 @@ def _execute_verdict(entry: dict, child_final_message: Any, *, state: Optional[B
             state.update_claim(key, state=STATE_RUNNING)
             if action == "approve":   # t_671c1ea1 (send-back P5): a failed yes path is a surface, never the attempt
                 return _yes_surface(live, action, f"write failed: {type(exc).__name__}: {exc}", summary, finding)
-            out = {"ok": False, "action": action, "reason": f"write refused: {exc}", "summary": summary, **finding}
-            # Prism 2dd72dddc381: the action and its receipt may have committed before the closing comment raised.
-            # (A failed receipt read escapes to execute_verdict's executor_error: outcome unknown.)
-            if _receipt_in(kb.list_events(conn, live["task_id"]), live["delegation_id"]):
-                out["committed"] = True
-            return out
+            return wake_receipt.refused(kb.list_events(conn, live["task_id"]), live, action, exc,
+                                        {"summary": summary, **finding})
     finally:
         conn.close()
     # t_aad55db4: a complete verdict on a live chat home also owes that session one turn, so the
@@ -4685,6 +4670,7 @@ async def reconcile(runner: Any, *, now: Optional[float] = None, state: Optional
             await _restart_redispatch_or_lost(runner, entry, state, now)
         handled += 1
     handled += await _release_deferred(runner, claims, state, now)
+    await asyncio.to_thread(wake_pool.sweep, state)
     return handled
 
 
