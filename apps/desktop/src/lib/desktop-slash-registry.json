@@ -53,6 +53,7 @@
   "/merge": "messaging",
   "/moa": null,
   "/model": "hidden",
+  "/model-batch": "messaging",
   "/mute": "messaging",
   "/new": null,
   "/overview": "messaging",

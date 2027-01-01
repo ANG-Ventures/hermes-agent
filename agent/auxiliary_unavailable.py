@@ -74,7 +74,13 @@ def format_local_reset(epoch: float) -> str:
 
 
 def pool_cooldown_message(provider_id: str, *, rate_limited_only: bool = False) -> Optional[str]:
-    """The "all N credentials … are cooling down" error when the provider's pool is fully benched.
+    """The message of :func:`pool_cooldown`."""
+    cooldown = pool_cooldown(provider_id, rate_limited_only=rate_limited_only)
+    return cooldown[0] if cooldown else None
+
+
+def pool_cooldown(provider_id: str, *, rate_limited_only: bool = False) -> Optional[tuple[str, float]]:
+    """``(message, seconds until the next credential is tried)``: the "all N credentials … are cooling down" error when the provider's pool is fully benched.
 
     ``resolve_provider_client()`` returns ``None`` both when no credential exists and when every
     pool entry sits in a 429/quota cooldown, so the raise sites could only say "no credentials
@@ -106,7 +112,7 @@ def pool_cooldown_message(provider_id: str, *, rate_limited_only: bool = False) 
     return (f"Provider '{provider_id}' is set in config.yaml but {which} cooling down after a "
             f"rate limit / quota error (429); the next one resets at {when}. Wait for the reset, "
             f"add another credential with `hermes auth add {provider_id}`, or switch to a "
-            "different provider with `hermes model`.")
+            "different provider with `hermes model`."), min(resets) - now
 
 
 class ProviderCredentialsExhaustedError(RuntimeError):

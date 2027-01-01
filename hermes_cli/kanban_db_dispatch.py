@@ -25,6 +25,7 @@ from typing import Iterable
 from typing import Mapping
 from typing import Optional
 from typing import TYPE_CHECKING
+from agent.route_reasons import failover_phrase
 from hermes_cli import kanban_board_ref as _refs, kanban_db_attrs as _attrs, kanban_placement_shadow, record_switch
 from hermes_cli import kanban_host_affinity as _kha, kanban_host_limits as _khl, kanban_loop_host as _klh, kanban_orphan_scan
 from hermes_cli import kanban_records as _krec, kanban_run_workers as _krw, kanban_workspaces as _kws
@@ -1405,15 +1406,12 @@ def _defer_reclaim_for_live_worker(
     grace = _kb._reclaim_hold_expires(now, termination)
     with _kb.write_txn(conn):
         cur = conn.execute(
-            "UPDATE tasks SET claim_expires = ? "
-            "WHERE id = ? AND status = 'running' AND claim_lock IS ?",
+            _kb._RENEW_CLAIM + " AND claim_lock IS ?",
             (grace, task_id, claim_lock),
         )
         if cur.rowcount != 1:
             return
         run_id = _kb._current_run_id(conn, task_id)
-        if run_id is not None:
-            conn.execute("UPDATE task_runs SET claim_expires = ? WHERE id = ?", (grace, run_id))
         payload = {"reason": reason, "claim_lock": claim_lock, "claim_expires_now": grace}
         payload.update(termination)
         _kb._append_event(conn, task_id, "reclaim_deferred", payload, run_id=run_id)
@@ -1444,10 +1442,10 @@ def heartbeat_worker(
     from hermes_cli.kanban_lock_time import heartbeat_txn
     now = int(time.time())
     with (_kb.write_txn if note else heartbeat_txn)(conn, journals=True):  # a note is content: durable like a card write
-        sql = "UPDATE tasks SET last_heartbeat_at = ? WHERE id = ? AND status = 'running'"
+        sql = "UPDATE task_runs SET last_heartbeat_at = ? " + _kb._CURRENT_RUN
         params: tuple = (now, task_id)
         if expected_run_id is not None:
-            sql += " AND current_run_id = ?"
+            sql += " AND id = ?"
             params += (int(expected_run_id),)
         cur = conn.execute(sql, params)
         if cur.rowcount != 1:
@@ -1457,8 +1455,6 @@ def heartbeat_worker(
             if expected_run_id is not None
             else _kb._current_run_id(conn, task_id)
         )
-        if run_id is not None:
-            conn.execute("UPDATE task_runs SET last_heartbeat_at = ? WHERE id = ?", (now, run_id))
         payload: dict[str, Any] = {}
         if note:
             payload["note"] = note
@@ -1900,9 +1896,7 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None, handback_fn
                 continue
             retry_status = _kb._retry_status_for_run(conn, tid)
             cur = conn.execute(
-                "UPDATE tasks SET status = ?, claim_lock = NULL, "
-                "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
-                "last_heartbeat_at = NULL "
+                "UPDATE tasks SET status = ? "
                 "WHERE id = ? AND status = 'running' "
                 "  AND worker_pid = ? AND claim_lock IS ?",
                 (_kdb.work_policy(row).requeue_status(retry_status), tid, pid, row["claim_lock"]),
@@ -2032,9 +2026,7 @@ def detect_stale_running(
                 continue
             retry_status = _kb._retry_status_for_run(conn, tid)
             cur = conn.execute(
-                "UPDATE tasks SET status = ?, claim_lock = NULL, "
-                "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
-                "last_heartbeat_at = NULL "
+                "UPDATE tasks SET status = ? "
                 "WHERE id = ? AND status = 'running' "
                 "  AND claim_lock IS ? AND current_run_id IS ?",
                 (_kdb.work_policy(row).requeue_status(retry_status), tid, row["claim_lock"], row["current_run_id"]),
@@ -2142,9 +2134,7 @@ def reconcile_orphaned_running(conn: sqlite3.Connection) -> list[str]:
             if owner_reclaim_blocked(conn, tid):
                 continue
             cur = conn.execute(
-                "UPDATE tasks SET status = ?, claim_lock = NULL, "
-                "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
-                "last_heartbeat_at = NULL "
+                "UPDATE tasks SET status = ? "
                 "WHERE id = ? AND status = 'running' "
                 "  AND claim_lock IS ? AND claim_expires IS ?",
                 (_kdb.work_policy(row).requeue_status("ready"), tid, row["claim_lock"], row["claim_expires"]),
@@ -2454,8 +2444,7 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             retry_status = _kb._retry_status_for_run(conn, row["id"])
             dead.event_payload["retry_status"] = retry_status
             cur = conn.execute(
-                "UPDATE tasks SET status = ?, claim_lock = NULL, "
-                "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL "
+                "UPDATE tasks SET status = ? "
                 "WHERE id = ? AND status = 'running' "
                 "  AND worker_pid = ? AND claim_lock IS ?",
                 (_kdb.work_policy(row).requeue_status(retry_status), row["id"], pid, row["claim_lock"]),
@@ -2880,9 +2869,8 @@ def detect_crashed_workers(
                 _wall = {
                     "credential_cooldown": "credential cooldown",
                     "upstream_capacity": "provider capacity overload",
-                    "pool_exhausted": "sub pool capped",
                     "pinned_provider_unavailable": "pinned provider unavailable",
-                }.get(exit_class or "", "quota wall")
+                }.get(exit_class or "") or failover_phrase(exit_class) or "quota wall"
                 error_text = (
                     f"pid {pid} exited rate-limited ({_wall}) — "
                     f"requeued without counting a failure"
@@ -3011,8 +2999,7 @@ def detect_crashed_workers(
             retry_status = _kb._retry_status_for_run(conn, row["id"])
             event_payload["retry_status"] = retry_status
             cur = conn.execute(
-                "UPDATE tasks SET status = ?, claim_lock = NULL, "
-                "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL "
+                "UPDATE tasks SET status = ? "
                 "WHERE id = ? AND status = 'running' "
                 "  AND worker_pid = ? AND claim_lock IS ?",
                 (_kdb.work_policy(row).requeue_status(retry_status), row["id"], pid, row["claim_lock"]),
@@ -3492,8 +3479,7 @@ def _record_task_failure(
             if release_claim:
                 # Spawn path: still running, also clear claim state.
                 conn.execute(
-                    "UPDATE tasks SET status = ?, claim_lock = NULL, "
-                    "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
+                    "UPDATE tasks SET status = ?, "
                     "consecutive_failures = ?, last_failure_error = ?, "
                     "block_kind = COALESCE(?, block_kind), "
                     "block_recurrences = CASE WHEN ? IS NULL "
@@ -3581,8 +3567,7 @@ def _record_task_failure(
             if release_claim:
                 # Spawn path: restore the claimed source phase + clear claim.
                 conn.execute(
-                    "UPDATE tasks SET status = ?, claim_lock = NULL, "
-                    "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
+                    "UPDATE tasks SET status = ?, "
                     "consecutive_failures = ?, last_failure_error = ? "
                     "WHERE id = ? AND status = 'running'",
                     (_kdb.work_policy(row).requeue_status(retry_status), failures, error[:500], task_id),
@@ -3715,16 +3700,13 @@ def _set_worker_pid(
                 _write_placement(conn, task_id, int(run_id), {**placement, "claim_lost": True})
                 conn.execute("UPDATE task_runs SET no_worker_class = NULL WHERE id = ?", (int(run_id),))
                 return False
-        conn.execute(
-            "UPDATE tasks SET worker_pid = ?, worker_started_at = ? WHERE id = ?",
-            (int(pid), started_at, task_id),
-        )
         run_id = launching_run_id
-        if run_id is not None:
-            conn.execute(
-                "UPDATE task_runs SET worker_pid = ?, worker_started_at = ? WHERE id = ?",
-                (int(pid), started_at, run_id),
-            )
+        # A legacy launcher can report a late spawn without a run. Keep its event for the next claim guard.
+        if run_id is not None and conn.execute(
+            "UPDATE task_runs SET worker_pid = ?, worker_started_at = ? WHERE id = ? AND task_id = ? AND ended_at IS NULL",
+            (int(pid), started_at, run_id, task_id),
+        ).rowcount != 1:
+            return False
         _krw.started(conn, task_id, run_id, spawn_payload, recorded_by="launcher")
         _kb._append_event(conn, task_id, "spawned", spawn_payload, run_id=run_id)
         _write_placement(conn, task_id, run_id, placement)
@@ -3755,8 +3737,7 @@ def _release_pidless_claim(conn: sqlite3.Connection, task_id: str, claim_lock: s
     """Inside the caller's txn: hand a pid-less claim back as ``status``, only while the card is still that
     run's under that lock and no worker registered a pid. The caller has proven no worker exists."""
     return conn.execute(
-        "UPDATE tasks SET status = ?, claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, "
-        "worker_started_at = NULL WHERE id = ? AND status = 'running' AND claim_lock IS ? "
+        "UPDATE tasks SET status = ? WHERE id = ? AND status = 'running' AND claim_lock IS ? "
         "AND current_run_id IS ? AND worker_pid IS NULL", (status, task_id, claim_lock, run_id)).rowcount == 1
 
 
@@ -3821,8 +3802,6 @@ def adopt_worker_pid(conn: sqlite3.Connection, task_id: str, run_id: int, pid: i
                 return False
             # Liveness checks are host-local: a pid from another host (or pid namespace) proves nothing here.
             if row["worker_pid"] is None and (row["claim_lock"] or "").startswith(host):
-                conn.execute("UPDATE tasks SET worker_pid = ?, worker_started_at = ? WHERE id = ?",
-                             (int(pid), started_at, task_id))
                 conn.execute("UPDATE task_runs SET worker_pid = ?, worker_started_at = ? WHERE id = ?",
                              (int(pid), started_at, int(run_id)))
                 _krw.started(conn, task_id, int(run_id), {"pid": int(pid), "started_at": started_at},
@@ -6547,8 +6526,8 @@ def _unplanned_routes(conn, ready_rows, pins) -> dict:
     row_route.update((tid, wait) for tid, wait in pins.items() if wait is not None)
     # A carried card's workspace is on its carry host (Prism fd679a4c5702): with no plan it waits there,
     # never runs on the Studio's stale copy, whatever the host_preference switch says.
-    for _rid in _kb._kwh.carried_ids(conn, [r["id"] for r in ready_rows]):
-        _r = next(r for r in ready_rows if r["id"] == _rid)
+    for _r in ready_rows:
+        _rid = _r["id"]
         if (_r["workspace_kind"] or "scratch") == "scratch" \
                 and _kb._kwh.carried_host(conn, _rid, _r["workspace_path"]):
             row_route.setdefault(_rid, ("wait", "pool_unavailable"))

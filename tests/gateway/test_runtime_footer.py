@@ -670,3 +670,23 @@ def test_format_footer_served_model_is_opt_in_and_skips_same_model():
     assert format_runtime_footer(
         model="gpt-5.4", context_tokens=0, context_length=None, cwd="/x",
         served_model=None, fields=["served_model"]) == ""
+
+
+@pytest.mark.parametrize("fields,line", [
+    (["provider_model", "cwd"], "claude-duet/fable-t → claude-opus-5-6 · /x"),
+    (["cwd", "model"], "/x · fable-t → claude-opus-5-6"),
+    (["cwd"], "fable-t → claude-opus-5-6 · /x"),
+    (["provider_model", "served_model"], "claude-duet/fable-t · fable-t → claude-opus-5-6"),   # listed: said once
+])
+def test_a_duet_turn_another_model_answered_says_so_whatever_the_fields(fields, line):
+    def render(**kw):
+        return format_runtime_footer(**{"model": "fable-t", "provider": "claude-duet", "context_tokens": 0,
+                                        "context_length": None, "cwd": "/x", "fields": fields, **kw})
+    assert render(served_model="claude-opus-5-6") == line
+    unchanged = render()
+    assert "→" not in unchanged
+    assert render(served_model="fable-t") == unchanged
+    # Hermes' own fallback onto Duet: the footer already names the model that answered.
+    if "served_model" not in fields:
+        assert render(requested_model="gpt-6", served_model="fable-t") == unchanged
+        assert "→" not in render(provider="openrouter", served_model="claude-opus-5-6")

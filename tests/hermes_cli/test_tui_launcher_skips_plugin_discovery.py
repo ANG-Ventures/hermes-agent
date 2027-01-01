@@ -20,17 +20,14 @@ from hermes_cli import mcp_startup
 def _install_discover_spy(monkeypatch):
     calls = []
 
-    def _discover():
-        calls.append("discover")
-
     monkeypatch.setitem(
         sys.modules,
         "hermes_cli.plugins",
         types.SimpleNamespace(
-            discover_plugins=_discover,
-            # main.py now kicks discovery off in a background thread; both
-            # entry points count as "discovery work happened in the launcher".
-            start_background_plugin_discovery=_discover,
+            discover_plugins=lambda: calls.append("discover"),
+            # Started in its thread, then joined before the launcher imports anything
+            # else: overlapping them deadlocked on imports (t_4e6d8eba).
+            start_background_plugin_discovery=lambda: calls.append("start"),
         ),
     )
     # The plain-chat path also arms MCP discovery. Its config probe imports
@@ -78,4 +75,4 @@ def test_plain_chat_leaves_plugin_discovery_to_the_gateway(monkeypatch):
 def test_plugin_discovery_runs_for_acp(monkeypatch):
     calls = _install_discover_spy(monkeypatch)
     main_mod._prepare_agent_startup(_args(tui=False, command="acp"))
-    assert calls == ["discover"]
+    assert calls == ["start", "discover"]

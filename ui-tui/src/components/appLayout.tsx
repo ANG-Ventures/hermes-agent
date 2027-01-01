@@ -569,6 +569,7 @@ const ComposerPane = memo(function ComposerPane({
                   onChange={composer.updateInput}
                   onPaste={composer.handleTextPaste}
                   onSubmit={composer.submit}
+                  onUndoReset={composer.lineUndoReset}
                   placeholder={composerHint(
                     voicePartial,
                     composer.empty,

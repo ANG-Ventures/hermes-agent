@@ -43,7 +43,6 @@ import json
 import logging
 import os
 import re
-import shlex
 import sqlite3
 import sys
 import tempfile
@@ -67,8 +66,8 @@ TEXT_AFTER_S = 15 * 60
 CALL_AFTER_TEXT_S = 15 * 60
 TICK_S = 15
 BEAT_STALE_S = 120  # also the slack for gateway_state.json, which is re-stamped every 60 s
-RETRY_S = 60  # another session texted him inside the door's 10-minute gap
-HOLD_S = 15 * 60  # how long past its due time such a text, or a send held by a ``_NotYet``, may wait before it is dropped
+RETRY_S = 60  # another session texted him inside the door's 10-minute gap, or Echo was on another call
+HOLD_S = 15 * 60  # how long past its due time such a text, a call Echo was busy for, or a send held by a ``_NotYet`` may wait
 TEXTS_A_DAY = 8  # calls have no cap of their own: each needs its own delivered text
 MAX_CHARS = {"text": 400, "call": 300}  # get_attention.py's own limits
 DOOR_TIMEOUT_S = {"text": 1000, "call": 1200}  # above get_attention.py's own bounds
@@ -76,6 +75,7 @@ DOOR_TIMEOUT_S = {"text": 1000, "call": 1200}  # above get_attention.py's own bo
 _QUIET_SOCKETS = frozenset({"/api/ws", "/api/pub", "/api/events", "/api/audio/speak-stream"})
 _REFUSED = frozenset({2, 3})  # get_attention.py exit codes: nothing was sent
 _NOT_NOW = 3  # another session texted him just now, or is texting him
+_ECHO_BUSY = 8  # a call only: Echo was on another call, so nothing rang
 _APPROVE_REFUSED = frozenset({1, 2, 13})  # approve.py exit codes: nothing was sent
 INBOX_READ_CAP_S = 2.0
 CHAT_LINK_CAP_S = 10.0
@@ -505,23 +505,14 @@ class OwnerReach:
         if not await asyncio.to_thread(call_wake_enabled, self.root):
             return
         said = await asyncio.to_thread(_call_words_masked, out, [q.ask.get("profile") for q in asks])
-        words_file = await asyncio.to_thread(self._keep_words, sid, said)
         for q in asks:
             try:
-                await self._wake_agent(q.ask, sid, _call_wake_text(q.ask, sid, said, words_file))
+                await self._wake_agent(q.ask, sid, _call_wake_text(q.ask, sid, said))
             except Exception as exc:  # health: allow BLE001 -- see above; the traceback is logged
                 logger.exception("owner reach: the session that asked %s was not woken with his answer on the call", q.ask_id)
                 await self._log("call_wake_failed", q.key, sid=sid, why=type(exc).__name__)
             else:
                 await self._log("call_wake", q.key, sid=sid)
-
-    def _keep_words(self, sid: str, said: str) -> Path:
-        """The file that ``approve.py close --words-file`` reads."""
-        path = self.dir / "calls" / f"{sid}.txt"
-        path.parent.mkdir(mode=0o700, exist_ok=True)
-        with os.fdopen(os.open(path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600), "w", encoding="utf-8") as fh:
-            fh.write(said + "\n")
-        return path
 
     async def _wake_agent(self, ask: dict, sid: str, body: str) -> None:
         """Queue the wake as ``approve.py`` does for an answer it recorded: same wake name, one per ask and call."""
@@ -578,10 +569,13 @@ class OwnerReach:
             by_approve = bool(q.ask_id) and kind == "text"
             result = next((line for line in reversed(out.splitlines())
                            if line.startswith("approve:" if by_approve else "RESULT:")), "")
-            refused = rc in (_APPROVE_REFUSED if by_approve else _REFUSED)
+            echo_busy = kind == "call" and rc == _ECHO_BUSY
+            refused = echo_busy or rc in (_APPROVE_REFUSED if by_approve else _REFUSED)
             await asyncio.to_thread(  # not ``_log``: without this row the question goes no further
                 self._append, f"{kind}_refused" if refused else f"{kind}ed", q.key, rc=rc, result=result)
-            if kind == "call":
+            if echo_busy:
+                await self._after_busy(asks or [q])
+            elif kind == "call":
                 self.questions.pop(q.key, None)
                 if not refused:
                     await self._called_about(asks)
@@ -611,6 +605,17 @@ class OwnerReach:
             q.due = self.clock() + RETRY_S
         else:
             await self._drop(q, "the text was not proven delivered")
+
+    async def _after_busy(self, asks: list[_Question]) -> None:
+        """Nothing rang: each of *asks* that waited for this call is due again, or dropped once its hold is over."""
+        retry = self.clock() + RETRY_S
+        for q in asks:
+            if not q.texted or q.due >= retry:
+                continue
+            if retry + 2 * TICK_S <= q.hold_until:  # the ticks it takes to know that he was silent up to ``retry``
+                q.due = retry
+            else:
+                await self._drop(q, "Echo was busy until the hold ended")
 
     async def _door(self, kind: str, q: _Question, text: str, send: str) -> tuple[int, str]:
         from terminal_backends.local import build_subprocess_env
@@ -917,7 +922,7 @@ def call_wake_enabled(root: Path) -> bool:
 
 def _call_words_masked(out: str, profiles: list) -> str:
     """The lines of his words in *out*, masked as this gateway's profile or any of the asking *profiles* masks them: all
-    share one file. As parts of one text, since a number read aloud may stop in one line and go on in the next."""
+    get the same words. As parts of one text, since a number read aloud may stop in one line and go on in the next."""
     from gateway.inbound_record import row_content
     from gateway.shutdown_flush import owner_named
     parts: Any = [{"type": "text", "text": line.removeprefix(_HE_SAID)} for line in out.splitlines() if line.startswith(_HE_SAID)]
@@ -927,13 +932,13 @@ def _call_words_masked(out: str, profiles: list) -> str:
     return "\n".join(_HE_SAID + part["text"] for part in parts)
 
 
-def _call_wake_text(ask: dict, sid: str, said: str, words_file: Path) -> str:
+def _call_wake_text(ask: dict, sid: str, said: str) -> str:
     """What the asking session reads: first what to run, then his words, then the ask."""
     ask_id, options = ask["id"], ask.get("options") or []
     if ask["class"] == "decision":
         keys = "|".join(option["key"] for option in options)
         act = (f"Read his words below. If they answer {ask_id}, run:\napprove.py close --id {ask_id} --via call "
-               f"--source-msg {sid} --words-file {shlex.quote(str(words_file))} --reading <{keys}>")
+               f"--source-msg {sid} --reading <{keys}>")
     else:
         act = (f"{ask_id} is an approval, and an answer on a call never approves: approve.py close refuses it. Do not act "
                "on his words below; ask him to answer in writing.")

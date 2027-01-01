@@ -90,6 +90,30 @@ def test_a_finite_run_creates_mains_oneshot_session_so_bare_c_finds_it(store, mo
     assert client.calls[-1][1]["source"] == "cli"
 
 
+@pytest.mark.parametrize(("finite", "answered"), [(True, True), (False, False)])
+def test_only_a_finite_run_outwaits_an_owner_slower_than_the_ordinary_budget(store, monkeypatch, finite, answered):
+    """`hermes chat -q` has nobody to try again, so its create waits longer than an interactive one."""
+    from hermes_cli import gateway_client, gateway_connection
+    for name in ("HERMES_SESSION_SOURCE", "HERMES_SESSION_SOURCE_EXPLICIT", "HERMES_SINGLE_QUERY_SESSION"):
+        monkeypatch.delenv(name, raising=False)
+    if finite:
+        monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "1")
+    db, client = store
+    owner = client.rpc
+
+    async def rpc(method, *, _timeout=None, **params):
+        if method == "session.create" and _timeout < gateway_client.FINITE_CREATE_RPC_TIMEOUT:
+            raise TimeoutError  # this owner answers a create only after the ordinary budget has run out
+        return await owner(method, _timeout=_timeout, **params)
+    client.rpc = rpc
+    if answered:
+        assert db.open_session(cli(), {}) == "local-new"
+    else:
+        with pytest.raises(GatewayClientError) as raised:
+            db.open_session(cli(), {})
+        assert str(raised.value) == gateway_connection.NO_ANSWER
+
+
 def _serving_sources(client):
     """The owner's ``runtime.describe`` as gateway.session_controls answers it: the create sources it serves."""
     from gateway.session_policy import SURFACES

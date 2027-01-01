@@ -336,7 +336,7 @@ delegation:
   provider: "openrouter"             # optional: route children to a different provider
 ```
 
-Resolution order: `delegation.base_url` (direct endpoint) takes precedence unless `delegation.provider` is a native-SDK provider (`bedrock`, `vertex`, `google`, `google-genai`), then `delegation.provider` (full credential bundle resolved via the runtime provider system), and when neither is set children inherit the parent's provider and credentials; `delegation.model` applies in all cases, and when it is empty children inherit the parent's model, except that a `delegation.provider` with its own default model supplies that one. Setting `delegation.provider` alongside `delegation.base_url` keeps the explicit endpoint but carries that provider's request overrides into the child. An explicit `delegation.request_overrides` dict is honored on every branch and merges over those runtime-derived values (see [Configuration](#configuration) below).
+Resolution order: `delegation.base_url` (direct endpoint) takes precedence unless `delegation.provider` is a native-SDK provider (`bedrock`, `vertex`, `google`, `google-genai`), then `delegation.provider` (full credential bundle resolved via the runtime provider system), and when neither is set children inherit the parent's provider and credentials (a parent pinned to one Claude seat for another model keeps the seat to itself: the child runs on the provider `model.aliases` names for its model, else on the seat's pool); `delegation.model` applies in all cases, and when it is empty children inherit the parent's model, except that a `delegation.provider` with its own default model supplies that one. Setting `delegation.provider` alongside `delegation.base_url` keeps the explicit endpoint but carries that provider's request overrides into the child. An explicit `delegation.request_overrides` dict is honored on every branch and merges over those runtime-derived values (see [Configuration](#configuration) below).
 
 Note that the pin is global: with the default strategy `delegate_task` has no per-task model parameter, so every child in a batch runs on the configured delegation model. For quality-sensitive subtasks that need a stronger model, either leave `delegation.model` unset for that session, use a delegation strategy plugin (below), or hand the task to the [kanban board](kanban.md#per-task-model-override), which does support a per-task model override.
 
@@ -497,8 +497,8 @@ provider from a runaway), and `timeout_phase`
 
 A subagent that fails — non-retryable provider error (404/400), timeout, crash, or no usable output — is never silent:
 
-- **CLI**: the delegation tree prints a one-line reason: `⚠️ Subagent failed — "your goal" after 12s: <reason>. Details: /agents, or ask me to retry with a smaller task.` A timeout prints `⚠️ Subagent timed out — "your goal" after 12s without finishing.` with the same kind of next step. Batch runs append the reason to the per-task `✗` completion line.
-- **Gateway platforms** (Telegram, Discord, Slack, ...): the same clean line is delivered as a standalone chat notice, **even when `tool_progress` is off** for that platform.
+- **CLI**: the delegation tree prints a one-line reason: `⚠️ Subagent failed — "your goal" after 12s: <reason>. Details: /agents.` The line adds `or ask me to retry with a smaller task` unless the reason is a provider failure that a smaller task cannot cure. A timeout prints `⚠️ Subagent timed out — "your goal" after 12s without finishing.` with the same kind of next step. Batch runs append the reason to the per-task `✗` completion line.
+- **Gateway platforms** (Telegram, Discord, Slack, ...): the same clean line is delivered as a standalone chat notice, **even when `tool_progress` is off** for that platform. The child of a Kanban board wake posts none: its event is run again or reported in the chat.
 - **Parent agent**: the tool result entry carries `status` `"failed"`, `"error"` (a crash) or `"timeout"` plus the full `error` text, so the model can react (retry, re-route, report).
 
 Error text is reduced to the single most informative line (the exception message, not a traceback wall) and capped in length.
@@ -510,9 +510,12 @@ This fork additionally keys hang detection on **progress events** (#1599): a chi
 ```yaml
 delegation:
   hung_child_seconds: 900      # default; 0 or negative disables hang detection (floor 60s)
+  first_call_seconds: 600      # default; 0 or negative disables (floor 60s)
   child_max_wall_seconds: 0    # default: 0 = 4x child_timeout_seconds
   # child_max_wall_seconds: 7200  # explicit ceiling (floor: child_timeout_seconds)
 ```
+
+`first_call_seconds` limits the time before the child sends its first model request. Such a child ends with status `error`, `timeout_phase: before_first_llm_call`, and an error that names the last step it reached. The clock starts at the child's turn, so time spent queued or waiting for a pool host does not count. Wait notices and retries before the first request do not restart it. Once a call has started, only `hung_child_seconds` applies.
 
 The `hung_child_seconds` default comes from measured subagent turns: the longest legitimate progress-free stretch observed was about 10 minutes (a non-streaming call returning ~37k tokens), and none reached 15 minutes. When a configured `child_timeout_seconds` cap fires on a child that is still working, the call returns `timed_out_running` and the child keeps going; its result is recorded when it finishes. That late phase is bounded by the shorter of `child_timeout_seconds` / `hung_child_seconds` without progress, and by `child_max_wall_seconds` in total, progress or not — a ceiling that cannot be disabled (negative or invalid values fall back to the default).
 

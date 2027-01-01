@@ -151,8 +151,9 @@ def discover_engine_cli_commands() -> list[dict]:
 
 
 def forget_sessions(session_ids: Sequence[str], budget_s: float,
-                    still_deleted: Callable[..., set[str]]) -> bool:
-    """Have the engines drop what they stored of deleted chats in the active home -> whether nothing is left.
+                    still_deleted: Callable[..., set[str]], home: str | Path) -> bool | None:
+    """Have the engines drop what they stored of deleted chats in *home* -> whether nothing is left. None: an engine keeps
+    it, because its store may be another home's too.
 
     An engine loads per agent, so a plugin hook of its own is not there in a process that only deletes. A bundled
     engine with a store of its own therefore exposes a module-level ``forget_sessions(session_ids, hermes_home,
@@ -163,10 +164,8 @@ def forget_sessions(session_ids: Sequence[str], budget_s: float,
     engine that was switched off still holds its chats. A user engine can register ``on_session_delete``
     as a general plugin.
     """
-    done = True
-    for forget in _bundled_functions("forget_sessions"):
-        done = forget(session_ids, str(get_hermes_home()), budget_s, still_deleted) and done
-    return done
+    answers = [drop(session_ids, str(home), budget_s, still_deleted) for drop in _bundled_functions("forget_sessions")]
+    return False if False in answers else None if None in answers else True
 
 
 def held_sessions(session_ids: Collection[str]) -> set[str]:

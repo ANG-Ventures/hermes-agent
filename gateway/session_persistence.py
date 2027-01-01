@@ -1004,8 +1004,8 @@ class SessionPersistenceMixin(SessionStoreHost):
         ``_load_lock`` and has marked the reconciliation pass in progress."""
         try:
             durable = store.routing.load_routing_entries(routing_scope=self._routing_scope())
-        except Exception as exc:
-            logger.warning("gateway.session: recovered state.db routing load failed: %s", exc, exc_info=True)
+        except Exception as exc:  # health: allow BLE001 -- say_unread logs it; the cold load logged the traceback
+            self._state.say_unread(exc)
             return
         parsed: list[tuple[str, Any, str]] = []
         parsed_entries = []
@@ -1556,8 +1556,8 @@ class SessionPersistenceMixin(SessionStoreHost):
             return False
         try:
             durable = store.routing.load_routing_entries(routing_scope=self._routing_scope())
-        except Exception as exc:
-            logger.warning("gateway.session: recovered state.db routing load failed: %s", exc, exc_info=True)
+        except Exception as exc:  # health: allow BLE001 -- say_unread logs it; the cold load logged the traceback
+            self._state.say_unread(exc)
             return False
         parsed = [(key, self._routing_entry_from_json(key, entry_json), entry_json) for key, entry_json in durable.items()]
         if not self._merge_recovered_routing_locked(parsed, finished_file=self._loaded_a_finished_file()):

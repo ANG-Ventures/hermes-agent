@@ -199,7 +199,7 @@ def test_an_event_passed_over_on_a_failed_try_is_not_taken_for_posted(one_board,
     with kbc.connect() as conn:
         conn.execute("UPDATE tasks SET status = 'blocked' WHERE id = ?", (tid,))  # else the wake is stale and dropped
     homes = [SimpleNamespace(session_id="alerts-home")]
-    monkeypatch.setattr(kanban_alerts_home, "live_alerts_home", lambda *a: homes.pop() if homes else None)
+    monkeypatch.setattr(kanban_alerts_home, "live_alerts_home", lambda *a, **kw: homes.pop() if homes else None)
 
     async def not_taken(*args, **kwargs):
         raise RuntimeError("the home did not take the wake")
@@ -238,7 +238,7 @@ def test_a_fault_outside_the_lines_never_gives_the_batch_up(one_board, monkeypat
     _card(("timed_out", {"limit_seconds": 60}), ("status", {"status": "ready"}), mode="notify+wake")
     faults = [1] * 12
 
-    def lookup(*args):
+    def lookup(*args, **kwargs):
         if faults:
             faults.pop()
             raise OSError("session store unreadable")
@@ -257,7 +257,7 @@ def test_only_an_events_own_failures_count_towards_giving_it_up(one_board, monke
     before, at_line = [1] * 11, ["first", "second"]
     real = kanban_lifecycle_inbox.foreign_card
 
-    def lookup(*args):
+    def lookup(*args, **kwargs):
         if before:
             before.pop()
             raise OSError("session store unreadable")
@@ -312,7 +312,7 @@ def test_a_line_held_for_the_digest_survives_a_restart_before_the_retry(one_boar
 def _board_away(monkeypatch, timed_out=()):
     """The board's home is played by this process: every question to it runs its reader here, through JSON. The ssh
     call of each reader named in ``timed_out`` gets no answer in time, once."""
-    away = [SimpleNamespace(home="b", ssh="b", state="live", line=lambda: "the board is on b")]
+    away = [kco.Pointer(kco.AWAY, "b", "b")]
     timed_out = list(timed_out)
     monkeypatch.setattr(kco, "away", lambda: away[0])
 

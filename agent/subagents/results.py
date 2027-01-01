@@ -350,9 +350,13 @@ def _child_construction_lock(parent_agent) -> threading.RLock:
         return _CHILD_CONSTRUCTION_LOCK
 
 def _build_child_preserving_parent_tools(**kwargs):
-    """Build a child without leaking its resolved toolset into the parent."""
+    """Build a child without leaking its resolved toolset into the parent. ``fallback_reason``: why the child's own
+    route was left before it was built (its credentials did not resolve); its result reports it. A unit rebuilding
+    a recorded route takes the recorded reason (``recover_route_parent``)."""
     from agent.subagents.spawn import _build_child_agent
     from tools import schemas as tool_schemas
+    fallback_reason = kwargs.pop("fallback_reason", None)
+    recorded = getattr(kwargs.get("parent_agent"), "_recorded_fallback_reason", None)
     with _child_construction_lock(kwargs.get("parent_agent")):
         parent_tool_names = list(tool_schemas._last_resolved_tool_names)
         token = tool_schemas._building_child.set(True)
@@ -361,6 +365,7 @@ def _build_child_preserving_parent_tools(**kwargs):
         finally:
             tool_schemas._building_child.reset(token)
     child._delegate_saved_tool_names = parent_tool_names
+    child._spawn_fallback_reason = recorded if isinstance(recorded, str) else fallback_reason
     return child
 
 def _parent_finalization_lock(parent_agent) -> threading.RLock:

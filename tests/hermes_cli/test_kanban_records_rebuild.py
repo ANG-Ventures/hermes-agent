@@ -1527,3 +1527,184 @@ def test_undo_leaves_a_link_declared_after_the_rebuild(board, tmp_path):
         state._link(c, ('ang-ventures/hermes-agent', 11), ('ang-ventures/hermes-agent', 12), 'apollo', 'operator')
     assert rebuild('--undo', '--apply') == 0
     assert [tuple(r) for r in c.execute('SELECT to_head,set_by,proof,ended_at FROM pr_links')] == [(None, 'apollo', 'operator', None)]
+
+
+@pytest.mark.parametrize('line', ['lands-after: #7', f'stacked-on: #7@{A}'])
+@pytest.mark.parametrize('case, waits', [('second repo later', True), ('first PR later', True), ('one hand-back', False),
+                                         ('second repo in this run', False), ('first PR merged', False)])
+def test_rebuild_reads_a_bare_number_by_the_repo_the_card_had_then(board, monkeypatch, line, case, waits):
+    """6a50891da8b2: the line is about the card's one PR of then; the card was given a PR in another repo since."""
+    c, tid = board
+    second = 'ANG-Ventures/hermes-home#20'
+    monkeypatch.setattr(kanban_open_pr, 'query_pr_state', lambda repo, number: {
+        'state': 'MERGED' if case == 'first PR merged' and number == 11 else 'OPEN'})
+    if case == 'one hand-back':
+        ran(c, tid, 1, own_prs=[PR, second])
+    else:
+        ran(c, tid, 20 if case == 'first PR later' else 1, own_prs=[PR])
+        ran(c, tid, 5 if case == 'second repo in this run' else 30, own_prs=[second])
+    post(c, tid, line)   # at 10
+    for _ in range(2):
+        assert rebuild('--apply') == 0
+        assert c.execute('SELECT count(*) FROM card_prs').fetchone()[0] == 2
+        assert [tuple(r) for r in c.execute('SELECT repo,number,to_repo,to_number FROM pr_links')] == (
+            [('ang-ventures/hermes-agent', 11, 'ang-ventures/hermes-agent', 7)] if waits else [])
+
+
+@pytest.mark.parametrize('second', [PR[:-2] + '13', 'ANG-Ventures/hermes-home#20'])
+def test_rebuild_reads_a_line_without_its_child_by_the_pr_the_card_had_then(board, monkeypatch, second):
+    c, tid = board
+    monkeypatch.setattr(kanban_open_pr, 'query_pr_state', lambda repo, number: {'state': 'OPEN'})
+    ran(c, tid, 1, own_prs=[PR])
+    ran(c, tid, 30, own_prs=[second])
+    post(c, tid, f'lands-after: {PR[:-3]}#7')
+    assert rebuild('--apply') == 0
+    assert [tuple(r) for r in c.execute('SELECT repo,number,to_number FROM pr_links')] == [('ang-ventures/hermes-agent', 11, 7)]
+
+
+@pytest.mark.parametrize('reason, waits', [('merged', []), ('superseded', [(12, 7)])])
+def test_only_a_replacement_takes_up_the_wait_of_an_ended_pr(board, monkeypatch, reason, waits):
+    """0f58c67968cb: a line without its child was given to the one PR still open, although #11 was its child."""
+    c, tid = board
+    monkeypatch.setattr(kanban_open_pr, 'query_pr_state', lambda repo, number: {'state': 'OPEN'})
+    linked(c, tid, 11, at=5)
+    c.execute('UPDATE card_prs SET ended_at=20,end_reason=?', (reason,))
+    linked(c, tid, 12, at=30)
+    c.execute("INSERT INTO card_prs(task_id,repo,number,role,source,created_at) VALUES(?,'acme/other',20,'implements','opened',30)", (tid,))
+    post(c, tid, 'lands-after: #7')   # at 10
+    assert rebuild('--apply') == 0
+    assert [tuple(r) for r in c.execute('SELECT number,to_number FROM pr_links')] == waits
+
+
+def merged(monkeypatch, number, at):
+    """GitHub: ``number`` merged at second ``at``, every other PR is open."""
+    monkeypatch.setattr(kanban_open_pr, 'query_pr_state', lambda repo, n: {
+        'state': 'MERGED', 'merged_at': f'1970-01-01T00:00:{at:02}Z'} if n == number else {'state': 'OPEN'})
+
+
+@pytest.mark.parametrize('second, at, waits', [(5, 7, [(12, 7)]), (20, 7, [(12, 7)]), (5, 15, []), (20, 15, [])])
+def test_a_pr_that_merged_before_the_line_is_not_its_child(board, monkeypatch, second, at, waits):
+    """869568e882e6: a rebuild ended a merged PR's row at the time of the rebuild, so it looked open at the line."""
+    c, tid = board
+    merged(monkeypatch, 11, at)
+    ran(c, tid, 1, own_prs=[PR])
+    ran(c, tid, second, own_prs=[PR[:-2] + '12'])
+    post(c, tid, 'lands-after: #7')   # at 10
+    assert rebuild() == 0             # the preview keeps the answers for the next run
+    assert rebuild('--apply') == 0
+    assert [tuple(r) for r in c.execute('SELECT number,to_number FROM pr_links')] == waits
+    assert c.execute('SELECT ended_at FROM card_prs WHERE number=11').fetchone()[0] == at
+
+
+def test_a_line_that_named_no_single_child_gets_none_later(board, monkeypatch):
+    """dadcf8faa392: #11 or #12 could be meant; when #13 replaced #11, the wait went to #12."""
+    c, tid = board
+    linked(c, tid, 11, at=5)
+    linked(c, tid, 12, at=5)
+    c.execute("UPDATE card_prs SET ended_at=20,end_reason='superseded' WHERE number=11")
+    linked(c, tid, 13, at=20)
+    post(c, tid, 'lands-after: #7')   # at 10
+    assert rebuild('--apply') == 0
+    assert not c.execute('SELECT * FROM pr_links').fetchall()
+
+
+@pytest.mark.parametrize('repo', ['', PR[:-3]])
+@pytest.mark.parametrize('at, waits', [(15, []), (7, [(20, 7)])])
+def test_a_stack_line_whose_pr_merged_gives_no_later_pr_a_wait(board, monkeypatch, repo, at, waits):
+    """0f58c67968cb: #11 was the line's child and merged; the unrelated #20 got its wait."""
+    c, tid = board
+    merged(monkeypatch, 11, at)
+    ran(c, tid, 1, own_prs=[PR])
+    ran(c, tid, 30, own_prs=[PR[:-2] + '20'])
+    ran(c, tid, 40, own_prs=['acme/other#30'])
+    post(c, tid, f'stacked-on: {repo}#7@{A}')   # at 10
+    assert rebuild('--apply') == 0
+    assert [tuple(r) for r in c.execute('SELECT number,to_number FROM pr_links')] == waits
+
+
+@pytest.mark.parametrize('repo', ['', PR[:-3]])
+def test_a_stack_line_counts_for_a_pr_the_card_got_before_its_first_pr_merged(board, monkeypatch, repo):
+    """#12 came while #11 was open, so it waits as on the live path; #20 came after the merge."""
+    c, tid = board
+    merged(monkeypatch, 11, 15)
+    for at, number in (1, 11), (12, 12), (30, 20):
+        ran(c, tid, at, own_prs=[f'{PR[:-3]}#{number}'])
+    post(c, tid, f'stacked-on: {repo}#7@{A}')   # at 10
+    assert rebuild('--apply') == 0
+    assert [tuple(r) for r in c.execute('SELECT number,to_number FROM pr_links')] == [(12, 7)]
+
+
+def gone(c, number, at):
+    c.execute("UPDATE card_prs SET ended_at=?,end_reason='reassigned' WHERE number=?", (at, number))
+
+
+def test_a_rebuilt_replacement_counts_from_its_hand_back(board, monkeypatch):
+    """#12's run began before #11 was corrected off and handed back after it: the open #12 has the line, not #13."""
+    c, tid = board
+    merged(monkeypatch, 13, 40)
+    linked(c, tid, 11)
+    gone(c, 11, 20)
+    ran(c, tid, 15, own_prs=[f'{PR[:-3]}#12'])
+    c.execute('UPDATE task_runs SET ended_at=30')
+    for at, number in (35, 13), (50, 20):
+        ran(c, tid, at, own_prs=[f'{PR[:-3]}#{number}'])
+    post(c, tid, f'stacked-on: #7@{A}')   # at 10
+    assert rebuild('--apply') == 0
+    assert [tuple(r) for r in c.execute('SELECT number,to_number FROM pr_links')] == [(12, 7), (20, 7)]
+
+
+def test_two_corrected_prs_share_the_next_one(board, monkeypatch):
+    """#13 replaced #11 and #12, and its merge spent the line for both."""
+    c, tid = board
+    merged(monkeypatch, 13, 40)
+    for number, at in (11, 20), (12, 21):
+        linked(c, tid, number)
+        gone(c, number, at)
+    for at, number in (30, 13), (50, 20):
+        ran(c, tid, at, own_prs=[f'{PR[:-3]}#{number}'])
+    post(c, tid, f'stacked-on: #7@{A}')   # at 10
+    assert rebuild('--apply') == 0
+    assert not c.execute('SELECT * FROM pr_links').fetchall()
+
+
+def test_the_pr_of_the_run_that_wrote_the_line_counts_before_a_later_one(board, monkeypatch):
+    """2eb1bd3d0609: a PR recorded before that run's hand-back made the line's repo unclear."""
+    c, tid = board
+    monkeypatch.setattr(kanban_open_pr, 'query_pr_state', lambda repo, number: {'state': 'OPEN'})
+    ran(c, tid, 1)
+    linked(c, tid, 11, at=30)
+    c.execute('UPDATE card_prs SET run_id=(SELECT max(id) FROM task_runs)')
+    c.execute("INSERT INTO card_prs(task_id,repo,number,role,source,created_at) VALUES(?,'acme/other',20,'implements','verb',20)", (tid,))
+    post(c, tid, f'stacked-on: #7@{A}')   # at 10
+    assert rebuild('--apply') == 0
+    assert [tuple(r) for r in c.execute('SELECT number,to_repo,to_number FROM pr_links')] == [(11, 'ang-ventures/hermes-agent', 7)]
+
+
+def test_undo_gives_a_worker_back_the_wait_an_operators_stack_line_took_over(board, monkeypatch):
+    """59a38b8d1af0"""
+    c, tid = board
+    linked(c, tid, 11)
+    post(c, tid, f'stacked-on: {PR[:-3]}#7@{A}')
+    c.commit()
+    key = 'ang-ventures/hermes-agent'
+    with kb.write_txn(c):
+        state._link(c, (key, 11), (key, 7), 'builder', 'worker_run')
+    said = 'SELECT to_head,set_by,proof FROM pr_links'
+    assert rebuild('--apply') == 0
+    assert [tuple(r) for r in c.execute(said)] == [(None, 'apollo', 'rebuilt')]
+    assert rebuild('--undo', '--apply') == 0
+    assert [tuple(r) for r in c.execute(said)] == [(None, 'builder', 'worker_run')]
+
+
+@pytest.mark.parametrize('source, waits', [('verb', [(11, 7)]), ('handback', [])])
+def test_pr_link_gives_the_card_the_pr_when_it_runs(board, monkeypatch, source, waits):
+    """52a91df101da: only a hand-back's PR can have been the card's from the start of the run."""
+    c, tid = board
+    monkeypatch.setattr(kanban_open_pr, 'query_pr_state', lambda repo, number: {'state': 'OPEN'})
+    linked(c, tid, 11, at=5)
+    ran(c, tid, 6)
+    c.execute("INSERT INTO card_prs(task_id,repo,number,role,source,run_id,created_at) SELECT ?,'acme/other',20,'implements',?,max(id),30 "
+              'FROM task_runs', (tid, source))
+    post(c, tid, 'lands-after: #7')   # at 10
+    assert rebuild('--apply') == 0
+    assert [tuple(r) for r in c.execute('SELECT number,to_number FROM pr_links')] == waits

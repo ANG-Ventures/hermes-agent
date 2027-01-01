@@ -159,6 +159,10 @@ CREATE TABLE IF NOT EXISTS pr_holds (
     lift_reason  TEXT,
     held_head    TEXT,              -- approval stamp; NULL = every head
     operator_heads TEXT,            -- heads an operator released, space separated: these outlive a grant's lift
+    -- What the setter said beside the reason. NULL = this row does not know (older writers); '' = he gave none.
+    session      TEXT,              -- fingerprint of the session that set it
+    until        TEXT,              -- the event that ends it, as given
+    set_head     TEXT,              -- the head he was reading; the hold is for every head all the same
     CHECK ((repo IS NOT NULL AND number IS NOT NULL) OR task_id IS NOT NULL)
 );
 CREATE INDEX IF NOT EXISTS idx_pr_holds_pr ON pr_holds(repo, number, id);
@@ -318,7 +322,8 @@ CREATE TABLE IF NOT EXISTS board_identity (
     board_id        TEXT NOT NULL,   -- 'brd_' + 16 hex
     slug            TEXT NOT NULL,
     source_board_id TEXT,            -- the board an import was exported from
-    created_at      INTEGER NOT NULL
+    created_at      INTEGER NOT NULL,
+    stamps_from     INTEGER          -- task_comments.id: the first one the kernel stamped
 );
 """
 
@@ -329,6 +334,9 @@ TABLES_SQL = D1_SQL + D2_SQL + D3_SQL
 COLUMNS = (
     ("pr_holds", "held_head", "held_head TEXT"),
     ("pr_holds", "operator_heads", "operator_heads TEXT"),
+    ("pr_holds", "session", "session TEXT"),
+    ("pr_holds", "until", "until TEXT"),
+    ("pr_holds", "set_head", "set_head TEXT"),
     ("close_conditions", "seq", "seq INTEGER"),
     ("task_events", "line_id", "line_id TEXT"),   # its journal line; NULL: from an older build, or not by _append_event
     ("tasks", "close_kind", "close_kind TEXT"),
@@ -346,6 +354,7 @@ COLUMNS = (
     ("tasks", "card_kind", "card_kind TEXT"),
     ("task_runs", "role", "role TEXT"),
     ("kanban_notify_subs", "conversation_id", "conversation_id TEXT"),
+    ("board_identity", "stamps_from", "stamps_from INTEGER"),
 )
 
 # Rows keyed by a card's ``task_id``: they go with the card when it is hard-deleted.
@@ -374,7 +383,13 @@ def migrate_holds(conn: sqlite3.Connection) -> None:
 def migrate(conn: sqlite3.Connection) -> None:
     """Add :data:`COLUMNS` to a board that predates them (caller's transaction). A partial board that lacks a
     whole table is left alone, like the rest of the additive migration."""
+    board = _columns(conn, "board_identity")
     _add_columns(conn, COLUMNS)
+    if board and "stamps_from" not in board and "actor_proof" in _columns(conn, "task_comments"):
+        # Comments were already stamped by a build that did not note where that began. After a backfill the oldest stamp
+        # can be too early; then an older ruling needs writing again, and none without proof gets through.
+        conn.execute("UPDATE board_identity SET stamps_from = "
+                     "(SELECT MIN(id) FROM task_comments WHERE actor_proof IS NOT NULL)")
     if "card_kind" in _columns(conn, "tasks"):
         _install_card_kind(conn)
 
@@ -541,11 +556,23 @@ def mark_imported(conn: sqlite3.Connection, slug: str, source_board_id: Optional
     conn.execute("UPDATE board_identity SET source_board_id = ?", (source_board_id,))
 
 
-def is_default_board(conn: sqlite3.Connection) -> bool:
-    """The one board no archive was ever imported as (``kanban_transfer._reserve_slug``). Of any other board nothing
-    lasting says it was not: ``gc_events`` prunes the 'imported' events, and an old archive named no source board."""
-    row = conn.execute("SELECT slug FROM board_identity").fetchone()
-    return row is not None and row[0] == "default"
+def note_stamping(conn: sqlite3.Connection, comment_id: Optional[int] = None) -> None:
+    """Record, once per board, the first comment that was stamped (None: the next one). It never moves, so a later row
+    without a stamp (a failed stamp, a writer on an older build) is not taken for an old one. A snapshot that replay restores into may predate the column."""
+    if "stamps_from" in _columns(conn, "board_identity"):
+        conn.execute("UPDATE board_identity SET stamps_from = COALESCE(?, (SELECT COALESCE(MAX(id), 0) + 1 "
+                     "FROM task_comments)) WHERE stamps_from IS NULL", (comment_id,))
+
+
+def label_was_the_rule(conn: sqlite3.Connection, comment_id: int) -> bool:
+    """Whether a comment without a stamp is from before comments were stamped, when the label alone made a ruling.
+    Nothing proves the author of a later one.
+
+    Only on the default board, the one no archive was ever imported as (``kanban_transfer._reserve_slug``). Of any other
+    board nothing lasting says it was not: ``gc_events`` prunes the 'imported' events, and an old archive named no
+    source board."""
+    row = conn.execute("SELECT slug, stamps_from FROM board_identity").fetchone()
+    return row is not None and row[0] == "default" and (row[1] is None or comment_id < row[1])
 
 
 def _set_origin(conn: sqlite3.Connection, task_id: str, name: str, value: str, *, source: str,

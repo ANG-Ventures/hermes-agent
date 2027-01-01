@@ -76,6 +76,9 @@ def _make_user_msg(msg_id, author, channel, content="are you there?"):
 @pytest.fixture()
 def _tmp_home(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    # The message ids here (70001) carry no real time: read as Discord's they are from 2015, too old to run.
+    import tests.e2e.conftest  # noqa: F401  # its discord.py double has to be in place before the plugin is imported
+    monkeypatch.setattr("plugins.platforms.discord.restart_backfill_sweep.RUN_WITHIN_S", 1e12)
     return tmp_path
 
 

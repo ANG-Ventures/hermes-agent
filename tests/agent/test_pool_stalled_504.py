@@ -151,5 +151,5 @@ class TestFallbackAnnounceLabel:
 
         assert (
             _fallback_reason_label(FailoverReason.pool_stalled)
-            == "pool sub stalled mid-turn"
+            == "the provider stopped answering partway"
         )

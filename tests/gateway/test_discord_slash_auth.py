@@ -636,3 +636,12 @@ async def test_chat_refusal_gates_the_thread_itself_and_its_parent(adapter, monk
     monkeypatch.setenv("DISCORD_IGNORED_CHANNELS", ignored)
     out = await adapter.chat_refusal(SimpleNamespace(chat_id="100", thread_id="200"))
     assert (out is not None and "IGNORED" in out) if refused else out is None
+
+
+@pytest.mark.asyncio
+async def test_direct_chat_id_opens_the_users_direct_chat_and_passes_a_refusal_on(adapter):
+    adapter._client.create_dm = AsyncMock(return_value=SimpleNamespace(id=4242))
+    assert await adapter.direct_chat_id("17") == "4242"
+    adapter._client.create_dm.side_effect = RuntimeError("50007")
+    with pytest.raises(RuntimeError):
+        await adapter.direct_chat_id("17")

@@ -6,6 +6,7 @@ import logging
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, Dict, Iterator, List, NamedTuple, Optional
+from agent.primary_auth_fallback import AWAY_KEY
 from agent.tool_guardrails import LoopCapConfig
 from tools.delegate_tool_routing import shown_endpoint
 from utils import base_url_hostname, is_truthy_value, same_base_url_origin
@@ -615,6 +616,8 @@ def _runtime_provider_credentials(v: dict, explicit_request_overrides, explicit_
     named["endpoint_by_name"] = (not (v.get("base_url") if backup else explicit_base_url)
                                  and _name_owns_endpoint(configured_provider, named))
 
+    if backup:
+        named["fallback_reason"] = runtime[AWAY_KEY]["why"]  # the child is built on the backup: its result says why
     if explicit_base_url and not backup:
         _apply_primary_endpoint(named, v)
     return named
@@ -643,6 +646,23 @@ def _resolver_kept_endpoint(named: dict, configured_url: str) -> bool:
     def sans_version(url: str) -> str:
         return (url or "").rstrip("/").removesuffix("/v1")
     return sans_version(named["base_url"]) == sans_version(expected)
+
+def _lane_off_parent_pin(parent_agent, model: str) -> Optional[str]:
+    """The lane for a child given ``model`` but no provider when the parent's one-seat pin is for another model
+    (``lane_for_child``), else None: the child inherits the parent's lane. So does one of a parent with routing
+    filters: a provider of its own would drop them (``_resolve_child_runtime``), and nobody asked for one."""
+    if (not isinstance(getattr(parent_agent, "provider", None), str)
+            or any(getattr(parent_agent, name, None) for name, _default in _ROUTING_FILTER_DEFAULTS)):
+        return None
+    from agent import fable_seat_route as seat  # health: allow PLC0415 -- keep model_tools startup lazy
+    lane = seat.session_lane(parent_agent)
+    child_lane = seat.lane_for_child(lane, getattr(parent_agent, "model", None), model)
+    return None if child_lane == lane or seat.on_another_endpoint(parent_agent, lane) else child_lane
+
+def _unpinned_child_lane(cfg: dict, parent_agent, model: Optional[str]) -> Optional[str]:
+    """The lane a child given ``model`` but no provider will run on, as ``_resolve_delegation_credentials`` picks it."""
+    return (str(cfg.get("provider") or "").strip() or (_lane_off_parent_pin(parent_agent, model) if model else None)
+            or getattr(parent_agent, "provider", None))
 
 def _resolve_delegation_credentials(cfg: dict, parent_agent) -> dict:
     """Child credential bundle from the ``delegation`` config section. Three branches: ``base_url`` set → direct
@@ -677,6 +697,8 @@ def _resolve_delegation_credentials(cfg: dict, parent_agent) -> dict:
                                                    None, for_pin=True)[0]
         return _direct_endpoint_credentials(values, explicit_request_overrides, parent_base_url or "",
                                             getattr(parent_agent, "model", None))
+    if not values["provider"] and values["model"]:
+        values["provider"] = _lane_off_parent_pin(parent_agent, values["model"])
     if not values["provider"]:
         # Pure inherit; explicit request_overrides still merge OVER the parent's.
         return _credential_bundle(

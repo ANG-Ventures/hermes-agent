@@ -162,7 +162,7 @@ def option_mark(index: int, multi_select: bool = False) -> str:
 
 def _option_index(text: str) -> int:
     """The option a typed letter or number names, -1 for none."""
-    if len(text) == 1 and "a" <= text.lower() <= "z":
+    if len(text) == 1 and text.isascii() and text.isalpha():  # "İ" lowers to two code points
         return ord(text.lower()) - ord("a")
     return int(text) - 1 if _is_int(text) else -1
 

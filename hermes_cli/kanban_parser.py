@@ -904,6 +904,10 @@ _SPECS = [
         _arg("--force", action="store_true",
              help="Override the live-claim guard: complete a running, claimed task "
                   "even without owning its run (closes the worker's run)."),
+        _arg("--dry-run", action="store_true",
+             help="Run the close checks (follow-ups, receipt, PR, survivor, ...) and print each refusal, or OK, "
+                  "without closing the card or writing to the board or GitHub. Pass the flags of the real close: "
+                  "they are checked too. Exit 1 when the close would be refused."),
         _arg("--superseded-by", metavar="CARD|PR|SHA",
              help="Evidence pointer for a card whose premise was already satisfied elsewhere. "
                   "Closes it done with outcome 'superseded'; no --result/--summary required, "
@@ -1307,8 +1311,8 @@ _SPECS = [
             "voids it). A text holding a value a secret store knows is refused. Needs KANBAN_OPERATOR_TOKEN"),
     _cmd("records", setup=_records_setup, help="Typed card records: link a PR to its card (config records.<name>)"),
     _cmd("comment-archive", setup=_comment_archive_setup,
-         help="Linear backend: move the comments of old closed cards that Linear does not hold to kanban-archive.db, or "
-              "restore them"),
+         help="Linear backend: move the comments of old closed cards to kanban-archive.db (those Linear holds only on a "
+              "checkpoint_as_of board), or restore them"),
     _cmd("session-closeout", [
         _arg("session_ids", nargs="+", metavar="SESSION_ID",
              help="Session id(s) whose cards (tasks.session_id) are closed out; pass every id of the chat lineage"),

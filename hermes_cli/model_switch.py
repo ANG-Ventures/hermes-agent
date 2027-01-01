@@ -18,7 +18,7 @@ from hermes_cli.providers import (
     determine_api_mode, get_label, host_mandated_api_mode, is_aggregator, normalize_provider, overlay_profile_id, resolve_provider_full)
 from agent.fork_ext.relay_headers import LoopbackLaneRefused, require_loopback_lane
 from hermes_cli import provider_seam
-from hermes_cli.model_normalize import is_known_vendor_namespace, normalize_model_for_provider
+from hermes_cli.model_normalize import is_known_vendor_namespace, normalize_model_for_provider, split_version_suffix
 from agent.models_dev import (
     ModelCapabilities, ModelInfo, get_model_capabilities, get_model_info, list_provider_models)
 from utils import base_url_host_matches, base_url_hostname, base_url_origin, is_unrouted_base_url, same_base_url_origin
@@ -940,7 +940,7 @@ def _model_sort_key(model_id: str, prefix: str) -> tuple:
     ``mimo-v2-omni`` -> (-2.0, 1, 'omni')."""
     # Strip the prefix (and optional "/" separator for aggregator slugs)
     rest = model_id[len(prefix):].removeprefix("/").lstrip("-").strip()
-    nums, suffix_buf = _split_version_suffix(rest)
+    nums, suffix_buf = split_version_suffix(rest)
     suffix = suffix_buf.lower().strip("-_.").strip()
 
     # YYYYMMDD date stamps (claude-opus-4-20250514) are snapshot markers, not version components,
@@ -957,43 +957,6 @@ def _model_sort_key(model_id: str, prefix: str) -> tuple:
     # the alphabetical tiebreak lands on astra, so `/model gpt` still resolves to the flagship.
     suffix_rank = 0 if suffix in ("pro", "max", "plus", "turbo", "sol", "astra") else 1
     return version_key + (suffix_rank, suffix) + date_key
-
-
-def _split_version_suffix(rest: str) -> tuple[list[float], str]:
-    """``"v2.5-pro"`` -> ``([2.5], "pro")``; ``"-omni"`` -> ``([], "omni")``.
-
-    Version tokens are ``v``-optional digit/dot runs separated by ``-``/``_``; a second dot inside
-    a run starts a new component; the first character that is neither starts the suffix."""
-    nums: list[float] = []
-    run, pos = "", 0
-
-    def _flush() -> None:
-        nonlocal run
-        try:
-            nums.append(float(run.rstrip(".")))
-        except ValueError:
-            pass
-        run = ""
-
-    while pos < len(rest):
-        ch = rest[pos]
-        if ch in "-_.":
-            pos += 1
-            continue
-        if not (ch in "vV" or ch.isdigit()):
-            break
-        if ch in "vV":
-            pos += 1
-        while pos < len(rest) and (rest[pos].isdigit() or rest[pos] == "."):
-            if rest[pos] == "." and "." in run:
-                _flush()
-            else:
-                run += rest[pos]
-            pos += 1
-        _flush()
-        if pos < len(rest) and rest[pos] not in "-_":
-            break
-    return nums, rest[pos:]
 
 
 class AmbiguousAliasError(Exception):
@@ -1500,6 +1463,9 @@ class _Switch:
     # most likely a mistyped/unconfigured provider. Remembered so the switch is refused after
     # validation (``_refuse_unknown_slash_prefix``) instead of persisting ``<current>/X/model``.
     unknown_slash_prefix: str = ""
+    # The typed name no provider plugin has answered for yet (``provider_seam.UNANSWERED``): it may be a
+    # provider name a plugin refuses. Judged after validation (``_refuse_unanswered_name``).
+    unanswered_name: str = ""
 
     def fail(self, message: str, **fields) -> ModelSwitchResult:
         return ModelSwitchResult(success=False, is_global=self.is_global, error_message=message, **fields)
@@ -2041,6 +2007,30 @@ def _refuse_unknown_slash_prefix(st: _Switch) -> Optional[ModelSwitchResult]:
         f"full id on the current provider with --provider {st.current_provider}.")
 
 
+def _refuse_unanswered_name(st: _Switch) -> Optional[ModelSwitchResult]:
+    """COMMON PATH part 2c (t_ad106364): the provider table was still being read when the name was looked
+    up, so a plugin's refusal may be missing. Refuse a name that fell through to a model id on the current
+    provider unless an alias, a catalog or the user's config vouches for that id."""
+    if not st.unanswered_name or st.explicit_provider or st.resolved_alias or st.target_provider != st.current_provider:
+        return None
+    from hermes_cli.models import _model_in_provider_catalog, _provider_keys
+    name = st.unanswered_name
+    # OpenCode ids lose any ``prefix/``: what vouches for the rest says nothing about a prefix nobody knows.
+    unknown_prefix_dropped = (
+        name != st.raw_input.strip() and not st.new_model.lower().startswith(name.lower())
+        and not is_known_vendor_namespace(name)
+        and resolve_provider_full(name, st.user_providers, st.custom_providers) is None)
+    if not unknown_prefix_dropped and (
+            st.validation.get("recognized")
+            or _model_in_provider_catalog(st.new_model.lower(), _provider_keys(st.target_provider))
+            or _config_declares_model(
+                st.new_model, st.target_provider, st.base_url, st.user_providers, st.custom_providers)):
+        return None
+    return st.fail_on_target(
+        f"Could not check whether '{st.unanswered_name}' is a provider: {provider_seam.UNANSWERED}. No model "
+        f"switch was made. Try again, or name the provider with --provider {st.current_provider} if it is a model id.")
+
+
 def _opencode_api_mode(provider: str, model: str, api_key: str) -> str:
     # Never the persisted api_mode: one provider serves anthropic_messages (minimax-m2.7) and chat_completions
     # (deepseek-v4-flash) models, and the old mode would strip /v1 from base_url and 404 (#16878).
@@ -2159,7 +2149,9 @@ def switch_model(
     _typed = re.split(r"[:/]", st.new_model, maxsplit=1)
     _typed_name = explicit_provider or (_typed[0] if len(_typed) > 1 else (st.new_model or None))
     refusal = provider_seam.refresh("typed", _typed_name)
-    if refusal:
+    if refusal is provider_seam.UNANSWERED:
+        st.unanswered_name = _typed_name or ""
+    elif refusal:
         # t_f1cd7951: a plugin recognised the typed name as a provider name it will not serve.
         # Refuse here; otherwise a bare token falls through to PATH B as a model id on the
         # current provider and the switch "succeeds" onto the wrong lane.
@@ -2187,7 +2179,8 @@ def switch_model(
 
     route = _route_explicit_provider if st.explicit_provider else _route_from_model_input
     try:
-        for step in (route, _resolve_switch_credentials, _validate_switch, _refuse_unknown_slash_prefix):
+        for step in (route, _resolve_switch_credentials, _validate_switch, _refuse_unknown_slash_prefix,
+                     _refuse_unanswered_name):
             fail = step(st)
             if fail is not None:
                 return fail

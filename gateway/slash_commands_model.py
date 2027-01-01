@@ -1108,10 +1108,11 @@ class GatewayModelCommandsMixin:
         adapter.register_post_delivery_callback(key, _after_delivery, generation=generation)
         return None
 
-    async def _run_agent_route_commands(self, session_key: str, source, commands: list) -> dict:
+    async def _run_agent_route_commands(self, session_key: str, source, commands: list, *, quiet: bool = False) -> dict:
         """Run typed ``/model``, ``/reasoning``, ``/fast`` texts through their handlers in order, posting each
         reply to ``source``'s chat. Returns ``{"replies", "landed"}``: ``landed`` names each ``/model`` and
-        ``/reasoning`` whose handler wrote its setting (not one that only reads the same already)."""
+        ``/reasoning`` whose handler wrote its setting (not one that only reads the same already).
+        ``quiet`` (a batch): the replies are only returned, and /model does not ask for a confirmation."""
         from gateway.platforms.event import MessageEvent, MessageType
 
         replies, landed = [], []
@@ -1123,10 +1124,12 @@ class GatewayModelCommandsMixin:
 
         async def _post(text) -> None:
             replies.append(str(text))
-            await self._send_model_switch_followup(source, text)
+            if not quiet:
+                await self._send_model_switch_followup(source, text)
 
         for i, text in enumerate(commands):
             event = MessageEvent(text=text, message_type=MessageType.COMMAND, source=source)
+            event._model_picker_confirmed = quiet  # ty: ignore[unresolved-attribute]
             command = text.split()[0]
             before = _stored(command)
             handler = (self._handle_model_command if command == "/model"
@@ -1196,22 +1199,27 @@ class GatewayModelCommandsMixin:
             policy = policy_for_runner_source(self, self._restored_source(entry))
             if not (policy.enabled and policy.is_admin(user_id)):
                 return refuse(f"only an admin listed in {platform} {policy.admin_key} may read or change another chat.")
-        reachable = []
-        for entry in entries:
-            source = replace_source(self._restored_source(entry))
-            if str(source.user_id or "") != user_id:
-                if source.chat_type == "dm":
-                    continue  # someone else's direct chat
-                # The stored sender's own grants never pass to another user.
-                source = replace_source(source, user_id=user_id, user_id_alt=None, user_name=None, is_bot=False,
-                                        role_authorized=False, delivered_via_upstream_relay=False)
-            if self._session_key_for_source(source) == entry.session_key:  # else /model would pin another session
-                reachable.append((entry.session_key, source))
+        reachable = [(entry.session_key, source) for entry in entries
+                     if (source := self._source_as_user(entry, user_id)) is not None]
         if not reachable:
             return refuse("it is another user's session.")
         if len(reachable) > 1:
             return refuse("it has several sessions, name one: " + ", ".join(k for k, _s in reachable[:5]))
         return (*reachable[0], None)
+
+    def _source_as_user(self, entry, user_id: str):
+        """A copy of *entry*'s source whose user is ``user_id``, None when that session is another person's."""
+        from gateway.session_identity import replace_source
+
+        source = replace_source(self._restored_source(entry))  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+        if str(source.user_id or "") != user_id:
+            if source.chat_type == "dm":
+                return None  # someone else's direct chat
+            # The stored sender's own grants never pass to another user.
+            source = replace_source(source, user_id=user_id, user_id_alt=None, user_name=None, is_bot=False,
+                                    role_authorized=False, delivered_via_upstream_relay=False)
+        # Another key: /model would pin another session.
+        return source if self._session_key_for_source(source) == entry.session_key else None  # ty: ignore[missing-attribute]  # GatewayRunner mixin
 
     async def _agent_route_target_refusal(self, source) -> Optional[str]:
         """Why the adapter does not serve ``source``'s chat now (ignored or excluded: ``chat_refusal``), or None.
@@ -1224,24 +1232,16 @@ class GatewayModelCommandsMixin:
     async def _switch_agent_route_target(self, session_key: str, source, commands: list) -> dict:
         """Run ``commands`` as one batch in another, idle chat of this gateway, holding its session guard as a
         typed command does. ``{"refused"}`` (it is busy) or the batch's result."""
-        from gateway.session_context import reset_session_vars
+        from gateway.model_batch.turns import BUSY, run_when_idle
 
-        reset_session_vars()  # this task's context is a copy of the CALLING chat's
-        adapter = self._delivery_adapter_for(source)
-        key = adapter._source_session_key(source)
-        adapter._heal_stale_session_lock(key)
-        if adapter._active_sessions.get(key) is not None or self._is_session_running(session_key):
-            return {"refused": "that chat is mid-turn; nothing changed, ask again when it is idle."}
-        if adapter._session_task_is_stale(key):  # a finished owner would get the guard below healed away
-            adapter._session_tasks.pop(key, None)
-        guard = adapter._active_sessions[key] = asyncio.Event()
-        try:
-            return await self._run_agent_route_commands(session_key, source, commands)
-        finally:
-            if adapter._active_sessions.get(key) is guard:  # else a /stop or /new there took the session over
-                # A held message starts its turn here: in a clean context, as from the adapter, never the caller's.
-                await asyncio.create_task(adapter._drain_pending_after_session_command(key, guard),
-                                          context=contextvars.Context())
+        done = await run_when_idle(self, session_key, source,
+                                   lambda: self._run_agent_route_commands(session_key, source, commands))
+        return {"refused": "that chat is mid-turn; nothing changed, ask again when it is idle."} if done is BUSY else done
+
+    async def _handle_model_batch_command(self, event: MessageEvent) -> Optional[str]:
+        """Handle /model-batch: switch many chats at once (gateway/model_batch)."""
+        from gateway.model_batch.surfaces import slash_command
+        return await slash_command(self, event)
 
     def _agent_route_status(self, session_key: str) -> dict:
         """What ``session_key`` runs and where each part comes from (session override, channel

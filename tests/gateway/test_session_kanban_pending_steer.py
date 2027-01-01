@@ -111,3 +111,20 @@ def test_goal_turn_holding_a_steer_ends_the_goal_loop(tmp_path, monkeypatch):
     result = session_kanban.run_worker_turns(agent, frame, [])
 
     assert len(agent.calls) == 2 and result["pending_steer"] == "late steer"
+
+
+def test_a_card_attempt_stores_who_wrote_each_turn(tmp_path, monkeypatch):
+    """The brief has no origin of its own; a recovery or goal nudge is the loop's, a handed-back steer the person's."""
+    from agent.turn_context import _stage_turn_user_message
+
+    _path, _context, frame = _claimed_frame(tmp_path, monkeypatch, goal_mode=True)
+    monkeypatch.setattr("hermes_cli.goals.run_kanban_goal_loop", lambda *, run_turn, **kw: run_turn("continue"))
+    agent = _Agent([dict(FAILED), dict(DONE), _with_steer(DONE, "use staging"), dict(DONE)])
+    agent.platform, rows, run = "kanban", [], agent.run_conversation
+
+    def staged(text, **kwargs):
+        rows.append(_stage_turn_user_message(agent, text, None, None, None, None, None)[0].get("origin"))
+        return run(text, **kwargs)
+    agent.run_conversation = staged
+    session_kanban.run_worker_turns(agent, frame, [])
+    assert rows == [None, "continuation", "continuation", "steer"]

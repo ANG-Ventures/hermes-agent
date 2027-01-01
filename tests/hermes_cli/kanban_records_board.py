@@ -5,7 +5,9 @@ The pinned names are written out here, not read from the code under test: a rena
 from __future__ import annotations
 
 import sqlite3
+from contextlib import contextmanager
 from pathlib import Path
+from unittest.mock import patch
 
 D1_TABLES = {
     "card_prs": "id task_id repo number role source base_ref run_id created_at ended_at end_reason",
@@ -17,7 +19,7 @@ D1_TABLES = {
                  "answers_wait_id comment_id grant_id run_id created_at",
     "close_conditions": "task_id kind detail state evidence set_by proof set_at settled_by settled_at comment_id seq",
     "pr_holds": "id repo number task_id blocks cause reason set_by set_proof set_at reads lifted_at lifted_by "
-                "lifted_head lift_reason held_head operator_heads",
+                "lifted_head lift_reason held_head operator_heads session until set_head",
     "pr_changes": "repo number head_sha base_ref merge_base change_id patch_id proof from_head computed_at",
     "pr_links": "id repo number kind to_repo to_number to_head set_by proof created_at ended_at",
 }
@@ -33,7 +35,7 @@ D3_TABLES = {
     "workspaces": "id owner_task_id host path kind state holder_run_id source_id created_at updated_at",
     "owed_wakes": "id task_id cause_event_id recipient trigger state reason not_before attempts holder holder_boot_id "
                   "claim_expires delegation_id outcome detail gen created_at updated_at",
-    "board_identity": "singleton board_id slug source_board_id created_at",
+    "board_identity": "singleton board_id slug source_board_id created_at stamps_from",
 }
 D2_COLUMNS = {"tasks": "close_kind assignee_actor creator_actor",
               "task_comments": "actor_id actor_kind actor_proof via_child"}
@@ -54,6 +56,13 @@ def isolate(tmp_path: Path, monkeypatch) -> Path:
 def switch(home: Path, **modes: str) -> None:
     lines = "".join(f"  {name}: '{mode}'\n" for name, mode in modes.items())
     (home / "config.yaml").write_text(f"records:\n{lines}", encoding="utf-8")
+
+
+@contextmanager
+def older_build():
+    """Comments written inside are left as a build before the stamps left them."""
+    with patch("hermes_cli.kanban_actors.stamp_comment"):
+        yield
 
 
 def columns(conn: sqlite3.Connection, table: str) -> list:

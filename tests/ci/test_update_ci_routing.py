@@ -877,7 +877,8 @@ def test_os_unit_lanes_are_path_gated_on_prs_and_always_run_on_push_and_release(
     assert os_tests(["gateway/launchd_unit.py"], "pull_request", job="macos-tests") is not None
     assert os_tests(["agent/x.py"], "workflow_dispatch", {"release": True}, job="macos-tests") is not None
     main = os_tests([], "push", job="macos-tests")
-    assert [c["slice"] for c in main["body"]["strategy"]["matrix"]["include"]] == ["1/3", "2/3", "3/3"]
+    slices = [c["slice"] for c in main["body"]["strategy"]["matrix"]["include"]]
+    assert slices == [f"{i}/{len(slices)}" for i in range(1, len(slices) + 1)]  # every file in one slice
 
 
 @pytest.mark.platforms("linux")

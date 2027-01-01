@@ -289,7 +289,7 @@ def test_only_a_correction_hides_the_pushed_branch_of_a_timed_out_run(board, mon
 
 # --- the cost with every switch off -----------------------------------------------------------------------
 
-def test_no_proof_is_looked_up_for_a_journal_that_is_off(board, monkeypatch):
+def test_the_proof_of_a_comment_is_looked_up_once(board, monkeypatch):
     from hermes_cli import kanban_actors as actors
     c, home = board
     boards.switch(home, prs="off")
@@ -298,7 +298,7 @@ def test_no_proof_is_looked_up_for_a_journal_that_is_off(board, monkeypatch):
     monkeypatch.setattr(actors, "_proof", lambda *a: asked.append(a) or "none")
     monkeypatch.setenv("HERMES_KANBAN_JOURNAL", "off")
     kb.add_comment(c, tid, "apollo", "hello")
-    assert not asked
+    assert len(asked) == 1     # the stamp, in every mode
     monkeypatch.setenv("HERMES_KANBAN_JOURNAL", "1")
     kb.add_comment(c, tid, "apollo", "again")
-    assert asked
+    assert len(asked) == 2     # the journal takes it from the stamp
