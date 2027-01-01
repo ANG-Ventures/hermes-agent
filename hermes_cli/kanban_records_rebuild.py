@@ -452,7 +452,10 @@ def _cycle(c, tid, assignee, created):
 
     if reviews._open_row(c, tid):
         return
-    event, implementer, at = _openings(c, tid)[0] or (None, None, created)
+    # Dated from before its entry, the next rebuild would take that entry for the end of the review.
+    entered = c.execute("SELECT max(changed_at) FROM task_status_audit WHERE task_id=? AND new_status='review' AND "
+                        "old_status!='review'", (tid,)).fetchone()[0]
+    event, implementer, at = _openings(c, tid)[0] or (None, None, entered or created)
     reviewer = _handed(c, tid)[0] or assignee
     last = kb._last_cycle(c, tid)
     if last and event and last['open_event'] == event and last['outcome'] == reviews.WITHDRAWN:
@@ -822,7 +825,7 @@ def _supersede(c, tid):
             _change(c, row, ended_at=parked[pr], end_reason='superseded')
 
 
-def _owner(c, states, copy, item):
+def _owner(c, states, copy, scope, item):
     tid, run, at, key = item
     if not _known(c, tid, key):
         if not states.get(key):
@@ -836,9 +839,14 @@ def _owner(c, states, copy, item):
             ended = _parked(c, tid).get(f'{key[0]}#{key[1]}', ended)
         holder = None if reason else prs._implementer(c, *key)
         if holder and _first(c, tid, holder, key):
-            _change(c, c.execute("SELECT * FROM card_prs WHERE task_id=? AND repo=? AND number=? AND ended_at IS NULL",
-                                 (holder, *key)).fetchone(), role=prs.WORKS_ON)
-            holder = None
+            if not c.execute(f'SELECT 1 FROM tasks t WHERE t.id=? AND {scope}', (holder,)).fetchone():
+                # Only a rebuild that also covers the holder may take the PR from it.
+                if prs._open_row(c, tid, *key)[0]:
+                    return
+            else:
+                _change(c, c.execute("SELECT * FROM card_prs WHERE task_id=? AND repo=? AND number=? AND ended_at IS NULL",
+                                     (holder, *key)).fetchone(), role=prs.WORKS_ON)
+                holder = None
         role = prs.WORKS_ON if holder else prs.IMPLEMENTS
         values = dict(role=role, source='handback' if copy else 'rebuilt', run_id=run, created_at=at,
                       ended_at=ended if reason else None, end_reason=reason)
@@ -1012,6 +1020,10 @@ def _fill(c, scope, states, copy, local, apply):
         reviews.settle(c, tid)
         reviews.close_ended(c, tid)
         ended = kb._last_cycle(c, tid)
+        if had and _end(had) != _end(ended) and ended['close_event'] and (
+                reviewer := _handed(c, tid, over=ended['close_event'])[0]):   # he can have taken over since ``had``
+            c.execute('UPDATE review_cycles SET reviewer=? WHERE id=?', (reviewer, ended['id']))
+            ended = kb._last_cycle(c, tid)
         if lacks := _review(c, tid, status, assignee, created):
             owed[lacks].append(tid)
         with _noting(c):
@@ -1041,7 +1053,7 @@ def _fill(c, scope, states, copy, local, apply):
         for tid in parked:
             yield _supersede(c, tid)
         for item in own:
-            yield _owner(c, states, copy, item)
+            yield _owner(c, states, copy, scope, item)
         for tid in cards:
             yield from card(tid)
             yield
@@ -1095,12 +1107,17 @@ def _lost(c, said):
     tid = said.task_id
     if said.subject == 'home':
         home = c.execute('SELECT session_id FROM tasks WHERE id=?', (tid,)).fetchone()[0]
-        refs = {kb.derive_session_ref(sid) for sid in {home, *kb.home_ids(home)}} if home else set()
+        sids = {home, *kb.home_ids(home)} if home else set()
+        refs = {kb.derive_session_ref(sid) for sid in sids}
 
         def cited(row):
             ref = c.execute('SELECT session_ref FROM task_comments WHERE id=?', (row.comment_id,)).fetchone()
             return int(row.source_msg) if ref and ref[0] in refs else 0
-        return cited(said) > max((cited(row) for row in kb._trusted_decisions(c, tid, 'ruling', 'home')), default=0)
+        events = [kb._json_dict(r[0]) for r in c.execute(   # the reader takes these with the switch on, too
+            "SELECT payload FROM task_events WHERE task_id=? AND kind='operator_override'", (tid,))]
+        return cited(said) > max((*(cited(row) for row in kb._trusted_decisions(c, tid, 'ruling', 'home')),
+                                  *(kb.ruling_msg_id(str(e.get('reason') or '')) or 0 for e in events
+                                    if sids & set(e.get('by_sessions') or ()))), default=0)
     if not decisions.opens_its_comment(c, said):
         return False
     if said.kind == 'model_route':
@@ -1109,13 +1126,22 @@ def _lost(c, said):
     return said.subject == str(asked) and not kb._recorded_answer(c, tid, asked)
 
 
+def _proven(c, row):
+    """The readers accept the author of the comment: its stamp, or from before there were stamps, the label alone."""
+    from hermes_cli.kanban_identity import is_operator_label
+
+    if row['actor_proof'] is None and not any(row.get(k) for k in ('run_id', 'grant_id', 'cron_job', 'via_child')):
+        return is_operator_label(row['author']) and schema.label_was_the_rule(c, row['id'])
+    return _author(c, row)[1] == 'operator'
+
+
 def _unusable(c):
     """The open cards with a proven ruling whose row is ``rebuilt``. Such a row permits nothing and answers nothing, while
     the text does: the card would lose its ruling. One said again since has a row that counts."""
     proven = {}
     for row in c.execute("SELECT d.id AS decision,m.* FROM decisions d JOIN task_comments m ON m.id=d.comment_id JOIN tasks t ON "
                          f"t.id=d.task_id WHERE {_OPEN} AND d.proof='rebuilt' AND d.kind IN ('ruling','model_route')").fetchall():
-        if _author(c, dict(row))[1] == 'operator':
+        if _proven(c, dict(row)):
             proven.setdefault(row['task_id'], set()).add(row['decision'])
     return sorted(tid for tid, ids in proven.items()
                   if any(said.id in ids and _lost(c, said) for said in decisions.decisions(task_id=tid, conn=c)))

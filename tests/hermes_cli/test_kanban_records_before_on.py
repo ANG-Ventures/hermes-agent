@@ -436,6 +436,90 @@ def test_a_placeholder_is_no_known_builder(home, conn, capsys, entry):
     assert kb.get_task(conn, tid).assignee == "builder-b" and _rebuild("--check") == 0
 
 
+# --- the third review ----------------------------------------------------------------------------
+
+@pytest.mark.parametrize("about", ["home", "block"])
+def test_the_check_names_a_ruling_from_before_comments_were_stamped(home, conn, capsys, about):
+    """91cbecc91ea0. The readers accept its label alone, so the switch would lose it."""
+    with rec.older_writers():
+        tid = kb.create_task(conn, title="t", assignee="worker", session_id="home")
+        if about == "block":
+            assert kb.block_task(conn, tid, kind="needs_input", reason="which one?")
+        cid = kb.add_comment(conn, tid, "apollo", "APOLLO RULED: go" if about == "block" else RULED,
+                             session_ref=kb.derive_session_ref("home"))
+    conn.execute("UPDATE task_comments SET actor_proof = NULL, actor_id = NULL, actor_kind = NULL WHERE id = ?", (cid,))
+    conn.execute("UPDATE board_identity SET stamps_from = ?", (cid + 1,))
+
+    def said():
+        return kb._ruled_since_block(conn, tid) if about == "block" else kb.home_ruling_msg_id(conn, tid, "home")
+    assert said()
+    assert _rebuild("--apply") == 0
+    capsys.readouterr()
+    assert _rebuild("--check") == 1
+    assert tid in capsys.readouterr().out
+    conn.execute("UPDATE board_identity SET stamps_from = ?", (cid,))   # written later, its missing stamp proves nothing
+    assert _rebuild("--check") == 0
+
+
+@pytest.mark.parametrize("cited, rc", [("1585592084897988690", 0), ("1585592084897988670", 1)])
+def test_an_override_of_the_home_can_hold_the_citation(home, conn, cited, rc):
+    """90f59ee1a057. The reader takes the highest message of both, whatever the switch says."""
+    with rec.older_writers():
+        tid = kb.create_task(conn, title="t", assignee="worker", session_id="home")
+        cid = kb.add_comment(conn, tid, "apollo", RULED, session_ref=kb.derive_session_ref("home"))
+    conn.execute("UPDATE task_comments SET actor_proof = 'token' WHERE id = ?", (cid,))
+    with kb.write_txn(conn):
+        kb._append_event(conn, tid, "operator_override", {"by_sessions": ["home"], "reason": f"msg {cited}"})
+    said = kb.home_ruling_msg_id(conn, tid, "home")
+    assert _rebuild("--apply") == 0 and _rebuild("--check") == rc
+    _on(home, "decisions")
+    assert (kb.home_ruling_msg_id(conn, tid, "home") == said) is (rc == 0)
+
+
+def test_a_rebuild_of_some_cards_leaves_the_pr_of_another(home, conn):
+    """0a5808c67de2: a done card is not one of ``--open-cards``. The full rebuild settles it."""
+    with rec.older_writers():
+        first = mandatory._card(conn)
+    _later(conn, 60)
+    later = mandatory._done(conn, PR)
+    before = [r for r in _table(conn, "card_prs") if r[1] == later]
+    for _ in range(2):
+        assert _rebuild("--apply", "--open-cards") == 0
+        assert [r for r in _table(conn, "card_prs") if r[1] == later] == before
+        assert _roles(conn) == {later: "implements", first: "works_on"}
+    assert _rebuild("--check") == 1
+    assert _rebuild("--apply") == 0 and _rebuild("--check") == 0
+    assert _roles(conn) == {first: "implements", later: "works_on"}
+
+
+def test_a_review_that_ended_with_another_reviewer_goes_back_to_the_builder(home, conn):
+    """39b3f0d33d68: an older writer went on after an earlier rebuild."""
+    with rec.older_writers():
+        tid = mandatory._card(conn, "", reviewer="reviewer")
+    assert _rebuild("--apply") == 0
+    with rec.older_writers():
+        assert kb.assign_task(conn, tid, "second")
+        assert kb.complete_task(conn, tid, summary="ok", force=True)
+        assert kb.reopen_task(conn, tid, to_status="todo", reason="again", actor="apollo")
+    assert kb.get_task(conn, tid).assignee == "second"
+    assert _rebuild("--apply") == 0 and _rebuild("--check") == 0
+    _on(home, "reviews")
+    assert kb.request_sendback(conn, tid, payload=RED) == (True, "requeued")
+    assert kb.get_task(conn, tid).assignee == "worker"
+
+
+def test_a_second_rebuild_adds_no_cycle_to_a_review_with_no_events(home, conn):
+    """The card is older than its review, and its events are pruned: only the status moves tell when it entered."""
+    with rec.older_writers():
+        tid = mandatory._card(conn)
+    conn.execute("DELETE FROM task_events WHERE task_id = ?", (tid,))
+    conn.execute("UPDATE tasks SET created_at = created_at - 60 WHERE id = ?", (tid,))
+    assert _rebuild("--apply") == 0
+    cycles = _table(conn, "review_cycles")
+    assert _rebuild("--apply") == 0
+    assert _table(conn, "review_cycles") == cycles and len(cycles) == 1
+
+
 # --- B: an old offline copy of a board -----------------------------------------------------------
 
 def _old_copy(conn, path):
