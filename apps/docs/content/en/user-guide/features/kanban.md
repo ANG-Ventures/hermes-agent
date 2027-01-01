@@ -1526,6 +1526,13 @@ Both settings are read from the gateway's own `config.yaml`, also for a chat of 
 Nothing else of the profile's `.env` is sent, so a pool child has no memory store, and a web
 search backend that needs a key does not work in it. Its processes start with a fixed list of the
 host's environment variables.
+
+A child of any other type would read text that people outside can write, so it is built to run in a box (`bwrap`, Linux
+hosts only) without the host's logins and without a network. Its one way out is a socket to its model route, which has to
+be a relay door on the pool host's own loopback. It has no web tools, no `gh` and no fallback route. Of the profile it is
+sent the numbers and switches of the config, the model route and the model provider plugins, and no child starts when one of
+those files holds a credential of the profile. No such type can say `pool` yet.
+
 A pool child reads the card first, in code. Its only board tools are `kanban_show`,
 `kanban_attachments` and `kanban_attachment_read`, each for the event's own card only, and its answer
 is one record on the card (`boomerang_helper_answer`) that names the newest card event it saw.
