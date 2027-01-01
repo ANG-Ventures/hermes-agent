@@ -1037,6 +1037,13 @@ class SteerMetadata(dict):
     wakes: tuple = ()
 
 
+def steered_wakes(steer: Any) -> tuple:
+    """The internal events in *steer*: provenance entries, or the ``SteerMetadata`` or queued event made of them."""
+    if isinstance(steer, list):
+        return tuple(e[5] for e in steer if len(e) > 5 and e[5])
+    return getattr(steer, "wakes", None) or getattr(steer, "_steered_wakes", ())
+
+
 def leftover_said(meta: Any, source: Any) -> Any:
     """``_said`` of the turn an unread steer becomes: one ``Said`` per message of *source*'s user, so each stays its
     own."""
@@ -1068,7 +1075,7 @@ def steer_display_metadata(drained_text: Any, entries: Any, words: Any = None, s
     entries = [e for e in entries or () if isinstance(e, tuple) and len(e) >= 2]
     out = SteerMetadata()
     out.said = [e[3][1:] for e in entries if len(e) > 3 and e[3]]
-    out.words, out.shared, out.wakes = words, shared, tuple(e[5] for e in entries if len(e) > 5 and e[5])
+    out.words, out.shared, out.wakes = words, shared, steered_wakes(entries)
     recs = [e[2] for e in entries if len(e) > 2 and isinstance(e[2], dict)]
     if not recs:
         return out

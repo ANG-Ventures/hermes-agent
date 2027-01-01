@@ -457,10 +457,12 @@ def log_steered(event: Any) -> None:
                   **_message_of(event, cards))
 
 
-def log_steer_dropped(wakes: Iterable[Any], reason: str) -> None:
-    """The last rows of steered *wakes* (``SteerMetadata.wakes``) whose text was thrown away before a model read it: they
+def log_steer_dropped(steer: Any, reason: str) -> None:
+    """The last rows of the wakes in *steer* (``inbound_record.steered_wakes``), thrown away before a model read it: they
     correct the ``delivered`` rows of ``log_steered`` (t_379c0175)."""
-    for event in wakes:
+    from gateway.inbound_record import steered_wakes
+
+    for event in steered_wakes(steer):
         metadata = getattr(event, "metadata", None) or {}
         for card in metadata.get(META_KEY) or ():
             _log_card(card, metadata, action="dropped", cls=UNREAD, stage="steer", now=time.time(), reason=reason)

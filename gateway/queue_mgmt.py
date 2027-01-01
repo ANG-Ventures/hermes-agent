@@ -230,7 +230,7 @@ def drop_items(runner: Any, op: str, key: str, items: Any) -> None:
     items = list(items or ())
     log_items(runner, op, key, items)
     for event in items:
-        log_steer_dropped(getattr(event, "_steered_wakes", ()), f"the message it was joined to was dropped: {op}")
+        log_steer_dropped(event, f"the message it was joined to was dropped: {op}")
         try:
             if getattr(event, "message_id", None) is None and (steered := steer_origin_ids(getattr(event, "text", None))):
                 event.merged_message_ids = tuple(steered)

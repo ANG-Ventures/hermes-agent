@@ -1078,7 +1078,7 @@ class GatewayAgentCacheMixin:
                     if _internal or self._held_steer_is_a_command(_text):
                         logger.info("Discarding the unread steer of %s on %s (internal or a command)",
                                     session_key, _take_reason)
-                        log_steer_dropped(getattr(_meta, "wakes", ()), f"unread at {_take_reason}")
+                        log_steer_dropped(_meta, f"unread at {_take_reason}")
                     else:
                         _event = self._leftover_steer_event(_text, _meta, _turn_ctx.source,
                                                             getattr(_turn_ctx, "channel_prompt", None))

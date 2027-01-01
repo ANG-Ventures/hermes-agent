@@ -208,7 +208,7 @@ def _render_wake_digest(state: dict) -> str:
     return "\n".join(lines)
 
 
-# Agent attributes for steer provenance. ``_STEER_ENTRIES_ATTR`` holds one ``(text, internal)`` entry per
+# Agent attributes for steer provenance. ``_STEER_ENTRIES_ATTR`` holds one ``(text, internal, .., wake)`` entry per
 # gateway steer accepted into the agent's CURRENT steer buffer. It lives on the agent because the buffer
 # does: a recursive follow-up reuses the cached agent while the session slot may still hold the previous
 # turn's context (Prism e08366573530). Every drain of the buffer MOVES those entries into
@@ -308,13 +308,11 @@ def _provenance_lock(agent: Any) -> Optional[threading.Lock]:
                 _attrs[_STEER_ENTRIES_ATTR].extend(restored)
 
         def _wipe_with_entries(wipe, _attrs=attrs, _lock=lock):
-            """A hard cancel wipes the buffer without a drain: drop the entries that described it
-            (Prism 7c35492cc023)."""
+            """A hard cancel wipes the buffer without a drain: drop the entries that described it (Prism 7c35492cc023)."""
             with _lock:
                 wipe()
                 wiped = _attrs.pop(_STEER_ENTRIES_ATTR, None)
-            kanban_wake_freshness.log_steer_dropped(
-                inbound_record.steer_display_metadata("", wiped).wakes, "the turn was stopped before it read the wake")
+            kanban_wake_freshness.log_steer_dropped(wiped, "the turn was stopped before it read the wake")
 
         attrs["_drain_pending_steer"] = _drain_with_snapshot
         if callable(orig_steer):
@@ -348,11 +346,10 @@ def steer_with_provenance(agent: Any, verb: Any, text: str, *, internal: bool, e
         finally:
             _RECORDING.active = False
         if accepted and lock is not None:
-            consent = _steer_consent(event, internal)   # bound to the turn it arrived in
+            consent = _steer_consent(event, internal)   # bound to the turn it arrived in; no row: for the leftover alone
             row = getattr(agent, "_turn_user_row", None)
             _record_steer_entry(agent, text, internal=internal, fresh=fresh, record=record,
-                                consent=(row, *consent) if consent else None,   # no row: for the leftover alone
-                                wake=event if internal else None)
+                                consent=(row, *consent) if consent else None, wake=event if internal else None)
     return accepted
 
 
