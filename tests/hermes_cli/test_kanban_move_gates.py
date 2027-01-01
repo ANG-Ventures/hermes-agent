@@ -249,6 +249,34 @@ def test_a_computer_with_a_login_on_the_boards_home_does_not_make_itself_the_hom
 
 
 @_MOVES
+def test_a_step_from_another_computer_does_not_use_the_homes_own_token(hosts, monkeypatch):
+    """Prism 622d3529eff2: the CLI loads the home's .env, so a caller with no token passed with the one in it."""
+    _a, b = _board_on_b(hosts)
+    (b / "kanban" / "operator-token").write_text(TOKEN)
+    (b / ".env").write_text(f"{kb.OPERATOR_TOKEN_ENV}={TOKEN}\n")
+    monkeypatch.delenv(kb.OPERATOR_TOKEN_ENV, raising=False)
+    asks = (("consent", "--to-home", "mine"), ("pack", "--token", "mine", "--to-home", "mine"), ("files-out",))
+    for ask in asks:
+        with pytest.raises(kco.MoveRefused, match="does not give it to"):
+            kco.End("b", REMOTE_CMD).call(*ask)
+    monkeypatch.setenv(kb.OPERATOR_TOKEN_ENV, TOKEN)
+    assert kco.End("b", REMOTE_CMD).call(*asks[0]) == {"agreed": "operator token"}
+
+
+@pytest.mark.skipif(not shutil.which("ssh"), reason="reads the options as ssh itself resolves them")
+def test_no_step_of_a_move_goes_through_a_shared_connection(steps, tmp_path):
+    """Prism 1b778dbe5ff0: with a ControlMaster in ~/.ssh/config every new try went back to the one that hung."""
+    config = tmp_path / "config"
+    config.write_text(f"Host *\n  ControlMaster auto\n  ControlPath {tmp_path}/cm-%h\n")
+
+    def resolved(*link):
+        out = subprocess.run(["ssh", "-F", str(config), "-G", *link, "h1"], capture_output=True, text=True, check=True).stdout
+        return [line for line in out.lower().splitlines() if line.startswith("control") and "persist" not in line]
+    assert any("cm-" in line for line in resolved())
+    assert not any("cm-" in line or line == "controlmaster auto" for line in resolved(*steps.LINK[1:]))
+
+
+@_MOVES
 @_moves.needs_rsync
 def test_only_the_home_that_gives_the_board_gets_the_operators_token(hosts, steps, monkeypatch):
     """Prism 414c59f25257: the new home and every ``--also`` computer were sent the old home's token too."""
@@ -277,7 +305,8 @@ def test_a_new_route_to_the_same_home_is_not_taken_from_just_anyone(hosts, monke
     away = kco.Pointer(kco.AWAY, "gpu-box", "route-a", "hermes", 1, origin="the-studio")
     kco.write_pointer(a, away)
     same = {"state": kco.AWAY, "home": "gpu-box", "epoch": 1, "remote_cmd": "hermes", "origin": "the-studio"}
-    for change in ({"ssh": "route-b"}, {"ssh": "route-a", "remote_cmd": "other"}, {"ssh": "route-a", "origin": "x"}):
+    for change in ({"ssh": "route-b"}, {"ssh": "route-a", "remote_cmd": "other"}, {"ssh": "route-a", "origin": "x"},
+                   {"ssh": "route-a", "epoch": 9}):
         with pytest.raises(kco.MoveRefused, match="the board it follows is on gpu-box"):
             kco.point(a, **{**same, **change})
         assert kco._pointer_file(a) == away
@@ -374,6 +403,18 @@ def test_no_list_of_the_pool_brings_a_dropped_profile_back(hosts):
         _write_pool(b / "fleet", sidecar={**{k: v for k, v in sidecar.items() if k != "profiles"}, **given})
         pool = kwp.read_pool(b / "fleet", kanban_cfg={})
         assert pool.profiles == ("beta",) and all("alpha" not in h.profiles for h in pool.pool_hosts)
+
+
+def test_a_dropped_profile_of_which_only_the_env_is_left_gets_no_card(hosts):
+    """Prism 9316bd2d6d34: the mark was written only beside a config.yaml that stayed."""
+    from tests.hermes_cli.test_kanban_worker_pool import _write_pool
+    b = hosts("b")
+    _write_pool(b / "fleet")                                # names alpha
+    khf.take(b, _sent("alpha", "model: m\n"))
+    (b / "profiles" / "alpha" / ".env").write_text("K=changed-here\n")
+    khf.take(b, {"from": "the-studio", "digests": {}, "content": {}})
+    assert (b / "profiles" / "alpha" / ".env").is_file() and not (b / "profiles" / "alpha" / "config.yaml").exists()
+    assert kwp.read_pool(b / "fleet", kanban_cfg={}).profiles == ()
 
 
 def test_recover_on_the_old_home_names_the_computers_only_the_movers_computer_can_tell(hosts):

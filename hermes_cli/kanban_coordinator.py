@@ -992,7 +992,7 @@ def point(root: Path, *, state: str, home: str = "", ssh: str = "", remote_cmd: 
     if state == AWAY and pointer.state == HERE and not ours:    # ours: this home gave them in that move
         _refuse_own_boards(status(root))
     if state == AWAY and not ours and not (same_host(pointer.home, home, root) and (
-            pointer.ssh, pointer.remote_cmd, pointer.origin) == (ssh, remote_cmd, origin)):     # told again what it knows
+            pointer.ssh, pointer.remote_cmd, pointer.origin, pointer.epoch) == (ssh, remote_cmd, origin, epoch)):  # knows it
         why = guard.stranger(root, pointer, giver)
         if why:
             raise MoveRefused(why)
@@ -1987,8 +1987,8 @@ def run(args: argparse.Namespace) -> int:
         _served = True
         return _SERVES[action](json.loads(sys.stdin.readline()))
     args.over_ssh = True            # a step sent as a command: a move typed on this computer calls `_answer` itself
-    if getattr(args, "operator_token_on_stdin", False):
-        guard.take_token_from(json.loads(sys.stdin.readline()))
+    if action != "move":            # the token of the caller, never the one this computer's own .env put here
+        guard.take_token_from(json.loads(sys.stdin.readline()) if getattr(args, "operator_token_on_stdin", False) else {})
     try:
         print(json.dumps(_answer(args), indent=2 if action == "move" else None))
     except (MoveRefused, KanbanBoardAway, OSError, sqlite3.Error, ValueError, subprocess.SubprocessError) as exc:

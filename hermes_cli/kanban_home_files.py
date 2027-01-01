@@ -272,12 +272,10 @@ def _retire_profile(root: Path, name: str) -> None:
     """The first home no longer sends this profile: take back what it sent, so this home's pool does not offer it
     (a pool profile is a directory with a ``config.yaml``). What this computer put there itself stays, a changed
     ``config.yaml`` too, so the directory is marked :data:`RETIRED` for the pool. The mark stays: the directory is still one this module wrote, and the profile is taken again when it is sent again."""
-    from hermes_cli.config_backend import config_exists
     home = root / "profiles" / _profile_dir(name).name
     if (home / MARK).is_file() and not home.is_symlink():
         _take_back(home, _carried(home))
-        if config_exists(home / "config.yaml"):
-            _write(home / RETIRED, b"")
+        _write(home / RETIRED, b"")         # whatever is left here: a changed `.env` alone makes a profile too
         _write(home / SENT_FILES, json.dumps(_left(home, _carried(home))).encode())
 
 

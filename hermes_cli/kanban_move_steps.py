@@ -30,7 +30,8 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 
-LINK = ("ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3")
+LINK = ("ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
+        "-o", "ControlMaster=no", "-o", "ControlPath=none")       # a shared connection that hung would serve every later step
 STEP_S = 3600              # one step on one end while the board is open: a backup of every database, the checks
 COPY_S = 6 * 3600          # one rsync pass while the board is open; the first one carries every attachment
 CLOSED_S = 600             # the old home closed and the new one not asked yet: final copies, their transfer

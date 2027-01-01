@@ -839,7 +839,7 @@ _SPECS = [
                        _arg("--ssh", default=""), _arg("--remote-cmd", default=""),
                        _arg("--epoch", type=int, default=0), _arg("--token", default=""),
                        _arg("--origin", default=""), _arg("--not-moved", action="store_true"),
-                       _arg("--giver", default="")], help=argparse.SUPPRESS),
+                       _arg("--giver", default=""), _TOKEN_ON_STDIN], help=argparse.SUPPRESS),
         _cmd("serve", help=argparse.SUPPRESS),
         _cmd("serve-piped", help=argparse.SUPPRESS),
         _cmd("serve-tool", help=argparse.SUPPRESS),

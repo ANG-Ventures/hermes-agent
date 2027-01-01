@@ -7,8 +7,10 @@ from leaving, and a first home from being taken over, by such a call alone:
   (``<root>/kanban/operator-token``, the file ``kanban admit`` and the ``--operator`` flags are checked against). A
   home without such a file agrees to a move typed on itself, and to its first home bringing the board back;
 - a computer that follows the board on one home (pointer ``away``) takes a board from, and is pointed elsewhere by, that
-  home only (:func:`stranger`), whatever epoch another computer names. The operator's token, set on that computer,
-  overrides it there; a move sends the token to nobody but the home that gives the board.
+  home only (:func:`stranger`), whatever epoch another computer names. The operator's token, given to ``point``
+  on that computer, overrides it there; a move sends the token to nobody but the home that gives the board.
+
+A step takes the token from its caller only (:func:`take_token_from`), never from the ``.env`` of the home it runs on.
 
 Both stop a mistake or a program, not a person. A login that may run these verbs may also read the token file and write
 the pointer file, so the giver a step names is not proved here. Where that matters the key of that login is the boundary.
@@ -67,8 +69,9 @@ def stranger(root: Path, pointer: Pointer, giver: str, origin: str = "") -> str:
     state = _token_state()
     return "" if state == "ok" else (
         f"{socket.gethostname()} refuses the board of {giver or 'the caller'}: {why}; nothing was changed. Run the move on the "
-        f"computer that has the board. To make this one follow another home: here, with {OPERATOR_TOKEN} set ({state.replace('_', ' ')}), "
-        "`hermes kanban coordinator point --state away --home <it> --ssh <how to reach it> --remote-cmd hermes --epoch <its epoch>`")
+        f"computer that has the board. To make this one follow another home (operator token: {state.replace('_', ' ')}): here, "
+        "`hermes kanban coordinator point --state away --home <it> --ssh <how to reach it> --remote-cmd hermes --epoch <its epoch> "
+        "--operator-token-on-stdin`, its first stdin line {\"operator_token\": \"<what kanban/operator-token holds>\"}")
 
 
 def _closed_in_vain(pointer: Pointer, record: dict) -> bool:
