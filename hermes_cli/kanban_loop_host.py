@@ -551,7 +551,7 @@ def requeue_refused(conn: sqlite3.Connection) -> None:
     to another host, so nothing is waited for: no failure, no cooldown. Runs before the crash sweep, which would book
     the stub's exit code as ``infra_unavailable``. Then, in the same place of the tick, :func:`settle_stops`."""
     from hermes_cli import kanban_db as kb
-    from hermes_cli.kanban_db_dispatch import _count_failure
+    from hermes_cli.kanban_records import count_failure
     from hermes_cli.kanban_loop_stub import REFUSED
     for task in kb.list_tasks(conn, status="running"):
         run_id = task.current_run_id
@@ -561,7 +561,7 @@ def requeue_refused(conn: sqlite3.Connection) -> None:
         if refused is None or kb._recorded_worker_alive(conn, task.id, task.worker_pid, run_id):
             continue
         said = kb._json_dict(refused["payload"])
-        _count_failure(
+        count_failure(
             conn, task.id, f"{said.get('host')} refused the worker loop (rc {said.get('rc')}); the next run "
             "leaves that host out. No failure counted.", outcome="reclaimed", infrastructure=True, release_claim=True, end_run=True,
             expected_run_id=run_id)

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from hermes_cli import kanban_records as rec
 
@@ -192,7 +192,18 @@ def read_comment(author: str, body: str, *, run_id: int | None, grant_id: str | 
     return rec.prepare("decisions", read)
 
 
-def record_comment(conn: sqlite3.Connection, task_id: str, comment: Comment | None, comment_id: int, now: int) -> None:
+def record_send_back(conn: sqlite3.Connection, task_id: str, author: str, body: str, run_id: int,
+                     comment_id: int | None, now: int) -> None:
+    """The rulings in the coverage comment of a send-back."""
+    said = read_comment(author, body, run_id=run_id, grant_id=None)
+    if said is not None and said.proof == "operator" and conn.execute(
+            "SELECT actor_proof FROM task_comments WHERE id = ?", (comment_id,)).fetchone()[0] == "none":
+        # The dashboard's process holds the proof, not the name it passes on: as the comment's stamp has it.
+        said = replace(said, proof="unverified")
+    record_comment(conn, task_id, said, comment_id, now)
+
+
+def record_comment(conn: sqlite3.Connection, task_id: str, comment: Comment | None, comment_id: int | None, now: int) -> None:
     if comment is None:
         return
 

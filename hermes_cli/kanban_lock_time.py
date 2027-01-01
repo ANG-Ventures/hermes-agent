@@ -8,7 +8,7 @@ from __future__ import annotations
 import contextlib
 import sqlite3
 from pathlib import Path
-from typing import Optional
+from typing import Callable, NamedTuple, Optional
 
 from hermes_cli import kanban_close_dry_run as _dry, kanban_db_connect as kbc, kanban_journal
 from hermes_cli.kanban_db_board_registry import PINNED_SLUG, raw_db_pin
@@ -85,14 +85,41 @@ def _write_journal(conn: sqlite3.Connection, clock: TxnClock) -> None:
             journal.write_out()
 
 
+def before_commit(conn: sqlite3.Connection, fn) -> None:
+    """Like :func:`kanban_db_connect.on_commit`, but ``fn()`` is the transaction's last step: every write in it has succeeded and the
+    writer lock is still held, so a journal line it queues has its place in the commit order across processes. COMMIT
+    comes next, and only then is the line written. ``fn`` is no gate: when it fails, that is logged and the write stands."""
+    entry = kbc._POST_COMMIT.get(id(conn))
+    if conn.in_transaction and entry is not None and entry[0] is conn:
+        entry[1].append(_Last(fn))
+    else:
+        kbc.on_commit(conn, fn)
+
+
+class _Last(NamedTuple):
+    fn: Callable[[], object]
+
+
+def run_last(conn: sqlite3.Connection) -> None:
+    actions = kbc._POST_COMMIT[id(conn)][1]
+    last = [a.fn for a in actions if isinstance(a, _Last)]
+    actions[:] = [a for a in actions if not isinstance(a, _Last)]
+    for fn in last:
+        try:
+            fn()
+        except Exception as exc:  # health: allow BLE001 -- the journal is a net, never a gate; logged
+            kbc._kb._log.warning("kanban: a journal line was not taken: %s", exc)
+
+
 def commit(conn: sqlite3.Connection, clock: TxnClock) -> None:
-    """COMMIT, tell ``clock`` that the lock is free, write the journal lines, then the checkpoint that SQLite would
+    """The last steps (:func:`before_commit`), COMMIT, tell ``clock`` that the lock is free, write the journal lines, then the checkpoint that SQLite would
     have run inside COMMIT.
 
     SQLite runs its automatic checkpoint after it has released the write lock but before COMMIT returns, so a slow one
     was counted as a hold (t_0413fb9d). This is the same checkpoint, at the same number of WAL frames and with the same
     ``synchronous``. Before SQLite 3.51 the number of frames cannot be asked for: COMMIT keeps its checkpoint there, as
     it does on a connection that is not timed, and the journal lines wait for it."""
+    run_last(conn)
     split = isinstance(conn, TimedConnection) and sqlite3.sqlite_version_info >= (3, 51, 0)
     own = conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0] if split else 0
     if own <= 0:

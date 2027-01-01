@@ -32,7 +32,7 @@ from hermes_cli.kanban_db_header import _validate_sqlite_header
 from hermes_cli.kanban_slow_write import TimedConnection, TxnClock
 from hermes_cli.sqlite_util import add_column_if_missing as _add_column_if_missing, is_busy_error
 from pathlib import Path
-from typing import Any, Callable, NamedTuple, Optional
+from typing import Any, Optional
 
 # ---------------------------------------------------------------------------
 # Connection helpers
@@ -2211,32 +2211,6 @@ def on_commit(conn: sqlite3.Connection, fn) -> None:
     entry[1].append(fn)
 
 
-def before_commit(conn: sqlite3.Connection, fn) -> None:
-    """Like :func:`on_commit`, but ``fn()`` is the transaction's last step: every write in it has succeeded and the
-    writer lock is still held, so a journal line it queues has its place in the commit order across processes. COMMIT
-    comes next, and only then is the line written. ``fn`` is no gate: when it fails, that is logged and the write stands."""
-    entry = _POST_COMMIT.get(id(conn))
-    if conn.in_transaction and entry is not None and entry[0] is conn:
-        entry[1].append(_Last(fn))
-    else:
-        on_commit(conn, fn)
-
-
-class _Last(NamedTuple):
-    fn: Callable[[], object]
-
-
-def _run_last(conn) -> None:
-    actions = _POST_COMMIT[id(conn)][1]
-    last = [a.fn for a in actions if isinstance(a, _Last)]
-    actions[:] = [a for a in actions if not isinstance(a, _Last)]
-    for fn in last:
-        try:
-            fn()
-        except Exception as exc:  # health: allow BLE001 -- the journal is a net, never a gate; logged
-            _kb._log.warning("kanban: a journal line was not taken: %s", exc)
-
-
 def _post_commit_open(conn) -> None:
     _POST_COMMIT[id(conn)] = (conn, [], [])
 
@@ -2334,7 +2308,6 @@ def write_txn(conn: sqlite3.Connection, *, allow_nested: bool = False, journals:
             raise
         else:
             try:
-                _run_last(conn)
                 commit(conn, clock)
             except BaseException:
                 # COMMIT exhausted retries or a Ctrl-C came first, with the txn still open; roll back so the next

@@ -113,9 +113,20 @@ def one_card(conn: sqlite3.Connection, task_id: str, pass_name: str) -> Iterator
                    "cards go on, the next tick tries this one again (%s: %s)", pass_name, name, task_id, type(cause).__name__, cause)
 
 
+def count_failure(conn: sqlite3.Connection, task_id: str, error: str, **how: Any) -> Optional[bool]:
+    """``kanban_db_dispatch._record_task_failure`` for a pass over many cards. False when a mandatory record refused the
+    write: the failure is then not counted and a claim it should have released stays until the sweeps take it."""
+    from hermes_cli.kanban_db_dispatch import _record_task_failure
+
+    tripped: Optional[bool] = False
+    with one_card(conn, task_id, f"failure count ({how['outcome']})"):
+        tripped = _record_task_failure(conn, task_id, error, **how)
+    return tripped
+
+
 def _own_transaction(conn: sqlite3.Connection, path: Optional[str], fn: Callable[[], object], journals: bool) -> None:
     from hermes_cli import kanban_db_connect as dbc
-    from hermes_cli.kanban_lock_time import known_board
+    from hermes_cli.kanban_lock_time import known_board, run_last
 
     boards = known_board(conn) if journals else []   # a slow lookup: before the lock
     wait = conn.execute("PRAGMA busy_timeout").fetchone()[0]
@@ -128,7 +139,7 @@ def _own_transaction(conn: sqlite3.Connection, path: Optional[str], fn: Callable
         fn()
         _leave_room(conn, path)   # after the rows: they count, whatever their size
         if journals:
-            dbc._run_last(conn)
+            run_last(conn)
         conn.execute("COMMIT")
         dbc._post_commit_run(conn)
     finally:
@@ -338,7 +349,8 @@ def journal(conn: sqlite3.Connection, line: Callable[[], object]) -> None:
     if not when:
         line()
         return
-    from hermes_cli.kanban_db_connect import before_commit, on_commit
+    from hermes_cli.kanban_db_connect import on_commit
+    from hermes_cli.kanban_lock_time import before_commit
 
     (before_commit if when == _LAST else on_commit)(conn, line)
 

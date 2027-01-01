@@ -10780,10 +10780,8 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None, 
                         _krv.record_resume(conn, task_id)
                     conn.execute("UPDATE tasks SET status = ? WHERE id = ? AND status = ?",
                                  (resume_status, task_id, row["status"]))
-                    _append_event(
-                        conn, task_id, "promoted",
-                        {"status": resume_status} if resume_status != "ready" else None,
-                    )
+                    _append_event(conn, task_id, "promoted",
+                                  {"status": resume_status} if resume_status != "ready" else None)
                     promoted += 1
     except (sqlite3.Error, _krec.RecordsUnreadable):
         if judged:
@@ -12013,7 +12011,7 @@ def release_stale_claims(
         # ``review`` uncounted. A dispatcher reviewer run (spawn failed, wedged)
         # still counts: that loop is what the breaker exists for.
         if not operator_review and not _kbd._kdg.never_started(conn, row["id"], row["current_run_id"], row["claim_lock"]):
-            _kbd._count_failure(
+            _krec.count_failure(
                 conn, row["id"], error,
                 outcome="reclaimed", failure_limit=failure_limit,
                 release_claim=False, end_run=False, closed_run_id=run_id,
@@ -14428,15 +14426,8 @@ def edit_task(
             if metadata is not None:
                 changed_fields.append("metadata")
             run = conn.execute(
-            """
-            SELECT id, metadata FROM task_runs
-             WHERE task_id = ?
-               AND outcome = 'completed'
-             ORDER BY COALESCE(ended_at, started_at, 0) DESC, id DESC
-             LIMIT 1
-            """,
-            (task_id,),
-        ).fetchone()
+                "SELECT id, metadata FROM task_runs WHERE task_id = ? AND outcome = 'completed' "
+                "ORDER BY COALESCE(ended_at, started_at, 0) DESC, id DESC LIMIT 1", (task_id,)).fetchone()
             if run is None:
                 run_id = _synthesize_ended_run(
                     conn, task_id, outcome="completed", summary=handoff_summary, metadata=metadata,
@@ -14445,10 +14436,8 @@ def edit_task(
                 run_id = int(run["id"])
                 conn.execute("UPDATE task_runs SET summary = ? WHERE id = ?", (handoff_summary, run_id))
                 if metadata is not None:
-                    conn.execute(
-                        "UPDATE task_runs SET metadata = ? WHERE id = ?",
-                        (json.dumps(metadata, ensure_ascii=False), run_id),
-                    )
+                    conn.execute("UPDATE task_runs SET metadata = ? WHERE id = ?",
+                                 (json.dumps(metadata, ensure_ascii=False), run_id))
             _krp.record_edited(conn, task_id, _json_dict(run["metadata"]) if run else None, metadata, run_id=run_id)
             _append_event(
                 conn, task_id, "edited",
@@ -17289,13 +17278,7 @@ def request_changes(
             _krp.record_comment(conn, task_id, coverage_body, run_id=int(current_run_id))
             _krv.record_comment(conn, task_id, _krv.sent_back(conn, task_id, said, run_id=int(
                 current_run_id), held_run=expected_run_id, session_ref=session_ref, machine=kind == "machine"), comment_cur.lastrowid)
-            rulings = _krd.read_comment(comment_author, coverage_body, run_id=int(current_run_id), grant_id=None)
-            if rulings is not None and rulings.proof == "operator" and conn.execute(
-                    "SELECT actor_proof FROM task_comments WHERE id = ?", (comment_cur.lastrowid,)).fetchone()[0] == "none":
-                # The dashboard's process holds the proof, not the name it passes on: as the comment's stamp has it.
-                from dataclasses import replace
-                rulings = replace(rulings, proof="unverified")
-            _krd.record_comment(conn, task_id, rulings, comment_cur.lastrowid, now)
+            _krd.record_send_back(conn, task_id, comment_author, coverage_body, int(current_run_id), comment_cur.lastrowid, now)
             _append_event(
                 conn, task_id, "commented",
                 {"author": comment_author, "len": len(coverage_body)},

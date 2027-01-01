@@ -1929,19 +1929,16 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None, handback_fn
                     _kdb.park_event(conn, tid, outcome="timed_out",
                                     retry_status=retry_status, run_id=run_id)
                 timed_out.append(tid)
-        if step.refused:
-            continue
-        if cur.rowcount == 1 and handback and _route_timed_out_handback(conn, tid, handback):
+        if step.refused or cur.rowcount != 1 or handback and _route_timed_out_handback(conn, tid, handback):
             continue
         # Outside the write_txn above because ``_record_task_failure`` opens its
         # own. If the breaker trips this flips the task to ``blocked`` and emits
         # ``gave_up`` on top of the ``timed_out`` already emitted.
-        if cur.rowcount == 1:
-            _count_failure(
-                conn, tid, error=error, outcome="timed_out",
-                release_claim=False, end_run=False, closed_run_id=run_id,
-                event_payload_extra={"pid": pid, "sigkill": killed, "retry_status": retry_status},
-            )
+        _krec.count_failure(
+            conn, tid, error=error, outcome="timed_out",
+            release_claim=False, end_run=False, closed_run_id=run_id,
+            event_payload_extra={"pid": pid, "sigkill": killed, "retry_status": retry_status},
+        )
     if read_error is not None:
         raise read_error
     return timed_out
@@ -3083,11 +3080,8 @@ def detect_crashed_workers(
                             # kind), yet the board UI and the retry worker's
                             # context still need the violation message + the
                             # corrective guidance it carries.
-                            conn.execute(
-                                "UPDATE tasks SET last_failure_error = ? "
-                                "WHERE id = ?",
-                                (error_text[:500], row["id"]),
-                            )
+                            conn.execute("UPDATE tasks SET last_failure_error = ? WHERE id = ?",
+                                         (error_text[:500], row["id"]))
                         crashed.append(row["id"])
                         crash_details.append(
                             (row["id"], pid, row["claim_lock"],
@@ -3181,7 +3175,7 @@ def detect_crashed_workers(
                 # ``_record_task_failure`` because the decision — including
                 # the per-task ``max_retries`` override — was already made
                 # against the violation streak above.
-                tripped = _count_failure(
+                tripped = _krec.count_failure(
                     conn, tid,
                     error=error_text,
                     outcome="crashed",
@@ -3198,7 +3192,7 @@ def detect_crashed_workers(
                 # (sticky; fires ``kanban_task_blocked`` → owner wake). Below that, a
                 # counted failure the respawn guard spaces like any crash.
                 _rej_streak = _kb._provider_rejected_streak(conn, tid)
-                tripped = _count_failure(
+                tripped = _krec.count_failure(
                     conn, tid,
                     error=error_text,
                     outcome="provider_rejected",
@@ -3214,7 +3208,7 @@ def detect_crashed_workers(
                     auto_blocked.append(tid)
                 continue
             if "terminal provider error" in error_text:
-                tripped = _count_failure(
+                tripped = _krec.count_failure(
                     conn, tid,
                     error=error_text,
                     outcome="crashed",
@@ -3235,7 +3229,7 @@ def detect_crashed_workers(
                 failure_payload["sticky"] = True
             if stderr_tail:
                 failure_payload["stderr_tail"] = stderr_tail
-            tripped = _count_failure(
+            tripped = _krec.count_failure(
                 conn, tid, error=error_text, outcome="crashed",
                 failure_limit=1 if is_systemic else None,
                 release_claim=False, end_run=False, closed_run_id=run_id,
@@ -3612,15 +3606,6 @@ def _record_task_failure(
                                 run_id=run_id if end_run else None)
             # Timeout/crash path's caller already emitted its own event.
     return blocked
-
-
-def _count_failure(conn: sqlite3.Connection, task_id: str, error: str, **how: Any) -> Optional[bool]:
-    """:func:`_record_task_failure` for a pass over many cards. False when a mandatory record refused the write: the
-    failure is then not counted and a claim it should have released stays until the sweeps take it."""
-    tripped: Optional[bool] = False
-    with _krec.one_card(conn, task_id, f"failure count ({how['outcome']})"):
-        tripped = _record_task_failure(conn, task_id, error, **how)
-    return tripped
 
 
 def _set_worker_pid(
@@ -6473,7 +6458,7 @@ def _browser_join_refused(conn, claimed, token: str, result, failure_limit) -> N
     task_id = claimed.id
     _kb._log.warning("kanban dispatch: browser join refused for %s: %s", task_id, token)
     result.placement_waits[task_id] = f"browser_refused:{token}"
-    fenced = _count_failure(conn, task_id, f"browser lease: {token}", outcome="spawn_failed",
+    fenced = _krec.count_failure(conn, task_id, f"browser lease: {token}", outcome="spawn_failed",
                             release_claim=True, end_run=True, failure_limit=failure_limit, infrastructure=True,
                             run_metadata_extra={"browser_refused": token},
                             expected_run_id=claimed.current_run_id)
@@ -8873,7 +8858,7 @@ def _dispatch_once_locked(
         except Exception as exc:
             if placed_host is not None:
                 spillover.release(placed_host, _rid)  # nothing launched: refund
-            auto = _count_failure(
+            auto = _krec.count_failure(
                 conn, claimed.id, f"route: {exc}", outcome="spawn_failed", release_claim=True,
                 end_run=True, failure_limit=failure_limit, expected_run_id=claimed.current_run_id,
             )
@@ -9043,7 +9028,7 @@ def _dispatch_once_locked(
             # instead of burning the whole retry budget (7 cards x 3 spawns,
             # 2026-09-20).
             permanent = None if host_fault else _kb._unusable_workspace_reason(exc)
-            auto = _count_failure(
+            auto = _krec.count_failure(
                 conn, claimed.id, permanent or f"workspace: {exc}",
                 outcome="spawn_failed", release_claim=True, end_run=True,
                 failure_limit=failure_limit,
@@ -9348,7 +9333,7 @@ def _dispatch_once_locked(
             # instead of burning the whole retry budget (7 cards x 3 spawns,
             # 2026-09-20).
             permanent = _kb._unusable_workspace_reason(exc)
-            auto = _count_failure(
+            auto = _krec.count_failure(
                 conn, claimed.id, permanent or f"workspace: {exc}",
                 outcome="spawn_failed", release_claim=True, end_run=True,
                 failure_limit=failure_limit,
@@ -9477,9 +9462,8 @@ def _dispatch_once_locked(
                     "kanban dispatcher: spawn of %s deferred, host cannot place the worker: %s",
                     claimed.id, exc,
                 )
-            auto = _count_failure(
-                conn, claimed.id, str(exc),
-                outcome="spawn_failed", release_claim=True, end_run=True,
+            auto = _krec.count_failure(
+                conn, claimed.id, str(exc), outcome="spawn_failed", release_claim=True, end_run=True,
                 force_trip=isinstance(exc, _AliasPinRefused),
                 block_kind="needs_input" if isinstance(exc, _AliasPinRefused) else None,
                 failure_limit=failure_limit, infrastructure=infrastructure,

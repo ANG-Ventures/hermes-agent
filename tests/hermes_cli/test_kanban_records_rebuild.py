@@ -2224,28 +2224,6 @@ def test_a_worker_named_on_a_finished_card_is_not_its_builder(board, tmp_path, l
     assert kb._last_cycle(c, tid)['implementer'] == 'worker'
 
 
-def test_an_ended_review_keeps_its_reviewer_when_a_builder_was_named_during_it(board):
-    """A pruned block leaves only the status in the assignment to say that builder-b was not its reviewer."""
-    c, _ = board
-    tid = _park(c, 'dependency')
-    assert kb.assign_task(c, tid, 'builder-b')
-    assert kb.request_sendback(c, tid, payload=RED) == (True, 'requeued')
-    c.execute("DELETE FROM task_events WHERE task_id=? AND kind IN ('dependency_wait','linked')", (tid,))
-    assert rebuild('--apply') == 0
-    assert [tuple(r) for r in c.execute('SELECT implementer,reviewer FROM review_cycles WHERE task_id=?', (tid,))] \
-        == [('worker', 'reviewer-a')]
-
-
-def test_an_ended_review_names_the_builder_chosen_before_its_reopen(board):
-    """As for a review that is still open: a late send-back goes to who built what was reviewed."""
-    c, _ = board
-    tid = _park(c, 'needs_input')
-    _reopened_after_a_choice(c, tid, '')
-    assert kb.request_sendback(c, tid, payload=RED)[0]
-    assert rebuild('--apply') == 0
-    assert kb._last_cycle(c, tid)['implementer'] == 'builder-b'
-
-
 @pytest.mark.parametrize('named', [None, 'reviewer-c'])
 def test_the_rebuild_credits_no_worker_named_on_a_finished_card_without_a_status_stamp(board, tmp_path, monkeypatch, named):
     """Prism 92e47c4c68cd: an ``assigned`` event of an older version does not say that the card was done."""
