@@ -181,6 +181,7 @@ class RoutingIndexState:
             self.db_retirements |= set(keys) - current.keys() - left
             if not found and live.get("session_id") in {getattr(rows[old][1], "session_id", None) for old in left}:
                 self.drop_routes_locked([key])  # the session itself is the other workspace's
+                self.db_retirements.add(key)  # sessions.json has the claim: the next save rewrites it
                 continue
             newest = max(found, key=lambda old: (_updated_at(found[old]), old == key), default=None)
             row = found[newest] if newest is not None else live

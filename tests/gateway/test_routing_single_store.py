@@ -695,6 +695,23 @@ def test_a_slack_session_state_db_gives_another_workspace_leaves_the_claiming_ch
     assert sessions["T2"] == "s" != sessions["T1"]
 
 
+def test_a_rejected_slack_claim_does_not_come_back_at_the_next_outage(open_store, unread):
+    """The claim was saved to sessions.json, which the next start that cannot read state.db loads again."""
+    old = MOVES["slack workspace"][0]
+    store, recover = _outage(open_store, unread, {old: (_slack(), "s", 0)}, {old: (_slack("T2"), "s", 1)})
+    store.get_or_create_session(_slack("T1"))
+    recover()
+    assert _routes(store) == {old: "s"}
+    store.flush()
+    store.close_all_db_handles()
+    store = open_store()
+    recover = unread(store)
+    assert store.get_or_create_session(_slack("T1")).session_id != "s"
+    recover()
+    assert store.get_or_create_session(_slack("T2")).session_id == "s"
+    assert store.get_or_create_session(_slack("T1")).session_id != "s"
+
+
 @pytest.mark.parametrize("newer", ["A", "B"])
 @pytest.mark.parametrize("move", ["profile rename", "slack workspace"])
 def test_a_move_onto_a_key_state_db_had_given_away_loses_neither_session(open_store, unread, move, newer):
