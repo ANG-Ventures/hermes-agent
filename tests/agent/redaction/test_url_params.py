@@ -313,6 +313,40 @@ def test_every_url_in_a_list_is_judged_alone(surface, mask, text):
     assert surface(text.replace("{}", FAKE)) == text.replace("{}", mask)
 
 
+# A URL of a list that has no ``?`` of its own takes the parameters of the non-public URL before it.
+SPLIT = ["ws://h/p?u=a,https://b.example&token={}", "ws://h/p?u=a,https://b.example/x&v=1&token={}&w=2 end",
+         *(f"ws://h/p?u=a{sep}https://b.example&token={{}}" for sep in (";", "|", "'", "`", "][", "\\n")),
+         "ws://h/p?u=a,https://b.example,https://c.example&token={}",
+         "http://10.0.0.5/p?u=a,https://b.example&token={}",
+         "https://a.example/go?next=ws://h/p?u=a,https://b.example&token={}"]
+
+
+@pytest.mark.parametrize("surface, mask", SURFACES)
+@pytest.mark.parametrize("text", SPLIT)
+def test_a_parameter_after_a_split_off_url_belongs_to_the_url_before_it(surface, mask, text):
+    assert surface(text.replace("{}", FAKE)) == text.replace("{}", mask)
+    assert surface(text.replace("{}", "Zq7x?9LmP2kk")) == text.replace("{}", mask)
+
+
+@pytest.mark.parametrize("surface, _mask", SURFACES)
+@pytest.mark.parametrize("text", [
+    f"ws://h/p?u=a,https://b.example,{PUBLIC}", f"ws://h/p?u=a,{PUBLIC}&key={FAKE}",
+    f"https://a.example/x?u=a,https://b.example&token={FAKE}", f"ws://h/p?u=a https://b.example&token={FAKE}",
+    f"ws://h/p?u=a,https://a.example/x?v=1,https://b.example&token={FAKE}"])
+def test_a_public_link_after_a_non_public_url_keeps_its_own_parameters(surface, _mask, text):
+    assert surface(text) == text
+
+
+@pytest.mark.parametrize("text", SPLIT)
+def test_a_cut_after_a_split_off_url_shows_no_part_of_the_credential(monkeypatch, text):
+    from agent.redaction.url_params import url_masked_head, url_masked_tail
+    monkeypatch.setattr("agent.redact._REDACT_ENABLED", True)
+    text = text.replace("{}", FAKE)
+    for limit in range(1, len(text)):
+        for shown in (_terminal(url_masked_tail(text, limit)), _terminal(url_masked_head(text, limit))):
+            assert not any(FAKE[i:i + 4] in shown for i in range(len(FAKE) - 3)), (limit, shown)
+
+
 @pytest.mark.parametrize("surface, mask", SURFACES)
 @pytest.mark.parametrize("value", ["Zq7x,9LmP2kk", "Zq7,Lm9;Pk2|Vw4[Jx8]Rt6", "Zq7x9LmP;view=Kk4Vw8", "Zq7x'9LmP2kk"])
 def test_a_separator_inside_a_credential_leaves_no_tail_of_it(surface, mask, value):
@@ -344,6 +378,100 @@ def test_repeated_url_parts_are_read_in_linear_time(unit):
         for _ in range(3):
             start = time.process_time()
             mask_url_param_secrets("ws://h?" + unit * n, "***")
+            spent.append(time.process_time() - start)
+        return min(spent)
+    assert cost(40_000) < 8 * cost(10_000) + 0.01  # linear is 4 times, quadratic 16
+
+
+PASS = "Zq7xLm9PkVw4Jt"  # no two characters of it stand elsewhere in the texts below
+USERINFO = [  # what stands before the credential, the credential, what stands after it
+    ("ws://user:", PASS, "@h/p"), ("https://user:", PASS, "@a.example/x?v=1"), ("mqtt://:", PASS, "@h"),
+    ("ws://user:", "Zq7x<Lm9:Pk,Vw4'Jt", "@h/p"), ("redis://:", "Zq7x/Lm9?Pk#Vw4\"Jt", "@h:6379/0"),
+    ("https://", PASS, "@a.example/r.git"), ("https://b.example,ws://user:", PASS, "@h/p"),
+    ("ws://user:", PASS, f"@h/p?token={FAKE}&v=1"), (f"ws://h/p?token={FAKE}&next=ws://user:", PASS, "@h/p"),
+]
+
+
+def _shows(secret, shown):
+    return any(secret[i:i + 2] in shown for i in range(len(secret) - 1))
+
+
+@pytest.mark.parametrize("before, secret, after", USERINFO)
+@pytest.mark.parametrize("lead, end", [("", ""), ("one two ", " end\nlast"), ("A=1\0U=", "\0B=2")])
+def test_a_cut_anywhere_in_a_url_shows_no_part_of_a_userinfo_credential(monkeypatch, before, secret, after, lead, end):
+    from agent.redaction.url_params import url_masked_head, url_masked_tail
+    monkeypatch.setattr("agent.redact._REDACT_ENABLED", True)
+    text, start = lead + before + secret + after + end, len(lead + before)
+    for cut in range(1, len(text)):
+        head, tail = url_masked_head(text, cut), url_masked_tail(text, len(text) - cut)
+        assert len(head) <= cut and len(tail) <= len(text) - cut
+        for shown in (_terminal(head), _terminal(tail)):
+            assert not _shows(secret, shown) and FAKE[:4] not in shown and FAKE[-4:] not in shown, (cut, shown)
+        if start < cut < start + len(secret):  # inside the credential: all of it goes, nothing else
+            assert head == text[:start].replace(FAKE, "***") or (FAKE in before and head == text[:start])
+            assert tail == (after + end).replace(FAKE, "***")
+
+
+@pytest.mark.parametrize("surface", ["capture", "watch", "truncate"])
+@pytest.mark.parametrize("before, secret, after", USERINFO[:6])
+def test_a_head_cut_on_every_surface_shows_no_part_of_a_userinfo_credential(monkeypatch, surface, before, secret, after):
+    monkeypatch.setattr("agent.redact._REDACT_ENABLED", True)
+    cut_url, url = _head_cuts()[surface], before + secret + after + " ws:// "
+    for at in range(600, 800) if surface == "capture" else range(1, len(url) + 2):
+        assert not _shows(secret, shown := _terminal(cut_url(url, at))), (at, shown[-200:])
+
+
+@pytest.mark.parametrize("before, secret, after", USERINFO[:6])
+def test_background_and_capture_tails_show_no_part_of_a_userinfo_credential(monkeypatch, before, secret, after):
+    from agent.redaction.exact_stream import ExactValueStreamScrubber
+    from terminal_backends.environment_output import _BoundedOutputCollector
+    from terminal_backends.process_registry import ProcessSession
+    monkeypatch.setattr("agent.redact._REDACT_ENABLED", True)
+    url = before + secret + after + "\n"
+    for shown in range(1, len(url) + 1):
+        session = ProcessSession(id="p", command="cat notes.txt", max_output_chars=1000)
+        session.append_output("line\n" + url)
+        session.append_output("-" * (1000 - shown))
+        collector = _BoundedOutputCollector(1000, scrubber=ExactValueStreamScrubber())
+        collector.append("-" * 5000 + "\n" + url)
+        collector.append("-" * (1000 - 400 - shown))
+        for output in (session.output_buffer, collector.render()):
+            assert len(output) <= 1000 and not _shows(secret, _terminal(output)), (shown, output[:60])
+
+
+def test_a_head_that_ends_at_the_cut_drops_what_may_be_a_credential(monkeypatch):
+    """A capture's head can hold nothing past the cut, so the ``@`` that would settle it is not there."""
+    from agent.redaction.url_params import url_masked_head
+    monkeypatch.setattr("agent.redact._REDACT_ENABLED", True)
+    for text, kept in [("ws://user:Zq7xLm", "ws://user:"), ("redis://:Zq7x/Lm9", "redis://:"), ("https://Zq7xLm9Pk", "https://"),
+                       ("https://app.example.com", None), ("https://a.example:8443/x", None), ("ws://h/p:Zq7x", None),
+                       ('{"u":"redis://h:6379","k":"v:w', None), ("note: a b:c", None)]:
+        assert url_masked_head(text, len(text)) == (text if kept is None else kept)
+
+
+def test_cuts_outside_userinfo_placeholders_and_the_opt_out_are_plain_slices(monkeypatch):
+    from agent.redaction.url_params import url_masked_head, url_masked_tail
+    monkeypatch.setattr("agent.redact._REDACT_ENABLED", True)
+    plain = ["ws://user:${HUB_PASSWORD}@h/p", "https://a.example:8443/x?mail=a@b.example", "ws://h.example:9121/p user:x@y"]
+    for text in plain:
+        for cut in range(1, len(text)):
+            assert (url_masked_head(text, cut), url_masked_tail(text, len(text) - cut)) == (text[:cut], text[cut:])
+    monkeypatch.setattr("agent.redact._REDACT_ENABLED", False)
+    text = f"ws://user:{PASS}@h/p"
+    assert (url_masked_head(text, 15), url_masked_tail(text, 9)) == (text[:15], text[-9:])
+
+
+@pytest.mark.parametrize("unit", ["x", "://", "redis://", "redis://a:", "ws://u:p@h,", "https://aaaaaaaa", "a:b@"])
+def test_cuts_in_repeated_userinfo_parts_take_linear_time(monkeypatch, unit):
+    from agent.redaction.url_params import url_masked_head, url_masked_tail
+    monkeypatch.setattr("agent.redact._REDACT_ENABLED", True)
+
+    def cost(n):
+        text, spent = unit * n, []
+        for _ in range(3):
+            start = time.process_time()
+            url_masked_head(text, len(text) // 2)
+            url_masked_tail(text, len(text) // 2)
             spent.append(time.process_time() - start)
         return min(spent)
     assert cost(40_000) < 8 * cost(10_000) + 0.01  # linear is 4 times, quadratic 16
