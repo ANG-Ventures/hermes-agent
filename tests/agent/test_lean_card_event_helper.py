@@ -1,0 +1,87 @@
+"""t_443be00d: what a card-event helper's request carries, built by the real child builder. Lean: ten tools and the skills
+such helpers load. Not lean: the tools and prompt of any other child."""
+from __future__ import annotations
+
+from unittest.mock import patch
+
+import pytest
+
+from agent.subagents import card_event
+from agent.subagents.child_run import DETACHED_FROM_PARENT_TURN
+from agent.subagents.spawn import _build_child_agent
+from agent.system_prompt import build_system_prompt
+from agent.skills_index_delta import index_entries
+from terminal_backends.delegated_child_qos import CARD_EVENT_HELPER
+from hermes_constants import get_hermes_home
+
+pytestmark = pytest.mark.usefixtures("no_endpoint_probes")
+
+
+@pytest.fixture
+def parent():
+    from run_agent import AIAgent
+
+    for name in ("worker-test-gate", "prism-review-ops", "some-other-skill"):
+        skill = get_hermes_home() / "skills" / "ops" / name / "SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_text(f"---\nname: {name}\ndescription: about {name}\n---\nbody\n", encoding="utf-8")
+    agent = AIAgent(model="claude-opus-5-6", provider="anthropic", api_key="synthetic", base_url="http://localhost:1",  # literal-model-ok: a fixture
+                    api_mode="anthropic_messages", quiet_mode=True, skip_context_files=True, skip_memory=True,
+                    enabled_toolsets=["terminal", "file", "skills", "code_execution", "web", "todo", "context_engine"])
+    yield agent
+    agent.close()
+
+
+def _request(parent, *, lean, helper=True):
+    """``(child, its system prompt)``."""
+    tokens = [(v, v.set(x)) for v, x in ((CARD_EVENT_HELPER, helper), (card_event.LEAN, lean), (DETACHED_FROM_PARENT_TURN, parent))]
+    try:
+        with patch("agent.subagents.config._load_config", return_value={}):
+            child = _build_child_agent(task_index=0, goal="read", context="brief", toolsets=None, model=None, max_iterations=5,
+                                       task_count=1, parent_agent=parent, inherit_parent_route=True)
+            prompt = build_system_prompt(child)
+    finally:
+        for var, token in tokens:
+            var.reset(token)
+    return child, prompt
+
+
+def _names(child):
+    return {tool["function"]["name"] for tool in child.tools}
+
+
+def test_a_lean_helper_is_built_with_the_short_tool_list_and_skills_index(parent):
+    child, prompt = _request(parent, lean=True)
+    try:
+        assert not {"tool_search", "tool_call"} & _names(child)   # every tool is called by its name
+        assert {"terminal", "process_manage", "read_file", "write_file", "search_files", "execute_code", "skill_view"} <= _names(child)
+        assert _names(child) <= card_event.LEAN_TOOLS and child.valid_tool_names == _names(child)
+        assert set(index_entries(prompt)) == {"worker-test-gate", "prism-review-ops"}
+        assert "about worker-test-gate" in prompt
+    finally:
+        child.close()
+
+
+def test_a_tools_refresh_gives_a_lean_helper_nothing_back(parent):
+    from agent.tool_snapshot import refresh_agent_mcp_tools
+
+    child, _prompt = _request(parent, lean=True)
+    try:
+        before = _names(child)
+        refresh_agent_mcp_tools(child, content_aware=True)
+        assert _names(child) == before
+    finally:
+        child.close()
+
+
+@pytest.mark.parametrize("lean, helper", [(False, True), (True, False)])
+def test_every_other_child_is_built_as_before(parent, lean, helper):
+    """A helper with the key off, and a child that is no helper while the mark is set (a helper's own subagent)."""
+    plain, plain_prompt = _request(parent, lean=False, helper=False)
+    child, prompt = _request(parent, lean=lean, helper=helper)
+    try:
+        assert child.tools == plain.tools and "skill_manage" in _names(child)
+        assert prompt == plain_prompt and "some-other-skill" in prompt
+    finally:
+        plain.close()
+        child.close()

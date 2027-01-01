@@ -4,6 +4,10 @@ The gateway moves a helper (``gateway/kanban_boomerang_wake.py``) along ``delega
 one child per route. Inside one child the ordinary turn has a fallback list and a recovery ladder too, and those are
 sized for a chat. For a helper: no flagship model on the list (owner, Discord 1588147975824351354), no other route
 after a safety refusal (1555798701384007701), and one recovery cycle when its chain has more routes to try.
+
+A LEAN helper (``delegation.boomerang.wake_child.lean``, t_443be00d) also carries fewer tools and a short skills index.
+Both lists are what 1,700 fresh helpers used in the 24 h to 2027-01-01: every tool 2% or more of them called, and every
+skill two or more of them loaded, without ``boomerang``, whose rules its brief carries.
 """
 from __future__ import annotations
 
@@ -15,6 +19,18 @@ from terminal_backends.delegated_child_qos import CARD_EVENT_HELPER
 
 #: Set by the gateway around a helper's start: the wake has a fallback chain of its own.
 HAS_CHAIN: ContextVar[bool] = ContextVar("card_event_helper_has_chain", default=False)
+#: Set by the gateway around a helper's start: build it lean. Never set for a fork.
+LEAN: ContextVar[bool] = ContextVar("card_event_helper_lean", default=False)
+
+LEAN_TOOLSETS = ("terminal", "file", "code_execution", "skills_read", "context_engine")
+#: ``patch`` is under 2% too, but the texts of ``terminal`` and ``execute_code`` name it beside the other file tools.
+LEAN_TOOLS = frozenset({"terminal", "process_manage", "read_file", "write_file", "patch", "search_files", "execute_code",
+                        "skill_view", "skill_search", "lcm_status"})
+LEAN_SKILLS = frozenset({
+    "ci-runner-host-lifecycle", "claude-duet", "fork-delegate", "ha-headless-admin-ops", "handle-alerts-and-logs",
+    "kanban-operator-sweeps", "kanban-review-handback-operator", "leaked-secret-containment",
+    "ppp-affiliation-public-data-screen", "prism-review-ops", "prism-router-standby-ops", "stale-blocked-task-triage",
+    "voice-stack-live-seams", "worker-test-gate", "worker-verdict-review"})
 
 
 def is_helper_of(parent: Any) -> bool:
@@ -29,7 +45,20 @@ def without_flagships(rungs: Optional[list]) -> Optional[list]:
     return [r for r in rungs if not flagship_model_match(r.get("model"), {})] if rungs else rungs
 
 
+def is_lean(parent: Any) -> bool:
+    return LEAN.get() and is_helper_of(parent)
+
+
 def limit(child: Any) -> None:
     child._card_event_helper = True   # read by try_activate_fallback
+    if LEAN.get():
+        from tools.toolsets import agent_tool_surface
+
+        engine = [t for t in child.tools if t["function"]["name"] in child._context_engine_tool_names]
+        # Read by agent_tool_drops and agent_tool_surface, so a later tools[] refresh gives the same list.
+        child._lean_tool_drops = frozenset(child.valid_tool_names) - LEAN_TOOLS
+        child.tools = [t for t in [*agent_tool_surface(child, []), *engine] if t["function"]["name"] in LEAN_TOOLS]
+        child.valid_tool_names = {t["function"]["name"] for t in child.tools}
+        child._skills_index_only = LEAN_SKILLS   # read at the first prompt build
     if HAS_CHAIN.get():
         child._auto_recovery_cycles = min(child._auto_recovery_cycles, 1)

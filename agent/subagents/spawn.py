@@ -2154,7 +2154,8 @@ def _build_child_agent(
     # A route's toolset cap that names the delegation toolset is that opt-in, written by the route's author; a
     # continued child's saved toolsets carry it exactly when the child was an orchestrator. Either list without it
     # keeps the child a leaf (route_cap_error judges a cap with the same rule, agent/subagents/toolsets.py::child_role).
-    explicit_tools = toolsets or route_toolsets
+    lean = card_event.is_lean(parent_agent)
+    explicit_tools = list(card_event.LEAN_TOOLSETS) if lean else toolsets or route_toolsets
     if explicit_tools and (route_toolsets or session_id) and "delegation" in explicit_tools:
         requested_role = "orchestrator"
     effective_role = "leaf"
@@ -2190,6 +2191,8 @@ def _build_child_agent(
     # A route's cap applies to a fresh spawn; a continued child keeps its own resolved toolsets. An empty cap was
     # already refused per task in resolve_task_routes (route_cap_error).
     child_toolsets, child_disabled_toolsets = _resolve_child_toolsets(parent_agent, explicit_tools, effective_role)
+    if lean:   # without the parent's MCP toolsets, which a narrowed child gets by default
+        child_toolsets = [name for name in child_toolsets if name in card_event.LEAN_TOOLSETS]
     child_prompt = _build_child_system_prompt(
         workspace_path=_resolve_workspace_hint(parent_agent), role=effective_role,
         max_spawn_depth=max_spawn, child_depth=child_depth, max_iterations=max_iterations,

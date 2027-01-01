@@ -1526,6 +1526,7 @@ def build_skills_system_prompt(
     available_tools: set[str] | None = None, available_toolsets: set[str] | None = None,
     compact_categories: frozenset[str] | None = None, promoted_skills: frozenset[str] | None = None,
     skills_dir_override: Path | None = None, include_gateway_guides: bool = False,
+    only_skills: frozenset[str] | None = None,
 ) -> str:
     """Compact skill index for the system prompt.
 
@@ -1540,6 +1541,7 @@ def build_skills_system_prompt(
     ContextVar would otherwise leak the default profile's skills into a bot's prompt.
     ``include_gateway_guides`` lists managed gateway guides; only a session that can reach the connector
     bridge sets it, because a guide names tools only the bridge reaches.
+    ``only_skills`` lists just these names and says that there are more (a lean card-event helper).
     """
     if not can_read_skills():
         return ""
@@ -1559,7 +1561,7 @@ def build_skills_system_prompt(
             return ""
         return _build_skills_system_prompt_inner(
             skills_dir, extra_roots, available_tools, available_toolsets, compact_categories,
-            promoted_skills=promoted_skills, include_gateway_guides=include_gateway_guides)
+            promoted_skills=promoted_skills, include_gateway_guides=include_gateway_guides, only_skills=only_skills)
     finally:
         _SKILL_PARSE_DISK_TARGET.reset(_disk_token)
         _flush_skill_parse_disk(disk_path)
@@ -1792,6 +1794,7 @@ def _build_skills_system_prompt_inner(
     skills_dir: Path, extra_roots: list[tuple[int, Path]], available_tools: set[str] | None,
     available_toolsets: set[str] | None, compact_categories: frozenset[str] | None,
     promoted_skills: frozenset[str] | None = None, include_gateway_guides: bool = False,
+    only_skills: frozenset[str] | None = None,
 ) -> str:
     # The resolved platform is part of the key: per-platform disabled-skill lists need distinct cache entries.
     _platform_hint = _current_session_platform_hint()
@@ -1817,7 +1820,7 @@ def _build_skills_system_prompt_inner(
         tuple(sorted(str(t) for t in (available_tools or set()))),
         tuple(sorted(str(ts) for ts in (available_toolsets or set()))),
         _platform_hint, tuple(sorted(disabled)), tuple(sorted(compact_categories or ())),
-        tuple(sorted(promoted_skills or ())), _oneshot_prompt_variant(), tuple(plugin_rows), tuple(gateway_rows),
+        tuple(sorted(promoted_skills or ())), tuple(sorted(only_skills or ())), _oneshot_prompt_variant(), tuple(plugin_rows), tuple(gateway_rows),
         get_skill_desc_limit(), hide_redirects, wording, skill_matches_environment({"environments": ["kanban"]}),
     )
     # An app-gated skill (``requires_apps``) is re-evaluated on every build: app presence is a host fact
@@ -1852,10 +1855,16 @@ def _build_skills_system_prompt_inner(
             listed.add(name)
             skills_by_category.setdefault(category, []).append((name, desc))
     unloadable = sorted({e["name"] for e in visible_entries if not e["load_name"]})
+    if only_skills:
+        unloadable = []
+        skills_by_category = {category: rows for category, entries in skills_by_category.items()
+                              if (rows := [row for row in entries if row[0] in only_skills])}
     result = _render_skills_index(
         skills_by_category, compact_categories, available_tools, unloadable, promoted_skills=promoted_skills,
         wording=wording,
     )
+    if only_skills and result and "skill_search" in (available_tools or ()):
+        result += "\n(Only the skills this kind of task uses are listed. Find any other with skill_search(query).)"
     with _SKILLS_PROMPT_CACHE_LOCK:
         _SKILLS_PROMPT_CACHE[cache_key] = (result, catalog.app_gated)
         _SKILLS_PROMPT_CACHE.move_to_end(cache_key)
