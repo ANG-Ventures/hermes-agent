@@ -25,6 +25,7 @@ _SHOWN = 60
 # ``gateway/inbound_reply_context.py``). The reply quote runs to the LAST place it can end: it holds another message,
 # so losing words of the reply is better than taking the quote for the reply.
 _LEADS = tuple(re.compile(pattern, re.DOTALL) for pattern in (
+    r"\[System note: .*?\n\n(?=\[[A-Z][a-z]{2} \d{4}-\d\d-\d\d )",
     r"\[[A-Z][a-z]{2} \d{4}-\d\d-\d\d \d\d:\d\d:\d\d [^\]\s]+\] ",
     r"\[Triggering message id: [^\n]*\]\n\n",
     r"Do not guess a reply destination when these fields are insufficient\.\n\n",
@@ -32,7 +33,11 @@ _LEADS = tuple(re.compile(pattern, re.DOTALL) for pattern in (
     r"\[Gateway note: this message may already have been answered [^\n]*\]\n\n",
 ))
 _CHANNEL_CONTEXT = re.compile(
-    r"^\[(?:Recent channel messages|Context around the replied-to message)\]\n.*\n\n\[New message\]\n", re.DOTALL | re.MULTILINE)
+    r"^\[(?:Recent channel messages\]|Context around the replied-to message\]|Messages prefixed with \[unverified\]).*"
+    r"\n\n\[New message\](?:\n|\Z)", re.DOTALL | re.MULTILINE)
+_FILE_TEXT = "Its content has been included below."  # the note on an attached text file, whose text then follows
+_ATTACHED = re.compile(  # at the start of a line, or behind the ``[Name] `` of a message that joined a turn
+    r"(?:^|(?<=\] ))\[The user sent an?(?: image~.*?\n\[If you need a closer look, [^\n]*\]$| [^\n]*\]$)", re.DOTALL | re.MULTILINE)
 _AUDIO = r"\[User sent audio: [^\n]*\]"
 # ``[Name] `` of a shared chat (``inbound_record.label_sender``); behind a voice note's transcript when it has both.
 _LABEL = re.compile(rf"(\A|{_AUDIO}\n\n)\[([^\]\n]+)\] ")
@@ -54,7 +59,7 @@ class _Message:
 @dataclass(frozen=True)
 class _Owner:
     ids: frozenset[str]
-    name: Optional[str]  # his ``[Name]`` in a shared chat, when he opened it
+    names: frozenset[str]  # each ``[Name]`` he has in this shared chat
     opened: bool  # the session is his, so a message that names no sender is too
 
     def sent(self, sender_id: Optional[str], label: Optional[str], *, mixed: bool) -> bool:
@@ -62,19 +67,23 @@ class _Owner:
             sender_id, label = slack[1], None
         if sender_id is not None and not mixed:
             return sender_id in self.ids
-        return self.opened and (label is None or label == self.name)
+        return label in self.names if label else self.opened
 
 
-def _owner(session: Any) -> _Owner:
-    """``gateway.owner_reach.owner_ids`` of the chat's platform, else the person the session belongs to."""
+def _owner(session: Any, rows: Iterable[Mapping[str, Any]]) -> _Owner:
+    """``gateway.owner_reach.owner_ids`` of the chat's platform, else the person the session belongs to. His names are
+    the one the session was opened under and those on messages that joined a turn, which carry their sender's id."""
     from gateway.owner_reach import configured_owner_ids
     from gateway.platforms.helpers import tag_safe_display_name
 
     origin = session.origin or {}
     opener = str(origin.get("user_id") or session.user_id or "")
     ids = configured_owner_ids().get(str(origin.get("platform") or session.source)) or frozenset({opener} - {""})
-    name = origin.get("user_name")
-    return _Owner(ids, tag_safe_display_name(name) if name else None, opener in ids)
+    names = {_said(words)[1] for row in rows for joined, words in _joined(row)
+             if str(joined.get("user_id")) in ids and not joined.get("from_bot")}
+    if opener in ids and origin.get("user_name"):
+        names.add(tag_safe_display_name(origin["user_name"]))
+    return _Owner(ids, frozenset(names - {None}), opener in ids)
 
 
 def _said(text: str) -> tuple[str, Optional[str]]:
@@ -83,21 +92,26 @@ def _said(text: str) -> tuple[str, Optional[str]]:
     for lead in _LEADS:
         if match := lead.match(text):
             text = text[match.end():]
-    if text.startswith("[Replying to"):  # a quote with no end: nothing behind it can be told from it
-        return "", None
-    text = _CHANNEL_CONTEXT.sub("", text, count=1)
+    if text.startswith(("[Replying to", "[System note: ")) or _FILE_TEXT in text:
+        return "", None  # a quote with no end, or a file's text: his words cannot be told from it
+    text = _ATTACHED.sub("", _CHANNEL_CONTEXT.sub("", text, count=1)).lstrip()
     label = _LABEL.search(text)
     if label:
         text = text[:label.start()] + label[1] + text[label.end():]
     return " ".join(_NOT_SAID.sub(" ", text).split()), label[2] if label else None
 
 
+def _joined(row: Mapping[str, Any]) -> list[tuple[dict[str, Any], str]]:
+    """``(origin, text)`` of each steer in *row* that names its message."""
+    content = flatten_message_text(row["content"])
+    steered = content if STEER_ORIGIN_HEADER in content else row["api_content"] or ""
+    return [(origin, words) for origin, words in steer_origins(steer_marker_text(steered) or steered)
+            if origin.get("message_id") is not None]
+
+
 def _messages_of(row: Mapping[str, Any], owner: _Owner) -> Iterable[_Message]:
     """The platform messages *row* holds: one it names itself, or each steer joined into it."""
-    content, sidecar = flatten_message_text(row["content"]), row["api_content"]
-    steered = content if STEER_ORIGIN_HEADER in content else sidecar or ""
-    joined = [(origin, words) for origin, words in steer_origins(steer_marker_text(steered) or steered)
-              if origin.get("message_id") is not None]
+    joined = _joined(row)
     for origin, words in joined:
         text, label = _said(words)
         sender = origin.get("user_id")
@@ -109,13 +123,14 @@ def _messages_of(row: Mapping[str, Any], owner: _Owner) -> Iterable[_Message]:
         record = (json.loads(row["display_metadata"] or "{}") or {}).get("inbound_record") or {}
     except ValueError:
         record = {}
-    text, label = _said(content)
+    text, label = _said(flatten_message_text(row["content"]))
     yield _Message(str(row["platform_message_id"]), row["timestamp"], text,
                    owner.sent(record.get("from_id"), label, mixed=bool(record.get("merged"))))
 
 
 def _words(text: str) -> str:
-    return f" {' '.join(re.findall(r'[^\W_]+', text.casefold()))} "
+    """*text* as its words with one space around each, so that a quote is found at word boundaries only."""
+    return " ".join(("", *re.findall(r"[^\W_]+", text.casefold()), ""))
 
 
 def _read(path: Any, session_id: str) -> Optional[list[_Message]]:
@@ -127,7 +142,7 @@ def _read(path: Any, session_id: str) -> Optional[list[_Message]]:
         if session is None:
             return None
         rows = store.fork.person_message_rows(session_id)
-    owner = _owner(session)
+    owner = _owner(session, rows)
     messages: dict[str, _Message] = {}
     for row in rows:
         for message in _messages_of(row, owner):

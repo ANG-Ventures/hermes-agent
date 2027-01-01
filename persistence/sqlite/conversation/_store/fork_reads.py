@@ -253,6 +253,7 @@ def person_message_rows(holder: ReadHolder, session_id: str) -> list[dict[str, A
         "AND (origin IS NULL OR origin IN ('human', 'steer')) "
         "AND (display_kind IS NULL OR display_kind IN ('', ?2, ?4)) "
         "AND (platform_message_id IS NOT NULL OR instr(content, ?3) > 0 "
-        "OR (display_kind = ?2 AND instr(api_content, ?3) > 0)) ORDER BY id",
+        "OR (display_kind = ?2 AND instr(api_content, ?3) > 0)) "
+        "ORDER BY +id",  # the + keeps the (session, role) index: the (session, id) one reads every tool result too
         (session_id, STEER_DISPLAY_KIND, STEER_ORIGIN_HEADER, CONTENT_REFUSED_DISPLAY_KIND))
     return [{**dict(row), "content": _decode_content(row["content"])} for row in rows]

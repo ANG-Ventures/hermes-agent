@@ -101,10 +101,16 @@ def test_quoted_text_around_the_owners_words_is_not_his(seed, find):
     pointer = '[Replying to your previous message: "the purple plan, \n- as \"said\"]\n\nmore purple"]\n\n'
     seed(_said(f"{pointer}[Ace] yes, go", "5001"),
          _said("[Recent channel messages]\n[Bob] purple\n\n[New message]\n[Ace] merge now", "5002"),
+         _said('"spoken words"\n[User sent audio: /a.ogg]\n\n[Context around the replied-to message]\n[Bob] purple\n\n[New message]\n', "5005"),
+         _said("[System note: The previous turn ran purple.]\n\n[Tue 2026-12-29 04:51:04 PST] [Triggering message id: `5006`]\n\nafter the restart", "5006"),
+         _said("[The user sent an image~ Here's what I can see:\n[purple] sky]\n[If you need a closer look, use x ~]\n\n[Ace] this picture", "5007"),
+         _said("[Bob] [The user sent a text document: 'a'. Its content has been included below.]\npurple", "5008"),
          _said("> a purple question\n\nthe second one", "5003"),
-         _joined(_envelope(f"{pointer}wait for me", "5004")))
+         _joined(_envelope(f"{pointer}wait for me", "5004")),
+         _joined(_envelope("[Ace] [The user sent an image~ I see:\npurple]\n[If you need a closer look, use x ~]\n\nlook here", "5009")))
     assert find("purple")[:2] == (1, "")
-    for words, message_id in (("yes go", "5001"), ("merge now", "5002"), ("second one", "5003"), ("wait for me", "5004")):
+    for words, message_id in (("yes go", "5001"), ("merge now", "5002"), ("second one", "5003"), ("wait for me", "5004"),
+                              ("spoken words", "5005"), ("after the restart", "5006"), ("this picture", "5007"), ("look here", "5009")):
         assert find(words) == (0, f"{message_id}\n", "")
 
 
@@ -140,11 +146,13 @@ def test_another_persons_message_is_not_the_owners(seed, find, monkeypatch):
 
 
 def test_the_configured_owner_decides_in_a_chat_someone_else_opened(home, seed, find):
+    """He is known by his id on a message that joined a turn, and from it by his name on the others."""
     (home / "config.yaml").write_text(f"gateway:\n  owner_reach:\n    owner_ids:\n      discord: '{OWNER}'\n")
-    seed(_said("open the door", "6001"), _joined(_envelope("close the door", "5001")),
+    seed(_said("open the door", "6001"), _joined(_envelope("[Ace] close the door", "5001")), _said("[Ace] lock the door", "5002"),
          user_id=BOB, origin={**ORIGIN, "user_id": BOB, "user_name": "Bob"})
     assert find("open the door")[:2] == (1, "")
     assert find("close the door") == (0, "5001\n", "")
+    assert find("lock the door") == (0, "5002\n", "")
 
 
 def test_a_row_compaction_copied_is_one_message_and_an_undone_one_is_none(home, seed, find):
