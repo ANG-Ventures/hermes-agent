@@ -3999,7 +3999,7 @@ def _cmd_complete(args: argparse.Namespace) -> int:
                     continue
                 print(
                     f"cannot complete {tid}: "
-                    f"{outcome or kb.SqliteRecordStore(conn).explain_complete_refusal(tid, expected_run_id=_worker_run_id_for(tid))}",
+                    f"{outcome or kb.SqliteRecordStore(conn).explain_complete_refusal(tid, expected_run_id=_worker_run_id_for(tid), expect_status=getattr(args, 'expect_status', None))}",
                     file=sys.stderr,
                 )
             else:

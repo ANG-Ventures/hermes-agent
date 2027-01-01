@@ -515,6 +515,33 @@ class TestBuildJobPromptWithScript:
         assert "new PR: #123 fix typo" in prompt
         assert "Report any notable changes." in prompt
 
+    def test_the_model_sees_no_credential_of_a_non_public_url_and_a_delivery_keeps_its_link(self, cron_env, monkeypatch):
+        """The script's stdout reaches the prompt directly, as monitor output and as another job's context."""
+        from cron.jobs import get_cron_output_dir
+        from cron.monitor import MAX_OUTPUT_CHARS, check_monitor
+        from cron.scheduler import _build_job_prompt, _run_job_script
+
+        monkeypatch.setattr("agent.redact._REDACT_ENABLED", True)
+        fake = "fakeZq7x9LmP2kkVw4"
+        local, public = f"ws://10.0.0.5/warm?token={fake}", f"https://a.example/signin?token={fake}"
+        (cron_env / "scripts" / "links.py").write_text(f"print({f'{local} {public}'!r})\n")
+        job = {"id": "ab12cd34", "prompt": f"Read {local}&mine=1", "script": "links.py"}
+        upstream = get_cron_output_dir() / "abc123"
+        upstream.mkdir(parents=True)
+        (upstream / "run.md").write_text(f"{local} {public}")
+        cut = "x" * (MAX_OUTPUT_CHARS - len(local) + 6) + " " + local  # the cut leaves five characters of the token
+        (cron_env / "scripts" / "long.py").write_text(f"print({cut!r})\n")
+        monitored = [check_monitor({"id": "m1", "monitor_script": name}, commit=False).context_block
+                     for name in ("links.py", "long.py")]
+        for prompt in (_build_job_prompt(job), _build_job_prompt({**job, "script": None, "context_from": "abc123"}),
+                       *(_build_job_prompt({**job, "script": None}, runtime_data_prompt=block) for block in monitored)):
+            written, shown = f"Read {local}&mine=1", prompt
+            assert written in shown  # the job's own prompt is the user's text
+            shown = shown.replace(written, "").replace(public, "PUBLIC")
+            assert fake[:4] not in shown and "ws://10.0.0.5/warm?token=" in shown, shown[-300:]
+            assert "PUBLIC" in shown or "[output truncated]" in shown
+        assert _run_job_script("links.py") == (True, f"{local} {public}")  # what a no_agent job delivers
+
     def test_script_error_injected(self, cron_env):
         from cron.scheduler import _build_job_prompt
 

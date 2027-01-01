@@ -95,9 +95,15 @@ def test_block_the_subscription_woke_itself_is_one_turn(env, gate):  # health: a
 
 
 @pytest.mark.parametrize("card", [{"mode": "notify"}, {"chat": OTHER_CHAT}])
-def test_block_with_no_live_session_that_asked_to_be_woken_stays_a_line(env, gate, card):  # health: allow F811 -- a pytest fixture
+def test_block_with_no_live_session_that_asked_to_be_woken_stays_a_line(env, gate, card, monkeypatch):  # health: allow F811 -- a pytest fixture
+    """While the host is busy. A subscription that asked for wakes gets its turn when the host clears (t_3df05052)."""
+    from gateway import kanban_watchers_common
+
+    monkeypatch.setattr(kanban_watchers_common, "_wake_downgrade_reason", lambda *a, **k: gate["why"])
     _block(_operator_card(**card))
     assert _tick(env) == []
+    gate["why"] = None
+    assert [e.source.chat_id for e in _tick(env)] == ([] if card.get("mode") == "notify" else [OTHER_CHAT])
 
 
 def test_a_human_owned_card_is_left_to_the_notifiers_deferral(env, gate):  # health: allow F811 -- a pytest fixture
