@@ -1209,12 +1209,8 @@ def find_done_with_open_pr(conn: sqlite3.Connection, *, days: int = LINT_WINDOW_
     for row in rows:
         refs = []
         if mode != "on":
-            run = newest_run(conn, row["id"], "id")
-            summary = run["summary"] if run else None
-            try:
-                meta = json.loads(run["metadata"]) if run and run["metadata"] else None
-            except (TypeError, ValueError):
-                meta = None
+            run = newest_run(conn, row["id"])
+            summary, meta = (run.summary, run.metadata) if run else (None, None)
             refs = split_fleet(extract_pr_refs(row["result"], summary,
                                                metadata=meta if isinstance(meta, dict) else None))[0]
             if use_rows:

@@ -212,7 +212,7 @@ def candidates(conn, *, min_age_days: float = 2, now: Optional[float] = None) ->
             continue
         if not Path(r["workspace_path"]).is_dir():
             continue
-        host = (newest_run(conn, r["id"], "host") or {}).get("host")
+        host = getattr(newest_run(conn, r["id"], "host"), "host", None)
         host = host if host not in (None, STUDIO) else None
         out.append(Candidate(r["id"], r["status"], r["workspace_path"], r["held_reason"], host, r["completed_at"]))
     return out

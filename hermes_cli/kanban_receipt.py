@@ -134,14 +134,10 @@ def lint(conn: sqlite3.Connection, *, days: float = 7, now: Optional[int] = None
     ).fetchall()
     out = []
     for tid, title, result, completed_at, att in rows:
-        run = newest_run(conn, tid, "ended_at") or {}   # retention may have moved it off the board already
-        profile, outcome, summary, meta = (run.get(k) for k in ("profile", "outcome", "summary", "metadata"))
+        run = newest_run(conn, tid, "ended_at")   # retention may have moved it off the board already
+        profile, outcome, summary, metadata = (run.profile, run.outcome, run.summary, run.metadata) if run else (None,) * 4
         if outcome == "superseded":
             continue
-        try:
-            metadata = json.loads(meta) if meta else None
-        except (TypeError, ValueError):
-            metadata = None
         if not missing(summary=summary, result=result, metadata=metadata, attachments=att):
             continue
         out.append({
