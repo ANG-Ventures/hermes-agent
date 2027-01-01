@@ -20,7 +20,7 @@ import re
 from cron import runtime_state
 
 HOME_FILE = "ANG-Ventures/hermes-home scripts/lib/cron_runtime_fields.py"
-HOME_REF = "4bebabebf7a23c56013640994359d51db1b0e001"   # hermes-home main: adds last_outcome
+HOME_REF = "9fb3909582d7d88b6ccf8c58942024f94ad9d7b3"   # hermes-home main: adds quota_hold_deadline
 HOME_PIN = frozenset({
     "fire_claim", "run_claim", "pending_slot", "last_dispatch",
     "last_run_at", "next_run_at", "last_status", "last_error", "last_delivery_error",
