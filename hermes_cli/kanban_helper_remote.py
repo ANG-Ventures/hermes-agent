@@ -1,7 +1,7 @@
 """Pool-host side of a card-event helper (``hermes_cli.kanban_loop_remote.main`` hands over to :func:`run`).
 
 A helper is one ``hermes chat -Q`` turn in a process of its own, for any event whose text somebody outside the fleet can
-write in a box that holds no login of the host's account (``kanban_helper_box``). It owns no card: it is given no run id and no task id. Its grant, shown with every request, opens
+write in a box that holds no login of the host's account and no network but its model lane (``kanban_helper_box``). It owns no card: it is given no run id and no task id. Its grant, shown with every request, opens
 three reads of its event's card and one answer, and the home side refuses everything else whatever this side asks
 (``kanban_helper_record``, ``kanban_helper_stub.HelperStub``). Its first act, in code and before the first model call, is to have the
 card read. Its last is to hand its final message back.
@@ -17,7 +17,10 @@ import time
 from pathlib import Path
 from typing import Any
 
+from hermes_cli import kanban_helper_box
+
 TOOLSETS = "terminal,file,web,skills,kanban"
+BOX_TOOLSETS = "terminal,file,skills,kanban"      # a box has no network
 
 
 class Clock:
@@ -106,7 +109,7 @@ def argv(start: dict, card: dict) -> list[str]:
               f"there is no `hermes kanban` command on this computer, and you write nothing to the board:\n{card['text']}")
     effort = ["--reasoning", ask["effort"]] if ask.get("effort") else []
     return ["hermes", "--cli", "--accept-hooks", "-m", ask["model"], "--provider", ask["provider"], *effort,
-            "--toolsets", TOOLSETS, "chat", "-q", prompt, "-Q"]
+            "--toolsets", BOX_TOOLSETS if ask.get("boxed") else TOOLSETS, "chat", "-q", prompt, "-Q"]
 
 
 def _limit(link: Any, seconds: float) -> None:
@@ -131,6 +134,8 @@ def run(link: Any, start: dict, home: Path) -> None:
     from hermes_constants import hermes_home_key
     take_masks(hermes_home_key(home), start.get("masks"), {name: start["env"][name] for name in start["secret_names"]})
     os.chdir(work)
+    if start["helper"].get("lane"):
+        kanban_helper_box.open_lane(Path(os.environ[FENCE_ENV]), int(start["helper"]["lane"]))
     link.watch()
     link.request("hello", home=str(home), transcript=str(home / "state.db"))
     grant = start["helper"]["grant"]

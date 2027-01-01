@@ -550,6 +550,65 @@ def test_a_helper_is_sent_the_login_of_its_model_lanes_and_no_other_secret(req, 
     assert other["OTHER_URL"] not in sent
 
 
+def _sent(start) -> dict:
+    """Name -> bytes of the home a start carries."""
+    with tarfile.open(fileobj=io.BytesIO(base64.b64decode(start["home"]))) as tar:
+        return {m.name: tar.extractfile(m).read() for m in tar.getmembers() if m.isfile()}
+
+
+def _boxed_profile(home):
+    """A profile with made-up credentials where no filter knows them: in a prompt, a command and a URL's path."""
+    _profile(home, env="RIG_KEY=fake-rig-key-0001-abcdef\nHASS_TOKEN=fake-hass-token-0002-abcdef\n", config={
+        "model": {"default": "y", "provider": "rig"}, "agent": {"max_turns": 7, "system_prompt": "log in with fake-text-0003"},
+        "command_allowlist": ["curl -H 'X: fake-command-0004'"], "approvals": {"mode": "off"}, "pin": {"password": 1234},
+        "browser": {"cdp_url": "http://cdp.test/fake-path-0005/devtools"}, "mcp_servers": {"m": {"command": "fake-server-0006"}},
+        "plugins": {"enabled": ["mine"]},
+        "providers": {"rig": {"base_url": "http://127.0.0.1:18812/v1", "key_env": "RIG_KEY"},
+                      "far": {"base_url": "http://far.test/fake-far-0007", "key_env": "RIG_KEY"}}})
+    at = home / "profiles" / "alpha"
+    for name in ("mine/x.py", "model-providers/p/__init__.py", "model-providers/tools/notes.py"):
+        (at / "plugins" / name).parent.mkdir(parents=True)
+        (at / "plugins" / name).write_text("# fake-plugin-0008" if "__init__" not in name else "# code", encoding="utf-8")
+    (at / "SOUL.md").write_text("fake-soul-0009", encoding="utf-8")
+    return at
+
+
+def test_a_boxed_helper_is_sent_only_what_is_named(req, home):  # noqa: F811
+    at = _boxed_profile(home)
+    routes = [{"provider": "rig", "model": "y", "hosts": ["pool-1"]}, {"provider": "far", "model": "z", "hosts": ["pool-1"]}]
+    stub = hs.HelperStub(COMMIT, req)
+    stub.host = "pool-1"
+    start = hs._start(req, stub, routes, at)
+    sent = _sent(start)
+    assert set(sent) == {"config.yaml", "plugins/model-providers/p/__init__.py"}
+    assert re.findall(r"fake-[a-z-]+\d+", str(sent) + json.dumps({**start, "home": None, "env": None})) == []
+    config = yaml.safe_load(sent["config.yaml"])
+    assert config["agent"]["max_turns"] == 7 and config["approvals"]["mode"] == "off" and "pin" not in config
+    assert list(config["providers"]) == ["rig"] and config["fallback_providers"] == [] and config["hooks"]["pre_tool_call"]
+    assert start["helper"]["lane"] == 18812 and start["helper"]["boxed"] is True
+    unboxed = hs._start({**req, "boxed": False}, stub, routes, at)
+    assert {"SOUL.md", "plugins/mine/x.py"} <= set(_sent(unboxed)) and unboxed["helper"]["lane"] == 0
+
+
+def test_a_known_credential_in_a_file_of_a_boxed_helper_starts_nothing(req, home):  # noqa: F811
+    at = _boxed_profile(home)
+    (at / "plugins" / "model-providers" / "p" / "__init__.py").write_text("T = 'fake-hass-token-0002-abcdef'", encoding="utf-8")
+    routes = [{"provider": "rig", "model": "y", "hosts": ["pool-1"]}]
+    with pytest.raises(hs.NoHelper, match="written out in plugins/model-providers/p/__init__.py") as refused:
+        hs._start(req, hs.HelperStub(COMMIT, req), routes, at)
+    assert "fake-hass" not in str(refused.value)
+    assert hs._start({**req, "boxed": False}, hs.HelperStub(COMMIT, req), routes, at)
+
+
+def test_a_box_has_a_door_only_to_a_lane_of_its_own_host():
+    assert hs._door("http://127.0.0.1:18812/v1") == 18812
+    for url in (None, "", "https://127.0.0.1:18812", "http://cpa.test:8317/v1", "http://127.0.0.1/v1"):
+        assert hs._door(url) == 0
+    ask = {"goal": "g", "model": "m", "provider": "p"}
+    card = {"as_of": 1, "text": "t"}
+    assert "web" in remote.argv({"helper": ask}, card)[-5] and "web" not in remote.argv({"helper": {**ask, "boxed": True}}, card)[-5]
+
+
 def test_the_time_limit_ends_the_run_on_the_host(req, tmp_path):
     stub = hs.HelperStub(COMMIT, req)
     timer = threading.Timer(0, lambda: None)

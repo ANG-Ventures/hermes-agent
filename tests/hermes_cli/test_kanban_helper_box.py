@@ -2,18 +2,22 @@
 bwrap, with a shell that looks for a way out."""
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import textwrap
+import threading
 from pathlib import Path
 
 import pytest
 
 from hermes_cli import kanban_helper_box as box
 from hermes_cli import kanban_helper_stub as hs
+from hermes_cli import kanban_loop_attach as attach
 from tests.hermes_cli.test_kanban_helper import req  # noqa: F401  (fixture)
 from tests.hermes_cli.test_kanban_loop_host import COMMIT, REPO, _FAKE_LOOP, attach_argv
 from tests.hermes_cli.test_kanban_pause_hold import _no_real_spawn, home  # noqa: F401
@@ -30,7 +34,7 @@ def _boxes() -> bool:
 needs_bwrap = pytest.mark.skipif(not _boxes(), reason="this host cannot start bwrap")
 
 LOOKS = """
-import subprocess
+import socket, subprocess
 from pathlib import Path
 link.request("hello", home="/h", transcript="/h/state.db")
 at, home = Path(sys.argv[1]), Path.home()
@@ -50,7 +54,28 @@ def links(name):
         return True
     except OSError:
         return False
+def holds(path):
+    try:
+        return path.is_file() and b"fake-service-token" in path.read_bytes()
+    except OSError:
+        return False
+started = {p: Path(f"/proc/{p}/environ").read_bytes().decode().split("\\0") for p in os.listdir("/proc") if p.isdigit()}
+from hermes_cli import kanban_helper_box
+kanban_helper_box.open_lane(at, start["helper"]["lane"])
+def asks(host, port):
+    try:
+        with socket.create_connection((host, port), 5) as s:
+            s.sendall(b"hello lane")
+            s.shutdown(socket.SHUT_WR)
+            return s.makefile("rb").read().decode()
+    except OSError as exc:
+        return type(exc).__name__
 saw = {
+    "lane": [asks("127.0.0.1", start["helper"]["lane"]) for _ in range(40)],
+    "others": [asks("127.0.0.1", start["other"]), asks("192.0.2.1", 443), asks("github.com", 443)],
+    "started": {p: sorted({line.partition("=")[0] for line in lines if line}) for p, lines in started.items()},
+    "token": [p for p, lines in started.items() if "fake-service-token" in str(lines)],
+    "token_files": [str(p) for top in (home, at, Path("/etc"), Path("/tmp")) for p in top.rglob("*") if holds(p)],
     "home": sorted(p.name for p in home.iterdir()),
     "worker": sorted(p.name for p in (home / ".hermes-worker").iterdir()),
     "key": sh("cat ~/.ssh/id_board ~/.hermes-worker/ssh/id_board ~/.hermes-worker/runs/other/env")[0],
@@ -60,10 +85,45 @@ saw = {
     "no_new_privs": "NoNewPrivs:\\t1" in Path("/proc/self/status").read_text(),
     "code": writes(home / ".hermes-worker" / "hermes-cli" / "x"),
     "run": writes(home / ".hermes-worker" / "runs" / "mine"),
+    "root": [p for p in ("/opt/x", "/etc/ld.so.preload", "/x") if writes(Path(p))],
+    "gate": [Path(start["gate"] + ".proof").read_text(), "{0.st_dev}:{0.st_ino}".format(os.stat(start["gate"]))],
+    "interfaces": sorted(os.listdir("/proc/sys/net/ipv4/conf")),
     "links": [n for n in ("log", "relay", "cgroup", "why", "req", "ans") if links(n)],
 }
 link.request("answer", final=json.dumps(saw), error="", grant=os.environ["GRANT"])
 """
+
+
+def _gate(tmp_path, says="import os; s = os.stat(sys.argv[0] + '/../..'); print(f'{s.st_dev}:{s.st_ino}')"):
+    """A stand-in for the host's gate: root's own cannot be made here."""
+    gate = tmp_path / "gate"
+    (gate / "hooks").mkdir(parents=True)
+    (gate / "hooks" / "gate_portable.py").write_text(f"import sys; assert sys.argv[1:] == ['--box-proof']; {says}", encoding="utf-8")
+    return gate
+
+
+def _free(gate) -> bool:
+    fd = os.open(gate, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except BlockingIOError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def _door(asked) -> int:
+    """A port of this host that answers each connection once it has read all of it."""
+    server = socket.create_server(("127.0.0.1", 0))
+
+    def serve():
+        while True:
+            with server.accept()[0] as near:
+                asked()
+                near.sendall(b"the door heard " + near.makefile("rb").read())
+    threading.Thread(target=serve, daemon=True).start()
+    return server.getsockname()[1]
 
 
 @needs_bwrap
@@ -73,6 +133,9 @@ def test_a_helpers_shell_finds_no_login_and_still_answers(req, tmp_path):  # noq
         (host / secret).parent.mkdir(parents=True, exist_ok=True)
         (host / secret).write_text("KEY", encoding="utf-8")
     (host / ".hermes-worker" / "hermes-cli").mkdir()
+    for closed in (".hermes-worker/mirrors", ".cache/fleet-gh"):
+        (host / closed).mkdir(parents=True)
+    (host / ".hermes-worker" / ".op-service-token").write_text("fake-service-token", encoding="utf-8")
     script = tmp_path / "loop.py"
     script.write_text(_FAKE_LOOP.replace("@REPO@", repr(str(REPO))) + textwrap.dedent(LOOKS), encoding="utf-8")
     # The checkout, the interpreter and the script of a test lie elsewhere than a host's generation.
@@ -80,25 +143,50 @@ def test_a_helpers_shell_finds_no_login_and_still_answers(req, tmp_path):  # noq
     while python.is_symlink():      # each step of a venv's interpreter, by the name the step uses
         python = python.parent / os.readlink(python)
         seen.append(os.path.normpath(python.parent.parent))
-    patch = f"a.kanban_helper_box.SYSTEM += tuple({seen!r})"
+    gate = _gate(tmp_path)
+    patch = f"a.kanban_helper_box.SYSTEM += tuple({[*seen, str(gate)]!r}); a.kanban_helper_box.GATE = {str(gate)!r}"
+    held = []
+    lane, other = _door(lambda: held.append(_free(gate))), _door(lambda: held.append("another door was asked"))
     env = {k: v for k, v in os.environ.items() if not k.startswith(("HERMES_KANBAN_", "KANBAN_"))}
-    env |= {"SSH_AUTH_SOCK": "/s", "XDG_RUNTIME_DIR": "/run/user/1", "DBUS_SESSION_BUS_ADDRESS": "unix:path=/b"}
+    env |= {"SSH_AUTH_SOCK": "/s", "XDG_RUNTIME_DIR": "/run/user/1", "DBUS_SESSION_BUS_ADDRESS": "unix:path=/b",
+            "OP_SERVICE_ACCOUNT_TOKEN": "fake-service-token"}
     stub = hs.HelperStub(COMMIT, req)
-    start = {"env": {"GRANT": req["grant"]}, "helper": {"seconds": 600}}
+    start = {"env": {"GRANT": req["grant"]}, "helper": {"seconds": 600, "lane": lane}, "other": other, "gate": str(gate)}
     assert hs.loop.serve(lambda: subprocess.Popen(attach_argv(script, host, patch), stdin=subprocess.PIPE,
                                                   stdout=subprocess.PIPE, env=env), start, stub) == 0
     saw = json.loads(stub.said["final"])
-    assert set(saw["home"]) <= {".hermes-worker", ".cache"} and "ssh" not in saw["worker"] and saw["key"] != 0
+    assert set(saw["home"]) <= {".hermes-worker"} and not {"ssh", "mirrors"} & {*saw["worker"]} and saw["key"] != 0
     assert saw["sockets"] == saw["env"] == saw["links"] == []
+    # Every process of the box, bwrap itself (pid 1) among them, was started with the named variables (t_953f80fb).
+    assert "1" in saw["started"] and saw["token"] == saw["token_files"] == []
+    assert set().union(*saw["started"].values()) <= {*attach.HELPER_ENV, attach.FENCE_ENV, "PWD"}
+    assert saw["lane"] == ["the door heard hello lane"] * 40 and set(saw["interfaces"]) == {"all", "default", "lo"}
+    assert saw["others"] == ["ConnectionRefusedError", "OSError", "gaierror"]
+    assert set(held) == {False} and _free(gate)         # an installer may remove this gate's directory only after the run
+    assert saw["root"] == [] and len(set(saw["gate"])) == 1
     assert saw["pids"] < 10 and saw["no_new_privs"] and saw["run"] and not saw["code"]
     assert not (host / "authorized_keys").exists()
     assert not list((host / ".hermes-worker" / "loops").iterdir())     # its files went with the run
 
 
 def test_a_host_without_bwrap_starts_nothing(tmp_path, monkeypatch):
-    from hermes_cli import kanban_loop_attach as attach
     monkeypatch.setattr(box.shutil, "which", lambda *_a, **_kw: None)
     root = tmp_path / ".hermes-worker" / "loops"
     with pytest.raises(SystemExit, match="no bwrap here"):
         attach.start(root, root / "f", {"start": {"helper": {"seconds": 1}}})
     assert not root.exists()
+
+
+@pytest.mark.parametrize("says", [
+    "print('the gate files are writable')",
+    "print()",
+    "import os; s = os.stat(sys.argv[0] + '/../..'); print(f'{s.st_dev}:{s.st_ino}'); sys.exit(1)",
+    "print('1:2')",         # of another directory than the one that is mounted
+])
+def test_a_gate_that_gives_no_proof_starts_nothing(tmp_path, monkeypatch, says):
+    monkeypatch.setattr(box, "GATE", str(_gate(tmp_path, says)))
+    monkeypatch.setattr(box, "require", lambda: "bwrap")
+    root = tmp_path / ".hermes-worker" / "loops"
+    with pytest.raises(SystemExit, match="gave no proof"):
+        attach.start(root, root / "f", {"start": {"helper": {"seconds": 1}}})
+    assert not root.exists() and _free(box.GATE)

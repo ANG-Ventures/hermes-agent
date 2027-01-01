@@ -38,8 +38,9 @@ from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Iterable, Optional
+from urllib.parse import urlsplit
 
-from hermes_cli import kanban_loop_stub as loop
+from hermes_cli import kanban_helper_sent, kanban_loop_stub as loop
 from hermes_cli.kanban_helper_record import TOOLS, ask
 from utils import atomic_json_write
 
@@ -197,6 +198,17 @@ def _counts(commits: Iterable[str]) -> str:
     return ", ".join(f"{n} on {commit[:12]}" for commit, n in Counter(commits).most_common()) or "none"
 
 
+def _boxed(req: dict) -> bool:
+    return req.get("boxed") is not False
+
+
+def _door(url: Optional[str]) -> int:
+    """The port of the model lane at ``url`` when it is a relay door on the pool host's own loopback, else 0. A box has no
+    network, only a socket to one such port."""
+    parts = urlsplit(url or "")
+    return parts.port or 0 if parts.scheme == "http" and parts.hostname in ("127.0.0.1", "localhost") else 0
+
+
 def lanes(req: dict, commit: str) -> tuple[list[dict], list[Any]]:
     """The routes of the request a pool host can log in to, and the active hosts of :func:`builds` that serve the
     first of them. Both from what the worker loops' own placement reads."""
@@ -211,12 +223,14 @@ def lanes(req: dict, commit: str) -> tuple[list[dict], list[Any]]:
     routes = []
     for route in req["routes"]:
         url = loop.login_url(_task(req, route))
+        if _boxed(req) and not _door(url):
+            continue
         serves = klh._door_hosts(url) if url else frozenset()
         here = [h for h in hosts if serves is None or h.name in serves]
         if here:
             routes.append({**route, "hosts": [h.name for h in here]})
     if not routes:
-        raise NoHelper("no pool host can log in to any of the helper's model lanes")
+        raise NoHelper("no pool host can log in to any of the helper's model lanes" + (" from a box" if _boxed(req) else ""))
     return routes, [h for h in hosts if h.name in routes[0]["hosts"]]
 
 
@@ -265,7 +279,8 @@ def _release(rid: str) -> None:
 def _start(req: dict, stub: HelperStub, routes: list[dict], home: Path) -> dict:
     """The start line's content: the worker loop's, with the helper's route and chain in place of the profile's, and of
     the profile's ``.env`` only what logs in to those: a helper reads text people outside the fleet wrote. Its config
-    holds no other credential either, and it has no memory store."""
+    holds no other credential either, and it has no memory store. One in a box has one route, and is sent only what
+    ``kanban_helper_sent`` names."""
     from agent.redact_home_files import masks_for_loop
     from hermes_cli.kanban_provider_health import _usage_registry_path
     from hermes_cli.model_registry import model_meta_view, plugin_views_to_send, slot_view
@@ -273,20 +288,26 @@ def _start(req: dict, stub: HelperStub, routes: list[dict], home: Path) -> dict:
     own = {"HERMES_PROFILE": req["profile"], "HERMES_SESSION_SOURCE": "kanban", "HERMES_GATEWAY_INSTALL_DISABLED": "1",
            "GH_CALLER": f"card:{req['task_id']}:helper"}
     first, *rest = routes
-    rest = [r for r in rest if stub.host in r["hosts"]]
+    boxed = _boxed(req)
+    rest = [] if boxed else [r for r in rest if stub.host in r["hosts"]]
     over = {"fallback_providers": [{"provider": r["provider"], "model": r["model"]} for r in rest], "fallback_model": None,
             "memory": {"provider": "", "memory_enabled": False, "user_profile_enabled": False}}    # no key for its store is sent
     secrets: dict[str, str] = {}
     for route in (first, *rest):
         secrets |= (loop.lane_login(_task(req, route)) or ("", {}))[1]
     registry = _usage_registry_path()
+    accounts = registry.read_text(encoding="utf-8-sig") if registry.is_file() else ""
+    packed = loop.home_tar(home, over, secrets.values(), box=first["provider"] if boxed else "")
+    views = {"slots": slot_view(), "meta": model_meta_view(), "plugin_views": plugin_views_to_send()}
+    if boxed and (why := kanban_helper_sent.check(hermes_home_key(home), packed, {"registry": accounts, "views": json.dumps(views)},
+                                                  secrets.values())):
+        raise NoHelper(f"nothing was sent: {why}")
     return {"commit": stub.commit, "task": req["task_id"], "env": secrets | own,
             "secret_names": sorted(secrets.keys() - own.keys()), "masks": masks_for_loop(hermes_home_key(home)),
-            "profile": req["profile"], "home": base64.b64encode(loop.home_tar(home, over, secrets.values())).decode(),
-            "slots": slot_view(), "meta": model_meta_view(), "plugin_views": plugin_views_to_send(),
-            "registry": registry.read_text(encoding="utf-8-sig") if registry.is_file() else "",
+            "profile": req["profile"], "home": base64.b64encode(packed).decode(), **views, "registry": accounts,
             "helper": {"goal": req["goal"], "grant": req["grant"], "model": first["model"], "provider": first["provider"],
-                       "effort": req.get("effort"), "seconds": LIMIT_SECONDS, "boxed": req.get("boxed") is not False}}
+                       "effort": req.get("effort"), "seconds": LIMIT_SECONDS, "boxed": boxed,
+                       "lane": _door(loop.login_url(_task(req, first))) if boxed else 0}}
 
 
 def connection(commit: str, task_id: str, reservation: str) -> subprocess.Popen:

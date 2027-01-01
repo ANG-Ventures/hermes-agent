@@ -15,6 +15,8 @@ directory per run. The fence is ``<board>-<card>-<run id>`` (:data:`FENCE`): not
 - ``why``: the loop's own word on why it ended itself;
 - ``runs``: the per-run home of a card-event helper in a box (``kanban_helper_box``); for any other loop that is under
   ``~/.hermes-worker/runs``. Of this directory such a helper can write only this, ``req`` and ``why``;
+- ``gate``, ``port`` and ``lane``, of such a helper only: the tool gate's proof, the port of its model lane on this host
+  (0: none) and the socket that leads there;
 - ``sound``: removed by whichever writer could not write (removing needs no space); the run then ends, and the stub
   is told why;
 - ``cgroup``: the cgroup of the connection that started the run, where the login shell gave it one (:func:`own_scope`);
@@ -414,6 +416,10 @@ def supervise() -> None:
     signal.signal(signal.SIGTERM, lambda *_: told.append(True))
     adopts, alarm = _adopt(at), _Alarm()
     source, sink = os.pipe()
+    with contextlib.suppress(FileNotFoundError):
+        if port := int((at / "port").read_text(encoding="utf-8")):      # its own process: what the box sends it breaks only it
+            subprocess.Popen(kanban_helper_box.lane_argv(port), cwd=at, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
     # The loop leads its own group: it ends that group itself on a stop. Its input is this process's: the start.
     loop = subprocess.Popen(sys.argv[2:], stdout=sink, stderr=sink, start_new_session=True)  # detached-spawn: ok — see above
     os.close(sink)
@@ -604,8 +610,11 @@ def start(root: Path, at: Path, head: dict) -> Optional[subprocess.Popen]:
     """Start the run's loop unless it has one: the rename is the fence. Returns the supervisor this call started."""
     helper = head["start"].get("helper")
     box = bool(helper) and helper.get("boxed") is not False     # it gets no login of this account
+    held, proof = (), b""
     if box:
         kanban_helper_box.require()
+        gate, proof = kanban_helper_box.hold_gate()
+        held = (gate,)
     _tidy(root, at.name, head["start"].get("beside", ()))
     new = Path(tempfile.mkdtemp(prefix=".new-", dir=root))
     lock = os.open(new / "lock", os.O_CREAT | os.O_RDWR, 0o600)
@@ -619,6 +628,8 @@ def start(root: Path, at: Path, head: dict) -> Optional[subprocess.Popen]:
     if box:
         (new / "why").touch(0o600)
         (new / "runs").mkdir(0o700)
+        (new / kanban_helper_box.PROOF).write_bytes(proof)
+        (new / "port").write_text(str(int(helper.get("lane") or 0)), encoding="utf-8")
     os.utime(new / "heard", ns=(0, 0))      # nothing is proven yet: the loop's first tool call waits for a stamp
     log = os.open(new / "log", os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
     try:
@@ -631,7 +642,7 @@ def start(root: Path, at: Path, head: dict) -> Optional[subprocess.Popen]:
         # The loop must outlive this connection. It ends itself ORPHAN_SECONDS after its stub last proved it is there.
         loop = subprocess.Popen(
             [sys.executable, "-P", "-c", _SUPERVISE, sys.path[0], str(at), *command], stdin=subprocess.PIPE,
-            stdout=log, stderr=log, pass_fds=(lock,), env={**loop_environ(head["start"]), FENCE_ENV: str(at)},
+            stdout=log, stderr=log, pass_fds=(lock, *held), env={**loop_environ(head["start"]), FENCE_ENV: str(at)},
             start_new_session=True)  # detached-spawn: ok — see above: outliving the connection is the point
         os.pwrite(lock, str(loop.pid).encode(), 0)
         assert loop.stdin is not None
@@ -640,7 +651,7 @@ def start(root: Path, at: Path, head: dict) -> Optional[subprocess.Popen]:
             loop.stdin.close()
         return loop
     finally:
-        for fd in (lock, log):
+        for fd in (lock, log, *held):
             os.close(fd)
 
 

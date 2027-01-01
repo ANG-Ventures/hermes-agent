@@ -58,6 +58,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Collection, Optional
 
+from hermes_cli import kanban_helper_sent
 from hermes_cli._startup_fast import project_root_str
 
 logger = logging.getLogger(__name__)
@@ -356,10 +357,11 @@ class _HomeTar(tarfile.TarFile):
             return None
 
 
-def _add_own_files(tar: tarfile.TarFile, home: Path, rel: str) -> None:
+def _add_own_files(tar: tarfile.TarFile, home: Path, rel: str, without: Collection[str] = ()) -> None:
     """Add ``home/rel``, following links only inside it: a link that resolves anywhere else or nowhere, and any
     profile's ``auth.json`` under any name, is skipped and logged. Two links are followed out of the profile: its
-    ``plugins`` directory (one for the whole fleet) and a ``SOUL.md`` that is another profile's ``SOUL.md``."""
+    ``plugins`` directory (one for the whole fleet) and a ``SOUL.md`` that is another profile's ``SOUL.md``. Names in
+    ``without`` are left out."""
     from hermes_constants import fleet_home_for
     top, _, rest = rel.partition("/")
     root = (home / top).resolve() / rest if rest else home.resolve() / rel
@@ -370,6 +372,8 @@ def _add_own_files(tar: tarfile.TarFile, home: Path, rel: str) -> None:
     auth = [a for a in (home / "auth.json", fleet / "auth.json", *fleet.glob("profiles/*/auth.json")) if a.exists()]
 
     def own(info: tarfile.TarInfo) -> Optional[tarfile.TarInfo]:
+        if info.name.rsplit("/", 1)[-1] in without:
+            return None
         path = root / info.name[len(rel):].lstrip("/")
         real = path.resolve()
         if (root.resolve() != root or not real.is_relative_to(root) or "auth.json" in (path.name, real.name)
@@ -399,15 +403,17 @@ def _without_keys(value: Any, keep: Collection[str]) -> Any:
             if not (isinstance(v, str) and _is_secret_config_key(str(k))) or v in keep or v.startswith("${")}
 
 
-def home_tar(home: Path, over: Optional[dict] = None, keys: Optional[Collection[str]] = None) -> bytes:
+def home_tar(home: Path, over: Optional[dict] = None, keys: Optional[Collection[str]] = None, box: str = "") -> bytes:
     """The per-run home: derived config (``over`` replaces whole top-level settings of it), soul, memory settings, and the provider and enabled plugins (the model lane is
     one of them). ``keys``: the only credentials the config may hold written out; None leaves it as it is. The profile's
-    ``prompt-trim.off`` is not sent: the config that is sent says off instead."""
+    ``prompt-trim.off`` is not sent: the config that is sent says off instead. ``box``: the provider of a helper in a box,
+    which is sent only what ``kanban_helper_sent`` names."""
     import hermes_yaml as yaml
     from agent.prompt_trim import OFF_FILE
     from hermes_cli.config import read_user_config_raw
     cfg = read_user_config_raw(home / "config.yaml")
-    sent = derive_config(cfg) | (over or {})
+    derived = derive_config(cfg)
+    sent = (kanban_helper_sent.config(derived, box) if box else derived) | (over or {})
     if (home / OFF_FILE).exists():
         sent["agent"] = {**(sent.get("agent") or {}), "prompt_trim": {"enabled": False}}
     if keys is not None:
@@ -416,11 +422,15 @@ def home_tar(home: Path, over: Optional[dict] = None, keys: Optional[Collection[
     out = io.BytesIO()
     with _HomeTar.open(fileobj=out, mode="w:gz", dereference=True) as tar:
         _add_bytes(tar, "config.yaml", text)
-        _add_memory(tar, home)
         plugins = (cfg.get("plugins") or {}).get("enabled") or []
-        for rel in ("SOUL.md", ".no-bundled-skills", "plugins/model-providers", *(f"plugins/{p}" for p in plugins)):
+        files = ["SOUL.md", ".no-bundled-skills", "plugins/model-providers", *(f"plugins/{p}" for p in plugins)]
+        if box:
+            files = [".no-bundled-skills", "plugins/model-providers"]
+        else:
+            _add_memory(tar, home)
+        for rel in files:
             if ".." not in rel:
-                _add_own_files(tar, home, rel)
+                _add_own_files(tar, home, rel, kanban_helper_sent.NOT_CODE if box else ())
     return out.getvalue()
 
 
