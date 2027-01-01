@@ -18,6 +18,8 @@ import logging
 from dataclasses import dataclass
 from typing import Optional
 
+from agent.redaction.url_params import url_masked_head
+
 logger = logging.getLogger(__name__)
 
 # Prompt-injection caps: unified diff, and new-output block (mirrors the 8k context_from truncation
@@ -56,7 +58,7 @@ def build_monitor_diff(old: str, new: str) -> str:
         )
     )
     if len(diff) > MAX_DIFF_CHARS:
-        diff = diff[:MAX_DIFF_CHARS] + "\n... [diff truncated]"
+        diff = url_masked_head(diff, MAX_DIFF_CHARS) + "\n... [diff truncated]"
     return diff
 
 
@@ -178,7 +180,7 @@ def check_monitor(job: dict, *, commit: bool = True) -> MonitorOutcome:
 
     shown_output = output
     if len(shown_output) > MAX_OUTPUT_CHARS:
-        shown_output = shown_output[:MAX_OUTPUT_CHARS] + "\n... [output truncated]"
+        shown_output = url_masked_head(shown_output, MAX_OUTPUT_CHARS) + "\n... [output truncated]"
 
     current = f"### Current output\n\n```\n{shown_output}\n```"
     if first_run:

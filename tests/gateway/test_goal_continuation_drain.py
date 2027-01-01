@@ -123,14 +123,11 @@ async def test_fifo_enqueued_continuation_is_drained_without_new_user_message():
     event = MessageEvent(text="do the thing", message_type=MessageType.TEXT, source=src)
 
     await adapter._process_message_background(event, key)
-    # The in-band drain hands off to a fresh task (#17758); let it run.
-    for _ in range(40):
-        # Wait for the SENDS, not just the handler calls: the delivery
-        # ledger hops to worker threads around each send, so the handler
-        # can return while reply-2's send is still in flight.
-        if len(adapter.sent) >= 2:
-            break
-        await asyncio.sleep(0.05)
+    # The in-band drain hands the session to a fresh tracked task (#17758). Await the task
+    # itself, so host load cannot fail this: it ends after reply-2's send and the guard release,
+    # and when nothing was drained there is no task and the assertions below fail at once.
+    while adapter._background_tasks:
+        await asyncio.gather(*adapter._background_tasks)
 
     assert handled == ["do the thing", CONTINUATION_TEXT], (
         "goal continuation was enqueued but never drained — "
@@ -138,8 +135,4 @@ async def test_fifo_enqueued_continuation_is_drained_without_new_user_message():
     )
     assert adapter.sent == ["reply-1", "reply-2"]
     # The drain task must have released the session guard when the chain ended.
-    for _ in range(40):
-        if key not in adapter._active_sessions:
-            break
-        await asyncio.sleep(0.05)
     assert key not in adapter._active_sessions
