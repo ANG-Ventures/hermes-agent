@@ -429,13 +429,13 @@ def _parks(c, tid):
 
 
 def _from_parks(rows, parks):
-    """``rows`` with a park's successor in another repo counted from the park. Its hand-back is of the run that the park
-    ended, so :func:`_history` counts it from the start of that run, next to the PR it replaced or even before it
-    (296b8c5694d5). Half a second after: what the same hand-back gave, and a line of that second, come first."""
+    """``rows`` with a park's successor counted from the park. Its hand-back is of the run that the park ended, so
+    :func:`_history` counts it from the start of that run, next to the PR it replaced or even before it (296b8c5694d5).
+    Half a second after: what the same hand-back gave, and a line of that second, come first."""
     def dated(row):
         # The park writes its event after the row: it can be of the next second.
-        first = min((when for old, new, when in parks
-                     if new == row.pr and old[0] != new[0] and row.since < when <= row.given + 1), default=None)
+        first = min((when for _, new, when in parks
+                     if new == row.pr and row.since < when <= row.given + 1), default=None)
         if first is None or row.since == row.given:   # the card's own record says when it got the PR
             return row
         at = min(first, row.given) + .5
