@@ -103,7 +103,7 @@ class RemoteHostUnreachable(RuntimeError):
 
 _SSH_TRANSPORT_RC = 255
 _BOARD_ROOT_RC = 86
-# t_69e47673: a card's workspace on a POOL host is created 0770 (kanbanw + the board root's setgid group, never
+# t_69e47673: a card's workspace on a POOL host is created 0770 (the worker login + the board root's setgid group, never
 # world-searchable): nothing but the worker uid reads it, and a 0775 tree put ~2M dirs inside a CI host's prism lane
 # reset walk; a 0770 dir is pruned at depth 1. `mkdir -m` is umask-independent and touches the LAST component only,
 # so an existing dir (a re-run, the board root) keeps its mode. The Studio local-uid hop keeps the umask (its access

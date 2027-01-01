@@ -115,7 +115,7 @@ def marker_sandbox_alive(marker: dict[str, Any]) -> bool:
 def remote_root(env: Any) -> str:
     """``<sandbox tmp>/hermes-bot-desktop``, suffixed with the login on an ssh host. A pool host's /tmp is
     shared by every login that works there: a root another login made 0700 refused mkdir to the next one
-    (kanbanw's, left when workers moved to the host owner's login), so every placed browser failed (t_f1a3ee84)."""
+    (a retired worker login's, left when workers moved to the host owner's login), so every placed browser failed (t_f1a3ee84)."""
     base = f"{streams.sandbox_temp_dir(env).rstrip('/')}/hermes-bot-desktop"
     login = getattr(env, "user", None) if streams.shell_joined(env) else None
     return f"{base}-{login}" if login else base

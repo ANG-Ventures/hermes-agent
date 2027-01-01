@@ -96,7 +96,7 @@ def run_git_group(argv: Sequence[str], timeout: float,
 # Rule 3 is the proof that the checkout finished. `git worktree add` writes the admin dir's index through
 # index.lock: for the whole checkout the admin dir has index.lock and no index, and the index appears (by rename)
 # only once every file is written (measured: Studio git 2.53.0, a smudge filter sleeping per file, the admin dir
-# sampled every 0.5 s; test_a_running_add_is_held_on_rule_3_at_every_sample repeats it in CI on Linux, and the
+# sampled every 0.5 s; test_a_running_add_is_held_on_rule_3_at_every_sample repeats it in CI on Linux, and
 # the pool hosts run git 2.53.0). What can remain after rule 3 holds is the unlock of
 # `initializing`; rule 4's age is margin for that instant between the index rename and the unlock, not the proof.
 # A tree with an index, no index.lock and an old `initializing` lock is one whose add was killed in that instant

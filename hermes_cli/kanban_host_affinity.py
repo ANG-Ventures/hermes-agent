@@ -17,7 +17,7 @@ kind of binding (card t_9eeb9c40): the work TARGETS that host over ssh (a pool h
 GPUs, its Bambuddy), so the card may only run where the reach matrix proves a
 route to it (:func:`manifest_targets` feeds ``reach_allowed_hosts``). It is
 never a pin: the target host's own pool worker usually cannot do the work
-(kanbanw has no GPU access under the I-4 device lock).
+(the worker login has no GPU access under the I-4 device lock).
 
 This module answers ``{skill: why}`` for a card's skills, resolved against the
 ASSIGNEE profile's skill dirs (same roots as the worker). Lookups are cached
