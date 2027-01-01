@@ -387,11 +387,11 @@ def test_a_release_killed_between_its_two_renames_has_kept_what_was_in_the_wal(a
         assert Path(f"{at.file()}-wal").stat().st_size
         rename, renamed = os.rename, []
 
-        def killed(source, target):
+        def killed(source, target, **folders):
             renamed.append(source)
             if len(renamed) == 2:
                 raise KeyboardInterrupt
-            rename(source, target)
+            rename(source, target, **folders)
 
         with monkeypatch.context() as patch, pytest.raises(KeyboardInterrupt):
             patch.setattr(os, "rename", killed)
@@ -697,8 +697,8 @@ def _heat_that_dies_before_it_registers(at: _Home, monkeypatch) -> None:
     """The heat's file has the session's name and the transaction that registers it never commits."""
     publish = session_file.publish
 
-    def then_dies(made: Path, path: Path) -> None:
-        publish(made, path)
+    def then_dies(made: Path, path: Path, which: tuple[int, int]) -> None:
+        publish(made, path, which)
         raise _Died
 
     monkeypatch.setattr(session_file, "publish", then_dies)
@@ -1089,8 +1089,8 @@ def test_a_connection_opened_at_the_sessions_name_while_a_heat_publishes_shares_
     opened = []
     publish = session_file.publish
 
-    def publish_then_a_turn_opens_it(made, path):
-        publish(made, path)
+    def publish_then_a_turn_opens_it(made, path, which):
+        publish(made, path, which)
         conn = sqlite3.connect(path, isolation_level=None, timeout=0)
         conn.execute("SELECT COUNT(*) FROM messages").fetchone()
         opened.append(conn)
