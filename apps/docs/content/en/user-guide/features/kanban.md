@@ -1548,17 +1548,19 @@ leaves it when all its events are overtaken. The reason is in the wake ledger.
 
 With `kanban.wake_window.sendback_line_only: true`, the line of a send-back
 (`changes_requested`, `prism-sendback`) starts no turn while the card's worker is on it
-again. The line waits in the window and leaves with the next message the chat gets for any
-other reason. It needs the window (`min_wait` above `0`) and the event's type on
-`straight_to_chat`; otherwise, and with the key off (the default), nothing changes. The key
-is read at every event and while a line waits, with no restart.
+again. The line waits in the window and leaves with the next card message the chat gets for
+any other reason; a person's message or a background job's result does not take it along.
+It fills the room the other cards leave under `max_cards`, so with `max_cards: 1` it leaves
+only with another wake of its own card. It needs the window (`min_wait` above `0`) and the
+event's type on `straight_to_chat`; otherwise, and with the key off (the default), nothing
+changes. The key is read at every event and while a line waits, with no restart.
 
 "On it again" is read from the board: a worker claimed the card after the send-back, and
 that run is open, or it ended by handing the work back (`review_requested` or `completed`).
 A run that began before the send-back, or a reviewer's run, does not count. The board is
-asked when the event arrives and every 10 seconds while the line waits, so a worker that
-starts within `min_wait` counts too. A chat that gets the event at once under `quiet_first`
-gets it before its worker has started, and so as a turn.
+asked when the event arrives, every 10 seconds while the line waits, and right before a
+message leaves, so a worker that starts within `min_wait` counts too. A chat that gets the
+event at once under `quiet_first` gets it before its worker has started, and so as a turn.
 
 When the run ends any other way (crash, timeout, block, reclaim), the line is an ordinary
 wake again: its wait counts from the event, so it normally leaves within 10 seconds of the

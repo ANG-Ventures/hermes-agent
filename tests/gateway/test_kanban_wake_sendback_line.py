@@ -57,7 +57,7 @@ def test_a_running_worker_makes_the_send_back_a_line_that_starts_no_turn(env, na
     row = _claim(tid, event)
     assert row["outcome"] == "straight_to_chat"
     assert row["reason"] == (f"worker run {run} is open since this send-back: "
-                             "the line waits for the chat's next message and starts no turn")
+                             "the line waits for the chat's next card message and starts no turn")
     _write(other, EVENTS["detached-run-ok"][0])   # the next message takes it along
     tick(env)
     (text,) = _release(env, after=20_000.0)
@@ -73,6 +73,29 @@ def test_a_worker_that_starts_while_the_line_waits_makes_it_line_only(env):
     assert "starts no turn" not in _claim(tid, event)["reason"]
     _start(tid)
     assert _release(env) == [] and "starts no turn" in _claim(tid, event)["reason"]
+
+
+def test_a_worker_that_starts_right_before_the_release_is_seen(env):
+    """The last answer is younger than ``ASK_S`` when the wait ends: it does not stand (Prism a52229daf200)."""
+    (tid,) = _cards(env, min_wait=5)
+    event = _send_back(tid)
+    assert tick(env) == []
+    _start(tid)
+    assert _release(env, after=6.0) == [] and "starts no turn" in _claim(tid, event)["reason"]
+
+
+def test_lines_take_the_room_the_other_cards_leave(env):
+    """Older lines that fill a message by themselves do not keep each other back (Prism cb4bddea4cea)."""
+    *lines, other = _cards(env, 3, max_cards=2)
+    for tid in lines:
+        _send_back(tid)
+        _start(tid)
+    assert tick(env) == [] and _release(env) == []
+    _write(other, EVENTS["detached-run-ok"][0])
+    tick(env)
+    (text,) = _release(env, after=20_000.0)
+    assert f"- {other}" in text and sum(f"- {tid}" in text for tid in lines) == 1
+    assert len(_store(env["runner"]).window) == 1
 
 
 @pytest.mark.parametrize("case", ["no run", "an older run", "a reviewer's run", "key off", "no window"])
@@ -99,13 +122,13 @@ def test_otherwise_the_send_back_starts_a_turn_as_before(env, case):
 
 
 @pytest.mark.parametrize("restart", [False, True])
-@pytest.mark.parametrize("outcome, status", [("crashed", "ready"), ("timed_out", "ready"), ("reclaimed", "ready")])
-def test_a_run_that_dies_later_gives_the_chat_its_turn(env, outcome, status, restart):
+@pytest.mark.parametrize("outcome", ["crashed", "timed_out", "reclaimed"])
+def test_a_run_that_dies_later_gives_the_chat_its_turn(env, outcome, restart):
     (tid,) = _cards(env)
     event = _send_back(tid)
     run = _start(tid)
     assert tick(env) == [] and _release(env) == []
-    _end(tid, outcome, status)
+    _end(tid, outcome, "ready")
     if restart:   # the next gateway has only the file
         if _store(env["runner"]).unsaved:   # what the watch does after its pass
             _store(env["runner"]).write()
