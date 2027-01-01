@@ -23352,9 +23352,7 @@ def _extract_explicit_dispatch_file_paths(body: Optional[str]) -> set[str]:
 
 
 _SCOPE_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s*declared\s+file\s+scope\s*#*\s*$", re.IGNORECASE)
-_ANY_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s")
 _SCOPE_ANY_RE = re.compile(r"^\s*scope\s*:\s*any\s*$", re.IGNORECASE | re.MULTILINE)
-_SCOPE_ENTRY_TEXT_RE = re.compile(r"^\s*(?:[-*+]\s+)*[^\s*+-]")   # its text begins with no sign glued to it
 
 
 def card_declared_scope(body: Optional[str]) -> tuple[list[str], str]:
@@ -23368,32 +23366,15 @@ def card_declared_scope(body: Optional[str]) -> tuple[list[str], str]:
     """
     text = body or ""
     lines = _attrs.card_lines(text, _SCOPE_ANY_RE, _SCOPE_HEADING_RE)   # only a line at the top level declares
-    if any(top and _SCOPE_ANY_RE.match(ln) for ln, top, _ in lines):
+    if any(ln.top and _SCOPE_ANY_RE.match(ln.text) for ln in lines):
         return [], "any"
-    start = next((i for i, (ln, top, _) in enumerate(lines) if top and _SCOPE_HEADING_RE.match(ln)), None)
+    start = next((i for i, ln in enumerate(lines) if ln.top and _SCOPE_HEADING_RE.match(ln.text)), None)
     if start is None:
         return _attrs.ProsePaths(_extract_explicit_dispatch_file_paths(text)), "inferred"
     level = len(lines[start][0].strip()) - len(lines[start][0].strip().lstrip("#"))
-    entries: list[str] = []
-    for ln, top, bullet in lines[start + 1:]:
-        if _ANY_HEADING_RE.match(ln):
-            if top and len(ln.strip()) - len(ln.strip().lstrip("#")) <= level:
-                break
-            continue  # a nested sub-heading (``### repo``) stays inside the section
-        tokens = ln.strip().lstrip("-*+").strip().replace("`", " ").replace(",", " ").split()
-        if not tokens:
-            continue
-        if tokens[0].endswith(":"):
-            # A label (``owner/repo:`` / ``Files:``). Paths on the same line
-            # are still entries; dropping them emptied the scope, and an empty
-            # scope is unrestricted (Prism 994ce9334b80).
-            entries.extend(t for t in tokens[1:] if _normalize_dispatch_file_path(t))
-            continue
-        if tokens[0].lower() == "any":
-            if (top or bullet) and _SCOPE_ENTRY_TEXT_RE.match(ln):
-                return [], "any"
-            continue   # text inside a bullet, or a flag (`-any`): too little to lift the limit
-        entries.append(tokens[0])
+    entries = _attrs.scope_entries(lines[start:], level, _normalize_dispatch_file_path)
+    if entries is None:
+        return [], "any"
     if not entries:
         # A declaration that names nothing must not widen the scope to
         # unrestricted: fall back to the explicit-path inference it replaced
