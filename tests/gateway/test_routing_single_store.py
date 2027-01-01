@@ -1323,3 +1323,33 @@ def test_a_slack_row_under_the_old_key_does_not_replace_a_session_of_the_new_key
         assert got == {"T1": "mine", "T2": "recent"}
         recover()
         recover = lambda: None
+
+
+@pytest.mark.parametrize("first, second", [("T1", "T2"), ("T2", "T1")])
+@pytest.mark.parametrize("choice, restarts, kept", [(False, 1, False), (False, 2, False), (None, 1, True)])
+def test_a_yolo_off_before_a_restart_in_the_outage_outranks_the_slack_row_under_the_old_key(
+        open_store, unread, first, second, choice, restarts, kept):
+    """T2 switches the /yolo of its row off in the outage: the restart reads that from the file, where a route without
+    a choice reads as off too, but gets its row's."""
+    old, now = MOVES["slack workspace"][0], datetime.now()
+    key = "agent:main:slack:dm:T2:D1"
+    store = open_store()
+    _slack_sessions(store, mine=(old, "T1"), theirs=(old, "T2"))
+    _seed_rows(store, {}, {old: _row(old, _slack("T2"), "theirs", now, yolo=True, reasoning_override={"effort": "high"})})
+    _file(store).unlink()
+    store = open_store()
+    recover = unread(store)
+    got = {team: store.get_or_create_session(_slack(team)).session_id for team in (first, second)}
+    assert got == {"T1": "mine", "T2": "theirs"}
+    if choice is not None:
+        store.set_session_yolo(key, choice)
+    for _ in range(restarts):
+        store, recover = _restarted_in_outage(open_store, unread, store)
+    recover()
+    for _ in ("after the outage", "after a restart"):
+        _routes(store)
+        entry = store._entries[key]
+        assert (entry.session_id, entry.yolo, entry.reasoning_override) == ("theirs", kept, {"effort": "high"})
+        store.flush()
+        store.close_all_db_handles()
+        store = open_store()

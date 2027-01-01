@@ -116,6 +116,7 @@ class RoutingIndexState:
     outage_moves: dict[str, list[str]] = field(default_factory=dict)
     outage_moved_keys: set[str] = field(default_factory=set)  # every key in those lists: each row has one owner
     disputed_file_routes: dict[str, SessionEntry] = field(default_factory=dict)  # the session's row names another workspace
+    file_yolo_offs: set[str] = field(default_factory=set)  # keys that the loaded sessions.json itself has a /yolo off for
     # Sessions given back whose rows still name the claimer, each with its owner's route once that is known.
     undone_claims: dict[str, Optional[SessionEntry]] = field(default_factory=dict)
     reconcile_in_progress: bool = False
@@ -229,13 +230,17 @@ class RoutingIndexState:
     ) -> None:
         """Give each Slack row still under its chat's old key to the live route under the key with the row's workspace,
         where no move says so: another workspace's route had left the old key first, or the move was before a restart in
-        the outage. Only a route on the row's session, or one the user made here (a /new) in its place."""
+        the outage. Only a route on the row's session, or one the user made here (a /new) in its place. state.db has no
+        row under the new key, so the file's is from this outage: a /yolo off in it is newer than the old key's row."""
         for old in [key for key in followed if key.split(":")[2:3] == ["slack"]]:
             row, parts = _json_object(followed[old][2]) or {}, old.split(":")
             key = ":".join((*parts[:4], _scope(row) or "", *parts[4:]))
             if key in followed or key not in self.entries or key not in current:
                 continue
-            if current[key]["session_id"] == row.get("session_id") or self.entries[key].touched is None:
+            touched = self.entries[key].touched
+            if current[key]["session_id"] == row.get("session_id") or touched is None:
+                if key in self.file_yolo_offs and touched is not None and "yolo" not in touched:
+                    self.entries[key].yolo = False  # now it counts as set here, and the row does not replace it
                 del followed[old]
                 followed[key] = self._row_under_new_key(key, row, current[key], {}, parse)
                 self.db_retirements |= {old} - current.keys()
@@ -408,6 +413,9 @@ class SessionStoreHost:
         index. Only the key is kept: no route becomes routable again."""
         if self._routing_file_is_only_copy:
             return
+        if isinstance(in_file, dict):  # the file's own words: the import reads an on, or no choice, as off too
+            self._state.file_yolo_offs = {key for key, row in in_file.items() if isinstance(row, dict)
+                                          and row.get("yolo_toggle", row.get("yolo")) is False}
         found = self._routing_file.only_here.union(key for key in in_file if key.split(":")[2:3] == ["local"])
         if db_read and (store := self._routing_persistence) is not None:
             meta_key = f"gateway.sessions_json_only_routes.v1.{Path(self.sessions_dir).resolve()}"
