@@ -149,7 +149,7 @@ def _passed_on(res, tid, needle, status="review"):
 def test_without_a_plain_true_brief_and_executor_are_todays(rig, value):
     rig.switch(value)
     for row, table in ah.ALLOWED.items():
-        entry = {"row": row, "home_sid": rig.sid, "task_id": "t_1", "delegation_id": "del-1", "verdict_nonce": "n"}
+        entry = {"row": row, "home_chat_sid": rig.sid, "task_id": "t_1", "delegation_id": "del-1", "verdict_nonce": "n"}
         goal = ah.build_goal(entry)
         assert f"allowed actions: {', '.join(sorted(table))}.\n" in goal
         assert "For this chat you may also" not in goal
@@ -162,9 +162,27 @@ def test_without_a_plain_true_brief_and_executor_are_todays(rig, value):
 
 def test_an_absent_block_or_another_chats_key_is_off(rig):
     (get_hermes_home() / "config.yaml").write_text("{}")
-    assert not wide.on({"home_sid": rig.sid})
+    assert not wide.on({"home_chat_sid": rig.sid})
     rig.switch(True)
-    assert wide.on({"home_sid": rig.sid}) and not wide.on({"home_sid": "another"}) and not wide.on({})
+    assert wide.on({"home_chat_sid": rig.sid}) and not wide.on({"home_chat_sid": "another"}) and not wide.on({})
+
+
+@pytest.mark.parametrize("current,on", [(False, False), (None, False), (True, True)])
+def test_the_chat_decides_and_not_an_older_session_that_the_card_holds(rig, current, on):
+    chats = {"old": not on, **({} if current is None else {"current": current})}
+    (get_hermes_home() / "config.yaml").write_text(json.dumps(
+        {"delegation": {"boomerang": {"wake_child": {"wide_actions": chats}}}}))
+    assert wide.on({"home_chat_sid": "current", "home_sid": "old"}) is on
+    assert not wide.on({"home_chat_sid": "", "home_sid": "old"})   # no live chat
+
+
+def test_a_card_of_a_chats_older_session_is_off_when_the_chat_is(rig):
+    tid, entry = rig.mechanical()
+    entry = ah.BoomerangWakeState().update_claim(entry["key"], home_sid="old")
+    (get_hermes_home() / "config.yaml").write_text(json.dumps(
+        {"delegation": {"boomerang": {"wake_child": {"wide_actions": {"old": True, rig.sid: False}}}}}))
+    assert "For this chat you may also" not in ah.build_goal(entry)
+    assert not _do(entry, "note")["ok"] and not _comments(tid)
 
 
 def test_a_config_that_is_broken_now_is_off(rig):
@@ -188,7 +206,7 @@ def test_a_card_that_holds_its_chats_session_key_follows_the_chats_switch(rig):
 
 @pytest.mark.parametrize("row", sorted(wide.ADDED))
 def test_the_brief_names_what_the_switch_adds(rig, row):
-    goal = ah.build_goal({"row": row, "home_sid": rig.sid, "task_id": "t_1", "delegation_id": "d", "verdict_nonce": "n"})
+    goal = ah.build_goal({"row": row, "home_chat_sid": rig.sid, "task_id": "t_1", "delegation_id": "d", "verdict_nonce": "n"})
     assert f"allowed actions: {', '.join(sorted(ah.ALLOWED[row] | wide.ADDED[row]))}.\n" in goal
     assert {a for a in wide.ACTIONS if f"\n- {a}: " in goal} == wide.ADDED[row]
 
@@ -475,6 +493,64 @@ def test_note_writes_one_comment(rig):
     assert _do(entry, "note", summary="the handback matches the PR")["ok"]
     [(author, body)] = _comments(tid)
     assert author == ah.AUTHOR and "note: the handback matches the PR" in body
+
+
+# --- a write that fails ---------------------------------------------------------------------------------------------
+
+def _receipts(tid):
+    with kb.connect_closing() as conn:
+        return [e.payload["action"] for e in kb.list_events(conn, tid) if e.kind == ah.RECEIPT_KIND]
+
+
+def _refuse(*_a, **_k):
+    raise ValueError("the board says no")
+
+
+@pytest.mark.parametrize("fails", ["add_comment", "_append_event"])
+@pytest.mark.parametrize("action,said", [
+    ("note", {"summary": "read it"}), ("drop_followup", {"drops": [{"item": ITEM, "why": "done in the PR"}]})])
+def test_a_comment_that_is_the_action_and_its_receipt_are_written_both_or_neither(rig, action, said, fails):
+    tid, entry = _finished(rig)
+    with rig.mp.context() as mp:
+        mp.setattr(kb, fails, _refuse)
+        _passed_on(_do(entry, action, **said), tid, "the board says no", status="done")
+    assert not _comments(tid) and not _receipts(tid)
+    assert _do(entry, action, **said)["ok"]
+    assert len(_comments(tid)) == 1 and _receipts(tid) == [action]
+    assert _do(entry, action, **said).get("noop") and len(_comments(tid)) == 1
+
+
+@pytest.mark.parametrize("action,said,status", [
+    ("close", {"resolve_obligation": "it is merged"}, "done"), ("park", {"park": {"until": "+6h"}}, "scheduled"),
+    ("resolve_obligation", {}, "review")])
+def test_an_action_whose_receipt_fails_says_that_it_is_done_and_is_not_done_twice(rig, action, said, status):
+    tid, entry, _ob = rig.job()
+    real = kb._append_event
+
+    def no_receipt(conn, task_id, kind, *args, **kw):
+        return _refuse() if kind == ah.RECEIPT_KIND else real(conn, task_id, kind, *args, **kw)
+
+    with rig.mp.context() as mp:
+        mp.setattr(kb, "_append_event", no_receipt)
+        res = _do(entry, action, **said)
+    assert not res["ok"] and f"{action} is done on the board" in res["reason"] and "the board says no" in res["reason"]
+    assert _status(tid) == status and not _receipts(tid)
+    with kb.connect_closing() as conn:
+        before = len(kb.list_events(conn, tid))
+    assert _do(entry, action, **said)["reason"] in ah._SUPERSEDE_REASONS
+    with kb.connect_closing() as conn:
+        assert len(kb.list_events(conn, tid)) == before
+
+
+@pytest.mark.parametrize("action,fails,said", [
+    ("close", "complete_task", {}), ("park", "block_task", {"park": {"until": "+6h"}})])
+def test_an_action_that_the_board_refused_can_be_tried_again(rig, action, fails, said):
+    tid, entry = rig.mechanical()
+    with rig.mp.context() as mp:
+        mp.setattr(kb, fails, _refuse)
+        _passed_on(_do(entry, action, **said), tid, "the board says no")
+    assert not _receipts(tid) and not _comments(tid)
+    assert _do(entry, action, **said)["ok"] and _receipts(tid) == [action]
 
 
 # --- every action --------------------------------------------------------------------------------------------------

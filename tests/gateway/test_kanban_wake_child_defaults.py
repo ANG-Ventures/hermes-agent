@@ -55,7 +55,7 @@ def effective(tmp_path, monkeypatch):
                 "brief_facts, brief_diff_lines": kanban_wake_facts._settings(),
                 "normal_priority": delegated_child_qos._helper_at_normal_priority(),
                 "placement, pool_profile": kanban_wake_pool._settings(),
-                "wide_actions": kanban_wake_wide.on({"home_sid": HOME_SID}),
+                "wide_actions": kanban_wake_wide.on({"home_chat_sid": HOME_SID}),
             }
     return read
 

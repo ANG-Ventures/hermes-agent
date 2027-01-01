@@ -3,8 +3,8 @@
 Owner, Discord 1588587377499177040: a trial. A helper has no board access. It returns a verdict, and the executor of
 ``kanban_boomerang_wake`` asks :func:`plan` whether the verdict may be applied, then :func:`write` to apply it.
 
-Switch: ``delegation.boomerang.wake_child.wide_actions.<home session id>: true``, read at every use. Anything but a plain
-true, or a config that cannot be read, is off, and then nothing here changes what a helper may do. Each action also has a
+Switch: ``delegation.boomerang.wake_child.wide_actions.<home session id>: true``, read at every use, for the session of
+the chat that the event resolves to. Anything but a plain true, or a config that cannot be read, is off, and then nothing here changes what a helper may do. Each action also has a
 stop file under ``state/`` (:data:`STOP_FILES`) that refuses it for every chat.
 
 ``close`` asks the card closer itself (hermes-home ``kanban-review-merge-pass.py --dry-run --pr``, which writes nothing)
@@ -31,6 +31,8 @@ from gateway import kanban_boomerang_yes as _yes
 logger = logging.getLogger(__name__)
 
 CLOSE, PARK, RESOLVE, DROP, NOTE = "close", "park", "resolve_obligation", "drop_followup", "note"
+#: The comment is the whole action: ``kanban_wake_receipt.commit`` writes it with the receipt, both or neither.
+COMMENT_ONLY = frozenset({DROP, NOTE})
 #: wake row -> the actions the switch adds to ``kanban_boomerang_wake.ALLOWED``.
 ADDED = {
     "completed": frozenset({DROP, NOTE}),
@@ -81,8 +83,9 @@ class Refused(RuntimeError):
 # --- the switch ---------------------------------------------------------------------------------------------------
 
 def on(entry: dict) -> bool:
-    """The switch of the event's home chat (blocking). The config is read strictly: of a file that is broken now, the
-    last good copy may still say true."""
+    """The switch of the chat the event resolved to at dispatch (blocking). An older session id that the card still holds
+    decides nothing, and an event without a live chat is off. The config is read strictly: of a file that is broken now,
+    the last good copy may still say true."""
     from gateway.kanban_wake_child_route import wake_child_cfg
     from hermes_cli.config_store import ConfigLayer, ConfigStore, OnReadError
 
@@ -92,25 +95,22 @@ def on(entry: dict) -> bool:
     except Exception as exc:  # health: allow BLE001 -- an unreadable switch is off
         logger.warning("kanban wide actions: switch not read, off: %s", type(exc).__name__)
         return False
-    return isinstance(chats, dict) and any(
-        chats.get(str(sid)) is True for sid in (entry.get("home_chat_sid"), entry.get("home_sid")) if sid)
+    return isinstance(chats, dict) and chats.get(entry.get("home_chat_sid") or "") is True
 
 
 async def at_dispatch(runner: Any, entry: dict) -> bool:
-    """Note the session id of the event's chat on the claim: a card may hold a session key, an older session of the chat
-    or an operator's name instead. True: the chat keeps its helper for a ``mechanical_wake`` type that is listed on
+    """Note the session id of the event's chat on the claim, for :func:`on`: a card may hold a session key, an older
+    session of the chat or an operator's name instead. True: the chat keeps its helper for a ``mechanical_wake`` type that is listed on
     ``straight_to_chat``."""
     from gateway import kanban_boomerang_wake as ah
 
-    if entry.get("row") not in ADDED:
-        return False
     try:
         home = await asyncio.to_thread(ah._entry_home, getattr(runner, "session_store", None), entry,  # noqa: SLF001
                                        entry.get("home_sid") or "")
         entry["home_chat_sid"] = str(getattr(home, "session_id", "") or "")
-    except Exception as exc:  # health: allow BLE001 -- the card's own id still decides
+    except Exception as exc:  # health: allow BLE001 -- a chat that cannot be read has no switch
         logger.warning("kanban wide actions: chat of %s not read: %s", entry.get("task_id"), type(exc).__name__)
-    return entry["row"] == ah.ROW_MECHANICAL_WAKE and await asyncio.to_thread(on, entry)
+    return entry.get("row") == ah.ROW_MECHANICAL_WAKE and await asyncio.to_thread(on, entry)
 
 
 def added(entry: dict) -> frozenset:
@@ -357,8 +357,8 @@ def _tied_to_card(tid: str, merged: list) -> str:
 # --- the write ----------------------------------------------------------------------------------------------------
 
 def write(kb: Any, conn: Any, entry: dict, verdict: dict, summary: str) -> None:
-    """The board write of a planned verdict, inside the executor's ``mutation_actor``. What the board says against it
-    is raised as :class:`Refused`."""
+    """The board write of a planned verdict, inside the executor's ``mutation_actor``; nothing for :data:`COMMENT_ONLY`,
+    which the receipt's transaction writes. What the board says against it is raised as :class:`Refused`."""
     try:
         _write(kb, conn, entry, verdict, summary)
     except Exception as exc:
@@ -366,8 +366,6 @@ def write(kb: Any, conn: Any, entry: dict, verdict: dict, summary: str) -> None:
 
 
 def _write(kb: Any, conn: Any, entry: dict, verdict: dict, summary: str) -> None:
-    from gateway.kanban_boomerang_wake import MARKER
-
     action, tid, made = verdict["action"], entry["task_id"], verdict["_plan"]
     if made.obligation:
         # Before a close: the board cannot do both in one transaction, and a refusal here leaves the card in review.
@@ -382,11 +380,16 @@ def _write(kb: Any, conn: Any, entry: dict, verdict: dict, summary: str) -> None
     elif action == PARK:
         if not kb.block_task(conn, tid, kind="deferred", until=made.until, reason=made.reason):
             raise RuntimeError("park refused")
-    elif action == DROP:
-        # An operator's label, because close_receipts.py counts no other answer. The mark comes first: without it the
-        # comment would count as the operator acting on the card, and end the closer's hold after an operator's park.
-        head = f"{MARKER} {DROP} (delegation {entry['delegation_id']})"
-        kb.add_comment(conn, tid, _yes.APPROVE_BY, "\n".join((head, *made.lines)))
+
+
+def drop_comment(entry: dict, verdict: dict) -> tuple:
+    """``(author, text)`` of a drop. An operator's label, because close_receipts.py counts no other answer. The mark comes
+    first: without it the comment would count as the operator acting on the card, and end the closer's hold after an
+    operator's park."""
+    from gateway.kanban_boomerang_wake import MARKER
+
+    head = f"{MARKER} {DROP} (delegation {entry['delegation_id']})"
+    return _yes.APPROVE_BY, "\n".join((head, *verdict["_plan"].lines))
 
 
 def _resolve(conn: Any, made: Plan) -> None:

@@ -1413,7 +1413,8 @@ hermes config set delegation.boomerang.wake_child.wide_actions.20261231_004328_3
 | a park that ran out (`review_park_return`) | close, park again, drop a follow-up |
 
 - **Off** is the default: no entry, or anything but `true`. The key is read at each event and again at
-  each verdict, with no restart. `hermes config unset` on the same key turns it off.
+  each verdict, with no restart. `hermes config unset` on the same key turns it off. The id is that of the
+  session the chat has now, also for a card made in an older session of it; after `/new` set the new one.
 - **Close** asks the installation's card closer first (`scripts/kanban-review-merge-pass.py` in the Hermes root, as
   a dry run). When it says no, or is not installed, the event goes to the chat with the reason. A card
   with an open PR, a `merge-hold:` comment, `operator-read: required`, another open obligation or a
