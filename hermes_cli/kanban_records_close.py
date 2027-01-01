@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -262,9 +263,10 @@ class Replay:
             return follows or (later and not certain)
         # Events without a line came after the anchor (raw SQL, an older build, the journal off), and the line can be from
         # before or after them. Their second is known: what did the clock say at this line, had nobody set it since the
-        # anchor? No answer when it was set back before those events: their second is then from another clock.
+        # anchor? No answer when it was set back before those events (their second is then from another clock), nor across
+        # a reboot: of two boots only the order is known.
         at, gap = kanban_journal.stamp(anchor), kanban_journal.mono_gap(record, anchor)
-        return later or (gap is not None and int(at) <= self._newest_at < at + gap / 10**9)
+        return later or (gap is not None and gap < math.inf and int(at) <= self._newest_at < at + gap / 10**9)
 
     def had_event(self, record: dict, kind: str, second: int) -> bool:
         """Is the event on the board? ``line_id`` says so. A line without one, or a board without the column, has only

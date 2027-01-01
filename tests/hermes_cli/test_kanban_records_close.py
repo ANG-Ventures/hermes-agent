@@ -1164,14 +1164,16 @@ def test_an_event_without_a_line_does_not_hide_what_came_after_it(conn, monkeypa
     assert close.close_condition(tid) == before and before.state == "waived"
 
 
-def test_an_event_without_a_line_does_not_bring_back_a_lost_close(conn, monkeypatch, tmp_path, clock):
-    """Only the second of that event tells the lost close from a new one."""
+@pytest.mark.parametrize("boots", [["a"], ["a", "b"]])
+def test_an_event_without_a_line_does_not_bring_back_a_lost_close(conn, monkeypatch, tmp_path, clock, boots):
+    """Only the second of that event tells the lost close from a new one, also after a reboot (Prism 1c83ffcf4c8f)."""
     monkeypatch.setattr(records, "caller_proof", lambda: ("apollo", "operator"))
     mono = iter(range(0, 10**12, 10**10))   # ten seconds from line to line
-    monkeypatch.setattr(journal, "monotonic", lambda: ["boot", next(mono)])
+    monkeypatch.setattr(journal, "monotonic", lambda: [boots[0], next(mono)])
     clock(0.5)
     tid = kb.create_task(conn, title="live", close_when="manual")
     old = _snapshot(conn, tmp_path).rename(tmp_path / "old.db")
+    monkeypatch.setattr(journal, "monotonic", lambda: [boots[-1], next(mono)])
     clock(20.5)
     assert _cli("records", "close", "met", tid, "read") == 0
     _back_to(conn, old)

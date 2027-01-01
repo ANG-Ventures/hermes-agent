@@ -40,9 +40,9 @@ event, whatever the wall clock said. The event and its line have the same random
 older build wrote it), a line counts as later by its place in the file or by its time.
 When that event has no line at all (raw SQL wrote it, or the journal was off), the newest
 event that has one takes its place, and ``mono`` says whether a line came after the second
-of the event without a line. Two cases are left to the time alone, later than the snapshot's
-newest second: none of the newest 10,000 events has a line, or the clock was set back between
-the two events.
+of the event without a line. Three cases are left to the time alone, later than the snapshot's
+newest second: none of the newest 10,000 events has a line, the clock was set back between
+the two events, or the line is from a later boot than the event that has one.
 
 Replay is idempotent: re-running against the same snapshot and journal produces
 the same DB. A comment is present when its id is taken and (task_id, author,
