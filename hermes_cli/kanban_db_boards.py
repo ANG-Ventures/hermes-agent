@@ -40,6 +40,18 @@ def _default_board_display_name(slug: str) -> str:
     return " ".join(part.capitalize() for part in slug.replace("_", "-").split("-") if part) or slug
 
 
+def listed_db_path(slug: str) -> Path:
+    """The file an open of a LISTED board reaches: the ``HERMES_KANBAN_DB`` pin when there is one, else the board's
+    own. :func:`kanban_db.kanban_db_path` without its refusal of a pin on another board: a sweep or a report visits
+    what is on disk, it does not name a board."""
+    override = _kb._kanban_path_override("HERMES_KANBAN_DB")
+    if not override:
+        return _kb._board_db_path_ignoring_pin(slug)
+    path = Path(override).expanduser()
+    _kb._refuse_if_override_escapes_hermes_home(path)
+    return path
+
+
 def read_board_metadata(board: Optional[str] = None) -> dict:
     """Return ``board.json`` contents (or synthesized defaults).
 
@@ -48,20 +60,15 @@ def read_board_metadata(board: Optional[str] = None) -> dict:
     Includes the canonical ``slug`` and ``db_path`` so the caller
     doesn't need to reconstruct them.
 
-    The ``db_path`` resolve is REPORTING where a board's DB would live, not a
-    claim to be addressing that board, so it runs inside
-    :func:`enumerating_boards`. Without that it trips the pin-contradiction
-    refusal and breaks the "never raises" contract above — which matters most
-    exactly where it is least expected: this function IS the discovery
-    fallback for every board sweep in the fleet (:func:`sweep_boards`). That branch runs when
-    ``list_boards()`` itself failed — i.e. already degraded — and it is
-    evaluated BEFORE ``enumerating_each()`` can stamp anything, so neither the
-    extent nor the value-provenance mark reached it.
+    ``db_path`` REPORTS where the board's DB is (:func:`listed_db_path`), it does
+    not address that board: a pin on another board must not refuse here. That would
+    break the "never raises" contract where it matters most, because this function
+    IS the fallback of every board sweep when ``list_boards()`` itself failed
+    (:func:`sweep_boards`).
 
-    Note what is deliberately NOT done here: the returned ``slug`` is left
-    unstamped. Only an enumerator (:func:`list_boards`, :func:`enumerating_each`)
-    marks provenance, so a caller that NAMES a board still refuses when it goes
-    on to open it.
+    The returned ``slug`` is left unstamped (only :func:`list_boards` marks
+    provenance), so a caller that NAMES a board still refuses when it goes on to
+    open it.
     """
     slug = _kb._slug_or_default(board)
     meta: dict[str, Any] = {
@@ -90,8 +97,7 @@ def read_board_metadata(board: Optional[str] = None) -> dict:
                 meta.update(raw)
     except (OSError, json.JSONDecodeError):
         pass
-    with _kb.enumerating_boards():
-        meta["db_path"] = str(_kb.kanban_db_path(slug))
+    meta["db_path"] = str(listed_db_path(slug))
     return meta
 
 
@@ -99,11 +105,13 @@ def write_board_metadata(
     board: Optional[str], *, name: Optional[str] = None, description: Optional[str] = None,
     icon: Optional[str] = None, color: Optional[str] = None, archived: Optional[bool] = None,
     default_workdir: Optional[str] = None, project_id: Optional[str] = None,
-    project_profile: Optional[str] = None,
+    project_profile: Optional[str] = None, db_path: Optional[Path] = None,
 ) -> dict:
     """Create/update ``board.json``; unmentioned fields are preserved, ``created_at``
     set on first write. ``project_id``/``project_profile``/``default_workdir``: ``None`` =
-    unchanged, "" = clear (not validated here). Setting ``project_id`` without an owner drops it."""
+    unchanged, "" = clear (not validated here). Setting ``project_id`` without an owner drops it.
+    ``db_path``: the board's file, from a caller that holds it; else it is resolved by name, which refuses under a pin
+    on another board."""
     _kb._assert_not_delegated_child_mutation()
     slug = _kb._slug_or_default(board)
     meta = read_board_metadata(slug)
@@ -130,7 +138,7 @@ def write_board_metadata(
     path.write_text(
         json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8",
     )
-    meta["db_path"] = str(_kb.kanban_db_path(slug))
+    meta["db_path"] = str(db_path or _kb.kanban_db_path(slug))
     return meta
 
 
@@ -206,64 +214,62 @@ def list_boards(*, include_archived: bool = True, skip_refused: bool = False) ->
     Returns a list of metadata dicts, sorted with ``default`` first and
     the rest alphabetically.
 
-    The whole scan runs inside :func:`enumerating_boards`: it resolves a DB path
-    per board, which under a ``HERMES_KANBAN_DB`` pin would otherwise trip the
-    contradiction guard once for every non-active board on disk.
+    Each ``db_path`` is :func:`listed_db_path`'s, so a ``HERMES_KANBAN_DB`` pin on
+    one board does not refuse the scan of the others.
     """
     entries: list[dict] = []
     seen: set[str] = set()
 
-    with _kb.enumerating_boards():
-        # Default board is always first.
-        entries.append(read_board_metadata(_kb.DEFAULT_BOARD))
-        seen.add(_kb.DEFAULT_BOARD)
+    # Default board is always first.
+    entries.append(read_board_metadata(_kb.DEFAULT_BOARD))
+    seen.add(_kb.DEFAULT_BOARD)
 
-        root = _kb.boards_root()
-        if root.is_dir():
-            for child in sorted(root.iterdir(), key=lambda p: p.name.lower()):
-                if not child.is_dir():
-                    continue
-                slug = child.name
-                if _kb.skip_reserved_board_dir(child):
-                    continue
-                # Keep slug normalisation soft for discovery — but skip dirs
-                # that don't parse as valid slugs so we don't surface junk.
-                try:
-                    normed = _kb._normalize_board_slug(slug)
-                except ValueError:
-                    continue
-                if not normed or normed in seen:
-                    continue
-                # A dir holding a kanban.db but NO board.json was never created
-                # through create_board() — it is almost always a phantom: some
-                # consumer resolved a stale/typo slug and connect() initialised an
-                # empty schema beside the real board. Surfacing it as a board is a
-                # silent card-loss path (cards created against the stale slug land
-                # in the empty DB, invisible on the real one). ``_dir_holds_board``
-                # skips it only when it is genuinely empty; a dir with real cards is
-                # someone's data and must stay visible even if board.json was lost.
-                if not _dir_holds_board(child):
-                    if (child / "kanban.db").exists():
-                        warn_phantom_board(child)
-                    continue
-                meta = read_board_metadata(normed)
-                try:
-                    archived = _kb.board_archived(normed, meta)
-                except _kb.KanbanBoardUnreadable as exc:
-                    if not skip_refused:
-                        raise
-                    if str(exc) not in _BAD_ARCHIVED_LOGGED:
-                        _BAD_ARCHIVED_LOGGED.add(str(exc))
-                        _kb._log.error("%s Until then sweeps leave it out, unless HERMES_KANBAN_DB pins its database.", exc)
-                    continue
-                if archived and not include_archived:
-                    continue
-                entries.append(meta)
-                seen.add(normed)
+    root = _kb.boards_root()
+    if root.is_dir():
+        for child in sorted(root.iterdir(), key=lambda p: p.name.lower()):
+            if not child.is_dir():
+                continue
+            slug = child.name
+            if _kb.skip_reserved_board_dir(child):
+                continue
+            # Keep slug normalisation soft for discovery — but skip dirs
+            # that don't parse as valid slugs so we don't surface junk.
+            try:
+                normed = _kb._normalize_board_slug(slug)
+            except ValueError:
+                continue
+            if not normed or normed in seen:
+                continue
+            # A dir holding a kanban.db but NO board.json was never created
+            # through create_board() — it is almost always a phantom: some
+            # consumer resolved a stale/typo slug and connect() initialised an
+            # empty schema beside the real board. Surfacing it as a board is a
+            # silent card-loss path (cards created against the stale slug land
+            # in the empty DB, invisible on the real one). ``_dir_holds_board``
+            # skips it only when it is genuinely empty; a dir with real cards is
+            # someone's data and must stay visible even if board.json was lost.
+            if not _dir_holds_board(child):
+                if (child / "kanban.db").exists():
+                    warn_phantom_board(child)
+                continue
+            meta = read_board_metadata(normed)
+            try:
+                archived = _kb.board_archived(normed, meta)
+            except _kb.KanbanBoardUnreadable as exc:
+                if not skip_refused:
+                    raise
+                if str(exc) not in _BAD_ARCHIVED_LOGGED:
+                    _BAD_ARCHIVED_LOGGED.add(str(exc))
+                    _kb._log.error("%s Until then sweeps leave it out, unless HERMES_KANBAN_DB pins its database.", exc)
+                continue
+            if archived and not include_archived:
+                continue
+            entries.append(meta)
+            seen.add(normed)
     # Stamp provenance at the SOURCE. Every entry here was discovered by
     # scanning ``boards/``, never named by a caller, so no consumer of this
     # list should ever trip the pin-contradiction guard — including the ones
-    # that skip ``enumerating_each`` and the ones that carry a slug out of this
+    # that carry a slug out of this
     # frame into another thread or a later tick.
     return [_kb._mark_board_meta(m) for m in entries]
 
@@ -385,20 +391,20 @@ def remove_board(slug: str, *, archive: bool = True) -> dict:
         # tabs / gateway pollers can keep calling connect(board=slug) after the
         # archive; without a marker the resurrect-guard cannot tell an archived
         # slug from a brand-new one and an empty board would reappear (#43243).
-        # Reporting extent: the write re-derives ``db_path``, and under a pin
-        # that must not refuse after the move has already happened.
-        with _kb.enumerating_boards():
-            write_board_metadata(
-                normed,
-                name=prior_meta.get("name"),
-                description=prior_meta.get("description"),
-                icon=prior_meta.get("icon"),
-                color=prior_meta.get("color"),
-                default_workdir=prior_meta.get("default_workdir"),
-                project_id=prior_meta.get("project_id"),
-                project_profile=prior_meta.get("project_profile"),
-                archived=True,
-            )
+        # ``db_path`` is given: resolved by name it would refuse under a pin on
+        # another board, after the move has already happened.
+        write_board_metadata(
+            normed,
+            name=prior_meta.get("name"),
+            description=prior_meta.get("description"),
+            icon=prior_meta.get("icon"),
+            color=prior_meta.get("color"),
+            default_workdir=prior_meta.get("default_workdir"),
+            project_id=prior_meta.get("project_id"),
+            project_profile=prior_meta.get("project_profile"),
+            archived=True,
+            db_path=db_path,
+        )
         return {"slug": normed, "action": "archived", "new_path": str(target)}
     else:
         from hermes_cli.kanban_survivor import remove_workspace_dir

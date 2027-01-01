@@ -23694,24 +23694,25 @@ def count_running_by_placement(boards) -> dict[str, tuple[int, dict[str, int]]]:
     file is counted once, a :func:`refused_boards` one too, read-only: a count never initializes its lost DB.
     """
     from hermes_cli import kanban_worker_pool as _kwp
+    from hermes_cli.kanban_board_ref import swept
 
     out: dict[str, tuple[int, dict[str, int]]] = {}
     seen: set[str] = set()
     refused = [m for m in refused_boards() if Path(m["db_path"]).exists()]
-    for meta in enumerating_each([*boards, *refused]):
-        slug = (meta.get("slug") if isinstance(meta, dict) else None) or DEFAULT_BOARD
+    refused_slugs = {m["slug"] for m in refused}
+    for ref in swept([*boards, *refused]):
+        slug = ref.slug
         conn = None
         try:
-            with enumerating_boards():
-                path = str(kanban_db_path(slug).expanduser().resolve())
-                if path in seen:
-                    continue
-                conn = connect(board=slug, readonly=meta in refused)
+            path = str(ref.db_path.resolve())
+            if path in seen:
+                continue
+            conn = connect(board=ref, readonly=slug in refused_slugs)
             # ONE read snapshot: a run that starts or ends between the two
             # queries cannot land in one count and not the other.
             conn.execute("BEGIN")
             try:
-                gone = lapsed_dead_claims(conn) if meta in refused else frozenset()
+                gone = lapsed_dead_claims(conn) if slug in refused_slugs else frozenset()
                 total, units = _running_capacity(conn, gone)
                 if units and not total:
                     continue  # preserve the sparse placement map for unit-only boards
@@ -23825,27 +23826,21 @@ def _scan_running_tasks(skip_paths: set[str]) -> tuple[int, int]:
         boards = [*list_boards(include_archived=False, skip_refused=True), *(refused := refused_boards())]
     except Exception:
         return 0, 0
+    from hermes_cli.kanban_board_ref import swept
+    refused_slugs = {m["slug"] for m in refused}
     seen = set(skip_paths)
     total, readable = 0, 0
-    # Extent spans each loop body (belt and braces with the inner
-    # ``enumerating_boards()`` below, which stays so a direct call to this
-    # helper is covered too).
-    for meta in enumerating_each(boards):
-        slug = meta.get("slug") or DEFAULT_BOARD
+    for ref in swept(boards):
         try:
-            # Enumerating every board on disk, not addressing the named one. The extent
-            # also covers the ``connect(board=slug)`` below, which re-resolves the path.
-            with enumerating_boards():
-                path = kanban_db_path(board=slug).expanduser()
-                resolved = str(path.resolve())
-                if resolved in seen:
-                    continue
-                seen.add(resolved)
-                if not path.exists():
-                    continue
-                other = connect(board=slug, readonly=meta in refused)  # a count never initializes a lost DB
+            resolved = str(ref.db_path.resolve())
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            if not ref.db_path.exists():
+                continue
+            other = connect(board=ref, readonly=ref.slug in refused_slugs)  # a count never initializes a lost DB
             try:
-                total += (_running_capacity(other, lapsed_dead_claims(other))[0] if meta in refused
+                total += (_running_capacity(other, lapsed_dead_claims(other))[0] if ref.slug in refused_slugs
                           else _count_running_strict(other))
                 readable += 1
             finally:

@@ -270,10 +270,9 @@ def _worker_rows(chain: list[int]) -> tuple[dict[int, list[tuple[str, str]]], bo
     try:
         from hermes_cli import kanban_db as kb
 
-        with kb.enumerating_boards():
-            paths = {str(kb._board_db_path_ignoring_pin(b["slug"]))
-                     for b in [*kb.list_boards(include_archived=False, skip_refused=True), *kb.refused_boards()]
-                     if b.get("slug")}
+        paths = {str(kb._board_db_path_ignoring_pin(b["slug"]))
+                 for b in [*kb.list_boards(include_archived=False, skip_refused=True), *kb.refused_boards()]
+                 if b.get("slug")}
         try:
             paths.add(str(kb.kanban_db_path()))
         except Exception:
