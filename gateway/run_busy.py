@@ -37,6 +37,8 @@ from gateway.wake_kind import DEADMAN_WAKE_NAME
 from gateway.session_identity import receiving_bridge_home
 from gateway.turn_setup_io import ExecutorShutdownError, run_compression_probe_io
 from gateway.whatsapp_identity import canonical_whatsapp_identifier
+from gateway.wake_queue_fold import foldable_wakes
+from hermes_cli.goals import is_goal_synthetic_event
 from types import SimpleNamespace
 from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 
@@ -146,16 +148,9 @@ def _add_to_wake_digest(digest: MessageEvent, event: Any, *, released: bool = Fa
 def digest_released_wakes(events: list[Any]) -> list[Any]:
     """Operator 2026-12-07 19:53 (t_fae510f4): a /stop release of 32 system items ran as 32 turns after
     the owner's one. System items released together become ONE ``[wake digest]`` per destination
-    binding, at the position of the first one folded; a lone wake, a plugin injection, a non-internal
-    item (a goal continuation) and a wake that absorbed a person's input keep their own turn."""
-    foldable = [e for e in events if getattr(e, "internal", False) and not _is_plugin_wake(e)
-                and not getattr(e, "_absorbed_person_input", False)
-                and not getattr(e, "media_urls", None)]   # Prism d78990f79b5a: a digest carries text only
-    # Prism d78990f79b5a: only a destination with 2+ wakes saves a turn; a lone wake keeps its full text.
-    per_binding: dict[tuple, int] = {}
-    for e in foldable:
-        per_binding[_wake_binding(e)] = per_binding.get(_wake_binding(e), 0) + 1
-    foldable = [e for e in foldable if per_binding[_wake_binding(e)] >= 2]
+    binding, at the position of the first one folded; a lone wake, a plugin injection, a goal
+    continuation and a wake that absorbed a person's input keep their own turn."""
+    foldable = foldable_wakes(events)
     if not foldable:
         return list(events)
     out: list[Any] = []
@@ -1044,7 +1039,6 @@ class GatewayBusySessionMixin:
     def _is_goal_continuation_event(event_or_text: Any) -> bool:
         """True for synthetic /goal turns, continuations and idle check-ins (so pause/clear can spare
         real /queue items and drop a check-in queued behind the command, Prism eb13daf988ed)."""
-        from hermes_cli.goals import is_goal_synthetic_event
         return is_goal_synthetic_event(event_or_text)
 
     def _clear_goal_pending_continuations(self, session_key: str, adapter: Any) -> int:
@@ -1651,7 +1645,11 @@ class GatewayBusySessionMixin:
         refused (refusals made senders retry: 90 in 50 min on 2026-12-07). A card wake becomes one
         line (deduped by card: its newest first line and the kinds folded into it); a wake that names
         no card keeps its whole text below the card lines, so nothing is dropped (queue ruling 1).
-        The digest is one turn when it runs. A plugin injection is never folded (False: refused as before)."""
+        The digest is one turn when it runs. A plugin injection is never folded (False: refused as before),
+        nor a goal continuation: at most one waits, so it takes its own slot past the budget."""
+        if is_goal_synthetic_event(event):
+            self._enqueue_fifo(session_key, event, adapter)
+            return True
         if _is_plugin_wake(event) or getattr(event, "media_urls", None):   # a digest carries text only
             return False
         digest = self._wake_digest(session_key, adapter, event)
@@ -2547,7 +2545,8 @@ class GatewayBusySessionMixin:
                                or (event.metadata or {}).get("hermes_gateway_wake")):
             adapter = self._delivery_adapter_for(event.source)
             answer = owner_inbox_steer.is_answer(event)
-            if adapter and (answer or session_key in getattr(adapter, "_pending_messages", {})):
+            if adapter and (answer or session_key in getattr(adapter, "_pending_messages", {})
+                            or self._overflow_queue(session_key)):   # the depth-cap hand-back empties the slot alone
                 self._queue_or_replace_pending_event(session_key, event)
                 if answer:
                     await owner_inbox_steer.hand_over(self, event, session_key)

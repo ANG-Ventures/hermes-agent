@@ -1,0 +1,223 @@
+"""Card wakes that waited too long in a busy chat's queue leave as one ``[wake digest]``, next (t_9451091e).
+
+12-31: two digests waited over 3 h 40 min in one chat. Its queue gives one item per turn, its turns ran 12 to 62 min,
+and a digest starts behind the 8 wakes that made it. Wakes go in through the real admission path (``deliver_wake``)
+and come out through the real turn-end drain (``_run_agent_drain_pending``).
+"""
+from __future__ import annotations
+
+import datetime
+import json
+
+import pytest
+import yaml
+
+from gateway import kanban_wake_freshness as fresh
+from gateway import queue_mgmt as qm
+from gateway.run_busy import digest_released_wakes
+from gateway.wake import deliver_wake
+from gateway.wake_kind import DELEGATION, KANBAN, wake_meta
+from hermes_constants import get_hermes_home
+from tests.gateway.test_wake_budget_and_digest import _busy, _ev, _kanban, _queued, _route, _user
+
+
+@pytest.fixture(autouse=True)
+def _statuses(monkeypatch):
+    """Card id -> board status; a card not named here is unread, which counts as live."""
+    statuses: dict = {}
+    monkeypatch.setattr(fresh, "read_status", lambda board, tid: statuses.get(tid))
+    fresh._LOGGED.clear()
+    return statuses
+
+
+def _fold_after(seconds):
+    (get_hermes_home() / "config.yaml").write_text(yaml.safe_dump({"kanban": {"wake_queue": {"fold_after": seconds}}}))
+
+
+def _goal(runner, source):
+    return runner._synthetic_prompt_event(source, "[Continuing toward your standing goal] x", internal=True,
+                                          wake_kind="goal", wake_sub="continue")
+
+
+def _waited(events, minutes):
+    for event in events:
+        event.timestamp = datetime.datetime.now() - datetime.timedelta(minutes=minutes)
+
+
+async def _next(runner, adapter, source, key):
+    event, _text = await runner._run_agent_drain_pending({"final_response": "ok"}, adapter, source, key, "sess")
+    qm.claim_inflight(runner, key, event)
+    return event
+
+
+async def _turns(runner, adapter, source, key):
+    out = []
+    while _queued(runner, adapter, key):
+        out.append(await _next(runner, adapter, source, key))
+    return out
+
+
+async def _card_wake(adapter, source, card, text, **meta):
+    await deliver_wake(adapter, text=text, source=source, wake_kind=KANBAN, metadata={
+        **wake_meta(sub="review", card_id=card), **meta,
+        fresh.META_KEY: [fresh.card_entry(None, card, ["review_requested"], 1, text)]})
+
+
+def _rows():
+    return [json.loads(line) for p in fresh.release_log_dir().glob("*.jsonl") for line in p.read_text().splitlines()]
+
+
+async def _replay(minutes):
+    runner, adapter, source, key = _route()
+    release = await _busy(runner, adapter, source)
+    try:
+        for i in range(12):
+            if i == 3:
+                runner._enqueue_fifo(key, _goal(runner, source), adapter)
+            await _kanban(adapter, source, f"t_{i:08x}", "review", f"W{i}\nhandoff {i}")
+        _waited(_queued(runner, adapter, key), minutes)
+        turns = await _turns(runner, adapter, source, key)
+        print("\nTURNS", len(turns), [e.text.split("\n")[0][:40] for e in turns])
+        return turns
+    finally:
+        release.set()
+        await adapter.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_old_wakes_leave_as_one_digest_ahead_of_the_goal_continuation():
+    """The replay of the finding: 12 card wakes and a goal continuation took 9 turns, the digest last."""
+    digest, goal = await _replay(31)
+    assert digest.text.startswith("[wake digest] 12 more cards need you")
+    lines = digest.text.splitlines()[2:]
+    # A wake that waited in its own slot is there whole. The last five came past the budget: a first line was all they had.
+    assert [line.split("): ")[1] for line in lines] == [
+        *(f"W{i} · handoff {i}" for i in range(7)), *(f"W{i}" for i in range(7, 12))]
+    assert goal.text == "[Continuing toward your standing goal] x"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fold_after, minutes", [(0, 600), (1800, 29)], ids=["off", "not-yet-old"])
+async def test_the_order_is_unchanged(fold_after, minutes):
+    _fold_after(fold_after)
+    turns = await _replay(minutes)
+    assert [e.text.split("\n")[0] for e in turns[:-1]] == [
+        "W0", "W1", "W2", "[Continuing toward your standing goal] x", "W3", "W4", "W5", "W6"]
+    assert turns[-1].text.startswith("[wake digest] 5 more cards need you")
+
+
+@pytest.mark.asyncio
+async def test_the_number_is_read_at_every_turn_end():
+    _fold_after(0)
+    runner, adapter, source, key = _route()
+    release = await _busy(runner, adapter, source)
+    try:
+        for i in range(4):
+            await _kanban(adapter, source, f"t_{i:08x}", "review", f"W{i}")
+        _waited(_queued(runner, adapter, key), 11)
+        assert (await _next(runner, adapter, source, key)).text == "W0"
+        _fold_after(600)
+        assert (await _next(runner, adapter, source, key)).text.startswith("[wake digest] 3 more cards")
+    finally:
+        release.set()
+        await adapter.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_a_persons_messages_keep_their_turns_and_each_destination_gets_its_digest():
+    runner, adapter, source, key = _route()
+    release = await _busy(runner, adapter, source)
+    read = "[boomerang-wake] child surfaced\nfinding 1\nfinding 2"
+    try:
+        await _card_wake(adapter, source, "t_0000000a", "A1")
+        _user(runner, key, source, "first")
+        await _card_wake(adapter, source, "t_0000000b", "B1", gateway_session_id="sess-1")
+        await _kanban(adapter, source, "t_0000000c", "boomerang", read)
+        await _kanban(adapter, source, "t_0000000c", "review", "C2\nhandoff")   # the slot keeps the read below it
+        await deliver_wake(adapter, text="BATCH DONE\nresult", source=source, wake_kind=DELEGATION)
+        await _card_wake(adapter, source, "t_0000000d", "D1", gateway_session_id="sess-1")
+        _user(runner, key, source, "second")
+        _waited(_queued(runner, adapter, key), 31)
+        first, second, one, two = await _turns(runner, adapter, source, key)
+        assert (first.text, second.text) == ("first", "second")
+        assert "t_0000000a, t_0000000c" in one.text and "BATCH DONE\nresult" in one.text and one.text.count(read) == 1
+        assert "): C2 · handoff\n" in one.text
+        assert "t_0000000b, t_0000000d" in two.text and two.metadata["gateway_session_id"] == "sess-1"
+    finally:
+        release.set()
+        await adapter.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_every_folded_card_has_its_release_row_and_a_closed_card_is_not_shown(_statuses):
+    runner, adapter, source, key = _route()
+    release = await _busy(runner, adapter, source)
+    try:
+        for i in range(4):
+            await _card_wake(adapter, source, f"t_{i:08x}", f"W{i}")
+        _statuses["t_00000002"] = "done"
+        _waited(_queued(runner, adapter, key), 31)
+        [digest] = await _turns(runner, adapter, source, key)
+        assert digest.text.startswith("[wake digest] 3 more cards") and "t_00000002" not in digest.text
+        assert sorted((r["card"], r["action"]) for r in _rows()) == [
+            ("t_00000000", "delivered"), ("t_00000001", "delivered"), ("t_00000002", "dropped"),
+            ("t_00000003", "delivered")]
+    finally:
+        release.set()
+        await adapter.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_a_stop_during_the_check_leaves_the_queue_as_it_was(monkeypatch):
+    runner, adapter, source, key = _route()
+    release = await _busy(runner, adapter, source)
+    try:
+        for i in range(3):
+            await _card_wake(adapter, source, f"t_{i:08x}", f"W{i}")
+        _waited(_queued(runner, adapter, key), 31)
+        current = [True]
+        monkeypatch.setattr(runner, "_run_still_current_fn", lambda *_a: lambda: current[0], raising=False)
+        monkeypatch.setattr(fresh, "read_status", lambda *_a: current.__setitem__(0, False))
+        assert await runner._run_agent_drain_pending({"final_response": "ok"}, adapter, source, key, "sess") == (None, None)
+        assert [e.text for e in _queued(runner, adapter, key)] == ["W0", "W1", "W2"]
+    finally:
+        release.set()
+        await adapter.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_a_new_wake_does_not_jump_the_overflow_when_the_head_slot_is_empty():
+    """The depth-cap hand-back empties the slot and promotes nothing (12-31 12:46, t_59c5de6c)."""
+    runner, adapter, source, key = _route()
+    release = await _busy(runner, adapter, source)
+    try:
+        for i in range(3):
+            await _kanban(adapter, source, f"t_{i:08x}", "review", f"W{i}")
+        assert adapter.get_pending_message(key).text == "W0"
+        await _kanban(adapter, source, "t_0000beef", "review", "LATE")
+        assert [e.text for e in _queued(runner, adapter, key)] == ["W1", "W2", "LATE"]
+        _user(runner, key, source, "person")
+        assert [e.text for e in await _turns(runner, adapter, source, key)] == ["person", "W1", "W2", "LATE"]
+    finally:
+        release.set()
+        await adapter.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_a_goal_continuation_is_never_folded():
+    """By a /stop release, or past the wake budget, where a restart's replay can bring one."""
+    runner, adapter, source, key = _route()
+    goal = _goal(runner, source)
+    a, b = _ev("a", "t_0000000a"), _ev("b", "t_0000000b")
+    a.source = b.source = source
+    out = digest_released_wakes([a, goal, b])
+    assert len(out) == 2 and out[1] is goal and "standing goal" not in out[0].text
+    release = await _busy(runner, adapter, source)
+    try:
+        runner._BUSY_QUEUE_MAX_SYSTEM = 1
+        await _kanban(adapter, source, "t_00000001", "review", "W1")
+        runner._queue_or_replace_pending_event(key, goal)
+        assert _queued(runner, adapter, key)[1] is goal and goal._gateway_accepted is True
+    finally:
+        release.set()
+        await adapter.disconnect()
