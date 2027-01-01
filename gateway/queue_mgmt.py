@@ -34,13 +34,18 @@ from __future__ import annotations
 import copy
 import logging
 import time
+from datetime import datetime
 from typing import Any, List, Optional, Tuple
 
 from agent.i18n import t
 from gateway import inbound_record, inbox_log
+from gateway.platforms.base_delivery_ledger import reply_still_sending
+from gateway.platforms.event import MessageType
 from gateway.platforms.helpers import note_inbound_settled
+from gateway.run_inbound_transcription import GatewayInboundTranscriptionMixin
 from session_rules.fork_markers import steer_origin_ids
 from hermes_cli.queue_verbs import QueueOp, parse_queue_payload
+from hermes_time import get_timezone
 
 logger = logging.getLogger(__name__)
 
@@ -174,12 +179,21 @@ def clear_steer_place(runner: Any, key: Optional[str], adapter: Any, generation:
                 pass
 
 
+def _voice_label(event: Any) -> str:
+    """"voice message 10:52" (the profile's timezone): a voice note still waiting has no words to show."""
+    label, sent = t("platform.telegram.media.kind_voice"), getattr(event, "timestamp", None)
+    return f"{label} {sent.astimezone(get_timezone()):%H:%M}" if isinstance(sent, datetime) else label
+
+
 def preview(event: Any) -> str:
     text = " ".join(str(inbound_record.row_content(getattr(event, "text", "") or "")).split())
     text = inbound_record.row_content(text)   # as it is shown, and before the cut
     tag = ""
     if getattr(event, "media_urls", None):
         tag = " [image]" if not text else " [+attachment]"
+    if (getattr(event, "message_type", None) == MessageType.VOICE
+            and text in ("", GatewayInboundTranscriptionMixin._EMPTY_TEXT_PLACEHOLDER)):
+        return _voice_label(event)
     if not text:
         return tag.strip() or "[empty]"
     return f"{text[:_PREVIEW]}{'…' if len(text) > _PREVIEW else ''}{tag}"
@@ -279,21 +293,38 @@ def rewrite_active(runner: Any, key: str, adapter: Any, items: list[Any], *, arm
     return True
 
 
-def hold_user_items(runner: Any, key: str, adapter: Any) -> int:
-    """Hold user items, plus automatic events while /stop is latched. Preserve FIFO."""
+def hold_idle_stop(runner: Any, key: str, adapter: Any, *, reply_stopped: bool) -> int:
+    """The hold of a /stop that found no running turn. What a person sent while the gateway was starting
+    waited for the start (or for a command replayed with it), not for a turn: it stays queued and runs. It is
+    held like the rest when this /stop did cut a turn short: one whose reply was still on its way."""
+    started = runner._session_state(key).persistent.last_turn_generation > 0   # else the sender is a command's
+    return hold_user_items(runner, key, adapter, keep_startup_replays=not (
+        reply_stopped or (started and reply_still_sending(adapter, key))))
+
+
+def hold_user_items(runner: Any, key: str, adapter: Any, *, keep_startup_replays: bool = False) -> int:
+    """Hold user items, plus automatic events while /stop is latched. Preserve FIFO.
+    *keep_startup_replays*: people's messages replayed by the startup-restore queue stay active, armed to run."""
     # Runs inside /stop: must never raise and never lose an item. Copy into held FIRST, then strip
     # the active store; if the strip fails, roll the copy back so nothing is in both or neither.
     try:
         active = active_items(runner, key, adapter)
         paused = runner._session_state(key).conversation.automatic_turns_paused is True
-        users = [e for e in active if paused or not is_system_event(runner, e)]
-        if users:
+        kept = [e for e in active if keep_startup_replays and is_person_item(runner, e)
+                and getattr(e, "_hermes_startup_restore_replay", False) is True]
+        users = [e for e in active if (paused or not is_system_event(runner, e)) and not any(e is k for k in kept)]
+        if users or kept:
             held_store = runner._session_state(key).conversation.held_queue
             before = len(held_store)
             held_store.extend(users)
-            if not rewrite_active(runner, key, adapter, [e for e in active if not paused and is_system_event(runner, e)]):
+            if not rewrite_active(runner, key, adapter, [e for e in active if not any(e is u for u in users)]):
                 del held_store[before:]
                 return before
+        if kept:
+            kept[0]._queue_released = True   # item 1, as in restage_held: the orphan rescue must not run item 2 first
+            logger.info("queue_mgmt op=startup_keep session=%s kept=%d", key, len(kept))
+            log_items(runner, "startup_keep", key, kept)
+        if users:
             logger.info("queue_mgmt op=hold session=%s moved=%d held=%d", key, len(users), len(held_store))
             log_items(runner, "hold", key, users)
         return len(held_list(runner, key) or [])
@@ -556,10 +587,23 @@ def _chat_rows(runner, authority, key):
 def _chat_item(row, source):
     from types import SimpleNamespace
     native = row.payload['native_text_v1']
+    sent = native.get('timestamp')
     return SimpleNamespace(text=row.payload['text'], source=source, media_urls=native.get('media'),
+                           message_type=MessageType(native.get('message_type', 'text')),
+                           timestamp=datetime.fromisoformat(sent) if sent else None,
                            message_id=row.request_id, internal=not row.principal_id.startswith('messaging:')
                            or 'automation' in native or 'webhook_delivery' in native
                            or row.author_kind not in (None, 'person'), metadata={})
+
+
+def _wakes_beside_held(runner, key, adapter, which):
+    """``_store_for_verbs`` leaves the active items out while something is held. Here they are wakes with no saved
+    sender, which no verb changes: shown, not numbered."""
+    waiting = active_items(runner, key, adapter) if which == 'held' else []
+    if not waiting:
+        return ''
+    return '\n' + '\n'.join([t('gateway.queue.active_after_held', count=len(waiting)),
+                             *(f'  · {preview(e)}' for e in waiting)])
 
 
 def _manage_chat(runner, authority, op, key, by, adapter):
@@ -579,9 +623,9 @@ def _manage_chat(runner, authority, op, key, by, adapter):
         live = authority.sessions.get(ref.session_id)
         stopped = bool(rows and live and all((which == 'held' if row is None else row.request_id in live.held_requests)
                                              for row in rows))
-        listing = _format_items(runner, key, None, 'held' if stopped else 'active', items)
+        listing = _format_items(runner, key, adapter, 'held' if stopped else 'active', items)
         if not stopped:
-            listing += held_note(runner, key)
+            listing += _wakes_beside_held(runner, key, adapter, which) + held_note(runner, key)
         return listing + ('\n' + t('gateway.queue.rm_pick') if items and op.kind == 'rm' else '')
     if not rows and op.kind == 'clear':
         return t('gateway.queue.empty')
@@ -662,7 +706,7 @@ def _format_items(runner, key, adapter, which, items):
         key_ = "gateway.queue.item_system" if is_system_event(runner, ev) else "gateway.queue.item"
         lines.append(t(key_, index=i, preview=preview(ev)))
     if which == "held":
-        later = [e for e in active_items(runner, key, adapter) if not is_system_event(runner, e)]
+        later = active_items(runner, key, adapter)
         if later:
             lines.append(t("gateway.queue.active_after_held", count=len(later)))
             lines.extend(f"  · {preview(e)}" for e in later)
@@ -972,6 +1016,17 @@ async def release(runner: Any, key: str, source: Any, adapter: Any, *, busy: boo
     return t("gateway.queue.released_interrupting" if busy else "gateway.queue.released", count=count)
 
 
+def held_notice(runner: Any, items: list[Any]) -> str:
+    """The held count, then each held message by name, numbered as in ``/queue list``; the automatic
+    items share one line."""
+    lines = [t("gateway.stop.queue_held", count=len(items))]
+    lines += [t("gateway.queue.item", index=i, preview=preview(e)) for i, e in enumerate(items, 1)
+              if is_person_item(runner, e)]
+    if system := len(items) + 1 - len(lines):
+        lines.append(f"[system] × {system}")
+    return "\n".join(lines)
+
+
 def stop_reply_suffix(runner: Any, key: str, adapter: Any, source=None) -> str:
     """Appended to every /stop reply: the held-count reminder (D12), or, with
     ``display.stop_releases_queue`` on (D17), restage so /stop's own tail drain releases them.
@@ -981,9 +1036,13 @@ def stop_reply_suffix(runner: Any, key: str, adapter: Any, source=None) -> str:
         if runner._session_state(key).conversation.automatic_turns_paused is True:
             if (authority := chat_authority(runner, source)) is not None:
                 ref, rows = _chat_rows(runner, authority, key)
-                held = held + [r for r in rows if r.request_id in authority.sessions[ref.session_id].held_requests]
-            return "\nAutomatic work is paused. Send a message or /queue run to resume." + (
-                "\n" + t("gateway.stop.queue_held", count=len(held)) if held else "")
+                held = held + [_chat_item(r, source) for r in rows
+                               if r.request_id in authority.sessions[ref.session_id].held_requests]
+            # A person's message still queued starts right after this reply, and it resumes the automatic work.
+            runs = sum(is_person_item(runner, e) for e in active_items(runner, key, adapter))
+            return "\n" + (t("gateway.stop.queue_released", count=runs) if runs else
+                           "Automatic work is paused. Send a message or /queue run to resume.") + (
+                "\n" + held_notice(runner, held) if held else "")
         if not held:
             return ""
         if (getattr(runner, "_stop_releases_queue", False) is True
@@ -991,7 +1050,7 @@ def stop_reply_suffix(runner: Any, key: str, adapter: Any, source=None) -> str:
             count = restage_held(runner, key, adapter, trigger="stop")
             if count:
                 return "\n" + t("gateway.stop.queue_released", count=count)
-        return "\n" + t("gateway.stop.queue_held", count=len(held_list(runner, key) or []))
+        return "\n" + held_notice(runner, held_list(runner, key) or [])
     except Exception:
         logger.warning("queue_mgmt stop suffix failed for %s", key, exc_info=True)
         return ""

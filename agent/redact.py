@@ -2311,7 +2311,7 @@ def redact_sensitive_text(text: str, *, force: bool = False, code_file: bool = F
 
     ``redact_url_credentials=True``: also redact credential-named query params and the entire URL
     userinfo — off by default: OAuth-callback / magic-link / pre-signed URLs must survive replies and
-    browser flows. Terminal, code and file output mask some on non-public URLs (agent/redaction/url_params.py).
+    browser flows. Tool results and cron prompts mask some on non-public URLs (agent/redaction/url_params.py).
     ``code_file=True``: skip the ENV/JSON assignment passes for known source
     code (``MAX_TOKENS=***``, ``"apiKey": "test"`` fixtures). ``file_read=True``
     (implies code_file unless ``secret_file``): prefix-matched credentials become a
@@ -2889,7 +2889,7 @@ def redact_code_output(output: str, *, force: bool = False) -> str:
     """Redaction for execute_code stdout/stderr: code_file=True, plus the ENV-assignment pass on
     lines shaped like an env dump so opaque prefix-less credentials are masked."""
     redacted = redact_sensitive_text(output, force=force, code_file=True)
-    if not redacted or "=" not in redacted or not (force or _redact_enabled()):
+    if not redacted or ("=" not in redacted and "u003d" not in redacted.lower()) or not (force or _redact_enabled()):
         return redacted
     if (masked := mask_url_param_secrets(redacted, "***")) != redacted:  # object keys can become equal
         redacted = _json_structural_guard(output, masked, lambda s: redact_code_output(s, force=force), None)

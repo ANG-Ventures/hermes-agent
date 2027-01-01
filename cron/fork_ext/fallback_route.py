@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from typing import Any, NamedTuple, Optional
 
+from agent.fallback_notice import lane_name
+
 
 class FallbackRoute(NamedTuple):
     old_label: str
@@ -56,7 +58,7 @@ def output_line(agent: Any) -> Optional[str]:
         return None
     first = _first_hop(agent, ev)
     expected = label(first.get("old_provider"), first.get("old_model"))
-    answered = label(getattr(agent, "provider", None), getattr(agent, "model", None))
+    answered = label(lane_name(agent), getattr(agent, "model", None))
     if answered == expected:
         return None
     reason = (first.get("reason_label") or "").strip() or "not recorded"

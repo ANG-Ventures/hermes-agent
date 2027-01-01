@@ -46,6 +46,7 @@ from types import SimpleNamespace
 from typing import Any, Awaitable, Callable, Literal, Optional
 
 from agent.daemon_pool import DaemonThreadPoolExecutor
+from gateway import kanban_wake_carry as wake_carry
 from gateway.kanban_watchers_common import _run_in_fresh_context, _tick_step_failed
 from terminal_backends.delegated_child_qos import CARD_EVENT_HELPER
 from hermes_cli.kanban_identity import actor_evaluation
@@ -72,6 +73,7 @@ HOUSEKEEPING_KINDS = frozenset({
     "allocation_wait",                                              # no host is free yet: the card stays ready
     "dispatch_scope_partial", "dispatch_scope_unknown", "dispatch_collision_warning",   # the file overlap check's notes
     "boomerang_helper_answer",                                      # another event's helper answered
+    "attachment_read",                                              # someone was handed a file's bytes
     "notify_suppressed"})                                           # a chat line was withheld
 #: An unreadable board is tried this often before the wake goes to the home its claim names.
 _CHECK_TRIES, _CHECK_RETRY_S = 3, 2.0
@@ -896,6 +898,9 @@ async def send_part(runner: Any, state: Any, handback: dict, part: str, failure:
     try:
         if part == ah.PART_TURN:
             return await ah.resurface(runner, handback, handback.get("turn"))
+        if handback.get("carry") and not await wake_carry.keep(runner, handback):
+            failure["error"] = "line not kept for the chat's next message"
+            return False
         if handled:
             refused = turn_failure is not None or bool(handback.get("turn_failed"))
             return await ah._deliver_handled_line(runner, handback, handback, turn_failed=refused)

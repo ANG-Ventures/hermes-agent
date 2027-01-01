@@ -911,28 +911,28 @@
    "placement:Mirror",
    "placement:MirrorPlaced"
   ],
-  "finding": "Card t_0147a99f: a `/merge` fold, a pending message a restart recovers and a group message an adapter only observed are written as a delivery is, marker first. The models have one such writer (`Mirror`); skill verify-session-placement still lists these three as writers with no marker."
+  "finding": "Card t_0147a99f: a `/merge` fold, a pending message a restart recovers and a group message an adapter only observed are written as a delivery is, marker first. The models have one such writer (`Mirror`)."
  },
  "placed write: gateway/shutdown_flush.py:_recover_one_payload -> host_pin.append_outside_a_turn(target, session_id, NewMessage(role='user', content=row_content(text, owner)...": {
   "actions": [
    "placement:Mirror",
    "placement:MirrorPlaced"
   ],
-  "finding": "Card t_0147a99f: a `/merge` fold, a pending message a restart recovers and a group message an adapter only observed are written as a delivery is, marker first. The models have one such writer (`Mirror`); skill verify-session-placement still lists these three as writers with no marker."
+  "finding": "Card t_0147a99f: a `/merge` fold, a pending message a restart recovers and a group message an adapter only observed are written as a delivery is, marker first. The models have one such writer (`Mirror`)."
  },
  "placed write: gateway/slash_commands.py:GatewaySlashCommandsMixin._handle_merge_command -> store.aio.call(host_pin.append_outside_a_turn, store, target_id, NewMessage(role='user', content=fold_text))": {
   "actions": [
    "placement:Mirror",
    "placement:MirrorPlaced"
   ],
-  "finding": "Card t_0147a99f: a `/merge` fold, a pending message a restart recovers and a group message an adapter only observed are written as a delivery is, marker first. The models have one such writer (`Mirror`); skill verify-session-placement still lists these three as writers with no marker."
+  "finding": "Card t_0147a99f: a `/merge` fold, a pending message a restart recovers and a group message an adapter only observed are written as a delivery is, marker first. The models have one such writer (`Mirror`)."
  },
  "placed write: gateway/slash_commands.py:GatewaySlashCommandsMixin._handle_merge_command -> store.aio.call(host_pin.append_outside_a_turn, store, source_session_id, NewMessage(role='user', content=t(...": {
   "actions": [
    "placement:Mirror",
    "placement:MirrorPlaced"
   ],
-  "finding": "Card t_0147a99f: a `/merge` fold, a pending message a restart recovers and a group message an adapter only observed are written as a delivery is, marker first. The models have one such writer (`Mirror`); skill verify-session-placement still lists these three as writers with no marker."
+  "finding": "Card t_0147a99f: a `/merge` fold, a pending message a restart recovers and a group message an adapter only observed are written as a delivery is, marker first. The models have one such writer (`Mirror`)."
  },
  "names-file: gateway/slash_host.py:<module> names fabric-mirrored": {
   "none": "The folder's name in the text of a /host line."
@@ -951,42 +951,94 @@
    "placement:Mirror",
    "placement:MirrorPlaced"
   ],
-  "finding": "Card t_0147a99f: a `/merge` fold, a pending message a restart recovers and a group message an adapter only observed are written as a delivery is, marker first. The models have one such writer (`Mirror`); skill verify-session-placement still lists these three as writers with no marker."
+  "finding": "Card t_0147a99f: a `/merge` fold, a pending message a restart recovers and a group message an adapter only observed are written as a delivery is, marker first. The models have one such writer (`Mirror`)."
  },
  "placed write: gateway/host_pin.py:note_when_free -> _late_notes.submit(note)": {
   "actions": [
    "placement:Mirror",
-   "placement:MirrorPlaced"
-  ],
-  "finding": "Card t_0147a99f: an observed message that finds the mirror lock held on the event loop is written at once, after its marker (which needs no lock: `MarkerFirst` holds), and only the look for the chat's computer waits for the lock on a thread a stopping gateway waits for. A gateway that is killed before that look leaves the marker and the row with no owed line: the models have the marker and the line as one step (`Mirror`, `MirrorPlaced`) and no action for a kill between them."
+   "placement:MirrorPlaced",
+   "placement:ObservedPlaced"
+  ]
+ },
+ "placed write: gateway/host_pin.py:note_when_free.note -> look_late(home, session_id)": {
+  "actions": [
+   "placement:ObservedPlaced"
+  ]
  },
  "placed write: gateway/host_pin.py:note_when_free.note -> mirror_lock(home)": {
   "actions": [
-   "placement:Mirror",
-   "placement:MirrorPlaced"
+   "placement:ObservedPlaced"
   ],
-  "finding": "Card t_0147a99f: an observed message that finds the mirror lock held on the event loop is written at once, after its marker (which needs no lock: `MarkerFirst` holds), and only the look for the chat's computer waits for the lock on a thread a stopping gateway waits for. A gateway that is killed before that look leaves the marker and the row with no owed line: the models have the marker and the line as one step (`Mirror`, `MirrorPlaced`) and no action for a kill between them."
+  "finding": "Card t_bfb084ff: only when the look could not be put on the disk (`note_look` answered False, logged). The message is written all the same, and a gateway killed before this look leaves it with no line: the state `look-dies-with-gateway` breaks on. Accepted: it takes an unwritable profile home and a kill in the same moment."
  },
  "placed write: gateway/host_pin.py:note_when_free.note -> _note_outside(home, session_id, Outside())": {
   "actions": [
    "placement:Mirror",
-   "placement:MirrorPlaced"
+   "placement:MirrorPlaced",
+   "placement:ObservedPlaced"
   ],
-  "finding": "Card t_0147a99f: an observed message that finds the mirror lock held on the event loop is written at once, after its marker (which needs no lock: `MarkerFirst` holds), and only the look for the chat's computer waits for the lock on a thread a stopping gateway waits for. A gateway that is killed before that look leaves the marker and the row with no owed line: the models have the marker and the line as one step (`Mirror`, `MirrorPlaced`) and no action for a kill between them."
+  "finding": "Card t_bfb084ff: only when the look could not be put on the disk (`note_look` answered False, logged). The message is written all the same, and a gateway killed before this look leaves it with no line: the state `look-dies-with-gateway` breaks on. Accepted: it takes an unwritable profile home and a kill in the same moment."
+ },
+ "placed write: gateway/host_pin.py:look_late -> mirror_lock(home)": {
+  "actions": [
+   "placement:ObservedPlaced"
+  ]
+ },
+ "placed write: gateway/host_pin.py:look_late -> _note_outside(home, session_id, Outside())": {
+  "actions": [
+   "placement:Mirror",
+   "placement:MirrorPlaced",
+   "placement:ObservedPlaced"
+  ]
+ },
+ "placed primitive: gateway/host_pin.py:look_late -> look.unlink()": {
+  "actions": [
+   "placement:ObservedPlaced"
+  ]
+ },
+ "placed primitive: gateway/host_pin.py:note_look -> look.parent.mkdir(mode=448, exist_ok=True)": {
+  "actions": [
+   "placement:ObservedPlaced"
+  ]
+ },
+ "placed primitive: gateway/host_pin.py:note_look -> look.touch()": {
+  "actions": [
+   "placement:ObservedPlaced"
+  ]
+ },
+ "placed write: fabric/session/stub.py:_looked -> asyncio.to_thread(host_pin.look_late, home, session_id)": {
+  "actions": [
+   "placement:ObservedPlaced"
+  ]
+ },
+ "placed write: fabric/session/stub.py:SessionHosts.run -> _looked(home, session_id)": {
+  "actions": [
+   "placement:ObservedPlaced"
+  ]
+ },
+ "placed write: gateway/fabric_turn.py:owed_on_leaving -> host_pin.look_late(home, session_id)": {
+  "actions": [
+   "placement:ObservedPlaced"
+  ]
+ },
+ "placed write: gateway/session_transcript.py:SessionTranscriptMixin._append_observed -> host_pin.note_look(home, session_id)": {
+  "actions": [
+   "placement:ObservedPlaced"
+  ]
  },
  "placed write: gateway/session_transcript.py:SessionTranscriptMixin._append_observed -> host_pin.note_mirrored(home, session_id)": {
   "actions": [
    "placement:Mirror",
-   "placement:MirrorPlaced"
-  ],
-  "finding": "Card t_0147a99f: an observed message that finds the mirror lock held on the event loop is written at once, after its marker (which needs no lock: `MarkerFirst` holds), and only the look for the chat's computer waits for the lock on a thread a stopping gateway waits for. A gateway that is killed before that look leaves the marker and the row with no owed line: the models have the marker and the line as one step (`Mirror`, `MirrorPlaced`) and no action for a kill between them."
+   "placement:MirrorPlaced",
+   "placement:ObservedPlaced"
+  ]
  },
- "placed write: gateway/session_transcript.py:SessionTranscriptMixin._append_observed -> host_pin.note_when_free(home, session_id)": {
+ "placed write: gateway/session_transcript.py:SessionTranscriptMixin._append_observed -> host_pin.note_when_free(home, session_id, noted)": {
   "actions": [
    "placement:Mirror",
-   "placement:MirrorPlaced"
-  ],
-  "finding": "Card t_0147a99f: an observed message that finds the mirror lock held on the event loop is written at once, after its marker (which needs no lock: `MarkerFirst` holds), and only the look for the chat's computer waits for the lock on a thread a stopping gateway waits for. A gateway that is killed before that look leaves the marker and the row with no owed line: the models have the marker and the line as one step (`Mirror`, `MirrorPlaced`) and no action for a kill between them."
+   "placement:MirrorPlaced",
+   "placement:ObservedPlaced"
+  ]
  },
  "placed write: gateway/session_note.py:_append -> host_pin.writing_outside_a_turn(home, entry.session_id)": {
   "actions": [

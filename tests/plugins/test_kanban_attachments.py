@@ -16,6 +16,7 @@ import importlib.util
 import sys
 import sqlite3
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI
@@ -233,6 +234,54 @@ def test_upload_list_download_delete_roundtrip(client):
     assert client.get(
         f"/api/plugins/kanban/tasks/{task_id}/attachments"
     ).json()["attachments"] == []
+
+
+def _read_events() -> list:
+    """Every ``attachment_read`` event on the board, whichever card it is on."""
+    with kbc.connect_closing() as conn:
+        return [kb.Event.from_row(r) for r in conn.execute(
+            "SELECT * FROM task_events WHERE kind = 'attachment_read' ORDER BY id")]
+
+
+@pytest.mark.parametrize("session, user", [
+    (None, {}),
+    (SimpleNamespace(provider="session-token", display_name="shared", user_id="shared"), {}),
+    (SimpleNamespace(provider="oidc", display_name="ada@example.com", user_id="u1"), {"user": "ada"}),
+])
+def test_a_download_leaves_one_event_that_names_the_dashboard(kanban_home, monkeypatch, session, user):
+    """t_33a506cb: the whole payload, so no content, file name, path or network address can be in it."""
+    monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
+    app = FastAPI()
+    app.include_router(_load_plugin_router(), prefix="/api/plugins/kanban")
+
+    @app.middleware("http")
+    async def signed_in(request, call_next):  # what the dashboard's auth gate does
+        request.state.session = session
+        return await call_next(request)
+
+    client = naming_board(TestClient(app))
+    task_id = _create_task_via_api(client)
+    sent = client.post(f"/api/plugins/kanban/tasks/{task_id}/attachments",
+                       files={"file": ("leaked-name.txt", b"hunter2", "text/plain")})
+    att_id = sent.json()["attachment"]["id"]
+    assert _read_events() == []
+    assert client.get(f"/api/plugins/kanban/attachments/{att_id}").content == b"hunter2"
+    (event,) = _read_events()
+    assert event.task_id == task_id
+    assert event.payload == {"attachment_id": att_id, "by": "dashboard", "session": None, **user}
+
+
+def test_a_refused_or_missing_download_leaves_no_event(client, tmp_path):
+    task_id = _create_task_via_api(client)
+    outside = tmp_path / "outside.txt"
+    outside.write_bytes(b"outside")
+    with kbc.connect_closing() as conn:
+        escaped = kb.add_attachment(conn, task_id, filename="o.txt", stored_path=str(outside), size=7)
+        gone = kb.add_attachment(
+            conn, task_id, filename="g.txt", stored_path=str(kb.task_attachments_dir(task_id) / "g.txt"), size=1)
+    for att_id in (9999, escaped, gone):
+        assert client.get(f"/api/plugins/kanban/attachments/{att_id}").status_code == 404
+    assert _read_events() == []
 
 
 def test_upload_rejects_linked_task_attachment_directory(client, kanban_home):

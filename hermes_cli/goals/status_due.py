@@ -81,3 +81,12 @@ def wait_again(state: Any, wait: dict[str, Any], now: float) -> None:
     state.waiting_since = now
     if wait["waiting_until"]:
         state.waiting_until = now + wait["waiting_until"] - wait["waiting_since"]
+
+
+def park_key(state: Any) -> str:
+    """The park's identity: the reason with digits folded (a re-park that only moved a duration or
+    a count is the same park; a different reason is a new park), plus the exact pid/session it
+    waits on, so a new process to wait on is a new park."""
+    what = state.waiting_reason or "timer"
+    target = state.waiting_on_session or (str(state.waiting_on_pid) if state.waiting_on_pid else "")
+    return " ".join(re.sub(r"\d+", "N", what).lower().split()) + (f" @{target}" if target else "")

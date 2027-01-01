@@ -513,7 +513,7 @@ def test_warm_cache_recovery_preserves_from_effort_and_announces_once(
     adapter = RecordingAdapter()
     owner = make_turn_owner(agent, None, effort=effort)
     config = {"model": {
-        "announce_switch": announce_switch, "announce_recovery": announce_recovery,
+        "announce_route_change": True, "announce_switch": announce_switch, "announce_recovery": announce_recovery,
     }}
     monkeypatch.setattr("hermes_cli.config.read_raw_config", lambda: config)
 

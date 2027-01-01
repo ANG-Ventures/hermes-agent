@@ -19,7 +19,8 @@ from tests.gateway.test_kanban_wake_queue import _wake, children, executor  # no
 _HOUSEKEEPING = [
     "heartbeat", "claim_extended", "loop_host_ended", "orphans_reaped", "worker_leftovers_reaped",
     "continuation_observed", "placement_affinity_warn", "retention_shadow", "allocation_wait",
-    "dispatch_scope_partial", "dispatch_scope_unknown", "dispatch_collision_warning", "notify_suppressed"]
+    "dispatch_scope_partial", "dispatch_scope_unknown", "dispatch_collision_warning", "attachment_read",
+    "notify_suppressed"]
 
 
 def _event(tid, kind, payload=None, session=None):
