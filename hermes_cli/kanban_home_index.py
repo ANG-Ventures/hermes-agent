@@ -46,7 +46,6 @@ must render nothing rather than scan boards.
 
 from __future__ import annotations
 
-import contextlib
 import logging
 import sqlite3
 import threading
@@ -544,7 +543,7 @@ def open_cards(session_ids: Sequence[str], *, caller: Optional[str] = None, time
 def next_scheduled_wake(session_ids: Iterable[str], now: float) -> Optional[int]:
     """The earliest wake still ahead among the scheduled cards homed at ``session_ids``, or None. The index names the
     cards; the time is read from their own boards. Raises :class:`IndexUnavailable` when either cannot be read."""
-    from hermes_cli import kanban_db
+    from hermes_cli.kanban_db_graph import scheduled_wakes
 
     by_board: dict[str, list[str]] = {}
     for card in open_cards(sorted(session_ids)):
@@ -553,10 +552,7 @@ def next_scheduled_wake(session_ids: Iterable[str], now: float) -> Optional[int]
     paths, wakes = dict(board_dbs()), []
     for board, ids in by_board.items():
         try:
-            with contextlib.closing(kanban_db.connect_readonly(paths[board])) as conn:
-                wakes += [row[0] for row in conn.execute(
-                    "SELECT next_eligible_at FROM tasks WHERE status='scheduled' AND next_eligible_at>? "
-                    f"AND id IN ({','.join('?' * len(ids))})", (int(now), *ids))]
+            wakes += scheduled_wakes(paths[board], ids, now)
         except (KeyError, OSError, RuntimeError, sqlite3.Error) as exc:
             raise IndexUnavailable(f"board {board} unreadable: {exc}") from exc
     return min(wakes, default=None)

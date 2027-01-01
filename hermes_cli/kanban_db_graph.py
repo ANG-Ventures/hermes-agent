@@ -1,5 +1,7 @@
 """Task graph initialization and atomic decomposition persistence."""
 from __future__ import annotations
+from contextlib import closing
+from pathlib import Path
 import sqlite3
 import time
 from typing import Any, Optional
@@ -435,3 +437,11 @@ def claim_by_hand(conn: sqlite3.Connection, task_id: str, **kw: Any) -> Optional
     if stop_wait(conn, task_id, int(time.time()), detail):
         raise HostRunLives(f"cannot claim {task_id}: {STOP_WAIT}, {detail.get('hold')}")
     return _kb.claim_task(conn, task_id, **kw)
+
+
+def scheduled_wakes(board_db: Path, task_ids: list[str], now: float) -> list[int]:
+    """The wake times still ahead of those of ``task_ids`` that are scheduled on the board at ``board_db``."""
+    with closing(_kb.connect_readonly(board_db)) as conn:
+        return [row[0] for row in conn.execute(
+            "SELECT next_eligible_at FROM tasks WHERE status='scheduled' AND next_eligible_at>? "
+            f"AND id IN ({','.join('?' * len(task_ids))})", (int(now), *task_ids))]
