@@ -20,6 +20,7 @@ from tests.fakes.platforms._standin import wait_until
 
 pytestmark = [  # as test_discord_contract.py: the general suite (it has discord.py), not the OS-only jobs
     pytest.mark.spawns_gateway_lookalike,
+    pytest.mark.slow_test(240, reason="boots a real gateway and runs five real lookup commands: 48 s on a loaded ci-box"),
     pytest.mark.skipif(sys.platform == "win32", reason="POSIX process-group gateway harness"),
 ]
 
@@ -72,10 +73,10 @@ def test_the_words_of_a_voice_note_he_replied_to_are_not_the_owners(tmp_path):
         gw.start()
         bobs = st.inbound_message(drv.group_chat_id, bob, "", attachments=[voice("purple launch plan")], dispatch=False)
         typed = post("say that again please", to=bobs)
+        assert find("purple launch plan", typed) == (1, "")   # before a second row holds them: two matches give no id either
         spoken = post("", voice("green rollout notes"), to=bobs)
         captioned = post("my caption here", voice("orange budget talk"))
         assert all("purple launch plan" in _rows(gw)[mid][1] for mid in (typed, spoken)), "the model still gets Bob's words"
-        assert find("purple launch plan", typed) == (1, "")
         for words, message_id in (("say that again", typed), ("green rollout", spoken), ("my caption", captioned),
                                   ("orange budget", captioned)):
             assert find(words, message_id) == (0, message_id), words
