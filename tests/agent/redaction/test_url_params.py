@@ -13,7 +13,8 @@ from agent.redact import redact_code_output, redact_sensitive_text, redact_termi
 
 FAKE = "fake" + "Zq7x9LmP2kkVw4" * 2
 SENTINEL = "«redacted-secret»"
-NAMES = ["token", "key", "secret", "password", "auth", "apikey", "api_key", "access_token", "signature"]
+NAMES = ["token", "key", "secret", "password", "auth", "apikey", "api_key", "access_token", "signature",
+         "refresh_token", "client_secret", "sig"]
 
 
 def _read(text):
@@ -42,6 +43,9 @@ SURFACES = [
     "curl 'wss://a.example/x?token={}' -v",
     "s3+custom://bucket/o?signature={}",
     "curl https://hub.ace/x?token={}; echo done",
+    "http://hub.ace/cb#token={}&state=1",
+    "ws://h.example/p?v=1#access_token={}",
+    "https://a.example/go#next=ws://10.0.0.5/warm#sig={}",
 ])
 def test_the_value_is_masked_and_the_rest_stays(surface, mask, text):
     assert surface(text.replace("{}", FAKE)) == text.replace("{}", mask)
@@ -79,6 +83,7 @@ def test_a_userinfo_password_is_masked(surface, _mask):
     f"ws://a.example/x?tokenizer={FAKE}&keyboard={FAKE}&monkey={FAKE}",
     f"http://localhost:8080/cb?code={FAKE}&state={FAKE}",              # OAuth callback: not in the list
     f"ws://a.example/token={FAKE}/x",                              # a path, not a query
+    f"http://hub.ace/docs#token-{FAKE} http://hub.ace/x#design={FAKE}",
     f"run --mode x?token={FAKE}",                                  # not a URL
     'f"ws://{host}/warm?token={hub_token}&v=1"',
     '"wss://a.example/x?token=${HUB_TOKEN}"',
@@ -113,7 +118,7 @@ def test_many_json_keys_under_one_mask_are_renamed_in_linear_time():
 
 
 @pytest.mark.parametrize("url", [
-    f"http://10.0.0.5/p?token={FAKE}", f"ws://h.example/p?v=1&token={FAKE}&room=den", f"ws://admin:pw12345678@h.example/p?token={FAKE}",
+    f"http://10.0.0.5/p?token={FAKE}", f"http://10.0.0.5/p#token={FAKE}", f"ws://h.example/p?v=1&token={FAKE}&room=den", f"ws://admin:pw12345678@h.example/p?token={FAKE}",
     f'{{"a":1,"u":"wss://h.example/p?token={FAKE}","b":2}}'])
 @pytest.mark.parametrize("before, after", [("", ""), ("one two\n", " end\nlast line"), ('"', '"')])
 def test_a_tail_cut_anywhere_in_a_url_shows_no_part_of_the_credential(url, before, after):
@@ -270,6 +275,7 @@ PUBLIC_LINKS = [
     f"https://bucket.s3.us-west-2.amazonaws.com/build/app.zip?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Expires=3600"
     f"&X-Amz-SignedHeaders=host&X-Amz-Signature={'0a1b2c3d' * 8}",
     f"https://bucket.s3.amazonaws.com/app.zip?Signature={FAKE}%3D&Expires=1798760185",
+    f"https://a.example/cb#access_token={FAKE}&refresh_token={FAKE}", f"https://a.example/blob?sv=2&sig={FAKE}",
     f"http://8.8.8.8/x?key={FAKE}", f"https://[2606:4700::1111]/x?auth={FAKE}",
     f"https://a.example:8443/x?password={FAKE}&secret={FAKE}&api_key={FAKE}",
     f"https://notlocalhost.example/x?token={FAKE}", f"https://hub.ace.example.com/x?token={FAKE}",
@@ -332,7 +338,8 @@ def test_a_parameter_after_a_split_off_url_belongs_to_the_url_before_it(surface,
 @pytest.mark.parametrize("text", [
     f"ws://h/p?u=a,https://b.example,{PUBLIC}", f"ws://h/p?u=a,{PUBLIC}&key={FAKE}",
     f"https://a.example/x?u=a,https://b.example&token={FAKE}", f"ws://h/p?u=a https://b.example&token={FAKE}",
-    f"ws://h/p?u=a,https://a.example/x?v=1,https://b.example&token={FAKE}"])
+    f"ws://h/p?u=a,https://a.example/x?v=1,https://b.example&token={FAKE}",
+    f"ws://h/p?u=a,https://b.example/cb#token={FAKE}", f"ws://h/p?u=a,https://b.example/cb#v=1&token={FAKE}"])
 def test_a_public_link_after_a_non_public_url_keeps_its_own_parameters(surface, _mask, text):
     assert surface(text) == text
 
@@ -368,6 +375,65 @@ def test_replies_and_browser_results_keep_every_link(text):
     assert _redact_browser_output({"result": text}) == {"result": text}
 
 
+LOCAL = f"ws://10.0.0.5/warm?token={FAKE} or http://hub.ace/cb#sig={FAKE}"
+REMOTE_TOOLS = ["mcp_hub_status", "mcp.hub.status", "browser_console", "tool_call"]
+
+
+@pytest.mark.parametrize("name", REMOTE_TOOLS)
+def test_an_mcp_or_browser_result_shows_the_model_no_non_public_credential(monkeypatch, name):
+    from agent.tool_dispatch_helpers import make_tool_result_message
+    monkeypatch.setattr("agent.redact._REDACT_ENABLED", True)
+    for content in (LOCAL, json.dumps({"result": LOCAL}), [{"type": "text", "text": LOCAL}, {"type": "image_url"}]):
+        shown = json.dumps(make_tool_result_message(name, content, "c1")["content"])
+        assert FAKE not in shown and "ws://10.0.0.5/warm?token=*** or http://hub.ace/cb#sig=***" in shown
+
+
+@pytest.mark.parametrize("name", REMOTE_TOOLS)
+@pytest.mark.parametrize("text", PUBLIC_LINKS)
+def test_an_mcp_or_browser_result_keeps_a_public_link(monkeypatch, name, text):
+    from agent.tool_dispatch_helpers import mask_cards_for_tool
+    monkeypatch.setattr("agent.redact._REDACT_ENABLED", True)
+    assert mask_cards_for_tool(name, text) == text
+
+
+def test_tool_results_follow_the_opt_out_and_file_reads_keep_their_own_mask(monkeypatch):
+    from agent.tool_dispatch_helpers import mask_cards_for_tool
+    monkeypatch.setattr("agent.redact._REDACT_ENABLED", True)
+    assert mask_cards_for_tool("read_file", LOCAL) == LOCAL  # the tool has run the pass, with its own mask
+    monkeypatch.setattr("agent.redact._REDACT_ENABLED", False)
+    assert mask_cards_for_tool("mcp_hub_status", LOCAL) == LOCAL
+
+
+def _tui_process_list(monkeypatch, registry):
+    from tui_gateway import server
+    monkeypatch.setattr(server, "_session_process_keys", lambda session: frozenset({"k"}))
+    return server._session_processes({})
+
+
+def _owner_process_list(monkeypatch, registry):
+    from types import SimpleNamespace
+
+    from gateway.session_ancillary import process_snapshot
+    authority = SimpleNamespace(sessions={"s": SimpleNamespace(route="k")})
+    return process_snapshot(authority, SimpleNamespace(session_id="s"), None, [], {"k"})
+
+
+@pytest.mark.parametrize("view, limit", [(_tui_process_list, 4000), (_owner_process_list, 32768)])
+def test_a_process_view_cut_inside_a_url_shows_no_credential(monkeypatch, view, limit):
+    from terminal_backends import process_registry as module
+    monkeypatch.setattr("agent.redact._REDACT_ENABLED", True)
+    registry = module.ProcessRegistry()
+    monkeypatch.setattr(module, "process_registry", registry)
+    url = f"ws://h/p?token={FAKE}\n"
+    for shown in range(2, len(url) - len("ws")):  # the cut lands after the scheme: a whole URL is the owner's to see
+        registry._finished["p"] = module.ProcessSession(
+            id="p", command="cat notes.txt", exit_code=0, exited=True, session_key="k", owner_task_id="k",
+            output_buffer="line\n" + url + "x" * (limit - shown))
+        [row] = view(monkeypatch, registry)
+        assert row["output_tail"].endswith("\n" + "x" * (limit - shown))
+        assert not any(FAKE[i:i + 4] in row["output_tail"] for i in range(len(FAKE) - 3)), shown
+
+
 @pytest.mark.parametrize("unit", ["://", "://a?token=", ":\\/\\/", "x?token=1&", "://a?" + "&token=" * 3, "://a?token=)",
                                   "https://a.example?token=1&", "https://a.example/", ",", ",ws", "\\n", ",ws://h?token="])
 def test_repeated_url_parts_are_read_in_linear_time(unit):
@@ -388,6 +454,7 @@ USERINFO = [  # what stands before the credential, the credential, what stands a
     ("ws://user:", PASS, "@h/p"), ("https://user:", PASS, "@a.example/x?v=1"), ("mqtt://:", PASS, "@h"),
     ("ws://user:", "Zq7x<Lm9:Pk,Vw4'Jt", "@h/p"), ("redis://:", "Zq7x/Lm9?Pk#Vw4\"Jt", "@h:6379/0"),
     ("https://", PASS, "@a.example/r.git"), ("https://b.example,ws://user:", PASS, "@h/p"),
+    ("redis://:", "Zq7x\"Lm/9Pk", "@h:6379/0"), ("redis://a\"b:", "Zq7x<Lm\",9>Pk", "@h"), ("amqp://u:", "Zq7x\"}Lm/9", "@h"),
     ("ws://user:", PASS, f"@h/p?token={FAKE}&v=1"), (f"ws://h/p?token={FAKE}&next=ws://user:", PASS, "@h/p"),
 ]
 
@@ -445,7 +512,11 @@ def test_a_head_that_ends_at_the_cut_drops_what_may_be_a_credential(monkeypatch)
     monkeypatch.setattr("agent.redact._REDACT_ENABLED", True)
     for text, kept in [("ws://user:Zq7xLm", "ws://user:"), ("redis://:Zq7x/Lm9", "redis://:"), ("https://Zq7xLm9Pk", "https://"),
                        ("https://app.example.com", None), ("https://a.example:8443/x", None), ("ws://h/p:Zq7x", None),
-                       ('{"u":"redis://h:6379","k":"v:w', None), ("note: a b:c", None)]:
+                       ("redis://:Zq7x\"Lm/9", "redis://:"), ("redis://:Zq7x\"", "redis://:"), ("redis://a\"b:Zq<7\"}x", "redis://a\"b:"),
+                       ('{"u":"redis://h:6379","k":"v:w', None), ('{"u":"redis://h","k":"v:w', None),
+                       ('[{"u":"redis://h:6379"},{"k":"v:w', None), ('["redis://h:6379"],"k":"v:w', None),
+                       ('{"redis://h:6379":{"k":"v:w', None), ('"{\\"u\\":\\"redis://h:6379\\",\\"k\\":\\"v:w', None),
+                       ("note: a b:c", None)]:
         assert url_masked_head(text, len(text)) == (text if kept is None else kept)
 
 

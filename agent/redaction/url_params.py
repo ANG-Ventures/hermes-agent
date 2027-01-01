@@ -1,11 +1,12 @@
-"""Masks credential-named query parameters of non-public URLs in tool output (t_47734a2a).
+"""Masks credential-named query and fragment parameters of non-public URLs in tool output (t_47734a2a).
 
 ``CLANKER_WARM_WS_URL=ws://host/warm?token=…`` carries a live token under a variable name with no
 secret word in it, so no name-based filter sees it. Terminal output, execute_code output and file
-content run this pass (the last through ``redact_sensitive_text(file_read=True)``). It masks every scheme but
-http(s), and http(s) when the host is not a public name. Sign-in links and pre-signed downloads on public hosts
+content run this pass (the last through ``redact_sensitive_text(file_read=True)``), as does every other tool result
+(``mask_cards_for_tool``) and the script output in a cron job's prompt. It masks every scheme but http(s), and
+http(s) when the host is not a public name. Sign-in links and pre-signed downloads on public hosts
 stay: agents read them in tool output and then open them (#34029). ``redact_sensitive_text`` without
-``file_read`` does not run this pass at all, so replies and browser results keep every link.
+``file_read`` does not run this pass at all, so replies and cron deliveries keep every link.
 """
 
 import ipaddress
@@ -21,7 +22,9 @@ _URL_REST_RE = re.compile(
     r":(?:\\?/){2}[^\s\"<>\x00,;|'`\[\]\\]*+"
     r"(?:(?!(?:[,;|'`\[\]]|\\[nrt])[\w+.-]++:(?:\\?/){2})[,;|'`\[\]\\][^\s\"<>\x00,;|'`\[\]\\]*+)*+")
 _SEPARATORS = ",;|'`[]\\"  # what can stand where such a URL ends
-_NAME = r"(?:[?&;]|\\u0026)(?:token|key|secret|password|auth|api[_-]?key|access[_-]?token|signature)="
+_NAME = (r"(?:[?&;#]|\\u0026)(?:token|key|secret|password|auth|api[_-]?key|access[_-]?token|refresh[_-]?token"
+         r"|client[_-]?secret|sig|signature)=")
+_PARAMS_RE = re.compile(r"[?#]")  # where a URL's parameters begin
 # ``\u0026`` is ``&`` in Go's JSON. A backslash ends the value (an escaped quote follows) unless it escapes a
 # slash; an apostrophe ends it unless a token character follows, as in agent.redact._STRICT_URL_PARAM_RE.
 _SECRET_PARAM_RE = re.compile(_NAME + r"((?:[^&#\\']|\\/|'(?=[A-Za-z0-9_~+%-]))*+)", re.IGNORECASE)
@@ -49,29 +52,30 @@ def _is_non_public_host(authority: str) -> bool:
 def _secret_query(text: str, start: int, end: int) -> int:
     """Where the query whose credentials are masked begins in the URL ``text[start:end]``, or -1. A URL can carry
     another (a redirect target); a parameter after a non-public one may belong to it."""
-    if text.find("?", start, end) < 0:
+    if not _PARAMS_RE.search(text, start, end):
         return -1
     for m in _AUTHORITY_RE.finditer(text, start, end):
         before = text[max(0, m.start() - 10):m.start()].lower()
         public_scheme = before.endswith(("http", "https")) and not before.endswith(("+http", "+https"))
         if not public_scheme or _is_non_public_host(m.group(1)):
-            return text.find("?", m.start(), end)
+            return params.start() if (params := _PARAMS_RE.search(text, m.start(), end)) else -1
     return -1
 
 
 def _secret_urls(text: str, start: int = 0) -> Iterator[tuple[int, int]]:
     """Each URL whose credentials are masked, as ``(where its query begins, where it ends)``. In a list, a parameter
-    before any ``?`` of its own URL (``ws://h/p?u=a,https://b.example&token=…``) belongs to the URL before it."""
+    before any ``?`` or ``#`` of its own URL (``ws://h/p?u=a,https://b.example&token=…``) belongs to the URL before it."""
     after_secret, last = False, -1
     for url in _URL_REST_RE.finditer(text, start):
         begin, end = url.span()
         after_secret = after_secret and text[last] in _SEPARATORS
         query = _secret_query(text, begin, end)
-        if after_secret and (m := _SECRET_PARAM_RE.search(text, begin, end)) and text.find("?", begin, m.start() + 1) < 0:
+        own = _PARAMS_RE.search(text, begin, end)
+        if after_secret and _SECRET_PARAM_RE.search(text, begin, own.start() if own else end):
             query = begin
         if query >= 0:
             yield query, end
-        after_secret, last = query >= 0 or (after_secret and text.find("?", begin, end) < 0), end
+        after_secret, last = query >= 0 or (after_secret and not own), end
 
 
 def _secret_spans(text: str) -> Iterator[tuple[int, int]]:
@@ -103,6 +107,11 @@ def _enabled() -> bool:
     return _redact_enabled()
 
 
+def url_masked(text: str) -> str:
+    """``text`` as the model may see it, for a caller that runs no other pass; the opt-out holds."""
+    return mask_url_param_secrets(text, "***") if _enabled() else text
+
+
 _URL_END_RE = re.compile(r"[\s\"<>\x00]")
 
 
@@ -118,7 +127,12 @@ _SCHEME_AFTER_CUT_RE = re.compile(r"[\w+.-]*+:(?=//)")
 _OPEN_USERINFO_RE = re.compile(r"//(?:[^/\s?#@\":]*+:([^/\s?#@\"]*+)|([^/\s?#@\":.]{8,}+))\Z")
 # A bare token whose ``@`` is the last character kept: agent.redact's pattern needs one more after it.
 _OPEN_BARE_TOKEN_RE = re.compile(r"(?:https?|wss?|git|ssh|ftps?|sftp)://([^\s:@/\"]{8,}+)@\Z", re.I)
-_OPEN_DB_USERINFO_RE = re.compile(r"(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?|amqps?)://[^:\s\"<>]*+:([^@\s\"<>]*+)\Z", re.I)
+# As agent.redact's pattern, a password runs through a quote, unless the quote ends a JSON string: a comma or colon
+# and the next string, object or array follow it (``"redis://h:6379","k":``).
+_IN_DB_USERINFO = r'(?:[^{}\s"]|"(?![}}\]]*+[,:]\\*+["\[{{]))*+'
+_OPEN_DB_USERINFO_RE = re.compile(
+    r"(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?|amqps?)://"
+    + _IN_DB_USERINFO.format(":") + ":(" + _IN_DB_USERINFO.format("@") + r")\Z", re.I)
 
 
 def _cut_userinfo(text: str, cut: int, *, open_ended: bool = False) -> tuple[int, int] | None:
