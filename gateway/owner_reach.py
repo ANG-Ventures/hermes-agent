@@ -171,7 +171,7 @@ class OwnerReach:
         self._tasks: set[asyncio.Task] = set()
         self.inbox = inbox and self.profile == "default"  # the asks are the host's: one gateway alone reaches him
         self._inbox_seen: set[str] = set()
-        self._inbox_down_since: Optional[float] = None  # monotonic: when the asks could first not be read, until they can
+        self._inbox_down = False  # the last read of the asks failed
         self._inbox_calling = False
 
     def _event_before_the_start(self) -> Optional[dict]:
@@ -426,14 +426,11 @@ class OwnerReach:
                         if ask["blocking"] and f"inbox-{ask_id}" not in ended:
                             await self._time_ask(ask, listening, f"inbox-{ask_id}" in called)
         except (OSError, RuntimeError, ValueError, KeyError, TypeError):  # TimeoutError is an OSError
-            if self._inbox_down_since is None:
+            if not self._inbox_down:
                 logger.warning("owner reach: the filed asks could not be read; none is sent until they can", exc_info=True)
-                self._inbox_down_since = self.monotonic()
+            self._inbox_down = True
             return False
-        if self._inbox_down_since is not None:
-            logger.info("owner reach: the filed asks can be read again, %.0f s after the first failed read",
-                        self.monotonic() - self._inbox_down_since)
-            self._inbox_down_since = None
+        self._inbox_down = False
         for q in list(self.questions.values()):
             if q.ask_id and q.ask_id not in open_ids:
                 await self._drop(q, "the ask is no longer open")

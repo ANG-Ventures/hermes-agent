@@ -1281,8 +1281,8 @@ def _handle_complete(args: dict, **kw) -> str:
                 raise _Reject(
                     f"could not complete {tid}: unsatisfied parent dependencies: "
                     f"{detail}; complete the parents first (done or archived)")
-            # Never tasks.last_failure_error: it can be an older attempt's. This call's own PR refusal is in the explanation.
-            _check(False, f"could not complete {tid}: "
+            _check(False, (task.last_failure_error if task else None) or
+                   f"could not complete {tid}: "
                    f"{store.explain_complete_refusal(tid, expected_run_id=_worker_run_id(tid))}")
         from hermes_cli import kanban_handback_new_head as _nh
         # From THIS run's ended row, before the card's status: a successor can be claimed or reach
