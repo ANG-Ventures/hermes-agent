@@ -184,13 +184,15 @@ class SessionTranscriptMixin(SessionStoreHost):
         with self._get_transcript_drain_lock():
             return self._append_to_transcript_serialized(self._follow_reroutes(session_id), message)
 
-    def append_input_once(self, session_id: str, message: dict[str, Any]) -> bool:
+    def append_input_once(self, session_id: str, message: dict[str, Any]) -> tuple[bool, bool]:
         """``append_to_transcript`` for a row that names its accepted input (``gateway_input_owner``) and may have
-        been given to this store before: one that is a row, or waits to become one, is not added again."""
+        been given to this store before: one that is a row, or waits to become one, is not added again. Whether
+        the row is in the store now, and whether this call added it."""
         owner = message["display_metadata"]["gateway_input_owner"]
         with self._get_transcript_drain_lock():
-            state = self.input_state(session_id, owner)
-            return state == "written" if state else self.append_to_transcript(session_id, message)
+            if state := self.input_state(session_id, owner):
+                return state == "written", False
+            return self.append_to_transcript(session_id, message), True
 
     def input_state(self, session_id: str, owner: str) -> str:
         """Where this store has the accepted input *owner*: ``"written"`` (a row, also one taken out of the

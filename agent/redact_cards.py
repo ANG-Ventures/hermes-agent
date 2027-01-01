@@ -421,6 +421,12 @@ def mask_alike(text: str, turn: str, *, numbers: Iterable[str] = (), all_values:
     return _said_quoted(text, masked) if json_quoting else masked
 
 
+def mask_every_value(text: str) -> str:
+    """*text* without any labelled CVC/expiry, whether or not a card number is near: the same for a message alone and
+    for its copy that was masked beside the message with the card."""
+    return mask_alike(text, "", all_values=True) if _ANY_LABEL.search(text) else text
+
+
 def _said_quoted(text: str, masked: str, shown: str = "") -> str:
     """*masked*, a copy of *text* of the same length, with each bare JSON number it hides quoted (``mask_card_numbers``).
     *shown*: the copy to return instead, which hides more: digits of a number that goes on in another text, not quoted."""

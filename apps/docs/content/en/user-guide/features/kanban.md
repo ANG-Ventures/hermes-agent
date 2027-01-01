@@ -1524,8 +1524,10 @@ delegation:
 
 Both settings are read from the gateway's own `config.yaml`, also for a chat of another profile.
 Nothing else of the profile's `.env` is sent, so a pool child has no memory store, and a web
-search backend that needs a key does not work in it. Its processes start with a fixed list of the
-host's environment variables.
+search backend that needs a key does not work in it. Its config has no MCP server and no credential
+written out in it, except what its own model routes log in with. A route whose address or headers the
+host cannot make from what is sent is left out, with a `route refused` line in
+`kanban-helpers.log`. Its processes start with a fixed list of the host's environment variables.
 A pool child reads the card first, in code. Its only board tools are `kanban_show`,
 `kanban_attachments` and `kanban_attachment_read`, and its answer
 is one record on the card (`boomerang_helper_answer`) that names the newest card event it saw.

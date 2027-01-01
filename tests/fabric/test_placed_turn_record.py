@@ -42,7 +42,8 @@ def chat(tmp_path, monkeypatch, steps):
         runner = rig.runner = Runner(store, rig.hosts)
         rig.computer("host-b")
 
-        def turn(text, history, message_id="m1", persist=None):
+        def turn(text, history, message_id="m1", persist=None, pictures=()):
+            runner.pictures = pictures
             return asyncio.ensure_future(fabric_turn.run_off_host(
                 runner, history=history, event_message_id=None, scheduled_heartbeat=False, message=text, persist=persist,
                 inbound_message_id=message_id, source=ALICE, session_id=entry.session_id,
@@ -535,7 +536,7 @@ def test_a_message_whose_row_was_not_written_keeps_waiting(tmp_path):
             if row["content"] == "two":
                 raise RuntimeError("the store is gone")
             self.rows.append(row)
-            return True
+            return True, True
     with pytest.raises(RuntimeError):
         fabric_turn._write_held(Store(), tmp_path, "s1", [one, two])
     assert [row["content"] for row in Store.rows] == ["one"]
@@ -753,4 +754,161 @@ def test_new_keeps_a_message_that_is_sent_while_it_looks(tmp_path, monkeypatch):
     monkeypatch.setattr(fabric_turn, "waiting", looks)
     fabric_turn.unsent_on_leaving(tmp_path, "s1")
     sends[0].join(30)
-    assert read(tmp_path, "s1") == [{**entry, "sent": True}]
+    assert read(tmp_path, "s1") == [{**entry, "sent": True, "session": "s1"}]
+
+
+def sent_before(rig, tmp_path, session_id, text="pay the invoice once", message_id="m1"):
+    """What a gateway leaves that ended after host-b had the message and before its row was written."""
+    entry = fabric_turn._entry(session_id, text, message_id, None)
+    fabric_turn.hold(tmp_path, session_id, entry)
+    fabric_turn._keep_sent(tmp_path, session_id, [entry])
+    return restarted(rig, tmp_path)
+
+
+@pytest.mark.parametrize("fails", ["the read that counts", "the write before the turn"])
+def test_a_late_row_is_never_written_after_a_newer_one(tmp_path, monkeypatch, fails):
+    """Prism 04232d978bbb, second round. One failed read, made only to count, skipped the older message's write; the
+    turn's own row was written at its send, and the older one after it at the turn's end."""
+    from gateway.session_transcript import TranscriptReadError
+
+    async def steps(rig, _store, _key, session_id, turn):
+        store = sent_before(rig, tmp_path, session_id)
+        read, late, fail = SessionStore.load_transcript, fabric_turn._write_late, [False]
+
+        def load(self, *args, **kwargs):
+            if fail == [True]:
+                fail.clear()
+                raise TranscriptReadError(session_id)
+            return read(self, *args, **kwargs)
+
+        def first_read_fails(*args):
+            fail[:] = [True] if fail else []
+            return late(*args)
+        if fails == "the read that counts":
+            monkeypatch.setattr(SessionStore, "load_transcript", load)
+            monkeypatch.setattr(fabric_turn, "_write_late", first_read_fails)
+        else:
+            refuses_rows(monkeypatch, 1)
+        result = await answered(rig, turn("and the next one", [], message_id="m2"))
+        assert result["final_response"] == "host-b answers" and bool(fail) is (fails != "the read that counts")
+        assert stored(store, session_id) == [("user", "pay the invoice once"), ("user", "and the next one")]
+        assert fabric_turn.waiting(tmp_path, session_id) == []
+    chat(tmp_path, monkeypatch, steps)
+
+
+@pytest.mark.parametrize("next_turn", ["on the computer", "here"])
+@pytest.mark.parametrize("restart", [True, False], ids=["the gateway restarts", "the gateway goes on"])
+def test_a_sent_message_of_a_conversation_that_new_ended_gets_its_row(tmp_path, monkeypatch, restart, next_turn):
+    """Prism 0b08c53dd61b, second round. `/new` kept the copy, under the ended conversation's id, and no later turn
+    looked there."""
+    async def steps(rig, store, key, session_id, turn):
+        unlock = locked(monkeypatch)
+        await stopped_while_its_send_returns(rig, turn)
+        await async_wait_until(lambda: queued(store), what="the row's failed write")
+        unlock()
+        fresh = store.reset_session(key).session_id
+        assert fabric_turn.with_owed_on_leaving("reset", session_id, tmp_path) == "reset"
+        assert len(fabric_turn.waiting(tmp_path, session_id)) == 1
+        if restart:
+            store = restarted(rig, tmp_path)
+        if next_turn == "on the computer":
+            host_pin.set_session_pin(store, key, "host-b")
+        waiting = asyncio.ensure_future(fabric_turn.run_off_host(
+            rig.runner, history=[], event_message_id=None, scheduled_heartbeat=False, message="hello", persist=None,
+            inbound_message_id="m2", source=ALICE, session_id=fresh, session_key=key, run_generation=1,
+            context_prompt=""))
+        if next_turn == "here":
+            assert await waiting is None
+        else:
+            await answered(rig, waiting, result={"completed": True}, count=2)
+            assert stored(store, fresh) == [("user", "hello")]
+        assert stored(store, session_id) == [("user", "pay the invoice once")]
+        assert fabric_turn.waiting(tmp_path, session_id) == []
+    chat(tmp_path, monkeypatch, steps)
+
+
+def test_another_chats_sent_message_is_left_to_its_own_turns(tmp_path, monkeypatch):
+    async def steps(rig, store, _key, session_id, _turn):
+        store = sent_before(rig, tmp_path, session_id)
+        fabric_turn._write_ended(store, tmp_path)
+        assert stored(store, session_id) == [] and len(fabric_turn.waiting(tmp_path, session_id)) == 1
+    chat(tmp_path, monkeypatch, steps)
+
+
+def test_a_spool_that_cannot_be_made_does_not_stop_the_write_of_a_row(tmp_path, monkeypatch):
+    """Prism e3b0923d6cf5. The look whether the spool has the message made its folder, and failed where it could not."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    (tmp_path / "pending_messages").write_text("no folder")
+    store = SessionStore(tmp_path / "sessions", GatewayConfig())
+    session_id = store.get_or_create_session(ALICE).session_id
+    entry = fabric_turn._entry(session_id, "pay the invoice once", "m1", None)
+    fabric_turn.hold(tmp_path, session_id, entry)
+    fabric_turn._write_held(store, tmp_path, session_id, [entry])
+    assert stored(store, session_id) == [("user", "pay the invoice once")]
+    assert fabric_turn.waiting(tmp_path, session_id) == []
+
+
+@pytest.mark.parametrize("mark", ["of-the-admission", None], ids=["its row has a mark", "its row had none"])
+@pytest.mark.parametrize("dies", [True, False], ids=["the gateway dies before its row", "it wrote its row"])
+def test_a_sent_message_that_runs_here_after_all_waits_for_the_row_of_that_turn(tmp_path, monkeypatch, dies, mark):
+    """Prism 1c4b21314735. The message is delivered again and its turn runs in the gateway: its copy on disk was let
+    go before that turn had written the row."""
+    async def steps(rig, _store, _key, session_id, turn):
+        store = sent_before(rig, tmp_path, session_id)
+        run = rig.hosts.run
+
+        async def here(*_a, **_k):
+            return None
+        rig.hosts.run = here
+        persist = {"display_metadata": {"gateway_input_owner": mark} if mark else None}
+        assert await turn("pay the invoice once", [], persist=persist) is None
+        assert stored(store, session_id) == []          # the turn that runs here writes it
+        assert len(fabric_turn.waiting(tmp_path, session_id)) == 1
+        if not dies:
+            assert store.append_to_transcript(session_id, {
+                "role": "user", "content": "pay the invoice once", "display_metadata": persist["display_metadata"]})
+        store, rig.hosts.run = restarted(rig, tmp_path), run
+        again = turn("one more", store.load_transcript(session_id), message_id="m2")
+        assert (await sent_to(rig, again))["message"] == "one more"
+        await async_wait_until(lambda: fabric_turn.waiting(tmp_path, session_id) == [], what="the next row")
+        assert stored(store, session_id) == [("user", "pay the invoice once"), ("user", "one more")]
+        again.cancel()
+    chat(tmp_path, monkeypatch, steps)
+
+
+def test_new_does_not_call_a_message_unsent_whose_row_is_being_written(tmp_path, monkeypatch):
+    """Prism 09dc230b9818. The message was marked as sent after the write of its row: while that was held up, `/new`
+    removed the copy on disk and told the user to send it again."""
+    writing, write, give = threading.Event(), threading.Event(), SessionStore.append_input_once
+
+    def held_up(self, session_id, row):
+        writing.set()
+        write.wait(30)      # a hang guard: set below
+        return give(self, session_id, row)
+    monkeypatch.setattr(SessionStore, "append_input_once", held_up)
+
+    async def steps(rig, store, _key, session_id, turn):
+        waiting = turn("pay the invoice once", [])
+        await sent_to(rig, waiting)
+        await async_wait_until(writing.is_set, what="the write of the sent message's row to begin")
+        try:
+            assert fabric_turn.with_owed_on_leaving("reset", session_id, tmp_path) == "reset"
+            assert [entry["message"] for entry in fabric_turn.waiting(tmp_path, session_id)] == ["pay the invoice once"]
+        finally:
+            write.set()
+        await async_wait_until(lambda: fabric_turn.waiting(tmp_path, session_id) == [], what="the row")
+        assert stored(store, session_id) == [("user", "pay the invoice once")]
+        waiting.cancel()
+    chat(tmp_path, monkeypatch, steps)
+
+
+def test_a_sent_message_that_comes_again_is_still_sent_unless_it_has_something_new(tmp_path):
+    """Merged with card t_7891cf7e: the new delivery takes the place of the one that waits."""
+    def entry(*parts):
+        return {**waiting_entry("look", "+".join(parts)), "deliveries": [
+            {"id": "+".join(parts), "message": "look", "parts": [{"id": part, "what": "a part"} for part in parts]}]}
+    fabric_turn._keep_sent(tmp_path, "s1", [entry("text", "one")])
+    same = fabric_turn.hold(tmp_path, "s1", entry("text", "one"))
+    assert [(held["owner"], held.get("sent")) for held in same] == [("text+one", True)]
+    more = fabric_turn.hold(tmp_path, "s1", entry("text", "one", "two"))
+    assert [(held["owner"], held.get("sent")) for held in more] == [("text+one+two", None)]

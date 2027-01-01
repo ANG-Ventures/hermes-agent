@@ -10116,12 +10116,12 @@ def _journal_board_slug(conn: Optional[sqlite3.Connection] = None):
 
 
 def _journal_append(conn: sqlite3.Connection, task_id, kind, payload, **kw) -> None:
-    """Best-effort journal append under ``conn``'s board; skipped for an unowned connection."""
+    """Best-effort journal append under ``conn``'s board; skipped for an unowned connection. ``mono`` is read now, under the lock."""
     try:
-        from hermes_cli import kanban_lock_time as klt
+        from hermes_cli import kanban_journal, kanban_lock_time as klt
         if (board := klt.journal_board(conn)) is _NO_JOURNAL_BOARD:
             return
-        _krec.journal(conn, lambda: klt.append_journal_line(conn, board, task_id, kind, payload, **kw))
+        _krec.journal(conn, lambda mono=kanban_journal.monotonic(): klt.append_journal_line(conn, board, task_id, kind, payload, mono=mono, **kw))
     except Exception:  # pragma: no cover - the journal is a net, never a gate
         pass
 
