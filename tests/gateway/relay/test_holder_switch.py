@@ -81,17 +81,64 @@ async def test_with_connection_local_a_refused_claim_makes_no_call_of_the_holder
     ({}, "s"),
     ({"connection": "local", "holder": HOLDER}, "s"),
     ({"connection": "Holder", "holder": HOLDER}, "s"),
-    ({"connection": "holder"}, "s"),
-    ({"connection": "holder", "holder": {**HOLDER, "url": "http://10.0.0.5:18840"}}, "s"),
-    ({"connection": "holder", "holder": {**HOLDER, "bot_id": "aegis"}}, "s"),
-    ({"connection": "holder", "holder": HOLDER}, ""),
-], ids=["absent", "local", "mistyped", "no-holder", "plain-http", "bot-name", "no-secret"])
+], ids=["absent", "local", "mistyped"])
 def test_anything_else_leaves_discord_to_this_gateway(load, monkeypatch, discord, secret):
     monkeypatch.setenv("GATEWAY_RELAY_SECRET", secret)
     config = load(discord)
     assert config.platforms[Platform.DISCORD].enabled
     assert Platform.RELAY not in config.platforms or not config.platforms[Platform.RELAY].enabled
     assert relay.relay_url() is None
+
+
+@pytest.mark.parametrize("holder, secret, others", [
+    (None, "s", {}),
+    ({**HOLDER, "url": "http://10.0.0.5:18840"}, "s", {}),
+    ({**HOLDER, "bot_id": "aegis"}, "s", {}),
+    ({**HOLDER, "forwarded": "yes"}, "s", {}),
+    ({**HOLDER, "forwarded": ""}, "s", {}),
+    (HOLDER, "", {}),
+    (HOLDER, "s", {"relay": {"enabled": False}}),
+], ids=["no-holder", "plain-http", "bot-name", "forwarded-word", "forwarded-empty", "no-secret", "relay-off"])
+def test_a_holder_that_cannot_be_used_leaves_the_bot_with_no_second_connection(
+        load, monkeypatch, tmp_path, caplog, holder, secret, others):
+    """The reader of PR 2867, F6 and F7: a gateway with no secret connected from the bot's token, beside the holder, and
+    a message was answered twice. Its next start, on a config.yaml that cannot be read, connects nowhere either."""
+    monkeypatch.setenv("GATEWAY_RELAY_SECRET", secret)
+    config = load({"connection": "holder", "holder": holder}, **others)
+    assert _connections(config) == (False, False) and relay.relay_url() is None
+    assert Platform.DISCORD not in config.get_connected_platforms()
+    assert _said(caplog, "opens NO Discord connection") == ["ERROR"]
+    assert asyncio.run(hold()) == 2                              # nor is it a holder: a bad config
+    _runner(monkeypatch, config)
+    holder_switch._answers.clear()
+    with monkeypatch.context() as failing:
+        failing.setattr(config_loader, "read_yaml_layers", _too_many_open_files)
+        assert _connections(load_gateway_config()) == (False, False)
+    assert _connections(load({"connection": "local"})) == (True, False)
+
+
+def test_a_status_read_shows_no_connection_of_a_home_whose_holder_cannot_be_used(load, monkeypatch):
+    from gateway.config import GatewayConfig, PlatformConfig
+    from gateway.config_env import _apply_env_overrides
+
+    monkeypatch.delenv("GATEWAY_RELAY_SECRET")
+    load({"connection": "holder", "holder": HOLDER})
+    config = GatewayConfig(platforms={Platform.DISCORD: PlatformConfig(
+        enabled=True, token="test-token", extra={"connection": "holder", "holder": HOLDER})})
+    _apply_env_overrides(config)                                 # no load built it: it asks the home
+    assert _connections(config) == (False, False)
+
+
+@pytest.mark.parametrize("url, dialled", [
+    ("http://localhost:18840", URL), ("ws://LocalHost:18840/relay", "ws://127.0.0.1:18840/relay"),
+    ("http://localhost", "http://127.0.0.1"), ("http://[::1]:18840", "http://[::1]:18840"),
+    ("https://localhost:18840", "https://localhost:18840")])
+def test_the_name_localhost_is_dialled_at_the_address_a_holder_listens_on(load, tmp_path, url, dialled):
+    """The reader of PR 2867, F8: a program that listened on ``[::1]`` answered for the files of the link."""
+    load({"connection": "holder", "holder": {**HOLDER, "url": url}})
+    assert relay.relay_url() == dialled
+    (tmp_path / holder_switch.LAST_ANSWER_FILE).write_text(json.dumps({**HOLDER, "url": url}))  # an older version's
+    assert holder_switch._read_last_answer(tmp_path / holder_switch.LAST_ANSWER_FILE).url == dialled
 
 
 @pytest.mark.parametrize("forwarded", [None, False, True])
@@ -115,12 +162,12 @@ def test_the_link_to_a_holder_is_proven_by_both_sides_and_bound_to_its_connectio
 
 def test_a_blank_secret_in_config_yaml_is_no_secret(load, monkeypatch):
     monkeypatch.delenv("GATEWAY_RELAY_SECRET")
-    assert load({"connection": "holder", "holder": HOLDER}).platforms[Platform.DISCORD].enabled
+    assert _connections(load({"connection": "holder", "holder": HOLDER})) == (False, False)
     path = Path(os.environ["HERMES_HOME"]) / "config.yaml"
     path.write_text(path.read_text() + 'gateway:\n  relay_secret: " "\n')
-    assert load_gateway_config().platforms[Platform.DISCORD].enabled and discord_holder() is None
+    assert _connections(load_gateway_config()) == (False, False) and discord_holder() is None
     path.write_text(path.read_text().replace('" "', '"s"'))
-    assert not load_gateway_config().platforms[Platform.DISCORD].enabled and discord_holder() is not None
+    assert _connections(load_gateway_config()) == (False, True) and discord_holder() is not None
 
 
 def test_a_relay_in_use_stays_the_relay(load, monkeypatch):
@@ -137,7 +184,7 @@ def test_a_relay_named_in_the_platforms_block_stays_the_relay(load):
     config = load({"connection": "holder", "holder": HOLDER},
                   relay={"enabled": True, "extra": {"relay_url": "wss://connector.example"}})
     assert config.platforms[Platform.RELAY].extra["relay_url"] == "wss://connector.example"
-    assert config.platforms[Platform.DISCORD].enabled
+    assert config.platforms[Platform.RELAY].enabled and not config.platforms[Platform.DISCORD].enabled
 
 
 def test_the_holder_is_read_once_and_again_when_what_it_was_read_from_changes(load, monkeypatch, tmp_path, caplog):
@@ -182,9 +229,9 @@ def test_the_holder_is_read_once_and_again_when_what_it_was_read_from_changes(lo
     caplog.clear()
     for _ in range(3):
         load_gateway_config()
-    assert [record.getMessage() for record in caplog.records if "has no effect" in record.getMessage()] == [
-        "platforms.discord.connection has no effect, this gateway connects to Discord itself: "
-        "GATEWAY_RELAY_SECRET is not set"]
+    assert [record.getMessage() for record in caplog.records if "cannot work" in record.getMessage()] == [
+        "platforms.discord.connection is holder and cannot work, so this gateway opens NO Discord connection (a holder "
+        "may have it): GATEWAY_RELAY_SECRET is not set. Mend that, or set connection: local"]
 
 
 def test_a_config_that_cannot_be_read_just_now_keeps_the_last_answer(load, monkeypatch, tmp_path):
@@ -280,7 +327,7 @@ def test_a_relay_switched_off_is_read_from_the_same_read_as_the_holder(load, mon
     with monkeypatch.context() as failing:
         failing.setattr(config_loader, "read_yaml_layers", one_read)
         assert discord_holder() is None
-    assert _connections(load_gateway_config()) == (True, False)
+    assert _connections(load_gateway_config()) == (False, False)
 
 
 def test_the_dials_to_a_holder_stay_seconds_apart_and_a_relays_keep_their_ladder(load, monkeypatch, no_relay_registered):

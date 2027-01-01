@@ -13,8 +13,9 @@
           forwarded: true               # an ssh forward or a TLS proxy carries the link (``link_seal``); default false
 
 The secret both sides share is ``GATEWAY_RELAY_SECRET`` in ``.env``. The ``holder`` block and the secret do nothing
-while ``connection`` is not ``holder``. A switch that cannot work (a value missing, another relay in use) is logged
-as an error and the connection stays local: a mistyped key must not leave the bot deaf.
+while ``connection`` is not ``holder``. ``connection: holder`` that cannot work (a value or the secret missing, another
+relay in use) is logged as an error, and this gateway opens no Discord connection: the holder may have it, and a second
+one answers messages twice. A ``connection`` that is neither word is logged too, and the connection stays local.
 
 Settings that cannot be read just now are another matter: a gateway behind a holder that connected by itself would
 put the bot online twice. So a failed read changes nothing. The asker gets the last answer the settings gave: this
@@ -44,6 +45,7 @@ import re
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
+from urllib.parse import urlsplit
 
 from hermes_cli.urllib_security import require_tls_or_loopback
 
@@ -51,6 +53,8 @@ logger = logging.getLogger("gateway.relay")
 
 #: Set by the loader in Discord's ``extra`` when a holder is in effect.
 THROUGH_HOLDER = "_through_holder"
+#: Set by the loader in Discord's ``extra`` when Discord is on and connects nowhere (:data:`NOT_KNOWN`).
+NOWHERE = "_connects_nowhere"
 #: The file in a home that keeps the holder its settings last named, for the next process: absent for ``local``.
 LAST_ANSWER_FILE = "discord_holder.json"
 #: Per home: what :func:`discord_holder` answered, the reason it gave when the switch has no effect (``[]`` once
@@ -68,7 +72,8 @@ class Holder:
     forwarded: bool = False
 
 
-#: The holder of a load that could read neither config.yaml nor the answer the home keeps.
+#: No usable holder, and no connection from here either: a load that could read neither config.yaml nor the answer the
+#: home keeps, or settings that name a holder and cannot work.
 NOT_KNOWN = Holder("", "", "")
 
 #: The windows of the re-dial to a holder (``redial_backoff``), and the most the gateway's reconnect watcher waits
@@ -103,8 +108,17 @@ def parse_holder(discord: Mapping[str, Any]) -> Optional[Holder]:
     forwarded = block.get("forwarded", False)
     if not isinstance(forwarded, bool):
         raise ValueError(f"holder.forwarded must be true or false, not {forwarded!r}")
-    return Holder(str(block["url"]).strip().rstrip("/"), str(block["bot_id"]).strip(),
+    return Holder(_dialled(str(block["url"]).strip().rstrip("/")), str(block["bot_id"]).strip(),
                   str(block["gateway_id"]).strip(), forwarded)
+
+
+def _dialled(url: str) -> str:
+    """*url* with the address a holder listens on for the name ``localhost``: that name is two addresses, and a program
+    on ``[::1]`` could answer for one of them, for the link or for a file beside it. TLS says itself who answers."""
+    at = urlsplit(url)
+    if at.scheme not in {"http", "ws"} or at.hostname != "localhost":
+        return url
+    return at._replace(netloc="127.0.0.1" + (f":{at.port}" if at.port is not None else "")).geturl()
 
 
 def keep_secret_private() -> None:
@@ -136,8 +150,15 @@ def _block(cfg: dict, name: str) -> dict:
 
 
 def discord_holder(*, log: bool = False) -> Optional[Holder]:
-    """The holder this gateway's Discord goes through, or None for a connection of its own. *log* says why a switch
-    that is on has no effect, once for each state of the settings.
+    """The holder this gateway's Discord goes through, or None when it goes through none. *log* as in
+    :func:`asked_holder`."""
+    holder = asked_holder(log=log)
+    return None if holder is NOT_KNOWN else holder
+
+
+def asked_holder(*, log: bool = False) -> Optional[Holder]:
+    """The holder this gateway's Discord goes through, None for a connection of its own, or :data:`NOT_KNOWN` for no
+    connection at all. *log* says why a switch that is on has no effect, once for each state of the settings.
 
     The answer is read again when what it is read from changes: the home, its config.yaml or the managed one, the
     process environment (the relay variables, and any ``${VAR}`` the YAML names), the secret scope in force (inside
@@ -159,8 +180,8 @@ def discord_holder(*, log: bool = False) -> Optional[Holder]:
         answer = with_yaml_fallback(
             home, lambda: _decide(home, read_yaml_layers(home, strict_managed=True), last), lambda: None)
         holder, why_not, _was_read = _keep(home, read_from, answer, last)
-    _say(why_not, log)
-    return None if holder is NOT_KNOWN else holder
+    _say(holder, why_not, log)
+    return holder
 
 
 def loaded_holder(home: Any, cfg: Optional[dict], asked: tuple) -> tuple[Optional[Holder], bool]:
@@ -178,7 +199,7 @@ def loaded_holder(home: Any, cfg: Optional[dict], asked: tuple) -> tuple[Optiona
     if answer is not None and known is not None and read_from is not None and known[:2] == (read_from, answer[0]):
         answer = answer[0], known[2]  # the same settings and answer: why it has no effect is said once
     holder, why_not, was_read = _keep(home, read_from, answer, last)
-    _say(why_not, True)
+    _say(holder, why_not, True)
     return holder, was_read
 
 
@@ -283,7 +304,7 @@ def _read_last_answer(path: Path) -> Optional[Holder]:
         logger.error("the Discord holder answer kept in %s is damaged (%s): this gateway opens no Discord "
                      "connection until config.yaml is read", path, exc)
         return NOT_KNOWN
-    return NOT_KNOWN if kept == NOT_KNOWN else kept
+    return NOT_KNOWN if kept == NOT_KNOWN else replace(kept, url=_dialled(kept.url))
 
 
 def _not_read(path: Path, exc: OSError) -> Optional[Holder]:
@@ -313,14 +334,18 @@ def _write_last_answer(path: Path, holder: Optional[Holder]) -> None:
         logger.warning("could not keep the Discord holder answer in %s: %s", path, exc)
 
 
-def _say(why_not: list[str], log: bool) -> None:
+def _say(holder: Optional[Holder], why_not: list[str], log: bool) -> None:
     if not (log and why_not):
         return
     try:
         reason = why_not.pop()
     except IndexError:  # another thread logged it between the two lines
         return
-    logger.error("platforms.discord.connection has no effect, this gateway connects to Discord itself: %s", reason)
+    if holder is NOT_KNOWN:
+        logger.error("platforms.discord.connection is holder and cannot work, so this gateway opens NO Discord "
+                     "connection (a holder may have it): %s. Mend that, or set connection: local", reason)
+    else:
+        logger.error("platforms.discord.connection has no effect, this gateway connects to Discord itself: %s", reason)
 
 
 def _yaml_version(home: Any) -> tuple:
@@ -368,7 +393,8 @@ def _decide(home: Any, cfg: Any, last: Callable[[], Optional[Holder]]) -> tuple[
             raise ValueError("only the profile the gateway was started for can use a holder")
         return holder, []
     except ValueError as exc:
-        return None, [str(exc)]
+        # Connected from here all the same, the bot was online twice: a holder runs whatever this home lacks.
+        return (NOT_KNOWN if config.extra.get("connection") == "holder" else None), [str(exc)]
 
 
 def _user_settings(home: Any) -> Any:

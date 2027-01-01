@@ -17,7 +17,7 @@ from typing import Any, Awaitable, Callable, Mapping, Optional
 from aiohttp import WSMsgType, web
 
 from gateway.relay.descriptor import CapabilityDescriptor
-from gateway.relay.link_seal import FORWARDED, PROOF_WAIT_S, LinkSeal, NotSealed, tcp_link
+from gateway.relay.link_seal import FORWARDED, LINK_VERSION, PROOF_WAIT_S, LinkSeal, NotSealed, tcp_link
 from hermes_cli.urllib_security import require_tls_or_loopback
 
 from .auth import UNAUTHORIZED, LinkRefused, SecretsFor, link_seal, verify_token
@@ -244,7 +244,7 @@ class ConnectorServer:
 
     async def _answer_to_challenge(self, ws: web.WebSocketResponse, nonce: str) -> Optional[Frame]:
         """What the caller answers the challenge *nonce* with; None when that is no proof, or not in time."""
-        if not await ws_send(ws, {"type": "link_challenge", "nonce": nonce}):
+        if not await ws_send(ws, {"type": "link_challenge", "nonce": nonce, "version": LINK_VERSION}):
             return None
         try:
             async with asyncio.timeout(PROOF_WAIT_S):

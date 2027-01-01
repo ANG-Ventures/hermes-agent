@@ -22,6 +22,11 @@ logger = logging.getLogger(__name__)
 _PROMPT_ID_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,32}$")
 
 
+def _log_failure(handled: asyncio.Task) -> None:
+    if not handled.cancelled() and handled.exception() is not None:
+        logger.warning("relay passthrough_forward handling failed", exc_info=handled.exception())
+
+
 class RelayDiscordInteractionMixin:
     """Decode connector-forwarded Discord interactions into normalized inbound events."""
 
@@ -117,9 +122,14 @@ class RelayDiscordInteractionMixin:
                     src = event.source
                     src.chat_name, src.chat_topic = await self._discord_chat_labels_for(
                         str(src.scope_id or ""), src.chat_id)
+                    from gateway.relay.inbound_admission import start_relay_command
                     from gateway.session_ingress_context import relay_passthrough_event
                     with relay_passthrough_event(self._transport, forward, event):
-                        await self.handle_message(event)
+                        if self._has_session_authority():
+                            # Off this reader, in the chat's turn, as a relayed message's command is.
+                            start_relay_command(self, event, None).add_done_callback(_log_failure)
+                        else:
+                            await self.handle_message(event)
                     return
             logger.info(
                 "relay passthrough_forward dropped (no handler): platform=%s method=%s path=%s",

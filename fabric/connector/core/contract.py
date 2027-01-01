@@ -14,6 +14,7 @@ from typing import Any, Callable, Mapping
 from gateway.inbound_record import one_message
 from gateway.platforms.event import MessageEvent, clean_attachment_filename
 from gateway.relay.link_seal import SEAL_BYTES
+from gateway.relay.media import file_sha256
 
 #: The version this connector speaks. A gateway that moves past it needs this package reviewed first.
 CONTRACT_VERSION = 1
@@ -46,6 +47,8 @@ def _media_entry(url: str, ref: str, mime: str, name: str) -> dict[str, Any]:
     entry = {"url": url, "kind": major if major in {"image", "audio", "video"} else "document", "mime": mime}
     if url != ref:
         name = name or _CACHE_PREFIX.sub("", os.path.basename(ref))
+        if sha256 := file_sha256(ref):  # the file travels beside the link, and this line is sealed
+            entry["sha256"] = sha256
     if name := clean_attachment_filename(name):
         entry["filename"] = name
     return entry

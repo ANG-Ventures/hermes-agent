@@ -68,7 +68,7 @@ async def admit_relay_delivery(adapter, runner, event):
     a busy ack, a resolved prompt's card), which can become possible while admission waits."""
     _numbered(event)
     lanes = adapter._admission_lanes
-    lane = (event.source.platform.value, event.source.chat_id)
+    lane = _lane(event)
     wait_s = REGISTERED_WAIT_CONNECTS * runner._platform_connect_timeout_secs() or float('inf')
     registered_by = asyncio.get_running_loop().time() + wait_s  # from arrival, not from its turn in the lane
     task = asyncio.create_task(_admit_after(lanes.get(lane), adapter, runner, event, registered_by))
@@ -110,17 +110,12 @@ def start_relay_command(adapter, event, dedupe_key):
     of one in ``_WAITED_TO_THE_END`` is part of this task there too. Otherwise the message behind it would go to the
     conversation it leaves, and the connector would forget a /new that a gateway stop then cut."""
     _numbered(event)
-    lane = (event.source.platform.value, event.source.chat_id)
-    previous, began = adapter._admission_lanes.get(lane), []
     command = resolve_command(event.get_command() or '')
-    waits_for = None if command is not None and command.name == 'stop' else previous
+    overtakes = command is not None and command.name == 'stop'
+    waited = not overtakes and _lane(event) in adapter._admission_lanes
 
     async def handle():
-        if waits_for is not None:
-            await asyncio.wait([waits_for])
-            _comes_again(adapter, getattr(event, '_relay_link', None))
-        began.append(True)
-        if waits_for is not None and await _ended_by_a_stop(adapter, event, command):
+        if waited and await _ended_by_a_stop(adapter, event, command):
             return
         await adapter.handle_message(event)
         # Accepted, such a command was started in the session's task (busy, it has run by now, inline).
@@ -128,6 +123,29 @@ def start_relay_command(adapter, event, dedupe_key):
             run = adapter._session_tasks.get(adapter._event_session_key(event))
             if run is not None:
                 await asyncio.wait([run])  # a /stop may end it: it is over then too
+    return _start_in_lane(adapter, event, dedupe_key, handle, overtakes=overtakes)
+
+
+def start_relay_confirm(adapter, event, dedupe_key, answer, unanswered):
+    """Run *answer*, which carries out the slash command that the button press *event* confirms, in the chat's lane
+    as ``start_relay_command`` runs a typed one. *unanswered* is called when it never began: the press comes again."""
+    return _start_in_lane(adapter, event, dedupe_key, answer, unanswered=unanswered)
+
+
+def _lane(event):
+    return event.source.platform.value, event.source.chat_id
+
+
+def _start_in_lane(adapter, event, dedupe_key, work, *, overtakes=False, unanswered=None):
+    """The task of *work*, which begins after what came before *event* in its chat, unless it *overtakes* that."""
+    previous, began = adapter._admission_lanes.get(_lane(event)), []
+
+    async def handle():
+        if previous is not None and not overtakes:
+            await asyncio.wait([previous])
+            _comes_again(adapter, getattr(event, '_relay_link', None))
+        began.append(True)
+        await work()
 
     async def ended():
         if previous is not None:
@@ -138,16 +156,22 @@ def start_relay_command(adapter, event, dedupe_key):
 
     def settled(done):
         adapter._admission_lanes.commands.pop(dedupe_key, None)
+        seen = adapter._seen_inbound
+        seen.pop(dedupe_key, None)
         # Its frame comes again, and must be handled then, not dropped as seen (see ``on_inbound``).
         if not began or (not done.cancelled() and done.exception() is not None and discord_holder() is not None):
-            adapter._seen_inbound.pop(dedupe_key or '', None)
+            if not began and unanswered is not None:
+                unanswered()
+        elif dedupe_key is not None:  # the newest of them: its key may be gone, and the ACK may still be lost with the link
+            seen[dedupe_key] = None
+            adapter._evict_oldest(seen, adapter._SEEN_INBOUND_MAX)
 
     task = asyncio.create_task(handle())
     if dedupe_key is not None:
         adapter._admission_lanes.commands[dedupe_key] = task
     _with_the_adapter(adapter, task)
     task.add_done_callback(settled)
-    _last_in_lane(adapter, lane, asyncio.create_task(ended()))
+    _last_in_lane(adapter, _lane(event), asyncio.create_task(ended()))
     return task
 
 

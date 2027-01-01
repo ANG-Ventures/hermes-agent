@@ -38,10 +38,12 @@ from gateway.relay.egress import (
     is_egress_decline,
     log_decline,
 )
-from gateway.relay.holder_link import SendOnce, framed, may_ask_again, part_posted
+from gateway.relay.holder_link import SEND_AGAIN_S, SendOnce, framed, may_ask_again, part_posted
 from gateway.relay.holder_switch import discord_holder
-from gateway.relay.inbound_admission import AdmissionLanes, admit_relay_delivery, on_inbound, start_relay_command
-from gateway.relay.media import RelayMediaClient, document_name
+from gateway.relay.inbound_admission import (
+    AdmissionLanes, admit_relay_delivery, on_inbound, start_relay_command, start_relay_confirm,
+)
+from gateway.relay.media import RelayMediaClient, document_name, file_sha256
 from gateway.relay.transport import RelayCredentialsMissing, RelayTransport
 from datetime import UTC
 
@@ -878,9 +880,11 @@ class RelayAdapter(SendOnce, RelayAuthLifecycleMixin, RelayDiscordInteractionMix
         native = getattr(runner, 'session_authority', None) is not None and not event.get_command()
         dedupe_key = None if native else self._inbound_dedupe_key(event)
         if dedupe_key is not None:
-            if dedupe_key in self._seen_inbound:
+            # Asked first: while a command waits, enough newer ones push its key out of the bounded memory.
+            waiting = self._admission_lanes.commands.get(dedupe_key)
+            if waiting is not None or dedupe_key in self._seen_inbound:
                 logger.info("relay inbound dropped as replay (dedupe key=%s)", dedupe_key)
-                return self._admission_lanes.commands.get(dedupe_key)  # one not handled yet: ACKed when it is
+                return waiting  # one not handled yet: ACKed when it is
             self._seen_inbound[dedupe_key] = None
             self._evict_oldest(self._seen_inbound, self._SEEN_INBOUND_MAX)
         try:
@@ -891,7 +895,7 @@ class RelayAdapter(SendOnce, RelayAuthLifecycleMixin, RelayDiscordInteractionMix
             # A structured prompt answer resolves its waiting primitive and is CONSUMED —
             # never also dispatched as chat.
             if await self._consume_prompt_response(event):
-                return
+                return self._admission_lanes.commands.get(dedupe_key)  # an answer that runs a command: ACKed on its end
             await self._localize_inbound_media(event)
         except asyncio.CancelledError:
             # Teardown cancels the reader mid-frame, before admission and before the ACK, so the
@@ -1624,7 +1628,8 @@ class RelayAdapter(SendOnce, RelayAuthLifecycleMixin, RelayDiscordInteractionMix
             gateway_id, secret = relay_connection_auth()
             if not url:
                 return None
-            client = RelayMediaClient(media_base_url(url), gateway_id, secret)
+            client = RelayMediaClient(media_base_url(url), gateway_id, secret,
+                                      self._transport.link_proven if self._sealed_link() else None)
             if not client.enabled:
                 return None
             self._media_client = client
@@ -1632,6 +1637,10 @@ class RelayAdapter(SendOnce, RelayAuthLifecycleMixin, RelayDiscordInteractionMix
         except Exception:
             logger.debug("relay media client init failed", exc_info=True)
             return None
+
+    def _sealed_link(self) -> bool:
+        """Whether this adapter's link is the one to a Discord holder (``link_seal``)."""
+        return getattr(self._transport, "to_holder", False) is True
 
     async def _send_media(
         self,
@@ -1657,11 +1666,15 @@ class RelayAdapter(SendOnce, RelayAuthLifecycleMixin, RelayDiscordInteractionMix
             return SendResult(success=False, error=f"relay does not front platform {platform}")
         if self._transport is None or not self._descriptor_for_chat(chat_id, platform).supports_op("send_media"):
             return None
-        source_url = source
+        source_url, sha256 = source, None
         if source_is_path:
             client = self._get_media_client()
             if client is None:
                 return None
+            if self._sealed_link():
+                # Beside a link that is down, whoever took the holder's port would be given the file.
+                await self._transport.wait_platform_ready(self._transport._identities[0][0], SEND_AGAIN_S)
+                sha256 = await asyncio.to_thread(file_sha256, source)
             uploaded, why = await client.upload_with_error(source, filename=filename)
             if not uploaded:
                 return _MediaNotDelivered(f"relay media upload failed: {why}")
@@ -1678,6 +1691,8 @@ class RelayAdapter(SendOnce, RelayAuthLifecycleMixin, RelayDiscordInteractionMix
         }
         if shown_name := filename or (document_name(source) if media_kind == "document" else ""):
             action["filename"] = shown_name
+        if sha256:  # the upload itself has no seal: what the holder posts, and its name, are what this line says
+            action.update(sha256=sha256, filename=shown_name or document_name(source))
         behind_holder = discord_holder() is not None
         send = partial(self._gated_op, chat_id, action, platform=platform, surface_declines=True, surface_ambiguous=True)
         result = await (self._file_posted_once(action, send) if behind_holder and source_is_path else send())
@@ -1987,16 +2002,33 @@ class RelayAdapter(SendOnce, RelayAuthLifecycleMixin, RelayDiscordInteractionMix
         from gateway.relay.prompt_resolvers import PROMPT_RESOLVERS, close_prompt
         close_prompt(self, event, chat_id)
         handler = PROMPT_RESOLVERS.get(kind)
-        try:
-            if handler is None:
-                logger.warning("relay prompt_response with unknown kind %r", kind)
-            else:
-                # Acks are fire-and-forget: we are ON the read loop here (see
-                # _send_lifecycle_ack) and awaiting a send would self-deadlock.
-                await handler(self, {**state, "actor": actor}, option_id, chat_id, self._prompt_reply_metadata(event))
-        except Exception:
-            logger.warning("relay prompt_response resolution failed", exc_info=True)
+
+        async def resolve() -> None:
+            try:
+                if handler is None:
+                    logger.warning("relay prompt_response with unknown kind %r", kind)
+                else:
+                    # Acks are fire-and-forget: we are ON the read loop here (see
+                    # _send_lifecycle_ack) and awaiting a send would self-deadlock.
+                    await handler(self, {**state, "actor": actor}, option_id, chat_id, self._prompt_reply_metadata(event))
+            except Exception:
+                logger.warning("relay prompt_response resolution failed", exc_info=True)
+
+        def unanswered() -> None:
+            self._pending_prompts[prompt_id] = state
+            self._resolved_prompts.pop(prompt_id, None)
+
+        if kind == "slash_confirm" and self._has_session_authority():
+            # Its answer runs the command it was asked for (a /new resets the session, which takes as long as
+            # it takes): off the read loop, in the chat's turn. The other kinds only wake who waits.
+            start_relay_confirm(self, event, self._inbound_dedupe_key(event), resolve, unanswered)
+        else:
+            await resolve()
         return True
+
+    def _has_session_authority(self) -> bool:
+        """Whether chats are admitted in lanes off the read loop (``inbound_admission``)."""
+        return getattr(getattr(self._message_handler, "__self__", None), "session_authority", None) is not None
 
     def _send_lifecycle_ack(self, chat_id: str, text: str, metadata: dict[str, Any]) -> None:
         """Fire-and-forget a prompt-lifecycle ack from read-loop context.

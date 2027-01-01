@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import email.message
 import email.utils
+import hashlib
 import http.client
 import json
 import logging
@@ -24,7 +25,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from gateway.platforms.event import clean_attachment_filename
 from gateway.relay.auth import make_upgrade_token
@@ -70,10 +71,24 @@ def media_base_url(relay_dial_url: str) -> str:
     return require_tls_or_loopback(raw)
 
 
+def file_sha256(path: str | Path) -> Optional[str]:
+    """Blocking. What a file that travels beside a sealed link is named by, in a line of that link. None when it
+    cannot be read or is over ``MEDIA_MAX_BYTES``: no side takes such a file."""
+    try:
+        with open(path, "rb") as file:
+            data = file.read(MEDIA_MAX_BYTES + 1)
+    except OSError:
+        return None
+    return hashlib.sha256(data).hexdigest() if len(data) <= MEDIA_MAX_BYTES else None
+
+
 class RelayMediaClient:
     """Authenticated client for the connector's ``/relay/media`` routes."""
 
-    def __init__(self, base_url: str, gateway_id: Optional[str], secret: Optional[str]) -> None:
+    def __init__(self, base_url: str, gateway_id: Optional[str], secret: Optional[str],
+                 link_proven: Optional[Callable[[], bool]] = None) -> None:
+        #: Behind a Discord holder: whether its link is up. Without it, nothing says who listens at the address.
+        self._link_proven = link_proven
         self._base_url = base_url.rstrip("/")
         self._gateway_id = gateway_id or ""
         self._secret = secret or ""
@@ -178,6 +193,8 @@ class RelayMediaClient:
 
         def _post() -> tuple[Optional[str], str, bool]:
             """One attempt: ``(reference, failure reason, worth retrying)``."""
+            if self._link_proven is not None and not self._link_proven():
+                return None, "the link to the Discord holder is down", True
             bearer = self._bearer()  # minted per attempt: never retry with a token that aged during backoff
             headers = {
                 "User-Agent": _MEDIA_USER_AGENT,
@@ -230,7 +247,8 @@ class RelayMediaClient:
         return result[0] if result else None
 
     async def download_with_name(
-        self, url: str, *, suggested_name: Optional[str] = None
+        self, url: str, *, suggested_name: Optional[str] = None, sha256: Optional[str] = None,
+        mime: Optional[str] = None,
     ) -> Optional[tuple[str, str]]:
         """GET an attachment to a local temp file; return ``(path, original_name)`` or None.
 
@@ -240,6 +258,9 @@ class RelayMediaClient:
         extension), so identical names never collide.
         The bearer is presented only for connector re-host URLs; public URLs
         (e.g. a Discord CDN pass-through) are fetched without it.
+
+        *sha256* is what a sealed link says of the file, with its *mime*: other bytes are refused, and neither the
+        name nor the type is then read from the answer, which anyone on the way can have written.
         """
         if not url:
             return None
@@ -269,17 +290,21 @@ class RelayMediaClient:
                         return None
                     if not data or len(data) > MEDIA_MAX_BYTES:
                         return None
+                    if sha256 and hashlib.sha256(data).hexdigest() != sha256:
+                        logger.error("relay media: what %s answered is not the file the holder named on the link: "
+                                     "refused. A program between the two may have written it", url)
+                        return None
                     # Extension matters: vision/file tools sniff by extension.
                     # Prefer suggested/content-disposition name, then mime, then .bin.
-                    name = clean_attachment_filename(suggested_name) or _content_disposition_filename(
+                    name = clean_attachment_filename(suggested_name) or ("" if sha256 else _content_disposition_filename(
                         resp.headers.get("Content-Disposition") or ""
-                    )
+                    ))
                     ext = Path(name).suffix if name else ""
                     if not ext.isascii() or not ext[1:].isalnum() or len(ext) > 16:
                         ext = ""
                     if not ext:
-                        mime = (resp.headers.get("Content-Type") or "").split(";")[0]
-                        ext = mimetypes.guess_extension(mime) or ".bin"
+                        kind = (mime if sha256 else resp.headers.get("Content-Type")) or ""
+                        ext = mimetypes.guess_extension(kind.split(";")[0]) or ".bin"
                     fd, tmp_path = tempfile.mkstemp(prefix="relay_media_", suffix=ext)
                     with os.fdopen(fd, "wb") as fh:
                         fh.write(data)
@@ -349,4 +374,5 @@ def _content_disposition_filename(header: str) -> str:
     return clean_attachment_filename(extended or plain)
 
 
-__all__ = ["MEDIA_MAX_BYTES", "RelayMediaClient", "document_name", "filename_from_header", "media_base_url"]
+__all__ = ["MEDIA_MAX_BYTES", "RelayMediaClient", "document_name", "file_sha256", "filename_from_header",
+           "media_base_url"]
