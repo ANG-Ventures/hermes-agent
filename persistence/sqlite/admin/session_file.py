@@ -447,22 +447,23 @@ def publish(made: Path, path: Path, which: tuple[int, int]) -> None:
     if any(look(Path(f"{path}{side}")) is not None for side in ("-wal", "-shm")) and look(path) is None:
         to_trash(path)
     with inside(path.parent) as shard:
-        def published() -> bool:
-            found = os.stat(path.name, dir_fd=shard, follow_symlinks=False)
-            return stat.S_ISREG(found.st_mode) and (found.st_dev, found.st_ino) == which
+        def at(name: str) -> tuple[int, int, bool]:
+            found = os.stat(name, dir_fd=shard, follow_symlinks=False)
+            return found.st_dev, found.st_ino, stat.S_ISREG(found.st_mode)
 
         try:
             os.link(made.name, path.name, src_dir_fd=shard, dst_dir_fd=shard, follow_symlinks=False)
         except FileExistsError as exc:
-            if not published():  # not this publication, run again
+            if at(path.name) != (*which, True):  # not this publication, run again
                 raise SessionFileRefused("changed", (
                     f"{path} is there, put by another heat or a restore since this heat began; nothing of it was "
                     "changed: heat the session again")) from exc
         else:
-            if not published():
-                os.unlink(path.name, dir_fd=shard)  # the name this call made
-                raise SessionFileRefused("changed", f"{made} was replaced since this heat checked it; it was not "
-                                                    "registered: heat the session again")
+            if (found := at(path.name)) != (*which, True):
+                if found == at(made.name):  # the name this call gave; anything else was put there since, and stays
+                    os.unlink(path.name, dir_fd=shard)
+                raise SessionFileRefused("changed", f"{made} or {path} was replaced while this heat published it; it was "
+                                                    "not registered: heat the session again")
     _fsync_dir(path.parent)
 
 

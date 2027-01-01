@@ -125,6 +125,31 @@ def test_an_import_keeps_a_file_set_aside_that_has_another_name(home, tmp_path):
     assert _texts(kept) == ["before the heat", "in the archive"]
 
 
+@pytest.mark.skipif(getattr(os, "geteuid", lambda: 1)() == 0, reason="root lists any folder")
+def test_an_import_keeps_a_file_set_aside_where_it_may_not_be_listed_by_its_hard_link(home, tmp_path, capsys):
+    """Nothing names such a file: no listing and no registry row. Other files with two names are imported."""
+    kept = home / "sessions" / ".trash" / "one.db.1234567890123456789.replaced"
+    _heated(home, "in the archive")
+    member = _member(home, tmp_path, "an older copy")
+    _written(home, "only in the file")
+    written_in._copy(_place(home), kept)
+    os.link(kept, home / "alias.db")
+    (home / "notes.txt").write_text("before", encoding="utf-8")
+    os.link(home / "notes.txt", home / "notes-too.txt")
+    with zipfile.ZipFile(tmp_path / "a.zip", "w") as zf:
+        zf.writestr("config.yaml", CONFIG)
+        zf.write(member, "alias.db")
+        zf.writestr("notes.txt", "from the archive")
+    kept.parent.chmod(0o300)
+    try:
+        assert _import(tmp_path / "a.zip") == 1
+    finally:
+        kept.parent.chmod(0o700)
+    assert _texts(kept) == ["before the heat", "in the archive", "only in the file"]
+    assert "alias.db" in capsys.readouterr().out
+    assert (home / "notes.txt").read_text(encoding="utf-8") == "from the archive"
+
+
 def test_another_programs_database_with_two_names_is_imported_as_before(home, tmp_path):
     notes = home / "sessions" / "ab" / "notes.db"
     shutil.copy(_member(home, tmp_path, "another program's database"), notes)
@@ -280,6 +305,22 @@ def test_a_heat_never_publishes_a_link_put_in_the_place_of_its_own_file(when, co
     assert code == 1 and "heat the session again" in out[-1]
     assert not os.path.lexists(place) and commands._states(home)["a"] is None
     assert commands._run(capsys, "heat", session_id="a")[0] == 0
+
+
+def test_a_heat_leaves_a_file_restored_over_the_name_it_just_gave(command_home, tmp_path, monkeypatch, capsys):
+    home = command_home
+    commands._run(capsys, "prepare")
+    place, real_link, restored = session_file.path_for(home, "a"), os.link, tmp_path / "restored"
+    restored.write_bytes(b"the only copy")
+
+    def link(src, dst, **kwargs):
+        real_link(src, dst, **kwargs)
+        restored.replace(place)
+
+    monkeypatch.setattr(os, "link", link)
+    code, out = commands._run(capsys, "heat", session_id="a")
+    assert code == 1 and "heat the session again" in out[-1] and commands._states(home)["a"] is None
+    assert place.read_bytes() == b"the only copy"
 
 
 # 4. an export from a store that cannot pin one read transaction

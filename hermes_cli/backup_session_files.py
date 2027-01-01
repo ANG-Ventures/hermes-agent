@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import IO, Callable, Iterator, NamedTuple, Optional
 
 from persistence.core.errors import PersistenceError
-from hermes_cli.sqlite_safe_read import SQLITE_SIDECARS, same_content
+from hermes_cli.sqlite_safe_read import SQLITE_SIDECARS, is_database_file, same_content
 from hermes_cli.archive_safe import archive_parts_or_empty
 from hermes_cli.backup_atomic import _ZIP_MEMBER_READ_ERRORS
 from hermes_cli.backup_links import _entries
@@ -87,6 +87,7 @@ class HeldSessionFiles:
 
     def __init__(self, root: Path) -> None:
         self.root = root
+        self._unlisted = False  # a folder could not be listed, so ``_by_identity`` may lack files
 
     @cached_property
     def _by_identity(self) -> dict[tuple[int, int], Path]:
@@ -99,8 +100,7 @@ class HeldSessionFiles:
                     found[which] = path
         return found
 
-    @staticmethod
-    def _files_of(home: Path) -> Iterator[Path]:
+    def _files_of(self, home: Path) -> Iterator[Path]:
         """What lies in ``home``'s shards and ``.trash``. Those are gone through by their names too: a ``sessions/`` that
         may not be listed can still be entered. When one of them may not be listed, each file ``state.db`` names."""
         sessions, unlisted = home / "sessions", False
@@ -113,6 +113,7 @@ class HeldSessionFiles:
             except OSError:
                 unlisted = True
         if unlisted:
+            self._unlisted = True
             yield from map(_file_door(home / "state.db").session_place, replaced_registry(home / "state.db"))
 
     def _second_name_of(self, target: Path) -> Optional[Path]:
@@ -127,6 +128,8 @@ class HeldSessionFiles:
             return None
         real, root = Path(os.path.realpath(target)), Path(os.path.realpath(self.root))
         place = real if real.is_relative_to(root) and own(real.relative_to(root).parts) else held.get(_which(real) or (0, 0))
+        if place is None and self._unlisted and real.exists() and os.stat(real).st_nlink > 1 and is_database_file(real):
+            place = real  # its other name may be in the folder that could not be listed
         return None if place is None or _file_door(place).is_other_programs_database() else place
 
     def make_way(self, target: Path) -> None:
