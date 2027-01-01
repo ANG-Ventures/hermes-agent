@@ -11454,7 +11454,7 @@ def claim_task(
     expires = now + _resolve_claim_ttl_seconds(ttl_seconds)
     with write_txn(conn, journals=True):
         if linear_out is not None and (refusal := linear_out.claim_refusal(conn, task_id)):
-            _append_event(conn, task_id, "claim_rejected", linear_out.rejection(refusal))
+            _append_event(conn, task_id, "claim_rejected", linear_out.rejection(conn, task_id, refusal))
             return None
         # Single enforcement point: never ready -> running with an undone
         # parent, whichever writer set 'ready'. Demote to 'todo';
@@ -11615,7 +11615,7 @@ def claim_review_task(
     with write_txn(conn):
         if linear_out is not None and (refusal := linear_out.claim_refusal(conn, task_id)):
             _append_event(conn, task_id, "claim_rejected",
-                          {**linear_out.rejection(refusal), "source_status": "review"})
+                          {**linear_out.rejection(conn, task_id, refusal), "source_status": "review"})
             return None
         if not _parents_satisfied(conn, task_id):
             demoted = conn.execute(
