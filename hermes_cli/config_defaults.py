@@ -191,11 +191,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # api_modes (fixes Gemini/Claude "stops after stating intent"); false = never; or a list of
         # model-name substrings.
         "intent_ack_continuation": "auto",
-        # Anti-stall guards: (1) identical-call loop breaker appends a notice when the same tool is
-        # called 3+ times with identical args AND results (never blocks; pollers like `process`
-        # exempt); (2) continue-intent extension of empty-response recovery re-prompts once when the
-        # model says it will continue but takes no action. False disables both.
+        # Anti-stall guards: (1) identical-call loop breaker appends a notice when the same tool is called 3+ times with
+        # identical args AND results (never blocks; pollers like `process` exempt); (2) continue-intent extension of
+        # empty-response recovery re-prompts once when the model says it will continue but takes no action. False = off.
         "stall_guards": True,
+        "refuse_masked_arguments": True,  # claude-duet: refuse a tool call whose arguments hold "[REDACTED-PAN]"
         # "Finish the job" prompt block for all models: don't stop at a stub, never fabricate output
         # when the real path is blocked. ~80 cached tokens. False disables.
         "task_completion_guidance": True,

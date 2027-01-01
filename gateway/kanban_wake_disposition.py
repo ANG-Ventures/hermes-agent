@@ -107,6 +107,22 @@ def card_tags(task: Any) -> frozenset:
     return frozenset(out)
 
 
+def assessed_block(entry: dict, current: Any, text_digest: Optional[str]) -> dict:
+    """What ``unblock_task`` must still find for a ``blocked_assess`` verdict. Raises when the card may not be unblocked."""
+    if card_tags(current) & SURFACE_TAGS:
+        raise RuntimeError("restricted card requires owner assessment")
+    # Bind evidence to the dispatch snapshot, not freshly edited text.
+    # The DB checks it under its writer lock with the block-event CAS.
+    digest = entry.get("assessed_card_digest") or text_digest
+    if not isinstance(digest, str):
+        raise RuntimeError("assessed card text unavailable")
+    last_comment = entry.get("assessed_last_comment")
+    if not isinstance(last_comment, int):
+        raise RuntimeError("assessed comment revision unavailable")
+    return {"expect_block_event": int(entry["event_id"]), "expect_card_digest": digest,
+            "expect_last_comment": last_comment}
+
+
 def _is_review(c: _Ctx) -> bool:
     return c.kind == "review_requested"
 

@@ -903,6 +903,8 @@ def pr_release(conn, task_id, expected):
 
 
 def on_event(conn, task_id, kind, payload, *, event_id, run_id, landing=None):
+    if kind == 'attachment_read':
+        return      # an audit row: reading a file neither satisfies nor moves a wait (t_4948f32a)
     release = _pr_release.get()
     if release and release[:2] == (conn, task_id) and kind == 'unblocked':
         expected = release[2]

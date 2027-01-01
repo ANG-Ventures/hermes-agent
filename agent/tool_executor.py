@@ -51,7 +51,7 @@ from agent.tool_batch_publication import ConcurrentBatchLanding
 from agent.tool_dispatch_evidence import DISPATCH_INTERRUPTED, refuse_unrecorded_dispatch
 from agent.tool_dispatch_helpers import (
     _NEVER_PARALLEL_TOOLS, _TerminalPostClaim, _blocked_tool_result, _bound_post_claim, _is_destructive_command,
-    _release_post_claim, _append_subdir_hint_to_multimodal, _plan_tool_batch_segments, _pruned_arguments_block,
+    _release_post_claim, _append_subdir_hint_to_multimodal, _plan_tool_batch_segments, _pruned_arguments_block, _masked_arguments_block,
     _count_multimodal_image_parts, make_tool_result_message, mask_cards_for_tool, untrusted_bridge_entry,
 )
 from session_rules.turns import _is_multimodal_tool_result, _multimodal_text_summary
@@ -844,9 +844,9 @@ def _dispatch_authorized_once(
             block_body, block_error_type = {"error": policy_block}, "tool_policy_block"
 
     # Checked once, after plugin modify hooks (which may replace arguments) and
-    # before guardrails or real dispatch: a copied compression marker in an
-    # effect-capable argument must never reach the tool.
-    if block_body is None and (block_body := _pruned_arguments_block(ref.name, ref.args)) is not None:
+    # before guardrails or real dispatch: a copied compression marker, or claude-duet's
+    # number mask, in an effect-capable argument must never reach the tool.
+    if block_body is None and (block_body := _pruned_arguments_block(ref.name, ref.args) or _masked_arguments_block(agent, ref.name, ref.args)) is not None:
         block_error_type = block_body["error"]
 
     guardrail_decision = None

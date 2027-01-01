@@ -75,6 +75,33 @@ def test_it_reads_no_file_of_another_card(req):
     assert "is not an attachment of" in read(theirs, task_id=other)
 
 
+def test_a_forwarded_read_names_the_helpers_session(req, monkeypatch):
+    """Two helpers of one profile are told apart on the board only by their session (t_4948f32a)."""
+    import tools.kanban_tools  # noqa: F401  (registers the toolset)
+    from gateway import session_context
+    from tools.registry import registry
+    from hermes_cli import kanban_helper_remote, kanban_loop_remote
+    for entry in registry.get_all_entries():        # forward_reads rewrites the entries of its process
+        if entry.toolset == "kanban":
+            for name in ("handler", "check_fn", "deadline_floor"):
+                monkeypatch.setattr(entry, name, getattr(entry, name))
+    monkeypatch.setattr(kanban_loop_remote, "hold_tool_calls", lambda _link: None)
+    monkeypatch.setenv("HERMES_SESSION_ID", "")      # the stub sets it; put back after the test
+    with kb.connect_closing() as conn:
+        att = kb.store_attachment_bytes(conn, req["task_id"], "a.txt", b"hello")
+    stub, real, sent = hs.HelperStub(COMMIT, req), registry.get_entry("kanban_attachment_read").handler, []
+    entry = registry.get_entry("kanban_attachment_read")
+    with monkeypatch.context() as pool:             # only the helper's own process knows its session
+        pool.setattr(session_context, "resolve_current_session_id", lambda: "helper-session")
+        kanban_helper_remote.forward_reads(SimpleNamespace(request=lambda _op, **msg: sent.append(msg) or "{}"))
+        entry.handler({"attachment_id": att})
+    monkeypatch.setattr(entry, "handler", real)     # the board's side is another process
+    assert "hello" in stub.on_tool(sent[0])
+    with kb.connect_closing() as conn:
+        assert [e.payload["session"] for e in kb.list_events(conn, req["task_id"])
+                if e.kind == "attachment_read"] == ["helper-session"]
+
+
 @pytest.mark.parametrize("said, why", [
     ({"error": "kanban_show refused by the gate"}, "the card could not be read: kanban_show refused by the gate"),
     ({"task": {}, "worker_context": "worker context unavailable: archived history unreadable (x)"}, "could not be read"),

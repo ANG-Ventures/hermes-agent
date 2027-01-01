@@ -528,7 +528,12 @@
     "out_contains": [
      "oracle evidence bytes"
     ],
-    "no_writes": true
+    "new_events": [
+     {
+      "card": "C",
+      "kind": "attachment_read"
+     }
+    ]
    }
   },
   {

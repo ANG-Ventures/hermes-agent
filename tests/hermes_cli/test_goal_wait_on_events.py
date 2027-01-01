@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from hermes_cli.goals import manager as goals
+from hermes_cli.loops import goal_blocks_loop_tick
 
 EVENTS = ["card:t_1234abcd", "pr:o/r#7"]
 
@@ -33,20 +34,43 @@ def test_a_park_stores_its_events_and_one_deadline_and_only_the_clock_lifts_it(m
     assert goals.GoalManager("sess").is_waiting()
     mgr.clock["t"] += 1
     assert not goals.GoalManager("sess").is_waiting()
+    assert mgr.idle_wake_prompt()
     assert goals.load_goal("sess").waiting_on_events == []
+
+
+@pytest.mark.parametrize("park", [lambda m: m.wait_on_events(["card:t_1234abcd"], 86400), lambda m: m.wait_for_seconds(600)])
+def test_a_loop_check_leaves_an_expired_park_for_its_expiry_turn(mgr, park):
+    """The check-in cap is spent, so the expiry turn is the only wake left; the /loop check must not use the park up."""
+    park(mgr)
+    assert not goal_blocks_loop_tick("sess")             # parked: the loop may run
+    mgr.clock["t"] = mgr.state.waiting_until
+    for _ in range(2):
+        assert goal_blocks_loop_tick("sess")             # expired: not a barrier, the goal goes first
+    assert goals.GOAL_PARK_EXPIRED_LINE in (goals.GoalManager("sess").idle_wake_prompt(max_checkins=0) or "")
+    assert goals.GoalManager("sess").idle_wake_prompt(max_checkins=0) is None  # one expiry turn, not one per poll
+
+
+@pytest.mark.parametrize("completed", [True, False])
+def test_a_judged_or_failed_turn_after_the_deadline_takes_the_park_off(mgr, monkeypatch, completed):
+    """Kept by reads, the park must still end with the goal's next turn, or that turn is followed by a second one."""
+    monkeypatch.setattr(goals, "judge_goal", lambda *a, **k: ("continue", "more to do", False, None, False))
+    mgr.wait_on_events(EVENTS, 7200)
+    mgr.clock["t"] += 7200
+    assert mgr.evaluate_after_turn("merged one", turn_completed=completed)["should_continue"]
+    s = goals.load_goal("sess")
+    assert (s.waiting_until, s.waiting_on_events) == (0.0, [])
 
 
 @pytest.mark.parametrize("read_first", [False, True])
 def test_a_24_hour_park_ends_in_a_turn(mgr, read_first):
-    """Longer than the 6 h idle horizon: the quiet time counts from the deadline, also when another reader (a /loop tick)
-    clears the expired park before the idle scan sees it; the turn is then the first check-in."""
+    """Longer than the 6 h idle horizon: the quiet time counts from the deadline, also after another reader (a /loop
+    check) saw the expired park before the idle scan."""
     mgr.wait_on_events(EVENTS, 24 * 3600, reason="a day of work")
     mgr.clock["t"] += 24 * 3600 - 1
     assert goals.GoalManager("sess").idle_wake_prompt() is None
     mgr.clock["t"] += 16
     if read_first:
         assert not goals.GoalManager("sess").is_waiting()
-        mgr.clock["t"] += goals.DEFAULT_CHECKIN_MINUTES * 60
     assert "land the wave" in (goals.GoalManager("sess").idle_wake_prompt() or "")
 
 

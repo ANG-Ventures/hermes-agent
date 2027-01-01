@@ -1901,7 +1901,7 @@ class GatewayInboundMixin(
                     "rejected turn moved to the held store instead of being dropped",
                     _quick_key, moved,
                 )
-                reply = reply + "\n" + t("gateway.stop.queue_held", count=held)
+                reply = reply + "\n" + queue_mgmt.held_notice(self, queue_mgmt.held_list(self, _quick_key) or [])
         except Exception:
             logger.warning("queue hold skipped on lease rejection for %s", _quick_key, exc_info=True)
         return reply
