@@ -48,6 +48,11 @@ def test_kanban_show_with_no_reader_exits_as_for_sigpipe_without_a_traceback(tmp
     assert result.returncode == 141
 
 
+def test_version_is_covered_although_it_is_answered_before_main(tmp_path):
+    result = _run_unread(["-m", "hermes_cli.main", "--version"], HERMES_HOME=str(tmp_path))
+    assert (result.returncode, result.stderr) == (141, "")
+
+
 @pytest.mark.parametrize("body, status", [
     ("print('x'); sys.exit(3)", 3),  # the command's own failure is kept
     ("print('x'); sys.exit(0)", 141),
