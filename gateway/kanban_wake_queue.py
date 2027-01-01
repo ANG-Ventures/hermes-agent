@@ -550,11 +550,13 @@ def merge_hold_stop_file_path() -> Path:
     return get_hermes_home() / "state" / MERGE_HOLD_STOP_FILE
 
 
-def merge_hold(task_id: str, read_comments: Callable[[], list]) -> bool:
+def merge_hold(task_id: str, read_comments: Callable[[], list], row_open: Callable[[], bool]) -> bool:
     """An operator's ``merge-hold: <reason>`` comment is active on the card, by the lander's own rule (hermes-home
     ``land_on_approve.merge_hold_reason``): the newest line of an operator writing outside a worker run wins, and
-    ``merge-hold: release`` lifts it. Comments that cannot be read count as a hold. False while the row's stop file
-    is present."""
+    ``merge-hold: release`` lifts it. A comment is stored without its indent, so an indented release, which is an
+    example, reads here like a real one: ``row_open`` (``kanban_records_pr_state.card_held``) also holds the card. A card
+    held before it had rows goes by its comments alone. What cannot be read counts as a hold. False while the row's
+    stop file is present."""
     from hermes_cli.kanban_close_on_guard import comment_can_hold
 
     if merge_hold_stop_file_path().exists():
@@ -565,15 +567,18 @@ def merge_hold(task_id: str, read_comments: Callable[[], list]) -> bool:
             lines = _MERGE_HOLD_RE.findall(c.body or "")
             if lines and c.run_id is None and comment_can_hold(c.author, c.body):
                 held = lines[-1].strip().lower() != "release"
+        return held or row_open()
     except Exception as exc:  # health: allow BLE001 -- unread comments may hold a hold: the owner reads the PR
         logger.warning("kanban boomerang-wake: comments of %s not read for a merge-hold (%s); surfacing", task_id, exc)
         return True
-    return held
 
 
-def classify_now(kb: Any, conn: Any, task: Any, ev: Any, retries: int, pr_health: Any, memo: dict) -> Any:
-    """The disposition of one card event against ``task`` as given (blocking: PR health)."""
+def classify_now(kb: Any, conn: Any, task: Any, ev: Any, retries: int, pr_health: Any, memo: dict,
+                 hold_open: Optional[bool] = None) -> Any:
+    """The disposition of one card event against ``task`` as given (blocking: PR health). ``hold_open``: the card's
+    hold row, when the caller read it; else it is read on ``conn``."""
     from gateway import kanban_boomerang_wake as ah
+    from hermes_cli.kanban_records_pr_state import card_held
 
     payload = ev.payload
     if ev.kind == "review_requested":
@@ -582,7 +587,8 @@ def classify_now(kb: Any, conn: Any, task: Any, ev: Any, retries: int, pr_health
                                     pr_health, memo)
         payload["human_reviewer"] = ah.human_reviewer(ev.payload, task)
         payload["operator_read"] = ah.operator_read(task)
-        payload["merge_hold"] = merge_hold(tid, lambda: kb.list_comments(conn, tid))
+        payload["merge_hold"] = merge_hold(tid, lambda: kb.list_comments(conn, tid),
+                                           lambda: card_held(conn, tid) if hold_open is None else hold_open)
         payload["park_return"] = ah.park_return(ev.payload, task)
     return ah.classify_event(ev.kind, payload, task, retries)
 
@@ -689,9 +695,9 @@ def start_check(runner: Any, claim: dict, state: Any) -> StartCheck:
         return StartCheck("drop", "the review was answered", home)
     # A crash wake already counted its own retry when it was claimed.
     retries = 0 if claim.get("row") == "crash_first_occurrence" else state.retries(tid)
-    # The review's own run and the comments are all the classifier reads from the board: they are on ``card``.
+    # The review's own run, the comments and the hold row are all the classifier reads from the board: they are on ``card``.
     read = SimpleNamespace(get_run=lambda _conn, _run_id: card.run, list_comments=lambda _conn, _tid: card.comments)
-    disp = classify_now(read, None, card.task, ev, retries, ah._health_fn(), {})
+    disp = classify_now(read, None, card.task, ev, retries, ah._health_fn(), {}, card.hold_open)
     switched = disp.row in (ah.ROW_REVIEW_DEADMAN, ah.ROW_MECHANICAL_WAKE) and not ah.row_enabled(disp.row)
     if disp.verdict != AUTO or switched:
         return StartCheck("surface", f"the card is now the owner's to read (row {disp.row}{', off' if switched else ''})", home)

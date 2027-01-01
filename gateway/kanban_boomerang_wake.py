@@ -4465,6 +4465,7 @@ async def notifier_dispatch(runner: Any, d: dict, sub: dict, board: Optional[str
 def _owner_candidates(board: str, task_id: str, items: list) -> dict:
     """Owner-wake side, worker thread: ``{event_id: Disposition}`` of the AUTO items."""
     from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_records_pr_state import card_held
 
     conn = _readonly(kb, board)
     try:
@@ -4480,7 +4481,8 @@ def _owner_candidates(board: str, task_id: str, items: list) -> dict:
                 # queued only when its fleet PR is red/dirty, or (no pr_state: surface) on an operator-homed card
                 payload.update(own_repo=True, pr_state=_disposition_pr_state(i.get("pr_state")),
                                human_reviewer=human_reviewer(i.get("payload"), task), operator_read=operator_read(task),
-                               merge_hold=wake_queue.merge_hold(task_id, lambda: kb.list_comments(conn, task_id)))
+                               merge_hold=wake_queue.merge_hold(task_id, lambda: kb.list_comments(conn, task_id),
+                                                                lambda: card_held(conn, task_id)))
                 if row_enabled(ROW_REVIEW_ALL_ANSWERED):
                     payload["prism_all_answered"] = _owner_all_answered(kb, conn, task, i, memo)
             disp = classify_event(str(i.get("kind") or ""), payload, task, retries)

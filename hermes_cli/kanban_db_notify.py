@@ -1129,10 +1129,13 @@ class WakeCard:
     subs: list[dict]
     waker: Optional[dict]
     comments: list[Comment]
+    hold_open: bool           # its operator merge-hold row (``card_held``)
 
 
 def read_wake_card(task_id: str, event_id: int, *, board: Optional[str] = None) -> WakeCard:
     """The card of the wake on ``event_id``, on a read-only open of ``board``. Raises when it cannot be read."""
+    from hermes_cli.kanban_records_pr_state import card_held
+
     with closing(_kb.connect_readonly(board=board)) as conn:
         conn.row_factory = sqlite3.Row
         # Events first: whatever changes after this read has a newer event than all of these.
@@ -1141,7 +1144,7 @@ def read_wake_card(task_id: str, event_id: int, *, board: Optional[str] = None) 
         return WakeCard(task=_kb.get_task(conn, task_id), events=events,
                         run=_kb.get_run(conn, run_id) if run_id is not None else None,
                         subs=list_notify_subs(conn, task_id), waker=card_waker(conn, task_id),
-                        comments=_kb.list_comments(conn, task_id))
+                        comments=_kb.list_comments(conn, task_id), hold_open=card_held(conn, task_id))
 
 
 def write_helper_answer(task_id: str, event_id: int, kind: str, record: dict, *, board: Optional[str] = None) -> bool:

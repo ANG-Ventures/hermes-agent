@@ -124,6 +124,18 @@ def _default_rows(cls, table, tail, args):
                     c.execute(f'SELECT * FROM {table} WHERE repo=? AND number=? {tail}', args)]
 
 
+def card_held(c, tid):
+    """An operator's ``merge-hold:`` comment holds the card: its row is open. Always False while ``records.holds`` is not
+    on, and on a board that has no rows yet."""
+    from hermes_cli import record_switch
+
+    if record_switch.mode('holds') != 'on' or not c.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pr_holds'").fetchone():
+        return False
+    return c.execute("SELECT 1 FROM pr_holds WHERE task_id=? AND repo IS NULL AND blocks='derived' AND cause='operator' "
+                     'AND lifted_at IS NULL', (tid,)).fetchone() is not None
+
+
 def change_of(repo, number, head):
     rows = _default_rows(Change, 'pr_changes', 'AND head_sha=?', (*_key(repo, number), head.lower()))
     return rows[0] if rows else None
