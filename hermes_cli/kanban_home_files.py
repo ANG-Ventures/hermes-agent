@@ -313,7 +313,7 @@ def _pool_rows(root: Path, sent: dict) -> dict:
             kwp.parse_roles({**doc, "hosts": {}})
         except ValueError as exc:
             raise ValueError(f"the first home's file is damaged: {str(exc).replace(tmp + os.sep, '')}") from None
-    rows = dict(getattr(doc, "lost", {}))
+    rows = {}           # a host in the state file alone has no tracked row to judge its record by: it proves nothing
     for host, row in doc["hosts"].items():
         try:
             kwp.parse_roles({**doc, "hosts": {host: row}})

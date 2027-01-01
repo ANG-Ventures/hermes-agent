@@ -166,7 +166,8 @@ def test_a_sent_drain_counts_only_as_the_pool_would_read_it(homes, incoming, tra
 
 
 def _own_drain(moved: Path, *, mirror: bool) -> str:
-    own = json.dumps({"schema": 1, "mirror": mirror, "hosts": {"ace-ai": {"state": "draining"}}})
+    own = json.dumps({"schema": 1, "mirror": mirror, "hosts": {
+        "ace-ai": {"state": "draining", "last_change": {"at": "2026-12-31T00:00:00Z"}}}})
     khf._write(moved / khf.ROLES_STATE, own.encode())
     return own
 
@@ -185,6 +186,21 @@ def test_a_drain_mirrored_on_the_destination_is_not_taken_for_the_first_homes(ho
     assert list(sent["content"]) == [khf.ROLES_STATE]
     use(moved)
     assert "ace-ai" in khf.take(moved, sent)["want"][khf.ROLES_STATE]
+    assert (moved / khf.ROLES_STATE).read_text(encoding="utf-8") == own
+
+
+@pytest.mark.parametrize("state", ["draining", "drianing"])
+def test_a_sent_record_without_its_tracked_row_proves_no_drain(homes, state):
+    """Prism 11ab94094c33 and b08078e63ed6: a typo, or a drain that the tracked row, which did not come, has ended."""
+    first, moved, use = homes
+    (first / "fleet" / kwp.ROLES_FILE).write_text('{"schema": 1, "hosts": {}}', encoding="utf-8")
+    sent = khf.bundle(use(first))
+    data = json.dumps({"schema": 1, "mirror": False, "hosts": {"ace-ai": {"state": state}}}).encode()
+    sent["digests"][khf.ROLES_STATE] = khf._sha(data)
+    sent["content"][khf.ROLES_STATE] = {"b64": khf.base64.b64encode(data).decode()}
+    own = _own_drain(moved, mirror=False)
+    use(moved)
+    assert khf.ROLES_STATE in khf.take(moved, sent)["want"]
     assert (moved / khf.ROLES_STATE).read_text(encoding="utf-8") == own
 
 
