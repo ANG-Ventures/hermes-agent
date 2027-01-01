@@ -169,18 +169,57 @@ class SessionTranscriptMixin(SessionStoreHost):
         """Return the lock that serializes pending-queue drain boundaries."""
         return self._lazy("_transcript_drain_lock", threading.RLock)
 
-    def append_to_transcript(self, session_id: str, message: dict[str, Any], skip_db: bool = False) -> None:
+    def append_to_transcript(self, session_id: str, message: dict[str, Any], skip_db: bool = False) -> bool:
         """Serialize transcript draining across queue migration boundaries. A session with no usable
         store is NOT skipped: the write is queued and counted like any other failed append, so a
         dead/unopenable state.db escalates and spools instead of dropping turns silently
-        (#114266)."""
+        (#114266).
+
+        Whether the row is in the store now (*skip_db*: its writer put it there). False: it waits in the
+        retry queue, which ends with this process, or in the spool, or it was refused for good."""
         if skip_db:
-            return
+            return True
         if message.get("observed") and (home := self._placing_home(session_id)) is not None:
-            self._append_observed(home, session_id, message)
-            return
+            return self._append_observed(home, session_id, message)
         with self._get_transcript_drain_lock():
-            self._append_to_transcript_serialized(self._follow_reroutes(session_id), message)
+            return self._append_to_transcript_serialized(self._follow_reroutes(session_id), message)
+
+    def append_input_once(self, session_id: str, message: dict[str, Any]) -> bool:
+        """``append_to_transcript`` for a row that names its accepted input (``gateway_input_owner``) and may have
+        been given to this store before: one that is a row, or waits to become one, is not added again."""
+        owner = message["display_metadata"]["gateway_input_owner"]
+        with self._get_transcript_drain_lock():
+            state = self.input_state(session_id, owner)
+            return state == "written" if state else self.append_to_transcript(session_id, message)
+
+    def input_state(self, session_id: str, owner: str) -> str:
+        """Where this store has the accepted input *owner*: ``"written"`` (a row, also one taken out of the
+        conversation since), ``"queued"`` (in the retry queue or its spool, after one more try to write
+        those), or "" (nowhere, or its rows cannot be read)."""
+        with self._get_transcript_drain_lock():
+            if self._input_written(session_id, owner):
+                return "written"
+            current = self._follow_reroutes(session_id)
+            if not self._input_waits(current, owner):
+                return ""
+            if pending := self._dirty_transcripts.get(current):
+                self._drain_transcript_queue(current, pending)
+            else:
+                self._drain_spooled_drops(current)
+            return "written" if self._input_written(session_id, owner) else "queued"
+
+    def _input_written(self, session_id: str, owner: str) -> bool:
+        try:
+            return self.has_input_owner(session_id, owner, taken_back=True)
+        except TranscriptReadError:
+            return False
+
+    def _input_waits(self, session_id: str, owner: str) -> bool:
+        from gateway.shutdown_flush import transcript_spool_names
+        with self._transcript_retry_lock:
+            pending = list(self._dirty_transcripts.get(session_id, ()))
+        return any((message.get("display_metadata") or {}).get("gateway_input_owner") == owner
+                   for message in pending) or transcript_spool_names(owner)
 
     def _placing_home(self, session_id: str) -> Optional[Path]:
         """The home of the profile the session is of, when its chats can be placed (``placement.sessions:
@@ -194,7 +233,7 @@ class SessionTranscriptMixin(SessionStoreHost):
             logger.debug("fabric: the home of session %s could not be told", session_id, exc_info=True)
             return None
 
-    def _append_observed(self, home: Path, session_id: str, message: dict[str, Any]) -> None:
+    def _append_observed(self, home: Path, session_id: str, message: dict[str, Any]) -> bool:
         """An adapter's note of a message no turn ran for, in a profile whose chats can be placed: a chat on a
         pool computer, which never sees this row, is owed a line of it (``host_pin.writing_outside_a_turn``).
 
@@ -204,19 +243,19 @@ class SessionTranscriptMixin(SessionStoreHost):
         it. Only the look for the chat's computer waits for the lock (``host_pin.note_when_free``): a placement
         that looked before the marker is found by it. That a look is due is on the disk before the row
         (``host_pin.note_look``), so a gateway killed before it is made still owes the line."""
-        wrote = False
+        stored: Optional[bool] = None       # None: not given to the store yet
         try:
             with host_pin.writing_outside_a_turn(home, session_id), self._get_transcript_drain_lock():
-                self._append_to_transcript_serialized(self._follow_reroutes(session_id), message)
-                wrote = True
+                stored = self._append_to_transcript_serialized(self._follow_reroutes(session_id), message)
         except BlockingIOError:
-            if not wrote:
+            if stored is None:
                 host_pin.note_mirrored(home, session_id)
             noted = host_pin.note_look(home, session_id)
-            if not wrote:
+            if stored is None:
                 with self._get_transcript_drain_lock():
-                    self._append_to_transcript_serialized(self._follow_reroutes(session_id), message)
+                    stored = self._append_to_transcript_serialized(self._follow_reroutes(session_id), message)
             host_pin.note_when_free(home, session_id, noted)
+        return bool(stored)
 
     def _follow_reroutes(self, session_id: str) -> str:
         """Follow the compression reroute chain (cycle-guarded)."""
@@ -322,9 +361,9 @@ class SessionTranscriptMixin(SessionStoreHost):
         self._persist_routing_data(*save)
         self._session_owner_hints.pop(child_id, None)
 
-    def _append_to_transcript_serialized(self, session_id: str, message: dict[str, Any]) -> None:
+    def _append_to_transcript_serialized(self, session_id: str, message: dict[str, Any]) -> bool:
         """Append a message to a session's transcript (SQLite), draining the per-session retry
-        queue.
+        queue. True when the queue, and so the message, is written.
 
         Args: skip_db: When True, skip the SQLite write. Used when the agent already persisted messages to
         SQLite via its own _flush_messages_to_session_db(), preventing the duplicate-write bug (#860).
@@ -338,7 +377,12 @@ class SessionTranscriptMixin(SessionStoreHost):
                     on_user_message_appended(session_id)
                 except Exception as e:
                     logger.debug("redo clear on user append failed: %s", e)
-            msg = pending[0]
+        return self._drain_transcript_queue(session_id, pending)
+
+    def _drain_transcript_queue(self, session_id: str, pending: list) -> bool:
+        """Write the session's retry queue *pending* (not empty; drain lock held), oldest first. True when all
+        of it is written; on False what was not stays queued, is spooled, or was refused for good."""
+        msg = pending[0]
         queue_session_id = session_id
 
         def _ack_head() -> bool:
@@ -363,11 +407,12 @@ class SessionTranscriptMixin(SessionStoreHost):
                 if spool_exc is not None:
                     raise spool_exc
                 self._append_transcript_message(session_id, msg)
+            # health: allow BLE001 -- moved unchanged: classified below, then queued, spooled or logged
             except Exception as exc:
                 from persistence.core.errors import CompressionClosed, StoreQuarantined, StoreReplaced
                 if isinstance(exc, (StoreReplaced, StoreQuarantined)):
                     self._divert_transcript_after_db_replaced(session_id, queue_session_id, exc)
-                    return
+                    return False
                 if isinstance(exc, CompressionClosed):
                     # Adopt only a different, still-live compression tip, else fail closed.
                     _owner_key = self._owner_key_for_session_id(session_id)
@@ -379,6 +424,7 @@ class SessionTranscriptMixin(SessionStoreHost):
                             self._session_owner_hints[child_id] = _owner_key
                         try:
                             self._append_transcript_message(child_id, msg)
+                        # health: allow BLE001 -- moved unchanged: takes the retry path below, which logs it
                         except Exception as reroute_exc:
                             exc = reroute_exc
                         else:
@@ -388,7 +434,7 @@ class SessionTranscriptMixin(SessionStoreHost):
                                 queue_session_id = child_id
                             self._publish_transcript_reroute(session_id, child_id)
                             if not pending:
-                                return
+                                return True
                             msg = pending[0]
                             session_id = child_id
                             continue
@@ -400,17 +446,20 @@ class SessionTranscriptMixin(SessionStoreHost):
                         logger.error(
                             "Session DB transcript append rejected for compression-ended %s with "
                             "no unique live child; not retrying", session_id)
-                        return
+                        return False
                 if self._is_fts_corruption_error(exc) and self._rebuild_fts_once():
                     if spool_exc is not None:
                         continue  # repaired: drain the older spool again before ``msg``
                     try:
                         self._append_transcript_message(session_id, msg)
+                    # health: allow BLE001 -- moved unchanged: takes the retry path below, which logs it
                     except Exception as retry_exc:
                         exc = retry_exc
                     else:
                         with self._transcript_retry_lock:
-                            _ack_head()
+                            if _ack_head():
+                                return True
+                            msg = pending[0]
                         continue
                 with self._transcript_retry_lock:
                     failures = self._transcript_append_failures.get(session_id, 0) + 1
@@ -425,14 +474,14 @@ class SessionTranscriptMixin(SessionStoreHost):
                     logger.warning(
                         "Session DB transcript append failed for %s (failure_count=%d, pending=%d); "
                         "will retry: %s", session_id, failures, len(pending), exc)
-                return
+                return False
             else:
                 with self._transcript_retry_lock:
                     queue_empty = _ack_head()
                     if not queue_empty:
                         msg = pending[0]
                 if queue_empty:
-                    return
+                    return True
                 continue
 
     def _spool_stalled_backlog(self, session_id: str, queue_session_id: str) -> int:

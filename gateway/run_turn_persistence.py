@@ -1142,10 +1142,11 @@ class GatewayTurnPersistenceMixin:
         try:
             if prepared.message_text is not None and session_entry is not None:
                 # A turn on a pool computer wrote this input when it was sent, under the mark its event names.
+                # Its row can still be in the store's retry queue, which the next append writes.
                 _placed = getattr(event, "placed_input_owner", None)
-                _owned = await self.async_session_store.has_input_owner(
-                    *((session_entry.session_id, _placed) if _placed
-                      else (prepared.persistence_session_id, prepared.persistence_owner)))
+                _store = self.async_session_store  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+                _owned = (await _store.input_state(session_entry.session_id, _placed) if _placed
+                          else await _store.has_input_owner(prepared.persistence_session_id, prepared.persistence_owner))
                 if not _owned:
                     await self.async_session_store.append_to_transcript(
                         session_entry.session_id, await self._hmwa_masked_user_entry(event, prepared, time.time()),

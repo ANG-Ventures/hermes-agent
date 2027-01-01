@@ -7,6 +7,7 @@ the transcript from the start of the turn (the agent writes it); a turn sent to 
 turn's result came back."""
 import asyncio
 import os
+import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
@@ -38,7 +39,7 @@ def chat(tmp_path, monkeypatch, steps):
         store = SessionStore(tmp_path / "sessions", GatewayConfig())
         entry = store.get_or_create_session(ALICE)
         host_pin.set_session_pin(store, entry.session_key, "host-b")
-        runner = Runner(store, rig.hosts)
+        runner = rig.runner = Runner(store, rig.hosts)
         rig.computer("host-b")
 
         def turn(text, history, message_id="m1", persist=None):
@@ -273,9 +274,8 @@ def test_a_refused_message_is_taken_out_of_the_session_it_was_sent_for(tmp_path,
     chat(tmp_path, monkeypatch, steps)
 
 
-def test_an_error_after_a_placed_turn_was_sent_writes_its_message_once(tmp_path, monkeypatch):
-    """P2-1. The writer of a turn that ended in an error looks for the mark of the turn's input and writes the
-    message when it finds none. The row written at the send had no mark: the message was in the record twice."""
+async def error_after(rig, store, key, turn, before_the_error=lambda: None):
+    """A placed turn is answered, and the gateway raises before it writes the result."""
     from types import SimpleNamespace
 
     from gateway.platforms.event import MessageEvent
@@ -283,25 +283,32 @@ def test_an_error_after_a_placed_turn_was_sent_writes_its_message_once(tmp_path,
     from gateway.session import AsyncSessionStore
     from gateway.session_context import _SESSION_TURN_EVENT
 
-    async def steps(rig, store, key, session_id, turn):
-        event = MessageEvent(text="buy one ticket", source=ALICE, message_id="m1")
-        bound = _SESSION_TURN_EVENT.set(event)      # as the gateway binds the turn's event around its run
-        try:
-            await answered(rig, turn("buy one ticket", []))
-        finally:
-            _SESSION_TURN_EVENT.reset(bound)
-        writer = object.__new__(GatewayRunner)
-        writer.session_store, writer._session_db = store, store._db
-        writer._async_session_store = AsyncSessionStore(store)
+    event = MessageEvent(text="buy one ticket", source=ALICE, message_id="m1")
+    bound = _SESSION_TURN_EVENT.set(event)      # as the gateway binds the turn's event around its run
+    try:
+        await answered(rig, turn("buy one ticket", []))
+    finally:
+        _SESSION_TURN_EVENT.reset(bound)
+    before_the_error()
+    writer = object.__new__(GatewayRunner)
+    writer.session_store, writer._session_db = store, store._db
+    writer._async_session_store = AsyncSessionStore(store)
 
-        async def nothing(*_a, **_k):
-            return None
-        writer._hmwa_stop_typing_for_turn = nothing
-        prepared = SimpleNamespace(history=[], persist_user_message=None, message_text="buy one ticket",
-                                   persist_user_timestamp=None, persist_user_display_kind=None,
-                                   persistence_owner=None, persistence_session_id=None)
-        await writer._hmwa_agent_error_reply(RuntimeError("between the result and its writing"), event, ALICE,
-                                             store.entry_for(key), key, prepared)
+    async def nothing(*_a, **_k):
+        return None
+    writer._hmwa_stop_typing_for_turn = nothing
+    prepared = SimpleNamespace(history=[], persist_user_message=None, message_text="buy one ticket",
+                               persist_user_timestamp=None, persist_user_display_kind=None,
+                               persistence_owner=None, persistence_session_id=None)
+    await writer._hmwa_agent_error_reply(RuntimeError("between the result and its writing"), event, ALICE,
+                                         store.entry_for(key), key, prepared)
+
+
+def test_an_error_after_a_placed_turn_was_sent_writes_its_message_once(tmp_path, monkeypatch):
+    """P2-1. The writer of a turn that ended in an error looks for the mark of the turn's input and writes the
+    message when it finds none. The row written at the send had no mark: the message was in the record twice."""
+    async def steps(rig, store, key, session_id, turn):
+        await error_after(rig, store, key, turn)
         assert users(store.load_transcript(session_id)) == ["buy one ticket"]
     chat(tmp_path, monkeypatch, steps)
 
@@ -527,14 +534,166 @@ def test_a_message_whose_row_was_not_written_keeps_waiting(tmp_path):
     class Store:
         rows: list = []
 
-        def has_input_owner(self, _session_id, _owner, **_how):
-            return False
-
-        def append_to_transcript(self, _session_id, row):
+        def append_input_once(self, _session_id, row):
             if row["content"] == "two":
                 raise RuntimeError("the store is gone")
             self.rows.append(row)
+            return True
     with pytest.raises(RuntimeError):
         fabric_turn._write_held(Store(), tmp_path, "s1", [one, two])
     assert [row["content"] for row in Store.rows] == ["one"]
     assert fabric_turn.waiting(tmp_path, "s1") == [two]
+
+
+# ---- card t_928061bf (Prism 792a7ae3d92c): a row that only reached the store's retry queue is not written
+
+
+def locked(monkeypatch):
+    """Every write of a transcript row fails as on a locked database, until the answer is called."""
+    write, still = SessionStore._append_transcript_message, [True]
+
+    def append(self, session_id, message):
+        if still:
+            raise sqlite3.OperationalError("database is locked")
+        write(self, session_id, message)
+    monkeypatch.setattr(SessionStore, "_append_transcript_message", append)
+    return still.clear
+
+
+def queued(store):
+    return [row["content"] for rows in list(store._dirty_transcripts.values()) for row in rows]
+
+
+def restarted(rig, tmp_path):
+    """The gateway's process ends here with what its store held in memory, and another one starts."""
+    store = rig.runner.session_store = SessionStore(tmp_path / "sessions", GatewayConfig())
+    return store
+
+
+def stored(store, session_id):
+    return spoken_rows(store.load_transcript(session_id, repair_alternation=False))
+
+
+@pytest.mark.parametrize("next_message", ["", "and the next one"], ids=["the restart resumes", "the user writes again"])
+@pytest.mark.parametrize("restart", [True, False], ids=["the gateway restarts", "the gateway goes on"])
+@pytest.mark.parametrize("user_stop", [True, False], ids=["the user stops it", "the gateway stops"])
+def test_a_sent_message_whose_row_only_reached_the_retry_queue_is_written_once(
+        tmp_path, monkeypatch, next_message, restart, user_stop):
+    """host-b has the message and the write of its row fails. The copy on disk was let go though the row was only in
+    the store's memory: a gateway that ended then had neither. It is not sent again either: host-b has it."""
+    async def steps(rig, store, _key, session_id, turn):
+        current, unlock = [True], locked(monkeypatch)
+        monkeypatch.setattr(Runner, "_run_still_current_fn", lambda *_a: lambda: current[0])
+        await stopped_while_its_send_returns(rig, turn, lambda: current.__setitem__(0, not user_stop))
+        await async_wait_until(lambda: queued(store) == ["pay the invoice once"], what="the row's failed write")
+        await async_wait_until(lambda: [entry["message"] for entry in fabric_turn.waiting(tmp_path, session_id)] == [
+            "pay the invoice once"], what="the copy on disk")
+        assert stored(store, session_id) == []
+        unlock()
+        current[0] = True
+        if restart:
+            store = restarted(rig, tmp_path)
+        resumed = turn(next_message, [], message_id="m2" if next_message else None)
+        assert (await sent_to(rig, resumed, count=2))["message"] == next_message
+        await async_wait_until(lambda: fabric_turn.waiting(tmp_path, session_id) == [], what="the rows of both")
+        assert stored(store, session_id) == [
+            ("user", text) for text in ("pay the invoice once", next_message) if text]
+        assert queued(store) == []
+        resumed.cancel()
+    chat(tmp_path, monkeypatch, steps)
+
+
+def test_a_sent_message_without_its_row_is_read_by_the_next_turn_that_runs_here(tmp_path, monkeypatch):
+    """`/host clear` after the restart: the turn that runs here has the message in the history it is handed."""
+    async def steps(rig, store, key, session_id, turn):
+        unlock = locked(monkeypatch)
+        await stopped_while_its_send_returns(rig, turn)
+        await async_wait_until(lambda: queued(store), what="the row's failed write")
+        await async_wait_until(lambda: any(entry.get("sent") for entry in fabric_turn.waiting(tmp_path, session_id)))
+        unlock()
+        store = restarted(rig, tmp_path)
+        host_pin.clear(store, key)
+
+        async def left(*_where):
+            return "left"
+        rig.hosts._leave = left
+        history = []
+        assert await turn("and here", history, message_id="m2") is None
+        assert users(history) == ["pay the invoice once"]
+        assert fabric_turn.waiting(tmp_path, session_id) == []
+    chat(tmp_path, monkeypatch, steps)
+
+
+@pytest.mark.parametrize("lasts", ["until the turn ends", "past the turn"])
+def test_an_answered_turn_whose_row_was_queued_is_in_the_gateways_record_once(tmp_path, monkeypatch, lasts):
+    """The store writes its queue before the next row: the turn's end must not add the message a second time."""
+    async def steps(rig, store, key, session_id, turn):
+        unlock = locked(monkeypatch)
+        waiting = turn("pay the invoice once", [])
+        await sent_to(rig, waiting)
+        await async_wait_until(lambda: queued(store), what="the row's failed write")
+        if lasts == "until the turn ends":
+            unlock()
+        result = await answered(rig, waiting, reply="paid")
+        assert bool(fabric_turn.waiting(tmp_path, session_id)) is (lasts == "past the turn")
+        await persisted(store, key, session_id, result)
+        assert fabric_turn.with_owed_on_leaving("reset", session_id, tmp_path) == "reset"   # it was sent, and answered
+        unlock()
+        again = turn("one more", store.load_transcript(session_id), message_id="m2")
+        assert (await sent_to(rig, again, count=2))["message"] == "one more"
+        await async_wait_until(lambda: fabric_turn.waiting(tmp_path, session_id) == [], what="the next row")
+        assert stored(store, session_id) == [("user", "pay the invoice once"), ("assistant", "paid"), ("user", "one more")]
+        again.cancel()
+    chat(tmp_path, monkeypatch, steps)
+
+
+@pytest.mark.parametrize("restart", [True, False], ids=["the gateway restarts", "the gateway goes on"])
+def test_a_queued_row_the_store_moved_to_its_spool_is_written_once(tmp_path, monkeypatch, restart):
+    """After three failed writes the store moves its queue to files that a start reads back: the copy on disk
+    and the file are one message."""
+    from gateway.shutdown_flush import recover_gateway_pending
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    store = SessionStore(tmp_path / "sessions", GatewayConfig())
+    session_id, unlock = store.get_or_create_session(ALICE).session_id, locked(monkeypatch)
+    entry = fabric_turn._entry(session_id, "pay the invoice once", "m1", None)
+    fabric_turn.hold(tmp_path, session_id, entry)
+    for _ in range(3):
+        fabric_turn._write_held(store, tmp_path, session_id, [entry])
+    assert queued(store) == [] and len(list((tmp_path / "pending_messages").glob("pending-*.json"))) == 1
+    assert len(fabric_turn.waiting(tmp_path, session_id)) == 1
+    if restart:
+        from types import SimpleNamespace
+        store = SessionStore(tmp_path / "sessions", GatewayConfig())
+        recover_gateway_pending(SimpleNamespace(session_store=store, config=store.config))
+    unlock()
+    fabric_turn._write_held(store, tmp_path, session_id, [entry])
+    assert stored(store, session_id) == [("user", "pay the invoice once")]
+    assert fabric_turn.waiting(tmp_path, session_id) == []
+
+
+def test_an_error_after_a_placed_turn_whose_row_was_queued_writes_its_message_once(tmp_path, monkeypatch):
+    """The writer of a turn that ended in an error looks for the mark in the store: a queued row has it too."""
+    async def steps(rig, store, key, session_id, turn):
+        unlock = locked(monkeypatch)
+        await error_after(rig, store, key, turn, before_the_error=unlock)
+        assert users(store.load_transcript(session_id, repair_alternation=False)) == ["buy one ticket"]
+    chat(tmp_path, monkeypatch, steps)
+
+
+def test_a_row_written_after_the_repair_of_the_search_index_is_written_once(tmp_path, monkeypatch):
+    """The store repaired its index, wrote the row, and then wrote it again as the head of an empty queue."""
+    store = SessionStore(tmp_path / "sessions", GatewayConfig())
+    session_id, unlock = store.get_or_create_session(ALICE).session_id, locked(monkeypatch)
+    monkeypatch.setattr(store, "_is_fts_corruption_error", lambda _error: True)
+    monkeypatch.setattr(store, "_rebuild_fts_once", lambda: unlock() or True)
+    assert store.append_to_transcript(session_id, {"role": "user", "content": "one"}) is True
+    assert stored(store, session_id) == [("user", "one")]
+
+
+def test_append_to_transcript_says_whether_the_row_is_in_the_store(tmp_path, monkeypatch):
+    store = SessionStore(tmp_path / "sessions", GatewayConfig())
+    session_id, unlock = store.get_or_create_session(ALICE).session_id, locked(monkeypatch)
+    assert store.append_to_transcript(session_id, {"role": "user", "content": "one"}) is False
+    unlock()
+    assert store.append_to_transcript(session_id, {"role": "user", "content": "two"}) is True
+    assert users(store.load_transcript(session_id, repair_alternation=False)) == ["one", "two"]
