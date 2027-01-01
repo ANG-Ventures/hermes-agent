@@ -14,7 +14,7 @@ from datetime import datetime
 from gateway.config import Platform
 from gateway.session_lifecycle import CHAT_ADOPTED_MARKER, is_delegate_child_row
 from gateway.session_persistence import OWNER_HAND_BACK_RESET
-from gateway.session_routing_state import ROUTING_DB_RETRY_INTERVAL_S, SessionStoreHost
+from gateway.session_routing_state import ROUTING_DB_RETRY_INTERVAL_S, SessionStoreHost, _json_object
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
 if TYPE_CHECKING:
@@ -510,10 +510,16 @@ class SessionRecoveryMixin(SessionStoreHost):
         """state.db's routes (*durable*: JSON by key) as (key, entry, JSON) for a reconcile. A Slack route that names no
         workspace, or has no origin, gets what its session's row names: one old key may have routes of two workspaces.
         A key that names a workspace outranks the row, which a claim made blind may have rewritten. One whose session
-        was compressed in the outage gets the child that a live route is on, so the two are seen to be one conversation."""
+        was compressed in the outage gets the child that a live route is on, so the two are seen to be one conversation,
+        also where that route is still behind a child just published. An origin that is no object is read as none."""
         parsed = []
-        live = {entry.session_id for key, entry in list(self._entries.items()) if key.split(":")[2:3] == ["slack"]}
+        live = {entry.session_id: key for key, entry in list(self._entries.items()) if key.split(":")[2:3] == ["slack"]}
+        tips = {sid: self._compression_tip_for_session_id(sid, session_key=key) or sid for sid, key in live.items()}
+        self._state.slack_tips = tips
         for key, raw in durable.items():
+            if (data := _json_object(raw)) is not None and not isinstance(data.get("origin"), (dict, type(None))):
+                logger.warning("gateway.session: the origin of routing row %r is no object; the row is not moved by it", key)
+                raw = json.dumps({**data, "origin": None})
             entry = self._routing_entry_from_json(key, raw)
             origin = entry.origin if entry is not None else None
             if entry is not None and origin is None and key.split(":")[2:3] == ["slack"]:
@@ -527,9 +533,10 @@ class SessionRecoveryMixin(SessionStoreHost):
                     entry = self._routing_entry_from_json(key, raw)
             if live and entry is not None and key.split(":")[2:3] == ["slack"]:
                 tip = self._compression_tip_for_session_id(entry.session_id, session_key=key)
-                if tip and tip != entry.session_id and tip in live:
-                    entry.session_id = tip
-                    raw = json.dumps({**json.loads(raw), "session_id": tip})
+                behind = None if entry.session_id in live else next((sid for sid in live if tips[sid] == tip), None)
+                if tip and (on := tip if tip in live else behind) and on != entry.session_id:
+                    entry.session_id = on
+                    raw = json.dumps({**json.loads(raw), "session_id": on})
             parsed.append((key, entry, raw))
         return parsed
 

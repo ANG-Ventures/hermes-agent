@@ -1068,7 +1068,7 @@ class SessionPersistenceMixin(SessionStoreHost):
         retired_ids = state.retired_during_load
         current = self._routing_data_locked()
         held = state.unparsed_routes
-        parsed = state.follow_moves_locked(parsed, current, self._routing_entry_from_json)
+        parsed = state.follow_moves_locked(parsed, current, self._routing_entry_from_json, finished_file=finished_file)
         for key, durable_entry, entry_json in parsed:
             if key in held and (changes := self._held_changes(held[key], baseline.get(key))):
                 row = json.loads(entry_json)
@@ -1347,12 +1347,13 @@ class SessionPersistenceMixin(SessionStoreHost):
             file.loaded = file.on_disk = file_version(raw)
             data = json.loads(raw.decode("utf-8-sig"))
             self._note_file_only_routes(data, in_db, db_read=db_loaded)
-            if db_loaded and self._loaded_a_finished_file():
-                return retired
+            if db_loaded:
+                if self._loaded_a_finished_file():
+                    return retired
+                self._state.file_offs_over_loaded(entries, held)
             imported = 0
             for key, entry_data in data.items():
-                # "_"-prefixed keys are sentinels (e.g. "_README"), not entries.
-                # A held unparsed DB row is the newer copy too (state.db first).
+                # "_"-prefixed keys are sentinels (e.g. "_README"). A held unparsed DB row is the newer copy too.
                 if key.startswith("_") or key in entries or key in held:
                     continue
                 if not isinstance(entry_data, dict):  # corrupt file must not abort the whole load
@@ -1791,7 +1792,7 @@ class SessionPersistenceMixin(SessionStoreHost):
                 path = self.sessions_dir / "sessions.json"
                 existing = json.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else {}
                 assert_unique_routing_entries(data, existing, retired_keys=owed)
-                version = write_routing_file(path, {"_README": _SESSIONS_JSON_README, **data})
+                version = write_routing_file(path, {"_README": _SESSIONS_JSON_README, **self._state.outage_note(), **data})
                 owed.clear()
                 return version
             finally:

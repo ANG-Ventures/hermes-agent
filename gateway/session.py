@@ -1795,7 +1795,7 @@ class SessionStore(
         """Persist the lane's ``/yolo`` bypass (None: back to the launch policy); False when the key has no
         entry yet or it is unchanged."""
         def _apply(entry: SessionEntry):
-            changed = entry.yolo is not enabled
+            changed = entry.yolo is not enabled or self._state.awaits_db_reconcile  # a restart needs it in the file
             entry.yolo = enabled  # set even when equal: after an outage start this is the user's word, not the file's
             return changed
         return self._update_entry(session_key, _apply)
