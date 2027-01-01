@@ -506,6 +506,20 @@ class SessionRecoveryMixin(SessionStoreHost):
                 return named
         return None
 
+    def _with_keys_workspace(self, key: str, row: dict[str, Any]) -> dict[str, Any]:
+        """Routing *row* with the workspace that its Slack *key* names in its origin, which may name another or none."""
+        from gateway.session import SessionSource
+        origin = row.get("origin")
+        if key.split(":")[2:3] != ["slack"] or not isinstance(origin, dict):
+            return row
+        try:
+            named = self._slack_source_of_key(SessionSource.from_dict(origin), key)
+        except (KeyError, TypeError, ValueError):
+            return row  # the row's own parse says what is wrong with it
+        if named is None or named.scope_id == _scope(row):
+            return row
+        return {**row, "origin": {**origin, "scope_id": named.scope_id, "guild_id": named.scope_id}}
+
     def _parsed_durable_routes(self, durable: dict[str, str]) -> list[tuple[str, Any, str]]:
         """state.db's routes (*durable*: JSON by key) as (key, entry, JSON) for a reconcile. A Slack route that names no
         workspace, or has no origin, gets what its session's row names: one old key may have routes of two workspaces.
@@ -520,6 +534,8 @@ class SessionRecoveryMixin(SessionStoreHost):
             if (data := _json_object(raw)) is not None and not isinstance(data.get("origin"), (dict, type(None))):
                 logger.warning("gateway.session: the origin of routing row %r is no object; the row is not moved by it", key)
                 raw = json.dumps({**data, "origin": None})
+            elif data is not None and (named := self._with_keys_workspace(key, data)) is not data:
+                raw = json.dumps(named)
             entry = self._routing_entry_from_json(key, raw)
             origin = entry.origin if entry is not None else None
             if entry is not None and origin is None and key.split(":")[2:3] == ["slack"]:
@@ -554,8 +570,12 @@ class SessionRecoveryMixin(SessionStoreHost):
     def _undo_file_claims(self, in_file: dict[str, Any], durable: dict[str, SessionEntry]) -> None:
         """``_undo_loaded_claims`` for a start that could read state.db's routes (*durable*): drop from *in_file*
         (sessions.json) each Slack route on a conversation that state.db routes for another workspace. The claim rewrote
-        the session's row, so that says nothing; it is owed to the owner, also where the key has a route of its own."""
+        the session's row, so that says nothing; it is owed to the owner, also where the key has a route of its own.
+        A key that names a workspace says whose the route is, in both, whatever the origin says."""
+        in_file.update({key: self._with_keys_workspace(key, row) for key, row in in_file.items() if isinstance(row, dict)})
         routes = {key: entry for key, entry in durable.items() if key.split(":")[2:3] == ["slack"]}
+        for key, route in routes.items():
+            route.origin = (self._slack_source_of_key(route.origin, key) if route.origin else None) or route.origin
         claims = [(key, row, scope) for key, row in in_file.items() if routes and key.split(":")[2:3] == ["slack"]
                   and isinstance(row, dict) and isinstance(row.get("session_id"), str) and (scope := _scope(row))
                   and (key not in routes or routes[key].session_id != row["session_id"])]

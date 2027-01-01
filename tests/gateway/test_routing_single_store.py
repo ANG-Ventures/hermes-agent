@@ -1650,6 +1650,28 @@ def test_a_claimed_slack_session_goes_back_when_the_claimer_has_a_route_of_its_o
     assert store.get_or_create_session(_slack("T1")).session_id == "mine"
 
 
+@pytest.mark.parametrize("outage", [False, True])
+@pytest.mark.parametrize("owner, claimer", [("T1", "T1"), (None, "T1"), ("T2", "T2"), ("T2", None)])
+def test_a_slack_key_says_whose_route_it_is_when_its_origin_does_not(open_store, unread, outage, owner, claimer):
+    """T1 claimed T2's session, in the file only, and the claim rewrote the session's row. Each key names its
+    workspace; the origin of one of the two names the other workspace, or none. T1 still gets off the session."""
+    key, mine = "agent:main:slack:dm:T2:D1", MOVES["slack workspace"][3]
+    store = open_store()
+    _slack_sessions(store, s=(mine, "T1"))
+    store.close_all_db_handles()
+    now = datetime.now()
+    _seed_rows(store, {mine: _row(mine, _slack(claimer), "s", now)}, {key: _row(key, _slack(owner), "s", now)})
+    store = open_store()
+    recover = unread(store) if outage else lambda: None
+    _routes(store)
+    recover()
+    assert _routes(store) == {key: "s"}
+    store.flush()
+    assert store.persistence.sessions.get("s").origin["scope_id"] == "T2"
+    assert store.get_or_create_session(_slack("T1")).session_id != "s"
+    assert store.get_or_create_session(_slack("T2")).session_id == "s"
+
+
 @pytest.mark.parametrize("moved", [False, True])
 def test_a_slack_row_with_a_text_origin_does_not_stop_the_reconcile(open_store, unread, caplog, moved):
     """The row stays as it is, with one line in the log, and the other chats get their rows."""
