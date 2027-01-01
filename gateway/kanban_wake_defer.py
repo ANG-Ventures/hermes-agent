@@ -65,7 +65,7 @@ from gateway.inbound_record import off_loop
 from gateway.kanban_home_link import CHATS, ROUTES, held_unread, held_wakes, wake_mode
 from gateway.wake import StoredRouteUnread
 from hermes_cli.kanban_identity import actor_evaluation
-from hermes_cli.kanban_db import HUMAN_REVIEWER_SENTINEL, SUBAGENT_AUTHOR_MARKER
+from hermes_cli.kanban_db import HUMAN_REVIEWER_SENTINEL, SUBAGENT_AUTHOR_MARKER, claim_pin
 from hermes_cli.kanban_wakes import legacy_key
 
 logger = logging.getLogger(__name__)
@@ -267,6 +267,8 @@ class PendingWakes:
             ("events", [list(e) for e in events]),      # [id, kind]: a release row each
             ("owner_may_claim", owner_may_claim),       # kanban_wakes._save_pending
             ("red_keys", list(red_keys))) if v})
+        if pin := claim_pin():
+            row["db_pin"] = pin
         if existing and (existing.get("has_legacy_wake") or bool(existing.get("wake_refs")) != bool(wake_refs)):
             # A mixed batch owes a turn independently of the recorded generations.
             row["has_legacy_wake"] = True

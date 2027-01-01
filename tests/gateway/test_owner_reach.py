@@ -492,14 +492,55 @@ async def test_a_gateway_that_was_down_all_along_does_not_block(fleet):
 
 
 @pytest.mark.asyncio
-async def test_a_hand_text_or_call_since_the_question_stops_ours(fleet):
+@pytest.mark.parametrize("row", [
+    {"question": "Ship  it?"}, {"question": "In other words", "link": "https://discord.com/channels/9/7/55"}])
+async def test_a_hand_text_about_the_question_stops_ours(fleet, row):
     fleet.start()
     await fleet.run(60)
     await fleet.ask()
-    fleet.door_row("text", "Something else?")
+    fleet.door_row("text", **row)
     await fleet.run(3600)
     assert fleet.sent == []
     assert fleet.why() == ["hand text since the question"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["text", "call"])
+@pytest.mark.parametrize("row", [
+    {"question": "Is the UPS on?"}, {"question": "Is the UPS on?", "link": "https://discord.com/channels/9/7/56"},
+    {"question": ""}, {"question": None, "link": "", "say": "Ship it?"}])
+async def test_a_hand_contact_that_does_not_name_the_question_leaves_its_timer(fleet, kind, row):
+    fleet.start()
+    await fleet.run(60)
+    await fleet.ask()
+    fleet.door_row(kind, **row)
+    await fleet.run(TEXT_AFTER_S - TICK_S)
+    assert fleet.sent == []
+    await fleet.run(3600)
+    assert [sent for sent, *_ in fleet.sent] == ["text", "call"] and fleet.why() == []
+
+
+@pytest.mark.asyncio
+async def test_a_hand_call_about_one_question_of_a_message_leaves_the_timer_of_the_others(fleet):
+    reach = fleet.start()
+    await fleet.run(60)
+    asks = [{"question": "Ship X?"}, {"question": "Ship Y?"}]
+    await reach.arm("k1", owner_reach._summary(asks), SOURCE, since=fleet.clock(), message_id="55", asks=asks, session_key="")
+    fleet.door_row("call", "Ship X?")
+    await fleet.run(TEXT_AFTER_S + 60)
+    assert [text for _, text, _ in fleet.sent] == ["Ship X? (and 1 more)"]
+
+
+@pytest.mark.asyncio
+async def test_a_hand_call_stops_only_the_question_it_is_about(fleet):
+    fleet.start()
+    await fleet.run(60)
+    await fleet.ask(text="Ship X?", key="x")
+    await fleet.ask(text="Ship Y?", key="y")
+    fleet.door_row("call", "Ship X?")
+    await fleet.run(TEXT_AFTER_S + 60)
+    assert [text for _, text, _ in fleet.sent] == ["Ship Y?"]
+    assert [(r["id"], r["why"]) for r in fleet.ledger() if r["event"] == "cancelled"] == [("x", "hand call since the question")]
 
 
 @pytest.mark.asyncio
@@ -675,7 +716,7 @@ async def test_a_row_that_is_still_being_written_keeps_the_question(fleet, name,
     """Each ledger gets its rows while a gateway reads it, so the last row can be there in part."""
     fleet.start()
     await fleet.run(60)
-    fleet.door_row("text", "before the question")
+    fleet.door_row("text", "Ship it?")
     fleet.clock.now += 1
     await fleet.ask()
     reach, path = fleet.gateways["default"], fleet.root / "state" / name / "ledger.jsonl"

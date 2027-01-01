@@ -1973,44 +1973,18 @@ class GatewayKanbanWatchersMixin:
         phantom refusal), delivery is ``gateway.wake.deliver_wake``. Answers
         ``{"delivered": bool, "error": str}`` and never raises.
         """
-        from gateway.config import Platform as _Platform
-        from gateway.wake import adapter_supports_push, deliver_wake
+        from gateway.control_address import AddressRefused, control_address
+        from gateway.wake import deliver_wake
 
         def _fail(error: str) -> dict:
             logger.warning("control wake refused: %s", error)
             return {"delivered": False, "error": error}
 
-        platform_str = str(params.get("platform") or "").strip().lower()
-        chat_id = str(params.get("chat_id") or "").strip()
-        chat_type = str(params.get("chat_type") or "").strip()
-        text = str(params.get("text") or "")
-        profile = str(params.get("profile") or "").strip()
-        if not platform_str or not chat_id or not text.strip():
-            return _fail("platform, chat_id and text are required")
-        if not chat_type:
-            # A guessed chat_type keys a different session shape (DM vs
-            # group) and wakes a phantom; the caller must know it.
-            return _fail("chat_type is required")
         try:
-            plat = _Platform(platform_str)
-        except ValueError:
-            return _fail(f"unknown platform {platform_str!r}")
-        adapter = self._kanban_route_adapter(platform_str, None if profile in ("", "default") else profile)
-        if adapter is None:
-            return _fail(
-                f"no connected {platform_str} adapter for profile "
-                f"{profile or 'default'}"
-            )
-        if not adapter_supports_push(adapter):
-            return _fail(f"{platform_str} adapter cannot push a wake turn")
-        sub = {
-            "chat_id": chat_id,
-            "chat_type": chat_type,
-            "thread_id": str(params.get("thread_id") or "").strip(),
-            "user_id": str(params.get("user_id") or "").strip(),
-            "user_id_alt": str(params.get("user_id_alt") or "").strip(),
-            "scope_id": str(params.get("scope_id") or "").strip(),
-        }
+            plat, adapter, sub, profile = control_address(self, params)
+        except AddressRefused as refused:
+            return _fail(str(refused))
+        platform_str, chat_id, text = plat.value, sub["chat_id"], str(params.get("text") or "")
         # Same contention gate as the kanban notifier (t_74bf5296): under
         # host load or a capped lane of the profile that would run the turn,
         # the caller sends a notify. ``human_owner`` (t_b0f092ba): the caller

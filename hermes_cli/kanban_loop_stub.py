@@ -56,7 +56,7 @@ import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Optional
+from typing import Any, Collection, Optional
 
 from hermes_cli._startup_fast import project_root_str
 
@@ -149,11 +149,20 @@ def opted_in(task: Any) -> bool:
 
 
 def login_url(task: Any) -> Optional[str]:
+    """The address of :func:`lane_login`."""
+    login = lane_login(task)
+    return login[0] if login else None
+
+
+def lane_login(task: Any) -> Optional[tuple[str, dict[str, str]]]:
     """Base URL ``task``'s worker will call, when its loop can log in there with what it is sent: the profile's config
     and ``.env``. The worker's own resolver answers from those two (so ``model.base_url`` counts), and the key it finds
     has to be a value of that ``.env``. None for a provider with any login in ``auth.json``, which the worker could pick
     and which is never sent, for OAuth, a key command or a cloud SDK, and for a provider that does not resolve: that
-    loop runs here. A ``keyless_door`` provider needs no login: its own address."""
+    loop runs here. A ``keyless_door`` provider needs no login: its own address.
+
+    With it, what of that ``.env`` the login takes: the key, under every name it has there, and the lane's address where
+    a variable gives it. Nothing else of the file."""
     from agent.credential_pool import custom_provider_pool_key_candidates
     from agent.credential_pool.seeding import has_stored_login, without_pools
     from hermes_cli.auth_plugin_providers import registry_lookup
@@ -173,11 +182,11 @@ def login_url(task: Any) -> Optional[str]:
         home = resolve_profile_env(normalize_profile_name(task.assignee))
         model = model_override(task)[0]
 
-        def resolve() -> Optional[str]:
+        def resolve() -> Optional[tuple[str, dict[str, str]]]:
             with _worker_profile_scope(home):
                 door = get_provider_profile(provider)
                 if door is not None and door.keyless_door:
-                    return None if has_stored_login(provider) else door.base_url
+                    return None if has_stored_login(provider) else (door.base_url, {})
                 entry = find_provider_entry(load_config().get("providers"), provider)[1] or {}
                 known = registry_lookup(provider)       # OpenRouter has no row there
                 by_key = known.auth_type == "api_key" if known else bool(entry) or provider == "openrouter"
@@ -187,11 +196,13 @@ def login_url(task: Any) -> Optional[str]:
                     runtime = resolve_runtime_provider(requested=provider, target_model=model)
                 key, url = runtime["api_key"], runtime["base_url"]
                 pools = {provider, *(str(k).strip().lower() for k in custom_provider_pool_key_candidates(url, provider) if k)}
-                if not key or key not in profile_env(Path(home)).values() or any(map(has_stored_login, pools)):
+                sent = profile_env(Path(home))
+                if not key or key not in sent.values() or any(map(has_stored_login, pools)):
                     return None
-            return url
+            return url, {name: value for name, value in sent.items() if value == key
+                         or value.startswith(("http://", "https://")) and url.startswith(value.rstrip("/"))}
         # Asked for every card on every host: once per route and dispatcher tick (t_64d384ee). An error is not kept.
-        return route_memo("login_url", home, resolve, provider, model)
+        return route_memo("lane_login", home, resolve, provider, model)
     except (Exception, ConfigBackendUnavailable) as exc:  # health: allow BLE001 -- a provider plugin can raise anything; it must not end the tick
         logger.info("%s: no login for %s to send to a pool host: %s", task.id, provider, exc)
         return None
@@ -377,9 +388,21 @@ def _add_bytes(tar: tarfile.TarFile, name: str, data: bytes) -> None:
     tar.addfile(info, io.BytesIO(data))
 
 
-def home_tar(home: Path, over: Optional[dict] = None) -> bytes:
+def _without_keys(value: Any, keep: Collection[str]) -> Any:
+    """``value`` without the credentials that are written out in it, but those in ``keep``. A ``${NAME}`` stays."""
+    from hermes_cli.config import _is_secret_config_key
+    if isinstance(value, list):
+        return [_without_keys(v, keep) for v in value]
+    if not isinstance(value, dict):
+        return value
+    return {k: _without_keys(v, keep) for k, v in value.items()
+            if not (isinstance(v, str) and _is_secret_config_key(str(k))) or v in keep or v.startswith("${")}
+
+
+def home_tar(home: Path, over: Optional[dict] = None, keys: Optional[Collection[str]] = None) -> bytes:
     """The per-run home: derived config (``over`` replaces whole top-level settings of it), soul, memory settings, and the provider and enabled plugins (the model lane is
-    one of them). The profile's ``prompt-trim.off`` is not sent: the config that is sent says off instead."""
+    one of them). ``keys``: the only credentials the config may hold written out; None leaves it as it is. The profile's
+    ``prompt-trim.off`` is not sent: the config that is sent says off instead."""
     import hermes_yaml as yaml
     from agent.prompt_trim import OFF_FILE
     from hermes_cli.config import read_user_config_raw
@@ -387,6 +410,8 @@ def home_tar(home: Path, over: Optional[dict] = None) -> bytes:
     sent = derive_config(cfg) | (over or {})
     if (home / OFF_FILE).exists():
         sent["agent"] = {**(sent.get("agent") or {}), "prompt_trim": {"enabled": False}}
+    if keys is not None:
+        sent = _without_keys(sent, keys)
     text = yaml.safe_dump(sent, sort_keys=False).encode()
     out = io.BytesIO()
     with _HomeTar.open(fileobj=out, mode="w:gz", dereference=True) as tar:

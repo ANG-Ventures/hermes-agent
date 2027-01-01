@@ -844,12 +844,6 @@ EXECUTION_LANE = {
         "returned an explicit --takeover/foreign_ok override for this card and "
         "the guarded mutation succeeded. Re-homes session_id to the taker "
         "(t_5c908e14); the takeover itself already passed the guard"),
-    "backfill_unhomed": (
-        "callers: `kanban home-lint --backfill` (operator/cron). Writes ONLY "
-        "rows whose session_id IS NULL/empty (WHERE-clause re-checked in the "
-        "UPDATE), i.e. cards with no home to trespass on; never reassigns a "
-        "homed card"
-    ),
     # Reasons are derived from the CALLERS, not the function's intent. The
     # chat-reachable ones (CLI verb / tool / dashboard) say why a foreign
     # session still cannot change another card's status or ownership.
@@ -1093,7 +1087,7 @@ def test_every_tool_reaching_a_guarded_writer_binds_the_actor():
     assert not missing, f"tool handlers reaching guarded writers unbound: {missing}"
 
 
-# --- t_4de62657: birth stamping, session-first list, --takeover, home-lint ---
+# --- t_4de62657: birth stamping, session-first list, --takeover ---
 
 
 def test_cli_create_stamps_session_and_origin_line(kanban_home, monkeypatch):
@@ -1167,33 +1161,6 @@ def test_cli_list_without_session_is_flat(kanban_home):
         tid = kb.create_task(conn, title="x", assignee="w", session_id=HOME)
     out = kc.run_slash("--board default list")
     assert tid in out and "THIS SESSION" not in out
-
-
-def test_home_lint_silent_when_green_and_backfill(kanban_home, capsys):
-    with kb.connect_closing() as conn:
-        a = kb.create_task(conn, title="a", assignee="w", session_id=HOME)
-        b = kb.create_task(conn, title="b", assignee="w", session_id=HOME)
-        done = kb.create_task(conn, title="d", assignee="w", session_id=HOME)
-        conn.execute("UPDATE tasks SET session_id = NULL WHERE id IN (?, ?)", (b, done))
-        conn.execute("UPDATE tasks SET status = 'done' WHERE id = ?", (done,))
-        conn.commit()
-    args = argparse.Namespace(backfill=False, dry_run=False, json=False)
-    assert kc._cmd_home_lint(args) == 1
-    out = capsys.readouterr().out
-    assert b in out and a not in out and done not in out
-    assert kc._cmd_home_lint(argparse.Namespace(backfill=True, dry_run=True, json=False)) == 0
-    with kb.connect_closing() as conn:
-        assert kb.find_homeless_open_tasks(conn) == [b]
-    capsys.readouterr()
-    assert kc._cmd_home_lint(argparse.Namespace(backfill=True, dry_run=False, json=False)) == 0
-    with kb.connect_closing() as conn:
-        raw = conn.execute("SELECT session_id FROM tasks WHERE id = ?", (b,)).fetchone()
-        assert raw["session_id"] == kb.UNHOMED_SESSION
-        assert any(c.startswith("origin: unknown (pre-stamp or cron)") for c in _comments(conn, b))
-        assert kb.backfill_unhomed(conn) == []  # idempotent
-    capsys.readouterr()
-    assert kc._cmd_home_lint(argparse.Namespace(backfill=False, dry_run=False, json=False)) == 0
-    assert capsys.readouterr().out == ""  # silent when green
 
 
 # --- t_7a8ec7c9: assignee = profile of the caller SESSION; --operator ---
@@ -1517,27 +1484,6 @@ def test_restamp_between_precheck_and_write_is_refused_inside_txn(kanban_home, m
                 kb.unblock_task(conn, tid)
         assert len(calls) == 2
         assert kb.get_task(conn, tid).status == "blocked"
-
-
-def test_backfill_unhomed_stamp_and_comment_are_atomic(kanban_home, monkeypatch):
-    """C5 (PR #987): a failed audit comment must roll back the home stamp."""
-    with kb.connect_closing() as conn:
-        tid = kb.create_task(conn, title="legacy", assignee="worker-a")
-        conn.execute("UPDATE tasks SET session_id = NULL WHERE id = ?", (tid,))
-        conn.commit()
-
-        def boom(*a, **k):
-            raise RuntimeError("comment insert failed")
-
-        real_add_comment = kb.add_comment
-        monkeypatch.setattr(kb, "add_comment", boom)
-        with pytest.raises(RuntimeError):
-            kb.backfill_unhomed(conn)
-        row = conn.execute("SELECT session_id FROM tasks WHERE id = ?", (tid,)).fetchone()
-        assert row["session_id"] is None
-        monkeypatch.setattr(kb, "add_comment", real_add_comment)
-        assert tid in kb.backfill_unhomed(conn)
-        assert kb.UNHOMED_BACKFILL_COMMENT in _comments(conn, tid)
 
 
 def test_takeover_audit_is_in_the_mutators_txn(kanban_home, monkeypatch):

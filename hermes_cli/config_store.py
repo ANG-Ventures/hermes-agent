@@ -487,7 +487,7 @@ class ConfigStore:
                     try:
                         write_changes(target_path, Changes(set=sets, unset=unsets))
                         if file_tooling:
-                            _config._secure_file(target_path)
+                            _config._secure_user_file(target_path)
                     finally:
                         _evict_caches(str(target_path), keep_lkg=True)
                     if before_metrics is not None:
