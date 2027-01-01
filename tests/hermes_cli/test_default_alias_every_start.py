@@ -369,6 +369,30 @@ def test_a_provider_prefix_on_a_pin_is_still_removed(model, provider, stored):
     assert _card((model, provider)) == stored
 
 
+def test_a_card_keeps_the_tag_when_only_the_assignee_declares_the_server(monkeypatch):
+    """The card is written in one profile and its worker starts in another, with the stored pair."""
+    from hermes_cli import kanban_db as kb
+    _write({"default": "claude-opus-4", "provider": "anthropic"})
+    with kb.connect() as conn:
+        task = kb.get_task(conn, kb.create_task(
+            conn, title="t", assignee="mlx", model_override="solar:10.7b", provider_override="Local MLX"))
+        assert (task.model_override, task.provider_override) == ("solar:10.7b", "Local MLX")
+    _write({"default": "claude-opus-4", "provider": "anthropic"}, custom_providers=LISTED)
+    assert _cli(monkeypatch, task.model_override, task.provider_override)[:2] == ("solar:10.7b", OTHER_URL)
+
+
+def test_a_provider_before_a_model_family_is_removed_on_an_own_server(monkeypatch):
+    _write(providers=BOX)
+    assert _card(("xai-oauth:grok-4.6", "box")) == ("grok-4.6", "box")
+    assert _cli(monkeypatch, "xai-oauth:grok-4.6", "box")[:2] == ("grok-4.6", OTHER_URL)
+
+
+def test_a_saved_default_still_names_another_own_server(monkeypatch):
+    monkeypatch.setenv("LM_BASE_URL", ALIAS_URL)
+    _write({"default": "box/qwen3", "provider": "lmstudio"}, providers=BOX)
+    assert _route(_cli, monkeypatch) == ("qwen3", OTHER_URL, "sk-other")
+
+
 @pytest.mark.parametrize("provider", ["box", "lmstudio"])
 def test_an_own_servers_name_typed_before_the_model_is_still_removed(monkeypatch, provider):
     monkeypatch.setenv("LM_BASE_URL", OTHER_URL)

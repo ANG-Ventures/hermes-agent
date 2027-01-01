@@ -18,6 +18,7 @@ from hermes_cli.providers import (
     determine_api_mode, get_label, host_mandated_api_mode, is_aggregator, normalize_provider, overlay_profile_id, resolve_provider_full)
 from agent.fork_ext.relay_headers import LoopbackLaneRefused, require_loopback_lane
 from hermes_cli import provider_seam
+from hermes_cli.models_validate import is_pinned_tag, is_saved_publisher_id, maybe_local_tag
 from hermes_cli.model_normalize import is_known_vendor_namespace, normalize_model_for_provider, split_version_suffix
 from agent.models_dev import (
     ModelCapabilities, ModelInfo, get_model_capabilities, get_model_info, list_provider_models)
@@ -369,31 +370,6 @@ def _may_reuse_session_credential(session_base_url: str, alias_base_url: str) ->
     return scheme == "https" or hostname in _LOOPBACK_HOSTS
 
 
-def _is_own_server(provider: str, config: Optional[dict]) -> bool:
-    """Whether *provider* is the user's own server: a local provider, or an endpoint *config* (None: the bound
-    profile's) declares, under every name the runtime routes to it (``Local MLX`` is also ``local-mlx``)."""
-    from hermes_cli.models_validate import _is_self_hosted_provider
-    from hermes_cli.runtime_provider_custom import _get_named_custom_provider
-    return _is_self_hosted_provider(provider) or _get_named_custom_provider(
-        provider, config, resolve_credentials=False) is not None
-
-
-def _maybe_local_tag(model: str, provider: str, config: Optional[dict]) -> bool:
-    """Whether *model* is shaped like an Ollama tag (``solar:10.7b``) and *provider* is the user's own server."""
-    return model.count(":") == 1 and "/" not in model and _is_own_server(provider, config)
-
-
-def _saved_publisher_id(model: str, provider: str, config: dict) -> bool:
-    """Whether *model*, saved with the user's own server *provider*, is that server's ``publisher/model`` id
-    (``google/gemma-3-12b``) although ``providers:`` has its first word too. ``box/model`` saved with ``box`` is not."""
-    from hermes_cli.runtime_provider_custom import _get_named_custom_provider
-    prefix = model.partition("/")[0].strip()
-    if prefix.lower() == provider.strip().lower() or not _is_own_server(provider, config):
-        return False
-    named = _get_named_custom_provider(prefix, config, resolve_credentials=False)
-    return named is None or named != _get_named_custom_provider(provider, config, resolve_credentials=False)
-
-
 class StartupModelRoute(NamedTuple):
     """Model/provider pair resolved before an agent is constructed."""
     model: str
@@ -449,14 +425,14 @@ def resolve_startup_model_route(
         if prefix.strip().lower() in custom_ids and model.strip():
             return None if is_aggregator(current_provider) else StartupModelRoute(model=model.strip(), provider=prefix.strip().lower())
     config = {"providers": user_providers, "custom_providers": custom_providers}
-    if saved and qualified_provider.partition(":")[0] != "custom" and _maybe_local_tag(raw, current_provider, config):
+    if saved and qualified_provider.partition(":")[0] != "custom" and maybe_local_tag(raw, current_provider, config):
         return None
     if qualified_provider:
         return StartupModelRoute(model=qualified_model, provider=qualified_provider)
     if "/" not in raw:
         return None
     prefix, model = (part.strip() for part in raw.split("/", 1))
-    if not prefix or not model or (saved and _saved_publisher_id(raw, current_provider, config)):
+    if not prefix or not model or (saved and is_saved_publisher_id(raw, current_provider, config)):
         return None
 
     if current_provider:
@@ -607,9 +583,8 @@ def resolve_startup_model_arg(
     the catalog-search alias ladder needs network/credentials and belongs to
     the interactive ``/model`` path.
 
-    ``provider_named``: ``current_provider`` was given beside the model (``--provider``, a stored
-    pin), it is not the configured default. When it is the user's own server, a tag (``solar:10.7b``)
-    is that server's model id, unless its first word names an own server too (``lmstudio:qwen3``).
+    ``provider_named``: ``current_provider`` was given beside the model (``--provider``, a stored pin), it is not the
+    configured default. When it is the user's own server, a tag (``solar:10.7b``) stays (:func:`is_pinned_tag`).
     """
     if not isinstance(raw_model, str):
         return None, raw_model
@@ -630,11 +605,8 @@ def resolve_startup_model_arg(
         inline = _parse_inline_provider_model(
             raw, current_provider or "", user_providers, custom_providers
         )
-        if inline is not None and provider_named:
-            config = None if user_providers is None and custom_providers is None else {
-                "providers": user_providers, "custom_providers": custom_providers}
-            if _maybe_local_tag(raw, current_provider, config) and not _is_own_server(raw.partition(":")[0], config):
-                inline = None
+        if inline is not None and provider_named and is_pinned_tag(raw, current_provider, user_providers, custom_providers):
+            inline = None
         if inline is not None:
             provider, model = inline
             # A VENDOR namespace (`anthropic/…`, `openai/…`, `deepseek/…`) is a model-id prefix, not a provider switch
@@ -2162,9 +2134,8 @@ def _listed_local_tag(st: _Switch) -> Optional[_Switch]:
     """The switch that keeps an Ollama-style tag (``solar:10.7b``, ``mistral:7b``) on the user's own server when that
     server lists it, although its first word also names a provider. None: it is ``provider:model``."""
     from hermes_cli.models import fetch_api_models
-    if not st.probe_catalog or not _maybe_local_tag(
-            st.new_model, st.current_provider,
-            {"providers": st.user_providers, "custom_providers": st.custom_providers}):
+    if not st.probe_catalog or not maybe_local_tag(
+            st.new_model, st.current_provider, {"providers": st.user_providers, "custom_providers": st.custom_providers}):
         return None
     # A short first look (the probe makes up to four tries): a switch away from a server that hangs must not wait long.
     try:
