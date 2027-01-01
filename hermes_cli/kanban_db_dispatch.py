@@ -1627,6 +1627,8 @@ def timed_out_handback_pr(conn: sqlite3.Connection, task_id: str, run_started_at
         except _krec.RecordsUnreadable:
             raise
         except Exception as exc:
+            if _krec.is_refusal(exc):
+                raise
             _kb._log.warning("timed-out handback lookup for %s failed (retrying as before): %s", task_id, exc)
         return None
 
@@ -1883,7 +1885,10 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None, handback_fn
         if (handback_fn is not None and _kdb.work_policy(row).retry
                 and _kb._retry_status_for_run(conn, tid) == "ready"):
             try:
-                handback = handback_fn(conn, tid, int(row["active_started_at"]))
+                with _krec.one_card(conn, tid, "pushed hand-back") as looked:
+                    handback = handback_fn(conn, tid, int(row["active_started_at"]))
+                if looked.refused:   # to end the run now would lose its PR
+                    continue
             except _krec.RecordsUnreadable as exc:
                 # Finish accounting for all killed workers before surfacing the failed read.
                 read_error = exc

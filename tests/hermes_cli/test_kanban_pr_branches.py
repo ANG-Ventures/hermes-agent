@@ -75,7 +75,7 @@ def test_a_renamed_branch_replaces_the_row_and_an_unread_one_leaves_it(home, con
     assert [r[0] for r in conn.execute("SELECT head_ref FROM pr_branches")] == [HEADS["foreign"]]
 
 
-def _timed_out(conn, monkeypatch, handback):
+def _timed_out(conn, monkeypatch, handback, lookup=None):
     tid = kb.create_task(conn, title="t", assignee="worker", max_runtime_seconds=60)
     assert kb.claim_task(conn, tid)
     kbd._set_worker_pid(conn, tid, os.getpid())
@@ -83,7 +83,7 @@ def _timed_out(conn, monkeypatch, handback):
     conn.execute("UPDATE tasks SET started_at = ? WHERE id = ?", (old, tid))
     conn.execute("UPDATE task_runs SET started_at = ? WHERE task_id = ?", (old, tid))
     monkeypatch.setattr(kbd, "_route_timed_out_handback", lambda *a: False)   # refused: nobody hands the PR back
-    kbd.enforce_max_runtime(conn, signal_fn=lambda *a: None, handback_fn=lambda *a: handback)
+    kbd.enforce_max_runtime(conn, signal_fn=lambda *a: None, handback_fn=lookup or (lambda *a: handback))
     return tid
 
 
@@ -114,6 +114,19 @@ def test_a_failing_row_fails_the_killed_run_s_write_whole(home, conn, monkeypatc
     _timed_out(conn, monkeypatch, {"pr": PR, "sha": "a" * 40, "url": None})   # the pass goes on with the next card
     assert [tuple(r) for r in conn.execute("SELECT t.status, r.ended_at FROM tasks t JOIN task_runs r ON r.task_id = t.id")] == [
         ("running", None)]
+
+
+def test_a_refused_branch_row_does_not_end_the_killed_run_without_its_pr(home, conn, monkeypatch):
+    pulls = [{"number": 7, "head": {"ref": HEADS["owner"], "sha": "a" * 40}, "html_url": None}]
+    monkeypatch.setattr(kbd, "_card_repo", lambda *a: REPO)
+    monkeypatch.setattr(kbd, "_run_start_head", lambda *a: None)
+    monkeypatch.setattr(kbd, "_gh_json", lambda path: pulls)
+    monkeypatch.setattr(kbd, "_pushed_during_run", lambda *a: True)
+    conn.execute("CREATE TEMP TRIGGER no_row BEFORE INSERT ON main.pr_branches BEGIN SELECT RAISE(ABORT, 'boom'); END")
+    # Only the branch of CARD names a card, so the walk is asked about that one.
+    tid = _timed_out(conn, monkeypatch, None, lookup=lambda c, _, at: kbd.timed_out_handback_pr(c, CARD, at))
+    assert conn.execute("SELECT t.status, r.ended_at FROM tasks t JOIN task_runs r ON r.task_id = t.id WHERE t.id = ?",
+                        (tid,)).fetchone()[:] == ("running", None)
 
 
 def test_the_branch_write_leaves_the_home_check_to_the_card_s_own_write(home, conn):

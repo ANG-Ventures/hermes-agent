@@ -77,6 +77,11 @@ def _named(name: str) -> Iterator[None]:
         raise
 
 
+def is_refusal(exc: BaseException) -> bool:
+    """A mandatory record refused the write: for a caller that goes on after any other error."""
+    return getattr(exc, "kanban_record", None) is not None
+
+
 def refused_in_trigger(exc: BaseException) -> None:
     """A trigger's function raises ``exc``: no review row. SQLite drops it and raises an error that does not say so."""
     setattr(exc, "kanban_record", "reviews")
