@@ -198,12 +198,11 @@ class Candidate:
 
 
 def candidates(conn, *, min_age_days: float = 2, now: Optional[float] = None) -> list:
+    from hermes_cli.kanban_archive_read import newest_run
     from hermes_cli.kanban_continuation import STUDIO
     cutoff = (now if now is not None else time.time()) - min_age_days * 86400
     rows = conn.execute(
-        "SELECT t.id, t.status, t.workspace_kind, t.workspace_path, t.completed_at, s.held_reason, "
-        "(SELECT host FROM task_runs r WHERE r.task_id = t.id AND r.host IS NOT NULL "
-        " ORDER BY r.id DESC LIMIT 1) AS host "
+        "SELECT t.id, t.status, t.workspace_kind, t.workspace_path, t.completed_at, s.held_reason "
         "FROM tasks t JOIN task_workspace_survivors s ON s.task_id = t.id "
         "WHERE s.held_reason IS NOT NULL AND t.status IN ('done', 'archived') "
         "AND t.workspace_kind = 'scratch' AND t.workspace_path IS NOT NULL ORDER BY t.id").fetchall()
@@ -213,7 +212,8 @@ def candidates(conn, *, min_age_days: float = 2, now: Optional[float] = None) ->
             continue
         if not Path(r["workspace_path"]).is_dir():
             continue
-        host = r["host"] if r["host"] not in (None, STUDIO) else None
+        host = (newest_run(conn, r["id"], "host") or {}).get("host")
+        host = host if host not in (None, STUDIO) else None
         out.append(Candidate(r["id"], r["status"], r["workspace_path"], r["held_reason"], host, r["completed_at"]))
     return out
 

@@ -1194,6 +1194,7 @@ def find_done_with_open_pr(conn: sqlite3.Connection, *, days: int = LINT_WINDOW_
     if query_fn is None:
         query_fn = _prg.query_pr
     from hermes_cli import kanban_card_state as landing, kanban_records as records
+    from hermes_cli.kanban_archive_read import newest_run
     use_rows = record_switch.mode("landing") == "on"
     cutoff = int((now if now is not None else time.time()) - days * 86400)
     rows = conn.execute(
@@ -1208,11 +1209,7 @@ def find_done_with_open_pr(conn: sqlite3.Connection, *, days: int = LINT_WINDOW_
     for row in rows:
         refs = []
         if mode != "on":
-            run = conn.execute(
-                "SELECT summary, metadata FROM task_runs WHERE task_id = ? "
-                "ORDER BY id DESC LIMIT 1",
-                (row["id"],),
-            ).fetchone()
+            run = newest_run(conn, row["id"], "id")
             summary = run["summary"] if run else None
             try:
                 meta = json.loads(run["metadata"]) if run and run["metadata"] else None

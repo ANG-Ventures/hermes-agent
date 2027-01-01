@@ -118,24 +118,24 @@ def lint(conn: sqlite3.Connection, *, days: float = 7, now: Optional[int] = None
     carry their pointer as evidence and are skipped. Returns dicts sorted by
     completion time.
     """
+    from hermes_cli.kanban_archive_read import newest_run
+
     now = int(now if now is not None else time.time())
     since = now - int(days * 86400)
     rows = conn.execute(
         """
         SELECT t.id, t.title, t.result, t.completed_at,
-               r.profile, r.outcome, r.summary, r.metadata,
                (SELECT count(*) FROM task_attachments a WHERE a.task_id = t.id)
           FROM tasks t
-          LEFT JOIN task_runs r ON r.id = (
-                SELECT max(id) FROM task_runs
-                 WHERE task_id = t.id AND ended_at IS NOT NULL)
          WHERE t.status = 'done' AND t.completed_at >= ?
          ORDER BY t.completed_at, t.id
         """,
         (since,),
     ).fetchall()
     out = []
-    for tid, title, result, completed_at, profile, outcome, summary, meta, att in rows:
+    for tid, title, result, completed_at, att in rows:
+        run = newest_run(conn, tid, "ended_at") or {}   # retention may have moved it off the board already
+        profile, outcome, summary, meta = (run.get(k) for k in ("profile", "outcome", "summary", "metadata"))
         if outcome == "superseded":
             continue
         try:

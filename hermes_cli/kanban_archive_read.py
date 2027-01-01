@@ -205,6 +205,16 @@ def comments_with_archive(conn: sqlite3.Connection, task_id: str) -> list:
     return sorted(comments, key=lambda c: (c.created_at, c.id))
 
 
+def newest_run(conn: sqlite3.Connection, task_id: str, having: str) -> dict[str, Any] | None:
+    """The card's newest run whose column ``having`` is set: from the board, else from the archive. None: it has none."""
+    rows = exact_rows(conn, f"SELECT * FROM main.task_runs WHERE task_id = ? AND {having} IS NOT NULL ORDER BY id DESC LIMIT 1",
+                      (task_id,))
+    if rows:
+        return rows[0]
+    live = [r[0] for r in conn.execute("SELECT id FROM main.task_runs WHERE task_id = ?", (task_id,))]
+    return next((r for r in reversed(full_rows(conn, "task_runs", task_id, live_ids=live)) if r.get(having) is not None), None)
+
+
 def run_metadatas(conn: sqlite3.Connection, task_id: str) -> list:
     """Every non-NULL ``task_runs.metadata`` of the card, live rows first, then archived rows not live."""
     live = conn.execute("SELECT id, metadata FROM task_runs WHERE task_id = ?", (task_id,)).fetchall()
