@@ -52,6 +52,7 @@ from cron import jobs_time
 from cron.script_findings import failure_key, persisted_error, script_exit
 from cron import runtime_state as _rs
 from cron.scheduler_ownership import _claim_owner_is_dead
+from cron.tracked_definitions import refuse_tracked_edits
 from cron import extra_fire, jobs_error_text, jobs_lock_holder, occurrence_store, run_outcome, script_outcome_records, skew_cuts, store_health
 from typing import Optional, Dict, List, Any, Callable, Set, Tuple, Union, Collection
 
@@ -2658,12 +2659,16 @@ def _save_with_records(jobs: list[dict[str, Any]], mode: str, *, removed_ids: Op
     with _rs.connect(_current_cron_store().cron_dir) as conn:
         records = _rs.read_records(conn, isolate=True)  # ty: ignore[invalid-argument-type]
     baseline = getattr(_jobs_lock_state, "load_baseline", None)
+    file_defs = (_strip_runtime_list(disk) if mode == "only"  # adopts the runtime of a job this read hides
+                 else [_rs.strip_runtime(j) if isinstance(j, dict) else j for j in disk])
     plan = _rs.plan_records(
-        _strip_runtime_list(disk) if mode == "only"  # adopts the runtime of a job this read hides
-        else [_rs.strip_runtime(j) if isinstance(j, dict) else j for j in disk], records,
+        file_defs, records,
         [_rs.strip_runtime(j) if isinstance(j, dict) else j for j in jobs],
         None if baseline is None else {jid: _rs.strip_runtime(j) for jid, j in baseline.items()},
         removed=removed_ids or (), finished=finished)
+    if mode == "only" and plan.file_changed:
+        refuse_tracked_edits(_current_cron_store().jobs_file, file_defs, plan.file_defs, resumed={
+            jid for (jid, group), row in plan.overrides.items() if group == "pause" and row["value"]["enabled"]})
     if plan.local and not _current_cron_store().jobs_file.exists():
         plan.file_changed = True  # no jobs.json reads as "no store": a local job needs one, if empty
     before, stamp = None, _jobs_file_stamp(_current_cron_store().jobs_file)
