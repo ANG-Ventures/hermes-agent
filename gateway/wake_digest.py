@@ -14,7 +14,7 @@ import re
 from typing import Any, Callable, Iterable, Optional
 
 from agent.i18n import t
-from agent.redact_cards import cut_like
+from agent.redact_cards import _card_spans, cut_like
 from gateway.kanban_wake_freshness import _FOLD_NOTE, META_KEY, OBLIGATION_META_KEY
 
 #: Event metadata: the line a digest shows for this wake instead of the first line of its text.
@@ -40,7 +40,13 @@ _SENTENCE_END = re.compile(r"[.!?](?=\s+[A-Z`\"(])")
 
 
 def _clip(text: str, limit: int) -> str:
-    return text if len(text) <= limit else text[:limit - 1] + "…"
+    """*text* cut to *limit*, before a card number the cut would go through: no mask knows a part of one, and another copy
+    of these words, masked, shows the four digits it lacks (Prism e430f3a0a9f7)."""
+    if len(text) <= limit:
+        return text
+    cut = limit - 1
+    numbers = ((groups[0][0], groups[-1][1]) for groups in _card_spans(text, strict=True, said=True))
+    return text[:min((start for start, end in numbers if start < cut < end), default=cut)] + "…"
 
 
 def _first_line(text: Any) -> str:
