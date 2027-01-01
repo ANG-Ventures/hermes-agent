@@ -6,13 +6,14 @@ fixture).
 """
 from __future__ import annotations
 
+import argparse
 import json
 import time
 
 import pytest
 
 from gateway import kanban_boomerang_yes as yes
-from hermes_cli import kanban_close_on_guard as guard, kanban_db as kb, kanban_identity as ident
+from hermes_cli import kanban, kanban_close_on_guard as guard, kanban_db as kb, kanban_identity as ident
 from tests.hermes_cli.kanban_records_board import switch
 from tests.gateway.test_kanban_boomerang_wake_dispatch import (  # noqa: F401
     REPO, _card, _claims, _green, _human_handback, _kill, _reconcile, _run, _sub, _tick, _turn_kinds,
@@ -131,9 +132,17 @@ def _post(tid, author, body) -> None:
         kb.add_comment(conn, tid, author, body)
 
 
+def _post_cli(tid, author, body) -> None:
+    top = argparse.ArgumentParser()
+    kanban.build_parser(top.add_subparsers())
+    assert kanban.kanban_command(top.parse_args(["kanban", "comment", tid, "--author", author, "--body", body])) == 0
+
+
+@pytest.mark.parametrize("post", [_post, _post_cli])
 @pytest.mark.parametrize("author", ["apollo", "apollo/operator"])
-@pytest.mark.parametrize("release, held", [("    merge-hold: release", True), ("merge-hold: release", False)])
-def test_an_indented_release_leaves_the_hold_for_every_reader(env, author, release, held):
+@pytest.mark.parametrize("release, held", [("    merge-hold: release", True), ("\n    merge-hold: release\n", True),
+                                           ("merge-hold: release", False), ("\nmerge-hold: release\n", False)])
+def test_an_indented_release_leaves_the_hold_for_every_reader(env, post, author, release, held):
     """t_dfc0d893: the line is an example. It is stored without its indent, so only the hold row tells."""
     _with_hold_rows(env)
     env["monkeypatch"].setattr(yes, "pr_read_fn", lambda _repo, _n: {"state": "open", "draft": False, "head": HEAD})
@@ -141,7 +150,7 @@ def test_an_indented_release_leaves_the_hold_for_every_reader(env, author, relea
     tid = _card(env, body=READ_HELD)
     _sub(tid)
     _post(tid, "apollo", "merge-hold: I read it first")
-    _post(tid, author, release)
+    post(tid, author, release)
     _human_handback(tid, 3227)
     turns = _tick(env)
     assert _turn_kinds(turns) == (["notifier"] if held else []) and len(env["dispatched"]) == (not held)
