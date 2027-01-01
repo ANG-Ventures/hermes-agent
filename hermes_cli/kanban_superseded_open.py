@@ -220,6 +220,20 @@ def sha_close_covers(pr_key: str, shas, *, thread_fn: Optional[ThreadFn] = None,
     return None
 
 
+def close_record_survivors(err, bound: dict) -> list:
+    """t_87e32ff7: an equivalent fix worded differently. Survivor refs for the PRs whose files differ in ``err`` (a
+    ``SupersededContentError``) when EVERY one's own trusted close record names the sha and that commit touched every
+    file of the PR (:func:`sha_close_covers`); ``[]`` otherwise, also when any PR of the card failed another way."""
+    if err.unverified or err.off_default:
+        return []
+    covered = {pr: sha_close_covers(pr, bound[pr]) for pr in err.differs}
+    if not all(covered.values()):
+        return []
+    return [{"remote": f"https://github.com/{pr.rpartition('#')[0]}", "branch": "main", "sha": sha,
+             "pr": pr, "external": True, "corroborated_by": "close-record+file-coverage"}
+            for pr, sha in covered.items()]
+
+
 _PR_KEYS = ("pr_url", "pr_urls", "pr")
 
 

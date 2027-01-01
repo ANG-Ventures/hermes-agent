@@ -796,3 +796,78 @@ def test_with_nothing_closed_complete_keeps_its_evidence_and_archive_checks_noth
     assert sc.bound_shas(refs, superseded_by=SHA, query_fn=merged) == {A5: [SHA], B6: [SHA]}
     assert sc.bound_shas(refs, NAMED, query_fn=merged) == {A5: [SHA]}
     assert sc.bound_shas(refs, NAMED, query_fn=merged, closed_only=True) == {}
+
+
+# --- t_8af97ea0: the three P2s left open on #2869 -----------------------------------------------------------------
+
+
+def _status(conn, tid):
+    return conn.execute("SELECT status FROM tasks WHERE id=?", (tid,)).fetchone()[0]
+
+
+def test_an_explicit_sha_that_binds_to_no_pr_is_refused_though_each_pr_is_abandoned(board, monkeypatch):
+    """Prism 7270e1125064: both PRs pass on their own close records, so nothing else would look at the sha."""
+    with kb.connect() as conn:
+        tid, run = _two_pr_card(conn, monkeypatch)
+        monkeypatch.setattr(op, "_default_terminal_record", lambda: lambda repo, n: True)
+        args = {"expected_run_id": run, "abandon_routed_pr": "both PRs rejected"}
+        with pytest.raises(op.SupersederUncheckedError, match=f"name the PR.*{A5} SUPERSEDED-BY abcdef1"):
+            kb.complete_task(conn, tid, superseded_by="abcdef1", **args)
+        assert _status(conn, tid) == "running"
+        event = [e for e in kb.list_events(conn, tid) if e.kind == "completion_blocked_superseded_content"][-1]
+        assert event.payload["unchecked"] == ["abcdef1"]
+        # the sha is checked once any text of the handoff names its PR, and a close with no sha is not affected
+        assert kb.complete_task(conn, tid, superseded_by=SHA, summary=NAMED, **args) is True
+
+
+def test_a_content_verified_pr_keeps_its_survivor_beside_a_close_record_one(board, monkeypatch):
+    """Prism 7934b006905c: a#5 (the card's contract) passes on content, b#6 on its own trusted close record."""
+    with kb.connect() as conn:
+        tid, run = _two_pr_card(conn, monkeypatch)
+        conn.execute("UPDATE tasks SET completion_contract=? WHERE id=?",
+                     ("https://github.com/ANG-Ventures/a/pull/5", tid))
+        conn.commit()
+        content = {"a": {"sha": SHA, "default": "main", "differs": []},
+                   "b": {"sha": SHA_B, "default": "main", "differs": [F87]}}
+        monkeypatch.setattr(sc, "default_content_check", lambda: lambda repo, n, sha: content[repo[-1]])
+        monkeypatch.setattr(op, "sha_on_default", lambda repo, sha: True)
+        from hermes_cli import kanban_superseded_open as so
+        monkeypatch.setattr(so, "sha_close_covers", lambda pr, shas: SHA_B if pr == B6 and shas == [SHA_B] else None)
+        assert kb.complete_task(conn, tid, expected_run_id=run,
+                                superseded_by=f"{NAMED}; {B6} SUPERSEDED-BY {SHA_B}") is True
+        kept = kb.list_runs(conn, tid)[-1].metadata["superseded_content"]
+        assert [(s["pr"], s["sha"], s["corroborated_by"]) for s in kept] == [
+            (A5, SHA, "superseded-content"), (B6, SHA_B, "close-record+file-coverage")]
+        receipt = [e.payload for e in kb.list_events(conn, tid) if e.kind == "pr_acceptance"][-1]
+        assert receipt["classification"] == "superseded" and receipt["superseded_by"] == SHA
+
+
+@pytest.mark.parametrize("extra", [0, 1])
+@pytest.mark.parametrize("verb", ["archive", "complete"])
+def test_content_checks_stop_at_the_gate_limit_with_a_refusal(board, monkeypatch, verb, extra):
+    """Prism e847eb16b3a5: PRs x shas. Two PRs named by each of n shas make 2n checks."""
+    calls = []
+
+    def check(repo, n, sha):
+        calls.append(sha)
+        return {"sha": sha, "default": "main", "differs": []}
+    shas = [f"{i:x}" * 40 for i in range(10, 15)]
+    assert 2 * len(shas) == op.MAX_LOOKUPS_PER_COMPLETION
+    said = "\n".join([f"{A5} and {B6} SUPERSEDED-BY {s}" for s in shas] + [f"{A5} SUPERSEDED-BY {SHA}"] * extra)
+    with kb.connect() as conn:
+        tid, run = _two_pr_card(conn, monkeypatch)
+        monkeypatch.setattr(sc, "default_content_check", lambda: check)
+        monkeypatch.setattr(op, "sha_on_default", lambda repo, sha: True)
+        if verb == "archive":
+            kb.add_comment(conn, tid, "apollo", said)
+
+        def close():
+            return (kb.archive_task(conn, tid) if verb == "archive"
+                    else kb.complete_task(conn, tid, expected_run_id=run, summary=said))
+        if extra:
+            with pytest.raises(op.SupersederUncheckedError, match=f"^{'archive' if verb == 'archive' else 'done'} "
+                                                                  "refused: .* 11 content checks .* limit is 10"):
+                close()
+            assert calls == [] and _status(conn, tid) == "running"
+        else:
+            assert close() is True and len(calls) == 10

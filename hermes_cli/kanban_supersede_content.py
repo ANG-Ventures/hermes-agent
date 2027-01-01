@@ -379,11 +379,12 @@ def default_content_check() -> Optional[ContentCheckFn]:
 class SupersededContentError(ValueError):
     """``--superseded-by <sha>`` names a commit that does not carry the card's PR content."""
 
-    def __init__(self, task_id: str, differs: dict, unverified: list, off_default=()):
+    def __init__(self, task_id: str, differs: dict, unverified: list, off_default=(), survivors=()):
         self.task_id = task_id
         self.differs = {pr: list(paths) for pr, paths in differs.items()}
         self.unverified = list(unverified)
         self.off_default = list(off_default)
+        self.survivors = list(survivors)  # the PRs that did pass: still valid evidence
         parts = ["done refused: --superseded-by names a commit that does not carry this card's PR content."]
         if self.off_default:
             parts.append(f"{', '.join(self.off_default)} is not on the default branch; a superseder "
@@ -446,6 +447,33 @@ def bound_shas(prs, *texts: Optional[str], superseded_by: Optional[str] = None, 
     return {pr: shas for pr, shas in bound.items() if shas}
 
 
+def refuse_unchecked(task_id: str, prs, bound: dict, *, superseded_by: Optional[str], verb: str) -> None:
+    """Raise :class:`kanban_open_pr.SupersederUncheckedError` when :func:`verify` would leave a sha unchecked (t_8af97ea0).
+
+    An explicit ``--superseded-by`` sha in no entry of ``bound`` is refused: another exemption (a PR's own close
+    record) could still pass the card, and the run would record that sha as its superseder. ``bound`` is also held
+    to the closed-unmerged gate's own lookup limit, counted in content checks (PRs x shas), before any is made."""
+    from hermes_cli import kanban_open_pr as _open_pr
+    keys = [f"{r.repo}#{r.number}" for r in prs]
+    checked = {sha for shas in bound.values() for sha in shas}
+    unbound = [t for t, _subj in _open_pr.superseder_targets(superseded_by=superseded_by)
+               if _is_sha(t) and t not in checked]
+    if keys and unbound:
+        raise _open_pr.SupersederUncheckedError(
+            task_id, keys, unbound, verb=verb,
+            why=f"--superseded-by {', '.join(unbound)} is not tied to any PR of this card that it could supersede "
+                f"({', '.join(keys)}), so its content was not checked; name the PR it supersedes, e.g. "
+                f"--superseded-by '{keys[0]} SUPERSEDED-BY {unbound[0]}'.")
+    total, limit = sum(map(len, bound.values())), _open_pr.MAX_LOOKUPS_PER_COMPLETION
+    if total > limit:
+        raise _open_pr.SupersederUncheckedError(
+            task_id, list(bound), sorted(checked), verb=verb,
+            why=f"the superseder shas named for {', '.join(bound)} need {total} content checks and the limit is "
+                f"{limit}, so none was made; name one landed sha per PR ('owner/repo#N SUPERSEDED-BY <sha>'). "
+                f"A sha that names no PR counts once for every PR GitHub could not report on, so retry if it was "
+                f"unreachable.")
+
+
 def verify(task_id: str, prs, shas, *, check: Optional[ContentCheckFn] = None) -> list:
     """Survivor refs proving each fleet PR in ``prs`` is carried by one of ``shas`` or the default branch.
 
@@ -480,5 +508,5 @@ def verify(task_id: str, prs, shas, *, check: Optional[ContentCheckFn] = None) -
         else:
             differs[key] = seen["differs"]
     if differs or unverified or off_default:
-        raise SupersededContentError(task_id, differs, unverified, off_default)
+        raise SupersededContentError(task_id, differs, unverified, off_default, survivors)
     return survivors
