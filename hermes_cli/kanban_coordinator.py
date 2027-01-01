@@ -1153,7 +1153,7 @@ def _carry(plan: MovePlan, src: End, dst: End, ends: tuple, token: str, reach: s
             _tell(End(host, plan.remote_cmd), *away_args)
     except (*steps.LOST, KeyboardInterrupt) as exc:
         raise MoveUnsettled(f"{new['host']} has the board (epoch {taken['epoch']}), but not every computer was told "
-                            f"({exc}). Run `{RECOVER}` on this computer") from exc
+                            f"({str(exc) or 'stopped by hand'}). Run `{RECOVER}` on this computer") from exc
     if plan.start_cmd and not plan.start_first:
         try:
             dst.shell(plan.start_cmd)
@@ -1186,7 +1186,7 @@ def _undo(src: End, dst: End, new: dict, token: str, back: tuple, pointed: str, 
             _tell(dst, "--state", HERE, "--epoch", pointed, "--home", new["pointer"]["home"], "--not-moved")
     except (*steps.LOST, KeyboardInterrupt) as exc:
         old = "may stay closed to writes until then" if asked else f"writes again, or does within {steps.CLOSED_S} s of its close"
-        raise MoveUnsettled(f"the move stopped ({why}) and an end could not be told ({exc}). The new home does not have "
+        raise MoveUnsettled(f"the move stopped ({str(why) or 'by hand'}) and an end could not be told ({str(exc) or 'stopped by hand'}). The new home does not have "
                             f"the board; run `{RECOVER}` on this computer: it ends what is left and opens the old home, "
                             f"which {old}") from exc
 
@@ -1279,7 +1279,7 @@ def _take(src: End, dst: End, new_host: str, token: str, back: tuple) -> dict:
             answer = _ask(dst, token)
         except (*steps.LOST, KeyboardInterrupt) as lost:
             raise MoveUnsettled(
-                f"{new_host} did not say whether it took the board ({exc}; {lost}). The old home stays closed to writes. "
+                f"{new_host} did not say whether it took the board ({exc}; {str(lost) or 'stopped by hand'}). The old home stays closed to writes. "
                 f"When {new_host} answers again, run `{RECOVER}` on this computer: it asks {new_host} and points the "
                 "old home to wherever the board is") from exc
         if answer["taken"]:
@@ -1288,7 +1288,7 @@ def _take(src: End, dst: End, new_host: str, token: str, back: tuple) -> dict:
             _reopen(src, *back)
         except (*steps.LOST, KeyboardInterrupt) as lost:
             raise MoveUnsettled(f"{new_host} did not take the board ({exc}) and the old home could not be pointed "
-                                f"back ({lost}). Run `{RECOVER}` on this computer") from exc
+                                f"back ({str(lost) or 'stopped by hand'}). Run `{RECOVER}` on this computer") from exc
         raise
 
 

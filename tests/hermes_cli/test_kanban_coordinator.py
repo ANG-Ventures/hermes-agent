@@ -851,7 +851,8 @@ def test_the_answer_to_settle_outlives_the_next_move(hosts):
     shutil.copytree(a / "kanban" / "attachments", b / "kanban" / "attachments")
     shutil.copytree(a / "kanban" / kco.STAGING / "out", b / "kanban" / kco.STAGING / "in-one" / "db")
     kco.unpack(b, "one")
-    kco.pack(b, final=True, token="two")
+    kco.pack(b, final=True, token="two", to_home="c-host")
+    kco.asking(b, "two")
     kco.point(b, state=kco.AWAY, home="c-host", epoch=2, token="two")
     assert kco.settle(b, "one") == {"taken": True, "epoch": 1, "dbs": {}}
     assert kco.settle(b, "three") == {"taken": False}
@@ -864,6 +865,8 @@ def test_a_board_with_a_linear_checkpoint_is_writable_on_the_new_home(hosts, tmp
     _fake, card, *_rest = setup(tmp_path, monkeypatch)
     home = kb.kanban_home()
     Path(os.environ["FAKE_SSH_HOSTS"], "enrolled").write_text(str(home))
+    (home / "kanban").mkdir(exist_ok=True)
+    (home / "kanban" / "operator-token").write_text("synthetic-token")
     (tmp_path / "b" / "config.yaml").write_bytes((home / "config.yaml").read_bytes())
     kco.move(kco.MovePlan(to="b", remote_cmd=REMOTE_CMD))
     b = hosts("b")
@@ -1911,7 +1914,8 @@ def test_a_home_that_died_between_its_receipt_and_its_pointer_still_answers_take
     assert kco.read_pointer(b).state == kco.MOVING              # it wrote nothing as the board's home yet
     assert kco.settle(b, "one") == {"taken": True, "epoch": 1, "dbs": {}}
     assert kco.read_pointer(b).state == kco.HERE
-    kco.pack(b, final=True, token="two")
+    kco.pack(b, final=True, token="two", to_home="c-host")
+    kco.asking(b, "two")
     kco.point(b, state=kco.AWAY, home="c-host", epoch=2, token="two")
     assert kco.settle(b, "one")["taken"] is True                # also after the board moved on
 

@@ -261,5 +261,6 @@ def test_a_home_the_board_leaves_gives_back_the_profiles_it_was_sent(hosts):
         (sent / name).write_text(text)
     (sent / khf.SENT_FILES).write_text(json.dumps({n: khf._sha((sent / n).read_bytes()) for n in (".env", "plugins/p.py")}))
     kco.pack(a, final=True, token="tok", to_home="b-host")
+    kco.asking(a, "tok")
     assert "left" not in kco.point(a, state=kco.AWAY, home="b-host", epoch=1, token="tok")
     assert sorted(p.name for p in sent.iterdir()) == sorted([khf.MARK, khf.RETIRED, khf.SENT_FILES, "own.log"])

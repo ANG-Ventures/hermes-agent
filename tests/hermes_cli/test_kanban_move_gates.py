@@ -215,6 +215,117 @@ def test_a_mover_that_dies_while_it_writes_its_record_does_not_block_the_next_mo
     assert not list((a / "kanban" / kco.STAGING).glob("mover*"))
 
 
+def test_the_old_home_remembers_after_a_power_cut_that_the_new_one_was_asked(hosts, monkeypatch):
+    """Reader of #3050: the word `asked` was not synced. Lost in a power cut, the old home opened itself after ten
+    minutes beside the new one. Here a crash keeps of each file only what was synced, and a rename only when the
+    directory was synced after it."""
+    a = hosts("a")
+    _card_with_file()
+    kco.pack(a, final=True, token="tok", to_home="b-host")
+    record = a / "kanban" / kco.STAGING / kco.RECORD
+    inodes, kept, real = {}, {}, os.fsync
+
+    def fsync(fd):
+        real(fd)
+        at = os.fstat(fd)
+        if (at.st_dev, at.st_ino) == (record.parent.stat().st_dev, record.parent.stat().st_ino):
+            kept["record"] = inodes.get(record.stat().st_ino)
+        else:
+            inodes[at.st_ino] = os.pread(fd, at.st_size, 0)
+    monkeypatch.setattr(os, "fsync", fsync)
+    kco.asking(a, "tok")
+    assert json.loads(kept.get("record") or b"{}").get("asked") is True
+    record.write_bytes(kept["record"])
+    kco._write_record(a, {**kco._record(a), "reopens_at": time.time() - 1})
+    with pytest.raises(kco.KanbanBoardAway):
+        _writes("never")
+
+
+@_MOVES
+@_moves.needs_rsync
+@pytest.mark.parametrize("taken", (False, True))
+def test_a_move_stopped_by_hand_before_the_old_home_is_told_can_be_recovered(hosts, steps, monkeypatch, taken):
+    """Reader of #3050: one Ctrl-C while the old home was told how the move ended removed the mover's record. Both homes
+    stayed closed (``taken`` False), and `recover` knew of no move on one and had no route on the other."""
+    a, b = _board_on_b(hosts)
+    monkeypatch.setenv(kb.OPERATOR_TOKEN_ENV, TOKEN)
+    real = steps.subprocess.run
+
+    def run(argv, **kw):
+        if argv[0] == "ssh" and "coordinator point" in argv[-1]:
+            raise KeyboardInterrupt
+        return real(argv, **kw)
+
+    def bad(*_a, **_k):
+        raise kco.MoveRefused("a sample does not open")
+    with monkeypatch.context() as stopped:
+        stopped.setattr(steps.subprocess, "run", run)
+        if not taken:
+            stopped.setattr(kco, "_check_copies", bad)
+        with pytest.raises((kco.MoveUnsettled, KeyboardInterrupt)) as said:
+            kco.move(kco.MovePlan(to=kco.HERE, no_route=True))
+    monkeypatch.setattr(kco, "_runs", lambda who: False)
+    assert kco.recover(a)["taken"] is taken and "recover" in str(said.value)
+    assert [kco.read_pointer(home).state for home in (a, b)] == ([kco.HERE, kco.AWAY] if taken else [kco.AWAY, kco.HERE])
+    hosts("a" if taken else "b")
+    _writes("the one home that writes")
+
+
+@_MOVES
+@_moves.needs_rsync
+def test_a_push_asks_again_when_one_connection_fails_while_the_old_home_opens(hosts, steps, monkeypatch):
+    """Reader of #3050, Prism d6ac32ea8fe3: the old home is this computer, so it was told once. But it asks the new home
+    over ssh before it opens, and one failed call left it closed."""
+    a = hosts("a")
+    _card_with_file()
+    monkeypatch.setattr(steps, "ASK_PAUSE_S", 0.1)
+    real, seen = steps.subprocess.run, []
+
+    def run(argv, **kw):
+        line = argv[-1] if argv[0] == "ssh" else ""
+        if "coordinator unpack" in line:
+            seen.append("unpack")
+            return subprocess.CompletedProcess(argv, 1, "", "disk full")
+        if "coordinator status" in line and seen == ["unpack"]:
+            seen.append("failed once")
+            return subprocess.CompletedProcess(argv, 255, "", "connection reset")
+        return real(argv, **kw)
+    monkeypatch.setattr(steps.subprocess, "run", run)
+    with pytest.raises(kco.MoveRefused, match="disk full") as refused:
+        kco.move(kco.MovePlan(to="b", remote_cmd=REMOTE_CMD))
+    assert seen == ["unpack", "failed once"] and not isinstance(refused.value, kco.MoveUnsettled)
+    assert kco._pointer_file(a).state == kco.HERE
+    _writes("the old home writes")
+
+
+def test_a_late_word_that_an_older_move_is_over_does_not_reopen_the_old_home(hosts, monkeypatch):
+    """Prism a9e22009034d: the first `point` waits for the new home's answer, its retry ends the move, the next move
+    gives the board away, and then the first one goes on."""
+    a = hosts("a")
+    _card_with_file()
+    route = {"ssh": "b", "remote_cmd": REMOTE_CMD}
+    back = {"state": kco.HERE, "home": "a-host", "epoch": 0, "token": "one"}
+    kco.pack(a, final=True, token="one", to_home="b-host", route=route)
+    kco.asking(a, "one")
+    calls = []
+
+    class NewHome:
+        def call(self, *_argv):
+            calls.append(1)
+            if len(calls) == 1:
+                kco.point(a, **back)
+                kco.point(a, **back)                                    # told a third time: still one end of one move
+                assert kco.read_pointer(a).state == kco.HERE
+                kco.pack(a, final=True, token="two", to_home="b-host", route=route)
+                kco.asking(a, "two")
+                kco.point(a, state=kco.AWAY, home="b-host", ssh="b", epoch=1, token="two")
+            return {"taken": False}
+    monkeypatch.setattr(kco, "_new_home", lambda *_a: NewHome())
+    with pytest.raises(kco.MoveRefused, match="changed while this call was under way"):
+        kco.point(a, **back)
+    assert kco.read_pointer(a).state == kco.AWAY and kco._record(a)["token"] == "two" and len(calls) == 2
+
+
 # -- who may move the board -----------------------------------------------------------------------------------------
 
 def _board_on_b(hosts, token_file: bool = True) -> tuple[Path, Path]:
@@ -320,18 +431,79 @@ def test_a_new_route_to_the_same_home_is_not_taken_from_just_anyone(hosts, monke
     assert kco._pointer_file(a).home == "ci-box"
 
 
-def test_a_home_without_an_operator_token_agrees_to_a_move_typed_there_and_to_its_first_home(hosts, monkeypatch):
-    from hermes_cli import kanban_move_guard as guard
+def test_a_home_without_an_operator_token_gives_its_board_to_nobody(hosts, monkeypatch):
+    """Reader of #3050: it agreed to any move typed on it, over ssh too, and to whoever named the first home."""
+    import argparse
     a = hosts("a")
     monkeypatch.delenv(kb.OPERATOR_TOKEN_ENV, raising=False)
     kco.write_pointer(a, kco.Pointer(kco.HERE, socket.gethostname(), epoch=1, origin="the-studio"))
-    assert guard.consent(a, over_ssh=False) and guard.consent(a, over_ssh=True, to="the-studio")
-    with pytest.raises(kco.MoveRefused, match="run the move on"):
-        guard.consent(a, over_ssh=True, to="a-pool-host")
+    (a / "kanban" / "operator-token").unlink()
+
+    def consent(to, over_ssh=True):
+        return kco._answer(argparse.Namespace(coordinator_action="consent", to_home=to, over_ssh=over_ssh))
+    for to, over_ssh in (("the-studio", True), ("a-pool-host", True), ("a-pool-host", False)):
+        with pytest.raises(kco.MoveRefused, match="has no operator token"):
+            consent(to, over_ssh)
     (a / "kanban" / "operator-token").write_text(TOKEN)
-    for over_ssh in (False, True):
-        with pytest.raises(kco.MoveRefused, match=kb.OPERATOR_TOKEN_ENV):
-            guard.consent(a, over_ssh=over_ssh, to="the-studio")
+    with pytest.raises(kco.MoveRefused, match=kb.OPERATOR_TOKEN_ENV):
+        consent("the-studio")
+    monkeypatch.setenv(kb.OPERATOR_TOKEN_ENV, TOKEN)
+    assert consent("a-pool-host") == {"agreed": "operator token"}
+
+
+@_MOVES
+@_moves.needs_rsync
+@pytest.mark.parametrize("token_file, own_env, given", ((False, False, ""), (True, True, ""), (True, False, TOKEN)))
+def test_a_move_typed_over_ssh_on_the_boards_home_needs_the_callers_token(hosts, monkeypatch, token_file, own_env, given):
+    """Reader of #3050: `ssh <home> hermes kanban coordinator move --to c` moved the board with no token of the caller's
+    when the home had no token file, and when the home's own .env held the token."""
+    c, a = hosts("c"), hosts("a")
+    _card_with_file()
+    (a / "kanban" / "operator-token").unlink()
+    if token_file:
+        (a / "kanban" / "operator-token").write_text(TOKEN)
+    if own_env:
+        (a / ".env").write_text(f"{kb.OPERATOR_TOKEN_ENV}={TOKEN}\n")
+    monkeypatch.delenv(kb.OPERATOR_TOKEN_ENV, raising=False)
+    typed = f"{REMOTE_CMD} kanban coordinator move --to c --remote-cmd '{REMOTE_CMD}'"
+    done = subprocess.run(["ssh", "a", f"{kb.OPERATOR_TOKEN_ENV}={given} {typed}" if given else typed],
+                          capture_output=True, text=True, stdin=subprocess.DEVNULL, check=False)
+    if given:
+        assert done.returncode == 0, done.stderr
+        assert kco._pointer_file(a).state == kco.AWAY and kco._pointer_file(c).state == kco.HERE
+    else:
+        assert done.returncode == 1 and "does not give it to" in done.stderr
+        assert kco._pointer_file(a) == kco.Pointer() and not (c / "kanban.db").exists()
+
+
+def test_a_pull_over_a_route_that_ends_elsewhere_sends_no_token(hosts, steps, monkeypatch):
+    """Prism 7fa6e8459e63: the home that answered was not compared with the one followed before it got the token."""
+    a = hosts("a")
+    kco.write_pointer(a, kco.Pointer(kco.AWAY, "gpu-box", "b", REMOTE_CMD, 1, origin="the-studio"))
+    monkeypatch.setenv(kb.OPERATOR_TOKEN_ENV, TOKEN)
+    asked = []
+    real = steps.End.call
+    monkeypatch.setattr(steps.End, "call", lambda self, *argv, **kw: (asked.append((self.ssh, argv[0])), real(self, *argv, **kw))[1])
+    with pytest.raises(kco.MoveRefused, match="the board this computer follows is on gpu-box"):
+        kco.move(kco.MovePlan(to=kco.HERE, reach="a"))
+    assert {verb for _ssh, verb in asked} == {"status"}
+
+
+def test_the_word_that_the_board_left_is_taken_only_for_the_home_it_was_given_to(hosts, monkeypatch):
+    """Prism 1508c90a4220: with the move's token, which `status` prints, any home could be named, at any time."""
+    a = hosts("a")
+    _card_with_file()
+    kco.pack(a, final=True, token="tok", to_home="b-host")
+    told = {"state": kco.AWAY, "home": "b-host", "epoch": 1, "token": "tok"}
+    with pytest.raises(kco.MoveRefused, match="gives the board to b-host at epoch 1"):       # not asked yet
+        kco.point(a, **told)
+    kco.asking(a, "tok")
+    for change in ({"home": "c-host"}, {"epoch": 2}):
+        with pytest.raises(kco.MoveRefused, match="gives the board to b-host at epoch 1"):
+            kco.point(a, **{**told, **change})
+    assert kco._pointer_file(a).state == kco.MOVING and not kco._record(a)["taken"]
+    kco.point(a, **told)
+    assert kco._pointer_file(a).home == "b-host"
 
 
 @_MOVES
@@ -346,6 +518,8 @@ def test_an_outsider_with_a_higher_epoch_does_not_take_over_the_first_home(hosts
     c = hosts("c")
     _card_with_file()
     kco.write_pointer(c, kco.Pointer(kco.HERE, socket.gethostname(), epoch=7))
+    (c / "kanban" / "operator-token").write_text(TOKEN)         # its own operator's, who is not the first home's
+    monkeypatch.setenv(kb.OPERATOR_TOKEN_ENV, TOKEN)
     for plan in (kco.MovePlan(to="a", remote_cmd=REMOTE_CMD), kco.MovePlan(to="b", remote_cmd=REMOTE_CMD, also=("a",))):
         with pytest.raises(kco.MoveRefused, match="the board it follows is on gpu-box"):
             kco.move(plan)
