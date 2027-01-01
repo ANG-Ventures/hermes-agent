@@ -509,8 +509,10 @@ class SessionRecoveryMixin(SessionStoreHost):
     def _parsed_durable_routes(self, durable: dict[str, str]) -> list[tuple[str, Any, str]]:
         """state.db's routes (*durable*: JSON by key) as (key, entry, JSON) for a reconcile. A Slack route that names no
         workspace, or has no origin, gets what its session's row names: one old key may have routes of two workspaces.
-        A key that names a workspace outranks the row, which a claim made blind may have rewritten."""
+        A key that names a workspace outranks the row, which a claim made blind may have rewritten. One whose session
+        was compressed in the outage gets the child that a live route is on, so the two are seen to be one conversation."""
         parsed = []
+        live = {entry.session_id for key, entry in list(self._entries.items()) if key.split(":")[2:3] == ["slack"]}
         for key, raw in durable.items():
             entry = self._routing_entry_from_json(key, raw)
             origin = entry.origin if entry is not None else None
@@ -523,6 +525,11 @@ class SessionRecoveryMixin(SessionStoreHost):
                     data = json.loads(raw)
                     raw = json.dumps({**data, "origin": {**data["origin"], "scope_id": workspace}})
                     entry = self._routing_entry_from_json(key, raw)
+            if live and entry is not None and key.split(":")[2:3] == ["slack"]:
+                tip = self._compression_tip_for_session_id(entry.session_id, session_key=key)
+                if tip and tip != entry.session_id and tip in live:
+                    entry.session_id = tip
+                    raw = json.dumps({**json.loads(raw), "session_id": tip})
             parsed.append((key, entry, raw))
         return parsed
 

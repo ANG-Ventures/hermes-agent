@@ -271,7 +271,8 @@ def _run_turn(raise_on_primary):
     return result, calls, statuses
 
 
-def test_pinned_refusal_falls_back_on_the_first_answer():
+def test_pinned_refusal_falls_back_on_the_first_answer(monkeypatch):
+    monkeypatch.setattr("hermes_cli.config.read_raw_config", lambda: {"model": {"announce_route_change": True}})
     result, calls, statuses = _run_turn(lambda: pin_error(pin_body("drain")))
     assert result["final_response"] == "served on the fallback"
     assert calls == ["claude-alr", DEST]  # one refused attempt, then the fallback

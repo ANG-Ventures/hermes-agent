@@ -368,7 +368,9 @@ def _terminate_bridge_process(proc, *, force: bool = False) -> None:
 
 
 from gateway.config import Platform, PlatformConfig
-from gateway.platforms.whatsapp_common import WhatsAppBehaviorMixin, apply_web_version_env
+from gateway.platforms.whatsapp_common import (
+    WhatsAppBehaviorMixin, _bridge_deps_hash, apply_web_version_env, bridge_deps_current, write_bridge_deps_stamp,
+)
 from gateway.whatsapp_identity import normalize_whatsapp_mention_jid, to_whatsapp_jid
 from gateway.platforms.base import (
     BasePlatformAdapter, SendResult, SUPPORTED_DOCUMENT_TYPES, cache_image_from_url, cache_audio_from_url,
@@ -401,23 +403,6 @@ def _is_allowed_bridge_path(url: str) -> bool:
 
 # bridge.js exits with this when WhatsApp demands passkey pairing and no signer is available (PASSKEY_REQUIRED_EXIT there).
 PASSKEY_REQUIRED_EXIT = 78
-
-
-def _file_content_hash(path: Path) -> str:
-    """First 16 hex chars of SHA-256 of *path* ("" if unreadable); bridge.js reports its own as ``/health`` ``scriptHash``."""
-    import hashlib
-    try:
-        return hashlib.sha256(path.read_bytes()).hexdigest()[:16]
-    except OSError:
-        return ""
-
-
-def _bridge_deps_hash(bridge_dir: Path) -> str:
-    """16 hex chars over package.json + package-lock.json ("" without a package.json): what node_modules is installed from.
-    The lock is in the hash because a transitive security bump changes only the lock."""
-    import hashlib
-    manifest, lock = (_file_content_hash(bridge_dir / name) for name in ("package.json", "package-lock.json"))
-    return hashlib.sha256(f"{manifest}\0{lock}".encode()).hexdigest()[:16] if manifest else ""
 
 
 def _bridge_source_hash(bridge_path: Path) -> str:
@@ -741,7 +726,6 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
         """npm install when node_modules is missing OR _bridge_deps_hash != stamp file. False = fatal error set."""
         # A cancelled connect leaves its worker running. Profiles share the bridge directory,
         # not plugin globals, so keep the file lock through npm exit and stamp publication.
-        _dep_stamp = bridge_dir / "node_modules" / ".hermes-pkg-hash"
         with ExitStack() as stack:
             open_error = None
             try:
@@ -757,9 +741,8 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
                                           retryable=True)
                     return False
             _pkg_hash = _bridge_deps_hash(bridge_dir)
-            with suppress(OSError):
-                if _pkg_hash and _dep_stamp.read_text(encoding="utf-8-sig").strip() == _pkg_hash:
-                    return True
+            if bridge_deps_current(bridge_dir):
+                return True
             if open_error is not None:
                 self._set_fatal_error("whatsapp_npm_install_failed",
                                       f"Cannot open WhatsApp bridge install lock: {open_error}", retryable=False)
@@ -775,9 +758,7 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
                                                 env=env, **_RUN_TEXT, check=False)
                 if install_result.returncode == 0:
                     print(f"[{self.name}] Dependencies installed")
-                    with suppress(OSError):  # Stamp is an optimization; install still succeeded
-                        if _pkg_hash:
-                            _dep_stamp.write_text(_pkg_hash, encoding="utf-8")
+                    write_bridge_deps_stamp(bridge_dir, _pkg_hash)
                     return True
                 print(f"[{self.name}] npm install failed: {install_result.stderr}")
                 detail = f" ({install_result.stderr.strip()[-500:]})" if install_result.stderr else ""

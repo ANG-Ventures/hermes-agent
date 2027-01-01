@@ -669,13 +669,14 @@ class SessionTranscriptMixin(SessionStoreHost):
 
     def rewrite_transcript(
         self, session_id: str, messages: list[dict[str, Any]], active_only: bool = False,
-        reject_active_turn_lease: bool = False) -> bool:
+        reject_active_turn_lease: bool = False, archive_dropped: bool = False) -> bool:
         """Replace a session's transcript (/retry, /compress). DESTRUCTIVE by default:
         ``active_only=False`` DELETEs every row incl. soft-archived compaction history (pass
         ``active_only=True`` for sessions that may carry archived rows). True when the write lands
         or there is no DB, False on failure — callers committing a destructive change on top
         (/compress repointing) must check it. ``reject_active_turn_lease`` is for user-initiated
-        rewrites that do not own the cross-process turn lease."""
+        rewrites that do not own the cross-process turn lease. ``archive_dropped`` keeps the replaced
+        live rows as rewound ones instead of deleting them (implies ``active_only``)."""
         store = self._persistence_for_session_id(session_id)
         if not store:
             return True
@@ -697,7 +698,8 @@ class SessionTranscriptMixin(SessionStoreHost):
                 durable = without_projected_orphans(messages)
                 replaced = store.messages.replace_transcript(
                     session_id, [NewMessage.from_live(message) for message in durable],
-                    ReplaceMode.PRESERVE_EXISTING_ARCHIVE if active_only else ReplaceMode.DESTRUCTIVE,
+                    ReplaceMode.ARCHIVE_DROPPED if archive_dropped
+                    else ReplaceMode.PRESERVE_EXISTING_ARCHIVE if active_only else ReplaceMode.DESTRUCTIVE,
                     reject_active_turn_lease=reject_active_turn_lease)
             except Exception as e:
                 logger.debug("Failed to rewrite transcript in DB: %s", e)

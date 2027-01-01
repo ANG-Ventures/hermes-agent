@@ -501,6 +501,47 @@ def test_secure_file_skips_chmod_on_canonical_container_signal(tmp_path, monkeyp
     assert stat.S_IMODE(os.stat(f).st_mode) == 0o640
 
 
+@pytest.fixture
+def chmod_in_force(tmp_path, monkeypatch):
+    """``_secure_file`` acts: not a managed install, not a container."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    for var in ("HERMES_MANAGED", "HERMES_CONTAINER", "HERMES_SKIP_CHMOD"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr("hermes_constants._detect_container", lambda: False)
+
+
+@pytest.mark.platforms("posix")  # POSIX file modes
+@pytest.mark.parametrize("before", [0o644, 0o200], ids=["broad", "unreadable"])
+def test_secure_file_makes_a_regular_file_owner_only(tmp_path, chmod_in_force, caplog, before):
+    from hermes_cli import config
+
+    f = tmp_path / "jobs.json"
+    f.touch()
+    os.chmod(f, before)
+    config._secure_file(f)
+    config._secure_file(tmp_path / "missing")
+    assert stat.S_IMODE(os.stat(f).st_mode) == 0o600
+    assert not caplog.records
+
+
+@pytest.mark.platforms("posix")  # POSIX file modes
+@pytest.mark.require_symlinks
+def test_secure_file_refuses_a_link_and_the_user_file_variant_secures_its_target(tmp_path, chmod_in_force, caplog):
+    """Root calls it on files in a folder a less privileged user can write. A config.yaml or .env that the user
+    keeps as a link into a dotfiles folder is still tightened."""
+    from hermes_cli import config
+
+    target, link = tmp_path / "target", tmp_path / "config.yaml"
+    target.touch()
+    os.chmod(target, 0o644)
+    link.symlink_to(target)
+    config._secure_file(link)
+    assert stat.S_IMODE(os.stat(target).st_mode) == 0o644
+    assert f"{link} is a link" in caplog.text
+    config._secure_user_file(link)
+    assert stat.S_IMODE(os.stat(target).st_mode) == 0o600 and link.is_symlink()
+
+
 def test_prune_reaps_process_living_in_idle_entry_and_spares_live_tree(tmp_path):
     """A process whose cwd is inside an idle entry is gone by the time the entry is
     (a lane's headless browsers survived for days with a deleted cwd); one living in a

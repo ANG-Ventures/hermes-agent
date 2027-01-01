@@ -125,7 +125,7 @@ class HelperStub(loop.Stub):
         args = {"task_id": self.task, **dict(msg.get("args") or {}), "board": self.req["board"] or "default"}
         if msg["name"] == "kanban_attachment_read":
             args["task_id"] = self.task         # a file of another card is then refused, as for a worker
-        return super().on_tool({"name": msg["name"], "args": args})
+        return super().on_tool({"name": msg["name"], "args": args, "session": msg.get("session")})
 
     def on_tick(self, msg: dict) -> list[str]:
         return []
@@ -215,21 +215,26 @@ def _release(rid: str) -> None:
 
 
 def _start(req: dict, stub: HelperStub, routes: list[dict], home: Path) -> dict:
-    """The start line's content: the worker loop's, with the helper's route and chain in place of the profile's."""
+    """The start line's content: the worker loop's, with the helper's route and chain in place of the profile's, and of
+    the profile's ``.env`` only what logs in to those: a helper reads text people outside the fleet wrote. Its config
+    holds no other credential either, and it has no memory store."""
     from agent.redact_home_files import masks_for_loop
     from hermes_cli.kanban_provider_health import _usage_registry_path
     from hermes_cli.model_registry import model_meta_view, plugin_views_to_send, slot_view
     from hermes_constants import hermes_home_key
-    secrets = loop.profile_env(home) | loop.memory_env(home)
     own = {"HERMES_PROFILE": req["profile"], "HERMES_SESSION_SOURCE": "kanban", "HERMES_GATEWAY_INSTALL_DISABLED": "1",
            "GH_CALLER": f"card:{req['task_id']}:helper"}
     first, *rest = routes
-    over = {"fallback_providers": [{"provider": r["provider"], "model": r["model"]} for r in rest
-                                   if stub.host in r["hosts"]], "fallback_model": None}
+    rest = [r for r in rest if stub.host in r["hosts"]]
+    over = {"fallback_providers": [{"provider": r["provider"], "model": r["model"]} for r in rest], "fallback_model": None,
+            "memory": {"provider": "", "memory_enabled": False, "user_profile_enabled": False}}    # no key for its store is sent
+    secrets: dict[str, str] = {}
+    for route in (first, *rest):
+        secrets |= (loop.lane_login(_task(req, route)) or ("", {}))[1]
     registry = _usage_registry_path()
     return {"commit": stub.commit, "task": req["task_id"], "env": secrets | own,
             "secret_names": sorted(secrets.keys() - own.keys()), "masks": masks_for_loop(hermes_home_key(home)),
-            "profile": req["profile"], "home": base64.b64encode(loop.home_tar(home, over)).decode(),
+            "profile": req["profile"], "home": base64.b64encode(loop.home_tar(home, over, secrets.values())).decode(),
             "slots": slot_view(), "meta": model_meta_view(), "plugin_views": plugin_views_to_send(),
             "registry": registry.read_text(encoding="utf-8-sig") if registry.is_file() else "",
             "helper": {"goal": req["goal"], "model": first["model"], "provider": first["provider"],

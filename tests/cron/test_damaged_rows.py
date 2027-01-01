@@ -124,6 +124,27 @@ def test_a_link_at_the_archives_name_is_refused(tmp_path, caplog, there):
     assert "is a link" in caplog.text and "2026-02-" not in caplog.text
 
 
+@pytest.mark.require_symlinks
+def test_a_link_planted_between_the_read_and_the_write_is_not_followed(tmp_path, monkeypatch):
+    """Who can write the folder can plant it at any step: it is replaced, and the text is still kept."""
+    cron_dir, secret = tmp_path / "cron", tmp_path / "secret"
+    cron_dir.mkdir()
+    secret.write_text("root's")
+    archive, read = cron_dir / damaged_rows.FILE_NAME, damaged_rows.read_json_or_empty
+
+    def read_then_plant(path, **kwargs):
+        kept = read(path, **kwargs)
+        archive.symlink_to(secret)
+        return kept
+
+    monkeypatch.setattr(damaged_rows, "read_json_or_empty", read_then_plant)
+    with rs.transaction(cron_dir) as conn:
+        _damage(conn, "a", TORN)
+        rs.upsert_rows(conn, {"a": MIRROR})
+    assert secret.read_text() == "root's"
+    assert not archive.is_symlink() and _kept(cron_dir) == {"a": TORN}
+
+
 def test_one_bounded_entry_per_job(tmp_path, monkeypatch):
     monkeypatch.setattr(damaged_rows, "MAX_JOBS", 2)
     monkeypatch.setattr(damaged_rows, "MAX_BYTES", 4)
