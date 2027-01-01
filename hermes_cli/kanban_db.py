@@ -758,15 +758,16 @@ def pin_first_board_resolution():
 
 
 def claim_pin() -> str:
-    """What a record that names a swept board keeps beside the name: the pin the name was read under."""
+    """What a record that names a swept board keeps beside the name, as ``db_pin``: the pin the name was read under.
+    Empty without one, and then it is not kept."""
     return _kanban_path_override("HERMES_KANBAN_DB") or ""
 
 
 def claimed_board_resolution(record: dict):
     """:func:`pin_first_board_resolution` for the board a stored ``record`` names, while the pin is the one it was
-    claimed under (its ``db_pin``, :func:`claim_pin`). Under another pin, or with none recorded, the name may mean
-    another file now: it is refused like any other name the pin contradicts."""
-    return pin_first_board_resolution() if record.get("db_pin") == claim_pin() else contextlib.nullcontext()
+    claimed under (:func:`claim_pin`). Under another one the name may mean another file now: it is refused like any
+    other name the pin contradicts."""
+    return pin_first_board_resolution() if record.get("db_pin", "") == claim_pin() else contextlib.nullcontext()
 
 
 @contextlib.contextmanager

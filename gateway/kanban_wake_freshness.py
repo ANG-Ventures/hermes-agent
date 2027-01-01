@@ -275,7 +275,7 @@ def card_entry(board: Optional[str], task_id: str, kinds: Iterable[str], event_t
     entry = {"board": board or "", "task_id": task_id, "kinds": sorted(set(kinds)),
              "event_ts": event_ts, "text": text, "wake_id": uuid.uuid4().hex[:12],
              "enqueued_at": time.time(), "status_at_enqueue": status}
-    if db_pin is not None:   # ``kanban_db.claimed_board_resolution``
+    if db_pin:   # ``kanban_db.claimed_board_resolution``
         entry["db_pin"] = db_pin
     if ids := sorted({i for i in events if i is not None}):   # the board events it is about: one release row each
         entry["events"] = ids

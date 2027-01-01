@@ -237,7 +237,6 @@ class PendingWakes:
         existing = self.rows.get(key)
         row = {
             "board": board or "",
-            "db_pin": claim_pin(),
             "task_id": sub["task_id"],
             "platform": sub["platform"],
             "chat_id": sub["chat_id"],
@@ -261,6 +260,8 @@ class PendingWakes:
             # clock: the owner has been waiting since then.
             "first_seen": float(existing["first_seen"]) if existing else now,
         }
+        if pin := claim_pin():
+            row["db_pin"] = pin
         if existing and (existing.get("has_legacy_wake") or bool(existing.get("wake_refs")) != bool(wake_refs)):
             # A mixed batch owes a turn independently of the recorded generations.
             row["has_legacy_wake"] = True

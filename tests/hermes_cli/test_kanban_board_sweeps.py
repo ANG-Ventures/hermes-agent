@@ -463,6 +463,17 @@ def test_a_replayed_name_never_opens_the_pinned_board_instead(boards, name):
     assert seen == ([] if boards.pinned else ["second"])
 
 
+def test_a_receipt_from_another_computer_is_not_written_on_the_pinned_board(boards):
+    """A gateway whose board is here sends the name; the pin is this process's."""
+    from gateway.kanban_notify_suppress import home_record_suppressed
+
+    written = home_record_suppressed("default" if boards.pinned else "second", boards.card,
+                                     {"id": 1, "kind": "completed"}, "why", "path")
+    assert written is not boards.pinned
+    with kb.connect_closing(boards.paths["second"], readonly=True) as conn:
+        assert ("notify_suppressed" in {e.kind for e in kb.list_events(conn, boards.card)}) is written
+
+
 def test_a_deferred_wake_waits_while_the_pin_is_another_boards(boards, monkeypatch):
     """Claimed with no pin; the gateway restarts pinned to a board without the card. The wake is not taken for one
     whose card is gone, and fires once its board can be read again."""
