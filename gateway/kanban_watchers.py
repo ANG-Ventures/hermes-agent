@@ -126,11 +126,11 @@ def resolve_wake_participant(
     """Pick the participant a kanban wake should be delivered as.
 
     This is the *prevention* half of the phantom-session fix. #555 made an
-    identity-less ``kanban_notify_subs`` row RECOVERABLE (``add_notify_sub``
-    backfills, ``notify-repair`` collapses existing rows); it did not stop the
-    wake itself from opening a user-less session key in the meantime. Every
+    identity-less ``kanban_notify_subs`` row RECOVERABLE (a later
+    ``add_notify_sub`` that carries the identity backfills it); it did not stop
+    the wake itself from opening a user-less session key in the meantime. Every
     identity-less row still mints the bare key on its FIRST wake, before any
-    repair can run.
+    backfill can run.
 
     So resolve at the point of harm instead: when the row names no participant
     but the gateway's own live routing index shows exactly ONE per-user session
@@ -149,7 +149,7 @@ def resolve_wake_participant(
       session. Never fabricate an identity.
     * two or more -> ``None``. A shared channel has no single right answer, and
       picking one would route a system notification into some human's private
-      per-user session. Same refusal ``notify-repair`` already makes.
+      per-user session.
 
     Pure and side-effect free so the decision is testable without a gateway;
     the caller owns the evidence (``_live_chat_participants``) and the write.
@@ -1662,9 +1662,8 @@ class GatewayKanbanWatchersMixin:
         """Complete identities the gateway has resolved for this chat.
 
         Evidence for :func:`resolve_wake_participant`. Read from the live
-        ``session_store`` routing index — the same structure ``notify-repair``
-        mines out of ``state.db``'s ``gateway_routing`` table, except in-process
-        and current, so a wake can use it BEFORE a repair pass ever runs.
+        ``session_store`` routing index, which is in-process and current, so a
+        wake can use it before its session key is built.
 
         Only entries whose key shape proves the required identity count.
         Deliberately narrow:
