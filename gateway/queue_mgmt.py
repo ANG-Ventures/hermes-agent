@@ -562,6 +562,16 @@ def _chat_item(row, source):
                            or row.author_kind not in (None, 'person'), metadata={})
 
 
+def _wakes_beside_held(runner, key, adapter, which):
+    """``_store_for_verbs`` leaves the active items out while something is held. Here they are wakes with no saved
+    sender, which no verb changes: shown, not numbered."""
+    waiting = active_items(runner, key, adapter) if which == 'held' else []
+    if not waiting:
+        return ''
+    return '\n' + '\n'.join([t('gateway.queue.active_after_held', count=len(waiting)),
+                             *(f'  · {preview(e)}' for e in waiting)])
+
+
 def _manage_chat(runner, authority, op, key, by, adapter):
     """The verbs over the whole queue of a chat with a saved one: first what this process holds (/stop's
     held steers, wakes with no saved sender), then the saved rows. One numbering; ``apply_management``
@@ -581,7 +591,7 @@ def _manage_chat(runner, authority, op, key, by, adapter):
                                              for row in rows))
         listing = _format_items(runner, key, None, 'held' if stopped else 'active', items)
         if not stopped:
-            listing += held_note(runner, key)
+            listing += _wakes_beside_held(runner, key, adapter, which) + held_note(runner, key)
         return listing + ('\n' + t('gateway.queue.rm_pick') if items and op.kind == 'rm' else '')
     if not rows and op.kind == 'clear':
         return t('gateway.queue.empty')

@@ -53,9 +53,9 @@ def test_steer_waits_for_older_queue_entry():
 
 @pytest.mark.platforms('posix')
 @pytest.mark.slow_test(280, reason='three gateway processes, one after another, on a loaded host')
-@pytest.mark.parametrize('phase', replay.HELLO_CUTS)
-def test_a_cut_fresh_turn_still_releases_the_stopped_messages(tmp_path, phase):
-    replay.hello_cut(tmp_path, phase)
+@pytest.mark.parametrize('phase, blocked', replay.HELLO_BOOTS)
+def test_a_cut_fresh_turn_still_releases_the_stopped_messages(tmp_path, phase, blocked):
+    replay.hello_cut(tmp_path, phase, blocked)
 
 
 @pytest.mark.platforms('posix')
