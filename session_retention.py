@@ -298,6 +298,15 @@ def finish_deletes(store, *, index_budget_s: float = INDEX_SCRUB_BUDGET_S, rows_
     return done
 
 
+def finish_archives(store) -> bool:
+    """Read all that is left to read of which archives messages name, however long that takes, and remove the files of
+    deleted chats that waited for it -> False when another process kept the store too busy; what was read stays read."""
+    if not store.maintenance.index_archives(budget_s=float("inf")):
+        return False
+    collect_retired_spillover(store, store.scope.profile_dir)
+    return True
+
+
 def finish_hooks(store) -> None:
     """Do for each delete that nobody has reported done what its caller does right after the commit (``_tell``). A caller
     that is at it in this moment does it too: a hook may run twice, as its documentation says."""

@@ -126,30 +126,23 @@ def index_archives(holder, budget_s: float) -> bool:
 
 
 def archives_named(holder, names: Collection[str]) -> Optional[frozenset[str]]:
-    """Those of *names* that a message which is not a deleted chat's names; None while that is not known. Also right while
-    messages are noted and not read: those are read here first, and one that is read in between is in the table by then."""
-    named: set[str] = set()
-    after = 0
-    while after is not None:
-        deadline = time.monotonic() + READ_S
-        with holder._read_ctx() as conn:
-            if _at(conn) != 0:
-                return None
-            cursor = conn.execute(
-                "SELECT a.message_id, CAST(m.content AS BLOB), CAST(m.api_content AS BLOB) FROM message_archives a "
-                f"CROSS JOIN messages m ON m.id = a.message_id WHERE a.name='' AND a.message_id > ? AND m.{NOT_DELETED_ROW_SQL} "
-                "ORDER BY a.message_id", (after,))
-            after = None
-            try:
-                for row in cursor:
-                    named |= _names(row[1:])
-                    if time.monotonic() >= deadline:
-                        after = row[0]
-                        break
-            finally:
-                cursor.close()
+    """Those of *names* that a message which is not a deleted chat's names; None while that is not known: the reading of an
+    older store is not through, or the noted messages took longer than ``READ_S``. Noted messages and table are read by ONE
+    statement: an edit takes a name from the table back to a note, and two reads could miss it in both."""
+    wanted, named, deadline = frozenset(names), set(), time.monotonic() + READ_S
     with holder._read_ctx() as conn:
-        found = {name for (name,) in conn.execute(
-            "SELECT value FROM json_each(?) WHERE EXISTS (SELECT 1 FROM message_archives a CROSS JOIN messages m "
-            f"ON m.id = a.message_id WHERE a.name = json_each.value AND m.{NOT_DELETED_ROW_SQL})", (json.dumps(list(names)),))}
-    return frozenset(found | named.intersection(names))
+        if _at(conn) != 0:  # once 0, it stays 0
+            return None
+        cursor = conn.execute(
+            "SELECT value, NULL, NULL FROM json_each(?) WHERE EXISTS (SELECT 1 FROM message_archives a CROSS JOIN messages m "
+            f"ON m.id = a.message_id WHERE a.name = json_each.value AND m.{NOT_DELETED_ROW_SQL}) UNION ALL "
+            "SELECT NULL, CAST(m.content AS BLOB), CAST(m.api_content AS BLOB) FROM message_archives a "
+            f"CROSS JOIN messages m ON m.id = a.message_id WHERE a.name='' AND m.{NOT_DELETED_ROW_SQL}", (json.dumps(list(wanted)),))
+        try:
+            for name, *texts in cursor:
+                if name is None and time.monotonic() >= deadline:
+                    return None
+                named |= _names(texts) if name is None else {name}
+        finally:
+            cursor.close()  # ends the read
+    return wanted & named

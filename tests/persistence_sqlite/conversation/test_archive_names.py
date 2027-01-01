@@ -142,6 +142,39 @@ def test_a_message_that_changes_while_an_older_store_is_read_is_read_again(store
     assert store.messages.archives_named(["after.txt", "new.txt"]) == {"after.txt", "new.txt"}
 
 
+def test_an_edit_during_the_lookup_hides_no_name(store, tmp_path, monkeypatch):
+    """The edit takes the name out of the table and leaves a note: one of the two has to be seen, whenever it lands."""
+    _say(store, "kept", "see spillover/a.txt")
+    assert store.maintenance.index_archives(budget_s=60)
+    read_ctx, answers = StoreHolder._read_ctx, []
+
+    def edit():
+        with closing(sqlite3.connect(tmp_path / "state.db")) as conn, conn:
+            conn.execute("UPDATE messages SET content=content || '.'")
+
+    @contextmanager
+    def edited_after(self, *args, **kwargs):
+        with read_ctx(self, *args, **kwargs) as conn:
+            yield conn
+        edit()
+    with monkeypatch.context() as patch:
+        patch.setattr(StoreHolder, "_read_ctx", edited_after)
+        answers.append(store.messages.archives_named(["a.txt"]))
+    assert answers == [{"a.txt"}]
+
+
+def test_a_lookup_gives_up_on_a_long_list_of_unread_messages(store, monkeypatch):
+    """A copied chat can leave thousands: the delete does not wait for them, and the file stays."""
+    for n in range(50):
+        _say(store, "kept", f"see spillover/{n}.txt")
+    read = []
+    clock = iter(range(100))  # a second for each text
+    monkeypatch.setattr(archive_names.time, "monotonic", lambda: next(clock) if read else 0)
+    monkeypatch.setattr(archive_names, "_names", lambda texts: read.append(1) or set())
+    monkeypatch.setattr(archive_names, "READ_S", 3)
+    assert store.messages.archives_named(["other.txt"]) is None and len(read) < 10
+
+
 def test_a_store_that_lost_the_table_reads_its_messages_again(store, tmp_path):
     _say(store, "kept", "see spillover/x.txt")
     assert store.maintenance.index_archives(budget_s=60)
@@ -172,6 +205,44 @@ def test_a_delete_command_leaves_a_long_chats_rows_to_a_running_gateway(store, t
     monkeypatch.setattr(session_retention, "finish_deletes", lambda _store, **budget: budgets.append(budget["rows_budget_s"]))
     sessions_cmd._clear_search_index(store)
     assert budgets == [2.0 if running else float("inf")]
+
+
+@pytest.mark.parametrize("running", [True, False])
+def test_without_a_gateway_the_delete_command_stays_until_the_files_are_gone(store, tmp_path, monkeypatch, one_row_reads, running):
+    from hermes_cli import profiles, sessions_cmd
+    own, shared = _archive(tmp_path, "own.txt"), _archive(tmp_path, "shared.txt")
+    _say(store, "kept", f"see {shared}")
+    for n in range(20):
+        _say(store, "kept", f"the bittern number {n} walked past")
+    _say(store, "gone", f"see {own} and {shared}")
+    _older(store)
+    _delete(store, tmp_path)
+    monkeypatch.setattr(profiles, "_check_gateway_running", lambda home: running)
+    monkeypatch.setattr(sessions_cmd, "_INDEX_BUDGET_S", 0)
+    sessions_cmd._clear_search_index(store)
+    assert own.exists() is running and shared.exists()
+
+
+def test_optimize_goes_on_with_the_files_a_stopped_delete_left(store, tmp_path, monkeypatch, capsys, one_row_reads):
+    import argparse
+
+    from hermes_cli import profiles, sessions_cmd
+    own = _archive(tmp_path, "own.txt")
+    for n in range(20):
+        _say(store, "kept", f"the bittern number {n} walked past")
+    _say(store, "gone", f"see {own}")
+    _older(store)
+    _delete(store, tmp_path)
+
+    def stopped(_store):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(profiles, "_check_gateway_running", lambda home: False)
+    monkeypatch.setattr(sessions_cmd, "_INDEX_BUDGET_S", 0)
+    with monkeypatch.context() as patch:
+        patch.setattr(session_retention, "finish_archives", stopped)
+        sessions_cmd._clear_search_index(store)
+    assert own.exists() and "still on disk (interrupted)" in capsys.readouterr().out
+    assert not sessions_cmd._cmd_optimize(argparse.Namespace(), persistence=store) and not own.exists()
 
 
 def test_a_deletes_first_write_does_not_read_every_session(store, tmp_path):
