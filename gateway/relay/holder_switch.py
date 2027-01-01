@@ -349,7 +349,7 @@ def _decide(home: Any, cfg: Any, last: Callable[[], Optional[Holder]]) -> tuple[
             raise ValueError("a relay URL is set, and a gateway has one relay link")
         if relay.extra.get("_enabled_explicit") and not relay.enabled:
             raise ValueError("platforms.relay.enabled is false")
-        if not (os.environ.get("GATEWAY_RELAY_SECRET", "").strip() or gateway.get("relay_secret")):
+        if not (os.environ.get("GATEWAY_RELAY_SECRET", "").strip() or str(gateway.get("relay_secret") or "").strip()):
             raise ValueError("GATEWAY_RELAY_SECRET is not set")
         from agent.secret_scope import override_names_routed_home
         if override_names_routed_home():

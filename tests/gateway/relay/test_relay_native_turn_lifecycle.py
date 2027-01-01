@@ -1135,6 +1135,53 @@ async def test_a_command_ended_before_its_turn_is_handled_when_it_comes_again(tm
 
 
 @pytest.mark.asyncio
+async def test_a_command_given_again_while_it_waits_is_acknowledged_when_it_was_handled(tmp_path, monkeypatch):
+    """The link goes while the command waits for its turn, and the connector gives it again on the next. Acknowledged
+    there as a repeat, it was lost when the gateway stopped before its turn: the connector had forgotten it."""
+    async with _gateway(tmp_path, 'relay-command-replay', reconnect=True) as (runner, _a, send, outgoing, adapter):
+        _stub_model(runner, monkeypatch)
+        gate = asyncio.Event()
+        handled = _answering_commands(adapter, monkeypatch, {'/help': gate})
+        await send('1700000000.000930', 'D5', '/help')
+        await send('1700000000.000940', 'D5', '/status')
+        await async_wait_until(lambda: len(adapter._seen_inbound) == 2, timeout=10, what='both')
+        await send.links[-1].close()
+        await async_wait_until(lambda: len(send.links) == 2, timeout=10, what='the next link')
+        await send('1700000000.000950', 'D6', '/help me')  # read after the repeats, so they were read too
+        await async_wait_until(lambda: 'buf-1700000000.000950' in _acked(outgoing), timeout=10, what='the marker')
+        assert _acked(outgoing) == ['buf-1700000000.000950'] and len(send.owed) == 2
+        gate.set()
+        await async_wait_until(lambda: not send.owed, timeout=10, what='the ACKs of both')
+        assert [text for text, _ in handled] == ['/help me', '/help', '/status']
+
+
+@pytest.mark.asyncio
+async def test_a_message_sent_after_new_goes_to_the_new_conversation(tmp_path, monkeypatch):
+    """In an idle chat ``handle_message`` only starts /new: the message behind it was committed to the old one."""
+    from gateway.session_persistence import authority_persistence
+    async with _gateway(tmp_path, 'relay-after-new') as (runner, authority, send, outgoing, _adapter):
+        executed, gate, cleaning = _stub_model(runner, monkeypatch), asyncio.Event(), asyncio.Event()
+        await send('1700000000.000960', 'D5', 'before', thread_id='1700000000.000960')
+        await async_wait_until(lambda: executed == ['before'] and len(_acked(outgoing)) == 1, timeout=10, what='a turn')
+        old, = authority.sessions
+
+        async def cleanup(_session_key):
+            cleaning.set()
+            await gate.wait()
+        monkeypatch.setattr(runner, '_cleanup_old_agent_for_reset', cleanup)
+        monkeypatch.setattr(runner, '_read_user_config', lambda: {'approvals': {'destructive_slash_confirm': False}})
+        await send('1700000000.000970', 'D5', '/new', thread_id='1700000000.000960')
+        await asyncio.wait_for(cleaning.wait(), 10)
+        await send('1700000000.000980', 'D5', 'after', thread_id='1700000000.000960')
+        await send('1700000000.000990', 'D6', 'another chat')
+        await async_wait_until(lambda: 'another chat' in executed, timeout=10, what='the other chat')
+        gate.set()
+        await async_wait_until(lambda: 'after' in executed, timeout=10, what='the message after it')
+        admissions = authority_persistence(authority).admissions
+        assert not [row for row in admissions.list(session_id=old) if row.request_id == '1700000000.000980']
+
+
+@pytest.mark.asyncio
 async def test_a_slash_command_keeps_its_single_adapter_lifecycle(tmp_path, monkeypatch):
     async with _gateway(tmp_path, 'relay-lifecycle-command') as (runner, _authority, send, outgoing, _adapter):
         _stub_model(runner, monkeypatch)

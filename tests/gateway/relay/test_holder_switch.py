@@ -113,6 +113,16 @@ def test_the_link_to_a_holder_is_proven_by_both_sides_and_bound_to_its_connectio
     assert Holder(**kept) == config.discord_holder[0] and ("forwarded" in kept) is bool(forwarded)
 
 
+def test_a_blank_secret_in_config_yaml_is_no_secret(load, monkeypatch):
+    monkeypatch.delenv("GATEWAY_RELAY_SECRET")
+    assert load({"connection": "holder", "holder": HOLDER}).platforms[Platform.DISCORD].enabled
+    path = Path(os.environ["HERMES_HOME"]) / "config.yaml"
+    path.write_text(path.read_text() + 'gateway:\n  relay_secret: " "\n')
+    assert load_gateway_config().platforms[Platform.DISCORD].enabled and discord_holder() is None
+    path.write_text(path.read_text().replace('" "', '"s"'))
+    assert not load_gateway_config().platforms[Platform.DISCORD].enabled and discord_holder() is not None
+
+
 def test_a_relay_in_use_stays_the_relay(load, monkeypatch):
     monkeypatch.setenv("GATEWAY_RELAY_URL", "wss://connector.example")
     monkeypatch.setenv("GATEWAY_RELAY_PLATFORMS", "discord")

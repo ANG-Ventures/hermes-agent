@@ -554,6 +554,8 @@ class WebSocketRelayTransport:
         headers = self._upgrade_headers()
         if not headers and not self._handshake_succeeded and self._url in _CREDENTIALS_REQUIRED_URLS:
             raise RelayCredentialsMissing(_credentials_missing_message())
+        if self._to_holder and not headers:  # with no secret, anyone could make the holder's proof
+            raise ConnectionError("the Discord holder was not dialed: GATEWAY_RELAY_SECRET is not set or not readable")
         if headers:
             try:
                 require_tls_or_loopback(self._url)

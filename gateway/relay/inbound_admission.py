@@ -1,12 +1,13 @@
 """Native admission of a connector-delivered relay message (``RelayAdapter._on_inbound``)."""
 import asyncio
+import contextlib
 import contextvars
 import logging
 
 from gateway.relay.holder_switch import discord_holder
 from gateway.relay.transport import RedeliveryNeeded
 from persistence.core.errors import AuthorityRefusal
-from hermes_cli.commands import resolve_command
+from hermes_cli.commands import is_interrupt_then_dispatch, resolve_command
 
 logger = logging.getLogger("gateway.relay.adapter")
 _REGISTERED_POLL_S = 0.05
@@ -31,6 +32,10 @@ class AdmissionLanes(dict):
     """``(platform, chat id)`` -> the chat's latest admission task: what admission keeps on its adapter."""
 
     gave_up_link = None  #: the link a delivery was last given up on: its unadmitted frames come again
+
+    def __init__(self):
+        super().__init__()
+        self.commands = {}  #: dedupe key -> the task of a slash command that waits or runs: its repeats end with it
 
 
 async def on_inbound(adapter, event):
@@ -89,9 +94,10 @@ def start_relay_command(adapter, event, dedupe_key):
     It has its turn in the chat's lane, after what came before it. ``/stop`` does not: it runs at once, and a
     message it overtook is refused when its own turn comes (``stale_generation``), a command it overtook still runs.
     What comes after any command, ``/stop`` too, waits for it, but for no longer than an admission may take: one
-    that hangs must not hold the chat for good."""
+    that hangs must not hold the chat for good. In an idle chat ``handle_message`` only starts the command; /new's
+    own work is waited for there too, or the message behind it would go to the conversation it ends."""
     lane = (event.source.platform.value, event.source.chat_id)
-    previous, began = adapter._admission_lanes.get(lane), []
+    previous, began, runs = adapter._admission_lanes.get(lane), [], []
     command = resolve_command(event.get_command() or '')
     waits_for = None if command is not None and command.name == 'stop' else previous
 
@@ -101,20 +107,31 @@ def start_relay_command(adapter, event, dedupe_key):
             _comes_again(adapter, getattr(event, '_relay_link', None))
         began.append(True)
         await adapter.handle_message(event)
+        # Accepted, such a command was started in the session's task (busy, it has run by now, inline).
+        if getattr(event, '_gateway_accepted', False) and is_interrupt_then_dispatch(event.get_command()):
+            run = adapter._session_tasks.get(adapter._event_session_key(event))
+            runs.extend([run] if run is not None else [])
 
     async def ended():
         if previous is not None:
             await asyncio.wait([previous])
-        await asyncio.wait([task], timeout=ADMIT_WAIT_S)
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(ADMIT_WAIT_S):
+                await asyncio.wait([task])
+                if runs:
+                    await asyncio.wait(runs)
 
-    def not_handled(done):
+    def settled(done):
+        adapter._admission_lanes.commands.pop(dedupe_key, None)
         # Its frame comes again, and must be handled then, not dropped as seen (see ``on_inbound``).
         if not began or (not done.cancelled() and done.exception() is not None and discord_holder() is not None):
             adapter._seen_inbound.pop(dedupe_key or '', None)
 
     task = asyncio.create_task(handle())
+    if dedupe_key is not None:
+        adapter._admission_lanes.commands[dedupe_key] = task
     _with_the_adapter(adapter, task)
-    task.add_done_callback(not_handled)
+    task.add_done_callback(settled)
     _last_in_lane(adapter, lane, asyncio.create_task(ended()))
     return task
 

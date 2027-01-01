@@ -126,6 +126,18 @@ async def test_a_program_on_the_gateways_port_gets_no_link_by_passing_the_login_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("secret", [None, ""])
+async def test_a_gateway_without_its_secret_dials_no_holder(secret):
+    """A proof made with an empty key proves nothing: whoever listens there can make it too."""
+    between = Between("http://127.0.0.1:1")
+    async with listening(between) as url:
+        made = WebSocketRelayTransport(url, "discord", "999", gateway_id=HOST, upgrade_secret=secret, to_holder=True)
+        with pytest.raises(ConnectionError, match="was not dialed"):
+            await made.connect()
+        assert between.dials == 0
+
+
+@pytest.mark.asyncio
 async def test_a_program_that_answers_as_the_holder_is_told_nothing_and_heard_in_nothing():
     """It has no secret and no holder behind it: a guess for a proof, or none, as an older holder gave none."""
     said = []
