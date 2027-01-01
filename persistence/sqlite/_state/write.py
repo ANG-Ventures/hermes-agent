@@ -6,7 +6,7 @@ import sys
 import threading
 import time
 
-from persistence.sqlite._state.gc_hold import automatic_collection_held
+from utils.gc_hold import automatic_collection_held
 
 logger = logging.getLogger("hermes_state")
 

@@ -9,6 +9,8 @@ import posixpath
 import threading
 from contextlib import contextmanager
 from typing import Any, Dict, List, Optional
+from agent.error_classifier import FailoverReason
+from agent.route_reasons import failure_phrase
 from agent.subagents.registry import _active_subagents, _active_subagents_lock
 
 logger = logging.getLogger("agent.subagents.spawn")  # log-record parity with the origin module
@@ -16,11 +18,16 @@ logger = logging.getLogger("agent.subagents.spawn")  # log-record parity with th
 # Terminal child statuses that mean "the subagent did NOT deliver a usable result". Shared by the CLI spinner echo,
 # the gateway failure notice, and the parent-facing failure summary so every surface agrees.
 SUBAGENT_FAILURE_STATUSES = frozenset({"failed", "error", "timeout"})
+# Provider failures a smaller task can cure; any other one is nothing the user can fix by asking differently.
+_SMALLER_TASK_HELPS = frozenset(r.value for r in (
+    FailoverReason.context_overflow, FailoverReason.body_too_large, FailoverReason.payload_too_large,
+    FailoverReason.long_context_tier, FailoverReason.oauth_long_context_beta_forbidden))
 
 
 def renders_failure_notice(kwargs: Dict[str, Any]) -> bool:
     """A ``subagent.complete`` that shows the "Subagent failed" notice: a failure status, unless the event
-    was handed to the parent itself (``handed_to_parent``: a live wake parent's refused fork, t_26b73d1e).
+    was handed to the parent itself (``handed_to_parent``: a live wake parent's refused fork, t_26b73d1e; every
+    board-wake child, t_afe3da49: its dispatcher reruns the work or tells the chat that nothing handled it).
     The log line and the fork_ineligible counter are unchanged; only the chat/CLI notice is skipped."""
     return kwargs.get("status") in SUBAGENT_FAILURE_STATUSES and not kwargs.get("handed_to_parent")
 
@@ -55,8 +62,11 @@ def _clean_error_text(error: Any, max_chars: int = 200) -> str:
 
 
 def describe_subagent_failure(failure_reason: Any, error: Any, max_chars: int = 200) -> str:
-    """Plain-language reason for a failed child: the classified ``failure_reason`` gloss when there is one,
-    else the child's own error text reduced to one clean line."""
+    """Plain-language reason for a failed child: the shared phrase of a provider failure (``agent/route_reasons.py``),
+    the gloss of another classified one, else the child's own error text reduced to one clean line. The child's text
+    for a provider failure is its own chat copy: it names the seat and tells the reader to pick another model."""
+    if phrase := failure_phrase(failure_reason, error):
+        return phrase
     # One gloss table for every surface (agent/turn_failure_copy.py); the child is the subject.
     from agent.turn_failure_copy import failure_cause_gloss
 
@@ -77,8 +87,7 @@ def format_subagent_failure_line(
     """One clean, human-readable line describing a failed subagent, rendered directly to the user (CLI spinner
     echo, gateway platform notice). Says what happened and what to do next; never the raw exception when the
     child loop classified the failure, e.g.
-    ``⚠️ Subagent failed — "research competitor pricing" after 12s: the model it was given was not found at the
-    AI model service. Details: /agents, or ask me to retry with a smaller task.``"""
+    ``⚠️ Subagent failed — "research competitor pricing" after 12s: model not found. Details: /agents.``"""
     goal_label = (goal or "").strip().replace("\n", " ")
     if len(goal_label) > 60:
         goal_label = goal_label[:57] + "..."
@@ -99,6 +108,8 @@ def format_subagent_failure_line(
     reason = describe_subagent_failure(failure_reason, error)
     if reason:
         line += f": {reason.rstrip('.')}"
+    if failure_phrase(failure_reason) and failure_reason not in _SMALLER_TASK_HELPS:
+        return line + ". Details: /agents."
     return line + ". Details: /agents, or ask me to retry with a smaller task."
 
 
@@ -369,6 +380,7 @@ class _ChildProgressRelay:
         )
         self.batch: list[str] = []
         self.parent_scope: Any = None  # owning parent agent; set by _build_child_progress_callback
+        self.handed_to_parent = False  # a board-wake child; set by _build_child_progress_callback
         self.tool_count = 0  # per-subagent running counter
 
     def _prefix(self) -> str:
@@ -426,6 +438,8 @@ class _ChildProgressRelay:
         # The echo is an automatic diagnostic presentation: it goes through the warning
         # boundary under the parent's turn snapshot. The relayed event (the gateway's
         # producer, which classifies it) and the child result are never gated here.
+        if self.handed_to_parent:
+            kwargs["handed_to_parent"] = True
         if renders_failure_notice(kwargs):
             from gateway.warning_notifications import render_notification
             parent = self.parent_scope
@@ -503,6 +517,8 @@ def _build_child_progress_callback(
         task_index, goal, spinner, parent_cb, task_count, subagent_id, parent_id, depth, model, toolsets, session_ref,
     )
     relay.parent_scope = parent_agent
+    from agent.subagents.child_run import DETACHED_FROM_PARENT_TURN  # child_run imports this module
+    relay.handed_to_parent = DETACHED_FROM_PARENT_TURN.get() is parent_agent
     return relay
 
 

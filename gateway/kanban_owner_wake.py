@@ -584,14 +584,14 @@ def _gh_json(path: str) -> Optional[Any]:
         return None
 
 
-def _gh_pages(path: str, key: str, max_pages: int = 10) -> Optional[list]:
+def _gh_pages(path: str, key: str, max_pages: int = 10, read: Any = None) -> Optional[list]:
     """Every ``key`` row across REST pages of ``path`` (per_page=100), or None when
-    any page is unreadable or the page cap is hit (a partial list is not a verdict).
+    any page is unreadable or the page cap is hit (a partial list is not a verdict). ``read``: default _gh_json.
     A head with >100 runs spills onto page 2+ (Prism P1)."""
     rows: list = []
     sep = "&" if "?" in path else "?"
     for page in range(1, max_pages + 1):
-        data = _gh_json(f"{path}{sep}per_page=100&page={page}")
+        data = (read or _gh_json)(f"{path}{sep}per_page=100&page={page}")
         if not isinstance(data, dict):
             return None
         batch = data.get(key) or []
@@ -701,11 +701,11 @@ def _superseded_suites(rows: list) -> frozenset:
         and int(r["id"]) < newest[(r.get("workflow_id"), r.get("event"))])
 
 
-def _workflow_runs(repo: str, sha: str) -> tuple[dict, frozenset]:
+def _workflow_runs(repo: str, sha: str, read: Any = None) -> tuple[dict, frozenset]:
     """(check_suite id -> (workflow id, event), superseded suite ids); ({}, {})
     when unreadable. A push run and a pull_request run of one workflow on one sha
     are separate checks, not re-runs."""
-    rows = [r for r in (_gh_pages(f"repos/{repo}/actions/runs?head_sha={sha}", "workflow_runs") or [])
+    rows = [r for r in (_gh_pages(f"repos/{repo}/actions/runs?head_sha={sha}", "workflow_runs", read=read) or [])
             if isinstance(r, dict) and r.get("check_suite_id") is not None]
     wf = {r["check_suite_id"]: (r.get("workflow_id"), r.get("event")) for r in rows}
     return wf, _superseded_suites(rows)
@@ -1442,9 +1442,9 @@ class UnlistedOwner(RuntimeError):
     """No conversation for a legacy owner session key."""
 
 
-def take_owner(runner, entry, board, task_id, events, protected=()):
-    """Use the actual destination, including deadman reroutes and #alerts redirects. ``protected``: ids of events
-    that are news to the owner even where the notifier dropped them as its own echo."""
+def take_owner(runner, entry, board, task_id, events, **news):
+    """Use the actual destination, including deadman reroutes and #alerts redirects. ``news``: of
+    ``kanban_notify_suppress.news_after_notifier``."""
     from gateway.kanban_watchers_notifier import claimant_id
     from hermes_cli import conversations, kanban_wakes
 
@@ -1452,7 +1452,7 @@ def take_owner(runner, entry, board, task_id, events, protected=()):
     if not cid:
         raise UnlistedOwner("owner conversation not listed")
     return kanban_wakes.gateway_op("owner", board, task_id=task_id, recipient=cid,
-                                   events=events, boot_id=claimant_id(), protected=list(protected))
+                                   events=events, boot_id=claimant_id(), **news)
 
 
 def resolve_owner(store: Any, home_sid: str, read_row: Callable[[str], Optional[dict]],
@@ -1817,7 +1817,7 @@ async def _claim_owner(runner, state, key, card, items, entry, mode, now, auto_o
         try:
             held = await asyncio.to_thread(take_owner, runner, entry, card["board"], card["task_id"],
                                            [(i["event_id"], i["kind"]) for i in items],
-                                           [i["event_id"] for i in items if i.get("trigger") in _ns.NEVER_SUPPRESS_TRIGGERS])
+                                           **_ns.news_after_notifier(items, state.red_seen))
         except Exception as exc:
             logger.exception("kanban owner-wake: cannot claim %s (%s)", key, exc)
             if mode == "on":
@@ -1832,13 +1832,13 @@ async def _claim_owner(runner, state, key, card, items, entry, mode, now, auto_o
             if not items:
                 state.pending.pop(key, None)
                 return None
-        elif len(held or {}) != len(items):
-            logger.warning("record_mismatch name=owed_wakes key=%s owner claim differs", key)
         refs = list((held or {}).values())
     if items:
         before = items
         items = await _ah.owner_wake_filter(runner, card, items, entry, dispatch_on=auto_on)
         _log_needs_input_cut(key, before, items, "a boomerang-wake claim owns it")
+        if mode == "shadow" and any(str(i["event_id"]) not in (held or {}) for i in items):
+            logger.warning("record_mismatch name=owed_wakes key=%s owner claim differs", key)   # of what is left to send
         if refs:
             keep = {str(i["event_id"]) for i in items}
             handled = [ref for eid, ref in held.items() if eid not in keep]

@@ -2,6 +2,7 @@
 
 import asyncio
 import re
+import threading
 import time
 from datetime import datetime
 from types import SimpleNamespace
@@ -11,7 +12,7 @@ import openai
 import pytest
 
 from agent import fallback_policy, fallback_wiring
-from agent.fallback_notice import announce_fallback_switch
+from agent.fallback_notice import announce_fallback_switch, fallback_notice_hidden
 from gateway import route_episode
 from gateway.config import GatewayConfig, Platform
 from gateway.run import TurnRunner
@@ -50,7 +51,7 @@ class Chat:
     def __init__(self, monkeypatch, tmp_path, pinned):
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))
         self.monkeypatch, self.tmp_path = monkeypatch, tmp_path
-        self.down, self.adapter = {}, RecordingAdapter()
+        self.down, self.adapter, self.reply = {}, RecordingAdapter(), "Recovered"
         self.store = SessionStore(sessions_dir=tmp_path, config=GatewayConfig())
         self.store._db = None
         self.new_agent()
@@ -76,7 +77,9 @@ class Chat:
             asyncio.run_coroutine_threadsafe(_drain_scheduled_sends(), self.loop).result()
             if error := self.down.get(self.agent.model):
                 raise error
-            return response()
+            answer = response()
+            answer.choices[0].message.content = self.reply
+            return answer
 
         self.monkeypatch.setattr(self.agent, "_interruptible_api_call", call)
         self.monkeypatch.setattr(self.agent, "_interruptible_streaming_api_call", call)
@@ -87,8 +90,9 @@ class Chat:
         self.monkeypatch.setattr(fallback_wiring, "restore_allowed",
                                  lambda *a, **kw: fallback_policy.Decision(True, None, "test"))
 
-    def turn(self, *, kind=None, config=None):
+    def turn(self, *, kind=None, config=None, reply="Recovered", muted=False):
         """One turn; returns the lines it put in the chat."""
+        self.reply = reply
         owner = make_turn_owner(self.agent, None)
         owner.session_store = self.store
         before = len(self.adapter.messages)
@@ -99,6 +103,7 @@ class Chat:
                 source=SessionSource(platform=Platform.DISCORD, chat_id="test-chat", user_id="test-user"),
                 message="hello", history=[], session_id=self.agent.session_id, session_key=KEY,
                 user_config=config or {}, AIAgent=lambda **kw: self.agent, persist_user_display_kind=kind,
+                mute_notification_reply=muted,
                 resolve_display_setting=lambda *a: False, _run_still_current=lambda: True,
                 _hooks_ref=SimpleNamespace(loaded_hooks=False), _status_adapter_resolver=lambda: self.adapter,
                 _status_chat_id="test-chat", _loop_for_step=self.loop)
@@ -106,7 +111,7 @@ class Chat:
             ctx._status_callback_sync = runner._status_callback_sync
             result = await asyncio.to_thread(runner.run_sync)
             await _drain_scheduled_sends()
-            assert result["final_response"] == "Recovered"
+            assert result["final_response"] == reply
 
         asyncio.run(run())
         return [text for _, text, _ in self.adapter.messages[before:]]
@@ -162,18 +167,60 @@ def test_the_episode_survives_an_agent_rebuild(chat):
     assert chat.turn() == [f"✅ back on {A}"]
 
 
-def test_a_departure_only_a_wake_turn_saw_gives_no_line(chat):
+WAKE = "internal_notification"
+
+
+def test_a_wake_whose_reply_is_posted_tells_the_leave_and_the_return(chat):
     chat.down["primary/model"] = weekly_limit()
-    assert chat.turn(kind="internal_notification") == []
+    [left] = chat.turn(kind=WAKE)
+    assert left.startswith(f"⚠️ replying on {B}, not {A} — "), left
+    assert chat.turn(kind=WAKE) == [] == chat.turn()
+    chat.reopen()
+    assert chat.turn(kind=WAKE) == [f"✅ back on {A}"]
+    assert chat.turn(kind=WAKE) == [] == chat.turn()
+
+
+@pytest.mark.parametrize("cooldown, later_wakes", [(7461, 3), (7753, 2), (7567, 3), (7163, 2), (7193, 0)])
+def test_the_five_chats_of_december_31_each_get_one_leave_line(monkeypatch, tmp_path, cooldown, later_wakes):
+    """fallback_events rows 104332, 104333, 104335, 104336, 104340: a wake left the pinned seat, its reply
+    and those of the next wakes were delivered from the fallback, and the chat was told nothing. All five chats are pinned."""
+    chat = Chat(monkeypatch, tmp_path, pinned=True)
+    chat.down["primary/model"] = refusal(
+        503, "pinned sub unavailable: quota_model; a pinned request is never re-routed", retry_after=str(cooldown))
+    [left] = chat.turn(kind=WAKE)
+    assert re.fullmatch(rf"⚠️ replying on {B}, not {A} — .+; (its limit resets|next try after) {CLOCK}", left), left
+    assert [chat.turn(kind=WAKE) for _ in range(later_wakes)] == [[]] * later_wakes
+
+
+def test_a_wake_tells_the_still_line_once(chat):
+    chat.down["primary/model"] = drained()
+    chat.next_refusal_waits(2)
+    assert len(chat.turn(kind=WAKE)) == 1
+    chat.next_refusal_waits(20)
+    [still] = chat.turn(kind=WAKE)
+    assert still.startswith(f"⚠️ still replying on {B}, not {A} — "), still
+    assert chat.turn(kind=WAKE) == [] == chat.turn()
+
+
+@pytest.mark.parametrize("quiet, next_kind", [
+    ({"reply": "NO_REPLY"}, None), ({"reply": "Already reported.\n\nNO_REPLY"}, WAKE), ({"muted": True}, None),
+    ({"reply": "Operation interrupted: retrying API call after error"}, WAKE),
+], ids=["marker", "short-note", "muted", "cut"])
+def test_a_wake_that_posts_nothing_leaves_the_line_to_the_next_posted_turn(chat, quiet, next_kind):
+    chat.down["primary/model"] = weekly_limit()
+    assert chat.turn(kind=WAKE, **quiet) == []
+    [left] = chat.turn(kind=next_kind)
+    assert left.startswith(f"⚠️ replying on {B}, not {A} — "), left
+    chat.reopen()
+    assert chat.turn(kind=WAKE, **quiet) == []
+    assert chat.turn(kind=next_kind) == [f"✅ back on {A}"]
+
+
+def test_a_departure_only_silent_wakes_saw_gives_no_line(chat):
+    chat.down["primary/model"] = weekly_limit()
+    assert chat.turn(kind=WAKE, reply="NO_REPLY") == []
     chat.reopen()
     assert chat.turn() == []
-
-
-def test_a_departure_during_a_wake_is_told_on_the_next_human_turn(chat):
-    chat.down["primary/model"] = drained()
-    assert chat.turn(kind="internal_notification") == []
-    [left] = chat.turn()
-    assert "pinned seat is set aside for maintenance" in left
 
 
 class DownAdapter(RecordingAdapter):
@@ -209,11 +256,11 @@ def test_a_departure_the_chat_never_got_gives_no_return_line(chat):
 
 
 def test_a_queued_departure_waits_for_a_turn_that_is_still_off_the_route(chat):
-    """The platform is back, but a wake turn or a return must not replay "replying on B"."""
+    """The platform is back, but a silent wake or a return must not replay "replying on B"."""
     chat.adapter = DownAdapter(fail=1)
     chat.down["primary/model"] = drained()
     assert chat.turn() == []
-    assert chat.turn(kind="internal_notification") == []
+    assert chat.turn(kind=WAKE, reply="NO_REPLY") == []
     chat.reopen()
     assert chat.turn() == [] == chat.turn()
     assert len(chat.adapter.attempts) == 1
@@ -282,7 +329,8 @@ def resolved_chat(monkeypatch, tmp_path, error, *, spelling="claude", suppress=F
             self._primary_runtime = {k: getattr(self, k) for k in ("provider", "requested_provider", "base_url", "model")}
 
         def run_conversation(self, _message, **_kw):
-            if notice := getattr(self, "_pending_fallback_notice", None):
+            self._turn_display_kind = chat.kind  # agent/turn_context.py: a wake holds the line back
+            if (notice := getattr(self, "_pending_fallback_notice", None)) and not fallback_notice_hidden(self):
                 self._pending_fallback_notice = None
                 announce_fallback_switch(self, notice)
             if chat.moved:  # the backup failed over in this run
@@ -309,14 +357,14 @@ def resolved_chat(monkeypatch, tmp_path, error, *, spelling="claude", suppress=F
     monkeypatch.setattr("gateway.run._resolve_gateway_model", lambda *a: "claude-opus-4-6")
     monkeypatch.setattr("gateway.run._get_channel_override", lambda *a, **kw: None)
 
-    def turn():
-        before = len(chat.adapter.messages)
+    def turn(kind=None):
+        chat.kind, before = kind, len(chat.adapter.messages)
 
         async def run():
             chat.loop = asyncio.get_running_loop()
             ctx = TurnContext(
                 source=SessionSource(platform=Platform.DISCORD, chat_id="test-chat", user_id="u"), message="hi",
-                history=[], session_id="sid", session_key=KEY, user_config=config, AIAgent=Agent,
+                history=[], session_id="sid", session_key=KEY, user_config=config, AIAgent=Agent, persist_user_display_kind=kind,
                 resolve_display_setting=lambda *a: False, _run_still_current=lambda: True,
                 _hooks_ref=SimpleNamespace(loaded_hooks=False), _status_adapter_resolver=lambda: chat.adapter,
                 _status_chat_id="test-chat", _loop_for_step=chat.loop)
@@ -328,7 +376,7 @@ def resolved_chat(monkeypatch, tmp_path, error, *, spelling="claude", suppress=F
         asyncio.run(run())
         return [text for _, text, _ in chat.adapter.messages[before:]]
 
-    chat.turn = turn
+    chat.turn, chat.runner = turn, runner
     return chat
 
 
@@ -341,6 +389,16 @@ def test_a_sign_in_fallback_keeps_its_own_line_and_its_return_survives_an_alias(
     assert chat.turn() == [f"⚠️ Provider fallback: {CLAUDE} unavailable (login failed); using {BACKUP} for this response."]
     chat.error = None
     assert chat.turn() == [f"✅ back on {CLAUDE}"]
+
+
+def test_a_sign_in_fallback_a_wake_told_is_not_told_again_to_the_person(monkeypatch, tmp_path):
+    chat = resolved_chat(monkeypatch, tmp_path, AuthError("login expired", provider="anthropic"))
+    chat.runner._agent_cache_lock = threading.Lock()  # a real cache: the next turn runs on the wake's agent
+    assert chat.turn(WAKE) == [f"⚠️ replying on {BACKUP}, not {CLAUDE} — login failed; back when it is available"]
+    assert chat.turn() == []
+    chat.error = None
+    chat.runner._agent_cache.clear()  # another route is another cache signature
+    assert chat.turn(WAKE) == [f"✅ back on {CLAUDE}"]
 
 
 def test_the_backups_own_failure_is_not_why_the_primary_is_away(monkeypatch, tmp_path):
