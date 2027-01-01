@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+# SCHEDULE: manual   (library: every reader and writer of fleet/fleet-roles.json; operator CLI scripts/fleet-roles-state.py)
+# help-flag-lint: n/a library with no __main__ block: running the file does nothing
+"""roles_runtime -- the runtime half of fleet/fleet-roles.json, out of the tracked file (t_3c48b620).
+
+    fleet/fleet-roles.json             tracked: which host has which roles. A person edits it, a PR reviews it.
+    state/fleet-roles-runtime.json     what a drain, pause or resume writes: hosts.<h>.state and .last_change
+
+    load(roles_path)          one document, the shape the file always had: the tracked rows with the runtime fields on
+                              them. Raises OSError / ValueError when either file is present and unreadable: a drained
+                              host is never read as active because its record is damaged.
+    store(roles_path, doc)    splits that document again. The caller holds the fleet-host lock around load + store (the
+                              resume compare-and-set lives there); the state file has its own lock as well.
+
+The state file is found from the roles file: <home>/fleet/fleet-roles.json -> <home>/state/. A release has `state` as a
+link to the live one, so this also holds once fleet/ comes from a release.
+
+MIXED VERSIONS, for one release:
+  new writer, old reader   while the state file says `mirror: true` (how it is born), store() also leaves the fields in
+                           the tracked file, where code from before this change looks. `fleet-roles-state.py mirror off`
+                           ends that and leaves the tracked file as committed.
+  old writer, new reader   load() still looks at the tracked fields. The newer last_change.at wins; when the times
+                           cannot settle it, the row that is not active wins.
+  no state file            load() takes the tracked fields and says so once on stderr.
+Delete `mirror`, `_pick` and the tracked fallback together, once the mirror has been off for one release: the card that
+cuts fleet/ to the release (t_25558caa) does that.
+"""
+from __future__ import annotations
+
+import importlib
+import json
+import os
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+FIELDS = ("state", "last_change")
+ROLES_NAME = "fleet-roles.json"
+STATE_NAME = "fleet-roles-runtime.json"
+_SAID: set = set()
+
+
+def state_path(roles_path) -> Path:
+    return Path(os.path.abspath(roles_path)).parent.parent / "state" / STATE_NAME
+
+
+def _rows(doc) -> dict:
+    hosts = doc.get("hosts") if isinstance(doc, dict) else None
+    return hosts if isinstance(hosts, dict) else {}
+
+
+def _valid(doc, path) -> dict:
+    """`doc`, or ValueError: read as "no hosts", a malformed document would delete every drain record."""
+    hosts = doc.get("hosts") if isinstance(doc, dict) and doc.get("schema", 1) == 1 else None
+    if not isinstance(hosts, dict) or not all(isinstance(r, dict) for r in hosts.values()):
+        raise ValueError(f"{path}: not a fleet-roles document; nothing written")
+    return doc
+
+
+def _fields(row) -> dict:
+    return {k: row[k] for k in FIELDS if k in row} if isinstance(row, dict) else {}
+
+
+def strip(doc: dict) -> dict:
+    """The tracked half: `doc` without the runtime fields."""
+    return {**doc, "hosts": {h: {k: v for k, v in r.items() if k not in FIELDS} if isinstance(r, dict) else r
+                             for h, r in _rows(doc).items()}}
+
+
+def read_state(roles_path) -> dict | None:
+    """The state document, None when there is none. ValueError when it is not one."""
+    p = state_path(roles_path)
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except ValueError as exc:
+        raise ValueError(f"{p}: {exc}") from None      # the file to repair, which is not the tracked one
+    if not isinstance(doc, dict) or doc.get("schema") != 1 or not isinstance(doc.get("mirror"), bool) \
+            or not isinstance(doc.get("hosts"), dict) or not all(isinstance(r, dict) for r in doc["hosts"].values()):
+        raise ValueError(f"{p}: not a fleet-roles state document")
+    return doc
+
+
+def _stamp(roles_path) -> tuple | None:
+    try:
+        st = state_path(roles_path).stat()
+    except FileNotFoundError:
+        return None
+    return st.st_ino, st.st_mtime_ns, st.st_size
+
+
+def _at(fields: dict) -> float | None:
+    try:
+        d = datetime.fromisoformat(str(fields["last_change"]["at"]).replace("Z", "+00:00"))
+    except (KeyError, TypeError, ValueError):
+        return None
+    return (d if d.tzinfo else d.replace(tzinfo=timezone.utc)).timestamp()
+
+
+def _pick(ours: dict, tracked: dict) -> dict:
+    """The fields that count for one host: `ours` from the state file, `tracked` from the tracked one."""
+    if not tracked or tracked == ours:
+        return ours
+    if not ours:
+        return tracked
+    blank = ["state" in f and not f["state"] for f in (ours, tracked)]
+    if blank[0] != blank[1]:           # null or "" is damage that readers take for active: it hides no drain
+        return tracked if blank[0] else ours
+    a, b = _at(ours), _at(tracked)
+    if a is not None and b is not None and a != b:
+        return ours if a > b else tracked
+    return tracked if tracked.get("state", "active") != "active" else ours
+
+
+def _join(tracked: dict, state: dict | None) -> dict:
+    ours = _rows(state)
+    out = {}
+    for h, row in _rows(tracked).items():
+        if isinstance(row, dict):
+            row = {**{k: v for k, v in row.items() if k not in FIELDS}, **_pick(_fields(ours.get(h)), _fields(row))}
+        out[h] = row
+    return {**tracked, "hosts": out}
+
+
+def overlay(roles_path, tracked: dict) -> dict:
+    """load() for a tracked document the caller already holds."""
+    return _join(tracked, read_state(roles_path))
+
+
+def load(roles_path) -> dict:
+    for _ in range(50):                # both files of one moment: a write between the two reads starts them again
+        stamp = _stamp(roles_path)
+        state = read_state(roles_path)
+        tracked = json.loads(Path(roles_path).read_text(encoding="utf-8"))
+        if _stamp(roles_path) == stamp:
+            break
+    else:
+        raise ValueError(f"{state_path(roles_path)} changed during each of 50 reads")
+    if not isinstance(tracked, dict) or not isinstance(tracked.get("hosts"), dict):
+        return tracked                 # not a roles document: the caller's validator names it, as before
+    if state is None:
+        n = sum(bool(_fields(r)) for r in _rows(tracked).values())
+        if n and str(roles_path) not in _SAID:
+            _SAID.add(str(roles_path))
+            print(f"fleet-roles: no {state_path(roles_path)}; state of {n} host(s) read from the tracked {roles_path} "
+                  "(run scripts/fleet-roles-state.py import)", file=sys.stderr)
+    return _join(tracked, state)
+
+
+def _lib(name: str):
+    """A sibling module, imported when something is written: hermes-agent carries a copy of this file to read with."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.append(here)
+    return importlib.import_module(name)
+
+
+def _write(path: Path, doc: dict) -> None:
+    try:
+        mode = path.stat().st_mode & 0o777
+    except FileNotFoundError:
+        mode = 0o644
+    _lib("write_if_changed").write_if_changed(
+        path, json.dumps(doc, indent=2) + "\n", mode=mode, fsync=True,
+        tmp=path.parent / f".{path.name}.{os.getpid()}.{os.urandom(4).hex()}.tmp")
+
+
+def _lock(roles_path):
+    return _lib("file_lock").file_lock(state_path(roles_path).with_suffix(".lock"))
+
+
+def store(roles_path, doc: dict, mirror: bool | None = None, write=_write) -> None:
+    """Write `doc` (load()'s shape). `mirror` None keeps the switch as it is. `write(path, doc)` replaces the tracked file.
+    When that fails the state file goes back to what it was, so a refused resume admits nobody."""
+    roles_path, sp = Path(roles_path), state_path(roles_path)
+    _valid(doc, roles_path)
+    with _lock(roles_path):
+        was = read_state(roles_path)
+        old = was or {"schema": 1, "mirror": True, "hosts": {}}
+        new = {**old, "mirror": old["mirror"] if mirror is None else mirror,
+               "hosts": {h: _fields(r) for h, r in _rows(doc).items() if _fields(r)}}
+        # A removed host keeps its state until its tracked row is gone: no reader sees the row without the drain.
+        _write(sp, {**new, "hosts": {**old["hosts"], **new["hosts"]}})
+        tracked = doc if new["mirror"] else strip(doc)
+        tried = False
+
+        def landed() -> bool:
+            try:
+                return json.loads(roles_path.read_text(encoding="utf-8")) == tracked
+            except (OSError, ValueError):
+                return False
+        try:
+            # On the medium before the tracked copy goes, also when the bytes were already there from an import.
+            _lib("fsmini").fsync_dir(sp.parent, full=True)
+            if not landed():
+                tried = True
+                write(roles_path, tracked)
+        except BaseException:
+            if not (tried and landed()):   # this call's write did land: the state file may hold the only record, keep it
+                sp.unlink(missing_ok=True) if was is None else _write(sp, was)
+            raise
+        _write(sp, new)
+
+
+def import_tracked(roles_path, apply: bool = False) -> dict:
+    """Copy the tracked file's runtime fields into the state file. {rows, with_fields, imported, not_active}: `imported`
+    is what a dry run would write. A second run imports 0. The tracked file is not touched."""
+    with _lock(roles_path) if apply else open(os.devnull):
+        state = read_state(roles_path)
+        tracked = _valid(json.loads(Path(roles_path).read_text(encoding="utf-8")), roles_path)["hosts"]
+        have = _rows(state)
+        found = {h: _fields(r) for h, r in tracked.items() if _fields(r)}
+        take = {h: f for h, f in found.items() if _pick(_fields(have.get(h)), f) != _fields(have.get(h))}
+        if apply and (take or state is None):
+            _write(state_path(roles_path), {**(state or {"schema": 1, "mirror": True}), "hosts": {**have, **take}})
+    return {"rows": len(tracked), "with_fields": len(found), "imported": len(take),
+            "not_active": sorted(h for h, f in found.items() if f.get("state", "active") != "active")}

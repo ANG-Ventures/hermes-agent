@@ -3,7 +3,8 @@
 ``hermes kanban coordinator move`` carries the boards and their attachments. The dispatcher places cards by more
 than those, and the jobs that write the rest stay on the computer the board was first on (the Studio):
 
-    fleet/fleet-roles.json               each pool host's roles and state     fleet-host / fleet-pause, on a change
+    fleet/fleet-roles.json               each pool host's roles               fleet-host, on a change
+    state/fleet-roles-runtime.json       each pool host's state (drained?)    fleet-host / fleet-pause, on a change
     var/placement/host-inventory.json    cores and threads as discovered      placement-collector, each collection
     state/loop-host-readiness.txt        the pool hosts that run a loop       loop-host-readiness, about every 9 min
     profiles/<worker>/                   what a loop is sent of a profile     the operator
@@ -47,9 +48,12 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
+from hermes_cli.fleet_placement import roles_runtime
+
 logger = logging.getLogger(__name__)
 
-FILES = ("fleet/fleet-roles.json", "var/placement/host-inventory.json", "state/loop-host-readiness.txt")
+ROLES_STATE = "state/" + roles_runtime.STATE_NAME
+FILES = ("fleet/fleet-roles.json", "var/placement/host-inventory.json", "state/loop-host-readiness.txt", ROLES_STATE)
 STAMP = "home-files.json"           # <root>/kanban/: what this home was sent, and when it was last confirmed
 SENT = "home-files-sent.json"       # <root>/kanban/: this computer's last send to the board's home
 STALE_S = 300.0                     # a home not confirmed for this long places nothing
