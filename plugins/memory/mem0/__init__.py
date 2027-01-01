@@ -1618,13 +1618,12 @@ class Mem0MemoryProvider(MemoryProvider):
         # Capture mode: "auto" (default) syncs every completed turn to Mem0 for
         # server-side extraction. "off"/"manual" keeps recall (prefetch + search)
         # and explicit memory_conclude writes, but skips per-turn auto-capture —
-        # used for latency-sensitive / high-traffic agents (e.g. voice agents)
-        # where we want shared recall without paying a write on every turn.
-        # Resolution + the env>config>default precedence live in the shared
-        # resolve_capture() (P2-2) so the flip-lag drift cron resolves intent
-        # IDENTICALLY (import, never replicate).
+        # used for latency-sensitive / high-traffic agents (e.g. voice agents).
+        # The precedence lives in resolve_capture(), which the flip-lag drift cron imports.
+        # MEM0_CAPTURE is the profile's own value: a multiplexing gateway serves profiles
+        # whose .env never reaches os.environ.
         self._capture, self._capture_source = resolve_capture(
-            os.environ.get("MEM0_CAPTURE"),
+            _scoped_env("MEM0_CAPTURE"),
             self._config.get("capture"),
         )
         if self._read_only:
@@ -2510,7 +2509,7 @@ class Mem0MemoryProvider(MemoryProvider):
                 mtime = cfg_path.stat().st_mtime
             except OSError:
                 mtime = 0.0
-            env_val = os.environ.get("MEM0_CAPTURE")
+            env_val = _scoped_env("MEM0_CAPTURE")
             sig = (mtime, env_val)
             if sig == getattr(self, "_live_capture_sig", None) and getattr(self, "_live_capture_val", None) is not None:
                 return self._live_capture_val
