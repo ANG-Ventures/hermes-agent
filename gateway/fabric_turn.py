@@ -345,8 +345,9 @@ def _entry(session_id: str, message: Any, inbound_message_id: Optional[str], per
     written), and ``deliveries``, what the computer is sent: text, *media* (``_take_media``) and the names of what is
     in them (``_parts`` of *persist*'s ``sent``). Messages that were joined into the turn are a delivery each where
     the text can be cut, so the computer leaves out one it ran before; where it cannot, they are one delivery with
-    the names of all. A file the text names by its path goes with them (``_by_path``). None for a turn with no message of its own. Row and text are masked as the agent of a turn
-    that runs here masks them (the setting of the profile in scope: the chat's). Blocking."""
+    the names of all. A file the text names by its path goes with them (``_by_path``). None for a turn with no message
+    of its own. Row and text are masked as the agent of a turn that runs here masks them (the setting of the profile in
+    scope: the chat's). Blocking."""
     media = list(media)
     if not message and not media:
         return None
@@ -703,8 +704,8 @@ def _placed_result(runner: Any, result: Any, reply: str, message: Any, session_i
 def _write_held(store: Any, session_id: str, held: list, written_now: Any) -> list:
     """The messages *held* are rows of the gateway's record, each once (by its mark); the answer is the entries
     whose row this call wrote. *written_now* is told whose row is there (``_LetGo.written``), and of no other: when a
-    write fails, it and the ones after it keep waiting, as the waiting file is their only copy here. Blocking, and one call on
-    one thread: a stop of the turn that waits for it does not end it half-way."""
+    write fails, it and the ones after it keep waiting, as the waiting file is their only copy here. Blocking, and one
+    call on one thread: a stop of the turn that waits for it does not end it half-way."""
     from gateway.session_transcript import TranscriptReadError
     rows, new = set(), []
     try:
@@ -775,12 +776,19 @@ def _not_sent_elsewhere(store: Any, home: Any, session_id: str, held: list, own:
     return [entry for entry in held if entry not in sent]
 
 
-def _spoken_before(store: Any, session_id: str, held: list) -> int:
-    """How many messages the gateway's record of the chat has beside the rows of *held*: those have not begun, as far
-    as is known here, so the computer may hold nothing of this chat, and that is no lost conversation. Blocking."""
-    owners = {entry["owner"] for entry in held}
-    return _spoken(row for row in store.load_transcript(session_id, repair_alternation=False)
-                   if (row.get("display_metadata") or {}).get("gateway_input_owner") not in owners)
+def _has_earlier(store: Any, session_id: str, held: list) -> bool:
+    """Whether the gateway's record of the chat has a message beside the rows of *held*. Those have not begun, as far as
+    is known here, so a computer that holds nothing of the chat has lost nothing. Blocking."""
+    from gateway.session_transcript import TranscriptReadError
+    ids = {part for entry in held for part in _part_ids(entry)}
+
+    def of_held(row: dict) -> bool:
+        mark = row.get("display_metadata") or {}
+        return bool(owner := mark.get("gateway_input_owner")) and ids.issuperset(mark.get(ROW_PARTS) or [owner])
+    try:
+        return _spoken(row for row in store.load_transcript(session_id, repair_alternation=False) if not of_held(row)) > 0
+    except TranscriptReadError:
+        return True
 
 
 async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, channel_prompt: Optional[str], source: Any,
@@ -874,7 +882,7 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
             if len(held) > (own is not None):
                 held[:] = await asyncio.to_thread(_not_sent_elsewhere, store, home, session_id, held,
                                                   own["owner"] if own is not None else None, pinned)
-                has_history = has_history and await asyncio.to_thread(_spoken_before, store, session_id, held) > 0
+            has_history = has_history and await asyncio.to_thread(_has_earlier, store, session_id, held)
             recorded["user_row_written"] = not held
         result = await hosts.run(
             config, store, session_key, home=home, profile=profile_name_for_home(home) or "default",

@@ -90,19 +90,21 @@ async def killed_before_it_began(rig, store, session_id, turn, text="buy one tic
     return sent["deliveries"]
 
 
-@pytest.mark.parametrize("next_message", ["", "and a coffee"], ids=["the restart resumes", "the user writes again"])
+@pytest.mark.parametrize("next_message", ["", "and a coffee", "buy one ticket"],
+                         ids=["the restart resumes", "the user writes again", "the platform delivers it again"])
 def test_a_message_that_never_began_is_sent_again_though_its_row_is_written(tmp_path, monkeypatch, next_message):
     """Card t_b2ef8857: the row let the message go, and a kill before the computer began it lost it. Its row is no
     earlier conversation either: a computer that has nothing of the chat would refuse the turn for it."""
     async def steps(rig, store, key, session_id, turn):
         before = await killed_before_it_began(rig, store, session_id, turn)
-        resumed = turn(next_message, store.load_transcript(session_id), message_id="m2" if next_message else None)
+        new = [next_message] if next_message == "and a coffee" else []
+        resumed = turn(next_message, store.load_transcript(session_id), message_id="m2" if new else "m1" if next_message else None)
         sent = await sent_to(rig, resumed)
-        assert sent["deliveries"][0] == before[0] and len(sent["deliveries"]) == 1 + bool(next_message)
+        assert sent["deliveries"][0] == before[0] and [d["message"] for d in sent["deliveries"][1:]] == new
         assert sent["has_history"] is False
         await persisted(store, key, session_id, await answered(rig, resumed))
         rows = store.load_transcript(session_id, repair_alternation=False)
-        assert users(rows) == ["buy one ticket", *filter(None, [next_message])]
+        assert users(rows) == ["buy one ticket", *new]
         assert fabric_turn.waiting(tmp_path, session_id) == []
     chat(tmp_path, monkeypatch, steps)
 
