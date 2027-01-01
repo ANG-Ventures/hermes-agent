@@ -28,7 +28,7 @@ from typing import Any, Callable, Optional
 from hermes_cli.goals import rotation
 from hermes_cli.goals.freeze import freeze_digest
 from hermes_cli.goals.status_due import (GOAL_CHECKIN_PREFIX, GOAL_CHECKIN_PROMPT_TEMPLATE, GOAL_PARK_EXPIRED_LINE,
-    GOAL_REPORT_LINE, GOAL_REPORT_PROMPT_TEMPLATE, GOAL_STUCK_CHECKIN_PROMPT_TEMPLATE, note_status, wait_again, wait_of)
+    GOAL_REPORT_LINE, GOAL_REPORT_PROMPT_TEMPLATE, GOAL_STUCK_CHECKIN_PROMPT_TEMPLATE, note_status, park_key, wait_again, wait_of)
 from hermes_cli.goals.progress import PROGRESS_RULES, _truncate, numbered_report, objective_changed_only, progress_prompt, reconcile, report_excerpt
 from hermes_cli._subprocess_compat import noninteractive_git_env
 from hermes_time import safe_strftime
@@ -552,7 +552,7 @@ class GoalState:
     # Bumped by every save an evaluate_after_turn makes: a row another evaluation advanced is not the row
     # this one judged, so same_active_goal is false and the older evaluation never retries onto it.
     evaluation_writes: int = 0
-    # The park reason (``_park_key``) whose "⏳ Goal parked" chat line was sent: one line per park,
+    # The park reason (``status_due.park_key``) whose "⏳ Goal parked" chat line was sent: one line per park,
     # none for later turns, check-ins or a re-park on the same reason (owner ruling 2026-12-07).
     # Stored on the row, so a restart does not re-announce. Cleared when the goal continues.
     announced_park: Optional[str] = None
@@ -2238,7 +2238,7 @@ class GoalManager:
         state = self._require_active()
         self._set_barrier(state, reason, **barrier)
         if announced:  # the caller tells the chat itself: record it in the same write as the barrier
-            state.announced_park = self._park_key(state)
+            state.announced_park = park_key(state)
         return self._save()
 
     def wait_on(self, pid: int, reason: str = "", *, announced: bool = False) -> GoalState:
@@ -2353,18 +2353,9 @@ class GoalManager:
         return _decision("active", False, None, "waiting", reason,
                          self._announce_park(state, f"⏳ Goal parked — waiting on {tgt}: {reason}"))
 
-    @staticmethod
-    def _park_key(state: GoalState) -> str:
-        """The park's identity: the reason with digits folded (a re-park that only moved a duration or
-        a count is the same park; a different reason is a new park), plus the exact pid/session it
-        waits on, so a new process to wait on is a new park."""
-        what = state.waiting_reason or "timer"
-        target = state.waiting_on_session or (str(state.waiting_on_pid) if state.waiting_on_pid else "")
-        return " ".join(re.sub(r"\d+", "N", what).lower().split()) + (f" @{target}" if target else "")
-
     def _announce_park(self, state: GoalState, message: str, *, key: str = "") -> str:
         """``message`` the first time this park is seen, else "": one chat line per park."""
-        key = key or self._park_key(state)
+        key = key or park_key(state)
         if key == state.announced_park:
             return ""
         state.announced_park = key
