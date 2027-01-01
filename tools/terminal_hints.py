@@ -5,12 +5,15 @@ output mapped to ONE short, actionable recovery hint. Rules: only fires on non-z
 match wins, patterns ordered by observed production frequency; scans only the first
 ``_SCAN_CHARS`` so hints key on error headers, not deep context (the one exception, the
 wrapper's own failed ``cd``, reads the last line of the final ``_SCAN_CHARS``); hints state the
-*next action* in 1-2 sentences; pure function, no I/O or config reads.
+*next action* in 1-2 sentences; pure function, no I/O or config reads (``process_limit_note``
+reads this process's cgroup, once the output says a fork was refused).
 """
 
 from __future__ import annotations
 
+import os
 import re
+from pathlib import Path
 from typing import Callable, Optional
 
 _SCAN_CHARS = 4000
@@ -192,6 +195,47 @@ def _foreground_cap_text() -> str:
     from tools.terminal_tool import _effective_foreground_max_timeout
 
     return f" (foreground max {_effective_foreground_max_timeout()[0]}s)"
+
+
+_FORK_REFUSED = re.compile(r"Resource temporarily unavailable|BlockingIOError: \[Errno 11\]|can't start new thread|\bEAGAIN\b")
+_CGROUPS = Path("/sys/fs/cgroup")
+# hermes-home's tool on a fleet pool host; no other machine has this file, and the note then names no command.
+_RAISE_TOOL = ".hermes-worker/repo/scripts/worker-process-limit.py"
+
+
+def _session_process_limit() -> Optional[tuple[int, int]]:
+    """``(limit, peak)`` of the nearest cgroup above this process that has refused a fork for its own limit, or None."""
+    try:
+        own = Path("/proc/self/cgroup").read_text(encoding="utf-8-sig").strip().removeprefix("0::").lstrip("/")
+    except OSError:
+        return None  # not Linux
+    for part in (Path(own), *Path(own).parents):
+        group = _CGROUPS / part
+        try:
+            limit = (group / "pids.max").read_text(encoding="utf-8-sig").strip()
+            refused = int((group / "pids.events").read_text(encoding="utf-8-sig").split()[1])
+            if limit != "max" and refused:
+                return int(limit), int((group / "pids.peak").read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError, IndexError):
+            continue  # a part of a split scope, or the root, has no pids files of its own
+    return None
+
+
+def process_limit_note(output: str) -> Optional[str]:
+    """Plain words for a fork refused by this session's process limit, whatever the exit code; None when it was not."""
+    text = output or ""
+    if not (_FORK_REFUSED.search(text[:_SCAN_CHARS]) or _FORK_REFUSED.search(text[-_SCAN_CHARS:])):
+        return None
+    found = _session_process_limit()
+    if found is None:
+        return None
+    limit, peak = found
+    tool = Path(os.environ.get("HERMES_REAL_HOME") or Path.home()) / _RAISE_TOOL
+    how = (f" If the job really needs more, raise this session's limit first: `python3 {tool} raise {limit * 2}` (it ends "
+           "with the session).") if tool.is_file() else ""
+    return (f"This session reached its process limit: {limit} processes and threads, highest count {peak}. New processes "
+            "fail until some end; the host itself is fine. Check that nothing is left running or starting copies of itself, "
+            f"and run fewer jobs at once.{how}")
 
 
 def annotate_failure(command: str, exit_code: int, output: str) -> Optional[str]:
