@@ -98,10 +98,14 @@ def _secret_urls(text: str, start: int = 0) -> Iterator[tuple[int, int, int]]:
 _SCHEME_RE = re.compile(r"[\w+.-]*+")
 
 
+def _scheme_end(text: str, at: int) -> int:
+    return _SCHEME_RE.match(text, at).end()  # ty: ignore[missing-union-attribute] -- the pattern matches anywhere
+
+
 def _secret_spans(text: str, cut: int = 0) -> Iterator[tuple[int, int]]:
     """Each credential-named query value of a non-public URL in ``text``, as ``(start, end)``. With a ``cut``, only
     those of a URL that begins before it."""
-    last_colon = _SCHEME_RE.match(text, cut - 1).end() if cut else len(text)
+    last_colon = _scheme_end(text, cut - 1) if cut else len(text)
     for owner, query, url_end in _secret_urls(text):
         if owner > last_colon:
             return
@@ -172,7 +176,7 @@ _URL_END_RE = re.compile(r"[\s\"<>\x00]")
 def _cut_url_start(text: str, cut: int) -> int:
     """Where the unbroken run of text that ``cut`` lands in begins, or -1 when no URL can start before the cut."""
     start = max(text.rfind(end, 0, cut) for end in " \n\r\t\"<>\0") + 1
-    colon = text.find(":", start, _SCHEME_RE.match(text, cut).end() + 1)  # the cut can land inside the scheme
+    colon = text.find(":", start, _scheme_end(text, cut) + 1)  # the cut can land inside the scheme
     return start if start < cut and colon >= 0 else -1
 
 
@@ -195,7 +199,7 @@ def _cut_userinfo(text: str, cut: int, *, open_ended: bool = False) -> tuple[int
     """The password or bare token before the ``@`` of the URL that ``cut`` lands in, as the passes of agent.redact
     find it. ``open_ended``: the text may stop inside it."""
     from agent.redact import _DB_CONNSTR_RE, _URL_BARE_TOKEN_RE, _URL_USERINFO_PAIR_RE
-    in_scheme = _SCHEME_RE.match(text, cut - 1).end() >= cut  # a URL that begins at the cut is not cut
+    in_scheme = _scheme_end(text, cut - 1) >= cut  # a URL that begins at the cut is not cut
     scheme = _SCHEME_AFTER_CUT_RE.match(text, cut) if in_scheme else None
     slashes = scheme.end() if scheme else text.rfind("://", 0, cut + 2) + 1
     if slashes <= 0:
