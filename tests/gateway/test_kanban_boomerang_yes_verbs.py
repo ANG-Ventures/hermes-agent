@@ -296,7 +296,10 @@ def _connect_fails_in_the_executor(env):
     real = kb.connect
 
     def connect(*a, **k):
-        if sys._getframe(1).f_code.co_name in ("execute_verdict", "_execute_verdict"):
+        caller = sys._getframe(1)
+        if caller.f_code.co_name == "on_board":
+            caller = caller.f_back
+        if caller.f_code.co_name in ("execute_verdict", "_execute_verdict"):
             raise sqlite3.OperationalError("database is locked")
         return real(*a, **k)
     env["monkeypatch"].setattr(kb, "connect", connect)
