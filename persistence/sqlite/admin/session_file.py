@@ -15,7 +15,9 @@ import ctypes
 import hashlib
 import logging
 import os
+import re
 import sqlite3
+import stat
 import sys
 import tempfile
 import threading
@@ -174,6 +176,16 @@ def made(directory: Path) -> bool:
     except OSError as exc:
         raise SessionFileRefused("unknown", f"cannot tell whether {directory} is there ({exc}); nothing was changed") from exc
     return True
+
+
+def _itself(path: Path, kind: Callable[[int], bool]) -> bool:
+    """Whether what is at ``path`` is of ``kind`` (``stat.S_ISDIR``, ``stat.S_ISREG``) itself, not a link to one."""
+    try:
+        return kind(os.lstat(path).st_mode)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise SessionFileRefused("unknown", f"cannot tell whether {path} is there ({exc}); nothing was changed") from exc
 
 
 def refuse_unsupported_system() -> None:
@@ -414,6 +426,37 @@ def trash_name(trash: Path, name: str, suffix: str = "") -> Path:
     while look(target := trash / f"{name}.{stamp}{suffix}") is not None:
         stamp += 1
     return target
+
+
+_ASIDE_NAME = re.compile(r"(?P<name>.+\.db|\..+\.db\.\d+\.heating)\.(?P<stamp>\d{15,})(?:\.[a-z]+)*", re.DOTALL)
+
+
+def aside_since(home: Path, since_ns: int) -> list[tuple[Path, Path]]:
+    """``(where it is, where it was)`` for each file moved into ``sessions/.trash`` from ``since_ns`` on, the last one
+    first, by the time in its name (``trash_name``). The second is the session's own place, or for a heat's staging file
+    its name in that shard. No link is followed: what lies behind one is not this home's. ``SessionFileRefused`` (``in_use``) when one is there and its WAL is still at the place: the
+    two are renamed one after the other (``to_trash``), so without it the file may lack its last turns."""
+    trash, found = home / "sessions" / ".trash", []
+    if not (_itself(trash.parent, stat.S_ISDIR) and _itself(trash, stat.S_ISDIR)):
+        return []
+    for path in trash.iterdir():
+        match = _ASIDE_NAME.fullmatch(path.name)
+        if match is None or int(match["stamp"]) < since_ns or not _itself(path, stat.S_ISREG):
+            continue
+        name = match["name"]
+        session_id = name[:-len(".db")] if name.endswith(".db") else name[1:].rpartition(".db.")[0]
+        try:
+            place = path_for(home, session_id).with_name(name)
+        except SessionFileRefused:
+            continue  # not a session's file by its name
+        deadline = time.monotonic() + 1.0
+        while look(place) is None and (wal := look(Path(f"{place}-wal"))) is not None and wal.st_size:
+            if time.monotonic() > deadline:
+                raise SessionFileRefused("in_use", f"{place}-wal is still there and its file is {path}: a move of the "
+                                                   "two did not end")
+            time.sleep(0.01)
+        found.append((int(match["stamp"]), path, place))
+    return [(path, place) for _stamp, path, place in sorted(found, reverse=True)]
 
 
 def to_trash(path: Path, *, suffix: str = "") -> Path:

@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable, Optional
 
+from hermes_cli.backup_leased_staging import STAGING_MARK
 from hermes_cli.backup_staging import staged_backup_file
 from utils import fsync_directory
 
@@ -105,6 +106,7 @@ def publish_private_tree(staging_dir: Path, final_dir: Path) -> None:
     except OSError:
         shutil.rmtree(staging_dir, ignore_errors=True)
         raise
+    (staging_dir / STAGING_MARK).unlink(missing_ok=True)  # last: until then a killed run's folder is known by it
     os.replace(staging_dir, final_dir)
     fsync_directory(root)
     fsync_directory(root.parent)
