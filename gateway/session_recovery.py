@@ -338,14 +338,15 @@ class SessionRecoveryMixin(SessionStoreHost):
         self, *, session_key, source, now, raise_on_lookup_error=False,
     ) -> tuple[Optional[SessionEntry], bool]:
         """Find and gate a recoverable row -> (entry or None, migrated_legacy). The legacy
-        (pre-workspace) Slack key fallback lives here: exact-key lookup, claimed once per process;
+        (pre-workspace) Slack key fallback lives here: exact-key lookup, claimed once per process, and only
+        by a source that gets the row: a refused one must not use up its owner's claim;
         ``migrated_legacy`` tells the caller to rewrite the peer row to the scoped key."""
         legacy_key = self._legacy_slack_session_key(source)
         recovered = self._find_gateway_session_row(
             session_key=session_key, source=source, allow_peer_fallback=legacy_key is None,
             raise_on_lookup_error=raise_on_lookup_error)
         migrated_legacy = False
-        if not recovered and legacy_key and self._claim_legacy_slack_key(legacy_key):
+        if not recovered and legacy_key:
             recovered = self._find_gateway_session_row(
                 session_key=legacy_key, source=source, allow_peer_fallback=False,
                 raise_on_lookup_error=raise_on_lookup_error)
@@ -364,6 +365,8 @@ class SessionRecoveryMixin(SessionStoreHost):
             logger.warning(
                 "Gateway session DB recovery ignored %s for %s because the row belongs to a "
                 "different profile", recovered.get("session_key"), session_key)
+            return None, False
+        if migrated_legacy and not self._claim_legacy_slack_key(legacy_key):
             return None, False
         entry = self._create_entry_from_recovered_row(
             row=recovered, session_key=session_key, source=source, now=now)
@@ -435,6 +438,19 @@ class SessionRecoveryMixin(SessionStoreHost):
         except Exception as exc:
             logger.debug("Gateway session peer record failed for %s: %s", session_key, exc)
 
+    def _names_another_workspace(self, session_key: str, session_id: str, source: SessionSource) -> bool:
+        """Whether *session_id*'s own row is of another workspace than *source*. The route may not say so: after a
+        start that could not read state.db's index it is an old file's. False when the row cannot be read or names
+        none: the route then decides, and ``follow_moves_locked`` once the index can be read."""
+        store = self._persistence_for_key(session_key)
+        try:
+            row = store.sessions.get(session_id) if store is not None else None
+        except Exception as exc:
+            logger.debug("Slack workspace check of session %s failed: %s", session_id, exc)
+            return False
+        origin = (row.origin if row is not None else None) or {}
+        return (origin.get("scope_id") or origin.get("guild_id")) not in (None, source.scope_id)
+
     def _adopt_legacy_slack_entry(self, source: SessionSource, session_key: str) -> None:
         """One-time migration of pre-workspace-scope Slack keys: MOVE (not copy) the legacy entry so
         a second workspace with identical Slack ids cannot attach to the same transcript. Adopt when
@@ -447,8 +463,16 @@ class SessionRecoveryMixin(SessionStoreHost):
         save = None
         self._ensure_loaded()
         with self._lock:
+            legacy_entry = self._entries.get(legacy_key) if session_key not in self._entries else None
+            legacy_id = legacy_entry.session_id if legacy_entry is not None else None
+            # state.db's own route that names a workspace is proof; an old file's is not.
+            proven = self._routing_db_loaded and getattr(getattr(legacy_entry, "origin", None), "scope_id", None) is not None
+        # Before the claim, which rewrites the session's row to name the claimer, and off the lock.
+        if legacy_id is None or (not proven and self._names_another_workspace(legacy_key, legacy_id, source)):
+            return
+        with self._lock:
             legacy_entry = self._entries.get(legacy_key)
-            if session_key not in self._entries and legacy_entry is not None:
+            if session_key not in self._entries and legacy_entry is not None and legacy_entry.session_id == legacy_id:
                 origin_scope = getattr(legacy_entry.origin, "scope_id", None)
                 if origin_scope is not None:
                     adopt = origin_scope == source.scope_id

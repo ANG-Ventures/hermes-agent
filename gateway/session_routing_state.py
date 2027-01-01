@@ -179,9 +179,10 @@ class RoutingIndexState:
             left = self._take_rows_left_behind(key, live, found)
             stay.update((old, rows[old]) for old in left)
             self.db_retirements |= set(keys) - current.keys() - left
+            if left:  # sessions.json has the move that is undone here: the next save rewrites it
+                self.db_retirements.add(key)
             if not found and live.get("session_id") in {getattr(rows[old][1], "session_id", None) for old in left}:
                 self.drop_routes_locked([key])  # the session itself is the other workspace's
-                self.db_retirements.add(key)  # sessions.json has the claim: the next save rewrites it
                 continue
             newest = max(found, key=lambda old: (_updated_at(found[old]), old == key), default=None)
             row = found[newest] if newest is not None else live
@@ -226,7 +227,9 @@ class RoutingIndexState:
         kept = {name: value for name, value in (row.get("origin") or origin).items() if name in origin or name not in old}
         kept.update((name, value) for name, value in origin.items() if name not in old or old[name] != value)
         # The address is the live route's also where the old file already had it: the row may still have the old one.
-        kept.update((name, origin[name]) for name in ("scope_id", "guild_id", "profile") if origin.get(name))
+        # A row that names another workspace keeps it: a rename moves the old key of every workspace.
+        names = ("scope_id", "guild_id", "profile") if _scope(row) in (None, _scope(live)) else ("profile",)
+        kept.update((name, origin[name]) for name in names if origin.get(name))
         if origin and (row.get("origin") or origin).get("chat_type") != origin.get("chat_type"):
             kept.update((name, origin.get(name)) for name in ("chat_type", "thread_id", "prospective_thread_id"))
         raw = json.dumps({**row, **{name: live[name] for name in ("session_key", "platform", "chat_type")}, "origin": kept})
