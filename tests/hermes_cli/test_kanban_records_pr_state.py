@@ -12,6 +12,7 @@ from hermes_cli import kanban_linear_in as lin, kanban_linear_out as lo, kanban_
 from tests.hermes_cli import kanban_records_board as boards, test_kanban_records_prs as prs
 
 REPO, PR = 'Ang-Ventures/hermes-agent', 'Ang-Ventures/hermes-agent#11'
+HOME = 'ang-ventures/hermes-home'
 A, B = 'a' * 40, 'b' * 40
 CALLER_PROOF, LABEL_PROVEN = rec.caller_proof, ident.operator_label_proven   # before `home` stubs them
 
@@ -1042,6 +1043,44 @@ def test_rebuild_reads_a_short_line_of_a_card_that_has_the_parent_too(home, monk
         _give(tid, 12)
         assert prs._cli('--board', 'default', 'records', 'rebuild', '--apply') == 0
         assert _live(c) == [(11, 12)]
+
+
+@pytest.mark.parametrize('later, waits', [
+    ([(HOME, 14)], [(HOME, 14)]),
+    ([(HOME, 14), (REPO.lower(), 12)], [(HOME, 14)]),   # the successor's repo comes first
+    ([(REPO.lower(), 12)], [(REPO.lower(), 12)]),       # nothing there: the repo of the line, as before
+    ([(HOME, 14), (HOME, 15)], []),
+])
+def test_the_wait_stays_in_the_repo_of_a_named_successor_that_is_reassigned(home, monkeypatch, later, waits):
+    """Prism da017ce7ffdd: after a park into another repo, the next PR was looked for in the repo of the line only."""
+    boards.switch(home, links='off', prs='on')
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c)
+        _said(c, tid, run, 10, 'lands-after: #7')
+        for (repo, number), at, ended, reason in [((REPO.lower(), 11), 5, 20, 'superseded'), ((HOME, 13), 20, 30, 'reassigned'),
+                                                  *((pr, 30, None, None) for pr in later)]:
+            c.execute("INSERT INTO card_prs(task_id,repo,number,role,source,created_at,ended_at,end_reason) "
+                      "VALUES(?,?,?,'implements','handback',?,?,?)", (tid, repo, number, at, ended, reason))
+        c.execute("INSERT INTO task_events(task_id,kind,payload,created_at) VALUES(?,'routed_pr_superseded',?,20)",
+                  (tid, json.dumps({'targets': [dict(closed=PR, successor=f'{HOME}#13')]})))
+        c.commit()
+        assert prs._cli('--board', 'default', 'records', 'rebuild', '--apply') == 0
+        assert [tuple(r) for r in c.execute('SELECT repo,number FROM pr_links WHERE to_repo=? AND to_number=7',
+                                            (REPO.lower(),))] == waits
+
+
+def test_a_rebuild_asks_github_only_about_the_prs_of_a_card_with_a_link_line(home, monkeypatch):
+    """Prism b1145ece1a6b: a mention in prose or a fence counted, so a failed lookup of its card's PR stopped the rebuild."""
+    boards.switch(home, links='off', prs='on')
+    asked = []
+    monkeypatch.setattr(kanban_open_pr, 'query_pr_state', lambda repo, n: asked.append(n) or {'state': 'MERGED', 'merged_at': '1970-01-01T00:00:09Z'})
+    with kb.connect_closing() as c:
+        for number, body in (11, 'lands-after: #7'), (12, '```\nlands-after: #7\n```'), (13, 'not lands-after: #7'):
+            tid, run = _builder(home, monkeypatch, c, number)
+            _said(c, tid, run, 10, body)
+        c.commit()
+        assert prs._cli('--board', 'default', 'records', 'rebuild') == 0
+    assert set(asked) == {11}
 
 
 @pytest.mark.parametrize('line, first', [('lands-after: #12', []), (f'stacked-on: #7@{SHA}', [(REPO.lower(), 12, 7)])])

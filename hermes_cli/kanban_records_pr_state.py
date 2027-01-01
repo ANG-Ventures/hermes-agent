@@ -442,9 +442,10 @@ def _child(every, repo, at, sources, parks):
     """The one PR of ``sources`` that a line without its child is about: the card's only one of then, or when that left
     the card, the one after it: the successor its park names, or without a park (it was reassigned, or the event is
     pruned) the only one the card had then or got next. Once the PR has merged, no later one takes up its wait.
-    ``repo``: the line is about a PR of that one, but a park can name a successor in another."""
+    ``repo``: the line is about a PR of that one, but a park can name a successor in another. The one after that is
+    then looked for in the successor's repo first."""
     rows = [row for row in every if repo in (None, row.pr[0])]
-    prs = {row.pr for row in _had(rows, at)}
+    prs, near = {row.pr for row in _had(rows, at)}, []
     while len(prs) == 1:
         pr, = prs
         if pr in sources:
@@ -456,10 +457,12 @@ def _child(every, repo, at, sources, parks):
         named = next((i for i, (closed, _, when) in enumerate(parks) if closed == pr and when >= at), None)
         at = left.ended
         if left.reason == 'superseded' and named is not None:
-            prs, parks = {parks[named][1]}, parks[named + 1:]   # only later parks: two PRs can replace each other
+            successor, parks = parks[named][1], parks[named + 1:]   # only later parks: two PRs can replace each other
+            prs = {successor}
+            near = [row for row in every if row.pr[0] == successor[0] != repo] if repo else []
         else:
-            rows = [row for row in rows if row.pr != pr]
-            prs = {row.pr for row in _had(rows, at)}
+            rows, near = ([row for row in some if row.pr != pr] for some in (rows, near))
+            prs = {row.pr for row in _had(near, at) or _had(rows, at)}
     return None
 
 

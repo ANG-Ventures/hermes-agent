@@ -567,11 +567,12 @@ def _ask(todo, rate, keep):
 def _to_ask(c, scope):
     """The PRs without a usable row, and the recorded ones of a card with a link line: which of them had merged when it
     was written says whose wait it is."""
-    line = "(instr(lower(m.body),'lands-after:') OR instr(lower(m.body),'stacked-on:'))"
+    line = "(instr(lower(m.body),'lands-after:') OR instr(lower(m.body),'stacked-on:'))"   # also in prose or a fence
+    said = {tid for tid, body in c.execute(f'SELECT m.task_id,m.body FROM task_comments m JOIN tasks t ON t.id=m.task_id '
+                                           f'WHERE {scope} AND {line}') if any(state._markers(body, 'lands-after', 'stacked-on'))}
     return {key for tid, _, _, key in _own(c, scope) if not _known(c, tid, key, sure=True)} | {
-        tuple(row) for row in c.execute(
-            "SELECT p.repo,p.number FROM card_prs p JOIN tasks t ON t.id=p.task_id WHERE p.role='implements' AND "
-            f'{scope} AND EXISTS (SELECT 1 FROM task_comments m WHERE m.task_id=p.task_id AND {line})')}
+        tuple(row) for tid in said for row in c.execute(
+            "SELECT repo,number FROM card_prs WHERE role='implements' AND task_id=?", (tid,))}
 
 
 def _merged_at(answer):
