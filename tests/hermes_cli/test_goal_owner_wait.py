@@ -62,6 +62,22 @@ def test_a_status_in_the_parking_turn_is_that_one_status(mgr):
     assert wakes(mgr, 48) == []
 
 
+def test_a_wake_that_sent_no_status_still_owes_it_one_interval_later(mgr):
+    mgr.wait_on_owner(ITEMS)
+    mgr.clock["t"] += 60
+    assert ITEMS in mgr.idle_wake_prompt()
+    mgr.note_status_turn("NO_REPLY", True)
+    mgr.wait_on_owner(ITEMS)                               # that turn parked again: no wake a minute later
+    found = wakes(mgr, 48)
+    assert [round(at) for at, _ in found] == [1] and ITEMS in found[0][1]
+
+
+def test_periodic_reports_off_still_gives_the_one_status(mgr):
+    mgr.set_report_minutes(0)
+    mgr.wait_on_owner(ITEMS)
+    assert len(wakes(mgr, 48)) == 1
+
+
 def test_the_same_list_owes_no_second_status_and_a_new_list_does(mgr):
     mgr.wait_on_owner(ITEMS)
     mgr.evaluate_after_turn(STATUS)
@@ -83,6 +99,13 @@ def test_only_dated_steps_left_owes_no_status_and_wakes_at_the_date(mgr):
     found = wakes(mgr, 20)
     assert [round(at) for at, _ in found] == [20]
     assert status_due.GOAL_OWNER_DATED_LINE in found[0][1]
+
+
+def test_the_date_wakes_also_with_check_ins_off(mgr):
+    mgr.set_checkin_minutes(0)
+    mgr.set_report_minutes(0)
+    mgr.wait_on_owner("", mgr.clock["t"] + 2 * H)
+    assert [round(at) for at, _ in wakes(mgr, 5)] == [2]
 
 
 def test_a_silent_turn_at_the_date_does_not_start_the_wait_again(mgr):
@@ -152,6 +175,33 @@ def test_the_switch_turns_both_off_also_for_a_goal_already_waiting(mgr):
     mgr.switch.touch()
     assert not _again(mgr).is_waiting()
     assert [at for at, p in wakes(mgr, 1.5) if p.startswith(status_due.GOAL_REPORT_PREFIX)] == [1.0]
+
+
+@pytest.mark.parametrize("dated", [0, 24 * H])
+@pytest.mark.parametrize("read", [True, False])            # a reader of the wait, or only the idle scan
+def test_the_switch_ends_a_long_wait_and_the_check_ins_come_back(mgr, dated, read):
+    mgr.wait_on_owner("", dated and mgr.clock["t"] + dated)
+    wakes(mgr, 10)
+    mgr.switch.touch()
+    if read:
+        assert not _again(mgr).is_waiting()
+    found = wakes(mgr, 2)
+    assert found and not any(status_due.GOAL_OWNER_DATED_LINE in p for _, p in found)
+    assert _again(mgr).state.waiting_on_owner is None
+
+
+def test_the_switch_is_read_before_the_date(mgr):
+    mgr.wait_on_owner("", mgr.clock["t"] + 1200)
+    mgr.switch.touch()
+    mgr.clock["t"] += 1200
+    assert status_due.GOAL_OWNER_DATED_LINE not in (mgr.idle_wake_prompt() or "")
+
+
+def test_a_second_read_after_a_change_does_not_double(mgr):
+    mgr.note_report_read(True)
+    mgr.clock["t"] += 60
+    mgr.note_report_read(False)
+    assert mgr.state.report_unchanged == 0
 
 
 def test_an_undispatched_owner_status_is_given_back(mgr):

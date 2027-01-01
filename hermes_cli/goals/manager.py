@@ -487,9 +487,10 @@ class GoalState:
     waiting_on_events: list[str] = field(default_factory=list)
     # Everything left waits on the owner or an outside party: that list ("" = only dated steps are left; None = not
     # this wait). Ends at a real event or at ``waiting_until``, the next dated step (0 = none). ``owner_told``: the
-    # list a status last named.
+    # list a status last named; ``owner_asked``: the list a wake last asked a status for.
     waiting_on_owner: Optional[str] = None
     owner_told: str = ""
+    owner_asked: str = ""
     # This goal's own timed checks while nothing is found, in minutes, in place of
     # ``goals.pre_turn_probe.quiet_schedule_minutes`` (empty = use that). ``repeats``: the last one recurs.
     quiet_schedule_minutes: list[int] = field(default_factory=list)
@@ -586,6 +587,7 @@ class GoalState:
             waiting_on_events=[str(e) for e in data.get("waiting_on_events") or []],
             waiting_on_owner=data.get("waiting_on_owner"),
             owner_told=str(data.get("owner_told") or ""),
+            owner_asked=str(data.get("owner_asked") or ""),
             quiet_schedule_minutes=[int(m) for m in data.get("quiet_schedule_minutes") or []],
             quiet_schedule_repeats=bool(data.get("quiet_schedule_repeats")),
             announced_park=data.get("announced_park"),
@@ -629,7 +631,7 @@ class GoalState:
 _IDLE_WAKE_FIELDS = (
     "idle_wakes", "last_idle_wake_at", "waiting_on_pid", "waiting_on_session", "waiting_until",
     "waiting_on_delegations", "waiting_reason", "waiting_since", "incomplete_retry_wait", "idle_wake_attempt",
-    "last_report_at", "woken_from", "waiting_on_events", "waiting_on_owner", "owner_told",
+    "last_report_at", "woken_from", "waiting_on_events", "waiting_on_owner", "owner_asked",
 )
 
 
@@ -2290,6 +2292,9 @@ class GoalManager:
             return False
         if resuming and count_active_delegations(self.session_id):
             return True  # a CLI reminder must not run ahead of the results
+        if status_due.lift_if_off(s, time.time()):
+            self._save()
+            return False
         if s.waiting_on_session is not None:
             still = _session_waiting(s.waiting_on_session)
         elif s.waiting_on_pid is not None:
@@ -2302,7 +2307,7 @@ class GoalManager:
                 if live < s.waiting_on_delegations:
                     still = False
         elif s.waiting_on_owner is not None:
-            still = status_due.adaptive()  # switched off: lifted below, judged again
+            still = True
         else:
             return False
         if still and s.waiting_since and s.waiting_until == 0.0 and s.waiting_on_owner is None and time.time() - s.waiting_since > _MAX_BARRIER_WAIT_S:
@@ -2840,6 +2845,8 @@ class GoalManager:
         status leaves everything else as it was: a park stays in place, no check-in is spent, and a check-in
         or an expired park that is also due fires on a later poll. Failed-turn retries go before it."""
         now = time.time() if now is None else now
+        if self._state and status_due.lift_if_off(self._state, now) and not self._claim_wake():
+            return None
         s = self._state
         idle_since = max(s.last_turn_at, s.last_idle_wake_at, s.waiting_since, s.last_report_at, s.last_status_at, s.created_at) if s else 0.0
         if (not status_due.report_due(s, now) or s.incomplete_retry_wait
@@ -2892,9 +2899,9 @@ class GoalManager:
             return None
         minutes = s.checkin_minutes if s.checkin_minutes >= 0 else checkin_minutes
         orphan = _orphaned_retry_claim(s.idle_wake_attempt)
-        if (checkin_minutes <= 0 or minutes <= 0) and not s.incomplete_retry_wait and not orphan:
-            return None
         owner = s.waiting_on_owner is not None  # its dated step is news: a silent turn does not put that wait back
+        if (checkin_minutes <= 0 or minutes <= 0) and not s.incomplete_retry_wait and not orphan and not (owner and s.waiting_until):
+            return None
         wait = None if (retry_wake := s.incomplete_retry_wait or orphan) or owner else wait_of(s)
         if not _within_idle_horizon(now, max(s.last_turn_at, s.last_idle_wake_at, s.waiting_since, s.waiting_until, s.created_at)):
             return None  # stale/abandoned goal: never wake it out of the blue (a timed park counts from its deadline)
@@ -2921,7 +2928,7 @@ class GoalManager:
             )
             s.clear_wait()
             counted = True
-        elif status_due.waits_on_owner(s):
+        elif owner:
             return None
         else:
             wait = None

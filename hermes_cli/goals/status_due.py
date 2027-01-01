@@ -78,7 +78,8 @@ def note_status(state: Any, reply: Any, turn_completed: bool, now: float) -> boo
     noted = turn_completed and has_goal_status(reply)
     if noted:
         state.last_status_at = now
-        mark_owner_told(state)
+        if state.waiting_on_owner is not None:
+            state.owner_told = state.waiting_on_owner
     return noted
 
 
@@ -90,16 +91,22 @@ def waits_on_owner(state: Any) -> bool:
     return state.waiting_on_owner is not None and adaptive()
 
 
-def mark_owner_told(state: Any) -> None:
-    """The list this goal waits on is in a status now: the same list owes no second one."""
-    if state.waiting_on_owner is not None:
-        state.owner_told = state.waiting_on_owner
+def lift_if_off(state: Any, now: float) -> bool:
+    """The switch also ends a wait on the owner that is already set; the check-ins count from here."""
+    if state.waiting_on_owner is None or adaptive():
+        return False
+    state.clear_wait()
+    state.last_idle_wake_at = now
+    return True
 
 
 def owner_status_line(state: Any) -> str:
-    """What the status wake of a goal that waits on its owner adds; asked for once per list."""
-    mark_owner_told(state)
-    return GOAL_OWNER_STATUS_LINE.format(items=state.waiting_on_owner) if state.waiting_on_owner else ""
+    """What the status wake of a goal that waits on its owner adds. Asking is not telling: only a sent status
+    (``note_status``) settles the list."""
+    if not state.waiting_on_owner:
+        return ""
+    state.owner_asked = state.waiting_on_owner
+    return GOAL_OWNER_STATUS_LINE.format(items=state.waiting_on_owner)
 
 
 def extra_report_s(state: Any) -> float:
@@ -111,10 +118,13 @@ def extra_report_s(state: Any) -> float:
 
 
 def report_due(state: Any, now: float) -> bool:
-    if state is None or state.status != "active" or state.report_minutes <= 0:
+    if state is None or state.status != "active":
         return False
-    if waits_on_owner(state):
-        return bool(state.waiting_on_owner) and state.waiting_on_owner != state.owner_told
+    if waits_on_owner(state):  # owed also with periodic reports off; asked again only an interval after an unanswered ask
+        items, gap = state.waiting_on_owner, (state.report_minutes or 60) * 60 + extra_report_s(state)
+        return items not in ("", state.owner_told) and (items != state.owner_asked or now - state.last_report_at >= gap)
+    if state.report_minutes <= 0:
+        return False
     since = max(state.last_report_at, state.last_status_at, state.created_at)
     return not state.report_quiet and now - since >= state.report_minutes * 60 + extra_report_s(state)
 
@@ -122,8 +132,8 @@ def report_due(state: Any, now: float) -> bool:
 def note_read(state: Any, changed: bool, now: float) -> None:
     """A recorded status read: one that found no change doubles the interval, any change sets it back."""
     if changed:
-        state.report_unchanged = 0
-    elif not state.report_unchanged or now - state.report_unchanged_at >= SAME_READ_S:
+        state.report_unchanged, state.report_unchanged_at = 0, now
+    elif now - state.report_unchanged_at >= SAME_READ_S:
         state.report_unchanged, state.report_unchanged_at = state.report_unchanged + 1, now
 
 
