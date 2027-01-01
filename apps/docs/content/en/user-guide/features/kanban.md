@@ -1395,6 +1395,23 @@ reads itself with its tools: the card, its comments, the PR with its checks and 
 logs. Neither kind can change the board. A write is refused, except a comment, which is marked
 as a subagent's. The helper returns a verdict, and the gateway checks it and carries it out.
 
+With `delegation.boomerang.wake_child.lean: true` (default `false`) a separate helper starts small:
+
+- its brief says what each allowed action means and which verdict the gateway accepts, so it loads no
+  skill for that
+- it has ten tools (`terminal`, `process_manage`, `read_file`, `write_file`, `patch`, `search_files`,
+  `execute_code`, `skill_view`, `skill_search`, `lcm_status`), less any the chat does not have, and no
+  MCP tools
+- its skills index lists the skills such helpers load; it can still find and load every other one with
+  `skill_search` and `skill_view`
+
+The key is read each time a helper starts, so a change needs no restart and leaves running helpers
+alone. A copy is the same with the key on or off, and so is a helper that runs on a pool host.
+
+```bash
+hermes config set delegation.boomerang.wake_child.lean true
+```
+
 A separate helper cannot know what is only in the chat: a decision, an exception or a
 preference that was said there and written down nowhere else. Put decisions in a comment on
 the card, where every helper reads them.

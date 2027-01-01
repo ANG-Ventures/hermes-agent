@@ -3304,6 +3304,8 @@ HOOK_REFUSED = "hook_refused"
 #: t_478681c6: operator off switch for the hook pass below, read per child: a regular file here = the child starts
 #: as before t_7ad272f2 (no hook call). Unreadable or not a file = the pass runs.
 HOOK_PASS_STOP_FILE = "boomerang-wake-hook-pass.disabled"
+#: The claim whose child is being started, for the brief of a lean helper (t_443be00d). None in a session ask.
+_WAKE_ENTRY: "contextvars.ContextVar[Optional[dict]]" = contextvars.ContextVar("wake_entry", default=None)
 _WAKE_DELEGATION: "contextvars.ContextVar[Optional[str]]" = contextvars.ContextVar("wake_delegation", default=None)
 
 
@@ -3666,9 +3668,29 @@ def _run_child_delegate(parent: Any, goal: str, mode: str) -> tuple:
         mode, name, tried = MODE_FRESH, route_name(step), tried + ", "
 
 
+def _lean_brief(goal: str, mode: str) -> Optional[str]:
+    """The brief of a helper that starts lean, None when it does not: a fork, ``wake_child.lean`` off (read at every
+    start), or a goal that is no wake's. What follows the plain brief (the gateway's reads, a retry note) is kept."""
+    from gateway.kanban_wake_child_route import wake_child_cfg
+
+    entry = _WAKE_ENTRY.get()
+    if mode == "fork" or entry is None:
+        return None
+    try:
+        if wake_child_cfg().get("lean") is not True:
+            return None
+    except Exception as exc:  # health: allow BLE001 -- an unreadable key is off; the helper starts as it always did
+        logger.warning("kanban boomerang-wake: wake_child.lean not read (%s); %s starts as usual", exc, entry.get("task_id"))
+        return None
+    plain = build_goal(entry)
+    if not goal.startswith(plain):
+        return None
+    return lean_goal(entry, row_quotes=not wake_facts.has_facts(goal)) + goal[len(plain):]
+
+
 def _run_child_once(parent: Any, goal: str, mode: str, route: Optional[dict]) -> tuple:
     from gateway.kanban_wake_child_route import CURRENT_ROUTE, child_text, delegate_kwargs, ran_on, route_name
-    from agent.subagents.card_event import HAS_CHAIN
+    from agent.subagents.card_event import HAS_CHAIN, LEAN
     from agent.subagents.spawn import delegate_task
     from agent.subagents.child_run import DETACHED_FROM_PARENT_TURN
 
@@ -3677,6 +3699,8 @@ def _run_child_once(parent: Any, goal: str, mode: str, route: Optional[dict]) ->
     # child of that session: the 12-06 21:42:55 /stop killed four, 0.2-3 s later.
     from tools.delegate_tool_fork import FORK_REFUSAL, LiveParentForkRefused
 
+    lean = _lean_brief(goal, mode)
+    goal = lean or goal
     fresh = {"context": wake_facts.FRESH_BRIEF if wake_facts.has_facts(goal) else FRESH_BRIEF} if mode != "fork" else {}
     # t_7ad272f2: the start is seen by every pre_tool_call hook, once, through invoke_tool's own hook pass.
     # A hook's MODIFIED args are ignored here: the gateway wrote this brief, and the call below is unchanged.
@@ -3695,10 +3719,12 @@ def _run_child_once(parent: Any, goal: str, mode: str, route: Optional[dict]) ->
     run = wake_queue.child_run(route_name(route) if route and route.get("model") else ran_on(parent), mode)
     refusal_token = FORK_REFUSAL.set(refusal)
     chain_token = HAS_CHAIN.set((CURRENT_ROUTE.get() or {}).get("chain") is not None)
+    lean_token = LEAN.set(lean is not None)
     try:
         raw = delegate_task(goal=goal, parent_agent=parent, **fresh, **delegate_kwargs(route, mode),
                             studio_reason="boomerang wake: works on the live board with this host's operator scripts")
     finally:
+        LEAN.reset(lean_token)
         HAS_CHAIN.reset(chain_token)
         FORK_REFUSAL.reset(refusal_token)
         DETACHED_FROM_PARENT_TURN.reset(token)
@@ -3814,6 +3840,7 @@ async def _run_child_watched(runner: Any, entry: dict, state: BoomerangWakeState
             return "interrupted", "claim closed before the child started"
         if _shutdown_reason(runner):
             return "interrupted", _shutdown_reason(runner)
+    _WAKE_ENTRY.set(entry if entry.get("event_id") is not None else None)
     watcher = asyncio.ensure_future(_note_child_session(entry, state, runner))
     try:
         try:

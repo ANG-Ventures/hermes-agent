@@ -1,9 +1,16 @@
 """t_443be00d: a lean card-event helper. Its brief holds the verdict rules; ``wake_child.lean`` turns it on per start."""
 from __future__ import annotations
 
+import json
+
 import pytest
 
+from agent.subagents.card_event import LEAN
 from gateway import kanban_boomerang_wake as ah
+from gateway import kanban_wake_child_route as wcr
+from tests.gateway.test_kanban_boomerang_wake_dispatch import _card, _claimed_entry, _worker_close, env  # noqa: F401  (env is a fixture)
+from tests.gateway.test_kanban_wake_child_hook_pass import _delegate, _run_entry
+from tests.gateway.test_kanban_wake_child_route import _registry  # noqa: F401  (autouse fixture)
 
 
 def _entry(row, **extra):
@@ -36,3 +43,53 @@ def test_a_running_lean_helper_is_found_by_its_goal(monkeypatch):
     monkeypatch.setitem(registry._active_subagents, "sa-1", {"subagent_id": "sa-1", "agent": agent, "goal": ah.lean_goal(entry)})
     assert ah.find_live_child(entry["delegation_id"])["session_id"] == "s-1"
     assert ah.is_wake_child(agent)
+
+
+def _starts(env, mode, *, wake_child, result=None):
+    """``[(goal, lean mark)]`` of every child one claimed wake starts, and the claim's entry."""
+    seen = []
+
+    def delegate(kw):
+        seen.append((kw["goal"], LEAN.get()))
+        return result(kw) if result else json.dumps({"results": [{"status": "completed", "summary": "no verdict"}]})
+
+    _delegate(env["monkeypatch"], delegate)
+    env["monkeypatch"].setattr(wcr, "_delegation_cfg", lambda: {"boomerang": {"wake_child": wake_child}})
+    tid = _card(env, body="plain")
+    _worker_close(tid)
+    entry = _claimed_entry(env, tid)
+    _run_entry(env, entry, mode=mode)
+    return seen, entry
+
+
+def test_the_key_decides_at_each_start_and_only_a_plain_true_turns_it_on(env):
+    for value, lean in ((True, True), (False, False), ("true", False), (None, False), (True, True)):
+        [(goal, mark)], entry = _starts(env, ah.MODE_FRESH, wake_child={"lean": value})
+        assert mark is lean
+        assert goal == (ah.lean_goal(entry) if lean else ah.build_goal(entry))
+
+
+def test_a_copy_of_the_chat_is_the_same_with_the_key_on(env):
+    [(goal, mark)], entry = _starts(env, "fork", wake_child={"lean": True})
+    assert (goal, mark) == (ah.build_goal(entry), False)
+
+
+def test_a_lean_helper_whose_model_fails_hands_the_plain_brief_to_the_copy(env):
+    """The rerun on the chat's own model is a fork, which must keep the chat's request."""
+    failed = lambda kw: json.dumps({"error": "lane down"} if kw.get("provider")
+                                   else {"results": [{"status": "completed", "summary": "no verdict"}]})
+    seen, entry = _starts(env, "fork", wake_child={"lean": True, "model": "opus"}, result=failed)
+    assert seen == [(ah.lean_goal(entry), True), (ah.build_goal(entry), False)]
+
+
+def test_what_follows_the_plain_brief_stays_and_the_row_rules_come_once():
+    entry = _entry("completed", event_id=7)
+    token = ah._WAKE_ENTRY.set(entry)
+    facts = f"\n\n{ah.wake_facts.HEADING}\nthe card"
+    try:
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(wcr, "_delegation_cfg", lambda: {"boomerang": {"wake_child": {"lean": True}}})
+            lean = ah._lean_brief(ah.build_goal(entry) + facts, ah.MODE_FRESH)
+    finally:
+        ah._WAKE_ENTRY.reset(token)
+    assert lean == ah.lean_goal(entry, row_quotes=False) + facts and "quoted from the skill files" not in lean
