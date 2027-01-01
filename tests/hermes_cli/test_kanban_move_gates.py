@@ -130,6 +130,24 @@ def test_a_final_pack_that_outlives_its_move_touches_nothing_of_the_next(hosts, 
     assert kco._record(a)["token"] == "next" and kco._pointer_file(a).state == kco.MOVING
 
 
+@_MOVES
+@_moves.needs_rsync
+def test_a_mover_that_dies_while_it_writes_its_record_does_not_block_the_next_move(hosts, monkeypatch):
+    """Found by killing a move at each step: an empty mover.json refused every later move and named `recover`, which
+    said that no move had stopped."""
+    a = hosts("a")
+    _card_with_file()
+
+    def killed():
+        raise KeyboardInterrupt
+    with monkeypatch.context() as dying:
+        dying.setattr(kco, "_me", killed)
+        with pytest.raises(KeyboardInterrupt):
+            kco.move(kco.MovePlan(to="b", remote_cmd=REMOTE_CMD))
+    assert kco.move(kco.MovePlan(to="b", remote_cmd=REMOTE_CMD))["epoch"] == 1
+    assert not list((a / "kanban" / kco.STAGING).glob("mover*"))
+
+
 # -- who may move the board -----------------------------------------------------------------------------------------
 
 def _board_on_b(hosts, token_file: bool = True) -> tuple[Path, Path]:

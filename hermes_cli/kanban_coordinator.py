@@ -1051,16 +1051,19 @@ def move(plan: MovePlan) -> dict:
         end.call("consent", "--giver", old["host"], "--origin", origin)
     mover = root / "kanban" / STAGING / MOVER
     mover.parent.mkdir(parents=True, exist_ok=True)
+    whole = mover.with_name(f"{MOVER}.{token}")
+    whole.write_text(json.dumps({
+        "token": token, "to": new["host"], "mover": _me(), "old": {"ssh": src.ssh, "remote_cmd": src.remote_cmd},
+        "new": {"ssh": dst.ssh, "remote_cmd": dst.remote_cmd}, "also": list(plan.also),
+        "remote_cmd": plan.remote_cmd, "start_cmd": plan.start_cmd}) + "\n", encoding="utf-8")
     try:
-        with open(mover, "x", encoding="utf-8") as fh:      # never over another move's: it alone names its --also
-            fh.write(json.dumps({
-                "token": token, "to": new["host"], "mover": _me(), "old": {"ssh": src.ssh, "remote_cmd": src.remote_cmd},
-                "new": {"ssh": dst.ssh, "remote_cmd": dst.remote_cmd}, "also": list(plan.also),
-                "remote_cmd": plan.remote_cmd, "start_cmd": plan.start_cmd}) + "\n")
-    except FileExistsError:
+        os.link(whole, mover)       # never over another move's: it alone names its --also. Nor half written: a kill
+    except FileExistsError:         # there left a file that refused every later move and that `recover` could not read
         raise MoveRefused(f"a move typed on this computer is not concluded ({mover}); `hermes kanban coordinator "
                           f"status` says whether it still runs, and `{RECOVER}` ends one that is dead. Nothing was "
                           "changed") from None
+    finally:
+        whole.unlink(missing_ok=True)
     try:
         done = _carry(plan, src, dst, (old, new), token, reach, origin)
     except MoveUnsettled:
