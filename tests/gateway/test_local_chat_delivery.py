@@ -74,6 +74,37 @@ async def test_kanban_wake_into_a_local_chat_opens_an_idle_classic_cli_turn(tmp_
     assert str(notification).startswith(notification.display_text + '\n')
 
 
+@pytest.mark.asyncio
+async def test_pin_notice_reaches_a_local_chat_as_a_turn(tmp_path, monkeypatch):
+    """``send()`` answers success and shows nobody the line: the notice would be marked as told and never seen."""
+    from gateway import kanban_wake_defer as defer
+    from hermes_cli import conversations, kanban_db as kb
+    from hermes_constants import get_hermes_home
+    from tests.hermes_cli import kanban_records_board as rec
+    runner, authority, ref, _ = await _local(tmp_path, monkeypatch)
+    source = authority.sessions[ref.session_id].source
+    rec.switch(get_hermes_home(), owed_wakes='on')
+    monkeypatch.setattr(conversations, 'conversations_db_path', lambda: tmp_path / 'chats.db')
+    monkeypatch.delenv('HERMES_KANBAN_SANDBOX', raising=False)  # kanban-sandbox: off: it turns every pin off
+    first, second = tmp_path / 'first.db', tmp_path / 'second.db'
+    for path in (second, first):
+        monkeypatch.setenv('HERMES_KANBAN_DB', str(path))
+        kb.init_db()
+    sub = {'task_id': 't_1', 'platform': 'local', 'chat_id': source.chat_id, 'chat_type': source.chat_type,
+           'user_id': source.user_id}
+    row = await defer.record(runner, board=None, sub=sub, sub_profile=None, cursor=1, kinds=['blocked'], text='the wake',
+                             reason='load', owner='', home_sid=None, event_ts=None,
+                             session_key=runner._session_key_for_source(source))
+    monkeypatch.setenv('HERMES_KANBAN_DB', str(second))
+    for later in (0, 5):
+        assert await defer.tick(runner, now=row['first_seen'] + defer.PIN_NOTICE_S + later) == 0
+        [told] = _admissions(authority, ref, 'Kanban t_1')
+        assert str(first) in str(told.payload) and str(second) in str(told.payload)
+        assert "'display_text': '⏳ Kanban t_1: a wake for this chat has waited 24 h and was not sent.'" in str(told.payload)
+    assert [r.get('pin_told') for r in defer._state(runner).rows.values()] == [True]
+    assert not _admissions(authority, ref, 'the wake')
+
+
 def _overdue_heartbeat(session_id):
     from hermes_cli.heartbeat import HeartbeatManager, save_heartbeat
     state = HeartbeatManager(session_id).set('status tick', 60)

@@ -642,3 +642,19 @@ def test_rollback_during_deferred_claim(rig):
     rig.sql("UPDATE owed_wakes SET claim_expires=0")
     assert asyncio.run(defer.tick(runner)) == 1
     assert rig.states() == [("delivered",)]
+
+
+def test_a_later_event_on_one_file_leaves_the_wake_of_the_other(rig, monkeypatch):
+    from types import SimpleNamespace
+    from hermes_cli import kanban_db as kb
+
+    first, second = kb.kanban_db_path(), pinned_copy(rig, monkeypatch)
+    for path in (first, second):
+        deferred_under(rig, monkeypatch, path)
+    runner = rig.runner()
+    rows = defer._state(runner).rows
+    assert len(rows) == 2
+    later = {"board": next(iter(rows.values()))["board"], "sub": next(iter(rows.values()))["sub"],
+             "events": [SimpleNamespace(id=10**6)]}
+    asyncio.run(defer.retire(runner, later))
+    assert [row["db_pin"] for row in rows.values()] == [str(first)]
