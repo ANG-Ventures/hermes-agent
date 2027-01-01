@@ -1437,7 +1437,7 @@ hermes config set delegation.boomerang.wake_child.wide_actions.20261231_004328_3
 - **Close** asks the installation's card closer first (`scripts/kanban-review-merge-pass.py` in the Hermes root, as
   a dry run). When it says no, or is not installed, the event goes to the chat with the reason. A card
   with an open PR, a `merge-hold:` comment, `operator-read: required`, another open obligation or a
-  card that waits for it is never closed. Nor is one whose merged PR the board cannot tie to the card, by
+  card that waits for it (by a link, or parked on any board with `card_done:<its id>`) is never closed. Nor is one whose merged PR the board cannot tie to the card, by
   its branch for example.
 - **Park** takes only a card in review, and needs the time it comes back. It may also end early on
   `pr_merged:<owner/repo#n>` or `card_done:<card id>`.
