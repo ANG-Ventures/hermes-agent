@@ -22,7 +22,7 @@ import sys
 import time
 
 NAME = "hermes-desktop-watch"
-GRACE_S, TICK_S = 120.0, 15.0
+GRACE_S, TICK_S = 120.0, 5.0
 HELPER_WAIT_S = 1800.0
 ABSENT_AGE_S = 86400.0
 KEEP_SUFFIX = ".keep.json"  # tools.delegate_pool_placement.KEEP_SUFFIX: its hand_back writes it once a child ended
@@ -232,11 +232,11 @@ def watch(root, workspaces, grace=GRACE_S, tick=TICK_S):
     started, screens, tries = time.monotonic(), None, 0
     while True:
         helpers = bool(workspaces) and time.monotonic() - started < HELPER_WAIT_S and end_helpers(workspaces, root)
-        if screens is None and tries < 3:
+        if screens is None and tries < 4:
             tries += 1  # a watcher that holds the lock sees a new desktop at its next tick, or has just decided to go
             if _lock(root) is not None:
                 screens = Desktops(root, grace)
-        left = screens.tick() if screens else tries < 3 and os.path.isdir(root)
+        left = screens.tick() if screens else tries < 4 and os.path.isdir(root)
         if not left and not helpers:
             return
         time.sleep(tick)
