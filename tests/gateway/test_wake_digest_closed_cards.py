@@ -12,9 +12,14 @@ from gateway.wake import deliver_wake
 from gateway.wake_kind import KANBAN, wake_meta
 from hermes_cli import kanban_db as kb
 from tests.gateway.test_wake_budget_and_digest import _kanban, _queued
-from tests.gateway.test_wake_queue_fold import _fold_after, _interrupted_drain, _next, _rows, _turns, _waited, chat  # noqa: F401
+from tests.gateway.test_wake_queue_fold import _fold_after, _interrupted_drain, _next, _rows, _turns, _waited, chat as busy_chat  # noqa: F401
 
 READ = "[boomerang-wake] child surfaced\nfinding 1"
+
+
+@pytest.fixture
+def chat(request):
+    return request.getfixturevalue("busy_chat")
 
 
 @pytest.fixture(autouse=True)
@@ -41,7 +46,7 @@ async def _wake(adapter, source, *cards, text="W", sub="review", kind="mechanica
         fresh.META_KEY: [fresh.card_entry(None, card, [kind], 1, text, **entry) for card in cards]})
 
 
-async def _all_in_one_digest(chat, *wakes):  # noqa: F811
+async def _all_in_one_digest(chat, *wakes):
     """*wakes* (``(cards, entry fields)``) past a wake budget that one plain wake has used up."""
     runner, adapter, source, key = chat
     runner._BUSY_QUEUE_MAX_SYSTEM = 1
@@ -58,7 +63,7 @@ def _outcomes():
 
 
 @pytest.mark.asyncio
-async def test_a_digest_of_closed_cards_takes_no_turn(chat):  # noqa: F811
+async def test_a_digest_of_closed_cards_takes_no_turn(chat):
     cards = _cards(3)
     await _all_in_one_digest(chat, *(([c], {}) for c in cards))
     _status("done", *cards[:2])
@@ -68,7 +73,7 @@ async def test_a_digest_of_closed_cards_takes_no_turn(chat):  # noqa: F811
 
 
 @pytest.mark.asyncio
-async def test_only_the_open_card_keeps_its_line(chat):  # noqa: F811
+async def test_only_the_open_card_keeps_its_line(chat):
     a, b, still_open = cards = _cards(3)
     await _all_in_one_digest(chat, *(([c], {}) for c in cards))
     _status("done", a, b)
@@ -83,7 +88,7 @@ async def test_only_the_open_card_keeps_its_line(chat):  # noqa: F811
     {"closed_news": True}, {"kind": "completed"},
     {"text": READ, "sub": "boomerang", "delegation_id": "del-1", "action": "surface"},
 ], ids=["owner-notice", "its-own-close", "helpers-read"])
-async def test_a_closed_card_with_news_or_a_read_keeps_its_line(chat, kept):  # noqa: F811
+async def test_a_closed_card_with_news_or_a_read_keeps_its_line(chat, kept):
     closed, other = _cards(2)
     await _all_in_one_digest(chat, ([closed], kept), ([other], {}))
     _status("done", closed, other)
@@ -107,7 +112,7 @@ def test_a_read_whose_entry_still_has_its_text_keeps_its_line(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_a_wake_about_several_cards_says_nothing_about_a_cards_own_line(chat):  # noqa: F811
+async def test_a_wake_about_several_cards_says_nothing_about_a_cards_own_line(chat):
     """Its text stays. Its entry for a card is not the one that the card's own wake, which has none, is missing."""
     a, b = _cards(2)
     runner, adapter, source, _key = chat
@@ -121,7 +126,7 @@ async def test_a_wake_about_several_cards_says_nothing_about_a_cards_own_line(ch
 
 
 @pytest.mark.asyncio
-async def test_a_stop_during_the_check_holds_the_cards_not_an_empty_digest(chat, monkeypatch):  # noqa: F811
+async def test_a_stop_during_the_check_holds_the_cards_not_an_empty_digest(chat, monkeypatch):
     runner, adapter, source, key = chat
     cards = _cards(2)
     for card in cards:
@@ -140,7 +145,7 @@ async def test_a_stop_during_the_check_holds_the_cards_not_an_empty_digest(chat,
 
 
 @pytest.mark.asyncio
-async def test_the_ninth_wake_keeps_its_handoff(chat):  # noqa: F811
+async def test_the_ninth_wake_keeps_its_handoff(chat):
     runner, adapter, source, key = chat
     handoff = ("the handoff says what to do next, " * 9)[:300]
     for i in range(9):
@@ -154,7 +159,7 @@ async def test_the_ninth_wake_keeps_its_handoff(chat):  # noqa: F811
 @pytest.mark.asyncio
 @pytest.mark.parametrize("built, length, end", [(None, 400, " … more on the card"), ("PR first " * 60, 540, "PR first ")],
                          ids=["text", "a-longer-built-line"])
-async def test_a_long_wake_past_the_budget_is_cut_and_says_so(chat, built, length, end):  # noqa: F811
+async def test_a_long_wake_past_the_budget_is_cut_and_says_so(chat, built, length, end):
     runner, adapter, source, key = chat
     runner._BUSY_QUEUE_MAX_SYSTEM = 1
     await deliver_wake(adapter, text="first", source=source, wake_kind="watcher")
