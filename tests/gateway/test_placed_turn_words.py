@@ -321,6 +321,16 @@ async def test_the_durable_queue_keeps_the_delivery_id_and_still_joins_waiting_m
         assert [restore_native(row["payload"]).delivery_id for row in rows] == [first.delivery_id, second.delivery_id]
         live = SimpleNamespace(source=first.source)
         assert _native_key(live, rows[0]) is not None and _native_key(live, rows[0]) == _native_key(live, rows[1])
+        # ``/queue edit`` of one whose adapter names its version beside the id (Slack): the new text is not that version.
+        slack = await _signal(monkeypatch, 1700000000002, "buy one")
+        slack.message_id, slack.delivery_id = "m3", "as sent"
+        receipt = await authority.admit_native(slack)
+        store = authority.persistence.admissions
+        store.replace_queued_text(epoch=authority.epoch, session_id=receipt.ref.session_id,
+                                  admission_id=receipt.admission_id, text="buy two")
+        [row] = [row for row in store.list(session_id=receipt.ref.session_id, pending_only=False)
+                 if row.admission_id == receipt.admission_id]
+        assert inbound_record.sent(restore_native(row.payload)) == (inbound_record.Sent("m3", words="buy two"),)
     finally:
         close_stores_under(authority.persistence.scope.profile_dir)
 

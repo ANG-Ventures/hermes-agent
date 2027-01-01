@@ -210,7 +210,7 @@ def _digest(named: str) -> str:
     return "placed-" + hashlib.sha256(named.encode()).hexdigest()[:32]
 
 
-def _parts(session_id: str, one: inbound_record.Sent) -> list[dict]:
+def _parts(session_id: str, one: inbound_record.Sent, what: str = "its text", around: Any = "") -> list[dict]:
     """The names of what one platform message brought: its text, and each file the turn has of it, with the words the
     model is told them by. The pool computer runs a turn when one of its names is new there, so a message that comes
     again with a file it lacked runs, and one that comes again in another company does not.
@@ -224,7 +224,8 @@ def _parts(session_id: str, one: inbound_record.Sent) -> list[dict]:
     Never the text the model is sent: that holds what an ``@file:`` reference read, a skill loaded for a new session,
     a picture's description, and the same message delivered again can get another. A file is named by what is in it:
     its path is another at each delivery. One that cannot be read is not named, as the turn does not have it.
-    Blocking."""
+    *what* tells the model which text it is and quotes none of it: a CVC is known as one only beside its card, which
+    can be in another message. *around*: the turn's text, by which a file's name is masked. Blocking."""
     named = (f"{session_id}\n{one.message_id or ''}\n{one.revision or ''}\n{one.delivery_id or ''}"
              if one.message_id or one.delivery_id else uuid.uuid4().hex)
     words, files = inbound_record.row_content(one.words or ""), []
@@ -234,12 +235,12 @@ def _parts(session_id: str, one: inbound_record.Sent) -> list[dict]:
                 held = hashlib.file_digest(file, "sha256").hexdigest()
         except OSError:
             continue
-        files.append({"id": _digest(f"{named}\nfile {held}"),
-                      "what": inbound_record.row_content(f"the file {Path(path).name}")})
+        files.append({"id": _digest(f"{named}\nfile {held}"), "path": str(path),
+                      "what": inbound_record.row_content(f"the file {Path(path).name}", turn=around)})
     if files and not words:
         return files
     version = "" if one.message_id and one.delivery_id else words
-    return [{"id": _digest(f"{named}\ntext {version}"), "what": f'the text "{words[:200]}"'}, *files]
+    return [{"id": _digest(f"{named}\ntext {version}"), "what": what}, *files]
 
 
 def _apart(message: str, words: list[str]) -> Optional[list[str]]:
@@ -279,11 +280,17 @@ def _entry(session_id: str, message: Any, inbound_message_id: Optional[str], per
         return None
     persist = persist or {}
     shown = message if persist.get("message") is None else persist["message"]
+    raw = message
     content, message = inbound_record.row_content(shown, turn=message), inbound_record.row_content(message, turn=shown)
     if media:
         content = _shown_media(content or "", media)
     sent = persist.get("sent") or (inbound_record.Sent(inbound_message_id),)
-    parts = [_parts(session_id, one) for one in sent]
+    around = inbound_record.said_words(raw, shown)
+    parts = [_parts(session_id, one, "its text" if len(sent) == 1 else f"the text of message {number} of {len(sent)}", around)
+             for number, one in enumerate(sent, 1)]
+    sending = {item["path"] for item in media}     # of no other file is the path kept: its name can hold a number
+    parts = [[{name: value for name, value in part.items() if name != "path" or value in sending} for part in its]
+             for its in parts]
     texts = None
     if len(sent) > 1 and not media and not any(one.files for one in sent):
         texts = _apart(message, [inbound_record.row_content(one.words or "") for one in sent])
@@ -317,10 +324,11 @@ def _deliveries(entry: dict) -> list[dict]:
 
 def _loaded(held: list[dict]) -> list[dict]:
     """The deliveries of *held* as they are sent: each picture and clip with its bytes, as the computer has no file of
-    this one. What cannot be read, or is too much for one turn, is said in the text. Blocking."""
+    this one. What cannot be read, or is too much for one turn, is said in the text, and named as not sent: the file
+    itself has not run, and does when the message comes again and it can be sent. Blocking."""
     left, loaded = MEDIA_MAX_BYTES, []
     for delivery in (delivery for entry in held for delivery in _deliveries(entry)):
-        media, lost = [], []
+        media, lost, kept = [], [], set()
         for item in delivery.get("media") or ():
             path = Path(item["path"])
             try:
@@ -332,10 +340,15 @@ def _loaded(held: list[dict]) -> list[dict]:
                 lost.append(f"[The {item['kind']} {path.name} that came with this message could not be sent to this "
                             f"computer: {error.strerror or error}.]")
                 continue
+            kept.add(item["path"])
             left -= len(data)
             media.append({**{name: value for name, value in item.items() if name != "path"}, "name": path.name,
                           "data": base64.b64encode(data).decode("ascii")})
-        loaded.append({**delivery, "message": "\n\n".join(filter(None, [*lost, delivery["message"]])),
+        gone = {item["path"] for item in delivery.get("media") or ()} - kept
+        parts = [{"id": _digest(f"{part['id']}\nnot sent"), "what": f"that {part['what']} could not be sent"}
+                 if part.get("path") in gone else {"id": part["id"], "what": part["what"]}
+                 for part in delivery.get("parts") or ()]
+        loaded.append({**delivery, **({"parts": parts} if parts else {}), "message": "\n\n".join(filter(None, [*lost, delivery["message"]])),
                        **({"media": media} if "media" in delivery else {})})
     return loaded
 

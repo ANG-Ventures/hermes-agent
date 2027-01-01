@@ -627,10 +627,9 @@ def note_sent(event: Any) -> None:
 
 
 def _sent_together(target: Any, others: tuple) -> tuple:
-    """``_made_of`` of *target* once it absorbed *others*. Telegram marks the join after it joined the files."""
-    theirs = tuple(one for other in others for one in sent(other))
-    joined = {path for one in theirs for path in one.files}
-    return (*(one._replace(files=tuple(path for path in one.files if path not in joined)) for one in sent(target)), *theirs)
+    """``_made_of`` of *target* once it absorbs *others*. Asked before their text and files are joined, or *target* was
+    noted before (``note_sent``: Telegram's batches)."""
+    return (*sent(target), *(one for other in others for one in sent(other)))
 
 
 def mark_merged(target: Any, *others: Any) -> None:
@@ -674,8 +673,13 @@ def words_mixed(event: Any) -> bool:
 def mark_edited(event: Any) -> None:
     """``/queue edit`` replaced the text of a queued *event*: its record keeps the original words, ``edited``, so they
     approve nothing, and no message said the new text (``one_message``). Rebinds a fresh ``metadata`` dict, as
-    ``mark_merged`` does."""
-    event._one_message, event._made_of = False, None
+    ``mark_merged`` does. The new text is another input than the message (``Sent``), so no adapter's name of the
+    message's version stands for it beside the id."""
+    message_id = getattr(event, "message_id", None)
+    event._one_message, event._made_of = False, (Sent(
+        str(message_id) if message_id else None, getattr(event, "edit_revision", None),
+        None if message_id else getattr(event, "delivery_id", None), getattr(event, "text", None) or "",
+        tuple(getattr(event, "media_urls", None) or ())),)
     meta = getattr(event, "metadata", None)
     if isinstance(meta, dict) and isinstance(rec := meta.get(KEY), dict):
         event.metadata = {**meta, KEY: {**rec, "edited": True}}
@@ -846,13 +850,14 @@ def leftover_source(meta: Any, source: Any) -> Any:
 
 
 def leftover_writers(meta: Any, source: Any) -> dict[str, Any]:
-    """The ``MessageEvent`` fields that say who wrote the turn an unread steer becomes. None of them (it is *source*'s own
-    user's) in a DM of one person. In a ``shared_chat`` words nobody recorded a sender for are an unknown sender's, and
+    """The ``MessageEvent`` fields that say of which messages the turn an unread steer becomes is made, and who wrote it:
+    none of the latter (it is *source*'s own user's) in a DM of one person. In a ``shared_chat`` words nobody recorded a sender for are an unknown sender's, and
     notices alone are nobody's (``NOTICE``)."""
+    made_of = {"_made_of": getattr(meta, "made_of", None) or None}
     if not shared_chat(source):
-        return {}
+        return made_of
     words = getattr(meta, "words", None) or ()
-    return {"_senders": joint_senders(who for who, _text in words) or UNKNOWN, "_parts": words}
+    return {**made_of, "_senders": joint_senders(who for who, _text in words) or UNKNOWN, "_parts": words}
 
 
 def client_writers(source: Any, text: Any) -> dict[str, Any]:
@@ -1061,6 +1066,7 @@ class SteerMetadata(dict):
     said: Any = None
     words: Any = None
     shared: bool = False
+    made_of: tuple = ()    # the messages it is made of (``Sent``); empty when one was steered with no event
 
 
 def leftover_said(meta: Any, source: Any) -> Any:
@@ -1078,7 +1084,7 @@ def followup_words(event: Any, meta: Any, source: Any) -> tuple:
 
 def leftover_sent(meta: Any, source: Any) -> tuple:
     """``sent`` of the turn an unread steer becomes with no event of its own."""
-    return (Sent(leftover_message_id(meta), words="\n".join(followup_words(None, meta, source))),)
+    return getattr(meta, "made_of", None) or (Sent(leftover_message_id(meta), words="\n".join(followup_words(None, meta, source))),)
 
 
 def leftover_message_id(meta: Any) -> str | None:
@@ -1100,6 +1106,8 @@ def steer_display_metadata(drained_text: Any, entries: Any, words: Any = None, s
     out = SteerMetadata()
     out.said = [e[3][1:] for e in entries if len(e) > 3 and e[3]]
     out.words, out.shared = words, shared
+    made_of = [e[5] if len(e) > 5 else () for e in entries]
+    out.made_of = tuple(one for its in made_of for one in its) if all(made_of) else ()
     recs = [e[2] for e in entries if len(e) > 2 and isinstance(e[2], dict)]
     if not recs:
         return out

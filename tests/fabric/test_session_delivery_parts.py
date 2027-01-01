@@ -161,7 +161,7 @@ def test_a_file_that_ran_is_given_again_beside_the_new_one_and_the_model_is_told
         text = asked[1][0]["text"]
         assert [part["type"] for part in asked[1]] == ["text", "image_url", "image_url"]
         before, new = text.split("\n\n")[0].split("New is:")
-        assert 'the text "file these"' in before and "a-two.png" in before and "Do not do again" in before
+        assert "its text" in before and "a-two.png" in before and "Do not do again" in before
         assert "b-two.png" in new and "a-two.png" not in new
         for names in (("a", "b"), ("b",), ("a",)):
             assert (await say(message("three", *names)))["already_ran"] is True
@@ -253,7 +253,8 @@ def test_a_text_that_cannot_be_cut_keeps_the_part_that_ran_and_says_so():
 
 
 def test_a_join_keeps_each_messages_own_files_through_the_restart_spool_and_the_profiles_cache(tmp_path, monkeypatch):
-    """Telegram marks the join after it joined the files; a profile of its own moves them; a restart stores lists."""
+    """Telegram notes each item as it came (its batch joins the files before it marks the join); a profile of its own
+    moves them; a restart stores lists."""
     from gateway.fork_ext.restart_followups import event_fields, event_kwargs
     from gateway.run_inbound_media import rehome_inbound_media
     launch, active = tmp_path / "launch", tmp_path / "active"
@@ -264,6 +265,7 @@ def test_a_join_keeps_each_messages_own_files_through_the_restart_spool_and_the_
                              media_urls=[picture(launch / "cache" / "images", f"{name}.png", name.encode())])
                 for name in ("m1", "m2"))
     alone = [{part["id"] for part in fabric_turn._parts("s", inbound_record.sent(event)[0])} for event in (one, two)]
+    inbound_record.note_sent(one)
     one.extend_media(two)
     inbound_record.mark_merged(one, two)
     stored, refused = event_fields(one)
@@ -275,11 +277,95 @@ def test_a_join_keeps_each_messages_own_files_through_the_restart_spool_and_the_
     assert [{part["id"] for part in fabric_turn._parts("s", sent)} for sent in inbound_record.sent(again)] == alone
 
 
-def test_an_edit_in_the_queue_is_one_new_text():
-    event = adapter_batch(*texts("buy one ticket", "and a coffee"))
-    event.text = "buy two"
-    inbound_record.mark_edited(event)
-    assert [one.words for one in inbound_record.sent(event)] == ["buy two"]
+def ids(event):
+    return {part["id"] for one in inbound_record.sent(event) for part in fabric_turn._parts("s", one)}
+
+
+@pytest.mark.parametrize("delivery_id", [None, "as sent"], ids=["telegram", "slack"])
+def test_an_edit_in_the_queue_is_one_new_text(delivery_id):
+    """Prism e3e6e5af2cfc: also where the event keeps what was typed first, and where the adapter's name stands for the
+    words (Slack)."""
+    first, second = texts("buy one ticket", "and a coffee")
+    first.delivery_id = delivery_id
+    first.record_said(first.text)
+    before = ids(first)
+    first.text = "buy two"
+    inbound_record.mark_edited(first)
+    assert [one.words for one in inbound_record.sent(first)] == ["buy two"]
+    assert not ids(first) & before
+    joined = adapter_batch(first, second)
+    joined.text = "buy three"
+    inbound_record.mark_edited(joined)
+    assert [one.words for one in inbound_record.sent(joined)] == ["buy three"]
+
+
+def test_an_album_of_forwards_keeps_each_captions_own_name():
+    """Prism e18f5a3d7fdf: nobody typed a forward's caption here, so it is read from the text, which Telegram's batch
+    joins before it marks the join."""
+    from plugins.platforms.telegram.adapter import TelegramAdapter
+
+    def item(number, caption):
+        event = MessageEvent(text=caption, source=DM, message_id=f"m{number}", message_type=MessageType.PHOTO)
+        event.record_said(caption, forwarded=True)
+        return event
+    captions = ("buy one ticket", "and a coffee")
+    adapter, pending = TelegramAdapter(PlatformConfig(enabled=True, token="t")), {}
+    for number, caption in enumerate(captions, 1):
+        adapter._merge_into_pending(pending, "album", item(number, caption))
+    [album] = pending.values()
+    assert all(caption in album.text for caption in captions)
+    assert ids(album) == ids(item(1, captions[0])) | ids(item(2, captions[1]))
+
+
+def test_an_unread_voice_steer_is_named_as_the_voice_note_it_was(tmp_path):
+    """Prism 69b4b4184eb5: the leftover was named by the transcript, the note itself by what was typed in it."""
+    from gateway.run import GatewayRunner
+    from gateway.run_busy import leftover_steer_display_metadata, steer_with_provenance
+    from tests.agent.test_steer_leftover_identity import _Control
+    clip = tmp_path / "note.ogg"
+    clip.write_bytes(b"OggS")
+    note = MessageEvent(text="", source=DM, message_id="m1", message_type=MessageType.VOICE, media_urls=[str(clip)],
+                        media_types=["audio/ogg"])
+    note.record_said("", [str(clip)])
+    alone = ids(note)
+    inbound_record.heard(note, [{"path": str(clip), "transcript": "buy one ticket"}])
+    agent = _Control()
+    assert steer_with_provenance(agent, agent.steer, "buy one ticket", internal=False, event=note)
+    left = agent._drain_pending_steer()
+    meta = leftover_steer_display_metadata(agent, left)
+    assert ids(GatewayRunner._leftover_steer_event(left, meta, DM, None)) == alone
+    assert {part["id"] for one in inbound_record.leftover_sent(meta, DM) for part in fabric_turn._parts("s", one)} == alone
+
+
+def test_a_file_that_could_not_be_sent_runs_when_it_comes_again_and_can(tmp_path, monkeypatch):
+    """Prism 6c086199009a: the computer kept the file's name though the model had only the line that it was missing.
+    The same line a second time is nothing new."""
+    path = picture(tmp_path / "cache")
+
+    def message():
+        return entry("look", Sent("m1", words="look", files=(path,)), pictures=[path])
+
+    async def steps(say, asked):
+        fits = fabric_turn.MEDIA_MAX_BYTES
+        monkeypatch.setattr(fabric_turn, "MEDIA_MAX_BYTES", len(PNG) - 1)
+        await say(message())
+        assert isinstance(asked[0], str) and "could not be sent" in asked[0]
+        assert (await say(message()))["already_ran"] is True
+        monkeypatch.setattr(fabric_turn, "MEDIA_MAX_BYTES", fits)
+        await say(message())
+        assert [part["type"] for part in asked[1]] == ["text", "image_url"]
+        assert (await say(message()))["already_ran"] is True and len(asked) == 2
+    there(tmp_path, monkeypatch, steps)
+
+
+def test_no_name_of_a_part_shows_what_the_turn_hides(tmp_path):
+    """Prism 3c9dd35ac239: a CVC is one only beside its card, which another of the joined messages holds."""
+    from tests.gateway.test_card_mask_stores import VISA, _setting
+    with _setting(True):
+        kept = entry(f"Card: {VISA}\nCVC: 817", Sent("m1", words=f"Card: {VISA}"), Sent("m2", words="CVC: 817"))
+        sent = fabric_turn._loaded([kept])
+    assert "817" not in json.dumps([[part["what"] for part in one["parts"]] for one in sent])
+    assert "CVC: 817" not in json.dumps([kept, sent]) and VISA not in json.dumps([kept, sent])
 
 
 def test_old_files_of_turns_are_forgotten_there(tmp_path):

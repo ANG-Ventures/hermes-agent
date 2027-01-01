@@ -349,7 +349,8 @@ def steer_with_provenance(agent: Any, verb: Any, text: str, *, internal: bool, e
             consent = _steer_consent(event, internal)   # bound to the turn it arrived in
             row = getattr(agent, "_turn_user_row", None)
             _record_steer_entry(agent, text, internal=internal, fresh=fresh, record=record,
-                                consent=(row, *consent) if consent else None)   # no row: for the leftover alone
+                                consent=(row, *consent) if consent else None,   # no row: for the leftover alone
+                                made_of=inbound_record.sent(event) if event is not None and not internal else ())
     return accepted
 
 
@@ -435,14 +436,14 @@ def take_unread_person_steer(agent: Any) -> tuple:
 
 
 def _record_steer_entry(agent: Any, text: str, *, internal: bool, fresh: bool, record: Any = None,
-                        consent: Optional[tuple] = None, ticket: Any = None) -> None:
+                        consent: Optional[tuple] = None, ticket: Any = None, made_of: tuple = ()) -> None:
     if not (cleaned := (text or "").strip()):
         return
     attrs = agent.__dict__
     if fresh or not isinstance(attrs.get(_STEER_ENTRIES_ATTR), list):
         attrs[_STEER_ENTRIES_ATTR] = []  # a buffer wiped without a drain (hard cancel) leaves stale entries
     ledger = attrs[_STEER_ENTRIES_ATTR]
-    ledger.append((cleaned, bool(internal), record if isinstance(record, dict) else None, consent, ticket))
+    ledger.append((cleaned, bool(internal), record if isinstance(record, dict) else None, consent, ticket, made_of))
     # A consent trimmed here still counts toward its turn's cap: mark that turn over the cap.
     over = [(e[3][0], None, None) for e in ledger[:-_STEER_ENTRIES_MAX] if len(e) > 3 and e[3]]
     if over:
