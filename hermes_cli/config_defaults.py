@@ -2614,7 +2614,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # review_deadman: a review-deadman tier-1 event on a boomerang-wake card
         # forks a child for the attended read (why-waits comment or surface);
         # false = the owner-wake delivers it as a plain turn (t_1e0ffee4).
-        "boomerang_wake_rows": {"review_all_answered": True, "review_deadman": True},
+        # timer_end: the end of a parked card's timer starts a child beside the chat's own
+        # wake for that timer; false = no child, only that wake (t_ab4a0ffa).
+        "boomerang_wake_rows": {"review_all_answered": True, "review_deadman": True, "timer_end": True},
         # "platform:chat_id" (e.g. "discord:1480525090331561984"). When set,
         # the notifier posts done / ready-for-review / blocked lines there
         # instead of the subscriber's chat; the wake still goes to the

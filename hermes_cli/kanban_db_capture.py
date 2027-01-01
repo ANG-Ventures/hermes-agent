@@ -244,11 +244,14 @@ def linear_moved_due(conn: sqlite3.Connection, cards: Optional[Iterable[str]] = 
         f"AND c.key = CAST(json_extract(m.ids, '$[0]') AS TEXT))){only}", args)]
 
 
-def linear_moved_card(conn: sqlite3.Connection, key: str) -> Optional[str]:
-    """The card whose moved comment ``key`` is."""
-    row = conn.execute(f"SELECT m.task_id FROM {MOVED_TABLE} m, json_each(m.ids) j WHERE j.value = ?",
-                       (int(key),)).fetchone() if _has_moved(conn) else None
-    return row and row[0]
+def linear_moved_cards(conn: sqlite3.Connection, keys: Iterable[str]) -> dict[str, str]:
+    """``{comment key: its card}`` of those of ``keys`` that were moved, in one read of the marks."""
+    wanted = [int(key) for key in keys]
+    if not wanted or not _has_moved(conn):
+        return {}
+    return {str(cid): card for cid, card in conn.execute(
+        f"SELECT j.value, m.task_id FROM {MOVED_TABLE} m, json_each(m.ids) j "
+        "WHERE j.value IN (SELECT value FROM json_each(?))", (json.dumps(wanted),))}
 
 
 def refresh_linear_exclusions(conn: sqlite3.Connection, cards: Optional[list[str]] = None, *, whole: bool = True) -> None:
