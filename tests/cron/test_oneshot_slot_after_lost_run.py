@@ -22,12 +22,16 @@ def _lost_run(home, clock, monkeypatch, *, mode, lane, case, started):  # health
         (home / "scripts/a.py").write_text("print(1)", encoding="utf-8")
         script = {"script": "a.py", "no_agent": True}
     jid = _job(schedule=SLOT, **script)
-    if case == "queued run-now":
-        jobs.trigger_job(jid)
+    if case in {"queued run-now", "unclaimed run-now"}:
+        jobs.trigger_job(jid, "Dry run only.")
     elif case == "own slot":
         clock["now"] += timedelta(hours=1)
     if case != "run-now":
         assert _dispatch() == [jid]
+    if case == "unclaimed run-now":  # the gateway died between the dispatch and the fire claim
+        executions.create_execution(jid, source="builtin")
+        clock["now"] += timedelta(minutes=5)
+        return jid
     claimed = InProcessCronScheduler().claim_fire(jid, manual=case == "run-now")
     assert claimed
     if started:
@@ -39,6 +43,7 @@ def _lost_run(home, clock, monkeypatch, *, mode, lane, case, started):  # health
 
 def _runs_once_at(clock, jid, slot, *, late):  # health: allow F811 -- pytest fixtures
     job = jobs.get_job(jid)
+    assert not job.get("manual_run_at") and not job.get("manual_run_prompt")  # the lost run's, not the reminder's
     assert (job["state"], job["next_run_at"]) == ("scheduled", slot)
     assert not job.get("fire_claim") and not job.get("run_claim")
     if not late:
@@ -82,6 +87,29 @@ def test_a_one_shot_moved_after_its_run_died_runs_at_the_new_time(home, clock, m
     assert InProcessCronScheduler().recover_interrupted() == 1
     assert len(pages) == (lane == "agent")
     _runs_once_at(clock, jid, MOVED_TO, late=late)
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
+@pytest.mark.parametrize("lane", ["agent", "script"])
+def test_a_run_now_lost_before_its_fire_claim_leaves_the_slot(home, clock, monkeypatch, pages, mode, lane):  # health: allow F811 -- pytest fixtures
+    jid = _lost_run(home, clock, monkeypatch, mode=mode, lane=lane, case="unclaimed run-now", started=False)
+    _boot(monkeypatch, "the next boot")
+    assert InProcessCronScheduler().recover_interrupted() == 1
+    _runs_once_at(clock, jid, SLOT, late=False)
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
+def test_a_run_now_queued_after_the_lost_one_keeps_its_prompt(home, clock, monkeypatch, pages, mode):  # health: allow F811 -- pytest fixtures
+    jid = _lost_run(home, clock, monkeypatch, mode=mode, lane="agent", case="queued run-now", started=True)
+    jobs.trigger_job(jid, "The second one.")
+    _boot(monkeypatch, "the next boot")
+    assert InProcessCronScheduler().recover_interrupted() == 1
+    assert _dispatch() == [jid]
+    second = InProcessCronScheduler().claim_fire(jid)
+    assert second and second["manual_run_prompt"] == "The second one."
+    assert jobs.claim_dispatch(jid) and jobs.mark_job_run(jid, True, expected_fire_owner=second["fire_claim"]["by"])
+    executions.finish_execution(second["execution_id"], success=True)
+    _runs_once_at(clock, jid, SLOT, late=False)
 
 
 @pytest.mark.parametrize("mode", ["off", "shadow", "on"])
@@ -132,3 +160,16 @@ def test_a_drained_stop_leaves_the_slot_too(home, clock, monkeypatch, pages, mod
         assert jobs.mark_job_run(jid, True, expected_fire_owner=replay["fire_claim"]["by"])
         executions.finish_execution(replay["execution_id"], success=True)
     _runs_once_at(clock, jid, MOVED_TO if case == "moved" else SLOT, late=False)
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
+def test_a_drained_run_now_is_not_replayed_over_a_slot_that_came_during_the_stop(home, clock, monkeypatch, pages, mode):  # health: allow F811 -- pytest fixtures
+    jid = _lost_run(home, clock, monkeypatch, mode=mode, lane="agent", case="queued run-now", started=True)
+    run_id = executions.latest_execution(jid)["id"]
+    clock["now"] = datetime.fromisoformat(SLOT) - timedelta(minutes=1)
+    assert shutdown_replay.mark_replay_pending(jid, fire_owner=jobs.get_job(jid)["fire_claim"]["by"], run_id=run_id)
+    executions.finish_execution(run_id, success=False, error=shutdown_replay.INTERRUPTED_ERROR)
+    clock["now"] += timedelta(minutes=2)
+    _boot(monkeypatch, "the next boot")
+    InProcessCronScheduler().recover_interrupted()
+    _runs_once_at(clock, jid, SLOT, late=True)

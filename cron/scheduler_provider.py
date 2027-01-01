@@ -315,7 +315,7 @@ class CronScheduler(ABC):
                             and slot.execution_id == row["id"] and slot.due_at == row.get("scheduled_instant")
                             for slot in deciding_rows(job_id))):
                 continue
-            if _release_keeping_slot(job_id, row) != "used":
+            if not _slot_used_or_release(job_id, row):
                 continue
             mark_job_run(
                 job_id, False,
@@ -1068,25 +1068,26 @@ def _shutdown_replay_pass(phase: str) -> None:
         logger.warning("cron shutdown-replay %s-recovery pass failed", phase, exc_info=True)
 
 
-def _release_keeping_slot(job_id: str, attempt: dict[str, Any]) -> str:
-    """``kept``: the pending slot of a one-shot is not the one the lost run was for. Like a hand run's, its ledger
-    row stays and the job only loses the dead claims: a ``last_run_at`` would end the late catch-up of the slot.
-    ``used``: nothing written, the run took the job's slot. ``busy``: the fire fence could not be taken."""
+def _slot_used_or_release(job_id: str, attempt: dict[str, Any]) -> bool:
+    """True, and nothing written: the lost run took the job's slot. Else the pending slot of a one-shot is not the one
+    it was for: like a hand run's, its ledger row stays and the job only loses the dead claims, as a ``last_run_at``
+    would end the late catch-up of the slot. Also False without the fire fence, when ``mark_job_run`` writes nothing
+    either."""
     from cron import extra_fire, jobs as J
 
     def apply(jobs, _i, job):
         if not extra_fire.slot_unused(job, attempt):
-            return "used"
+            return True
         before = copy.deepcopy(job)
         for claim in ("fire_claim", "run_claim"):
             if job.get(claim) is not None:
                 job[claim] = None
-        extra_fire.free_dispatch(job)
+        extra_fire.keep_slot(job, attempt)
         if job != before:
             J.save_jobs(jobs)
-        return "kept"
+        return False
 
-    return J._under_fire_fence(job_id, lambda: J._with_job(job_id, apply, "used")) or "busy"
+    return J._under_fire_fence(job_id, lambda: J._with_job(job_id, apply, True))
 
 
 def _stamp_not_before(last_run: str, claimed_at: str) -> bool:

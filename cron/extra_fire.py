@@ -137,23 +137,42 @@ def is_extra(job: dict[str, Any]) -> bool:
     return isinstance(claim, dict) and bool(claim.get(_CLAIM_KEY))
 
 
+def _died_queued(job: dict[str, Any], claimed: Optional[datetime]) -> bool:
+    """The attempt claimed at *claimed* died before its fire claim: its own run-now still covers the slot. A run-now
+    queued after it is another run."""
+    from cron.jobs import _instant_before, _parse_aware
+
+    asked = _parse_aware(job.get("manual_run_at")) if queued(job) else None
+    return asked is not None and claimed is not None and not _instant_before(claimed, asked)
+
+
 def slot_unused(job: dict[str, Any], attempt: dict[str, Any]) -> bool:
     """Whether a one-shot's pending slot is not the one *attempt* (an executions row) ran for: a run-now ahead of
     the slot, or a slot the job was moved to since. The attempt names its slot, except a run-now, which used none
     that was still to come when it was claimed."""
     from cron.jobs import _instant_before, _parse_aware
 
-    slot = _parse_aware(job.get("next_run_at"))
+    claimed = _parse_aware(attempt.get("claimed_at"))
+    died_queued = _died_queued(job, claimed)
+    slot = _parse_aware(job.get(RESTORE_KEY if died_queued else "next_run_at"))
     if slot is None or (job.get("schedule") or {}).get("kind") != "once":
         return False
-    if (ran_for := _parse_aware(attempt.get("scheduled_instant"))) is not None:
+    if not died_queued and (ran_for := _parse_aware(attempt.get("scheduled_instant"))) is not None:
         return ran_for.timestamp() != slot.timestamp()
-    claimed = _parse_aware(attempt.get("claimed_at"))
     return claimed is not None and _instant_before(claimed, slot)
 
 
-def free_dispatch(job: dict[str, Any]) -> None:
-    """Leave the pending slot of a one-shot one dispatch to run on: the run that died may have spent the last one."""
+def keep_slot(job: dict[str, Any], attempt: dict[str, Any]) -> None:
+    """Leave a one-shot due at the slot *attempt* did not use (``slot_unused``): one dispatch to run on, as the run that
+    died may have spent the last one, and none of that run's markers (its one-use prompt). A run-now queued after it
+    keeps its own."""
+    from cron.jobs import _parse_aware
+
+    if _died_queued(job, _parse_aware(attempt.get("claimed_at"))):
+        job["next_run_at"] = job[RESTORE_KEY]
+    if not queued(job):
+        for key in _MARKERS:
+            job.pop(key, None)
     repeat = job.get("repeat")
     if not isinstance(repeat, dict):
         return
