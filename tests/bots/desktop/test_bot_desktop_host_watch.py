@@ -20,6 +20,7 @@ from tests.bots.desktop.test_bot_desktop_idle_self_stop import _STUBS
 from tests.waiting import wait_until
 from tools.delegate_pool_placement import _HAND_BACK_SCRIPT
 
+SCOPE = "/user.slice/session-9.scope"
 pytestmark = [pytest.mark.platforms("linux"), pytest.mark.live_system_guard_bypass]
 
 
@@ -62,7 +63,10 @@ def host(tmp_path, monkeypatch):
             return d, proc
 
         def watch(self):
-            subprocess.run(["bash", "-c", f"{host_watch.command(str(self.root))} 1 0.1"], input=host_watch.source(), text=True,
+            # A CI runner is itself a systemd service, and a service's desktop is never a candidate: say "login scope".
+            text, main, call = host_watch.source().rpartition("if __name__")
+            text += f"Proc.cgroup = property(lambda p: {SCOPE!r}, lambda p, v: None)\n{main}{call}"
+            subprocess.run(["bash", "-c", f"{host_watch.command(str(self.root))} 1 0.1"], input=text, text=True,
                            check=True, timeout=20)
 
     yield Host()
@@ -92,10 +96,11 @@ def test_a_desktop_run_elsewhere_or_by_a_service_is_not_a_candidate(host, monkey
     """The worker setup publishes its service's desktop under the same root, with the service's own directory as cwd."""
     d, desktop = host.desktop("daedalus")
     procs = host_watch.own_processes()
+    procs[desktop.pid].cgroup = SCOPE
     assert list(host_watch.desktops(str(host.root), procs)) == [str(d)]
     procs[desktop.pid].cgroup = "/user.slice/app.slice/hermes-worker-desktop@daedalus.service"
     assert host_watch.desktops(str(host.root), procs) == {}
-    procs[desktop.pid].cgroup = "/user.slice/session-1.scope"
+    procs[desktop.pid].cgroup = SCOPE
     published = host.root / "published"
     published.mkdir()
     (published / "launcher.pid").write_text(str(desktop.pid), encoding="utf-8")
@@ -131,17 +136,17 @@ def test_only_a_finished_delegations_browser_daemon_is_ended(host, monkeypatch, 
     assert _running(daemon) is not ends
 
 
-def _in_scope(monkeypatch, daemon, *jobs):
+def _in_scope(monkeypatch, daemon, *jobs, comm="sleep"):
     """``daemon`` and ``jobs`` are in one login scope, everything else of this machine in another."""
     real, pids = host_watch.own_processes, {p.pid for p in (daemon, *jobs)}
 
     def own_processes():
         procs = real()
         for p in procs.values():
-            p.cgroup = "/user.slice/session-9.scope" if p.pid in pids else "/other.scope"
+            p.cgroup = SCOPE if p.pid in pids else "/other.scope"
         return procs
     monkeypatch.setattr(host_watch, "own_processes", own_processes)
-    wait_until(lambda: daemon.pid in real() and real()[daemon.pid].comm == "sleep", timeout=10, what="the daemon to exec")
+    wait_until(lambda: daemon.pid in real() and real()[daemon.pid].comm == comm, timeout=10, what="the daemon to exec")
 
 
 def test_a_child_that_left_no_files_still_ends_its_browser_and_frees_the_desktop(host, monkeypatch):
@@ -171,6 +176,7 @@ def test_a_child_that_left_no_files_still_ends_its_browser_and_frees_the_desktop
 
 def test_a_desktop_started_again_while_the_old_one_stops_keeps_its_files(host, monkeypatch):
     d, desktop = host.desktop()
+    _in_scope(monkeypatch, desktop, comm="bash")
     real = host_watch.end
 
     def end(procs):
