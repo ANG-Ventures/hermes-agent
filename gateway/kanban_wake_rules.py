@@ -5,6 +5,8 @@ here. The rows' quotes follow what 1,661 helpers opened on 2026-12-31 (``boomera
 """
 from __future__ import annotations
 
+from typing import Iterable
+
 _WAKES = "boomerang/references/auto-handled-kanban-wakes.md"
 _PRISM = "boomerang/references/prism-sendback-child-reads.md"
 _BLOCKED = "boomerang/references/blocked-assess-child-reads.md"
@@ -137,3 +139,50 @@ def rules_text(row: str) -> str:
     """The row's quotes under their file names, "" for a row with none."""
     return "\n".join(f"{source}:\n" + "\n".join(f"- \"{quote}\"" for quote in quotes)
                      for source, quotes in ROW_RULES.get(row, ()))
+
+
+# --- the verdict rules a lean helper's brief carries itself (t_443be00d) ------------------------------------------
+# In our words, not quoted: what each action makes ``kanban_boomerang_wake._write_action`` do, and what the executor
+# accepts. Change the executor and this text together.
+
+ACTION_MEANINGS = {
+    "complete": "the work is done and you verified it. A card in review is closed with your summary; a card that is "
+                "already done only gets the receipt of your check.",
+    "request_changes": "the handback has a gap you can name. The card goes from review back to its worker with your "
+                       "`findings`, at least one, each a thing to fix. Refused on a card that is not in review.",
+    "redispatch": "the card's own worker should go on with it. The card is sent back or queued again with your summary; "
+                  "you do not pick the worker.",
+    "retry": "the same worker runs again. Only when you measured that what stopped it is gone.",
+    "handled": "nothing is left to do for this event. Only a receipt is written; the card stays in review.",
+    "comment_why_waits": "the card waits on something outside the operator. One comment with your three `why_waits` "
+                         "fields is written; the card stays in review.",
+    "acknowledge": "nothing in the event needs the card's owner. A receipt and your summary as one comment are written; "
+                   "the card's state does not change and no obligation is claimed or resolved.",
+    "approve": "your read passes. One operator APPROVE is stamped at the exact head you name, and the PR then lands. "
+               "Refused when the PR is closed, a draft, held, or at another head.",
+    "surface": "the owner has to decide or act, or you could not establish one of the other actions. The card's state "
+               "does not change; your summary and evidence go to the home session as its starting point, and the summary "
+               "to the card as a comment.",
+}
+
+
+def verdict_rules(allowed: Iterable[str], quotes: str) -> str:
+    """What the allowed actions mean and what the executor accepts, then ``quotes`` (:func:`rules_text` of the row)."""
+    return (
+        "What each allowed action means. The gateway does the one write after it checked your verdict:\n"
+        + "".join(f"- `{action}`: {ACTION_MEANINGS[action]}\n" for action in sorted(allowed))
+        + "Rules for the verdict:\n"
+        "- Verify before you decide. Each `evidence` item is one check you ran in this run: the command and its result. "
+        "Say what you did not check; never report a check you did not run.\n"
+        "- Any other action is refused. Never land, merge or enqueue a PR, arm a lander, edit config or touch another "
+        "card. You may post a comment (it is marked as a subagent's) but need not: the gateway writes your summary, and a "
+        "comment of yours can read as `state moved`.\n"
+        "- When in doubt, `surface`. You cannot ask a question or start a fork: if you need guidance, `surface` and say "
+        "what you need.\n"
+        "- Read the card's status and its PR's head again right before the verdict. If the card was sent back, got a new "
+        "run or changed status, or the head moved, any write is refused as `state moved`: `surface` what you found.\n"
+        "- The verdict names no card, PR, status or worker: the gateway takes those from the event and the live board.\n"
+        "- Exactly one verdict block, with the nonce below, valid JSON, nothing after it. No block, two blocks or a "
+        "wrong nonce: nothing is written and the event goes to the home session unhandled.\n"
+        "- `summary` is one line that stands on its own; the card keeps its first 300 characters.\n"
+        + (f"For this kind of event, quoted from the skill files named (no need to load them):\n{quotes}\n" if quotes else ""))

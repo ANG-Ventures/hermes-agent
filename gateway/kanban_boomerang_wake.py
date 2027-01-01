@@ -674,6 +674,7 @@ from concurrent.futures import ThreadPoolExecutor  # noqa: E402
 
 from gateway import kanban_boomerang_yes as _yes  # noqa: E402
 from gateway import kanban_wake_land_note as _land_note, kanban_wake_timer  # noqa: E402
+from gateway.kanban_wake_rules import rules_text, verdict_rules  # noqa: E402
 import re  # noqa: E402
 import secrets  # noqa: E402
 import time as _time  # noqa: E402
@@ -743,7 +744,11 @@ GOAL = ("Handle this kanban card event per the disposition table: verify, then r
         "<<<BOOMERANG-VERDICT>>> block per spec §5.8; you cannot write the board (D-19). "
         "Report the structured handoff.")
 
-CHILD_GOALS = (GOAL, "Answer a question another agent session asks this session")   # [1]: gateway/session_ask.py
+#: t_443be00d: GOAL of a lean helper. Its brief holds the rules themselves, so it names no table and no spec to look up.
+LEAN_GOAL = ("Handle this kanban card event: verify, then return ONE <<<BOOMERANG-VERDICT>>> block by the rules below; "
+             "you cannot write the board. Report the structured handoff.")
+
+CHILD_GOALS = (GOAL, "Answer a question another agent session asks this session", LEAN_GOAL)   # [1]: gateway/session_ask.py
 #: t_cbd87e59: a wake child that cannot be a fork of a live parent (no live parent, or a model/effort
 #: override the fork cannot carry) runs FRESH: the parent's route, none of its history, this brief.
 MODE_FRESH = "fresh"
@@ -1378,14 +1383,26 @@ YES_HINTS = {"own_repo_review_human": _yes.APPROVE_HINT}
 
 
 def build_goal(entry: dict) -> str:
+    return _goal_text(entry, GOAL)
+
+
+def lean_goal(entry: dict, *, row_quotes: bool = True) -> str:
+    """:func:`build_goal` with the verdict rules in it, for a helper that loads no skill for them (t_443be00d).
+    ``row_quotes`` False: the gateway's own reads, added after this text, quote the row's skill rules already."""
+    row = entry.get("row") or ""
+    return _goal_text(entry, LEAN_GOAL, verdict_rules(ALLOWED.get(row, ()), rules_text(row) if row_quotes else ""))
+
+
+def _goal_text(entry: dict, opening: str, rules: str = "") -> str:
     quoted = "\n".join("> " + ln for ln in str(entry.get("wake_text") or "").splitlines()) or "> (empty)"
     allowed = ", ".join(sorted(ALLOWED.get(entry.get("row") or "", ())))
     brief = ROW_BRIEFS.get(entry.get("row") or "")
     return (
-        f"{GOAL}\n\nDelegation ID `{entry['delegation_id']}`: include it verbatim in your final summary.\n"
+        f"{opening}\n\nDelegation ID `{entry['delegation_id']}`: include it verbatim in your final summary.\n"
         f"verdict_nonce: {entry['verdict_nonce']}\n"
         f"Card {entry['task_id']} (board {entry.get('board') or 'default'}), wake row `{entry.get('row')}`; "
         f"allowed actions: {allowed}.\n"
+        f"{rules}"
         f"{brief(entry) if brief else ''}"
         "End your final message with exactly ONE block, last:\n"
         f"<<<BOOMERANG-VERDICT nonce={entry['verdict_nonce']}>>>\n"
@@ -3720,7 +3737,9 @@ def find_live_child(delegation_id: str) -> Optional[dict]:
 
     with _reg._active_subagents_lock:  # noqa: SLF001
         for rec in _reg._active_subagents.values():  # noqa: SLF001
-            if str(rec.get("goal") or "").startswith((f"{GOAL}\n\nDelegation ID `{delegation_id}`", f"{CHILD_GOALS[1]} (ask {delegation_id},")):
+            if str(rec.get("goal") or "").startswith((
+                    *(f"{goal}\n\nDelegation ID `{delegation_id}`" for goal in (GOAL, LEAN_GOAL)),
+                    f"{CHILD_GOALS[1]} (ask {delegation_id},")):
                 return {**{k: rec.get(k) for k in ("subagent_id", "agent", "started_at", "status")},
                         "session_id": str(getattr(rec.get("agent"), "session_id", "") or "")}
     return None
