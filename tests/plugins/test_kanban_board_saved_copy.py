@@ -28,6 +28,7 @@ ROOT = Path(__file__).resolve().parents[2]
     "open_card_is_checked_again_after_its_questions",
     "open_card_shows_why_a_save_was_refused",
     "editor_closes_only_after_a_save_that_worked",
+    "editor_starts_from_the_newest_card_and_keeps_newer_text",
     "each_card_has_its_own_panel",
     "only_the_newest_save_shows_its_refusal",
     "open_card_that_a_filter_hides_is_checked_too",

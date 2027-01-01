@@ -535,6 +535,52 @@ const cases = {
     }
   },
 
+  // Prism 450cbc089d10, 08ace486e1df, 028a524fb5f3: what an open editor starts from, and which save closes it.
+  async editor_starts_from_the_newest_card_and_keeps_newer_text() {
+    const start = async (body) => {
+      server.write = null;
+      server.task = Object.assign(card("t_2", "ready"), { body, latest_summary: "done so far" });
+      const p = await opened(), panel = await p.panel("t_2");
+      const at = async (test) => p.node(test, await panel.editor("BodyEditor"));
+      const button = async (label) => { (await at((x) => x.type === "Button" && p.text(x) === label)).props.onClick(); await p.render(); };
+      return { p, panel, button,
+        edit: async () => (await at((x) => x.props.title === "Edit description")).props.onClick(),
+        type: async (value) => (await at((x) => x.type === "textarea")).props.onChange({ target: { value } }),
+        shown: async () => { const f = await at((x) => x.type === "textarea"); return f && f.props.value; } };
+    };
+    const no = new Error('409: {"detail":"not now"}');
+
+    let e = await start("A");
+    await e.edit();
+    server.task = Object.assign({}, server.task, { body: "B" });
+    await e.panel.reload(8);
+    assert.strictEqual(await e.shown(), "B", "nothing typed yet: the editor follows the card");
+
+    e = await start("old");
+    await e.edit();
+    await e.type("new");
+    server.write = () => Promise.resolve({ task: Object.assign(card("t_2", "ready"), { body: "new", latest_summary: null }) });
+    server.task = null;  // the save works and the reload after it fails
+    await e.button("Save");
+    await e.edit();
+    assert.strictEqual(await e.shown(), "new", "the next edit starts from what was saved");
+    assert.strictEqual(e.p.named("TaskDetail", e.panel.tree).props.data.task.latest_summary, "done so far");
+
+    e = await start("old");
+    await e.edit();
+    const sent = [later(), later()], left = sent.slice();
+    server.write = () => left.shift();
+    await e.type("first draft");
+    await e.button("Save");
+    await e.type("revised draft");
+    await e.button("Save");
+    sent[1].rej(no);
+    await e.p.render();
+    sent[0].res({});
+    await e.p.render();
+    assert.strictEqual(await e.shown(), "revised draft", "an older save that worked does not close over newer text");
+  },
+
   // The panel moves from card to card without closing: nothing typed for one may be saved to the next.
   async each_card_has_its_own_panel() {
     const p = await opened(), keys = [];

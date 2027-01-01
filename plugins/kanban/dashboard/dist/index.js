@@ -4397,6 +4397,7 @@
     // reloads the drawer); the next save, the × or another card takes it away.
     const [patchErr, setPatchErr] = useState(null);
     const saveSeq = useRef(0);  // the newest save: an older one's refusal says nothing about it
+    const answeredSeq = useRef(0);  // the newest save whose answer the card shows
     // Receipt of the drawer's last write on a Linear board (pending / conflict), scoped to the
     // board and card it wrote (linearReceiptFor drops it once the drawer shows another card).
     const [lastSave, setLastSave] = useState(null);
@@ -4552,7 +4553,20 @@
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(finalPatch),
-        }).then(function (res) { setLastSave(linearSaveReceipt(boardSlug, props.taskId, res)); load(); props.onRefresh(); return true; })
+        }).then(function (res) {
+          setLastSave(linearSaveReceipt(boardSlug, props.taskId, res));
+          // The card shows what was saved even when the reload fails: the next edit starts from it.
+          // This answer has no run summary (the server sends null), so the card keeps the one it has.
+          if (res && res.task && seq > answeredSeq.current) {
+            answeredSeq.current = seq;
+            setData(function (d) {
+              return d && Object.assign({}, d, { task: Object.assign({}, d.task, res.task, { latest_summary: d.task.latest_summary }) });
+            });
+          }
+          load();
+          props.onRefresh();
+          return true;
+        })
           .catch(function (e) {
             if (seq === saveSeq.current) {
               setLastSave(null);
@@ -4913,9 +4927,9 @@
           ? h(TitleEditor, {
               initial: t.title || "",
               onSave: function (newTitle) {
-                return props.onPatch({ title: newTitle }).then(function (saved) { if (saved) props.setEditing(false); });
+                return props.onPatch({ title: newTitle });
               },
-              onCancel: function () { props.setEditing(false); },
+              onClose: function () { props.setEditing(false); },
             })
           : h("span", {
               className: "hermes-kanban-drawer-title-text",
@@ -5261,28 +5275,45 @@
     );
   }
 
+  // The text of an open editor. Until something is typed it is the card's own value, so a reload
+  // shows; what was typed stays until it is saved or cancelled. ``save`` takes doPatch's promise and
+  // closes the editor when that save worked, unless the text was changed or cancelled since.
+  function useDraft(fromCard, close) {
+    const [typed, setTyped] = useState(null);
+    const edits = useRef(0);
+    const set = function (v) { edits.current += 1; setTyped(v); };
+    const cancel = function () { set(null); close(); };
+    return {
+      v: typed === null ? fromCard : typed, set, cancel,
+      save: function (sent) {
+        const at = edits.current;
+        sent.then(function (saved) { if (saved && edits.current === at) cancel(); });
+      },
+    };
+  }
+
   function TitleEditor(props) {
     const { t } = useI18n();
-    const [v, setV] = useState(props.initial);
+    const draft = useDraft(props.initial, props.onClose);
     const save = function () {
-      const trimmed = v.trim();
+      const trimmed = draft.v.trim();
       if (!trimmed) return;
-      props.onSave(trimmed);
+      draft.save(props.onSave(trimmed));
     };
     return h("div", { className: "hermes-kanban-edit-row" },
       h(Input, {
-        value: v, autoFocus: true,
-        onChange: function (e) { setV(e.target.value); },
+        value: draft.v, autoFocus: true,
+        onChange: function (e) { draft.set(e.target.value); },
         onKeyDown: function (e) {
           if (e.key === "Enter") { e.preventDefault(); save(); }
-          if (e.key === "Escape") props.onCancel();
+          if (e.key === "Escape") draft.cancel();
         },
         className: "h-8 text-sm flex-1",
       }),
       h(Button, { onClick: save,
         size: "sm",
       }, tx(t, "save", "Save")),
-      h(Button, { onClick: props.onCancel,
+      h(Button, { onClick: draft.cancel,
         size: "sm",
       }, tx(t, "cancel", "Cancel")),
     );
@@ -5291,28 +5322,28 @@
   function AssigneeEditor(props) {
     const { t } = useI18n();
     const [editing, setEditing] = useState(false);
-    const [v, setV] = useState("");  // set when the editor opens; a reload of the card leaves it alone
+    const draft = useDraft(props.task.assignee || "", function () { setEditing(false); });
     if (!editing) {
       return h("div", { className: "hermes-kanban-meta-row" },
         h("span", { className: "hermes-kanban-meta-label" }, tx(t, "assignee", "Assignee")),
         h("span", {
           className: "hermes-kanban-meta-value hermes-kanban-editable",
-          onClick: function () { setV(props.task.assignee || ""); setEditing(true); },
+          onClick: function () { setEditing(true); },
           title: tx(t, "clickToEditAssignee", "Click to edit assignee"),
         }, props.task.assignee || tx(t, "unassigned", "unassigned")),
       );
     }
     const save = function () {
-      props.onPatch({ assignee: v.trim() || "" }).then(function (saved) { if (saved) setEditing(false); });
+      draft.save(props.onPatch({ assignee: draft.v.trim() || "" }));
     };
     return h("div", { className: "hermes-kanban-meta-row" },
       h("span", { className: "hermes-kanban-meta-label" }, tx(t, "assignee", "Assignee")),
       h(Input, {
-        value: v, autoFocus: true,
-        onChange: function (e) { setV(e.target.value); },
+        value: draft.v, autoFocus: true,
+        onChange: function (e) { draft.set(e.target.value); },
         onKeyDown: function (e) {
           if (e.key === "Enter") { e.preventDefault(); save(); }
-          if (e.key === "Escape") setEditing(false);
+          if (e.key === "Escape") draft.cancel();
         },
         placeholder: tx(t, "emptyAssignee", "(empty = unassign)"),
         className: "h-7 text-xs flex-1",
@@ -5327,28 +5358,28 @@
   function PriorityEditor(props) {
     const { t } = useI18n();
     const [editing, setEditing] = useState(false);
-    const [v, setV] = useState("");  // set when the editor opens; a reload of the card leaves it alone
+    const draft = useDraft(String(props.task.priority || 0), function () { setEditing(false); });
     if (!editing) {
       return h("div", { className: "hermes-kanban-meta-row" },
         h("span", { className: "hermes-kanban-meta-label" }, tx(t, "priority", "Priority")),
         h("span", {
           className: "hermes-kanban-meta-value hermes-kanban-editable",
-          onClick: function () { setV(String(props.task.priority || 0)); setEditing(true); },
+          onClick: function () { setEditing(true); },
           title: tx(t, "clickToEdit", "Click to edit"),
         }, String(props.task.priority)),
       );
     }
     const save = function () {
-      props.onPatch({ priority: Number(v) || 0 }).then(function (saved) { if (saved) setEditing(false); });
+      draft.save(props.onPatch({ priority: Number(draft.v) || 0 }));
     };
     return h("div", { className: "hermes-kanban-meta-row" },
       h("span", { className: "hermes-kanban-meta-label" }, tx(t, "priority", "Priority")),
       h(Input, {
-        type: "number", value: v, autoFocus: true,
-        onChange: function (e) { setV(e.target.value); },
+        type: "number", value: draft.v, autoFocus: true,
+        onChange: function (e) { draft.set(e.target.value); },
         onKeyDown: function (e) {
           if (e.key === "Enter") { e.preventDefault(); save(); }
-          if (e.key === "Escape") setEditing(false);
+          if (e.key === "Escape") draft.cancel();
         },
         className: "h-7 text-xs w-20",
       }),
@@ -5524,9 +5555,9 @@
   function BodyEditor(props) {
     const { t } = useI18n();
     const [editing, setEditing] = useState(false);
-    const [v, setV] = useState("");  // set when the editor opens; a reload of the card leaves it alone
+    const draft = useDraft(props.task.body || "", function () { setEditing(false); });
     const save = function () {
-      props.onPatch({ body: v }).then(function (saved) { if (saved) setEditing(false); });
+      draft.save(props.onPatch({ body: draft.v }));
     };
     return h("div", { className: "hermes-kanban-section" },
       h("div", { className: "hermes-kanban-section-head-row" },
@@ -5536,13 +5567,13 @@
               h(Button, { onClick: save,
                 size: "sm",
               }, tx(t, "save", "Save")),
-              h(Button, { onClick: function () { setEditing(false); },
+              h(Button, { onClick: draft.cancel,
                 size: "sm",
               }, tx(t, "cancel", "Cancel")),
             )
           : h("button", {
               type: "button",
-              onClick: function () { setV(props.task.body || ""); setEditing(true); },
+              onClick: function () { setEditing(true); },
               className: "hermes-kanban-edit-link",
               title: "Edit description",
             }, tx(t, "edit", "edit")),
@@ -5550,9 +5581,9 @@
       editing
         ? h("textarea", {
             className: "hermes-kanban-textarea",
-            value: v,
+            value: draft.v,
             rows: 8,
-            onChange: function (e) { setV(e.target.value); },
+            onChange: function (e) { draft.set(e.target.value); },
           })
         : props.task.body
           ? h(MarkdownBlock, { source: props.task.body, enabled: props.renderMarkdown })
