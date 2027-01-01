@@ -7,11 +7,14 @@ passes, so the model fixes its line instead of asking the owner to run it.
 import os
 import re
 import shlex
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from approval.detection.bounded_scan import scan_clock
 from approval.detection.parser_budget import ScanTimeExceeded
 from hermes_constants import get_default_hermes_root
+
+if TYPE_CHECKING:
+    from cron.lifecycle_shell_walk import Dirs
 
 _BOOTSTRAP_FORM = (
     "launchctl bootstrap passes here when the guard can read the plist: write the uid and the full path out "
@@ -23,9 +26,9 @@ _BOOTSTRAP_CALL_RE = re.compile(r"`(launchctl bootstrap .*)` as an executed laun
 _OUTSIDE_SHELL = "Perform authorized LaunchAgent maintenance from a separate shell outside the gateway"
 
 
-def launchctl_refusal(command: str, *, local_backend: bool) -> str:
-    """The refusal of *command*, whose own text holds a refused launchctl call."""
-    verb, reason, gateway_job = _first_refused_within_limits(command, local_backend)
+def launchctl_refusal(command: str, *, local_backend: bool, cwd: Optional[str] = None) -> str:
+    """The refusal of *command*, run in *cwd*, whose own text holds a refused launchctl call."""
+    verb, reason, gateway_job = _first_refused_within_limits(command, local_backend, cwd)
     if verb == "submit":
         return (
             "Blocked: launchctl submit is restricted inside a supervised gateway regardless of the job label, to "
@@ -63,34 +66,36 @@ def _detached_runner_route() -> str:
     )
 
 
-def _first_refused_within_limits(command: str, local_backend: bool) -> tuple[str, Optional[str], bool]:
+def _first_refused_within_limits(
+    command: str, local_backend: bool, cwd: Optional[str] = None,
+) -> tuple[str, Optional[str], bool]:
     """``_first_refused``; the wording is optional, the refusal is not, so a limit leaves the reason out."""
     try:
         with scan_clock():
-            return _first_refused(command, local_backend)
+            return _first_refused(command, local_backend, cwd)
     except (ScanTimeExceeded, MemoryError, RecursionError):
         return "submit/bootstrap", None, False
 
 
-def _first_refused(command: str, local_backend: bool) -> tuple[str, Optional[str], bool]:
+def _first_refused(command: str, local_backend: bool, cwd: Optional[str]) -> tuple[str, Optional[str], bool]:
     """(verb, reason, whether the reason is that the plist is a gateway job) of the first refused call.
 
     The guard reads the plist on this host. Without *local_backend* the model cannot, so a reason that
     rests on the file is left out."""
-    from cron.lifecycle_guard import refused_launchctl_arguments
+    from cron.lifecycle_guard import _shell_cwds, refused_launchctl_arguments
 
     # None: the plist was written between the decision and this second look.
-    verb, *arguments = next(refused_launchctl_arguments(command), None) or ("",)
+    verb, *arguments = next(refused_launchctl_arguments(command, cwd=cwd), None) or ("",)
     if not verb:
         return "bootstrap", None, False
     if verb.lower() == "submit":
         return "submit", None, False
     reason = _unreadable_argument_reason(arguments)
     if reason is None and local_backend:
-        reason = _unreadable_plist_reason(arguments)
+        reason = _unreadable_plist_reason(arguments, _shell_cwds(command, cwd))
     if reason or not local_backend:
         return "bootstrap", reason, False
-    return "bootstrap", _gateway_job_reason(arguments), True
+    return "bootstrap", _gateway_job_reason(arguments, _shell_cwds(command, cwd)), True
 
 
 def _unreadable_argument_reason(arguments: list[str]) -> Optional[str]:
@@ -104,34 +109,35 @@ def _unreadable_argument_reason(arguments: list[str]) -> Optional[str]:
     return None
 
 
-def _unreadable_plist_reason(arguments: list[str]) -> Optional[str]:
-    from cron.lifecycle_guard import _expand_candidate_path, _read_plist_label_payload
+def _unreadable_plist_reason(arguments: list[str], dirs: "Dirs") -> Optional[str]:
+    from cron.lifecycle_guard import _read_plist_label_payload, plist_candidates
 
     for plist in arguments:
         if not plist.lower().endswith(".plist"):
             continue
-        path = _expand_candidate_path(plist)
-        if path is None or _read_plist_label_payload(path) is None:
+        paths = plist_candidates(plist, dirs)
+        if not paths or any(_read_plist_label_payload(path) is None for path in paths):
             return f"`{plist}` is not on disk yet, or is not a readable plist"
     return None
 
 
-def _gateway_job_reason(arguments: list[str]) -> Optional[str]:
+def _gateway_job_reason(arguments: list[str], dirs: "Dirs") -> Optional[str]:
     """Which part of a readable plist makes it a gateway job (``_plist_declares_gateway_job``)."""
     from cron.lifecycle_guard import (
         _LAUNCHD_GATEWAY_LABEL_RE,
-        _expand_candidate_path,
         _normalize_service_name,
         _plist_declares_gateway_job,
         _plist_program_tokens,
         _read_plist_label_payload,
+        plist_candidates,
         scan_gateway_lifecycle_detail,
     )
     from cron.lifecycle_substitutions import quotable_hit
 
-    for plist in arguments:
-        path = _expand_candidate_path(plist) if plist.lower().endswith(".plist") else None
-        payload = _read_plist_label_payload(path) if path else None
+    for plist, path in [
+            (plist, path) for plist in arguments if plist.lower().endswith(".plist")
+            for path in plist_candidates(plist, dirs)]:
+        payload = _read_plist_label_payload(path)
         if payload is None or not _plist_declares_gateway_job(payload):
             continue
         label = payload.get("Label")

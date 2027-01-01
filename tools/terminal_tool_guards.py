@@ -690,11 +690,11 @@ def gateway_lifecycle_block(
     # budget. The full fail-closed guard below still runs when it does not, so
     # oversized roots never reach shlex here.
     local_backend = env_type == "local"
-    if finds(contains_launchctl_submit_command):
-        return refuse(launchctl_refusal(command, local_backend=local_backend))
     # ``cwd`` is the call's cwd resolved once by terminal_tool (workdir already applied), the directory the
     # launch uses; never re-apply ``workdir`` or read the shared ``env.cwd`` (t_09df9eb7).
     guard_cwd = cwd
+    if finds(lambda text: contains_launchctl_submit_command(text, guard_cwd)):
+        return refuse(launchctl_refusal(command, local_backend=local_backend, cwd=guard_cwd))
     unsafe, refusal, hit = scan_gateway_lifecycle_detail(
         command,
         cwd=guard_cwd,

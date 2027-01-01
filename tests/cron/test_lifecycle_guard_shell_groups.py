@@ -89,6 +89,13 @@ def test_forms_that_were_already_read_still_are(refused, command):
     "f() { bash bad.sh; }; g",
     "f() { if true; then bash bad.sh; fi; }; bash ok.sh",
     "f() { bash bad.sh; }; g() { f; }",
+])
+def test_a_script_in_a_function_nothing_here_names_is_read(refused, command):
+    """Something can still call it: a ``"$1"``, a ``trap``, a later line of the same shell."""
+    assert refused(command)
+
+
+@pytest.mark.parametrize("command", [
     "echo { bash bad.sh }",
     "echo '{ bash bad.sh; }'",
     "{ bash ok.sh; }; if true; then bash ok.sh; fi",
