@@ -161,6 +161,18 @@ class Login(NamedTuple):
     headers: dict[str, str]
 
 
+def _config_headers(wire: Optional[str], url: str, provider: str, requested: Optional[str], key: str) -> dict[str, str]:
+    """The headers the config in scope adds to a lane's calls, as its client puts them together: the model's own, which an
+    Anthropic or Bedrock client leaves out, under those of the lane's provider entry."""
+    from agent.auxiliary_client import _apply_user_default_headers
+    from agent.custom_entry_pool import custom_header_name
+    from agent.header_merge import merge_headers_ci
+    from hermes_cli.config import get_custom_provider_extra_headers
+    return merge_headers_ci(
+        None if wire in ("anthropic_messages", "bedrock_converse") else _apply_user_default_headers(None),
+        get_custom_provider_extra_headers(url, provider_name=custom_header_name(provider, requested, url, key)))
+
+
 def lane_login(task: Any, there: Optional[tuple[str, dict[str, str]]] = None) -> Optional[Login]:
     """Base URL ``task``'s worker will call, when its loop can log in there with what it is sent: the profile's config
     and ``.env``. The worker's own resolver answers from those two (so ``model.base_url`` counts), and the key it finds
@@ -198,7 +210,9 @@ def lane_login(task: Any, there: Optional[tuple[str, dict[str, str]]] = None) ->
                   else bind_state(scope_for_profile(home), secrets=env, hydrate_secrets=False)):
                 door = get_provider_profile(provider)
                 if door is not None and door.keyless_door:
-                    return None if has_stored_login(provider) else Login(door.base_url, {}, {})
+                    wire = door.api_mode_for_model(model or "") or door.api_mode
+                    return None if has_stored_login(provider) else Login(
+                        door.base_url, {}, _config_headers(wire, door.base_url, provider, provider, ""))
                 entry = find_provider_entry(load_config().get("providers"), provider)[1] or {}
                 known = registry_lookup(provider)       # OpenRouter has no row there
                 by_key = known.auth_type == "api_key" if known else bool(entry) or provider == "openrouter"
@@ -211,9 +225,11 @@ def lane_login(task: Any, there: Optional[tuple[str, dict[str, str]]] = None) ->
                 sent = profile_env(Path(home)) if env is None else env
                 if not key or key not in sent.values() or any(map(has_stored_login, pools)):
                     return None
+                headers = _config_headers(runtime.get("api_mode"), url, runtime.get("provider") or provider,
+                                          runtime.get("requested_provider") or provider, key)
             return Login(url, {name: value for name, value in sent.items() if value == key
                                or value.startswith(("http://", "https://")) and url.startswith(value.rstrip("/"))},
-                         dict(runtime.get("extra_headers") or {}))
+                         headers)
         # Asked for every card on every host: once per route and dispatcher tick (t_64d384ee). An error is not kept.
         return route_memo("lane_login", home, resolve, provider, model) if env is None else resolve()
     except (Exception, ConfigBackendUnavailable) as exc:  # health: allow BLE001 -- a provider plugin can raise anything; it must not end the tick
@@ -413,8 +429,9 @@ def _add_bytes(tar: tarfile.TarFile, name: str, data: bytes) -> None:
     tar.addfile(info, io.BytesIO(data))
 
 
-#: In a URL: a name or a password before the ``@``, or a query that gives a value.
-_URL_LOGIN = re.compile(r"://:*[^/\s@:][^/\s@]*@|://[^\s?]*\?\S*=[^&\s#]")
+#: In a URL: a name or a password before the ``@``, or a query that gives a value. Each ``${NAME}`` in it reads as a NUL,
+#: which can be the start of the URL and is no value.
+_URL_LOGIN = re.compile(r"(?:://|\0)[\0:]*[^/\s@:\0][^/\s@]*@|(?:://|\0)[^\s?&]*[?&]\S*=\0*[^&\s#\0]")
 
 
 def _kept(logins: Collection[Login]) -> Callable[[str], bool]:
@@ -438,7 +455,7 @@ def _written_out(value: Any, secret: bool, kept: Callable[[str], bool]) -> bool:
     text = _maskable_secret_text(value)
     if kept(text):
         return False
-    return bool(_mask_candidate(text) if secret else _URL_LOGIN.search(_ENV_REF_RE.sub("", text)))
+    return bool(_mask_candidate(text) if secret else _URL_LOGIN.search(_ENV_REF_RE.sub("\0", text)))
 
 
 def _without_keys(value: Any, kept: Callable[[str], bool], secret: bool = False) -> Any:

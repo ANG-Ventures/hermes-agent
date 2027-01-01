@@ -3,6 +3,7 @@ its end, and one run over the real attach with a scripted loop in the helper's p
 from __future__ import annotations
 
 import base64
+import contextlib
 import io
 import json
 import os
@@ -548,6 +549,63 @@ def test_a_lane_the_host_cannot_rebuild_from_what_is_sent_takes_no_helper(req, m
     if not placed:
         with pytest.raises(hs.NoHelper, match="no pool host can log in"):
             hs.lanes({**asked, "routes": asked["routes"][:1]}, COMMIT)
+
+
+@pytest.mark.parametrize("url, sent", [
+    ("${CDP_ORIGIN}?token=fake-cdp-token-01", False),
+    ("${CDP_ORIGIN}&token=fake-cdp-token-01", False),           # the variable holds the "?" too
+    ("${CDP_SCHEME}me:fake-cdp-token-01@cdp.test/", False),
+    ("wss://cdp.test/?token=${CDP_PART}fake-cdp-token-01", False),
+    ("${CDP_ORIGIN}?token=${CDP_TOKEN}", True),
+    ("wss://${CDP_USER}:${CDP_TOKEN}@cdp.test/", True),
+    ("${CDP_ORIGIN}/devtools", True),
+])
+def test_a_url_that_starts_with_a_variable_is_a_url(req, url, sent):
+    """Its variables were cut out before the look for ``://``, so the token after one went along (t_66d3e058)."""
+    root = hs.Path(req["home"])
+    _profile(root, env="RIG_KEY=fake-rig-key-02\nCDP_ORIGIN=wss://cdp.test/devtools\n", config={
+        "model": {"default": "y", "provider": "rig"}, "browser": {"cdp_url": url, "engine": "auto"},
+        "providers": {"rig": {"base_url": "http://rig.test/v1", "key_env": "RIG_KEY"}}})
+    start = hs._start(req, hs.HelperStub(COMMIT, req), [{"provider": "rig", "model": "y", "hosts": ["pool-1"]}],
+                      root / "profiles" / "alpha")
+    assert _sent_config(start)["browser"] == ({"cdp_url": url, "engine": "auto"} if sent else {"engine": "auto"})
+
+
+@pytest.mark.parametrize("name", ["default_headers", "extra_headers"])
+@pytest.mark.parametrize("wire, value, placed, kept", [
+    ("chat_completions", "fake-tenant-id-01", True, True),
+    ("chat_completions", "${TENANT}", False, True),             # its variable is not sent
+    ("anthropic_messages", "fake-tenant-id-01", True, False),   # that client does not add them: a stray credential
+])
+def test_the_models_own_headers_are_the_lanes_where_its_client_adds_them(req, monkeypatch, name, wire, value, placed, kept):
+    """They were stripped from the config and placement did not see it: the first call went without them (t_66d3e058)."""
+    root = hs.Path(req["home"])
+    _profile(root, env="RIG_KEY=fake-rig-key-02\nTENANT=fake-tenant-id-03\n", config={
+        "model": {"default": "y", "provider": "rig", name: {"X-Tenant": value}},
+        "providers": {"rig": {"base_url": "http://rig.test/v1", "key_env": "RIG_KEY", "api_mode": wire}}})
+    _one_host(monkeypatch)
+    asked = {**req, "routes": [{"provider": "rig", "model": "y"}]}
+    with contextlib.nullcontext() if placed else pytest.raises(hs.NoHelper, match="no pool host can log in"):
+        hs.lanes(asked, COMMIT)
+    start = hs._start(req, hs.HelperStub(COMMIT, req), [{"provider": "rig", "model": "y", "hosts": ["pool-1"]}],
+                      root / "profiles" / "alpha")
+    assert _sent_config(start)["model"][name] == ({"X-Tenant": value} if kept else {})
+
+
+def test_a_keyless_lane_keeps_the_headers_its_client_adds(req, monkeypatch):
+    """Its login is nothing, so its headers were taken for nothing too."""
+    import providers
+    from providers.base import ProviderProfile
+    real, door = providers.get_provider_profile, ProviderProfile(name="door", base_url="http://door.test/v1", keyless_door=True)
+    monkeypatch.setattr(providers, "get_provider_profile", lambda asked: door if asked == "door" else real(asked))
+    root = hs.Path(req["home"])
+    config = {"model": {"default": "y", "provider": "door", "default_headers": {"X-Tenant": "fake-tenant-id-01"}},
+              "providers": {"door": {"base_url": "http://door.test/v1", "extra_headers": {"X-Pass": "fake-door-pass-02"}}}}
+    _profile(root, env="", config=config)
+    start = hs._start(req, hs.HelperStub(COMMIT, req), [{"provider": "door", "model": "y", "hosts": ["pool-1"]}],
+                      root / "profiles" / "alpha")
+    sent = _sent_config(start)
+    assert (sent["model"], sent["providers"]) == (config["model"], config["providers"])
 
 
 def test_a_lane_is_judged_without_the_profiles_env_file(req, monkeypatch):
