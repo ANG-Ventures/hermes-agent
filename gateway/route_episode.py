@@ -49,12 +49,12 @@ def announce_served_route(turn: Any, model: Any, provider: Any, result: dict, fi
         from agent.conversation_loop import is_interrupt_placeholder
         from gateway.session_cli_turn import turn_selects_route
         agent = (ctx.agent_holder or [None])[0]
-        provider = lane_name({"provider": provider, "model": model, "base_url": getattr(agent, "base_url", None),
-                              "requested_provider": getattr(agent, "requested_provider", None)})
+        served = {"provider": provider, "model": model, "base_url": getattr(agent, "base_url", None),
+                  "requested_provider": getattr(agent, "requested_provider", None)}
         _, pin = store.lookup_chat_model_pin(ctx.source)  # ty: ignore[missing-union-attribute]  # checked store
         if pin and not chat_pin_is_own(agent, pin, store.get_chat_model_pin(ctx.session_key)[1]):  # ty: ignore[missing-union-attribute]  # checked store
             # Another session's reply in a pinned chat: one line per reply, wakes included.
-            notice = format_chat_pin_notice(model, provider, pin, reason=result.get("failure_reason"))
+            notice = format_chat_pin_notice(model, lane_name(served), pin, reason=result.get("failure_reason"))
             if notice:
                 _tell(turn, notice)
             return
@@ -64,9 +64,26 @@ def announce_served_route(turn: Any, model: Any, provider: Any, result: dict, fi
         # A wake whose text the chat never gets: a muted diagnostic, or the placeholder of a cut turn.
         if machinery and (ctx.mute_notification_reply or is_interrupt_placeholder(final_response)):
             return
-        _Episode(turn, store, agent, pin or _own_route(agent), pinned=bool(pin)).step(
-            {"provider": provider, "model": model, "requested_provider": getattr(agent, "requested_provider", None),
-             "base_url": getattr(agent, "base_url", None)})
+        _Episode(turn, store, agent, pin or _own_route(agent), pinned=bool(pin)).step(served)
+    except Exception:
+        logger.warning("route episode announcement failed", exc_info=True)
+
+
+def announce_in_process_route(agent: Any, result: Any, display_kind: Any) -> None:
+    """The same lines for a turn that runs outside a gateway (``hermes serve`` keeping its own sessions): they go
+    to the agent's status callback and the open episode lives as long as the agent does. Never raises."""
+    from agent.conversation_loop import is_interrupt_placeholder
+    from gateway.response_filters import is_intentional_silence_agent_result, is_machinery_display_kind
+    try:
+        reply = result.get("final_response") if isinstance(result, dict) and not result.get("failed") else None
+        machinery = is_machinery_display_kind(display_kind)
+        if not reply or is_intentional_silence_agent_result(result, reply, internal=machinery) or (
+                machinery and is_interrupt_placeholder(reply)) or getattr(agent, "_mute_notification_reply", False):
+            return
+        from hermes_cli.config import read_raw_config
+        if _enabled(read_raw_config()):
+            _InProcessEpisode(None, None, agent, _own_route(agent), pinned=False).step(
+                {k: getattr(agent, k, None) for k in ("provider", "model", "requested_provider", "base_url")})
     except Exception:
         logger.warning("route episode announcement failed", exc_info=True)
 
@@ -140,7 +157,7 @@ def _provider_id(route: dict) -> str:
 
 def _same_route(a: dict, b: dict) -> bool:
     from agent.chat_completion_helpers import _model_matches_pin, _route_matches_pin
-    if _route_matches_pin(a, b):
+    if _route_matches_pin(a, b) or _route_matches_pin(*({**r, "provider": lane_name(r)} for r in (a, b))):
         return True
     return bool(a.get("model")) and _model_matches_pin(a["model"], b) and _provider_id(a) == _provider_id(b) != ""
 
@@ -168,14 +185,14 @@ class _Episode:
             if opened:
                 self._returned(opened, label)
         elif self.pinned or _pre_agent(self.agent) or self._fell_back():
-            self._left(opened, _format_model_route_label(served["provider"], served["model"]), label)
+            self._left(opened, _format_model_route_label(lane_name(served), served["model"]), label)
 
     def _fell_back(self) -> bool:
         return getattr(self.agent, "_provider_fallback_active", False) is True
 
     def _left(self, opened: Optional[dict], live: str, label: str) -> None:
         from agent.fallback_cause import away_line, return_time
-        self.turn._flush_route_notice_outbox(episode=True)  # still off the route: a line that was not sent is due
+        self._resend_unsent()  # still off the route: a line that was not sent is due
         if opened and not opened["shown"] and self._muted():
             return
         now, away = time.time(), self._away()
@@ -202,6 +219,9 @@ class _Episode:
         if opened["shown"] and opened["line"] not in unsent and not self._post(f"✅ back on {label}"):
             return  # nothing was sent: the next reply on this route says it
         self._save(None)
+
+    def _resend_unsent(self) -> None:
+        self.turn._flush_route_notice_outbox(episode=True)
 
     def _discard_unsent(self) -> list:
         """A departure still waiting for redelivery was never seen, and is no longer true."""
@@ -235,3 +255,25 @@ class _Episode:
     def _save(self, state: Optional[dict]) -> None:
         self.agent._route_episode = state
         self.store.set_session_metadata(self.turn._ctx.session_key, METADATA_KEY, state)
+
+
+class _InProcessEpisode(_Episode):
+    """No gateway turn, store or outbox: what the agent's own status callback takes is told."""
+
+    def _resend_unsent(self) -> None:
+        pass
+
+    def _discard_unsent(self) -> list:
+        return []
+
+    def _muted(self) -> bool:
+        return False
+
+    def _post(self, line: str) -> bool:
+        return self.agent._emit_status(NoticeText(line, NoticeKind.ROUTE_CHANGE))
+
+    def _load(self) -> Optional[dict]:
+        return getattr(self.agent, "_route_episode", None)
+
+    def _save(self, state: Optional[dict]) -> None:
+        self.agent._route_episode = state
