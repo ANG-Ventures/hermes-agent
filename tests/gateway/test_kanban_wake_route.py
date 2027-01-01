@@ -353,14 +353,15 @@ def test_two_combined_messages_made_one_keep_every_event_of_a_shared_card(env, p
     assert "open P1 9" in whole.text
 
 
-def test_an_overtaken_line_that_holds_a_helpers_read_stays(env):
-    """The read of a helper waited in the card's slot when the event took the slot. Prism a862afbae078."""
+@pytest.mark.parametrize("kept", ["the helper's read", "[card event] t_1: an older event"])
+def test_an_overtaken_line_that_holds_a_text_kept_from_its_slot_stays(env, kept):
+    """It waited in the card's slot when the event took the slot, and has no entry. Prism a862afbae078."""
     tid, other = _open_card(env), _open_card(env)
     _window(straight_to_chat=list(EVENTS))
     _write(tid, EVENTS["detached-run-failed"][0])
     _write(other, EVENTS["detached-run-ok"][0])
     slots = {e.metadata[CARD_ID_KEY]: e for e in tick(env)}
-    for read, left in (([], False), (["the helper's read"], True)):
+    for read, left in (([], False), ([kept], True)):
         mine, its = (copy.deepcopy(slots[t]) for t in (tid, other))
         if read:
             mine.metadata[KEPT_READS_KEY] = read
@@ -369,7 +370,7 @@ def test_an_overtaken_line_that_holds_a_helpers_read_stays(env):
         (digest,) = run_busy.digest_released_wakes([mine, its])
         _status(tid, "done")
         assert fresh.filter_event(digest) is False
-        assert (tid in digest.text, "the helper's read" in digest.text) == (left, left)
+        assert (tid in digest.text, kept in digest.text) == (left, left)
         _status(tid, "review")
 
 

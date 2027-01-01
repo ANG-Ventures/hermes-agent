@@ -32,8 +32,6 @@ META_KEY = "kanban_wake_cards"
 GONE = "gone"
 #: The handback action of an event that went to the chat with no helper (``kanban_wake_route``, t_bde160ae).
 STRAIGHT = "straight_to_chat"
-#: How the line of such an event starts.
-STRAIGHT_TAG = "[card event] "
 OBLIGATION_META_KEY = "kanban_wake_obligations"
 _OBLIGATION_HEADER = re.compile(
     r"\[obligations\] card (t_[0-9a-f]+) has (\d+) open decision\(s\); claim one to hold it:")
@@ -374,10 +372,12 @@ def log_replaced(gone: Any, by: Any, cls: str = REPLACED) -> None:
 
 def carry_cards(digest: Any, event: Any) -> dict:
     """*digest* takes over the card entries of *event*, for their rows when it is delivered. Not their text: the
-    digest has what it shows of it. Returns the digest's state."""
+    digest has what it shows of it. An event that went straight to the chat keeps it, one line: :func:`_drop_digest_lines`
+    compares it. Returns the digest's state."""
     cards = (getattr(event, "metadata", None) or {}).get(META_KEY) or ()
     if cards:
-        digest.metadata[META_KEY] = [*(digest.metadata.get(META_KEY) or ()), *({**c, "text": ""} for c in cards)]
+        digest.metadata[META_KEY] = [*(digest.metadata.get(META_KEY) or ()), *(
+            c if c.get("handback_action") == STRAIGHT else {**c, "text": ""} for c in cards)]
     return digest._wake_digest
 
 
@@ -508,7 +508,7 @@ def _close_dropped(card: dict, cls: str, status: Optional[str]) -> None:
 def _drop_digest_lines(event: Any, judged: list) -> set:
     """t_bde160ae: a combined message that waited behind the chat's turn loses the line of each card whose wakes all went
     straight to the chat and are all overtaken. *judged*: ``(card, overtaken)``. Every other line stays whole, also one
-    that holds a helper's read, and so does a message that is no longer the digest's own text. Returns the cards whose
+    that holds a text with no entry, and so does a message that is no longer the digest's own text. Returns the cards whose
     line is gone."""
     from gateway.run_busy import _render_wake_digest
 
@@ -518,8 +518,9 @@ def _drop_digest_lines(event: Any, judged: list) -> set:
     gone = set()
     for task_id, line in state["cards"].items():
         wakes = [old and card.get("handback_action") == STRAIGHT for card, old in judged if card.get("task_id") == task_id]
-        # A helper's read can wait in the line with no entry of its own (Prism a862afbae078).
-        own = all(isinstance(read, str) and read.startswith(STRAIGHT_TAG) for read in line.get("full") or ())
+        # A text kept from the card's queue slot, a helper's read or an older event, has no entry (Prism a862afbae078).
+        judged_texts = [card.get("text") for card, _old in judged if card.get("task_id") == task_id]
+        own = all(read in judged_texts for read in line.get("full") or ())
         if own and all(wakes) and len(wakes) == len(line["kinds"]):   # a wake in the line that left no entry keeps it
             gone.add(task_id)
     if gone:
