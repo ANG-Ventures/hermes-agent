@@ -9,7 +9,7 @@ admit(sample, need, leases) -> Verdict
            at, os, ncpu, cpu_busy (0..1, /proc/stat or host_statistics delta; never load1), mem_available_gb,
            psi_cpu_some10, psi_mem_some10, psi_io_some10 (Linux; None on darwin), optional psi_mem_some60 (a memory
            stall closes the host until this clears too), procs/maxproc,
-           gpu_free_mib, slo_breach (a latency-SLO guard, e.g. the ACE-AI voice hub: True = saturated).
+           gpu_free_mib, slo_breach (a latency-SLO guard, e.g. a voice service: True = saturated).
   need     Estimate for THIS job class on THIS host: cpus, ram_gb, gpu_mib (from work_estimate.estimate(), the ONE
            estimator every consumer uses (t_9e395789); never a constant).
   leases   estimates already admitted on this host whose job the sample does not show yet (Lease.at > sample.at -
@@ -17,14 +17,14 @@ admit(sample, need, leases) -> Verdict
 Every axis must have room; the first saturated axis is `binding`. An axis the host's OS cannot measure (PSI on
 darwin) is skipped; any other unmeasured required axis REFUSES (fail closed, `unmeasured:<axis>`).
 
-Limits are utilization fractions / pressure percentages per host (Limits), not counts. `cpu_saturable` (ci-box,
-ace-ai, ace-media today) makes the CPU axis a score penalty instead of a refusal; memory, PSI mem/io, procs, GPU and
+Limits are utilization fractions / pressure percentages per host (Limits), not counts. `cpu_saturable` (a
+per-host table flag) makes the CPU axis a score penalty instead of a refusal; memory, PSI mem/io, procs, GPU and
 the SLO guard still refuse. PSI cpu is read into the sample and reported, never an axis (t_0b67f5cd, Ace 2026-12-08
 23:59 Discord 1580131758643351563: "drop it, it's not necessary"): the cpu line (busy_after > cpu_busy_max) is the
 one CPU refusal.
 
-A consumer that runs inside its own cgroup (kanban workers in kanbanw.slice: ci-box MemoryHigh 56G / MemoryMax 60G,
-ace-ai / ace-media 24G) passes ``slice_mem`` (read_slice_memory()): the slice is a second memory axis, free =
+A consumer that runs inside its own cgroup (kanban workers in kanbanw.slice: MemoryHigh 56G / MemoryMax 60G on a
+large host, 24G on a small one) passes ``slice_mem`` (read_slice_memory()): the slice is a second memory axis, free =
 slice limit - slice memory.current - live leases of the slice's classes - this job, so admission refuses at the cap
 the kernel would enforce, not at the (much larger) host MemAvailable bound (Prism 063a212ff63e).
 
@@ -241,7 +241,7 @@ def _mem_free(sample: Mapping, limits: "Limits", held_gb: float, need_gb: float)
 
 def _slow_memory_line(sample: Mapping, limits: "Limits", free: Mapping[str, float]) -> dict:
     """t_d6f4796f: enter on avg10, leave on avg60, same line (the doctrine's load1 / load5 rule). avg10 forgets a stall
-    within one 30 s sample: ACE-MEDIA took 16 starts 31-61 s after a 74 % avg60. No reading, no line."""
+    within one 30 s sample: one host took 16 starts 31-61 s after a 74 % avg60. No reading, no line."""
     if "psi_mem_some10" not in free or not _num(sample.get("psi_mem_some60")):
         return {}
     return {"psi_mem_some60": limits.psi_mem_max - float(sample["psi_mem_some60"])}
@@ -353,7 +353,7 @@ def live_leases(leases: Iterable[Lease], host: str, sample_at: Optional[float], 
 
     ``by_sample_age`` (Limits.ramp_by_sample_age, t_aeb2c1f8): the ramp lasts settle_s PLUS the sample's age at ``now``
     (now - sample_at), so a lease keeps its ramp for exactly as long as it is unsettled for this sample. With the lease-age rule a ci lease 90..120 s old against a ~30 s old sample was charged its full estimate
-    while the sample could not show it yet (2/3 of ci-box's ci charge at cpu-line refusals, t_36393d80 4b). The
+    while the sample could not show it yet (2/3 of the largest CI host's ci charge at cpu-line refusals, t_36393d80 4b). The
     sample's age is bounded by the caller's freshness check (placement DEFAULT_STALE_AFTER_S 60 s).
 
     ``cpu_settle_s`` (Limits.settle_s, t_19259706): the CPU cutoff only. A lease admitted before (sample_at -

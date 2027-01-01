@@ -1,6 +1,7 @@
 """D1 A3: the grammar runs at the comment write, not in a reader."""
 import contextlib
 import sqlite3
+import sys
 
 import pytest
 
@@ -135,11 +136,83 @@ def test_newest_across_boards_and_reopened(conn):
         second = kb.create_task(other, title="copy", board="other")
         other.execute("UPDATE tasks SET id=? WHERE id=?", (tid, second))
         kb.add_comment(other, tid, "bot", CAP)
-        assert decision(tid, "round_cap", "card").board == "other"
-        assert decision(tid, "round_cap", "card", conn=conn).board == "default"
+        assert decision(tid, "round_cap", "card", proofs={"machine"}).board == "other"
+        assert decision(tid, "round_cap", "card", proofs={"machine"}, conn=conn).board == "default"
         other.execute("UPDATE decisions SET value='reopened'")
-        assert decision(tid, "round_cap", "card") is None
+        assert decision(tid, "round_cap", "card", proofs={"machine"}) is None
         assert [r.value for r in decisions(task_id=tid, kind="round_cap")] == ["reopened", "lifted"]
+
+
+def test_a_lower_proof_neither_answers_nor_withdraws(conn, monkeypatch):
+    from hermes_cli.kanban_records_decisions import decision
+
+    def ask(*proofs):
+        row = decision(tid, "round_cap", "card", proofs=proofs, conn=conn)
+        return row and (row.by_actor, row.proof)
+
+    monkeypatch.setattr(ident, "operator_label_proven", lambda name: name == "apollo")
+    tid = kb.create_task(conn, title="whose word")
+    assert kb.claim_task(conn, tid)
+    run = kb.get_task(conn, tid).current_run_id
+    kb.add_comment(conn, tid, "apollo", CAP)
+    for author, proof, how in (("bot", "machine", {}), ("worker", "worker_run", {"run_id": run}),
+                               ("apollo", "unverified", {"unproven_author": True})):
+        kb.add_comment(conn, tid, author, CAP, **how)
+        assert ask("operator", proof) == (author, proof)
+        assert ask("operator") == ("apollo", "operator")
+        conn.execute("UPDATE decisions SET value='reopened' WHERE id=(SELECT MAX(id) FROM decisions)")
+        assert ask("operator", proof) is None
+        assert ask("operator") == ("apollo", "operator")
+    kb.add_comment(conn, tid, "apollo", CAP)
+    conn.execute("UPDATE decisions SET value='reopened' WHERE id=(SELECT MAX(id) FROM decisions)")
+    assert ask("operator") is None
+    with pytest.raises(TypeError):
+        decision(tid, "round_cap", "card", conn=conn)
+
+
+@pytest.mark.parametrize("proofs, error", [
+    ("operator,not_machine", TypeError), ("operator", TypeError), ("", TypeError),
+    (["operator", "not_machine"], ValueError), ({"Operator"}, ValueError)])
+def test_proofs_are_exact_known_labels(conn, proofs, error):
+    from hermes_cli.kanban_records_decisions import decision
+
+    tid = kb.create_task(conn, title="whose word")
+    kb.add_comment(conn, tid, "bot", CAP)
+    with pytest.raises(error, match="proof"):
+        decision(tid, "round_cap", "card", proofs=proofs, conn=conn)
+    assert decision(tid, "round_cap", "card", proofs=iter(["operator", "machine"]), conn=conn).proof == "machine"
+
+
+@pytest.mark.parametrize("mode", ["shadow", "on"])
+def test_no_parser(home, conn, monkeypatch, caplog, mode):
+    """A Python without markdown-it: only a comment whose marker may be a quotation is affected."""
+    rec.switch(home, mandatory_writes=mode)
+    monkeypatch.setitem(sys.modules, "markdown_it", None)
+    tid = kb.create_task(conn, title="no parser")
+    for body in ("a -> b\n> quoted\n```\ncode\n```", f"> {CAP}", CAP):
+        kb.add_comment(conn, tid, "bot", body)
+    assert [r[0] for r in rows(conn)] == ["round_cap"] and "decisions failed" not in caplog.text
+    with pytest.raises(ModuleNotFoundError) if mode == "on" else contextlib.nullcontext():
+        kb.add_comment(conn, tid, "bot", f"```\n{CAP}\n```")
+    assert len(rows(conn)) == 1
+    assert len(kb.list_comments(conn, tid)) == (3 if mode == "on" else 4)
+    assert caplog.text.count("decisions failed in shadow") == int(mode == "shadow")
+
+
+def test_dashboard_name_is_no_operator(conn, monkeypatch):
+    """The dashboard's own route, in a process that holds every operator proof."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from tests.plugins.test_kanban_dashboard_plugin import _load_plugin_router
+
+    monkeypatch.setattr(ident, "operator_label_proven", lambda name: True)
+    monkeypatch.setattr(kb, "_operator_token_state", lambda: "ok")
+    tid = kb.create_task(conn, title="typed in a browser")
+    app = FastAPI()
+    app.include_router(_load_plugin_router(), prefix="/k")
+    sent = TestClient(app).post(f"/k/tasks/{tid}/comments?board=default", json={"body": CAP, "author": "apollo"})
+    assert sent.status_code == 200, sent.text
+    assert rows(conn) == [("round_cap", "card", "lifted", "unverified", None)]
 
 
 def test_human_sendback_run_is_context_not_worker_proof(conn, monkeypatch):

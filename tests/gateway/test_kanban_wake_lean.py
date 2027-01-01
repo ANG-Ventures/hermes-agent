@@ -27,11 +27,16 @@ def test_the_lean_brief_says_what_each_allowed_action_means_and_sends_nobody_to_
 
 
 def test_the_rules_every_row_gets_do_not_take_back_what_one_row_is_told():
-    """One row's helper has to post comments; only a blocked card's retry needs a measured prerequisite."""
+    """One row's helper has to post comments; only a blocked card's retry needs a measured prerequisite; a
+    stopped landing job's line goes back with empty evidence, or the approve gate refuses the PR's next landing."""
     answered = ah.lean_goal(_entry("own_repo_review_all_keys_answered"))
     assert "Post the prism-verdict lines" in answered and "Post the ones the steps below ask for" in answered
     crash, blocked = (ah.lean_goal(_entry(row)) for row in ("crash_first_occurrence", "blocked_assess"))
     assert "prerequisite" not in crash.split("quoted from")[0] and "proves the prerequisite is now satisfied" in blocked
+    stopped = ah.lean_goal(_entry("mechanical_wake"))
+    [rule] = [line for line in stopped.splitlines() if line.startswith("- `evidence`")]
+    assert rule.endswith("unless a step below asks for an empty list.")
+    assert '`"evidence": []`' in stopped.split(rule)[1]
 
 
 @pytest.mark.parametrize("row", sorted(ah.ALLOWED))

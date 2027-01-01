@@ -3,9 +3,14 @@ from __future__ import annotations
 
 import re
 import sqlite3
+from collections.abc import Collection
 from dataclasses import dataclass, replace
 
 from hermes_cli import kanban_records as rec
+
+
+# Every value of decisions.proof. Live writers give the first five; a rebuild and an archive import give the others.
+DECISION_PROOFS = frozenset({"operator", "grant", "worker_run", "machine", "unverified", "rebuilt", "imported"})
 
 
 @dataclass(frozen=True)
@@ -54,8 +59,22 @@ def decisions(*, repo: str | None = None, number: int | None = None, task_id: st
     return sorted(rows, key=lambda d: (d.created_at, d.comment_id or d.id, d.id), reverse=True)
 
 
-def decision(task_id: str, kind: str, subject: str, *, conn: sqlite3.Connection | None = None) -> Decision | None:
-    rows = decisions(task_id=task_id, kind=kind, subject=subject, conn=conn)
+def decision(task_id: str, kind: str, subject: str, *, proofs: Collection[str],
+             conn: sqlite3.Connection | None = None) -> Decision | None:
+    """The newest decision whose proof is one of ``proofs``, None when that one is a withdrawal. A row with another proof
+    neither answers nor withdraws: a worker's or a machine's line cannot replace an operator's. No default: the reader
+    names what it accepts, as labels of ``DECISION_PROOFS``.
+
+    ``round_cap``: a row is NOT yet an override. Also check that its ``reason`` is the bare line ``OPERATOR OVERRIDE:
+    round cap``: a line with more words after it makes a row too ("... round cap and budget"). Such a row can hide an
+    older bare one; a reader that must see that one goes through :func:`decisions`.
+    """
+    if isinstance(proofs, str):
+        raise TypeError(f"proofs takes a collection of labels, not the string {proofs!r}")
+    accepted = frozenset(proofs)
+    if unknown := accepted - DECISION_PROOFS:
+        raise ValueError(f"no such proof: {sorted(map(repr, unknown))}; known: {sorted(DECISION_PROOFS)}")
+    rows = [d for d in decisions(task_id=task_id, kind=kind, subject=subject, conn=conn) if d.proof in accepted]
     return rows[0] if rows and rows[0].value != "reopened" else None
 
 
@@ -143,10 +162,16 @@ def opens_its_comment(conn: sqlite3.Connection, row: Decision) -> bool:
 def _lines(body: str) -> list[tuple[str, str, str, str]]:
     lines = body.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     prose = [_unwrap(line) for line in lines]
-    # Use CommonMark block boundaries, not the landing gate's stop-at-first-container rule.
-    excluded = set()
-    if any(marker in body for marker in ("```", "~~~", ">")):
-        from markdown_it import MarkdownIt
+    found = {}
+    for i, line in enumerate(prose):
+        parsed = None if line.expandtabs(4).startswith("    ") else _parse(line.strip())
+        # "changes requested (...): OPERATOR OVERRIDE: one more round" orders work. It is not a ruling that stops it.
+        if parsed and not (parsed[0] == "ruling" and line != lines[i]):
+            found[i] = (*parsed, line.strip())
+    # Use CommonMark block boundaries, not the landing gate's stop-at-first-container rule. Only for a comment with a
+    # marker in it: without the parser the write of such a comment is refused (in shadow: no row), and of no other.
+    if found and any(marker in body for marker in ("```", "~~~", ">")):
+        from markdown_it import MarkdownIt   # slow to import, and few comments get here
 
         # A wrapped bare fence can open a block, but inside one it is literal text,
         # never a closer. An info string makes that distinction for CommonMark.
@@ -154,16 +179,9 @@ def _lines(body: str) -> list[tuple[str, str, str, str]]:
                     else line for raw, line in zip(lines, prose)]
         for token in MarkdownIt().disable("inline").parse("\n".join(markdown)):
             if token.type in ("fence", "code_block", "blockquote_open") and token.map:
-                excluded.update(range(*token.map))
-    found = []
-    for i, line in enumerate(prose):
-        if i in excluded or line.expandtabs(4).startswith("    "):
-            continue
-        parsed = _parse(line.strip())
-        # "changes requested (...): OPERATOR OVERRIDE: one more round" orders work. It is not a ruling that stops it.
-        if parsed and not (parsed[0] == "ruling" and line != lines[i]):
-            found.append((*parsed, line.strip()))
-    return found
+                for i in range(*token.map):
+                    found.pop(i, None)
+    return list(found.values())
 
 
 def read_comment(author: str, body: str, *, run_id: int | None, grant_id: str | None) -> Comment | None:

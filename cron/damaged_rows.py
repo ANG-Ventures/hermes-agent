@@ -21,6 +21,13 @@ logger = logging.getLogger(__name__)
 FILE_NAME = f"{runtime_state.DB_NAME}.damaged.json"  # that prefix: no profile export ships it (store_pair.scrub)
 MAX_JOBS = 500  # the entries kept longest go first
 MAX_BYTES = 64 * 1024  # of one text; the entry's "bytes" is its full size
+ESCAPED = 6  # the most one byte of text takes in the file: ``\udcff`` for one that is not UTF-8
+ENTRY_BYTES = 2048  # the rest of an entry: the id, a folder name of at most 255 bytes (escaped too), and about 130 more
+
+
+def _max_file_bytes() -> int:
+    """The largest file :func:`keep` writes; a larger one is not its own."""
+    return MAX_JOBS * (ESCAPED * MAX_BYTES + ENTRY_BYTES)
 
 
 def keep(conn: sqlite3.Connection, job_ids: Iterable[str]) -> None:
@@ -36,19 +43,18 @@ def keep(conn: sqlite3.Connection, job_ids: Iterable[str]) -> None:
     if not database:  # an in-memory copy: nothing is replaced
         return
     path = Path(database).with_name(FILE_NAME)
-    if path.is_symlink():  # Hermes never makes one; root would read and write wherever the folder's owner points it
-        logger.warning("cron runtime-state: the damaged row of job(s) %s is replaced, and its text is not kept: %s is "
-                       "a link", ", ".join(sorted(damaged)), path)
-        return
-    kept = read_json_or_empty(path)
     now = datetime.now(timezone.utc).isoformat()
-    for job_id, text in damaged.items():
-        raw = text if isinstance(text, bytes) else str(text).encode()
-        kept.pop(job_id, None)  # to the end: the newest
-        # surrogateescape: text.encode("utf-8", "surrogateescape") gives the stored bytes back
-        kept[job_id] = {"kept_at": now, "bytes": len(raw), "text": raw[:MAX_BYTES].decode("utf-8", "surrogateescape")}
     try:
-        atomic_json_write(path, dict(list(kept.items())[-MAX_JOBS:]), mode=0o600, ensure_ascii=True)
+        # the folder's owner can put a link, a FIFO or a huge file here, and root reads it with the database locked
+        kept = read_json_or_empty(path, follow_symlinks=False, max_bytes=_max_file_bytes())
+        for job_id, text in damaged.items():
+            raw = text if isinstance(text, bytes) else str(text).encode()
+            kept.pop(job_id, None)  # to the end: the newest
+            # surrogateescape: text.encode("utf-8", "surrogateescape") gives the stored bytes back
+            kept[job_id] = {"kept_at": now, "bytes": len(raw),
+                            "text": raw[:MAX_BYTES].decode("utf-8", "surrogateescape")}
+        atomic_json_write(path, dict(list(kept.items())[-MAX_JOBS:]), mode=0o600, ensure_ascii=True,
+                          follow_symlinks=False)
         # root's first write (docker exec) would leave a file the gateway cannot read, only replace
         restore_file_owner(path, preserve_file_owner(path.parent))
     except OSError as exc:

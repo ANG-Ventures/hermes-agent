@@ -233,3 +233,93 @@ def test_a_settled_turn_that_left_a_later_call_open_gets_that_amount_too(no_watc
     sweep()
     assert row("t1") == ("estimated", pytest.approx(1.5))   # another provider's calls were priced already
     assert row("old") == ("estimated", pytest.approx(1.0))
+
+
+def _reasons(turn_id):
+    from plugins.blackbox import store
+    return [r["reason"] for r in json.loads(store.get_turn(turn_id)["cost_receipts_json"])]
+
+
+def _ended_long_ago(*turns):
+    """Each turn ended past WATCH_S; the first one given is the oldest."""
+    from plugins.blackbox import duet_late, store
+    with store._connect() as conn:
+        for n, t in enumerate(turns):
+            at = time.time() - duet_late.WATCH_S - 600 + n
+            conn.execute("UPDATE turns SET ts_start = ?, ts_end = ? WHERE turn_id = ?", (at, at, t))
+
+
+def _repeat(n, usd):
+    msg = "%032x" % n
+    return dr.parse({dr.SPENT: usd, dr.SEAT: SEAT, dr.CHANNEL: ROOM, dr.MESSAGE: msg, dr.REPEAT: "1"}, "chatcmpl-" + msg)
+
+
+def test_an_amount_another_hosts_shim_holds_is_found(no_watcher, monkeypatch):   # t_a2386618
+    """The door answers with one host's shim; the turn ran on another one, which refuses any Host but the door's."""
+    import plugins.blackbox as bb
+    end, row, sweep, owed = no_watcher
+    door, hosts = dr.shim_url().split("/")[2], []
+
+    class Other(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            hosts.append(self.headers["Host"])
+            out = json.dumps({"pending": False, "rows": [_late(2, 2.5)]}).encode()
+            self.send_response(200 if self.headers["Host"] == door else 403)
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Other)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    monkeypatch.setattr(bb, "_config", lambda: {"enabled": True, "alerts_enabled": False, "duet_late_urls": [
+        "http://127.0.0.1:%d/v1" % srv.server_address[1], "http://shim.example/v1"]})
+    try:
+        end("t1", _step(1), _step(2))
+        sweep()
+        assert row("t1") == ("estimated", pytest.approx(2.5)) and hosts == [door]   # the one off this machine is not asked
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_a_shim_that_is_away_leaves_the_turn_open(no_watcher, monkeypatch):
+    import plugins.blackbox as bb
+    end, row, sweep, owed = no_watcher
+    end("t1", _step(1))
+    _ended_long_ago("t1")
+    urls = ["http://127.0.0.1:1/v1"]
+    monkeypatch.setattr(bb, "_config", lambda: {"enabled": True, "duet_late_urls": urls})
+    sweep()
+    assert _reasons("t1") == [dr.CARRIED]
+    urls.clear()
+    sweep()
+    assert _reasons("t1") == ["never_reported"]
+
+
+def test_an_amount_only_a_repeated_answer_brought_is_booked_once(no_watcher):
+    end, row, sweep, owed = no_watcher
+    end("lost", _step(1), _repeat(2, "2.0895"))
+    end("had", _step(3, "1.0"))
+    end("copy", _repeat(3, "1.0"))   # turn "had" has this one
+    sweep()
+    assert row("lost") == ("unknown", None)   # its shim may still say more
+    _ended_long_ago("had", "lost", "copy")
+    sweep()
+    sweep()
+    assert row("lost") == ("estimated", pytest.approx(2.0895))
+    assert row("copy") == ("unknown", None) and _reasons("copy") == ["repeat"]
+
+
+def test_a_step_with_no_amount_says_why(no_watcher):
+    end, row, sweep, owed = no_watcher
+    end("cut", _step(1), _step(2, room="chan_lost"))
+    end("next", _step(3, "1.5"))   # the same room: this amount has step 1's cost too
+    _ended_long_ago("cut", "next")
+    sweep()
+    assert row("cut") == ("unknown", None) and _reasons("cut") == ["in_later_turn", "never_reported"]
+    owed["cut"] = [_late(4, 0.5, "chan_lost")]   # known after all
+    sweep()
+    assert row("cut") == ("partial", pytest.approx(0.5)) and _reasons("cut") == ["in_later_turn", dr.CARRIED, None]

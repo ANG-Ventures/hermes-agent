@@ -344,6 +344,19 @@ def _implementer(conn: sqlite3.Connection, task_id: str, trow, kb) -> Optional[s
     return trow["assignee"]
 
 
+def _refuse_park(conn: sqlite3.Connection, task_id: str, status: str, targets: list) -> bool:
+    """False, with the reason on the card: an operator's close of a ``scheduled`` or ``todo`` card cannot wait in
+    ``review`` for an open successor (t_7ccfade5)."""
+    from hermes_cli import kanban_db as kb
+    prs = [t["successor"] for t in targets]
+    why = (f"{', '.join(prs)} supersedes this card's PR and has not merged, and a {status!r} card cannot wait in "
+           "review for it; close the card again after it merges")
+    _dry.refuse_and_stop(why)
+    with kb.write_txn(conn):
+        kb._append_event(conn, task_id, "completion_route_refused", {"open_prs": prs, "reason": why})
+    return False
+
+
 def park(conn: sqlite3.Connection, task_id: str, targets: list, *, expected_run_id: Optional[int] = None,
          force: bool = False, summary: Optional[str] = None, result: Optional[str] = None,
          metadata: Optional[dict] = None, own_prs=()) -> bool:
@@ -358,6 +371,9 @@ def park(conn: sqlite3.Connection, task_id: str, targets: list, *, expected_run_
     from hermes_cli import kanban_records as _krec
     from hermes_cli import kanban_records_prs as _krp
     from hermes_cli import kanban_records_reviews as _krv
+    status = kb._task_status(conn, task_id)
+    if status in ("scheduled", "todo", "triage"):  # an operator's close starts here; the UPDATE below cannot
+        return _refuse_park(conn, task_id, status, targets)
     _dry.stop(f"would wait in review, not done, for {', '.join(t['successor'] for t in targets)}")
     closed = {t["closed"].lower() for t in targets}
     keep = [p for p in own_prs if str(p).lower() not in closed]

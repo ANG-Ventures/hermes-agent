@@ -224,7 +224,8 @@ class AdmitMixin:
                 active = tuple(row.id for row in transcript.active()) if transcript is not None else ()
                 if active != tuple(rewrite.expected_active_ids):
                     raise RuntimeError("active transcript changed before the replacement could be persisted")
-                messages.replace_transcript(SessionId(rewrite.session_id), [_new_message(m) for m in rewrite.messages], ReplaceMode.PRESERVE_EXISTING_ARCHIVE, reject_active_turn_lease=True)
+                messages.replace_transcript(SessionId(rewrite.session_id), [_new_message(m) for m in rewrite.messages],
+                                            ReplaceMode.ARCHIVE_DROPPED if rewrite.archive_dropped else ReplaceMode.PRESERVE_EXISTING_ARCHIVE, reject_active_turn_lease=True)
         except (AuthorityRefusal, *STORE_FAILURES):
             raise
         except Exception as exc:

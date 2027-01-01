@@ -1,5 +1,8 @@
 """A damaged runtime row is replaced by the mirror's copy, and its text can still be read afterwards."""
 import json
+import os
+import signal
+import socket
 import sqlite3
 
 import pytest
@@ -122,6 +125,90 @@ def test_a_link_at_the_archives_name_is_refused(tmp_path, caplog, there):
     assert rs.read_all(cron_dir)["a"] == MIRROR
     assert (target.read_text() == "{}") if there else not target.exists()
     assert "is a link" in caplog.text and "2026-02-" not in caplog.text
+
+
+@pytest.mark.require_symlinks
+def test_a_link_planted_between_the_read_and_the_write_is_not_followed(tmp_path, monkeypatch):
+    """Who can write the folder can plant it at any step: it is replaced, and the text is still kept."""
+    cron_dir, secret = tmp_path / "cron", tmp_path / "secret"
+    cron_dir.mkdir()
+    secret.write_text("root's")
+    archive, read = cron_dir / damaged_rows.FILE_NAME, damaged_rows.read_json_or_empty
+
+    def read_then_plant(path, **kwargs):
+        kept = read(path, **kwargs)
+        archive.symlink_to(secret)
+        return kept
+
+    monkeypatch.setattr(damaged_rows, "read_json_or_empty", read_then_plant)
+    with rs.transaction(cron_dir) as conn:
+        _damage(conn, "a", TORN)
+        rs.upsert_rows(conn, {"a": MIRROR})
+    assert secret.read_text() == "root's"
+    assert not archive.is_symlink() and _kept(cron_dir) == {"a": TORN}
+
+
+def _put_fifo(path):
+    os.mkfifo(path)
+
+
+def _put_socket(path):
+    with socket.socket(socket.AF_UNIX) as server:
+        server.bind(os.path.relpath(path))  # sun_path is short
+
+
+def _put_too_big(path):
+    path.touch()
+    os.truncate(path, 1 << 28)  # sparse
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("put, why", [(_put_fifo, "is not a regular file"), (_put_socket, "is not a regular file"),
+                                      (_put_too_big, "over the limit")], ids=["fifo", "socket", "too-big"])
+def test_what_cannot_be_read_in_bounded_time_is_refused(tmp_path, monkeypatch, caplog, put, why):
+    """The read runs inside the write transaction: a FIFO would hold the database until somebody writes to it."""
+    monkeypatch.chdir(tmp_path)
+    archive = tmp_path / damaged_rows.FILE_NAME
+    put(archive)
+    there = archive.stat()
+
+    def expired(*_):
+        pytest.fail("the read of the archive did not return")
+
+    before = signal.signal(signal.SIGALRM, expired)
+    signal.alarm(20)
+    try:
+        with rs.transaction(tmp_path) as conn:
+            _damage(conn, "a", TORN)
+            rs.upsert_rows(conn, {"a": MIRROR})
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, before)
+    assert rs.read_all(tmp_path)["a"] == MIRROR
+    assert archive.stat().st_ino == there.st_ino
+    assert "could not be kept" in caplog.text and why in caplog.text
+
+
+def test_an_archive_nested_too_deep_is_replaced(tmp_path):
+    """Its RecursionError would undo the write, at every load."""
+    (tmp_path / damaged_rows.FILE_NAME).write_bytes(TOO_DEEP)
+    with rs.transaction(tmp_path) as conn:
+        _damage(conn, "a", TORN)
+        rs.upsert_rows(conn, {"a": MIRROR})
+    assert rs.read_all(tmp_path)["a"] == MIRROR and _kept(tmp_path) == {"a": TORN}
+
+
+def test_the_largest_file_it_writes_is_read_back(tmp_path, monkeypatch):
+    """Refusing its own file would end the archive for good."""
+    monkeypatch.setattr(damaged_rows, "MAX_JOBS", 3)
+    ids = [f"{n}" + "\x01" * 254 for n in range(3)]  # escaped to six bytes each, as is every byte of the text
+    for jid in (*ids, ids[0]):
+        with rs.transaction(tmp_path) as conn:
+            _damage(conn, jid, b"\xff" * (damaged_rows.MAX_BYTES + 1))
+            rs.upsert_rows(conn, {jid: MIRROR})
+    assert _kept(tmp_path).keys() == set(ids)
+    size = (tmp_path / damaged_rows.FILE_NAME).stat().st_size
+    assert size <= damaged_rows._max_file_bytes() < size * 1.01
 
 
 def test_one_bounded_entry_per_job(tmp_path, monkeypatch):

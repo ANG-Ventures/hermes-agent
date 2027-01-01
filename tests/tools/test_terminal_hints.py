@@ -292,7 +292,9 @@ class TestProcessLimit:
 
     @pytest.mark.platforms("linux")
     @pytest.mark.parametrize("session, output", [
-        ({"refused": 0}, REFUSED), ({"limit": "max"}, REFUSED), ({}, "error: something else")])
+        ({"refused": 0}, REFUSED), ({"limit": "max"}, REFUSED),
+        ({"limit": "634292"}, REFUSED),          # a login slice that only counts another session's refusals
+        ({}, "error: something else")])
     def test_says_nothing_when_the_limit_was_not_the_cause(self, tmp_path, monkeypatch, session, output):
         self._session(tmp_path, monkeypatch, **session)
         assert process_limit_note(output) is None

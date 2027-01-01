@@ -169,6 +169,11 @@ def test_root_hands_back_the_file_it_published_never_a_link(cron_store, tmp_path
     write()
     assert store_file.is_symlink() and str(real) in root_writer
 
+    secured = []
+    monkeypatch.setattr(jobs, "_secure_file", secured.append)
+    write()
+    assert real in secured and store_file not in secured  # the shared helper refuses a link
+
     def swap(path):  # runs between the publish and the chown
         if path == store_file:
             path.unlink()

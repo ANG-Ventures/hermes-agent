@@ -18,6 +18,7 @@ from gateway.config import GatewayConfig, Platform
 from gateway.relay.holder_link import HolderLink, framed
 from gateway.session import SessionSource, SessionStore
 from tests.fabric.coordinator_fake import Coordinator
+from tests.fabric.placed_runner import PlacedRunner
 from tests.waiting import async_wait_until
 
 KEY = b"k" * 32
@@ -360,7 +361,7 @@ def test_a_session_root_inside_the_computers_own_home_replaces_none_of_its_files
 # ---- the gateway's side
 
 
-class Runner:
+class Runner(PlacedRunner):
     """What ``fabric_turn`` reads of the gateway's runner."""
 
     def __init__(self, store, hosts, model_choice=None, channel=None):
@@ -375,10 +376,6 @@ class Runner:
 
     def _run_still_current_fn(self, _key, _generation):
         return lambda: True
-
-    @staticmethod
-    def _proxy_error_result(text):
-        return {"final_response": text, "messages": [], "api_calls": 0, "tools": []}
 
     def _session_model_override(self, _key):
         return self._choice

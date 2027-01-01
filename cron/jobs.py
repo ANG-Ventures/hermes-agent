@@ -3295,7 +3295,7 @@ def _write_definitions_file(defs: list[dict[str, Any]], *, removed_ids: Collecti
         _unlink_quiet(tmp_path)
         raise
     fsync_directory(replaced.parent)
-    _secure_file(jobs_file)
+    _secure_file(replaced)
     _preserve_file_ownership(replaced, stat_before)
     _record_load_stamp(None)
 
@@ -4787,7 +4787,7 @@ def _save_jobs_unlocked(
                 return False  # a newer mirror, or not the file of *over*; _publish_jobs_json dropped tmp
             tmp_path = None
             fsync_directory(replaced.parent)
-            _secure_file(jobs_file)
+            _secure_file(replaced)
             _preserve_file_ownership(replaced, _stat_before)
             # Invalidate (never refresh) the stamp: a refresh would let a nested save certify disk
             # against an OUTER caller's stale payload. Later saves take the full merge (fail-safe).
@@ -5106,7 +5106,7 @@ def _publish_runtime_mirror(jobs: list[Any], mirror_mark: Optional[tuple[float, 
         _unlink_quiet(tmp_path)
         raise
     fsync_directory(replaced.parent)
-    _secure_file(path)
+    _secure_file(replaced)
     _preserve_file_ownership(replaced, stat_before)
     return True
 

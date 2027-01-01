@@ -5,6 +5,8 @@ words, so that the same message delivered again has the same name and does not r
 the platform's own: the event's text as the turn handler has it has a bound skill put before it on a new
 session only, and the text the model is sent differs again. The real turn handler runs here up to the point
 where it asks ``run_off_host``."""
+import copy
+import json
 from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -17,7 +19,6 @@ from gateway.platforms.event import MessageEvent, MessageType
 from gateway.run import GatewayRunner
 from gateway.session import SessionEntry, SessionSource
 from gateway.session_authority import initialize_session_authority
-from gateway.session_context import _SESSION_TURN_EVENT
 from gateway.session_envelope import restore_native
 from gateway.session_queue_batch import _native_key
 from gateway.turn_context import TurnContext
@@ -87,11 +88,11 @@ async def test_a_message_delivered_again_to_a_session_that_is_no_longer_new_has_
     first = await _handed_over(tmp_path, monkeypatch, new_session=True, said=said)
     again = await _handed_over(tmp_path, monkeypatch, new_session=False, said=said)
     assert "Follow alpha procedures." in first["message"] and "Follow alpha procedures." not in again["message"]
-    assert first["persist"]["words"] == again["persist"]["words"] == QUESTION
+    assert [one.words for turn in (first, again) for one in turn["persist"]["sent"]] == [QUESTION, QUESTION]
     names = [fabric_turn._entry("words-test", turn["message"], turn["inbound_message_id"], turn["persist"])["owner"]
              for turn in (first, again)]
     assert names[0] == names[1]
-    edited = {**again["persist"], "words": QUESTION + " (edited)"}
+    edited = {**again["persist"], "sent": (again["persist"]["sent"][0]._replace(words=QUESTION + " (edited)"),)}
     assert fabric_turn._entry("words-test", again["message"], "m1", edited)["owner"] != names[0]
 
 
@@ -109,11 +110,16 @@ async def test_a_voice_note_delivered_again_has_the_same_name_whatever_was_heard
 # ---- card t_a10bd3a7: what names a message whose platform gives it no message id, and an edit on Slack
 
 
-def _name(turn, event=None):
+def _name(turn):
     """The name of a handed-over turn's message, as ``_on_pinned_host`` makes it."""
-    _SESSION_TURN_EVENT.set(event)
-    return fabric_turn._entry("words-test", turn["message"], turn["inbound_message_id"], turn["persist"],
-                              fabric_turn._revision(turn["inbound_message_id"]))["owner"]
+    return fabric_turn._entry("words-test", turn["message"], turn["inbound_message_id"], turn["persist"])["owner"]
+
+
+def _names(turn):
+    """The ids the pool computer keeps of a handed-over turn."""
+    return {part["id"] for delivery in
+            fabric_turn._entry("words-test", turn["message"], turn["inbound_message_id"], turn["persist"])["deliveries"]
+            for part in delivery["parts"]}
 
 
 async def _as_follow_up(monkeypatch, event, prepare=None):
@@ -193,9 +199,9 @@ async def test_a_message_with_no_message_id_has_the_same_name_when_it_is_deliver
     assert _name(waited) == _name(first)
 
 
-async def _simplex_file(tmp_path, *, late, caption="here you go"):
+async def _simplex_file(tmp_path, *, late, caption="here you go", after=False):
     """The event a SimpleX adapter that was just started makes of a picture: whole, or its caption alone because the
-    file was *late*."""
+    file was *late*; *after*: the late file's own, without the caption."""
     from plugins.platforms.simplex.adapter import SimplexAdapter
     adapter, events = SimplexAdapter(PlatformConfig(enabled=True, extra={"ws_url": "ws://127.0.0.1:1"})), []
     adapter._enqueue_text_event = events.append
@@ -210,12 +216,14 @@ async def _simplex_file(tmp_path, *, late, caption="here you go"):
                          "content": {"type": "rcvMsgContent", "msgContent": {"type": "image", "text": caption}},
                          "file": {"fileId": 61, "fileName": "snap.jpg", "fileStatus": {"type": "rcvTransfer"}}}}
     if late:
-        await adapter._on_new_chat_items({"chatItems": [item]})
+        await adapter._on_new_chat_items({"chatItems": [copy.deepcopy(item)]})
         await next(iter(adapter._pending_file_timeouts.values()))
-    else:
+    if after:
+        events.clear()
+    if after or not late:
         item["chatItem"]["file"].update(fileStatus={"type": "rcvComplete"}, fileSource={"filePath": str(picture)})
         await adapter._on_rcv_file_complete({"chatItem": item})
-    assert [bool(event.media_urls) for event in events] == [not late]
+    assert [bool(event.media_urls) for event in events] == [after or not late]
     return events[0]
 
 
@@ -223,14 +231,16 @@ async def _simplex_file(tmp_path, *, late, caption="here you go"):
 async def test_a_simplex_file_that_comes_after_its_caption_ran_is_not_skipped(tmp_path, monkeypatch):
     """Prism 3b0eeb6a2db3: the caption of a late file runs alone. After a restart the adapter has forgotten that and
     hands on the whole message, same id and same words: under the caption's name its file reached nobody."""
-    async def name(*, late, waited=False):
-        event = await _simplex_file(tmp_path, late=late)
-        return _name(await (_as_follow_up(monkeypatch, event) if waited else
-                            _handed_over(tmp_path, monkeypatch, event=event)))
-    caption, whole = await name(late=True), await name(late=False)
-    assert caption != whole
-    assert await name(late=True, waited=True) == caption
-    assert await name(late=False, waited=True) == whole
+    async def names(*, waited=False, **how):
+        event = await _simplex_file(tmp_path, **how)
+        return _names(await (_as_follow_up(monkeypatch, event) if waited else
+                             _handed_over(tmp_path, monkeypatch, event=event)))
+    caption, whole = await names(late=True), await names(late=False)
+    assert caption < whole
+    assert await names(late=True, waited=True) == caption
+    assert await names(late=False, waited=True) == whole
+    # The file ran without its caption, which had run alone: nothing of the whole message is new.
+    assert caption | await names(late=True, after=True) == whole
     # A typed /approve is used up by the id, so the id itself stays the same.
     assert (await _simplex_file(tmp_path, late=True)).delivery_id == (await _simplex_file(tmp_path, late=False)).delivery_id
 
@@ -240,13 +250,21 @@ async def test_a_signal_photo_that_could_not_be_fetched_the_first_time_is_not_sk
     """Prism bba7a53c4406: a message of two photos runs with the one that was fetched. Delivered again with both, it
     had the same name and the second photo reached nobody. With the same photos it is the same message, wherever
     they were kept."""
-    async def name(**photos):
+    fetched = []
+
+    async def names(**photos):
+        for photo, content in photos.items():
+            if content is not None:
+                fetched.append(tmp_path / f"{len(fetched)}.jpg")    # a path of its own at each fetch
+                fetched[-1].write_bytes(content)
+                photos[photo] = str(fetched[-1])
         event = await _signal(monkeypatch, 1700000000000, photos=photos)
         assert len(event.media_urls) == sum(path is not None for path in photos.values())
-        return _name(await _handed_over(tmp_path, monkeypatch, event=event))
-    both = await name(a="/cache/1.jpg", b="/cache/2.jpg")
-    assert await name(a="/cache/1.jpg", b=None) != both
-    assert await name(a="/cache/3.jpg", b="/cache/4.jpg") == both
+        return _names(await _handed_over(tmp_path, monkeypatch, event=event))
+    first, both = await names(a=b"one", b=None), await names(a=b"one", b=b"two")
+    assert first < both and len(both) == 3      # the text, the photo that ran, and the one that did not
+    assert await names(a=b"one", b=b"two") == both
+    assert len(await names(a=None, b=b"two") & first) == 1      # as many files, and another one
 
 
 @pytest.mark.asyncio
@@ -303,8 +321,38 @@ async def test_the_durable_queue_keeps_the_delivery_id_and_still_joins_waiting_m
         assert [restore_native(row["payload"]).delivery_id for row in rows] == [first.delivery_id, second.delivery_id]
         live = SimpleNamespace(source=first.source)
         assert _native_key(live, rows[0]) is not None and _native_key(live, rows[0]) == _native_key(live, rows[1])
+        # ``/queue edit`` of one whose adapter names its version beside the id (Slack): the new text is not that version.
+        slack = await _signal(monkeypatch, 1700000000002, "buy one")
+        slack.message_id, slack.delivery_id = "m3", "as sent"
+        receipt = await authority.admit_native(slack)
+        store = authority.persistence.admissions
+        store.replace_queued_text(epoch=authority.epoch, session_id=receipt.ref.session_id,
+                                  admission_id=receipt.admission_id, text="buy two")
+        [row] = [row for row in store.list(session_id=receipt.ref.session_id, pending_only=False)
+                 if row.admission_id == receipt.admission_id]
+        assert inbound_record.sent(restore_native(row.payload)) == (inbound_record.Sent("m3", words="buy two"),)
     finally:
         close_stores_under(authority.persistence.scope.profile_dir)
+
+
+@pytest.mark.asyncio
+async def test_the_durable_queue_keeps_what_was_typed_where_the_text_holds_more(tmp_path, monkeypatch):
+    """A turn that waited in memory has its adapter's note of the typed words, and one read back from its row has not:
+    the same message had two names."""
+    from gateway.session_envelope import prepare_native
+    monkeypatch.setenv("SIGNAL_ALLOWED_USERS", "*")
+    monkeypatch.setenv("SIGNAL_ALLOW_ALL_USERS", "true")
+    from tests.gateway.test_signal import _make_signal_adapter
+    event = await _signal(monkeypatch, 1700000000000, "> somebody else's words\nbuy one ticket")
+    event.record_said(event.text)
+    runner = GatewayRunner(GatewayConfig(sessions_dir=tmp_path / "sessions"))
+    adapter = _make_signal_adapter(monkeypatch)
+    adapter.gateway_runner, runner.adapters = runner, {Platform.SIGNAL: adapter}
+    await initialize_session_authority(runner, profile_id="default", instance_id="named")
+    runner._wire_adapter_handlers(adapter)
+    restored = restore_native(json.loads(json.dumps(await prepare_native(runner, event))))
+    assert inbound_record.sent(restored) == inbound_record.sent(event)
+    assert inbound_record.sent(event)[0].words != event.text
 
 
 SLACK_TS = "1787365409.908499"
@@ -324,6 +372,8 @@ async def _slack(text, edited=None, unfurl=False):
     where = {"channel": "D123", "channel_type": "im", "team": "T1"}
     if edited:
         message["edited"] = {"user": "U_USER", "ts": edited}
+    if unfurl:
+        message["attachments"] = [{"title": "A table for two", "title_link": "https://example.com/a", "text": "Open late"}]
     if edited or unfurl:
         at = edited or "1787365411.012100"
         await adapter._handle_slack_message({"type": "message", "subtype": "message_changed", "ts": at, "event_ts": at,
@@ -340,7 +390,7 @@ async def test_a_slack_edit_after_a_restart_is_a_message_of_its_own(tmp_path, mo
     edit back to the first words, and any edit when both it and the message waited behind a running turn."""
     async def name(event, waited=False):
         turn = await (_as_follow_up(monkeypatch, event) if waited else _handed_over(tmp_path, monkeypatch, event=event))
-        return _name(turn, event)
+        return _name(turn)
     for waited in (False, True):
         sent = await name(await _slack("Use draft A"), waited)
         edit = await name(await _slack("Use draft B", edited="1787365500.000100"), waited)
@@ -351,7 +401,14 @@ async def test_a_slack_edit_after_a_restart_is_a_message_of_its_own(tmp_path, mo
 
 
 @pytest.mark.asyncio
-async def test_a_slack_link_preview_is_no_edit(monkeypatch):
-    """Slack sends a link preview as a change of the message too, with no ``edited``: it is no new input."""
-    assert (await _slack("see https://example.com/a", unfurl=True)).delivery_id is None
-    assert (await _slack("Use draft A")).delivery_id is None
+async def test_a_slack_link_preview_is_no_edit(tmp_path, monkeypatch):
+    """Slack sends a link preview as a change of the message too, with no ``edited``: it is no new input. An adapter
+    that was restarted hands it on, with the preview in its text: that gave it a name of its own, and the pool
+    computer ran the message twice."""
+    async def name(event, waited=False):
+        return _name(await (_as_follow_up(monkeypatch, event) if waited else
+                            _handed_over(tmp_path, monkeypatch, event=event)))
+    words = "book the table on https://example.com/a"
+    sent, preview = await _slack(words), await _slack(words, unfurl=True)
+    assert "A table for two" in preview.text and "A table for two" not in sent.text
+    assert await name(sent) == await name(preview) == await name(await _slack(words, unfurl=True), waited=True)
