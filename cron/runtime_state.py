@@ -1197,15 +1197,18 @@ def _report_bad_record(table, jid, text):
     logging.getLogger(__name__).error("Unreadable %s for cron job %s; skipping record", table, jid)
 
 
-def read_records(conn: sqlite3.Connection, *, isolate=False) -> Records:
-    """Every record. Raises (``sqlite3.Error`` / ``ValueError``) when one cannot be read: a caller must
-    never take an unreadable pause for "no pause". A database without the tables has no records."""
+def read_records(conn: sqlite3.Connection, *, isolate=False, job_id: Optional[str] = None) -> Records:
+    """Every record (with *job_id*, only that job's). Raises (``sqlite3.Error`` / ``ValueError``) when one cannot
+    be read: a caller must never take an unreadable pause for "no pause". A database without the tables has no
+    records."""
     out = Records()
     if conn.execute("SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN"
                     " ('job_override', 'job_local', 'job_retired')").fetchone()[0] == 0:
         return out
     out.live = bool(_state(conn, "overrides_live"))
-    for jid, at, cleared, reason in conn.execute("SELECT job_id, at, cleared_at, reason FROM job_retired"):
+    only, args = ("1", ()) if job_id is None else ("job_id=?", (job_id,))
+    for jid, at, cleared, reason in conn.execute(
+            f"SELECT job_id, at, cleared_at, reason FROM job_retired WHERE {only}", args):
         out.retirements.add((jid, at))
         if cleared is None:
             out.standing.add(jid)
@@ -1215,7 +1218,7 @@ def read_records(conn: sqlite3.Connection, *, isolate=False) -> Records:
         else:
             out.cleared[jid] = max(cleared, out.cleared.get(jid, ""))
     for jid, group, value, reason, at, digest in conn.execute(
-            'SELECT job_id, "group", value_json, reason, at, base_digest FROM job_override'):
+            f'SELECT job_id, "group", value_json, reason, at, base_digest FROM job_override WHERE {only}', args):
         try:
             if group not in LIVE_GROUPS:
                 raise ValueError(f"job_override {jid!r} has an unknown group {group!r}")
@@ -1236,7 +1239,7 @@ def read_records(conn: sqlite3.Connection, *, isolate=False) -> Records:
             "reason": reason, "at": at, "base_digest": digest}
     for jid, text, at in conn.execute(
             "SELECT job_id, definition_json, at FROM job_local WHERE job_id NOT IN"
-            f" {STANDING} ORDER BY rowid"):
+            f" {STANDING} AND {only} ORDER BY rowid", args):
         try:
             definition = _json_object(text, f"job_local {jid!r}")
             if not jid or definition.get("id") != jid:
