@@ -239,7 +239,7 @@ async function drawerCases() {
   routes[1][1] = new Error("409 parent not done");
   await d.doPatch({ status: "done" }); await settle();
   assert.deepStrictEqual(d.rows(), ["state:confirmed:Confirmed by Linear"]);
-  assert.ok(/409/.test(d.s.patchErr.v));
+  assert.ok(/409/.test(d.s.patchErr.v.text));
 
   // Scope: a receipt for t_child is never shown on another card or board.
   d.s.lastSave.v = H.linearSaveReceipt("ops", "t_child", { linear: PARENT_CONFLICT });

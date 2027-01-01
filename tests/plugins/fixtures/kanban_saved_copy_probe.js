@@ -117,7 +117,8 @@ function open(search) {
     async panel(id) {
       page.columns().onOpen(id);
       await page.render();
-      const { type, props } = page.named("TaskDrawer"), pageCells = cells, own = [];
+      let { type, props } = page.named("TaskDrawer");
+      const pageCells = cells, own = [];
       const draw = async () => {
         cells = own;
         for (let i = 0; i < 4; i++) { at = 0; effects = []; panel.tree = type(props); effects.forEach((run) => run()); await tick(); }
@@ -131,6 +132,16 @@ function open(search) {
         cells = pageCells;
         page.node((x) => x.type === "Button" && page.text(x) === label, row).props.onClick();
         await page.render();
+      },
+      // The refusal the open card shows beside its buttons, or null. ``more`` changes the panel's props.
+      async refused(more) {
+        props = Object.assign({}, props, more);
+        await draw();
+        const detail = page.named("TaskDetail", panel.tree);
+        cells = [];
+        const note = page.node((x) => "data-kanban-refused" in x.props, page.again(detail));
+        cells = pageCells;
+        return note;
       } };
       return panel;
     },
@@ -425,6 +436,33 @@ const cases = {
     server.board = () => Promise.reject(new Error("502"));
     await panel.press("→ triage");
     assert.strictEqual(p.writes().length, 1);
+  },
+
+  async open_card_shows_why_a_save_was_refused() {
+    server.task = card("t_2", "ready");
+    server.board = () => Promise.resolve(board([card("t_1", "todo"), card("t_2", "ready")]));
+    const says = "Parent t_1 is not done";
+    const refuse = () => Promise.reject(new Error('409: {"detail":"' + says + '"}'));
+    const p = await opened(), panel = await p.panel("t_2");
+    server.write = refuse;
+    await panel.press("→ triage");
+    let note = await panel.refused();
+    assert.ok(note, "the panel says the save was refused");
+    assert.ok(p.text(note).includes(says), "in the server's words");
+    assert.strictEqual(note.props.role, "alert");
+    assert.ok(await panel.refused({ eventTick: 7 }), "a reload of the card keeps it");
+    assert.strictEqual(await panel.refused({ taskId: "t_1" }), null, "another card does not show it");
+    assert.ok(await panel.refused({ taskId: "t_2" }));
+
+    server.write = null;
+    await panel.press("→ triage");
+    assert.strictEqual(await panel.refused(), null, "the next save that works clears it");
+
+    server.write = refuse;
+    await panel.press("→ triage");
+    note = await panel.refused();
+    p.node((x) => x.type === "button", note).props.onClick();
+    assert.strictEqual(await panel.refused(), null, "and it can be dismissed");
   },
 
   // The panel can show a card the board does not: what counts is the status the panel showed.

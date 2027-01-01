@@ -4393,6 +4393,8 @@
     // the drawer's action row — without it, the drawer's only error
     // surface (``err``) is hidden behind the loaded ``data`` and the
     // Ready/Block/Complete buttons feel like no-ops.  See #26744.
+    // Scoped to its board and card like ``lastSave``. A reload keeps it (any event on the card
+    // reloads the drawer); the next save, the × or another card takes it away.
     const [patchErr, setPatchErr] = useState(null);
     // Receipt of the drawer's last write on a Linear board (pending / conflict), scoped to the
     // board and card it wrote (linearReceiptFor drops it once the drawer shows another card).
@@ -4410,7 +4412,7 @@
 
     const load = useCallback(function () {
       return SDK.fetchJSON(withBoard(`${API}/tasks/${encodeURIComponent(props.taskId)}`, boardSlug))
-        .then(function (d) { setData(d); setErr(null); setPatchErr(null); })
+        .then(function (d) { setData(d); setErr(null); })
         .catch(function (e) { setErr(String(e.message || e)); })
         .finally(function () { setLoading(false); });
     }, [props.taskId, boardSlug]);
@@ -4546,7 +4548,10 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(finalPatch),
         }).then(function (res) { setLastSave(linearSaveReceipt(boardSlug, props.taskId, res)); load(); props.onRefresh(); })
-          .catch(function (e) { setLastSave(null); setPatchErr(parseApiErrorMessage(e)); });
+          .catch(function (e) {
+            setLastSave(null);
+            setPatchErr({ board: boardSlug || null, task: props.taskId, text: parseApiErrorMessage(e) });
+          });
       }
     };
 
@@ -4677,6 +4682,14 @@
         });
     };
 
+    const refused = linearReceiptFor(patchErr, { board: boardSlug || null, task: props.taskId });
+    const patchErrNote = refused ? h("div", { className: "text-xs text-destructive px-2 flex items-center gap-2", role: "alert", "data-kanban-refused": "" },
+      h("span", null, refused.text),
+      h("button", {
+        type: "button", className: "underline", "aria-label": tx(t, "dismiss", "Dismiss"),
+        onClick: function () { setPatchErr(null); },
+      }, "×")) : null;
+
     return h("div", { className: "hermes-kanban-drawer-shade", onClick: props.onClose },
       h("div", {
         className: "hermes-kanban-drawer",
@@ -4704,6 +4717,7 @@
           assignees: props.assignees || [],
           boardSlug: boardSlug,
           onPatch: doPatch,
+          patchErrNote: patchErrNote,
           onSpecify: doSpecify,
           onDecompose: doDecompose,
           onAddParent: addLink,
@@ -4944,6 +4958,7 @@
         onSpecify: props.onSpecify,
         onDecompose: props.onDecompose,
       }),
+      props.patchErrNote,
       h(DiagnosticsSection, {
         task: t,
         boardSlug: props.boardSlug,
