@@ -1312,9 +1312,9 @@ REVIEW_HUMAN_STEPS = (
     "3. If the handback is plainly incomplete (no PR, no proof line, a claimed test or file missing from the "
     "diff, the card's DONE list not met), return `request_changes` with one finding per gap. If your read "
     "PASSES (the diff does what the card asks, the proof is real, nothing needs the operator's eye), return "
-    "`approve` with `\"head\": \"<the PR's full 40-hex head you read>\"`: the executor stamps the operator "
-    "APPROVE at that head and land-on-approve merges it. Otherwise return `surface`: your summary and evidence "
-    "are the staged read the operator reviews from (what changed, the proof, PR state + head, the open question).",
+    "`approve` with `\"head\": \"<the PR's full 40-hex head you read>\"` and `\"caught\"` (what your read found, "
+    "below): the executor stamps APPROVE at that head and land-on-approve merges it. Otherwise return `surface`: "
+    "your summary and evidence are the operator's staged read (what changed, proof, PR state + head, open question).",
     "You never merge, enqueue or complete; `approve` is the only stamp, and the executor writes it.",
 )
 
@@ -1373,8 +1373,8 @@ ROW_BRIEFS = {"blocked_assess": _blocked_brief,
               "mechanical_wake": _land_note.mechanical_wake_brief}
 
 
-#: t_671c1ea1: the extra verdict field of the executor-guarded yes verb, per row.
-YES_HINTS = {"own_repo_review_human": 'approve: add "head": "<full 40-hex PR head you read>".\n'}
+#: t_671c1ea1: the extra verdict fields of the executor-guarded yes verb, per row.
+YES_HINTS = {"own_repo_review_human": _yes.APPROVE_HINT}
 
 
 def build_goal(entry: dict) -> str:
