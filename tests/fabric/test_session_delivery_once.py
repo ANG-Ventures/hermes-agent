@@ -10,7 +10,7 @@ import threading
 from fabric.session import host as session_host
 from gateway import fabric_turn
 from tests.fabric.handoff_rig import Computer, Stack
-from tests.fabric.test_placed_turn_record import answered, chat, sent_to, users
+from tests.fabric.test_placed_turn_record import answered, chat, sent_to, spoken_rows, users
 from tests.fabric.test_session_host import SID
 from tests.fabric.test_session_placement_paths import persisted
 from tests.waiting import async_wait_until
@@ -113,4 +113,38 @@ def test_a_message_sent_again_after_a_kill_carries_the_id_of_its_first_send_and_
         await persisted(store, key, session_id, refused)
         assert users(store.load_transcript(session_id, repair_alternation=False)) == ["buy one ticket", "and a coffee"]
         assert fabric_turn.waiting(tmp_path, session_id) == []
+    chat(tmp_path, monkeypatch, steps)
+
+
+def test_an_edit_of_a_message_is_a_message_of_its_own_here_and_on_the_pool_computer(tmp_path, monkeypatch):
+    """Prism 6bbdd43a4b42: an edit waited, was written and was cleaned up under the mark of the message it
+    edits, so its refusal took the first message's exchange out of the record. Prism 14d978643d31: an edit back
+    to an earlier text had that text's id, and the computer answered "already ran"."""
+    from gateway.platforms.event import MessageEvent
+    from gateway.session_context import _SESSION_TURN_EVENT
+    from tests.fabric.test_session_host import ALICE
+
+    async def steps(rig, store, key, session_id, turn):
+        def edited(text, revision):
+            _SESSION_TURN_EVENT.set(MessageEvent(text=text, source=ALICE, message_id="m1", edit_revision=revision))
+            return turn(text, store.load_transcript(session_id))
+
+        first = turn("Use draft A", [])
+        draft_a = (await sent_to(rig, first))["deliveries"][0]["id"]
+        await persisted(store, key, session_id, await answered(rig, first))
+
+        refused = await answered(rig, edited("REFUSE draft B", "u2"), reply="The provider refused that message.",
+                                 result={"failed": True, "failure_reason": "content_policy_blocked"}, count=2)
+        history = await persisted(store, key, session_id, refused)
+        assert spoken_rows(history) == [("user", "Use draft A"), ("assistant", "host-b answers")]
+
+        back = edited("Use draft A", "u3")
+        sent = (await sent_to(rig, back, count=3))["deliveries"]
+        assert [d["message"] for d in sent] == ["Use draft A"] and sent[0]["id"] != draft_a
+        history = await persisted(store, key, session_id, await answered(rig, back, count=3))
+        assert users(history) == ["Use draft A", "Use draft A"]
+
+        again = edited("Use draft A", "u3")       # the platform delivers that edit again
+        assert (await sent_to(rig, again, count=4))["deliveries"] == sent
+        await answered(rig, again, reply="", result={"already_ran": True, "left_out": [sent[0]["id"]]}, count=4)
     chat(tmp_path, monkeypatch, steps)
