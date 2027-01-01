@@ -47,6 +47,15 @@ def _add_pin_sub(parser) -> None:
              "provider is refused without a reason; a pool provider needs none.")
 
 
+def _add_fallback(cron_edit) -> None:
+    cron_edit.add_argument("--fallback", action="append", metavar="PROVIDER:MODEL",
+        help="Replace the models this job falls back to when its own fails. Repeat for more, tried in "
+            "the order given. 'none' clears the list.")
+    cron_edit.add_argument("--allow-cross-provider-fallback", dest="allow_cross_provider_fallback",
+        action=argparse.BooleanOptionalAction, default=None,
+        help="Let a job pinned to one provider fall back to another one. Without it, such steps are skipped.")
+
+
 def build_cron_parser(subparsers, *, cmd_cron: Callable) -> None:
     """Attach the ``cron`` subcommand (and its sub-actions) to ``subparsers``."""
     cron_parser = subparsers.add_parser(
@@ -169,6 +178,7 @@ def build_cron_parser(subparsers, *, cmd_cron: Callable) -> None:
         help="Target for the alert sent when this job ran on a fallback model (same grammar as "
             "--deliver, except 'inbox'; 'local' suppresses; '' clears, back to "
             "cron.fallback_alert_deliver)")
+    _add_fallback(cron_edit)
     cron_edit.add_argument("--repeat", type=int, help="New repeat count")
     _add_catch_up(cron_edit)
     _add_wrap_response(cron_edit, allow_inherit=True)

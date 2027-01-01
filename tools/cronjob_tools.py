@@ -221,10 +221,12 @@ from cron.job_args import (
     _resolve_cron_context_deliver,
     _split_monitor_arg,
     _update_deliver_overrides,
+    _update_fallback_fields,
     _validate_bot_chat_deliver,
     _validate_context_from_refs,
     _validate_cron_base_url,
-    _validate_cron_script_path)
+    _validate_cron_script_path,
+    _wrap_response_override)
 from cron.fork_ext.fable_refusal import admission_error as flagship_admission_error
 from cron.jobs_model_pin import job_as_stored
 from cron.inbox import default_deliver as _inbox_default_deliver, script_job_error as _inbox_script_job_error
@@ -1427,18 +1429,6 @@ def _pick(updates: dict[str, Any], job: dict[str, Any], key: str) -> Any:
     return updates[key] if key in updates else job.get(key)
 
 
-# Model-facing tri-state for ``wrap_response``: the tool cannot tell an omitted argument from an
-# explicit null, so "inherit" is the spelled-out reset. Real booleans and None (programmatic
-# callers, the CLI and dashboard lanes) pass through for update_job's strict normaliser to check.
-_WRAP_RESPONSE_MODES = {"on": True, "off": False, "inherit": None}
-
-
-def _wrap_response_override(value: Any) -> Any:
-    if isinstance(value, str) and value.strip().lower() in _WRAP_RESPONSE_MODES:
-        return _WRAP_RESPONSE_MODES[value.strip().lower()]
-    return value
-
-
 def _update_core_fields(job: dict[str, Any], a: dict[str, Any], updates: dict[str, Any]) -> Optional[str]:
     """prompt / name / deliver / skills / model pins; returns an error string or None."""
     prompt, deliver, skill, skills = a["prompt"], a["deliver"], a["skill"], a["skills"]
@@ -1596,7 +1586,8 @@ def _update_run_fields(job: dict[str, Any], a: dict[str, Any], updates: dict[str
 
 
 # Validation order is behavior (first failing field wins): keep this sequence.
-_UPDATE_STEPS = (_update_core_fields, _update_script_fields, _update_context_from, _update_run_fields)
+_UPDATE_STEPS = (_update_core_fields, _update_fallback_fields, _update_script_fields, _update_context_from,
+                 _update_run_fields)
 
 
 def _action_update(job: dict[str, Any], a: dict[str, Any]) -> str:
@@ -1716,6 +1707,8 @@ def cronjob(
     model_spec_warning: Optional[str] = None,
     failure_deliver: Optional[str | list[str]] = None,
     fallback_alert_deliver: Optional[str] = None,  # update only; the CLI's lane, not in the tool schema
+    fallback: Optional[list[str]] = None,  # this one and the next: same lane
+    allow_cross_provider_fallback: Optional[bool] = None,
     catch_up: Optional[bool] = None,
     wrap_response: Optional[bool | str] = None,  # bool, or the tool's on / off / inherit
     session_id: Optional[str] = None,

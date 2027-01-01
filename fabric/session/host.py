@@ -435,6 +435,26 @@ class SessionHost:
         store = open_persistence(profile_scope(home=self.home))
         return [message.as_openai_message() for message in store.messages.read_conversation(session_id)]
 
+    def _repaired_history(self, session_id: str) -> tuple[list[dict], bool]:
+        """The stored rows as a turn that runs at the gateway reads them, and whether they end in a tool call a
+        kill left with no result. Such a call keeps its row and gets the "not known" result. The agent's repair
+        before a request drops a bare one (here too, where no result can be told), and the message before it is
+        the last row again.
+
+        The repair joins the row that closed a cut turn (``_close_unanswered``) to the row of its dropped calls,
+        which is not hidden: the placeholder would be a visible answer once the agent writes its rows back (a
+        compaction does). The joined row is the hidden placeholder again."""
+        from agent.agent_runtime_helpers_placeholders import _INTERRUPTED_PLACEHOLDER, hidden_interrupt_placeholder_row
+        from session_rules.turns import repair_message_sequence
+        history = self._history(session_id)
+        after_calls = bool(history and history[-1].get("tool_calls"))
+        repair_message_sequence(None, history, store_read=True)
+        for row in history:
+            if (row.get("role") == "assistant" and row.get("content") == _INTERRUPTED_PLACEHOLDER
+                    and not row.get("tool_calls")):
+                row.update(hidden_interrupt_placeholder_row())
+        return history, after_calls
+
     def _close_unanswered(self, session_id: str, after_calls: bool) -> dict:
         """The conversation ends in a message no turn answered: its turn was ended here (a kill, a stop) before
         an answer was a row. The turn that begins has a message of its own, and the agent joins user rows that
@@ -446,7 +466,8 @@ class SessionHost:
         ``after_calls``: the stored rows end in tool calls a kill left with no result, and this row is stored
         after them. Every later read joins the two assistant rows and drops the calls; a row with nothing else
         is dropped whole, and the two messages follow one another again. The placeholder is then its content
-        too, which the join keeps (a row of that content is one the agent's replay knows)."""
+        too, which the join keeps (a row of that content is one the agent's replay knows); ``_repaired_history``
+        hides the joined row again."""
         from agent.agent_runtime_helpers_placeholders import hidden_interrupt_placeholder_row
         from persistence.conversation.messages import NewMessage
         from persistence_assembly import open_persistence, profile_scope
@@ -523,17 +544,10 @@ class SessionHost:
                                    session_id)
                     ran = {"already_ran": True}
                 else:
-                    history = self._history(session_id)
-                    if new:
-                        # As a turn that runs at the gateway reads them: a tool call a kill left with no result
-                        # keeps its row and gets the "not known" result. The agent's repair before a request
-                        # drops a bare one (here too, where no result can be told), and the message before it is
-                        # the last row again: the closing row goes after the rows as repaired, not as stored.
-                        from session_rules.turns import repair_message_sequence
-                        after_calls = bool(history and history[-1].get("tool_calls"))
-                        repair_message_sequence(None, history, store_read=True)
-                        if history and history[-1].get("role") == "user":
-                            history.append(self._close_unanswered(session_id, after_calls))
+                    history, after_calls = self._repaired_history(session_id)
+                    # After the rows as repaired, not as stored: a dropped call leaves the message before it last.
+                    if new and history and history[-1].get("role") == "user":
+                        history.append(self._close_unanswered(session_id, after_calls))
                     if new:     # the last step before the agent: a turn that fails before it began nothing
                         note_ran(self.home, session_id, [delivery["id"] for delivery in new])
                     ran = agent.run_conversation(
