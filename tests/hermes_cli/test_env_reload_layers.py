@@ -7,6 +7,7 @@ P2  after the files are deleted in any order it gives what a fresh process that 
 
 A profile that lists no name keeps what ``/reload`` did before (``env_reload_unlisted.json``). Values are labels.
 """
+import contextlib
 import itertools
 import json
 import os
@@ -20,6 +21,7 @@ from agent.secret_sources.base import FetchResult
 from terminal_backends.local import restore_managed_env
 from hermes_cli import env_loader, env_reload
 from hermes_cli.config import reload_env
+from hermes_constants import hermes_home_key
 
 NAME, PIN, OTHER = NAMES = "OPENROUTER_API_KEY", "XAI_API_KEY", "GROQ_API_KEY"
 LAYERS = ("root", ".env", ".op.env", "project")
@@ -90,6 +92,9 @@ class Rig:
     def load(self, with_project=True):
         env_loader.load_hermes_dotenv(hermes_home=self.home,
                                       **({"project_env": self.files["project"]} if with_project else {}))
+
+    def source_wrote(self):
+        return NAME in env_loader._SECRET_SOURCE_WRITES_BY_HOME.get(hermes_home_key(self.home), {})
 
     def now(self):
         return [os.environ.get(NAME), os.environ.get(PIN)]
@@ -190,11 +195,15 @@ STEP = st.one_of(st.booleans(), st.just("reload"), st.sampled_from(FILES).flatma
     lambda layer: st.tuples(st.just(layer), st.none() | _lines(layer.strip(".")))))
 
 
+@pytest.mark.parametrize("source", [None, "fill", "override"])
 @settings(max_examples=150, suppress_health_check=[HealthCheck.function_scoped_fixture])
 @given(st.tuples(*(_lines(layer.strip(".")) for layer in FILES)), st.sets(st.sampled_from(NAMES)), st.lists(STEP, max_size=6))
-def test_reload_equals_a_fresh_load_when_lines_refer_to_each_other(tmp_path_factory, monkeypatch, files, shell, steps):
-    """A step is a load (with the project file or not), a ``/reload`` or a file's new content."""
-    rig = Rig(tmp_path_factory.mktemp("rig"), monkeypatch)
+def test_reload_equals_a_fresh_load_when_lines_refer_to_each_other(
+        tmp_path_factory, monkeypatch, source, files, shell, steps):
+    """A step is a load (with the project file or not), a ``/reload`` or a file's new content. One difference is
+    expected: a source that fills gaps wrote nothing while a file or the shell had its key, so what it would write now
+    is not known here until it is asked again. Nor then under a managed pin of that key (the next test)."""
+    rig = Rig(tmp_path_factory.mktemp("rig"), monkeypatch, source=source)
     launch, files = {name: f"launch-{name}" for name in shell}, dict(zip(FILES, files))
 
     def write():
@@ -219,11 +228,31 @@ def test_reload_equals_a_fresh_load_when_lines_refer_to_each_other(tmp_path_fact
             write()
         else:
             rig.load(step)
-    got = now()
+    got, unasked = now(), source == "fill" and not rig.source_wrote()
+    env_loader.reset_secret_source_cache(rig.home)
+    rig.load()
+    reload_env()
+    refreshed = now()
     rig.start({}, **launch)
     write()
     rig.load()
-    assert got == now()
+    assert refreshed == now() or (unasked and NAME in (files["managed"] or {}))
+    assert got == now() or (unasked and rig.source_wrote())
+
+
+def test_a_source_asked_again_still_yields_to_a_managed_pin_on_its_own_name(tmp_path, monkeypatch):
+    """An expected difference from a fresh load. A source that fills gaps is asked about the live environment, where the
+    pin still stands: taking it out for the question would show other threads the name without its pin."""
+    rig = Rig(tmp_path, monkeypatch, source="fill")
+    rig.managed.write_text(f"{NAME}=${{{NAME}:-none}}\n")
+    rig.start({".env": "env"}, True)
+    rig.set(".env", None)
+    assert rig.reloaded() == ["none", None]
+    env_loader.reset_secret_source_cache(rig.home)
+    rig.load()
+    assert rig.now() == ["none", None]
+    rig.start({}, True)
+    assert rig.now() == ["vault", None]
 
 
 @grid
@@ -329,6 +358,77 @@ def test_a_line_sees_the_inherited_value_a_source_overrides(tmp_path, monkeypatc
     rig.files[".env"].write_text(f"{PIN}=${{{NAME}:-missing}}\n")
     rig.load()
     assert rig.now() == ["vault", "root"]
+
+
+@pytest.mark.parametrize("layer", [".env", ".op.env", "project"])
+@pytest.mark.parametrize("root", [None, "root"])
+@pytest.mark.parametrize("source", ["fill", "override"])
+def test_a_later_load_hides_the_sources_value_from_a_files_line(tmp_path, monkeypatch, source, root, layer):
+    """The source comes after the files: the first load of a process gives the line what was there before it."""
+    rig = Rig(tmp_path, monkeypatch, source=source)
+    rig.start({"root": root})
+    rig.files[layer].write_text(f"{PIN}=${{{NAME}:-none}}\n")
+    for step in (rig.load, rig.load, reload_env, rig.load):
+        step()
+        assert rig.now() == ["vault", root or "none"]
+
+
+def test_a_later_load_shows_a_line_the_inherited_value_above_a_shell_value_the_source_kept(tmp_path, monkeypatch):
+    rig = Rig(tmp_path, monkeypatch, source="fill")
+    rig.start({"root": "root"}, shell="shell")
+    rig.files[".env"].write_text(f"{PIN}=${{{NAME}}}\n")
+    for step in (rig.load, rig.load, reload_env, rig.load):
+        step()
+        assert rig.now() == ["shell", "root"]
+
+
+@pytest.mark.parametrize("source", ["fill", "override"])
+def test_a_managed_pin_on_the_sources_own_name_survives_a_load_after_reload(tmp_path, monkeypatch, source):
+    rig = Rig(tmp_path, monkeypatch, source=source)
+    rig.start({}, True)
+    rig.managed.write_text(f"{NAME}=${{{NAME}:-none}}\n")
+    for step in (reload_env, rig.load, rig.load, reload_env):
+        step()
+        assert rig.now() == ["vault", None]
+
+
+def test_a_changed_root_key_reaches_a_line_beside_a_source_that_fills_it(tmp_path, monkeypatch):  # c927cb652585
+    rig = Rig(tmp_path, monkeypatch, source="fill")
+    rig.start({"root": "old"})
+    rig.files[".env"].write_text(f"{PIN}=${{{NAME}}}\n")
+    rig.load()
+    assert rig.now() == ["vault", "old"]
+    rig.set("root", "new")
+    assert rig.reloaded() == rig.reloaded() == ["vault", "new"]
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.skipif(getattr(os, "geteuid", lambda: 1)() == 0, reason="root reads any file")
+@pytest.mark.parametrize("refused", ["file", "folder"])
+def test_a_managed_file_that_cannot_be_read_keeps_its_pins(tmp_path, monkeypatch, refused):  # ff741f0250c4
+    """Over the profile's own line and an inherited value, through a load and an edit; only a deletion revokes them."""
+    rig = Rig(tmp_path, monkeypatch)
+    rig.start({"root": "root", ".env": "own"})
+    rig.managed.write_text(f"{NAME}=managed\n{PIN}=pin-${{{NAME}}}\n")
+    rig.load()
+    path = rig.managed if refused == "file" else rig.managed.parent
+    mode = path.stat().st_mode
+    path.chmod(0)
+    try:
+        for own in ("own", "edited", None):
+            rig.files[".env"].write_text(f"{OTHER}={own}\n" + (f"{NAME}={own}\n" if own else ""))
+            assert rig.reloaded() == rig.reloaded() == ["managed", "pin-managed"]
+            assert os.environ[OTHER] == str(own)
+            assert restore_managed_env({NAME: "routed"}) == {NAME: "managed", PIN: "pin-managed"}
+            with contextlib.suppress(PermissionError):  # a load still fails on the refused file, as the first one does
+                rig.load()
+            assert rig.now() == ["managed", "pin-managed"]
+    finally:
+        path.chmod(mode)
+    assert rig.reloaded() == ["managed", "pin-managed"]
+    rig.managed.unlink()
+    assert rig.reloaded() == ["root", None]
+    assert restore_managed_env({NAME: "routed"}) == {NAME: "routed"}
 
 
 def test_a_deleted_managed_value_does_not_return_as_a_launch_value(tmp_path, monkeypatch):  # aa0ddff950ef
