@@ -442,13 +442,14 @@ def _review_minutes(conn, task_id: str) -> int:
     return max(0, min(kb._REVIEW_MINUTES_MAX, int((time.time() - run.started_at) // 60)))
 
 
-def _judged_pr(conn, task_id: str, overrides: dict, reason: str) -> Any:
-    """The PR a send-back is about: the one its ``--json`` names, else the card's own one its reason names, else None."""
+def _judged_pr(conn, task_id: str, overrides: dict, reason: str, items: list) -> Any:
+    """The PR a send-back is about: the one its ``--json`` names, else the card's own one its reason opens with
+    (:func:`pr_of_reason`), else None."""
     from hermes_cli.kanban_open_pr import extract_pr_refs
     from hermes_cli.kanban_records_reviews import pr_of_reason
 
     if "pr" not in overrides:
-        return pr_of_reason(conn, task_id, reason)
+        return pr_of_reason(conn, task_id, reason, "\n".join(items))
     refs = extract_pr_refs(str(overrides["pr"] or ""))
     return refs[0] if len(refs) == 1 else None
 
@@ -465,7 +466,7 @@ def build_coverage(conn, task_id: str, *, findings: list, lens_specs: list,
     if items:
         record["findings"], record["items"] = len(items), items
     if "head_sha" not in overrides or "pr" not in overrides:
-        head, pr = _routed_pr_head(conn, task_id, _judged_pr(conn, task_id, overrides, reason))
+        head, pr = _routed_pr_head(conn, task_id, _judged_pr(conn, task_id, overrides, reason, items))
         if pr is not None and "pr" not in overrides:
             record["pr"] = pr
         if "head_sha" not in overrides:

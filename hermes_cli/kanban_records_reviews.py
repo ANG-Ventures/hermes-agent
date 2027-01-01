@@ -785,13 +785,16 @@ def _named_by(reason: str, own: dict) -> tuple[Any, bool]:
     return (said[0] if len(said) == 1 else None), some
 
 
-def pr_of_reason(conn: sqlite3.Connection, task_id: str, reason: str) -> Any:
+def pr_of_reason(conn: sqlite3.Connection, task_id: str, reason: str, findings: str) -> Any:
     """The card's one own PR that the reason of a send-back opens with, or None. Further down a reason mentions PRs it is
-    not about ("land order stays: router first, then hermes-home#12")."""
+    not about ("land order stays: router first, then hermes-home#12"). A send-back that names more of the card's PRs may
+    open with one it approves ("#12 is sound. #11: one fault"): that one counts only when the ``findings`` name it alone."""
     from hermes_cli import kanban_db as kb
 
+    own = _fleet(*kb._card_recorded_pr_refs(conn, task_id))
     opening = re.match(r"(?s).{0,100}(?!\S)", reason.lstrip())   # whole words: half a number is another PR
-    return _named_by(opening[0] if opening else "", _fleet(*kb._card_recorded_pr_refs(conn, task_id)))[0]
+    first = _named_by(opening[0] if opening else "", own)[0]
+    return first if first in (_named_by(f"{reason}\n{findings}", own)[0], _named_by(findings, own)[0]) else None
 
 
 def _send_back_pr(conn: sqlite3.Connection, task_id: str, record: dict, reason: str) -> Any:
