@@ -460,12 +460,15 @@ def test_review_run_cannot_order_the_pr_it_reviews(home, monkeypatch, reviews):
         assert [link.to_number for link in state.links(REPO, 11)] == [7, 8]
 
 
-def test_import_keeps_the_earlier_release_in_the_cards_comments(home, tmp_path):
+def test_import_keeps_the_earlier_release_in_the_cards_comments(home, tmp_path, monkeypatch):
     """45072728cc4c: the import reopens the hold. Who released it, at which head and when comes with the card."""
     from hermes_cli.kanban_transfer import export_board, import_board
     kb.create_board('src')
     release = stamp(B, release=True)
-    with kb.connect_closing(board='src') as c:
+    # The comment and the lift each read the clock. An hour ago, so the import's own time cannot pass for theirs.
+    released_at = int(time.time()) - 3600
+    with monkeypatch.context() as m, kb.connect_closing(board='src') as c:
+        m.setattr(time, 'time', lambda: released_at)
         tid = kb.create_task(c, title='import', board='src')
         kb.add_comment(c, tid, 'apollo', stamp(hold=True))
         kb.add_comment(c, tid, 'apollo', release)
