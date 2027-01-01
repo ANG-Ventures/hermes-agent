@@ -3,6 +3,7 @@
 * :func:`write`: the one way a kernel write adds its record rows, under ``records.<name>``
   (:mod:`hermes_cli.record_switch`).
 * :func:`journal_at_commit`: what a refused record must not leave in the recovery journal.
+* :func:`one_card`: what a refused record of one card must not do to the other cards of a dispatcher pass.
 * :func:`read_everywhere` and the two errors: a read is complete or it raises, never an empty answer for a board that
   could not be read.
 * ``hermes kanban records ...``: each record module adds its verbs in :func:`setup_parser`.
@@ -57,6 +58,53 @@ def _leave_room(conn: sqlite3.Connection, path: Optional[str]) -> None:
 def failed(name: str, exc: BaseException, mode: str = "shadow") -> None:
     _log.warning("kanban records: %s failed in %s, its rows are rolled back (%s: %s)", name, mode,
                  type(exc).__name__, exc)
+
+
+_TRIGGER_ERROR = "user-defined function raised exception"   # all that SQLite says of an exception in a trigger's function
+_IN_TRIGGER: contextvars.ContextVar[Optional[BaseException]] = contextvars.ContextVar("kanban_records_in_trigger", default=None)
+
+
+@contextlib.contextmanager
+def _named(name: str) -> Iterator[None]:
+    """Mark what comes out as the refusal of a mandatory record, for :func:`one_card`."""
+    try:
+        yield
+    except Exception as exc:
+        setattr(exc, "kanban_record", name)
+        raise
+
+
+def refused_in_trigger(exc: BaseException) -> None:
+    """A trigger's function raises ``exc``: no review row. SQLite drops it and raises an error that does not say so."""
+    setattr(exc, "kanban_record", "reviews")
+    _IN_TRIGGER.set(exc)
+
+
+class Step:
+    """One card's turn in a dispatcher pass. ``refused``: nothing of it is written, and the pass goes on."""
+    refused = False
+
+
+@contextlib.contextmanager
+def one_card(conn: sqlite3.Connection, task_id: str, pass_name: str) -> Iterator[Step]:
+    """Put it around the writes for one card in a pass over many. When a mandatory record refuses them, they are rolled
+    back, the card is named in the log, and the pass goes on with the next card; the next tick tries this one again.
+    Inside an open transaction the card gets a savepoint. Any other failure (a locked board, say) is the pass's own."""
+    from hermes_cli.kanban_db_connect import write_txn
+
+    step, nested = Step(), conn.in_transaction
+    _IN_TRIGGER.set(None)
+    try:
+        with write_txn(conn, allow_nested=True) if nested else contextlib.nullcontext():
+            yield step
+    except Exception as exc:
+        cause = _IN_TRIGGER.get() if str(exc) == _TRIGGER_ERROR else exc
+        name = getattr(cause, "kanban_record", None)
+        if name is None or nested and not conn.in_transaction:   # SQLite has dropped the other cards' writes too
+            raise
+        step.refused = True
+        _log.error("kanban records: %s: the %s row of card %s failed and its board write is rolled back; the other "
+                   "cards go on, the next tick tries this one again (%s: %s)", pass_name, name, task_id, type(cause).__name__, cause)
 
 
 def _own_transaction(conn: sqlite3.Connection, path: Optional[str], fn: Callable[[], object], journals: bool) -> None:
@@ -126,10 +174,11 @@ def write(conn: sqlite3.Connection, name: str, fn: Callable[[], object], *, in_s
     from hermes_cli.kanban_db_connect import _main_db_file, on_commit, write_txn
 
     if mode == "on":
-        if not (in_statement or conn.in_transaction) and when is not None and not when():
-            return
-        with contextlib.nullcontext() if in_statement or conn.in_transaction else write_txn(conn, journals=journals):
-            fn()
+        with _named(name):
+            if not (in_statement or conn.in_transaction) and when is not None and not when():
+                return
+            with contextlib.nullcontext() if in_statement or conn.in_transaction else write_txn(conn, journals=journals):
+                fn()
         return
 
     def shadow() -> None:
@@ -159,11 +208,12 @@ def prepare(name: str, fn: Callable[[], Optional[T]]) -> Optional[T]:
     mode = "on" if _replay_proof.get() else record_switch.write_mode(name)
     if mode == "off":
         return None
+    if mode == "on":
+        with _named(name):
+            return fn()
     try:
         return fn()
-    except Exception as exc:
-        if mode == "on":
-            raise
+    except Exception as exc:  # health: allow BLE001 -- shadow: the board write goes on without the row; it is logged
         failed(name, exc)
         return None
 
@@ -202,9 +252,10 @@ def journal_at_commit(conn: sqlite3.Connection, task_id: Optional[str] = None, a
     left = _LEFT.set([] if outer is None else outer)
     resumed_now = _RESUMED.set(set() if outer is None else _RESUMED.get())
     looked = _AHEAD.set(ahead)
-    caller = _CALLER.set(caller_proof() if task_id and not conn.in_transaction and _was_handed_over(conn, task_id)
-                         else _CALLER.get())
+    caller = _CALLER.set(_CALLER.get())
     try:
+        if task_id and not conn.in_transaction and _was_handed_over(conn, task_id):
+            _CALLER.set(prepare("reviews", caller_proof))
         yield
         moved = [] if outer is not None else _LEFT.get() or []
     finally:

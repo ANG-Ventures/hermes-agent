@@ -10,6 +10,7 @@ import pytest
 from tests.hermes_cli import kanban_records_board as rec
 from tests.hermes_cli.test_kanban_records_prs import _cli
 from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_db_connect as dbc
 from hermes_cli import kanban_identity as ident
 from hermes_cli import kanban_journal as journal
 from hermes_cli import kanban_open_pr as op
@@ -275,3 +276,71 @@ def test_an_edited_handback_links_its_pr(home, conn):
     assert kb.claim_task(conn, tid) and kb.complete_task(conn, tid, summary="ok", force=True)
     assert kb.edit_task(conn, tid, result="ok", metadata={"pr_url": PR})
     assert [(r.repo + "#" + str(r.number), r.role) for r in krp.prs_for_card(tid)] == [(PR, "implements")]
+
+
+def _reviews_refused(monkeypatch):
+    def refused(*a, **kw):
+        raise sqlite3.OperationalError("boom")
+    monkeypatch.setattr(krv, "_seen", refused)
+
+
+def test_the_break_glass_lets_the_board_write_through(home, conn, monkeypatch, caplog, capsys):
+    """Without a restart, both ways; the check finds the rows that are missing since."""
+    with monkeypatch.context() as broken:
+        _reviews_refused(broken)
+        with pytest.raises(sqlite3.Error):
+            _card(conn)
+        _switch(home, {"mandatory_writes": "shadow"})
+        tid = _card(conn)
+        assert kb.get_task(conn, tid).status == "review" and "boom" in caplog.text
+        assert _counts(conn)["review_cycles"] == 0
+        (home / "config.yaml").unlink()
+        _switch(home, None)
+        with pytest.raises(sqlite3.Error):
+            _card(conn)
+    assert _cli("--board", "default", "records", "rebuild", "--check") != 0
+    assert "review_cycles 1," in capsys.readouterr().out
+
+
+def test_the_break_glass_still_writes_the_rows_it_can(home, conn):
+    _switch(home, {"mandatory_writes": "shadow"})
+    tid = _card(conn)
+    kb.add_comment(conn, tid, "worker", APPROVE)
+    kb.add_comment(conn, tid, "apollo", "OPERATOR OVERRIDE: round cap")
+    assert _counts(conn) == dict.fromkeys(TABLES, 1)
+
+
+@pytest.mark.parametrize("config", ["records:\n  mandatory_writes: 'off'\n", "records:\n  mandatory_writes: false\n",
+                                    "records: [\n", "records: shadow\n", ""])
+def test_only_shadow_breaks_the_glass(home, conn, monkeypatch, config):
+    (home / "config.yaml").write_text(config, encoding="utf-8")
+    _switch(home, None)
+    _reviews_refused(monkeypatch)
+    with pytest.raises(sqlite3.Error):
+        _card(conn)
+
+
+def test_a_denied_commit_leaves_no_line_in_the_journal(home, conn):
+    """On a WAL board the lines are queued under the lock and written out after COMMIT."""
+    assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+    tid = _card(conn)
+    rows, lines = _counts(conn), len(list(journal.read_entries(None)))
+    denied = []
+
+    def deny(action, what, *_):
+        if action == sqlite3.SQLITE_TRANSACTION and what == "COMMIT":
+            denied.append([fn for fn in dbc._POST_COMMIT[id(conn)][1] if isinstance(fn, journal.OpenJournal)])
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    conn.set_authorizer(deny)
+    try:
+        with pytest.raises(sqlite3.DatabaseError):
+            kb.add_comment(conn, tid, "worker", APPROVE)
+    finally:
+        conn.set_authorizer(None)
+    assert denied and denied[0]   # the line was there
+    assert not conn.in_transaction and _counts(conn) == rows
+    assert len(list(journal.read_entries(None))) == lines
+    kb.add_comment(conn, tid, "worker", APPROVE)
+    assert len(list(journal.read_entries(None))) > lines

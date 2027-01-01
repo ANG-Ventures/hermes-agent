@@ -279,12 +279,12 @@ def _note_cycle(c, tid, had):
               (now['id'], was and json.dumps(was), json.dumps(wrote)))
 
 
-def _named_outside(c, tid, before=sys.maxsize):
+def _named_outside(c, tid, before=sys.maxsize, waits=_WAITS):
     """``(named, back, ended)`` of the card's newest hand-over before the event ``before``. ``named``: the assignments made
     while the review waited, newest first. An assignment says which status it was made in. That counts more than the order
     of the events: the one that took the card out of review may be pruned, and then the order shows the builder an
     operator named while the review waited as its next reviewer. ``back``: the review has gone on since. ``ended``: an
-    older hand-over in review is there to go by."""
+    older hand-over in review is there to go by. ``waits``: the statuses that count as waiting."""
     from hermes_cli import kanban_db as kb
 
     named, back, reopened = [], False, False
@@ -306,19 +306,21 @@ def _named_outside(c, tid, before=sys.maxsize):
         else:
             status = kanban_event_status.status_after(payload)
             # An assignment with no status (an older version's, or the stamp was off) leaves only the order to go by.
-            if status not in _WAITS and (status or kb._review_cycle_scan(c, tid, event + 1)[1]):
+            if status not in waits and (status or kb._review_cycle_scan(c, tid, event + 1)[1]):
                 return named, back, True
             named.append(said)
     return named, back, False
 
 
-def _handed(c, tid, recorded=None, mine=False):
+def _handed(c, tid, recorded=None, mine=False, over=None):
     """``(reviewer, in_review)`` of the card's newest hand-over. ``recorded``: the reviewer the records name, who stands
     when nothing older than an assignment made outside review is left: it may have replaced another builder. ``mine``: an
-    earlier rebuild wrote the card's stamp, so it is no evidence as long as the events still tell."""
+    earlier rebuild wrote the card's stamp, so it is no evidence as long as the events still tell. ``over``: the event that
+    ended the review that is asked about. What came after it, and who was named while the card was ready, is not about
+    that review."""
     from hermes_cli import kanban_db as kb
 
-    named, back, ended = _named_outside(c, tid)
+    named, back, ended = _named_outside(c, tid) if over is None else _named_outside(c, tid, over, (*_WAITS, 'ready'))
     if named:
         if recorded and not back and not ended:
             return recorded, False
@@ -392,9 +394,11 @@ def _past(c, tid):
     first, past = _openings(c, tid)
     event, implementer, at = first or past
     outcome, end = reviews._ended_by_event(c, tid, event, sys.maxsize) or (reviews.WITHDRAWN, asked)
+    reviewer = _handed(c, tid, over=end if end > asked else sys.maxsize)[0]
+    implementer = _reopened_with(c, tid, event) or implementer
     row = c.execute('INSERT INTO review_cycles(task_id,implementer,reviewer,opened_at,open_event,closed_at,close_event,outcome) '
                     'VALUES(?,?,?,?,?,(SELECT created_at FROM task_events WHERE id=?),?,?)',
-                    (tid, implementer, kb._event_reviewer(c, tid) or None, at, event, end, end, outcome)).lastrowid
+                    (tid, implementer, reviewer or None, at, event, end, end, outcome)).lastrowid
     if kb._cycle_resume(c, tid) == 'review':   # the events say that the card does not wait to go back to it
         c.execute('DELETE FROM review_cycles WHERE id=?', (row,))
 

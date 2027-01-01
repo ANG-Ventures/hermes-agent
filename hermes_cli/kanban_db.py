@@ -10771,15 +10771,16 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None, 
                 resume_status = _promotes_to(conn, row, failure_limit) if row is not None else None
                 if resume_status is None:
                     continue
-                if resume_status == "review":
-                    _krv.record_resume(conn, task_id)
-                conn.execute("UPDATE tasks SET status = ? WHERE id = ? AND status = ?",
-                             (resume_status, task_id, row["status"]))
-                _append_event(
-                    conn, task_id, "promoted",
-                    {"status": resume_status} if resume_status != "ready" else None,
-                )
-                promoted += 1
+                with _krec.one_card(conn, task_id, "promotion"):
+                    if resume_status == "review":
+                        _krv.record_resume(conn, task_id)
+                    conn.execute("UPDATE tasks SET status = ? WHERE id = ? AND status = ?",
+                                 (resume_status, task_id, row["status"]))
+                    _append_event(
+                        conn, task_id, "promoted",
+                        {"status": resume_status} if resume_status != "ready" else None,
+                    )
+                    promoted += 1
     except (sqlite3.Error, _krec.RecordsUnreadable):
         if judged:
             raise
@@ -11958,7 +11959,7 @@ def release_stale_claims(
                 reason="ttl_expired_worker_alive",
             )
             continue
-        with write_txn(conn):
+        with _krec.one_card(conn, row["id"], "expired claim") as step, write_txn(conn):
             if _dead_claim_release_voided(conn, row["id"], termination):
                 continue    # late worker evidence: the next sweep re-judges it (t_bf2c4ade)
             # Again under the write lock: an interpreter that bound since the check above
@@ -11999,6 +12000,8 @@ def release_stale_claims(
                 _kdb.park_event(conn, row["id"], outcome="reclaimed",
                                 retry_status=retry_status, run_id=run_id)
             reclaimed += 1
+        if step.refused:
+            continue
         # Own txn, after the reclaim commit (same shape as ``enforce_max_runtime``):
         # the run ended without a verdict, so it counts toward the breaker and a
         # trip flips the task to ``blocked`` + ``gave_up`` on top of ``reclaimed``.
@@ -12008,7 +12011,7 @@ def release_stale_claims(
         # ``review`` uncounted. A dispatcher reviewer run (spawn failed, wedged)
         # still counts: that loop is what the breaker exists for.
         if not operator_review and not _kbd._kdg.never_started(conn, row["id"], row["current_run_id"], row["claim_lock"]):
-            _record_task_failure(
+            _kbd._count_failure(
                 conn, row["id"], error,
                 outcome="reclaimed", failure_limit=failure_limit,
                 release_claim=False, end_run=False, closed_run_id=run_id,
@@ -18276,8 +18279,9 @@ def requeue_host_transient_blocks(
             f"kind=transient for a host condition: {reason[:300]}"
         )
         guard = {'expect_host_wait': wait_ids[task_id]} if task_id in wait_ids else {}
-        if unblock_task(conn, task_id, comment=("kanban-dispatcher", body, None, None), **guard):
-            out.append(task_id)
+        with _krec.one_card(conn, task_id, "host recovered"):
+            if unblock_task(conn, task_id, comment=("kanban-dispatcher", body, None, None), **guard):
+                out.append(task_id)
     return out
 
 
@@ -19786,7 +19790,7 @@ def _release_claim_for_workspace_refusal(conn, task_id, result, reason, *, expec
     stranded = bool(task.workspace_path) and reason.startswith((
         "stranded_by_mount_loss:", "workspaces_root_unmounted:",
     ))
-    with write_txn(conn):
+    with _krec.one_card(conn, task_id, "workspace refusal"), write_txn(conn):
         row = conn.execute(
             "SELECT status, current_run_id FROM tasks WHERE id=?", (task_id,),
         ).fetchone()
@@ -22400,7 +22404,7 @@ def detect_progress_stalls(
         ).fetchone()[0]
         escalate = attempts >= 2
         reason = f"worker progress stalled for {age}s; {evidence['signals']}; heartbeat age {evidence['heartbeat_age_seconds']}s"
-        with _krec.journal_at_commit(conn, row["id"]), write_txn(conn):
+        with _krec.one_card(conn, row["id"], "stalled worker") as step, _krec.journal_at_commit(conn, row["id"]), write_txn(conn):
             if _dead_claim_release_voided(conn, row["id"], termination):
                 continue    # late worker evidence: the next pass re-judges it (t_bf2c4ade)
             retry_status = _retry_status_for_run(conn, row["id"], rid)
@@ -22423,7 +22427,8 @@ def detect_progress_stalls(
             if not escalate and status == _kdb.PARKED_STATUS:
                 _kdb.park_event(conn, row["id"], outcome="stalled",
                                 retry_status=retry_status, run_id=ended)
-        reclaimed.append(row["id"])
+        if not step.refused:
+            reclaimed.append(row["id"])
     return reclaimed
 ORPHANED_TERMINAL_TASK_OUTCOME = "orphaned_terminal_task"
 
@@ -24206,10 +24211,11 @@ def _card_skills_refused(conn, task_id, assignee, result, *, dry_run, confirm=No
         return True
     _log.warning("PHASE=kanban_skill_refused task=%s assignee=%s missing=%s",
                  task_id, assignee, ",".join(missing))
-    if block_task(conn, task_id, reason=reason, kind="capability", require_unclaimed_ready=confirm is not None):
-        with write_txn(conn):
-            _append_event(conn, task_id, "skill_refused",
-                          {"assignee": assignee, "missing": missing})
+    with _krec.one_card(conn, task_id, "missing skill"):
+        if block_task(conn, task_id, reason=reason, kind="capability", require_unclaimed_ready=confirm is not None):
+            with write_txn(conn):
+                _append_event(conn, task_id, "skill_refused",
+                              {"assignee": assignee, "missing": missing})
     return True
 
 

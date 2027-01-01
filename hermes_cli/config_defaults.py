@@ -2312,6 +2312,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "holds": "off",
         "landing": "off",
         "links": "off",
+        "mandatory_writes": "on",  # break-glass for prs, reviews, decisions: "shadow" = a failed row is only logged
         "message_origin": "off",
         "owed_wakes": "off",
         "placement": "off",

@@ -35,6 +35,7 @@ from typing import Any, Callable, Iterator, Mapping, Optional, cast
 
 from hermes_cli import kanban_db_dispatch as _kbd
 from hermes_cli import kanban_tick_steps as _kts
+from hermes_cli.kanban_records import one_card
 
 @dataclass(frozen=True)
 class Tick:
@@ -221,7 +222,7 @@ def _failed(conn, tick: Tick, row: Row, exc: Exception, state, joined, done: Don
             claimed.id, exc,
         )
     refused = isinstance(exc, _kbd._AliasPinRefused)
-    auto = _kbd._record_task_failure(
+    auto = _kbd._count_failure(
         conn, claimed.id, str(exc),
         outcome="spawn_failed", release_claim=True, end_run=True,
         force_trip=refused,
@@ -289,7 +290,8 @@ def launch(conn, tick: Tick, row: Row, read: Optional[PlanRead] = None, done: Op
             _kbd._kb._stamp_run_pool(conn, int(claimed.current_run_id), row.pool)
         done.started = True
     except DoorHeld as exc:
-        defer(conn, claimed, exc)
+        with one_card(conn, claimed.id, "held start"):
+            defer(conn, claimed, exc)
         done.refund = host is not None
         if joined is not None:
             _kbd._browser_release_joined(conn, claimed, *joined, "door_held")
