@@ -48,7 +48,7 @@ def boards(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(
         kb, "connect",
-        lambda board=None, **kw: SimpleNamespace(slug=board, close=lambda: None),
+        lambda board=None, **kw: SimpleNamespace(slug=getattr(board, "slug", board), close=lambda: None),
     )
     monkeypatch.setattr(
         kb, "count_spawnable_demand",

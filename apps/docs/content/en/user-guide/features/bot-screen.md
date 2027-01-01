@@ -89,7 +89,9 @@ reverse proxy's access log may record an already-spent ticket.
   `hermes computer-use screen start` refuses; a screen already running is never
   taken down by this check. A screen nobody uses is stopped after
   `bot_desktop.idle_stop_minutes` (default 30) and comes back on the next use, so
-  an instance pays for a desktop only while something is on it. A
+  an instance pays for a desktop only while something is on it. On an `ssh`
+  terminal host a screen stops two minutes after its last browser, driver or
+  viewer is gone and no app from its dock is open (never with `0`). A
   `computer_use` session unused for that same window also closes its
   cua-driver, which a terminal sandbox that pauses when idle (Sprites, Modal)
   needs: the driver's open connection would otherwise keep it awake until the

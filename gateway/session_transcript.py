@@ -756,11 +756,12 @@ class SessionTranscriptMixin(SessionStoreHost):
         return (self.is_published_compression_child(parent_session_id, child_session_id)
                 or self.rewrite_transcript(child_session_id, messages))
 
-    def has_input_owner(self, session_id: str, owner: str) -> bool:
+    def has_input_owner(self, session_id: str, owner: str, *, taken_back: bool = False) -> bool:
         """Find this accepted input on the canonical live continuation and its ancestors.
 
         Content and unrelated writers cannot establish ownership. Query only existence;
         compaction archives can contain many megabytes that replay never needs to load.
+        *taken_back*: also a row that was taken out of the conversation since (``take_back_inputs``, a rewind).
         """
         try:
             current = self._follow_reroutes(session_id)
@@ -769,7 +770,7 @@ class SessionTranscriptMixin(SessionStoreHost):
             seen = set()
             while current and current not in seen:
                 seen.add(current)
-                if store.messages.has_gateway_input_owner(current, owner):
+                if store.messages.has_gateway_input_owner(current, owner, taken_back=taken_back):
                     return True
                 row = store.sessions.get(current)
                 if not row or not store.lineage.is_compression_child(row):

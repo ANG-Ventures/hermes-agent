@@ -238,7 +238,7 @@ async def _fork_answer(runner: Any, state: ah.BoomerangWakeState, entry: dict) -
         if ah._live_agent(runner, target.session_key) == (None, False):
             raise _NoAnswer("the target has no live agent (idle since a restart, or it never ran a turn)")
         try:
-            parent, mode = await ah.parent_resolver(runner, entry)
+            parent, mode = await ah.parent_resolver(runner, entry, fork_only=True)
         except ah.ParentWaitStopped:
             raise
         except RuntimeError as exc:

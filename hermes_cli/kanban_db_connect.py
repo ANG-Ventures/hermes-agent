@@ -1343,6 +1343,8 @@ def _unwrap_ref(db_path, board):
     if board is not None and db_path is not None:
         raise ValueError('pass a board handle alone')
     ref = board if isinstance(board, BoardRef) else db_path
+    if ref.board_id is None:    # from a sweep: its file may not exist yet, so the open needs the name too
+        return ref.db_path, ref.slug
     if not ref.db_path.exists():
         raise FileNotFoundError(ref.db_path)
     return ref.db_path, None
@@ -1366,7 +1368,8 @@ def connect(
 
     Path resolution:
 
-    * A BoardRef in either slot names its existing file without another slug lookup.
+    * A BoardRef in either slot names its file without another slug lookup. The file must exist, unless the
+      handle came from a sweep (``kanban_board_ref.swept``).
     * ``db_path`` explicit → used as-is (legacy callers, tests).
     * ``board`` explicit → resolves to that board's DB.
     * Neither → :func:`kanban_db_path` resolves via

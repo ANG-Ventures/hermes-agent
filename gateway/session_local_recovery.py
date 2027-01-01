@@ -271,14 +271,17 @@ def publish_local_session(authority, sid, prepared, *, route_proof=None):
             if current is not None and current.session_id != target:
                 if not stray:
                     raise AuthorityRefusal('admission_conflict')
-                current = None
+                # Not its target, but still this route's OFF: after state.db was made new, an old sessions.json
+                # names a compression child the new one does not know.
+                if current.yolo is not False:
+                    current = None
             # The receipt is the creation copy; a persisted entry for the same target keeps the
             # route's explicit ``/yolo`` toggle (an OFF over a ``--yolo`` launch must survive a
             # cold restore). An untoggled entry stays None and keeps following the launch policy.
             if current is not None:
                 entry.yolo, entry.yolo_unconfirmed = current.yolo, current.yolo_unconfirmed
             else:
-                store._state.assume_yolo_off_locked(entry)
+                store._state.assume_yolo_off_locked(entry, in_file=route in store._routing_file.only_here)
             entry.origin = source
             _publish_local_route_locked(store, entry)
         adapter.policies[chat_id] = policy
@@ -304,7 +307,7 @@ def publish_local_session(authority, sid, prepared, *, route_proof=None):
             if current is None:
                 # A route the loaded store cannot see (an older release's scope, a pruned row) is the
                 # receipt's to rebuild, as on a cold restore: refusing wedges every claim until a restart.
-                store._state.assume_yolo_off_locked(entry)
+                store._state.assume_yolo_off_locked(entry, in_file=route in store._routing_file.only_here)
                 entry.origin = source
                 _publish_local_route_locked(store, entry)
             elif current.session_id not in receipt.get('lineage', [sid]) and not stray:

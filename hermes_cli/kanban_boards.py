@@ -58,9 +58,8 @@ def _cmd_boards_list(args: argparse.Namespace) -> int:
     except ValueError as exc:   # a board.json whose archived flag is not true or false
         return _err(str(exc), 2)
     current = _scoped_board(args)
-    # Enumeration: the enrich loop asks every board on disk for its counts; scoping
-    # the loop body keeps any future per-board call added here covered by construction.
-    for b in kb.enumerating_each(boards):
+    # Each row reads the board's own file: no open here may go by name, which a pin on another board refuses.
+    for b in boards:
         b["is_current"] = (b["slug"] == current)
         b["db_path"] = str(kb._board_db_path_ignoring_pin(b["slug"]))
         b["counts"] = _board_task_counts(b["slug"])

@@ -21,7 +21,7 @@ _HOST_PROMPTS_MAX = 32
 # Who can have written a text a TUI command hands its client, as the backend tells the chat's owner (``host_prompt``).
 # /goal resume: ``continuation``. A hosted room's task: ``client``. /retry: the writer of the row it sends again, and
 # every origin here is one of a row it can pick. Not ``human``: the backend sends no field for a person's text. Not
-# ``review``: a background review's transcript is never stored, so no command can send its prompt again.
+# ``review``: a background review's transcript is never stored, and /retry passes over an imported one.
 COMMAND_ORIGINS = frozenset({"steer", "client", "wake", "cron", "continuation", "branch_task", "summary", "context_note"})
 
 

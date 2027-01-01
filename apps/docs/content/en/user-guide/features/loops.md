@@ -61,6 +61,8 @@ Loop a slash command just as easily:
 /loop keep an eye on the migration and summarize progress
 ```
 
+A loop an agent arms for itself can carry `LoopState.backoff`: from the second unchanged (or `NO_REPLY`) wakeup in a row on, each one doubles the interval, up to 24 hours or the session's next scheduled kanban card; any change restores it. A `/loop` you type never does this.
+
 The rule of thumb: **fixed interval when an external clock drives the work; self-paced when the work drives the rhythm.**
 
 ## Stop conditions

@@ -719,9 +719,9 @@ def test_an_operator_s_prose_send_back_holds_and_names_no_head(conn, operator, a
     ([OWN, OTHER], {}, None, (None, HEAD)),
     ([], {}, None, (None, HEAD)),
     ([OWN], {"pr": OTHER}, None, (12, HEAD)),
-    ([OWN], {"head_sha": "n/a: the card has no PR"}, (BASE, OWN), (11, BASE)),
+    ([OWN], {"head_sha": "n/a: the card has no PR"}, (BASE, OWN), (11, None)),
     ([OWN], {"pr": OTHER, "head_sha": HEAD[:9]}, (BASE, OWN), (12, None)),
-    ([], {"head_sha": "n/a: not read"}, (BASE, OWN), (11, BASE)),
+    ([], {"head_sha": "n/a: not read"}, (BASE, OWN), (11, None)),
     ([], {}, (HEAD, OWN), (11, HEAD)),
     ([], {}, (None, OWN), (None, HEAD)),
     ([], {}, (BASE, OWN), (None, HEAD)),
@@ -1203,10 +1203,60 @@ def test_a_send_back_s_event_names_the_diff_it_judged(home, conn, github, mode, 
         assert _ends(conn)[-1][:4] == ("changes_requested", int(number), HEAD, None)
 
 
+@pytest.mark.parametrize("reason, over, want", [
+    ("#12: fix CI", {}, (12, 12)),
+    (f"https://github.com/{REPO}/pull/12 is red", {}, (12, 12)),
+    ("fix CI", {}, (11, 11)),
+    ("land it after hermes-home#99", {}, (11, 11)),
+    ("Operator read, 10:00. One push, then hand back. " + "x " * 30 + "Land order: hermes-home#12 second", {}, (11, 11)),
+    ("x" * 96 + " #123", {}, (11, 11)),                         # cut inside the number it is no #12
+    ("#12: rebase on #11", {}, (11, 11)),                       # names no one PR: the routed one, as before
+    ("#12: fix CI", {"pr": OWN}, (11, 11)),                     # explicit keys win
+    ("#12: fix CI", {"head_sha": HEAD}, (12, HEAD)),
+    ("fix CI", {"pr": OTHER}, (12, 12)),                        # with the head of the PR they name
+    ("fix CI", {"pr": OTHER, "head_sha": HEAD}, (12, HEAD)),
+])
+@pytest.mark.parametrize("mode", ["off", "shadow"])
+def test_the_flat_form_records_the_pr_its_reason_names(home, conn, github, monkeypatch, mode, reason, over, want):
+    """Prism 83eda94b6e35: the card's first PR was filled in before the reason was read."""
+    from tests.hermes_cli.test_kanban_records_prs import _cli
+
+    rec.switch(home, reviews=mode)
+    tid = _in_review(conn, metadata={"pr_urls": [OWN, OTHER]})
+    flags = ["--json", json.dumps(over)] if over else []
+    assert _cli("request-changes", tid, "--body", reason, "--finding", "fix CI", "--lens", "all=done", *flags,
+                "--operator", "apollo: reader") == 0
+    said = [e.payload for e in kb.list_events(conn, tid) if e.kind == "changes_requested"][-1]
+    number, head = want
+    assert (said["pr"], said["head_sha"]) == (f"{REPO}#{number}", head if isinstance(head, str) else f"{head:040x}")
+
+
+@pytest.mark.parametrize("reason, finding, want", [
+    # live send-backs 4944673 and 5187814: the opening PR is approved or merged, the fault is in the routed one
+    ("Apollo's call. (1) hermes-home#12 read whole. Sound. Stamping.\n" + "x " * 50 + "(2) hermes-home#11: drop your row.",
+     "hermes-home#11 adds a key main already has", 11),
+    ("half in. hermes-home#12 merged and live. " + "x " * 50 + "One round on #11", "#11 red in setup", 11),
+    ("hermes-home#12 lands as it is, " + "x " * 50 + "but only after #11: fix its P1", "a false confirmation", 11),   # nobody says which
+    ("hermes-home#12 and " + "x " * 50 + "#11", "#12 and #11 are both red", 11),
+    ("hermes-home#12 is sound, stamping. One fault left.", "hermes-home#11 adds a key main already has", 11),
+    # 4587965: the PR left alone is named too; the finding says which one is sent back
+    ("hermes-home#12 only: its lint is red. " + "x " * 50 + "Do NOT push to hermes-home#11.", "hermes-home#12 lint red", 12),
+])
+def test_a_reason_that_names_several_prs_moves_the_record_only_to_the_one_its_finding_names(
+        home, conn, github, reason, finding, want):
+    from tests.hermes_cli.test_kanban_records_prs import _cli
+
+    tid = _in_review(conn, metadata={"pr_urls": [OWN, OTHER]})
+    assert _cli("request-changes", tid, "--body", reason, "--finding", finding, "--lens", "all=done",
+                "--operator", "apollo: reader") == 0
+    said = [e.payload for e in kb.list_events(conn, tid) if e.kind == "changes_requested"][-1]
+    assert (said["pr"], said["head_sha"]) == (f"{REPO}#{want}", f"{want:040x}")
+
+
 @pytest.mark.parametrize("record, head, base", [
     # GitHub's base is not the base the reviewer saw: with none in the record there is none
-    ({"head_sha": "n/a: not read"}, LIVE, None),
-    ({"head_sha": "n/a: not read", "base_sha": "c" * 40}, LIVE, None),   # a base alone is of no known diff
+    ({"head_sha": "n/a: not read"}, None, None),                         # nor is GitHub's head the one he read
+    ({"head_sha": "n/a: not read", "base_sha": "c" * 40}, None, None),   # a base alone is of no known diff
     ({"head_sha": LIVE}, LIVE, None),
     ({"head_sha": LIVE[:39]}, LIVE, None),
     ({"head_sha": LIVE[:39], "base_sha": "c" * 40}, LIVE, "c" * 40),
@@ -1246,7 +1296,7 @@ def test_a_send_back_that_names_no_pr_is_not_about_a_merged_one(home, conn, gith
     assert [e.payload["pr"] for e in kb.list_events(conn, tid) if e.kind == "changes_requested"][-1].lower() == f"{REPO}#{want}".lower()
 
 
-@pytest.mark.parametrize("read, want", [(HEAD, None), ("deadbee", None), (LIVE[:39], LIVE)])
+@pytest.mark.parametrize("read, want", [(HEAD, None), ("deadbee", None), (LIVE[:39], LIVE), ("n/a: not read", None)])
 def test_a_head_of_a_pr_nobody_named_does_not_replace_the_one_that_was_read(conn, github, monkeypatch, read, want):
     monkeypatch.setattr(kb, "_send_back_routed_head", lambda conn, tid: LIVE)
     tid = _in_review(conn, metadata={"pr_urls": [OWN, OTHER]})
@@ -1299,7 +1349,7 @@ def test_a_send_back_names_only_what_is_known_of_its_diff(conn, github, monkeypa
             return ("", "gh rc=1") if fault == "gh down" else ("[1]", "")
         monkeypatch.setattr(hh, "_gh", gh)
     tid = _in_review(conn, metadata={"pr_urls": [OWN, OTHER] if fault == "several PRs" else [OWN]})
-    _send_back(conn, tid, {"head_sha": HEAD if fault == "several PRs" else "n/a: not read"})
+    _send_back(conn, tid, {"head_sha": HEAD if fault == "several PRs" else LIVE[:9]})
     said = [e.payload for e in kb.list_events(conn, tid) if e.kind == "changes_requested"][-1]
     assert (said.get("pr"), said.get("head_sha"), said.get("base_sha")) == (
         (None, HEAD, None) if fault == "several PRs" else (OWN, None, None))

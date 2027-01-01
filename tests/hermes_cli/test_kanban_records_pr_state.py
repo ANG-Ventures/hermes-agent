@@ -3,12 +3,13 @@ import json
 import os
 import sqlite3
 import time
+from contextlib import closing
 from types import SimpleNamespace
 
 import pytest
 
 from hermes_cli import kanban_actors, kanban_db as kb, kanban_identity as ident, kanban_records as rec
-from hermes_cli import kanban_linear_in as lin, kanban_linear_out as lo, kanban_open_pr
+from hermes_cli import kanban_journal_replay, kanban_linear_in as lin, kanban_linear_out as lo, kanban_open_pr
 from tests.hermes_cli import kanban_records_board as boards, test_kanban_records_prs as prs
 
 REPO, PR = 'Ang-Ventures/hermes-agent', 'Ang-Ventures/hermes-agent#11'
@@ -459,12 +460,15 @@ def test_review_run_cannot_order_the_pr_it_reviews(home, monkeypatch, reviews):
         assert [link.to_number for link in state.links(REPO, 11)] == [7, 8]
 
 
-def test_import_keeps_the_earlier_release_in_the_cards_comments(home, tmp_path):
+def test_import_keeps_the_earlier_release_in_the_cards_comments(home, tmp_path, monkeypatch):
     """45072728cc4c: the import reopens the hold. Who released it, at which head and when comes with the card."""
     from hermes_cli.kanban_transfer import export_board, import_board
     kb.create_board('src')
     release = stamp(B, release=True)
-    with kb.connect_closing(board='src') as c:
+    # The comment and the lift each read the clock. An hour ago, so the import's own time cannot pass for theirs.
+    released_at = int(time.time()) - 3600
+    with monkeypatch.context() as m, kb.connect_closing(board='src') as c:
+        m.setattr(time, 'time', lambda: released_at)
         tid = kb.create_task(c, title='import', board='src')
         kb.add_comment(c, tid, 'apollo', stamp(hold=True))
         kb.add_comment(c, tid, 'apollo', release)
@@ -870,6 +874,30 @@ def test_the_operators_other_name_holds_a_card_when_the_token_proves_it(home, mo
         assert not held()
 
 
+@pytest.mark.parametrize('token', ['ok', 'absent'])
+def test_a_release_under_the_operators_other_name_survives_a_restore(home, tmp_path, monkeypatch, token):
+    """53ea10456030: the live release lifted the hold, and the restored board held the PR again. Without the token the
+    gateway's proof is not one for this name: the hold stands on both boards."""
+    monkeypatch.setenv('HERMES_KANBAN_JOURNAL_DIR', str(tmp_path / 'journal'))
+    monkeypatch.setenv('HERMES_KANBAN_JOURNAL', '1')
+    monkeypatch.setattr(ident, '_runs_under_operator_gateway', lambda name: True)
+    monkeypatch.setattr(kb, '_operator_token_state', lambda *a, **k: token)
+    stands = 'SELECT reason FROM pr_holds WHERE lifted_at IS NULL'
+    snapshot, target = tmp_path / 'before', tmp_path / 'after'
+    with kb.connect_closing() as c, closing(sqlite3.connect(snapshot)) as before:
+        tid = kb.create_task(c, title='alias')
+        prs.krp._link(c, tid, prs.krp._one_ref(PR), role='implements', source='opened')
+        kb.add_comment(c, tid, 'apollo', 'merge-hold: read first')
+        c.backup(before)
+        assert before.execute(stands).fetchall() == [('read first',)]
+        kb.add_comment(c, tid, 'apollo/operator', 'merge-hold: release')
+        live = [tuple(r) for r in c.execute(stands)]
+    assert live == ([] if token == 'ok' else [('read first',)])
+    assert kanban_journal_replay.replay_into(None, snapshot, target, since=0).comments_restored == 1
+    with closing(sqlite3.connect(target)) as restored:
+        assert restored.execute(stands).fetchall() == live
+
+
 @pytest.mark.parametrize('author', ['apollo', 'default', 'apollo/operator'])
 @pytest.mark.parametrize('line', [
     'merge-hold: release -- read by the operator at c69e5cdc',
@@ -877,7 +905,8 @@ def test_the_operators_other_name_holds_a_card_when_the_token_proves_it(home, mo
     'Merge-Hold: Release. Lands now.',
     '  merge-hold: release wave 3 drafts stay held until their parent has merged',   # stored without the indent
     'Read whole.\nmerge-hold: release for x/y#7 only',
-    '```\nmerge-hold: release -- quoted\n```'])   # the lander reads inside a code block
+    '```\nmerge-hold: release -- quoted\n```',   # the lander reads inside a code block
+    'merge-hold: release\u2028Read by the operator.'])   # one line for the lander
 def test_an_operators_release_with_text_on_its_line_is_refused(home, monkeypatch, author, line):
     monkeypatch.setattr(kb, '_operator_token_state', lambda *a, **k: 'ok')
     with kb.connect_closing() as c:
@@ -920,6 +949,17 @@ def test_what_is_no_operators_release_line_is_still_stored(home):
             kb.add_comment(c, tid, author, body)
         assert [r[0] for r in c.execute('SELECT reason FROM pr_holds WHERE lifted_at IS NULL')] == [
             'released only after the roll']
+
+
+@pytest.mark.parametrize('body, holds', [('Read whole.\u2028merge-hold: release -- quoted', False),
+                                         ('merge-hold: wait\u2028merge-hold: release', True)])
+def test_a_hold_is_recorded_from_the_lines_the_lander_reads(home, body, holds):
+    from gateway.kanban_wake_queue import merge_hold
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='held')
+        kb.add_comment(c, tid, 'apollo', body)
+        assert merge_hold(tid, lambda: kb.list_comments(c, tid)) is holds
+        assert bool(c.execute('SELECT 1 FROM pr_holds WHERE lifted_at IS NULL').fetchall()) is holds
 
 
 def _live(c):
@@ -1235,6 +1275,43 @@ def test_a_worker_does_not_end_a_wait_the_operator_declared_too(home, monkeypatc
         if rebuilt:   # the worker's line is live work, so the undo leaves it
             assert prs._cli('--board', 'default', 'records', 'rebuild', '--undo', '--apply') == 0
             assert _live(c) == [(11, 7)]
+
+
+@pytest.mark.parametrize('since', ['listed', 'retired', 'unreadable'])
+@pytest.mark.parametrize('undo', [False, True])
+def test_a_rebuilt_wait_stays_the_operators_when_the_registry_changes(home, monkeypatch, since, undo):
+    """7bac61baa264: whether an operator declared it was worked out again from the registry of the day."""
+    boards.switch(home, links='off', prs='on', actors='on')
+    registry = home / 'config/actors.json'
+    registry.parent.mkdir(exist_ok=True)
+
+    def write(*aliases):
+        registry.write_text(json.dumps({'schema': kanban_actors.SCHEMA, 'external_prefixes': [], 'actors': [dict(
+            id='apollo', kind='operator_agent', aliases=list(aliases), operator=True, spawnable=False, assignee_label=None)]}))
+    write('release-operator')
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c, 11)
+        c.execute("INSERT INTO task_comments(task_id,author,body,created_at,actor_proof) VALUES(?,'release-operator',?,100,'token')",
+                  (tid, f'stacked-on: {REPO}#7@{SHA}'))
+        _said(c, tid, run, 100, f'stacked-on: {REPO}#8@{SHA}')
+        c.commit()
+        assert prs._cli('--board', 'default', 'records', 'rebuild', '--apply') == 0
+        assert _live(c) == [(11, 7), (11, 8)]
+        if since == 'retired':
+            write()
+        elif since == 'unreadable':
+            registry.write_text('{')
+        monkeypatch.setattr(kanban_actors, '_KEPT', {})
+        if undo:
+            assert prs._cli('--board', 'default', 'records', 'rebuild', '--undo', '--apply') == 0
+            assert not _links(c)
+            return
+        boards.switch(home, links='on', prs='on', actors='on')
+        for parent in (7, 8):
+            assert cli('lands-after', PR, f'{REPO}#{parent}') == 0
+        assert cli('link-end', PR, f'{REPO}#7') != 0
+        assert cli('link-end', PR, f'{REPO}#8') == 0   # the worker's own line
+        assert _live(c) == [(11, 7)]
 
 
 def test_a_named_boards_worker_declares_and_ends_a_wait(home, monkeypatch):

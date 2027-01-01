@@ -114,6 +114,36 @@ def _card(task_id):
         return kb.get_task(conn, task_id)
 
 
+def test_each_start_step_is_logged_with_its_seconds(unit, monkeypatch, capsys):
+    """A unit slow before its first child names the step: process start and code load are steps too."""
+    from tools import delegate_pool_placement, delegation_code_pin
+
+    def factory(record, parent):
+        def runner():
+            for _ in range(2):  # two children: the first one ends the start
+                delegate_pool_placement.child_host_recorder(delegate_pool_placement.Outcome("h", False, None))
+            return {"status": "completed", "summary": "ok", "api_calls": 1}
+        return runner
+
+    class Clock:
+        ahead = 0.0
+        __getattr__ = staticmethod(lambda name: getattr(time, name))
+
+        def time(self):
+            return time.time() + self.ahead
+
+    run, clock = duw.run, Clock()
+    monkeypatch.setattr(duw, "time", clock)
+    monkeypatch.setattr(delegation_code_pin, "pin_code", lambda **_kw: setattr(clock, "ahead", 754.0))
+    monkeypatch.setattr(duw, "run", lambda **kw: run(runner_factory=factory, parent_factory=_parent, **kw))
+    assert duw.cmd_delegation_unit(None) == 0
+    lines = [dict(field.split("=") for field in line.split()[2:])
+             for line in capsys.readouterr().out.splitlines() if "start step=" in line]
+    assert [x["step"] for x in lines] == ["cli", "load_code", "read_card", "hooks", "parent", "first_child"]
+    assert float(lines[0]["seconds"]) > 0 and float(lines[1]["seconds"]) >= 754
+    assert float(lines[-1]["total"]) >= float(lines[0]["total"]) + 754
+
+
 def test_runner_writes_the_terminal_unqueued_and_completes_the_card(unit):
     model = Model()
     assert duw.run(runner_factory=model.factory, parent_factory=_parent) == 0

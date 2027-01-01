@@ -71,9 +71,10 @@ from storage_user_copy import error_type_name
 from agent.model_metadata import estimate_messages_tokens_rough, estimate_request_tokens_rough
 from agent.session_persistence import origin_parts, record_origin_parts, replace_context_note, settle_origin_spans
 from agent.session_activity import ActivityProvenance, compaction_persists_session_activity, normalize_activity_provenance
+from agent.stream_diag import note_model_call_started
 from agent.usage_anchor import set_usage_anchor
 from process_identity import holder_namespace_token
-from session_rules.origin import stamp as stamp_origin
+from session_rules.origin import reading, stamp as stamp_origin
 from session_rules.session_ids import new_session_id as mint_session_id
 from session_rules.shared_turns import each_shared_row_marked, mark_rewritten, private_rows
 from agent.conversation_compression_watermark import held_archive_watermark, held_history_predates_commit
@@ -3169,10 +3170,9 @@ def _run_summary_dispatch(
     # Publish progress to the commit fence so hosts extend deadlines while tokens
     # flow. Any active hook (even no-op) selects the streamed path: the timeout is
     # inactivity-based and a byte-trickling provider hits the stream total ceiling.
-    from agent.auxiliary_client import aux_cost_sink, aux_interrupt_protection, aux_progress_hook
+    from agent.auxiliary_client import _aux_dispatch, _aux_thread_local_hook, aux_cost_sink, aux_interrupt_protection, aux_progress_hook
     from agent.conversation_compression_deadline import compression_deadline_scope
     def _progress_hook() -> None:
-        agent._model_call_started = True  # a summary token came back: not stuck before a first call
         if commit_fence is not None:
             commit_fence.touch_progress()
     # Return leg: cancel frees the owner but the provider daemon streams on to its own larger
@@ -3207,9 +3207,9 @@ def _run_summary_dispatch(
             compressed = messages
         else:
             with (
-                aux_progress_hook(_progress_hook), compression_deadline_scope(commit_fence),
+                aux_progress_hook(_progress_hook), compression_deadline_scope(commit_fence), aux_cost_sink(cost_sink),
+                _aux_thread_local_hook(_aux_dispatch, lambda: note_model_call_started(agent)),  # the summary request goes out
                 aux_interrupt_protection(cancel_check=_compression_cancel_requested, cancel_event=_aux_cancel_signal),
-                aux_cost_sink(cost_sink),
             ):
                 # Working attempt now: later no-op claims (sit-outs, gates, the skip above) can't supersede it (#112482).
                 _mark_compressor_working_attempt(agent.context_compressor, attempt_generation)
@@ -5023,20 +5023,20 @@ def compress_context(
         # themselves around the tail, so the reply has to be back in its chronological slot before they look.
         from agent.conversation_compression_reply_anchor import _ensure_compressed_keeps_last_assistant_reply
 
-        # `/compress here N` hands only the HEAD in as `messages` and carries the kept tail
-        # separately: the head's last assistant is an OLD reply the user explicitly asked to
-        # fold, not the just-delivered one (which lives in the verbatim tail), so the guard
-        # must not undo the compression it was asked for.
-        reinserted_reply = None if verbatim_tail else _ensure_compressed_keeps_last_assistant_reply(
-            messages, compressed, session_id=agent.session_id,
-        )
-        if reinserted_reply is not None:
-            logger.info(
-                "Compression: engine folded away the just-delivered assistant reply; reinserted it into the "
-                "active set (session=%s).", agent.session_id or "none",
-            )
-        _fold_todo_snapshot(agent, compressed)
-        compressed_user_turn_outcome = _ensure_compressed_has_user_turn(messages, compressed)
+        with reading(compressed, agent.session_id):  # its new rows are not stored yet
+            # `/compress here N` hands only the HEAD in as `messages` and carries the kept tail
+            # separately: the head's last assistant is an OLD reply the user explicitly asked to
+            # fold, not the just-delivered one (which lives in the verbatim tail), so the guard
+            # must not undo the compression it was asked for.
+            reinserted_reply = None if verbatim_tail else _ensure_compressed_keeps_last_assistant_reply(
+                messages, compressed, session_id=agent.session_id)
+            if reinserted_reply is not None:
+                logger.info(
+                    "Compression: engine folded away the just-delivered assistant reply; reinserted it into the "
+                    "active set (session=%s).", agent.session_id or "none",
+                )
+            _fold_todo_snapshot(agent, compressed)
+            compressed_user_turn_outcome = _ensure_compressed_has_user_turn(messages, compressed)
         settle_origin_spans(compressed)
         from agent.turn_context import carry_turn_sidecar_into_compacted
         carry_turn_sidecar_into_compacted(agent, compressed)

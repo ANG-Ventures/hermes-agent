@@ -71,3 +71,21 @@ def test_refusal_log_caps_a_long_stop_details_explanation(caplog):
         )
     line = next(r.getMessage() for r in caplog.records if "native_stop_reason" in r.getMessage())
     assert "cyber" in line and "SENTINEL" not in line
+
+
+def test_a_card_event_helper_keeps_its_refusal_and_its_list_is_not_walked():
+    """t_c5b7a0f1: only the owner moves a refused job to another route."""
+    from agent.chat_completion_helpers import try_activate_fallback
+
+    agent = _agent()
+    agent.reasoning_config, agent._card_event_helper = None, True
+    agent._fallback_chain, agent._fallback_index = [{"provider": "cpa", "model": "sol"}], 0
+    agent._has_pending_fallback.return_value = True
+    agent._try_activate_fallback = lambda **kw: try_activate_fallback(agent, **kw)
+    response = SimpleNamespace(content=[], stop_reason="refusal", usage=None, model="claude", stop_details={"type": "refusal"})
+    verdict = handle_content_policy_refusal(
+        agent, response, TurnRetryState(), thinking_spinner=None, messages=[], api_messages=[], api_kwargs={},
+        active_system_prompt=None, conversation_history=[], api_call_count=1, effective_task_id="t", turn_id="u",
+        api_request_id="r", api_start_time=0.0, retry_count=0, max_retries=0,
+    )
+    assert (verdict.action, verdict.result["failure_reason"]) == ("return", "content_policy_blocked")

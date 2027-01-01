@@ -939,7 +939,7 @@ class CommentBody(BaseModel):
 def add_comment(task_id: str, payload: CommentBody, request: Request, board: Optional[str] = Query(None)):
     if not payload.body.strip():
         raise HTTPException(status_code=400, detail="body is required")
-    with _board_conn(board) as (board, conn):
+    with _board_conn(board) as (board, conn), _value_error_400():
         _require_task(conn, task_id)
         run_id, session_ref = safe_comment_provenance(task_id)
         mark = _linear_mark(conn)
@@ -1665,9 +1665,8 @@ def list_boards(include_archived: bool = Query(False)):
     with _value_error_400():
         boards = kanban_db.list_boards(include_archived=include_archived)
     project_name = _project_names()
-    # Enumeration: this enrich loop asks every board on disk for its counts; the extent spans the
-    # body so a per-board call added here later is covered without anyone remembering.
-    for b in kanban_db.enumerating_each(boards):
+    # Each row reads the board's own file: no open here may go by name, which a pin on another board refuses.
+    for b in boards:
         b["counts"] = _board_counts(b["slug"])
         # Live cards only — archived tasks are hidden from every default board view,
         # so counting them in the switcher badge would visibly disagree.
