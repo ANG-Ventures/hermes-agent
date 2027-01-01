@@ -197,7 +197,8 @@ def prepare_rows(agent: Any, messages: list, user_idx: Any) -> None:
 def _prepare_rows(agent: Any, messages: list, user_idx: Any) -> None:
     if inherited_conversation_id(agent) and not isinstance(getattr(agent, "_bridge_fork_point", None), _ForkPoint):
         agent._bridge_fork_point = _ForkPoint(secrets.token_hex(6), _uid_before(agent, messages, user_idx))
-    if getattr(agent, "_persist_disabled", False) is True and provider_owns_transcript(getattr(agent, "provider", None)):
+    if (getattr(agent, "_persist_disabled", False) is True
+            and provider_owns_transcript(getattr(agent, "provider", None), getattr(agent, "model", None))):
         for message in messages:
             stamp_message_uid(message)
 
@@ -304,6 +305,6 @@ def fitted_envelope(envelope: Optional[dict[str, Any]], body_messages: list) -> 
 
 def leave_out_envelope(agent: Any, messages: list) -> list:
     """*messages* for a wire the rows do not fit: without the ids, and counted when a bridge is behind it."""
-    if provider_owns_transcript(getattr(agent, "provider", None)):
+    if provider_owns_transcript(getattr(agent, "provider", None), getattr(agent, "model", None)):
         _skip("messages_wire" if agent.api_mode == "anthropic_messages" else "other_wire")
     return without_request_identity(messages)
