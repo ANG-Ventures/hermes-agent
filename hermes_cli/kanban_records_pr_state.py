@@ -401,15 +401,20 @@ class _Row(NamedTuple):
     reason: Optional[str]
 
 
-def _history(c, tid, merged):
+def _history(c, tid, merged, parks):
     """``merged``: when GitHub says a PR merged. Nothing ends the row of a recorded PR when it merges, and one ended
-    later for another reason had merged all the same."""
+    later for another reason had merged all the same. ``parks``: a successor in another repo that the card first got by
+    its park counts from then, not from the start of the run that the park ended (296b8c5694d5)."""
     rows = [_Row((row[0], row[1]), *row[2:]) for row in c.execute(
         """SELECT p.repo,p.number,CASE WHEN p.created_at<=r.started_at THEN coalesce(r.ended_at,p.created_at)
                   ELSE p.created_at END,min(p.created_at,coalesce(r.started_at,p.created_at)),p.ended_at,
                   p.end_reason
            FROM card_prs p LEFT JOIN task_runs r ON r.id=p.run_id AND r.task_id=p.task_id AND p.source!='verb'
            WHERE p.task_id=? AND p.role='implements' ORDER BY p.id""", (tid,))]
+    for i, row in enumerate(rows):   # the park writes its event after the row: it can be of the next second
+        named = [at for old, new, at in parks if new == row.pr and old[0] != new[0] and row.since < at <= row.given + 1]
+        if named:
+            rows[i] = row._replace(since=min(*named, row.given))
     return [row._replace(ended=at, reason='merged') if (at := merged.get(row.pr)) is not None
             and (row.ended is None or at <= row.ended) else row for row in rows]
 
@@ -494,7 +499,8 @@ def _comment_links(c, tid, body, by, proof, *, local=False, said_at=None, change
     sources = [tuple(r) for r in c.execute("SELECT repo,number FROM card_prs WHERE task_id=? AND role='implements' "
                                             'AND ended_at IS NULL', (tid,)) if tuple(r) not in merged]
     # What a line without a repo, or without its child, is about: the card can have been given other PRs since.
-    history = [] if said_at is None else _history(c, tid, merged)
+    parks = [] if said_at is None else _parks(c, tid)
+    history = [] if said_at is None else _history(c, tid, merged, parks)
     repos = {repo for repo, _ in (sources if said_at is None else [row.pr for row in _had(history, said_at)])}
     for value in _markers(body, 'lands-after', 'stacked-on'):
         parts, parent = value.split(), _PARENT_AT.fullmatch(value)
@@ -523,7 +529,7 @@ def _comment_links(c, tid, body, by, proof, *, local=False, said_at=None, change
                     children = [s for s in sources if s != target and repo in (None, s[0])]
                     source = children[0] if len(children) == 1 else None
                 else:
-                    source = _child([row for row in history if row.pr != target], repo, said_at, sources, _parks(c, tid))
+                    source = _child([row for row in history if row.pr != target], repo, said_at, sources, parks)
                 if source is None:
                     continue
             else:

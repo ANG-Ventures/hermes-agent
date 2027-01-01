@@ -1164,6 +1164,35 @@ def test_the_wait_stays_in_the_repo_of_a_named_successor_that_is_reassigned(home
                                             (REPO.lower(),))] == waits
 
 
+@pytest.mark.parametrize('line', ['lands-after: #7', f'lands-after: {REPO}#7'])
+@pytest.mark.parametrize('recorded, ended, waits', [
+    (20, None, [(HOME, 13)]),
+    (20, 30, [(REPO.lower(), 12)]),   # the history of the finding: #13 is reassigned
+    (1, None, [(HOME, 13)]),          # as `records rebuild` stores it: from the start of the run
+    (8, None, []),                    # the card had both when the line was written: it can be about either
+])
+def test_a_successor_recorded_on_the_declaring_run_keeps_the_wait(home, monkeypatch, line, recorded, ended, waits):
+    """Prism 296b8c5694d5: the park ends the run that wrote the line, and its hand-back dated the successor from the
+    run's start, so the card seemed to have two PRs when the line was written."""
+    boards.switch(home, links='off', prs='on')
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c)
+        c.execute('UPDATE task_runs SET started_at=1,ended_at=20 WHERE id=?', (run,))
+        _said(c, tid, run, 10, line)
+        for repo, number, source, run_id, at, end, reason in [
+                (REPO.lower(), 11, 'opened', None, 5, 20, 'superseded'),
+                (HOME, 13, 'handback', run, recorded, ended, ended and 'reassigned'),
+                *([(REPO.lower(), 12, 'opened', None, 25, None, None)] if ended else [])]:
+            c.execute("INSERT INTO card_prs(task_id,repo,number,role,source,run_id,created_at,ended_at,end_reason) "
+                      "VALUES(?,?,?,'implements',?,?,?,?,?)", (tid, repo, number, source, run_id, at, end, reason))
+        c.execute("INSERT INTO task_events(task_id,kind,payload,created_at) VALUES(?,'routed_pr_superseded',?,20)",
+                  (tid, json.dumps({'targets': [dict(closed=PR, successor=f'{HOME}#13')]})))
+        c.commit()
+        assert prs._cli('--board', 'default', 'records', 'rebuild', '--apply', '--rate', '60000') == 0
+        assert [tuple(r) for r in c.execute('SELECT repo,number FROM pr_links WHERE to_repo=? AND to_number=7',
+                                            (REPO.lower(),))] == waits
+
+
 def test_a_rebuild_asks_github_only_about_the_prs_of_a_card_with_a_link_line(home, monkeypatch):
     """Prism b1145ece1a6b: a mention in prose or a fence counted, so a failed lookup of its card's PR stopped the rebuild."""
     boards.switch(home, links='off', prs='on')
