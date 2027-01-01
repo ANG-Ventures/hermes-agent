@@ -27,7 +27,8 @@ FORK_VERBS: dict[str, str] = {
         "claim_desktop_auto_resume", "clear_desktop_auto_resume_breaker", "sweep_desktop_auto_resume_state",
     ), _STORE + "resume_markers"),
     **dict.fromkeys((
-        "most_recent_interrupt_close_session", "get_last_turn_usage", "search_sessions_by_title",
+        "most_recent_interrupt_close_session", "get_last_turn_usage", "person_message_rows",
+        "search_sessions_by_title",
     ), _STORE + "fork_reads"),
     **dict.fromkeys((
         "active_user_row_by_message_uid", "user_message_contains", "get_messages_by_ids",

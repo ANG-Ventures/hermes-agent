@@ -9,9 +9,13 @@ from typing import Any, Optional
 from hermes_state_ext import (
     _session_title_search_like, _session_title_search_platform_sources, _session_title_search_score,
 )
+from persistence.conversation.messages import CONTENT_REFUSED_DISPLAY_KIND
 from persistence.sqlite._holder import ReadHolder
 from persistence.sqlite.conversation._store.sessions import _delegate_from_json
+from persistence.sqlite.conversation._store.messages import _decode_content
 from persistence.sqlite.conversation._store.sql_common import _LISTABLE_CHILD_SQL
+from session_rules.fork_markers import STEER_ORIGIN_HEADER
+from session_rules.turns import STEER_DISPLAY_KIND
 
 
 def most_recent_interrupt_close_session(
@@ -235,3 +239,20 @@ def knows_platform_message_id(
         "AND EXISTS (SELECT 1 FROM sessions s WHERE s.id = messages.session_id "
         "AND (?3 IS NULL OR s.transport_profile = ?3)) LIMIT 1",
         (platform_message_id, unless_flag, transport_profile)) is not None
+
+
+def person_message_rows(holder: ReadHolder, session_id: str) -> list[dict[str, Any]]:
+    """The session's user rows that a person wrote and that name a platform message, oldest first: by
+    ``platform_message_id``, or by a steer's origin envelope in the content or, on a steer row, in ``api_content``.
+    Compaction-archived rows count, rewound ones do not. Keys: ``content`` (decoded), ``api_content`` (steer rows
+    only), ``timestamp``, ``platform_message_id``, ``display_metadata`` (the stored text)."""
+    rows = holder._read_all(
+        "SELECT content, CASE WHEN display_kind = ?2 THEN api_content END AS api_content, timestamp, "
+        "platform_message_id, display_metadata FROM messages WHERE session_id = ?1 AND role = 'user' "
+        "AND (active = 1 OR compacted = 1) AND observed = 0 AND _compressed_summary = 0 "
+        "AND (origin IS NULL OR origin IN ('human', 'steer')) "
+        "AND (display_kind IS NULL OR display_kind IN ('', ?2, ?4)) "
+        "AND (platform_message_id IS NOT NULL OR instr(content, ?3) > 0 "
+        "OR (display_kind = ?2 AND instr(api_content, ?3) > 0)) ORDER BY id",
+        (session_id, STEER_DISPLAY_KIND, STEER_ORIGIN_HEADER, CONTENT_REFUSED_DISPLAY_KIND))
+    return [{**dict(row), "content": _decode_content(row["content"])} for row in rows]

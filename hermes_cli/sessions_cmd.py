@@ -1653,6 +1653,11 @@ def _cmd_set_model(args):
     return cmd_set_model(args)
 
 
+def _cmd_message_id(args):
+    from hermes_cli.sessions_message_id import cmd_message_id
+    return cmd_message_id(args)
+
+
 _PRE_DB_HANDLERS = {
     "repair": _cmd_repair, "recover": _cmd_recover, "import": _cmd_import,
     "repair-profiles": _cmd_repair_profiles,  # opens every profile's store itself
@@ -1661,6 +1666,7 @@ _PRE_DB_HANDLERS = {
     "import-unit": _cmd_import_unit,  # opens the unit's store and the profile's itself
     "set-model": _cmd_set_model,  # the running gateway does it, over its control socket
     "adopt": _cmd_adopt,  # native resumes on the owner; reads its own store read-only
+    "message-id": _cmd_message_id,  # opens the store read-only itself: only an id may reach stdout
     # a session's own file: each opens the profile-repair door itself
     "prepare": _cmd_session_files, "heat": _cmd_session_files, "fold": _cmd_session_files, "release": _cmd_session_files,
     "restore-file": _cmd_session_files,
