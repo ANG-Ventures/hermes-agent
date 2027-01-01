@@ -246,6 +246,7 @@ def test_a_run_now_asked_during_the_slots_own_run_does_not_give_the_slot_back(ho
 @pytest.mark.parametrize("refused", ["dashboard", "hand"])  # the newest ledger row, which never held the dead claim
 def test_the_boot_judges_the_attempt_that_held_the_dead_claim(home, clock, monkeypatch, pages, mode, refused):  # health: allow F811 -- pytest fixtures
     jid = _lost_run(home, clock, monkeypatch, mode=mode, lane="agent", case="run-now", started=True)
+    clock["now"] -= timedelta(minutes=4)  # the claim's lease still holds
     jobs.trigger_job(jid, "The second one.")
     clock["now"] += timedelta(seconds=10)
     if refused == "dashboard":
