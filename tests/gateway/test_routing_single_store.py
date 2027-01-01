@@ -679,6 +679,22 @@ def test_another_slack_workspaces_row_stays_under_the_old_key(open_store, unread
     assert store.get_or_create_session(source("T1")).session_id == "s1"
 
 
+@pytest.mark.parametrize("first, second", [("T1", "T2"), ("T2", "T1")])
+@pytest.mark.parametrize("scope", [None, "T1"])
+def test_a_slack_session_state_db_gives_another_workspace_leaves_the_claiming_chat(
+        open_store, unread, scope, first, second):
+    """The file and state.db name one session, state.db says it is T2's: T1's chat does not stay on it."""
+    old = MOVES["slack workspace"][0]
+    store, recover = _outage(open_store, unread, {old: (_slack(scope), "s", 0)}, {old: (_slack("T2"), "s", 1)})
+    store.get_or_create_session(_slack("T1"))
+    recover()
+    assert _routes(store) == {old: "s"}
+    store.flush()
+    assert _rows(store) == _routes(open_store()) == {old: "s"}
+    sessions = {team: store.get_or_create_session(_slack(team)).session_id for team in (first, second)}
+    assert sessions["T2"] == "s" != sessions["T1"]
+
+
 @pytest.mark.parametrize("newer", ["A", "B"])
 @pytest.mark.parametrize("move", ["profile rename", "slack workspace"])
 def test_a_move_onto_a_key_state_db_had_given_away_loses_neither_session(open_store, unread, move, newer):

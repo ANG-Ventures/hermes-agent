@@ -354,6 +354,11 @@ class SessionRecoveryMixin(SessionStoreHost):
             return None, False
         if not self._recovered_row_matches_source_scope(recovered, source):
             return None, False
+        # A claim made while state.db's index was unread rewrote the row's peer: the route it was reconciled with decides.
+        routed = self._entries.get(legacy_key) if legacy_key else None
+        if (routed is not None and routed.session_id == recovered["id"]
+                and getattr(routed.origin, "scope_id", None) not in (None, source.scope_id)):
+            return None, False
         if not self._recovered_row_allowed_for_active_profile(
             requested_session_key=session_key, recovered=recovered):
             logger.warning(

@@ -179,6 +179,9 @@ class RoutingIndexState:
             left = self._take_rows_left_behind(key, live, found)
             stay.update((old, rows[old]) for old in left)
             self.db_retirements |= set(keys) - current.keys() - left
+            if not found and live.get("session_id") in {getattr(rows[old][1], "session_id", None) for old in left}:
+                self.drop_routes_locked([key])  # the session itself is the other workspace's
+                continue
             newest = max(found, key=lambda old: (_updated_at(found[old]), old == key), default=None)
             row = found[newest] if newest is not None else live
             was = loaded.get(keys[0], {})
