@@ -356,7 +356,9 @@ def _releases(result):
 
 async def finish_release(authority, live, ref):
     """This owner's first read of a hold an earlier one left: the turn that was to release it may have been settled
-    with the process gone before its reply was out. The reply is the ledger's by now."""
+    with the process gone before its reply was out. Boot is sending that reply now: the release waits for it beside
+    the drain, which leaves the held rows queued meanwhile. A restart before then finds the same record again."""
+    from gateway.obligation_resend import chat_resends
     from gateway.session_results import admission_result
     store = authority_persistence(authority)
 
@@ -365,8 +367,19 @@ async def finish_release(authority, live, ref):
         row = turn and store.admissions.get(admission_id=turn)
         if row and (row.status, row.outcome) == ('terminal', 'completed'):
             return turn, (admission_result(store, turn) or {}).get('result') or {}
-    if (found := await store.aio.call(settled)) and _releases(found[1]):
+    if not (found := await store.aio.call(settled)) or not _releases(found[1]):
+        return
+    runner = authority.runner
+    sending = chat_resends(runner).unsettled(live.route)
+    if not sending:
+        return await release_hold_of(authority, live, ref, found[0], 0)
+
+    async def once_sent():
+        await asyncio.wait(sending)
+        if runner._draining:
+            return  # a stop ends the sends too: the next owner sends the reply and then releases
         await release_hold_of(authority, live, ref, found[0], 0)
+    runner._track_task_in(runner._background_tasks, asyncio.create_task(once_sent(), name='release-stopped-chat'))
 
 
 async def release_hold_of(authority, live, ref, turn, stops):

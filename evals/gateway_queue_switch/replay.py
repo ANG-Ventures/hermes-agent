@@ -15,7 +15,8 @@ import tempfile
 
 # Where a kill meets the fresh message that follows a Stop: in its turn, with its answer in the transcript but the
 # turn not settled, settled with the send just begun, and with the answer out but the stopped messages not released yet.
-HELLO_CUTS = ('hello-turn', 'hello-answered', 'hello-send', 'hello-release')
+# A truncated answer is delivered, but it did not complete the turn: the stopped messages stay held.
+HELLO_CUTS = ('hello-turn', 'hello-answered', 'hello-truncated', 'hello-send', 'hello-release')
 
 
 def read_day(lines, day):
@@ -207,11 +208,12 @@ async def worker(home, phase):
         if claimed_turn.get():
             fact = db.turn_facts.get(claimed_turn.get()[0])
             trace['runs'].append([event.text, fact.attempt, fact.turn_id, fact.resume_of])
-            if phase in ('hello-turn', 'hello-answered') and event.text == 'hello':
+            if phase in ('hello-turn', 'hello-answered', 'hello-truncated') and event.text == 'hello':
                 db.messages.append(fact.session_id, NewMessage(role='user', content=event.text))
-                if phase == 'hello-answered':
+                if phase != 'hello-turn':
                     db.messages.append(fact.session_id, NewMessage(
-                        role='assistant', content='reply to hello', finish_reason='stop'))
+                        role='assistant', content='reply to hello',
+                        finish_reason='length' if phase == 'hello-truncated' else 'stop'))
                 os.kill(os.getpid(), signal.SIGKILL)
             if phase in ('cut', 'stop'):
                 db.messages.append(fact.session_id, NewMessage(role='user', content=event.text))
@@ -301,9 +303,28 @@ async def worker(home, phase):
         await async_wait_until(lambda: 'back' in adapter.replies, timeout=15)
     else:
         sid, original = json.loads((home / 'original').read_text())
-        await runner._redeliver_pending_obligations()  # as boot does
-        await recover_profile_native_sessions(runner, owner)
-        await asyncio.gather(*(s.task for s in owner.sessions.values() if s.task))
+        # As boot does: the owed replies are claimed first, and recovery does not wait for a slow send of them.
+        sent, going = asyncio.Event(), adapter.send
+        if phase == 'recover-blocked':
+            async def blocked(*args, **kwargs):
+                await sent.wait()
+                return await going(*args, **kwargs)
+            patch.setattr(adapter, 'send', blocked)
+        claimed = await runner._claim_pending_obligations()
+        runner._queue_claimed_obligations(claimed)
+        sweep = asyncio.create_task(runner._redeliver_claimed_obligations(claimed))
+
+        async def idle():
+            await recover_profile_native_sessions(runner, owner)
+            await asyncio.gather(*(s.task for s in owner.sessions.values() if s.task))
+        if phase == 'recover-blocked':
+            await asyncio.wait({asyncio.create_task(idle())}, timeout=15)  # a held turn that started waits for the send
+            assert claimed and not trace['lanes'] and len(db.admissions.queue_hold(session_id=sid)) == 5, trace
+            sent.set()
+            await sweep
+            await async_wait_until(lambda: not db.admissions.list(session_id=sid), timeout=20, what='the five')
+        await sweep
+        await idle()
         trace['hold'] = sorted(db.admissions.queue_hold(session_id=sid))
         trace['pending'] = [r.request_id for r in db.admissions.list(session_id=sid)]
         trace['cause'] = db.turn_facts.get(original).stop_cause
@@ -340,8 +361,11 @@ def hello_cut(root, phase):
     home.mkdir()
     child(home, 'stop')
     child(home, phase)
-    result = child(home, 'recover')
+    result = child(home, 'recover-blocked' if phase == 'hello-send' else 'recover')
     five = [f'item{i}x' for i in range(5)]
+    if phase == 'hello-truncated':
+        assert not result['sent'] and len(result['resent']) == 1 and len(result['hold']) == 5, result
+        return
     assert result['sent'] == (['hello'] if phase == 'hello-turn' else []) + five, result
     assert [text.endswith('reply to hello') for text in result['resent']] == [True] * (phase in ('hello-answered', 'hello-send')), result
     assert not result['pending'] and not result['hold'], result
