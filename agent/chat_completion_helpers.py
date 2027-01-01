@@ -48,7 +48,7 @@ from agent.chat_completion_headers import _chat_completion_capturing_headers
 from agent.dispatch_route import live_route, recorded_provider
 from agent.chat_completion_stream_monitor import ProbeReceiptKey, ReceiptKey, StreamingWaitMonitor, StreamLifetimeExceeded
 from agent.transports.chat_completions import is_router_timeout_shim, router_timeout_shim_may_follow
-from agent.fallback_notice import lane_name, recorded_cause, shown_failure
+from agent.fallback_notice import lane_name, per_hop_line_on, recorded_cause, shown_failure
 from agent.fast_mode import effective_request_overrides
 from agent.lane_facts import pool_capabilities
 from agent.refused_routes import note_other_failure
@@ -114,7 +114,7 @@ from agent.codex_persistent_turn import apply_codex_persistent_turn
 from agent.codex_responses_adapter import classify_responses_route, downgrade_persistent_reasoning_for_toolless_request
 from agent.stream_diag import api_timed_open, api_timing_mark, note_first_output, note_model_call_started, note_refusal, note_replayed_tool
 from terminal_backends.lifecycle import is_persistent_env
-from utils import base_url_host_matches, base_url_hostname, env_float, env_int, is_truthy_value, is_unrouted_base_url
+from utils import base_url_host_matches, base_url_hostname, env_float, env_int, is_unrouted_base_url
 
 logger = logging.getLogger(__name__)
 # Pre-delivery stream failures with these statuses are recoverable capacity
@@ -3045,7 +3045,7 @@ def _emit_fallback_announce(
     agent,
     old_model: str,
     new_model: str,
-    new_provider: str,
+    new_provider: str | None,
     *,
     old_provider: str | None = None,
     old_window: int | None = None,
@@ -3303,7 +3303,7 @@ def _emit_switch_announce(
     agent,
     old_model: str,
     new_model: str,
-    new_provider: str,
+    new_provider: str | None,
     *,
     old_provider: str | None = None,
     old_window: int | None = None,
@@ -3384,7 +3384,7 @@ def format_chat_pin_notice(model, provider, pin, *, reason=None):
 def _format_switch_announce(
     old_model: str,
     new_model: str,
-    new_provider: str,
+    new_provider: str | None,
     *,
     old_provider: str | None = None,
     old_window: int | None = None,
@@ -4111,8 +4111,7 @@ def try_activate_fallback(
                 elif not fb_api_mode_explicit and fb_api_mode == "chat_completions":
                     fb_api_mode = _fallback_api_mode_resolved(agent, fb_provider, fb_model, fb_base_url)
 
-            old_model, old_provider, old_base_url = agent.model, agent.provider, agent.base_url
-            old_name = lane_name(agent)
+            old_model, old_provider, old_base_url, old_name = agent.model, agent.provider, agent.base_url, lane_name(agent)
             # Snapshot the primary reasoning effort BEFORE the per-entry override
             # below mutates ``agent.reasoning_config`` — the route-change announce
             # and audit sink need the OLD (primary) effort to compare against the
@@ -4426,16 +4425,6 @@ def _announce_fallback_switch(
             reason=getattr(reason, "value", reason),
             cause=recorded_cause(reason, display_reason, _ledger_row),  # what the banner says
         )
-        # Chat announce: only with an explicit model.announce_route_change. gateway/route_episode.py
-        # tells the chat once per episode.
-        _announce_on = False
-        try:
-            from hermes_cli.config import read_raw_config
-            _raw = read_raw_config() or {}
-            _model_cfg = _raw.get("model", {}) if isinstance(_raw, dict) else {}
-            _announce_on = is_truthy_value(_model_cfg.get("announce_route_change"), default=False)
-        except Exception:
-            pass  # config read failure → default-off
         try:
             _emit_fallback_announce(
                 agent, old_model, fb_model, lane_name(agent),
@@ -4444,7 +4433,7 @@ def _announce_fallback_switch(
                 new_window=_new_ctx_window,
                 old_effort=_old_eff,
                 new_effort=_new_eff,
-                announce_enabled=_announce_on,
+                announce_enabled=per_hop_line_on("announce_route_change"),
                 record_event=True,
                 kind="fallback",
                 # Display-only classification must not affect routing/cooldown.

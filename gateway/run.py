@@ -5338,7 +5338,7 @@ class GatewayRunner(
                     _append_route_change,
                     _emit_fallback_announce,
                 )
-                from agent.fallback_notice import lane_name
+                from agent.fallback_notice import lane_name, per_hop_line_on
                 applied_name = lane_name({
                     "provider": applied_provider, "model": applied_model,
                     "requested_provider": getattr(agent, "requested_provider", None),
@@ -5365,21 +5365,13 @@ class GatewayRunner(
                     consume=False,
                     extra=_fbe.policy_fields(_sticky_row),
                 )
-                announce = False
-                try:
-                    from hermes_cli.config import read_raw_config
-                    raw = read_raw_config() or {}
-                    mcfg = raw.get("model", {}) if isinstance(raw, dict) else {}
-                    announce = bool(mcfg.get("announce_recovery", False))
-                except Exception:
-                    pass  # config read failure → default-off (silent)
                 try:
                     _emit_fallback_announce(
                         agent, prev_route[1], applied_model, applied_name,
                         old_provider=prev_name,
                         old_effort=old_effort,
                         new_effort=new_effort,
-                        announce_enabled=announce,
+                        announce_enabled=per_hop_line_on("announce_recovery"),
                         record_event=False,
                         kind="recovery",
                         recovery_via="re-init",
