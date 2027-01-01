@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+import sqlite_support
 from gateway.config import Platform
 from gateway.session import SessionSource, build_session_key
 from hermes_cli import conversations as store
@@ -480,6 +481,17 @@ def test_a_backup_in_delete_mode_copied_over_the_store_takes_writes(tmp_path, fi
     assert _upsert(session="s3") == cid
     assert store.get(cid).current_session_id == "s3"
     assert _rows("PRAGMA integrity_check") == [("ok",)]
+
+
+@pytest.mark.requires_wal
+def test_a_write_leaves_the_wal_alone_on_a_sqlite_with_the_wal_reset_bug(monkeypatch):
+    cid, path = _upsert(session="s1"), store.conversations_db_path()
+    store.get(cid), store.get(cid)
+    assert has_live_connection(path)
+    monkeypatch.setattr(sqlite_support, "is_sqlite_wal_reset_vulnerable", lambda *_: True)
+    _upsert(session="s2")
+    assert path.with_name(path.name + "-wal").stat().st_size
+    assert store.get(cid).current_session_id == "s2"
 
 
 _FORK = """

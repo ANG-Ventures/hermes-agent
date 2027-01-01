@@ -32,7 +32,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Callable, Iterable, Iterator, Literal, Mapping, NamedTuple, Optional, TypeVar, Union
 
 from persistence.core.errors import PersistenceError
-from sqlite_support import open_db, read_only_db_uri, secure_db_files
+from sqlite_support import empty_wal, open_db, read_only_db_uri, secure_db_files
 from hermes_cli.sqlite_safe_read import connect_tracked
 from hermes_cli.sqlite_util import write_txn
 from hermes_constants import fleet_home_for, get_process_hermes_home, named_profile_is_live, profile_name_for_home
@@ -282,15 +282,10 @@ def _write(*, create: bool = False) -> Iterator[sqlite3.Connection]:
             with write_txn(conn):
                 _migrate(conn, create=create)
                 yield conn
-            _empty_wal(conn)
-
-
-def _empty_wal(conn: sqlite3.Connection) -> None:
-    """What the last close of the file does, and a writer's is not the last while a process keeps its idle connection.
-    Rows left in the ``-wal`` would be replayed over a backup that is moved or copied over the store."""
-    with contextlib.suppress(sqlite3.Error):  # the rows are committed: the next write empties it
-        conn.execute("PRAGMA busy_timeout = 100")  # a lookup is over by then, and a long reader must not hold up a chat
-        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+            # What the last close does, and this one is not the last while a process keeps its idle connection: rows
+            # left in the -wal would be replayed over a backup that is moved or copied over the store.
+            with contextlib.suppress(sqlite3.Error):  # the rows are committed: the next write empties it
+                empty_wal(conn, wait_ms=100)  # a lookup is over by then, and a long reader must not hold up a chat
 
 
 def ensure() -> None:
