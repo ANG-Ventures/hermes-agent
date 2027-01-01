@@ -3889,7 +3889,8 @@ class OrchestratorHomeRequired(ValueError):
 # Set by cron/scheduler_script.py on every script-job child (HERMES_CRON_SCRIPT
 # is also set there when the gh shim is installed).
 CRON_JOB_ID_ENV = "HERMES_CRON_JOB_ID"
-from hermes_cli.kanban_slash_surface import FORWARDED_GATEWAY_SLASH, HAND_TYPED_SLASH, handoff_metadata, handoff_payload  # noqa: E402
+from hermes_cli.kanban_slash_surface import (  # noqa: E402
+    FORWARDED_GATEWAY_SLASH, HAND_TYPED_SLASH, handoff_metadata, handoff_payload, refuse_worker_stop)
 
 
 def asked_from_gateway() -> bool:
@@ -18748,6 +18749,7 @@ def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None,
             (task_id,),
         ).fetchone()
         live_pid = int(prior["worker_pid"]) if prior is not None and prior["worker_pid"] else None
+        refuse_worker_stop(task_id, prior["status"] if prior is not None else None, live_pid)
         prior_lock = prior["claim_lock"] if prior is not None else None
         prior_run_id = prior["current_run_id"] if prior is not None else None
         prior_started = prior["worker_started_at"] if prior is not None else None

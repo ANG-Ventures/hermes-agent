@@ -56,7 +56,7 @@ from hermes_cli.kanban_parser import build_parser
 from hermes_cli.kanban_parser import (
     HUMAN_CREATED_BY, _LIVE_BAND_OPERATORS, create_default_priority, live_band_default,
 )
-from hermes_cli.kanban_slash_surface import WRITER_NAMES_FILES
+from hermes_cli.kanban_slash_surface import WRITER_NAMES_FILES, WorkerStopRefused
 from hermes_cli.kanban_pr_freshness import DraftPrError
 from hermes_cli.kanban_branch_base import StaleBaseError
 from hermes_cli import kanban_close_dry_run as _dry, kanban_close_receipts
@@ -4954,9 +4954,9 @@ def _cmd_archive(args: argparse.Namespace) -> int:
                 failed = True
                 print(f"cannot archive {tid}: {held}", file=sys.stderr)
                 continue
-            except ClosedUnmergedPrError as closed_err:
+            except (ClosedUnmergedPrError, WorkerStopRefused) as refusal:
                 failed = True
-                print(f"cannot archive {tid}: {closed_err}", file=sys.stderr)
+                print(f"cannot archive {tid}: {refusal}", file=sys.stderr)
                 continue
             if not archived:
                 failed = True

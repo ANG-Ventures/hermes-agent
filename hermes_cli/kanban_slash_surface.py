@@ -23,7 +23,7 @@ HAND_TYPED_SLASH: contextvars.ContextVar[bool] = contextvars.ContextVar(
 FORWARDED_GATEWAY_SLASH: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "kanban_forwarded_gateway_slash", default=False
 )
-# False while ``kanban.run_slash`` runs for a chat member who may not have files of this computer sent.
+# False while ``kanban.run_slash`` runs for a chat member who may not have files of this computer sent or stop a worker.
 WRITER_NAMES_FILES: contextvars.ContextVar[bool] = contextvars.ContextVar("kanban_writer_names_files", default=True)
 GATEWAY, WEB_CHAT = "gateway", "web_chat"
 
@@ -41,6 +41,17 @@ def handoff_metadata(metadata: Optional[dict]) -> Optional[dict]:
     if WRITER_NAMES_FILES.get() or not isinstance(metadata, dict):
         return metadata
     return {key: value for key, value in metadata.items() if key != "routed_artifacts"}
+
+
+class WorkerStopRefused(ValueError):
+    """An archive by a chat member would stop a running worker; ``reclaim`` takes an admin there too."""
+
+
+def refuse_worker_stop(task_id: str, status: Optional[str], worker_pid: Optional[int]) -> None:
+    """Called in the archive's own transaction, so a worker that started since the member looked is seen."""
+    if not WRITER_NAMES_FILES.get() and (worker_pid or status == "running"):
+        raise WorkerStopRefused(f"{task_id} has a running worker, and stopping one is admin-only here. Archive it once "
+                                "the worker is done, or ask an admin.")
 
 
 def slash_surface() -> Optional[str]:

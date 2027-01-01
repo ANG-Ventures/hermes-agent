@@ -734,7 +734,7 @@ gateway:
 **`/kanban` keeps its host forms for admins.** A non-admin who holds `kanban` runs the board verbs, but not the forms that use files or processes on the machine running Hermes:
 
 - naming a file or directory there: `--body-file` on any verb, `--json @<path>`, `--coverage @<path>`, `create --workspace dir:<path>` / `worktree:<path>`, `attach`, `boards export`, `boards import`, `boards create --default-workdir`, `boards set-default-workdir <path>`, `comment-archive`, `allocation --gate`, and `session-closeout --out` / `--vault-out` / `--vault` / `--root`;
-- running git or the dispatcher, stopping a worker, or deleting files: `clone`, `base-check`, `complete --survivor-ref`, `daemon`, `dispatch`, `admit`, `reclaim`, `reassign --reclaim`, `set-model --reclaim`, `coordinator`, `resource add` / `mark` / `release`, `gc`, `reclaim-workspaces`, `boards rm --delete` and `boards delete`.
+- running git or the dispatcher, stopping a worker, or deleting files: `clone`, `base-check`, `complete --survivor-ref`, `daemon`, `dispatch`, `admit`, `reclaim`, `archive` of a card whose worker is running, `reassign --reclaim`, `set-model --reclaim`, `coordinator`, `resource add` / `mark` / `release`, `gc`, `reclaim-workspaces`, `boards rm --delete` and `boards delete`.
 
 Those answer *⛔ … is admin-only here*. Files are held back the same way: a non-admin's `complete`, `request-review` or `edit --result` is announced as text, without attaching a file it names, and so is every reply to their `/kanban`. A worker's or an admin's files are still attached. In a scope without an admin list nothing is held back.
 
