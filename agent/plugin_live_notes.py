@@ -14,6 +14,7 @@ from __future__ import annotations
 import threading
 from typing import Any
 
+from agent.tool_dispatch_helpers import _MULTIMODAL_TEXT_SUMMARY_KEY, mask_tool_row_content
 from session_rules.turns import flatten_message_text
 
 _QUEUED = "_plugin_live_notes"
@@ -94,7 +95,9 @@ def end_turn_notes(agent: Any) -> None:
 
 def _pop_turn_notes(agent: Any) -> str:
     held = getattr(agent, _TURN_NOTES, None)
-    return held.pop() if isinstance(held, TurnNotes) else ""
+    notes = held.pop() if isinstance(held, TurnNotes) else ""
+    # Masked when queued too, but a tool that ran since then may have made a value known.
+    return mask_tool_row_content("memory", notes) if notes else ""
 
 
 def attach_to_tool_message(agent: Any, message: dict) -> str:
@@ -125,10 +128,14 @@ def keep_after_turn_budget(agent: Any, batch: list[dict]) -> None:
 
 
 def append_notices(message: dict, notes: str) -> None:
-    """Append ``notes`` after ``message``'s content, in the content's own shape."""
+    """Append ``notes`` after ``message``'s content, in the content's own shape, and to the text summary that stands
+    for an image row in the store and in later turns."""
     content = message.get("content")
     message.pop("api_content", None)  # replay would send the row without the notice; the flush stamps a new one
     if isinstance(content, list):
         message["content"] = [*content, {"type": "text", "text": notes}]
     else:
         message["content"] = f"{content or ''}\n\n{notes}"
+    summary = message.get(_MULTIMODAL_TEXT_SUMMARY_KEY)
+    if summary and notes not in summary:  # the turn budget spills the content only: the summary still holds them
+        message[_MULTIMODAL_TEXT_SUMMARY_KEY] = f"{summary}\n\n{notes}"

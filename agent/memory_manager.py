@@ -562,7 +562,7 @@ class MemoryManager:
                     return False
                 # The tool row was masked before this joins it, and the spill file never is: the row's masks, here.
                 text = relabel_route_note_text(mask_tool_row_content("memory", text))
-                return notes.put(build_memory_context_block(self._spill_prefetch(p, text, session_id)))
+                return notes.put(build_memory_context_block(self._spill_prefetch(p, text, session_id), drop_repeats=False))
 
             if callable(on_late):
                 on_late(ctx_bound(_deliver), notes.ended)   # any thread: the profile is this turn's

@@ -1131,6 +1131,14 @@ def test_a_late_memory_of_many_lines_stays_whole(monkeypatch, tmp_path):
         "- production backup\n  stored offsite\n- staging backup\n  runs at 02:00")
 
 
+def test_late_memories_that_share_a_line_each_keep_it(monkeypatch, tmp_path):
+    rows = ["staging backup\n- disabled", "production backup\n- disabled"]
+    down = urllib.error.HTTPError("http://mem0.test", 502, "Bad Gateway", {}, None)
+    _, _, finish = _late_turn(monkeypatch, tmp_path, _LateStore(down, rows), prefetch_late_join=True)
+    (late,) = finish()
+    assert "\n- staging backup\n- disabled\n- production backup\n- disabled\n</memory-context>" in late
+
+
 def test_the_end_of_the_turn_stops_the_late_search_and_frees_its_slot(monkeypatch, tmp_path):
     down = urllib.error.HTTPError("http://mem0.test", 502, "Bad Gateway", {}, None)
     c, ended = _LateStore(down, down, ["never asked"]), threading.Event()

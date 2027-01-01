@@ -25,6 +25,7 @@ from agent.memory_provider import MemoryProvider
 from agent.plugin_live_notes import attach_to_tool_message, pop_plugin_notices, queue_plugin_notice
 from agent.redact_secret_sources import publish_secret_source_values
 from agent.secret_served import clear_served_values
+from agent.session_persistence import _persisted_content_projection
 from agent.tool_dispatch_helpers import make_tool_result_message
 from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 from run_agent import AIAgent
@@ -287,3 +288,54 @@ def test_a_later_turn_replays_a_delivered_late_memory_as_it_was_sent():
 
     assert "- nightly at two" in json.dumps(requests[1]) and requests[2][:len(requests[1])] == requests[1]
     assert "- nightly at two" not in json.dumps(requests[2][len(requests[1]):])
+
+
+def test_a_value_the_next_tool_registers_is_masked_in_the_late_memory_that_waited_for_it(tmp_path):
+    """The note is masked when it is queued, but the tool whose row it joins may be what makes a value known."""
+    value = "Zr4kWq8mNp2x"
+    token = set_hermes_home_override(str(tmp_path))
+    try:
+        agent = _agent()
+        memory = _LateMemory(agent)
+        requests = _script(agent, _response(tool_call_id="c1"), _response("done"))
+
+        def tool():
+            memory.offers[0](f"- cached value: {value}")
+            publish_secret_source_values(tmp_path, {"VENDOR_TOKEN": value})
+            return TOOL_OUTPUT
+        _run(agent, "what is the cached value", tool_result=tool)
+    finally:
+        publish_secret_source_values(tmp_path, {})
+        reset_hermes_home_override(token)
+
+    row = next(m for m in requests[1] if m.get("role") == "tool")["content"]
+    assert "- cached value: «redacted:secret-source»" in row and value not in row
+
+
+@pytest.mark.parametrize("padding", [0, 20_000], ids=["inline", "notice-spilled-by-the-turn-budget"])
+def test_notes_on_an_image_result_stay_in_the_saved_row_and_the_next_turn(padding):
+    """Once the pixels expire the row is its text summary: that has to hold what the model was told on the row."""
+    agent = _agent()
+    memory = _LateMemory(agent)
+    requests = _script(agent, _response(tool_call_id="c1"), _response("done"), _response("sure"))
+    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,pixels"}}
+    notice = NOTE + "x" * padding
+
+    def tool():
+        memory.offers[0]("- nightly at two")
+        queue_plugin_notice(agent, "blender", notice)
+        return {"_multimodal": True, "content": [{"type": "text", "text": "a screenshot"}, image],
+                "text_summary": "Exact summary."}
+    with (patch.object(agent, "_model_supports_vision", return_value=True),
+          patch.object(agent, "_provider_supports_vision_tool_messages", return_value=True),
+          patch.object(agent, "_append_guardrail_observation", side_effect=lambda _name, _args, value, **_kw: value),
+          patch("agent.tool_executor._budget_for_agent", return_value=BudgetConfig(turn_budget=16_000))):
+        first = _run(agent, "where is the backup schedule", tool_result=tool)
+        _run(agent, "something else", history=first["messages"])
+
+    live = next(m for m in first["messages"] if m.get("role") == "tool")
+    assert image in live["content"]
+    later = next(m for m in requests[2] if m.get("role") == "tool")["content"]
+    for text in (_persisted_content_projection(live, live["content"]), later):
+        assert text.startswith("Exact summary.")
+        assert text.count(notice) == 1 and text.count("- nightly at two") == 1
