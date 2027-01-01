@@ -185,6 +185,14 @@ def _parse_payload(raw: bytes, origin: str) -> object:
     return data
 
 
+def _without(data, raw: bytes, keys: Tuple[str, ...]):
+    """``(data, raw)`` of a jobs.json without the top-level *keys*; both as they are when it has none."""
+    if not isinstance(data, dict) or not any(k in data for k in keys):
+        return data, raw
+    data = {k: v for k, v in data.items() if k not in keys}
+    return data, json.dumps(data, indent=2, ensure_ascii=False).encode("utf-8")
+
+
 # --- capture -------------------------------------------------------------------------------
 
 def _dir_identity(path: Path) -> Optional[Tuple[int, int]]:
@@ -548,12 +556,8 @@ def restore(src: Path, home: Path, *, db_failed: bool = False,
                 _private_write(staged / JOBS_NAME, raw)
                 _unpack_occurrences(staged)
                 return restore(staged, home)
-        del data[occurrence_store.SNAPSHOT_KEY]  # the rows kept or restored beside it decide
-        raw = json.dumps(data, indent=2, ensure_ascii=False).encode("utf-8")
-    if not has_db:
-        if isinstance(data, dict) and any(k in data for k in _DB_BOUND_KEYS):
-            data = {k: v for k, v in data.items() if k not in _DB_BOUND_KEYS}
-            raw = json.dumps(data, indent=2, ensure_ascii=False).encode("utf-8")
+    # Occurrences still in the file: the rows kept or restored beside it decide.
+    data, raw = _without(data, raw, (occurrence_store.SNAPSHOT_KEY, *(() if has_db else _DB_BOUND_KEYS)))
     live = home / CRON_DIR
     with lock(home), cj.use_cron_store(home):
         _refuse_linked_live_store(home)  # again under the lock: nothing swapped in meanwhile
