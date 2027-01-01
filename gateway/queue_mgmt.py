@@ -257,15 +257,17 @@ def _forget_saved(runner: Any, event: Any) -> None:
 
 
 def _unsaved(runner: Any, key: str, adapter: Any) -> Optional[tuple[Any, str]]:
-    """The next ``(event, reason)`` whose state in the queue is not on disk. The held ones get rising times in their
-    order, by which the next process restores them."""
-    last = 0.0
-    for event in held_list(runner, key) or ():
-        if is_person_item(runner, event):
-            last = event._hermes_kept_ts = max(getattr(event, "_hermes_kept_ts", None) or time.time(), last + 2e-6)
-            if getattr(event, "_queue_saved", None) != (HELD, event.text, last):
-                return event, HELD
-    return next(((e, EDITED) for e in active_items(runner, key, adapter) if getattr(e, "_queue_edited", False)), None)
+    """The next ``(event, reason)`` whose state in the queue is not on disk. Those of one store get rising times in
+    their order, by which the next process restores them."""
+    for reason, events in ((HELD, held_list(runner, key) or ()), (EDITED, active_items(runner, key, adapter))):
+        last = 0.0
+        for event in events:
+            edited, saved = getattr(event, "_queue_edited", False), getattr(event, "_queue_saved", None)
+            if is_person_item(runner, event) if reason == HELD else edited or saved:
+                last = event._hermes_kept_ts = max(getattr(event, "_hermes_kept_ts", None) or time.time(), last + 2e-6)
+                if edited or saved != (reason, event.text, last):
+                    return event, reason
+    return None
 
 
 async def _save(runner: Any, key: str, adapter: Any, event: Any, reason: str) -> None:
@@ -323,9 +325,9 @@ def _now_held(runner: Any, key: str, adapter: Any, events: Any) -> None:
         _in_background(runner, save_queue(runner, key, adapter))
 
 
-def _now_released(runner: Any, key: str, adapter: Any, events: Any) -> None:
+def _now_released(runner: Any, key: str, adapter: Any, events: Any, *, joined: bool = False) -> None:
     """*events* left the held store to run: one on disk is in work from here, so a later start runs it. Several joined
-    into one turn become one file: their own would each run again beside it."""
+    into one turn (*joined*) become one file: their own would each run again beside it, and one without would be lost."""
     events = [e for e in events if getattr(e, "_followup_files", ())]
 
     async def _mark() -> None:
@@ -333,7 +335,7 @@ def _now_released(runner: Any, key: str, adapter: Any, events: Any) -> None:
             for event in events:
                 if not event._followup_files or any(e is event for e in held_list(runner, key) or ()):
                     continue
-                if len(event._followup_files) > 1:
+                if len(event._followup_files) > 1 or joined:
                     await _save(runner, key, adapter, event, EDITED)
                 else:
                     await waits_in_queue(runner, key, event)
@@ -1059,7 +1061,7 @@ def restage_held(runner: Any, key: str, adapter: Any, *, trigger: str = "queue_r
     logger.info("queue_mgmt op=release session=%s released=%d mode=%s armed=%d trigger=%s", key, released,
                 release_mode(runner), len(system) + len(users), trigger)
     log_items(runner, "release", key, people + system)
-    _now_released(runner, key, adapter, users)
+    _now_released(runner, key, adapter, users, joined=merged)
     if merged:
         # Prism da666476e0b3: the merged turn carries only the head's id; one line per absorbed message.
         for e in plain[1:]:

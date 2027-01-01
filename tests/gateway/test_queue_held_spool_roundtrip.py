@@ -211,3 +211,36 @@ async def test_prompts_released_as_one_turn_are_one_file(tmp_path, monkeypatch):
     assert queue_mgmt.restage_held(before, KEY, adapter) == 2
     await async_wait_until(lambda: list(rf.spool_dir().glob("*.work-*.json")), what="stored as one")
     assert (await _next_process())[1:] == ([], ["one\n\ntwo"])
+
+
+@pytest.mark.asyncio
+async def test_a_prompt_that_joins_a_released_one_is_in_its_file(tmp_path, monkeypatch):
+    """``queue_release_mode: merged``: what was typed after the /stop has no file of its own. The joined turn's
+    file held only the stopped prompt: a kill before the turn was in the transcript lost the other."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    before, adapter = _runner()
+    before._queue_release_mode = "merged"
+    before._session_key_for_source = lambda source: KEY
+    before._is_session_running = lambda key: True
+    adapter._pending_messages[KEY] = _ev("held")
+    queue_mgmt.hold_user_items(before, KEY, adapter)
+    await queue_mgmt.save_queue(before, KEY, adapter)
+    adapter._pending_messages[KEY] = _ev("typed later")
+
+    assert queue_mgmt.restage_held(before, KEY, adapter) == 2
+    await async_wait_until(lambda: list(rf.spool_dir().glob("*.work-*.json")), what="stored as one")
+    assert (await _next_process())[1:] == ([], ["held\n\ntyped later"])
+
+
+@pytest.mark.asyncio
+async def test_edited_prompts_run_in_the_order_the_queue_shows(monkeypatch):
+    """They sorted by the time of their edit, and a move of two edited ones was not stored at all."""
+    async with chat(monkeypatch, True) as (_runner_, _adapter, _authority, _owner, _key, send):
+        for text in ("one", "two"):
+            await send(f"/queue {text}")
+        await send("/queue edit 2 two again")
+        await send("/queue edit 1 one again")
+        assert (await _next_process())[1:] == ([], ["one again", "two again"])
+        await send("/queue move 2 1")
+        assert (await _next_process())[1:] == ([], ["two again", "one again"])
+        assert len(list(rf.spool_dir().glob("*.json"))) == 2
