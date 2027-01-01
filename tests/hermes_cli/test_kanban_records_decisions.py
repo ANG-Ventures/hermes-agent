@@ -170,6 +170,19 @@ def test_a_lower_proof_neither_answers_nor_withdraws(conn, monkeypatch):
         decision(tid, "round_cap", "card", conn=conn)
 
 
+@pytest.mark.parametrize("proofs, error", [
+    ("operator,not_machine", TypeError), ("operator", TypeError), ("", TypeError),
+    (["operator", "not_machine"], ValueError), ({"Operator"}, ValueError)])
+def test_proofs_are_exact_known_labels(conn, proofs, error):
+    from hermes_cli.kanban_records_decisions import decision
+
+    tid = kb.create_task(conn, title="whose word")
+    kb.add_comment(conn, tid, "bot", CAP)
+    with pytest.raises(error, match="proof"):
+        decision(tid, "round_cap", "card", proofs=proofs, conn=conn)
+    assert decision(tid, "round_cap", "card", proofs=iter(["operator", "machine"]), conn=conn).proof == "machine"
+
+
 @pytest.mark.parametrize("mode", ["shadow", "on"])
 def test_no_parser(home, conn, monkeypatch, caplog, mode):
     """A Python without markdown-it: only a comment whose marker may be a quotation is affected."""

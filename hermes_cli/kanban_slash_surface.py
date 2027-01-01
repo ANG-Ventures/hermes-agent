@@ -23,7 +23,35 @@ HAND_TYPED_SLASH: contextvars.ContextVar[bool] = contextvars.ContextVar(
 FORWARDED_GATEWAY_SLASH: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "kanban_forwarded_gateway_slash", default=False
 )
+# False while ``kanban.run_slash`` runs for a chat member who may not have files of this computer sent or stop a worker.
+WRITER_NAMES_FILES: contextvars.ContextVar[bool] = contextvars.ContextVar("kanban_writer_names_files", default=True)
 GATEWAY, WEB_CHAT = "gateway", "web_chat"
+
+
+def handoff_payload(kind: str, payload: Optional[dict]) -> Optional[dict]:
+    """``payload`` of a handoff event, marked when its writer may not name files: the notifier then attaches none."""
+    if WRITER_NAMES_FILES.get() or kind not in ("completed", "review_requested", "edited"):
+        return payload
+    return {**{key: value for key, value in (payload or {}).items() if key != "artifacts"}, "deliver_files": False}
+
+
+def handoff_metadata(metadata: Optional[dict]) -> Optional[dict]:
+    """A run's ``metadata`` without the files an approval would send on (``routed_artifacts``), when its writer may
+    not name files: the approver's ``completed`` event would vouch for them."""
+    if WRITER_NAMES_FILES.get() or not isinstance(metadata, dict):
+        return metadata
+    return {key: value for key, value in metadata.items() if key != "routed_artifacts"}
+
+
+class WorkerStopRefused(ValueError):
+    """An archive by a chat member would stop a running worker; ``reclaim`` takes an admin there too."""
+
+
+def refuse_worker_stop(task_id: str, status: Optional[str], worker_pid: Optional[int]) -> None:
+    """Called in the archive's own transaction, so a worker that started since the member looked is seen."""
+    if not WRITER_NAMES_FILES.get() and (worker_pid or status == "running"):
+        raise WorkerStopRefused(f"{task_id} has a running worker, and stopping one is admin-only here. Archive it once "
+                                "the worker is done, or ask an admin.")
 
 
 def slash_surface() -> Optional[str]:
@@ -48,7 +76,8 @@ def operator_flag_refusal(verb: str, args: argparse.Namespace) -> Optional[str]:
 
 
 def forwarded_slash(rest: str, *, surface: Optional[str], session_id: Optional[str] = None,
-                    chat_admin: Optional[bool] = None, chat_admin_key: Optional[str] = "allow_admin_from") -> str:
+                    chat_admin: Optional[bool] = None, chat_admin_key: Optional[str] = "allow_admin_from",
+                    host_paths: bool = True) -> str:
     """On the board's home (``kanban_coordinator.READERS``): ``kanban.run_slash`` for a ``/kanban`` typed on
     another computer, as the surface it was typed on. A surface this code does not know runs nothing."""
     from hermes_cli import kanban
@@ -57,7 +86,8 @@ def forwarded_slash(rest: str, *, surface: Optional[str], session_id: Optional[s
     gateway = FORWARDED_GATEWAY_SLASH.set(surface == GATEWAY)
     web_chat = kanban.WEB_CHAT_SURFACE.set(surface == WEB_CHAT)
     try:
-        return kanban.run_slash(rest, session_id=session_id, chat_admin=chat_admin, chat_admin_key=chat_admin_key)
+        return kanban.run_slash(rest, session_id=session_id, chat_admin=chat_admin, chat_admin_key=chat_admin_key,
+                                host_paths=host_paths)
     finally:
         kanban.WEB_CHAT_SURFACE.reset(web_chat)
         FORWARDED_GATEWAY_SLASH.reset(gateway)

@@ -12,8 +12,8 @@ for every chat.
 and repeats none of its rules. That dry run leaves out one gate of the live pass, the operator's read of a merged prose
 PR, so ``prose_read_gate.py`` is asked as the cron closer asks it.
 
-No verdict starts a worker: ``close`` refuses a card that others wait for, and ``park`` takes only a card in review, which
-comes back to review.
+No verdict starts a worker: ``close`` refuses a card that others wait for, ``resolve_obligation`` an obligation that a card
+waits for, and ``park`` takes only a card in review, which comes back to review.
 """
 from __future__ import annotations
 
@@ -143,7 +143,9 @@ def plan(kb: Any, conn: Any, entry: dict, verdict: dict) -> Plan:
     if action == PARK:
         return _plan_park(kb, verdict, task)
     if action == RESOLVE:
-        return Plan(obligation=_job_obligation(kb, conn, entry), reason=_line(verdict.get("summary")))
+        own = _job_obligation(kb, conn, entry)
+        _starts_nothing(kb, conn, tid, action, own)
+        return Plan(obligation=own, reason=_line(verdict.get("summary")))
     if action == DROP:
         return Plan(lines=_drop_lines(kb, entry, verdict))
     return Plan()
@@ -299,19 +301,24 @@ def _plan_close(kb: Any, conn: Any, entry: dict, verdict: dict, task: Any) -> Pl
     left = [ob.id for ob in obligations.list_obligations(conn, task_id=tid, open_only=True) if not own or ob.id != own.id]
     if left:
         raise Refused(f"the card has an open obligation: {', '.join(left)}")
-    if waiting := _waiting_for(kb, conn, tid):
-        raise Refused(f"closing it could start {', '.join(waiting)}, which waits for it")
+    _starts_nothing(kb, conn, tid, CLOSE, own)
     return Plan(pr=_closer_agrees(kb, conn, entry), obligation=own, reason=why)
 
 
-def _waiting_for(kb: Any, conn: Any, tid: str) -> list:
-    """The open cards that a close of this one could start: by a link, or by a park that ends when this card is done."""
-    from hermes_cli.kanban_db_board_registry import KanbanBoardUnreadable, parked_on_card
+def _starts_nothing(kb: Any, conn: Any, tid: str, action: str, obligation: Any) -> None:
+    """Refuse a write that could start an open card: one that waits for ``obligation``, or for the close of this card by a
+    link or a park. Asked in the plan and again at the write, because the closer runs in between."""
+    from hermes_cli.kanban_db_board_registry import KanbanBoardUnreadable, parked_on
 
-    linked = [child for child, kind in kb.child_links(conn, tid) if (kind or kb.DEFAULT_LINK_KIND) in kb.GATING_LINK_KINDS
-              and kb.get_task(conn, child).status not in ("done", "archived")]
     try:
-        return list(dict.fromkeys(linked + parked_on_card(tid)))
+        if obligation and (waiting := parked_on("obligation_resolved", obligation.id)):
+            raise Refused(f"resolving obligation {obligation.id} could start {', '.join(waiting)}, which waits for it")
+        if action != CLOSE:
+            return
+        linked = [child for child, kind in kb.child_links(conn, tid) if (kind or kb.DEFAULT_LINK_KIND) in kb.GATING_LINK_KINDS
+                  and kb.get_task(conn, child).status not in ("done", "archived")]
+        if waiting := list(dict.fromkeys(linked + parked_on("card_done", tid))):
+            raise Refused(f"closing it could start {', '.join(waiting)}, which waits for it")
     except KanbanBoardUnreadable as exc:
         raise Refused(f"whether a parked card waits for it could not be read: {exc}") from exc
 
@@ -378,6 +385,8 @@ def write(kb: Any, conn: Any, entry: dict, verdict: dict, summary: str) -> None:
 
 def _write(kb: Any, conn: Any, entry: dict, verdict: dict, summary: str) -> None:
     action, tid, made = verdict["action"], entry["task_id"], verdict["_plan"]
+    if action in (CLOSE, RESOLVE):
+        _starts_nothing(kb, conn, tid, action, made.obligation)
     if made.obligation:
         # Before a close: the board cannot do both in one transaction, and a refusal here leaves the card in review.
         _resolve(conn, made)

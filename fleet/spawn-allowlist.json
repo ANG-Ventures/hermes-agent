@@ -115,6 +115,14 @@
       "expires": "2027-05-31"
     },
     {
+      "path": "hermes_cli/kanban_loop_transcript.py",
+      "scope": "_take",
+      "kind": "ssh",
+      "count": 1,
+      "reason": "t_19410f34: reads the session store of a run that is over from the pool host it ran on; the file is on no other host",
+      "class": "fixed-host"
+    },
+    {
       "path": "hermes_cli/kanban_survivor.py",
       "scope": "remove_workspace_dir",
       "kind": "ssh",
