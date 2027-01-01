@@ -66,7 +66,9 @@ def _mask_secret_envelopes(text: str) -> str:
 
 # One part of a private key: its armor lines and base64 lines, and nothing else. The prose beside a part is not one.
 _KEY_PART_RE = re.compile(
-    r"(?:\s*(?:-----(?:BEGIN|END) [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|[A-Za-z0-9+/=]{16,}))+\s*")
+    r"(?:\s*(?:-----(?:BEGIN|END) [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|[A-Za-z0-9+/=]{16,}+))+\s*")
+# One line on the key's side of an armor line in the same text: a key line there can have any length.
+_KEY_TEXT_LINE_RE = re.compile(r"[ \t]*[A-Za-z0-9+/=]*[ \t]*")
 _KEY_LINE_RE = re.compile(r"[A-Za-z0-9+/=]{16,}")
 _LONG_KEY_LINE_RE = re.compile(r"[A-Za-z0-9+/=]{40,}")  # in a field that holds ids, channels and paths
 _FREE_TEXT = frozenset({"prompt", "manual_run_prompt", "name"})
@@ -78,12 +80,17 @@ def _dumped(node: Any) -> str:
 
 def _in_split_secret(parts: list[Any], redact: Callable[[str], str]) -> list[int] | None:
     """Which of *parts* a secret match that runs over more than one of them touches; None when there is no such match."""
+    dumped = [_dumped(part) for part in parts]
+    # Not a JSON document, so no syntax is kept: plain matches. The redactor leaves out some of its passes for a text
+    # with a URL anywhere in it, so a URL in one part must count for each part alone as it does for all together.
+    head = "#://\n" if any("://" in text for text in dumped) else "#\n"
+
     def plain(text: str) -> str:
-        return redact(f"#\n{text}").removeprefix("#\n")  # not a JSON document, so no syntax is kept: plain matches
+        return redact(head + text).removeprefix(head)
 
     ends = [f"\n#{n}\n" for n in range(len(parts))]  # own to each part, so a match that runs on takes it along
-    alone = [plain(_dumped(part)) + end for part, end in zip(parts, ends)]
-    together = plain("".join(_dumped(part) + end for part, end in zip(parts, ends)))
+    alone = [plain(text) + end for text, end in zip(dumped, ends)]
+    together = plain("".join(text + end for text, end in zip(dumped, ends)))
     if together == "".join(alone):
         return None
     touched, pos = [], 0
@@ -112,10 +119,54 @@ def _without_key_parts(node: Any, field: str = "") -> Any:
     return node
 
 
-def _mask_split_secret(jobs: list[Any], rows: list[Any], columns: list[str], header: Any,
+def _open_ends(text: str) -> set[str]:
+    """``BEGIN`` when a private key that begins in *text* does not end in it, ``END`` when one ends that did not begin."""
+    found, inside = set(), False
+    for mark in _PRIVATE_KEY_ARMOR_RE.finditer(text):
+        if mark[1] == "END" and not inside:
+            found.add("END")
+        inside = mark[1] == "BEGIN"
+    return found | {"BEGIN"} if inside else found
+
+
+def _with_split_key_ends(entries: list[Any]) -> list[int]:
+    """Which of *entries* hold the BEGIN or the END of a private key that is split over several of them, in any order."""
+    ends = {n: found for n, entry in enumerate(entries) if (found := set().union(*map(_open_ends, _texts(entry))))}
+    return list(ends) if len(ends) > 1 and {"BEGIN", "END"} <= set().union(*ends.values()) else []
+
+
+def _only_key_text(text: str) -> bool:
+    """Whether *text*, which has an armor line in it, holds nothing but key lines between a BEGIN (or its start) and an
+    END (or its end): a word after an END or before a BEGIN is no part of the key."""
+    marks = list(_PRIVATE_KEY_ARMOR_RE.finditer(text))
+    inside, pos = marks[0][1] == "END", 0
+    for kind, start, end in (*((mark[1], *mark.span()) for mark in marks), ("", len(text), len(text))):
+        part = text[pos:start]
+        if part.strip() and not (inside and (_KEY_PART_RE.fullmatch(part) or all(map(_KEY_TEXT_LINE_RE.fullmatch, part.splitlines())))):
+            return False
+        inside, pos = kind == "BEGIN", end
+    return True
+
+
+def _without_key_ends(node: Any) -> Any:
+    """*node* with each text masked that holds the BEGIN or the END of a split private key and else only lines of it,
+    however short. ValueError for a text with more in it: what of it is secret cannot be told."""
+    if isinstance(node, dict):
+        return {key: _without_key_ends(value) for key, value in node.items()}
+    if isinstance(node, list):
+        return [_without_key_ends(value) for value in node]
+    if not isinstance(node, str) or not _open_ends(node):
+        return node
+    if _only_key_text(node):
+        return "[REDACTED PRIVATE KEY]"
+    raise ValueError("text beside a key")
+
+
+def _mask_split_secret(jobs: list[Any], rows: list[Any], columns: list[str], header: Any, key_ends: list[int],
                        redact: Callable[[str], str]) -> tuple[list[Any], list[Any]]:
     """*jobs* and occurrence *rows* with a secret that is split over several of them (a private key in three prompts)
-    masked in each, and nothing else of them changed. ValueError that names the jobs when that cannot be done."""
+    masked in each, and nothing else of them changed. *key_ends*: ``_with_split_key_ends`` of them. ValueError that
+    names the jobs when that cannot be done."""
     entries = [*jobs, *rows]
 
     def refusal(touched: list[int]) -> ValueError:
@@ -126,9 +177,15 @@ def _mask_split_secret(jobs: list[Any], rows: list[Any], columns: list[str], hea
                           "and export again")
 
     touched = _in_split_secret([header, *entries], redact)
-    if touched is None:
+    if touched is None and not key_ends:
         return jobs, rows
-    unsafe = [] if touched else [0]
+    unsafe = [0] if touched == [] else []
+    for n in key_ends:
+        try:
+            entries[n] = _without_key_ends(entries[n])
+        except ValueError:
+            unsafe.append(n + 1)
+    touched = [n for n in touched or [] if n not in unsafe]
     for n in touched:
         entry = entries[n - 1] if n else None
         try:
@@ -170,10 +227,10 @@ def _refuse_split_key(fields: dict[str, Any], what: str) -> None:
     any other text of it, where it reads like a word: what would have to be masked cannot be told."""
     begins, ends = [], []  # (field, number of the text) of a BEGIN with no END after it, of an END with no BEGIN before it
     for at, (field, text) in enumerate((field, text) for field, value in fields.items() for text in _texts(value)):
-        marks = [mark[1] for mark in _PRIVATE_KEY_ARMOR_RE.finditer(text)]
-        if marks and marks[-1] == "BEGIN":
+        found = _open_ends(text)
+        if "BEGIN" in found:
             begins.append((field, at))
-        if marks and marks[0] == "END":
+        if "END" in found:
             ends.append((field, at))
     if begins and ends and len({*begins, *ends}) > 1:
         split = {field for field, _ in (*begins, *ends)}
@@ -219,10 +276,11 @@ def _cron_entries(doc: Any) -> tuple[list[Any], list[Any]] | None:
 
 def _redacted_cron_jobs(text: str, whole: str, redact: Callable[[str], str]) -> str:
     """*whole*, the cron ``jobs.json`` *text* redacted in one pass, when it is still JSON with every job, every
-    occurrence and every field of them in it. Else *text* with each of them redacted by itself: the redactor keeps the
-    syntax of a document only up to a size, which a store with its occurrences can pass, and the mask of a secret that
-    is split over several jobs takes those between its ends out of the file. Raises ValueError when that cannot be
-    done, and for a private key that is split over the texts of one job or occurrence."""
+    occurrence and every field of them in it, and no private key is split over several of them. Else *text* with each
+    of them redacted by itself: the redactor keeps the syntax of a document only up to a size, which a store with its
+    occurrences can pass, and the mask of a secret that is split over several jobs takes those between its ends out of
+    the file. Raises ValueError when that cannot be done, and for a private key that is split over the texts of one
+    job or occurrence."""
     from cron.occurrence_store import SNAPSHOT_KEY
 
     try:
@@ -241,15 +299,16 @@ def _redacted_cron_jobs(text: str, whole: str, redact: Callable[[str], str]) -> 
             entry = dict(zip(columns, entry))
         if isinstance(entry, dict):
             _refuse_split_key(entry, what)
+    key_ends = _with_split_key_ends([*jobs, *rows])
     try:
-        if _kept_whole(doc, json.loads(whole)):
+        if not key_ends and _kept_whole(doc, json.loads(whole)):
             return whole
     except ValueError:
         pass
     doc["jobs"] = []
     if rows:
         doc[SNAPSHOT_KEY]["rows"] = []
-    jobs, rows = _mask_split_secret(jobs, rows, columns, doc, redact)
+    jobs, rows = _mask_split_secret(jobs, rows, columns, doc, key_ends, redact)
     doc = _masked_entry(doc, "the header", redact)
     doc["jobs"] = [_masked_entry(job, what, redact) for job, what in zip(jobs, job_names)]
     if rows:

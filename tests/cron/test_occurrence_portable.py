@@ -3,10 +3,13 @@ import contextlib
 import json
 import shutil
 import sqlite3
+import subprocess
+import sys
 import tarfile
 import uuid
 from argparse import Namespace
 from datetime import datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -463,6 +466,82 @@ def test_a_key_part_in_a_longer_prompt_refuses_and_names_the_job(tmp_path, monke
         _scrubbed(tmp_path, [KEY_PARTS[0], f"sign with {KEY_PARTS[1]} and report", KEY_PARTS[2]])
 
 
+SHORT_KEY_LINE = "Zm9vYmFyYmF6"
+
+
+@pytest.mark.parametrize("limit", [None, 300])
+@pytest.mark.parametrize("parts", [
+    ["\n".join(KEY_PARTS[:2]), f"{SHORT_KEY_LINE}\n{KEY_PARTS[2]}"],
+    [f"{KEY_PARTS[0]}\n{SHORT_KEY_LINE}", "\n".join(KEY_PARTS[1:])],
+    [f"{SHORT_KEY_LINE}\n{KEY_PARTS[2]}", "\n".join(KEY_PARTS[:2])],
+    ["\n".join(KEY_PARTS[:2]), {"script": f"{SHORT_KEY_LINE}\n{KEY_PARTS[2]}"}],
+])
+def test_a_short_key_line_beside_an_end_of_a_split_key_is_masked_with_it(tmp_path, monkeypatch, limit, parts):
+    _limit(monkeypatch, limit)
+    made, kept = _scrubbed(tmp_path, [*parts, "say hello"])
+    for job, left, part in zip(made, kept, parts):
+        masked = part if isinstance(part, dict) else {"prompt": part}
+        assert left == {**job, **dict.fromkeys(masked, "[REDACTED PRIVATE KEY]")}
+    assert kept[2] == made[2]
+
+
+@pytest.mark.parametrize("limit", [None, 300])
+@pytest.mark.parametrize("order", [1, -1])
+def test_a_short_key_line_in_a_longer_prompt_beside_an_end_refuses_and_names_the_job(tmp_path, monkeypatch, limit, order):
+    _limit(monkeypatch, limit)
+    with pytest.raises(ValueError, match=rf"losing part of job\(s\) job{(order + 1) // 2};"):
+        _scrubbed(tmp_path, ["\n".join(KEY_PARTS[:2]), f"sign with\n{SHORT_KEY_LINE}\n{KEY_PARTS[2]}"][::order])
+
+
+@pytest.mark.parametrize("prompts", [
+    [f"{SHORT_KEY_LINE}\n{KEY_PARTS[2]}\nContinue", "\n".join(KEY_PARTS[:2])],
+    ["Continue\n" + "\n".join(KEY_PARTS[:2]), KEY_PARTS[2]],
+])
+def test_a_word_outside_a_split_key_refuses_and_is_not_lost(tmp_path, prompts):
+    with pytest.raises(ValueError, match=r"losing part of job\(s\) job0;"):
+        _scrubbed(tmp_path, prompts)
+
+
+@pytest.mark.parametrize("last, refused", [(SHORT_KEY_LINE, False), ("and report", True)])
+def test_many_key_lines_before_a_short_line_or_prose_are_read_in_linear_time(tmp_path, last, refused):
+    # Each line of 64 characters could be cut in 188 ways: three lines and a word took 6 s, and each more line 188 times as long.
+    # A subprocess with a hard timeout, because an in-process regex cannot be interrupted.
+    prompts = ["\n".join([KEY_PARTS[0], *[KEY_PARTS[1]] * 50, last]), KEY_PARTS[2]]
+    (tmp_path / "cron").mkdir()
+    store = tmp_path / "cron" / "jobs.json"
+    store.write_text(json.dumps({"jobs": [{"id": f"job{n}", "prompt": prompt} for n, prompt in enumerate(prompts)]}))
+    code = ("import sys; from pathlib import Path; from hermes_cli.profiles_export_scrub import scrub_export_secrets; "
+            "scrub_export_secrets(Path(sys.argv[1]), Path(sys.argv[1]))")
+    ran = subprocess.run([sys.executable, "-c", code, str(tmp_path)], capture_output=True, text=True, timeout=30,
+                         cwd=Path(__file__).resolve().parents[2])
+    assert ("losing part of job(s) job0;" in ran.stderr) == refused == (ran.returncode != 0), ran.stderr
+    if not refused:
+        assert [job["prompt"] for job in json.loads(store.read_text())["jobs"]] == ["[REDACTED PRIVATE KEY]"] * 2
+
+
+@pytest.mark.parametrize("name", ["AWS_SECRET_ACCESS_KEY", "API_TOKEN"])
+def test_whole_secrets_of_two_jobs_in_a_large_store_with_a_url_are_no_split_secret(tmp_path, monkeypatch, name):
+    """A URL anywhere in a text turns passes of the redactor off for all of it, which changes the look of a mask."""
+    _limit(monkeypatch, 300)
+    key = "Ab3dEf6h" * 5
+    prompts = ["log in with DB_PASSWORD=abcdef12", "read https://example.com/a and report", f"use {name}={key} now"]
+    made, kept = _scrubbed(tmp_path, prompts)
+    assert [{**job, "prompt": ""} for job in kept] == [{**job, "prompt": ""} for job in made]
+    assert kept[1] == made[1]
+    assert not any(secret in job["prompt"] for job in kept for secret in (key, "abcdef12"))
+
+
+@pytest.mark.parametrize("limit", [None, 1500])
+def test_a_short_key_line_beside_the_end_in_a_queued_run_is_masked(home, clock, monkeypatch, tmp_path, limit):
+    _limit(monkeypatch, limit)
+    made = [_job(name="n0", prompt="\n".join(KEY_PARTS[:2])), _job(name="n1", prompt="say hello")]
+    jobs.trigger_job(made[1], extra_prompt=f"{SHORT_KEY_LINE}\n{KEY_PARTS[2]}")
+    target = _by_profile(monkeypatch, home, tmp_path)
+    assert len(_table(target)[0]) == len(_table(home)[0])
+    for name in ("jobs.json", rs.DB_NAME):
+        assert SHORT_KEY_LINE.encode() not in (target / "cron" / name).read_bytes()
+
+
 # A short piece of a key reads like any word, so a key whose ends are in different fields is never masked in place.
 @pytest.mark.parametrize("limit", [None, 300])
 @pytest.mark.parametrize("split, named", [
@@ -556,10 +635,11 @@ def test_one_masked_id_still_exports_and_imports(home, clock, monkeypatch, tmp_p
 
 
 def test_an_export_from_another_profile_masks_what_only_the_source_knows(home, clock, monkeypatch, tmp_path):
-    (home / ".env").write_text("DB_PASSWORD=River_mint_x9Quartz\n")
+    ours = "River_mint_x9Quartz"
+    (home / ".env").write_text(f"DB_PASSWORD={ours}\n")
     (tmp_path / "other").mkdir()
     (tmp_path / "other" / ".env").write_text("DB_PASSWORD=Stone_fern_k4Basalt\n")
-    jobs.trigger_job(_job(), extra_prompt="log in with River_mint_x9Quartz, not Stone_fern_k4Basalt")
+    jobs.trigger_job(_job(), extra_prompt=f"log in with {ours}, not Stone_fern_k4Basalt")
     _enter(monkeypatch, tmp_path / "other")
     target = _by_profile(monkeypatch, home, tmp_path)
     prompt, = (row[12] for row in _table(target)[0] if row[12])
