@@ -241,7 +241,7 @@ def _holds(c, tid, body, by, proof, grant_id):
 
 
 def _markers(body, *names):
-    lines = body.splitlines()
+    lines = body.split('\n')   # the lander's only line end
     prose = rec._prose(lines)
     for i, line in enumerate(lines):
         m = _MARKER.fullmatch(line)
@@ -249,18 +249,19 @@ def _markers(body, *names):
             yield m[2].strip()
 
 
-def check_release(author, body):
+def check_release(author, body, *, unproven=False):
     """Refuse an operator's ``merge-hold: release <more text>`` line. Only the bare word lifts a hold, so that line was
     stored as a new one, whether it meant a release or a hold (31 open rows on 2027-01-01). Judged on the text as it is
-    stored, and inside code blocks too: the lander (``land_on_approve.merge_hold_reason``) reads those lines."""
+    stored, and inside code blocks too: the lander (``land_on_approve.merge_hold_reason``) reads those lines.
+    ``unproven`` (:func:`record_comment`): only a label that holds without proof (``comment_can_hold``) is refused."""
     from hermes_cli import kanban_actors
     from hermes_cli.kanban_close_on_guard import comment_can_hold
 
-    for line in (body or '').strip().splitlines():
+    for line in (body or '').strip().split('\n'):
         m = _MARKER.fullmatch(line)
         if not m or m[1].lower() != 'merge-hold' or not re.match(r'release\b\s*\S', m[2], re.I):
             continue
-        if comment_can_hold(author, body) or kanban_actors.resolve(author).operator:
+        if comment_can_hold(author, body) or (not unproven and kanban_actors.resolve(author).operator):
             raise ValueError(
                 f'comment refused, nothing was posted: `{line.strip()[:160]}` would be stored as a new hold, because '
                 'text follows `release` on its line. To lift the hold, post `merge-hold: release` alone on its line '
