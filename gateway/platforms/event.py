@@ -382,6 +382,10 @@ class MessageEvent:
             event = getattr(event, "_rewritten_from", None)
         return None
 
+    def record_sender(self, **sent: Any) -> None:
+        """The adapter's account of who sent this message (``inbound_record.event_record``), for its transcript row."""
+        self.metadata = {**self.metadata, inbound_record.KEY: inbound_record.event_record(self, **sent)}
+
     def record_said(self, typed: Any, own_media: Any = (), *, forwarded: Any = False) -> None:
         """The adapter's note of what this message's sender said in it (``inbound_record.said``). *typed* may be a
         function that reads it. A failure here records nothing (no consent) and never costs the message."""
