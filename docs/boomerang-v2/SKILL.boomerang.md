@@ -196,7 +196,8 @@ unless the wake needs human judgment.
   `<<<BOOMERANG-VERDICT nonce=…>>>` block (`complete|request_changes|redispatch|retry|handled|acknowledge|
   comment_why_waits|approve|surface` + evidence). The gateway executor checks the nonce, the allowed-action list
   and that the card has not moved, then does the ONE write, signed `[boomerang-wake]` as a machine. One "yes"
-  verb is executor-guarded (t_671c1ea1): `approve` on `own_repo_review_human` (with the 40-hex `head`) posts one
+  verb is executor-guarded (t_671c1ea1): `approve` on `own_repo_review_human` (with the 40-hex `head`, and `caught`:
+  `nothing` or the fault the read found that neither Prism nor CI had reported) posts one
   operator APPROVE stamp as `boomerang/operator` at that head when the PR is open, not draft and on that head, and
   land-on-approve merges it (a sensitive PR still waits for an independent reader). Any failed check surfaces,
   naming it. `complete` is not offered on mechanical_wake / review_park_return / blocked_assess. It never merges or
