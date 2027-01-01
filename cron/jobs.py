@@ -3799,10 +3799,10 @@ def _slots_of(job: Optional[dict[str, Any]]) -> _Slots:
     next_run = job.get("next_run_at")
     retry, owed = job.get("unreachable_retry") or {}, job.get(RESTART_REQUEUE_KEY) or job.get("replay_pending")
     cause: occurrence_store.Cause = "schedule"
+    failed_expr = job.get("quota_hold_cron_expr") if job.get("quota_hold_until") == next_run else None
     if next_run and job.get("manual_run_at") == next_run:
         cause = "manual"
-    elif next_run and (retry.get("at") == next_run or (
-            job.get("quota_hold_cron_expr") and job.get("quota_hold_until") == next_run)):
+    elif next_run and (retry.get("at") == next_run or failed_expr):
         cause = "retry"
     return _Slots(
         next_at=_occ_instant(next_run),
@@ -3811,7 +3811,9 @@ def _slots_of(job: Optional[dict[str, Any]]) -> _Slots:
         owner=str(claim["by"]) if isinstance(claim, dict) and claim.get("by") else None,
         refire_owed=bool(owed), cause=cause,
         prompt=job.get("manual_run_prompt") if cause == "manual" else None,
-        key=str((schedule.get("kind") == "cron" and job.get(NEXT_RUN_EXPR_KEY)) or schedule.get("expr")
+        # a recovery fire belongs to the schedule of the run that failed, also after an edit
+        key=str((cause == "retry" and failed_expr)
+                or (schedule.get("kind") == "cron" and job.get(NEXT_RUN_EXPR_KEY)) or schedule.get("expr")
                 or schedule.get("run_at") or f"every {schedule.get('minutes')}m"),
         key_stamped=schedule.get("kind") == "cron" and bool(job.get(NEXT_RUN_EXPR_KEY)))
 

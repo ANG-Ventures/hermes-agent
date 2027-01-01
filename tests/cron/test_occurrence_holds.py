@@ -311,3 +311,20 @@ def test_a_tool_edit_in_shadow_then_the_switch_to_on_loses_no_run(
             assert jobs.mark_job_run(jid, True, expected_fire_owner=_claim(jid))
         clock['now'] += timedelta(minutes=15)
     assert fired == fires
+
+
+def test_a_tool_edit_in_off_then_the_switch_to_on_runs_the_slot_of_the_closed_window(home, clock, monkeypatch):  # health: allow F811 -- pytest fixtures
+    """No row tells the expression of the failed run: the edited one must not be taken for it."""
+    _switch(home, 'off')
+    jid = _job()
+    clock['now'] += timedelta(hours=1)
+    assert _dispatch() == [jid]
+    assert jobs.mark_job_run(jid, False, expected_fire_owner=_claim(jid), quota_hold_seconds=7200,
+                             recover_consumed_fire=True)
+    jobs.update_job(jid, {'schedule': '30 10 * * *'})
+    _switch(home, 'on')
+    monkeypatch.setattr(jobs, '_occ_brought_up', set())
+    clock['now'] += timedelta(hours=2)
+    assert _dispatch() == []
+    clock['now'] += timedelta(minutes=1)
+    assert _dispatch() == [jid]

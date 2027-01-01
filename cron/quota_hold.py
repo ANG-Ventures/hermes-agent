@@ -31,6 +31,8 @@ SCHEDULE_EXPR_KEY = "quota_hold_cron_expr"
 # When the provider's window ends. The job can be parked later than that: on the next slot of its schedule, when the
 # window swallowed slots. Kept over an edit, until a run reaches the model or the next hold.
 DEADLINE_KEY = "quota_hold_deadline"
+# In the place of the failed run's expression when no row tells it. It is no expression, so it equals none.
+UNKNOWN_EXPR = "?"
 
 # The provider's remaining seconds were measured when the probe ran; by the time the run is
 # recorded a little wall clock has passed, so land clearly past the boundary.
@@ -142,7 +144,7 @@ def park_edited_slot(job: dict[str, Any], failed_expr: Optional[str]) -> bool:
             or not slot or not deadline
             or not (_instant_before(slot, deadline) or failed_expr and _instant_after(deadline, _hermes_now()))):
         return False
-    job.update(at_deadline(job, failed_expr or schedule["expr"]))
+    job.update(at_deadline(job, failed_expr or UNKNOWN_EXPR))
     return True
 
 
