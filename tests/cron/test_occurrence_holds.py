@@ -1,5 +1,5 @@
 """C3: persistent holds and the lineage of interrupted fires."""
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -15,7 +15,8 @@ def test_quota_edit(home, clock, mode):
     clock['now'] += timedelta(minutes=5)
     assert _dispatch() == [jid]
     assert jobs.mark_job_run(jid, False, expected_fire_owner=_claim(jid), quota_hold_seconds=3600)
-    until = jobs.get_job(jid)['quota_hold_until']
+    until = jobs.get_job(jid)['quota_hold_deadline']
+    assert until < jobs.get_job(jid)['quota_hold_until']  # parked on the next slot of */5
     jobs.update_job(jid, {'schedule': '*/2 * * * *'})
     jobs._occ_brought_up.clear()
     clock['now'] += timedelta(minutes=3)
@@ -104,7 +105,7 @@ def test_registry_reanchor_respects_quota(home, clock):
     clock['now'] += timedelta(minutes=5)
     assert _dispatch() == [jid]
     assert jobs.mark_job_run(jid, False, expected_fire_owner=_claim(jid), quota_hold_seconds=3600)
-    until = jobs.get_job(jid)['quota_hold_until']
+    until = jobs.get_job(jid)['quota_hold_deadline']
     path = home / 'cron' / 'jobs.json'
     path.write_text(path.read_text().replace('*/5 * * * *', '*/3 * * * *'))
     assert not jobs.get_due_jobs()
@@ -125,11 +126,12 @@ def test_requeue_at_natural_slot_has_one_linked_fire(home, clock):
     assert _sql(home, "SELECT state FROM occurrences WHERE cause='requeue' AND retry_of IS NOT NULL") == [('done',)]
 
 
-def _fires_after_edits(home, clock, monkeypatch, edits, *, tool=False, hold=7200, at='11:01:00', scans=None):
+def _fires_after_edits(home, clock, monkeypatch, edits, *, tool=False, hold=7200, at='11:01:00', scans=None,  # health: allow F811 -- pytest fixtures
+                       schedule='0 9 * * *'):
     """The 09:00 run ends on a quota hold with its deadline at 11:01. Then each (HH:MM, expression) edit, with a new
     process after it, and a scan every quarter of an hour until 21:00 (or only the *scans*). Returns when the job
     fired."""
-    jid = _job()
+    jid = _job(schedule=schedule)
     clock['now'] += timedelta(hours=1)
     assert _dispatch() == [jid]
     assert jobs.mark_job_run(jid, False, expected_fire_owner=_claim(jid), quota_hold_seconds=hold,
@@ -164,6 +166,8 @@ def _fires_after_edits(home, clock, monkeypatch, edits, *, tool=False, hold=7200
     ([('09:01', '0 20 * * *'), ('09:31', '30 10 * * *')], ['11:01']),
     ([('09:01', '30 10 * * *'), ('09:31', '45 10 * * *')], ['11:01']),
     ([('09:01', '30 10 * * *'), ('09:31', '0 20 * * *')], ['20:01']),
+    ([('09:01', '0 9 * * 1-5')], ['11:01']),  # a Monday: the slot that failed is one of the new schedule too
+    ([('09:01', '0 20 * * *'), ('09:31', '0 9 * * 1-5')], ['11:01']),
 ])
 def test_an_edit_during_a_recovery_hold_loses_no_run_and_fires_none_early(home, clock, monkeypatch, mode, edits, fires):
     _switch(home, mode)
@@ -178,6 +182,66 @@ def test_an_edit_during_a_recovery_hold_loses_no_run_and_fires_none_early(home, 
 def test_a_tool_edit_during_a_recovery_hold_loses_no_run(home, clock, monkeypatch, edits, fires):
     _switch(home, 'on')
     assert _fires_after_edits(home, clock, monkeypatch, edits, tool=True) == fires
+
+
+HOURLY = '0 * * * *'  # the hold that ends at 11:01 moves it to 12:00
+MOVED = [
+    ([('09:01', '30 10 * * *')], ['11:01']),  # its slot is in the closed window: owed, once, at the deadline
+    ([('09:01', '0 9 * * *')], ['11:01']),  # the slot that failed
+    ([('09:01', '0 20 * * *')], ['20:01']),
+    ([('09:01', '0 8 * * *')], []),
+    ([('09:01', '15 9-23/2 * * *')], ['11:16', '13:16', '15:16', '17:16', '19:16']),  # not held until 12:00
+    ([('09:01', '0 20 * * *'), ('09:31', '30 10 * * *')], ['11:01']),
+    ([('11:16', '30 11 * * *')], ['11:31']),  # the provider is open again: an ordinary edit
+]
+
+
+@pytest.mark.parametrize('mode', ['off', 'shadow', 'on'])
+@pytest.mark.parametrize('edits, fires', MOVED)
+def test_an_edit_goes_by_the_deadline_of_a_hold_that_moved_the_job_further(home, clock, monkeypatch, mode, edits, fires):  # health: allow F811 -- pytest fixtures
+    _switch(home, mode)
+    assert _fires_after_edits(home, clock, monkeypatch, edits, at='12:00:00', schedule=HOURLY) == fires
+
+
+@pytest.mark.parametrize('edits, fires', MOVED)
+def test_a_tool_edit_goes_by_the_deadline_of_a_hold_that_moved_the_job_further(home, clock, monkeypatch, edits, fires):  # health: allow F811 -- pytest fixtures
+    _switch(home, 'on')
+    assert _fires_after_edits(home, clock, monkeypatch, edits, tool=True, at='12:00:00', schedule=HOURLY) == fires
+
+
+@pytest.mark.parametrize('mode', ['off', 'shadow', 'on'])
+def test_an_expression_edited_away_and_back_keeps_its_own_next_slot(home, clock, monkeypatch, mode):  # health: allow F811 -- pytest fixtures
+    """The deadline, 11:51, is no slot of the hourly job: it runs at 12:00, as without the edits."""
+    _switch(home, mode)
+    assert _fires_after_edits(
+        home, clock, monkeypatch, [('09:01', '0 20 * * *'), ('09:31', HOURLY)], hold=10200, at='12:00:00',
+        schedule=HOURLY, scans=['09:02', '09:32', '11:51', '11:55', '12:00']) == ['12:00']
+
+
+@pytest.mark.parametrize('mode, tool', [('off', False), ('shadow', False), ('on', False), ('on', True)])
+def test_an_edit_in_a_window_longer_than_the_period(home, clock, monkeypatch, mode, tool):  # health: allow F811 -- pytest fixtures
+    """Closed until 19:02 the next day, so the daily 09:00 job waits for the day after. Edited to 20:30, it runs at the
+    first 20:30 after the deadline: not in the closed window, and not a day late."""
+    _switch(home, mode)
+    jid = _job()
+    clock['now'] += timedelta(hours=1)
+    assert _dispatch() == [jid]
+    assert jobs.mark_job_run(jid, False, expected_fire_owner=_claim(jid), quota_hold_seconds=34 * 3600 + 60,
+                             recover_consumed_fire=True)
+    assert jobs.get_job(jid)['next_run_at'] == '2026-12-30T09:00:00+00:00'
+    if tool:
+        jobs.update_job(jid, {'schedule': '30 20 * * *'})
+    else:
+        path = home / 'cron' / 'jobs.json'
+        path.write_text(path.read_text().replace('0 9 * * *', '30 20 * * *'))
+    fired = []
+    while len(fired) < 2:
+        if _dispatch():
+            fired.append(f"{clock['now']:%d %H:%M}")
+            assert jobs.mark_job_run(jid, True, expected_fire_owner=_claim(jid))
+        clock['now'] += timedelta(minutes=15)
+    assert fired == ['29 20:30', '30 20:30']
+    assert not jobs.get_job(jid).get('quota_hold_deadline')
 
 
 @pytest.mark.parametrize('mode', ['off', 'shadow', 'on'])
@@ -217,3 +281,30 @@ def test_an_edited_recovery_hold_survives_the_switch(home, clock, monkeypatch, b
     if owed:
         assert jobs.mark_job_run(jid, True, expected_fire_owner=_claim(jid))
     assert jobs.get_job(jid)['next_run_at'] == then
+
+
+@pytest.mark.parametrize('offset', [0, -8])
+@pytest.mark.parametrize('schedule', ['0 9 * * *', HOURLY])  # a recovery fire at the deadline, a job moved past it
+@pytest.mark.parametrize('expr, fires', [('30 10 * * *', ['28 11:01', '29 10:31']), ('0 20 * * *', ['28 20:01', '29 20:01'])])
+def test_a_tool_edit_in_shadow_then_the_switch_to_on_loses_no_run(
+        home, clock, monkeypatch, schedule, expr, fires, offset):  # health: allow F811 -- pytest fixtures
+    """In shadow `cron edit` ends the hold in the fields; the row keeps the deadline, and on goes by the row."""
+    clock['now'] = clock['now'].replace(tzinfo=timezone(timedelta(hours=offset)))
+    _switch(home, 'shadow')
+    jid = _job(schedule=schedule)
+    clock['now'] += timedelta(hours=1)
+    assert _dispatch() == [jid]
+    assert jobs.mark_job_run(jid, False, expected_fire_owner=_claim(jid), quota_hold_seconds=7200,
+                             recover_consumed_fire=True)
+    clock['now'] += timedelta(minutes=1)
+    jobs.update_job(jid, {'schedule': expr})
+    assert _dispatch() == []
+    _switch(home, 'on')
+    monkeypatch.setattr(jobs, '_occ_brought_up', set())
+    fired = []
+    while len(fired) < 2 and clock['now'].day < 31:
+        if _dispatch():
+            fired.append(f"{clock['now']:%d %H:%M}")
+            assert jobs.mark_job_run(jid, True, expected_fire_owner=_claim(jid))
+        clock['now'] += timedelta(minutes=15)
+    assert fired == fires

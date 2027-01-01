@@ -88,7 +88,8 @@ DEFAULT_MIRROR_INTERVAL_S = 30.0
 #       last_outcome, canonical_completions, manual_run_at, manual_run_prompt, preflight_alerted, last_fire_error,
 #       restart_requeue_count, interval_fire_at, interval_fire_tick, repeat.completed
 #   cron/unreachable_retry.py plan_retry / clear_state           unreachable_retry
-#   cron/quota_hold.py plan_hold / clear_state                   quota_hold_until, quota_hold_cron_expr
+#   cron/quota_hold.py plan_hold / clear_state                   quota_hold_until, quota_hold_cron_expr,
+#                                                                quota_hold_deadline
 #   request_restart_requeue / _apply_restart_requeue             restart_requeue, restart_requeue_count
 #   trigger_job                                                  manual_run_at, manual_run_prompt
 #   cron/scheduler_delivery.py (update_job per delivery)         last_delivery_unverified,
@@ -115,6 +116,8 @@ RUNTIME_FIELDS = frozenset({
     "canonical_completions",
     # cron/run_outcome.py to_row: how the last run's script ended (hermes-home 20467)
     "last_outcome",
+    # cron/quota_hold.py plan_hold: when the provider's closed window ends (hermes-home 23588)
+    "quota_hold_deadline",
 })
 REPEAT_COMPLETED = "repeat.completed"
 

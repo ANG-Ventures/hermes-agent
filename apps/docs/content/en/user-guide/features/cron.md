@@ -717,12 +717,14 @@ boundary; a second quota failure waits for the natural schedule. Dense
 schedules, manual runs and interval jobs retain their natural next run.
 Otherwise, missed occurrences are coalesced and
 `next_run_at` moves to the first scheduled occurrence after the window. The
-parked instant is stored as `quota_hold_until`; nothing fires or alerts before
-it. Any run that reaches the model clears the hold. One-shot jobs are not held.
-If you change the cron expression in `jobs.json` while a recovery fire is parked,
-the job stays parked until the boundary. A slot of the new schedule inside the
-closed window then runs once (in a dense schedule, the next slot after the boundary
-stands for it); without one, the job goes on with its first slot after the boundary.
+parked instant is stored as `quota_hold_until`, and the boundary itself as
+`quota_hold_deadline`; nothing fires or alerts before the parked instant. Any run
+that reaches the model clears the hold. One-shot jobs are not held.
+If you change the cron expression in `jobs.json` before the boundary, the job is
+parked until the boundary. A slot of the new schedule inside the closed window
+(the slot that failed counts, if the new schedule still has it) then runs once. In a
+dense schedule, the next slot after the boundary stands for it. Without such a slot,
+the job goes on with its first slot after the boundary.
 
 ### Failure incidents: alert once, remind on a cooldown, acknowledge
 

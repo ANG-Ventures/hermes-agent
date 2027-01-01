@@ -382,6 +382,7 @@ def _adopt(conn, job, jid):
     """The fields decided until now: bring the rows of *job* in step with them. Returns where open rows were not
     (a write the mirror skipped), as ``jobs._occurrence_mismatches`` does."""
     from cron.jobs import _follow_slots, _occurrence_mismatches, _slots_of
+    from cron.quota_hold import park_edited_slot
     slots = _slots_of(job)
     rows = open_for(conn, jid)
     behind = _occurrence_mismatches(conn, jid, slots, job) if rows else []
@@ -393,7 +394,7 @@ def _adopt(conn, job, jid):
                 continue
         if row.state == 'held' and row.hold_reason != 'quota' and not job.get('unreachable_retry'):
             move(conn, row.id, expect='held', to='due')
-    _follow_slots(conn, jid, slots, {}, job)
+    _follow_slots(conn, jid, _slots_of(job) if park_edited_slot(job) else slots, {}, job)
     return behind
 
 

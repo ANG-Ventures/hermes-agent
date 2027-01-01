@@ -3970,8 +3970,10 @@ def _follow_slots(conn, jid: str, slots: _Slots, said: dict[str, Any], job: dict
         # An edit releases the legacy marker in shadow. Keep the provider deadline
         # on the replacement row, even across the next process's bring-up.
         ran = _occ_instant(job.get("last_run_at")) or ""  # a run since the row was written ended the hold
-        quota = next((r.not_before for r in rows if r.hold_reason == "quota" and r.not_before and r.updated_at >= ran
-                      and r.not_before > now.isoformat() and (r.schedule_key != slots.key or r.due_at == slots.next_at)), None)
+        ends = _occ_instant(job.get("quota_hold_deadline"))  # the row waits for its slot, which can be later
+        quota = next((until for r in rows if r.hold_reason == "quota" and r.not_before and r.updated_at >= ran
+                      and (until := min(r.not_before, ends or r.not_before)) > now.isoformat()
+                      and (r.schedule_key != slots.key or r.due_at == slots.next_at)), None)
     if slots.owner and not any(r.owner == slots.owner for r in in_flight):
         slot, cause = said.get("claimed") or _occ_running_slot(job)
         taken = _occ_ensure(conn, jid, _occ_instant(slot) or now.isoformat(), cause, slots.key, rerun=True)
@@ -6178,10 +6180,9 @@ def update_job(job_id: str, updates: dict[str, Any]) -> Optional[dict[str, Any]]
             # next_run_at now follows the new schedule; a stale quota_hold_until would only shield
             # the record from the stale-error re-arm while no longer describing where it is
             # parked. The next fire re-parks (with a fresh notice) if the window is still closed.
-            from cron.quota_hold import clear_state as _clear_quota_hold
-            from cron.quota_hold import preserve_on_edit
+            from cron.quota_hold import preserve_on_edit, unpark
             if not preserve_on_edit(job, updated):
-                _clear_quota_hold(updated)
+                unpark(updated)
         elif "timezone" in updates and updated.get("state") != "paused":
             # The instant on file was computed in the OLD zone; leaving it would make the new
             # zone fire it at the wrong wall clock (or skip it). Only overwrite when the new
@@ -7750,7 +7751,7 @@ def _check_cron_schedule(d: _DueJob, stamped: Optional[str]) -> bool:
     expr = d.schedule.get("expr")
     if not expr or stamped == expr:
         return False
-    from cron.quota_hold import edited_hold, is_recovery_fire, preserve_on_edit
+    from cron.quota_hold import at_deadline, deadline_before_slot, edited_hold, is_recovery_fire, preserve_on_edit
     from cron.unreachable_retry import is_retry_fire
 
     def adopt() -> bool:
@@ -7767,6 +7768,14 @@ def _check_cron_schedule(d: _DueJob, stamped: Optional[str]) -> bool:
         return True
     if is_recovery_fire(d.job, d.next_run) or is_retry_fire(d.job, d.next_run):
         return adopt()
+    deadline = deadline_before_slot(d.job) if stamped else None
+    if stamped and deadline and _instant_after(deadline, d.scan.now):
+        parked = at_deadline(d.job, stamped)
+        logger.info("Job '%s' cron expression changed (%r -> %r) during a quota hold; parked at the provider's "
+                    "deadline %s.", d.label, stamped, expr, parked["next_run_at"])
+        d.job.update(parked)
+        d.scan.persist(d.job["id"], **parked)
+        return True
     if held := edited_hold(d.job, d.next_run):
         until, new_next = held
         if _instant_after(until, d.scan.now):
@@ -7786,7 +7795,7 @@ def _check_cron_schedule(d: _DueJob, stamped: Optional[str]) -> bool:
         "schedule; re-anchoring to %s without firing.",
         d.label, stamped, expr, d.next_run, new_next)
     replacement = dict(d.job, next_run_at=new_next)
-    if held:
+    if held or deadline:
         d.scan.persist(d.job["id"], quota_hold_until=None, quota_hold_cron_expr=None)
     elif preserve_on_edit(d.job, replacement):
         new_next = replacement["next_run_at"]
@@ -7794,6 +7803,17 @@ def _check_cron_schedule(d: _DueJob, stamped: Optional[str]) -> bool:
     d.job.update({"next_run_at": new_next, NEXT_RUN_EXPR_KEY: expr})
     d.scan.persist(d.job["id"], **{"next_run_at": new_next, NEXT_RUN_EXPR_KEY: expr})
     return True
+
+
+def _moved_hold_edited(job: dict[str, Any]) -> bool:
+    """A job the rows hold until a slot of an expression it no longer has, past the provider's deadline. The scan looks
+    at it before that slot comes: the deadline decides, not the old slot (``_check_cron_schedule``)."""
+    from cron.quota_hold import deadline_before_slot
+
+    slot, expr = _occ_instant(job.get("next_run_at")), (job.get("schedule") or {}).get("expr")
+    return deadline_before_slot(job) is not None and any(
+        r.state == "held" and r.due_at == slot and r.schedule_key != expr
+        for r in _jobs_lock_state.occ_rows.get(str(job["id"])) or [])
 
 
 def _retire_expired_oneshot(d: _DueJob, manual_run: bool = False) -> bool:
@@ -8202,7 +8222,7 @@ def _get_due_jobs_locked(lane: str = "all", hold_recurring_agents: Optional[str]
                 scan.needs_save = True
             skew_cuts.note_lost(job, scan)
             decision = done.get(str(job["id"]))
-            if decision and decision.blocked:
+            if decision and decision.blocked and not _moved_hold_edited(job):
                 continue
             if _evaluate_due_job(job, scan, run_claim_ttl, decision.latest if decision else None):
                 due.append(job)

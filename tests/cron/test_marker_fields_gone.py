@@ -197,6 +197,30 @@ def test_boot_restores_only_an_exact_unstarted_attempt(home, clock, monkeypatch,
         assert _dispatch() == ([jid] if case == 'none' else [])
 
 
+@pytest.mark.parametrize('mode', ['off', 'shadow', 'on'])
+@pytest.mark.parametrize('started', [False, True])
+def test_a_one_shot_paged_for_a_re_run_by_hand_does_not_also_run_by_itself(home, clock, monkeypatch, pages, mode, started):  # health: allow F811 -- pytest fixtures
+    from cron.scheduler_provider import InProcessCronScheduler
+
+    _switch(home, mode)
+    jid = _job(schedule=SLOT)
+    clock['now'] += timedelta(hours=1)
+    assert _dispatch() == [jid]
+    attempt = _die_after_claim(monkeypatch, jid)
+    if started:
+        executions.mark_execution_running(attempt)
+    monkeypatch.setattr(executions, '_PROCESS_ID', 'the next boot')
+    monkeypatch.setattr(jobs, '_occ_brought_up', set())
+    assert InProcessCronScheduler().recover_interrupted() == 1
+    assert len(pages) == 1
+    job = jobs.get_job(jid)
+    assert (job['state'], job['last_status']) == ('completed', 'unknown')
+    assert _dispatch() == []
+    clock['now'] += timedelta(minutes=5)
+    jobs.rearm_oneshot(jid, clock['now'].isoformat())  # what the page says: cron resume --run-now
+    assert _dispatch() == [jid]
+
+
 def test_boot_leaves_a_claim_whose_newest_attempt_is_live(home, clock, monkeypatch, pages):
     _switch(home, 'on')
     jid = _job()
