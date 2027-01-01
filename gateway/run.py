@@ -1988,6 +1988,7 @@ from gateway.run_shutdown import GatewayShutdownMixin, _resolve_gateway_exit_ver
 from gateway.run_busy import GatewayBusySessionMixin, _WATCH_NOTIFICATION_TYPES
 from gateway.run_config_loaders import GatewayConfigLoadersMixin
 from gateway.run_startup import GatewayStartupMixin, _own_policy_envs
+from gateway.stuck_loop_counts import held_within, record_stop_replay_mark
 from gateway.run_watchers import GatewaySessionWatchersMixin
 from gateway.run_notifications import GatewayNotificationsMixin
 from gateway.run_inbound import GatewayInboundMixin
@@ -8023,7 +8024,6 @@ class GatewayRunner(
             and session_key in getattr(self, "_resumed_this_boot", set())
             and session_key not in marked_this_stop
         ):
-            from gateway.stuck_loop_counts import record_stop_replay_mark
             alert = record_stop_replay_mark(self, session_key)
             try:
                 marked_this_stop.add(session_key)
@@ -8233,9 +8233,7 @@ class GatewayRunner(
         already-recorded paths do not rewrite the file.  On an exception nothing
         is written, so a half-applied mutation is never persisted.
         """
-        path = self._restart_failure_counts_path()
-        from gateway.stuck_loop_counts import held_within
-        with held_within(_restart_failure_counts_lock(path), wait_s):
+        with held_within(_restart_failure_counts_lock(self._restart_failure_counts_path()), wait_s):
             import copy
 
             counts = self._load_restart_failure_counts()
