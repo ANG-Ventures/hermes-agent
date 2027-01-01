@@ -757,6 +757,13 @@ def pin_first_board_resolution():
         _PIN_FIRST_BOARD_RESOLUTION.reset(token)
 
 
+def claim_pin() -> str:
+    """What a record that names a swept board keeps beside the name, as ``db_pin``: the file the name was read under.
+    Empty without a pin, and then it is not kept."""
+    pin = _kanban_path_override("HERMES_KANBAN_DB")
+    return str(Path(pin).expanduser().resolve(strict=False)) if pin else ""
+
+
 @contextlib.contextmanager
 def scoped_current_board(slug: str):
     """Pin the active board for the current context only."""
