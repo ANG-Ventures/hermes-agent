@@ -7,6 +7,7 @@ import contextlib
 import contextvars
 import hashlib
 import hmac
+import inspect
 import itertools
 import json
 import logging
@@ -359,6 +360,24 @@ def note_inbound_settled(adapter: Any, event: Any) -> None:
     note = getattr(adapter, "note_inbound_settled", None)
     if callable(note):
         note(event)
+
+
+async def note_command_starts(adapter: Any, event: Any) -> bool:
+    """A typed command is about to act; while it was parked or queued it had not. An adapter that reads its chats
+    again after a restart has that on disk when this returns, so a command runs at most once. False: the caller must
+    not run it (the adapter gave it again after a restart and could not write that down)."""
+    note = getattr(adapter, "note_command_starts", None)
+    if inspect.iscoroutinefunction(note) and event.get_command():
+        return await note(event) is not False
+    return True
+
+
+async def note_joined(adapter: Any, event: Any) -> None:
+    """``event`` stands for several messages and is about to be steered or stored under the first one's id only. An
+    adapter that reads its chats again after a restart has the others on disk when this returns."""
+    note = getattr(adapter, "note_joined", None)
+    if inspect.iscoroutinefunction(note):
+        await note(event)
 
 
 def typing_pause_key(chat_id: Any, metadata: Optional[dict]) -> tuple:

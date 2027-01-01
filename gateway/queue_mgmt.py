@@ -593,14 +593,15 @@ def _manage_chat(runner, authority, op, key, by, adapter):
     if op.kind in ('clear', 'rm'):
         if op.kind == 'rm' and items[idx - 1].internal:
             return t('gateway.queue.refused_system', index=idx)
-        targets = [row for i, (row, item) in enumerate(zip(rows, items), 1)
+        targets = [(row, item) for i, (row, item) in enumerate(zip(rows, items), 1)
                    if row is not None and not item.internal and (op.kind == 'clear' or i == idx)]
-        for row in targets:
+        for row, item in targets:
             saved = store.admissions.cancel(epoch=authority.epoch, admission_id=row.admission_id)
             if saved.outcome != 'cancelled':
                 return t('gateway.queue.unavailable')
             authority._settle_cancelled(ref, row.admission_id)
             track_mutation(authority, asyncio.to_thread(release_admission_media, store, row.admission_id))
+            drop_items(runner, op.kind, key, [item])
         if op.kind == 'rm':
             return t('gateway.queue.removed', index=idx, preview=preview(items[idx - 1]))
         kept = [e for e in local if is_system_event(runner, e)]
@@ -1090,6 +1091,15 @@ def before_scope_clear(runner: Any, key: str, reason: str) -> Optional[list[Any]
         logger.warning("queue_mgmt before_scope_clear failed for %s (%s); clearing without carry",
                        key, reason, exc_info=True)
     return None
+
+
+def waits_as_prompt(name: str, event: Any) -> bool:
+    """Whether the command ``name`` only hands in a prompt that may wait for its turn: ``/queue <text>`` and
+    ``/boomerang``. Until then it has not run."""
+    if name != "queue":
+        return name == "boomerang"
+    op = classify(event)
+    return not op.is_management and op.kind != "run"
 
 
 def classify(event: Any) -> QueueOp:

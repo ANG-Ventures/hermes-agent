@@ -17,6 +17,7 @@ from typing import Any, Optional
 
 from agent.i18n import t
 from gateway.platforms.base import EphemeralReply
+from gateway.platforms.helpers import note_inbound_settled, note_joined
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +32,8 @@ def drain_notice(runner: Any, event: Any, key: str) -> Optional[EphemeralReply]:
     for path in getattr(event, "_update_files", ()) if key != "drain_queued" else ():
         if (work := kept(runner).updates.get(path)) is not None:
             work.refused = True  # its file goes once the chat has the notice (``replied``)
+    if key != "drain_queued" and event.get_command():  # its sender is told it does not run: no later start runs it
+        note_inbound_settled(runner._delivery_adapter_for(event.source), event)
     return EphemeralReply(t(f"gateway.busy.{key}", action=runner._status_action_gerund()), ttl_seconds=0)
 
 
@@ -182,6 +185,8 @@ async def _store_arrived(runner: Any) -> None:
             calls: list = []
             try:
                 welcome = await _admitted(runner, batch)
+                for _route, event, _admitted_before, _stored in batch:
+                    await note_joined(runner._delivery_adapter_for(event.source), event)
                 calls = [runner._followup_to_spool(route, event, None, kept=True) if id(event) in welcome else None
                          for route, event, admitted, _stored in batch]
                 paths = await asyncio.to_thread(restart_followups.spool_batch, [c for c in calls if c is not None])
