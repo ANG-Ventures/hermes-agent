@@ -248,6 +248,23 @@ for jid in ("one", "two"):
     assert set(rs.read_all(tmp_path)) == {"one", "two", "three"}
 
 
+def test_a_log_that_cannot_be_read_in_place_is_read_from_a_copy(tmp_path, monkeypatch):
+    """b0e953e95f04: SQLite recovers what a killed process left without a write, except a log with a damaged header."""
+    left = _database(tmp_path / "made", CONTENTS["known-row"][0], "wal-log-and-index-left")
+    _write(tmp_path, {rs.DB_NAME + end: data for end, data in left.items()})
+    before = _everything(tmp_path / "cron")
+    open_uri = rs._open_uri
+
+    def refuses_in_place(path, query):
+        if "readonly_shm" in query:  # it takes SQLite 10 s to say so
+            raise sqlite3.OperationalError("locking protocol")
+        return open_uri(path, query)
+    monkeypatch.setattr(rs, "_open_uri", refuses_in_place)
+    with rs.reading(tmp_path / "cron") as conn:
+        assert set(rs._rows_of(conn)) == {"job-a"}
+    assert _everything(tmp_path / "cron") == before
+
+
 @pytest.mark.parametrize("mode,definitions_only", MODES)
 @pytest.mark.parametrize("source", ["jobs.json", rs.RUNTIME_MIRROR_NAME])
 @pytest.mark.parametrize("wrap", [lambda jobs: {"jobs": jobs}, lambda jobs: jobs, lambda jobs: {"jobs": [*jobs, jobs[1]]},
@@ -261,6 +278,27 @@ def test_job_hidden_by_an_unreadable_pause_keeps_its_runtime(tmp_path, records_o
     records_on(tmp_path, mode, definitions_only)
     with rs.transaction(tmp_path / "cron") as conn:
         _torn_pause(conn, "job-a")
+    assert [j["id"] for j in cj.load_jobs()] == ["job-b"]
+    cj.maybe_flush_runtime_mirror(force=True)
+    with rs.transaction(tmp_path / "cron") as conn:
+        conn.execute("DELETE FROM job_override")
+    assert cj.get_job("job-a").items() >= RAN.items()
+
+
+@pytest.mark.parametrize("definition,row", [("job_local", None), ("jobs.json", '{"last_run_at":"2026-02-')])
+def test_hidden_job_keeps_the_runtime_only_the_mirror_can_give(tmp_path, records_on, definition, row):
+    """e876778054b0: a job only ``job_local`` defines. 47b6056b5e6b: a job whose row is damaged takes the mirror's
+    values like a visible one; the next flush drops them there, and nothing reads the damaged row."""
+    plain = {k: v for k, v in A.items() if k not in RAN}
+    _write(tmp_path, {"jobs.json": _text({"jobs": [B] if definition == "job_local" else [plain, B]}),
+                      rs.RUNTIME_MIRROR_NAME: _text({"jobs": [A, B]})})
+    records_on(tmp_path)
+    with rs.transaction(tmp_path / "cron") as conn:
+        _torn_pause(conn, "job-a")
+        if definition == "job_local":
+            _local(conn, "job-a")
+        if row:
+            conn.execute("INSERT INTO job_runtime VALUES ('job-a', ?, NULL, NULL, 1)", (row,))
     assert [j["id"] for j in cj.load_jobs()] == ["job-b"]
     cj.maybe_flush_runtime_mirror(force=True)
     with rs.transaction(tmp_path / "cron") as conn:

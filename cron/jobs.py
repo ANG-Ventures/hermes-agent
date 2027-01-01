@@ -2196,11 +2196,13 @@ def _view_stamp(jobs, shown, stamp, locked: bool):
 
 
 def _hidden_jobs(jobs: list[dict[str, Any]], file_jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """The jobs of jobs.json that *jobs*, the effective ones, lack because a record of theirs is unreadable."""
-    shown = {str(j.get("id")) for j in jobs}
-    hidden = [j for j in _one_per_id(file_jobs)[0] if j.get("id") and str(j["id"]) not in shown]
-    records = _stored_records(_record_mode()) if hidden else None
-    return [j for j in hidden if str(j["id"]) in records.unreadable] if records else []
+    """The jobs of jobs.json and ``job_local`` that *jobs*, the effective ones, lack because a record of theirs is
+    unreadable."""
+    records = _stored_records(_record_mode())
+    if records is None or not records.unreadable:
+        return []
+    ids = records.unreadable - {str(j.get("id")) for j in jobs}
+    return [j for j in _one_per_id([*file_jobs, *records.local.values()])[0] if str(j.get("id")) in ids]
 
 
 def _new_retirements(records: Optional[_rs.Records]) -> list[dict[str, Any]]:

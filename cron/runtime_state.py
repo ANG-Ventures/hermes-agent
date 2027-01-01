@@ -620,7 +620,7 @@ def _in_memory(source: sqlite3.Connection) -> sqlite3.Connection:
 
 
 def _open_copy(path: Path) -> Optional[sqlite3.Connection]:
-    """The database at *path*, which no process has open, from a copy of its files: SQLite recovers those instead.
+    """The database at *path* from a copy of its files: SQLite recovers those instead.
     None when somebody opened or changed it meanwhile."""
     files = [path, *(Path(f"{path}{end}") for end in ("-wal", "-journal"))]
 
@@ -642,7 +642,12 @@ def _open_traceless(path: Path) -> Optional[sqlite3.Connection]:
     """``_open_unchanged`` without a trace, or None when the files changed under it."""
     wal, shm = Path(f"{path}-wal"), Path(f"{path}-shm")
     if wal.exists() and shm.exists():  # open in another process, or left by a killed one
-        return _in_memory(_open_uri(path, "mode=ro&readonly_shm=1"))
+        try:
+            return _in_memory(_open_uri(path, "mode=ro&readonly_shm=1"))
+        except sqlite3.OperationalError as exc:
+            if getattr(exc, "sqlite_errorcode", 0) & 0xFF == sqlite3.SQLITE_BUSY:
+                raise
+            return _open_copy(path)  # a log SQLite must first recover (a damaged header)
     try:  # fails before it creates anything: a WAL database cannot be read without locks, nor one to recover
         _open_uri(path, "mode=ro&nolock=1").close()
     except sqlite3.OperationalError:
