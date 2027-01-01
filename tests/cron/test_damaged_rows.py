@@ -1,0 +1,107 @@
+"""A damaged runtime row is replaced by the mirror's copy, and its text can still be read afterwards."""
+import json
+import sqlite3
+
+import pytest
+
+from cron import damaged_rows
+from cron import jobs as cj
+from cron import runtime_state as rs
+from cron import store_pair
+
+MIRROR = {"next_run_at": "2099-01-01T00:00:00+00:00", "last_run_at": "2026-01-01T00:00:00+00:00"}
+TORN = b'{"last_run_at":"2026-02-'
+NOT_UTF8 = b'{"last_error":"\xff\xfe"}'
+
+
+def _job(jid, **over):
+    return {"id": jid, "name": jid, "prompt": "do it", "schedule": {"kind": "interval", "minutes": 5},
+            "repeat": {"times": None}, "enabled": True, "state": "scheduled", **over}
+
+
+def _damage(conn, jid, text):
+    conn.execute("INSERT OR REPLACE INTO job_runtime VALUES (?, CAST(? AS TEXT), NULL, NULL, 1)", (jid, text))
+
+
+def _kept(cron_dir):
+    entries = json.loads((cron_dir / damaged_rows.FILE_NAME).read_text())
+    return {jid: e["text"].encode("utf-8", "surrogateescape") for jid, e in entries.items()}
+
+
+@pytest.fixture
+def store(tmp_path, monkeypatch):
+    """Jobs hidden, shown and fine, each with runtime in the mirror."""
+    monkeypatch.setattr("cron.env_settings.launch_only_settings", lambda *_: [])
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_CRON_OVERRIDES", "only")
+    monkeypatch.setenv("HERMES_CRON_DEFINITIONS_ONLY", "1")
+    cron_dir = tmp_path / "cron"
+    cron_dir.mkdir()
+    ids = ("hidden", "shown", "fine")
+    (cron_dir / "jobs.json").write_text(json.dumps({"jobs": [_job(j) for j in ids]}))
+    (cron_dir / rs.RUNTIME_MIRROR_NAME).write_text(json.dumps({"jobs": [_job(j, **MIRROR) for j in ids]}))
+    with rs.transaction(cron_dir) as conn:
+        conn.execute('INSERT INTO job_override(job_id, "group", value_json, at, base_digest) '
+                     "VALUES ('hidden', 'pause', 'torn', '1', 'old')")
+    return cron_dir
+
+
+@pytest.mark.parametrize("text", [TORN, NOT_UTF8])
+def test_the_mirror_wins_and_the_damaged_text_is_kept(store, text):
+    with rs.transaction(store) as conn:
+        _damage(conn, "hidden", text)
+        _damage(conn, "shown", text + b" ")
+    shown = {j["id"]: j for j in cj.load_jobs()}
+    assert shown.keys() == {"shown", "fine"} and all(j.items() >= MIRROR.items() for j in shown.values())
+    assert rs.read_all(store)["hidden"] == MIRROR
+    assert _kept(store) == {"hidden": text, "shown": text + b" "}
+    assert (store / damaged_rows.FILE_NAME).stat().st_mode & 0o077 == 0
+
+
+def test_a_save_over_a_damaged_row_without_a_mirror_copy_keeps_it_too(store):
+    (store / rs.RUNTIME_MIRROR_NAME).unlink()
+    with rs.transaction(store) as conn:
+        _damage(conn, "shown", TORN)
+    cj.mark_job_run("shown", True)
+    assert rs.read_all(store)["shown"]["last_run_at"]
+    assert _kept(store) == {"shown": TORN}
+
+
+def test_one_bounded_entry_per_job(tmp_path, monkeypatch):
+    monkeypatch.setattr(damaged_rows, "MAX_JOBS", 2)
+    monkeypatch.setattr(damaged_rows, "MAX_BYTES", 4)
+    for jid, text in (("a", b"first"), ("b", b"b"), ("a", b"second"), ("c", b"c")):
+        with rs.transaction(tmp_path) as conn:
+            _damage(conn, jid, text)
+            rs.upsert_rows(conn, {jid: MIRROR})
+    assert _kept(tmp_path) == {"a": b"seco", "c": b"c"}
+    assert json.loads((tmp_path / damaged_rows.FILE_NAME).read_text())["a"]["bytes"] == 6
+
+
+def test_a_file_that_cannot_be_written_does_not_stop_the_load(store, monkeypatch, caplog):
+    def full(*_args, **_kwargs):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(damaged_rows, "atomic_json_write", full)
+    with rs.transaction(store) as conn:
+        _damage(conn, "shown", TORN)
+    assert {j["id"]: j for j in cj.load_jobs()}["shown"].items() >= MIRROR.items()
+    assert "could not be kept" in caplog.text and "2026-02-" not in caplog.text
+
+
+def test_a_copy_in_memory_keeps_nothing(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    conn = sqlite3.connect(":memory:", isolation_level=None)
+    conn.executescript(rs._SCHEMA)
+    _damage(conn, "a", TORN)
+    rs.upsert_rows(conn, {"a": MIRROR})
+    conn.close()
+    assert not list(tmp_path.glob(f"**/{damaged_rows.FILE_NAME}"))
+
+
+def test_an_export_does_not_ship_the_text(tmp_path):
+    """It is raw runtime (prompts, errors), which an export carries only through the scrubbed jobs.json."""
+    (tmp_path / "cron").mkdir()
+    (tmp_path / "cron" / "jobs.json").write_text('{"jobs": []}')
+    (tmp_path / "cron" / damaged_rows.FILE_NAME).write_text("{}")
+    store_pair.scrub(tmp_path)
+    assert [f.name for f in (tmp_path / "cron").iterdir()] == ["jobs.json"]
