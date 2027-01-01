@@ -1244,6 +1244,53 @@ async def test_new_in_an_idle_chat_is_acknowledged_when_the_reset_is_done(tmp_pa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('in_process', [False, True], ids=['the durable queue', 'the in-process queue'])
+@pytest.mark.parametrize('ahead, command', [
+    ('/new', '/probeskill go'), ('slow', '/probeskill go'), ('/new', '/plan go'), ('/new', '/queue do it')])
+async def test_stop_ends_a_command_whose_turn_still_waits_behind_what_runs(
+        tmp_path, monkeypatch, ahead, command, in_process):
+    """/stop passes the commands that wait for their turn. A skill command's model turn then ran after the /stop."""
+    from hermes_constants import get_hermes_home
+    from gateway.platforms import webhook_ingress
+    skill = get_hermes_home() / 'skills' / 'probeskill'
+    skill.mkdir(parents=True)
+    (skill / 'SKILL.md').write_text('---\nname: probeskill\ndescription: A probe.\n---\nDo the probe.\n')
+    gate, held, real = asyncio.Event(), asyncio.Event(), webhook_ingress.admit_producer
+
+    async def hold(*_args):
+        held.set()
+        await gate.wait()
+
+    async def admit(to, event):
+        if event.text == 'slow':
+            await hold()
+        return await real(to, event)
+    monkeypatch.setattr(webhook_ingress, 'admit_producer', admit)
+    async with _gateway(tmp_path, 'relay-stop-skill') as (runner, _authority, send, outgoing, adapter):
+        runner.chat_queue_in_process = in_process
+        executed, thread = [], {'thread_id': '1700000000.001200'}
+
+        async def turn(event, *_args, **_kwargs):
+            executed.append(event.text)
+            return 'done'
+        monkeypatch.setattr(runner, '_handle_message_with_agent', turn)
+        monkeypatch.setattr(runner, '_cleanup_old_agent_for_reset', hold)
+        monkeypatch.setattr(runner, '_read_user_config', lambda: {'approvals': {'destructive_slash_confirm': False}})
+        await send('1700000000.001210', 'D5', ahead, **thread)
+        await asyncio.wait_for(held.wait(), 10)
+        await send('1700000000.001220', 'D5', command, **thread)
+        await send('1700000000.001230', 'D5', '/help', **thread)
+        await send('1700000000.001240', 'D5', '/stop', **thread)
+        await async_wait_until(lambda: 'buf-1700000000.001240' in _acked(outgoing), timeout=10, what='the stop')
+        gate.set()
+        await send('1700000000.001250', 'D5', '/probeskill again', **thread)
+        await async_wait_until(lambda: len(_acked(outgoing)) == 5 and executed, timeout=20, what='all five')
+        await async_wait_until(lambda: not adapter._session_tasks, timeout=10, what='the end of all work')
+        assert len(executed) == 1 and 'again' in executed[0], executed
+        assert any('/status' in a.get('content', '') for a in _actions(outgoing)), 'the /help before it is answered'
+
+
+@pytest.mark.asyncio
 async def test_a_slash_command_keeps_its_single_adapter_lifecycle(tmp_path, monkeypatch):
     async with _gateway(tmp_path, 'relay-lifecycle-command') as (runner, _authority, send, outgoing, _adapter):
         _stub_model(runner, monkeypatch)

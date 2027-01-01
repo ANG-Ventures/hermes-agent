@@ -174,15 +174,22 @@ the link. An `https://` address works only with a TLS proxy of yours in front of
 whether Discord and the gateway are connected and how many messages wait.
 
 On each connection the gateway and the holder prove to each other that they have `GATEWAY_RELAY_SECRET`, and every line
-after that carries a seal made with it. A program that takes the gateway's port has no secret: it cannot post, type a
-message, or confirm one. Both set their `.env` to mode 0600 at start. `forwarded` must be the same on both sides:
+after that carries a seal made with it. A program that takes the gateway's port has no secret: over the link it cannot
+post text, type a message, or confirm one. Attachments are not covered, see below. Both set their `.env` to mode 0600
+at start. `forwarded` must be the same on both sides:
 
 - `false` (default): gateway and holder on one computer, with nothing between them. The proof names the two ends of the
   connection, so a program that passes the login on to the holder is refused. The holder logs each refusal
   (`made that proof for another connection`).
 - `true`: an ssh forward or a proxy carries the link. The holder cannot tell one from a program that passes the link
-  on, and the link is not encrypted for it: such a program can read the messages, though it can change or add none.
-  Use it only where no one else can take the gateway's port.
+  on, and the link is not encrypted for it: such a program can read every message and can drop some, though it can
+  change or add none.
+
+**Attachments have no such protection yet.** Files travel beside the link, as plain HTTP requests to the same address,
+with no seal. A program in the way can take a file that is sent, make the bot post a file of its own in its place, and
+give the gateway a file nobody sent. This is so with `forwarded: true`, and with `false` while a program holds the
+gateway's port. Do not run the gateway and the holder on two computers until attachments are sealed too. On one
+computer, write `127.0.0.1` in `url`, not `localhost`: a program that listens on `[::1]` could answer for the latter.
 
 Update the gateway and the holder together: an older version on one side gets no link.
 

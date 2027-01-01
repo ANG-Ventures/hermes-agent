@@ -204,6 +204,7 @@ async def test_relay_message_read_after_stop_survives_fence_during_prepare(tmp_p
 
     monkeypatch.setattr(GatewayRunner, "_hm_stop_owner_turn", hold_stop)
     monkeypatch.setattr(session_envelope, "prepare_native", hold_prepare)
+    monkeypatch.setattr("gateway.relay.inbound_admission.ADMIT_WAIT_S", 0.2)  # a stop this slow no longer holds its chat
     async with _relay(tmp_path, monkeypatch) as (_, ws, outgoing, authority, _tasks):
         for mid, text in (("command", "/stop"), ("after", "fresh")):
             event = _inbound(mid, chat_id="after-stop", text=text)
@@ -249,6 +250,7 @@ async def test_relay_stop_only_cancels_rows_read_before_it(tmp_path, monkeypatch
         stopped.set()
 
     monkeypatch.setattr(GatewayRunner, "_hm_stop_owner_turn", hold_stop)
+    monkeypatch.setattr("gateway.relay.inbound_admission.ADMIT_WAIT_S", 0.2)  # a stop this slow no longer holds its chat
     async with _relay(tmp_path, monkeypatch) as (_, ws, outgoing, authority, _tasks):
         for mid, text in (("old", "first"), ("command", "/stop"), ("fresh", "next")):
             event = _inbound(mid, chat_id="queued-stop", text=text)
