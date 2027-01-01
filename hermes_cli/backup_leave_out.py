@@ -10,6 +10,7 @@ One that is incomplete says that too (``archive_comment``), and ``hermes import 
 
 from __future__ import annotations
 
+import re
 import sys
 from collections.abc import Iterable
 from pathlib import Path
@@ -80,9 +81,12 @@ def archive_comment(left_out: bytes, errors: list[str]) -> bytes:
 
 
 def incomplete_mark(comment: bytes) -> str:
-    """The line :func:`archive_comment` marked an incomplete archive with; ``""`` for any other."""
-    line = comment.partition(b"\n")[0].decode("utf-8", "replace")
-    return line if line.startswith(_INCOMPLETE) else ""
+    """What :func:`archive_comment` said of an incomplete archive; ``""`` for any other. Only the count is taken from
+    *comment*: anyone can write one, and this is printed to a terminal."""
+    if not comment.startswith(_INCOMPLETE.encode()):
+        return ""
+    count = re.match(rb"(\d{1,9}) file", comment[len(_INCOMPLETE):])
+    return f"{_INCOMPLETE}{count[1].decode() if count else 'some'} file(s) could not be added"
 
 
 def refuse_incomplete(args: Any, comment: bytes) -> None:
