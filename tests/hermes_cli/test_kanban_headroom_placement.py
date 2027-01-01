@@ -944,6 +944,7 @@ def test_a_one_shot_command_exits_whoever_holds_the_ledger(home, allocd_started,
     """Prism b474c0c00479, 3db9359b2436: the process that reported the start ends; only a report it could not send in
     time is lost, and then the row is as the booking left it."""
     import fcntl
+    import select
     import subprocess
     import sys
     with kb.connect_closing() as conn, monkeypatch.context() as m:
@@ -963,6 +964,7 @@ def test_a_one_shot_command_exits_whoever_holds_the_ledger(home, allocd_started,
         proc = subprocess.Popen([sys.executable, "-c", one_shot, tid, run_id, "60" if freed else "0.2"],
                                 stdout=subprocess.PIPE, text=True)
         try:
+            assert select.select([proc.stdout], [], [], 30)[0], "the report holds the command while the ledger is locked"
             assert proc.stdout.readline() == "reported\n"
             if freed:
                 fcntl.flock(lock, fcntl.LOCK_UN)
@@ -975,6 +977,30 @@ def test_a_one_shot_command_exits_whoever_holds_the_ledger(home, allocd_started,
         assert (row["phase"], row["start_ref"]) == ("started", ref)
     else:
         assert row == booked and row["phase"] == "booked"
+
+
+def test_starts_reported_at_once_leave_one_exit_wait(monkeypatch):
+    """Prism a96c0662ec36: each exit wait has its own deadline, so a second one doubles the time an exit may take."""
+    import threading
+    waits, both = [], threading.Barrier(2)
+
+    def unregister(hook):
+        waits[:] = [w for w in waits if w != hook]
+        try:
+            both.wait(1)        # the other start is between its unregister and its register too, if it can be
+        except threading.BrokenBarrierError:
+            pass
+
+    monkeypatch.setattr(kh, "atexit", SimpleNamespace(register=waits.append, unregister=unregister))
+    monkeypatch.setattr(kh, "run_reservation", lambda *a: ("r1", None))
+    monkeypatch.setattr(placement, "started", lambda *a, **k: {})
+    starts = [threading.Thread(target=kh.report_started, args=(None, "t_1", n)) for n in (1, 2)]
+    for start in starts:
+        start.start()
+    for start in starts:
+        start.join(30)
+    _join_reports()
+    assert waits == [kh._finish_start_reports]
 
 
 def test_the_replacement_reservation_is_the_one_reported(home, allocd_started):
