@@ -1343,9 +1343,9 @@ def test_every_wake_runs_once_or_is_carried_by_one_that_does(cap, steps):
     asyncio.run(go())
 
 
-def test_a_claim_whose_board_is_refused_does_not_stop_the_recovery_of_the_next_ones(wake_env, caplog):
+def test_a_claim_whose_board_is_refused_does_not_stop_the_recovery_of_the_next_ones(request, caplog):
     """Prism e295fc7810b9: the middle claim was made under another pin than this gateway's."""
-    env, state, entries = wake_env, ah.BoomerangWakeState(), []
+    env, state, entries = request.getfixturevalue("wake_env"), ah.BoomerangWakeState(), []
     for n, pin in enumerate(({}, {"db_pin": str(kb.kanban_db_path().with_name("other.db"))}, {})):
         tid = _card(env, title=f"card {n}")
         _worker_close(tid)
