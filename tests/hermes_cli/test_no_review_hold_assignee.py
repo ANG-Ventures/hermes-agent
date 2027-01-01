@@ -5,8 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from hermes_cli import kanban_db as kb, kanban_db_dispatch as dispatch, kanban_db_waits as waits
-from hermes_cli import kanban_open_pr, kanban_pr_acceptance as acceptance, kanban_pr_acceptance_store as store
-from hermes_cli import kanban_task_actors, profiles
+from hermes_cli import kanban_open_pr, kanban_pr_acceptance as acceptance, kanban_pr_acceptance_store as store, profiles
 from tests.hermes_cli import kanban_records_board as rec
 
 URL = 'https://github.com/ANG-Ventures/example-home/pull/670'
@@ -192,7 +191,7 @@ def test_an_attachment_read_moves_no_wait(c, delegate):
     waits.open_wait(c, tid, scope='review', kind='land', target=TARGET)
     before = c.execute('SELECT * FROM task_waits ORDER BY id').fetchall()
     with delegated_child_context('child') if delegate else nullcontext():
-        kanban_task_actors.record_attachment_read(c, tid, att, by='worker')
+        kb.record_attachment_read(c, tid, att, by='worker')
     assert [e.kind for e in kb.list_events(c, tid)][-1] == 'attachment_read'
     assert c.execute('SELECT * FROM task_waits ORDER BY id').fetchall() == before
     assert kb.review_on_hold(c, tid, 'worker')

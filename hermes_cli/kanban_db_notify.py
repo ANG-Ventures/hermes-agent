@@ -1194,6 +1194,16 @@ def write_helper_answer(task_id: str, event_id: int, kind: str, record: dict, *,
     return True
 
 
+def record_attachment_read(conn: sqlite3.Connection, task_id: str, attachment_id: int, *, by: str) -> None:
+    """One ``attachment_read`` event: who was handed the bytes, never what they are or where they lie (t_4948f32a).
+    A delegate child may read, so it may also leave this row: fixed payload, no card state."""
+    _, session_id = _kb._task_actors.event_writer("attachment_read")
+    lift = _kb.delegated_child_write(conn) if _kb._is_delegated_child() else nullcontext()
+    with lift, _kb.write_txn(conn, journals=True):
+        _kb._append_event(conn, task_id, "attachment_read",
+                          {"attachment_id": attachment_id, "by": by, "session": session_id})
+
+
 def board_events_after(cursor: Optional[int], *, board: Optional[str] = None,
                        conn: Optional[sqlite3.Connection] = None) -> list:
     """``[new cursor, events]`` of a board's ``task_events`` with ``id > cursor``, at most 200, payloads decoded

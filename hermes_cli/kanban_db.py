@@ -436,7 +436,7 @@ def _assert_not_delegated_child_mutation(path: str | Path | None = None) -> None
 
     Reads are allowed: a child's :func:`connect` opens the existing DB with
     ``PRAGMA query_only=ON`` and skips schema/migration writes. The write
-    exceptions are :func:`add_comment` and ``kanban_task_actors.record_attachment_read`` (both append-only).
+    exceptions are :func:`add_comment` and :func:`record_attachment_read` (both append-only).
     """
     if _DELEGATED_CHILD_COMMENT_GRANT.get():
         return
@@ -25462,7 +25462,7 @@ from hermes_cli.kanban_db_notify import (
     _notify_sub_admission,
     card_home_chat,
     dedupe_notify_subs,
-    notify_chat_is_live,
+    notify_chat_is_live, record_attachment_read,
 )
 
 

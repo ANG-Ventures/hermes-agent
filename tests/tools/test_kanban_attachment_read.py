@@ -265,13 +265,13 @@ def test_a_delegate_child_still_reads_and_its_read_is_recorded(pool_worker):
 
 
 def test_a_read_that_cannot_be_recorded_returns_no_bytes(pool_worker, monkeypatch):
-    from hermes_cli import kanban_db as kb, kanban_task_actors
+    from hermes_cli import kanban_db as kb
     att = _store(pool_worker["tid"], "a.txt", b"hunter2\n")
 
     def locked(*_a, **_kw):
         raise kb.sqlite3.OperationalError("database is locked")
 
-    monkeypatch.setattr(kanban_task_actors, "record_attachment_read", locked)
+    monkeypatch.setattr(kb, "record_attachment_read", locked)
     got = _read({"attachment_id": att})
     assert "locked" in got["error"] and "hunter2" not in json.dumps(got)
 
@@ -279,7 +279,7 @@ def test_a_read_that_cannot_be_recorded_returns_no_bytes(pool_worker, monkeypatc
 def test_a_read_is_not_the_owner_acting_and_not_activity(pool_worker, monkeypatch):
     """The owner's own session reading a file must not drop a wake he still owes, nor restart an idle card's clock."""
     from gateway import kanban_wake_defer as defer
-    from hermes_cli import kanban_db as kb, kanban_task_actors
+    from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_db_connect as kbc
     monkeypatch.setattr(defer, "_session_is_owner", lambda *_a: True)
     conn = kbc.connect()
@@ -292,7 +292,7 @@ def test_a_read_is_not_the_owner_acting_and_not_activity(pool_worker, monkeypatc
         with kb.write_txn(conn):
             conn.execute("UPDATE task_events SET created_at=1000 WHERE task_id=?", (tid,))
         row = {"task_id": tid, "owner": "human:apollo", "cursor": kb.max_event_id(conn)}
-        kanban_task_actors.record_attachment_read(conn, tid, att, by="default")
+        kb.record_attachment_read(conn, tid, att, by="default")
         assert [e.kind for e in kb.list_events(conn, tid)][-1] == "attachment_read"
         assert defer.owner_acted(conn, row) is None
         assert kb.idle_apollo_todos(conn, 2000, 10) == [tid]

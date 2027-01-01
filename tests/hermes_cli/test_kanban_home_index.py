@@ -11,7 +11,6 @@ import pytest
 
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_home_index as hi
-from hermes_cli import kanban_task_actors
 
 SID = "20260924_120000_aaaaaa"
 OTHER = "20260924_120000_ffffff"
@@ -74,7 +73,7 @@ def test_reading_a_file_is_not_recent_activity(home):
             conn.execute("UPDATE tasks SET created_at=1000 WHERE id=?", (tid,))
             conn.execute("UPDATE task_events SET created_at=1000 WHERE task_id=?", (tid,))
         hi.resync()
-        kanban_task_actors.record_attachment_read(conn, tid, att, by="default")
+        kb.record_attachment_read(conn, tid, att, by="default")
         newest = kb.max_event_id(conn)
     assert [c["last_activity"] for c in hi.open_cards([SID])] == [1000]
     with sqlite3.connect(hi.index_path()) as idx:

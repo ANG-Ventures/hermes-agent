@@ -31,7 +31,7 @@ from hermes_cli.kanban_db_project_link import same_dir_workspace
 from hermes_cli import kanban_coordinator
 from hermes_cli.kanban_lazy import Module
 from hermes_cli.kanban_off_turn import OffTurn
-from hermes_cli import kanban_records_schema as _krs, kanban_started_by as _ksb, kanban_task_actors
+from hermes_cli import kanban_records_schema as _krs, kanban_started_by as _ksb
 from tools.kanban_tools_schemas import (
     KANBAN_ATTACH_SCHEMA, KANBAN_ATTACH_URL_SCHEMA, KANBAN_ATTACHMENT_READ_SCHEMA, KANBAN_ATTACHMENTS_SCHEMA, KANBAN_BLOCK_SCHEMA, KANBAN_COMMENT_SCHEMA,
     KANBAN_COMPLETE_SCHEMA, KANBAN_CREATE_SCHEMA, KANBAN_HEARTBEAT_SCHEMA, KANBAN_LINK_SCHEMA,
@@ -1755,7 +1755,7 @@ def _handle_attachment_read(args: dict, **kw) -> str:
                f"{cap}-byte kanban_attachment_read cap; nothing returned. Read it in ranges "
                f"with offset/length (each at most {cap} bytes)")
         _check(offset <= size, f"offset {offset} is past the end of attachment {att_id} ({size} bytes)")
-        kanban_task_actors.record_attachment_read(conn, tid, att_id, by=_persisted_identity())  # before any reply
+        kb.record_attachment_read(conn, tid, att_id, by=_persisted_identity())  # before any reply
     out: dict[str, Any] = {
         "task_id": tid, "attachment_id": att_id, "filename": att.filename,
         "content_type": att.content_type, "size_bytes": size,

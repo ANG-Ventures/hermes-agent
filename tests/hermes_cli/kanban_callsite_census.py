@@ -117,7 +117,7 @@ _cls("local_only", _KB,
      "backfill_unhomed", "card_home_fields", "card_records", "clear_all_lane_model_overrides", "clear_lane_model_override",
      "clear_pin_flagship_reason", "created_skills_auto_added", "find_homeless_open_tasks",
      "find_stranded_by_triage", "get_lane_model_override", "list_lane_model_overrides", "own_cards",
-     "pin_flagship_reason", "reset_stranded_workspace", "review_awaiting_human",
+     "pin_flagship_reason", "record_attachment_read", "reset_stranded_workspace", "review_awaiting_human",
      "review_claim_run_for_session", "set_lane_model_override", "set_needs_input_page", "set_no_worker",
      "set_schedule_wake", "set_task_boomerang_wake", "set_task_model", "set_task_session",
      "set_task_skills", "stranded_workspace_candidates", "workspace_refusal_state")
@@ -127,7 +127,6 @@ _cls("local_only", "hermes_cli.kanban_db.", "dedupe_notify_subs")  # facade re-e
 _cls("local_only", "hermes_cli.kanban_db_notify.",
      "add_notify_sub", "list_notify_subs", "remove_notify_sub", "card_waker")
 _cls("local_only", "hermes_cli.kanban_boomerang_default.", "wake_route")
-_cls("local_only", "hermes_cli.kanban_task_actors.", "record_attachment_read")  # an audit row (t_4948f32a)
 _cls("local_policy", "hermes_cli.kanban_records.", "placement_edit_view")  # the Studio-pin check of `kanban edit`
 _cls("local_policy", "hermes_cli.kanban_requires_words.", "edit_preflight")  # the word check of `kanban edit`
 _cls("local_only", "hermes_cli.kanban_records_schema.", "card_origin", "card_origins", "edit_card_origin")  # measurement (t_959718ee)
