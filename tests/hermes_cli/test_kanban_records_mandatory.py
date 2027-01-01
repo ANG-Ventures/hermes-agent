@@ -347,9 +347,12 @@ def test_a_denied_commit_leaves_no_line_in_the_journal(home, conn):
     assert len(list(journal.read_entries(None))) > lines
 
 
-def test_a_board_is_complete_after_a_send_back_with_its_own_coverage(home, conn):
+@pytest.mark.parametrize("item, how", [("plain", {}), ("fix it \u2014 \u201cnow\u201d \u2192 \u00e9", {}),
+                                       ("plain", {"operator": "apollo: sweep", "operator_kind": "machine"})])
+def test_a_board_is_complete_after_a_send_back_with_its_own_coverage(home, conn, item, how):
     """The check must find what the break-glass left out, not what every send-back leaves."""
-    ok, why = kb.request_changes(conn, _card(conn), reason="fix", claimer="reviewer", coverage=json.dumps(LENSES))
+    ok, why = kb.request_changes(conn, _card(conn), reason="fix", claimer="reviewer",
+                                 coverage=json.dumps({**LENSES, "items": [item]}), **how)
     assert ok, why
     assert _counts(conn)["pr_verdicts"] == 1
     assert _cli("--board", "default", "records", "rebuild", "--check") == 0

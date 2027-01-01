@@ -724,7 +724,9 @@ def _verdicts(c, row, said, copy, opened):
     existing = Counter(r[0] for r in c.execute(
         'SELECT record FROM pr_verdicts WHERE task_id=? AND comment_id=? AND event_id IS NULL', (tid, cid)))
     # A send-back with its own coverage writes one row, on its event.
-    sent_back = Counter(r[0] for r in c.execute(
+    def content(record):   # the event's row has other JSON escapes than the comment, and can say ``operator_kind``
+        return json.dumps({k: v for k, v in record.items() if k != 'operator_kind'}, sort_keys=True)
+    sent_back = Counter(content(json.loads(r[0])) for r in c.execute(
         'SELECT record FROM pr_verdicts WHERE task_id=? AND comment_id=? AND event_id IS NOT NULL', (tid, cid)))
     missing = []
     holds = said.holds
@@ -734,8 +736,8 @@ def _verdicts(c, row, said, copy, opened):
     for posted in said.records:
         if existing[posted.text]:
             existing[posted.text] -= 1
-        elif sent_back[posted.text]:
-            sent_back[posted.text] -= 1
+        elif sent_back[content(posted.record)]:
+            sent_back[content(posted.record)] -= 1
         elif copy or not opened or reviews._verdict(posted.record) != 'approve':
             missing.append(posted)
     said = replace(said, records=missing, holds=holds)
