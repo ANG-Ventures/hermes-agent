@@ -1400,9 +1400,10 @@ With `delegation.boomerang.wake_child.lean: true` (default `false`) a separate h
 - its brief says what each allowed action means and which verdict the gateway accepts, so it loads no
   skill for that
 - it has ten tools (`terminal`, `process_manage`, `read_file`, `write_file`, `patch`, `search_files`,
-  `execute_code`, `skill_view`, `skill_search`, `lcm_status`), less any the chat or a toolset cap on
-  its route leaves out, and no MCP tools. A cap that holds none of the ten is kept,
-  without the tool that starts subagents
+  `execute_code`, `skill_view`, `skill_search`, `lcm_status`), less any the chat leaves out, and no
+  MCP tools. A `toolsets` cap on a [delegation route](delegation.md#delegation-strategies-delegationbackend)
+  does not limit it: a helper runs on the chat's own route or on one set under `wake_child`, and
+  neither carries a cap
 - its skills index lists the skills such helpers load; it can still find and load every other one with
   `skill_search` and `skill_view`
 
