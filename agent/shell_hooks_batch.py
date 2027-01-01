@@ -31,6 +31,7 @@ import base64
 import json
 import logging
 import os
+import re
 import subprocess
 import tempfile
 import threading
@@ -45,6 +46,9 @@ logger = logging.getLogger("agent.shell_hooks")
 shell_hook_spawner.claim()
 
 DISPATCHER = str(Path(__file__).with_name("shell_hook_dispatcher.py"))
+# Env names that say which session or job a call belongs to. Only hook code reads them, never the interpreter's
+# own start, so the forked hook can set them itself; in the key they gave every session its own dispatcher.
+_CALL_ENV = re.compile(r"HERMES_(SESSION_\w+|CRON_\w+|UI_SESSION_ID|DELEGATED_CHILD_CONTEXT)")
 # Seconds the whole dispatcher run gets past the slowest hook's own timeout before it is killed.
 _DISPATCH_SLACK_S = 5.0
 
@@ -151,7 +155,8 @@ class _Dispatcher:
     the gateway's hook GIL samples under load). A warm one answers request after request; each hook is
     still a fresh fork of the same pristine dispatcher, so what a hook sees does not change. It is keyed
     on (interpreter, cwd, env): a call whose child env differs (a routed profile's secret scope) gets
-    its own process, exactly the env a per-call start would have given it.
+    its own process, exactly the env a per-call start would have given it. The names that change with the
+    session (``_CALL_ENV``) are not in the key: they travel with the request and the fork sets them.
     """
 
     __slots__ = ("key", "proc", "errlog")
@@ -257,8 +262,6 @@ def _start_dispatcher(python: str, items: List[Tuple[Any, str, List[str]]], slot
     from agent.secret_scope import is_multiplex_active
     from terminal_backends.local import build_subprocess_env
     from tools.delegate_pool_placement import hook_env
-    request = (json.dumps({"hooks": [{"script": os.path.expanduser(script), "args": args, "timeout": spec.timeout}
-                                     for spec, script, args in items], "stdin": stdin_json}) + "\n").encode("utf-8")
     budget = max(spec.timeout for spec, _, _ in items) + _DISPATCH_SLACK_S
     mine = [slots[id(spec)] for spec, _, _ in items]
 
@@ -267,7 +270,12 @@ def _start_dispatcher(python: str, items: List[Tuple[Any, str, List[str]]], slot
             slot.done.set()
 
     try:
-        d = _take_dispatcher(python, {**build_subprocess_env(scrub_secrets=is_multiplex_active()), **hook_env()})
+        env = {**build_subprocess_env(scrub_secrets=is_multiplex_active()), **hook_env()}
+        call_env = {name: env.pop(name) for name in list(env) if _CALL_ENV.fullmatch(name)}
+        request = (json.dumps({"hooks": [{"script": os.path.expanduser(script), "args": args, "timeout": spec.timeout}
+                                         for spec, script, args in items],
+                               "env": call_env, "stdin": stdin_json}) + "\n").encode("utf-8")
+        d = _take_dispatcher(python, env)
     except Exception as exc:
         logger.warning("shell hook dispatcher could not start (%s): %s; spawning hooks one by one",
                        python, type(exc).__name__)

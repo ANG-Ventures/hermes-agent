@@ -1588,7 +1588,7 @@ def kanban_handoff_rejection(
     """
     if not task or not getattr(task, "goal_mode", False) or not judge_available():
         return None
-    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_close_dry_run as _dry, kanban_db as kb
 
     if judge is None:
         judge = judge_goal
@@ -1612,7 +1612,9 @@ def kanban_handoff_rejection(
             reason = f"judge error: {type(exc).__name__}"
         if not (parse_failed or transport_failed):
             return reason if verdict != "done" else None
-    if conn is not None and task_id:
+    if _dry.active() and worker_run_id is not None:
+        return f"{reason}; the real handoff would block the task transient"
+    if conn is not None and task_id and not _dry.active():
         kb._append_event(conn, task_id, "judge_error", {"reason": reason}, run_id=worker_run_id)
         conn.commit()
         if worker_run_id is not None:

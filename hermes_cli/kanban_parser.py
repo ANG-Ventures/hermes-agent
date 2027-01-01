@@ -904,6 +904,10 @@ _SPECS = [
         _arg("--force", action="store_true",
              help="Override the live-claim guard: complete a running, claimed task "
                   "even without owning its run (closes the worker's run)."),
+        _arg("--dry-run", action="store_true",
+             help="Run the close checks (follow-ups, receipt, PR, survivor, ...) and print each refusal, or OK, "
+                  "without closing the card or writing to the board or GitHub. Pass the flags of the real close: "
+                  "they are checked too. Exit 1 when the close would be refused."),
         _arg("--superseded-by", metavar="CARD|PR|SHA",
              help="Evidence pointer for a card whose premise was already satisfied elsewhere. "
                   "Closes it done with outcome 'superseded'; no --result/--summary required, "
