@@ -145,7 +145,7 @@ async def worker(home, phase):
     from persistence.conversation.messages import NewMessage
     from gateway import inbox_log
 
-    if home != Path(os.environ['HERMES_HOME']) or not (home / 'schedule').is_file():
+    if home.resolve() != Path(os.environ['HERMES_HOME']).resolve() or not (home / 'schedule').is_file():
         raise RuntimeError('worker requires an isolated replay home')
     (home / 'pid').write_text(str(os.getpid()))
     patch = MonkeyPatch()
