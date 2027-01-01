@@ -16,6 +16,8 @@ from difflib import get_close_matches
 from typing import Any, Callable, Optional
 
 from utils import base_url_host_matches
+from hermes_cli.model_normalize import is_known_vendor_namespace
+from hermes_cli.providers import resolve_provider_full
 from hermes_constants import openrouter_variant_base
 
 
@@ -171,6 +173,48 @@ def _is_self_hosted_provider(provider: Optional[str]) -> bool:
     if normalized == "custom" or normalized.startswith("custom:"):
         return True
     return raw in _SELF_HOSTED_PROVIDERS or normalized in _SELF_HOSTED_PROVIDERS
+
+
+def is_own_server(provider: str, config: Optional[dict]) -> bool:
+    """Whether *provider* is the user's own server: a local provider, or an endpoint *config* (None: the bound
+    profile's) declares, under every name the runtime routes to it (``Local MLX`` is also ``local-mlx``)."""
+    from hermes_cli.runtime_provider_custom import _get_named_custom_provider
+    return _is_self_hosted_provider(provider) or _get_named_custom_provider(
+        provider, config, resolve_credentials=False) is not None
+
+
+def maybe_local_tag(model: str, provider: str, config: Optional[dict]) -> bool:
+    """Whether *model* is shaped like an Ollama tag (``solar:10.7b``) and *provider* is the user's own server."""
+    return model.count(":") == 1 and "/" not in model and is_own_server(provider, config)
+
+
+def is_pinned_tag(model: str, provider: str, user_providers: Optional[dict], custom_providers: Optional[list]) -> bool:
+    """Whether *model*, named together with *provider*, is a tag on the user's own server, not ``provider:model``.
+
+    A provider this profile does not know is an own server too: a card is written in one profile and runs in its
+    assignee's, where the name can be declared. ``lmstudio:qwen3`` (an own server's name) and ``xai-oauth:grok-4.6``
+    (a model family after the colon) are not tags."""
+    if model.count(":") != 1 or "/" in model or provider.strip().lower() in ("", "auto"):
+        return False
+    config = None if user_providers is None and custom_providers is None else {
+        "providers": user_providers, "custom_providers": custom_providers}
+    left, right = (part.strip() for part in model.split(":"))
+    if is_known_vendor_namespace(right.partition("-")[0]) or is_own_server(left, config):
+        return False
+    return is_own_server(provider, config) or resolve_provider_full(provider) is None
+
+
+def is_saved_publisher_id(model: str, provider: str, config: dict) -> bool:
+    """Whether *model*, saved with the user's own server *provider*, is that server's ``publisher/model`` id
+    (``google/gemma-3-12b``) although ``providers:`` has its first word too. ``box/model`` is not: ``box`` publishes
+    no models, so it names the user's server of that name."""
+    from hermes_cli.runtime_provider_custom import _get_named_custom_provider
+    prefix = model.partition("/")[0].strip()
+    if (prefix.lower() == provider.strip().lower() or not is_known_vendor_namespace(prefix)
+            or not is_own_server(provider, config)):
+        return False
+    named = _get_named_custom_provider(prefix, config, resolve_credentials=False)
+    return named is None or named != _get_named_custom_provider(provider, config, resolve_credentials=False)
 
 
 def _non_public_host(host: str) -> bool:
