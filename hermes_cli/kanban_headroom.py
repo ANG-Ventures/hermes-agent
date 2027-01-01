@@ -975,6 +975,7 @@ def reservation_for_run(conn, task_id: str, run_id: Optional[int]) -> Optional[s
 #: How long a process that ends waits, in all, for the start reports it has not sent yet.
 START_REPORT_EXIT_WAIT_S = 5.0
 _START_REPORT_THREAD = "alloc-started-"
+_EXIT_WAIT_LOCK = threading.Lock()
 
 
 def _finish_start_reports() -> None:
@@ -1024,8 +1025,9 @@ def report_started(conn, task_id: str, run_id: Optional[int], door: Optional[Map
                 _log.debug("kanban: the ledger of %s did not record %s as started (reservation %s): %s",
                            own or "allocd", ref, rid, why)
 
-        atexit.unregister(_finish_start_reports)     # registered once, however many starts this process reports
-        atexit.register(_finish_start_reports)
+        with _EXIT_WAIT_LOCK:       # registered once, however many starts this process reports, also at the same time
+            atexit.unregister(_finish_start_reports)
+            atexit.register(_finish_start_reports)
         threading.Thread(target=contextvars.copy_context().run, args=(tell,), name=f"{_START_REPORT_THREAD}{ref}",
                          daemon=True).start()
     except Exception:  # health: allow BLE001 -- a report must never fail the start it reports
