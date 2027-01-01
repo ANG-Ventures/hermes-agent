@@ -24,7 +24,9 @@ pytestmark = [pytest.mark.platforms("linux"), pytest.mark.live_system_guard_bypa
 
 
 def _running(proc: subprocess.Popen) -> bool:
-    return proc.poll() is None
+    """As the watcher reads it, a zombie has ended. ``poll()`` says None for a dead process until the thread that reaps it
+    has stored the return code."""
+    return bool(host_watch.Proc(proc.pid).born)
 
 
 @pytest.fixture
