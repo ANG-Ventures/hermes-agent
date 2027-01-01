@@ -401,20 +401,15 @@ class _Row(NamedTuple):
     reason: Optional[str]
 
 
-def _history(c, tid, merged, parks):
+def _history(c, tid, merged):
     """``merged``: when GitHub says a PR merged. Nothing ends the row of a recorded PR when it merges, and one ended
-    later for another reason had merged all the same. ``parks``: a successor in another repo that the card first got by
-    its park counts from then, not from the start of the run that the park ended (296b8c5694d5)."""
+    later for another reason had merged all the same."""
     rows = [_Row((row[0], row[1]), *row[2:]) for row in c.execute(
         """SELECT p.repo,p.number,CASE WHEN p.created_at<=r.started_at THEN coalesce(r.ended_at,p.created_at)
                   ELSE p.created_at END,min(p.created_at,coalesce(r.started_at,p.created_at)),p.ended_at,
                   p.end_reason
            FROM card_prs p LEFT JOIN task_runs r ON r.id=p.run_id AND r.task_id=p.task_id AND p.source!='verb'
            WHERE p.task_id=? AND p.role='implements' ORDER BY p.id""", (tid,))]
-    for i, row in enumerate(rows):   # the park writes its event after the row: it can be of the next second
-        named = [at for old, new, at in parks if new == row.pr and old[0] != new[0] and row.since < at <= row.given + 1]
-        if named:
-            rows[i] = row._replace(since=min(*named, row.given))
     return [row._replace(ended=at, reason='merged') if (at := merged.get(row.pr)) is not None
             and (row.ended is None or at <= row.ended) else row for row in rows]
 
@@ -433,14 +428,18 @@ def _parks(c, tid):
     return parks
 
 
-def _had(rows, at):
-    """Those of ``rows`` that the card can have had at ``at``, or when it had none, the first it got after that."""
+def _had(rows, at, parks=()):
+    """Those of ``rows`` that the card can have had at ``at``, or when it had none, the first it got after that.
+    ``parks``: next to another PR, a successor in another repo that the card first got by a later one does not count.
+    Its hand-back is of the run that the park ended, so it counts from the start of that run (296b8c5694d5)."""
     rows = [row for row in rows if row.ended is None or row.ended >= at]
     had = [row for row in rows if row.since <= at]
     if rows and not had:
-        first = min(row.given for row in rows)
-        had = [row for row in rows if row.since <= first]
-    return had
+        at = min(row.given for row in rows)
+        had = [row for row in rows if row.since <= at]
+    # The park writes its event after the row: it can be of the next second.
+    return [row for row in had if not any(new == row.pr and old[0] != new[0] and at < when <= row.given + 1
+                                          for old, new, when in parks)] or had
 
 
 def _child(every, repo, at, sources, parks):
@@ -450,7 +449,7 @@ def _child(every, repo, at, sources, parks):
     ``repo``: the line is about a PR of that one, but a park can name a successor in another. The one after that is
     then looked for in both, and of PRs the card had at the same time the one in the successor's repo counts."""
     rows = [row for row in every if repo in (None, row.pr[0])]
-    prs, near = {row.pr for row in _had(rows, at)}, []
+    prs, near = {row.pr for row in _had(rows, at, parks)}, []
     while len(prs) == 1:
         pr, = prs
         if pr in sources:
@@ -467,7 +466,7 @@ def _child(every, repo, at, sources, parks):
             near = [row for row in every if row.pr[0] == successor[0] != repo] if repo else []
         else:
             rows, near = ([row for row in some if row.pr != pr] for some in (rows, near))
-            prs = {row.pr for row in _had(near + rows, at)}
+            prs = {row.pr for row in _had(near + rows, at, parks)}
             prs = prs & {row.pr for row in near} or prs
     return None
 
@@ -499,9 +498,9 @@ def _comment_links(c, tid, body, by, proof, *, local=False, said_at=None, change
     sources = [tuple(r) for r in c.execute("SELECT repo,number FROM card_prs WHERE task_id=? AND role='implements' "
                                             'AND ended_at IS NULL', (tid,)) if tuple(r) not in merged]
     # What a line without a repo, or without its child, is about: the card can have been given other PRs since.
+    history = [] if said_at is None else _history(c, tid, merged)
     parks = [] if said_at is None else _parks(c, tid)
-    history = [] if said_at is None else _history(c, tid, merged, parks)
-    repos = {repo for repo, _ in (sources if said_at is None else [row.pr for row in _had(history, said_at)])}
+    repos = {repo for repo, _ in (sources if said_at is None else [row.pr for row in _had(history, said_at, parks)])}
     for value in _markers(body, 'lands-after', 'stacked-on'):
         parts, parent = value.split(), _PARENT_AT.fullmatch(value)
         if not sources and (parent or len(parts) == 1 or proof != 'operator'):
