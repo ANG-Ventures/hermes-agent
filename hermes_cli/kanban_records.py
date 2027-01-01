@@ -92,7 +92,8 @@ def one_card(conn: sqlite3.Connection, task_id: str, pass_name: str) -> Iterator
     Inside an open transaction the card gets a savepoint. Any other failure (a locked board, say) is the pass's own."""
     from hermes_cli.kanban_db_connect import write_txn
 
-    step, nested = Step(), conn.in_transaction
+    step, nested, left = Step(), conn.in_transaction, _LEFT.get()
+    left_before = list(left or ())
     _IN_TRIGGER.set(None)
     try:
         with write_txn(conn, allow_nested=True) if nested else contextlib.nullcontext():
@@ -103,6 +104,8 @@ def one_card(conn: sqlite3.Connection, task_id: str, pass_name: str) -> Iterator
         if name is None or nested and not conn.in_transaction:   # SQLite has dropped the other cards' writes too
             raise
         step.refused = True
+        if left is not None:
+            left[:] = left_before   # it did not leave its review
         _log.error("kanban records: %s: the %s row of card %s failed and its board write is rolled back; the other "
                    "cards go on, the next tick tries this one again (%s: %s)", pass_name, name, task_id, type(cause).__name__, cause)
 

@@ -285,6 +285,24 @@ def test_a_refused_breaker_of_one_card_does_not_stop_the_pass(conn, monkeypatch,
     assert bad in caplog.text and "boom" in caplog.text
 
 
+def test_a_row_of_the_ended_run_that_fails_costs_one_card_its_step(conn, monkeypatch):
+    """The refusal comes after the status write. The lines and marks of the card go too; those of the cards before it stay."""
+    first, bad, good = cards = [*_cards(conn, _reviewer_died), _card(conn, "ang-ventures/hermes-home#13", reviewer="reviewer")]
+    _reviewer_died(conn, good)
+    before, lines, real = _state(conn, bad), len(list(journal.read_entries(None))), kb._end_run
+
+    def ended(c, task_id, **kw):
+        run = real(c, task_id, **kw)
+        kb._journal_append(c, task_id, "probe", {})
+        kr.write(c, "prs", lambda: c.execute("INSERT INTO no_such_table VALUES (1)") if task_id == bad else None)
+        return run
+    monkeypatch.setattr(kb, "_end_run", ended)
+    kbd.detect_crashed_workers(conn)
+    assert [kb.get_task(conn, tid).status for tid in cards] == ["review", "running", "review"]
+    assert _state(conn, bad) == before
+    assert {e["task_id"] for e in list(journal.read_entries(None))[lines:] if e["kind"] == "probe"} == {first, good}
+
+
 def test_a_tick_handles_the_card_after_the_refused_one(conn, monkeypatch, caplog):
     bad, good = _cards(conn, _reviewer_died)
     _refuse(monkeypatch, bad)
