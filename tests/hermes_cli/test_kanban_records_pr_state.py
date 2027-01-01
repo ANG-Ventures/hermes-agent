@@ -1045,11 +1045,12 @@ def test_a_restored_cron_line_is_not_the_operators(home, monkeypatch):
 
 @pytest.mark.parametrize('repo', ['', REPO])
 @pytest.mark.parametrize('taken', [False, True])
-def test_a_pr_corrected_off_the_card_does_not_spend_its_stack_line(home, monkeypatch, repo, taken):
+@pytest.mark.parametrize('line', [f'stacked-on: {{}}#7@{SHA}', 'lands-after: {}#7'])
+def test_a_pr_corrected_off_the_card_does_not_spend_its_line(home, monkeypatch, repo, taken, line):
     """Only a merge does: #11 was recorded on the wrong card, and #12 is the branch that the line is about."""
     with kb.connect_closing() as c:
         tid, run = _builder(home, monkeypatch, c, 11)
-        kb.add_comment(c, tid, 'builder', f'stacked-on: {repo}#7@{SHA}', run_id=run)
+        kb.add_comment(c, tid, 'builder', line.format(repo), run_id=run)
         for table in 'card_prs', 'task_comments':   # not in the second of the correction and of #12
             c.execute(f'UPDATE {table} SET created_at=created_at-10')
         c.commit()
@@ -1064,6 +1065,21 @@ def test_a_pr_corrected_off_the_card_does_not_spend_its_stack_line(home, monkeyp
         c.execute("UPDATE card_prs SET ended_at=created_at+5,end_reason='merged' WHERE number=12")
         c.commit()
         _give(tid, 20)   # #12 took the line up, and its merge spent it
+        assert _live(c) == [(11, 7), (12, 7)]
+
+
+@pytest.mark.parametrize('line', [f'stacked-on: #7@{SHA}', 'lands-after: #7'])
+def test_a_pr_given_to_another_card_passes_its_line_to_the_one_left(home, monkeypatch, line):
+    """ff0a31975e0f: the card already had #12, so no later PR makes it read its line again."""
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c, 11)
+        kb.add_comment(c, tid, 'builder', line, run_id=run)
+        for table in 'card_prs', 'task_comments':
+            c.execute(f'UPDATE {table} SET created_at=created_at-10')
+        c.commit()
+        _give(tid, 12)
+        monkeypatch.setattr(rec, 'caller_proof', lambda: ('apollo', 'operator'))
+        assert cli('pr-link', kb.create_task(c, title='other'), PR, '--role', 'implements') == 0
         assert _live(c) == [(11, 7), (12, 7)]
 
 
