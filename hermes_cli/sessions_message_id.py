@@ -41,8 +41,9 @@ _FILE_TEXT = "Its content has been included below."  # the note on an attached t
 _ATTACHED = re.compile(  # at the start of a line, or behind the ``[Name] `` of a message that joined a turn
     r"(?:^|(?<=\] ))\[The user sent an?(?: image~.*?\n\[If you need a closer look, [^\n]*\]$| [^\n]*\]$)", re.DOTALL | re.MULTILINE)
 _AUDIO = r"\[User sent audio: [^\n]*\]"
-# ``[Name] `` of a shared chat (``inbound_record.label_sender``); behind a voice note's transcript when it has both.
-_LABEL = re.compile(rf"(\A|{_AUDIO}\n\n)\[[^\]\n]+\] ")
+# ``[Name] `` of a shared chat (``inbound_record.label_sender``); behind a voice note's transcript when it has both,
+# and then often the last thing in the text.
+_LABEL = re.compile(rf"(\A|{_AUDIO}\n\n)\[[^\]\n]+\](?: |\Z)")
 _NOT_SAID = re.compile(rf"{_AUDIO}|\(The user sent a message with no text content\)|^[ \t]*(?:>>>.*\Z|>[^\n]*)", re.DOTALL | re.MULTILINE)
 # A user id as ``privacy.redact_pii`` leaves it in a steer's envelope (``gateway.session._hash_sender_id``).
 _HASHED_USER = re.compile(r"user_[0-9a-f]{12}")
@@ -123,24 +124,26 @@ def _joined(row: Mapping[str, Any]) -> list[tuple[dict[str, Any], str]]:
 
 def _messages_of(row: Mapping[str, Any], labelled: bool) -> Iterable[_Message]:
     """The platform messages *row* holds: one it names itself, or each steer joined into it. Its record is the adapter's
-    account of one message: of the row's only one, or, in a ``merged`` row, of the one it names."""
+    account of one message: the steer or, in a ``merged`` row, the message whose id it names, else the row's only one."""
+    from gateway.session import _hash_id
+
     try:
         metadata = json.loads(row["display_metadata"] or "{}") or {}
     except ValueError:
         metadata = {}
     record, at = metadata.get("inbound_record") or {}, row["timestamp"]
     merged, quotes, recorded_id = bool(record.get("merged")), _may_quote(record), record.get("message_id")
-    joined, told = _joined(row), False
+    joined = _joined(row)
     for origin, words in joined:
         message_id, sender = str(origin["message_id"]), origin.get("user_id")
-        own = recorded_id is not None and (message_id == str(recorded_id) or (len(joined) == 1 and not merged))
-        if own:  # the envelope's ids can be hashed, and its user the channel
-            message_id, sender, told = str(recorded_id), record.get("from_id"), True
+        own = recorded_id is not None and message_id in (str(recorded_id), _hash_id(str(recorded_id)))
+        if own:  # the envelope's ids can be hashed (``privacy.redact_pii``), and its user the channel
+            message_id, sender = str(recorded_id), record.get("from_id")
         elif _HASHED_USER.fullmatch(str(sender)):
             sender = None
         yield _Message(message_id, at, "" if own and quotes else _said(words, labelled),
                        "" if origin.get("from_bot") else sender and str(sender))
-    if merged and recorded_id is not None and not told:
+    if merged and recorded_id is not None:  # ``_read`` keeps a steer above with the same id
         words = "" if quotes else record.get("text") or record.get("transcript") or ""
         yield _Message(str(recorded_id), at, _said(words, False), record.get("from_id"))
     if not joined and row["platform_message_id"] is not None:  # a merged row's id can be a later message's

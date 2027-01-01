@@ -273,6 +273,22 @@ def test_a_redacted_steer_gives_the_platforms_id_or_none(seed, find):
             assert not any(_hash_id(i) in out + err for i in ("5003", "5004", "6001"))
 
 
+def test_a_steer_takes_no_record_of_another_message(seed, find):
+    """Prism a0c0ae180657: Bob's only steer in a row whose record is of a message of the owner's."""
+    record = {"display_metadata": {"inbound_record": {"from_id": OWNER, "message_id": "5001"}}}
+    seed({**_joined(_envelope("approve it", "6001", BOB)), **record}, {**_joined(_redacted("pay it", "6002", BOB)), **record})
+    for words in ("approve it", "pay it"):
+        status, out, err = find(words)
+        assert (status, out) == (1, "") and err
+
+
+def test_a_label_that_ends_a_voice_note_is_not_the_owners_words(seed, find):
+    """Prism f59fc1a3ec12."""
+    seed(_said('"spoken words"\n[User sent audio: /a.ogg]\n\n[Ace] ', "5001"))
+    assert find("words Ace")[:2] == (1, "")
+    assert find("spoken words") == (0, "5001\n", "")
+
+
 def test_a_native_telegram_quote_is_not_the_owners_words(seed, find):
     """Prism 01135404518a: the quote is an entity of the message, with no ``>`` in the text."""
     def row(message, *, kept=True):
