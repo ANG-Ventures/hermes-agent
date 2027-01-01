@@ -6,6 +6,7 @@ import logging
 import time
 import uuid
 import weakref
+from contextlib import contextmanager, nullcontext
 from persistence.core.errors import AuthorityRefusal, SessionFileRefused
 from persistence.conversation.sessions import PROVIDER_OUTAGE_PREFIX, SESSION_TEXT_PREFIXES
 from persistence.sqlite._last_active import _recompute_effective_last_active_for_session
@@ -214,12 +215,26 @@ def _in_files(conn, session_ids):
         (json.dumps(list(session_ids)),))]
 
 
+def _has_file_state(holder) -> bool:
+    return holder._read_one("SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'file_state'") is not None
+
+
+@contextmanager
+def exported_together(holder):
+    """Around an export's reads and its ``refuse_in_files``: on a store prepared for session files they see ONE
+    generation, so a fold that commits between them cannot pass rows from before it. Any other store has nothing to
+    fold, and no long read transaction is held there. Queued usage is written before the transaction begins."""
+    holder.flush_for_read()
+    with holder.transcript_read_snapshot() if _has_file_state(holder) else nullcontext():
+        yield
+
+
 def refuse_in_files(holder, session_ids):
     """Raise ``SessionFileRefused`` (``state``) when one of *session_ids* is in a file of its own: the store's rows of it
-    are those from before the heat, so an export of them leaves turns out. Asked AFTER they were read: a session that is
-    at home then was at home while it was read. Under any provider (one may be set back with a session still in its file);
+    are those from before the heat, so an export of them leaves turns out. Asked in the read transaction they were read
+    in (``exported_together``). Under any provider (one may be set back with a session still in its file);
     a store that was never prepared has no such column and costs one look."""
-    if holder._read_one("SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'file_state'") is None:
+    if not _has_file_state(holder):
         return
     found = holder._read_all("SELECT id FROM sessions WHERE file_state IS NOT NULL AND id IN (SELECT value FROM json_each(?)) "
                              "ORDER BY id", (json.dumps(list(session_ids)),))

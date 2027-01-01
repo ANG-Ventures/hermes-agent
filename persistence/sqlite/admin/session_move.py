@@ -197,21 +197,23 @@ def keep_aside(path: Path, home: Path) -> Path:
     may hold the only copy of its turns, so ``.trash/`` is made when the home has none, and it is the owner's alone,
     whatever mode it was taken out with. ``OSError``, with the file as it was, when ``sessions/.trash`` leads out
     of the home through a link: the turns would leave it. When ``.trash/`` holds the very same file already (an import or a
-    restore run again) nothing is moved, and that file is the answer."""
+    restore run again) nothing is moved, and that file is the answer. Its name there has ``.db`` in small letters, however ``path``
+    is spelled (an archive's ``one.DB``): every reader of ``.trash/`` goes by that, ``restore-file`` among them."""
+    name = path.stem + path.suffix.lower()
     trash = home / "sessions" / ".trash"
     os.makedirs(trash, mode=0o700, exist_ok=True)
     if not trash.resolve().is_relative_to(home.resolve()):
         raise OSError(f"{trash} leads out of the home (a link), so the file was not put there")
-    if held := _aside_already(path, trash):
+    if held := _aside_already(path, name, trash):
         return held
     os.chmod(path, 0o600)
-    kept = session_file.trash_name(trash, path.name, REPLACED)
+    kept = session_file.trash_name(trash, name, REPLACED)
     os.replace(path, kept)
     return kept
 
 
-def _aside_already(path: Path, trash: Path) -> Optional[Path]:
-    """The ``*.replaced`` file of ``trash`` that was set aside under the name of ``path`` and holds the same content; None
+def _aside_already(path: Path, called: str, trash: Path) -> Optional[Path]:
+    """The ``*.replaced`` file of ``trash`` that was set aside as ``called`` and holds the same content as ``path``; None
     when there is none, or when that cannot be told."""
     try:
         size, names = os.stat(path).st_size, sorted(os.listdir(trash))
@@ -219,7 +221,7 @@ def _aside_already(path: Path, trash: Path) -> Optional[Path]:
         return None
     for name in names:
         named, there = session_file._ASIDE_NAME.fullmatch(name), trash / name
-        if named is None or named["name"] != path.name or not name.endswith(REPLACED):
+        if named is None or named["name"] != called or not name.endswith(REPLACED):
             continue
         with suppress(OSError):
             found = os.lstat(there)
@@ -835,7 +837,7 @@ def heat(admin: AdminFile, session_id: str, *, source: Optional[str] = None,
     require_session_files_lab()
     started = time.monotonic()
     session_file.refuse_unsupported_system()
-    session_file.refuse_links(admin.db_path.parent)
+    session_file.refuse_links(admin.db_path.parent, [session_id])
     path = session_file.path_for(admin.db_path.parent, session_id)
     adopted: list[int] = []
     number = secrets.randbits(63)  # this heat's own: in the block's record and in the file it makes
@@ -1124,7 +1126,7 @@ def release(admin: AdminFile, session_id: str, *, dry_run: bool = False,
     path has a file no registry row names (one the sweep keeps, ``_kept``): that file is kept the same way and the
     registry is not changed. With ``dry_run`` no row, no table and no file changes: the answer is what
     the release would leave, after the same refusals."""
-    session_file.refuse_links(admin.db_path.parent)
+    session_file.refuse_links(admin.db_path.parent, [session_id])
     path = session_file.path_for(admin.db_path.parent, session_id)
     if not dry_run:
         _brought_up(admin, session_id)
@@ -1199,8 +1201,9 @@ def trash_removed(admin: AdminFile, session_ids: Iterable[str]) -> int:
     home = admin.db_path.parent
     if not session_file.made(home / "sessions" / ".trash"):
         return 0
+    session_ids = list(session_ids)
     try:
-        session_file.refuse_links(home)
+        session_file.refuse_links(home, session_ids)
     except SessionFileRefused as exc:  # the delete has committed: nothing here fails it
         logger.warning("the files of deleted sessions stay where they are: %s", exc)
         return 0

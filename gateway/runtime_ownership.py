@@ -153,12 +153,32 @@ _held_here: dict[Path, int] = {}
 _held_here_mutex = threading.Lock()
 
 
+def _held_as(home: Path, held) -> Path | None:
+    """The one of the *held* homes that *home* is: by its canonical path, else by the directory itself. A disk
+    that ignores case opens ``Profiles/lab`` as ``profiles/lab`` and ``resolve()`` keeps either spelling; both
+    have the one ``gateway.lock``. Two folders that differ in case only are two homes where the disk says so."""
+    canonical = canonical_home(home)
+    if canonical in held:
+        return canonical
+    try:
+        info = os.stat(canonical)
+    except OSError:
+        return None
+    for other in held:
+        try:
+            if _same_inode(os.stat(other), info):
+                return other
+        except OSError:
+            continue
+    return None
+
+
 def held_by_this_process(home: Path) -> bool:
     """Whether a reservation in this process (any :class:`ProfileOwnership`: the gateway, a served
     secondary, a maintenance reservation) holds *home*'s ``gateway.lock`` now. Unlike the lock
     record, which outlives :meth:`ProfileOwnership.release`, this is cleared on release."""
     with _held_here_mutex:
-        return _held_here.get(canonical_home(home)) == os.getpid()
+        return _held_here.get(_held_as(home, _held_here)) == os.getpid()
 
 
 class ProfileOwnership:
@@ -183,6 +203,8 @@ class ProfileOwnership:
                     if home in self._handles:
                         continue
                     make_user_dir(home, mode=0o700, parents=True, exist_ok=True)
+                    if _held_as(home, self._handles) is not None:
+                        continue  # a second spelling of a home this already holds: its own lock would refuse it
                     path = home / 'gateway.lock'
                     fd = _open_lock(path)
                     handle = os.fdopen(fd, 'r+', encoding='utf-8')  # windows-footgun: ok — write-only
@@ -211,7 +233,7 @@ class ProfileOwnership:
 
     def owns(self, home: Path) -> bool:
         with self._mutex:
-            return canonical_home(home) in self._handles
+            return _held_as(home, self._handles) is not None
 
     def release(self, home: Path) -> None:
         from gateway.status import _release_file_lock

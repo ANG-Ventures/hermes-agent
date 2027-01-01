@@ -1274,15 +1274,15 @@ def _run_backup_locked(args, hermes_root: Path) -> bool:
 def _import_skipped(rel: str, root: Path = Path()) -> bool:
     """Skip runtime and host-managed state, PM roots and SQLite sidecars. At publication,
     *root* also lets us check the actual destination of import state. A ``.db`` member is
-    page-restored into the live file, and a sidecar from a different image would replay a foreign
-    WAL on next open (older archives may ship these)."""
+    page-restored into the live file, and a sidecar from a different image (in any case: a Mac's disk
+    opens ``one.DB-WAL`` as the live WAL) would replace its last turns or replay a foreign WAL."""
     try:
         parts = tuple(normalize_archive_parts(rel))
     except ValueError:
         return False  # A rejected traversal is still reported by the import itself.
     return (parts[-1] in _IMPORT_SKIP_NAMES or parts[0] in HOST_MANAGED_ROOT_DIRS or
             profile_root_entry(parts) in PM_RUNTIME_ROOT_DIRS or is_proxy_token_path(parts) or
-            rel.endswith(_SQLITE_SIDECAR_SUFFIXES) or is_profile_staging(parts) or protected_destination(root.joinpath(*parts)))
+            parts[-1].casefold().endswith(_SQLITE_SIDECAR_SUFFIXES) or is_profile_staging(parts) or protected_destination(root.joinpath(*parts)))
 
 
 def _import_member_rel(member: str, prefix: str) -> tuple[str, bool]:
