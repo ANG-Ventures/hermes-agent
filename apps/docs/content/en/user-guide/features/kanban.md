@@ -1531,20 +1531,23 @@ host cannot make from what is sent is left out, with a `route refused` line in
 
 A child of any other type would read text that people outside can write, so it is built to run in a box (`bwrap`, Linux
 hosts only) without the host's logins and without a network. Its one way out is a socket to its model route, which has to
-be a relay door on the pool host's own loopback. It has no web tools, no `gh` and no fallback route. Of the profile it is
-sent the numbers and switches of the config, the model route and the model provider plugins, and no child starts when one of
-those files holds a credential of the profile. No such type can say `pool` yet.
+be a relay door on the pool host's own loopback. It has no web tools, no `gh` and no fallback route. It may use 4 GiB of
+memory, its files included, and needs a systemd user manager on the host for that limit. Of the profile it is
+sent the numbers and switches of the config, the model route and the model provider plugins. No child starts when one of
+those files holds a known credential of the profile, or when one of the profile's credential files cannot be read. No such
+type can say `pool` yet.
 
 A pool child reads the card first, in code. Its only board tools are `kanban_show`,
 `kanban_attachments` and `kanban_attachment_read`, each for the event's own card only, and its answer
 is one record on the card (`boomerang_helper_answer`) that names the newest card event it saw.
+A gateway that still runs code from before the grant gets no answer, and the reason says to restart it.
 The gateway has a one-use grant minted for each event (`boomerang_helper_grant` on the card: a digest, the event and an
 end time). The child shows it with every request, and the computer that holds the board refuses any
 other card, any other command, and everything once the event has its answer.
 The gateway applies the answer once, and only if nothing that matters has happened to the card
 since: a status change, a send-back, a new PR head, or a comment by a person or a worker. An
 answer that came too late goes to the chat as a reading, marked `card moved since` (or `PR head could not be read`). The child
-may run on any ready pool host with either of the last two deployed versions, so a deploy that has
+may run on any ready pool host with either of the last two deployed versions that knows the grant, so a deploy that has
 not reached every host yet does not hold it up; when no host is free within a minute, the reason says
 how many hosts had which version. It is ended 10 minutes after it got its host, does not count against `max_concurrent`, and
 survives a gateway restart. When there is no answer, the event goes to the chat as it is, under
