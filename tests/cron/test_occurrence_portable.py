@@ -52,7 +52,7 @@ def _edit(home, sql, *args):
         assert conn.execute(sql, args).rowcount
 
 
-def _fires(monkeypatch, home, clock, hours=30):
+def _fires(monkeypatch, home, clock, hours=50):
     """(time, job, slot, cause, prompt) of every run from now on, each in a new process."""
     start, out = clock["now"], []
     while clock["now"] < start + timedelta(hours=hours):
@@ -64,7 +64,7 @@ def _fires(monkeypatch, home, clock, hours=30):
             row, = (r for r in _table(home)[0] if r[7] == owner)
             out.append((f"{clock['now']:%d %H:%M}", jid, row[2], row[3], claimed.get("manual_run_prompt")))
             assert jobs.mark_job_run(jid, True, expected_fire_owner=owner)
-        clock["now"] += timedelta(minutes=5 if clock["now"] < start + timedelta(hours=2) else 60)
+        clock["now"] += timedelta(minutes=10 if clock["now"] < start + timedelta(hours=2) else 60)
     clock["now"] = start
     return out
 
@@ -442,9 +442,11 @@ def test_a_write_that_fails_leaves_the_staged_copy_whole(home, clock, monkeypatc
 def test_a_backup_and_an_import_through_the_commands(home, clock, monkeypatch, tmp_path):
     from hermes_cli.backup import run_backup, run_import
 
+    home = home.rename(tmp_path / "plain")  # under profiles/ it would be a part of the backup of its root
+    _enter(monkeypatch, home)
     _quota_recovery(clock, monkeypatch)
-    jobs.trigger_job(_job(name="asked"), extra_prompt="only today")
-    assert jobs.get_job("asked")[extra_fire.RESTORE_KEY]
+    jobs.trigger_job(asked := _job(name="asked"), extra_prompt="only today")
+    assert jobs.get_job(asked)[extra_fire.RESTORE_KEY]
     before, target = _table(home), tmp_path / "fresh"
     run_backup(Namespace(output=str(tmp_path / "b.zip")))
     target.mkdir()
