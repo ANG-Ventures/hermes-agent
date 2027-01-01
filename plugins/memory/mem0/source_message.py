@@ -28,6 +28,12 @@ def metadata(turn: Optional[dict[str, Any]]) -> dict[str, str]:
     return {f"source_{key}": value for key, value in _named(turn or {}).items()}
 
 
+def added(provenance: Optional[dict[str, Any]], turn: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    """*provenance* with the turn's message, unchanged without one. Hindsight gets a date with ``capture_provenance`` off
+    too; the message only with it on."""
+    return {**(provenance or {}), **named} if (named := metadata(turn)) else provenance
+
+
 def field(row: Any, config: Any) -> dict[str, dict[str, str]]:
     """What a memory_search result adds: {} when switched off, or when the row names no message."""
     if not _truthy((config or {}).get("show_source_message", False)):
