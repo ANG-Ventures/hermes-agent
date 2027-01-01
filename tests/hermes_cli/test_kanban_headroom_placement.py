@@ -822,6 +822,187 @@ def test_a_door_start_is_reported_as_the_doors_owner(home, allocd_started):
     assert (row["phase"], row["start_ref"]) == ("started", f"{tid}:{run_id}")
 
 
+@pytest.fixture
+def two_hosts(home, allocd_started, monkeypatch, tmp_path):
+    """allocd on another host: its requests are served from a fleet root, and so a ledger, of their own."""
+    import contextvars
+    import shutil
+    far, serving = tmp_path / "studio", contextvars.ContextVar("serving", default=False)
+    far.mkdir()
+    near_root, near_route = placement.fleet_root, allocd_started.route
+
+    def route(path, req):
+        serving.set(True)           # each request has its own thread
+        for d in ("config", "fleet", "var/fleet-pressure.json", "var/alloc/tokens"):
+            src, dst = home / d, far / d
+            if src.is_dir():
+                shutil.copytree(src, dst, dirs_exist_ok=True)
+            elif src.exists():
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy(src, dst)
+        return near_route(path, req)
+
+    monkeypatch.setattr(allocd_started, "route", route)
+    monkeypatch.setattr(placement, "fleet_root",
+                        lambda root=None: far if root is None and serving.get() else near_root(root))
+    return far
+
+
+def _start_kind(home, kind):
+    """One card started the ``kind`` way through the real tick -> its ``<task>:<run>``."""
+    from tests.hermes_cli import test_kanban_allocd_route as route
+    if kind in ("local", "pool-routing-off"):
+        with kb.connect_closing() as conn:
+            (ref,) = _start(conn, home, pool=kind != "local")
+        return ref
+    if kind == "pin":
+        conn, tid, run_id = route._dispatch_pinned(home)
+    else:
+        if kind == "door":
+            route._door_on(home)
+        conn, tid, run_id, *_ = route._dispatch_on(home, door_on=kind == "door")
+    conn.close()
+    return f"{tid}:{run_id}"
+
+
+@pytest.mark.parametrize("hosts", [1, 2], ids=["one-host", "two-hosts"])
+@pytest.mark.parametrize("kind", ["local", "pin", "pool-routing-off", "allocator", "door"])
+def test_a_start_is_reported_to_the_ledger_that_booked_it(home, allocd_started, request, kind, hosts):
+    """Prism c409369712f5: allocd answers 410 for a row booked in the dispatcher's own file on another host."""
+    far = request.getfixturevalue("two_hosts") if hosts == 2 else home
+    ref = _start_kind(home, kind)
+    _join_reports()
+    own = kind not in ("allocator", "door")
+    (row,) = _ledger_rows(home if own else far)
+    assert (row["phase"], row["start_ref"]) == ("started", ref)
+    assert far == home or _ledger_rows(far if own else home) == []      # the two ledgers really are apart
+    assert len(allocd_started.told) == (0 if own else 1)
+
+
+@pytest.mark.parametrize("door", [False, True], ids=["local", "door"])
+def test_a_worker_that_registers_itself_reports_its_start(home, allocd_started, monkeypatch, door):
+    """Prism 0f6218d2e255: its launcher died before it wrote the pid, so nobody else would report the start. All 13
+    such runs of a week (2026-12-31) held a door receipt."""
+    class LauncherDied(BaseException):
+        pass
+
+    def die(*a, **k):
+        raise LauncherDied
+
+    with monkeypatch.context() as m:
+        m.setattr(kbd, "_set_worker_pid", die)
+        with pytest.raises(LauncherDied):
+            _start_kind(home, "door" if door else "local")
+    (row,) = _ledger_rows(home)
+    assert row["phase"] == "booked"
+    with kb.connect_closing() as conn:
+        tid, run_id = conn.execute("SELECT id, current_run_id FROM tasks").fetchone()
+        assert kbd.adopt_worker_pid(conn, tid, run_id, os.getpid())
+        _join_reports()
+        (row,) = _ledger_rows(home)
+        assert (row["phase"], row["start_ref"]) == ("started", f"{tid}:{run_id}")
+        if not door:        # a launcher that was only slow says it again: nothing changes
+            assert kbd._set_worker_pid(conn, tid, os.getpid(), run_id=run_id)
+            _join_reports()
+            assert _ledger_rows(home) == [row]
+
+
+def test_started_says_the_launcher_has_a_pid_and_ends_with_it(home, allocd_started, monkeypatch):
+    """Prism 0978ea0a44d1: a pool start reads ``started`` though nothing ran on the pool host (FAKE_PID is dead). That
+    is what the phase means; it is harmless because the dead launcher's run is swept and its row released."""
+    monkeypatch.setattr(kh, "measure_run_footprint", lambda fp: (_ for _ in ()).throw(RuntimeError("never ran")))
+    with kb.connect_closing() as conn:
+        (ref,) = _start(conn, home, pool=True)
+        _join_reports()
+        assert [r["phase"] for r in _ledger_rows(home)] == ["started"]
+        monkeypatch.setattr(kb, "DEFAULT_CRASH_GRACE_SECONDS", 0)
+        assert kbd.detect_crashed_workers(conn) == [ref.split(":")[0]]
+    assert _ledger_rows(home) == []
+
+
+def test_a_held_ledger_lock_does_not_hold_the_tick(home, allocd_started, monkeypatch):
+    import fcntl
+    import time as _t
+    with kb.connect_closing() as conn:
+        with monkeypatch.context() as m:
+            m.setattr(kh, "report_started", lambda *a: None)
+            (ref,) = _start(conn, home, pool=False)
+        tid, run_id = ref.split(":")
+        rows = home / placement.RESERVATIONS_REL
+        with rows.with_name(rows.name + ".lock").open("a+") as lock:       # another process holds the ledger
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            began = _t.monotonic()
+            kh.report_started(conn, tid, int(run_id))
+            assert _t.monotonic() - began < 1
+            assert [r["phase"] for r in _ledger_rows(home)] == ["booked"]
+        _join_reports()
+    assert [(r["phase"], r["start_ref"]) for r in _ledger_rows(home)] == [("started", ref)]
+
+
+@pytest.mark.parametrize("freed", [False, True], ids=["lock-stays-held", "lock-freed-in-time"])
+def test_a_one_shot_command_exits_whoever_holds_the_ledger(home, allocd_started, monkeypatch, freed):
+    """Prism b474c0c00479, 3db9359b2436: the process that reported the start ends; only a report it could not send in
+    time is lost, and then the row is as the booking left it."""
+    import fcntl
+    import select
+    import subprocess
+    import sys
+    with kb.connect_closing() as conn, monkeypatch.context() as m:
+        m.setattr(kh, "report_started", lambda *a: None)
+        (ref,) = _start(conn, home, pool=False)
+    (booked,) = _ledger_rows(home)
+    (receipt,) = home.parent.glob(".placement-root-receipt-*")      # conftest hands it over in this process only
+    monkeypatch.setenv("PLACEMENT_ROOT_RECEIPT", str(receipt))
+    tid, run_id = ref.split(":")
+    one_shot = ("import sys; from hermes_cli import kanban_db as kb, kanban_headroom as kh\n"
+                "kh.START_REPORT_EXIT_WAIT_S = float(sys.argv[3])\n"
+                "with kb.connect_closing() as conn: kh.report_started(conn, sys.argv[1], int(sys.argv[2]))\n"
+                "print('reported', flush=True)\n")
+    rows = home / placement.RESERVATIONS_REL
+    with rows.with_name(rows.name + ".lock").open("a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        proc = subprocess.Popen([sys.executable, "-c", one_shot, tid, run_id, "60" if freed else "0.2"],
+                                stdout=subprocess.PIPE, text=True)
+        try:
+            assert select.select([proc.stdout], [], [], 30)[0], "the report holds the command while the ledger is locked"
+            assert proc.stdout.readline() == "reported\n"
+            if freed:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+            assert proc.wait(30) == 0
+        finally:
+            proc.kill()
+            proc.communicate()
+    (row,) = _ledger_rows(home)
+    if freed:
+        assert (row["phase"], row["start_ref"]) == ("started", ref)
+    else:
+        assert row == booked and row["phase"] == "booked"
+
+
+def test_starts_reported_at_once_leave_one_exit_wait(monkeypatch):
+    """Prism a96c0662ec36: each exit wait has its own deadline, so a second one doubles the time an exit may take."""
+    import threading
+    waits, both = [], threading.Barrier(2)
+
+    def unregister(hook):
+        waits[:] = [w for w in waits if w != hook]
+        try:
+            both.wait(1)        # the other start is between its unregister and its register too, if it can be
+        except threading.BrokenBarrierError:
+            pass
+
+    monkeypatch.setattr(kh, "atexit", SimpleNamespace(register=waits.append, unregister=unregister))
+    monkeypatch.setattr(kh, "run_reservation", lambda *a: ("r1", None))
+    monkeypatch.setattr(placement, "started", lambda *a, **k: {})
+    starts = [threading.Thread(target=kh.report_started, args=(None, "t_1", n)) for n in (1, 2)]
+    for start in starts:
+        start.start()
+    for start in starts:
+        start.join(30)
+    _join_reports()
+    assert waits == [kh._finish_start_reports]
+
+
 def test_the_replacement_reservation_is_the_one_reported(home, allocd_started):
     with kb.connect_closing() as conn:
         (ref,) = _start(conn, home, pool=True)
@@ -843,7 +1024,8 @@ def test_a_silent_allocator_holds_neither_the_workers_nor_the_tick(home, monkeyp
     import time as _t
     from hermes_cli.fleet_placement import alloc_client
     took = []
-    real = kh.report_started
+    real, route = kh.report_started, kh.run_reservation
+    monkeypatch.setattr(kh, "run_reservation", lambda *a: (route(*a)[0], kh.VIA_ALLOC_CLIENT))
     monkeypatch.setattr(kh, "report_started", lambda *a: (took.append(-_t.monotonic()), real(*a),
                                                           took.append(took.pop() + _t.monotonic())))
     with socket.create_server(("127.0.0.1", 0)) as dead, caplog.at_level("DEBUG", logger=kh.__name__):

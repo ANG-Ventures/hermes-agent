@@ -238,6 +238,9 @@ class DiscordOutbound:
                     self._sent[key].set_result(SendResult(success=True))
                 return {"success": True}
         if not key:
+            # No host sends this again (a cron report), so a part whose connection ended is posted again here. Under a
+            # key of its own: Discord then shows a part that had arrived once.
+            metadata = {**metadata, "send_key": secrets.token_hex(16), "only_try": True}
             return _answer(await self._send_whole(action, reply_to, metadata))
         # One reply, whatever try of it this is. A try this holder has posted, or is posting, answers the next
         # one: the gateway sends again when it never heard the answer. After a restart of this holder the

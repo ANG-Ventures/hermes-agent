@@ -610,30 +610,21 @@ class GatewayBusySessionMixin:
         self._requeue_event_at_front(session_key, pending_event, adapter)
 
     def _followup_superseded(
-        self, session_key: Optional[str], run_generation: Optional[int], source: SessionSource,
-        pending_event: Optional[MessageEvent], pending: Optional[str],
+        self, session_key: Optional[str], run_generation: Optional[int], pending_event: Optional[MessageEvent],
     ) -> bool:
         """Has a /stop, /new or newer turn taken the session since this turn dequeued its follow-up?
 
         Every await between the drain and the follow-up's start (first-reply delivery, media
         preparation, pins, typing) lets the session move on. A superseded turn must not start or mark
         durable the follow-up it holds; it settles it as the queue's new owner would. /stop and /new
-        take queued human input out of the queue (held by /stop, dropped by /new) but keep internal wakes,
-        whose producer holds a receipt and never retries (``_interrupt_and_clear_session``, #114456): a
-        wake goes back to the FIFO head for the current owner, anything else is not started here."""
+        put it back themselves (``queue_mgmt.reclaim_inflight``); after a newer turn it is still in flight
+        and goes back here."""
         if self._run_still_current_fn(session_key, run_generation)():  # ty: ignore[missing-attribute]  # GatewayRunner mixin
             return False
-        if pending_event is not None and pending_event.internal:
-            logger.info("Handing a dequeued wake back to %s: its turn was superseded before it started",
-                        session_key or "?")
-            self._requeue_at_depth_cap(session_key, source, pending_event, pending)
-        else:
-            # Fork (D14): a queued prompt is never dropped by /stop. The invalidation already moved a marked
-            # one into the held store; one it missed (still marked in flight) goes there now.
-            from gateway import queue_mgmt
-            if pending_event is not None and session_key:
-                queue_mgmt.reclaim_inflight(self, session_key, only=pending_event)
-            logger.info("Not starting a follow-up dequeued by a superseded turn for %s", session_key or "?")
+        from gateway import queue_mgmt
+        if pending_event is not None and session_key:
+            queue_mgmt.reclaim_inflight(self, session_key, only=pending_event)
+        logger.info("Not starting a follow-up dequeued by a superseded turn for %s", session_key or "?")
         return True
 
     def _carry_over_event(self, session_key: str, source: SessionSource, text: str, meta: Any = None) -> MessageEvent:
@@ -664,17 +655,23 @@ class GatewayBusySessionMixin:
         """
         pending_slot = getattr(adapter, "_pending_messages", None) if adapter is not None else None
         if pending_slot is None:
+            self._session_state(session_key).conversation.queued_events.insert(0, event)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
             return
         staged = pending_slot.get(session_key)
         if staged is not None:
             self._session_state(session_key).conversation.queued_events.insert(0, staged)
         pending_slot[session_key] = event
 
-    def _take_wake_admitted_before_drain(self, session_key: str, adapter: Any) -> Optional[MessageEvent]:
+    def _take_wake_admitted_before_drain(
+        self, session_key: str, adapter: Any, generation: Optional[int],
+    ) -> Optional[MessageEvent]:
         """Pop the first wake admitted before the drain began from the pending slot, else from the
         overflow FIFO, keeping the slot filled while overflow remains; every other event stays
         queued. Its producer holds a receipt and will not retry it, so a follow-up ahead of it that
-        the drain rejects must not strand it."""
+        the drain rejects must not strand it. None once a /stop, /new or newer turn owns the queue."""
+        from gateway import queue_mgmt
+        if not queue_mgmt.mark_inflight(self, session_key, None, generation=generation):   # spooled or discarded
+            return None
         slot = getattr(adapter, "_pending_messages", None)
         if slot and getattr(slot.get(session_key), "_admitted_before_drain", False) is True:
             return self._promote_queued_event(session_key, adapter, slot.pop(session_key))

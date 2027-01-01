@@ -560,7 +560,7 @@ class SessionMaintenance(Protocol):
         ...
 
     def assert_export_safe(self, session_id: SessionId, max_messages: int) -> int:
-        """The session's stored message rows (every visibility) counted up to ``max_messages + 1``; above ``max_messages`` raises ``ExportTooLarge(session_id, message_count, limit)``. ``max_messages == 0`` returns 0 without a read; a negative value raises ``ValueError``."""
+        """The session's stored message rows (every visibility) counted up to ``max_messages + 1``; above ``max_messages`` raises ``ExportTooLarge(session_id, message_count, limit)``. ``max_messages == 0`` returns 0 without a read; a negative value raises ``ValueError``. A session in a file of its own is refused here and by every export verb (``SessionFileRefused``, ``state``): the store lacks the turns since."""
         ...
 
     def find_foreign_import(self, origin: ForeignOrigin) -> Optional[SessionId]:
