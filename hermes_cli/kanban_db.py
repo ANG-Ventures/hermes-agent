@@ -13052,13 +13052,13 @@ def complete_task(
     watcher: Optional[str] = None,
     abandon_routed_pr: Optional[str] = None,
     scheduled_ok: bool = False,
-    draft_kind: Optional[str] = None,
+    draft_kind: Optional[str] = None, expect_status: Optional[str] = None,
 ) -> bool:
     """Transition ``running|ready|blocked|review -> done`` and record ``result``.
 
     ``scheduled_ok`` (t_63ebf58b) lets an explicit operator close (no ``expected_run_id``)
     take a ``scheduled`` (or ``triage``, t_83fe8bf2) card in one step. Only the complete verbs pass it; internal callers
-    such as the review-policy fallback in :func:`request_review` never end a park.
+    such as the review-policy fallback in :func:`request_review` never end a park. ``expect_status``: any other refuses.
 
     ``abandon_routed_pr`` (t_829fce95) is the audited override for
     :func:`_enforce_routed_pr_survivor`: a survivor claim naming a different PR
@@ -13221,7 +13221,7 @@ def complete_task(
     # t_83fe8bf2: and a ``triage`` card too: one routed to triage after its PR merged needed a hand archive.
     if scheduled_ok and expected_run_id is None:
         closable += ('scheduled', 'triage')
-    if candidate is None or (candidate.status not in closable and not _operator_todo(candidate)):
+    if candidate is None or expect_status not in (None, candidate.status) or (candidate.status not in closable and not _operator_todo(candidate)):
         return False
     if expected_run_id is not None and candidate.current_run_id != expected_run_id:
         return False
@@ -13771,7 +13771,7 @@ def complete_task(
         # Parent completion is a hard invariant even for direct human review
         # approval. A parent may have been reopened after this task entered
         # ``review`` or ``running``.
-        if not _parents_satisfied(conn, task_id):
+        if not _parents_satisfied(conn, task_id) or expect_status not in (None, _task_status(conn, task_id)):
             return False
         if acceptance is not None and not record_acceptance(conn, task_id, acceptance):
             return False
