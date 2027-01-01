@@ -66,11 +66,13 @@ _IN_TRIGGER: contextvars.ContextVar[Optional[BaseException]] = contextvars.Conte
 
 @contextlib.contextmanager
 def _named(name: str) -> Iterator[None]:
-    """Mark what comes out as the refusal of a mandatory record, for :func:`one_card`."""
+    """Mark what comes out as the refusal of a mandatory record, for :func:`one_card`. A record with a switch of its own
+    still stops the pass: the operator can turn it off."""
     try:
         yield
     except Exception as exc:
-        setattr(exc, "kanban_record", name)
+        if name in record_switch.MANDATORY:
+            setattr(exc, "kanban_record", name)
         raise
 
 
