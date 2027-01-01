@@ -174,7 +174,7 @@ def _undo(c, links):
         c.execute('UPDATE card_prs SET role=?,source=?,run_id=?,created_at=?,ended_at=?,end_reason=? WHERE id=?',
                   (*(old[k] for k in ('role', 'source', 'run_id', 'created_at')), end['ended_at'], end['end_reason'], row_id))
         yield
-    yield from _delete(c, f'{links}.pr_links', f"proof='rebuilt' AND id {noted('pr_links')[:-1]} AND was IS NULL)")
+    yield from _delete(c, f'{links}.pr_links', f"proof IN {state.REBUILT} AND id {noted('pr_links')[:-1]} AND was IS NULL)")
     for row_id, was, wrote in c.execute("SELECT row_id,was,wrote FROM records_rebuilt WHERE tab='pr_links' "
                                         'AND was IS NOT NULL').fetchall():
         old, now = json.loads(was), c.execute(f'SELECT * FROM {links}.pr_links WHERE id=?', (row_id,)).fetchone()
@@ -505,7 +505,8 @@ def _known(c, tid, key, *, sure=False):
 
 
 def _answers(path):
-    """The usable answers earlier runs kept. A line cut off by a kill is skipped, so that PR is asked again."""
+    """The usable answers earlier runs kept. A line cut off by a kill is skipped, so that PR is asked again, and so is
+    a merged one without its time, from an older build."""
     kept = {}
     try:
         lines = path.read_text(encoding='utf-8-sig', errors='replace').splitlines()
@@ -514,7 +515,7 @@ def _answers(path):
     for line in lines:
         try:
             row = json.loads(line)
-            if row['state'] == 'MERGED' or row['at'] > time.time() - _RECHECK_S:
+            if row.get('merged_at') if row['state'] == 'MERGED' else row['at'] > time.time() - _RECHECK_S:
                 kept[row['repo'], row['number']] = {'state': row['state'], 'merged_at': row.get('merged_at')}
         except (ValueError, KeyError, TypeError):
             continue
@@ -563,12 +564,23 @@ def _ask(todo, rate, keep):
                 todo.clear()
 
 
-def _unrecorded(c, scope):
-    return {key for tid, _, _, key in _own(c, scope) if not _known(c, tid, key, sure=True)}
+def _to_ask(c, scope):
+    """The PRs without a usable row, and the recorded ones of a card with a link line: which of them had merged when it
+    was written says whose wait it is."""
+    line = "(instr(lower(m.body),'lands-after:') OR instr(lower(m.body),'stacked-on:'))"
+    return {key for tid, _, _, key in _own(c, scope) if not _known(c, tid, key, sure=True)} | {
+        tuple(row) for row in c.execute(
+            "SELECT p.repo,p.number FROM card_prs p JOIN tasks t ON t.id=p.task_id WHERE p.role='implements' AND "
+            f'{scope} AND EXISTS (SELECT 1 FROM task_comments m WHERE m.task_id=p.task_id AND {line})')}
+
+
+def _merged_at(answer):
+    at = answer['state'] == 'MERGED' and answer.get('merged_at')
+    return int(datetime.fromisoformat(at).timestamp()) if at else None
 
 
 def _states(c, scope, path, rate):
-    keys = _unrecorded(c, scope)
+    keys = _to_ask(c, scope)
     kept = _answers(path)
     states = {key: kept[key] for key in keys if key in kept}
     reused, begun = len(states), time.monotonic()
@@ -601,7 +613,7 @@ def _states(c, scope, path, rate):
                     break
                 # The lookups can take hours. Nothing ends a row when its PR merges later, so ask once more about
                 # the PRs that were open, and about any handed back meanwhile.
-                keys |= _unrecorded(c, scope)
+                keys |= _to_ask(c, scope)
                 if not refreshed:
                     states = {key: state for key, state in states.items() if state['state'] != 'OPEN'}
                     refreshed = True
@@ -653,8 +665,7 @@ def _owner(c, states, copy, item):
         reason, ended = None, int(time.time())
         if states[key]['state'] == 'MERGED':
             reason = 'merged'
-            if merged := states[key].get('merged_at'):   # a comment read again asks which PRs the card had then
-                ended = int(datetime.fromisoformat(merged).timestamp())
+            ended = _merged_at(states[key]) or ended   # a comment read again asks which PRs the card had then
         elif f'{key[0]}#{key[1]}' in kanban_superseded_open.superseded_prs(c, tid):
             reason = 'superseded'
             ended = _parked(c, tid).get(f'{key[0]}#{key[1]}', ended)
@@ -702,7 +713,7 @@ def _verdicts(c, row, said, copy, opened):
                   'WHERE id>?', (last,))
 
 
-def _comment(c, row, *, copy, opened, local, journal=False, tables=_TABLES):
+def _comment(c, row, *, copy, opened, local, journal=False, tables=_TABLES, merged=None):
     tid, cid, body, at = (row[k] for k in ('task_id','id','body','created_at'))
     by, proof, grant = _author(c, row)
     run = row.get('run_id')
@@ -730,7 +741,7 @@ def _comment(c, row, *, copy, opened, local, journal=False, tables=_TABLES):
                 and ('lands-after:' in body.lower() or 'stacked-on:' in body.lower())
                 and (may := state.declarer(c, row, by, proof))):
             changed = []
-            made = state._comment_links(c, tid, body, by, may, local=local, said_at=at, changed=changed)
+            made = state._comment_links(c, tid, body, by, may, local=local, said_at=at, changed=changed, merged=merged)
             if not journal:
                 for link in made:
                     _note(c, 'pr_links', link)
@@ -809,6 +820,7 @@ def _fill(c, scope, states, copy, local, apply):
     from hermes_cli import kanban_db as kb
 
     owed = {'lost': [], 'gone': [], 'unnamed': []}
+    merged = {key: at for key, answer in states.items() if (at := _merged_at(answer)) is not None}
 
     def card(tid):
         # Read again: the board goes on between two batches.
@@ -830,7 +842,7 @@ def _fill(c, scope, states, copy, local, apply):
             yield
             row = dict(comment)
             with _noting(c):
-                _comment(c, row, copy=copy, opened=status not in ('done','archived'), local=local)
+                _comment(c, row, copy=copy, opened=status not in ('done','archived'), local=local, merged=merged)
             if 'review_coverage:' in row['body'] or 'merge-hold:' in row['body'].lower():
                 holds.append(row)
         if holds:
