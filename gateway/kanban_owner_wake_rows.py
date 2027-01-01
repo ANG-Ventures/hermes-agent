@@ -83,6 +83,7 @@ async def tick(runner: Any) -> None:
     """The owner-wake's pass, then the rows of what the notifier dropped before it."""
     from gateway import kanban_owner_wake as owner
 
+    await asyncio.to_thread(_fresh.load_parked)
     try:
         await owner.tick(runner)
     finally:
@@ -98,11 +99,15 @@ def settle_parked(runner: Any, now: float) -> None:
     state, enabled = runner_state(runner), resolve_settings()[0]
     held = {(c.get("board"), c.get("task_id"), i.get("event_id"))
             for c in list(state.pending.values()) for i in c.get("items") or ()}
+    settled = False
     for key, (kind, status, at) in list(_fresh.PARKED.items()):
         board, task_id, event = key
         unread = (now - at <= PENDING_MAX_AGE_SECONDS
                   and (event > state.cursors.get(board, event) or event in owed_ids(state, board)))
         if enabled and (key in held or unread):
             continue
-        del _fresh.PARKED[key]
-        _fresh.log_stale(board, task_id, kind, event, "notifier", status, at)
+        if _fresh.PARKED.pop(key, None):   # not handed on since the list was made
+            _fresh.log_stale(board, task_id, kind, event, "notifier", status, at)
+            settled = True
+    if settled:
+        _fresh.save_parked()

@@ -37,6 +37,7 @@ def _fresh_memo():
     fresh._RELEASED.clear()
     fresh._LOGGED.clear()
     fresh.PARKED.clear()
+    fresh._parked_path = None
 
 
 def _rows(tid=None):
@@ -290,6 +291,46 @@ def test_an_event_the_notifier_drops_while_the_owner_side_holds_it_has_that_outc
     assert [fresh.filter_event(e) for e in handled] == [False] * sent
     (gave_up,) = _events(tid, "gave_up")
     assert [r["action"] for r in _rows(tid) if r["event"] == gave_up] == ["delivered" if sent else "dropped"]
+
+
+def _restart(env):
+    """Nothing in memory is left; the files are."""
+    for memo in (fresh._RELEASED, fresh._LOGGED, fresh._HANDED, fresh.PARKED):
+        memo.clear()
+    fresh._parked_path = None
+    env["runner"]._kanban_owner_wake_state = None
+
+
+def test_a_notifier_drop_gets_its_row_from_the_next_gateway(env):
+    """The gateway stops while the owner side holds the event, which then sends no wake and has no row for it."""
+    tid = _sub_card(env, "notify+wake")
+    ow.runner_state(env["runner"]).last_wake[f"default|{tid}"] = time.time()
+    _event(tid, "gave_up", {"error": "x"})
+    _set_status(tid, "ready")
+    assert _tick(env) == [] and _rows(tid) == []
+    _restart(env)
+    env["monkeypatch"].setattr(ow, "wake_off", lambda _body: True)
+    ow.runner_state(env["runner"]).last_wake.clear()
+    for _ in range(2):
+        assert _tick(env) == []
+        assert [(r["event"], r["action"], r["stage"]) for r in _rows(tid)] == [
+            (_events(tid, "gave_up")[0], "dropped", "notifier")]
+        _restart(env)   # and a row that was written is not written again
+
+
+def test_an_event_the_owner_side_delivered_gets_no_drop_row_from_the_next_gateway(env):
+    """The gateway stops after the owner's turn was handed on and before the rows are settled."""
+    tid = _sub_card(env, "notify+wake")
+    _event(tid, "gave_up", {"error": "x"})
+    _set_status(tid, "ready")
+    with env["monkeypatch"].context() as mp:
+        mp.setattr(ow_rows, "settle_parked", lambda _runner, _now: None)
+        (turn,) = _tick(env)
+    _set_status(tid, "blocked")
+    assert fresh.filter_event(turn) is False
+    _restart(env)
+    _tick(env)
+    assert [r["action"] for r in _rows(tid)] == ["delivered"]
 
 
 def test_a_notifier_drop_waits_until_the_owner_side_has_read_the_event(env):
