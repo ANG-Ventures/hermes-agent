@@ -43,6 +43,10 @@ blackbox:
   duet_late_urls: [http://127.0.0.1:49024/v1]
 ```
 
+A kanban worker's process ends with its turn. So the default profile's process also
+asks for the Duet turns of the last two days in the other profiles' stores, every ten
+minutes, and it is that profile's `duet_late_urls` that count for them.
+
 Twenty minutes after a turn ended, a step that still has no amount says why in
 `turns.cost_receipts_json`:
 
