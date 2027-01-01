@@ -13,11 +13,11 @@ from typing import Any, Callable, Optional
 
 from agent.reasoning_effort import (
     CODEX_ASTRA_EFFORTS, CODEX_LEGACY_EFFORTS,
-    XAI_OVERRIDES, _slot_bare, clamp_effort, grok_supports_reasoning_effort, is_astra_model, is_gpt62_model,
+    XAI_OVERRIDES, _slot_bare, clamp_effort, is_astra_model, is_gpt62_model,
     is_gpt63_astra_model, is_no_disable_model, route_supports_persistent_reasoning,
     # Same declared vocabulary + shared clamp as the main Codex transport (agent.reasoning_effort):
     # per-model — "max" availability varies; "minimal"/"ultra" clamp to a listed level.
-    codex_supported_efforts, xai_supported_efforts,
+    codex_supported_efforts, xai_supported_efforts, xai_wire_effort,
 )
 from agent.message_metadata import data_use_requirement
 from agent.transports.base import ProviderTransport
@@ -791,8 +791,8 @@ def _reasoning_fields(
     fields: dict[str, Any] = {}
     if enabled and is_xai_responses:
         fields["include"] = include
-        if grok_supports_reasoning_effort(model):
-            fields["reasoning"] = {"effort": effort}
+        if wire_effort := xai_wire_effort(effort, model):
+            fields["reasoning"] = {"effort": wire_effort}
     elif enabled:
         if profile_reasoning:
             if params.get("profile_reasoning") is not None:
