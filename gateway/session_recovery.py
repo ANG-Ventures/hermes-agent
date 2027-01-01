@@ -450,7 +450,8 @@ class SessionRecoveryMixin(SessionStoreHost):
                     adopt = origin_scope == source.scope_id
                 else:
                     adopt = source.chat_type == "dm"
-                if adopt and self._claim_legacy_slack_key(legacy_key):
+                # Claimed either way; a route that names its workspace is that workspace's also after another's claim.
+                if adopt and (self._claim_legacy_slack_key(legacy_key) or origin_scope is not None):
                     migrated = legacy_entry
                     # Drops the legacy key's revision too: a fast save still running for it is superseded.
                     self._state.drop_routes_locked([legacy_key])

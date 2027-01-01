@@ -573,7 +573,7 @@ class SessionPersistenceMixin(SessionStoreHost):
             self._conversations.saved()
 
     def _conversation_moved(self, new_key: str, routes: Iterable[tuple[str, SessionEntry]]) -> None:
-        routes = list(routes)
+        routes = sorted(routes, key=lambda item: item[1].updated_at.timestamp(), reverse=True)  # the newest survives
         self._state.route_moved_locked(new_key, [key for key, _ in routes])
         if self._conversations is not None:
             self._conversations.moved(new_key, routes)
