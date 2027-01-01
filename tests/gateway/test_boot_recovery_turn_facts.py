@@ -397,7 +397,6 @@ def test_private_command_still_queued_at_a_restart_is_dropped(tmp_path, turn_fac
         (tmp_path / 'private').touch()
     _process(tmp_path, 'waiting')
     _process(tmp_path, 'finish')
-    _process(tmp_path, 'finish')
     events = (tmp_path / 'events').read_text().splitlines()
     assert _runs(events) == (['next'] if private else ['question', 'next'])
     assert sum('not be run again' in line for line in events) == private
