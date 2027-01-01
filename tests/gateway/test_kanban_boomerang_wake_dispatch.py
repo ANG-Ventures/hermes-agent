@@ -2178,7 +2178,7 @@ def test_a_claim_whose_board_is_refused_does_not_stop_the_recovery_of_the_next_o
         "redispatched_after_restart", None, "redispatched_after_restart"]
     assert state.get_claim(refused["key"])["state"] == ah.STATE_EXECUTING
     assert f"{refused['task_id']} receipt not read" in caplog.text
-    state.update_claim(refused["key"], db_pin=first["db_pin"])      # its board is the gateway's again
+    state.update_claim(refused["key"], db_pin=str(kb.kanban_db_path()))     # its board is the gateway's again
     assert _reconcile(env) == 1 and env["dispatched"][-1]["task_id"] == refused["task_id"]
 
 
