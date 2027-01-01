@@ -1,0 +1,375 @@
+"""The bookkeeping a wake helper may ask for on one chat's cards, behind that chat's switch (t_c9994094).
+
+Owner, Discord 1588587377499177040: a trial. A helper has no board access. It returns a verdict, and the executor of
+``kanban_boomerang_wake`` asks :func:`plan` whether the verdict may be applied, then :func:`write` to apply it.
+
+Switch: ``delegation.boomerang.wake_child.wide_actions.<home session id>: true``, read at every use. Anything but a plain
+true, or a config that cannot be read, is off, and then nothing here changes what a helper may do. Each action also has a
+stop file under ``state/`` (:data:`STOP_FILES`) that refuses it for every chat.
+
+``close`` asks the card closer itself (hermes-home ``kanban-review-merge-pass.py --dry-run --pr``, which writes nothing)
+and repeats none of its rules. That dry run leaves out one gate of the live pass, the operator's read of a merged prose
+PR, so ``prose_read_gate.py`` is asked as the cron closer asks it.
+
+No verdict starts a worker: ``close`` refuses a card that others wait for, and ``park`` takes only a card in review, which
+comes back to review.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import shutil
+import subprocess
+import time
+from pathlib import Path
+from typing import Any, NamedTuple, Optional
+
+from gateway import kanban_boomerang_yes as _yes
+
+logger = logging.getLogger(__name__)
+
+CLOSE, PARK, RESOLVE, DROP, NOTE = "close", "park", "resolve_obligation", "drop_followup", "note"
+#: wake row -> the actions the switch adds to ``kanban_boomerang_wake.ALLOWED``.
+ADDED = {
+    "completed": frozenset({DROP, NOTE}),
+    "mechanical_wake": frozenset({CLOSE, PARK, RESOLVE, DROP, NOTE}),
+    "review_park_return": frozenset({CLOSE, PARK, DROP}),
+}
+ACTIONS = frozenset().union(*ADDED.values())
+#: Present, or unreadable = the action is refused for every chat and the event goes to the chat. Read at every verdict.
+STOP_FILES = {action: f"boomerang-wake-{action.replace('_', '-')}.disabled" for action in ACTIONS}
+CLOSER_TIMEOUT_S = 120
+WOULD_CLOSE = "WOULD-CLOSE"
+#: What may end a park early. Every other ``unblock_when`` kind waits for a person or a host: the chat decides those.
+PARK_PREDICATES = ("pr_merged", "card_done")
+_DROP_WORDS = 3   # close_receipts.py takes no shorter reason
+
+_BRIEF = {
+    CLOSE: ("close: the card's work is merged and nothing on it is open. The card closer is asked first, and when it says "
+            "no the event goes to the chat with its reason. Not for a card with an open PR, a `merge-hold:` comment or "
+            "`operator-read: required`. When the event is a job's open obligation that is settled too, add "
+            "\"resolve_obligation\": \"<why it is settled>\"."),
+    PARK: ("park: a card in review waits for something that comes by itself. Add \"park\": {\"until\": \"<ISO time or "
+           "+6h>\"}, the time it comes back at the latest, and when one event ends the wait sooner also "
+           "\"unblock_when\": \"pr_merged:<owner/repo#n>\" or \"card_done:<card id>\" in the same object. The summary is "
+           "the reason. Not when it waits for a person's answer."),
+    RESOLVE: ("resolve_obligation: the finished job of this event left an open obligation and nothing is left to do for "
+              "it. The summary is the reason. Not when the job must be fixed or run again."),
+    DROP: ("drop_followup: a follow-up in the last handback needs no card, because it is done, a duplicate or a known "
+           "limit. Add \"drops\": [{\"item\": \"<its whole line, unchanged>\", \"why\": \"<3 or more words>\"}]. Not for "
+           "work that must still happen: the chat makes the card."),
+    NOTE: ("note: the event needs no action, but the card should say what you found. The summary is the comment. Not when "
+           "somebody has to act on it."),
+}
+
+
+class Plan(NamedTuple):
+    """A verdict that passed every check, ready to write."""
+    pr: str = ""                        # close: the merged PR, owner/repo#n
+    obligation: Any = None              # the job's own open obligation, when the verdict settles it
+    until: int = 0                      # park
+    reason: str = ""                    # park, resolve_obligation
+    lines: tuple = ()                   # drop_followup: the comment's lines
+
+
+class Refused(RuntimeError):
+    """The verdict may not be applied; the text says why and goes to the chat."""
+
+
+# --- the switch ---------------------------------------------------------------------------------------------------
+
+def on(entry: dict) -> bool:
+    """The switch of the event's home chat (blocking)."""
+    from gateway.kanban_wake_child_route import wake_child_cfg
+
+    try:
+        chats = wake_child_cfg().get("wide_actions")
+    except Exception as exc:  # health: allow BLE001 -- an unreadable switch is off
+        logger.warning("kanban wide actions: switch not read, off: %s", type(exc).__name__)
+        return False
+    return isinstance(chats, dict) and chats.get(str(entry.get("home_sid") or "")) is True
+
+
+def added(entry: dict) -> frozenset:
+    """The actions the switch adds for this event; empty while it is off."""
+    more = ADDED.get(entry.get("row") or "", frozenset())
+    return more if more and on(entry) else frozenset()
+
+
+def brief(more: frozenset) -> str:
+    if not more:
+        return ""
+    return ("For this chat you may also return the actions below. Where a line above says that you cannot close, park or "
+            "resolve, these lines win. You still write nothing yourself: the gateway checks the verdict and does it. "
+            "Return `surface` for anything that needs a ruling, a landing, hands-on work or the owner.\n"
+            + "".join(f"- {_BRIEF[action]}\n" for action in sorted(more)))
+
+
+# --- may it be applied? -------------------------------------------------------------------------------------------
+
+def plan(kb: Any, conn: Any, entry: dict, verdict: dict) -> Plan:
+    """Every check of a wide verdict (blocking: a close reads GitHub and runs the closer). Raises :class:`Refused`."""
+    action, tid = verdict["action"], entry["task_id"]
+    _not_stopped(action)
+    task = kb.get_task(conn, tid)
+    if task is None or task.status == "archived":
+        raise Refused("the card is gone or archived")
+    if action == CLOSE:
+        return _plan_close(kb, conn, entry, verdict, task)
+    if action == PARK:
+        return _plan_park(kb, verdict, task)
+    if action == RESOLVE:
+        return Plan(obligation=_job_obligation(conn, entry), reason=_line(verdict.get("summary")))
+    if action == DROP:
+        return Plan(lines=_drop_lines(kb, entry, verdict))
+    return Plan()
+
+
+def _line(text: Any) -> str:
+    return " ".join(text.split()) if isinstance(text, str) else ""
+
+
+def _not_stopped(action: str) -> None:
+    if _yes._stop(STOP_FILES[action]):  # noqa: SLF001
+        raise Refused(f"{action} is stopped (state/{STOP_FILES[action]} present or unreadable)")
+
+
+def _event_payload(conn: Any, entry: dict) -> dict:
+    row = conn.execute("SELECT payload FROM task_events WHERE id = ? AND task_id = ?",
+                       (int(entry["event_id"]), entry["task_id"])).fetchone()
+    payload = json.loads(row[0] or "{}") if row else {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _job_obligation(conn: Any, entry: dict) -> Any:
+    """The one open, unheld obligation that the finished job of this event left on this card."""
+    from hermes_cli import kanban_work_obligations as obligations
+
+    payload = _event_payload(conn, entry)
+    found = None
+    if payload.get("source") == "detached-run":
+        found = obligations.get_by_source(conn, entry["task_id"], str(payload.get("episode") or ""))
+    elif payload.get("source") == "obligation-reconciler" and len(payload.get("obligations") or []) == 1:
+        found = next((ob for ob in obligations.list_obligations(conn, task_id=entry["task_id"])
+                      if ob.id == payload["obligations"][0] and ob.source_key.startswith("detached:")), None)
+    if found is None:
+        raise Refused("the event names no obligation of one finished job")
+    if found.state != "open_unclaimed":
+        raise Refused(f"obligation {found.id} is {found.state}, not open and unheld")
+    return found
+
+
+def _plan_park(kb: Any, verdict: dict, task: Any) -> Plan:
+    from hermes_cli.kanban_db_waits import parse_spec
+
+    if task.status != "review":
+        raise Refused(f"only a card in review can be parked; this one is {task.status} and could come back to a worker")
+    asked = verdict.get("park")
+    until, event = (asked.get("until"), asked.get("unblock_when")) if isinstance(asked, dict) else (None, None)
+    if not isinstance(until, str) or not until.strip():
+        raise Refused("the park names no time it ends at (park.until)")
+    try:
+        at = kb.parse_wake_at(until)
+        kind, target = parse_spec(event) if event else ("", None)
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise Refused(f"the board does not take the end of this park: {exc}") from exc
+    if at <= time.time():
+        raise Refused(f"the park would end in the past ({until})")
+    reason = _reason(verdict)
+    if event:
+        if kind not in PARK_PREDICATES or re.search(r"\s", target or ""):
+            raise Refused(f"a helper's park ends on {' or '.join(PARK_PREDICATES)}, not on {_line(event)!r}")
+        reason += f"\nunblock_when: {kind}:{target}"
+    return Plan(until=at, reason=reason)
+
+
+def _reason(verdict: dict) -> str:
+    """The verdict's summary for a board field: the executor's own cut, and no wait predicate of its own."""
+    from gateway.kanban_boomerang_wake import MARKER, _comment_text
+
+    said = _comment_text(verdict.get("summary"))
+    if not said:
+        raise Refused("the verdict gives no reason")
+    return f"{MARKER} {re.sub(r'(?i)unblock_when[ ]*:', 'unblock_when', said)}"
+
+
+# --- drop_followup ------------------------------------------------------------------------------------------------
+
+def _drop_lines(kb: Any, entry: dict, verdict: dict) -> tuple:
+    """One ``- <item> dropped -- <why>`` line per drop. An item must be open by the closer's own reading."""
+    drops = verdict.get("drops")
+    if not isinstance(drops, list) or not drops:
+        raise Refused("the verdict names no follow-up to drop (drops)")
+    open_items = {ln.strip() for ln in _open_follow_ups(kb, entry).splitlines() if ln.startswith("- ")}
+    lines = []
+    for drop in drops:
+        item, why = (str(drop.get("item") or "").strip(), _line(drop.get("why"))) if isinstance(drop, dict) else ("", "")
+        item = item if item.startswith("- ") else f"- {item}"
+        if item not in open_items:
+            raise Refused(f"not an open follow-up of the last handback: {item[:120]}")
+        if len(why.split()) < _DROP_WORDS:
+            raise Refused(f"a dropped follow-up needs a reason of {_DROP_WORDS} or more words: {item[:120]}")
+        lines.append(f"{item} dropped -- {why}")
+    return tuple(dict.fromkeys(lines))
+
+
+def _open_follow_ups(kb: Any, entry: dict) -> str:
+    return _closer_script("lib/close_receipts.py", "check", "--db", str(kb.kanban_db_path(entry.get("board"))),
+                          entry["task_id"])
+
+
+# --- close --------------------------------------------------------------------------------------------------------
+
+def _closer_script(name: str, *args: str) -> str:
+    """Stdout of one of hermes-home's closer scripts. One that is missing, slow or fails refuses the verdict."""
+    from hermes_constants import get_default_hermes_root
+
+    script = Path(get_default_hermes_root()) / "scripts" / name
+    if not script.is_file():
+        raise Refused(f"the closer's {name} is not installed")
+    # As kanban_boomerang_yes: the child must not pass for a helper or a worker.
+    env = {k: v for k, v in os.environ.items() if k not in ("HERMES_DELEGATED_CHILD_CONTEXT", "HERMES_KANBAN_TASK")}
+    try:
+        proc = subprocess.run([shutil.which("python3.13") or "python3", str(script), *args], stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, encoding="utf-8", errors="replace", env=env,
+                              timeout=CLOSER_TIMEOUT_S, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise Refused(f"the closer's {name} did not run: {type(exc).__name__}") from exc
+    if proc.returncode:
+        said = (proc.stderr or "").strip().splitlines()
+        raise Refused(f"the closer's {name} failed, rc {proc.returncode}: {said[-1][:200] if said else 'no message'}")
+    return proc.stdout
+
+
+def _plan_close(kb: Any, conn: Any, entry: dict, verdict: dict, task: Any) -> Plan:
+    from gateway.kanban_wake_queue import merge_hold
+    from hermes_cli import kanban_work_obligations as obligations
+    from hermes_cli.kanban_operator_read import REQUIRED_RE
+
+    tid = task.id
+    if task.status != "review":
+        raise Refused(f"the card closer closes cards in review; this one is {task.status}")
+    if merge_hold(tid, lambda: kb.list_comments(conn, tid)):
+        raise Refused(_yes.MERGE_HOLD_REFUSAL)
+    if REQUIRED_RE.search(task.body or ""):
+        raise Refused("the card says operator-read: required")
+    own, why = None, _line(verdict.get(RESOLVE))
+    if why:
+        _not_stopped(RESOLVE)
+        own = _job_obligation(conn, entry)
+    left = [ob.id for ob in obligations.list_obligations(conn, task_id=tid, open_only=True) if not own or ob.id != own.id]
+    if left:
+        raise Refused(f"the card has an open obligation: {', '.join(left)}")
+    waiting = [child for child, kind in kb.child_links(conn, tid) if (kind or kb.DEFAULT_LINK_KIND) in kb.GATING_LINK_KINDS
+               and kb.get_task(conn, child).status not in ("done", "archived")]
+    if waiting:
+        raise Refused(f"closing it could start {', '.join(waiting)}, which waits for it")
+    return Plan(pr=_closer_agrees(kb, conn, entry), obligation=own, reason=why)
+
+
+def _closer_agrees(kb: Any, conn: Any, entry: dict) -> str:
+    """A merged PR of the card, once the card closer has said that it would close the card."""
+    from hermes_cli.kanban_open_pr import extract_pr_refs, split_fleet
+
+    tid, event = entry["task_id"], _event_payload(conn, entry)
+    named = f"{event['repo']}#{event['pr']}" if event.get("repo") and event.get("pr") else ""
+    recorded = kb._card_recorded_pr_refs(conn, tid)  # noqa: SLF001
+    merged = []
+    for ref in split_fleet(extract_pr_refs(*recorded, entry.get("pr"), named))[0]:
+        name, live = f"{ref.repo}#{ref.number}", _yes.pr_read_fn(ref.repo, int(ref.number))
+        if not live:
+            raise Refused(f"PR {name} could not be read")
+        if live["state"] == "open":
+            raise Refused(f"PR {name} is open")
+        if live["state"] == "merged":
+            merged.append((ref, name, live["head"]))
+    if not merged:
+        raise Refused("the card closer closes a card on its merged PR, and the card names none")
+    said = [ln.strip() for ln in _closer_script("kanban-review-merge-pass.py", "--dry-run", "--pr", merged[0][1]).splitlines()
+            if ln.strip().startswith(f"{tid} | ")]
+    if not said:
+        raise Refused("the card closer gives no verdict on this card")
+    for line in said:
+        answer = line.split(" | ", 2)[-1]
+        if re.split(r" \| |; ", line)[-1] != WOULD_CLOSE:
+            raise Refused(f"the card closer says: {answer[:300]}")
+    for ref, name, head in merged:
+        held = _closer_script("prose_read_gate.py", "--db", str(kb.kanban_db_path(entry.get("board"))), tid, ref.repo,
+                              str(ref.number), head).strip()
+        if held:
+            raise Refused(f"the card closer says: {held.splitlines()[-1][:300]} ({name})")
+    return merged[0][1]
+
+
+# --- the write ----------------------------------------------------------------------------------------------------
+
+def write(kb: Any, conn: Any, entry: dict, verdict: dict, summary: str) -> None:
+    """The board write of a planned verdict, inside the executor's ``mutation_actor``. Raises when the board refuses."""
+    from gateway.kanban_boomerang_wake import MARKER
+
+    action, tid, made = verdict["action"], entry["task_id"], verdict["_plan"]
+    if action == CLOSE:
+        _close(kb, conn, entry, made, summary)
+    elif action == PARK:
+        if not kb.block_task(conn, tid, kind="deferred", until=made.until, reason=made.reason):
+            raise RuntimeError("park refused")
+    elif action == DROP:
+        # An operator's label, because close_receipts.py counts no other answer. The mark comes first: without it the
+        # comment would count as the operator acting on the card, and end the closer's hold after an operator's park.
+        head = f"{MARKER} {DROP} (delegation {entry['delegation_id']})"
+        kb.add_comment(conn, tid, _yes.APPROVE_BY, "\n".join((head, *made.lines)))
+    if action == RESOLVE:
+        _resolve(conn, made)
+    elif action == CLOSE and made.obligation:
+        try:
+            _resolve(conn, made)
+        except Exception as exc:  # health: allow BLE001 -- the card is closed; the reconciler settles what it left open
+            logger.warning("kanban wide actions: %s closed, obligation %s not resolved: %s", tid, made.obligation.id, exc)
+
+
+def _resolve(conn: Any, made: Plan) -> None:
+    from hermes_cli import kanban_work_obligations as obligations
+
+    obligations.resolve(conn, made.obligation.id, f"dropped: {made.reason}", expected_gen=made.obligation.holder_gen)
+
+
+def _close(kb: Any, conn: Any, entry: dict, made: Plan, summary: str) -> None:
+    from gateway.kanban_boomerang_wake import MARKER, VIA
+
+    tid = entry["task_id"]
+    repo, _, number = made.pr.partition("#")
+    metadata = {"via": VIA, "delegation_id": entry["delegation_id"]}
+    contract = str(kb.get_task(conn, tid).completion_contract or "")
+    if "/" in contract:   # a card with a PR contract completes only with its PR named
+        metadata["published_pr"] = contract if "/pull/" in contract else f"https://github.com/{repo}/pull/{number}"
+    done = kb.complete_task(conn, tid, summary=f"{MARKER} {summary}", metadata=metadata, survivor_pr=made.pr,
+                            survivor_unbound=True, expect_status="review")
+    status = kb.get_task(conn, tid).status
+    if not done or status != "done":
+        raise RuntimeError(f"the board did not close the card, it is {status}")
+
+
+# --- what the card and the chat read ------------------------------------------------------------------------------
+
+_DONE = {CLOSE: "closed", PARK: "parked", RESOLVE: "resolved the job's obligation on", DROP: "dropped a follow-up of",
+         NOTE: "left a note on", "acknowledge": "acknowledged an event of", "comment_why_waits": "said why it waits:"}
+
+
+def detail(verdict: dict) -> str:
+    """What the card comment says besides the summary."""
+    made = verdict.get("_plan")
+    if not made:
+        return ""
+    parts = [f"PR {made.pr}"] if made.pr else []
+    if made.until:
+        parts.append(f"until {time.strftime('%Y-%m-%d %H:%M %Z', time.localtime(made.until))}")
+    parts += [ln for ln in made.reason.splitlines()[1:]] if made.until else []
+    parts += [f"obligation {made.obligation.id}"] if made.obligation else []
+    return "".join(f"; {part}" for part in parts)
+
+
+def chat_line(entry: dict, action: str, summary: str) -> str:
+    """The finished event as its chat reads it with its next message."""
+    return f"helper {_DONE.get(action, f'finished ({action})')} {entry['task_id']}: {summary}"

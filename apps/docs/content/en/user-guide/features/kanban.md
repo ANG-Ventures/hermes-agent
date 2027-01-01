@@ -1399,6 +1399,34 @@ A separate helper cannot know what is only in the chat: a decision, an exception
 preference that was said there and written down nowhere else. Put decisions in a comment on
 the card, where every helper reads them.
 
+**More bookkeeping for one chat's helpers.** By default a helper settles few events itself and passes
+the rest to the chat. This key lets the helpers of one chat's cards do more:
+
+```bash
+hermes config set delegation.boomerang.wake_child.wide_actions.20261231_004328_33bff217 true
+```
+
+| Event | The helper may also |
+|---|---|
+| a worker finished (`completed`) | drop a follow-up with a reason, leave a note |
+| a report on a card (`mechanical_wake`) | close, park, resolve the finished job's obligation, drop a follow-up, leave a note |
+| a park that ran out (`review_park_return`) | close, park again, drop a follow-up |
+
+- **Off** is the default: no entry, or anything but `true`. The key is read at each event and again at
+  each verdict, with no restart. `hermes config unset` on the same key turns it off.
+- **Close** asks the installation's card closer first (`scripts/kanban-review-merge-pass.py` in the Hermes root, as
+  a dry run). When it says no, or is not installed, the event goes to the chat with the reason. A card
+  with an open PR, a `merge-hold:` comment, `operator-read: required`, another open obligation or a
+  card that waits for it is never closed.
+- **Park** takes only a card in review, and needs the time it comes back. It may also end early on
+  `pr_merged:<owner/repo#n>` or `card_done:<card id>`.
+- No verdict starts a worker.
+- **The chat** gets no turn for an event its helper finished. One line per event comes with the next
+  message the chat gets for any reason, and the full text is a comment on the card.
+- A report type on `kanban.wake_window.straight_to_chat` keeps its helper in such a chat.
+- **Stop one action for every chat** with an empty file in `state/`: `boomerang-wake-close.disabled`,
+  `-park`, `-resolve-obligation`, `-drop-followup` or `-note` in the same form.
+
 The trade, measured from 2026-12-30 to 2027-01-01 on one fleet (yours will differ):
 
 | | Copy of the chat | Separate helper |

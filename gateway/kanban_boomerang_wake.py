@@ -37,7 +37,7 @@ from typing import Optional
 
 from gateway import (
     kanban_wake_facts as wake_facts, kanban_wake_pool as wake_pool, kanban_wake_queue as wake_queue,
-    kanban_wake_route as wake_route, wake_digest,
+    kanban_wake_route as wake_route, kanban_wake_wide as wake_wide, wake_digest,
 )
 from gateway.kanban_wake_live_parent import ParentStillBusy, ParentWaitStopped, _live_agent, route_view
 from utils.jsonl import read_keyed_jsonl
@@ -57,7 +57,7 @@ RESET_KINDS = frozenset({"completed", "archived"})
 HANDLED_OUTCOMES = frozenset({
     "complete", "request_changes", "redispatch", "retry", "handled", "acknowledge", "approve",
     "comment_why_waits", "surfaced", "stale", "superseded", "superseded-by-terminal", wake_route.STRAIGHT,
-})
+}) | wake_wide.ACTIONS
 
 _LOCK = threading.Lock()
 
@@ -1379,14 +1379,15 @@ YES_HINTS = {"own_repo_review_human": _yes.APPROVE_HINT}
 
 def build_goal(entry: dict) -> str:
     quoted = "\n".join("> " + ln for ln in str(entry.get("wake_text") or "").splitlines()) or "> (empty)"
-    allowed = ", ".join(sorted(ALLOWED.get(entry.get("row") or "", ())))
+    wide = wake_wide.added(entry)
+    allowed = ", ".join(sorted(ALLOWED.get(entry.get("row") or "", frozenset()) | wide))
     brief = ROW_BRIEFS.get(entry.get("row") or "")
     return (
         f"{GOAL}\n\nDelegation ID `{entry['delegation_id']}`: include it verbatim in your final summary.\n"
         f"verdict_nonce: {entry['verdict_nonce']}\n"
         f"Card {entry['task_id']} (board {entry.get('board') or 'default'}), wake row `{entry.get('row')}`; "
         f"allowed actions: {allowed}.\n"
-        f"{brief(entry) if brief else ''}"
+        f"{brief(entry) if brief else ''}{wake_wide.brief(wide)}"
         "End your final message with exactly ONE block, last:\n"
         f"<<<BOOMERANG-VERDICT nonce={entry['verdict_nonce']}>>>\n"
         '{"action": "<one allowed action>", "evidence": ["<command + result>"], '
@@ -1441,7 +1442,8 @@ def parse_verdict(entry: dict, final_message: Any) -> dict:
     # Prism 5b4459d62a74: a non-string action (unhashable) or non-list findings would raise TypeError below.
     if not isinstance(verdict, dict):
         raise VerdictError("verdict body is not a JSON object")
-    if not isinstance(verdict.get("action"), str) or verdict["action"] not in ACTIONS:
+    if not isinstance(verdict.get("action"), str) or verdict["action"] not in ACTIONS and not (
+            verdict["action"] in wake_wide.ACTIONS and wake_wide.on(entry)):
         raise VerdictError("unknown action")
     if not isinstance(verdict.get("findings") or [], list):
         raise VerdictError("findings is not a list")
@@ -1740,7 +1742,7 @@ _CITATION_REFUSAL = 'BLOCKED by ruling-citation: "'
 
 def _action_comment(entry: dict, verdict: dict, summary: str) -> str:
     """The card comment :func:`_write_action` posts for every action but ``comment_why_waits``."""
-    extra = f"; {_yes.comment_line(verdict)}" if verdict["action"] == "approve" else ""
+    extra = f"; {_yes.comment_line(verdict)}" if verdict["action"] == "approve" else wake_wide.detail(verdict)
     return f"{MARKER} {verdict['action']}: {summary} (delegation {entry['delegation_id']}{extra})"
 
 
@@ -1776,7 +1778,9 @@ def _write_action(kb: Any, conn: Any, entry: dict, verdict: dict) -> Optional[st
             raise RuntimeError(f"request_changes refused: {detail}")
 
     with kb.mutation_actor(session_ids=[], profile="default", surface="gateway"):
-        if action == "complete":
+        if action in wake_wide.ACTIONS:
+            wake_wide.write(kb, conn, entry, verdict, summary)
+        elif action == "complete":
             if status == "review":
                 if not kb.complete_task(conn, tid, summary=f"{MARKER} {summary}",
                                         metadata={"via": VIA, "delegation_id": entry["delegation_id"]}):
@@ -1856,7 +1860,7 @@ def _write_action(kb: Any, conn: Any, entry: dict, verdict: dict) -> Optional[st
                     logger.warning("kanban boomerang-wake: %s why-waits comment refused: %s",
                                    tid, payload["comment_failed"])
             kb._append_event(conn, tid, RECEIPT_KIND, payload)  # noqa: SLF001 -- the one event writer
-        if action != "comment_why_waits":
+        if action not in ("comment_why_waits", wake_wide.DROP):   # a drop is its comment
             kb.add_comment(conn, tid, AUTHOR, _action_comment(entry, verdict, summary))
     return payload.get("why_waits")
 
@@ -2143,7 +2147,7 @@ def _execute_verdict(entry: dict, child_final_message: Any, *, state: Optional[B
     action, summary = verdict["action"], _comment_text(verdict.get("summary"))
     finding = {**_finding(verdict),
                "whole": _land_note.is_whole(verdict, summary, str(child_final_message), str(live["delegation_id"]))}
-    if action not in ALLOWED.get(live.get("row") or "", frozenset()):
+    if action not in ALLOWED.get(live.get("row") or "", frozenset()) | wake_wide.added(live):
         return {"ok": False, "action": action, "reason": f"action not allowed for {live.get('row')}",
                 "summary": summary, "refused": True, **finding}
     if live.get("row") == "blocked_assess" and action == "retry":
@@ -2184,6 +2188,16 @@ def _execute_verdict(entry: dict, child_final_message: Any, *, state: Optional[B
                 why = f"approve guard failed: {type(exc).__name__}: {exc}"
             if why:
                 return _yes_surface(live, action, why, summary, finding)
+        if action in wake_wide.ACTIONS:
+            try:
+                verdict["_plan"] = wake_wide.plan(kb, conn, live, verdict)
+            except wake_wide.Refused as exc:
+                return _yes_surface(live, action, str(exc), summary, finding)
+            except Exception as exc:  # health: allow BLE001 -- a check that failed is no permission
+                return _yes_surface(live, action, f"check failed: {type(exc).__name__}: {exc}", summary, finding)
+            why = _moved(live, kb, conn, action)   # the closer's answer takes seconds
+            if why:
+                return {"ok": False, "action": action, "reason": why, "summary": summary, **finding}
         if action in ("redispatch", "retry"):
             task = kb.get_task(conn, live["task_id"])
             if kb._operator_todo(task):  # noqa: SLF001
@@ -2216,6 +2230,8 @@ def _execute_verdict(entry: dict, child_final_message: Any, *, state: Optional[B
             # (A failed receipt read escapes to execute_verdict's executor_error: outcome unknown.)
             if _receipt_in(kb.list_events(conn, live["task_id"]), live["delegation_id"]):
                 out["committed"] = True
+            elif action in wake_wide.ACTIONS:   # the board's own words go to the chat
+                return _yes_surface(live, action, f"write refused: {exc}", summary, finding)
             return out
     finally:
         conn.close()
@@ -2226,7 +2242,8 @@ def _execute_verdict(entry: dict, child_final_message: Any, *, state: Optional[B
     state.update_claim(key, state=STATE_TERMINAL, outcome=action, tried_action=action,       # RC-5 (3)
                        reason=f"helper verdict applied: {_first_line(summary or action)}",
                        handback=handback_row(live, {"summary": summary or action, "action": action,
-                                                    "why_waits": why_waits}, turn_text=turn)
+                                                    "why_waits": why_waits,
+                                                    "carry": turn is None and wake_wide.on(live)}, turn_text=turn)
                        if handback else None)
     return {"ok": True, "action": action, "reason": "", "summary": summary or action, "evidence": finding["evidence"],
             "why_waits": why_waits}
@@ -2328,6 +2345,7 @@ def handback_row(entry: dict, result: dict, *, turn_text: Optional[str] = None) 
         "merged_open": bool(result.get("merged")),   # t_c9540659: the deliver-stage guard re-reads with surfaced=True
         "merge_held": bool(result.get("merge_held")),   # t_6586667c: read from the row by the deliver-stage guard
         "line": f"{HANDLED_PREFIX}{entry['task_id']} ({row}): {summary}", "turn": turn_text,
+        **({"carry": wake_wide.chat_line(entry, str(result.get("action")), summary)} if result.get("carry") else {}),
         "attempts": 0, "created_at": _time.time()}
 
 
@@ -2355,6 +2373,8 @@ def _breadcrumb(entry: dict, result: dict) -> None:
     summary = _comment_text(result.get("summary")) or result.get("action") or "handled"
     row = entry.get("row") or entry.get("kind") or "wake"
     tag = f"(delegation {entry['delegation_id']})"
+    if result.get("ok") and result.get("action") == wake_wide.DROP:   # its one comment is on the card
+        return
     try:
         conn = kb.connect(board=entry.get("board"))
         try:
@@ -2945,7 +2965,7 @@ async def _deliver_handled_line(runner: Any, entry: dict, row: dict, *, turn_fai
     if turn_failed:
         return await post_line(runner, entry, text)
     logged = await asyncio.to_thread(write_agent_log_line, entry, text)
-    if row.get("turn") is not None or logged:
+    if row.get("turn") is not None or logged or row.get("carry"):   # carried: the chat's next message has it
         return True
     return await post_line(runner, entry, text)
 
@@ -4375,7 +4395,10 @@ async def dispatch(runner: Any, *, board: Optional[str], task: Any, event_id: in
         "child_session": None, "subagent_id": None, "state": STATE_CLAIMED,
         "claimed_at": _time.time(), "max_minutes": MAX_MINUTES, "resurfaced": False,
     }
-    straight = await asyncio.to_thread(wake_route.straight_event, board, task_id, event_id, disposition.row)
+    # A chat with wide actions keeps the helper of every ``mechanical_wake`` type, listed or not.
+    keeps = disposition.row == ROW_MECHANICAL_WAKE and await asyncio.to_thread(wake_wide.on, entry)
+    straight = None if keeps else await asyncio.to_thread(
+        wake_route.straight_event, board, task_id, event_id, disposition.row)
     pooled = None
     if straight is None:
         pooled = await asyncio.to_thread(wake_pool.claim_fields, board, task_id, int(event_id), kind)

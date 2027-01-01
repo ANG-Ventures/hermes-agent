@@ -54,6 +54,9 @@ BOOMERANG_DEFAULTS: dict[str, Any] = {"wake_child": {
     "sessions": {},  # <home session id>: same values as model, for that chat only
     "effort": "",  # reasoning effort word, "none" included (empty or "inherit" = the chat's)
     "effort_sessions": {},  # <home session id>: same values as effort, for that chat only
+    # <home session id>: true = helpers of that chat's card events may also close, park, resolve a job's obligation, drop
+    # a follow-up and leave a note (gateway/kanban_wake_wide.py). Anything but true = they may not.
+    "wide_actions": {},
     "max_concurrent": 10,  # children running at once per gateway, the rest wait; 0 = no cap. limit-reason: the value of DEFAULT_MAX_CONCURRENT (kanban_wake_queue.py)
     "brief_facts": False,  # true = the gateway reads the card, its PR, checks and diff into the child's brief
     "brief_diff_lines": 400,  # with brief_facts: a PR with more changed lines gets its file list, not its diff

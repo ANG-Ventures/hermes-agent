@@ -16,7 +16,7 @@ from agent.session_activity import format_iteration_progress
 from agent.stream_diag import turn_trace_await
 from contextlib import nullcontext, suppress
 from contextvars import copy_context
-from gateway import owner_inbox_note
+from gateway import kanban_wake_carry, owner_inbox_note
 from gateway.channel_pin import declares_fallback, is_pinned
 from gateway.config import Platform
 from gateway.run_topics import telegram_dm_io
@@ -1284,11 +1284,15 @@ class GatewayTurnPrepareMixin:
 
         if inbox_note := await owner_inbox_note.lookup(self, event):
             turn_sidecar_notes.append(inbox_note)
+        carried = await kanban_wake_carry.peek(session_key)
+        if carried.note:
+            turn_sidecar_notes.append(carried.note)
 
         # Stage the notes (one-shot; consumed in run_sync) AFTER the early-out so an aborted turn
         # cannot leak them into the next turn.
         if turn_sidecar_notes and session_key:
             self._set_pending_turn_sidecar_notes(session_key, turn_sidecar_notes)
+            kanban_wake_carry.sent(carried)
 
         # Bind this run generation to the adapter so deferred post-delivery callbacks are released
         # by the run that registered them. The turn's own event carries it too: a busy follow-up's
