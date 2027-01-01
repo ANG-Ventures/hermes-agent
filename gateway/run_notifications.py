@@ -162,27 +162,6 @@ def _mark_internal_notification(text: str) -> str:
     return text + "\n\n" + INTERNAL_NOTIFICATION_FOOTER
 
 
-def _held_reason(source, platform: str, multiplexed: bool, names_bot: bool) -> str:
-    """Why a completion has no transport, naming what is actually missing: the saved receiving bot
-    is down, the saved bot is a guess that no route backs (*names_bot* False, the rule of
-    ``_names_receiving_bot``), or the route never saved one. No reconnect fixes the last two."""
-    from gateway.session_identity import identity_of
-    identity = identity_of(source)
-    runtime = getattr(source, "profile", None) or "default"
-    saved = identity is not None and identity.multiplexed and not identity.transport_inferred
-    if names_bot and saved:
-        return (f"the {platform} bot of profile {identity.transport_profile!r} that received this chat "
-                f"(runtime profile {runtime!r}) is not connected; the row stays pending until it reconnects")
-    if saved:
-        return (f"the {platform} chat of profile {runtime!r} was saved with the bot of profile "
-                f"{identity.transport_profile!r}, but no default-bot route sends that chat to {runtime!r}, so that bot "
-                "may not answer it; the row stays pending until a route covers the chat or a new message records its bot")
-    if multiplexed:
-        return (f"the {platform} route of profile {runtime!r} has no saved receiving bot and no shared bot "
-                f"covers it; the row stays pending until a new message in that chat records the bot")
-    return f"no live {platform} transport for profile {runtime!r}; the row stays pending until it connects"
-
-
 def _raw_process_event_session_id(evt: dict) -> str:
     """Recognize API routes, not malformed structured or partial messaging routes."""
     session_key = str(evt.get("session_key") or "").strip()
@@ -960,7 +939,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         # primary's for a shared-bot satellite; a disconnected bot fails closed to ``{}``.
         from gateway.session_identity import identity_of
         identity = identity_of(source)
-        pinned = self._names_receiving_bot(source, identity)
+        pinned = identity is not None and self._names_receiving_bot(source, identity)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
         adapters = self._adapters_for_profile(
             identity.transport_profile if pinned else getattr(source, "profile", None))
         try:
@@ -1268,11 +1247,9 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             # The watcher requeues silently every tick; say once per outage which lane has no transport.
             evt["_no_transport"] = True  # stays durable; a restart wait does not hold for it
             if key is not None and key not in warned:
-                from gateway.session_identity import identity_of
                 warned.add(key)
-                logger.warning("Async completion held: %s", _held_reason(
-                    source, platform, getattr(getattr(self, "config", None), "multiplex_profiles", False),
-                    self._names_receiving_bot(source, identity_of(source))))
+                reason = self._held_reason(source, platform)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+                logger.warning("Async completion held: %s", reason)
             return False
         warned.discard(key)
         evt.pop("_no_transport", None)
