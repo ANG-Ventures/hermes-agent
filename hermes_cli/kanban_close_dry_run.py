@@ -46,15 +46,11 @@ def active() -> bool:
 
 @contextlib.contextmanager
 def scope(args: Any) -> Iterator[None]:
-    """Around one CLI verb: a dry run when it is ``complete --dry-run``."""
+    """Around one CLI verb: a dry run when it is ``complete --dry-run``. Enter it only once the board has been opened in
+    this process: the first open may migrate the schema, and that must commit."""
     if getattr(args, "kanban_action", None) != "complete" or not getattr(args, "dry_run", False):
         yield
         return
-    from hermes_cli import kanban_db as kb
-    # A board's first open in this process may migrate its schema, and that must commit. An error here comes again,
-    # and is reported, when the verb opens the board.
-    with contextlib.suppress(Exception), kb.connect_closing():
-        pass
     token = _RUN.set(_Run())
     try:
         yield

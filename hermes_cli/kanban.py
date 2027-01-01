@@ -447,7 +447,7 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
     from hermes_cli.kanban_read import is_read
     read_only = is_read(args) and action not in ("list", "ls")
     read_only = read_only and os.environ.get("HERMES_KANBAN_READ_ONLY", "1") != "0"
-    with board_scope, kbc.read_scope(read_only), _dry.scope(args):
+    with board_scope, kbc.read_scope(read_only):
         # `repair` dispatches BEFORE auto-init: on a corrupt DB init_db() itself raises
         # KanbanDbCorruptError, which would turn every repair into "could not initialize database".
         if action == "repair":
@@ -488,7 +488,7 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
             or action in kb.OPERATOR_ONLY_GATED_ACTIONS
         ):
             try:
-                with kbc.connect_closing() as gate_conn:
+                with _dry.scope(args), kbc.connect_closing() as gate_conn:
                     kb.enforce_operator_flag_gate(
                         gate_conn, _lifecycle_target_ids(args), action,
                         flags=gated_flags,
@@ -548,7 +548,7 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
             # the same gate inside every write transaction the handler opens,
             # so a run claimed in between is never closed by a tokenless
             # override (t_920c6b4a).
-            with kb.operator_flag_gate_scope(
+            with _dry.scope(args), kb.operator_flag_gate_scope(
                 _lifecycle_target_ids(args), action, flags=gated_flags,
             ), actor_scope, event_actor_scope:
                 rc = _dispatch_verb(action, args)
@@ -3825,8 +3825,7 @@ def _goal_gate_error(conn, tid: str, evidence: str, handoff: str, blocked_hint: 
     None to allow."""
     verdicts: dict = {}
     rejection = _goal_mode_handoff_rejection(
-        kb.SqliteRecordStore(conn).get_task(tid), evidence, conn=None if _dry.active() else conn, task_id=tid,
-        verdicts=verdicts,
+        kb.SqliteRecordStore(conn).get_task(tid), evidence, conn=conn, task_id=tid, verdicts=verdicts,
     )
     if rejection is None:
         return None

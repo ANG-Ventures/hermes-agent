@@ -77,7 +77,7 @@ def test_every_refusal_is_printed_not_only_the_first(home, monkeypatch, capsys):
     assert complete(*args, "--dry-run") == 1
     said = capsys.readouterr()
     assert f"REFUSED: {tid}" in said.out
-    for part in ("follow-ups", "ANG-Ventures/r#5", "survivor_unavailable", "no evidence"):
+    for part in ("follow-ups", "ANG-Ventures/r#5", "survivor_unavailable", "no result or summary evidence"):
         assert part in said.err, said.err
     assert state(home) == before
 
@@ -130,6 +130,33 @@ def test_a_done_card_and_an_open_parent_are_refused(home, capsys):
     assert complete(parent, "--summary", "s") == 0
     assert complete(parent, "--summary", "s", "--dry-run") == 1
     assert "already done" in capsys.readouterr().err
+
+
+def test_an_unreachable_goal_judge_is_not_recorded(home, monkeypatch):
+    from hermes_cli import goals
+
+    def judge(**_kw):
+        raise TimeoutError
+
+    monkeypatch.setattr(goals, "goal_judge_available", lambda: True)
+    monkeypatch.setattr(goals, "judge_goal", judge)
+    tid = card(goal_mode=True)
+    before = state(home)
+    assert complete(tid, "--summary", "s", "--dry-run") == 0
+    assert state(home) == before
+    assert complete(tid, "--summary", "s") == 0
+    assert any("judge_error" in row for row in state(home)[0])
+
+
+def test_a_live_run_is_refused_without_touching_it(home, monkeypatch, capsys):
+    tid = card()
+    with kb.connect_closing() as conn:
+        kb.claim_task(conn, tid)
+    monkeypatch.setattr(kb, "_claim_is_live", lambda _row: True)
+    before = state(home)
+    assert complete(tid, "--summary", "s", "--dry-run") == 1
+    assert "a live worker is running it" in capsys.readouterr().err
+    assert state(home) == before
 
 
 def test_help_documents_it(capsys):
