@@ -5733,18 +5733,19 @@ def _cmd_notify_repair_dedupe(args: argparse.Namespace) -> int:
     """
     apply = bool(getattr(args, "apply", False))
     if getattr(args, "all_boards", False):
-        refs = list(swept(kb.list_boards(include_archived=False)))
+        # By plain name, not by handle: under a pin the other boards must fail here, not report the pinned board's
+        # cards (and drop its rows) under their names.
+        slugs = [str(m["slug"]) for m in kb.list_boards(include_archived=False)]
     else:
-        refs = [None]
+        slugs = [None]
     rows: list[dict] = []
     # A board that could not be scanned is a FAILURE, not an all-clear: never
     # print "every card has one subscriber" or exit 0 over it (Prism P1
     # cf49dc4f0623, t_030662ba). The remaining boards are still scanned.
     failed: list[dict] = []
-    for ref in refs:
-        slug = ref.slug if ref is not None else None
+    for slug in slugs:
         try:
-            ctx = (kb.connect_closing(board=ref) if ref is not None
+            ctx = (kb.connect_closing(board=slug) if slug is not None
                    else kb.connect_closing())
             with ctx as conn:
                 board_rows = kb.dedupe_notify_subs(conn, apply=apply)
