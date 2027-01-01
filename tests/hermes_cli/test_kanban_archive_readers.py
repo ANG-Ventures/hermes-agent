@@ -255,7 +255,7 @@ def test_checks_of_a_card_closed_lately_read_its_moved_run(conn, tmp_path):
                      (json.dumps({"pr_url": "https://github.com/ANG-Ventures/hermes-agent/pull/7"}), tid))
         conn.execute("UPDATE tasks SET completed_at = ?, workspace_kind = 'scratch', workspace_path = ? WHERE id = ?",
                      (int(time.time()) - 3 * 86400, str(tree), tid))
-        ks._hold(conn, tid, "survivor_unavailable: no durable survivor")
+    ks._hold(conn, tid, "survivor_unavailable: reclaim held: busy")
 
     def seen():
         return (kanban_receipt.lint(conn),

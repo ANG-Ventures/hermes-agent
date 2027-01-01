@@ -163,6 +163,7 @@ def _main(argv: Optional[Iterable[str]] = None) -> int:
     try:
         if args.db:
             conn = sqlite3.connect(f"file:{args.db}?mode=ro", uri=True)
+            conn.row_factory = sqlite3.Row   # as kb.connect: the store's run reader takes columns by name
         else:
             from hermes_cli import kanban_db as kb
             conn = kb.connect()
