@@ -295,22 +295,22 @@ FROM tasks t LEFT JOIN task_events e ON e.id = (
 WHERE t.status IN ('blocked', 'scheduled') ORDER BY t.id"""
 
 
-def parked_on_card(task_id: str) -> list[str]:
-    """The parked cards of every live board whose park names ``card_done:<task_id>``; one of another board than the
-    default as ``board:id``. Which of several predicates is in force is the sweep's to say (hermes-home
+def parked_on(kind: str, target: str) -> list[str]:
+    """The parked cards of every live board whose park names ``<kind>:<target>`` (``card_done`` or ``obligation_resolved``
+    and an id); one of another board than the default as ``board:id``. Which of several predicates is in force is the sweep's to say (hermes-home
     ``kanban-unblock-when-sweep.py``). Any mention counts here: a park that waits on it is never missed, and one that
     was re-pointed can be named too. An unreadable board raises :class:`KanbanBoardUnreadable`."""
     from hermes_cli import kanban_db_waits as waits
     from hermes_cli.kanban_records import _layout
 
     _kb = _facade()
-    names = re.compile(rf"card_done:(?:[\w-]+:)?{re.escape(task_id)}(?!\w)", re.IGNORECASE)
+    names = re.compile(rf"{kind}:(?:[\w-]+:)?{re.escape(target)}(?!\w)", re.IGNORECASE)
     found: list[str] = []
     for slug, path in _layout():
         try:
             with _kb.connect_closing(path, readonly=True) as conn:
-                rows = waits.find_open(conn, kind="card_done", scope="park") if waits.mode() != "off" else ()
-                typed = {w.task_id for w in rows if names.fullmatch(f"card_done:{w.target}")}
+                rows = waits.find_open(conn, kind=kind, scope="park") if waits.mode() != "off" else ()
+                typed = {w.task_id for w in rows if names.fullmatch(f"{kind}:{w.target}")}
                 found += [tid if slug == _kb.DEFAULT_BOARD else f"{slug}:{tid}"
                           for tid, *texts in conn.execute(_PARK_TEXT_SQL)
                           if tid in typed or any(names.search(text or "") for text in texts)]
