@@ -9,7 +9,12 @@ tunable without a restart. ``kanban.wake_window``, seconds, read at every releas
 * ``quiet_first``: a chat that got no card message for this long gets the next wake at once. 0 = off;
 * ``max_cards`` (default 12): most cards in one message; the rest leave right behind it.
 
-The section's one other key, ``straight_to_chat``, says which events come here with no helper (``kanban_wake_route``).
+``straight_to_chat`` says which events come here with no helper (``kanban_wake_route``).
+
+``sendback_line_only`` (default off, t_0671a813): the line of a send-back whose worker is on it again starts no message.
+It waits (:data:`LINE_ONLY`) for the next message its conversation gets for any other reason. :func:`_ask_board` asks
+the board about it every ``ASK_S``, also after a restart: a run that ends without handing the work back makes the line
+an ordinary wake again, whose wait is counted from its arrival. Off, or no window: every line is an ordinary wake.
 
 A blocked worker's wake never waits and takes everything that waits for its chat along. A wake is a card wake when it
 is a kanban wake or names a card.
@@ -34,6 +39,7 @@ from typing import Any, Iterator, Optional
 
 from gateway.dead_home_wake import wake_cards
 from gateway.kanban_wake_freshness import META_KEY, STRAIGHT, filter_event, holds_read
+from gateway.kanban_wake_route import is_sendback_line, worker_on_it
 from gateway.wake_kind import CARD_ID_KEY, KANBAN, WAKE_SUB_KEY, kanban_wake_sub
 
 logger = logging.getLogger(__name__)
@@ -46,6 +52,9 @@ _BLOCKED_KINDS = frozenset({"blocked", "block_loop_detected"})
 _PIN = "gateway_session_id"
 REFUSED_AT = "refused_at"   # a row's first failed delivery
 TRIED_AT = "tried_at"       # and its last one: the chat is asked again ``RETRY_S`` later, also after a restart
+LINE_ONLY = "line_only"     # in a row that starts no message by itself: why
+ASKED_AT = "asked_at"       # when the board was last asked about that row
+ASK_S = 10.0                # how soon a run that started, or died, is seen
 
 
 @dataclasses.dataclass(frozen=True)
@@ -55,6 +64,7 @@ class Settings:
     max_wait: float = 0
     quiet_first: float = 0
     max_cards: int = DEFAULT_MAX_CARDS
+    sendback_line_only: bool = False
 
     def due(self, first: float, last: float, joined: bool) -> tuple[float, str]:
         """When a window that opened at ``first`` and was last joined at ``last`` releases, and by which rule."""
@@ -82,7 +92,8 @@ def read_settings() -> Settings:
     good = {}
     for name, value in given.items():
         number = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
-        if number and (value >= 0 if name != "max_cards" else value >= 1 and value == int(value)):
+        if isinstance(value, bool) if name == "sendback_line_only" else number and (
+                value >= 0 if name != "max_cards" else value >= 1 and value == int(value)):
             good[name] = value
         else:
             logger.warning("kanban.wake_window.%s=%r is not usable; using the default", name, value)
@@ -100,6 +111,41 @@ def _is_blocked(event: Any) -> bool:
     meta = event.metadata or {}
     return meta.get(WAKE_SUB_KEY) == "needs-input" or any(
         _BLOCKED_KINDS & set(card.get("kinds") or ()) for card in meta.get(META_KEY) or ())
+
+
+def _ask_board(rows: list, cfg: Settings, now: float) -> bool:
+    """Blocking. Set or clear :data:`LINE_ONLY` on the send-back lines among *rows*, and say so in the wake ledger.
+    True when a row changed: the watch then writes the file, so that the next gateway knows what the ledger says."""
+    from gateway import kanban_boomerang_wake as ah
+    from gateway.kanban_watchers_common import _run_in_fresh_context
+
+    on, changed = bool(cfg.sendback_line_only and cfg.min_wait), False
+    for row in rows:
+        cards, was = (row["event"].get("metadata") or {}).get(META_KEY) or (), row.get(LINE_ONLY)
+        if len(cards) != 1 or not is_sendback_line(cards[0]) or (
+                now - row.get(ASKED_AT, -math.inf) < ASK_S if on else not was):
+            continue
+        row[ASKED_AT] = now
+        try:
+            waits, why = worker_on_it(cards[0]) if on else (False, "kanban.wake_window.sendback_line_only is off")
+        except Exception as exc:  # health: allow BLE001 -- unknown: the line is an ordinary wake, as before
+            logger.warning("kanban wake window: runs of %s not read: %s", cards[0]["task_id"], exc)
+            waits, why = False, "the board could not be read"
+        if why == was or not (waits or was):
+            continue
+        changed = True
+        if waits:
+            row[LINE_ONLY] = why
+        else:
+            del row[LINE_ONLY]
+        reason = f"{why} since this send-back: " + (
+            "the line waits for the chat's next message and starts no turn" if waits else "the line may start a turn again")
+        logger.info("kanban wake window: %s %s", cards[0]["task_id"], reason)
+        try:
+            _run_in_fresh_context(lambda: ah.BoomerangWakeState().update_claim(cards[0]["claim_key"], reason=reason))
+        except Exception as exc:  # health: allow BLE001 -- the log line above has it too
+            logger.warning("kanban wake window: ledger row of %s not written: %s", cards[0]["claim_key"], exc)
+    return changed
 
 
 def _per_card(event: Any) -> list:
@@ -160,7 +206,7 @@ async def take(adapter: Any, event: Any) -> bool:
     rows = [_row(key, one, now) for one in _per_card(event)]
     if None in rows:
         return False
-    waiting = any(r["key"] == key for r in store.window)
+    waiting = any(r["key"] == key and LINE_ONLY not in r for r in store.window)
     quiet = cfg.quiet_first and not waiting and now - store.window_sent.get(key, -math.inf) >= cfg.quiet_first
     store.window = [*store.window, *rows]
     try:
@@ -169,7 +215,9 @@ async def take(adapter: Any, event: Any) -> bool:
         store.window = [r for r in store.window if not any(r is mine for mine in rows)]
         return False
     event._gateway_accepted = event._in_wake_window = True
-    if _is_blocked(event) or quiet:
+    if cfg.sendback_line_only and await asyncio.to_thread(_ask_board, rows, cfg, now):
+        store.unsaved = True
+    if _is_blocked(event) or (quiet and not all(LINE_ONLY in row for row in rows if row)):
         await _send(runner, store, key, cfg, "blocked" if _is_blocked(event) else "quiet_first")
     resume(runner)
     return True
@@ -213,9 +261,15 @@ async def release_due(runner: Any) -> list[asyncio.Future]:
     if not store.window:
         return []
     cfg, now = await asyncio.to_thread(read_settings), time.time()
+    if cfg.sendback_line_only or any(LINE_ONLY in row for row in store.window):
+        # Not a row that is on its way: its ledger reason stays the one it left with.
+        idle = [r for r in store.window if r["key"] not in store.window_sends]
+        if await asyncio.to_thread(_ask_board, idle, cfg, now):
+            store.unsaved = True
     chats: dict[str, list] = {}
     for row in store.window:
-        chats.setdefault(row["key"], []).append(row)
+        if LINE_ONLY not in row:
+            chats.setdefault(row["key"], []).append(row)
     sends = []
     for key, rows in chats.items():
         at, rule = cfg.due(rows[0]["at"], rows[-1]["at"], len(rows) > 1)
@@ -269,6 +323,8 @@ async def _release(runner: Any, store: Any, key: str, cfg: Settings, rule: str) 
     for batch in sorted(_batches(pairs, cfg.max_cards, current),
                         key=lambda batch: not any(_is_blocked(event) for _row, event in batch)):
         rows, events, now = [r for r, _e in batch], [e for _r, e in batch], time.time()
+        if all(LINE_ONLY in row for row in rows):   # what it would ride with is closed, or another conversation's
+            continue
         try:
             event = _combined(events) if len(events) > 1 else events[0]
             event._left_wake_window = True
