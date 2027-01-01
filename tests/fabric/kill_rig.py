@@ -214,10 +214,11 @@ def host(root: Path) -> None:
     far.turn = slow
 
     def run(user_message, conversation_history):
-        far.fence.before_model_call(session_id=next(iter(far.fence.agents)))    # the real agent's hook
         from session_rules.turns import repair_message_sequence
         request = [dict(row) for row in conversation_history] + [{"role": "user", "content": user_message}]
         repair_message_sequence(None, request)
+        # The real agent's hook, where it fires: the request is built and goes out next.
+        far.fence.before_model_call(session_id=next(iter(far.fence.agents)))
         held = os.open(root / "tools.jsonl", os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
         os.write(held, (json.dumps({"boot": start["boot"], "text": user_message, "asked": request[-1]["content"],
                                     "said": [row["content"] for row in request if row["role"] == "user"]})
