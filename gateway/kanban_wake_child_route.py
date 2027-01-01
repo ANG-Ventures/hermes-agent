@@ -32,6 +32,8 @@ the parent.
 chain (t_406e8f48): the dispatcher tries each entry in order after the override's route, and an override that
 cannot be used starts on the first entry. With the key set, a flagship parent (Fable, Mythos, Astra) never runs
 such a wake: once the chain is spent the home is told which routes were tried. Key absent = the two rules above.
+A child the provider's safety filter refuses ends the wake on that route. No child's own fallback list holds a
+flagship model (``agent.subagents.card_event``).
 
 Effort: ``wake-effort: <level>`` on the card, ``wake_child.effort_sessions.<home sid>`` and
 ``wake_child.effort``, same precedence; ``none`` or a ``hermes_constants.VALID_REASONING_EFFORTS``
@@ -398,7 +400,8 @@ def cold_route(model: Any, runtime: dict, chain: Optional[list],
                live_routing: Any = None) -> tuple[Any, dict, Optional[list]]:
     """``(model, runtime, chain)`` of a cold wake, from the home session's (t_fdefac57).
 
-    Only a flagship session (Fable, Mythos, Astra) is re-routed; any other model is returned unchanged.
+    Only a flagship session (Fable, Mythos, Astra) is re-routed; any other keeps its model and lane, and its chain
+    loses the flagship rungs (t_c5b7a0f1).
     The re-routed model is the ``opus`` slot, on the session's own lane (a one-seat pin: the lane
     :func:`lane_for_child` gives) when that lane runs the same vendor and does not refuse the id (nor holds its
     one seat for Fable), else on the lane ``model.aliases`` names for ``opus``. It moves to no other lane while
@@ -407,13 +410,16 @@ def cold_route(model: Any, runtime: dict, chain: Optional[list],
     raises :class:`NoColdLane`. A home with no ``opus`` slot is unchanged.
     """
     from gateway.run import _resolve_runtime_agent_kwargs_for_provider
+    from agent.subagents.card_event import without_flagships
     from hermes_cli.fallback_config import remodel_chain_for_child
     from hermes_cli.model_normalize import detect_vendor
     from hermes_cli.model_policy import flagship_model_match
     from hermes_cli.model_registry import resolve, slot_resolve
 
     model_id, slot = slot_resolve(COLD_WAKE_SLOT)
-    if not slot or not model_id or not flagship_model_match(model, {}):
+    if not flagship_model_match(model, {}):
+        return model, runtime, without_flagships(chain)
+    if not slot or not model_id:
         return model, runtime, chain
 
     def lane_of(rt: dict) -> str:
@@ -439,9 +445,8 @@ def cold_route(model: Any, runtime: dict, chain: Optional[list],
             raise NoColdLane(f"cold wake: no usable lane for the {slot} slot ({exc}); "
                              f"not run on {shown(model)}") from exc
     if chain:
-        chain = [rung for rung in remodel_chain_for_child(
-            chain, child_provider=lane_of(runtime), child_model=slot, owner="cold wake") or []
-            if not flagship_model_match(rung["model"], {})] or None
+        chain = without_flagships(remodel_chain_for_child(
+            chain, child_provider=lane_of(runtime), child_model=slot, owner="cold wake")) or None
     return slot, runtime, chain
 
 
@@ -456,6 +461,28 @@ def _configured_slot_runtime(model_id: str) -> dict:
     if seat_fable_reserved(alias.provider, model_id):
         raise Unusable(f"fable_reserved: {shown(model_id)} on {shown(alias.provider)}")
     return _resolve_runtime_agent_kwargs_for_provider(alias.provider, target_model=model_id)
+
+
+def naming_moved(live: dict) -> dict:
+    """``live``, its note naming the route the parent's helper ended on when its own list moved it (t_c5b7a0f1)."""
+    from gateway.kanban_wake_queue import moved_to
+
+    note, to = live.get("wake_model_fallback"), moved_to()
+    if not note or not to:
+        return live
+    return {**live, "wake_model_fallback": re.sub(r", ran on parent [^\s;]+", lambda m: f"{m[0]} and then on {to}", note)}
+
+
+def refused_reason(entry: dict, status: str) -> str:
+    """The owner line for a child the provider's safety filter refused: what was lost, on which route, the card's
+    unchanged state (the deadman still covers it) and the command to read it by hand."""
+    from hermes_cli.kanban_db import render_operator_command
+
+    tid = str(entry.get("task_id") or "?")
+    cmd = render_operator_command(str(entry.get("board") or "default"), "show", tid)
+    where = f" on {entry['child_route']}" if entry.get("child_route") else ""
+    return (f"child refused by the model provider's safety filter{where}; the {entry.get('row') or 'wake'} on {tid} "
+            f"was not read and the card stays {status}. Read it yourself: {cmd}")
 
 
 def child_text(result: dict) -> str:
