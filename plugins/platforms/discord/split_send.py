@@ -119,8 +119,9 @@ class DiscordSplitSendMixin:
             except Exception as e:  # health: allow BLE001 -- every send failure becomes a typed result
                 failure = await self._failed_send(e, target)
                 # A lost connection is a retry in a plain channel; in a forum post it is no refusal: not to go past,
-                # nor to post again.
-                unknown = answer_lost(e) and not failure.retryable and (in_post or isinstance(e, TimeoutError))
+                # nor to post again. But a holder's ``only_try`` goes on itself: nobody else posts the rest.
+                may_be_there = in_post and not (metadata or {}).get("only_try")
+                unknown = answer_lost(e) and not failure.retryable and (may_be_there or isinstance(e, TimeoutError))
                 archived = _is_archived_thread_error(e)
                 if archived:
                     await self._archived_thread_receipt(channel, target, content, reply_to, metadata)

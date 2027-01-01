@@ -7,6 +7,7 @@ import pytest
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms.base import BasePlatformAdapter
 from gateway.platforms.event import MessageEvent
+from gateway.queue_mgmt import claim_inflight
 from gateway.run import GatewayRunner
 from gateway.session import SessionSource, build_session_key
 from gateway.turn_context import TurnContext
@@ -74,6 +75,7 @@ async def test_accepted_steer_and_events_drain_once_in_order(kind):
             break
         delivered.append(text)
         if event is not None:
+            claim_inflight(runner, key, event)   # as its turn does
             delivered_events.append(event)
         result = {"final_response": "done"}
     assert delivered == expected

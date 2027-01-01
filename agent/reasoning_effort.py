@@ -15,7 +15,7 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass
-from typing import Any, Optional, Sequence
+from typing import Any, Mapping, Optional, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +64,16 @@ CODEX_RESPONSES_EFFORTS: tuple[str, ...] = CODEX_GPT56_EFFORTS
 #: xAI Responses — Grok 4.6+ accepts xhigh; older Grok tops out at high.
 XAI_GROK46_EFFORTS: tuple[str, ...] = ("low", "medium", "high", "xhigh")
 XAI_LEGACY_EFFORTS: tuple[str, ...] = ("low", "medium", "high")
+#: Grok ids that ACCEPT ``reasoning.effort`` (verified live against /v1/responses). Other Grok models still reason
+#: natively but 400 on the parameter, so they get no ``reasoning`` key. grok-4.5 and later REJECT "none". A new Grok
+#: needs no entry here: its registry row (``family: grok``) makes it capable (:func:`grok_supports_reasoning_effort`).
+_GROK_EFFORT_CAPABLE_PREFIXES: tuple[str, ...] = (
+    "grok-3-mini", "grok-4.20-multi-agent", "grok-4.3", "grok-4.5", "grok-4.6",
+)
+#: Exact, not a prefix: ``grok-4.7-build*`` are other products, not verified to take the dial.
+_GROK_EFFORT_CAPABLE_IDS: frozenset[str] = frozenset({"grok-4.7"})
+#: ``xhigh`` rounds up to ``max`` where the row lists ``max`` and not ``xhigh`` (no effect on the built-in ladders).
+XAI_OVERRIDES: dict[str, str] = {"xhigh": "max"}
 
 #: Actual Computer relays (SGLang/vLLM).
 ACTUAL_RELAY_EFFORTS: tuple[str, ...] = ("none", "low", "medium", "high", "max")
@@ -178,6 +188,34 @@ def is_no_disable_model(model: Optional[str]) -> bool:
     A slot name resolves first, as in :func:`is_astra_model`."""
     bare = _slot_bare(model)
     return bare.startswith(NO_DISABLE_TIER_PREFIXES) or (bare not in ASTRA_MODEL_IDS and is_astra_model(bare))
+
+
+def _grok_facts(model: Optional[str]) -> tuple[str, Mapping]:
+    """``(bare id, registry row)`` after the slot resolves; the row is ``{}`` for a built-in id or on any error."""
+    from agent.model_identity import model_identity
+
+    identity = model_identity(model)
+    return identity.canonical.rsplit("/", 1)[-1], identity.row or {}
+
+
+def grok_supports_reasoning_effort(model: Optional[str]) -> bool:
+    """The native xAI wire takes ``reasoning.effort`` for this id: a table entry above, or a non-built-in id whose
+    registry row says ``family: grok``. Any other Grok gets no dial."""
+    bare, row = _grok_facts(model)
+    return (
+        bare in _GROK_EFFORT_CAPABLE_IDS or bare.startswith(_GROK_EFFORT_CAPABLE_PREFIXES)
+        or str(row.get("family") or "").strip().lower() == "grok"
+    )
+
+
+def xai_supported_efforts(model: Optional[str]) -> tuple[str, ...]:
+    """Levels the native xAI wire may carry for ``model``: the row's ``efforts`` (never ``none``, which xAI 400s),
+    else the built-in ladder. Clamp with :data:`XAI_OVERRIDES`."""
+    from agent.model_metadata import is_grok_46_family
+
+    bare, row = _grok_facts(model)
+    listed = tuple(level for level in _normalize_declared_efforts(row.get("efforts")) if level != "none")
+    return listed or (XAI_GROK46_EFFORTS if is_grok_46_family(bare) else XAI_LEGACY_EFFORTS)
 
 
 def _slot_bare(model: Optional[str]) -> str:

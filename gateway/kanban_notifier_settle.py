@@ -17,10 +17,10 @@ from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any, AsyncIterator, Awaitable, Callable
 
-from gateway.kanban_home_link import ROUTES, held_wakes
+from gateway.kanban_home_link import held_unread
 from gateway.kanban_watchers_common import _to_thread_process_service, logger
 from gateway.kanban_watchers_notifier import MAX_SEND_FAILURES, finish_wakes, rewind_together, unwritten_settles
-from gateway.wake import StoredRouteUnread, WakeRefused
+from gateway.wake import WakeRefused
 
 #: A put-back waits this long at most for others to share its write, plus the one delivery that runs then. Until it is
 #: written, a gateway that is killed leaves the claim open, as a try its batch has used up. So only a batch on its first
@@ -109,9 +109,7 @@ async def put_back(runner: Any, d: dict) -> None:
 
 async def refund_wake(runner: Any, d: dict, refused: Exception) -> None:
     """The chat is alive and did not take the wake: give its recorded claims back, no attempt counted."""
-    if isinstance(refused, StoredRouteUnread):
-        held_wakes(runner, ROUTES).hold()       # said once for all of them
-    else:
+    if not held_unread(runner, refused):
         logger.info("kanban notifier: wake for %s not taken, kept: %s", d["sub"]["task_id"], refused)
     held = d.get("held")
     if held:

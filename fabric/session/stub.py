@@ -1171,7 +1171,8 @@ class SessionHosts:
                   cancelled: Callable[[], bool] = lambda: False, wait_s: float = host_pin.PIN_WAIT_S,
                   pin: Optional[str] = None, grew: Callable[[], bool] = lambda: False,
                   show: Optional[Callable[[str], Awaitable[Any]]] = None,
-                  on_sent: Callable[[], Awaitable[Any]] = _nothing) -> Optional[dict[str, Any]]:
+                  on_sent: Callable[[], Awaitable[Any]] = _nothing,
+                  deliveries: Collection[Mapping[str, str]] = ()) -> Optional[dict[str, Any]]:
         """Run one turn on the session's pinned computer. None when the turn is not placed (the switch is off, or no
         pin is in force): the caller runs it here, as today. Raises ``host_pin.PinnedHostUnavailable`` or
         ``HostUnavailable`` when the pinned computer cannot take it, and ``NotesUnreadable`` when the hand-over's
@@ -1180,7 +1181,10 @@ class SessionHosts:
         chat holds more messages now than when *has_history* was read. What the reply owes the owner is in
         ``owed``, and stays owed until a message that carried it was delivered (``said``). *show*: shows the chat
         a line while the turn waits (``_waits_for``). *on_sent*: awaited once the turn was sent, before its end is
-        waited for: from then on the computer may hold the message, whatever becomes of this gateway."""
+        waited for: from then on the computer may hold the message, whatever becomes of this gateway.
+        *deliveries*: the messages *message* is made of, each ``{"id", "message"}`` with an id the caller keeps
+        across a restart. The computer runs an id once: a message it began before is left out of the turn, and a
+        turn of nothing else answers ``already_ran`` (``fabric.session.host``)."""
         on = host_pin.sessions_mode(config) == host_pin.FABRIC
         if pin is None:
             pin = await asyncio.to_thread(lambda: host_pin.resolve(store, session_key, config).host) if on else ""
@@ -1273,7 +1277,7 @@ class SessionHosts:
                 "op": "turn", "turn": turn_id, "session_id": session_id, "grant": grant,
                 "grant_age_s": self._clock() - asked_at[0], "message": message, "context_prompt": context_prompt,
                 "platform": platform, "chat": dict(chat) if chat is not None else None,
-                "has_history": has_history})
+                "has_history": has_history, "deliveries": [dict(delivery) for delivery in deliveries]})
             await on_sent()
             while not done.done():
                 await asyncio.wait({done}, timeout=1.0)

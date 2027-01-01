@@ -188,6 +188,45 @@ def _itself(path: Path, kind: Callable[[int], bool]) -> bool:
         raise SessionFileRefused("unknown", f"cannot tell whether {path} is there ({exc}); nothing was changed") from exc
 
 
+def _linkable(home: Path) -> Iterator[Path]:
+    """Each place of ``home`` a session file is reached through or lies at: ``sessions/``, ``.trash`` and the shards in
+    it, every file of ``.trash`` and every database of a shard. Names are matched in any case: a Mac's disk opens a
+    shard ``E8`` as ``e8``. A folder is listed only after it was given, so a caller that stops at a link lists nothing
+    behind one. What may not be listed holds nothing to look at."""
+    def entries(folder: Path) -> list[Path]:
+        try:
+            return sorted(folder.iterdir())
+        except OSError:
+            return []
+
+    yield (sessions := home / "sessions")
+    for folder in entries(sessions):
+        trash = (name := folder.name.casefold()) == ".trash"
+        if trash or re.fullmatch("[0-9a-f]{2}", name):
+            yield folder
+            yield from (path for path in entries(folder) if trash or path.name.casefold().endswith(".db"))
+
+
+def _leads_somewhere(path: Path) -> bool:
+    """Whether ``path`` is a symbolic link and what it leads to is there."""
+    try:
+        return stat.S_ISLNK(os.lstat(path).st_mode) and bool(os.stat(path))
+    except OSError:
+        return False
+
+
+def refuse_links(home: Path, *, broken: bool = False) -> None:
+    """Refuse a home where one of these places (``_linkable``) is a symbolic link that leads somewhere: what is behind it
+    may be another home's, and a verb that makes, moves or deletes a session's file would do that there. Every such verb
+    asks this first but ``fold``, the way back to ``state.db``. A link to nothing (a volume that is not mounted), and a
+    place that may not be looked at, are refused only with ``broken``: nothing can be done through either, and the verb
+    that meets one answers ``unknown`` for that session and goes on with the others."""
+    for path in _linkable(home):
+        if _itself(path, stat.S_ISLNK) if broken else _leads_somewhere(path):
+            raise SessionFileRefused("linked", f"{path} is a symbolic link: session files must live inside the home; "
+                                               "nothing was changed. Put the folder or file itself there")
+
+
 def refuse_unsupported_system() -> None:
     if sys.platform == "win32":
         raise SessionFileRefused("host", "session files are not supported on Windows yet")

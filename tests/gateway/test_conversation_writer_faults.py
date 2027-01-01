@@ -13,12 +13,15 @@ import sqlite3
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from gateway.config import GatewayConfig
+from gateway.run_profile_reconcile import migrate_profile_identity_verb
 from gateway.session import SessionStore
 from persistence.core.errors import StoreContention
+from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_seed import seed_session
 from tests.gateway.test_conversation_writer import (
     _discord, _entry, _id, _loaded, _open, _paused, _profile, _rows, _seed_routes, _settled,
@@ -780,6 +783,225 @@ def test_a_damaged_record_without_a_checksum_moves_no_later_profile(home):
 
     assert _restart(home) == {key: session}
     assert conversations.get(cid).profile == "red"
+
+
+# --- a retry after the old name was used again, and a gateway with a sessions directory of its own ------------------
+
+def _row(cid):
+    row = conversations.get(cid)
+    return row.conversation_id, row.profile, row.session_key, row.current_session_id
+
+
+def _chat_without_a_turn(home, chat):
+    store = _open(home, ALL)
+    route = store.get_or_create_session(_discord(chat, profile="red"))
+    cid = _id(store, route.session_key, "red")
+    store.close_all_db_handles()
+    return route.session_key, route.session_id, cid
+
+
+@pytest.mark.parametrize("live", [False, True], ids=["no gateway", "live gateway"])
+@pytest.mark.parametrize("tied", [True, False], ids=["on record", "no record of it"])
+def test_a_retry_leaves_the_chats_of_a_deleted_replacement_alone(home, child, monkeypatch, live, tied):
+    """811098f2bc27: a deleted red had the same chat. Its routes went with it, its conversation is still red's."""
+    _create(child, "red")
+    key, session, cid = _chat(home, "C1", "red")
+    _renamed(child, "red", "blue")
+    assert _restart(home) == {_blue(key): session}
+    _create(child, "red")
+    _, theirs, other = _chat(home, "C1", "red")
+    child("""
+try:
+    profiles.delete_profile("red", yes=True)
+except profiles.ProfileIdentitySettlementPending:
+    pass  # its own state.db went with it
+""")
+    assert _restart(home) == {_blue(key): session}
+    if not tied:
+        conversations.renames_path().unlink()
+        (home / "profiles" / "blue" / ".conversation-renames.json").unlink()
+
+    if live:
+        store = _settled(_loaded(_open(home, ALL)))
+        monkeypatch.setattr("hermes_cli.profiles._live_default_multiplexer", lambda: True)
+        monkeypatch.setattr("gateway.control_socket.query_gateway_control", lambda _home, _verb, *, params, timeout:
+                            migrate_profile_identity_verb(SimpleNamespace(session_store=store))(params))
+        assert profile_identity.migrate_profile_identity("red", "blue")
+        _settled(store).close_all_db_handles()
+    else:
+        done, output = _retry(child)
+        assert done, output
+
+    assert _restart(home) == {_blue(key): session}
+    assert cid != other
+    assert _row(cid) == (cid, "blue", _blue(key), session)
+    assert _row(other)[:3] == (other, "red", key)
+    assert conversations.of_session(theirs) == other
+
+
+@pytest.mark.parametrize("chat", ["C1", "C2"], ids=["the same chat", "another chat"])
+@pytest.mark.parametrize("fresh", [False, True], ids=["rows written before", "rows to write"])
+def test_a_retry_leaves_a_deleted_replacement_alone_in_a_gateway_that_still_has_its_route(home, fresh, chat):
+    """That gateway had the route before the retry, and that is no sign that the route is the renamed profile's."""
+    _finished_rename(home)
+    mine, session, cid = _chat(home, "C1", "blue")
+    red = _profile(home, "red")
+    key, theirs, other = _chat(home, chat, "red")
+    stale = _settled(_loaded(_open(home, ALL)))
+    shutil.rmtree(red)
+    with open_persistence(profile_scope(home=home)) as store:
+        store.profile_identity.purge_profile("red")
+    if fresh:
+        stale._conversations._written.clear()
+
+    assert profile_identity.migrate_profile_identity("red", "blue")
+    stale._conversations.went()
+    _settled(stale)
+
+    assert [row.conversation_id for row in conversations.live("blue")] == [cid]
+    assert _row(cid) == (cid, "blue", mine, session)
+    assert _row(other) == (other, "red", key, theirs)
+    assert conversations.of_session(theirs) == other
+
+
+def test_a_retry_takes_the_conversation_of_a_route_it_moves_along(home):
+    """The profile was red again when the chat began, and no turn has put the session in its store yet."""
+    _finished_rename(home)
+    red, blue = (home / "profiles" / name for name in ("red", "blue"))
+    blue.rename(red)
+    key, session, cid = _chat_without_a_turn(home, "C1")
+    red.rename(blue)
+    assert conversations.get(cid).profile == "red"
+
+    assert profile_identity.migrate_profile_identity("red", "blue")
+
+    assert _restart(home) == {_blue(key): session}
+    assert _row(cid) == (cid, "blue", _blue(key), session)
+
+
+def test_a_retry_that_cannot_record_what_it_moves_moves_nothing(home, monkeypatch):
+    _finished_rename(home)
+    key, session, _ = _chat_without_a_turn(home, "C1")
+
+    def full(*_):
+        raise OSError("disk full")
+    monkeypatch.setattr(conversations, "record_rename", full)
+    assert not profile_identity.migrate_profile_identity("red", "blue")
+    assert _restart(home) == {key: session}
+
+
+def _two_directories(home):
+    """Two gateways on one state.db, each with a sessions directory of its own; the second one misses the rename."""
+    one, two = (SessionStore(home / name, ALL) for name in ("sessions-a", "sessions-b"))
+    key = one.get_or_create_session(_discord(profile="red")).session_key
+    cid = _id(one, key, "red")
+    assert two.get_or_create_session(_discord(profile="red")).session_key == key
+    _settled(two)
+    release = _paused(two)
+    two._conversations._written.clear()
+    assert one.rekey_profile_routing("red", "blue") == 1
+    return one, two, key, cid, release
+
+
+def test_a_stale_route_of_another_sessions_directory_does_not_replace_the_current_session(home):
+    """3b38f4cf35d8"""
+    one, two, key, cid, release = _two_directories(home)
+    current = one.reset_session(_blue(key)).session_id
+    _settled(one)
+    theirs = two.reset_session(key).session_id
+    _resumed(two, release)
+
+    assert _row(cid) == (cid, "blue", _blue(key), current)
+    assert conversations.of_session(theirs) == cid
+
+
+def test_sessions_directories_that_disagree_leave_the_current_session(home):
+    one, two, key, cid, release = _two_directories(home)
+    third = SessionStore(home / "sessions-c", ALL)
+    third.get_or_create_session(_discord(profile="blue"))
+    _settled(third)
+    current = one.reset_session(_blue(key)).session_id
+    _settled(one)
+    theirs = two.reset_session(key).session_id
+    _resumed(two, release)
+
+    assert _row(cid) == (cid, "blue", _blue(key), current)
+    assert conversations.of_session(theirs) == cid
+
+
+@pytest.mark.parametrize("has_row", [False, True], ids=["no row with the key", "a row with the key"])
+def test_a_keyless_conversation_that_runs_the_saved_session_is_that_chat(home, has_row):
+    """be720ff43a8c: the gateway that renamed saved s-new and ended before it wrote that."""
+    rec.switch(home, conversations="shadow" if has_row else "off")
+    one = _open(home, ALL)
+    key = one.get_or_create_session(_discord(profile="red")).session_key
+    _settled(one)
+    rec.switch(home, conversations="shadow")
+    two = _open(home, ALL)
+    release = _paused(two)
+    _loaded(two)
+    assert one.rekey_profile_routing("red", "blue") == 1
+    if has_row:
+        _settled(one)
+    _paused(one)  # and never released
+    current = one.reset_session(_blue(key)).session_id
+    keyless = conversations.upsert(_discord(), profile="blue", session_key=None, session_id=current)
+    _resumed(two, release)
+
+    cid = conversations.of_key(_blue(key), profile="blue")
+    assert conversations.of_session(current, profile="blue") == cid
+    assert conversations.get(keyless).conversation_id == cid
+    assert conversations.get(cid).current_session_id == current
+    assert conversations.of_session(two.peek_session_id(key)) == cid
+
+
+def test_a_saved_route_that_cannot_be_read_founds_no_conversation(home, monkeypatch):
+    """be720ff43a8c: else a stale session stays the current one when this gateway ends here."""
+    rec.switch(home, conversations="off")
+    one = _open(home, ALL)
+    key = one.get_or_create_session(_discord(profile="red")).session_key
+    rec.switch(home, conversations="shadow")
+    two = _open(home, ALL)
+    release = _paused(two)
+    _loaded(two)
+    _paused(one)  # and never released
+    assert one.rekey_profile_routing("red", "blue") == 1
+
+    def locked(self, session_key):
+        raise StoreContention("database is locked")
+    monkeypatch.setattr(type(two._routing_persistence.routing), "routes_of_key", locked)
+    _resumed(two, release)
+    assert conversations.of_key(_blue(key), profile="blue") is None
+
+
+@pytest.mark.parametrize("later_chat", [False, True], ids=["no chat", "a chat since"])
+def test_a_retry_refuses_when_nothing_is_left_to_tell_a_second_return(home, child, later_chat):
+    """A round trip on record explains the former name, and no session of then is left: a rename that was killed after
+    another return looks the same as the finished one."""
+    _create(child, "red")
+    key, session, _ = _chat(home, "C1", "red")
+    for old, new in (("red", "blue"), ("blue", "red"), ("red", "blue")):
+        _renamed(child, old, new)
+    _restart(home)
+    rec.switch(home, conversations="off")
+    _renamed(child, "blue", "red")
+    rec.switch(home, conversations="shadow")
+    _renamed(child, "red", "blue", killed=True)
+    with sqlite3.connect(home / "profiles" / "blue" / "state.db") as db:
+        db.execute("UPDATE sessions SET session_key = NULL")
+    db.close()
+    _create(child, "red")
+    later, theirs, other = _chat(home, "C2", "red")
+    routes = {key: session, later: theirs}
+    if later_chat:
+        mine, ours, _ = _chat(home, "C3", "blue")
+        routes[mine] = ours
+
+    done, output = _retry(child)
+
+    assert not done and "Nothing was moved" in output, output
+    assert _restart(home) == routes
+    assert conversations.get(other).profile == "red"
 
 
 # --- back to off ------------------------------------------------------------------------------------------------

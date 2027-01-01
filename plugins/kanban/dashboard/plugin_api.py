@@ -939,7 +939,7 @@ class CommentBody(BaseModel):
 def add_comment(task_id: str, payload: CommentBody, request: Request, board: Optional[str] = Query(None)):
     if not payload.body.strip():
         raise HTTPException(status_code=400, detail="body is required")
-    with _board_conn(board) as (board, conn):
+    with _board_conn(board) as (board, conn), _value_error_400():
         _require_task(conn, task_id)
         run_id, session_ref = safe_comment_provenance(task_id)
         mark = _linear_mark(conn)
