@@ -23,7 +23,7 @@ from agent.redact_db_url import _is_template_value, _is_userinfo_placeholder
 _ESCAPED_END = r"\\++u00(?i:0[09a-d]|2[02]|3[ce])"  # NUL, whitespace, ``"``, ``<`` or ``>`` as a JSON escape
 _URL_REST_RE = re.compile(
     r":(?:\\*+/){2}[^\s\"<>\x00,;|'`\[\]\\]*+"
-    r"(?:(?!(?:[,;|'`\[\]]|\\++[nrt]|\[[^\s\"<>\x00\[\]]*+\]\()[\w+.-]++:(?:\\*+/){2}|" + _ESCAPED_END +
+    r"(?:(?!(?:[,;|'`\[\]]|\\++[nrt]|(?:[,;|]!?)?\[[^\s\"<>\x00\[\]]*+\]\()[\w+.-]++:(?:\\*+/){2}|" + _ESCAPED_END +
     r")(?:[,;|'`\[\]]|\\++)[^\s\"<>\x00,;|'`\[\]\\]*+)*+")
 _ESCAPED_END_RE = re.compile(_ESCAPED_END)
 _SEPARATORS = ",;|'`[]\\"  # what can stand where such a URL ends

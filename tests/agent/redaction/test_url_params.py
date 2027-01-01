@@ -534,7 +534,7 @@ def test_a_process_view_cut_inside_a_url_shows_no_credential(monkeypatch, view, 
 
 @pytest.mark.parametrize("unit", ["://", "://a?token=", ":\\/\\/", "x?token=1&", "://a?" + "&token=" * 3, "://a?token=)",
                                   "https://a.example?token=1&", "https://a.example/", ",", ",ws", "\\n", ",ws://h?token=",
-                                  "\\", ":\\", "://a?token=\\", "://a?token=\\u0027", "\\u0027", "'", "\\u003c", "\\u003", "[", "[a](", "[a", "\\n\\"])
+                                  "\\", ":\\", "://a?token=\\", "://a?token=\\u0027", "\\u0027", "'", "\\u003c", "\\u003", "[", "[a](", "[a", ",![a", "\\n\\"])
 def test_repeated_url_parts_are_read_in_linear_time(unit):
     from agent.redaction.url_params import mask_url_param_secrets
 
