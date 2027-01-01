@@ -278,6 +278,7 @@ class HindsightClient(_DirectRestMem0Client):
                 # A version of the route from before ``note``: it did nothing.
                 error.no_route = e.code == 400 and self._detail(e).endswith(" that this route does not read")   # ty: ignore[unresolved-attribute]
             error.rejected = 300 <= e.code < 500 and e.code != 408   # answered, and nothing was done
+            e.close()   # the error keeps it, and an unread body would keep its socket open
             error.http = e   # ty: ignore[unresolved-attribute]
             raise error from None
 
