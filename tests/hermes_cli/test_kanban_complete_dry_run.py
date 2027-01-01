@@ -89,12 +89,12 @@ def test_work_that_is_not_pushed_is_captured_only_by_the_real_close(home, tmp_pa
     (ws / "repo" / "a.py").write_text("x = 1\n")
     git(ws / "repo", "add", "a.py")
     git(ws / "repo", "commit", "-q", "-m", "work")
-    tid = card(workspace_kind="dir", workspace_path=str(ws))
+    tid = card(workspace_kind="scratch", workspace_path=str(ws))
     before = state(home)
     assert complete(tid, "--summary", "s", "--dry-run") == 0, capsys.readouterr().err
-    assert state(home) == before
+    assert state(home) == before and (ws / "repo" / "a.py").exists()
     assert complete(tid, "--summary", "s") == 0
-    assert state(home)[1].keys() - before[1].keys()     # the real close stores the bundle
+    assert [p.name for p in home.rglob("*.bundle")] == ["implementation-0.bundle"]
 
 
 def test_an_open_pr_is_reported_and_github_is_only_read(home, monkeypatch, capsys):
