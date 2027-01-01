@@ -1390,17 +1390,21 @@ types in `kanban.wake_window.straight_to_chat` start no helper: the event goes t
 card's chat as one line, in the combined message when the window is on. The list is read
 at every event, with no restart. Empty (the default) means every event keeps its helper.
 
-| Name | Event |
-|---|---|
-| `blocked_assess` | a worker blocked; it does not wait in the window |
-| `review-hold-landed` | a PR merged and its card is still open |
-| `review-hold-held` | a card was handed back and sits in the review hold |
-| `detached-run-ok` | a background job ended with exit code 0 |
-| `detached-run-failed` | a background job ended with any other exit code |
-| `changes_requested` | a reviewer sent the work back |
-| `prism-sendback` | the notice of a reviewer's send-back |
-| `closer-follow-ups` | follow-ups listed at close need a card or a drop |
-| `obligation-reconciler` | an open obligation is due |
+The list is meant for events a helper seldom settles. In one measured week the helper
+settled 0% to 21% of each of the nine types below, and the chat then made the decision
+anyway, so the helper only added its run and its delay.
+
+| Name | Event | Why it goes straight to the chat |
+|---|---|---|
+| `blocked_assess` | a worker blocked; it does not wait in the window | the worker asks for a ruling, which only the chat gives |
+| `review-hold-landed` | a PR merged and its card is still open | the chat closes the card or says why it waits; the PR state is on the line |
+| `review-hold-held` | a card was handed back and sits in the review hold | the hold ends with the chat's own ruling |
+| `detached-run-ok` | a background job ended with exit code 0 | the chat started the job for a next step that it knows; exit code and last log line are on the line |
+| `detached-run-failed` | a background job ended with any other exit code | as above: the chat decides whether to run it again or to fix it |
+| `changes_requested` | a reviewer sent the work back | the worker starts again by itself; the chat only needs to know, and now and then rules on a finding |
+| `prism-sendback` | the notice of a reviewer's send-back | as above |
+| `closer-follow-ups` | follow-ups listed at close need a card or a drop | the chat decides, for each one, a card or a drop |
+| `obligation-reconciler` | an open obligation is due | the obligation is the chat's own open decision |
 
 Any other name is the event's `row` in the wake ledger, or for a `mechanical_wake` the
 `source` its producer gave.
@@ -1415,8 +1419,9 @@ A line has the card's status and assignee, each PR with its state and head, for 
 exit code and the last log line, and then the event's own words. It is at most 400
 characters and ends with `more on the card` when it was cut. An event whose card is done
 or archived by the time it would leave is dropped, and so is one the chat has already
-acted on (it closed the card, sent it back or approved it). The reason is in the wake
-ledger.
+acted on since the event (it closed the card, sent it back or approved it). That also
+holds for a combined message that waits behind the chat's running turn: a card's line
+leaves it when all its events are overtaken. The reason is in the wake ledger.
 
 #### The wake ledger
 

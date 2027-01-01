@@ -13,7 +13,9 @@ import pytest
 import yaml
 
 from gateway import kanban_owner_wake as ow
+from gateway import kanban_wake_freshness as fresh
 from gateway import kanban_wake_window as window
+from gateway import run_busy
 from gateway.wake_kind import CARD_ID_KEY
 from hermes_constants import get_hermes_home
 from tests.gateway._kanban_wake_tick import tick
@@ -95,6 +97,12 @@ def _write(tid, event) -> int:
 def _status(tid, status):
     with kb.connect_closing() as conn, kb.write_txn(conn):
         conn.execute("UPDATE tasks SET status = ? WHERE id = ?", (status, tid))
+
+
+def _chat_acts(env, tid, at):
+    with kb.connect_closing() as conn, kb.write_txn(conn):
+        conn.execute("INSERT INTO task_events (task_id, kind, payload, created_at, actor_session_id) VALUES (?,?,?,?,?)",
+                     (tid, "changes_requested", "{}", at, env["group"].session_id))
 
 
 def _claim(tid, event_id) -> dict:
@@ -227,12 +235,75 @@ def test_a_waiting_event_the_chat_already_acted_on_is_dropped(env):
     _window(straight_to_chat=list(EVENTS), min_wait=120, max_wait=600)
     event = _write(tid, EVENTS["review-hold-held"][0])
     assert tick(env) == []
-    with kb.connect_closing() as conn, kb.write_txn(conn):
-        conn.execute("INSERT INTO task_events (task_id, kind, payload, created_at, actor_session_id) VALUES (?,?,?,?,?)",
-                     (tid, "changes_requested", "{}", 4_000_000_000, env["group"].session_id))
+    _chat_acts(env, tid, 4_000_000_000)
     assert _release(env) == []
     row = _claim(tid, event)
     assert row["outcome"] == "dropped" and "stale-superseded" in row["reason"]
+
+
+@pytest.mark.parametrize("acted, dropped", [(-30, True), (-60, False), (-90, False)])
+def test_what_the_chat_did_counts_from_the_event_not_from_its_line(env, acted, dropped):
+    """The event is 60 s old when its line is made. Prism f8e46e71bd8b."""
+    tid, now = _open_card(env), int(time.time())
+    _window(straight_to_chat=list(EVENTS))
+    event = _write(tid, EVENTS["review-hold-held"][0])
+    with kb.connect_closing() as conn, kb.write_txn(conn):
+        conn.execute("UPDATE task_events SET created_at = ? WHERE id = ?", (now - 60, event))
+    _chat_acts(env, tid, now + acted)
+    (turn,) = tick(env)
+    assert fresh.filter_event(turn) is dropped
+    assert _claim(tid, event)["outcome"] == ("dropped" if dropped else "straight_to_chat")
+
+
+def _digest(env, *events):
+    """The combined message of *events* ``(card, name)``, as it waits behind the chat's running turn."""
+    _window(straight_to_chat=list(EVENTS), min_wait=120, max_wait=600)
+    ids = [_write(tid, EVENTS[name][0]) for tid, name in events]
+    assert tick(env) == []
+    _release(env)
+    (digest,) = env["adapter"].handled
+    return digest, ids
+
+
+def test_a_closed_card_leaves_the_combined_message_that_waits_behind_a_turn(env):
+    """Prism b8530cede2d2."""
+    tid, other = _open_card(env), _open_card(env)
+    digest, (event, kept) = _digest(env, (tid, "detached-run-failed"), (other, "detached-run-ok"))
+    _status(tid, "done")
+    assert fresh.filter_event(digest) is False
+    assert tid not in digest.text and f"- {other}" in digest.text and "1 more card need you" in digest.text
+    row = json.loads(ah.BoomerangWakeState().archive_path.read_text().splitlines()[-1])
+    assert (row["key"], row["outcome"], row["reason"]) == (
+        ah.claim_key("default", tid, event), "dropped", "the card is done")
+    assert _claim(other, kept)["outcome"] == "straight_to_chat"
+    _status(other, "archived")
+    assert fresh.filter_event(digest) is True   # nothing is left: no turn
+
+
+def test_a_line_that_is_not_all_overtaken_stays_whole(env):
+    """The chat acted between the two events of one card; and a wake of another kind shares the other card's line."""
+    tid, other = _open_card(env), _open_card(env)
+    digest, (first, second, third) = _digest(
+        env, (tid, "detached-run-failed"), (tid, "prism-sendback"), (other, "detached-run-ok"))
+    first_card = next(c for c in digest.metadata[fresh.META_KEY] if c["claim_key"] == ah.claim_key("default", tid, first))
+    first_card["event_ts"] -= 60
+    _chat_acts(env, tid, int(first_card["event_ts"]) + 30)
+    digest._wake_digest["cards"][other]["kinds"].append("deadman")
+    digest.text = run_busy._render_wake_digest(digest._wake_digest)
+    _status(other, "done")
+    before = digest.text
+    assert fresh.filter_event(digest) is False and digest.text == before
+    assert {_claim(t, e)["outcome"] for t, e in ((tid, first), (tid, second))} == {"straight_to_chat"}
+
+
+def test_a_combined_message_with_a_persons_words_is_not_rewritten(env):
+    tid, other = _open_card(env), _open_card(env)
+    digest, _ids = _digest(env, (tid, "detached-run-failed"), (other, "detached-run-ok"))
+    digest.text += "\n\nand what about the release?"
+    _status(tid, "done")
+    _status(other, "done")
+    before = digest.text
+    assert fresh.filter_event(digest) is False and digest.text == before
 
 
 def test_an_owner_comment_does_not_drop_a_blocked_worker(env):
@@ -260,13 +331,14 @@ def test_a_refused_line_is_posted_once_and_its_turn_is_tried_again(env):
     assert len([s for s in env["adapter"].sent if "[card event]" in s]) == 1
 
 
-def test_an_event_cut_by_a_restart_still_reaches_the_chat(env):
+@pytest.mark.parametrize("cut", [asyncio.CancelledError, RuntimeError])
+def test_an_event_cut_by_a_restart_or_an_error_still_reaches_the_chat(env, cut):
     tid = _open_card(env)
     _window(straight_to_chat=list(EVENTS))
     _write(tid, EVENTS["detached-run-failed"][0])
 
     async def killed(*_a):
-        raise asyncio.CancelledError
+        raise cut
 
     send = ah.wake_route.send
     env["monkeypatch"].setattr(ah.wake_route, "send", killed)
