@@ -194,15 +194,16 @@ def _drop_repeated_recall_lines(text: str) -> str:
     return "\n".join(kept)
 
 
-def build_memory_context_block(raw_context: str) -> str:
-    """Wrap prefetched memory in a fenced block with system note."""
+def build_memory_context_block(raw_context: str, *, drop_repeats: bool = True) -> str:
+    """Wrap prefetched memory in a fenced block with system note. ``drop_repeats=False``: the entries were already
+    compared whole, so a line two of them share stays in both."""
     if not raw_context or not raw_context.strip():
         return ""
     sanitized = sanitize_context(raw_context)
     if sanitized != raw_context:
         # Stays keyed on sanitization alone: a deduped bullet is routine, not a provider fault.
         logger.warning("memory provider returned pre-wrapped context; stripped")
-    clean = _drop_repeated_recall_lines(sanitized)
+    clean = _drop_repeated_recall_lines(sanitized) if drop_repeats else sanitized
     return (
         "<memory-context>\n"
         "[System note: The following is recalled memory context, "

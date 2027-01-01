@@ -158,18 +158,39 @@ class PendingWakes:
         self.window_sends: dict[str, Any] = {}
         self.window_watch: Any = None
         self.write_lock = threading.Lock()
-        self._load()
+        # Why the file could not be read, "" once it was. Until then its wakes are unknown: nothing is added and
+        # nothing is written over them (Prism c0abbb1fb456). ``_state`` tries again each time it is asked.
+        self.unread = "not read yet"
+        self.load()
 
-    def _load(self) -> None:
+    def load(self) -> None:
         try:
-            raw = json.loads(self.path.read_text(encoding="utf-8-sig"))
-        except (OSError, ValueError):
+            raw = self._read()
+        except OSError as exc:
+            if self.unread != str(exc):     # once, not at every try
+                logger.warning("kanban wake deferred: cannot read state %s: %s; retrying", self.path, exc)
+            self.unread = str(exc) or repr(exc)
             return
-        rows = raw.get("pending") if isinstance(raw, dict) else None
+        rows, window = raw.get("pending"), raw.get("window")
         if isinstance(rows, dict):
             self.rows = {str(k): v for k, v in rows.items() if isinstance(v, dict)}
-        window = raw.get("window") if isinstance(raw, dict) else None
         self.window = [r for r in window if isinstance(r, dict)] if isinstance(window, list) else []
+        self.unread = ""
+
+    def _read(self) -> dict:
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8-sig"))
+            if isinstance(raw, dict):
+                return raw
+        except FileNotFoundError:
+            return {}
+        except ValueError:
+            pass
+        # No later read can help a damaged file. It is kept beside the new one, and beside an earlier damaged one.
+        aside = self.path.with_name(f"{self.path.name}.damaged-{time.time_ns()}")
+        os.replace(self.path, aside)
+        logger.error("kanban wake deferred: state %s is damaged; kept as %s", self.path, aside.name)
+        return {}
 
     def ready(self, on: bool, known: bool) -> list[tuple[str, dict]]:
         """``known`` False: the board's home has not said its mode, and every wake waits. The mode says what may end a
@@ -186,6 +207,8 @@ class PendingWakes:
             self._write()
 
     def _write(self) -> None:
+        if self.unread:
+            raise OSError(f"{self.path} is not read yet: {self.unread}")
         data = json.dumps({"pending": self.rows, **({"window": self.window} if self.window else {})})
         tmp = None
         try:
@@ -473,6 +496,8 @@ def _state(runner: Any) -> PendingWakes:
         if state is None:
             state = PendingWakes(state_path())
             runner._kanban_pending_wakes = state
+        elif state.unread:
+            state.load()
         return state
 
 
@@ -507,6 +532,8 @@ def prepare(runner: Any) -> None:
             state.prepared, state.unlisted = False, set()
         return
     state = _state(runner)
+    if state.unread:    # the next call tries again
+        return
     with state.import_lock:
         if not state.prepared:
             _import(state, _active_profile(runner))
@@ -577,11 +604,14 @@ async def record(runner: Any, **fields: Any) -> dict:
     """Add one pending row and make it durable before returning.
 
     Raises ``OSError`` when the write fails; the row is rolled back first so a
-    retried claim does not leave a memory-only twin that fires later.
+    retried claim does not leave a memory-only twin that fires later. So does a
+    state file that cannot be read.
     """
     import asyncio
 
-    state = _state(runner)
+    state = await asyncio.to_thread(_state, runner)    # it may read the file, and move a damaged one
+    if state.unread:
+        raise OSError(f"{state.path} is not read yet: {state.unread}")
     key = row_key(fields.get("board"), fields["sub"])
     previous = state.rows.get(key)
     refs = fields.get("wake_refs")
@@ -792,10 +822,7 @@ async def tick(runner: Any, *, now: Optional[float] = None,
     """:func:`_fire_due`. It is the last step of a notifier tick, so it also reports the wakes this tick held because
     the routing index or the conversation store cannot be read, the notifier's own included."""
     import asyncio
-    from gateway import kanban_wake_window
 
-    await kanban_wake_window.release_due(runner)
-    kanban_wake_window.resume(runner)   # after a boot nothing else watches what waited
     try:
         return await _fire_due(runner, now, downgrade)
     finally:
@@ -804,7 +831,7 @@ async def tick(runner: Any, *, now: Optional[float] = None,
             store = runner.session_store
             held.ticked(store.routing_index_path(), await off_loop(runner, store.routes_unread))
         held = held_wakes(runner, CHATS)
-        for _ in _state(runner).unlisted:
+        for _ in (await asyncio.to_thread(_state, runner)).unlisted:
             held.hold()
         if held.silence is not None:
             path, unread = await asyncio.to_thread(_chats_unread)
@@ -831,7 +858,7 @@ async def _fire_due(runner: Any, now: Optional[float], downgrade: Optional[Calla
     except Exception as exc:
         logger.exception("kanban deferred import unavailable (%s); retrying", exc)
         return 0
-    state = _state(runner)
+    state = await asyncio.to_thread(_state, runner)
     if not state.rows and not state.unsaved:
         return 0
     on = mode == "on"

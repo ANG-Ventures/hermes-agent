@@ -34,6 +34,9 @@ class Hold:
     held_head: Optional[str]
     board: str
     operator_heads: Optional[str] = None  # a board no writer has opened since the upgrade lacks the column
+    session: Optional[str] = None   # these three: None = unknown, '' = the setter gave none
+    until: Optional[str] = None
+    set_head: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -645,7 +648,61 @@ def _text(value):
     return value.strip()
 
 
-def _set(c, key, row, proof, *, importing=False):
+_SAID = ('session', 'until', 'set_head')
+
+
+def _said(row):
+    """What the setter said beside the reason, per :data:`_SAID`: None when the caller does not know it, '' for none."""
+    values = [row.get(name) for name in _SAID]
+    if not all(v is None or isinstance(v, str) for v in values):
+        raise ValueError('expected text in session, until and set_head')
+    session, until, head = (v.strip() if v else v for v in values)
+    return session, until, _sha(head) if head else head
+
+
+def _agree(had, said):
+    """No value that both know differs."""
+    return not any(None not in pair and pair[0] != pair[1] for pair in zip(had, said))
+
+
+_LIFT = ('lifted_at', 'lifted_head', 'lifted_by', 'lift_reason')
+
+
+def _replayed(c, hold, proof, named):
+    """The rows a replayed hold changed (0 or 1), or None when no row is that hold. A value the row does not know is no
+    mismatch, but it is no match either: such a row is this hold when both are open or have the same lift, or when
+    each hold of the batch that can be meant (`named`: what the setters of those with the same fields said) has a row,
+    and this is the only one or no row would take the lift. Only an operator's import may
+    fill in what a row does not know, since a session or an event decides who lifts the hold, or bring it a lift it
+    missed: a later one, or one for every head. A row lifted for every head stays so."""
+    fields, said, lift = hold
+    found = []
+    for row_id, at, head, *had in c.execute(f'''SELECT id, lifted_at, lifted_head, {', '.join(_SAID)} FROM pr_holds
+            WHERE repo=? AND number=? AND task_id IS NULL AND cause=? AND reason=? AND set_by=? AND set_at=? AND reads IS ? ORDER BY id''', fields):
+        if _agree(had, said):
+            sure = None not in said and tuple(had) == said
+            missed = lift[0] is not None and (at is None or bool(head) and (lift[0] > at or not lift[1]))
+            found.append((not sure, (at, head) != lift[:2], sum(v is None for v in had), row_id, missed, had))
+    if not found:
+        return None
+    unsure, other_state, _, row_id, missed, had = min(found)
+    if unsure and other_state:
+        meant = sum(any(_agree(row[-1], other) for row in found) for other in named)
+        if meant > len(found) or len(found) > 1 and any(row[4] for row in found):
+            return None
+        if len(found) > 1:   # whichever row it is, its lift stands
+            return 0
+    new = {name: say for name, old, say in zip(_SAID, had, said) if old is None and say is not None}
+    if missed:
+        new.update(zip(_LIFT, lift))
+    if proof != 'operator' or not new:
+        return 0
+    return c.execute(f"UPDATE pr_holds SET {', '.join(name + '=?' for name in new)} WHERE id=?",
+                     (*new.values(), row_id)).rowcount
+
+
+def _hold(key, row):
+    """A given hold -> (what names it, what its setter said beside the reason, its lift)."""
     cause = row.get('cause', 'operator')
     reads = row.get('reads')
     if cause not in _CAUSES or (reads is not None and (not isinstance(reads, list) or
@@ -656,25 +713,29 @@ def _set(c, key, row, proof, *, importing=False):
         raise ValueError('expected integer set_at and optional lifted_at')
     head, by = row.get('lifted_head'), row.get('lifted_by')
     if lifted is not None:
-        head, by = _sha(head), _text(by)
+        head = None if 'lifted_head' in row and head is None else _sha(head)   # a given null: for every head
+        by = _text(by)
     elif head is not None or by is not None:
         raise ValueError('a batch lift needs lifted_at, lifted_head, lifted_by')
     fields = (*key, cause, _text(row.get('reason')), _text(row.get('set_by')), at,
               json.dumps(reads) if reads is not None else None)
-    if importing and c.execute('''SELECT 1 FROM pr_holds WHERE repo=? AND number=? AND task_id IS NULL
-                                  AND cause=? AND reason=? AND set_by=? AND set_at=? AND reads IS ?''', fields).fetchone():
-        return 0   # replay must not reopen a hold lifted since the import
+    return fields, _said(row), (lifted, head, by, row.get('lift_reason'))
+
+
+def _set(c, hold, proof):
+    fields, said, lift = hold
     return c.execute("""INSERT INTO pr_holds(repo,number,cause,reason,set_by,set_at,reads,blocks,set_proof,
-                        lifted_at,lifted_by,lifted_head,lift_reason) VALUES (?,?,?,?,?,?,?,'all',?,?,?,?,?)""",
-                     (*fields, proof, lifted, by, head, row.get('lift_reason'))).rowcount
+                        lifted_at,lifted_head,lifted_by,lift_reason,session,until,set_head)
+                        VALUES (?,?,?,?,?,?,?,'all',?,?,?,?,?,?,?,?)""",
+                     (*fields, proof, *lift, *said)).rowcount
 
 
 def _set_many(c, args, who, proof):
     if args.batch is None:
         if not args.pr or not args.reason:
             raise ValueError('hold set requires PR and --reason, or --batch FILE')
-        return _set(c, _pr_key(args.pr), dict(reason=args.reason, set_by=args.set_by or who,
-                    set_at=int(time.time()), cause=args.cause, reads=args.reads), proof)
+        return _set(c, _hold(_pr_key(args.pr), dict(reason=args.reason, set_by=args.set_by or who,
+                    set_at=int(time.time()), cause=args.cause, reads=args.reads)), proof)
     if args.pr:
         raise ValueError('hold set --batch takes no PR argument')
     rows = json.loads(Path(args.batch).read_text(encoding='utf-8-sig'))
@@ -683,12 +744,19 @@ def _set_many(c, args, who, proof):
     # Anyone may set a hold: hermes-home mirrors its ledger here from cron jobs, which have no operator token.
     if proof != 'operator' and any(isinstance(row, dict) and row.get('lifted_at') is not None for row in rows):
         raise ValueError('only an operator may import a lifted hold')
-    count = 0
+    holds = []
     for row in rows:
         if not isinstance(row, dict) or type(row.get('number')) is not int or row.get('task_id') is not None:
             raise ValueError('expected a PR-only batch row with an integer number')
         key = _pr_key(f"{row.get('repo')}#{row['number']}")
-        count += _set(c, key, row, proof, importing=True)
+        holds.append(_hold(key, row))
+    named = {}
+    for fields, said, _ in holds:   # the same hold given twice is one
+        named.setdefault(fields, set()).add(said)
+    count = 0
+    for hold in holds:
+        changed = _replayed(c, hold, proof, named[hold[0]])
+        count += _set(c, hold, proof) if changed is None else changed   # a replay never reopens a lifted hold
     return count
 
 

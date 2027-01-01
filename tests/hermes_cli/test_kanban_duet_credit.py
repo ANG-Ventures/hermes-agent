@@ -254,6 +254,33 @@ def test_a_host_that_cannot_run_the_duet_loop_keeps_the_card_on_its_route(home, 
         assert (got is not None) is moves
 
 
+@pytest.mark.parametrize("host, moves", [("ace-ai", True), ("gpu-box", False), ("msa2-1", False)])
+def test_the_readiness_table_says_which_hosts_take_a_duet_start(request, doors, monkeypatch, caplog, host, moves):
+    """t_081f71eb: every green host has the profile's own door, only some have Duet's. Nothing is stubbed between the
+    table and the choice; a host without the door leaves the card on its route and the log says so."""
+    from providers import register_provider
+    from providers.base import ProviderProfile
+    from hermes_cli import kanban_loop_host, kanban_loop_stub
+    root, commit = request.getfixturevalue("home"), "a" * 40
+    monkeypatch.setattr(kanban_loop_stub, "runtime_commit", lambda: commit)
+    _config(root, kanban={"worker_loop_default": "host"})
+    _worker(root, providers={"claude-alr": {"base_url": "http://127.0.0.1:18818/v1", "key_env": "RIG_KEY"}})
+    (root / "profiles" / "w" / ".env").write_text("RIG_KEY=sk-rig...cdef\n")
+    register_provider(ProviderProfile(name=duet.PROVIDER, base_url="http://127.0.0.1:18824/v1", keyless_door=True))
+    (root / "state").mkdir(exist_ok=True)
+    (root / "state" / kanban_loop_host.READINESS_FILE).write_text(
+        f"Dispatcher commit: {commit}\nRelay door asked: 18818 (daedalus)\nAlso answers: 18824 (duet) on ace-ai\n\n"
+        "Green in every column: ace-ai, gpu-box, msa2-1 (3 of 3)\n")
+    placed = SimpleNamespace(name=host)
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="x", assignee="w")
+        assert kanban_loop_host.stays(conn, kb.get_task(conn, tid), placed) is None     # its own route loops there
+        with caplog.at_level("INFO", logger=duet.__name__):
+            got = _ask(conn, tid, "w", host=placed)
+    assert (got and got[0]) == (("opus-t", duet.PROVIDER) if moves else None)
+    assert (f"{tid} stays on claude-alr, {host} cannot run a Duet loop" in caplog.text) is not moves
+
+
 @pytest.mark.parametrize("keyless", [True, False])
 def test_a_keyless_door_needs_no_login_sent_to_a_pool_host(home, keyless):
     """claude-duet's key is a placeholder its plugin sets where it loads: without this no pool host could run its loop."""

@@ -9,11 +9,14 @@ tests drive the real sweep on a real session store; the chat doubles answer ``hi
 import asyncio
 import time
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
 import tests.e2e.conftest  # noqa: F401  # its discord.py double has to be in place before the plugin is imported
 import discord
+from gateway.platforms.event import MessageEvent
+from gateway.run import GatewayRunner
 from plugins.platforms.discord import restart_backfill_sweep
 from plugins.platforms.discord.adapter import _DiscordRestartRecoveryState
 from tests.discord.test_restart_backfill import (
@@ -105,12 +108,21 @@ def _finished(state, message):
 
 
 def _admits(adapter, *, unless=lambda msg: False):
+    """The gateway takes every message, and a command begins at once (``GatewayRunner`` notes that before it acts)."""
     adapter._ready_event.set()
 
     async def dispatch(msg):
         adapter._dispatched.append(msg)
+        if adapter._typed_command(msg):
+            await adapter.note_command_starts(SimpleNamespace(message_id=str(msg.id)))
         return not unless(msg)
     adapter._dispatch_incoming_message = dispatch
+
+
+async def _ran_live(adapter, message):
+    """A command heard live that began."""
+    adapter._note_heard(message)
+    await adapter.note_command_starts(SimpleNamespace(message_id=str(message.id)))
 
 
 @pytest.mark.asyncio
@@ -129,7 +141,8 @@ async def test_a_busy_chat_is_read_past_any_number_of_messages_to_the_one_typed_
     await adapter._backfill_missed_messages()
 
     assert _texts(adapter) == ["typed while the gateway was down"]
-    assert chat.reads == [{"after": _id_of(chat, "talk 129"), "limit": None}], "one read, from the last message heard"
+    assert chat.reads == [{"after": _id_of(chat, "talk 30"), "limit": None}], \
+        "one read, over the last 100 heard: one Discord skipped among them shows only there"
 
 
 def _id_of(chat, content):
@@ -247,7 +260,7 @@ async def test_a_typed_command_runs_once(home):
     the gateway was down runs once, at whatever later start."""
     adapter, _store, _db = _build_adapter_with_store(home)
     dm = _Chat(987121, dm_with=PERSON)
-    adapter._note_heard(dm.say(_id(200), f"<@{BOT.id}> /new"))
+    await _ran_live(adapter, dm.say(_id(200), f"<@{BOT.id}> /new"))
     adapter._note_heard(dm.say(_id(100), "the last message heard"))
     dm.say(_id(4), "/retry")
     _admits(adapter)
@@ -541,10 +554,10 @@ async def test_a_message_steered_into_a_turn_is_finished_with_that_turn_and_not_
     assert state.open_chats()[2] == []
 
 
-def _dealt_with_live(adapter, chat):
+async def _dealt_with_live(adapter, chat):
     """A command and a typed answer intake consumed, both heard live in ``chat``: neither leaves a transcript row."""
     command, answer = chat.say(_id(40), "/new"), chat.say(_id(30), "TYPEDANSWER the blue one")
-    adapter._note_heard(command)
+    await _ran_live(adapter, command)
     adapter._note_heard(answer)
     adapter.note_inbound_settled(SimpleNamespace(message_id=str(answer.id)))
 
@@ -566,7 +579,7 @@ async def _a_start_that_does_not_read(adapter, dm, how):
         await adapter._backfill_missed_messages()
         dm.history = history
         assert _texts(adapter) == []
-    _dealt_with_live(adapter, dm)
+    await _dealt_with_live(adapter, dm)
     return _restarted(adapter)  # the kill, before any sweep read the chat
 
 
@@ -709,7 +722,7 @@ async def test_recording_a_heard_message_never_stops_its_dispatch(home, monkeypa
         resolved=discord.DeletedReferencedMessage(discord.MessageReference(message_id=1, channel_id=dm.id)))
     await adapter._heard_message(reply)
 
-    monkeypatch.setattr(adapter, "_typed_command", lambda message: 1 / 0)
+    monkeypatch.setattr(adapter._restart_recovery, "note_message", lambda message: 1 / 0)
     await adapter._heard_message(dm.say(_id(1), "a shape the note cannot read"))
 
     assert _texts(adapter) == ["a reply to a deleted message", "a shape the note cannot read"]
@@ -745,7 +758,8 @@ async def test_a_command_only_intake_recognizes_runs_once(home, text, slash_comm
     adapter, _store, _db = _build_adapter_with_store(home)
     adapter._slash_command_scope = "all" if slash_commands else "none"
     dm = _Chat(987142, dm_with=PERSON)
-    adapter._note_heard(dm.say(_id(30), text))
+    await _ran_live(adapter, dm.say(_id(30), text))
+    _admits(adapter)
     _client(adapter, [], dms=[dm])
     for _start in range(3):
         _restarted(adapter)
@@ -786,6 +800,7 @@ async def test_a_command_that_ends_the_process_is_on_disk_before_it_runs(home):
     async def dispatch(msg):
         adapter._dispatched.append(msg)
         if msg.content == "/restart":
+            await adapter.note_command_starts(SimpleNamespace(message_id=str(msg.id)))
             raise _Killed  # the process is gone: nothing after this line is written
         return True
     adapter._dispatch_incoming_message = dispatch
@@ -803,7 +818,7 @@ async def test_a_command_that_ends_the_process_is_on_disk_before_it_runs(home):
 async def test_a_command_typed_while_away_runs_though_a_live_message_came_before_the_sweep(home):
     adapter, _store, _db = _build_adapter_with_store(home)
     dm = _Chat(987145, dm_with=PERSON)
-    adapter._note_heard(dm.say(_id(600), "/status"))
+    await _ran_live(adapter, dm.say(_id(600), "/status"))
     dm.say(_id(60), "/new")
     state = _restarted(adapter)
     _client(adapter, [], dms=[dm])
@@ -816,23 +831,316 @@ async def test_a_command_typed_while_away_runs_though_a_live_message_came_before
 
 
 @pytest.mark.asyncio
-async def test_a_command_heard_live_is_on_disk_at_once(home):
-    """The batched write comes up to 10 s later: a gateway killed in between ran the command again."""
+async def test_a_command_is_on_disk_as_finished_before_it_acts(home):
+    """The batched write comes up to 10 s later: a gateway killed in between ran the command again. Until 2588's
+    follow-up this was written when the command was heard, and one killed while it waited never ran (121 of 416)."""
     adapter, _store, _db = _build_adapter_with_store(home)
     state = adapter._restart_recovery = _DiscordRestartRecoveryState(persist_interval_s=3600.0)
     dm = _Chat(987146, dm_with=PERSON)
     state.note_message(dm.say(_id(60), "the first write is not batched"))
     state.flush()
 
-    adapter._note_heard(dm.say(_id(1), "/new"))
+    command = dm.say(_id(1), "/new")
+    adapter._note_heard(command)
+    assert state.unfinished_of([command.id]) == [command.id], "heard, and waiting: not finished"
 
-    for _try in range(200):
-        after_a_kill = _DiscordRestartRecoveryState(persist_interval_s=3600.0).open_chats()[2]
-        if dict(after_a_kill)[str(dm.id)]["c"] == dm.last_message_id:
-            break
-        await asyncio.sleep(0.02)
+    await adapter.note_command_starts(SimpleNamespace(message_id=str(command.id)))
+
+    after_a_kill = dict(_DiscordRestartRecoveryState(persist_interval_s=3600.0).open_chats()[2])[str(dm.id)]
+    assert after_a_kill["c"] == command.id and command.id not in after_a_kill["o"]
+
+
+def _full_disk():
+    raise OSError("no space left on device")
+
+
+@pytest.mark.parametrize("lane", ["idle", "mid-turn", "plugin, mid-turn"])
+@pytest.mark.parametrize("failing", [lambda: False, _full_disk])
+@pytest.mark.asyncio
+async def test_a_recovered_command_does_not_run_when_its_start_cannot_be_written(home, monkeypatch, caplog, lane, failing):
+    """Run, it would run again at the next start: the disk still says unfinished. One typed live runs all the same."""
+    adapter, _store, _db = _build_adapter_with_store(home)
+    dm, ran = _Chat(987171, dm_with=PERSON), []
+    text = "/a-plugin" if lane.startswith("plugin") else "/restart"
+    _finished(adapter._restart_recovery, dm.say(_id(600), "seen"))
+    command = dm.say(_id(20), text)
+
+    async def acts(event, *_rest):
+        ran.append(event.message_id)
+        return True, "ok", None, None
+    monkeypatch.setattr("hermes_cli.plugins.registered_plugin_command", lambda name: name)
+    monkeypatch.setattr("hermes_cli.plugins.plugin_command_runs_mid_turn", lambda name: True)
+    runner = SimpleNamespace(
+        _delivery_adapter_for=lambda source: adapter, _route_stop_epoch=lambda key: 0, _hm_resolve_command=acts,
+        _is_deferred_setting=lambda *args: False, _hm_command_acts=lambda event, name: True,
+        _slash_access_reply=AsyncMock(return_value=None), _dispatch_busy_slash_command=acts,
+        _hm_quick_command=lambda name: (name, None))
+    runner._hm_dispatch_plugin_command = AsyncMock(side_effect=lambda event, *_rest: ran.append(event.message_id) or (True, "ok", None))
+    runner._hm_busy_plugin_command = GatewayRunner._hm_busy_plugin_command.__get__(runner)
+    step = GatewayRunner._hm_dispatch_idle_commands if lane == "idle" else GatewayRunner._hm_busy_slash_or_photo
+
+    async def begins(msg, *, breaks=True):
+        state = adapter._restart_recovery
+        with monkeypatch.context() as broken:
+            if breaks:
+                broken.setattr(state, "flush", failing)
+            event = MessageEvent(text=msg.content, message_id=str(msg.id), source=SimpleNamespace())
+            await step(runner, event, event.source, "key")
+        return True
+    adapter._dispatch_incoming_message = begins
+    _restarted(adapter)
+    _client(adapter, [], dms=[dm])
+
+    await adapter._backfill_missed_messages()
+
+    assert ran == []
+    assert [r.levelname for r in caplog.records if str(command.id) in r.getMessage()] == ["WARNING"]
+
+    live = dm.say(_id(1), text)
+    adapter._note_heard(live)
+    await begins(live)
+    assert ran == [str(live.id)]
+
+    adapter._dispatch_incoming_message = lambda msg: begins(msg, breaks=False)
+    for _start in range(2):  # the disk takes writes again
+        _restarted(adapter)
+        await adapter._backfill_missed_messages()
+    assert ran == [str(live.id), str(command.id)]
+
+
+@pytest.mark.parametrize("typed", ["heard live", "while away"])
+@pytest.mark.asyncio
+async def test_a_command_killed_while_it_waited_runs_once_at_the_next_start(home, typed):
+    """Parked while the gateway started or queued behind a turn, it had not run: 121 of 416 were lost, all of them
+    written down as finished when they were heard."""
+    adapter, _store, _db = _build_adapter_with_store(home)
+    dm = _Chat(987170, dm_with=PERSON)
+    _finished(adapter._restart_recovery, dm.say(_id(600), "seen"))
+    command = dm.say(_id(20), "/status")
+    adapter._ready_event.set()
+
+    async def parks(msg):
+        return True  # taken, and still waiting when the process dies
+    adapter._dispatch_incoming_message = parks
+    if typed == "heard live":
+        await adapter._heard_message(command)
     else:
-        pytest.fail("the command is not on disk")
+        _restarted(adapter)
+        _client(adapter, [], dms=[dm])
+        await adapter._backfill_missed_messages()
+    _admits(adapter)
+    for _start in range(3):
+        _restarted(adapter)
+        _client(adapter, [], dms=[dm])
+        await adapter._backfill_missed_messages()
+
+    assert _texts(adapter) == ["/status"]
+
+
+@pytest.mark.asyncio
+async def test_a_message_discord_skipped_between_two_heard_ones_runs_at_the_next_start(home):
+    """The range from one heard message to the next counted as heard, so one Discord never delivered in between was
+    in no unread span and lost for good."""
+    adapter, _store, _db = _build_adapter_with_store(home)
+    chat = _Chat(987171)
+    _admits(adapter)
+    first = chat.say(_id(60), "/status")
+    chat.say(_id(50), "Discord never delivered this one")
+    last = chat.say(_id(40), "heard after it")
+    _finished(adapter._restart_recovery, chat.say(_id(300), "seen"))
+    await _ran_live(adapter, first)
+    _finished(adapter._restart_recovery, last)
+    for _start in range(3):
+        _restarted(adapter)
+        _client(adapter, [chat])
+        await adapter._backfill_missed_messages()
+        adapter._restart_recovery.settled([mid for mid in (m.id for m in adapter._dispatched)])  # answered
+
+    assert _texts(adapter) == ["Discord never delivered this one"]
+
+
+@pytest.mark.asyncio
+async def test_a_skipped_message_is_found_though_a_live_one_came_before_the_sweep_read_the_chat(home):
+    adapter, _store, _db = _build_adapter_with_store(home)
+    chat = _Chat(987175)
+    _admits(adapter)
+    _finished(adapter._restart_recovery, chat.say(_id(60), "heard"))
+    chat.say(_id(50), "Discord never delivered this one")
+    _finished(adapter._restart_recovery, chat.say(_id(40), "heard after it"))
+    state = _restarted(adapter)
+    _client(adapter, [chat])
+    state.open_gaps(time.time())  # Discord's session begins
+    state.note_message(chat.say(_id(1), "live, before the sweep"))
+
+    await adapter._backfill_missed_messages()
+
+    assert _texts(adapter) == ["Discord never delivered this one"]
+
+
+@pytest.mark.asyncio
+async def test_a_message_skipped_while_the_sweep_still_read_is_found_by_the_next_start(home):
+    """The end of the read forgot every id heard, also those heard after Discord's last answer to it."""
+    adapter, _store, _db = _build_adapter_with_store(home)
+    chat = _Chat(987176)
+    _admits(adapter)
+    _finished(adapter._restart_recovery, chat.say(_id(60), "heard"))
+    away = chat.say(_id(50), "typed while away")
+    state = _restarted(adapter)
+    _client(adapter, [chat])
+    history = chat.history
+
+    def answered_before_the_rest(**kwargs):
+        async def _rows():
+            yield away
+            for n, text in enumerate(("live", "Discord never delivered this one", "live after it")):
+                message = chat.say(_id(20 - n), text)
+                if n != 1:
+                    _finished(state, message)
+        return _rows()
+    chat.history = answered_before_the_rest
+    await adapter._backfill_missed_messages()
+    state.settled([away.id])
+    chat.history = history
+    _restarted(adapter)
+
+    await adapter._backfill_missed_messages()
+
+    assert _texts(adapter) == ["typed while away", "Discord never delivered this one"]
+
+
+@pytest.mark.asyncio
+async def test_a_skipped_command_runs_before_a_later_one_that_waited(home):
+    adapter, _store, _db = _build_adapter_with_store(home)
+    dm = _Chat(987177, dm_with=PERSON)
+    _admits(adapter)
+    _finished(adapter._restart_recovery, dm.say(_id(60), "heard"))
+    dm.say(_id(50), "/pause off")
+    adapter._note_heard(dm.say(_id(40), "/pause maintenance"))
+    _restarted(adapter)
+    _client(adapter, [], dms=[dm])
+
+    await adapter._backfill_missed_messages()
+
+    assert _texts(adapter) == ["/pause off", "/pause maintenance"]
+
+
+@pytest.mark.asyncio
+async def test_a_message_joined_into_a_steer_is_not_run_again_when_the_steers_row_is_stored(home):
+    """The row names the steer's first message only in its text, which only the chat's own session is asked for."""
+    from agent.prompt_builder import steer_user_row
+    from gateway import inbound_record
+    from gateway.config import GatewayConfig, Platform
+    from gateway.platforms.event import MessageEvent
+    from gateway.run import GatewayRunner
+    from gateway.session import SessionSource
+
+    adapter, store, db = _build_adapter_with_store(home)
+    chat = _Chat(987178)
+    session_id = _seed_session_for_channel(adapter, store, db, chat, PERSON)
+    _admits(adapter)
+    first, second = chat.say(_id(60), "one line"), chat.say(_id(59), "and the next")
+    source = SessionSource(platform=Platform.DISCORD, chat_id=str(chat.id), chat_type="group", user_id=str(PERSON.id))
+    steer, joined = (MessageEvent(text=m.content, message_id=str(m.id), raw_message=m, source=source)
+                     for m in (first, second))
+    for message in (first, second):
+        await adapter._heard_message(message)
+    inbound_record.mark_merged(steer, joined)
+    await adapter.note_joined(steer)
+    row = steer_user_row(GatewayRunner(config=GatewayConfig())._steer_text_with_origin("both", steer), agent=None)
+    append_row(db, session_id, role="user", content=row["content"], display_kind=row["display_kind"])
+    _restarted(adapter)  # killed before the turn ended
+    _client(adapter, [chat])
+
+    await adapter._backfill_missed_messages()
+
+    assert _texts(adapter)[2:] == []
+
+
+@pytest.mark.asyncio
+async def test_running_an_older_waiting_command_again_leaves_no_hole_over_a_finished_one(home):
+    """Recorded as read by itself, the older command left what lies between it and the newest message unread, and
+    the start after that ran a finished command a second time (1 of 171 in a kill run)."""
+    adapter, _store, _db = _build_adapter_with_store(home)
+    chat = _Chat(987173)
+    adapter._ready_event.set()
+
+    async def parks(msg):
+        return True
+    adapter._dispatch_incoming_message = parks
+    await adapter._heard_message(chat.say(_id(60), "/status"))
+    await _ran_live(adapter, chat.say(_id(50), "/new"))
+    _finished(adapter._restart_recovery, chat.say(_id(40), "seen"))
+    for _start in range(2):  # it is parked again, and killed again
+        _restarted(adapter)
+        _client(adapter, [chat])
+        await adapter._backfill_missed_messages()
+    _admits(adapter)
+    for _start in range(2):
+        _restarted(adapter)
+        _client(adapter, [chat])
+        await adapter._backfill_missed_messages()
+
+    assert _texts(adapter) == ["/status"]
+
+
+@pytest.mark.asyncio
+async def test_a_check_for_skipped_messages_cut_part_way_leaves_no_hole_over_a_finished_command(home):
+    adapter, _store, _db = _build_adapter_with_store(home)
+    chat = _Chat(987174)
+    _admits(adapter)
+    for n in range(3):
+        _finished(adapter._restart_recovery, chat.say(_id(300, n), f"seen {n}"))
+    await _ran_live(adapter, chat.say(_id(200), "/new"))
+    _finished(adapter._restart_recovery, chat.say(_id(190), "seen after it"))
+    state = _restarted(adapter)
+    _client(adapter, [chat])
+    history = chat.history
+
+    def cut(**kwargs):
+        rows = history(**kwargs)
+
+        async def _rows():
+            yield await anext(rows)
+            raise OSError("500 from Discord")
+        return _rows()
+    chat.history = cut
+    await adapter._backfill_missed_messages()
+    chat.history = history
+    for n in range(state._MAX_CHECK + 1):  # the ids heard before are out of the list by now
+        _finished(state, chat.say(_id(100, n), f"later {n}"))
+    for _start in range(2):
+        _restarted(adapter)
+        _client(adapter, [chat])
+        await adapter._backfill_missed_messages()
+
+    assert _texts(adapter) == []
+
+
+@pytest.mark.asyncio
+async def test_messages_joined_in_a_stored_turn_are_not_run_beside_it(home):
+    """Two messages joined in the queue are stored over a restart as one turn under the first one's id. The start
+    replayed that turn and ran the second message by itself as well (2 of 3 double answers in a kill run)."""
+    from gateway import inbound_record
+    from gateway.platforms.event import MessageEvent
+
+    adapter, _store, _db = _build_adapter_with_store(home)
+    chat = _Chat(987172)
+    _admits(adapter)
+    first, second = chat.say(_id(30), "one line"), chat.say(_id(29), "and the next")
+    turn, joined = (MessageEvent(text=m.content, message_id=str(m.id), raw_message=m) for m in (first, second))
+    for message in (first, second):
+        await adapter._heard_message(message)
+    inbound_record.mark_merged(turn, joined)
+    await adapter.note_joined(turn)  # stored: only the first one's id is in the file
+    state = _restarted(adapter)
+    _client(adapter, [chat])
+    adapter.mark_platform_message_held(str(first.id))
+
+    await adapter._backfill_missed_messages()
+    assert _texts(adapter)[2:] == []
+
+    adapter.note_inbound_settled(SimpleNamespace(message_id=str(first.id)))
+    assert state.unfinished_of([second.id]) == [], "finished with the turn it is in"
 
 
 @pytest.mark.asyncio

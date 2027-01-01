@@ -1,6 +1,9 @@
 """Read-side contract for the cron definition records."""
 import contextlib
+import errno
 import json
+import os
+import shutil
 
 import pytest
 
@@ -1542,6 +1545,93 @@ def test_file_replaced_during_a_clear_or_a_repair_is_not_overwritten(live, monke
     _replace_after(monkeypatch, "_stage_jobs_payload", live, *newer)
     cj.load_jobs()
     assert _file(live)[J]["prompt"] == "newer"
+
+
+def _refuse_renames_onto(monkeypatch, path, code):
+    """Every rename onto *path* fails with *code*, so a write publishes by copy; returns the refused sources."""
+    real, refused = os.replace, []
+
+    def replace(src, dst, *args, **kwargs):
+        if os.path.realpath(dst) == os.path.realpath(path):
+            refused.append(src)
+            raise OSError(code, os.strerror(code))
+        return real(src, dst, *args, **kwargs)
+    monkeypatch.setattr(os, "replace", replace)
+    return refused
+
+
+@pytest.mark.parametrize("definitions_only", ["0", "1"])
+@pytest.mark.parametrize("code", [errno.EBUSY, errno.EXDEV])
+def test_records_fold_when_jobs_json_is_published_by_copy(live, monkeypatch, code, definitions_only):
+    """7109b0eba010: a copy keeps jobs.json's inode, which read as another file; the fold never ended."""
+    cj.pause_job(J, reason="r")
+    assert _table(live, "job_override")
+    monkeypatch.setenv("HERMES_CRON_DEFINITIONS_ONLY", definitions_only)
+    _mode(monkeypatch, "0")
+    refused = _refuse_renames_onto(monkeypatch, live, code)
+    assert not cj.get_job(J)["enabled"] and len(refused) == 1
+    assert not _table(live, "job_override") and not _file(live)[J]["enabled"]
+    cj.resume_job(J)
+    assert cj.get_job(J)["enabled"] and _file(live)[J]["enabled"]
+    with rs.connect(live.parent) as conn:  # the same identity certifies the mirror
+        assert cj._known_mirror_stamp(conn) == cj._mirror_stamp(live)
+
+
+def test_file_replaced_during_a_copy_publish_keeps_the_records(live, monkeypatch):
+    """1d5a48e3b1a8 for a copy: the file that took the path is not taken for the one the fold wrote."""
+    cj.pause_job(J, reason="r")
+    _mode(monkeypatch, "0")
+    refused = _refuse_renames_onto(monkeypatch, live, errno.EBUSY)
+    real, held = shutil.copyfile, []
+
+    def copied(src, dst):
+        real(src, dst)
+        if not held:
+            held.append(_table(live, "job_override"))
+            _write(live.with_name("checkout.tmp"), _definition(J, prompt="newer"))
+            os.rename(live.with_name("checkout.tmp"), live)
+    monkeypatch.setattr(shutil, "copyfile", copied)
+    fold = rs.fold_records
+    folded = []
+    monkeypatch.setattr(rs, "fold_records", lambda *a: (folded.append(_file(live)[J]["enabled"]), fold(*a)))
+    job = cj.get_job(J)
+    assert held[0] and len(refused) == 2 and folded == [False], "folded only once the file showed the pause"
+    assert not job["enabled"] and job["prompt"] == _file(live)[J]["prompt"] == "newer"
+
+
+def _replace_during_two_folds(live, monkeypatch):
+    """jobs.json is replaced while the load stages its fold, and again while the reread stages its own;
+    only the second new file omits K."""
+    _write(live, _definition(J), _definition(K))
+    cj.pause_job(J, reason="r")
+    monkeypatch.setenv("HERMES_CRON_DEFINITIONS_ONLY", "0")
+    _mode(monkeypatch, "0")
+    rs.write_rows(live.parent, {J: {"last_status": "ok"}})
+    real, files = cj._stage_jobs_payload, [[_definition(J), _definition(K)], [_definition(J, prompt="second")]]
+
+    def stage(*args, **kwargs):
+        out = real(*args, **kwargs)
+        if files:
+            _write(live.with_name("checkout.tmp"), *files.pop(0))
+            live.with_name("checkout.tmp").replace(live)
+        return out
+    monkeypatch.setattr(cj, "_stage_jobs_payload", stage)
+    return files
+
+
+def test_file_replaced_twice_within_one_load_keeps_the_pause(live, monkeypatch):
+    """521e95f39205: this load answers from the first new file; the second one stays and gets the pause."""
+    files = _replace_during_two_folds(live, monkeypatch)
+    assert {j["id"]: j["enabled"] for j in cj.load_jobs()} == {J: False, K: True} and not files
+    assert {j["id"]: j["enabled"] for j in cj.load_jobs()} == {J: False}
+    assert _file(live).keys() == {J} and not _file(live)[J]["enabled"] and _file(live)[J]["prompt"] == "second"
+
+
+@pytest.mark.xfail(strict=True, reason="521e95f39205: a load starts over once only, so the flush saves the first new file")
+def test_file_replaced_twice_within_one_mirror_flush_drops_the_omitted_job(live, monkeypatch):
+    _replace_during_two_folds(live, monkeypatch)
+    cj.maybe_flush_runtime_mirror(force=True)
+    assert _file(live).keys() == {J}
 
 
 def test_losing_local_text_with_a_lone_surrogate_is_journalled(live, monkeypatch):

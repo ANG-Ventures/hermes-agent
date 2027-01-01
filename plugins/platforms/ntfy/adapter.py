@@ -29,7 +29,7 @@ from gateway.platforms.base import (
     BasePlatformAdapter, SendResult, describe_proxy_error, env_proxy_for_redaction, keep_head_and_tail_text)
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.platforms._shared import get_scoped_secret as _get_scoped_secret, send_error
-from gateway.platforms.helpers import MessageDeduplicator
+from gateway.platforms.helpers import MessageDeduplicator, loggable_text
 from gateway.platforms._shared import (
     extra_or_secret as _extra_or_secret, seed_extra_from_env as _seed_extra_from_env
 )
@@ -275,7 +275,8 @@ class NtfyAdapter(BasePlatformAdapter):
         message_event = MessageEvent(
             text=text, message_type=MessageType.TEXT, source=source, message_id=msg_id,
             raw_message=event, timestamp=timestamp)
-        logger.debug("[%s] Message on topic %s: %s", self.name, topic, text[:80])
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug("[%s] Message on topic %s: %s", self.name, topic, loggable_text(self, message_event, 80))
         await self.handle_message(message_event)
 
     # -- Outbound messaging -------------------------------------------------

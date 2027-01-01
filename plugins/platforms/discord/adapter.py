@@ -5402,12 +5402,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         """Record a live message for the restart sweep, before any gate. True when it is held as unfinished from
         here on: the caller settles it when a gate refuses it. Never raises into the inbound path."""
         try:
-            if not self._typed_command(message):
-                return self._restart_recovery.note_message(message)
-            # No transcript will say a command ran: on disk now, not with the batched write up to 10 s later, or a
-            # kill in between has the next start run it again.
-            self._restart_recovery.note_message(message, hold=False)
-            asyncio.get_running_loop().run_in_executor(None, self._restart_recovery.flush)
+            return self._restart_recovery.note_message(message)
         except Exception:
             logger.debug("[%s] could not record a heard message", self.name, exc_info=True)
         return False
@@ -5429,16 +5424,19 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         """The gateway is done with ``event`` and no transcript row will say so: intake consumed it (a typed answer
         to a question, a typed approval). On disk at once, so no later start runs it again."""
         try:
-            ids = [getattr(event, "message_id", None), *(getattr(event, "_constituent_message_ids", None) or ()),
-                   *getattr(event, "merged_message_ids", ())]
-            if self._restart_recovery.settled(ids):
+            if self._restart_recovery.settled(restart_backfill_sweep.event_ids(self._restart_recovery, event)):
                 asyncio.get_running_loop().run_in_executor(None, self._restart_recovery.flush)
         except Exception:
             logger.debug("[%s] could not record a settled message", self.name, exc_info=True)
 
-    async def _note_joined(self, event: Any) -> None:
-        """A turn begins for ``event``: when it stands for several messages, which ones is on disk before its row
-        can be, or a kill during the turn has the next start run the others again (6 of 170 in a kill run)."""
+    async def note_command_starts(self, event: Any) -> bool:
+        """A typed command is about to act: ``restart_backfill_sweep.command_starts``. False: it must not run."""
+        return await restart_backfill_sweep.command_starts(self, event)
+
+    async def note_joined(self, event: Any) -> None:
+        """``event`` begins a turn, is steered into one or is stored over a restart: when it stands for several
+        messages, which ones is on disk before its row can be, or a kill during the turn has the next start run the
+        others again (6 of 170 in a kill run)."""
         try:
             ids = [*(getattr(event, "_constituent_message_ids", None) or ()), *getattr(event, "merged_message_ids", ())]
             if len(ids) > 1 and self._restart_recovery.joined(getattr(event, "message_id", None), ids):

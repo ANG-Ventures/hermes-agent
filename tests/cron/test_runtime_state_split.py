@@ -2030,7 +2030,7 @@ def test_sibling_generation_published_in_the_rename_window_survives(temp_home):
     real_replace = cj.atomic_replace
     fired = []
 
-    def sibling_then_replace(tmp, target):
+    def sibling_then_replace(tmp, target, **kwargs):
         if not fired:
             fired.append(1)
             with rs.transaction(temp_home / "cron") as conn:
@@ -2042,7 +2042,7 @@ def test_sibling_generation_published_in_the_rename_window_survives(temp_home):
             data["runtime_gen"] = gen_b
             _jobs_file(temp_home).write_text(json.dumps(data), encoding="utf-8")
             cj._gen_lock_path(gen_b).write_text("")  # B died: lock file free
-        return real_replace(tmp, target)
+        return real_replace(tmp, target, **kwargs)
 
     cj.atomic_replace = sibling_then_replace
     try:
@@ -2148,10 +2148,10 @@ def test_two_phase_save_sets_commit_marker_before_rename(temp_home):
     seen = []
     real_replace = cj.atomic_replace
 
-    def spy(tmp, target):
+    def spy(tmp, target, **kwargs):
         with rs.connect(temp_home / "cron") as conn:
             seen.append((set(rs.pending_gens(conn)), set(rs.published_gens(conn))))
-        return real_replace(tmp, target)
+        return real_replace(tmp, target, **kwargs)
 
     cj.atomic_replace = spy
     try:

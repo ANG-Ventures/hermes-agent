@@ -236,7 +236,9 @@ def _start(req: dict, stub: HelperStub, routes: list[dict], home: Path) -> dict:
 
 def connection(commit: str, task_id: str, reservation: str) -> subprocess.Popen:
     """One connection to the placed host, under its lease; its far end is the worker loop's attach."""
-    env = {**os.environ, "ALLOC_RESERVATION": reservation}
+    from terminal_backends.local import build_subprocess_env
+    # The ssh client, as the worker loop starts it: this process's own environment, and the lease.
+    env = build_subprocess_env(inherit_profile_home=False, scrub_secrets=False, extra={"ALLOC_RESERVATION": reservation})
     # detached-spawn: ok — as the worker loop's: ssh must live long enough past a SIGTERM to carry the stop to the host
     return subprocess.Popen(loop.ssh_argv(commit, task_id), stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env, start_new_session=True)
 

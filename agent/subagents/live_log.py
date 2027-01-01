@@ -27,6 +27,9 @@ from utils import atomic_json_write, atomic_write_text
 logger = logging.getLogger(__name__)
 
 LIVE_RETENTION_DAYS = 7
+_PRUNE_EVERY_S = 3600.0  # a sweep stats every folder: 18,810 of them took a busy gateway 12 s per start (t_a915cd39)
+_last_prune: dict[Path, float] = {}  # root -> time.monotonic() of this process's last sweep
+_last_prune_lock = threading.Lock()
 
 # Per-line truncation budgets (chars): the .log is a compact operational view;
 # the child's SessionDB transcript and summary spill files carry full text.
@@ -254,7 +257,7 @@ def create_live_transcripts(
     provider: Optional[str] = None, model_requested: Optional[str] = None,
     home: Optional[Path] = None, adopt: bool = False,
 ) -> tuple[Optional[str], list[Optional[LiveTranscriptWriter]], list[str]]:
-    """One pre-headered writer per task + a manifest.json; prunes stale dirs.
+    """One pre-headered writer per task + a manifest.json; prunes stale dirs once an hour.
     Returns ``(delegation_id, writers, paths)``; on any top-level failure
     ``(None, [None]*n, [])`` so delegation proceeds untouched.
 
@@ -267,8 +270,8 @@ def create_live_transcripts(
     appends to the logs there and settles that manifest. Without it an existing folder belongs to another call.
     """
     n = len(task_list)
-    prune_stale_live_dirs(root=live_transcript_root(home))  # best-effort; never raises
-    prune_stale_live_dirs(results_folder.KEEP_DAYS, root=results_folder.root(home))
+    _prune_hourly(LIVE_RETENTION_DAYS, live_transcript_root(home))  # best-effort; never raises
+    _prune_hourly(results_folder.KEEP_DAYS, results_folder.root(home))
     with _best_effort("creation"):
         # Same id shape as async_delegation's so the dir name matches the handle.
         deleg_id = delegation_id or f"deleg_{uuid.uuid4().hex[:8]}"
@@ -399,6 +402,17 @@ def settle_unfinished(delegation_id: str, status: Any, error: Any, home: Optiona
         if entries:
             # A unit killed after it wrote an answer and before the manifest named it leaves both: the answer stays.
             update_manifest_statuses(delegation_id, entries, home=home, keep_results=True)
+
+
+def _prune_hourly(max_age_days: int, root: Path) -> None:
+    """:func:`prune_stale_live_dirs`, at most once an hour per root in this process."""
+    now = time.monotonic()
+    with _last_prune_lock:  # claimed before the sweep: starts that arrive together do not all sweep
+        last = _last_prune.get(root)
+        if last is not None and now - last < _PRUNE_EVERY_S:
+            return
+        _last_prune[root] = now
+    prune_stale_live_dirs(max_age_days, root=root)
 
 
 def prune_stale_live_dirs(max_age_days: int = LIVE_RETENTION_DAYS, root: Optional[Path] = None) -> int:

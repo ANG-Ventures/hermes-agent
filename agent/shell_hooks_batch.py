@@ -47,7 +47,6 @@ shell_hook_spawner.claim()
 DISPATCHER = str(Path(__file__).with_name("shell_hook_dispatcher.py"))
 # Seconds the whole dispatcher run gets past the slowest hook's own timeout before it is killed.
 _DISPATCH_SLACK_S = 5.0
-_lock = threading.Lock()
 
 
 def batch_argv(spec: Any) -> Optional[Tuple[str, str, List[str]]]:
@@ -360,7 +359,9 @@ def batched_result(spec: Any, stdin_json: str, tool_name: Optional[str]) -> Opti
     if invocation is None:
         return None
     key = ("shell_hooks_batch", spec.event, stdin_json)
-    with _lock:
+    # The call's own lock, never a process-wide one: the dispatcher start below is a fork+exec of the
+    # gateway, and under one shared lock every session's gate queued behind it past the 30 s budget.
+    with invocation.lock:
         slots = invocation.shared.get(key)
         if slots is None or id(spec) not in slots or slots[id(spec)].taken:
             group = []

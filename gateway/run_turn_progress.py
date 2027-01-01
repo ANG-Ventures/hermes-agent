@@ -323,7 +323,8 @@ class GatewayTurnProgressMixin:
                     duration_seconds=kwargs.get("duration_seconds"), failure_reason=kwargs.get("failure_reason"),
                 )
                 render_notification(
-                    lambda: self._schedule(self._runner._deliver_platform_notice(ctx.source, line), "subagent failure notice scheduling error"),
+                    lambda: self._schedule(self._runner._deliver_platform_notice(ctx.source, line, kind=f"subagent {status}"),
+                                           "subagent failure notice scheduling error"),
                     platform=ctx.source.platform, user_config=ctx.user_config, source=ctx.source)
         except Exception:
             logger.debug("subagent failure notice failed", exc_info=True)
