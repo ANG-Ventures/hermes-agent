@@ -15,6 +15,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent.context_compressor import _TOOL_RESULT_SUMMARIZERS, _summarize_tool_result
+from agent.context_compressor_prune import unread_excerpt_stub
 from agent.replay_cleanup import _INTERRUPTED_NOTICES
 from agent.tool_dispatch_helpers import make_tool_result_message
 from persistence_assembly import open_persistence, profile_scope
@@ -504,9 +505,24 @@ def test_no_summary_the_host_writes_for_a_cleared_result_replaces_a_note(rig, to
     assert r.rows()[2] == ("t1", result) and len(r.rows()) == 4
 
 
-def test_a_result_that_starts_with_another_name_in_brackets_replaces_a_note(rig):
-    r = rig().start().send(noted_call(DANGLING_NOTICES[0])).start().send(noted_call("[term] 42 files copied"))
-    assert r.rows()[2] == ("t1", "[term] 42 files copied")
+@pytest.mark.parametrize("result, summarize", [
+    ("BLOCKED: the user has NOT consented", _summarize_tool_result),
+    (json.dumps({"status": "pending_approval"}), _summarize_tool_result),
+    ("a line of the result\n" * 400, unread_excerpt_stub)], ids=["refused", "waits for approval", "excerpt"])
+@pytest.mark.parametrize("args", ["{}", '{"command": "cp a b\\ncp c d"}'])
+def test_no_other_line_for_a_plugin_tool_replaces_a_note(rig, result, summarize, args):
+    summary = summarize("build_report", args, result)
+    r = rig().start().send(noted_call(DANGLING_NOTICES[0], tool="build_report")).start()
+    r.send(noted_call(summary, tool="build_report"))
+    assert r.rows()[2] == ("t1", DANGLING_NOTICES[0])
+
+
+@pytest.mark.parametrize("tool, result", [
+    ("terminal", "[term] 42 files copied"), ("build_report", "[build_report] 42 files copied"),
+    ("build_report", "[build] 42 files copied"), ("build_report", "[build_report] copied\n2 files BLOCKED, not run")])
+def test_a_result_that_starts_with_a_name_in_brackets_replaces_a_note(rig, tool, result):
+    r = rig().start().send(noted_call(DANGLING_NOTICES[0], tool=tool)).start().send(noted_call(result, tool=tool))
+    assert r.rows()[2] == ("t1", result)
 
 
 @pytest.mark.parametrize("externalized", [False, True])

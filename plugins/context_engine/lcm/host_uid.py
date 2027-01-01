@@ -25,7 +25,7 @@ from dataclasses import dataclass, field, replace
 from itertools import accumulate, islice, pairwise
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, TypeGuard, Unpack, cast
 
-from agent.context_compressor import _is_demotable_text
+from agent.context_compressor import _TOOL_RESULT_SUMMARIZERS, _is_demotable_text
 from agent.replay_cleanup import _INTERRUPTED_NOTICES
 from session_rules.recovery import DANGLING_NOTICES
 
@@ -60,6 +60,10 @@ _NOTES = frozenset((*_INTERRUPTED_NOTICES, *DANGLING_NOTICES))
 # How the host shows a result it saved to a file: a block with the path and the first lines. An untrusted tool's block
 # stands inside another one, and a hint can follow it. A tool that prints such a block returns it as JSON, on one line.
 _PREVIEW = re.compile(r"^<persisted-output>\nThis tool result was too large \(", re.MULTILINE)
+# What follows the name in the host's one line for a tool it has no format of its own for: a call that was refused, or the
+# arguments and the size of the result.
+_OTHER_TOOL_SUMMARY = re.compile(
+    r"(?: `(?s:.{1,200}?)`)? (?:BLOCKED|awaiting the user's approval), not run|.* \([\d,]+ chars result\)")
 
 _reported: set[tuple[str, ...]] = set()
 _reported_lock = threading.Lock()
@@ -143,12 +147,15 @@ def _is_preview(content: Any) -> bool:
 
 
 def _is_summary_of_call(text: str, call_id: Any, messages: Iterable[Mapping[str, Any]]) -> bool:
-    """Whether ``text`` is the host's one line for a cleared result of this call: each form starts with the tool's name
-    in brackets, or its first words (``[todo]`` for ``todo_list``)."""
-    label = re.match(r"\[([^\]\s]+)\] ", text)
+    """Whether ``text`` is the host's one line for a cleared result of this call. Each form starts with the tool's name in
+    brackets, or its first words (``[todo]`` for ``todo_list``). That is enough for a tool with its own format:
+    none of those heads a result so. Any other tool (a plugin's) can, so there the rest must fit too."""
+    label = re.match(r"\[([^\]\s]+)\](?= )", text)
+    names = {(call.get("function") or {}).get("name")
+             for msg in messages for call in msg.get("tool_calls") or () if call.get("id") == call_id}
     return label is not None and any(
-        f"{(call.get('function') or {}).get('name')}_".startswith(f"{label[1]}_")
-        for msg in messages for call in msg.get("tool_calls") or () if call.get("id") == call_id)
+        f"{name}_".startswith(f"{label[1]}_") if name in _TOOL_RESULT_SUMMARIZERS
+        else name == label[1] and _OTHER_TOOL_SUMMARY.match(text, label.end()) is not None for name in names)
 
 
 def same_ids(one: Mapping[str, Any], other: Mapping[str, Any]) -> bool:
