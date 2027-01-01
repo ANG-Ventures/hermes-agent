@@ -39,7 +39,7 @@ from gateway import (
     kanban_wake_facts as wake_facts, kanban_wake_pool as wake_pool, kanban_wake_queue as wake_queue,
     kanban_wake_route as wake_route, wake_digest,
 )
-from gateway.kanban_wake_live_parent import ParentStillBusy, _live_agent
+from gateway.kanban_wake_live_parent import ParentStillBusy, ParentWaitStopped, _live_agent, route_view
 from utils.jsonl import read_keyed_jsonl
 from hermes_cli.sqlite_util import is_busy_error
 
@@ -1312,9 +1312,9 @@ REVIEW_HUMAN_STEPS = (
     "3. If the handback is plainly incomplete (no PR, no proof line, a claimed test or file missing from the "
     "diff, the card's DONE list not met), return `request_changes` with one finding per gap. If your read "
     "PASSES (the diff does what the card asks, the proof is real, nothing needs the operator's eye), return "
-    "`approve` with `\"head\": \"<the PR's full 40-hex head you read>\"`: the executor stamps the operator "
-    "APPROVE at that head and land-on-approve merges it. Otherwise return `surface`: your summary and evidence "
-    "are the staged read the operator reviews from (what changed, the proof, PR state + head, the open question).",
+    "`approve` with `\"head\": \"<the PR's full 40-hex head you read>\"` and `\"caught\"` (what your read found, "
+    "below): the executor stamps APPROVE at that head and land-on-approve merges it. Otherwise return `surface`: "
+    "your summary and evidence are the operator's staged read (what changed, proof, PR state + head, open question).",
     "You never merge, enqueue or complete; `approve` is the only stamp, and the executor writes it.",
 )
 
@@ -1373,8 +1373,8 @@ ROW_BRIEFS = {"blocked_assess": _blocked_brief,
               "mechanical_wake": _land_note.mechanical_wake_brief}
 
 
-#: t_671c1ea1: the extra verdict field of the executor-guarded yes verb, per row.
-YES_HINTS = {"own_repo_review_human": 'approve: add "head": "<full 40-hex PR head you read>".\n'}
+#: t_671c1ea1: the extra verdict fields of the executor-guarded yes verb, per row.
+YES_HINTS = {"own_repo_review_human": _yes.APPROVE_HINT}
 
 
 def build_goal(entry: dict) -> str:
@@ -3531,15 +3531,11 @@ def _busy_fork_parent(live_parent: Any) -> Any:
     return view if cut_is_cached(view, prompt) and not fork_seat_unrecorded(view) else None
 
 
-class ParentWaitStopped(RuntimeError):
-    """The gateway began shutting down while a wake waited for its live parent: the claim stays open
-    for the next boot's reconcile, as for a child interrupted by the shutdown (t_8e5ac5a5 r2)."""
-
-
-async def resolve_parent(runner: Any, entry: dict, *, wait_s: float = PARENT_BUSY_WAIT_S) -> tuple:
+async def resolve_parent(runner: Any, entry: dict, *, wait_s: float = PARENT_BUSY_WAIT_S, fork_only: bool = False) -> tuple:
     """``(parent_agent, mode)`` per §5.5. A LIVE parent is always a fork (t_8e5ac5a5, owner
     ruling 2026-12-08): idle → the agent itself; mid-turn → a view cut at its last completed
-    request (``_busy_fork_parent``); not cuttable yet → queue until it is (never a fold). No live
+    request (``_busy_fork_parent``); not cuttable yet → queue until it is (never a fold). A child on a model of its
+    own forks nothing: it gets a :func:`route_view` at once (t_cb78318b), unless ``fork_only`` (a session ask). No live
     agent → :data:`MODE_FRESH` on a route-only parent (``no_live_parent``, t_cbd87e59): the child
     reads the written brief, never the session's history. A live agent that appears while that
     parent is built wins (F71). An ``operator:`` home uses the route chat's live session as the
@@ -3551,7 +3547,7 @@ async def resolve_parent(runner: Any, entry: dict, *, wait_s: float = PARENT_BUS
     if home is None:
         raise RuntimeError("home session not live here")
     deadline = _time.monotonic() + wait_s
-    rechecked = False
+    rechecked, own_model = False, False if fork_only else None
     while True:
         if _gateway_stopping(runner):
             raise ParentWaitStopped("gateway shutdown while the wake waited for its live parent")
@@ -3570,6 +3566,10 @@ async def resolve_parent(runner: Any, entry: dict, *, wait_s: float = PARENT_BUS
             view = await asyncio.to_thread(_busy_fork_parent, agent)
             if _time.monotonic() >= deadline:
                 raise ParentStillBusy(wait_s)
+            if view is None and own_model is None:   # read once a wait, not at every poll
+                routing = getattr(runner, "_provider_routing", None)
+                own_model = bool((await asyncio.to_thread(_wake_route, entry, agent, routing) or {}).get("model"))
+            view = await asyncio.to_thread(route_view, agent) if view is None and own_model else view
             if view is not None:
                 return view, "fork"
         elif not busy:

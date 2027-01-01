@@ -166,6 +166,20 @@ def test_a_message_the_provider_refused_is_not_sent_to_the_model_again(tmp_path,
     chat(tmp_path, monkeypatch, steps)
 
 
+@pytest.mark.parametrize("result", [{"already_ran": True}, {"stopped": "its lease ended"}, {"failed": True, "error": "x"}],
+                         ids=["it ran there before", "the lease stopped it", "it gave no reply"])
+def test_a_message_a_pool_computer_was_sent_is_never_called_not_processed(tmp_path, monkeypatch, result):
+    """The record closed such a turn with "Your request was not processed. Send it again", though its tools may have
+    run on the computer: a model that reads the record once the chat runs here again is told to expect a repeat."""
+    from agent.turn_failure_copy import PARTIAL_FAILED_TURN_NOTICE
+
+    async def steps(rig, store, key, session_id, turn):
+        ended = await answered(rig, turn("pay the invoice", []), reply="", result=result)
+        history = await persisted(store, key, session_id, ended)
+        assert spoken_rows(history) == [("user", "pay the invoice"), ("assistant", PARTIAL_FAILED_TURN_NOTICE)]
+    chat(tmp_path, monkeypatch, steps)
+
+
 def test_a_message_that_is_too_long_keeps_its_placeholder_in_the_gateways_record(tmp_path, monkeypatch):
     """Prism dc0eec10a9c2. The full text written at the send is taken back, and the row a turn that runs here
     leaves in its place (the placeholder, the text kept for display only) was skipped as "written already"."""

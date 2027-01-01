@@ -108,12 +108,13 @@ DEADMAN_WAKE_NAME = "kanban review deadman"
 _TEXT_TAG_RE = re.compile(r"\A\s*\[([A-Za-z][A-Za-z0-9 _-]{0,39})\]")
 
 
-def control_wake_identity(params: dict, text: str) -> tuple:
+def control_wake_identity(params: dict, text: str, runner: Any = None) -> tuple:
     """``(wake_kind, metadata detail)`` for an EXTERNAL control-socket wake (a script/cron watcher).
 
     The caller names itself: ``wake_name`` (or ``caller``), else the wake text's own leading bracket
     tag; an optional ``wake_kind`` from the vocabulary (default ``watcher``), ``wake_sub`` and a
-    ``card_id`` (``t_xxxxxxxx`` only; a card is never read out of the text).
+    ``card_id`` (``t_xxxxxxxx`` only; a card is never read out of the text). ``obligation_ids`` go along when
+    ``records.owed_wakes`` is *on* where *runner*'s board is. Blocking: it reads the config and the board's pointer.
     """
     kind = str(params.get(WAKE_KIND_KEY) or "").strip().lower()
     if kind not in WAKE_KIND_LABELS:
@@ -128,8 +129,8 @@ def control_wake_identity(params: dict, text: str) -> tuple:
     ids = params.get("obligation_ids")
     if detail.get(CARD_ID_KEY) and isinstance(ids, list) and ids and all(
             isinstance(i, str) and re.fullmatch(r"ob_[0-9a-f]+", i) for i in ids):
-        from hermes_cli import record_switch
-        if record_switch.mode("owed_wakes") == "on":
+        from gateway.kanban_home_link import wake_mode
+        if runner is not None and wake_mode(runner)[0] == "on":
             detail["obligation_ids"] = ids
     return kind, detail
 

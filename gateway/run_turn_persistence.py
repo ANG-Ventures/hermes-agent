@@ -437,6 +437,10 @@ class GatewayTurnPersistenceMixin:
     def _hmwa_failed_turn_notice(self, agent_result):
         """Choose retry guidance without assuming completed tool effects can be repeated safely."""
         from gateway.media_repair import _current_turn_messages
+        if "user_row_written" in agent_result:
+            # The turn was sent to a pool computer (only ``fabric_turn`` says so): its tool rows are there, not in
+            # this result, so that none is seen here does not say that none ran.
+            return PARTIAL_FAILED_TURN_NOTICE
         # Compaction resets the persistence offset to zero to rewrite history, not to
         # attribute retained tool calls to this turn. Prefer the agent's result anchor.
         messages = agent_result.get("messages") or []

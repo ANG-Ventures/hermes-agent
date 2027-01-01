@@ -541,6 +541,91 @@ def test_busy_live_parent_with_model_override_runs_fresh_never_a_fold(env):
     assert kw["context"] == ah.FRESH_BRIEF
 
 
+def _busy_uncuttable(provider, history, **extra):
+    """A mid-turn agent ``_busy_fork_parent`` finds no cut in, with the attributes AIAgent declares."""
+    return _parent(provider, base_url="http://chat", api_key="synthetic", client=None, _client_kwargs={},
+                   _fallback_chain=[], _session_messages=history, _fork_compaction_pending=False,
+                   _cached_system_prompt="prompt", **extra)
+
+
+_MID_TURN = [{"role": "user", "content": "q"},
+             {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "function": {"name": "t"}}]}]
+
+
+def _no_turn_yet():
+    return _busy_uncuttable("claude-elr", list(_MID_TURN))
+
+
+def _duet_after_a_compaction():
+    """claude-duet names no seat, so its answers stamp no ``last_served_at``: after a compaction nothing ever says
+    the new rows are cached (``served_since_compaction``), although the chat has finished turns."""
+    from agent.fork_ext.relay_headers import note_main_turn_served_by
+
+    agent = _busy_uncuttable("claude-duet", [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}],
+                             _fork_compacted_at=1.0)
+    note_main_turn_served_by(agent, "claude-duet", {"x-duet-seat": "sub-vps-14"})
+    return agent
+
+
+def _run_on_busy_chat(rig, agent, **wake_child):
+    """The real resolver, dispatcher and child runner on a chat whose turn never ends. Each poll of the parent wait
+    moves the clock 100 s. Returns ``(polls, delegate calls, claim)``."""
+    import time
+
+    tid = _card(rig, body="do the thing")
+    _worker_close(tid)
+    entry = _claimed_entry(rig, tid)
+    mp, runner, polls, real_sleep = rig["monkeypatch"], rig["runner"], [], asyncio.sleep
+
+    async def sleep(seconds, *a):
+        if seconds == 1.0:
+            polls.append(seconds)
+        await real_sleep(0)
+
+    mp.setattr(ah, "_time", SimpleNamespace(**{**vars(time), "monotonic": lambda: 100.0 * len(polls)}))
+    mp.setattr(asyncio, "sleep", sleep)
+    mp.setattr(wcr, "_delegation_cfg", lambda: _cfg(**wake_child))
+    runner._running_agents, runner._provider_routing = {rig["group"].session_key: agent}, {}
+    calls, running = _capture_delegate(mp), {}
+
+    def child(*args):
+        running.update(ah.BoomerangWakeState().get_claim(entry["key"]))   # the closed claim keeps fewer fields
+        return ah._run_child_delegate(*args)
+
+    mp.setattr(ah, "run_child", child)
+    asyncio.run(_REAL_RUN_ENTRY(runner, entry, ah.BoomerangWakeState()))
+    return polls, calls, {**running, **ah.BoomerangWakeState().get_claim(entry["key"])}
+
+
+@pytest.mark.parametrize("busy", [_no_turn_yet, _duet_after_a_compaction])
+def test_helper_on_its_own_model_does_not_wait_for_a_chat_it_cannot_fork(env, busy):  # health: allow F811 -- pytest fixture
+    """t_cb78318b: it waited 300 s for a fork parent it never uses, then failed (276 events in 24 h)."""
+    from tools.delegate_tool_fork import _parent_history, fork_cut
+
+    agent = busy()
+    history = list(agent._session_messages)
+    assert ah._busy_fork_parent(agent) is None
+    polls, calls, claim = _run_on_busy_chat(env, agent, model="claude-alr/opus")
+    assert polls == []
+    [kw] = calls
+    assert (kw["provider"], kw["model"], kw["context"]) == ("claude-alr", "claude-opus-5-5", ah.FRESH_BRIEF)
+    assert not ({"inherit_context", "inherit_mode", "parent_route_only"} & set(kw)), kw
+    assert claim["inherit_mode"] == ah.MODE_FRESH and claim["wake_model_override"] == "claude-alr/claude-opus-5-5"
+    assert "not forkable" not in str(claim.get("reason"))
+    # What the fresh child reads of its parent is the chat's; the history is left out, so no later fork can use it.
+    parent = kw["parent_agent"]
+    assert (parent.session_id, parent.provider) == (agent.session_id, agent.provider)
+    assert fork_cut(parent, _parent_history(parent)) == (None, False)
+    assert agent._session_messages == history
+
+
+@pytest.mark.parametrize("wake_child", [{}, {"model": "no-such-model"}])
+def test_helper_on_the_chats_model_still_waits_for_a_fork_and_fails(env, wake_child):  # health: allow F811 -- pytest fixture
+    polls, calls, claim = _run_on_busy_chat(env, _no_turn_yet(), **wake_child)
+    assert len(polls) == 3 and calls == []   # 300 s at 100 s a poll
+    assert "live parent not forkable after 300 s" in claim["reason"] and claim["outcome"] == "failed"
+
+
 def test_default_unchanged_through_dispatch(env):
     tid = _card(env, body="no override here")
     _worker_close(tid)

@@ -1136,8 +1136,8 @@ def _land_verb(pr_url: str, card=None) -> Optional[str]:
     parsed = _github_pr(pr_url)
     if parsed is None:
         return None
-    return "python3 ~/.hermes/scripts/lib/operator_approve.py " + shlex.join(
-        ["--card", str(card or "<card>"), "--head", "<head sha>", "--pr", f"{parsed[0]}#{parsed[1]}", "--by", "apollo/operator"])
+    return "python3 ~/.hermes/scripts/lib/operator_approve.py " + shlex.join(["--card", str(card or "<card>"), "--head",
+        "<head sha>", "--pr", f"{parsed[0]}#{parsed[1]}", "--by", "apollo/operator", "--caught", "<nothing|what your read caught>"])
 
 
 def _active_pr_detail(board: str, item: dict) -> str:
@@ -2039,7 +2039,7 @@ class GatewayKanbanWatchersMixin:
             from gateway.job_wake_read import job_result_meta
             from gateway.kanban_wake_freshness import obligation_wake
             from gateway.wake_kind import control_wake_identity
-            _wake_kind, _wake_detail = control_wake_identity(params, text)
+            _wake_kind, _wake_detail = await asyncio.to_thread(control_wake_identity, params, text, self)
             text, wake_metadata = obligation_wake(text, detail=_wake_detail, board=params.get("board"))
             wake_metadata = {**(wake_metadata or {}), **job_result_meta(params, text)}
             # An external caller (a script/cron watcher) names itself: ``wake_name`` (else its

@@ -100,9 +100,7 @@ async def test_old_wakes_leave_as_one_digest_ahead_of_the_goal_continuation(chat
     digest, goal = await _replay(chat, 31)
     assert digest.text.startswith("[wake digest] 12 more cards need you")
     lines = digest.text.splitlines()[2:]
-    # A wake that waited in its own slot is there whole. The last five came past the budget: a first line was all they had.
-    assert [line.split("): ")[1] for line in lines] == [
-        *(f"W{i} · handoff {i}" for i in range(7)), *(f"W{i}" for i in range(7, 12))]
+    assert [line.split("): ")[1] for line in lines] == [f"W{i} · handoff {i}" for i in range(12)]   # also past the budget
     assert goal.text == "[Continuing toward your standing goal] x"
 
 
@@ -262,8 +260,9 @@ async def test_every_folded_card_has_its_release_row(chat):
         (f"t_{i:08x}", "delivered", "digest", digest.metadata[fresh.DIGEST_ID_KEY]) for i in range(3)]
 
 
-async def _interrupted_drain(runner, adapter, source, key, result, monkeypatch, where, name, command):
-    """The turn-end drain, with *command* arriving while the worker thread is in ``where.name``."""
+async def _interrupted_drain(runner, adapter, source, key, result, monkeypatch, where, name, command, *, cancel=False):
+    """The turn-end drain, with *command* arriving while the worker thread is in ``where.name``. *cancel*: then the
+    adapter cancels the drain before the thread returns, as it does for an accepted command."""
     entered, go, real = threading.Event(), threading.Event(), getattr(where, name)
 
     def blocked(*args):
@@ -279,9 +278,14 @@ async def _interrupted_drain(runner, adapter, source, key, result, monkeypatch, 
         assert await asyncio.to_thread(entered.wait, 5)
         if command == "newer_turn":
             runner._begin_turn_run_generation(key)
-        else:
+        elif command:
             await runner._interrupt_and_clear_session(
                 key, source, interrupt_reason="x", invalidation_reason=command, release_running_state=False)
+        if cancel:
+            drain.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await drain
+            return None, None
     finally:
         go.set()
     return await drain
@@ -304,20 +308,49 @@ async def test_a_stop_while_the_digest_is_checked_loses_no_wake(chat, monkeypatc
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("command", ["stop_command", "new_command", "newer_turn"])
+@pytest.mark.parametrize("cancel", [False, True], ids=["read-returns", "drain-cancelled"])
+@pytest.mark.parametrize("command", ["stop_command", "new_command", "newer_turn", None])
 @pytest.mark.parametrize("fold_after, steer", [(0, {}), (1800, {"pending_steer": "JOB", "_pending_steer_internal": True})],
                          ids=["fold-off", "unread-job-result"])
-async def test_a_stop_while_a_lone_wake_is_checked_loses_no_wake(chat, monkeypatch, command, fold_after, steer):
-    """Prism 2db2c7715485: a wake that leaves on its own had left the queue too, and nothing marked it."""
+@pytest.mark.parametrize("wakes", [1, 2])
+async def test_a_stop_while_a_lone_wake_is_checked_loses_nothing(
+        chat, monkeypatch, wakes, command, fold_after, steer, cancel):
+    """Prism 2db2c7715485, 55d17b38f218: a wake that leaves on its own had left the queue too, and the unread job
+    result was only in the turn's result; a cancelled drain handed neither back."""
+    if command is None and not cancel:
+        pytest.skip("nothing ends the drain")
     _fold_after(fold_after)
     runner, adapter, source, key = chat
-    for i in range(2):
+    for i in range(wakes):
         await _card_wake(adapter, source, f"t_{i:08x}", f"W{i}")
     _waited(_queued(runner, adapter, key), 31)
     assert await _interrupted_drain(runner, adapter, source, key, {"final_response": "ok", **steer}, monkeypatch,
-                                    fresh, "read_status", command) == (None, None)
+                                    fresh, "read_status", command, cancel=cancel) == (None, None)
+    if command == "new_command":
+        runner._clear_conversation_scope(key, reason="session_reset")   # the reset that follows
     left = [e.text for e in (qm.held_list(runner, key) or []) + _queued(runner, adapter, key)]
-    assert sorted(left) == ["W0", "W1"]
+    assert left == [*(f"W{i}" for i in range(wakes)), *(["JOB"] if steer else [])]
+    assert runner._session_state(key).conversation.inflight_followup is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["stop_command", "new_command", "newer_turn"])
+async def test_a_stop_after_the_check_puts_the_wake_back_once(chat, command):
+    """The first reply is still being sent: the command puts the wake back, the superseded turn not again."""
+    runner, adapter, source, key = chat
+    for i in range(2):
+        await _card_wake(adapter, source, f"t_{i:08x}", f"W{i}")
+    generation = runner._begin_turn_run_generation(key)
+    event, _text = await runner._run_agent_drain_pending(
+        {"final_response": "ok"}, adapter, source, key, "sess", run_generation=generation)
+    if command == "newer_turn":
+        runner._begin_turn_run_generation(key)
+    else:
+        await runner._interrupt_and_clear_session(
+            key, source, interrupt_reason="x", invalidation_reason=command, release_running_state=False)
+    assert runner._followup_superseded(key, generation, event)
+    assert not qm.claim_inflight(runner, key, event)   # it waits in a store: this turn must not run it too
+    assert [e.text for e in (qm.held_list(runner, key) or []) + _queued(runner, adapter, key)] == ["W0", "W1"]
 
 
 @pytest.mark.asyncio
@@ -366,7 +399,7 @@ async def test_text_that_only_the_result_has_survives_a_stop_at_the_drains_first
             key, source, interrupt_reason="x", invalidation_reason=command, release_running_state=False)
     event, text = await drain
     if event or text:
-        assert runner._followup_superseded(key, generation, source, event, text)   # the caller's next step
+        assert runner._followup_superseded(key, generation, event)   # the caller's next step
     kept = [e.text for e in (qm.held_list(runner, key) or []) + _queued(runner, adapter, key)] + spooled
     assert sorted(kept) == ["LOOSE", *(f"W{i}" for i in range(queued))]
 

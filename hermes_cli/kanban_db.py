@@ -9516,8 +9516,9 @@ def _validate_comment_args(
         check_comment_hold(task_id, author, body)
 
 
-def check_comment_hold(task_id: str, author: str, body: str) -> None:
-    """Refuse a ``deadman: hold`` line the deadman would not honour, judged on the author as
+def check_comment_hold(task_id: str, author: str, body: str, *, unproven: bool = False) -> None:
+    """Refuse a ``deadman: hold`` line the deadman would not honour, and an operator's ``merge-hold: release`` line with
+    more text on it (:func:`kanban_records_pr_state.check_release`), judged on the author as
     :func:`add_comment` STORES it (subagent marker included). A caller that writes its comment after
     a lifecycle transition calls this first, so a refusal never strands the transition (Prism e233b2a07b96)."""
     from hermes_cli.kanban_close_on_guard import check_hold_author
@@ -9525,6 +9526,7 @@ def check_comment_hold(task_id: str, author: str, body: str) -> None:
     if _is_delegated_child() and not author.strip().endswith(SUBAGENT_AUTHOR_MARKER.strip()):
         author = author.strip() + SUBAGENT_AUTHOR_MARKER
     check_hold_author(task_id, author, body)
+    _krstate.check_release(author, body, unproven=unproven)
 
 
 # Bound on an unhonoured ``--author`` label kept for forensics (see add_comment).
@@ -9589,7 +9591,7 @@ def add_comment(
     run_id, session_ref = _validate_comment_provenance(run_id, session_ref)
     # A granted write is judged in _add_comment_txn after the grant validated, so the grant's own refusal wins.
     if grant_id is None:
-        check_comment_hold(task_id, author, body)
+        check_comment_hold(task_id, author, body, unproven=unproven_author)
     now = int(time.time())
     if grant_id is not None:
         return _add_granted_comment(
@@ -9711,7 +9713,7 @@ def _add_comment_txn(
     # ``allow_nested=True``: graph builders (kanban_swarm blackboard seeding)
     # compose comment writes under one outer commit.
     signer = author.strip()
-    said = _krv.read_comment(signer, body, run_id=run_id, grant_id=grant_id)
+    said = _krv.read_comment(signer, body.strip(), run_id=run_id, grant_id=grant_id)   # the text that is stored
     rulings = _krd.read_comment(signer, body, run_id=run_id, grant_id=grant_id)
     if unproven_author and rulings is not None:
         from dataclasses import replace
@@ -17069,11 +17071,9 @@ def _send_back_routed_head(conn: sqlite3.Connection, task_id: str) -> Optional[s
     """Head sha of the card's routed PR, or None (no PR, unreadable head, any fault)."""
     try:
         from hermes_cli.kanban_verb_input import _routed_pr_head
-
-        head, _pr = _routed_pr_head(conn, task_id)
+        return _routed_pr_head(conn, task_id)[0] or None
     except Exception:  # fail-open: the reader side holds a headless send-back
         return None
-    return head or None
 
 
 @_home_session_guarded("request-changes")
@@ -17179,11 +17179,10 @@ def request_changes(
         close_on_error = _close_on_refusal(comment_author, coverage_body)
         if close_on_error:
             return False, close_on_error
-    # The routed PR's head goes on the event whatever the coverage holds (t_a54ae900;
-    # read by hermes-home changes_hold._request_head). Read before the txn (gh REST);
-    # an unreadable head writes nothing and refuses nothing. A nested send-back is
-    # inside the caller's write txn, so it skips the network read.
-    routed_head = None if nested else _send_back_routed_head(conn, task_id)
+    # On the event whatever the coverage holds (t_a54ae900; read by hermes-home changes_hold._request_head and
+    # operator_read_ledger.recorded). Before the txn (gh REST), so not for a nested send-back; a failed read refuses nothing.
+    judged = {} if nested else _krv.send_back_target(conn, task_id, coverage_text, reason)
+    said = _krv.read_comment(comment_author, coverage_body, run_id=None) if coverage_body else None
 
     # The coverage comment and the human-lane mirror are one person's words about one run: one decision for both.
     proven = dict(send_back=True, held_run=expected_run_id, session_ref=session_ref,
@@ -17283,6 +17282,8 @@ def request_changes(
                 _krc.commented(conn, task_id, gate, comment_cur.lastrowid, now)
             _krstate.record_comment(conn, task_id, comment_author, coverage_body, run_id=int(current_run_id))
             _krp.record_comment(conn, task_id, coverage_body, run_id=int(current_run_id))
+            _krv.record_comment(conn, task_id, _krv.sent_back(conn, task_id, said, run_id=int(
+                current_run_id), held_run=expected_run_id, session_ref=session_ref, machine=kind == "machine"), comment_cur.lastrowid)
             _append_event(
                 conn, task_id, "commented",
                 {"author": comment_author, "len": len(coverage_body)},
@@ -17329,7 +17330,7 @@ def request_changes(
                 **({"operator": operator_reason,
                     "operator_kind": kind or OPERATOR_KIND_HUMAN} if operator_reason else {}),
                 **({"merge_main": True} if merge_main else {}), **({"answer_ok": True} if answer_ok else {}),
-                **({"head_sha": routed_head} if routed_head else {}),
+                **judged,
             },
             run_id=run_id,
         )
@@ -17554,6 +17555,7 @@ def request_sendback(
                  "resume_status": retry_status},
                 run_id=row["current_run_id"],
             )
+            _krv.record_end(conn, task_id, _krv.CHANGES_REQUESTED, SENDBACK_EVENT_KIND, always=True)
             return True, "in_flight"
         if status in ("ready", "todo"):
             # A card demoted from review (reopened parent) still names the
@@ -17596,7 +17598,7 @@ def request_sendback(
                  "resume_status": status, **extra},
             )
             # A block may have withdrawn the review before the unblock landed behind a parent.
-            _krv.record_end(conn, task_id, _krv.CHANGES_REQUESTED, SENDBACK_EVENT_KIND, parked=status == "todo")
+            _krv.record_end(conn, task_id, _krv.CHANGES_REQUESTED, SENDBACK_EVENT_KIND, parked=status == "todo", always=True)
             return True, "requeued"
         if status == "review":
             implementer = _krv.sendback_target(conn, task_id, row["assignee"])
@@ -18516,7 +18518,7 @@ def triage_resolve_task(
         if close_on_error:
             return False, close_on_error
         _run_id, _sess_ref = _inline_comment_provenance(task_id)
-        said = _krv.read_comment(actor, reason, run_id=_run_id)
+        said = _krv.read_comment(actor, f"TRIAGE-RESOLVE -> {to}: {reason}", run_id=_run_id)
         gate = _krc.for_comment(conn, task_id, actor, f"TRIAGE-RESOLVE -> {to}: {reason}", _run_id)
         ahead = _actors.look_ahead(conn, task_id, actor, run_id=_run_id)
 

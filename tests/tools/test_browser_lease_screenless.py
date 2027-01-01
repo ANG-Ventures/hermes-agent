@@ -55,6 +55,7 @@ def test_lease_preflight_needs_no_screen_and_the_command_uses_the_lease_cdp(monk
     from terminal_backends.ssh import SSHEnvironment
     env = SSHEnvironment.__new__(SSHEnvironment)
     env.user, env.host = "alexgierczyk", "mbp-2026"
+    env.control_scope = "dlg-sa-0-a"
     monkeypatch.setattr(runtime, "_sandbox_env", lambda *, create: env)
     monkeypatch.setattr(sandbox_host, "_user_for", lambda e: None)
     monkeypatch.setattr(sandbox_host, "browser_profile_dir", lambda e: "/Users/alexgierczyk/.hermes/bot-desktop/bp")
@@ -77,6 +78,7 @@ def test_lease_preflight_needs_no_screen_and_the_command_uses_the_lease_cdp(monk
     _engine, result = bts._dispatch_browser_command("t", session, "agent-browser", "open",
                                                     ["https://github.com/settings/profile"], 30, None)
     assert result == {"success": False, "error": "spawn captured"}
+    assert built["env"]["HERMES_BROWSER_RUN"] == "dlg-sa-0-a"  # bots.desktop.host_watch knows whose daemon it is
     # v0.21.6: every CDP task also names its own daemon.
     assert built["argv"][:5] == ["agent-browser", "--session", "cdp_t_ba46cfe3", "--cdp", LEASE]
     assert "DISPLAY" not in built["env"]  # the Studio's DISPLAY never reaches the pool host

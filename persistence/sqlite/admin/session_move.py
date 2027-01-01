@@ -33,13 +33,15 @@ import time
 from contextlib import closing, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Iterable, Optional, TypeVar
+from typing import Any, Callable, ContextManager, Iterable, Optional, TypeVar
 
 from persistence.core.admin import (
     SESSION_ID_BLOCK, SessionFileMove, SessionFileRecord, SessionFileRelease, require_session_files_lab)
 from persistence.core.errors import NotFound, PersistenceError, SessionFileDamaged, SessionFileMissing, SessionFileRefused
 from storage_errors import is_sqlite_lock_error
+from hermes_cli.sqlite_safe_read import same_content
 
+from .._holder import StoreHolder
 from .._last_active import _recompute_effective_last_active_for_session
 from .._schema_ddl import (
     DELETED_ROWS_PREFIX, TURN_OWNED_COLUMNS, add_session_file_home, has_session_file_guards, has_session_file_tables)
@@ -102,6 +104,12 @@ def state_of(admin: AdminFile, session_id: str) -> Optional[str]:
     """The registry's word for a session: None (the home file holds it), ``file`` or ``folding``."""
     with admin._reader() as holder:
         return holder._read_retrying_ioerr(lambda conn: _state(conn, session_id))
+
+
+def _previewed(admin: AdminFile) -> ContextManager[StoreHolder]:
+    """What a ``dry_run`` reads ``state.db`` with: a connection that cannot write. The writer of a writable handle brings
+    the schema up when it opens (a missing index is made), which a preview must not."""
+    return AdminFile(admin.db_path)._reader()
 
 
 def _brought_up(admin: AdminFile, session_id: str) -> None:
@@ -188,15 +196,38 @@ def keep_aside(path: Path, home: Path) -> Path:
     of an archive or copied out of a snapshot), into ``home``'s ``.trash/`` as ``REPLACED`` and say where it is. It
     may hold the only copy of its turns, so ``.trash/`` is made when the home has none, and it is the owner's alone,
     whatever mode it was taken out with. ``OSError``, with the file as it was, when ``sessions/.trash`` leads out
-    of the home through a link: the turns would leave it."""
+    of the home through a link: the turns would leave it. When ``.trash/`` holds the very same file already (an import or a
+    restore run again) nothing is moved, and that file is the answer."""
     trash = home / "sessions" / ".trash"
     os.makedirs(trash, mode=0o700, exist_ok=True)
     if not trash.resolve().is_relative_to(home.resolve()):
         raise OSError(f"{trash} leads out of the home (a link), so the file was not put there")
+    if held := _aside_already(path, trash):
+        return held
     os.chmod(path, 0o600)
     kept = session_file.trash_name(trash, path.name, REPLACED)
     os.replace(path, kept)
     return kept
+
+
+def _aside_already(path: Path, trash: Path) -> Optional[Path]:
+    """The ``*.replaced`` file of ``trash`` that was set aside under the name of ``path`` and holds the same content; None
+    when there is none, or when that cannot be told."""
+    try:
+        size, names = os.stat(path).st_size, sorted(os.listdir(trash))
+    except OSError:
+        return None
+    for name in names:
+        named, there = session_file._ASIDE_NAME.fullmatch(name), trash / name
+        if named is None or named["name"] != path.name or not name.endswith(REPLACED):
+            continue
+        with suppress(OSError):
+            found = os.lstat(there)
+            if stat.S_ISREG(found.st_mode) and found.st_size == size and not _beside(there):
+                with open(path, "rb") as one, open(there, "rb") as other:
+                    if same_content(one, other):
+                        return there
+    return None
 
 
 def why_not_a_copy(path: Path, home: Path) -> str:
@@ -804,6 +835,7 @@ def heat(admin: AdminFile, session_id: str, *, source: Optional[str] = None,
     require_session_files_lab()
     started = time.monotonic()
     session_file.refuse_unsupported_system()
+    session_file.refuse_links(admin.db_path.parent)
     path = session_file.path_for(admin.db_path.parent, session_id)
     adopted: list[int] = []
     number = secrets.randbits(63)  # this heat's own: in the block's record and in the file it makes
@@ -1092,6 +1124,7 @@ def release(admin: AdminFile, session_id: str, *, dry_run: bool = False,
     path has a file no registry row names (one the sweep keeps, ``_kept``): that file is kept the same way and the
     registry is not changed. With ``dry_run`` no row, no table and no file changes: the answer is what
     the release would leave, after the same refusals."""
+    session_file.refuse_links(admin.db_path.parent)
     path = session_file.path_for(admin.db_path.parent, session_id)
     if not dry_run:
         _brought_up(admin, session_id)
@@ -1134,7 +1167,7 @@ def release(admin: AdminFile, session_id: str, *, dry_run: bool = False,
             only_in_file=None if in_file is None else len(_only_in_file(in_file, ids)),
             only_in_store=None if in_file is None else len(_only_in_file(ids, in_file)))
 
-    with admin._writer("release_session_file") as holder:
+    with _previewed(admin) if dry_run else admin._writer("release_session_file") as holder:
         in_file, names = _file_ids(holder, path, session_id)
         if dry_run:
             return holder._read_retrying_ioerr(give_back)
@@ -1165,6 +1198,11 @@ def trash_removed(admin: AdminFile, session_ids: Iterable[str]) -> int:
     is not opened."""
     home = admin.db_path.parent
     if not session_file.made(home / "sessions" / ".trash"):
+        return 0
+    try:
+        session_file.refuse_links(home)
+    except SessionFileRefused as exc:  # the delete has committed: nothing here fails it
+        logger.warning("the files of deleted sessions stay where they are: %s", exc)
         return 0
     found = []
     for session_id in session_ids:
@@ -1263,6 +1301,8 @@ def _held_elsewhere(read: Callable[[Callable[[sqlite3.Connection], Any]], Any], 
 
 KEPT_KEYS = ("kept", "files", "bytes", "staging", "staging_bytes")
 _SIDES = ("-wal", "-shm", "-journal")
+#: Not a file anybody set aside: an import of an earlier release reserved ``.trash/`` as a home and left its lock there.
+_LOCK = "gateway.lock"
 
 
 def _aside_size(path: Path) -> int:
@@ -1298,7 +1338,7 @@ def kept_files(admin: AdminFile) -> dict[str, int]:
     trash = home / "sessions" / ".trash"
     if not session_file.made(trash):  # never prepared (every home on the default provider): nothing else is read
         return dict.fromkeys(KEPT_KEYS, 0)
-    aside = [_aside_size(path) for path in trash.iterdir() if not path.name.endswith(_SIDES)]
+    aside = [_aside_size(path) for path in trash.iterdir() if not path.name.endswith(_SIDES) and path.name != _LOCK]
     staging = [_aside_size(path) for path in _staging(home)]
     with admin._reader() as holder:
         return {"kept": holder._read_retrying_ioerr(noted), "files": len(aside), "bytes": sum(aside),
@@ -1375,7 +1415,7 @@ def _set_aside(trash: Path) -> Iterable[tuple[Path, Optional[str], str]]:
     """``(path, the session it is of, why it is there)`` for each file in ``sessions/.trash``. The session is None
     for a file under a name this module does not give, or that is not a plain file: it is not opened."""
     for path in sorted(trash.iterdir()):
-        if path.name.endswith(_SIDES):
+        if path.name.endswith(_SIDES) or path.name == _LOCK:
             continue
         match = _ASIDE.fullmatch(path.name)
         try:
@@ -1403,6 +1443,7 @@ def purge(admin: AdminFile, *, dry_run: bool = False) -> list[dict[str, Any]]:
     listed: list[dict[str, Any]] = []
     if not session_file.made(trash):
         return listed
+    session_file.refuse_links(home)
 
     def judged(conn: sqlite3.Connection, path: Path, session_id: str) -> str:
         if conn.execute("SELECT 1 FROM state_meta WHERE key=?", (DELETED_ROWS_PREFIX + session_id,)).fetchone():
@@ -1413,7 +1454,7 @@ def purge(admin: AdminFile, *, dry_run: bool = False) -> list[dict[str, Any]]:
                 path.with_name(path.name + side).unlink(missing_ok=True)
         return kept
 
-    with (admin._reader() if dry_run else admin._writer("purge_session_files")) as holder:
+    with (_previewed(admin) if dry_run else admin._writer("purge_session_files")) as holder:
         run = holder._read_retrying_ioerr if dry_run else holder._execute_write
         for path, session_id, why in _set_aside(trash):
             entry = {"path": str(path), "bytes": _aside_size(path), "why": why, "deleted": False,
@@ -1441,6 +1482,7 @@ def sweep(admin: AdminFile, *, now: Optional[float] = None) -> dict[str, int]:
     done = {"trashed": 0, "deleted": 0, "kept": 0}
     if not session_file.made(sessions / ".trash"):
         return done
+    session_file.refuse_links(home)
     kept: set[Path] = set()
 
     def age(path: Path) -> float:

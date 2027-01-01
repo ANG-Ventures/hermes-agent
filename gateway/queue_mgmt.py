@@ -14,9 +14,9 @@ Stores (spec 2026-10-12_gateway-queue-management-spec.md):
   (D5, Ace 2026-11-26, Discord 1575714860740907081): ``release_on_turn_end``, called from that
   turn's own post-turn drain after its run generation proved current.
 
-A user follow-up the drain popped but no turn has claimed yet (the first reply is still being sent)
-is marked ``conversation.inflight_followup``; an invalidation, scope clear or cancel puts it back at
-the front of held (``reclaim_inflight``, Prism 50373862d991).
+What the drain popped and no turn has claimed yet (it is being checked, or the first reply is still
+being sent) is marked ``conversation.inflight_followup``; an invalidation, scope clear or cancel puts
+it back: a person's item at the front of held, a wake at the front of active (``reclaim_inflight``).
 
 Every transition logs one ``queue_mgmt item op=...`` line per item moved (``log_items``; Ace
 2026-11-26, Discord 1575715843738705972) next to its summary line.
@@ -87,11 +87,6 @@ def is_person_item(runner: Any, event: Any) -> bool:
     text debounce or a photo merge into an internal head). One predicate for the drain's selection,
     the steer-place markers and the overflow-eviction guard (t_1eb0a176, R5)."""
     return not is_system_event(runner, event) or bool(getattr(event, "_absorbed_person_input", False))
-
-
-def is_fold_digest(event: Any) -> bool:
-    """A ``[wake digest]`` that ``wake_queue_fold`` made of waiting wakes."""
-    return getattr(event, "_fold_digest", False) is True
 
 
 def select_person_first(runner: Any, key: str, adapter: Any) -> bool:
@@ -460,31 +455,25 @@ def _unpark(runner: Any, key: str, event: Any) -> bool:
 
 
 # Pop-to-claim span (Apollo send-back on PR 573, Prism 50373862d991): the post-turn drain pops the
-# next user follow-up, then awaits the first reply's delivery before the follow-up turn claims it.
+# next item, then awaits its check and the first reply's delivery before the follow-up turn claims it.
 # Meanwhile the event is in no store, so it is marked here; any generation invalidation (/stop, /new,
-# /queue run busy, lease reject), a scope clear or a cancelled task puts it back at the FRONT of held.
+# /queue run busy, lease reject), a scope clear or a cancelled task puts it back (``reclaim_inflight``).
 
 def mark_inflight(runner: Any, key: str, event: Any, *, generation: Any = None) -> bool:
-    """The ONE record of a popped, unclaimed user follow-up (Apollo ruling on PR 573): a user event
-    sets it, None or a system event clears it. A fold digest sets it too, while it is checked
-    (``wake_queue_fold.dequeue_next``). Nothing is written on the event. With *generation* (the
-    writer's run generation) a stale writer writes nothing, so it cannot clear a successor's record
-    (PR-B). A person item already marked when another is written is held first (at the front, or at
-    its leftover place) and logged at ERROR. True on a write. Never raises."""
+    """The ONE record of a popped, unclaimed follow-up (Apollo ruling on PR 573): an event sets it, None
+    clears it. Nothing is written on the event. With *generation* (the writer's run generation) a stale
+    writer writes nothing, so it cannot clear a successor's record (PR-B). An item already marked when
+    another is written is put back first and logged at ERROR. True on a write. Never raises."""
     try:
         if generation is not None and not runner._is_session_run_current(key, generation):
             return False
         state = runner._session_state(key).conversation
-        new = event if event is not None and (is_fold_digest(event) or not is_system_event(runner, event)) else None
         old = getattr(state, "inflight_followup", None)
-        if new is not None and old is not None and old is not new and is_person_item(runner, old):
+        if event is not None and old is not None and old is not event:
             logger.error("queue_mgmt op=invariant_violation session=%s: the in-flight mark held another "
-                         "person item; holding it", key)
-            held = state.held_queue
-            held.insert(leftover_steer_index(runner, key, list(held))
-                        if getattr(old, "_leftover_steer", False) else 0, old)
-            log_items(runner, "hold", key, [old])
-        state.inflight_followup = new
+                         "item; putting it back", key)
+            reclaim_inflight(runner, key)
+        state.inflight_followup = event
         return True
     except Exception:
         logger.debug("queue_mgmt inflight mark failed for %s", key, exc_info=True)
@@ -493,10 +482,7 @@ def mark_inflight(runner: Any, key: str, event: Any, *, generation: Any = None) 
 
 def claim_inflight(runner: Any, key: str, event: Any) -> bool:
     """The follow-up turn takes ``event``: True only when the mark IS this event (then cleared). A
-    reclaim cleared the mark, so a reclaimed event is refused and never runs twice. System events
-    are never marked and always pass."""
-    if is_system_event(runner, event):
-        return True
+    reclaim cleared the mark, so a reclaimed event is refused and never runs twice."""
     state = runner._peek_session_state(key)
     if state is None or getattr(state.conversation, "inflight_followup", None) is not event:
         return False
@@ -505,17 +491,17 @@ def claim_inflight(runner: Any, key: str, event: Any) -> bool:
 
 
 def reclaim_inflight(runner: Any, key: str, *, only: Any = None) -> int:
-    """Clear the mark and put that event back at the FRONT of held (a merged release goes back as
-    the one merged item it is), unless held already has it; ``only`` limits it to that event. A fold digest
-    goes back to the queue's front, as every wake of a superseded turn does; /stop then holds it with the rest.
-    Returns 1 or 0. Never raises."""
+    """Clear the mark and put that event back: a person's at the FRONT of held (a merged release goes back
+    as the one merged item it is), unless held already has it; a system event at the queue's front, since its
+    producer never retries (#114456), where /stop then holds it with the rest. ``only`` limits it to that
+    event. Returns 1 or 0. Never raises."""
     try:
         state = runner._peek_session_state(key)
         event = getattr(state.conversation, "inflight_followup", None) if state else None
         if event is None or (only is not None and event is not only):
             return 0
         state.conversation.inflight_followup = None
-        if is_fold_digest(event):
+        if is_system_event(runner, event):
             runner._requeue_event_at_front(key, event, runner._delivery_adapter_for(event.source))
             return 1
         held = state.conversation.held_queue

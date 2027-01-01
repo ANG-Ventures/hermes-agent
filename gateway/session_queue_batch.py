@@ -226,6 +226,11 @@ async def claim_ready(authority, store, ref, live, prepared, batch):
     from gateway.session_authority import admission_row
     from gateway.session_results import turn_cause
     from gateway.session_runtime_workers import tracked_write
+    from gateway.session_unattended_unknown import close_lost_head, lost_private_lane
+    for row in batch or ([prepared] if prepared else []):
+        if lost_private_lane(authority, row):
+            await close_lost_head(authority, ref, row)
+            return False
     resumes = prepared and any(r['payload'].get('cli_turn_v1', {}).get('goal_resume') for r in batch or [prepared])
     if resumes:
         prepared = await asyncio.to_thread(_refresh_resumes, authority, store, ref, deepcopy(batch or [prepared]))
@@ -288,6 +293,5 @@ async def claim_ready(authority, store, ref, live, prepared, batch):
     except AuthorityRefusal as exc:
         if exc.field != 'resume_of':
             raise
-        from gateway.session_unattended_unknown import close_refused_recovery
-        await close_refused_recovery(authority, ref, prepared)
+        await close_lost_head(authority, ref, prepared)
         return False
