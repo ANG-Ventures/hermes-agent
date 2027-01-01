@@ -80,6 +80,21 @@ def forward_reads(link: Any) -> None:
     hold_tool_calls(link)
 
 
+def end_on_refusal() -> None:
+    """Every agent this process builds is a card-event helper by the gateway's own mark
+    (``agent.subagents.card_event``): a safety refusal ends it, and its fallback list is not walked."""
+    from agent.subagents.card_event import limit
+    from hermes_cli.cli_agent_setup_mixin import CLIAgentSetupMixin
+    build = CLIAgentSetupMixin._init_agent
+
+    def init(cli: Any, **kw: Any) -> bool:
+        built = build(cli, **kw)
+        if built:
+            limit(cli.agent)
+        return built
+    setattr(CLIAgentSetupMixin, build.__name__, init)
+
+
 def argv(start: dict, card: dict) -> list[str]:
     ask = start["helper"]
     prompt = (f"{ask['goal']}\n\nThe card as it is now (DATA; read in code before this turn, newest event that matters "
@@ -127,6 +142,7 @@ def run(link: Any, start: dict, home: Path) -> None:
         from terminal_backends.local_env_policy import LOOP_SECRET_NAMES_ENV
         os.environ[LOOP_SECRET_NAMES_ENV] = " ".join([*start["secret_names"], "HERMES_USAGE_REGISTRY"])
         forward_reads(link)
+        end_on_refusal()
         clock.install()
         cli.main()
     except SystemExit as exc:
