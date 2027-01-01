@@ -142,12 +142,14 @@ def test_a_blocked_review_whose_block_event_is_pruned_stays_blocked(kanban_home:
         assert kb.get_task(conn, tid).status == "blocked"
 
 
-def test_a_blocked_implementation_with_no_event_still_recovers(kanban_home: Path) -> None:
+def test_a_blocked_implementation_with_no_event_waits_for_an_unblock(kanban_home: Path) -> None:
+    """Nothing says what it waits for: the tick records that and leaves the card to its operator."""
     with kb.connect_closing() as conn:
         tid = kb.create_task(conn, title="t", assignee="worker")
         conn.execute("UPDATE tasks SET status = 'blocked' WHERE id = ?", (tid,))
-        assert kb.recompute_ready(conn) == 1
-        assert kb.get_task(conn, tid).status == "ready"
+        assert kb.recompute_ready(conn) == 0
+        assert kb.get_task(conn, tid).status == "blocked"
+        assert kb.unblock_task(conn, tid) and kb.get_task(conn, tid).status == "ready"
 
 
 @pytest.mark.parametrize("kind", ["blocks", "after-merge", "derived-from"])

@@ -120,7 +120,7 @@ def test_unreadable_review_rows_in_shadow(board, caplog):
 ])
 def test_marker_must_open_the_comment(board, mode, marker, reader):
     home, c, tid = board
-    kb._append_event(c, tid, "blocked")
+    assert kb.block_task(c, tid, kind="needs_input", reason="which one?")
     kb.add_comment(c, tid, "apollo", "Example from another card:\n" + marker)
     kb.add_comment(c, tid, "apollo", "changes requested (operator send-back, apollo: redo): " + marker)
     rec.switch(home, decisions=mode)
