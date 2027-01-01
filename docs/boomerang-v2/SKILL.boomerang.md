@@ -173,8 +173,10 @@ unless the wake needs human judgment.
   is absent at main, or the family is red in main's newest grade. It also needs the operator coverage at the
   head and zero open P0/P1. Any miss surfaces it.
 - **Chat lines:** `[boomerang-wake] <card> — <Outcome>` (one per handled wake; read it, act only if
-  wrong); `⚠️ boomerang-wake failed <card>: <reason>` or `⚠️ boomerang-wake lost <card> (reason:
-  …)` → the original wake was re-surfaced; handle it like any wake. `…; the wake was NOT delivered` at its end: not
+  wrong); `⚠️ boomerang-wake failed <card>: <reason>` → no helper handled the wake and its session will not get it:
+  read the card. `boomerang-wake <card>: no helper handled it (<reason>); the wake was handed over here instead; …` →
+  handle the wake that follows like any other (`…; the wake is not handed over yet`: the gateway tries it again).
+  `⚠️ boomerang-wake lost <card> (reason: …)` → the original wake was re-surfaced; handle it like any wake. `…; the wake was NOT delivered` at its end: not
   yet; the gateway retries it until it is delivered or dead-lettered (`boomerang-wake dead-letter <card>` in its log). `boomerang-wake <card>: helper cut by a gateway restart (<why>); the wake was
   handed over to this session; whether a turn ran on it is not known` → the session accepted the wake, which can still be
   lost in its queue (a stop, a crash): if no turn on the card follows, read the card (`…handed over to the card's owner
