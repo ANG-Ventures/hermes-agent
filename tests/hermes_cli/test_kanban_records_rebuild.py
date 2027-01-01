@@ -7,7 +7,7 @@ from contextlib import closing
 
 import pytest
 
-from hermes_cli import kanban_db as kb, kanban_journal, kanban_open_pr
+from hermes_cli import kanban_after_merge, kanban_db as kb, kanban_journal, kanban_open_pr
 from hermes_cli import kanban_journal_replay, kanban_records_pr_state as state
 from tests.hermes_cli import kanban_records_board as boards
 from tests.hermes_cli.test_kanban_records_pr_state import A, B, PR, held, stamp
@@ -1447,13 +1447,21 @@ def test_the_printed_commands_restore_a_blocked_review_with_no_history_left(boar
     before = kb.parent_links(c, tid)
     c.execute("DELETE FROM task_events WHERE kind='blocked'")
     assert rebuild('--open-cards') == 0
-    out, behind = capsys.readouterr().out, 'of these, behind an unfinished parent'
+    out, behind = capsys.readouterr().out, 'of these, still held by a parent'
     assert (behind in out) == bool(parents)
     if parents:
         _follow(out, tid, behind)
         assert kb.parent_links(c, tid) == before
-        for parent in parents:
-            assert kb.complete_task(c, parent, summary='done')
+        assert 'only when a new run no longer names the card here' in out
+        for parent, kind in zip(parents, kinds):
+            pr = {'pr_url': 'https://github.com/ANG-Ventures/hermes-agent/pull/7'} if kind == 'after-merge' else None
+            assert kb.complete_task(c, parent, summary='done', metadata=pr)
+            assert kb.get_task(c, parent).status == 'done'
+        if 'after-merge' in kinds:   # every parent is done, but the merge still holds the card (Prism f1362ed7a116)
+            assert rebuild('--open-cards') == 0
+            assert behind in capsys.readouterr().out
+            merged = kanban_after_merge.release_merged_edges(c, query_fn=lambda repo, number: {'state': 'MERGED'})
+            assert merged == [(parents[-1], tid)]
         kb.recompute_ready(c)
         assert kb.get_task(c, tid).status == 'blocked'   # it waits for the steps, and the report still names it
         assert rebuild('--open-cards') == 0

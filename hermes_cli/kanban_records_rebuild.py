@@ -930,8 +930,9 @@ def _command(args):
         if waiting:
             # No review starts behind a parent. Without a block event the end of the parents would make the card ready
             # for its builder; only a card of 'human' stays blocked then. Its links are never touched.
-            print("of these, behind an unfinished parent, run 'hermes kanban assign <id> human' now and the steps above once "
-                  f"its parents are done: {len(waiting)}", *waiting)
+            # Done is not enough to go on: an after-merge parent holds the card until its PR has merged too.
+            print("of these, still held by a parent, run 'hermes kanban assign <id> human' now and the steps above only when "
+                  f"a new run no longer names the card here: {len(waiting)}", *waiting)
         print("reviews with no known implementer, name one with 'hermes kanban assign <id> <worker>' (in review: "
               f"--request-changes \"<reason>\"): {len(owed['unnamed'])}", *owed['unnamed'])
         return 0
