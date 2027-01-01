@@ -5,9 +5,9 @@ platform message, and each of its files. The ids are what this computer keeps of
 (``host.note_ran``), so it can tell a message that comes again from one that comes again with something new.
 A file the model was not given (``not_given``: the gateway could not send it, or it cannot be used here) is kept under
 another name, so it runs when it can be given.
-``media``: the pictures and clips the model is given themselves, each ``{"kind", "name", "data", "part"}`` (``part``:
-the id of its part); the gateway's
-paths mean nothing here, so they become files of this computer.
+``media``: its files, each ``{"kind", "name", "data", "part"}`` (``part``: the id of its part); the gateway's paths mean
+nothing here, so they become files of this computer. The model is given a picture or a clip itself. One of the kind
+``file`` is named in the message's text, where ``stands`` stands for its path until it has one here.
 """
 from __future__ import annotations
 
@@ -117,6 +117,12 @@ def user_message(home: Path, run: Collection[Mapping[str, Any]]) -> tuple[Any, d
     root = get_hermes_dir("cache/documents", "document_cache", home=home) / "native-inputs"
     _forget_old(root)
     files = [(item, str(_keep(root, item["name"], base64.b64decode(item["data"])))) for item in media]
+
+    for item, path in files:
+        if item["kind"] == "file":
+            text = text.replace(item["stands"], path)
+    if all(item["kind"] == "file" for item in media):
+        return text, {}
 
     def of(kind: str) -> list[str]:
         return [path for item, path in files if item["kind"] == kind]

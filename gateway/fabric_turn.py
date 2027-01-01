@@ -192,7 +192,7 @@ def _rewrite(path: Path, entries: list[dict]) -> None:
     os.replace(fresh, path)
 
 
-#: The most bytes of pictures and clips one turn sends a pool computer: they travel in the turn's one line.
+#: The most bytes of files one turn sends a pool computer: they travel in the turn's one line.
 MEDIA_MAX_BYTES = 64 * 1024 * 1024
 
 
@@ -206,6 +206,26 @@ def _take_media(runner: Any, session_key: str) -> list[dict]:
             *({"kind": "audio", "path": str(path)} for path in clips.get("audio") or ()),
             *({"kind": "video", "path": str(path), "with_audio": bool(clips.get("video_audio", True))}
               for path in clips.get("video") or ())]
+
+
+#: What a file's path is in a text the pool computer is sent: letters only, so no mask takes it for a number.
+_LETTERS = str.maketrans("0123456789", "ghijklmnop")
+
+
+def _by_path(text: Any, sent: Any, media: list[dict]) -> list[dict]:
+    """The files of *sent* that *text* names by their path and the model is not given itself (*media*): a document, a
+    clip or picture kept as a file. Each with what ``stands`` for its path in the text until the pool computer has the
+    file (``_standing``). An address is no file: it is as good there as here."""
+    given = {item["path"] for item in media}
+    paths = dict.fromkeys(str(path) for one in sent for path in one.files)
+    return [{"kind": "file", "path": path, "stands": "file-" + uuid.uuid4().hex.translate(_LETTERS)} for path in paths
+            if isinstance(text, str) and os.path.isabs(path) and path not in given and path in text]
+
+
+def _standing(text: Any, files: list[dict]) -> Any:
+    for item in sorted(files, key=lambda item: len(item["path"]), reverse=True):   # one path can begin with another
+        text = text.replace(item["path"], item["stands"])
+    return text
 
 
 def _put_back(runner: Any, session_key: str, media: list[dict]) -> None:
@@ -293,7 +313,7 @@ def _entry(session_id: str, message: Any, inbound_message_id: Optional[str], per
     written), and ``deliveries``, what the computer is sent: text, *media* (``_take_media``) and the names of what is
     in them (``_parts`` of *persist*'s ``sent``). Messages that were joined into the turn are a delivery each where
     the text can be cut, so the computer leaves out one it ran before; where it cannot, they are one delivery with
-    the names of all. None for a turn with no message of its own. Row and text are masked as the agent of a turn
+    the names of all. A file the text names by its path goes with them (``_by_path``). None for a turn with no message of its own. Row and text are masked as the agent of a turn
     that runs here masks them (the setting of the profile in scope: the chat's). Blocking."""
     media = list(media)
     if not message and not media:
@@ -302,8 +322,11 @@ def _entry(session_id: str, message: Any, inbound_message_id: Optional[str], per
     shown = message if persist.get("message") is None else persist["message"]
     raw = message
     row_text = _shown_media(shown or "", media) if media else shown     # masked with the files' names in it
-    content, message = inbound_record.row_content(row_text, turn=message), inbound_record.row_content(message, turn=shown)
     sent = persist.get("sent") or (inbound_record.Sent(inbound_message_id),)
+    files = _by_path(message, sent, media)
+    told = inbound_record.row_content(_standing(message, files), turn=shown)
+    content, message = inbound_record.row_content(row_text, turn=message), inbound_record.row_content(message, turn=shown)
+    media += files
     around = inbound_record.said_words(raw, shown)
     parts = [_parts(session_id, one, "its text" if len(sent) == 1 else f"the text of message {number} of {len(sent)}", around)
              for number, one in enumerate(sent, 1)]
@@ -316,7 +339,7 @@ def _entry(session_id: str, message: Any, inbound_message_id: Optional[str], per
     if texts:
         deliveries = [_delivery(text, its) for text, its in zip(texts, parts)]
     else:
-        deliveries = [_delivery(message or "", [part for its in parts for part in its], media)]
+        deliveries = [_delivery(told or "", [part for its in parts for part in its], media)]
     owner = _delivery("", [part for its in parts for part in its])["id"]
     row = {"role": "user", "content": content,
            "timestamp": persist.get("timestamp") or time.time(),
@@ -349,12 +372,12 @@ def _part_ids(entry: dict) -> set[str]:
 
 
 def _loaded(held: list[dict]) -> list[dict]:
-    """The deliveries of *held* as they are sent: each picture and clip with its bytes, as the computer has no file of
+    """The deliveries of *held* as they are sent: each file with its bytes, as the computer has no file of
     this one. What cannot be read, or is too much for one turn, is said in the text, and its part is ``not_given``: the
     file itself has not run, and does when the message comes again and it can be sent. Blocking."""
     left, loaded = MEDIA_MAX_BYTES, []
     for delivery in (delivery for entry in held for delivery in _deliveries(entry)):
-        media, lost, kept = [], [], set()
+        media, lost, kept, text = [], [], set(), delivery["message"]
         names = {part["path"]: part["id"] for part in delivery.get("parts") or () if part.get("path")}
         for item in delivery.get("media") or ():
             path = Path(item["path"])
@@ -366,6 +389,7 @@ def _loaded(held: list[dict]) -> list[dict]:
                 logger.warning("fabric: the %s of a message is not sent: %s", item["kind"], error.strerror or error)
                 lost.append(f"[The {item['kind']} {inbound_record.masked_name(path.name)} that came with this message "
                             f"could not be sent to this computer: {error.strerror or error}.]")
+                text = text.replace(item["stands"], "(not on this computer)") if "stands" in item else text
                 continue
             kept.add(item["path"])
             left -= len(data)
@@ -375,7 +399,7 @@ def _loaded(held: list[dict]) -> list[dict]:
         gone = {item["path"] for item in delivery.get("media") or ()} - kept
         parts = [{"id": part["id"], "what": part["what"], **({"not_given": True} if part.get("path") in gone else {})}
                  for part in delivery.get("parts") or ()]
-        loaded.append({**delivery, **({"parts": parts} if parts else {}), "message": "\n\n".join(filter(None, [*lost, delivery["message"]])),
+        loaded.append({**delivery, **({"parts": parts} if parts else {}), "message": "\n\n".join(filter(None, [*lost, text])),
                        **({"media": media} if "media" in delivery else {})})
     return loaded
 

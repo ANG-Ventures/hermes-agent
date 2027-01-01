@@ -2,6 +2,7 @@
 import logging
 from typing import Optional
 
+from gateway import inbound_record
 from gateway.platforms.base_media_flags import pad_inline_flags
 
 logger = logging.getLogger(__name__)
@@ -23,6 +24,7 @@ async def localize_inbound_media(event, get_media_client) -> None:
         flags = pad_inline_flags(event)
         client = get_media_client()
         localized: list[tuple[str, str, str, Optional[bool]]] = []
+        here: dict[str, str] = {}   # a file's address -> where it is now; one that is lost is in neither
         for url, mime, name, inlined in zip(urls, types, names, flags):
             if not isinstance(url, str) or not url:
                 continue
@@ -31,14 +33,20 @@ async def localize_inbound_media(event, get_media_client) -> None:
                 # a re-host (it would 401 downstream) rather than guess.
                 if "/relay/media/" not in url:
                     localized.append((url, mime, name, inlined))
+                    here[url] = url
                 continue
             # The path is a random temp name; the original name rides beside it.
             got = await client.download_with_name(url, suggested_name=name or None)
             if got:
                 localized.append((got[0], mime, got[1], inlined))
+                here[url] = got[0]
             elif not client.is_relay_media_url(url):
                 # A public URL still has value as a URL; a dead re-host does not.
                 localized.append((url, mime, name, inlined))
+                here[url] = url
+        if event._made_of:
+            event._made_of = tuple(one._replace(files=tuple(here[url] for url in one.files if url in here))
+                                   for one in inbound_record.sent(event))
         legacy_unflagged = not getattr(event, "media_text_inlined", None)
         event.media_urls, event.media_types, event.media_filenames, event.media_text_inlined = (
             [entry[i] for entry in localized] for i in range(4))

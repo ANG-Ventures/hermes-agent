@@ -127,6 +127,16 @@ inbound `MessageEvent` is exactly one platform message. A connector that joined 
 (a split text, an album) under one `message_id` leaves it out. Without it the gateway does
 not know, so a memory captured from that turn names no source message.
 
+**What a joined message is made of.** `made_of` (array, optional, additive) lists the
+platform messages the event was joined from, in the order of its text, each
+`{message_id?, revision?, delivery_id?, words?, files?}`: the platform's id, the edit it is,
+the connector's name of the delivery, what the sender wrote, and the places of its files in
+`media_urls`. A connector sends it when `message_id`, `text` and `media_urls` alone do not
+say this: for joined messages, and for an edit, whose `message_id` can be one made by the
+connector. A gateway that places chats on pool computers names each message by it, so one
+that comes again alone or joined with others does not run twice. Without it the event counts
+as one message.
+
 `PassthroughForward` is the wire form of a forwarded passthrough-plane request
 (Class-2/3 webhooks — Discord interactions, Twilio): `{platform, botId, method, path, headers: [[k,v],…], bodyB64, profile?}`. `profile` is optional — the
 connector stamps it when NAS resolves the target agent for a Team-Gateway
