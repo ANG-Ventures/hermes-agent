@@ -35,7 +35,7 @@ def host(request, monkeypatch, tmp_path):
     real = kwp._ssh_argv
     monkeypatch.setattr(kwp, "_ssh_argv", lambda host, cmd: ["sh", "-c", cmd] if cmd else real(host, cmd))
     # The watcher would judge this machine's own desktops and browsers: hand it to a recorder instead of a shell.
-    monkeypatch.setattr(dpp, "_end_browser_leftovers", lambda lease, env: watched.append(
+    monkeypatch.setattr(dpp, "_end_browser_leftovers", lambda lease: watched.append(
         (lease.workspace, (tmp_path / f"{lease.workspace}{dpp.KEEP_SUFFIX}").exists())))
     watched.clear()
     return tmp_path
@@ -103,14 +103,14 @@ def test_a_finished_childs_host_is_asked_to_end_its_browser_leftovers(host, monk
     assert watched == [(str(ws), True)]
     sent = host / "sent"
     monkeypatch.setattr(kwp, "_ssh_argv", lambda _host, cmd: ["sh", "-c", f"cat > {sent}; exit 1", cmd])
-    lease = types.SimpleNamespace(pool_host=types.SimpleNamespace(target="ace@h"), host="h", workspace=str(ws))
+    lease = types.SimpleNamespace(pool_host=types.SimpleNamespace(target="ace@h"), host="h", workspace=str(ws), reservation_id="rid")
     calls = []
     real_run = subprocess.run
     monkeypatch.setattr(dpp.subprocess, "run", lambda argv, **kw: calls.append(argv[-1]) or real_run(argv, **kw))
-    _REAL_LEFTOVERS(lease, {"PATH": "/usr/bin:/bin"})  # the host refused: logged, never raised
+    _REAL_LEFTOVERS(lease)  # the host refused: logged, never raised
     # no-tmp: ok -- the pool host's path, never opened here
     assert shlex.split(calls[0])[2:] == [host_watch.NAME, "/tmp/hermes-bot-desktop-ace", str(host)]
-    assert sent.read_bytes() == host_watch.source()
+    assert sent.read_text() == host_watch.source()
 
 
 def test_a_child_that_leaves_nothing_reports_nothing(host):

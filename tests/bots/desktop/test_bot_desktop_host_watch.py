@@ -60,7 +60,7 @@ def host(tmp_path, monkeypatch):
             return d, proc
 
         def watch(self):
-            subprocess.run(["bash", "-c", f"{host_watch.command(str(self.root))} 1 0.1"], input=host_watch.source(),
+            subprocess.run(["bash", "-c", f"{host_watch.command(str(self.root))} 1 0.1"], input=host_watch.source(), text=True,
                            check=True, timeout=20)
 
     yield Host()
@@ -154,4 +154,4 @@ def test_a_desktop_started_or_adopted_over_ssh_gets_a_watcher(monkeypatch, tmp_p
     env = type("Env", (), {"user": "ace", "get_temp_dir": lambda self: "/t"})()
     sandbox_host.start(env, "default", geometry="1x1")
     root = ["python3", "-", host_watch.NAME, "/t/hermes-bot-desktop-ace", ""]
-    assert sent == ([(root, host_watch.source())] if watched else [])
+    assert sent == ([(root, host_watch.source().encode())] if watched else [])

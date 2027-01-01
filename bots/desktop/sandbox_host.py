@@ -362,12 +362,12 @@ def _watch_host(env: Any) -> None:
     """An ssh host outlives every user of its screens, so a watcher there stops them (:mod:`host_watch`); a docker
     sandbox bounds its own. ``idle_stop_minutes: 0`` keeps screens up, as on the gateway host. Best effort: the next
     start or finished pool child on that host starts a watcher again."""
-    from bots.desktop import runtime
+    from bots.desktop import runtime  # health: allow PLC0415 -- runtime imports this module
     if not streams.shell_joined(env) or runtime.idle_stop_seconds() <= 0:
         return
     argv = ["bash", "-c", host_watch.command(remote_root(env))]
     try:
-        proc = streams.run_in(env, argv, user=_user_for(env), timeout=15, stdin=host_watch.source())
+        proc = streams.run_in(env, argv, user=_user_for(env), timeout=15, stdin=host_watch.source().encode())
         if proc.returncode != 0:
             logger.warning("Bot Desktop: no watcher on the ssh host: %s", proc.stderr.decode("utf-8", "replace")[-300:])
     except (OSError, subprocess.SubprocessError) as exc:

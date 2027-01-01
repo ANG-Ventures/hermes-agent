@@ -14,9 +14,9 @@ word from the gateway, so a screen whose gateway died stops too. argv: ``NAME RO
   (``~/.hermes-run/scopes``, terminal_backends.ssh) is ended. One that a job still running in that scope may be using
   is looked at again until HELPER_WAIT_S passes.
 """
-import fcntl  # windows-footgun: ok — runs on a Linux ssh host
 import glob
 import os
+import shlex
 import signal
 import sys
 import time
@@ -30,12 +30,11 @@ KEEP_SUFFIX = ".keep.json"  # tools.delegate_pool_placement.KEEP_SUFFIX: its han
 
 def command(root, workspaces=""):
     """Shell command for the host; this file's text goes on its stdin."""
-    import shlex
     return shlex.join(["python3", "-", NAME, root, workspaces])
 
 
 def source():
-    with open(__file__, "rb") as fh:
+    with open(__file__, encoding="utf-8-sig") as fh:
         return fh.read()
 
 
@@ -72,7 +71,7 @@ def own_processes():
     found = {}
     for name in os.listdir("/proc"):
         try:
-            if name.isdigit() and int(name) != os.getpid() and os.stat(f"/proc/{name}").st_uid == os.getuid():
+            if name.isdigit() and int(name) != os.getpid() and os.stat(f"/proc/{name}").st_uid == os.getuid():  # windows-footgun: ok — Linux ssh host
                 found[int(name)] = Proc(int(name))
         except OSError:
             continue
@@ -95,7 +94,7 @@ def end(procs):
     while time.monotonic() < until and any(Proc(p.pid).born == p.born for p in procs):
         time.sleep(0.2)
     for p in procs:
-        p.signal(signal.SIGKILL)
+        p.signal(signal.SIGKILL)  # windows-footgun: ok — Linux ssh host
 
 
 def desktops(root, procs):
@@ -214,12 +213,13 @@ def end_helpers(workspaces, root):
 
 
 def _lock(root):
+    import fcntl  # health: allow PLC0415 -- the gateway imports this module too, and may run on Windows
     try:
         fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except OSError:
         return None
     try:
-        if os.fstat(fd).st_uid == os.getuid():
+        if os.fstat(fd).st_uid == os.getuid():  # windows-footgun: ok — Linux ssh host
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             return fd
     except OSError:

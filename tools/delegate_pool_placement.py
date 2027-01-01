@@ -53,6 +53,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Tuple
 
+from bots.desktop import host_watch
 from hermes_cli.managed_scope import pinned_terminal_backend
 from hermes_constants import get_real_home
 from tools.delegation_host_check import needs_this_host
@@ -929,38 +930,37 @@ def _copy_command(host: Any, workspace: str) -> str:
     return f"on {socket.gethostname()}: rsync -a -e {shlex.quote(ssh)} {host.target}:{shlex.quote(workspace + '/')} DEST/"
 
 
-def _mark_workspace(lease: PoolLease, until: float) -> dict:
+def _on_host(lease: PoolLease, cmd: str, script: str = "") -> str:
+    """Run ``cmd`` (``script`` on its stdin) on the leased host, under the child's reservation; its stdout."""
     # health: allow PLC0415 -- the kanban modules load only when a child was placed
     from hermes_cli.kanban_worker_pool import _ssh_argv
     # health: allow PLC0415 -- the terminal backends import the tools package
     from terminal_backends.local import build_subprocess_env
     env = build_subprocess_env(scrub_secrets=False, inherit_profile_home=False)
     env["ALLOC_RESERVATION"] = lease.reservation_id
-    cmd = f"python3 -c {shlex.quote(_HAND_BACK_SCRIPT)} {shlex.quote(lease.workspace)} {until:.0f}"
     r = subprocess.run(_ssh_argv(lease.pool_host, cmd),  # ty: ignore[invalid-argument-type] -- a PoolHost, typed loosely
-                       capture_output=True, text=True, encoding="utf-8",
-                       errors="replace", timeout=_HAND_BACK_TIMEOUT_S, stdin=subprocess.DEVNULL, env=env)
+                       capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=_HAND_BACK_TIMEOUT_S,
+                       env=env, input=script)
     if r.returncode:
         raise RuntimeError(f"rc {r.returncode}: {r.stderr.strip()[:200]}")
-    left = json.loads(r.stdout.strip().splitlines()[-1])
-    _end_browser_leftovers(lease, env)
+    return r.stdout
+
+
+def _mark_workspace(lease: PoolLease, until: float) -> dict:
+    out = _on_host(lease, f"python3 -c {shlex.quote(_HAND_BACK_SCRIPT)} {shlex.quote(lease.workspace)} {until:.0f}")
+    left = json.loads(out.strip().splitlines()[-1])
+    _end_browser_leftovers(lease)
     return {"files": int(left["files"]), "bytes": int(left["bytes"]), "whole": bool(left["whole"])}
 
 
-def _end_browser_leftovers(lease: PoolLease, env: Dict[str, str]) -> None:
+def _end_browser_leftovers(lease: PoolLease) -> None:
     """The child is marked finished: start the host's watcher, which ends its browser helper and any desktop there that
     nobody uses, also one left by a gateway that died. Best effort: the next finished child on that host tries again."""
-    # health: allow PLC0415 -- these load only when a child was placed
-    from bots.desktop import host_watch
-    from hermes_cli.kanban_worker_pool import _ssh_argv
     login, at, _host = lease.pool_host.target.rpartition("@")  # ty: ignore[unresolved-attribute] -- a PoolHost
     # no-tmp: ok -- sandbox_host.remote_root on the pool host, whose ssh environment's temp dir is /tmp
-    cmd = host_watch.command("/tmp/hermes-bot-desktop" + (f"-{login}" if at else ""), os.path.dirname(lease.workspace))
+    root = "/tmp/hermes-bot-desktop" + (f"-{login}" if at else "")
     try:
-        r = subprocess.run(_ssh_argv(lease.pool_host, cmd),  # ty: ignore[invalid-argument-type] -- as above
-                           input=host_watch.source(), capture_output=True, timeout=_HAND_BACK_TIMEOUT_S, env=env)
-        if r.returncode:
-            raise RuntimeError(f"rc {r.returncode}: {r.stderr.decode('utf-8', 'replace').strip()[:200]}")
+        _on_host(lease, host_watch.command(root, os.path.dirname(lease.workspace)), host_watch.source())
     except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
         logger.warning("delegate pool placement: no desktop watcher on %s: %s", lease.host, exc)
 
