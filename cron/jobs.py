@@ -912,7 +912,8 @@ def _secure_file(path: Path):
 def _preserve_file_ownership(path: Path, before: Optional[os.stat_result]) -> None:
     """Restore a rewritten file's previous owner (POSIX, root writer only): atomic replace makes the
     file owned by the writer's euid, so a root CLI write (e.g. ``docker exec``) against the
-    unprivileged gateway's store would flip jobs.json to root:root 0600 and lock the ticker out."""
+    unprivileged gateway's store would flip jobs.json to root:root 0600 and lock the ticker out.
+    Never follows a link, which the directory's owner can swap in: pass the path the publish returned."""
     if before is None or os.name != "posix":
         return
     geteuid = getattr(os, "geteuid", None)
@@ -923,7 +924,7 @@ def _preserve_file_ownership(path: Path, before: Optional[os.stat_result]) -> No
         euid = geteuid()
         if euid != 0 or (before.st_uid, before.st_gid) == (euid, getegid()):
             return  # unprivileged writer, or already ours before the rewrite
-        os.chown(path, before.st_uid, before.st_gid)
+        os.chown(path, before.st_uid, before.st_gid, follow_symlinks=False)
     except OSError as e:
         logger.warning(
             "Could not restore ownership of %s to uid=%s gid=%s after rewrite: %s "
@@ -3295,7 +3296,7 @@ def _write_definitions_file(defs: list[dict[str, Any]], *, removed_ids: Collecti
         raise
     fsync_directory(replaced.parent)
     _secure_file(jobs_file)
-    _preserve_file_ownership(jobs_file, stat_before)
+    _preserve_file_ownership(replaced, stat_before)
     _record_load_stamp(None)
 
 
@@ -4787,7 +4788,7 @@ def _save_jobs_unlocked(
             tmp_path = None
             fsync_directory(replaced.parent)
             _secure_file(jobs_file)
-            _preserve_file_ownership(jobs_file, _stat_before)
+            _preserve_file_ownership(replaced, _stat_before)
             # Invalidate (never refresh) the stamp: a refresh would let a nested save certify disk
             # against an OUTER caller's stale payload. Later saves take the full merge (fail-safe).
             _record_load_stamp(None)
@@ -5106,7 +5107,7 @@ def _publish_runtime_mirror(jobs: list[Any], mirror_mark: Optional[tuple[float, 
         raise
     fsync_directory(replaced.parent)
     _secure_file(path)
-    _preserve_file_ownership(path, stat_before)
+    _preserve_file_ownership(replaced, stat_before)
     return True
 
 
