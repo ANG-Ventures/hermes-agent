@@ -506,13 +506,19 @@ def _refuse(*_a, **_k):
     raise ValueError("the board says no")
 
 
-@pytest.mark.parametrize("fails", ["add_comment", "_append_event"])
+def _refuse_receipt(mp):
+    real = kb._append_event
+    mp.setattr(kb, "_append_event", lambda conn, tid, kind, *args, **kw: (
+        _refuse() if kind == ah.RECEIPT_KIND else real(conn, tid, kind, *args, **kw)))
+
+
+@pytest.mark.parametrize("fails", ["comment", "receipt"])
 @pytest.mark.parametrize("action,said", [
     ("note", {"summary": "read it"}), ("drop_followup", {"drops": [{"item": ITEM, "why": "done in the PR"}]})])
 def test_a_comment_that_is_the_action_and_its_receipt_are_written_both_or_neither(rig, action, said, fails):
     tid, entry = _finished(rig)
     with rig.mp.context() as mp:
-        mp.setattr(kb, fails, _refuse)
+        _refuse_receipt(mp) if fails == "receipt" else mp.setattr(kb, "add_comment", _refuse)
         _passed_on(_do(entry, action, **said), tid, "the board says no", status="done")
     assert not _comments(tid) and not _receipts(tid)
     assert _do(entry, action, **said)["ok"]
@@ -525,13 +531,8 @@ def test_a_comment_that_is_the_action_and_its_receipt_are_written_both_or_neithe
     ("resolve_obligation", {}, "review")])
 def test_an_action_whose_receipt_fails_says_that_it_is_done_and_is_not_done_twice(rig, action, said, status):
     tid, entry, _ob = rig.job()
-    real = kb._append_event
-
-    def no_receipt(conn, task_id, kind, *args, **kw):
-        return _refuse() if kind == ah.RECEIPT_KIND else real(conn, task_id, kind, *args, **kw)
-
     with rig.mp.context() as mp:
-        mp.setattr(kb, "_append_event", no_receipt)
+        _refuse_receipt(mp)
         res = _do(entry, action, **said)
     assert not res["ok"] and f"{action} is done on the board" in res["reason"] and "the board says no" in res["reason"]
     assert _status(tid) == status and not _receipts(tid)

@@ -4,8 +4,9 @@ Owner, Discord 1588587377499177040: a trial. A helper has no board access. It re
 ``kanban_boomerang_wake`` asks :func:`plan` whether the verdict may be applied, then :func:`write` to apply it.
 
 Switch: ``delegation.boomerang.wake_child.wide_actions.<home session id>: true``, read at every use, for the session of
-the chat that the event resolves to. Anything but a plain true, or a config that cannot be read, is off, and then nothing here changes what a helper may do. Each action also has a
-stop file under ``state/`` (:data:`STOP_FILES`) that refuses it for every chat.
+the chat that the event resolves to. Anything but a plain true, or a config that cannot be read, is off, and then nothing
+here changes what a helper may do. Each action also has a stop file under ``state/`` (:data:`STOP_FILES`) that refuses it
+for every chat.
 
 ``close`` asks the card closer itself (hermes-home ``kanban-review-merge-pass.py --dry-run --pr``, which writes nothing)
 and repeats none of its rules. That dry run leaves out one gate of the live pass, the operator's read of a merged prose
@@ -100,8 +101,8 @@ def on(entry: dict) -> bool:
 
 async def at_dispatch(runner: Any, entry: dict) -> bool:
     """Note the session id of the event's chat on the claim, for :func:`on`: a card may hold a session key, an older
-    session of the chat or an operator's name instead. True: the chat keeps its helper for a ``mechanical_wake`` type that is listed on
-    ``straight_to_chat``."""
+    session of the chat or an operator's name instead. True: the chat keeps its helper for a
+    ``mechanical_wake`` type that is listed on ``straight_to_chat``."""
     from gateway import kanban_boomerang_wake as ah
 
     try:
