@@ -42,8 +42,8 @@ def _reader_gone(stream) -> bool:
         return False
     try:
         poller = select.poll()
-        poller.register(stream.fileno(), 0)  # POLLERR and POLLHUP are always reported
-        return bool(poller.poll(0))
+        poller.register(stream.fileno(), select.POLLOUT)  # macOS reports nothing for an empty mask
+        return any(events & (select.POLLERR | select.POLLHUP) for _, events in poller.poll(0))
     except (OSError, ValueError):  # closed, or not backed by a descriptor
         return False
 

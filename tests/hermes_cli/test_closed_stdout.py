@@ -9,6 +9,7 @@ import pytest
 
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
+from hermes_cli.closed_stdout import _reader_gone
 
 ROOT = Path(__file__).resolve().parents[2]
 pytestmark = pytest.mark.platforms("linux", "macos")
@@ -66,6 +67,16 @@ def test_the_status_of_a_command_that_ends_with_its_output_unread(body, status):
 def test_stderr_on_the_same_closed_pipe_does_not_change_the_status():
     result = _run_unread(["-c", CHILD.format(body="print('x', file=sys.stderr)")], stderr=subprocess.STDOUT)
     assert result.returncode == 141
+
+
+def test_only_a_pipe_whose_reader_closed_counts_as_gone():
+    reader, writer = os.pipe()
+    with os.fdopen(writer, "w") as stream:
+        try:
+            assert not _reader_gone(stream)  # writable, which poll reports as an event too
+        finally:
+            os.close(reader)
+        assert _reader_gone(stream)
 
 
 def test_another_broken_pipe_is_still_reported_while_stdout_has_its_reader():
