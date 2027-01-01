@@ -38,7 +38,7 @@ from gateway.wake_kind import CARD_ID_KEY, DEADMAN_WAKE_NAME, DIGEST
 from gateway.session_identity import receiving_bridge_home
 from gateway.turn_setup_io import ExecutorShutdownError, run_compression_probe_io
 from gateway.whatsapp_identity import canonical_whatsapp_identifier
-from gateway.wake_queue_fold import foldable_wakes, join_fold
+from gateway.wake_queue_fold import foldable_wakes, join_fold, show_whole
 from hermes_cli.goals import is_goal_synthetic_event
 from types import SimpleNamespace
 from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
@@ -127,8 +127,8 @@ def _new_wake_digest(event: Any) -> MessageEvent:
 def _add_to_wake_digest(digest: MessageEvent, event: Any, *, released: bool = False) -> Optional[str]:
     """Fold *event* into *digest* (one line per card, deduped; a no-card wake keeps its whole text);
     returns the card id, if any. *released*: both waited, *event* behind what the digest holds; it does not arrive."""
-    state = kanban_wake_freshness.carry_cards(digest, event)
     card = (getattr(event, "metadata", None) or {}).get(CARD_ID_KEY)
+    state = kanban_wake_freshness.carry_cards(digest, event, as_text=not card)
     if card:
         line = state["cards"].setdefault(card, {"text": "", "kinds": []})
         line["kinds"].append(_wake_notice_kind(event))
@@ -1651,10 +1651,9 @@ class GatewayBusySessionMixin:
 
     def _fold_into_wake_digest(self, session_key: str, event: MessageEvent, adapter: Any) -> bool:
         """t_fae510f4: past the wake budget a wake joins ONE ``[wake digest]`` item instead of being
-        refused (refusals made senders retry: 90 in 50 min on 2026-12-07). A card wake becomes one
-        line (deduped by card: its newest first line and the kinds folded into it); a wake that names
-        no card keeps its whole text below the card lines, so nothing is dropped (queue ruling 1).
-        The digest is one turn when it runs. A plugin injection is never folded (False: refused as before),
+        refused (refusals made senders retry: 90 in 50 min on 2026-12-07). A card wake becomes one line (by
+        card: what its newest wake says, up to a length, and the kinds folded into it); one that names no card keeps
+        its whole text below them (queue ruling 1). A plugin injection is never folded (False: refused as before),
         nor a goal continuation: at most one waits, so it takes its own slot past the budget."""
         if is_goal_synthetic_event(event):
             self._enqueue_fifo(session_key, event, adapter)
@@ -1665,6 +1664,7 @@ class GatewayBusySessionMixin:
         if digest is None:
             digest = _new_wake_digest(event)
             self._enqueue_fifo(session_key, digest, adapter)
+        show_whole(event, past_budget=True)
         card = _add_to_wake_digest(digest, event)
         event._gateway_accepted = True
         inbox_log.log_disposition("merged-into-head", session_key, event, path="wake_digest")

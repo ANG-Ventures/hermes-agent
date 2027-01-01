@@ -100,9 +100,7 @@ async def test_old_wakes_leave_as_one_digest_ahead_of_the_goal_continuation(chat
     digest, goal = await _replay(chat, 31)
     assert digest.text.startswith("[wake digest] 12 more cards need you")
     lines = digest.text.splitlines()[2:]
-    # A wake that waited in its own slot is there whole. The last five came past the budget: a first line was all they had.
-    assert [line.split("): ")[1] for line in lines] == [
-        *(f"W{i} · handoff {i}" for i in range(7)), *(f"W{i}" for i in range(7, 12))]
+    assert [line.split("): ")[1] for line in lines] == [f"W{i} · handoff {i}" for i in range(12)]   # also past the budget
     assert goal.text == "[Continuing toward your standing goal] x"
 
 

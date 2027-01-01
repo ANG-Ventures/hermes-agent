@@ -5,6 +5,7 @@ queue's (``gateway.run_busy``); what differs is that the waiting wake is a commi
 from __future__ import annotations
 
 import asyncio
+import copy
 import dataclasses
 import functools
 import hashlib
@@ -25,6 +26,7 @@ from gateway.run_busy import (
     _wake_notice_kind,
     _with_folded_note,
 )
+from gateway.wake_queue_fold import show_whole
 
 
 def _keep_envelope(payload, previous):
@@ -93,6 +95,8 @@ def _merge_wake(event, payload, previous, *, digest, repeats):
                 repeats[:] = _mark_deadman_episode('wake digest', line, event)
             elif result:  # a diagnostic turn's reply may be muted whole: one result makes the digest a result
                 payload['native_text_v1']['automation'].pop('notification_category', None)
+        event = copy.copy(event)   # the store can call this again
+        show_whole(event, past_budget=True)
         _add_to_wake_digest(item, event)
         payload.update(text=item.text, wake_digest=item._wake_digest)
         if META_KEY in item.metadata:   # its cards, without their text: their release-log rows are written at delivery
