@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import IO, Callable
 
 from agent.redaction.exact_stream import ExactValueStreamScrubber
+from agent.redaction.url_params import url_masked_tail
 from agent.terminal_env_provider import ProcessHandle
 from hermes_constants import get_hermes_home
 from terminal_backends.environment_session_env import _GIT_ENV_TAG
@@ -357,9 +358,9 @@ class _BoundedOutputCollector:
 
             content_budget = max(0, available - len(notice))
             head_chars, tail_chars = head_tail_split(content_budget)
-            rendered_tail = tail[-tail_chars:] if tail_chars else ""
+            rendered_tail = url_masked_tail(tail, tail_chars) if tail_chars else ""
             if final:
-                self._settle_seen(head_chars, self._total_chars - len(rendered_tail))
+                self._settle_seen(head_chars, self._total_chars - min(len(tail), tail_chars))
             return head[:head_chars] + notice[:available] + rendered_tail + suffix
 
     def held_back(self) -> str:

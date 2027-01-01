@@ -59,7 +59,7 @@ def mask_url_param_secrets(text: str, mask: str) -> str:
 
     def param(m: re.Match) -> str:
         value = m.group(2).rstrip(_TRAILING_PUNCTUATION)
-        if len(value) < _MIN_VALUE_CHARS or _is_template_value(m.group(2)) or _REFERENCE_RE.fullmatch(value):
+        if len(m.group(2)) < _MIN_VALUE_CHARS or _is_template_value(m.group(2)) or _REFERENCE_RE.fullmatch(value):
             return m.group(0)
         return m.group(1) + mask + m.group(2)[len(value):]
 

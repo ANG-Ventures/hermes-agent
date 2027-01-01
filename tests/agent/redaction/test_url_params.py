@@ -91,9 +91,9 @@ def test_what_is_no_credential_stays(surface, _mask, text):
     assert surface(text) == text
 
 
-@pytest.mark.parametrize("value", ["aB7z;Q9x8kLmN2", "aB7zQ9x!", "aB7zQ9xkLm;"])
+@pytest.mark.parametrize("value", ["aB7z;Q9x8kLmN2", "aB7zQ9x!", "aB7zQ9xkLm;", "Abc1234:"])
 def test_punctuation_inside_a_credential_does_not_expose_it(value):
-    assert _terminal(f"ws://h.example/p?token={value}&v=1").rstrip(";&v=1") == "ws://h.example/p?token=***"
+    assert _terminal(f"ws://h.example/p?token={value}&v=1").rstrip(":;&v=1") == "ws://h.example/p?token=***"
 
 
 @pytest.mark.parametrize("surface", [_terminal, lambda t: redact_code_output(t, force=True)])
@@ -152,6 +152,23 @@ def test_background_process_tails_mask_a_url_the_cut_lands_in(monkeypatch):
     assert _redact_process_result(entry)["output_preview"].startswith("?token=***\n")
 
 
+def test_a_capture_limit_that_cuts_a_url_shows_no_credential(monkeypatch):
+    from terminal_backends.environment_output import _BoundedOutputCollector
+    from terminal_backends.process_registry import ProcessSession
+    monkeypatch.setattr("agent.redact._REDACT_ENABLED", True)
+    url = f"ws://h/p?token={FAKE}\n"
+    for shown in range(1, len(url) + 1):  # how much of the URL is left of the cut's right side
+        session = ProcessSession(id="p", command="cat notes.txt", max_output_chars=1000)
+        session.append_output("line\n" + url)
+        session.append_output("x" * (1000 - shown))
+        collector = _BoundedOutputCollector(1000)
+        collector.append("y" * 5000 + "\n" + url)
+        collector.append("x" * (1000 - 400 - shown))
+        for output in (session.output_buffer, collector.render()):
+            assert len(output) <= 1000
+            assert not any(FAKE[i:i + 4] in _terminal(output) for i in range(len(FAKE) - 3)), (shown, output[:60])
+
+
 def test_masking_twice_changes_nothing():
     text = f"ws://h.example/p?token={FAKE}&v=1"
     for surface in (_terminal, _read):
@@ -190,6 +207,7 @@ PUBLIC_LINKS = [
     f'<a href="https://a.example/verify?token={FAKE}&amp;v=1">Verify</a>',
     json.dumps({"body": f"Sign in:\nhttps://a.example/verify?token={FAKE}&v=1\n"}),
     json.dumps({"url": f"https://a.example/verify?token={FAKE}"}).replace("/", "\\/"),
+    f"\x1b[36mhttps://a.example/verify?token={FAKE}\x1b[0m",  # a letter glued to the scheme is no other scheme
 ]
 
 

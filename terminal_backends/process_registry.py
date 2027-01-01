@@ -30,6 +30,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from hermes_cli.config import get_hermes_home
 from agent.redaction.exact_stream import ExactValueStreamScrubber
+from agent.redaction.url_params import url_masked_tail
 
 from gateway.systemd_scope import (
     _IS_LINUX, _build_systemd_scope_argv, _is_supervised_gateway_process, _stop_systemd_unit,
@@ -266,10 +267,8 @@ class ProcessSession:
 
     def _append_locked(self, text: str, *, final: bool = False) -> None:
         text = self._scrubber.feed(text) + (self._scrubber.flush() if final else "")  # final: stream ended
-        self.output_buffer += text
+        self.output_buffer = url_masked_tail(self.output_buffer + text, self.max_output_chars)
         self.total_output_chars += len(text)
-        if len(self.output_buffer) > self.max_output_chars:
-            self.output_buffer = self.output_buffer[-self.max_output_chars:]
 
     def mark_exited(self, exit_code, reason: str = "exited", source: str = "") -> bool:
         """Record an exit unless one is already recorded: the first observer's result (a raced kill,
