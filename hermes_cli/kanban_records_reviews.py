@@ -31,6 +31,7 @@ from hermes_cli.kanban_review_schema import HEAD_SHA_PATTERN
 
 APPROVED, CHANGES_REQUESTED, WITHDRAWN = "approved", "changes_requested", "withdrawn"
 BLOCKS = ("blocked", "block_loop_detected", "dependency_wait")
+WAITS = ("blocked", "scheduled", "todo", "triage")
 OUT = ("ready", "blocked", "done", "archived")   # a card with one of these statuses is in no review
 _OPERATOR_PROOFS = ("operator", "grant")
 _VERDICTS = {**dict.fromkeys(("approve", "approved"), "approve"),
@@ -300,6 +301,12 @@ def _was_review(conn: sqlite3.Connection, task_id: str, which: str, bound: int) 
         row[0] == "running" and review_run(conn, task_id, row[1])))
 
 
+def block_lost(conn: sqlite3.Connection, task_id: str) -> bool:
+    """The blocked card was in review when it was blocked. Asked when no event says so any more (the block's own was
+    pruned): what the block waits for is unknown, so only a person ends it."""
+    return _was_review(conn, task_id, "new_status = 'blocked' AND id <= ?", sys.maxsize)
+
+
 def _blocked(conn: sqlite3.Connection, task_id: str, after: int, before: int) -> bool:
     """The card's newest block or return between the two events is a block, whatever status it waits in."""
     row = conn.execute(f"SELECT kind {_EVENTS} (?, ?, ?, 'unblocked', 'promoted', 'review_requested', 'reopened') AND id > ? "
@@ -504,6 +511,21 @@ def assignment_stamp(conn: sqlite3.Connection, task_id: str, before: int = sys.m
     return int(_review_cycle_scan(conn, task_id, before, stamp=(row[1], bool(row[0]), bool(row[0] or woke)))[1])
 
 
+def named_outside(conn: sqlite3.Connection, task_id: str, event: int, payload: Any) -> bool:
+    """The ``assigned`` event was made while the review waited outside review. It says which status it was made in; that
+    counts more than the order of the events, for the one that took the card out of review may be pruned. Without a
+    status (an older version's, or the stamp was off) only the order is left, and a finished card waits for nothing."""
+    from hermes_cli.kanban_db import _review_cycle_scan
+    from hermes_cli.kanban_event_status import status_after
+
+    status = status_after(payload)
+    if status:
+        return status in WAITS
+    last = conn.execute(f"SELECT kind {_EVENTS} ('completed', 'reopened', 'descendant_invalidated') AND id < ? "
+                        "ORDER BY id DESC LIMIT 1", (task_id, event)).fetchone()
+    return not (last and last[0] == "completed") and not _review_cycle_scan(conn, task_id, event + 1)[1]
+
+
 def is_builder(name: Optional[str]) -> bool:
     from hermes_cli import kanban_db as kb
 
@@ -686,10 +708,13 @@ def record_reopened(conn: sqlite3.Connection, task_id: str, to_status: str, revi
     def named() -> Optional[str]:
         if to_status != "review" or asked is None or assignment_stamp(conn, task_id, asked) != 0:
             return None
-        row = conn.execute(f"SELECT json_extract(payload, '$.assignee'), id {_EVENTS} ('assigned') AND id < ? "
+        row = conn.execute(f"SELECT json_extract(payload, '$.assignee'), id, payload {_EVENTS} ('assigned') AND id < ? "
                            "ORDER BY id DESC LIMIT 1", (task_id, asked)).fetchone()
         if row and row[1] > (done or 0):   # named on the finished card: he built nothing of it
             return None
+        about = conn.execute("SELECT event_id FROM review_assignments WHERE task_id = ?", (task_id,)).fetchone()
+        if row and row[1] != about[0] and not named_outside(conn, task_id, row[1], row[2]):
+            row = None   # an earlier reviewer's: the assignment the stamp is about is gone
         name = row[0] if row else None if reviewer else handed.get("reviewer")   # with nobody named, the card's assignee
         return name if is_builder(name) else None
 
@@ -739,28 +764,49 @@ def fill_open_run_roles(conn: sqlite3.Connection, *, apply: bool = False) -> lis
 
 # --- the diff a send-back judged, before its transaction -------------------------------------------
 
-def _send_back_pr(conn: sqlite3.Connection, task_id: str, record: dict, reason: str) -> Any:
-    """The PR a send-back is about, or None when nobody said which: the one its review ``record`` names, else the card's
-    own one its reason names, else the only one of the newest hand-back that is still to be landed."""
-    from hermes_cli import kanban_db as kb
-    from hermes_cli.kanban_open_pr import extract_pr_refs, recorded_pr_refs, split_fleet
+def _fleet(*texts: str) -> dict:
+    from hermes_cli.kanban_open_pr import extract_pr_refs, split_fleet
+
+    return {_key(ref.repo, ref.number): ref for ref in split_fleet(extract_pr_refs(*texts))[0]}
+
+
+def _named_by(reason: str, own: dict) -> tuple[Any, bool]:
+    """``(the one PR of the card's ``own`` that a send-back's reason names, or None; whether it names any PR)``."""
+    from hermes_cli.kanban_open_pr import extract_pr_refs
     from hermes_cli.kanban_pr_gate import _QUALIFIED_RE, _URL_RE
 
-    def fleet(*texts):
-        return {_key(ref.repo, ref.number): ref for ref in split_fleet(extract_pr_refs(*texts))[0]}
-
-    if record.get("pr"):
-        named = extract_pr_refs(str(record["pr"]))
-        return next(iter(fleet(str(record["pr"])).values()), None) if len(named) == 1 else None
-    own = fleet(*kb._card_recorded_pr_refs(conn, task_id))
     full = {_key(ref.repo, ref.number) for ref in extract_pr_refs(reason)}
     short = _QUALIFIED_RE.sub(" ", _URL_RE.sub(" ", reason))   # a number alone, or with the name of its own repository
     said = [ref for key, ref in own.items() if key in full or re.search(
         rf"(?<![\w.-])(?:PRs?|{re.escape(ref.repo.split('/')[-1])})?#{ref.number}\b|(?<![\w./-])/?pull/{ref.number}\b",
         short, re.IGNORECASE)]
     # A PR of another card is not one of this card's. ``name#12`` does not count: reasons use it for related PRs.
-    if said or full or re.search(r"(?<![\w.-])PRs?\s*#\d+\b|(?<![\w./-])/?pull/\d+\b", short, re.IGNORECASE):
-        return said[0] if len(said) == 1 else None
+    some = bool(said or full or re.search(r"(?<![\w.-])PRs?\s*#\d+\b|(?<![\w./-])/?pull/\d+\b", short, re.IGNORECASE))
+    return (said[0] if len(said) == 1 else None), some
+
+
+def pr_of_reason(conn: sqlite3.Connection, task_id: str, reason: str) -> Any:
+    """The card's one own PR that the reason of a send-back opens with, or None. Further down a reason mentions PRs it is
+    not about ("land order stays: router first, then hermes-home#12")."""
+    from hermes_cli import kanban_db as kb
+
+    opening = re.match(r"(?s).{0,100}(?!\S)", reason.lstrip())   # whole words: half a number is another PR
+    return _named_by(opening[0] if opening else "", _fleet(*kb._card_recorded_pr_refs(conn, task_id)))[0]
+
+
+def _send_back_pr(conn: sqlite3.Connection, task_id: str, record: dict, reason: str) -> Any:
+    """The PR a send-back is about, or None when nobody said which: the one its review ``record`` names, else the card's
+    own one its reason names, else the only one of the newest hand-back that is still to be landed."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_open_pr import extract_pr_refs, recorded_pr_refs
+
+    if record.get("pr"):
+        named = extract_pr_refs(str(record["pr"]))
+        return next(iter(_fleet(str(record["pr"])).values()), None) if len(named) == 1 else None
+    own = _fleet(*kb._card_recorded_pr_refs(conn, task_id))
+    said, some = _named_by(reason, own)
+    if some:
+        return said
     if rec.record_switch.mode("prs") == "on":   # as the routed reader: the refs include what the card has already landed
         rows = [row for row in prs_for_card(task_id, open_only=False, conn=conn) if row.role == IMPLEMENTS]
         for row in rows:
@@ -768,7 +814,7 @@ def _send_back_pr(conn: sqlite3.Connection, task_id: str, record: dict, reason: 
                     r.ended_at is None and (r.repo, r.number) == (row.repo, row.number) for r in rows):
                 own.pop((row.repo, row.number), None)
     for run in reversed(kb.list_runs(conn, task_id)):
-        handed = [own[key] for key in fleet(*recorded_pr_refs(run.metadata)) if key in own]
+        handed = [own[key] for key in _fleet(*recorded_pr_refs(run.metadata)) if key in own]
         if handed:
             return handed[0] if len(handed) == 1 else None
     return None
@@ -776,9 +822,9 @@ def _send_back_pr(conn: sqlite3.Connection, task_id: str, record: dict, reason: 
 
 def send_back_target(conn: sqlite3.Connection, task_id: str, coverage_text: str, reason: str) -> dict:
     """``pr``, ``head_sha`` and ``base_sha`` of the diff a send-back judged, for its event: what its review record says
-    was read. GitHub is asked for a head only when the record has no full one, and its answer counts only when it is
-    the short one the record gives. A base nobody recorded stays unset. With no PR to name, the routed head alone.
-    A send-back never fails for it."""
+    was read. GitHub is asked for a head only when the record gives a short one, which its answer must complete, or when
+    there is no record. A head the record says nobody read, and a base nobody recorded, stay unset. With no PR to name,
+    the routed head alone. A send-back never fails for it."""
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_handback_head as hh
 
@@ -790,10 +836,11 @@ def send_back_target(conn: sqlite3.Connection, task_id: str, coverage_text: str,
             run = conn.execute("SELECT current_run_id FROM tasks WHERE id = ?", (task_id,)).fetchone()
             record = _run_record(conn, task_id, run[0])[0] if run and run[0] else {}
         read = _sha(record.get("head_sha"), _SHORT_SHA) or ""   # whole, short, or "" for none
+        unread = bool(record.get("head_sha")) and not read
         ref = _send_back_pr(conn, task_id, record, reason) if reader is not None else None
         if ref is not None and reader is not None:
             known["pr"] = f"{ref.repo}#{ref.number}"
-            head = _sha(read) or _sha((reader(ref.repo, ref.number) or {}).get("head"), _SHORT_SHA)
+            head = None if unread else _sha(read) or _sha((reader(ref.repo, ref.number) or {}).get("head"), _SHORT_SHA)
             if head and head.startswith(read):
                 known["head_sha"] = head
                 base = _sha(record.get("base_sha")) if read else None   # a base alone is of no known diff
@@ -803,7 +850,7 @@ def send_back_target(conn: sqlite3.Connection, task_id: str, coverage_text: str,
     except Exception as exc:  # health: allow BLE001 -- fail-open: the reader side holds a headless send-back; logged
         kb._log.warning("send-back of %s: its PR could not be read (%s: %s)", task_id, type(exc).__name__, exc)
         return known
-    routed = kb._send_back_routed_head(conn, task_id)
+    routed = None if unread else kb._send_back_routed_head(conn, task_id)
     # Another head than the record's: a later push, or another PR of the card. A reader then takes the record's.
     return {"head_sha": routed} if routed and routed.lower().startswith(read) else {}
 

@@ -4803,7 +4803,7 @@ def _resolve_change_coverage(args, tid: str, reason: str, text_error: Optional[s
             with kbc.connect_closing() as conn:
                 built, build_error = kvi.build_coverage(
                     conn, tid, findings=findings, lens_specs=lens_specs,
-                    overrides=json_cov if json_cov is not None else legacy)
+                    overrides=json_cov if json_cov is not None else legacy, reason=reason)
             if build_error:
                 problems.append(build_error)
     candidate = built if built is not None else args.coverage
