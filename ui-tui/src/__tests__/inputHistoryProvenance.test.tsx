@@ -790,8 +790,12 @@ const pasted = (text: string) => `\x1b[200~${text}\x1b[201~`
 const completing = (text: string): Rpc => method =>
   method.startsWith('complete.') ? { items: [{ display: text, kind: 'skill', meta: '', text }] } : undefined
 
-/** Types `text` and waits for the completion menu (requests are debounced by 60 ms). */
-const openMenu = (h: Harness, text: string) => h.key(text, 90)
+/** Types `text` and waits for the completion menu, however long a loaded runner takes to open it. */
+const openMenu = async (h: Harness, text: string) => {
+  await h.key(text, 5)
+  await vi.waitFor(() => expect(h.composer.state.completions).not.toEqual([]), { interval: 5, timeout: 4000 })
+  await settle()
+}
 
 const EDITS: Record<string, (h: Harness) => Promise<unknown>> = {
   'accept completion': async h => {
