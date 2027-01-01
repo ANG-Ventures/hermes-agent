@@ -10,6 +10,7 @@ import re
 import shutil
 import stat
 from pathlib import Path
+from typing import Any, Callable
 
 from hermes_cli.sqlite_safe_read import SQLITE_SIDECARS, has_live_connection, read_header_bytes_preopen
 
@@ -62,6 +63,37 @@ def _mask_secret_envelopes(text: str) -> str:
     return text if masked == doc else json.dumps(masked, indent=2)
 
 
+def _redacted_cron_jobs(text: str, redact: Callable[[str], str]) -> str | None:
+    """*text*, a cron ``jobs.json``, with each job and each occurrence redacted by itself: the redactor keeps the
+    syntax of a document only up to a size, which a store with its occurrences can pass, and the archive must import.
+    None when *text* is not such a file. Raises ValueError when one entry alone cannot be masked and stay JSON."""
+    from cron.occurrence_store import SNAPSHOT_KEY
+
+    def masked(node: Any, what: str) -> Any:
+        try:
+            return json.loads(redact(json.dumps(node, indent=2, ensure_ascii=False)))
+        except ValueError as exc:
+            raise ValueError(f"refusing export: {what} of cron/jobs.json is no longer valid JSON with its "
+                             "secrets masked") from exc
+
+    try:
+        doc = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(doc, dict) or not isinstance(doc.get("jobs"), list):
+        return None
+    jobs, occurrences = doc["jobs"], doc.get(SNAPSHOT_KEY)
+    doc["jobs"] = []
+    rows = occurrences["rows"] if isinstance(occurrences, dict) and isinstance(occurrences.get("rows"), list) else []
+    if rows:
+        occurrences["rows"] = []
+    doc = masked(doc, "the header")
+    doc["jobs"] = [masked(job, f"job {n}") for n, job in enumerate(jobs, 1)]
+    if rows:
+        doc[SNAPSHOT_KEY]["rows"] = [masked(row, f"occurrence {n}") for n, row in enumerate(rows, 1)]
+    return json.dumps(doc, indent=2)
+
+
 def scrub_export_secrets(staged: Path) -> None:
     """Force-redact secret-shaped strings in a staged export tree (same pass as ``hermes
     sessions export --redact``). Runs on the staged copy only; symlinks to text files are
@@ -80,9 +112,13 @@ def scrub_export_secrets(staged: Path) -> None:
             text = path.read_text(encoding="utf-8-sig")
         except (UnicodeDecodeError, OSError):
             continue
-        redacted = redact_sensitive_text(_mask_secret_envelopes(text), force=True)
+        enveloped = _mask_secret_envelopes(text)
+        redacted = redact_sensitive_text(enveloped, force=True)
         if redacted == text:
             continue
+        if path.name == "jobs.json" and path.parent.name == "cron":
+            by_entry = _redacted_cron_jobs(enveloped, lambda part: redact_sensitive_text(part, force=True))
+            redacted = redacted if by_entry is None else by_entry
         if is_link:
             path.unlink()
         path.write_text(redacted, encoding="utf-8")

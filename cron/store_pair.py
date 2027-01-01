@@ -633,9 +633,12 @@ def _unpack_occurrences(staged: Path) -> None:
     if db_file.exists() or not jobs_file.is_file():
         return
     raw = jobs_file.read_bytes()
-    if occurrence_store.SNAPSHOT_KEY.encode() not in raw:
-        return
-    data = _parse_payload(raw, str(jobs_file))
+    try:
+        data = _parse_payload(raw, str(jobs_file))
+    except PairRefused:
+        if occurrence_store.SNAPSHOT_KEY.encode() in raw:
+            raise
+        return  # a damaged file without occurrences is the next load's to repair
     if not isinstance(data, dict) or occurrence_store.SNAPSHOT_KEY not in data:
         return
     _regular_member(jobs_file, "import")

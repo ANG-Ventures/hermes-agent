@@ -1502,7 +1502,8 @@ def stage_restored_rows(conn: sqlite3.Connection, gen: str, shown: Dict[str, Lis
     shown = {table: shown.get(table, []) for table in restored}
     _put_rows(conn, shown)
     changed = {t: restored[t] for t in _RESTORED_TABLES if restored[t] != shown[t]}
-    if restored[_OCC_MARKERS]:  # also unchanged ones: applying the generation takes the marker of each job in it
+    # Also unchanged ones: applying the generation takes the marker of each job in it. Also none: *shown* has some.
+    if restored[_OCC_MARKERS] or shown[_OCC_MARKERS]:
         changed[_OCC_MARKERS] = restored[_OCC_MARKERS]
     stage_pending(conn, gen, rows, {row[0] for row in shown["job_runtime"]} - rows.keys(),
                   records={"restored": changed} if changed else None)

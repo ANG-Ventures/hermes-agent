@@ -397,6 +397,58 @@ def test_an_export_refuses_what_an_import_would(home, clock, tmp_path, sql, why)
     assert ((home / "cron" / "jobs.json").read_bytes(), _table(home)) == before
 
 
+def test_a_store_over_the_size_the_redactor_keeps_whole_is_masked_and_imports(home, clock, monkeypatch, tmp_path):
+    """The secret scrub keeps the syntax of a document up to 2 MiB; the occurrences can take jobs.json past that."""
+    from agent import redact
+
+    secret = "DB_PASSWORD=abcdef12"
+    asked, other = _job(name="asked", prompt=f"use {secret}"), _job(name="other")
+    jobs.trigger_job(asked, extra_prompt=secret)
+    before = [row[:12] + row[13:] for row in _table(home)[0]]  # all but the prompt
+    monkeypatch.setattr(redact, "_JSON_GUARD_MAX_BYTES", 1500)
+    target = _by_profile(monkeypatch, home, tmp_path)
+    assert [row[:12] + row[13:] for row in _table(target)[0]] == before
+    _enter(monkeypatch, target)
+    assert {job["id"] for job in jobs.load_jobs()} == {asked, other}
+    for name in ("jobs.json", rs.DB_NAME):
+        assert b"abcdef12" not in (target / "cron" / name).read_bytes()
+
+
+def test_an_escaped_key_is_the_same_key(home, clock, monkeypatch, tmp_path):
+    _overdue(clock, monkeypatch)
+    for what in ("import", "restore"):
+        stage, target = tmp_path / what, tmp_path / f"to-{what}"
+        store_pair.capture(home, stage / "cron")
+        store_pair.scrub(stage)
+        file = stage / "cron" / "jobs.json"
+        file.write_text(file.read_text().replace(KEY, "cron\\u005foccurrences"))
+        assert KEY not in file.read_text() and KEY in json.loads(file.read_text())
+        if what == "import":
+            store_pair.scrub(target := stage, what="import")
+        else:
+            (target / "cron").mkdir(parents=True)
+            store_pair.restore(stage / "cron", target)
+        assert _table(target) == _table(home)
+
+
+def test_a_restore_without_deciding_jobs_takes_no_marker_from_the_store_it_replaces(home, clock, monkeypatch, tmp_path):
+    """The receiver's rows decide for the same job, and it has no run state yet: it was just imported."""
+    _job()
+    target = _by_profile(monkeypatch, home, tmp_path)
+    assert _table(target)[1]
+    with contextlib.closing(sqlite3.connect(target / "cron" / rs.DB_NAME)) as conn:
+        assert not conn.execute("SELECT 1 FROM job_runtime").fetchone()
+    stage = tmp_path / "stage"
+    store_pair.capture(home, stage / "cron")
+    store_pair.scrub(stage)
+    file = stage / "cron" / "jobs.json"
+    data = json.loads(file.read_text())
+    data[KEY]["deciding"] = []  # from a store in shadow
+    file.write_text(json.dumps(data))
+    store_pair.restore(stage / "cron", target)
+    assert _table(target) == (_table(home)[0], [])
+
+
 def test_an_open_slot_of_an_undefined_job_is_refused(home, clock, tmp_path):
     _job()
     assert not jobs.get_due_jobs()
