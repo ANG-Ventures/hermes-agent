@@ -197,8 +197,8 @@ def classify_block(legacy: Optional[str], *, conn: sqlite3.Connection, task_id: 
     if legacy == TRIGGER_NEEDS_INPUT and any(
             w.release_by == "operator" and w.kind in ("capability", "external") for w in linked):
         return legacy
-    if kinds & {"ruling", "person_step"}:
-        typed = TRIGGER_NEEDS_INPUT
+    if kinds & {"ruling", "person_step"} or any(w.on_actor == waits.ASKED for w in linked):
+        typed = TRIGGER_NEEDS_INPUT   # a needs_input block asks the operator, whatever may release it first
     elif not deferred and kinds - {"unknown", "start_hold"}:
         typed = TRIGGER_PRECONDITION
     else:
@@ -214,7 +214,7 @@ def classify_block(legacy: Optional[str], *, conn: sqlite3.Connection, task_id: 
 
 def _legacy_block(payload: Optional[dict]) -> Optional[str]:
     p = payload or {}
-    if str(p.get("kind") or "") == "needs_input":
+    if str(p.get("kind") or "") == "needs_input" or p.get("asks") == "release":   # kanban_db_waits.PAST_DATE
         return TRIGGER_NEEDS_INPUT
     if names_precondition(str(p.get("reason") or "")):
         return TRIGGER_PRECONDITION
