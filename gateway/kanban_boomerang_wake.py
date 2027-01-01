@@ -670,7 +670,7 @@ import contextvars  # noqa: E402
 from concurrent.futures import ThreadPoolExecutor  # noqa: E402
 
 from gateway import kanban_boomerang_yes as _yes  # noqa: E402
-from gateway import kanban_wake_land_note as _land_note  # noqa: E402
+from gateway import kanban_wake_land_note as _land_note, kanban_wake_timer  # noqa: E402
 import re  # noqa: E402
 import secrets  # noqa: E402
 import time as _time  # noqa: E402
@@ -4386,6 +4386,8 @@ async def dispatch_or_warn(runner: Any, entry_route: dict, **kw: Any) -> bool:
         except Exception:
             return False  # cannot establish the unresolved-handback destination
     try:
+        if (settled := await kanban_wake_timer.settle(runner, entry_route, **kw)) is not None:
+            return settled
         await dispatch(runner, route=entry_route, **kw)
         return True   # accepted here, or already claimed by the other path: either way owned
     except Exception as exc:
