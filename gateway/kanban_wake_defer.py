@@ -468,8 +468,7 @@ def _read_drop_reason(kb: Any, row: dict) -> Optional[str]:
     from hermes_cli.kanban_coordinator import away
     if away() is not None:      # the copy here is old and lacks cards made since: the gate or the ceiling ends the wait
         return None
-    with kb.claimed_board_resolution(row):
-        conn = kb.connect_readonly(board=row.get("board") or None)
+    conn = _fresh.on_board(row, kb.connect_readonly, board=row.get("board") or None)
     try:
         conn.row_factory = sqlite3.Row
         return evaluate(conn, row)

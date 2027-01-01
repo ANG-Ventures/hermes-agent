@@ -30,7 +30,6 @@ from __future__ import annotations
 
 import asyncio
 import bisect
-import contextlib
 import contextvars
 import hashlib
 import itertools
@@ -47,6 +46,7 @@ from types import SimpleNamespace
 from typing import Any, Awaitable, Callable, Literal, Optional
 
 from agent.daemon_pool import DaemonThreadPoolExecutor
+from gateway import kanban_wake_freshness as fresh
 from gateway.kanban_watchers_common import _run_in_fresh_context, _tick_step_failed
 from terminal_backends.delegated_child_qos import CARD_EVENT_HELPER
 from hermes_cli.kanban_identity import actor_evaluation
@@ -316,16 +316,6 @@ def _home_key(runner: Any, entry: dict) -> Optional[str]:
         logger.debug("kanban boomerang-wake: home of %s not resolved: %s", entry["task_id"], exc)
         return None
     return f"{home.session_key}|{home.session_id}" if home is not None else None
-
-
-async def read_board(redispatch: bool, func: Callable, *args: Any) -> Any:
-    """``func(*args)`` on a thread, for a new claim's reads of its board by name. A name the notifier claimed in this
-    tick means the pinned file; one from an older claim (``redispatch``) means its own board. The scope ends with the
-    read: the helper started next must not inherit it."""
-    from hermes_cli.kanban_db import pin_first_board_resolution
-
-    with contextlib.nullcontext() if redispatch else pin_first_board_resolution():
-        return await asyncio.to_thread(func, *args)
 
 
 async def claim_fields(runner: Any, entry: dict, redispatch: bool, queued_at: Optional[float]) -> dict:
@@ -672,7 +662,6 @@ def start_check(runner: Any, claim: dict, state: Any) -> StartCheck:
     stop, the card's home, whether the wake still applies, and its class. The claim only says which wake it is,
     and what the card looked like then, to tell whether it moved."""
     from gateway import kanban_boomerang_wake as ah
-    from gateway import kanban_wake_freshness as fresh
     from gateway.kanban_wake_disposition import AUTO
     from hermes_cli.kanban_db_notify import read_wake_card
 
@@ -725,7 +714,7 @@ async def _start(runner: Any, entry: dict, state: Any) -> Optional[dict]:
     closed = (ah.STATE_CANCELLED, ah.STATE_TERMINAL)
     for left in range(_CHECK_TRIES - 1, -1, -1):
         try:
-            check = await asyncio.to_thread(start_check, runner, entry, state)
+            check = await asyncio.to_thread(fresh.on_board, entry, start_check, runner, entry, state)
             break
         except Exception as exc:  # health: allow BLE001 -- unread facts start no child; the wake still goes to a home
             logger.warning("kanban boomerang-wake: %s not re-read after its wait (%d tries left): %s", entry["task_id"],
@@ -784,7 +773,7 @@ def done_parts(row: dict, delegation_id: str) -> Optional[set]:
     from gateway import kanban_boomerang_wake as ah
 
     try:
-        return ah._board_delivered(row.get("board"), row["task_id"], delegation_id)
+        return fresh.on_board(row, ah._board_delivered, row.get("board"), row["task_id"], delegation_id)
     except Exception as exc:  # health: allow BLE001 -- unreadable board: send; the state row still dedupes
         if is_busy_error(exc):
             return None
@@ -1008,7 +997,8 @@ async def stopped(runner: Any, entry: dict, state: Any, *, retry: bool) -> tuple
     home: dict = {}
     refused = None
     try:
-        card = await asyncio.to_thread(read_wake_card, entry["task_id"], int(entry["event_id"]), board=entry.get("board"))
+        card = await asyncio.to_thread(fresh.on_board, entry, read_wake_card, entry["task_id"], int(entry["event_id"]),
+                                       board=entry.get("board"))
         if card.task is not None:
             home = await asyncio.to_thread(_home_now, runner, entry, card)
             refused = await asyncio.to_thread(_owner_gate, runner, entry, home)

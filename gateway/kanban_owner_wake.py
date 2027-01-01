@@ -1697,7 +1697,7 @@ async def deliver_turn(runner: Any, entry: Any, text: str,
     statuses: dict = {}
     for c in cards or []:
         try:
-            statuses[c["task_id"]] = await asyncio.to_thread(_fresh.read_status, c.get("board"), c["task_id"])
+            statuses[c["task_id"]] = await asyncio.to_thread(_fresh.on_board, c, _fresh.read_status, c.get("board"), c["task_id"])
         except Exception:
             statuses[c["task_id"]] = None
     try:
@@ -1747,7 +1747,7 @@ async def deliver_turn(runner: Any, entry: Any, text: str,
                                   delegation_id=c.get("delegation_id"), status=statuses.get(c["task_id"]),
                                   action=c.get("handback_action"), fork_died=bool(c.get("fork_died")),
                                   events=c.get("event_ids") or [i.get("event_id") for i in c.get("items") or []],
-                                  claim_key=c.get("claim_key"))
+                                  claim_key=c.get("claim_key"), db_pin=c.get("db_pin"))
                 for c in cards or []
             ],
         },

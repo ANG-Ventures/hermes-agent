@@ -763,11 +763,23 @@ def claim_pin() -> str:
     return _kanban_path_override("HERMES_KANBAN_DB") or ""
 
 
+@contextlib.contextmanager
 def claimed_board_resolution(record: dict):
     """:func:`pin_first_board_resolution` for the board a stored ``record`` names, while the pin is the one it was
-    claimed under (:func:`claim_pin`). Under another one the name may mean another file now: it is refused like any
-    other name the pin contradicts."""
-    return pin_first_board_resolution() if record.get("db_pin", "") == claim_pin() else contextlib.nullcontext()
+    claimed under (:func:`claim_pin`). Under another one, or none, the name may mean another file now: refused, unless
+    it opens the recorded file. A record without a pin opens its name by the ordinary rules."""
+    pin = record.get("db_pin") or ""
+    if pin == claim_pin():
+        with pin_first_board_resolution():
+            yield
+        return
+    if pin:
+        named, claimed = (p.expanduser().resolve(strict=False)
+                          for p in (kanban_db_path(board=record.get("board") or None), Path(pin)))
+        if not _pin_file_agrees(named, claimed):
+            raise KanbanPinDivergenceError(
+                f"kanban: board {record.get('board')!r} was claimed on {claimed}, and its name now opens {named}")
+    yield
 
 
 @contextlib.contextmanager

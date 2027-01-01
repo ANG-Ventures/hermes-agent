@@ -447,7 +447,6 @@ def _replayed_opens():
         "mark_delivered": lambda b, c: bw._mark_delivered(b, c, "del-1", "turn"),
         "deferred_without_its_pin": lambda b, c: wd._read_drop_reason(
             kb, {"board": b, "task_id": c, "kinds": ["completed"]}),
-        "deferred_under_another_pin": lambda b, c: wd._read_drop_reason(kb, {**_deferred(b, c), "db_pin": "/other.db"}),
     }
 
 
@@ -461,6 +460,19 @@ def test_a_replayed_name_never_opens_the_pinned_board_instead(boards, name):
         else:
             _replayed_opens()[name]("second", boards.card)
     assert seen == ([] if boards.pinned else ["second"])
+
+
+def test_a_record_claimed_on_another_file_is_refused(boards):
+    """Whatever the pin is now, also none: the name would open a board without the card."""
+    with boards.visits() as seen:
+        with pytest.raises(kb.KanbanPinDivergenceError), kb.claimed_board_resolution(
+                {"board": "second", "db_pin": str(boards.paths["old"])}):
+            pass
+        # The same file under another name for it: nothing to refuse.
+        with kb.claimed_board_resolution({"board": "second", "db_pin": str(boards.home / "x" / ".." / "kanban" /
+                                                                         "boards" / "second" / "kanban.db")}):
+            assert kb.kanban_db_path(board="second") == boards.paths["second"]
+    assert seen == []
 
 
 def test_a_receipt_from_another_computer_is_not_written_on_the_pinned_board(boards):
@@ -494,6 +506,86 @@ def test_a_deferred_wake_waits_while_the_pin_is_another_boards(boards, monkeypat
     asyncio.run(wd._fire_due(runner, None, lambda row: asked.append(row["task_id"]) or "gate"))
     assert [row["task_id"] for row in runner._kanban_pending_wakes.rows.values()] == [card]
     assert asked == ([] if boards.pinned else [card])
+
+
+@pytest.mark.parametrize("repinned", [False, True])
+def test_a_deferred_wake_waits_when_its_pin_is_gone(boards, monkeypatch, repinned):
+    """Claimed under a pin by the name of another board; the gateway restarts without it, or pinned to that board."""
+    from gateway import kanban_wake_defer as wd
+
+    if not boards.pinned:
+        pytest.skip("the wake is claimed under a pin")
+    with kb.connect_closing(boards.paths["second"]) as conn:
+        card = kb.create_task(conn, title="owed a turn", assignee="default")
+        assert kb.block_task(conn, card, reason="which one?", kind="needs_input")
+    first = wd.PendingWakes(wd.state_path())
+    first.add(board="default", sub={"task_id": card, "platform": "discord", "chat_id": "c1"}, sub_profile=None,
+              cursor=10**6, kinds=["blocked"], text="t", reason="gate", owner="owner", home_sid=None, session_key="",
+              event_ts=1)
+    first.write()
+    if repinned:
+        monkeypatch.setenv("HERMES_KANBAN_DB", str(boards.paths["default"]))
+    else:
+        monkeypatch.delenv("HERMES_KANBAN_DB")
+    runner = SimpleNamespace()
+    asyncio.run(wd._fire_due(runner, None, lambda _row: "gate"))
+    assert [row["task_id"] for row in runner._kanban_pending_wakes.rows.values()] == [card]
+
+
+def test_a_wake_that_waited_for_a_slot_works_on_the_board_it_was_claimed_on(boards, monkeypatch):
+    """From the claim over the wait to the helper's writes and its handback, each from the claim or its state file."""
+    from gateway import kanban_boomerang_wake as bw
+    from gateway import kanban_wake_queue as wq
+    from gateway.kanban_wake_disposition import AUTO, Disposition
+
+    auto = Disposition(AUTO, "fork", 0, "completed")
+    queue = wq.WakeQueue()
+    queue.restored = True
+    monkeypatch.setattr(wq, "QUEUE", queue)
+    monkeypatch.setattr(wq, "read_cap", lambda: 1)
+    monkeypatch.setattr(wq, "_CHECK_RETRY_S", 0.0)
+    monkeypatch.setattr(wq, "_home_now", lambda *_a: {})
+    monkeypatch.setattr(wq, "_owner_gate", lambda *_a: None)
+    monkeypatch.setattr(wq, "classify_now", lambda *_a: auto)
+    monkeypatch.setattr(bw, "opted_in", lambda _task: True)
+    slug, card = _claimed(boards)
+    file = boards.paths["second" if boards.pinned else "default"]
+    with kb.connect_closing(file, readonly=True) as conn:
+        done = next(e.id for e in kb.list_events(conn, card) if e.kind == "completed")
+    started = []
+
+    async def helper(_runner, entry, state):
+        started.append(entry["event_id"])
+        if len(started) == 1:
+            await free.wait()
+            return
+        bw.record_surface(entry, "what it read")
+        bw._breadcrumb(entry, {"summary": "a second line"})
+        did, row = bw.handback_row(json.loads(json.dumps(entry)), {"action": "surface"}, turn_text="t")
+        assert wq.done_parts(row, did) == set()
+        state.put_handback(did, {**row, bw.TURN_RECEIPT: True})
+        assert bw._settle_receipt(state, did)
+
+    async def go():
+        for event_id in (done, done + 1000):
+            assert await bw.dispatch(
+                SimpleNamespace(), board=slug, task=SimpleNamespace(id=card, title="t"), event_id=event_id,
+                kind="completed", event_ts=1, disposition=auto, home_sid=None, route={}, wake_text="t", path="notifier")
+        tasks = list(bw._INFLIGHT.values())
+        free.set()
+        await asyncio.wait_for(asyncio.gather(*tasks), 30)
+
+    free = asyncio.Event()
+    monkeypatch.setattr(bw, "run_entry", helper)
+    monkeypatch.setattr(wq, "_claimed_event", lambda found, _claim: next(e for e in found.events if e.id == done))
+    with boards.visits() as seen:
+        asyncio.run(go())
+    assert started == [done, done + 1000]
+    assert seen == ["second" if boards.pinned else "default"]
+    with kb.connect_closing(file, readonly=True) as conn:
+        said = [c.body for c in kb.list_comments(conn, card)]
+        assert ["what it read" in said[0], "a second line" in said[1], len(said)] == [True, True, 2]
+        assert [e.kind for e in kb.list_events(conn, card)].count(bw.DELIVERED_KIND) == 1
 
 
 def test_the_owner_wake_and_dead_home_sweeps(boards):

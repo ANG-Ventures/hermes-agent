@@ -22,7 +22,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 from utils.files import atomic_json_write, read_json_or_empty
 
@@ -208,6 +208,27 @@ def current_status(conn: Any, task_id: str) -> str:
         if isinstance(payload, dict) and payload.get("source_status") == "review":
             return "review"
     return status
+
+
+def claimed_now(board: Optional[str]) -> dict:
+    """The board a claim made in this tick names, with the pin it was named under."""
+    from hermes_cli.kanban_db import claim_pin
+
+    return {"board": board, "db_pin": claim_pin()}
+
+
+def pin_of(record: dict) -> dict:
+    """What a record made from ``record`` keeps of the pin its board was claimed under: nothing without one."""
+    return {"db_pin": record["db_pin"]} if record.get("db_pin") else {}
+
+
+def on_board(record: dict, func: Callable, *args: Any, **kwargs: Any) -> Any:
+    """``func(...)``, which opens the board of a claim or handback ``record`` by name (blocking): the file it was claimed
+    on, or a refusal (``kanban_db.claimed_board_resolution``). The scope ends with the call: a helper must not inherit it."""
+    from hermes_cli.kanban_db import claimed_board_resolution
+
+    with claimed_board_resolution(record):
+        return func(*args, **kwargs)
 
 
 def read_status(board: Optional[str], task_id: str) -> Optional[str]:
@@ -556,10 +577,10 @@ def _classify(card: dict, status: Optional[str], session_id: str) -> str:
         since = card.get("event_ts") or since
     if session_id and since is not None:
         try:
-            if kinds == ["schedule_elapsed"] and _session_acted(
+            if kinds == ["schedule_elapsed"] and on_board(card, _session_acted,
                     card.get("board"), str(card.get("task_id") or ""), session_id, float(since), timer=True):
                 return STALE_REPARKED
-            if _session_acted(card.get("board"), str(card.get("task_id") or ""), session_id, float(since)):
+            if on_board(card, _session_acted, card.get("board"), str(card.get("task_id") or ""), session_id, float(since)):
                 return STALE_SUPERSEDED
         except Exception as exc:
             logger.debug("kanban wake freshness: acted read for %s failed (%s)", card.get("task_id"), exc)
@@ -657,18 +678,15 @@ def filter_event(event: Any, *, now: Optional[float] = None, stage: str = "deque
     session_id = str(metadata.get("gateway_session_id") or "")
     released_at = time.time() if now is None else now
     drops_off = release_drops_off()
-    from hermes_cli.kanban_db import claimed_board_resolution
-
     live, rows, read = [], [], []
     for card in cards:
-        with claimed_board_resolution(card):
-            try:
-                status = read_status(card.get("board"), str(card.get("task_id") or ""))
-            except Exception as exc:
-                logger.debug("kanban wake freshness: cannot read %s (%s); keeping it",
-                             card.get("task_id"), exc)
-                status = None
-            read.append((card, status, _classify(card, status, session_id)))
+        try:
+            status = on_board(card, read_status, card.get("board"), str(card.get("task_id") or ""))
+        except Exception as exc:
+            logger.debug("kanban wake freshness: cannot read %s (%s); keeping it",
+                         card.get("task_id"), exc)
+            status = None
+        read.append((card, status, _classify(card, status, session_id)))
     gone = _drop_digest_lines(event, [(c, _leaves_digest(c, cls, drops_off)) for c, _status, cls in read]) if merged else set()
     for card, status, cls in read:
         drop = card.get("task_id") in gone and not card.get(NO_LINE) if merged else _drops(card, cls, drops_off)
