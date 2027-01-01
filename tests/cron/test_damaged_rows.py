@@ -12,6 +12,7 @@ from cron import store_pair
 MIRROR = {"next_run_at": "2099-01-01T00:00:00+00:00", "last_run_at": "2026-01-01T00:00:00+00:00"}
 TORN = b'{"last_run_at":"2026-02-'
 NOT_UTF8 = b'{"last_error":"\xff\xfe"}'
+TOO_DEEP = b"[" * 500_000  # RecursionError in json.loads; 3.14 still takes 50,000
 
 
 def _job(jid, **over):
@@ -46,7 +47,7 @@ def store(tmp_path, monkeypatch):
     return cron_dir
 
 
-@pytest.mark.parametrize("text", [TORN, NOT_UTF8])
+@pytest.mark.parametrize("text", [TORN, NOT_UTF8, TOO_DEEP], ids=["torn", "not-utf8", "too-deep"])
 def test_the_mirror_wins_and_the_damaged_text_is_kept(store, text):
     with rs.transaction(store) as conn:
         _damage(conn, "hidden", text)
@@ -54,7 +55,8 @@ def test_the_mirror_wins_and_the_damaged_text_is_kept(store, text):
     shown = {j["id"]: j for j in cj.load_jobs()}
     assert shown.keys() == {"shown", "fine"} and all(j.items() >= MIRROR.items() for j in shown.values())
     assert rs.read_all(store)["hidden"] == MIRROR
-    assert _kept(store) == {"hidden": text, "shown": text + b" "}
+    size = damaged_rows.MAX_BYTES
+    assert _kept(store) == {"hidden": text[:size], "shown": (text + b" ")[:size]}
     assert (store / damaged_rows.FILE_NAME).stat().st_mode & 0o077 == 0
 
 
@@ -65,6 +67,18 @@ def test_a_save_over_a_damaged_row_without_a_mirror_copy_keeps_it_too(store):
     cj.mark_job_run("shown", True)
     assert rs.read_all(store)["shown"]["last_run_at"]
     assert _kept(store) == {"shown": TORN}
+
+
+def test_the_file_goes_to_the_owner_of_the_folder(tmp_path, monkeypatch):
+    """Root's file would be unreadable to the gateway, whose next entry would then replace all of root's."""
+    chowned = []
+    monkeypatch.setattr("os.chown", lambda path, uid, gid: chowned.append((path, uid, gid)))
+    with rs.transaction(tmp_path) as conn:
+        _damage(conn, "a", TORN)
+        chowned.clear()
+        rs.upsert_rows(conn, {"a": MIRROR})
+    folder = tmp_path.stat()
+    assert chowned == [(tmp_path / damaged_rows.FILE_NAME, folder.st_uid, folder.st_gid)]
 
 
 def test_one_bounded_entry_per_job(tmp_path, monkeypatch):

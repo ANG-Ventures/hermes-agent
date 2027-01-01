@@ -682,7 +682,7 @@ def _stored_fields(conn: sqlite3.Connection, where: str = "", args: tuple = ()) 
             raise sqlite3.OperationalError("Could not decode to UTF-8 column 'job_id' of job_runtime")
         try:  # not the bytes: json.loads guesses their encoding
             value = None if isinstance(text, _NotUtf8) else json.loads(text)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, RecursionError):
             value = None
         out.append((str(job_id), value if isinstance(value, dict) else None, text))
     return out

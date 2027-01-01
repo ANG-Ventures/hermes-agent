@@ -14,6 +14,7 @@ from typing import Iterable
 
 from cron import runtime_state
 from utils import atomic_json_write, read_json_or_empty
+from utils.files import preserve_file_owner, restore_file_owner
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +45,8 @@ def keep(conn: sqlite3.Connection, job_ids: Iterable[str]) -> None:
         kept[job_id] = {"kept_at": now, "bytes": len(raw), "text": raw[:MAX_BYTES].decode("utf-8", "surrogateescape")}
     try:
         atomic_json_write(path, dict(list(kept.items())[-MAX_JOBS:]), mode=0o600, ensure_ascii=True)
+        # root's first write (docker exec) would leave a file the gateway cannot read, only replace
+        restore_file_owner(path, preserve_file_owner(path.parent))
     except OSError as exc:
         logger.warning("cron runtime-state: the damaged row of job(s) %s is replaced, and its text could not be kept "
                        "in %s: %s", ", ".join(sorted(damaged)), path, exc)
