@@ -784,8 +784,8 @@ def test_a_dm_session_of_another_slack_workspace_is_not_recovered(open_store):
 
 @pytest.mark.parametrize("launched_with_yolo", [False, True])
 def test_a_file_with_no_yolo_choice_reads_as_off_after_an_outage_start(open_store, unread, launched_with_yolo):
-    """The file is older than the /yolo off, so a ``--yolo`` launch must not switch it on again. With state.db
-    readable, no choice still means the launch decides."""
+    """The file is older than the /yolo off, so a ``--yolo`` launch must not switch it on again. No choice in
+    state.db's own row still means the launch decides."""
     old = open_store(write_sessions_json=True)
     key = old.get_or_create_session(_source("1")).session_key
     old.close_all_db_handles()
@@ -813,6 +813,19 @@ def test_an_outage_start_does_not_record_an_off_nobody_chose(open_store, unread)
     _routes(broken)
     assert broken._entries[key].yolo is False
     assert _after(open_store, broken, key, recover).yolo is None
+
+
+def test_a_file_with_no_yolo_choice_reads_as_off_when_state_db_was_made_new(open_store, tmp_path):
+    """A new state.db can be read, but cannot say whether the chat's /yolo was switched off after the file was written."""
+    (key,) = _mirrored_store(open_store, "1")
+    store = open_store()
+    store.set_session_yolo(key, False)
+    store.close_all_db_handles()
+    for part in get_hermes_home().glob("state.db*"):
+        part.rename(tmp_path / part.name)
+    again = open_store()
+    assert set(_routes(again)) == {key}
+    assert again._entries[key].yolo is False
 
 
 def _slack_dm_of_t2(open_store, *, scoped: bool) -> str:
