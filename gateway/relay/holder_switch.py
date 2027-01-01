@@ -10,6 +10,7 @@
           url: http://127.0.0.1:18840   # this gateway's end of an ssh forward to the holder, which speaks no TLS
           bot_id: "1234"                # the bot's Discord user id
           gateway_id: aegis             # this gateway's name at the holder
+          forwarded: true               # an ssh forward or a TLS proxy carries the link (``link_seal``); default false
 
 The secret both sides share is ``GATEWAY_RELAY_SECRET`` in ``.env``. The ``holder`` block and the secret do nothing
 while ``connection`` is not ``holder``. A switch that cannot work (a value missing, another relay in use) is logged
@@ -63,6 +64,8 @@ class Holder:
     url: str
     bot_id: str
     gateway_id: str
+    #: Something between the two carries their link (an ssh forward, a proxy): see ``link_seal``.
+    forwarded: bool = False
 
 
 #: The holder of a load that could read neither config.yaml nor the answer the home keeps.
@@ -97,7 +100,19 @@ def parse_holder(discord: Mapping[str, Any]) -> Optional[Holder]:
     if not re.fullmatch("[0-9]+", str(block["bot_id"]).strip()):
         raise ValueError(f"holder.bot_id must be the bot's Discord user id, a number, not {block['bot_id']!r}")
     require_tls_or_loopback(str(block["url"]))
-    return Holder(str(block["url"]).strip().rstrip("/"), str(block["bot_id"]).strip(), str(block["gateway_id"]).strip())
+    forwarded = block.get("forwarded", False)
+    if not isinstance(forwarded, bool):
+        raise ValueError(f"holder.forwarded must be true or false, not {forwarded!r}")
+    return Holder(str(block["url"]).strip().rstrip("/"), str(block["bot_id"]).strip(),
+                  str(block["gateway_id"]).strip(), forwarded)
+
+
+def keep_secret_private() -> None:
+    """The home's ``.env``, which has the secret of the link, made readable by its owner only."""
+    from hermes_cli.config import _secure_file
+    from hermes_constants import get_hermes_home
+
+    _secure_file(get_hermes_home() / ".env")
 
 
 def platform_blocks(home: Any, name: str) -> tuple[dict, dict]:
@@ -258,8 +273,9 @@ def _read_last_answer(path: Path) -> Optional[Holder]:
         return _not_read(path, exc)
     try:
         kept = Holder(**json.loads(raw.decode("utf-8-sig")))  # bytes that are no UTF-8 raise a ValueError too
-        if not all(isinstance(value, str) for value in asdict(kept).values()):
-            raise TypeError("its values must be text")
+        if not (all(isinstance(value, str) for value in (kept.url, kept.bot_id, kept.gateway_id))
+                and isinstance(kept.forwarded, bool)):
+            raise TypeError("its values must be text, and forwarded true or false")
     except (ValueError, TypeError) as exc:
         # There, and not an answer (empty, cut short, other keys, not text): read as "none", a start that cannot read
         # config.yaml either connected from the token beside the holder, with no line. The next load that
@@ -291,7 +307,8 @@ def _write_last_answer(path: Path, holder: Optional[Holder]) -> None:
         if holder is None:
             path.unlink(missing_ok=True)
         else:
-            atomic_json_write(path, asdict(holder))
+            # Written only when true: an older version takes a file with a key it does not know for damaged.
+            atomic_json_write(path, {name: value for name, value in asdict(holder).items() if value is not False})
     except OSError as exc:
         logger.warning("could not keep the Discord holder answer in %s: %s", path, exc)
 
@@ -344,7 +361,7 @@ def _decide(home: Any, cfg: Any, last: Callable[[], Optional[Holder]]) -> tuple[
             raise ValueError("a relay URL is set, and a gateway has one relay link")
         if relay.extra.get("_enabled_explicit") and not relay.enabled:
             raise ValueError("platforms.relay.enabled is false")
-        if not (os.environ.get("GATEWAY_RELAY_SECRET", "").strip() or gateway.get("relay_secret")):
+        if not (os.environ.get("GATEWAY_RELAY_SECRET", "").strip() or str(gateway.get("relay_secret") or "").strip()):
             raise ValueError("GATEWAY_RELAY_SECRET is not set")
         from agent.secret_scope import override_names_routed_home
         if override_names_routed_home():

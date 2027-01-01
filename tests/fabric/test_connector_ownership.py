@@ -39,7 +39,7 @@ from gateway.relay.adapter import RelayAdapter
 from gateway.relay.auth import make_upgrade_token
 from gateway.relay.descriptor import CONTRACT_VERSION, CapabilityDescriptor
 from gateway.relay.holder_link import HOLDER_LOST_S, HolderLink, holder_link
-from tests.fabric.test_connector_inbound import prove
+from tests.fabric.test_connector_inbound import proven
 from tests.waiting import async_wait_until
 
 A, B, SECRET = "msa2-3", "msa2-4", "s" * 64
@@ -90,8 +90,8 @@ class Rig:
 class Host:
     """A session host on a raw socket."""
 
-    def __init__(self, host_id, http, ws):
-        self.id, self._http, self._ws = host_id, http, ws
+    def __init__(self, host_id, http, ws, seal):
+        self.id, self._http, self._ws, self._seal = host_id, http, ws, seal
         self.inbound, self.described, self.idle_acked, self._results, self._calls = [], False, False, {}, 0
         self._reader = asyncio.ensure_future(self._read())
 
@@ -100,18 +100,17 @@ class Host:
         http = aiohttp.ClientSession()
         ws = await http.ws_connect(f"{rig.server.public_url}/relay",
                                    headers={"Authorization": f"Bearer {make_upgrade_token(host_id, SECRET)}"})
-        await prove(ws)
-        host = cls(host_id, http, ws)
+        host = cls(host_id, http, ws, await proven(ws, host_id))
         await host._write({"type": "hello", "platform": "discord", "botId": "999"})
         await async_wait_until(lambda: host.described, what="the descriptor")
         return host
 
     async def _write(self, frame):
-        await self._ws.send_str(json.dumps(frame) + "\n")
+        await self._ws.send_str(self._seal.seal(json.dumps(frame)) + "\n")
 
     async def _read(self):
         async for message in self._ws:
-            for frame in map(json.loads, filter(str.strip, message.data.split("\n"))):
+            for frame in map(json.loads, map(self._seal.open, filter(str.strip, message.data.split("\n")))):
                 if frame["type"] == "inbound":
                     self.inbound.append((frame["event"]["message_id"], frame["bufferId"]))
                 elif frame["type"] == "outbound_result":
@@ -967,6 +966,7 @@ async def relay_host(rig, monkeypatch):
     assert register_relay_adapter(force=True)
     host = platform_registry.create_adapter("relay", PlatformConfig(enabled=True))
     host._transport._connect_timeout_s = 1
+    host._transport._to_holder = True  # as platforms.discord.connection: holder makes it
     assert await host.connect()
     yield host
     await host.disconnect()

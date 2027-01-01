@@ -1038,7 +1038,7 @@ async def test_an_edit_that_a_newer_one_overtook_does_not_land_after_it(held, ho
 async def test_an_edit_from_a_link_that_a_newer_one_replaced_is_refused_and_logged(held, host, server, caplog):
     """H2. The edits written into a link that went dark arrive when it is back, and a newer link is there."""
     sent = await host.send(CHAT, "the whole reply")
-    stale = outbound_module.Link(HOST, None, generation=1, remote="127.0.0.1")
+    stale = outbound_module.Link(HOST, None, None, generation=1, remote="127.0.0.1")
     frame = {"action": {"op": "edit", "chat_id": CHAT, "message_id": sent.message_id, "content": "the beginning"}}
     assert not server.is_current(stale) and server.is_current(server.link_for(HOST))
     answer = await server.out.handle(stale, frame)

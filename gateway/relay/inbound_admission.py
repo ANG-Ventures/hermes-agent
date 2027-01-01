@@ -1,11 +1,14 @@
 """Native admission of a connector-delivered relay message (``RelayAdapter._on_inbound``)."""
 import asyncio
+import contextlib
 import contextvars
 import logging
 
 from gateway.relay.holder_switch import discord_holder
 from gateway.relay.transport import RedeliveryNeeded
 from persistence.core.errors import AuthorityRefusal
+from hermes_cli.commands import resolve_command
+from hermes_cli.goal_command import is_goal_control
 
 logger = logging.getLogger("gateway.relay.adapter")
 _REGISTERED_POLL_S = 0.05
@@ -24,12 +27,22 @@ REGISTERED_WAIT_CONNECTS = 20
 ADMIT_WAIT_S = 300.0
 GIVEN_UP_LINE = ("⚠️ A message here could not be taken in within 5 minutes and was not read. "
                  "Please send it again.")
+#: Commands that give the chat another conversation, or end what runs in it. One that an idle chat's session task
+#: runs is waited for to its end, never to the end of a model turn: none of these starts one.
+_WAITED_TO_THE_END = frozenset({"new", "resume", "branch", "stop"})
+#: Built-in commands that act by starting a model turn. Those that only hand in a prompt (a skill, /queue <text>)
+#: are told by ``_hm_command_acts``.
+_STARTS_A_TURN = frozenset({"blueprint", "goal", "init", "learn", "moa", "plan", "retry", "steer"})
 
 
 class AdmissionLanes(dict):
     """``(platform, chat id)`` -> the chat's latest admission task: what admission keeps on its adapter."""
 
     gave_up_link = None  #: the link a delivery was last given up on: its unadmitted frames come again
+
+    def __init__(self):
+        super().__init__()
+        self.commands = {}  #: dedupe key -> the task of a slash command that waits or runs: its repeats end with it
 
 
 async def on_inbound(adapter, event):
@@ -53,19 +66,108 @@ async def admit_relay_delivery(adapter, runner, event):
     ``outbound_result`` only that reader delivers: plugin code (``pre_gateway_dispatch``,
     ``post_gateway_admission``) and answering the chat's running turn (``session_ingress_live_turn``:
     a busy ack, a resolved prompt's card), which can become possible while admission waits."""
-    if not hasattr(event, '_relay_arrival'):  # transports without the WS reader callback
-        from gateway.session_authority import route_order
-        event._relay_arrival = next(route_order)
+    _numbered(event)
     lanes = adapter._admission_lanes
     lane = (event.source.platform.value, event.source.chat_id)
     wait_s = REGISTERED_WAIT_CONNECTS * runner._platform_connect_timeout_secs() or float('inf')
     registered_by = asyncio.get_running_loop().time() + wait_s  # from arrival, not from its turn in the lane
     task = asyncio.create_task(_admit_after(lanes.get(lane), adapter, runner, event, registered_by))
+    _last_in_lane(adapter, lane, task)
+    return task
+
+
+def _numbered(event):
+    if not hasattr(event, '_relay_arrival'):  # transports without the WS reader callback
+        from gateway.session_authority import route_order
+        event._relay_arrival = next(route_order)
+
+
+def _last_in_lane(adapter, lane, task):
+    lanes = adapter._admission_lanes
     lanes[lane] = task
     task.add_done_callback(lambda done: lanes.pop(lane) if lanes.get(lane) is done else None)
+    _with_the_adapter(adapter, task)
+
+
+def _with_the_adapter(adapter, task):
     adapter._background_tasks.add(task)  # cancelled with the adapter's work on shutdown
     task.add_done_callback(adapter._background_tasks.discard)
+
+
+def start_relay_command(adapter, event, dedupe_key):
+    """Handle the slash command *event* in a task, which the transport ACKs on its end.
+
+    Off the socket reader, as an admission is: while an earlier command of its chat still runs, the command's
+    answer is sent from ``handle_message`` itself, and waits for an ``outbound_result`` that only the reader
+    delivers. On the reader that stopped the whole link until the send was given up (behind a Discord holder
+    after ``holder_link.SEND_AGAIN_S``).
+
+    It has its turn in the chat's lane, after what came before it. ``/stop`` does not: it runs at once, and a
+    message it overtook is refused when its own turn comes (``stale_generation``). So is a command it overtook that
+    would start a model turn (a skill); any other (/new, /model) still runs.
+    What comes after any command, ``/stop`` too, waits for it, but for no longer than an admission may take: one
+    that hangs must not hold the chat for good. In an idle chat ``handle_message`` only starts the command; the work
+    of one in ``_WAITED_TO_THE_END`` is part of this task there too. Otherwise the message behind it would go to the
+    conversation it leaves, and the connector would forget a /new that a gateway stop then cut."""
+    _numbered(event)
+    lane = (event.source.platform.value, event.source.chat_id)
+    previous, began = adapter._admission_lanes.get(lane), []
+    command = resolve_command(event.get_command() or '')
+    waits_for = None if command is not None and command.name == 'stop' else previous
+
+    async def handle():
+        if waits_for is not None:
+            await asyncio.wait([waits_for])
+            _comes_again(adapter, getattr(event, '_relay_link', None))
+        began.append(True)
+        if waits_for is not None and await _ended_by_a_stop(adapter, event, command):
+            return
+        await adapter.handle_message(event)
+        # Accepted, such a command was started in the session's task (busy, it has run by now, inline).
+        if getattr(event, '_gateway_accepted', False) and command is not None and command.name in _WAITED_TO_THE_END:
+            run = adapter._session_tasks.get(adapter._event_session_key(event))
+            if run is not None:
+                await asyncio.wait([run])  # a /stop may end it: it is over then too
+
+    async def ended():
+        if previous is not None:
+            await asyncio.wait([previous])
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(ADMIT_WAIT_S):
+                await asyncio.wait([task])
+
+    def settled(done):
+        adapter._admission_lanes.commands.pop(dedupe_key, None)
+        # Its frame comes again, and must be handled then, not dropped as seen (see ``on_inbound``).
+        if not began or (not done.cancelled() and done.exception() is not None and discord_holder() is not None):
+            adapter._seen_inbound.pop(dedupe_key or '', None)
+
+    task = asyncio.create_task(handle())
+    if dedupe_key is not None:
+        adapter._admission_lanes.commands[dedupe_key] = task
+    _with_the_adapter(adapter, task)
+    task.add_done_callback(settled)
+    _last_in_lane(adapter, lane, asyncio.create_task(ended()))
     return task
+
+
+async def _ended_by_a_stop(adapter, event, command):
+    """Whether *event*, a slash command that waited for its turn, would start a model turn after a /stop that was
+    sent after it. The durable queue refuses such a turn itself; the in-process one (``chat_queue_in_process``, as
+    shipped) does not know when the command came."""
+    from gateway.platforms.webhook_ingress import producer_scope
+    if command is not None and command.name == 'goal' and is_goal_control(event.get_command_args()):
+        return False
+    try:
+        async with producer_scope(adapter, event) as authority:  # the routed profile's: its plugins, its stops
+            runner = authority.runner
+            if (command is None or command.name not in _STARTS_A_TURN) and runner._hm_command_acts(
+                    event, event.get_command()):
+                return False
+            authority.check_relay_arrival(runner._session_key_for_source(event.source), event._relay_arrival)
+    except AuthorityRefusal as exc:
+        return exc.reason == 'stale_generation'  # any other is for ``handle_message`` to find and to tell
+    return False
 
 
 async def _admit_after(previous, adapter, runner, event, registered_by):
