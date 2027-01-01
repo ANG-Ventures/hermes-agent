@@ -12,6 +12,7 @@ from typing import Callable
 from agent.conversation_compression_scaffolding import HOOK_WAKE_PREFIX
 
 from agent.error_classifier_missing_model import names_missing_model
+from agent.redaction.url_params import url_masked_tail
 from agent.subagents import config as delegate_tool_config
 from agent.subagents import results_folder
 from agent.subagents.receipts import receipt_lines
@@ -611,7 +612,7 @@ def heartbeat_output_tail(output: str, omitted: int = 0) -> tuple[str, int]:
     read back as a cut marker."""
     if len(output) > HEARTBEAT_OUTPUT_CHARS:
         omitted += len(output) - HEARTBEAT_OUTPUT_CHARS
-        output = output[-HEARTBEAT_OUTPUT_CHARS:]
+        output = url_masked_tail(output, HEARTBEAT_OUTPUT_CHARS)
     return output, omitted
 
 
