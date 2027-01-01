@@ -686,7 +686,7 @@ def _last(c, table):
     return c.execute(f'SELECT coalesce(max(id),0) FROM {table}').fetchone()[0]
 
 
-def _verdicts(c, row, said, copy, opened):
+def _verdicts(c, row, said, copy, opened, proof='rebuilt'):
     tid, cid = row['task_id'], row['id']
     if not said:
         return
@@ -710,11 +710,12 @@ def _verdicts(c, row, said, copy, opened):
     c.execute('UPDATE pr_verdicts SET created_at=?,cycle_id=? WHERE id>?',
               (row['created_at'], _cycle_at(c, tid, cid, row['created_at']), last))
     if not copy:
-        c.execute("UPDATE pr_verdicts SET proof='rebuilt',head_sha=CASE WHEN verdict!='approve' THEN head_sha END "
-                  'WHERE id>?', (last,))
+        c.execute("UPDATE pr_verdicts SET proof=?,head_sha=CASE WHEN verdict!='approve' THEN head_sha END "
+                  'WHERE id>?', (proof, last))
 
 
-def _comment(c, row, *, copy, opened, local, journal=False, tables=_TABLES, merged=None, machine=False):
+def _comment(c, row, *, copy, opened, local, journal=False, tables=_TABLES, merged=None, machine=False,
+             verdict_proof=None):
     tid, cid, body, at = (row[k] for k in ('task_id','id','body','created_at'))
     by, proof, grant = _author(c, row)
     run = row.get('run_id')
@@ -727,7 +728,7 @@ def _comment(c, row, *, copy, opened, local, journal=False, tables=_TABLES, merg
             said = reviews.read_comment(by, body.strip(), run_id=run, grant_id=grant)   # as the live writer reads it
             if said and machine:   # as reviews.sent_back has it
                 said = replace(said, proof='machine', holds=False)
-            _verdicts(c, row, said, copy, opened)
+            _verdicts(c, row, said, copy, opened, 'machine' if machine and verdict_proof == 'machine' else 'rebuilt')
         decision = decisions.read_comment(by, body, run_id=run, grant_id=grant) if 'decisions' in tables else None
         if decision and not c.execute('SELECT 1 FROM decisions WHERE task_id=? AND comment_id=?', (tid, cid)).fetchone():
             decisions.record_comment(c, tid, decision if copy else replace(decision, proof='rebuilt'), cid, at)
@@ -802,10 +803,11 @@ def _project_holds(c, tid, comments, copy):
                                tuple(row)[1:]).lastrowid)
 
 
-def restored(c, cid, *, actor_proof=None, links=True, indent='', machine=False):
+def restored(c, cid, *, actor_proof=None, links=True, indent='', machine=False, verdict_proof=None):
     """The records of a comment a journal restore put back. ``links=False``: the board is not the default one, whose
     file holds every link; the restore lists the comment for the operator instead. ``indent``: what stood before the
-    stored text when it was posted. ``machine``: a machine's send-back posted it."""
+    stored text when it was posted. ``machine``: a machine's send-back posted it. ``verdict_proof``: the
+    proof its verdicts had; only ``machine`` is kept, which gives no authority."""
     tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     if tables.isdisjoint(_TABLES):
         return  # pre-D1 snapshot
@@ -818,7 +820,7 @@ def restored(c, cid, *, actor_proof=None, links=True, indent='', machine=False):
     row['body'] = indent + row['body']
     status = c.execute('SELECT status FROM tasks WHERE id=?', (row['task_id'],)).fetchone()[0]
     _comment(c, row, copy=False, opened=status not in ('done','archived'), local=True, journal=True, tables=tables,
-             machine=machine)
+             machine=machine, verdict_proof=verdict_proof)
 
 
 def _fill(c, scope, states, copy, local, apply):

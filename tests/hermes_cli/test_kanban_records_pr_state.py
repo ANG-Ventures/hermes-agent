@@ -946,7 +946,7 @@ def test_a_send_back_leaves_the_same_close_condition_after_a_restore(journaled, 
     take, restore = journaled
     monkeypatch.setattr(kb, '_operator_caller_profiles', lambda: {'apollo'})
     closes = 'SELECT kind, detail, state, set_by FROM close_conditions'
-    verdicts = 'SELECT kind, verdict, by_actor FROM pr_verdicts WHERE event_id IS NULL ORDER BY id'
+    verdicts = 'SELECT kind, verdict, by_actor, proof FROM pr_verdicts WHERE event_id IS NULL ORDER BY id'
     with kb.connect_closing() as c:
         tid = kb.create_task(c, title='review', assignee='builder', close_when=close_when)
         run = kb.claim_task(c, tid).current_run_id
@@ -960,7 +960,29 @@ def test_a_send_back_leaves_the_same_close_condition_after_a_restore(journaled, 
         said = [tuple(r) for r in c.execute(verdicts)]
     assert live == (before if kind == 'machine' else [('merge', None, 'open', 'apollo/operator')])
     assert restore(closes) == live
-    assert said and restore(verdicts) == said
+    # An operator's own proof is not kept: a restored row of his is only `rebuilt`.
+    assert said and restore(verdicts) == (said if kind == 'machine' else [(*row[:3], 'rebuilt') for row in said])
+
+
+@pytest.mark.parametrize('claimer, session, live, kept', [
+    ('apollo/operator', '0123456789ab', 'machine', 'machine'), ('ci-watch', '0123456789ab', 'machine', 'machine'),
+    ('apollo/operator', None, 'unverified', 'rebuilt')])
+def test_a_restored_machine_send_back_has_the_proof_machine_only_where_the_live_row_has(
+        journaled, monkeypatch, claimer, session, live, kept):
+    from tests.hermes_cli.test_kanban_request_changes_coverage_journal import _coverage
+    take, restore = journaled
+    monkeypatch.setattr(kb, '_operator_caller_profiles', lambda: {'apollo'})
+    proofs = 'SELECT proof FROM pr_verdicts WHERE event_id IS NULL'
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='review', assignee='builder')
+        run = kb.claim_task(c, tid).current_run_id
+        assert kb.request_review(c, tid, summary='ready', reviewer='human', expected_run_id=run)
+        take(c)
+        ok, why = kb.request_changes(c, tid, reason='CI red', claimer=claimer, operator='Apollo: CI red',
+                                     operator_kind='machine', session_ref=session, coverage=_coverage())
+        assert ok, why
+        assert [r[0] for r in c.execute(proofs)] == [live]
+    assert restore(proofs) == [(kept,)]
 
 
 @pytest.mark.parametrize('author', ['apollo', 'default', 'apollo/operator'])
