@@ -7,6 +7,7 @@ and come out through the real turn-end drain (``_run_agent_drain_pending``).
 from __future__ import annotations
 
 import datetime
+import itertools
 import json
 
 import pytest
@@ -94,6 +95,53 @@ async def test_old_wakes_leave_as_one_digest_ahead_of_the_goal_continuation():
     assert [line.split("): ")[1] for line in lines] == [
         *(f"W{i} · handoff {i}" for i in range(7)), *(f"W{i}" for i in range(7, 12))]
     assert goal.text == "[Continuing toward your standing goal] x"
+
+
+@pytest.mark.asyncio
+async def test_neither_a_goal_continuation_nor_a_wake_starves_when_turns_outlast_the_age():
+    """35 min turns, 2 new wakes in each, a continuation always wanted: there is an old wake at every turn end."""
+    turn, fold_after = 35, 30
+    runner, adapter, source, key = _route()
+    release = await _busy(runner, adapter, source)
+    born, waits, ran, cards = {}, [], [], itertools.count()
+    try:
+        for end in range(turn, 9 * turn, turn):   # minutes
+            for came in (end - turn, end - 3):
+                card = f"t_{next(cards):08x}"
+                await _kanban(adapter, source, card, "review", card)
+                born[card] = came
+                _queued(runner, adapter, key)[-1].timestamp = datetime.datetime.now() - datetime.timedelta(minutes=end - came)
+            if not any(e.wake_kind == "goal" for e in _queued(runner, adapter, key)):   # at most one waits
+                runner._enqueue_fifo(key, _goal(runner, source), adapter)
+            event = await _next(runner, adapter, source, key)
+            ran.append("goal" if event.wake_kind == "goal" else "wakes")
+            waits += [end - born.pop(card) for card in list(born) if card in event.text]
+            for waiting in _queued(runner, adapter, key):
+                waiting.timestamp -= datetime.timedelta(minutes=turn)
+        print("\nRAN", ran, "longest wait", max(waits))
+        assert all("goal" in pair for pair in zip(ran, ran[1:])) and "wakes" in ran
+        assert max(waits + [end - came for came in born.values()]) <= fold_after + turn + turn
+    finally:
+        release.set()
+        await adapter.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_a_passed_goal_continuation_waits_for_one_digest_not_for_one_per_destination():
+    runner, adapter, source, key = _route()
+    release = await _busy(runner, adapter, source)
+    try:
+        runner._enqueue_fifo(key, _goal(runner, source), adapter)
+        for i in range(4):
+            await _card_wake(adapter, source, f"t_{i:08x}", f"W{i}", **({"gateway_session_id": "sess-1"} if i > 1 else {}))
+        _waited(_queued(runner, adapter, key), 31)
+        turns = [await _next(runner, adapter, source, key)]
+        _user(runner, key, source, "person")
+        turns += await _turns(runner, adapter, source, key)
+        assert [e.text.split(" ")[0] for e in turns] == ["[wake", "person", "[Continuing", "[wake"]
+    finally:
+        release.set()
+        await adapter.disconnect()
 
 
 @pytest.mark.asyncio

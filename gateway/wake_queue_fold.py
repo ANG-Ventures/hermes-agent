@@ -3,7 +3,8 @@
 The queue gives one item per turn, and a digest made past the wake budget starts behind the wakes that filled it: on
 12-31 two of them waited over 3 h 40 min. ``kanban.wake_queue.fold_after``, seconds, read at every turn end: once the
 oldest waiting card wake is older, all waiting wakes become one digest per destination, behind people's messages and
-ahead of the rest. 0 = off.
+ahead of the rest. 0 = off. A goal continuation that one fold went ahead of runs before the next (``_fold_passed``):
+with turns longer than ``fold_after`` a wake is old at every turn end, and the continuation would never run.
 """
 from __future__ import annotations
 
@@ -75,6 +76,15 @@ async def fold_old_wakes(runner: Any, key: str, adapter: Any, session_id: Option
     def handled(event: Any) -> bool:   # what a wake that takes its own turn is asked before it
         return filter_event(event, stage="fold") or filter_job(event, session_id)
 
+    def people() -> list:
+        return [e for e in queue_mgmt.active_items(runner, key, adapter) if queue_mgmt.is_person_item(runner, e)]
+
+    passed = [e for e in wakes() if getattr(e, "_fold_passed", False)]
+    if passed:
+        if owns_queue():
+            others = [e for e in wakes() if not _among(e, passed)]
+            queue_mgmt.rewrite_active(runner, key, adapter, people() + passed + others, arm=None)
+        return owns_queue()
     waiting = [e.timestamp.timestamp() for e in wakes() if e.internal and _is_card_wake(e)]
     if not waiting:
         return owns_queue()
@@ -95,8 +105,9 @@ async def fold_old_wakes(runner: Any, key: str, adapter: Any, session_id: Option
             event.metadata = {**event.metadata, **wake_digest.whole_line(said)}
     digests = digest_released_wakes(fold)
     rest = sorted((e for e in queued if not _among(e, fold)), key=lambda e: not _is_card_wake(e))
-    people = [e for e in queue_mgmt.active_items(runner, key, adapter) if queue_mgmt.is_person_item(runner, e)]
-    if queue_mgmt.rewrite_active(runner, key, adapter, people + digests + rest, arm=None):
+    if queue_mgmt.rewrite_active(runner, key, adapter, people() + digests + rest, arm=None):
+        for event in filter(is_goal_synthetic_event, rest):
+            event._fold_passed = True
         logger.info("queue_mgmt op=fold_wakes session=%s folded=%d digests=%d dropped=%d oldest_s=%.0f fold_after=%g",
                     key, len(fold), len(digests), len(gone), oldest, fold_after)
     return True
