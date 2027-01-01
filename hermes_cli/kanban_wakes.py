@@ -199,12 +199,12 @@ def gateway_op(action, board=None, **args):
     if pointer is not None:
         return coordinator.at_home("gateway-wakes", pointer, board=board, action=action, **args)
     if action == 'boom_home':
-        with kb.pin_first_board_resolution(), db.connect_closing(board=board, readonly=True) as conn:
+        with db.connect_closing(board=board, readonly=True) as conn:
             return _boom_recipient(conn, args['task_id'], args)
     if action == "boom_read":
         if _board_gone(board):
             return None  # transient read errors must propagate
-        with kb.pin_first_board_resolution(), db.connect_closing(board=board, readonly=True) as conn:
+        with db.connect_closing(board=board, readonly=True) as conn:
             return _boom_read(conn, **args)
     if action in ("gone", "slug"):
         slug = _board_slug(board)
@@ -212,7 +212,7 @@ def gateway_op(action, board=None, **args):
     if action == "pending":
         return _pending_rows(args["profile"])
     if action in _CARD_READS:
-        with kb.pin_first_board_resolution(), db.connect_closing(board=board, readonly=True) as conn:
+        with db.connect_closing(board=board, readonly=True) as conn:
             return _CARD_READS[action](conn, args["task_id"])
     with kb.pin_first_board_resolution(), db.connect_closing(board=board or None) as conn, kb.write_txn(conn):
         if action == "boom_write":

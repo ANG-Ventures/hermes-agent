@@ -1030,8 +1030,7 @@ def _now_iso() -> str:
 
 
 def _readonly(kb: Any, board: Optional[str]) -> Any:
-    with kb.pin_first_board_resolution():
-        conn = kb.connect_readonly(board=board)
+    conn = kb.connect_readonly(board=board)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -2157,8 +2156,7 @@ def _execute_verdict(entry: dict, child_final_message: Any, *, state: Optional[B
                     "summary": summary, "surface": True, **finding}
     if action == "surface":
         return _surface_result(live, summary, finding)
-    with kb.pin_first_board_resolution():
-        conn = kb.connect(board=live.get("board"))
+    conn = kb.connect(board=live.get("board"))
     try:
         if _receipt_exists(conn, live["task_id"], live["delegation_id"]):
             state.update_claim(key, state=STATE_TERMINAL, outcome=action, reason=wake_queue.ON_BOARD,
@@ -2358,8 +2356,7 @@ def _breadcrumb(entry: dict, result: dict) -> None:
     row = entry.get("row") or entry.get("kind") or "wake"
     tag = f"(delegation {entry['delegation_id']})"
     try:
-        with kb.pin_first_board_resolution():
-            conn = kb.connect(board=entry.get("board"))
+        conn = kb.connect(board=entry.get("board"))
         try:
             comments = kb.list_comments(conn, entry["task_id"])
             if not _verdict_on_card(comments, summary, tag) and not any(
@@ -2402,8 +2399,7 @@ def _board_delivered(board: Optional[str], task_id: str, delegation_id: str) -> 
 def _mark_delivered(board: Optional[str], task_id: str, delegation_id: str, part: str) -> None:
     """The delivered marker; written from a send receipt and nowhere else."""
     from hermes_cli import kanban_db as kb
-    with kb.pin_first_board_resolution():
-        conn = kb.connect(board=board)
+    conn = kb.connect(board=board)
     try:
         with (kb.mutation_actor(session_ids=[], profile="default", surface="gateway"),
               kb.write_txn(conn, journals=True)):
@@ -2450,8 +2446,7 @@ _DISCORD_UNKNOWN_CHANNEL = re.compile(r"(?<!\d)404\D{1,20}?(?<!\d)10003(?!\d)")
 def _dead_letter_comment(row: dict, delegation_id: str, body: str) -> Optional[Exception]:   # why it was not written
     from hermes_cli import kanban_db as kb
     try:
-        with kb.pin_first_board_resolution():
-            conn = kb.connect(board=row.get("board"))
+        conn = kb.connect(board=row.get("board"))
         try:
             if not any(c.author == AUTHOR and c.body == body for c in kb.list_comments(conn, row["task_id"])):
                 with kb.mutation_actor(session_ids=[], profile="default", surface="gateway"):
@@ -3042,8 +3037,7 @@ def record_surface(entry: dict, summary: str, *, whole: bool = False) -> bool:
     said, so a mechanical wake's comment id goes to the ledger (t_b213fc7f, :mod:`gateway.kanban_wake_land_note`)."""
     from hermes_cli import kanban_db as kb
 
-    with kb.pin_first_board_resolution():
-        conn = kb.connect(board=entry.get("board"))
+    conn = kb.connect(board=entry.get("board"))
     try:
         if _surfaced_summary(kb, conn, entry["task_id"], entry["delegation_id"]) is not None:
             return False
@@ -3134,8 +3128,7 @@ def record_stale_read(entry: dict, result: dict) -> bool:
         logger.warning("kanban boomerang-wake: stale-read comment on %s not written: body outside the grammar",
                        entry.get("task_id"))
         return False
-    with kb.pin_first_board_resolution():
-        conn = kb.connect(board=entry.get("board"))
+    conn = kb.connect(board=entry.get("board"))
     try:
         for c in kb.list_comments(conn, entry["task_id"]):
             tag = _STALE_READ_TAG_RE.search(c.body) if (
@@ -3317,8 +3310,7 @@ def _card_status(entry: dict) -> str:
     from hermes_cli import kanban_db as kb
 
     try:
-        with kb.pin_first_board_resolution():
-            conn = kb.connect(board=entry.get("board"))
+        conn = kb.connect(board=entry.get("board"))
         try:
             return str(getattr(kb.get_task(conn, entry["task_id"]), "status", None) or "?")
         finally:
@@ -3893,8 +3885,7 @@ def _store_read_attachment(entry: dict, text: str) -> tuple:
     """``(filename, attachment id)`` of the child's read stored on its card."""
     from hermes_cli import kanban_db as kb
 
-    with kb.pin_first_board_resolution():
-        conn = kb.connect(board=entry.get("board"))
+    conn = kb.connect(board=entry.get("board"))
     try:
         with kb.mutation_actor(session_ids=[], profile="default", surface="gateway"):
             aid = kb.store_attachment_bytes(conn, entry["task_id"], f"boomerang-read-{entry['delegation_id']}.md",
@@ -4334,13 +4325,21 @@ async def dispatch(runner: Any, *, board: Optional[str], task: Any, event_id: in
     state = state or await _state_off_loop()
     task_id = _field(task, "id")
     redispatch = key is not None
+    from hermes_cli.kanban_db import pin_first_board_resolution
+
+    async def read(func: Any, *args: Any) -> Any:
+        """On the board by its name: one just claimed means the pinned file, one from the wake file means itself. Only
+        for these reads: the child started below must not inherit the scope."""
+        with contextlib.nullcontext() if redispatch else pin_first_board_resolution():
+            return await asyncio.to_thread(func, *args)
+
     key = key or claim_key(board, task_id, event_id)
     if held and getattr(state, 'mode', None):
         state.held[key] = held
     if not (redispatch and _row_mode(state)) and await asyncio.to_thread(state.has_claim, key):
         return False
     if (disposition.row == ROW_REVIEW_DEADMAN and not redispatch
-            and await asyncio.to_thread(review_episode_answered, state, board, task_id, event_id)):
+            and await read(review_episode_answered, state, board, task_id, event_id)):
         # t_efb6f435: one review episode gets one child. The handoff child already surfaced its read
         # (or acted), so this deadman page is owned here: no second child, no turn.
         skip = {"key": key, "board": board, "task_id": task_id, "event_id": int(event_id), "kind": kind,
@@ -4352,7 +4351,7 @@ async def dispatch(runner: Any, *, board: Optional[str], task: Any, event_id: in
                     "handoff child answered this episode", task_id, disposition.row, path)
         return True
     if (disposition.row == ROW_REVIEW_DEADMAN and not redispatch
-            and await asyncio.to_thread(review_episode_running, state, board, task_id, event_id)):
+            and await read(review_episode_running, state, board, task_id, event_id)):
         # t_ff6f4be4 B: the episode's first-read child is still reading the same head. The page waits here as
         # a ``deferred`` claim (owned, so neither wake path turns it into a turn); reconcile re-fires it as
         # today's deadman child once that child ends without answering, or closes it when it answered.
@@ -4368,7 +4367,7 @@ async def dispatch(runner: Any, *, board: Optional[str], task: Any, event_id: in
         return True
     from gateway.kanban_wake_child_route import card_wake_effort, card_wake_model
 
-    snap = await asyncio.to_thread(card_snapshot, board, task_id)
+    snap = await read(card_snapshot, board, task_id)
     entry = {
         "key": key, "board": board, "task_id": task_id, "event_id": int(event_id), "kind": kind,
         "event_ts": event_ts, "row": disposition.row, "mode": disposition.mode or "fork",
@@ -4384,10 +4383,10 @@ async def dispatch(runner: Any, *, board: Optional[str], task: Any, event_id: in
         "child_session": None, "subagent_id": None, "state": STATE_CLAIMED,
         "claimed_at": _time.time(), "max_minutes": MAX_MINUTES, "resurfaced": False,
     }
-    straight = await asyncio.to_thread(wake_route.straight_event, board, task_id, event_id, disposition.row)
+    straight = await read(wake_route.straight_event, board, task_id, event_id, disposition.row)
     pooled = None
     if straight is None:
-        pooled = await asyncio.to_thread(wake_pool.claim_fields, board, task_id, int(event_id), kind)
+        pooled = await read(wake_pool.claim_fields, board, task_id, int(event_id), kind)
         entry.update(pooled or await wake_queue.claim_fields(runner, entry, redispatch, queued_at))
     if redispatch:
         entry["restart_redispatch"] = True

@@ -599,7 +599,7 @@ def _collect_kanban_notifications(session: dict) -> list:
     # dict keyed by resolved DB identity: first board per DB wins (a pinned HERMES_KANBAN_DB aliases slugs).
     unique = {}
     for ref in swept(_kb.sweep_boards()):
-        unique.setdefault(ref.db_path.resolve(), ref)
+        unique.setdefault(os.path.realpath(ref.db_path), ref)   # never raises: a link loop costs its own board only
     stray, unreclaimed = _kb_stray_delegate_keys(session, session_key), []
     texts = [t for ref in unique.values() for t in _kb_poll_board(_kb, ref, session_key, stray, unreclaimed)]
     if stray and not unreclaimed:

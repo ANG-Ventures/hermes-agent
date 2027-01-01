@@ -53,13 +53,16 @@ async def settle(runner: Any, route: dict, *, board: Optional[str], task: Any, e
     """What ``dispatch_or_warn`` answers for a timer end: True, the event is closed here; False, it wakes the chat
     itself. None: no timer end, or the switch is off, or the board could not be read: a helper, as before."""
     from gateway import kanban_boomerang_wake as ah
+    from hermes_cli.kanban_db import pin_first_board_resolution
 
     if kind != "review_requested" or ah.row_enabled(ROW_TIMER_END):
         return None
     task_id = ah._field(task, "id")
     entry = {"board": board, "task_id": task_id, "home_sid": home_sid or "", "route": route, "owner_only": True}
     try:
-        if not await asyncio.to_thread(is_timer_end, board, task_id, int(event_id)):
+        with pin_first_board_resolution():   # claimed in this tick
+            timer_end = await asyncio.to_thread(is_timer_end, board, task_id, int(event_id))
+        if not timer_end:
             return None
         if not await asyncio.to_thread(chat_is_told, runner, entry, task):
             return False

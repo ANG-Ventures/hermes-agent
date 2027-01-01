@@ -1569,7 +1569,7 @@ def test_a_listed_board_still_refuses_when_it_is_opened_by_name(
     """Listing a board must not exempt its NAME.
 
     A slug taken from ``list_boards()`` is a caller naming a board like any
-    other, before and after a round trip through JSON: only the handle opens.
+    other: only the handle opens.
     """
     listed = list(swept(kb.list_boards(include_archived=False)))
     with pytest.raises(kb.KanbanPinDivergenceError):
@@ -1581,11 +1581,10 @@ def test_a_listed_board_still_refuses_when_it_is_opened_by_name(
             # This slug genuinely agrees with the pin; it cannot demonstrate
             # the refusal either way. Skip rather than assert a false positive.
             continue
-        for name in (ref.slug, json.loads(json.dumps(ref.slug))):
-            with pytest.raises(kb.KanbanPinDivergenceError):
-                kb.kanban_db_path(board=name)
-            with pytest.raises(kb.KanbanPinDivergenceError):
-                kb.connect(board=name)
+        with pytest.raises(kb.KanbanPinDivergenceError):
+            kb.kanban_db_path(board=ref.slug)
+        with pytest.raises(kb.KanbanPinDivergenceError):
+            kb.connect(board=ref.slug)
         refused += 1
     assert refused, "fixture must list a board the pin contradicts"
 

@@ -3327,6 +3327,7 @@ class GatewayKanbanWatchersMixin:
                                     _synth,
                                     events=[i for i, kind in _wake_evs.items()
                                             if kind in _wake_kinds and i not in (d.get("suppressed") or ())],
+                                    db_pin=_kb.claim_pin(),
                                 )]},
                                 # The receipt an idle classic CLI needs to open the turn (LOCAL only).
                                 display_text=_synth.partition("\n")[0],

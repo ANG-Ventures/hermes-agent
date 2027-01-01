@@ -215,8 +215,7 @@ def read_status(board: Optional[str], task_id: str) -> Optional[str]:
     from hermes_cli import kanban_db as kb
 
     _refuse_the_copy_left_behind()
-    with kb.pin_first_board_resolution():
-        conn = kb.connect_readonly(board=board or None)
+    conn = kb.connect_readonly(board=board or None)
     try:
         return current_status(conn, task_id)
     finally:
@@ -246,10 +245,13 @@ def log_stale(board: Optional[str], task_id: str, kind: str, event: int, stage: 
 async def live_kinds(board: Optional[str], task_id: str, events: list, waking: dict) -> set:
     """t_07ffc6cb: the notifier re-reads the card at SEND time. The kinds of *waking* (event id -> kind) that are still
     news; the others are dropped, and their rows wait in :data:`PARKED` for the owner side's pass."""
+    from hermes_cli.kanban_db import pin_first_board_resolution
+
     if not waking:
         return set()
     try:
-        status = await asyncio.to_thread(read_status, board, task_id)
+        with pin_first_board_resolution():   # claimed in this tick
+            status = await asyncio.to_thread(read_status, board, task_id)
     except Exception as exc:  # health: allow BLE001 -- an unreadable status keeps the wake: a duplicate is the safe failure
         logger.debug("kanban notifier: status re-read for %s failed: %s", task_id, exc)
         status = None
@@ -266,12 +268,15 @@ async def live_kinds(board: Optional[str], task_id: str, events: list, waking: d
 def card_entry(board: Optional[str], task_id: str, kinds: Iterable[str], event_ts: Any,
                text: str, closed_news: bool = False, *, delegation_id: Optional[str] = None,
                status: Optional[str] = None, action: Optional[str] = None, fork_died: bool = False,
-               events: Iterable[Optional[int]] = (), claim_key: Optional[str] = None) -> dict:
+               events: Iterable[Optional[int]] = (), claim_key: Optional[str] = None,
+               db_pin: Optional[str] = None) -> dict:
     # t_a5b60f4b: wake_id / enqueued_at / status_at_enqueue / delegation feed the release log and the
     # release-time checks (a card entry is built right before the wake is handed to the adapter).
     entry = {"board": board or "", "task_id": task_id, "kinds": sorted(set(kinds)),
              "event_ts": event_ts, "text": text, "wake_id": uuid.uuid4().hex[:12],
              "enqueued_at": time.time(), "status_at_enqueue": status}
+    if db_pin is not None:   # ``kanban_db.claimed_board_resolution``
+        entry["db_pin"] = db_pin
     if ids := sorted({i for i in events if i is not None}):   # the board events it is about: one release row each
         entry["events"] = ids
     if delegation_id:
@@ -498,8 +503,7 @@ def _session_acted(board: Optional[str], task_id: str, session_id: str, since: f
 
     marks = ",".join("?" * len(_DECIDING_KINDS))
     _refuse_the_copy_left_behind()
-    with kb.pin_first_board_resolution():
-        conn = kb.connect_readonly(board=board or None)
+    conn = kb.connect_readonly(board=board or None)
     try:
         if timer:
             conn.row_factory = sqlite3.Row   # the store readers address columns by name
@@ -653,15 +657,18 @@ def filter_event(event: Any, *, now: Optional[float] = None, stage: str = "deque
     session_id = str(metadata.get("gateway_session_id") or "")
     released_at = time.time() if now is None else now
     drops_off = release_drops_off()
+    from hermes_cli.kanban_db import claimed_board_resolution
+
     live, rows, read = [], [], []
     for card in cards:
-        try:
-            status = read_status(card.get("board"), str(card.get("task_id") or ""))
-        except Exception as exc:
-            logger.debug("kanban wake freshness: cannot read %s (%s); keeping it",
-                         card.get("task_id"), exc)
-            status = None
-        read.append((card, status, _classify(card, status, session_id)))
+        with claimed_board_resolution(card):
+            try:
+                status = read_status(card.get("board"), str(card.get("task_id") or ""))
+            except Exception as exc:
+                logger.debug("kanban wake freshness: cannot read %s (%s); keeping it",
+                             card.get("task_id"), exc)
+                status = None
+            read.append((card, status, _classify(card, status, session_id)))
     gone = _drop_digest_lines(event, [(c, _leaves_digest(c, cls, drops_off)) for c, _status, cls in read]) if merged else set()
     for card, status, cls in read:
         drop = card.get("task_id") in gone and not card.get(NO_LINE) if merged else _drops(card, cls, drops_off)

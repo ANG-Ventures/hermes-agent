@@ -230,11 +230,14 @@ class PendingWakes:
     def add(self, *, board: Optional[str], sub: dict, sub_profile: Optional[str], cursor: int,
             kinds: Iterable[str], text: str, reason: str, owner: str, home_sid: Optional[str],
             session_key: str, event_ts: Any, now: Optional[float] = None, wake_refs=None) -> dict:
+        from hermes_cli.kanban_db import claim_pin
+
         now = time.time() if now is None else now
         key = row_key(board, sub)
         existing = self.rows.get(key)
         row = {
             "board": board or "",
+            "db_pin": claim_pin(),
             "task_id": sub["task_id"],
             "platform": sub["platform"],
             "chat_id": sub["chat_id"],
@@ -464,7 +467,7 @@ def _read_drop_reason(kb: Any, row: dict) -> Optional[str]:
     from hermes_cli.kanban_coordinator import away
     if away() is not None:      # the copy here is old and lacks cards made since: the gate or the ceiling ends the wait
         return None
-    with kb.pin_first_board_resolution():
+    with kb.claimed_board_resolution(row):
         conn = kb.connect_readonly(board=row.get("board") or None)
     try:
         conn.row_factory = sqlite3.Row
@@ -746,7 +749,8 @@ async def _send_wake(runner, adapter, plat, row, sub, profile, text, on):
                            wake_kind=KANBAN)
         return
     sub, key, source = await _wake_route(runner, plat, adapter, row, sub, profile, on)
-    card = _fresh.card_entry(row.get("board") or None, row["task_id"], row.get("kinds") or (), row.get("event_ts"), text)
+    card = _fresh.card_entry(row.get("board") or None, row["task_id"], row.get("kinds") or (), row.get("event_ts"), text,
+                             db_pin=row.get("db_pin"))
     await deliver_wake(
         adapter, text=text, session_id=key, source=source, wake_kind=KANBAN,
         metadata={**wake_meta(sub=kanban_wake_sub(row.get("kinds") or ()), card_id=row["task_id"]),

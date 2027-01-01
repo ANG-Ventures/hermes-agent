@@ -1133,7 +1133,7 @@ class WakeCard:
 
 def read_wake_card(task_id: str, event_id: int, *, board: Optional[str] = None) -> WakeCard:
     """The card of the wake on ``event_id``, on a read-only open of ``board``. Raises when it cannot be read."""
-    with _kb.pin_first_board_resolution(), closing(_kb.connect_readonly(board=board)) as conn:
+    with closing(_kb.connect_readonly(board=board)) as conn:
         conn.row_factory = sqlite3.Row
         # Events first: whatever changes after this read has a newer event than all of these.
         events = _kb.list_events(conn, task_id)
@@ -1146,7 +1146,7 @@ def read_wake_card(task_id: str, event_id: int, *, board: Optional[str] = None) 
 
 def write_helper_answer(task_id: str, event_id: int, kind: str, record: dict, *, board: Optional[str] = None) -> bool:
     """Append the one ``kind`` event that answers the wake on ``event_id``. False when it has one: the first stands."""
-    with _kb.pin_first_board_resolution(), _kbc.connect_closing(board=board) as conn, _kb.write_txn(conn):
+    with _kbc.connect_closing(board=board) as conn, _kb.write_txn(conn):
         for row in conn.execute("SELECT payload FROM task_events WHERE task_id = ? AND kind = ?", (task_id, kind)):
             if json.loads(row["payload"] or "{}").get("claim_event_id") == event_id:
                 return False
