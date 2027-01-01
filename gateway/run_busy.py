@@ -3007,7 +3007,7 @@ class GatewayBusySessionMixin:
         """*event*'s turn as its own FIFO input with *text* as the prompt (``/queue``, ``/moa``)."""
         return MessageEvent(
             text=text, message_type=event.message_type if has_media else MessageType.TEXT,
-            source=event.source, raw_message=event.raw_message, message_id=event.message_id,
+            source=event.source, raw_message=event.raw_message, message_id=event.message_id, delivery_id=event.delivery_id,
             media_urls=list(getattr(event, "media_urls", []) or []),
             media_types=list(getattr(event, "media_types", []) or []),
             media_text_inlined=list(getattr(event, "media_text_inlined", []) or []),
@@ -3060,7 +3060,7 @@ class GatewayBusySessionMixin:
                 # A slash command dict carries the invocation's reply context (Slack); a platform
                 # object such as a Discord interaction is no chat message, so the turn gets none.
                 raw_message=event.raw_message if isinstance(event.raw_message, dict) else None,
-                message_id=event.message_id, channel_prompt=event.channel_prompt, channel_context=event.channel_context,
+                message_id=event.message_id, delivery_id=event.delivery_id, channel_prompt=event.channel_prompt, channel_context=event.channel_context,
                 metadata=inbound_record.display_metadata(event), edit_revision=event.edit_revision, inbound_merged=event.inbound_merged, native_reply=event.native_reply, _one_message=event._one_message, _written=written.of_command(event, steer_text),
                 reply_to_message_id=event.reply_to_message_id, reply_to_text=event.reply_to_text,
                 reply_to_author_id=event.reply_to_author_id, reply_to_author_name=event.reply_to_author_name,
