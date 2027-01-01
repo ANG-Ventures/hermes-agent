@@ -1023,7 +1023,7 @@ def test_a_hold_is_recorded_from_the_lines_the_lander_reads(home, body, holds):
     with kb.connect_closing() as c:
         tid = kb.create_task(c, title='held')
         kb.add_comment(c, tid, 'apollo', body)
-        assert merge_hold(tid, lambda: kb.list_comments(c, tid)) is holds
+        assert merge_hold(tid, lambda: kb.list_comments(c, tid), lambda: False) is holds
         assert bool(c.execute('SELECT 1 FROM pr_holds WHERE lifted_at IS NULL').fetchall()) is holds
 
 

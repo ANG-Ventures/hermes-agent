@@ -12,7 +12,8 @@ import time
 import pytest
 
 from gateway import kanban_boomerang_yes as yes
-from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_close_on_guard as guard, kanban_db as kb, kanban_identity as ident
+from tests.hermes_cli.kanban_records_board import switch
 from tests.gateway.test_kanban_boomerang_wake_dispatch import (  # noqa: F401
     REPO, _card, _claims, _green, _human_handback, _kill, _reconcile, _run, _sub, _tick, _turn_kinds,
     _verdict, ah, env as wake_env,
@@ -115,6 +116,46 @@ def test_the_executor_refuses_approve_under_a_hold_the_claim_never_saw(env, comm
     res = ah.execute_verdict(entry, _verdict(entry, "approve", caught="nothing", head=HEAD, summary="read passes"))
     assert len(stamps) == stamped and res["action"] == ("approve" if stamped else "surface"), res
     assert stamped or ("merge-hold" in res["degraded"] and res.get("surface") and not res.get("stale")), res
+
+
+def _with_hold_rows(env) -> None:
+    """``records.holds`` on, and a process that can prove it is the operator."""
+    switch(kb.kanban_home(), holds="on")
+    env["monkeypatch"].setattr(ident, "operator_label_proven", lambda _name: True)
+    env["monkeypatch"].setattr(kb, "_operator_token_state", lambda *_a, **_k: "ok")
+    env["monkeypatch"].setattr(guard, "comment_can_hold", lambda author, _body: author.startswith("apollo"))
+
+
+def _post(tid, author, body) -> None:
+    with kb.connect_closing() as conn:
+        kb.add_comment(conn, tid, author, body)
+
+
+@pytest.mark.parametrize("author", ["apollo", "apollo/operator"])
+@pytest.mark.parametrize("release, held", [("    merge-hold: release", True), ("merge-hold: release", False)])
+def test_an_indented_release_leaves_the_hold_for_every_reader(env, author, release, held):
+    """t_dfc0d893: the line is an example. It is stored without its indent, so only the hold row tells."""
+    _with_hold_rows(env)
+    env["monkeypatch"].setattr(yes, "pr_read_fn", lambda _repo, _n: {"state": "open", "draft": False, "head": HEAD})
+    _green(env, 3227)
+    tid = _card(env, body=READ_HELD)
+    _sub(tid)
+    _post(tid, "apollo", "merge-hold: I read it first")
+    _post(tid, author, release)
+    _human_handback(tid, 3227)
+    turns = _tick(env)
+    assert _turn_kinds(turns) == (["notifier"] if held else []) and len(env["dispatched"]) == (not held)
+    owner = ah._owner_candidates("default", tid, [
+        {"event_id": 7, "kind": "review_requested", "payload": {"reviewer": "human:apollo"}, "pr_state": "red"}])
+    assert (7 in owner) is not held
+    why, *_ = yes.approve_refusal({"task_id": tid, "event_id": 1, "pr": f"{REPO}#3227"}, {"head": HEAD, "caught": "nothing"})
+    assert why == (yes.MERGE_HOLD_REFUSAL if held else None)
+
+
+def test_a_card_held_and_released_before_it_had_hold_rows_stays_released(env):
+    _with_hold_rows(env)
+    _tid, turns = _held_handback(env, 3228, ("apollo", "merge-hold: I read it first"), ("apollo", "merge-hold: release"))
+    assert turns == [] and [e["row"] for e in env["dispatched"]] == ["own_repo_review_human"]
 
 
 def _hold_after_handback(tid, body) -> None:
