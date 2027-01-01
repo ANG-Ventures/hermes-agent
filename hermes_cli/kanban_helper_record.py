@@ -3,7 +3,13 @@
 Every caller goes through :func:`ask`, which follows the board-home pointer (``kanban_coordinator``), so nothing here
 assumes which computer that is.
 
-The one write is one ``task_events`` row of kind :data:`KIND` on the card, at most one per wake event
+A helper is let in by its grant. The gateway has one minted for the wake event right before it starts the helper
+(``mint``): a random token, of which the card keeps the digest, the event and the end of its time (:data:`GRANT`). The
+token goes in the request file and over the connection's input to the helper, which shows it with every request, and
+the home looks it up each time (``check``, and inside the write of the answer). It opens :data:`COMMANDS` on the one
+card it was minted on, and nothing after the event has its answer, or its time is over, or a newer one was minted.
+
+The answer is one ``task_events`` row of kind :data:`KIND` on the card, at most one per wake event
 (``kanban_db_notify.write_helper_answer``). It holds the helper's whole final message, or why there is none. It is a
 record, not an action: the gateway reads it and its own executor decides (``gateway.kanban_wake_pool``), so a restarted
 gateway finds the answer of a helper that outlived it.
@@ -14,14 +20,18 @@ and placement lines above all, leaves the answer valid.
 """
 from __future__ import annotations
 
+import hashlib
+import secrets
 from typing import Any, Iterable, Optional
 
 from hermes_cli.kanban_coordinator import READ_TOOLS
 from hermes_cli.kanban_event_status import STATUS_CHANGING_KINDS
 
 KIND = "boomerang_helper_answer"
+GRANT = "boomerang_helper_grant"
 #: The board tools a helper has. Not ``kanban_list``: it promotes cards whose parents are done before it lists.
 TOOLS = READ_TOOLS - {"kanban_list"}
+COMMANDS = TOOLS | {"answer"}
 FINAL_MAX = 60_000          # characters of a final message kept, from its end: the verdict block is last
 #: Status-event kinds that say where or when a card runs, not what it is: the card stays in the status it had.
 _PLACEMENT = frozenset({"placement_reroute", "door_held", "door_fault", "workspace_refused", "assigned"})
@@ -58,8 +68,26 @@ def _state(board: Optional[str], task_id: str) -> dict:
     return {"as_of": as_of, "status": snap["status"], "pr": snap["pr"], "head": snap["head"]}
 
 
-def home_op(op: str, board: Optional[str] = None, *, task_id: str, event_id: int = 0, record: Optional[dict] = None) -> Any:
-    """``kanban_coordinator.READERS["helper"]``: one of the four calls, on the computer that holds the board."""
+def _digest(grant: Any) -> str:
+    return hashlib.sha256(str(grant or "").encode()).hexdigest()
+
+
+def home_op(op: str, board: Optional[str] = None, *, task_id: str, event_id: int = 0, record: Optional[dict] = None,
+            grant: str = "", seconds: float = 0, command: str = "", card: str = "") -> Any:
+    """``kanban_coordinator.READERS["helper"]``: one of the calls, on the computer that holds the board. ``task_id`` and
+    ``event_id`` are the wake event's; ``card`` is the card a helper asks about. ``check`` answers why not, or None."""
+    if op == "mint":
+        from hermes_cli.kanban_db_notify import mint_helper_grant
+        token = secrets.token_urlsafe(32)
+        mint_helper_grant(task_id, int(event_id), GRANT, KIND, _digest(token), seconds, board=board)
+        return token
+    if op == "check":
+        from hermes_cli.kanban_db_notify import helper_grant_refusal
+        if command not in COMMANDS:
+            return f"a card-event helper has no {command or 'such command'}"
+        if card != task_id:
+            return f"this helper's grant is for {task_id} only"
+        return helper_grant_refusal(task_id, int(event_id), GRANT, KIND, _digest(grant), board=board)
     if op == "state":
         return _state(board, task_id)
     if op == "write":
@@ -68,7 +96,7 @@ def home_op(op: str, board: Optional[str] = None, *, task_id: str, event_id: int
         value = {**redact_review_value(record or {}), "claim_event_id": int(event_id)}      # it stays on the card
         if isinstance(value.get("final"), str):
             value["final"] = value["final"][-FINAL_MAX:]
-        return write_helper_answer(task_id, int(event_id), KIND, value, board=board)
+        return write_helper_answer(task_id, int(event_id), GRANT, KIND, _digest(grant), value, board=board)
     if op == "read":
         return next((e.payload for e in _events(board, task_id)
                      if e.kind == KIND and (e.payload or {}).get("claim_event_id") == int(event_id)), None)

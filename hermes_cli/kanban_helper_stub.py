@@ -6,11 +6,11 @@ through the worker loop's machinery (``kanban_loop_stub.serve``, ``kanban_loop_a
 ONE record on the board (``kanban_helper_record``): the final message, or why there is none. It never acts on a card.
 
 It claims nothing. A worker's stub is bound to a claimed run; this one is bound to a wake event, whose claim the gateway
-holds already, so :class:`HelperStub` leaves out the owner grant, the heartbeat, the run's events and its exit receipt.
+holds already, so :class:`HelperStub` leaves out the worker's owner grant, the heartbeat, the run's events and its exit receipt.
 The host's name for the run (:meth:`HelperStub.named`) is made from the event and has no run number: a start ends every
 older numbered run of the same board and card on its host, and that would be the card's own worker.
 
-The request file's directory holds, per helper: ``<id>.json`` (the request, mode 600: it holds the verdict nonce),
+The request file's directory holds, per helper: ``<id>.json`` (the request, mode 600: it holds the verdict nonce and the grant),
 ``<id>.lock`` (held by this process for as long as it lives, so "is it still there" needs no pid), ``<id>.at`` (host,
 commit, fence, lease and start, once there is one: what :func:`clean` ends when this process was killed) and ``<id>.log``.
 """
@@ -19,6 +19,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -95,6 +96,21 @@ class HelperStub(loop.Stub):
     def _event(self, kind: str, **payload: Any) -> None:
         loop._log(f"{kind} {json.dumps(payload, default=str)}")     # the card gets the record, not the run's steps
 
+    def answer(self, msg: dict) -> Any:
+        """Only what a helper asks: of the worker loop's other requests none is applied for it."""
+        if msg.get("op") in ("hello", "card", "tool", "answer", "transcript"):
+            return super().answer(msg)
+        loop._log(f"refused: a card-event helper asked for {str(msg.get('op'))[:40]!r}")
+        return None
+
+    def refusal(self, msg: dict, command: str, card: str) -> Optional[str]:
+        """Why the board's home does not let this request in, by the grant the helper showed; None when it does."""
+        try:
+            return ask("check", self.req["board"], task_id=self.task, event_id=self.req["event_id"],
+                       grant=str(msg.get("grant") or ""), command=command, card=card)
+        except Exception as exc:  # health: allow BLE001 -- a grant nobody could check opens nothing
+            return f"its grant could not be checked ({type(exc).__name__}: {str(exc)[:160]})"
+
     def on_hello(self, msg: dict) -> None:
         if not self.started:
             self.started, self.hello_at = True, time.time()
@@ -103,13 +119,15 @@ class HelperStub(loop.Stub):
                  delegation=self.req["delegation_id"], host=self.host,
                  s_to_start=round(self.hello_at - self.req["event_at"], 1))
 
-    def on_card(self, _msg: dict) -> dict:
+    def on_card(self, msg: dict) -> dict:
         """The card's state, then its text as a worker sees it: in that order (``kanban_helper_record``). A card that
         could not be read has no ``text`` but a ``why``: the helper then ends without a model call and without an answer."""
+        if why := self.refusal(msg, "kanban_show", self.task):
+            return {"text": "", "why": f"the card could not be read: {why}"}
         self.card = ask("state", self.req["board"], task_id=self.task)
         if not self.card["status"]:
             return {**self.card, "text": "", "why": "the card is gone"}
-        shown = json.loads(self.on_tool({"name": "kanban_show", "args": {}}))
+        shown = json.loads(self.on_tool({"name": "kanban_show", "args": {}, "grant": msg["grant"]}))
         text = str(shown.get("worker_context") or "")
         if shown.get("error") or not text or text.startswith("worker context unavailable"):
             why = " ".join(str(shown.get("error") or text or "it came back empty").split())
@@ -117,27 +135,26 @@ class HelperStub(loop.Stub):
         return {**self.card, "text": text}
 
     def on_tool(self, msg: dict) -> str:
-        """:data:`TOOLS`, behind the gate of this side. Every other board tool is refused HERE, whatever the helper's
-        own list says; the board argument is always the event's."""
+        """:data:`TOOLS` on the event's card, behind its grant and the gate of this side. Everything else is refused HERE,
+        whatever the helper's own list says; the board argument is always the event's."""
         from tools.registry import tool_error
         if msg.get("name") not in TOOLS:
             return tool_error(f"{msg.get('name')} refused: a card-event helper only reads the board")
-        args = {"task_id": self.task, **dict(msg.get("args") or {}), "board": self.req["board"] or "default"}
-        if msg["name"] == "kanban_attachment_read":
-            args["task_id"] = self.task         # a file of another card is then refused, as for a worker
+        given = dict(msg.get("args") or {})
+        if why := self.refusal(msg, msg["name"], str(given.get("task_id") or self.task)):
+            return tool_error(f"{msg['name']} refused: {why}")
+        args = {**given, "task_id": self.task, "board": self.req["board"] or "default"}
         return super().on_tool({"name": msg["name"], "args": args})
 
-    def on_tick(self, msg: dict) -> list[str]:
-        return []
-
-    def on_answer(self, msg: dict) -> None:
+    def on_answer(self, msg: dict) -> Optional[str]:
+        """The one answer, kept for :func:`record`, whose write spends the grant on the board's home. A second one, or
+        one without the grant, changes nothing."""
+        if self.said is not None or not hmac.compare_digest(str(msg.get("grant") or "").encode(), self.req["grant"].encode()):
+            loop._log("refused: " + ("a second answer" if self.said is not None else "an answer without the event's grant"))
+            return "refused"
         self.said = msg
         self.code, self.code_at = 0, time.monotonic()
-
-    def _nothing(self, _msg: dict) -> None:
         return None
-
-    on_exit = on_refusal = on_absent = on_budget = _nothing     # type: ignore[assignment]
 
     def ended(self, rc: int, **_output: Any) -> int:
         if not self.started and 0 <= rc != 255:
@@ -232,8 +249,8 @@ def _start(req: dict, stub: HelperStub, routes: list[dict], home: Path) -> dict:
             "profile": req["profile"], "home": base64.b64encode(loop.home_tar(home, over)).decode(),
             "slots": slot_view(), "meta": model_meta_view(), "plugin_views": plugin_views_to_send(),
             "registry": registry.read_text(encoding="utf-8-sig") if registry.is_file() else "",
-            "helper": {"goal": req["goal"], "model": first["model"], "provider": first["provider"],
-                       "effort": req.get("effort"), "seconds": LIMIT_SECONDS}}
+            "helper": {"goal": req["goal"], "grant": req["grant"], "model": first["model"], "provider": first["provider"],
+                       "effort": req.get("effort"), "seconds": LIMIT_SECONDS, "boxed": req.get("boxed") is not False}}
 
 
 def connection(commit: str, task_id: str, reservation: str) -> subprocess.Popen:
@@ -279,7 +296,10 @@ def _run(req: dict, commit: str, at: Path) -> dict:
             if stub.said is None:       # an answer that arrived stands, whatever ended the run after it
                 return ended(ok=False, why=str(exc))
         said, card = stub.said or {}, stub.card or {}
-        times = {k: said.get(k) for k in ("model_calls", "model_s", "tool_calls", "tool_s", "routes")}
+        # The helper's own word, and it goes on the card: numbers and short names, nothing else.
+        times: dict[str, Any] = {k: v if type(v := said.get(k)) in (int, float) else 0
+                                 for k in ("model_calls", "model_s", "tool_calls", "tool_s")}
+        times["routes"] = [str(r)[:200] for r in list(said.get("routes") or [])[:20]]
         final = str(said.get("final") or "")
         if not final.strip():
             return ended(ok=False, why=str(said.get("error") or "its final message was empty"), **times)
@@ -292,11 +312,13 @@ def _run(req: dict, commit: str, at: Path) -> dict:
 
 
 def record(req: dict, result: dict) -> bool:
-    """Write the one record; asked again while the board is busy or away. False: the event has one already."""
+    """Write the one record, which spends the grant; asked again while the board is busy or away. False: the event has
+    one already, or the grant's time is over."""
     result = {**result, "delegation_id": req["delegation_id"]}
     for n in range(RECORD_TRIES):
         try:
-            return bool(ask("write", req["board"], task_id=req["task_id"], event_id=req["event_id"], record=result))
+            return bool(ask("write", req["board"], task_id=req["task_id"], event_id=req["event_id"], grant=req["grant"],
+                            record=result))
         except Exception as exc:  # health: allow BLE001 -- a busy or moving board: again, then the gateway says it is lost
             loop._log(f"record not written (try {n + 1}): {type(exc).__name__}: {exc}")
             time.sleep(min(2 ** (n + 1), 16))

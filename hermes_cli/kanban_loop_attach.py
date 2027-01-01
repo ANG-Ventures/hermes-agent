@@ -13,6 +13,8 @@ directory per run. The fence is ``<board>-<card>-<run id>`` (:data:`FENCE`): not
 - ``live``: removed by the loop when its link closes. From then on it waits for no answer, and no request of the run
   is handed to the stub: one the loop was told was not answered is never applied later (:func:`_pieces`);
 - ``why``: the loop's own word on why it ended itself;
+- ``runs``: the per-run home of a card-event helper in a box (``kanban_helper_box``); for any other loop that is under
+  ``~/.hermes-worker/runs``. Of this directory such a helper can write only this, ``req`` and ``why``;
 - ``sound``: removed by whichever writer could not write (removing needs no space); the run then ends, and the stub
   is told why;
 - ``cgroup``: the cgroup of the connection that started the run, where the login shell gave it one (:func:`own_scope`);
@@ -83,6 +85,8 @@ import tempfile
 import time
 from pathlib import Path
 from typing import Any, Collection, Iterator, Optional
+
+from hermes_cli import kanban_helper_box
 
 GONE = 93                   # exit code: this host proved the run dead (97 is the worker-key guard's)
 ORPHAN_SECONDS = 15 * 60    # a loop whose stub has proven nothing for this long ends itself
@@ -577,6 +581,10 @@ def _tidy(root: Path, keep: str, beside: Collection[str] = ()) -> None:
 
 def start(root: Path, at: Path, head: dict) -> Optional[subprocess.Popen]:
     """Start the run's loop unless it has one: the rename is the fence. Returns the supervisor this call started."""
+    helper = head["start"].get("helper")
+    box = bool(helper) and helper.get("boxed") is not False     # it gets no login of this account
+    if box:
+        kanban_helper_box.require()
     _tidy(root, at.name, head["start"].get("beside", ()))
     new = Path(tempfile.mkdtemp(prefix=".new-", dir=root))
     lock = os.open(new / "lock", os.O_CREAT | os.O_RDWR, 0o600)
@@ -587,6 +595,9 @@ def start(root: Path, at: Path, head: dict) -> Optional[subprocess.Popen]:
     for name in ("asked", "answered"):
         os.mkfifo(new / name, 0o600)
     (new / "cgroup").write_text(own_scope(), encoding="utf-8")
+    if box:
+        (new / "why").touch(0o600)
+        (new / "runs").mkdir(0o700)
     os.utime(new / "heard", ns=(0, 0))      # nothing is proven yet: the loop's first tool call waits for a stamp
     log = os.open(new / "log", os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
     try:
@@ -595,9 +606,10 @@ def start(root: Path, at: Path, head: dict) -> Optional[subprocess.Popen]:
         except OSError:                     # the name is taken: this run has its loop already
             _discard(new)
             return None
+        command = kanban_helper_box.boxed(at, loop_argv(at)) if box else loop_argv(at)
         # The loop must outlive this connection. It ends itself ORPHAN_SECONDS after its stub last proved it is there.
         loop = subprocess.Popen(
-            [sys.executable, "-P", "-c", _SUPERVISE, sys.path[0], str(at), *loop_argv(at)], stdin=subprocess.PIPE,
+            [sys.executable, "-P", "-c", _SUPERVISE, sys.path[0], str(at), *command], stdin=subprocess.PIPE,
             stdout=log, stderr=log, pass_fds=(lock,), env={**os.environ, FENCE_ENV: str(at)},
             start_new_session=True)  # detached-spawn: ok — see above: outliving the connection is the point
         os.pwrite(lock, str(loop.pid).encode(), 0)

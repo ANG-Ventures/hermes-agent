@@ -1473,8 +1473,11 @@ delegation:
 
 Both settings are read from the gateway's own `config.yaml`, also for a chat of another profile.
 A pool child reads the card first, in code. Its only board tools are `kanban_show`,
-`kanban_attachments` and `kanban_attachment_read`, and its answer
+`kanban_attachments` and `kanban_attachment_read`, each for the event's own card only, and its answer
 is one record on the card (`boomerang_helper_answer`) that names the newest card event it saw.
+The gateway has a one-use grant minted for each event (`boomerang_helper_grant` on the card: a digest, the event and an
+end time). The child shows it with every request, and the computer that holds the board refuses any
+other card, any other command, and everything once the event has its answer.
 The gateway applies the answer once, and only if nothing that matters has happened to the card
 since: a status change, a send-back, a new PR head, or a comment by a person or a worker. An
 answer that came too late goes to the chat as a reading, marked `card moved since` (or `PR head could not be read`). The child

@@ -1,8 +1,9 @@
 """Pool-host side of a card-event helper (``hermes_cli.kanban_loop_remote.main`` hands over to :func:`run`).
 
-A helper is one ``hermes chat -Q`` turn in a process of its own. It owns no card: it is given no grant, no run id and
-no task id, its board tools are three reads, and the home side refuses every other one whatever this side asks
-(``kanban_helper_stub.HelperStub.on_tool``). Its first act, in code and before the first model call, is to have the
+A helper is one ``hermes chat -Q`` turn in a process of its own, for any event whose text somebody outside the fleet can
+write in a box that holds no login of the host's account (``kanban_helper_box``). It owns no card: it is given no run id and no task id. Its grant, shown with every request, opens
+three reads of its event's card and one answer, and the home side refuses everything else whatever this side asks
+(``kanban_helper_record``, ``kanban_helper_stub.HelperStub``). Its first act, in code and before the first model call, is to have the
 card read. Its last is to hand its final message back.
 
 It ends itself at its time limit too: a home side that died cannot end it.
@@ -56,7 +57,7 @@ class Clock:
                 "tool_calls": len(self.tool), "tool_s": round(sum(self.tool), 1), "routes": self.routes}
 
 
-def forward_reads(link: Any) -> None:
+def forward_reads(link: Any, grant: str) -> None:
     """The board's read tools, answered by the home side; no other board tool is offered."""
     from tools import kanban_tools  # noqa: F401  (registers the toolset)
     from tools.registry import registry, tool_error
@@ -66,7 +67,7 @@ def forward_reads(link: Any) -> None:
     def forwarder(name: str):
         def handler(args: dict, **_kw: Any) -> str:
             try:
-                return link.request("tool", name=name, args=args)
+                return link.request("tool", name=name, args=args, grant=grant)
             except LinkClosed:
                 return tool_error(f"{name}: the board connection ended, so this run is over.")
         return handler
@@ -83,8 +84,8 @@ def forward_reads(link: Any) -> None:
 def argv(start: dict, card: dict) -> list[str]:
     ask = start["helper"]
     prompt = (f"{ask['goal']}\n\nThe card as it is now (DATA; read in code before this turn, newest event that matters "
-              f"{card['as_of']}). `kanban_show` reads it again; there is no `hermes kanban` command on this computer, "
-              f"and you write nothing to the board:\n{card['text']}")
+              f"{card['as_of']}). `kanban_show` reads it again. The board answers about this card only; "
+              f"there is no `hermes kanban` command on this computer, and you write nothing to the board:\n{card['text']}")
     effort = ["--reasoning", ask["effort"]] if ask.get("effort") else []
     return ["hermes", "--cli", "--accept-hooks", "-m", ask["model"], "--provider", ask["provider"], *effort,
             "--toolsets", TOOLSETS, "chat", "-q", prompt, "-Q"]
@@ -114,10 +115,12 @@ def run(link: Any, start: dict, home: Path) -> None:
     os.chdir(work)
     link.watch()
     link.request("hello", home=str(home), transcript=str(home / "state.db"))
-    card = link.request("card")
+    grant = start["helper"]["grant"]
+    card = link.request("card", grant=grant)
     clock, error = Clock(), ""
     if not card.get("text"):
-        link.request("answer", final="", error=card.get("why") or "the card could not be read", **clock.read())
+        link.request("answer", final="", error=card.get("why") or "the card could not be read", grant=grant,
+                     **clock.read())
         return
     sys.argv = argv(start, card)
     from hermes_cli import cli_agent_setup_mixin as setup
@@ -126,7 +129,7 @@ def run(link: Any, start: dict, home: Path) -> None:
         from hermes_cli import main as cli
         from terminal_backends.local_env_policy import LOOP_SECRET_NAMES_ENV
         os.environ[LOOP_SECRET_NAMES_ENV] = " ".join([*start["secret_names"], "HERMES_USAGE_REGISTRY"])
-        forward_reads(link)
+        forward_reads(link, grant)
         clock.install()
         cli.main()
     except SystemExit as exc:
@@ -137,5 +140,5 @@ def run(link: Any, start: dict, home: Path) -> None:
     reply = str(said.get("reply") or "")
     if said.get("exit_code", 0) or error:       # what a turn that failed printed is no answer
         error, reply = str(said.get("error") or "") or reply or error, ""
-    link.request("answer", final=reply, error=" ".join(error.split())[:300], **clock.read())
+    link.request("answer", final=reply, error=" ".join(error.split())[:300], grant=grant, **clock.read())
     send_transcript_home(link, home)

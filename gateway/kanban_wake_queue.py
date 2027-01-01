@@ -71,7 +71,7 @@ HOUSEKEEPING_KINDS = frozenset({
     "continuation_observed", "placement_affinity_warn", "retention_shadow",   # a log of what a switched-off rule would do
     "allocation_wait",                                              # no host is free yet: the card stays ready
     "dispatch_scope_partial", "dispatch_scope_unknown", "dispatch_collision_warning",   # the file overlap check's notes
-    "boomerang_helper_answer",                                      # another event's helper answered
+    "boomerang_helper_grant", "boomerang_helper_answer",            # another event's helper started, or answered
     "notify_suppressed"})                                           # a chat line was withheld
 #: An unreadable board is tried this often before the wake goes to the home its claim names.
 _CHECK_TRIES, _CHECK_RETRY_S = 3, 2.0

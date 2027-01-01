@@ -32,6 +32,9 @@ logger = logging.getLogger("gateway.kanban_boomerang_wake")
 
 POOL = "pool"
 TYPES = frozenset({"main_train"})       # main-branch train results
+#: Types whose text only the fleet's own CI writes. Their helper runs with the host's worker login, ssh keys included, as
+#: a worker does. Every other type's helper runs in a box without them (``hermes_cli.kanban_helper_box``).
+OWN_TEXT = frozenset({"main_train"})
 #: Handback action of a reading whose card moved on. Not ``surface``: no stale rule may drop it.
 MOVED = "card_moved_since"
 LOOK_SECONDS = 1.0
@@ -74,7 +77,7 @@ def _settings() -> tuple[frozenset[str], str]:
 
 
 def claim_fields(board: Optional[str], task_id: str, event_id: int, kind: str) -> dict:
-    """``{"runs_on": "pool", "pool_profile": ...}`` for an event whose helper runs on the pool, else ``{}`` (blocking).
+    """``{"runs_on": "pool", "pool_profile": ..., "boxed": ...}`` for an event whose helper runs on the pool, else ``{}`` (blocking).
     The profile goes on the claim: the helper starts under the chat's profile, which may have a config of its own."""
     if kind != "mechanical_wake":
         return {}
@@ -88,7 +91,7 @@ def claim_fields(board: Optional[str], task_id: str, event_id: int, kind: str) -
         logger.warning("kanban boomerang-wake: type of event %s not read (%s); its helper runs here", event_id, exc)
         return {}
     name = event_type(*found) if found else None
-    return {"runs_on": POOL, "pool_profile": profile} if name in types else {}
+    return {"runs_on": POOL, "pool_profile": profile, "boxed": name not in OWN_TEXT} if name in types else {}
 
 
 def _routes(entry: dict, routing: Any) -> list[dict]:
@@ -189,6 +192,7 @@ def _start(entry: dict, state: Any, routing: Any) -> None:
     from gateway import kanban_boomerang_wake as ah
     from gateway.systemd_scope import restart_safe_gateway_child_argv
     from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_helper_record import ask
     from hermes_cli.profiles import resolve_profile_env
     profile = entry.get("pool_profile")
     if not profile:
@@ -197,10 +201,13 @@ def _start(entry: dict, state: Any, routing: Any) -> None:
     _refused_by_hook(goal)
     request = _files(entry)
     request.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    routes, effort = _routes(entry, routing), _effort(entry)
+    grant = ask("mint", entry.get("board"), task_id=entry["task_id"], event_id=int(entry["event_id"]), seconds=_limit())
     content = {"home": str(kb.kanban_home()), "board": entry.get("board"), "task_id": entry["task_id"],
                "event_id": int(entry["event_id"]), "event_at": float(entry.get("event_ts") or entry["claimed_at"]),
                "delegation_id": entry["delegation_id"], "goal": goal, "profile": profile,
-               "routes": _routes(entry, routing), "effort": _effort(entry)}
+               "routes": routes, "effort": effort, "grant": grant,
+               "boxed": entry.get("boxed") is not False}
     env = _env(profile, resolve_profile_env(profile))
     # A systemd gateway takes its cgroup down with it: the helper gets a scope of its own, where there is one.
     command = restart_safe_gateway_child_argv(

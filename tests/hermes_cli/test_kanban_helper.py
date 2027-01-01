@@ -17,11 +17,15 @@ from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_helper_remote as remote
 from hermes_cli import kanban_helper_stub as hs
 from hermes_cli import kanban_loop_attach as attach
-from hermes_cli.kanban_helper_record import TOOLS
+from hermes_cli.kanban_helper_record import COMMANDS, KIND, TOOLS, ask
 from tests.hermes_cli.test_kanban_loop_host import COMMIT, REPO, _FAKE_LOOP, attach_argv
 from tests.hermes_cli.test_kanban_pause_hold import _no_real_spawn, home  # noqa: F401
 
 pytestmark = pytest.mark.platforms("posix")
+
+
+def _mint(tid, eid, seconds=900):
+    return ask("mint", None, task_id=tid, event_id=eid, seconds=seconds)
 
 
 @pytest.fixture
@@ -31,7 +35,8 @@ def req(home, monkeypatch):  # noqa: F811
     monkeypatch.setenv("KANBAN_WORKER_PLACEMENT", json.dumps({"host": "pool-1"}))
     with kb.connect_closing() as conn:
         tid = kb.create_task(conn, title="c", assignee="alpha", body="look at PR 7")
-    return {"home": str(home), "board": None, "task_id": tid, "event_id": 41, "event_at": 1.0, "profile": "alpha",
+        eid = kb.list_events(conn, tid)[-1].id
+    return {"home": str(home), "board": None, "task_id": tid, "event_id": eid, "grant": _mint(tid, eid), "event_at": 1.0, "profile": "alpha",
             "delegation_id": "del-1", "goal": "GOAL", "routes": [{"provider": "p", "model": "m"}], "effort": None}
 
 
@@ -51,7 +56,7 @@ def test_every_board_tool_but_the_three_reads_is_refused_on_this_side(req, monke
         monkeypatch.setattr(registry.get_entry(name), "handler", lambda args, _n=name, **kw: called.append((_n, args)) or "{}")
     stub = hs.HelperStub(COMMIT, req)
     for name in sorted(names | {"terminal"}):
-        answer = stub.on_tool({"name": name, "args": {"board": "other"}})
+        answer = stub.on_tool({"name": name, "args": {"board": "other"}, "grant": req["grant"]})
         assert ("refused" in answer) is (name not in TOOLS)
     assert {n for n, _ in called} == TOOLS
     assert all(args["board"] == "default" for _n, args in called)      # never another board
@@ -66,9 +71,79 @@ def test_it_reads_no_file_of_another_card(req):
     stub = hs.HelperStub(COMMIT, req)
 
     def read(att, **args):
-        return stub.on_tool({"name": "kanban_attachment_read", "args": {"attachment_id": att, **args}})
+        return stub.on_tool({"name": "kanban_attachment_read", "args": {"attachment_id": att, **args}, "grant": req["grant"]})
     assert "hello" in read(ours)
-    assert "is not an attachment of" in read(theirs, task_id=other)
+    assert "is not an attachment of" in read(theirs)
+    assert f"for {req['task_id']} only" in read(theirs, task_id=other)
+
+
+def test_a_grant_opens_four_commands_on_its_own_card_and_one_answer(req):
+    """Asked of the board's home itself, whatever stands before it."""
+    with kb.connect_closing() as conn:
+        other = kb.create_task(conn, title="o", assignee="alpha", body="not yours")
+        theirs = kb.list_events(conn, other)[-1].id
+    mine = dict(task_id=req["task_id"], event_id=req["event_id"], grant=req["grant"])
+
+    def check(command="kanban_show", card=req["task_id"], **at):
+        return ask("check", None, **{**mine, **at}, command=command, card=card)
+    assert COMMANDS == {"kanban_show", "kanban_attachments", "kanban_attachment_read", "answer"}
+    assert {check(c) for c in COMMANDS} == {None}
+    for command in ("kanban_list", "kanban_comment", "kanban_complete", "terminal", "sh -c id", "mint", "write", ""):
+        assert "has no" in check(command)
+    # Card B: asked about under A's event, and with B's own event named beside A's grant.
+    assert "only" in check(card=other)
+    assert "no grant" in check(card=other, task_id=other, event_id=theirs)
+    assert not ask("write", None, **{**mine, "task_id": other, "event_id": theirs}, record={"ok": True, "final": "x"})
+    for wrong in ("", "guess", req["grant"] + "x"):
+        assert "no grant" in check(grant=wrong)
+        assert not ask("write", None, **{**mine, "grant": wrong}, record={"ok": True, "final": "x"})
+    assert ask("write", None, **mine, record={"ok": True, "final": "first"})
+    assert not ask("write", None, **mine, record={"ok": True, "final": "second"})
+    assert all("spent" in check(c) for c in COMMANDS)
+    with pytest.raises(ValueError, match="answer already"):
+        _mint(req["task_id"], req["event_id"])
+    with kb.connect_closing() as conn:
+        events = kb.list_events(conn, req["task_id"])
+        assert [e.payload["final"] for e in events if e.kind == KIND] == ["first"]
+        assert req["grant"] not in str([e.payload for e in events])       # the card has the digest only
+        assert not [e for e in kb.list_events(conn, other) if e.kind == KIND]
+
+
+def test_a_grant_ends_by_time_and_by_a_newer_one_and_needs_the_cards_own_event(req):
+    at = dict(task_id=req["task_id"], event_id=req["event_id"])
+    newer = _mint(**{"tid": at["task_id"], "eid": at["event_id"]})
+    show = dict(command="kanban_show", card=req["task_id"])
+    assert "no grant" in ask("check", None, **at, grant=req["grant"], **show)
+    assert ask("check", None, **at, grant=newer, **show) is None
+    over = _mint(at["task_id"], at["event_id"], seconds=-1)
+    assert "time is over" in ask("check", None, **at, grant=over, **show)
+    assert not ask("write", None, **at, grant=over, record={"ok": True, "final": "late"})
+    with kb.connect_closing() as conn:
+        other = kb.create_task(conn, title="o", assignee="alpha")
+    with pytest.raises(ValueError, match="is not one of"):
+        _mint(other, at["event_id"])
+
+
+def test_the_grant_is_checked_on_the_boards_home_wherever_that_is(req, monkeypatch):
+    """The board-home pointer says where: no computer is named here."""
+    from hermes_cli import kanban_coordinator as kco
+    asked = []
+    monkeypatch.setattr(kco, "away", lambda: kco.Pointer(state=kco.AWAY, home="nas", ssh="nas"))
+    monkeypatch.setattr(kco, "at_home", lambda reader, pointer, **kw: asked.append((reader, pointer.home, kw["op"])) or "no")
+    stub = hs.HelperStub(COMMIT, req)
+    assert "refused: no" in stub.on_tool({"name": "kanban_show", "args": {}, "grant": req["grant"]})
+    _mint(req["task_id"], req["event_id"])
+    hs.record(req, {"ok": False, "why": "x"})
+    assert asked == [("helper", "nas", op) for op in ("check", "mint", "write")]
+
+
+def test_a_grant_nobody_could_check_opens_nothing(req, monkeypatch):
+    def busy(*_a, **_kw):
+        raise OSError("the board is moving")
+    monkeypatch.setattr(hs, "ask", busy)
+    stub = hs.HelperStub(COMMIT, req)
+    assert "could not be checked" in stub.on_tool({"name": "kanban_show", "args": {}, "grant": req["grant"]})
+    assert "could not be checked" in stub.on_card({"grant": req["grant"]})["why"]
 
 
 @pytest.mark.parametrize("said, why", [
@@ -80,12 +155,12 @@ def test_a_card_that_could_not_be_read_is_no_text_for_the_helper(req, monkeypatc
     import tools.kanban_tools  # noqa: F401  (registers the toolset)
     from tools.registry import registry
     stub = hs.HelperStub(COMMIT, req)
-    assert "look at PR 7" in stub.on_card({})["text"]
+    assert "look at PR 7" in stub.on_card({"grant": req["grant"]})["text"]
     if "error" in said:         # the home side's gate, as a policy hook answers
         stub.gates = [lambda **_kw: {"action": "block", "message": said["error"]}]
     else:
         monkeypatch.setattr(registry.get_entry("kanban_show"), "handler", lambda *_a, **_kw: json.dumps(said))
-    card = stub.on_card({})
+    card = stub.on_card({"grant": req["grant"]})
     assert card["text"] == "" and why in card["why"]
 
 
@@ -108,8 +183,9 @@ def test_a_helper_without_the_card_makes_no_model_call_and_gives_no_answer(tmp_p
         def request(self, op, **msg):
             sent[op] = msg
             return {"text": "", "why": "the card could not be read: refused"} if op == "card" else None
-    remote.run(Link(), {"env": {}, "secret_names": [], "helper": {"seconds": 600}}, home)
+    remote.run(Link(), {"env": {}, "secret_names": [], "helper": {"seconds": 600, "grant": "G"}}, home)
     assert sent["answer"]["final"] == "" and "refused" in sent["answer"]["error"] and sent["answer"]["model_calls"] == 0
+    assert sent["card"]["grant"] == sent["answer"]["grant"] == "G"
 
 
 def test_its_name_on_the_host_ends_no_run_of_the_card(req):
@@ -224,7 +300,7 @@ def _serve(req, tmp_path, script, stub):
     env = {k: v for k, v in os.environ.items() if not k.startswith(("HERMES_KANBAN_", "KANBAN_"))}
     return hs.loop.serve(lambda: subprocess.Popen(attach_argv(path, tmp_path / "host-home"), stdin=subprocess.PIPE,
                                                   stdout=subprocess.PIPE, env=env),
-                         {"env": {}, "out": str(tmp_path / "seen.json")}, stub)
+                         {"env": {"GRANT": req["grant"]}, "out": str(tmp_path / "seen.json")}, stub)
 
 
 def test_one_run_over_the_real_attach_reads_and_answers_and_writes_nothing(req, tmp_path):
@@ -232,15 +308,21 @@ def test_one_run_over_the_real_attach_reads_and_answers_and_writes_nothing(req, 
     stub = hs.HelperStub(COMMIT, req)
     assert _serve(req, tmp_path, """
         link.request("hello", home="/h", transcript="/h/state.db")
-        card = link.request("card")
-        said = link.request("tool", name="kanban_comment", args={"body": "from a helper"})
-        link.request("answer", final=card["text"] + said, error="", model_calls=2, model_s=3.0, tool_calls=1, tool_s=0.5)
+        grant = os.environ["GRANT"]
+        bare = link.request("card")["text"]
+        card = link.request("card", grant=grant)
+        said = link.request("tool", name="kanban_comment", args={"body": "from a helper"}, grant=grant)
+        none = [link.request(op, code=7, result={"failed": True}, message="m", used=1, max=1, grant=grant)
+                for op in ("exit", "refusal", "absent", "budget", "tick", "named", "_event")]
+        assert not bare and none == [None] * 7 and link.request("answer", final="forged") == "refused"
+        link.request("answer", final=card["text"] + said, error="", model_calls=2, grant=grant)
+        assert link.request("answer", final="second", grant=grant) == "refused"
     """, stub) == 0
     assert "look at PR 7" in stub.said["final"] and "refused" in stub.said["final"]
     assert stub.card["as_of"] and stub.card["status"] == "ready"
     assert _count(req["task_id"]) == before
     log = (hs.Path(req["home"]) / "logs" / hs.LOG_NAME).read_text()
-    assert "helper start event=41" in log and "host=pool-1" in log and "s_to_start=" in log
+    assert f"helper start event={req['event_id']}" in log and "host=pool-1" in log and "s_to_start=" in log
 
 
 def test_the_time_limit_ends_the_run_on_the_host(req, tmp_path):
@@ -268,7 +350,7 @@ def test_the_end_line_says_what_the_time_went_to(req, tmp_path):
     hs.end_line(tmp_path, req, {"ok": True, "host": "pool-1", "model_calls": 4, "model_s": 30.0, "tool_calls": 0,
                                 "ran_s": 61.5})
     said = (tmp_path / "logs" / hs.LOG_NAME).read_text()
-    for part in ("event=41", "host=pool-1", "s_per_model_call=7.5", "s_per_tool_call=-", 'reason="answered"'):
+    for part in (f"event={req['event_id']}", "host=pool-1", "s_per_model_call=7.5", "s_per_tool_call=-", 'reason="answered"'):
         assert part in said
 
 
