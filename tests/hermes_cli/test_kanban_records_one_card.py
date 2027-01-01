@@ -7,10 +7,12 @@ import sqlite3
 import subprocess
 import sys
 import time
+from dataclasses import replace
 
 import pytest
 
 from tests.hermes_cli import kanban_records_board as rec
+from tests.hermes_cli.test_dispatch_from_rows import _host
 from tests.hermes_cli.test_kanban_records_mandatory import _card
 from hermes_cli import kanban_continuation as continuation
 from hermes_cli import kanban_db as kb
@@ -22,8 +24,11 @@ from hermes_cli import kanban_loop_host as loop_host
 from hermes_cli import kanban_loop_stub as loop_stub
 from hermes_cli import kanban_open_pr as op
 from hermes_cli import kanban_records as kr
+from hermes_cli import kanban_placement_block as placement_block
+from hermes_cli import kanban_priority_door as door
 from hermes_cli import kanban_records_reviews as krv
 from hermes_cli import kanban_unknown_pin as unknown_pin
+from hermes_cli import kanban_worker_pool as pool
 
 
 @pytest.fixture
@@ -140,10 +145,60 @@ def _skills(conn, cards):
         kb._card_skills_refused(conn, tid, "default", kbd.DispatchResult(), dry_run=False)
 
 
-def _starts_fail(conn, cards):
-    def spawn(task, workspace, **kw):
-        raise RuntimeError("no start")
-    kbd.dispatch_once(conn, spawn_fn=spawn, failure_limit=1)
+def _starts(why):
+    def run(conn, cards):
+        def spawn(task, workspace, **kw):
+            raise why
+        kbd.dispatch_once(conn, spawn_fn=spawn, failure_limit=1)
+    return run
+
+
+def _hosts():
+    serve = ("worker", "reviewer")
+    return pool.PoolConfig(hosts=("ci-a", "ci-b"), profiles=serve,
+                           pool_hosts=tuple(replace(_host(name), profiles=serve) for name in ("ci-a", "ci-b")))
+
+
+def _misplaced(conn, tid):
+    """Its reviewer blocked it: it needs another host than the one it ran on."""
+    run = kb.claim_review_task(conn, tid).current_run_id
+    kb._append_event(conn, tid, "worker_allocated", {"host": "ci-a", "reason": "band_spilling"}, run_id=run)
+    kb._append_event(conn, tid, "spawned", {"pid": 1}, run_id=run)
+    conn.execute("UPDATE task_runs SET host = 'ci-a' WHERE id = ?", (run,))
+    assert kb.block_task(conn, tid, kind="capability", reason="needs host: ci-b")
+
+
+def _reroute(conn, cards):
+    placement_block.reroute_placement_blocks(conn, _hosts())
+
+
+def _reimaged(conn, tid):
+    _ready(conn, tid)
+    conn.execute("UPDATE tasks SET origin_host = 'ci-a', workspace_path = '/ws' WHERE id = ?", (tid,))
+
+
+def _route_to_origin(conn, cards):
+    for tid in cards:
+        row = conn.execute("SELECT * FROM tasks WHERE id = ?", (tid,)).fetchone()
+        continuation.origin_route(conn, row, _hosts(), config={"placement": {"continuation": "enforce"}},
+                                  states={("ci-a", "/ws"): "host_key_mismatch"})
+
+
+def _loop_asked_about(conn, tid):
+    """Its last run is not proven dead, and the card is blocked with that question."""
+    run = kb.claim_review_task(conn, tid).current_run_id
+    kb._append_event(conn, tid, loop_stub.SENT, {"host": "ci-a", "fence": "f"}, run_id=run)
+    assert kb.block_task(conn, tid, kind="needs_input", reason=f"{loop_host._question(run)}ci-a")
+
+
+def _settle(conn, cards):
+    """Nobody has reached the host for long enough."""
+    board = conn.execute("PRAGMA database_list").fetchone()[2]
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setattr(loop_host, "_stub_dead_for", lambda *a: loop_host.UNREACHED_SECONDS + 1)
+        patched.setattr(loop_host, "_asking", {(board, run["id"]): loop_host._Ask(silent_since=-1e9)
+                                               for run in loop_host._unsettled(conn, since=0)})
+        loop_host.settle_stops(conn, lambda *a: None)
 
 
 PASSES = {
@@ -164,7 +219,11 @@ PASSES = {
     "host recovered": (_host_trouble, lambda c, cards: kb.requeue_host_transient_blocks(c, note="ok"), "review"),
     "unknown host pin": (_ready, _park_unknown, "blocked"),
     "missing skill": (lambda c, t: (_ready(c, t), c.execute("UPDATE tasks SET skills = '[\"no-such\"]' WHERE id = ?", (t,))), _skills, "blocked"),
-    "failed start": (_ready, _starts_fail, "blocked"),
+    "failed start": (_ready, _starts(RuntimeError("no start")), "blocked"),
+    "held start": (_ready, _starts(door.DoorFault("auth", "no token")), "blocked"),
+    "placement re-route": (_misplaced, _reroute, "review"),
+    "lost origin host": (_reimaged, _route_to_origin, "blocked"),
+    "ended loop": (_loop_asked_about, _settle, "review"),
 }
 
 
@@ -200,7 +259,7 @@ def test_a_refused_row_of_one_card_does_not_stop_the_pass(conn, monkeypatch, cap
     assert [r for r in caplog.records if r.name == kr.__name__ and bad in r.getMessage() and "boom" in r.getMessage()]
     assert not [r for r in caplog.records if r.name == kr.__name__ and good in r.getMessage()]
     after = _state(conn, bad)
-    if name == "failed start":   # the claim came first, in a transaction of its own: it stays for the sweeps
+    if name in ("failed start", "held start"):   # the claim came first, in a transaction of its own: it stays for the sweeps
         assert kb.get_task(conn, bad).status == "running" and after["review_cycles"] == before["review_cycles"]
     else:
         if name == "lost pool host":   # how often the host did not answer is counted before, on its own
