@@ -167,14 +167,14 @@ def test_a_malformed_200_is_no_clear_answer(stores, make, monkeypatch, ids):
 
 def test_a_fact_that_is_gone_does_not_keep_the_others_live(stores, make, monkeypatch):
     _, hs, _ = stores
-    _save(hs, "old", "a one", "b two", text="what was typed")
-    p, real = make("hindsight", supersedes_retires=True), hs.retire
+    _save(hs, "old", "a one", "b two")
+    client, real = make("hindsight")._get_client(), hs.retire
 
     def one_goes(body):
         hs.facts.pop(next(iter(hs.facts)), None)
         return real(body)
     monkeypatch.setattr(hs, "retire", one_goes)
-    assert p.remember(NEW, supersedes="what was typed")["retired"]["facts"] == 1 and hs.live("old") == []
+    assert client.retire(list(hs.facts.values()), "new") == 1 and hs.live("old") == []
 
 
 def _breaks(hs, monkeypatch, answer):
@@ -258,23 +258,25 @@ def test_a_route_without_the_note_field_forgets_as_before(stores, make, monkeypa
 
 def test_a_correction_is_not_taken_back_fact_by_fact_from_a_store_that_is_down(stores, make, monkeypatch, caplog):
     _, hs, _ = stores
-    _save(hs, "old", "a one", "b two", "c three", text="what was typed")
-    p, ids = make("hindsight", supersedes_retires=True), list(hs.facts)
+    _save(hs, "old", "a one", "b two", "c three")
+    client, old = make("hindsight")._get_client(), list(hs.facts.values())
     _breaks(hs, monkeypatch, SILENT)
     real = hs.handle
     monkeypatch.setattr(hs, "handle", lambda method, *a: (None, None) if method == "PATCH" else real(method, *a))
-    out = p.remember(NEW, supersedes="what was typed")
-    assert out["not_retired"].startswith("hiding it failed") and "old memory old may be partly hidden" in out["result"]
-    assert _asked(hs)[1:] == ["PATCH"] and all(i in caplog.text for i in ids)
+    with pytest.raises(RuntimeError) as failed:
+        client.retire(old, "new")
+    assert failed.value.maybe_hidden == [f"fact:{f['id']}" for f in old]
+    assert _asked(hs)[1:] == ["PATCH"] and all(f["id"] in caplog.text for f in old)
 
 
 @pytest.mark.parametrize("answer", [NAMES, SILENT, lambda ids: (502, {}), lambda ids: (200, {})])
 def test_a_correction_that_fails_in_the_route_is_taken_back(stores, make, monkeypatch, answer):
     """Fact by fact: the route's restore would also bring back what was forgotten before."""
     _, hs, _ = stores
-    _save(hs, "old", "a one", "b two", "c three", "d four", text="what was typed")
+    _save(hs, "old", "a one", "b two", "c three", "d four")
     next(f for f in hs.facts.values() if f["text"] == "d four").update(state="invalidated", kind="forgotten")
-    p = make("hindsight", supersedes_retires=True)
+    client, live = make("hindsight")._get_client(), [f for f in hs.facts.values() if f["state"] == "valid"]
     _breaks(hs, monkeypatch, answer)
-    assert "hiding it failed" in p.remember(NEW, supersedes="what was typed")["not_retired"]
+    with pytest.raises(RuntimeError):
+        client.retire(live, "new")
     assert hs.live("old") == ["a one", "b two", "c three"] and not any(isinstance(b, dict) and b.get("restore") for b in _asked(hs))

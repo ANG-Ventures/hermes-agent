@@ -1,7 +1,7 @@
 """A session's durable queue hold: the request ids a person's Stop held, in ``state_meta`` under
 :data:`QUEUE_HOLD_PREFIX` plus the session id (a sorted JSON list). Every step runs on the caller's
 connection: a claim reads the hold it honours in its own write transaction, and ``queue_hold`` reads
-on a read connection.
+on a read connection. :data:`HOLD_RELEASE_PREFIX` names the admission whose completed turn ends the hold.
 """
 
 from __future__ import annotations
@@ -10,10 +10,12 @@ import json
 import logging
 
 QUEUE_HOLD_PREFIX = 'gateway.queue_hold.v1.'
+HOLD_RELEASE_PREFIX = 'gateway.queue_hold_release.v1.'
 
 logger = logging.getLogger("hermes_state")
 
-__all__ = ['QUEUE_HOLD_PREFIX', 'add_held', 'held_requests', 'inherit_hold', 'release_hold', 'resume_hold']
+__all__ = ['HOLD_RELEASE_PREFIX', 'QUEUE_HOLD_PREFIX', 'add_held', 'drop_releaser', 'held_requests', 'inherit_hold',
+           'release_hold', 'releaser', 'resume_hold', 'set_releaser']
 
 
 def held_requests(conn, session_id: str) -> frozenset[str]:
@@ -42,7 +44,23 @@ def add_held(conn, session_id: str, request_ids) -> frozenset[str]:
     return merged
 
 
+def releaser(conn, session_id: str) -> str | None:
+    """The admission whose completed turn releases the hold, recorded by its claim past the held rows."""
+    row = conn.execute('SELECT value FROM state_meta WHERE key=?', (HOLD_RELEASE_PREFIX + session_id,)).fetchone()
+    return None if row is None else row[0]
+
+
+def set_releaser(conn, session_id: str, admission_id: str) -> None:
+    conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+                 (HOLD_RELEASE_PREFIX + session_id, admission_id))
+
+
+def drop_releaser(conn, session_id: str) -> None:
+    conn.execute('DELETE FROM state_meta WHERE key=?', (HOLD_RELEASE_PREFIX + session_id,))
+
+
 def release_hold(conn, session_id: str) -> bool:
+    drop_releaser(conn, session_id)
     return conn.execute('DELETE FROM state_meta WHERE key=?', (QUEUE_HOLD_PREFIX + session_id,)).rowcount > 0
 
 

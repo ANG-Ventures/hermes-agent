@@ -139,6 +139,21 @@ def test_a_slow_row_past_its_lease_is_not_sent_again_by_a_sibling(rig):
     assert Counter(store.sent)["slow"] == 1 and capture_drain._HELD == set()
 
 
+def test_a_worker_of_another_profile_neither_resends_a_held_row_nor_overtakes_its_session(rig):
+    """One process, two profiles, one store: each drains one row at a time, on a thread of its own."""
+    q, store, w = rig(lambda k: 1.5 if k == "a1" else 0.05, lease_s=0.3, poll_interval_s=0.05, home="/a")
+    _, _, other = rig(0.05, lease_s=0.3, poll_interval_s=0.05, home="/b")
+    other._add = store.add
+    other._recall_idem = lambda k: store.landed[k]
+    other._get_written = store.written
+    _enqueue(q, ["a1", "a2", "b1"], session=lambda k: k[0])
+    w.start()
+    assert _wait(lambda: store.sent == ["a1"], 5)
+    other.start()
+    assert _wait(lambda: q.counts()["done"] == 3, 15)
+    assert store.sent == ["a1", "b1", "a2"] and store.spans["a1"][1] <= store.spans["a2"][0]
+
+
 def test_turns_of_one_session_never_overlap_and_keep_their_order(rig):
     q, store, w = rig(0.2, workers=4, poll_interval_s=0.02)
     _enqueue(q, ["a1", "a2", "a3", "b1", "b2", "b3"], session=lambda k: k[0])

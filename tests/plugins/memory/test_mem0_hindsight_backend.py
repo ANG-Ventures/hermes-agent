@@ -1877,13 +1877,45 @@ def test_one_fact_of_a_document_goes_and_its_others_stay(stores, make, named):
     assert len(hs.live("turn")) == 2
 
 
-@pytest.mark.parametrize("named", ["b it runs TrueNAS a the NAS is at .10", "what was typed"])
-def test_a_saved_statement_goes_whole(stores, make, named):
-    """Named by its facts as a search joins them (in any order), or by the text that was saved."""
+@pytest.mark.parametrize("turn", [{}, {"capture_idem": "old"}])
+@pytest.mark.parametrize("named", [f"it runs TrueNAS {OLD}", "what was typed", OLD])
+def test_a_statement_of_several_facts_loses_only_the_one_that_is_then_named(stores, make, named, turn):
+    """Named by its facts as a search joins them (in any order), or by the text that was saved, which may also be word for word
+    one of its facts. What the correction did not mention stays; the facts are listed, and an id from there names one."""
+    _, hs, home = stores
+    _save(hs, "old", OLD, "it runs TrueNAS", text=OLD if named == OLD else "what was typed", **turn)
+    p, ids = make("hindsight", supersedes_retires=True), {f["text"]: f"fact:{k}" for k, f in hs.facts.items()}
+    out = p.remember(NEW, supersedes=named)
+    assert hs.live("old") == [OLD, "it runs TrueNAS"] and "retired" not in out and p._velocity_count("forget") == 0
+    assert out["live_facts"] == [{"id": ids[t], "memory": t} for t in (OLD, "it runs TrueNAS")]
+    assert "several facts" in out["not_retired"] and out["not_retired"] in out["result"] and "TrueNAS" not in out["not_retired"]
+    (new,) = set(hs.docs) - {"old"}
+    assert hs.live(new) == [NEW]   # without the quote: that would say that the whole statement is replaced
+    assert p.remember(NEW, supersedes=ids[OLD])["retired"] == {"id": "old", "facts": 1}
+    assert hs.live("old") == ["it runs TrueNAS"] and set(hs.docs) == {"old", new} and hs.docs[new]["metadata"]["supersedes"] == OLD
+
+
+def test_the_rest_of_a_corrected_statement_stays_when_all_of_it_is_named_again(stores, make):
     _, hs, _ = stores
-    _save(hs, "old", "a the NAS is at .10", "b it runs TrueNAS", text="what was typed")
+    _save(hs, "old", OLD, "it runs TrueNAS", text="what was typed")
+    p = make("hindsight", supersedes_retires=True)
+    assert p.remember(NEW, supersedes=OLD)["retired"]["facts"] == 1
+    out = p.remember("the NAS is at .30", supersedes="what was typed")
+    assert hs.live("old") == ["it runs TrueNAS"] == [f["memory"] for f in out["live_facts"]]
+    assert p.remember("it runs Unraid", supersedes="it runs TrueNAS")["retired"]["facts"] == 1 and hs.live("old") == []
+
+
+@pytest.mark.parametrize("which", ["hidden", "another agent's", "unknown", "malformed"])
+def test_an_id_that_names_no_live_fact_of_this_agent_retires_nothing(stores, make, which):
+    _, hs, _ = stores
+    _save(hs, "old", OLD, agent="aegis" if which == "another agent's" else "apollo")
+    fact, = hs.facts
+    if which == "hidden":
+        hs.facts[fact].update(state="invalidated", invalidation_reason="superseded_by:x")
+    before = dict(hs.facts[fact])
+    named = {"unknown": f"fact:{uuid.uuid4()}", "malformed": "fact:x"}.get(which, f"fact:{fact}")
     out = make("hindsight", supersedes_retires=True).remember(NEW, supersedes=named)
-    assert out["retired"] == {"id": "old", "facts": 2} and hs.live("old") == []
+    assert "no live stored fact" in out["not_retired"] and hs.facts[fact] == before
 
 
 @pytest.mark.parametrize("seed, named, why", [
@@ -1911,7 +1943,7 @@ def test_another_agents_or_a_whole_turns_facts_are_not_retired(stores, make):
     p = make("hindsight", supersedes_retires=True)
     assert "no live stored fact" in p.remember(NEW, supersedes=OLD)["not_retired"]
     out = p.remember("the DNS moved", supersedes="a my DNS is AdGuard b the UPS is a PR3000")
-    assert "captured turn" in out["not_retired"] and _reasons(hs) == set()
+    assert len(out["live_facts"]) == 2 and _reasons(hs) == set()
 
 
 @pytest.mark.parametrize("text", ["the share is C:\\data\\nas_1", "100% of backups go to nas_1"])
@@ -1932,9 +1964,10 @@ def test_a_correction_that_cannot_hide_the_old_fact_says_so(stores, make):
 
 
 def test_a_half_done_retirement_is_taken_back(stores, make, monkeypatch):
+    """A correction names one fact; ``retire`` itself takes several of one document."""
     _, hs, _ = stores
-    _save(hs, "old", "a one", "b two", text="what was typed")
-    p, real = make("hindsight", supersedes_retires=True), hs.handle
+    _save(hs, "old", "a one", "b two")
+    client, real = make("hindsight")._get_client(), hs.handle
     hidden = []
 
     def handle(method, path, body, params):
@@ -1944,8 +1977,9 @@ def test_a_half_done_retirement_is_taken_back(stores, make, monkeypatch):
                 return 503, {}
         return real(method, path, body, params)
     monkeypatch.setattr(hs, "handle", handle)
-    assert "hiding it failed" in p.remember(NEW, supersedes="what was typed")["not_retired"]
-    assert len(hs.live("old")) == 2
+    with pytest.raises(RuntimeError, match="503"):
+        client.retire(list(hs.facts.values()), "new")
+    assert len(hidden) == 2 and len(hs.live("old")) == 2
 
 
 def test_nothing_is_retired_for_a_correction_that_left_no_fact(stores, make, monkeypatch):

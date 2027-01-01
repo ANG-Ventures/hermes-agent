@@ -1,12 +1,13 @@
 """D1 A6: exercise the CLI, the hold reader and the actual snapshot restore."""
 import json
+import re
 import sqlite3
 import time
 from contextlib import closing
 
 import pytest
 
-from hermes_cli import kanban_db as kb, kanban_journal, kanban_open_pr
+from hermes_cli import kanban_after_merge, kanban_db as kb, kanban_journal, kanban_open_pr
 from hermes_cli import kanban_journal_replay, kanban_records_pr_state as state
 from tests.hermes_cli import kanban_records_board as boards
 from tests.hermes_cli.test_kanban_records_pr_state import A, B, PR, held, stamp
@@ -1420,6 +1421,59 @@ def test_undo_takes_no_verdict_of_before_an_older_rebuild_s_note_for_live_work(b
     assert [r[0] for r in c.execute('SELECT outcome FROM review_cycles')] == ['withdrawn']
 
 
+def _follow(out, tid, start='blocked reviews with no history left'):
+    """Run the commands a line of the report prints for the card, as they are printed."""
+    line = next(x for x in out.splitlines() if x.startswith(start))
+    assert line.endswith(f': 1 {tid}')
+    for command in re.findall("'([^']*)'", line):
+        for name, value in (('<id>', tid), ('<builder>', 'builder-b'), ('<who>', 'reviewer-a')):
+            command = command.replace(name, value)
+        assert _cli(*command.removeprefix('hermes kanban ').split()) == 0, command
+
+
+@pytest.mark.parametrize('policy', ['all', 'milestone_only'])
+@pytest.mark.parametrize('kinds', [(), ('blocks',), ('blocks', 'after-merge')])
+def test_the_printed_commands_restore_a_blocked_review_with_no_history_left(board, tmp_path, capsys, policy, kinds):
+    c, other = board
+    with (tmp_path / '.hermes' / 'config.yaml').open('a', encoding='utf-8') as config:
+        config.write(f'kanban:\n  review_policy: {policy}\n')
+    assert kb.configured_review_policy() == policy
+    tid = _park(c, 'needs_input')
+    parents = [kb.create_task(c, title='parent', assignee='worker') for _ in kinds]
+    for parent, kind in zip(parents, kinds):
+        kb.link_tasks(c, parent, tid, kind=kind)
+        kb.edit_task(c, parent, body=f'Follow-up: {tid}')   # such a link could not be made again (Prism 32740f7b75ae)
+    kb.link_tasks(c, other, tid, kind='derived-from')   # holds nothing
+    before = kb.parent_links(c, tid)
+    c.execute("DELETE FROM task_events WHERE kind='blocked'")
+    assert rebuild('--open-cards') == 0
+    out, behind = capsys.readouterr().out, 'of these, still held by a parent'
+    assert (behind in out) == bool(parents)
+    if parents:
+        _follow(out, tid, behind)
+        assert kb.parent_links(c, tid) == before
+        assert 'only when a new run no longer names the card here' in out
+        for parent, kind in zip(parents, kinds):
+            pr = {'pr_url': 'https://github.com/ANG-Ventures/hermes-agent/pull/7'} if kind == 'after-merge' else None
+            assert kb.complete_task(c, parent, summary='done', metadata=pr)
+            assert kb.get_task(c, parent).status == 'done'
+        if 'after-merge' in kinds:   # every parent is done, but the merge still holds the card (Prism f1362ed7a116)
+            assert rebuild('--open-cards') == 0
+            assert behind in capsys.readouterr().out
+            merged = kanban_after_merge.release_merged_edges(c, query_fn=lambda repo, number: {'state': 'MERGED'})
+            assert merged == [(parents[-1], tid)]
+        kb.recompute_ready(c)
+        assert kb.get_task(c, tid).status == 'blocked'   # it waits for the steps, and the report still names it
+        assert rebuild('--open-cards') == 0
+        out = capsys.readouterr().out
+        assert behind not in out
+    _follow(out, tid)
+    card = kb.get_task(c, tid)
+    assert (card.status, card.assignee) == ('review', 'reviewer-a')
+    assert rebuild('--open-cards') == 0
+    assert "--reviewer <who>'): 0\n" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize('claimed', [False, True])
 @pytest.mark.parametrize('tripped', [False, True])
 def test_a_blocked_review_with_a_pruned_block_event_is_listed(board, tmp_path, capsys, claimed, tripped):
@@ -1447,8 +1501,7 @@ def test_a_blocked_review_with_a_pruned_block_event_is_listed(board, tmp_path, c
         assert 'unblock them first: 0\n' in out and f"--reviewer <who>'): 1 {tid}\n" in out
         assert not c.execute('SELECT 1 FROM review_cycles').fetchone()
     # What the report says to do puts the review back, so the switch finds it.
-    assert kb.assign_task(c, tid, 'builder-b') and kb.unblock_task(c, tid)
-    _review(c, tid, reviewer='reviewer-a')
+    _follow(out, tid)
     assert rebuild('--open-cards', '--apply') == 0
     assert "--reviewer <who>'): 0\n" in capsys.readouterr().out
     boards.switch(tmp_path / '.hermes', reviews='on')

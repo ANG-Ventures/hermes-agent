@@ -59,6 +59,7 @@ def decision(task_id: str, kind: str, subject: str, *, conn: sqlite3.Connection 
     return rows[0] if rows and rows[0].value != "reopened" else None
 
 
+_EDITED = "Edited in Linear: "
 _SEND_BACK = re.compile(r"^ {0,3}changes requested \(")
 _OVERRIDE = re.compile(r"OPERATOR (?:CUT RULING|OVERRIDE)\b(?!\s*:\s*(?i:round cap))")
 _WAIVER = re.compile(r"(?:fixes-main-red|ungraded-run|never-run-list-add):\s*(\S+)")
@@ -105,19 +106,38 @@ def _parse(line: str) -> tuple[str, str, str] | None:
 def _opening(body: str) -> list[tuple[str, str, str, str]]:
     """The markers that count only at the start of the whole comment, as their write gates and text readers judge
     them. On a later line they are a quote."""
-    from hermes_cli.kanban_db import MODEL_FORCE_COMMENT_PREFIX, _is_ruling_answer
+    from hermes_cli.kanban_db import MODEL_FORCE_COMMENT_PREFIX, MODEL_FORCE_PAIR_PREFIX, _is_ruling_answer
     from hermes_cli.model_policy import FLAGSHIP_OVERRIDE_COMMENT_PREFIX
 
-    line = body.strip().split("\n", 1)[0].strip()
+    line, *below = (text.strip() for text in body.strip().split("\n"))
     if line.casefold().startswith(FLAGSHIP_OVERRIDE_COMMENT_PREFIX):
         return [("model_route", "flagship", "allowed", line)]
     if line.startswith(MODEL_FORCE_COMMENT_PREFIX):
         rest = line[len(MODEL_FORCE_COMMENT_PREFIX):].strip()
-        # The kernel's own comment names the exact pair, and a model id may hold a space. By hand: the first word.
-        pair, by_kernel, _ = rest.partition(" not on the lane list; reason=")
-        pair = pair if by_kernel else rest.split(" ", 1)[0]
+        # The first word, unless the kernel's last line says that the id goes on: after a hand-written pair comes prose.
+        last = below[-1] if below else ""
+        pair = last.removeprefix(MODEL_FORCE_PAIR_PREFIX).strip()
+        if not (last.startswith(MODEL_FORCE_PAIR_PREFIX) and rest.startswith(pair + " ")):
+            pair = rest.split(" ", 1)[0]
         return [("model_route", pair, "allowed", line)] if pair else []
     return [("ruling", "card", "answered", line)] if _is_ruling_answer(line) else []
+
+
+def _edit_opening(text: str) -> list[tuple[str, str, str, str]]:
+    # No write gate judged an edit as a flagship override, so it cannot carry one.
+    return [found for found in _opening(text) if found[1] != "flagship"]
+
+
+def opens_its_comment(conn: sqlite3.Connection, row: Decision) -> bool:
+    """Does the row's marker open its source comment? An older build also recorded the ones quoted on a later line."""
+    source = conn.execute("SELECT body FROM task_comments WHERE id=?", (row.comment_id,)).fetchone()
+    if source is None:
+        return False
+    found = _opening(source[0])
+    if source[0].startswith(_EDITED):
+        found = _edit_opening(source[0][len(_EDITED):])
+    return any((kind, line) == (row.kind, row.reason) and (kind != "model_route" or subject == row.subject)
+               for kind, subject, _, line in found)
 
 
 def _lines(body: str) -> list[tuple[str, str, str, str]]:
@@ -150,8 +170,7 @@ def read_comment(author: str, body: str, *, run_id: int | None, grant_id: str | 
     """Preserve indentation before storage strips it. Resolve caller proof before taking the board lock."""
     def read() -> Comment | None:
         found = _opening(body) + _lines(body)
-        prefix = "Edited in Linear: "
-        edit = body[len(prefix):] if body.startswith(prefix) else None
+        edit = body[len(_EDITED):] if body.startswith(_EDITED) else None
         if body.startswith("Withdrawn in Linear: comment "):
             edit = ""
         from hermes_cli.kanban_db import _HOME_RULING_COMMENT_RE, ruling_msg_id
@@ -183,9 +202,7 @@ def record_comment(conn: sqlite3.Connection, task_id: str, comment: Comment | No
             row = conn.execute("SELECT comment_id FROM linear_in_comments WHERE task_id=? AND local_id=? AND external=1",
                                (task_id, comment_id)).fetchone()
             if row and (match := re.fullmatch(r"([^:]+):[0-9]+:([0-9a-f]{32}|withdrawn)", row[0])):
-                # No write gate judged an edit as a flagship override, so it cannot carry one.
-                opening = [found for found in _opening(comment.edit or "") if found[1] != "flagship"]
-                return ([] if match[2] == "withdrawn" else opening + _lines(comment.edit)), match[1]
+                return ([] if match[2] == "withdrawn" else _edit_opening(comment.edit) + _lines(comment.edit)), match[1]
         return comment.lines, None
 
     source = rec.prepare("decisions", source_lines) if comment.edit is not None else (comment.lines, None)

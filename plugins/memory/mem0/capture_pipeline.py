@@ -128,6 +128,7 @@ class CapturePipeline:
         qp = os.path.expanduser(queue_path) if queue_path else default_queue_path()
         self._queue = CaptureQueue(qp)
         self._target = target or ""
+        self._stamp = {k: write_filters[k] for k in ("agent_id", "metadata") if k in write_filters}
         self._worker = CaptureDrainWorker(
             self._queue,
             add_fn=add_fn,
@@ -275,7 +276,7 @@ class CapturePipeline:
             # home (not the label) is what the experience lane reads its config from.
             payload = {"user": user_content, "assistant": assistant_content,
                        "session_id": session_id, "profile": active_profile_name(),
-                       "home": active_home()}
+                       "home": active_home(), "stamp": self._stamp}
             if provenance:
                 payload["provenance"] = dict(provenance)
             if attribution:

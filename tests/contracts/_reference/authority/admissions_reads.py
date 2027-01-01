@@ -81,6 +81,9 @@ class AdmissionReadsMixin:
     def queue_hold(self, *, session_id: str) -> frozenset[str]:
         return rows.held_requests(self._committed(), session_id)
 
+    def hold_releaser(self, *, session_id: str) -> str | None:
+        return self._committed()["meta"].get(rows.HOLD_RELEASE_PREFIX + str(rows._bound_id(session_id)))
+
     def wait(self, *, admission_id: str) -> AdmissionWait | None:
         authority = self._committed()
         held = authority["meta"].get(rows._wait_key(admission_id))

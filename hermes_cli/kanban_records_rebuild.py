@@ -950,6 +950,7 @@ def _command(args):
             before = _counts(c, default)
             writing = args.apply
             owed = _fill(c, scope, states, copy, copy or not args.apply, args.apply)
+            waiting = [tid for tid in owed['gone'] if not kb._parents_satisfied(c, tid)]
             after = _counts(c, default)
         print(f"{board}: {'applied' if args.apply else 'dry run'}")
         if not copy:
@@ -960,7 +961,14 @@ def _command(args):
               *owed['lost'])
         print("blocked reviews with no history left, an unblock turns them into implementation with records.reviews off too, "
               "restore the review first ('hermes kanban assign <id> <builder>', 'unblock <id>', then 'request-review <id> "
-              f"--reviewer <who>'): {len(owed['gone'])}", *owed['gone'])
+              # Without --force, kanban.review_policy milestone_only or none completes the card instead.
+              f"--force --reviewer <who>'): {len(owed['gone'])}", *owed['gone'])
+        if waiting:
+            # No review starts behind a parent. Without a block event the end of the parents would make the card ready
+            # for its builder; only a card of 'human' stays blocked then. Its links are never touched.
+            # Done is not enough to go on: an after-merge parent holds the card until its PR has merged too.
+            print("of these, still held by a parent, run 'hermes kanban assign <id> human' now and the steps above only when "
+                  f"a new run no longer names the card here: {len(waiting)}", *waiting)
         print("reviews with no known implementer, name one with 'hermes kanban assign <id> <worker>' (in review: "
               f"--request-changes \"<reason>\"): {len(owed['unnamed'])}", *owed['unnamed'])
         return 0
