@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from agent.i18n import t
-from gateway.platforms._shared import answer_lost, merge_undelivered
+from gateway.platforms._shared import answer_lost, merge_undelivered, request_never_left, undelivered_error
 from gateway.platforms.base import SendResult
 
 logger = logging.getLogger("plugins.platforms.discord.adapter")
@@ -193,14 +193,15 @@ class DiscordMediaMixin:
         return SendResult(success=False, error=error, raw_response={"failure_notice_sent": True} if told else None)
 
     async def _upload_channel(self, chat_id: str, metadata: Optional[dict[str, Any]]) -> Any:
-        """The channel of an upload. A lookup with no answer is raised as another error: no file was posted yet."""
+        """The channel of an upload. A lookup with no answer is raised as another error: no file was posted yet. Its
+        text leaves out the cause (logged with it): a session host takes "timed out" for a lost answer to the file."""
         from plugins.platforms.discord.adapter import _prompt_target_id
 
         try:
             return await self._resolve_channel(_prompt_target_id(chat_id, metadata))
         except Exception as e:
-            if answer_lost(e):
-                raise RuntimeError(f"channel {chat_id} could not be looked up: {str(e) or type(e).__name__}") from e
+            if answer_lost(e) or request_never_left(e):
+                raise RuntimeError(f"channel {chat_id} could not be looked up") from e
             raise
 
     async def _send_file_attachment(
@@ -261,7 +262,7 @@ class DiscordMediaMixin:
         try:
             if self._is_forum_parent(channel):
                 result = await self._forum_post_file(channel, content=(content or "").strip(), files=files)
-                return None if result.success else str(result.error or "")
+                return undelivered_error(result)
             await channel.send(content=content, files=files)
         except Exception as e:
             if not answer_lost(e):

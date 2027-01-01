@@ -1565,8 +1565,9 @@ async def test_a_file_discord_never_answered_for_is_posted_once(held, host, monk
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("error", [TimeoutError(), aiohttp.ServerDisconnectedError()], ids=["timeout", "disconnected"])
 @pytest.mark.parametrize("behind_holder", [True, False])
-async def test_a_forum_reply_with_an_unanswered_part_opens_one_post(held, host, monkeypatch, behind_holder):
+async def test_a_forum_reply_with_an_unanswered_part_opens_one_post(held, host, monkeypatch, behind_holder, error):
     """The next try of the key opened a second post with the same beginning. A local connection makes no second try."""
     monkeypatch.setattr("gateway.relay.holder_link.discord_holder", lambda: object())
     monkeypatch.setattr("gateway.relay.adapter.discord_holder", lambda: object())
@@ -1579,7 +1580,7 @@ async def test_a_forum_reply_with_an_unanswered_part_opens_one_post(held, host, 
         if nonce is None or nonce not in by_nonce:
             by_nonce[nonce] = await send(content, **more)
             if len(by_nonce) == 1:
-                raise TimeoutError
+                raise error
         return by_nonce[nonce]
     post.send = first_unanswered
 
@@ -1594,19 +1595,48 @@ async def test_a_forum_reply_with_an_unanswered_part_opens_one_post(held, host, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("error", [TimeoutError(), aiohttp.ServerDisconnectedError()], ids=["timeout", "disconnected"])
+@pytest.mark.parametrize("key", [{}, {"send_key": "k"}], ids=["no key", "key"])
+async def test_the_holder_does_not_post_an_unanswered_forum_part_again(held, host, monkeypatch, key, error):
+    """Discord took the part and the connection ended: the holder took it for a refused one and posted it again."""
+    monkeypatch.setattr(type(held), "_is_forum_parent", lambda self, channel: channel.id == 12)
+    monkeypatch.setattr(outbound_module, "_PART_AGAIN_S", (0, 0, 0))
+    client, tries = held._client, []
+    post = client.channels[77] = fake_channel(client, Thread, 77)
+    send = post.send
+
+    async def first_unanswered(content=None, **more):
+        tries.append(content[:1])
+        made = await send(content, **{name: value for name, value in more.items() if name != "nonce"})
+        if len(tries) == 1:
+            raise error
+        return made
+    post.send = first_unanswered
+
+    async def create_thread(*, name, content, **_):
+        return SimpleNamespace(id=77, thread=post, message=await send(content))
+    client.channels[12].create_thread = create_thread
+    answer = await _raw(host, op="send", chat_id="12", content="a" * 1900 + "\n" + "b" * 1900 + "\n" + "c" * 1900, **key)
+    assert tries == ["b"] and not answer["success"]
+
+
+@pytest.mark.asyncio
 @NO_ANSWER
-async def test_images_discord_never_answered_for_are_posted_once(held, tmp_path, error):
-    """One message with all of them; they are not uploaded one by one after it."""
+@pytest.mark.parametrize("where", ["channel", "forum"])
+async def test_images_discord_never_answered_for_are_posted_once(held, monkeypatch, tmp_path, where, error):
+    """One message with all of them; they are not uploaded one by one after it, here or by the caller ("")."""
+    monkeypatch.setattr(type(held), "_is_forum_parent", lambda self, _: where == "forum")
     tries = []
 
     async def no_answer(*_, **more):
         tries.append(more)
         raise error
-    held._client.channels[13].send = no_answer
+    held._client.channels[13].send = held._client.channels[13].create_thread = no_answer
     for name in ("one.png", "two.png"):
         (tmp_path / name).write_bytes(b"image")
     result = await held.send_multiple_images(CHAT, [(f"file://{tmp_path / name}", "") for name in ("one.png", "two.png")])
-    assert len(tries) == 1 and not result.success and len(result.raw_response["undelivered_images"]) == 2
+    assert len(tries) == 1 and not result.success
+    assert list(result.raw_response["undelivered_images"].values()) == ["", ""]
 
 
 @pytest.mark.asyncio
@@ -1745,3 +1775,19 @@ async def test_a_channel_lookup_without_an_answer_is_no_possible_upload(held, mo
     (tmp_path / "note.ogg").write_bytes(b"OggS")
     result = await getattr(held, call)(CHAT, str(tmp_path / "note.ogg"))
     assert not result.success and result.error and not result.raw_response
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [TimeoutError("channel lookup timed out"), ConnectionRefusedError("timed out")],
+                         ids=["unanswered", "never left"])
+async def test_the_host_does_not_take_a_failed_channel_lookup_for_a_possible_upload(server, held, host, monkeypatch,
+                                                                                    tmp_path, error):
+    """The host reads "timed out" in an error as a lost answer: the chat was told that the file may be there."""
+    for where in ("gateway.relay.adapter.discord_holder", "gateway.relay.holder_link.discord_holder"):
+        monkeypatch.setattr(where, lambda: object())  # this host is behind a holder
+    monkeypatch.setattr("gateway.relay.holder_link.SEND_AGAIN_S", 0.1)
+    server.out._chats.add(("discord", "1", "12"), {"source": {"chat_id": "12", "thread_id": CHAT}})
+    monkeypatch.setattr(held, "_resolve_channel", AsyncMock(side_effect=error))
+    (tmp_path / "a.pdf").write_bytes(b"data")
+    result = await asyncio.wait_for(host.send_document(CHAT, str(tmp_path / "a.pdf")), 20)
+    assert not (result.raw_response or {}).get("ambiguous")

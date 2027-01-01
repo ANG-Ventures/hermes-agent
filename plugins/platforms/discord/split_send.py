@@ -92,9 +92,10 @@ class DiscordSplitSendMixin:
 
     async def _send_chunks(self, channel: Any, target: str, chunks: list[str], delivered: list[str], *,
                            reply_to: Optional[str], metadata: Optional[dict[str, Any]], content: str,
-                           past_refused: bool = False) -> SendResult:
+                           in_post: bool = False, past_refused: bool = False) -> SendResult:
         """Send ``chunks`` in order after the messages already ``delivered``. A failure names what is still owed.
-        With *past_refused*, a part Discord refuses for itself is owed and the ones after it are sent all the same."""
+        *in_post*: *channel* is a forum post. With *past_refused*, a part Discord refuses for itself is owed and the
+        ones after it are sent all the same."""
         prior = len(delivered)
         reference = self._reply_reference_for_send(reply_to, channel)
         failure, owed, unknown, archived = None, [], False, False
@@ -117,8 +118,9 @@ class DiscordSplitSendMixin:
                     msg = await channel.send(content=chunk, reference=None, **once)
             except Exception as e:  # health: allow BLE001 -- every send failure becomes a typed result
                 failure = await self._failed_send(e, target)
-                # A lost connection is a retry in a plain channel; in a forum post it is not a refusal to go past.
-                unknown = answer_lost(e) and not failure.retryable and (past_refused or isinstance(e, TimeoutError))
+                # A lost connection is a retry in a plain channel; in a forum post it is no refusal: not to go past,
+                # nor to post again.
+                unknown = answer_lost(e) and not failure.retryable and (in_post or isinstance(e, TimeoutError))
                 archived = _is_archived_thread_error(e)
                 if archived:
                     await self._archived_thread_receipt(channel, target, content, reply_to, metadata)
@@ -221,7 +223,7 @@ class DiscordSplitSendMixin:
             return failure
         resumed = await self._send_chunks(
             channel, target, owed, delivered, reply_to=reply_to, metadata=metadata, content=owed[0],
-            past_refused=bool(post) and (past_refused or self._goes_past_a_refused_part))
+            in_post=bool(post), past_refused=bool(post) and (past_refused or self._goes_past_a_refused_part))
         if post:
             resumed.raw_response = {**(resumed.raw_response or {}), "thread_id": post}
         return await self._record_response_async(
