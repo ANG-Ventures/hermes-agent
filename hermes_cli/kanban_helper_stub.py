@@ -217,7 +217,7 @@ def _release(rid: str) -> None:
 def _start(req: dict, stub: HelperStub, routes: list[dict], home: Path) -> dict:
     """The start line's content: the worker loop's, with the helper's route and chain in place of the profile's, and of
     the profile's ``.env`` only what logs in to those: a helper reads text people outside the fleet wrote. Its config
-    holds no other credential either, and its memory store's key is not sent."""
+    holds no other credential either, and it has no memory store."""
     from agent.redact_home_files import masks_for_loop
     from hermes_cli.kanban_provider_health import _usage_registry_path
     from hermes_cli.model_registry import model_meta_view, plugin_views_to_send, slot_view
@@ -226,7 +226,8 @@ def _start(req: dict, stub: HelperStub, routes: list[dict], home: Path) -> dict:
            "GH_CALLER": f"card:{req['task_id']}:helper"}
     first, *rest = routes
     rest = [r for r in rest if stub.host in r["hosts"]]
-    over = {"fallback_providers": [{"provider": r["provider"], "model": r["model"]} for r in rest], "fallback_model": None}
+    over = {"fallback_providers": [{"provider": r["provider"], "model": r["model"]} for r in rest], "fallback_model": None,
+            "memory": {"provider": "", "memory_enabled": False, "user_profile_enabled": False}}    # no key for its store is sent
     secrets: dict[str, str] = {}
     for route in (first, *rest):
         secrets |= (loop.lane_login(_task(req, route)) or ("", {}))[1]

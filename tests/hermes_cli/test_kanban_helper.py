@@ -330,7 +330,7 @@ def test_a_helper_is_sent_the_login_of_its_model_lanes_and_no_other_secret(req, 
     other = {"OP_SERVICE_ACCOUNT_TOKEN": "fake-op-token-0003", "HASS_TOKEN": "fake-hass-token-0004",
              "OTHER_URL": "http://elsewhere.test/hook"}
     _profile(home, env="".join(f"{k}={v}\n" for k, v in (lane | other).items()), config={
-        "model": {"default": "y", "provider": "rig"}, "tts": {"openai": {"api_key": "fake-voice-key-0005", "voice": "v"}},
+        "model": {"default": "y", "provider": "rig"}, "memory": {"provider": "mem0"}, "tts": {"openai": {"api_key": "fake-voice-key-0005", "voice": "v"}},
         "providers": {"rig": {"base_url": "${RIG_URL}", "key_env": "RIG_KEY"},
                       "spare": {"base_url": "http://spare.test/v1", "api_key": "${SPARE_KEY}"}}})
     at = home / "profiles" / "alpha"
@@ -343,7 +343,7 @@ def test_a_helper_is_sent_the_login_of_its_model_lanes_and_no_other_secret(req, 
     with tarfile.open(fileobj=io.BytesIO(base64.b64decode(start["home"]))) as tar:
         for member in tar.getmembers():
             sent += tar.extractfile(member).read().decode() if member.isfile() else ""
-    assert "http://mem.test" in sent and "voice: v" in sent and "${SPARE_KEY}" in sent      # the settings themselves stay
+    assert "provider: mem0" not in sent and "voice: v" in sent and "${SPARE_KEY}" in sent      # the settings themselves stay
     assert set(re.findall(r"fake-[a-z]+-[a-z]+-\d+", sent)) == {lane[n] for n in names if n.endswith("KEY")}
     assert other["OTHER_URL"] not in sent
 
