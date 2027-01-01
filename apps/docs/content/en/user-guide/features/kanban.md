@@ -1337,6 +1337,92 @@ or the value is not a plain true, commands stay in the background tier. The chil
 `tool terminal completed` log lines end in `tier=background` or `tier=normal`, the tier
 the command started in; a command on another host (SSH) has no such suffix.
 
+#### Copy of the chat, or a separate helper
+
+The child (helper) that reads a card event for a chat is one of two kinds:
+
+- **A copy of the chat** (a fork) runs on the chat's model and has the chat's conversation.
+  This is the default while the chat is live in the gateway.
+- **A separate helper** is a fresh child, normally on a model of its own. It gets a written
+  brief. It has none of the chat's history, and no summary of it either.
+
+Which one runs is a setting with three levels. The first level that is set decides:
+
+| Level | Where | Value |
+|---|---|---|
+| 1. one card | the line `wake-model: <slot>` in the card's body | a slot name such as `opus`, or `inherit` |
+| 2. one chat | `delegation.boomerang.wake_child.sessions.<home session id>` | a slot name, a model id, `provider/model`, or `inherit` |
+| 3. every chat | `delegation.boomerang.wake_child.model` | the same as level 2 |
+
+`inherit` means the chat's own model, so a copy. With no level set the result is the same. A
+card line takes slot names only, because a worker can edit a card's body and must not be able
+to pick a provider that the operator never chose.
+
+One chat back to a copy:
+
+```bash
+hermes config set delegation.boomerang.wake_child.sessions.20261231_004328_33bff217 inherit
+```
+
+Every chat back to a copy, except where a card line or an entry for one chat says otherwise:
+
+```bash
+hermes config set delegation.boomerang.wake_child.model inherit
+```
+
+Both commands save the value and then print that the key is not a recognized one. The gateway
+does read it; `--force` leaves that notice out. `hermes kanban show <card>` prints the home
+session id as `session`. An entry belongs to that one session id, so a chat that gets a new id,
+for example after `/new`, needs a new entry. Every level is read again for each event, with no
+restart: the card line when the gateway takes the event, the two config keys when its helper
+is about to start.
+
+The brief of a separate helper holds:
+
+- the event's own text, quoted as data and not as an instruction
+- the type of the event and the actions allowed for that type
+- a checklist for that type, when the type has one (a blocked card, a first review read, a
+  job's report and some others do; a completed card does not)
+- a sentence that says it is a fresh helper without the chat's conversation, and that it must
+  read the card, its comments and the linked PR before it decides
+- the format of its answer: one verdict block at the end, with the action, the evidence and a
+  one-line summary
+- with `delegation.boomerang.wake_child.brief_facts: true`, the card, its PR and the rules for
+  that type, as described above; the helper is then told to read only what is still missing
+
+A copy gets the same brief without the fresh-helper sentence. Everything else a separate helper
+reads itself with its tools: the card, its comments, the PR with its checks and diff, files and
+logs. Neither kind can change the board. A write is refused, except a comment, which is marked
+as a subagent's. The helper returns a verdict, and the gateway checks it and carries it out.
+
+A separate helper cannot know what is only in the chat: a decision, an exception or a
+preference that was said there and written down nowhere else. Put decisions in a comment on
+the card, where every helper reads them.
+
+The trade, measured from 2026-12-30 to 2027-01-01 on one fleet (yours will differ):
+
+| | Copy of the chat | Separate helper |
+|---|---|---|
+| Median run | 109 s | 479 s |
+| Median model calls | 3 | 9 |
+| Uses the chat model's allowance | yes | no, as long as it stays on its own model |
+
+A copy is not always possible, also when the setting asks for one:
+
+- **The chat is in the middle of a turn.** The copy is cut at the last request the chat
+  completed. When there is nothing to cut yet, for example because the turn has only just
+  started, the event waits up to 300 seconds. After that no helper runs, and the event itself
+  goes to the chat with a line that says the session was busy.
+- **The chat's prompt cache cannot be reused**, for example because the chat has been idle too
+  long or its provider does not support copies. No helper runs, and the event itself goes to
+  the chat.
+- **The effort is overridden** (`wake-effort: <level>` on the card,
+  `delegation.boomerang.wake_child.effort_sessions.<home session id>` or
+  `delegation.boomerang.wake_child.effort`, in the same order). Another effort than the chat's
+  own changes the request, so a fresh helper runs on the chat's model with that effort.
+- **The chat is not live in the gateway**, for example right after a restart. A fresh helper
+  runs on the chat's model, or on the `opus` slot when the chat is on a flagship model.
+
 With `delegation.boomerang.wake_child.model` set, a child runs on that model instead
 of the chat's own. It copies nothing of the chat, so it starts at once while the chat is in
 the middle of a turn. A slot name (`opus`) runs on `wake_child.provider` when that is set,
@@ -1393,6 +1479,8 @@ survives a gateway restart. When there is no answer, the event goes to the chat 
 `no helper answer: <reason>`. `<HERMES_HOME>/logs/kanban-helpers.log` has one line at each
 start and end, with the host and the seconds per model call and per tool call. To go back, set
 the type to `studio`: children already running finish, and no new one starts on the pool.
+
+#### When a waiting wake's turn comes
 
 When a waiting wake's turn comes, the emergency stop
 (`<HERMES_HOME>/state/boomerang-wake.disabled`), the card and its home session are
