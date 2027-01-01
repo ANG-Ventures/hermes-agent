@@ -463,21 +463,25 @@ def forward_board(link: Link) -> None:
         _record_kanban_budget_exhausted=lambda _task, used, limit, _logger: quiet("budget", used=used, max=limit))
 
 
+def pack_store(store: Path) -> str:
+    """A snapshot of the per-run ``store`` as the stub imports it (``import_transcript``), packed for a JSON line."""
+    from persistence_assembly import AdminUnsupported, open_store_admin
+    admin = open_store_admin(store)
+    with tempfile.TemporaryDirectory(prefix="transcript-", dir=store.parent) as tmp:
+        copy = Path(tmp) / "state.db"           # one file: the live store keeps recent rows in its WAL
+        if isinstance(admin, AdminUnsupported) or not admin.backup_to(copy):
+            raise OSError("no snapshot of the store")
+        return base64.b64encode(gzip.compress(copy.read_bytes())).decode()
+
+
 def send_transcript_home(link: Link, home: Path) -> None:
     """Send a snapshot of the per-run store over ``link`` for the stub to import. Never raises: a store that was not
-    imported stays on this host, at the path in the card's ``loop_host_started`` event."""
+    imported stays on this host, and the dispatcher fetches it (``kanban_loop_transcript``)."""
     store = home / "state.db"
     if not store.exists():
         return
     try:
-        from persistence_assembly import AdminUnsupported, open_store_admin
-        admin = open_store_admin(store)
-        with tempfile.TemporaryDirectory(prefix="transcript-", dir=home) as tmp:
-            copy = Path(tmp) / "state.db"           # one file: the live store keeps recent rows in its WAL
-            if isinstance(admin, AdminUnsupported) or not admin.backup_to(copy):
-                raise OSError("no snapshot of the store")
-            packed = base64.b64encode(gzip.compress(copy.read_bytes())).decode()
-        why = "" if link.request("transcript", store=packed) else "the stub refused it"
+        why = "" if link.request("transcript", store=pack_store(store)) else "the stub refused it"
     except Exception as exc:
         why = f"{type(exc).__name__}: {exc}"
     if why:
