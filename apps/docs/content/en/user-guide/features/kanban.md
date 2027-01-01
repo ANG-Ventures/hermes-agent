@@ -1395,6 +1395,24 @@ reads itself with its tools: the card, its comments, the PR with its checks and 
 logs. Neither kind can change the board. A write is refused, except a comment, which is marked
 as a subagent's. The helper returns a verdict, and the gateway checks it and carries it out.
 
+With `delegation.boomerang.wake_child.lean: true` (default `false`) a separate helper starts small:
+
+- its brief says what each allowed action means and which verdict the gateway accepts, so it loads no
+  skill for that
+- it has ten tools (`terminal`, `process_manage`, `read_file`, `write_file`, `patch`, `search_files`,
+  `execute_code`, `skill_view`, `skill_search`, `lcm_status`), less any the chat or a toolset cap on
+  its route leaves out, and no MCP tools. A cap that holds none of the ten is kept,
+  without the tool that starts subagents
+- its skills index lists the skills such helpers load; it can still find and load every other one with
+  `skill_search` and `skill_view`
+
+The key is read each time a helper starts, so a change needs no restart and leaves running helpers
+alone. A copy is the same with the key on or off, and so is a helper that runs on a pool host.
+
+```bash
+hermes config set delegation.boomerang.wake_child.lean true
+```
+
 A separate helper cannot know what is only in the chat: a decision, an exception or a
 preference that was said there and written down nowhere else. Put decisions in a comment on
 the card, where every helper reads them.
@@ -1468,10 +1486,13 @@ delegation:
     wake_child:
       placement:
         main_train: pool     # results of a main-branch train; the only type that can say pool
-      pool_profile: helper   # required for pool: the worker profile whose settings and logins the host is sent
+      pool_profile: helper   # required for pool: the worker profile whose settings the host is sent, and the login of the child's model routes
 ```
 
 Both settings are read from the gateway's own `config.yaml`, also for a chat of another profile.
+Nothing else of the profile's `.env` is sent, so a pool child has no memory store, and a web
+search backend that needs a key does not work in it. Its processes start with a fixed list of the
+host's environment variables.
 A pool child reads the card first, in code. Its only board tools are `kanban_show`,
 `kanban_attachments` and `kanban_attachment_read`, and its answer
 is one record on the card (`boomerang_helper_answer`) that names the newest card event it saw.

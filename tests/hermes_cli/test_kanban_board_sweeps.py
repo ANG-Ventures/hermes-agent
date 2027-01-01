@@ -188,21 +188,15 @@ def test_kanban_wakes(boards):
     assert seen == (ONE if boards.pinned else ["default", "second"])
 
 
-@pytest.mark.parametrize("dedupe", [False, True])
-def test_kanban_notify_repair(boards, capsys, dedupe):
-    from hermes_cli.kanban import _cmd_notify_repair
+def test_kanban_notify_repair(boards, capsys):
+    from hermes_cli.kanban import _cmd_notify_repair_dedupe
 
-    refused = ["default", "gone"] if dedupe and boards.pinned else []   # --dedupe opens each board by name
+    refused = ["default", "gone"] if boards.pinned else []   # it opens each board by name
     with boards.visits() as seen:
-        rc = _cmd_notify_repair(argparse.Namespace(all_boards=True, dedupe=dedupe, json=True, dry_run=True))
+        rc = _cmd_notify_repair_dedupe(argparse.Namespace(all_boards=True, json=True))
     assert rc == bool(refused)
     assert seen == (ONE if boards.pinned else LIVE)
-    out = capsys.readouterr()
-    if dedupe:
-        assert [f["board"] for f in json.loads(out.out)["failed"]] == refused
-    else:
-        assert out.err == ""
-        assert [r["board"] for r in json.loads(out.out)["rows"]] == (LIVE if boards.pinned else ["default", "second"])
+    assert [f["board"] for f in json.loads(capsys.readouterr().out)["failed"]] == refused
 
 
 def test_kanban_boards_list(boards, capsys):

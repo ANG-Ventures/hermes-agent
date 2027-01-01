@@ -29,6 +29,7 @@ if TYPE_CHECKING:
 
 # The three plain modes are the only STORED modes.
 from hermes_cli.kanban_constants import BOOMERANG_REQUEST_MODES, NOTIFY_DELIVERY_MODES as _NOTIFY_DELIVERY_MODES
+from hermes_cli.kanban_records_schema import _CLOSED
 # Modes that start an agent turn in the subscriber's session.
 NOTIFY_WAKE_MODES = ("notify+wake", "wake")
 
@@ -1875,7 +1876,7 @@ def backfill_homes(conn: sqlite3.Connection, *, apply: bool) -> tuple[dict[str, 
                             "creators", "subs", "subs_without", "wakes_without"), 0)
     lines: list[str] = []
     for task_id, session_id in conn.execute(
-            "SELECT id, session_id FROM tasks WHERE status NOT IN ('done', 'archived') ORDER BY id").fetchall():
+            f"SELECT id, session_id FROM tasks WHERE status NOT IN {_CLOSED} ORDER BY id").fetchall():
         counts["cards"] += 1
         counts["creators"] += _fill_creator(conn, task_id, apply=apply)
         try:

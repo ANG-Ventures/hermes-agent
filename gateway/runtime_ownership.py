@@ -15,6 +15,7 @@ from pathlib import Path
 import stat
 import threading
 import time
+from typing import IO
 from hermes_dir_acl import make_user_dir
 
 logger = logging.getLogger(__name__)
@@ -149,8 +150,24 @@ def _still_names(path: Path, fd: int) -> bool:
 # Homes whose gateway.lock a ProfileOwnership in THIS process holds right now, with the pid that
 # took it. A forked child answers False here, but it shares the flock's open file description and
 # the inherited process_ownership, so runtime_lock_held_elsewhere() still answers False for it too.
-_held_here: dict[Path, int] = {}
+# With the pid, the ``os.fstat`` of the lock it holds (``_held_as``).
+_held_here: dict[Path, tuple[int, os.stat_result]] = {}
 _held_here_mutex = threading.Lock()
+
+
+def _held_as(home: Path, locks: dict[Path, os.stat_result]) -> Path | None:
+    """The one of the held homes that *home* is: by its canonical path, else by the lock. A disk that ignores
+    case opens ``Profiles/lab`` as ``profiles/lab`` and ``resolve()`` keeps either spelling; both have the one
+    ``gateway.lock``. *locks* is what each reservation HOLDS, never a new look at its path: a folder put in the
+    place of a reserved one has a lock of its own, which nobody here holds."""
+    canonical = canonical_home(home)
+    if canonical in locks:
+        return canonical
+    try:
+        info = os.lstat(canonical / 'gateway.lock')
+    except OSError:
+        return None
+    return next((other for other, lock in locks.items() if _same_inode(lock, info)), None)
 
 
 def held_by_this_process(home: Path) -> bool:
@@ -158,12 +175,13 @@ def held_by_this_process(home: Path) -> bool:
     secondary, a maintenance reservation) holds *home*'s ``gateway.lock`` now. Unlike the lock
     record, which outlives :meth:`ProfileOwnership.release`, this is cleared on release."""
     with _held_here_mutex:
-        return _held_here.get(canonical_home(home)) == os.getpid()
+        held = _held_as(home, {path: lock for path, (_pid, lock) in _held_here.items()})
+        return held is not None and _held_here[held][0] == os.getpid()
 
 
 class ProfileOwnership:
     def __init__(self):
-        self._handles: dict[Path, object] = {}
+        self._handles: dict[Path, IO[str]] = {}
         self._writers: list[threading.Thread] = []
         self._mutex = threading.RLock()
 
@@ -171,6 +189,9 @@ class ProfileOwnership:
     def homes(self) -> tuple[Path, ...]:
         with self._mutex:
             return tuple(self._handles)
+
+    def _locks(self) -> dict[Path, os.stat_result]:
+        return {home: os.fstat(handle.fileno()) for home, handle in self._handles.items()}
 
     def reserve(self, homes, *, purpose: str | None = None) -> None:
         """``purpose`` marks a maintenance reservation in the lock record, so a contender can tell
@@ -183,6 +204,8 @@ class ProfileOwnership:
                     if home in self._handles:
                         continue
                     make_user_dir(home, mode=0o700, parents=True, exist_ok=True)
+                    if _held_as(home, self._locks()) is not None:
+                        continue  # a second spelling of a home this already holds: its own lock would refuse it
                     path = home / 'gateway.lock'
                     fd = _open_lock(path)
                     handle = os.fdopen(fd, 'r+', encoding='utf-8')  # windows-footgun: ok — write-only
@@ -202,7 +225,7 @@ class ProfileOwnership:
                         raise
                     self._handles[home] = handle
                     with _held_here_mutex:
-                        _held_here[home] = os.getpid()
+                        _held_here[home] = (os.getpid(), os.fstat(handle.fileno()))
                     added.append(home)
             except BaseException:
                 for home in reversed(added):
@@ -211,7 +234,7 @@ class ProfileOwnership:
 
     def owns(self, home: Path) -> bool:
         with self._mutex:
-            return canonical_home(home) in self._handles
+            return canonical_home(home) in self._handles or _held_as(home, self._locks()) is not None
 
     def release(self, home: Path) -> None:
         from gateway.status import _release_file_lock

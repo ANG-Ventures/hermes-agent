@@ -167,11 +167,14 @@ def test_a_childs_comment_leaves_a_writable_connection_writable(monkeypatch, tmp
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("HERMES_DELEGATED_CHILD_CONTEXT", str(fenced))
     (own / "config.yaml").write_text("records:\n  conversations: 'shadow'\n  card_homes: 'shadow'\n", encoding="utf-8")
-    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db as kb, kanban_db_notify as kbn
 
     with kb.connect_closing() as conn:
         tid = kb.create_task(conn, title="t", session_id="operator:apollo", session_explicit=True)
         assert kb.set_task_session(conn, tid, None)
-        assert kb.backfill_unhomed(conn) == [tid]    # its comment is in the transaction that empties the home
+        with kb.write_txn(conn):    # a comment in the transaction that empties the home
+            conn.execute("UPDATE tasks SET home_kind = NULL WHERE id = ?", (tid,))
+            kbn.home_changed(conn, tid)
+            kb.add_comment(conn, tid, author="apollo", body="no home")
         assert conn.execute("SELECT home_kind FROM tasks WHERE id = ?", (tid,)).fetchone()[0] == "none"
         assert kb.complete_task(conn, tid, summary="done")

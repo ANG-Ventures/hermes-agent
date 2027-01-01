@@ -993,6 +993,6 @@
    "placement:Mirror",
    "placement:MirrorPlaced"
   ],
-  "finding": "Card t_56947415: a script's note is written as a delivery is, marker first. The models have one such writer (`Mirror`); skill verify-session-placement does not list this one yet."
+  "finding": "Card t_56947415: a script's note is written as a delivery is, marker first. The models have one such writer (`Mirror`)."
  }
 }
