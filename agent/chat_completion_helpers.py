@@ -69,6 +69,7 @@ from agent.message_metadata import (
     take_answered_call_id,
 )
 from agent.message_sanitization import (
+    provider_owns_transcript,
     _sanitize_messages_surrogates, _sanitize_surrogates, _SurrogateSplicer, _splice_surrogates, _repair_tool_call_arguments,
     normalize_finish_reason as _normalize_finish_reason, strip_images_for_rejecting_model,
 )
@@ -2504,7 +2505,7 @@ def _build_chat_completions_kwargs(agent, api_messages, tools_for_api, reasoning
     # Strip image parts on both paths; registered providers used to bypass this.
     compat = resolve_request_compat(**request_compat_inputs(agent, profile=_profile))
     api_messages = agent._prepare_messages_for_non_vision_model(api_messages)
-    _envelope = request_envelope(agent, api_messages) if getattr(_profile, "owns_transcript", False) is True else None
+    _envelope = request_envelope(agent, api_messages) if provider_owns_transcript(agent.provider, agent.model) else None
     _common = dict(request_compat=compat, model=agent.model, messages=api_messages,
         tools=tools_for_api, base_url=agent.base_url, timeout=agent._resolved_api_call_timeout(),
         max_tokens=agent.max_tokens, ephemeral_max_output_tokens=_ephemeral_out,
