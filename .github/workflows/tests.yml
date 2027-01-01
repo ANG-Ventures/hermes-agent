@@ -585,7 +585,7 @@ jobs:
     # CI_E2E_VM_ENABLED is 'true' AND the Studio load gate (hermes-home
     # scripts/ci-e2e-vm-gate.py) has set CI_E2E_VM_ROUTE=open (an ace-e2e-vm host
     # reports load1 < nproc-8 and no inference/transcode burst), the job goes to
-    # the ace-e2e-vm runner on ACE-AI / ACE-MEDIA. Otherwise it falls through to
+    # the ace-e2e-vm runner on the pool hosts. Otherwise it falls through to
     # the unchanged static tail below.
     # TRUST GUARD (same rule as CI_BLACKSMITH_SLICES above): only push, merge_group and same-repo
     # pull_request may reach the VM class. Fork PRs and workflow_dispatch never leave GitHub /

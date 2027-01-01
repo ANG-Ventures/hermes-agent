@@ -1323,7 +1323,7 @@ def _account_home_board_root() -> Optional[Path]:
     redirects its home first lost the deployed root (Prism round 2, #1873). The
     board files on disk are the identity; nothing a process sets can move them.
     Inert on fleet hosts: no ``~/kanban.db`` exists there (checked Studio and
-    ace-ai 2026-10-10).
+    a pool host 2026-10-10).
     """
     from hermes_state_roots import account_home as _os_account_home
     state = sys.modules.get("hermes_state")
@@ -21077,7 +21077,7 @@ def _ownership_birth(pid: int) -> Optional[float]:
 # alive, so both must come from one clock whose birth reading cannot run early
 # by more than the slack (Prism fe32a904b73f). Linux psutil adds /proc/stat
 # ``btime``, an INTEGER second, so its epoch create_time reads up to ~1 s early
-# (ACE-AI: 0.093 s). /proc/<pid>/stat starttime against CLOCK_BOOTTIME has no
+# (a pool host: 0.093 s). /proc/<pid>/stat starttime against CLOCK_BOOTTIME has no
 # btime term and floors only to one tick (1/CLK_TCK, 10 ms). macOS reports
 # create_time from p_starttime in microseconds. Unverified platforms keep the
 # 2 s bound (integer btime + one tick, operator ruling 2026-11-01).
@@ -21480,7 +21480,7 @@ def _cmdline_profile_cards(cmdline) -> set[str]:
     Chrome on Linux rewrites its argv area for its process title, and the
     kernel's ``/proc/<pid>/environ`` window sits right after argv, so every
     Chrome process reads back an environment WITHOUT the run identity
-    (measured on ACE-AI: 0 of 11 chrome processes kept
+    (measured on a pool host: 0 of 11 chrome processes kept
     ``HERMES_KANBAN_TASK``; their ``cat`` helpers did). A browser profile
     under the card workspace (``.../workspaces/<card>/...`` or
     ``<repo>/.worktrees/<card>/...``) still names the card in its argv.
@@ -21585,7 +21585,7 @@ def _run_env_escapees(task_id: str, run_id: int) -> list[tuple[int, int]]:
 
 #: Lower-bound slack on a member's birth time. Linux psutil derives
 #: ``create_time`` from ``/proc/stat`` ``btime``, an INTEGER second, so a
-#: process can read as born up to 1 s before it was (ACE-AI: btime fraction
+#: process can read as born up to 1 s before it was (a pool host: btime fraction
 #: 0.0855 s, child births read 0.093 s early). Same slack as
 #: :func:`_owned_identities`.
 _BIRTH_SLACK_SECONDS = 1.0

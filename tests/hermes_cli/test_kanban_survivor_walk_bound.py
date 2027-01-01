@@ -1,7 +1,7 @@
 """Survivor enumeration must be PRUNED and BOUNDED, never an unbounded walk.
 
 Card t_6c46905a. `kanban_complete` on any card whose workspace is
-`dir@/Users/alexgierczyk/.hermes` hung with NO output and NO error until killed
+`dir@~/.hermes` hung with NO output and NO error until killed
 (200 s+ across three attempts; the tool died at its 420 s ceiling having written
 no terminal state at all). `faulthandler` caught it inside `pathlib.is_symlink`
 under the `os.walk` in `_repos`.

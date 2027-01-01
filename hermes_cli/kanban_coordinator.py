@@ -323,8 +323,8 @@ def same_host(one: str, other: str, root: Optional[Path] = None) -> bool:
     host labels, declared aliases, each exactly as written there) are compared by its id. Any other name is the same
     host as its exact self and nothing else: no name is known by its first label, because two computers may share
     one (``node.prod.example``, a guest that calls itself ``node``), and a card that names the first home's files
-    must not start on the other. So a computer whose name changes with its network (``Mac-Studio.local``,
-    ``Mac-Studio.lan``) is known again only when the registry lists both; otherwise it is a guest and its cards
+    must not start on the other. So a computer whose name changes with its network (``My-Mac.local``,
+    ``My-Mac.lan``) is known again only when the registry lists both; otherwise it is a guest and its cards
     wait."""
     names = [str(name).strip().lower() for name in (one, other)]
     if names[0] == names[1]:

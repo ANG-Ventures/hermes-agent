@@ -238,7 +238,7 @@ def test_provenance_is_the_kernels_created_event(home, ledger, monkeypatch):
         assert mb["class"] == "worker" and mb["task"] == "t_deadbeef"
 
 
-def test_ephemeral_lane_plans_a_ci_box_lease_for_an_ace_ai_worker(home, ledger):
+def test_ephemeral_lane_plans_a_default_host_lease_for_another_hosts_worker(home, ledger):
     with kb.connect_closing() as conn:
         tid = _card(conn, skills=["browser-phase1-ephemeral"],
                     body='host: ace-ai\nneeds: [{kind: resource, name: "browser:ephemeral"}]\n')
@@ -454,7 +454,7 @@ def _live_env(conn, plan=None):
     return res, got
 
 
-def test_join_spawns_the_ace_ai_ephemeral_with_the_lease_env_only(home, ledger, join):
+def test_join_spawns_the_pool_host_ephemeral_with_the_lease_env_only(home, ledger, join):
     calls, _ = join
     with kb.connect_closing() as conn:
         tid = _card(conn, body=EPH_BODY)
@@ -474,7 +474,7 @@ def test_join_spawns_the_ace_ai_ephemeral_with_the_lease_env_only(home, ledger, 
         assert ev["host"] == "ci-box" and ev["source_host"] == "ace-ai" and ev["name"] == "eph-ci-box-x"
 
 
-def test_join_spawns_a_ci_box_placed_ephemeral_on_ci_box(home, ledger, join):
+def test_join_spawns_a_default_host_placed_ephemeral_there(home, ledger, join):
     """t_36b46ab2: a card placed ON ci-box joins its own ci-box ephemeral (source_host ci-box), never browser_join_off."""
     calls, _ = join
     with kb.connect_closing() as conn:

@@ -149,7 +149,7 @@ def _code_token(tok: str) -> bool:
     if not (any(c.isdigit() for c in t) and any(c.isalpha() for c in t)):
         return False
     if _HEX_GROUPS.fullmatch(t) and len({len(g) for g in t.split("-")}) == 1:
-        return True  # a fixed-width hex recovery code; spark-e047 and msa2-1 are not hex throughout (Prism e760bde5920a)
+        return True  # a fixed-width hex recovery code; a host name with a hex tail is not hex throughout (Prism e760bde5920a)
     runs = len(_ALNUM_RUN.findall(t))
     if runs >= 3 and any(c.islower() for c in t) and any(c.isupper() for c in t):
         return True  # k7Qp2xRa; a capitalised word plus digits (Windows11, iPhone16) is a word

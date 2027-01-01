@@ -13,7 +13,7 @@ card that loads it inherits the binding:
   construction: the probe reads ``/proc/loadavg``).
 
 ``host_affinity: <fleet host>`` (any value but ``studio``) means the opposite
-kind of binding (card t_9eeb9c40): the work TARGETS that host over ssh (ACE-AI's
+kind of binding (card t_9eeb9c40): the work TARGETS that host over ssh (a pool host's
 GPUs, its Bambuddy), so the card may only run where the reach matrix proves a
 route to it (:func:`manifest_targets` feeds ``reach_allowed_hosts``). It is
 never a pin: the target host's own pool worker usually cannot do the work

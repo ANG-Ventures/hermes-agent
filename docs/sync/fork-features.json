@@ -6071,7 +6071,7 @@
       "tests/tools/test_browser_lease_screenless.py",
       "tests/fork_canaries/test_fork_canary_kanban_browser_rail.py::test_placed_worker_does_not_resolve_its_endpoint_to_this_machine_s_browser",
       "tests/fork_canaries/test_fork_canary_kanban_browser_rail.py::test_browser_cdp_names_the_missing_rail_and_its_fix",
-      "tests/hermes_cli/test_browser_resolution_gate.py::test_join_spawns_the_ace_ai_ephemeral_with_the_lease_env_only"
+      "tests/hermes_cli/test_browser_resolution_gate.py::test_join_spawns_the_pool_host_ephemeral_with_the_lease_env_only"
     ],
     "paths": [
       "agent/tool_executor.py",
