@@ -138,15 +138,18 @@ def _pr_facts(entry: dict, payload: dict) -> str:
     return "".join(said) + (f"; {len(refs) - _PRS_MAX} more PRs" if len(refs) > _PRS_MAX else "")
 
 
+def cut(text: str) -> str:
+    return text if len(text) <= LINE_MAX else text[:LINE_MAX - len(_MORE)].rstrip() + _MORE
+
+
 def line(entry: dict, event: Event) -> str:
     """The event as the chat reads it, facts first, so that a cut takes only the event's own words (blocking)."""
     label, detail = TYPES.get(event.type, (event.type, _said))
     title = str(entry.get("title") or "")
     title = title if len(title) <= _TITLE_MAX else title[:_TITLE_MAX - 1] + "…"
     facts = f"card {entry.get('status')}, {entry.get('assignee') or 'no assignee'}{_pr_facts(entry, event.payload)}"
-    text = " ".join(f"[card event] {entry['task_id']} \"{title}\": {label}. At {time.strftime('%H:%M')}: {facts}. "
-                    f"{detail(event.payload)}".split())
-    return text if len(text) <= LINE_MAX else text[:LINE_MAX - len(_MORE)].rstrip() + _MORE
+    return cut(" ".join(f"[card event] {entry['task_id']} \"{title}\": {label}. At {time.strftime('%H:%M')}: {facts}. "
+                        f"{detail(event.payload)}".split()))
 
 
 async def send(runner: Any, entry: dict, state: Any, event: Event) -> None:
