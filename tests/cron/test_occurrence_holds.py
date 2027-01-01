@@ -210,12 +210,13 @@ def test_a_tool_edit_goes_by_the_deadline_of_a_hold_that_moved_the_job_further(h
 
 
 @pytest.mark.parametrize('mode', ['off', 'shadow', 'on'])
-def test_an_expression_edited_away_and_back_keeps_its_own_next_slot(home, clock, monkeypatch, mode):  # health: allow F811 -- pytest fixtures
-    """The deadline, 11:51, is no slot of the hourly job: it runs at 12:00, as without the edits."""
+@pytest.mark.parametrize('hold, deadline', [(10200, '11:51'), (7200, '11:01')])  # near its next slot, and far from it
+def test_an_expression_edited_away_and_back_keeps_its_own_next_slot(home, clock, monkeypatch, mode, hold, deadline):  # health: allow F811 -- pytest fixtures
+    """The deadline is no slot of the hourly job: it runs at 12:00, as without the edits."""
     _switch(home, mode)
     assert _fires_after_edits(
-        home, clock, monkeypatch, [('09:01', '0 20 * * *'), ('09:31', HOURLY)], hold=10200, at='12:00:00',
-        schedule=HOURLY, scans=['09:02', '09:32', '11:51', '11:55', '12:00']) == ['12:00']
+        home, clock, monkeypatch, [('09:01', '0 20 * * *'), ('09:31', HOURLY)], hold=hold, at='12:00:00',
+        schedule=HOURLY, scans=['09:02', '09:32', deadline, '11:55', '12:00']) == ['12:00']
 
 
 @pytest.mark.parametrize('mode, tool', [('off', False), ('shadow', False), ('on', False), ('on', True)])

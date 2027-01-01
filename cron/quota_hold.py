@@ -191,8 +191,9 @@ def is_recovery_fire(job: dict[str, Any], next_run: str) -> bool:
     if not parked:
         return False
     until, failed_expr = parked
-    planned = failed_expr == job["schedule"].get("expr") and not (job.get("last_run_at") and _slot_since_run(job, until))
-    return planned or _edit_owes_slot(job, until, failed_expr)
+    if failed_expr == job["schedule"].get("expr"):
+        return not (job.get("last_run_at") and _slot_since_run(job, until))
+    return _edit_owes_slot(job, until, failed_expr)
 
 
 def edited_hold(job: dict[str, Any], next_run: str) -> Optional[tuple[datetime, Optional[str]]]:
