@@ -197,14 +197,16 @@ NEW, OLD = "c" * 40, "d" * 40
 
 
 @pytest.fixture
-def two_builds(req, monkeypatch):
+def two_builds(req, home, monkeypatch):  # noqa: F811
     """Right after a deploy: ``full`` alone has the new commit, ``behind-1`` and ``behind-2`` the one before it."""
     from hermes_cli import kanban_loop_host as klh, kanban_worker_pool as kwp
+    _profile(home, env="RIG_KEY=fake-rig-key-01\n", config={
+        "model": {"default": "m", "provider": "rig"}, "providers": {"rig": {"base_url": "http://rig.test/v1", "key_env": "RIG_KEY"}}})
+    monkeypatch.setitem(req, "routes", [{"provider": "rig", "model": "m"}])
     names = ("full", "behind-1", "behind-2")
     monkeypatch.setattr(klh, "green_hosts", lambda: frozenset(names))
     monkeypatch.setattr(klh, "commit_on", lambda host: NEW if host == "full" else OLD)
     monkeypatch.setattr(klh, "_has_commit", lambda _c, floor: floor == hs.LIMITS_COMMIT)
-    monkeypatch.setattr(hs.loop, "login_url", lambda _task: "http://rig.test/v1")
     monkeypatch.setattr(klh, "_door_hosts", lambda _url: None)
     monkeypatch.setattr(kwp, "load_pool", lambda *_a, **_k: (
         [SimpleNamespace(name=n, state="active", profiles=("alpha",)) for n in names], []))
