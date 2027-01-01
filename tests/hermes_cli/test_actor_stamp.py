@@ -453,7 +453,8 @@ def test_first_comment_looks_before_the_write_lock(home, board, looks, mode):
     c, tid = board
     rec.switch(home, actors=mode)
     kb.add_comment(c, tid, 'default', 'note')
-    assert looks == [('worker', False), ('gateway', False)]
+    # A coverage comment is also a verdict, whose row is written on every board: its author is proved as well.
+    assert looks == [('worker', False), ('gateway', False)] * (2 if verb == 'send back' else 1)
     assert last(c)[1] == 'gateway'
 
 

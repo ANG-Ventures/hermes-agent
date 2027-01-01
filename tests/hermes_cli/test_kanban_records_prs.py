@@ -133,7 +133,9 @@ def test_a_failing_writer_fails_the_board_write_whatever_the_switch_says(home, c
 
 
 def _late(monkeypatch, act):
-    """``act`` runs after the commit of the next board write and before its shadow rows."""
+    """``act`` runs after the commit of the next board write and before its shadow rows, which a
+    board only has while the break-glass is set."""
+    rec.switch(kb.kanban_home(), prs="shadow", mandatory_writes="shadow")
     real = kr._own_transaction
 
     def late(*args):
