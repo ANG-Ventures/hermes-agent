@@ -569,6 +569,17 @@ def model_meta_to_send() -> dict[str, dict]:
     return rows | {key: {**(rows.get(key) or _meta_row(key) or {}), "tier": tier} for key, tier in tiers.items()}
 
 
+#: Views ``model-registry.py render`` writes for the fleet's lane plugins: the Claude ids each lane family serves, and
+#: the slot names the cpa serves. The plugins read them in ``<root>/config``; nothing here does.
+PLUGIN_VIEWS = ("claude-models.json", "cpa-slot-aliases.json")
+
+
+def plugin_views_to_send() -> dict[str, dict]:
+    """``{file name: content}`` of the ``PLUGIN_VIEWS`` this home has, for another computer's home (t_f2bee8f4)."""
+    views = {name: _cached_view(name, lambda data: data, None) for name in PLUGIN_VIEWS}
+    return {name: view for name, view in views.items() if isinstance(view, dict)}
+
+
 def _meta_row(model: Optional[str]) -> Optional[dict]:
     """The registry row of ``model`` (a slot resolves first), or None. A built-in id has no row: the
     built-in tables answer for it alone (:func:`agent.model_identity.model_identity`, t_856b2f96)."""
@@ -889,9 +900,11 @@ def _read_tier(rows: dict[str, str], model: str, provider: Optional[str]) -> Opt
 __all__ = [
     "CATALOG_TTL_SECONDS",
     "MODEL_TIERS",
+    "PLUGIN_VIEWS",
     "PRICING_KEYS",
     "model_meta_to_send",
     "model_meta_view",
+    "plugin_views_to_send",
     "registry_context_length",
     "registry_family",
     "registry_pricing",
