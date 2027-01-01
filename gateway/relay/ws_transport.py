@@ -1354,7 +1354,8 @@ class WebSocketRelayTransport:
             return
         setattr(event, "_relay_link", link)
         if buffer_id:
-            setattr(event, "_relay_ack", partial(self._ack_now, str(buffer_id), event, link))
+            given: Any = event
+            given._relay_ack = partial(self._ack_now, str(buffer_id), event, link)
         try:
             with relay_callback(self, event):
                 admitting = await self._inbound(event)
@@ -1390,7 +1391,7 @@ class WebSocketRelayTransport:
     async def _ack_now(self, buffer_id: str, event: Any, link: Any) -> None:
         """ACK a frame ahead of its handler's end, once (``session_ingress_live_turn.let_go``)."""
         if not getattr(event, "_relay_acked", False) and link is self._ws:
-            setattr(event, "_relay_acked", True)
+            event._relay_acked = True
             await self._send_inbound_ack(buffer_id)
 
     def _ack_admitted(self, admission: asyncio.Task, buffer_id: Optional[str], source: SessionSource,
