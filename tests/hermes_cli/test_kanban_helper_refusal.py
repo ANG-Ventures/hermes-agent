@@ -34,7 +34,7 @@ class Link:
             out.write_text(json.dumps(msg))
         return {"text": "THE CARD", "as_of": 1} if op == "card" else None
 
-remote.run(Link(), {"env": {}, "secret_names": [], "helper": {
+remote.run(Link(), {"env": {}, "secret_names": [], "helper": {"grant": "G",
     "goal": "GOAL", "model": "first-model", "provider": "first", "seconds": 600}}, home)
 """
 

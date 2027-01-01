@@ -58,7 +58,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Collection, Optional
 
-from hermes_cli import kanban_helper_sent
 from hermes_cli._startup_fast import project_root_str
 
 logger = logging.getLogger(__name__)
@@ -410,6 +409,7 @@ def home_tar(home: Path, over: Optional[dict] = None, keys: Optional[Collection[
     which is sent only what ``kanban_helper_sent`` names."""
     import hermes_yaml as yaml
     from agent.prompt_trim import OFF_FILE
+    from hermes_cli import kanban_helper_sent
     from hermes_cli.config import read_user_config_raw
     cfg = read_user_config_raw(home / "config.yaml")
     derived = derive_config(cfg)
