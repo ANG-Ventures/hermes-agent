@@ -177,3 +177,21 @@ def test_undo_owners_verb(c, capsys, monkeypatch):
 def test_approved_card_on_the_machine_lane_is_on_hold(c, assignee, held):
     tid = parked(c, 'land', assignee)
     assert kb.review_on_hold(c, tid, assignee) is held
+
+
+@pytest.mark.parametrize('delegate', [False, True])
+def test_an_attachment_read_moves_no_wait(c, delegate):
+    """Reading a file is no evidence about the review: an operator's land hold stands (t_4948f32a)."""
+    from contextlib import nullcontext
+
+    from agent.delegation_context import delegated_child_context
+    tid = parked(c, 'land')
+    att = kb.get_attachment(c, kb.add_attachment(c, tid, filename='a', stored_path='/a'))
+    waits.close_waits(c, tid, scope='review', state='released')     # attaching is a card event and may project
+    waits.open_wait(c, tid, scope='review', kind='land', target=TARGET)
+    before = c.execute('SELECT * FROM task_waits ORDER BY id').fetchall()
+    with delegated_child_context('child') if delegate else nullcontext():
+        kb.record_attachment_read(c, att, by='worker')
+    assert [e.kind for e in kb.list_events(c, tid)][-1] == 'attachment_read'
+    assert c.execute('SELECT * FROM task_waits ORDER BY id').fetchall() == before
+    assert kb.review_on_hold(c, tid, 'worker')
