@@ -1820,7 +1820,7 @@ class ReconcileMixin(host_uid.HostUidMixin):
         # Callers re-map the whole uncompacted backlog several times per turn,
         # so stored-row identities are kept across calls (see
         # _cached_stored_row_identities); the dict is rebuilt from this call's
-        # candidates so it never outgrows the live backlog.
+        # candidates, and compress() drops it when a compaction ends.
         previous_stored_cache = getattr(self, "_stored_row_identity_cache", None) or {}
         next_stored_cache: dict[int, tuple[tuple[Any, ...], tuple[Any, ...], Optional[tuple[Any, ...]]]] = {}
         for place, stored in enumerate(candidates):
