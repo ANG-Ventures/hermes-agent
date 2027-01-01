@@ -10,6 +10,7 @@ import React from 'react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
 import { $pendingRewind } from '../app/backtrackStore.js'
+import { createGatewayEventHandler } from '../app/createGatewayEventHandler.js'
 import { createSlashHandler } from '../app/createSlashHandler.js'
 import { setInputSelection } from '../app/inputSelectionStore.js'
 import { $overlayState, resetOverlayState } from '../app/overlayStore.js'
@@ -101,7 +102,7 @@ function mount({ canonical = false, line = false, rpc = () => undefined, suggest
       composerState: composer.state, gw, setLastUserMsg: vi.fn(), slashRef, submitRef, sys
     })
     slashRef.current = createSlashHandler({
-      composer: composer.actions, gateway: { gw, rpc: request }, local: { getHistoryItems: () => [] }, session: {}, slashFlightRef,
+      composer: composer.actions, gateway: { gw, rpc: request }, local: { getHistoryItems: () => [], maybeWarn: vi.fn() }, session: {}, slashFlightRef,
       transcript: { send: submission.send, setHistoryItems: vi.fn(), sys }
     } as any)
     useInputHandlers({
@@ -153,6 +154,16 @@ function mount({ canonical = false, line = false, rpc = () => undefined, suggest
       const value = composer.state.input
       const result = await composer.actions.handleTextPaste({ bracketed: true, cursor: value.length, hotkey: false, text, value })
       composer.actions.setInput(result!.land!()!.value)
+      await settle()
+    },
+    /** A dictated text arrives, as the gateway's `voice.transcript` event. */
+    async dictate(text: string, mode: 'direct' | 'draft') {
+      createGatewayEventHandler({
+        composer: composer.actions,
+        gateway: { gw, rpc: async () => ({ config: { voice: { submit_mode: mode } } }) },
+        session: {}, submission: { submitRef }, system: { sys }, transcript: {}, voice: {}
+      } as any)({ payload: { text }, type: 'voice.transcript' } as any)
+      await new Promise(resolve => setTimeout(resolve, 20))
       await settle()
     },
     detached: () => sent('image.detach').map(params => params.path),
@@ -775,7 +786,22 @@ it('a recalled entry that could not be saved is not sent, and ↓ still brings t
 type Harness = ReturnType<typeof mount>
 const pasted = (text: string) => `\x1b[200~${text}\x1b[201~`
 
+/** Answers every completion request with one row, as the gateway does for a file, folder or name that holds a `!`. */
+const completing = (text: string): Rpc => method =>
+  method.startsWith('complete.') ? { items: [{ display: text, kind: 'skill', meta: '', text }] } : undefined
+
+/** Types `text` and waits for the completion menu (requests are debounced by 60 ms). */
+const openMenu = (h: Harness, text: string) => h.key(text, 90)
+
 const EDITS: Record<string, (h: Harness) => Promise<unknown>> = {
+  'accept completion': async h => {
+    await openMenu(h, ' @n')
+    await h.key('\t', 5)
+  },
+  'accept completion with Enter': async h => {
+    await openMenu(h, ' @n')
+    await h.key('\r', 5)
+  },
   'accept suggestion': h => h.key('\t', 5),
   backspace: h => h.key('\x7f', 5),
   'continue line': async h => {
@@ -815,7 +841,7 @@ const stubEditor = () => {
 
 const runEdits = async (edits: string[], suggestion = 'try {!id}') => {
   stubEditor()
-  const h = mount({ line: true, suggestion })
+  const h = mount({ line: true, rpc: completing('@file:notes/{!id}.md'), suggestion })
 
   for (const edit of edits) {
     await EDITS[edit]!(h)
@@ -823,6 +849,11 @@ const runEdits = async (edits: string[], suggestion = 'try {!id}') => {
   }
 
   await EDITS.enter!(h)
+
+  // The first Enter can accept an open completion.
+  if (h.shown) {
+    await EDITS.enter!(h)
+  }
 
   return h
 }
@@ -835,7 +866,11 @@ it.each([
   ['a pasted !cmd, erased and undone', ['paste !cmd', 'erase before cursor', 'undo']],
   ['a pasted !cmd recalled with ↑', ['paste !cmd', 'enter', 'up']],
   ['a pasted marker saved in the editor', ['paste marker', 'editor']],
-  ['a pasted marker after a continued line', ['type', 'continue line', 'paste marker']]
+  ['a pasted marker after a continued line', ['type', 'continue line', 'paste marker']],
+  ['an accepted completion', ['accept completion']],
+  ['an accepted completion, erased and undone', ['accept completion', 'erase before cursor', 'undo']],
+  ['an accepted completion recalled with ↑', ['accept completion', 'enter', 'up']],
+  ['an accepted completion after a continued line', ['accept completion', 'continue line', 'type']]
 ])('text the user did not type runs nothing: %s', async (_name, edits) => {
   const h = await runEdits(edits)
 
@@ -971,4 +1006,81 @@ it('/prompt <text> opens the editor with <text>, a paste in it still a paste', a
   expect(readFileSync(seen, 'utf8')).toBe(`at {!date} ${label}`)
   expect(h.commands()).toEqual(['date'])
   expect(h.prompts()).toEqual([`at OUT ${PASTE}`])
+})
+
+// The path and /personality rows are what complete.path and complete.slash answer for such names on disk and in config.
+it.each(
+  [
+    ['a file', 'see @x', '@file:x{!id}.md', 'see @file:x{!id}.md'],
+    ['a folder', 'see @di', '@folder:dir{!id}/', 'see @folder:dir{!id}/'],
+    ['a relative path', 'see ./x', './x{!id}.md', 'see ./x{!id}.md'],
+    ['an absolute path that becomes the whole line', '/srv/work/', '!id', '!id'],
+    ['a plugin reference', 'see @gh:x', '@gh:{!id}', 'see @gh:{!id}'],
+    ['a skill in a message', 'use /sk', '/sk{!id}', 'use /sk{!id}'],
+    ['a slash argument', '/personality p', 'p{!id}', '/personality p{!id}']
+  ].flatMap(([kind, ...row]) => [[`Tab: ${kind}`, '\t', ...row], [`Enter: ${kind}`, '\r', ...row]])
+)('an accepted completion runs nothing (%s)', async (_name, accept, typed, row, text) => {
+  const replaceFrom = typed!.lastIndexOf(' ') + 1
+  const h = mount({
+    line: true,
+    rpc: method => (method.startsWith('complete.') ? { ...(completing(row!)(method, {}) as object), replace_from: replaceFrom } : undefined)
+  })
+
+  await openMenu(h, typed!)
+  await h.key(accept!)
+  expect(h.shown).toBe(text)
+  await h.key('\r')
+
+  expect(h.shown).toBe('')
+  expect(h.commands()).toEqual([])
+  expect(h.prompts()).toEqual(text!.startsWith('/') ? [] : [text])
+})
+
+it.each([['Tab', '\t'], ['Enter', '\r']])('a completion without a `!` accepted with %s leaves a typed marker running', async (_name, accept) => {
+  const h = mount({ line: true, rpc: completing('@file:notes.md') })
+
+  await openMenu(h, '{!date} @no')
+  await h.key(accept)
+  expect(h.shown).toBe('{!date} @file:notes.md')
+  await h.key('\r')
+
+  expect(h.commands()).toEqual(['date'])
+  expect(h.prompts()).toEqual(['OUT @file:notes.md'])
+})
+
+it.each([['draft', '!id'], ['draft', 'run {!id}'], ['direct', '!id'], ['direct', 'run {!id}']] as const)(
+  'a dictated text runs nothing (voice.submit_mode %s): %s',
+  async (mode, text) => {
+    const h = mount({ line: true })
+
+    await h.dictate(text, mode)
+
+    if (mode === 'draft') {
+      expect(h.shown).toBe(text)
+      await h.key('\r')
+    }
+
+    expect(h.commands()).toEqual([])
+    expect(h.prompts()).toEqual([text])
+
+    patchUiState({ busy: false })
+    await h.key('!date')
+    await h.key('\r')
+    expect(h.commands()).toEqual(['date'])
+  }
+)
+
+it.each([
+  ['a path that is no attachment', (path: string) => ({ 'input.detect_drop': { matched: true, text: path } }), '/tmp/{!id}.txt', '/tmp/{!id}.txt'],
+  ['an image with a caption', () => ({ 'image.attach': { attached: true, name: 'a.png', path: '/tmp/a.png', remainder: '{!id}' } }), '/tmp/a.png {!id}', '[[ Image 1 ]] {!id}'],
+  ['a clip', () => ({ 'media.attach': { attached: true, kind: 'audio', name: '{!id}.mp3', path: '/tmp/{!id}.mp3' } }), '/tmp/{!id}.mp3', '[[ Audio: ']
+])('a dropped path runs nothing: %s', async (_name, answers, dropped, shown) => {
+  const h = mount({ line: true, rpc: method => (answers(dropped) as Record<string, unknown>)[method] })
+
+  await h.key(pasted(dropped))
+  expect(h.shown).toContain(shown)
+  await h.key('\r')
+
+  expect(h.commands()).toEqual([])
+  expect(h.prompts()).toHaveLength(1)
 })
