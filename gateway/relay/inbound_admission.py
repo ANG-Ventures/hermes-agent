@@ -6,6 +6,7 @@ import logging
 from gateway.relay.holder_switch import discord_holder
 from gateway.relay.transport import RedeliveryNeeded
 from persistence.core.errors import AuthorityRefusal
+from hermes_cli.commands import resolve_command
 
 logger = logging.getLogger("gateway.relay.adapter")
 _REGISTERED_POLL_S = 0.05
@@ -61,10 +62,60 @@ async def admit_relay_delivery(adapter, runner, event):
     wait_s = REGISTERED_WAIT_CONNECTS * runner._platform_connect_timeout_secs() or float('inf')
     registered_by = asyncio.get_running_loop().time() + wait_s  # from arrival, not from its turn in the lane
     task = asyncio.create_task(_admit_after(lanes.get(lane), adapter, runner, event, registered_by))
+    _last_in_lane(adapter, lane, task)
+    return task
+
+
+def _last_in_lane(adapter, lane, task):
+    lanes = adapter._admission_lanes
     lanes[lane] = task
     task.add_done_callback(lambda done: lanes.pop(lane) if lanes.get(lane) is done else None)
+    _with_the_adapter(adapter, task)
+
+
+def _with_the_adapter(adapter, task):
     adapter._background_tasks.add(task)  # cancelled with the adapter's work on shutdown
     task.add_done_callback(adapter._background_tasks.discard)
+
+
+def start_relay_command(adapter, event, dedupe_key):
+    """Handle the slash command *event* in a task, which the transport ACKs on its end.
+
+    Off the socket reader, as an admission is: while an earlier command of its chat still runs, the command's
+    answer is sent from ``handle_message`` itself, and waits for an ``outbound_result`` that only the reader
+    delivers. On the reader that stopped the whole link until the send was given up (behind a Discord holder
+    after ``holder_link.SEND_AGAIN_S``).
+
+    It has its turn in the chat's lane, after what came before it. ``/stop`` does not: it runs at once, and a
+    message it overtook is refused when its own turn comes (``stale_generation``). What comes after any command,
+    ``/stop`` too, waits for it, but for no longer than an admission may take: one that hangs must not hold the
+    chat for good."""
+    lane = (event.source.platform.value, event.source.chat_id)
+    previous, began = adapter._admission_lanes.get(lane), []
+    command = resolve_command(event.get_command() or '')
+    waits_for = None if command is not None and command.name == 'stop' else previous
+
+    async def handle():
+        if waits_for is not None:
+            await asyncio.wait([waits_for])
+            _comes_again(adapter, getattr(event, '_relay_link', None))
+        began.append(True)
+        await adapter.handle_message(event)
+
+    async def ended():
+        if previous is not None:
+            await asyncio.wait([previous])
+        await asyncio.wait([task], timeout=ADMIT_WAIT_S)
+
+    def not_handled(done):
+        # Its frame comes again, and must be handled then, not dropped as seen (see ``on_inbound``).
+        if not began or (not done.cancelled() and done.exception() is not None and discord_holder() is not None):
+            adapter._seen_inbound.pop(dedupe_key or '', None)
+
+    task = asyncio.create_task(handle())
+    _with_the_adapter(adapter, task)
+    task.add_done_callback(not_handled)
+    _last_in_lane(adapter, lane, asyncio.create_task(ended()))
     return task
 
 

@@ -94,6 +94,25 @@ def test_anything_else_leaves_discord_to_this_gateway(load, monkeypatch, discord
     assert relay.relay_url() is None
 
 
+@pytest.mark.parametrize("forwarded", [None, False, True])
+def test_the_link_to_a_holder_is_proven_by_both_sides_and_bound_to_its_connection_unless_forwarded(
+        load, tmp_path, forwarded):
+    """What the setting does to the link is tests/fabric/test_connector_link_seal.py's."""
+    from gateway.platform_registry import platform_registry
+    from gateway.relay.holder_switch import LAST_ANSWER_FILE, remember
+
+    (tmp_path / ".env").write_text("GATEWAY_RELAY_SECRET=x\n")
+    (tmp_path / ".env").chmod(0o644)
+    config = load({"connection": "holder", "holder": HOLDER if forwarded is None else {**HOLDER, "forwarded": forwarded}})
+    assert relay.register_relay_adapter()
+    transport = platform_registry.create_adapter("relay", config.platforms[Platform.RELAY])._transport
+    assert (transport._to_holder, transport._forwarded) == (True, bool(forwarded))
+    assert (tmp_path / ".env").stat().st_mode & 0o777 == 0o600  # it has the key of the link
+    remember(tmp_path, config.discord_holder)
+    kept = json.loads((tmp_path / LAST_ANSWER_FILE).read_text())
+    assert Holder(**kept) == config.discord_holder[0] and ("forwarded" in kept) is bool(forwarded)
+
+
 def test_a_relay_in_use_stays_the_relay(load, monkeypatch):
     monkeypatch.setenv("GATEWAY_RELAY_URL", "wss://connector.example")
     monkeypatch.setenv("GATEWAY_RELAY_PLATFORMS", "discord")

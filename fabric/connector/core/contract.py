@@ -12,14 +12,15 @@ import re
 from typing import Any, Callable, Mapping
 
 from gateway.platforms.event import MessageEvent, clean_attachment_filename
+from gateway.relay.link_seal import SEAL_BYTES
 
 #: The version this connector speaks. A gateway that moves past it needs this package reviewed first.
 CONTRACT_VERSION = 1
 #: The commit of the contract file this was written against (contract section 9).
 CONTRACT_COMMIT = "1082f34cf4b603fd22a8a6f9dacbee88f4c2cd6e"
 
-#: The session host's websocket client closes the link (1009) on a larger message.
-MAX_FRAME_BYTES = 1024 * 1024
+#: The session host's websocket client closes the link (1009) on a message over 1 MiB, the link's seal included.
+MAX_FRAME_BYTES = 1024 * 1024 - SEAL_BYTES
 
 # The host adds this heading itself when it renders ``context``.
 _CONTEXT_HEADING = "[Recent channel messages]\n"

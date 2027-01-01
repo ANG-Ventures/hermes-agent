@@ -46,7 +46,8 @@ from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.base import SendResult
 from gateway.platform_registry import platform_registry
 from gateway.relay import register_relay_adapter
-from gateway.relay.auth import link_proof, make_token, make_upgrade_token
+from gateway.relay.auth import make_token, make_upgrade_token
+from gateway.relay.link_seal import GATEWAY, LinkSeal, tcp_link
 from gateway.relay.descriptor import CONTRACT_VERSION as GATEWAY_CONTRACT_VERSION
 from gateway.relay.holder_switch import Holder as HolderSettings
 from gateway.relay.ws_transport import _event_from_wire
@@ -87,11 +88,21 @@ def message(channel, *, id=5000, user=42, text="synthetic text", kind="default",
         "type": getattr(discord_platform.discord.MessageType, kind), **fields})
 
 
-async def prove(ws, secret=SECRET):
-    """Answer the holder's challenge on a link dialled by hand, as the gateway's transport does."""
+async def prove(ws, gateway_id, secret=SECRET, link=None):
+    """Answer the holder's challenge on a link dialled by hand, as the gateway's transport does. The link's seal."""
     challenge = json.loads(await ws.receive_str())
     assert challenge["type"] == "link_challenge"
-    await ws.send_str(json.dumps({"type": "link_proof", "proof": link_proof(challenge["nonce"], secret)}) + "\n")
+    link = link or tcp_link(ws.get_extra_info("sockname"), ws.get_extra_info("peername"))
+    seal = LinkSeal(secret, gateway_id, challenge["nonce"], "n", link, GATEWAY)
+    await ws.send_str(json.dumps({"type": "link_proof", "nonce": "n", "link": link, "proof": seal.proof()}) + "\n")
+    return seal
+
+
+async def proven(ws, gateway_id):
+    """:func:`prove`, and the holder's own proof."""
+    seal = await prove(ws, gateway_id)
+    assert seal.proves(json.loads(await ws.receive_str())["proof"])
+    return seal
 
 
 @pytest.fixture(autouse=True)
@@ -159,10 +170,11 @@ async def session_host(server, monkeypatch):
         assert register_relay_adapter()
         host = platform_registry.create_adapter("relay", PlatformConfig(enabled=True))
         host._transport._connect_timeout_s = 1
+        host._transport._to_holder = True  # as platforms.discord.connection: holder makes it
         made.append(host)
         try:
             return host, await host.connect()
-        except ConnectionClosedError:  # refused before the hello was out
+        except (ConnectionClosedError, ConnectionError):  # refused before the hello was out
             return host, False
     yield dial
     for host in made:
@@ -333,24 +345,27 @@ async def gateway_link(url, expect, ack=(), fail=()):
 
     async def read(ws, until):
         while not until():
-            for frame in map(json.loads, filter(str.strip, (await ws.receive_str()).split("\n"))):
+            for frame in map(json.loads, map(seal.open, filter(str.strip, (await ws.receive_str()).split("\n")))):
                 if frame["type"] == "inbound":
                     offered[frame["event"]["text"]] = frame["bufferId"]
                 synced.extend([frame] if frame["type"] == "outbound_result" else [])
 
+    async def write(ws, frame):
+        await ws.send_str(seal.seal(json.dumps(frame)) + "\n")
+
     async with aiohttp.ClientSession() as http:
         ws = await http.ws_connect(f"{url}/relay",
                                    headers={"Authorization": f"Bearer {make_upgrade_token(HOST, SECRET)}"})
-        await prove(ws)
-        await ws.send_str(json.dumps({"type": "hello", "platform": "discord", "botId": "999"}) + "\n")
+        seal = await proven(ws, HOST)
+        await write(ws, {"type": "hello", "platform": "discord", "botId": "999"})
         await asyncio.wait_for(read(ws, lambda: len(offered) >= expect), 10)
         for text in fail:
-            await ws.send_str(json.dumps({"type": "inbound_failed", "bufferId": offered[text],
-                                          "error": "OperationalError: no room"}) + "\n")
+            await write(ws, {"type": "inbound_failed", "bufferId": offered[text],
+                             "error": "OperationalError: no room"})
         for text in ack:
-            await ws.send_str(json.dumps({"type": "inbound_ack", "bufferId": offered[text]}) + "\n")
-        await ws.send_str(json.dumps({"type": "outbound", "requestId": "read", "platform": "discord", "botId": "999",
-                                      "action": {"op": "fabric_hold"}}) + "\n")
+            await write(ws, {"type": "inbound_ack", "bufferId": offered[text]})
+        await write(ws, {"type": "outbound", "requestId": "read", "platform": "discord", "botId": "999",
+                         "action": {"op": "fabric_hold"}})
         await asyncio.wait_for(read(ws, lambda: synced), 10)
         await ws.close()
     return offered
@@ -1027,15 +1042,18 @@ async def test_a_caught_bearer_opens_no_link_and_does_not_take_the_gateways(serv
     real = server.link_for(HOST)
     caught = {"Authorization": f"Bearer {make_upgrade_token(HOST, SECRET)}"}
     async with aiohttp.ClientSession() as http:
-        for answer in (None, link_proof("0" * 32, SECRET), link_proof("{nonce}", "wrong" * 13)):
+        # No answer; no proof but a hello; a proof with another secret; the gateway's own proof, of another connection.
+        for answer, code in ((None, 4408), ("hello", 4408), ({"secret": "wrong" * 13}, 4401),
+                             ({"link": "127.0.0.1:1>127.0.0.1:2"}, 4408), ({"link": "forwarded"}, 4408)):
             async with http.ws_connect(f"{server.public_url}/relay", headers=caught) as ws:
-                challenge = json.loads(await ws.receive_str())
-                await ws.send_str(json.dumps({"type": "hello", "platform": "discord", "botId": "999"}) + "\n")
-                if answer is not None:
-                    await ws.send_str(json.dumps({"type": "link_proof", "proof": answer}) + "\n")
+                if isinstance(answer, dict):
+                    await prove(ws, HOST, **answer)
+                else:
+                    assert json.loads(await ws.receive_str())["type"] == "link_challenge"
+                if answer == "hello":
+                    await ws.send_str(json.dumps({"type": "hello", "platform": "discord", "botId": "999"}) + "\n")
                 refused = await asyncio.wait_for(ws.receive(), 15)
-                # None in time is no wrong secret: 4401 would switch a slow gateway's Discord off for good.
-                assert challenge["type"] == "link_challenge" and ws.close_code == (4408 if answer is None else 4401), refused
+                assert ws.close_code == code, (answer, refused)
     assert server.link_for(HOST) is real and not real.ws.closed
 
 
@@ -1088,43 +1106,18 @@ async def test_a_gateway_whose_proof_is_late_twice_running_links_again(server, s
     transport, late = host._transport, [1, 2]
     monkeypatch.setattr("fabric.connector.core.server.PROOF_WAIT_S", 0.2)
     monkeypatch.setattr(transport._redial, "next_delay", lambda: 0.01)
-    prove_link = transport._FRAME_HANDLERS["link_challenge"]
+    log_in = transport._on_login_frame
 
-    async def slow(self, frame):
+    async def slow(frame):
         if late:
-            await asyncio.wait_for(self._ws.wait_closed(), 10)  # the holder gave up waiting
+            await asyncio.wait_for(transport._ws.wait_closed(), 10)  # the holder gave up waiting
             late.pop()
-        await prove_link(self, frame)
-    monkeypatch.setitem(transport._FRAME_HANDLERS, "link_challenge", slow)
+        await log_in(frame)
+    monkeypatch.setattr(transport, "_on_login_frame", slow)
     await server.link_for(HOST).ws.close()
     await async_wait_until(lambda: not late and server.link_for(HOST) is not None
                            and transport.is_platform_ready("discord"), what="the link after two late proofs")
     assert not transport.auth_revoked
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("asks", [True, False])
-async def test_a_holder_that_asks_for_no_proof_is_said_once(server, session_host, monkeypatch, caplog, asks):
-    """An older holder links as before, with none of the protection of the challenge: nothing said so."""
-    monkeypatch.setattr("gateway.relay.ws_transport.discord_holder", lambda: object())  # this host is behind a holder
-    if not asks:
-        monkeypatch.setattr(server, "_proven", AsyncMock(return_value=[]))
-    host, connected = await session_host()
-    monkeypatch.setattr(host._transport._redial, "next_delay", lambda: 0.01)
-    assert connected
-    first = server.link_for(HOST)
-    await first.ws.close()
-    await async_wait_until(lambda: server.link_for(HOST) not in (None, first)
-                           and host._transport.is_platform_ready("discord"), what="the next link")
-    assert caplog.text.count("asked for no proof") == (0 if asks else 1)
-
-
-def test_a_link_proof_is_no_bearer():
-    """Whoever listens on the gateway's port picks the nonce: the proof of it must sign no ``gateway:expiry``."""
-    for nonce in ("0", str(2**40)):
-        forged = f"link:{nonce}:{link_proof(nonce, SECRET)}".encode()
-        with pytest.raises(LinkRefused):
-            verify_token("Bearer " + base64.urlsafe_b64encode(forged).decode(), lambda _id: [SECRET])
 
 
 def test_the_full_file_drops_its_oldest_in_the_write_of_the_new_one(tmp_path):

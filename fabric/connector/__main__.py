@@ -16,7 +16,7 @@ import sys
 
 from gateway.config import Platform, load_gateway_config
 from gateway.relay import relay_connection_auth
-from gateway.relay.holder_switch import discord_holder
+from gateway.relay.holder_switch import discord_holder, keep_secret_private
 from hermes_cli.env_loader import load_hermes_dotenv
 from hermes_constants import get_hermes_home
 
@@ -44,6 +44,7 @@ async def hold() -> int:
     if adapter is None:
         logger.error("no Discord adapter: see the lines above")
         return 2
+    keep_secret_private()
     secret = relay_connection_auth()[1] or ""  # discord_holder has seen that there is one
     running = asyncio.ensure_future(DiscordHolder(adapter, holder, secret, buffer).run())
     for number in (signal.SIGTERM, signal.SIGINT):

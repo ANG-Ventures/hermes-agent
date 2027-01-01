@@ -28,6 +28,7 @@ from gateway.relay.holder_switch import (
     HOLDER_REDIAL_FIRST_S,
     HOLDER_REDIAL_MAX_S,
     discord_holder,
+    keep_secret_private,
     platform_blocks,
 )
 from hermes_cli.urllib_security import open_tls_or_loopback_url
@@ -882,6 +883,9 @@ def register_relay_adapter(force: bool = False, url: Optional[str] = None) -> bo
             from gateway.relay.ws_transport import WebSocketRelayTransport
 
             gateway_id, upgrade_secret = relay_connection_auth()
+            holder = discord_holder()
+            if holder is not None:
+                keep_secret_private()
             transport = WebSocketRelayTransport(
                 resolved_url,
                 platform,
@@ -896,8 +900,9 @@ def register_relay_adapter(force: bool = False, url: Optional[str] = None) -> bo
                 # buffered-flip drain on the new handshake.
                 reconnect=True,
                 # One gateway dials a holder, and its turns wait for the link: short windows, no fleet to spread.
-                **({"reconnect_backoff_s": HOLDER_REDIAL_FIRST_S, "reconnect_max_backoff_s": HOLDER_REDIAL_MAX_S}
-                   if discord_holder() else {}),
+                **({"reconnect_backoff_s": HOLDER_REDIAL_FIRST_S, "reconnect_max_backoff_s": HOLDER_REDIAL_MAX_S,
+                    "to_holder": True, "forwarded": holder.forwarded}
+                   if holder is not None else {}),
             )
         return RelayAdapter(config, placeholder, transport=transport)
 

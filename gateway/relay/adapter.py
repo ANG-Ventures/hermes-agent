@@ -40,7 +40,7 @@ from gateway.relay.egress import (
 )
 from gateway.relay.holder_link import SendOnce, answer_missing, framed, part_posted
 from gateway.relay.holder_switch import discord_holder
-from gateway.relay.inbound_admission import AdmissionLanes, admit_relay_delivery, on_inbound
+from gateway.relay.inbound_admission import AdmissionLanes, admit_relay_delivery, on_inbound, start_relay_command
 from gateway.relay.media import RelayMediaClient, document_name
 from gateway.relay.transport import RelayCredentialsMissing, RelayTransport
 from datetime import UTC
@@ -907,6 +907,8 @@ class RelayAdapter(SendOnce, RelayAuthLifecycleMixin, RelayDiscordInteractionMix
             event.timestamp = datetime.fromtimestamp(0, UTC)
             # Never wait for inference or outbound ACKs (those need this same WS reader).
             return await admit_relay_delivery(self, runner, event)
+        if getattr(runner, 'session_authority', None) is not None:
+            return start_relay_command(self, event, dedupe_key)
         await self.handle_message(event)
         return None
 

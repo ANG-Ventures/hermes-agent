@@ -1029,6 +1029,100 @@ async def test_a_follow_up_queued_behind_a_running_turn_is_acknowledged_when_it_
             outgoing, lambda a: a.get('op') == 'react' and a['message_id'] == '1700000000.000401')
 
 
+def _answering_commands(adapter, monkeypatch, gates=None):
+    """A slash command answers its chat and waits for the answer's result, as one does while another command of its
+    chat still runs. Returns the commands in the order they ended; *gates* holds one back before its answer."""
+    handled, messages = [], adapter.handle_message
+
+    async def handle(event):
+        if not event.get_command():
+            return await messages(event)
+        if event.text in (gates or {}):
+            await gates[event.text].wait()
+        sent = await adapter.send(event.source.chat_id, 'answer to ' + event.text)
+        handled.append((event.text, sent.success))
+    monkeypatch.setattr(adapter, 'handle_message', handle)
+    return handled
+
+
+@pytest.mark.asyncio
+async def test_a_command_that_waits_for_its_answers_result_does_not_stop_the_reader(tmp_path, monkeypatch):
+    """Handled on the socket reader, the command waited for a result only that reader could read: behind a holder the
+    gateway read nothing for 240 s, for any chat."""
+    async with _gateway(tmp_path, 'relay-command-reader') as (runner, _authority, send, outgoing, adapter):
+        executed, handled = _stub_model(runner, monkeypatch), _answering_commands(adapter, monkeypatch)
+        await send('1700000000.000510', 'D5', '/help')
+        await send('1700000000.000520', 'D5', '/status')
+        await send('1700000000.000530', 'D6', 'another chat')
+        await async_wait_until(lambda: executed == ['another chat'] and len(handled) == 2, timeout=10, what='all three')
+        assert handled == [('/help', True), ('/status', True)]
+        await async_wait_until(lambda: len(_acked(outgoing)) == 3, timeout=10, what='the ACKs')
+
+
+@pytest.mark.asyncio
+async def test_commands_and_messages_of_a_chat_keep_their_order_and_stop_goes_first(tmp_path, monkeypatch):
+    gates = {text: asyncio.Event() for text in ('/help', '/stop')}
+    async with _gateway(tmp_path, 'relay-command-order') as (runner, _authority, send, outgoing, adapter):
+        executed, handled = _stub_model(runner, monkeypatch), _answering_commands(adapter, monkeypatch, gates)
+        for n, text in enumerate(('/help', '/status', '/stop now', 'after them')):
+            await send(f'1700000000.0006{n}0', 'D5', text)
+        await async_wait_until(lambda: handled == [('/stop now', True)], timeout=10, what='/stop, ahead of both')
+        await async_wait_until(lambda: _acked(outgoing) == ['buf-1700000000.000620'], timeout=10, what='its ACK')
+        await send('1700000000.000650', 'D6', 'another chat')
+        await async_wait_until(lambda: executed == ['another chat'], timeout=10, what='the other chat')
+        gates['/help'].set()
+        await async_wait_until(lambda: 'after them' in executed, timeout=10, what='the message behind the commands')
+        assert [text for text, _ in handled] == ['/stop now', '/help', '/status']
+
+
+@pytest.mark.asyncio
+async def test_a_message_sent_after_stop_waits_for_the_stop(tmp_path, monkeypatch):
+    """Else it is admitted first, and the stop it was sent after ends it."""
+    gates = {'/stop': asyncio.Event()}
+    async with _gateway(tmp_path, 'relay-after-stop') as (runner, _authority, send, _outgoing, adapter):
+        executed, handled = _stub_model(runner, monkeypatch), _answering_commands(adapter, monkeypatch, gates)
+        await send('1700000000.000710', 'D5', '/stop')
+        await send('1700000000.000720', 'D5', 'after it')
+        await send('1700000000.000730', 'D6', 'another chat')
+        await async_wait_until(lambda: executed == ['another chat'], timeout=10, what='the other chat')
+        gates['/stop'].set()
+        await async_wait_until(lambda: executed == ['another chat', 'after it'], timeout=10, what='the one after it')
+        assert handled == [('/stop', True)]
+
+
+@pytest.mark.asyncio
+async def test_a_command_that_hangs_holds_its_chat_no_longer_than_an_admission_may(tmp_path, monkeypatch):
+    monkeypatch.setattr('gateway.relay.inbound_admission.ADMIT_WAIT_S', 0.3)
+    async with _gateway(tmp_path, 'relay-command-hangs') as (runner, _authority, send, outgoing, adapter):
+        executed = _stub_model(runner, monkeypatch)
+        _answering_commands(adapter, monkeypatch, {'/help': asyncio.Event()})
+        await send('1700000000.000810', 'D5', '/help')
+        await send('1700000000.000820', 'D5', 'behind it')
+        await async_wait_until(lambda: executed == ['behind it'], timeout=10, what='the message behind it')
+        assert 'buf-1700000000.000810' not in _acked(outgoing)
+
+
+@pytest.mark.asyncio
+async def test_a_command_ended_before_its_turn_is_handled_when_it_comes_again(tmp_path, monkeypatch):
+    """Cancelled while it waited for its turn, it was not handled: its frame, given again, is no duplicate."""
+    async with _gateway(tmp_path, 'relay-command-again') as (runner, _authority, send, outgoing, adapter):
+        _stub_model(runner, monkeypatch)
+        gate = asyncio.Event()
+        handled = _answering_commands(adapter, monkeypatch, {'/help': gate})
+        await send('1700000000.000910', 'D5', '/help')
+        await async_wait_until(lambda: adapter._admission_lanes, timeout=10, what='the first')
+        before = set(adapter._background_tasks)
+        await send('1700000000.000920', 'D5', '/status')
+        await async_wait_until(lambda: len(adapter._background_tasks) > len(before), timeout=10, what='the second')
+        for task in adapter._background_tasks - before:
+            task.cancel()
+        await async_wait_until(lambda: adapter._background_tasks <= before, timeout=10, what='its end')
+        gate.set()
+        await send('1700000000.000920', 'D5', '/status')
+        await async_wait_until(lambda: [text for text, _ in handled] == ['/help', '/status'], timeout=10, what='both')
+        await async_wait_until(lambda: len(_acked(outgoing)) == 2, timeout=10, what='both ACKs')
+
+
 @pytest.mark.asyncio
 async def test_a_slash_command_keeps_its_single_adapter_lifecycle(tmp_path, monkeypatch):
     async with _gateway(tmp_path, 'relay-lifecycle-command') as (runner, _authority, send, outgoing, _adapter):
