@@ -36,19 +36,18 @@ def keep(conn: sqlite3.Connection, job_ids: Iterable[str]) -> None:
     if not database:  # an in-memory copy: nothing is replaced
         return
     path = Path(database).with_name(FILE_NAME)
-    if path.is_symlink():  # Hermes never makes one; root would read and write wherever the folder's owner points it
-        logger.warning("cron runtime-state: the damaged row of job(s) %s is replaced, and its text is not kept: %s is "
-                       "a link", ", ".join(sorted(damaged)), path)
-        return
-    kept = read_json_or_empty(path)
     now = datetime.now(timezone.utc).isoformat()
-    for job_id, text in damaged.items():
-        raw = text if isinstance(text, bytes) else str(text).encode()
-        kept.pop(job_id, None)  # to the end: the newest
-        # surrogateescape: text.encode("utf-8", "surrogateescape") gives the stored bytes back
-        kept[job_id] = {"kept_at": now, "bytes": len(raw), "text": raw[:MAX_BYTES].decode("utf-8", "surrogateescape")}
     try:
-        atomic_json_write(path, dict(list(kept.items())[-MAX_JOBS:]), mode=0o600, ensure_ascii=True)
+        # Hermes never makes a link here; root would read and write wherever the folder's owner points it
+        kept = read_json_or_empty(path, follow_symlinks=False)
+        for job_id, text in damaged.items():
+            raw = text if isinstance(text, bytes) else str(text).encode()
+            kept.pop(job_id, None)  # to the end: the newest
+            # surrogateescape: text.encode("utf-8", "surrogateescape") gives the stored bytes back
+            kept[job_id] = {"kept_at": now, "bytes": len(raw),
+                            "text": raw[:MAX_BYTES].decode("utf-8", "surrogateescape")}
+        atomic_json_write(path, dict(list(kept.items())[-MAX_JOBS:]), mode=0o600, ensure_ascii=True,
+                          follow_symlinks=False)
         # root's first write (docker exec) would leave a file the gateway cannot read, only replace
         restore_file_owner(path, preserve_file_owner(path.parent))
     except OSError as exc:
