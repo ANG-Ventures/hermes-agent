@@ -449,6 +449,18 @@ def test_a_head_that_ends_at_the_cut_drops_what_may_be_a_credential(monkeypatch)
         assert url_masked_head(text, len(text)) == (text if kept is None else kept)
 
 
+@pytest.mark.parametrize("token", [PASS * 3, "Zq7xLm9P.kVw4Jt" * 3])
+def test_a_captured_head_that_ends_at_the_at_sign_shows_no_part_of_a_bare_token(monkeypatch, token):
+    """The stored head can stop right after ``TOKEN@``; the render then cuts it again, inside the token."""
+    from agent.redaction.url_params import url_masked_head
+    monkeypatch.setattr("agent.redact._REDACT_ENABLED", True)
+    text, start = f"https://{token}@", len("https://")
+    for limit in range(1, len(text) + 1):
+        assert url_masked_head(text, limit) == text[:min(limit, start)]
+    for at in range(600, 800):
+        assert not _shows(token, shown := _terminal(_head_cuts()["capture"](text + "a.example/r.git ", at))), (at, shown[-200:])
+
+
 def test_cuts_outside_userinfo_placeholders_and_the_opt_out_are_plain_slices(monkeypatch):
     from agent.redaction.url_params import url_masked_head, url_masked_tail
     monkeypatch.setattr("agent.redact._REDACT_ENABLED", True)
