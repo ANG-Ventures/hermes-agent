@@ -1386,8 +1386,8 @@ class GatewayShutdownMixin(GatewayAgentCleanupMixin, GatewaySessionEndMixin, Gat
     def _increment_restart_failure_counts(self, strikes) -> None:
         """Count each interrupted turn in *strikes* (``{key: (conversation, turn_token)}`` or bare keys) and
         break every other session's streak; the replay-loop breaker's state in the same file survives."""
-        from gateway.stuck_loop_counts import increment_restart_failure_counts
-        increment_restart_failure_counts(self._stuck_loop_counts_path(), strikes)
+        from gateway.stuck_loop_counts import count_stop_strikes
+        count_stop_strikes(self, strikes)
 
     def _suspend_stuck_loop_sessions(self) -> int:
         """Suspend sessions active across too many restarts (startup, AFTER crash-turn recovery)."""

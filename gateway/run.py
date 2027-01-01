@@ -1988,6 +1988,7 @@ from gateway.run_shutdown import GatewayShutdownMixin, _resolve_gateway_exit_ver
 from gateway.run_busy import GatewayBusySessionMixin, _WATCH_NOTIFICATION_TYPES
 from gateway.run_config_loaders import GatewayConfigLoadersMixin
 from gateway.run_startup import GatewayStartupMixin, _own_policy_envs
+from gateway.stuck_loop_counts import held_within, record_stop_replay_mark
 from gateway.run_watchers import GatewaySessionWatchersMixin
 from gateway.run_notifications import GatewayNotificationsMixin
 from gateway.run_inbound import GatewayInboundMixin
@@ -6751,6 +6752,7 @@ class GatewayRunner(
         *,
         now: Optional[float] = None,
         request_id: Optional[str] = None,
+        lock_wait_s: float = -1,
     ) -> bool:
         """Record an auto-resumed session being drain-marked again.
 
@@ -6764,7 +6766,7 @@ class GatewayRunner(
         threshold = _restart_loop_threshold()
         cutoff = timestamp - window
         alert = False
-        with self._restart_failure_counts_rmw() as counts:
+        with self._restart_failure_counts_rmw(lock_wait_s) as counts:
             entry = counts.get(session_key, {"count": 0, "replay_marks": [], "armed": False})
             request_ids = [
                 str(value) for value in entry.get("replay_request_ids", []) if value
@@ -8022,7 +8024,7 @@ class GatewayRunner(
             and session_key in getattr(self, "_resumed_this_boot", set())
             and session_key not in marked_this_stop
         ):
-            alert = self._record_restart_replay_mark(session_key)
+            alert = record_stop_replay_mark(self, session_key)
             try:
                 marked_this_stop.add(session_key)
             except Exception:
@@ -8205,7 +8207,7 @@ class GatewayRunner(
         )
 
     @_contextmanager
-    def _restart_failure_counts_rmw(self):
+    def _restart_failure_counts_rmw(self, wait_s: float = -1):
         """Serialize one load/mutate/save cycle on the restart-counts file.
 
         ``atomic_json_write`` makes each WRITE atomic; it does not make the
@@ -8231,9 +8233,7 @@ class GatewayRunner(
         already-recorded paths do not rewrite the file.  On an exception nothing
         is written, so a half-applied mutation is never persisted.
         """
-        path = self._restart_failure_counts_path()
-        lock = _restart_failure_counts_lock(path)
-        with lock:
+        with held_within(_restart_failure_counts_lock(self._restart_failure_counts_path()), wait_s):
             import copy
 
             counts = self._load_restart_failure_counts()

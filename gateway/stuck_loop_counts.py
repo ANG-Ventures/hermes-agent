@@ -24,6 +24,8 @@ logger = logging.getLogger(__name__)
 _COUNTS_LOCK = threading.Lock()
 # A stop gives up crediting here: its watchdog exits the process at 50 s, and the resume marks come after this.
 STOP_CREDIT_LIMIT_S = 10.0
+# A writer stalled in fsync keeps the lock. A stop waits this long for it once, then only tries it (t_2e6b2560).
+STOP_LOCK_WAIT_S = 1.0
 # The store has 8 read connections. A read beyond them waits for the writer lock and fails after 5 s (t_d4b54307).
 _CREDIT_READERS = 4
 # One interrupted turn: (conversation stamp, turn token); token is None when no live marker was captured.
@@ -62,12 +64,23 @@ def _write_entries(path: Path, entries: dict[str, dict], *, fsync_dir: bool = Fa
 
 
 @contextmanager
-def _entries_rmw(path: Path):
+def held_within(lock: Any, wait_s: float):
+    """Hold *lock*, or raise ``TimeoutError`` after *wait_s* seconds (-1 waits forever)."""
+    if not lock.acquire(timeout=wait_s):
+        raise TimeoutError(f"restart-failure counters still being written after {wait_s:.0f}s")
+    try:
+        yield
+    finally:
+        lock.release()
+
+
+@contextmanager
+def _entries_rmw(path: Path, wait_s: float = -1):
     """One serialized load/mutate/save. Also takes the lock the runner's breaker methods hold for this
     file (``GatewayRunner._restart_failure_counts_rmw``), or the two writers lose each other's update."""
     from gateway import run
     runner_lock = getattr(run, "_restart_failure_counts_lock", None)
-    with _COUNTS_LOCK, runner_lock(path) if callable(runner_lock) else nullcontext():
+    with held_within(_COUNTS_LOCK, wait_s), held_within(runner_lock(path), wait_s) if callable(runner_lock) else nullcontext():
         entries = _load(path)
         before = {key: dict(entry) for key, entry in entries.items()}
         yield entries
@@ -109,15 +122,46 @@ def _as_strikes(strikes: "Mapping[str, Optional[Strike]] | Iterable[str]") -> di
     return dict(strikes) if isinstance(strikes, Mapping) else dict.fromkeys(strikes)
 
 
-def increment_restart_failure_counts(path: Path, strikes: "Mapping[str, Optional[Strike]] | Iterable[str]") -> None:
+def increment_restart_failure_counts(
+    path: Path, strikes: "Mapping[str, Optional[Strike]] | Iterable[str]", wait_s: float = -1,
+) -> None:
     """Graceful stop: count each stuck turn in *strikes* (``{key: (conversation, turn_token)}``, or bare
     keys) and reset every other counter (their loop is broken)."""
     struck = _as_strikes(strikes)
-    with _entries_rmw(path) as entries:
+    with _entries_rmw(path, wait_s) as entries:
         for key in [k for k in entries if k not in struck]:
             _reset_count(entries, key)
         for key, strike in struck.items():
             _strike(entries, key, strike)
+
+
+def _stop_lock_wait(runner: Any) -> float:
+    return 0.0 if getattr(runner, "_stop_counts_stalled", False) else STOP_LOCK_WAIT_S
+
+
+def count_stop_strikes(runner: Any, strikes: "Mapping[str, Optional[Strike]] | Iterable[str]") -> None:
+    """``increment_restart_failure_counts`` for a stop, which runs it on the event loop. Skipped while a
+    writer is stalled: the next boot counts the interrupted turns from their markers."""
+    try:
+        increment_restart_failure_counts(runner._stuck_loop_counts_path(), strikes, _stop_lock_wait(runner))
+    except TimeoutError as exc:
+        runner._stop_counts_stalled = True
+        logger.warning("Stop: interrupted turns not counted for %d chat(s): %s", len(_as_strikes(strikes)), exc)
+
+
+def record_stop_replay_mark(runner: Any, key: str) -> bool:
+    """A stop's replay mark for a chat resumed this boot; True when it newly arms the breaker.
+
+    Not for a chat whose progress credit did not finish: it may have made progress, and the third mark
+    suspends it here, before the next boot can credit it. A real loop still reaches the restart count."""
+    if key in getattr(runner, "_stop_uncredited", ()):
+        return False
+    try:
+        return runner._record_restart_replay_mark(key, lock_wait_s=_stop_lock_wait(runner))
+    except TimeoutError as exc:
+        runner._stop_counts_stalled = True
+        logger.warning("Stop: no replay mark for %s: %s", key, exc)
+        return False
 
 
 def add_restart_failure_counts(path: Path, strikes: "Mapping[str, Optional[Strike]] | Iterable[str]") -> None:
@@ -179,18 +223,24 @@ async def credit_interrupted_progress(runner: Any, *, draining: set[str] | None 
         due.append(entry)
 
     readers = asyncio.Semaphore(_CREDIT_READERS)
+    # One writer: each waits for the counts lock in a thread, and a stalled one would use up the stop's threads.
+    writer = asyncio.Lock()
     unread = {entry.session_key for entry in due}
+    unwritten: set[str] = set()
 
     async def credit(entry: Any) -> None:
         key = entry.session_key
         try:
             async with readers:
                 rows = await runner._stored_message_rows(entry.session_id, session_key=key, last_turn=True)
-            unread.discard(key)
             checkpoint = resume_progress_checkpoint(rows)
+            unread.discard(key)
             if checkpoint:
-                await asyncio.to_thread(_credit_progress, path, runner._get_auto_resume_attempt_store(),
-                                        key, checkpoint, draining is not None)
+                unwritten.add(key)
+                async with writer:
+                    await asyncio.to_thread(_credit_progress, path, runner._get_auto_resume_attempt_store(),
+                                            key, checkpoint, draining is not None)
+                unwritten.discard(key)
         except Exception:
             logger.debug("Cannot verify interrupted progress for %s", key, exc_info=True)
 
@@ -199,9 +249,13 @@ async def credit_interrupted_progress(runner: Any, *, draining: set[str] | None 
         async with asyncio.timeout(None if draining is None else STOP_CREDIT_LIMIT_S):
             await asyncio.gather(*map(credit, due))
     except TimeoutError:
+        runner._stop_counts_stalled = bool(unwritten)
+    if draining is not None and (unread or unwritten):
         # Skipped: the reset of these chats' restart-failure streak. They are still marked and resumed.
-        logger.warning("Stop: no progress credit for %d of %d resumed chat(s), not read within %.0fs: %s",
-                       len(unread), len(due), STOP_CREDIT_LIMIT_S, " ".join(sorted(unread)))
+        runner._stop_uncredited = unread | unwritten
+        logger.warning("Stop: no progress credit for %d of %d resumed chat(s) (limit %.0fs); not read: %s; not written: %s",
+                       len(unread | unwritten), len(due), STOP_CREDIT_LIMIT_S,
+                       " ".join(sorted(unread)) or "none", " ".join(sorted(unwritten)) or "none")
 
 
 def _credit_progress(path: Path, store: Any, key: str, checkpoint: int, draining: bool) -> None:
