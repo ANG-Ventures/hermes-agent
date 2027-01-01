@@ -713,7 +713,7 @@ def link_declared(c, tid):
         _write_links(c, declared, when=lines)
         on_commit(c, lambda: _end_closed(made))
 
-    if record_switch.mode('prs') == 'shadow':   # its row is written after the commit, whatever the mode of links
+    if record_switch.write_mode('prs') == 'shadow':   # its row is written after the commit, whatever the mode of links
         on_commit(c, write)
     else:
         write()
