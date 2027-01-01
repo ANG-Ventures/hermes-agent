@@ -20,6 +20,7 @@ Nothing in the turn path calls this module yet; the session placement cards do.
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
 import json
 import logging
@@ -82,6 +83,9 @@ LOOKS_DIR = "fabric-looks"
 #: The lock of a placed profile's home between a message written into a transcript outside a turn (any process)
 #: and the gateway's last look before it sends a turn to a pool computer.
 MIRROR_LOCK = "fabric-mirror.lock"
+#: How long a turn or `/new` waits for ``MIRROR_LOCK`` to make the looks that are due. After it they stay due.
+LOOK_WAIT_S = 2.0
+_LOCK_RETRY_S = 0.05
 
 
 class MarkersUnreadable(OSError):
@@ -106,23 +110,41 @@ def placed_once(home: Path) -> bool:
 
 
 @contextmanager
-def mirror_lock(home: Path) -> Iterator[None]:
+def mirror_lock(home: Path, wait_s: Optional[float] = None) -> Iterator[None]:
     """Held by one process at a time for *home*: around the marker and the message of a delivery, and around the
     gateway's last look for a marker and its note of the computer a turn is sent to. With it one of the two is
     first: the look finds the marker, or the delivery finds the computer. Raises ``OSError`` when the lock cannot
     be taken. On a thread that runs an event loop it is taken at once or not at all (``BlockingIOError``): a wait
-    there would stop every chat of the gateway."""
+    there would stop every chat of the gateway. Elsewhere it is waited for, for *wait_s* at most when that is given
+    (then ``BlockingIOError``): the holder can work for any chat of the home."""
     if fcntl is None:
         yield
         return
     try:
         asyncio.get_running_loop()
-        wait = fcntl.LOCK_NB
+        wait_s = 0.0
     except RuntimeError:
-        wait = 0
+        pass
     with open(home / MIRROR_LOCK, "a+b") as held:
-        fcntl.flock(held, fcntl.LOCK_EX | wait)
+        _lock(held, wait_s)
         yield
+
+
+def _lock(held: Any, wait_s: Optional[float]) -> None:
+    assert fcntl is not None
+    if wait_s is None:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        return
+    deadline = time.monotonic() + wait_s
+    while True:
+        try:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise BlockingIOError(errno.EAGAIN, f"another writer holds {MIRROR_LOCK}, waited {wait_s:g} s") from None
+        time.sleep(min(_LOCK_RETRY_S, left))
 
 
 def _unseen_file(home: Path, session_id: str) -> Path:
@@ -280,21 +302,34 @@ def note_look(home: Path, session_id: str) -> bool:
     return True
 
 
-def look_late(home: Path, session_id: str) -> None:
+def _looks_due(home: Path, session_id: str) -> list[Path]:
+    try:
+        held = list((home / LOOKS_DIR).iterdir())
+    except FileNotFoundError:
+        return []
+    return [look for look in held if look.name.startswith(_unseen_file(home, session_id).name)]
+
+
+def unlooked(home: Path, session_id: str) -> list[str]:
+    """Per look that is due for *session_id*, the pool computer the chat is on, which lacks that message; none for a
+    chat that is the gateway's. For `/new` when ``look_late`` found the lock busy: no reply of the conversation
+    follows that could say the line, so it is said from what is on the disk. A read without the lock: nothing is
+    written, and the looks stay due. Raises ``OSError``."""
+    looks = _looks_due(home, session_id)
+    host = placed_on(home, session_id) if looks else None
+    return [] if host is None else [host] * len(looks)
+
+
+def look_late(home: Path, session_id: str, wait_s: Optional[float] = None) -> None:
     """Make every look that is due for *session_id* (``note_look``). Whoever comes first makes it: the thread of
     ``note_when_free``, or the chat's next turn or `/new`, also after a restart. The line is written before
     the look is removed: a gateway that dies between the two says it twice, not never. Blocking; takes
-    ``mirror_lock`` only when a look is due. Raises ``OSError``."""
-    def due() -> list[Path]:
-        try:
-            held = list((home / LOOKS_DIR).iterdir())
-        except FileNotFoundError:
-            return []
-        return [look for look in held if look.name.startswith(_unseen_file(home, session_id).name)]
-    if not due():
+    ``mirror_lock`` only when a look is due, for which it waits *wait_s* at most. Raises ``OSError``, and what was
+    not looked at stays due."""
+    if not _looks_due(home, session_id):
         return
-    with mirror_lock(home):
-        for look in due():      # again: the other one may have made them while this one waited
+    with mirror_lock(home, wait_s):
+        for look in _looks_due(home, session_id):      # again: the other one may have made them while this one waited
             _note_outside(home, session_id, Outside())
             look.unlink()
 
