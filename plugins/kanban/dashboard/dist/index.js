@@ -4432,16 +4432,19 @@
     // show stale data if we only loaded on mount).
     useEffect(function () { load(); }, [load, props.eventTick]);
     useEffect(function () { loadHomeChannels(); }, [loadHomeChannels]);
+    // Escape and a click beside the panel: not while an editor is open or a comment is half written,
+    // wherever the focus is, as closing throws the text away. The × closes anyway.
+    const closeUnlessEditing = useCallback(function () {
+      if (!document.querySelector(".hermes-kanban-drawer [data-kanban-editing]")) props.onClose();
+    }, [props.onClose]);
     useEffect(function () {
-      // Not when an editor took the key (it is off the page by now), nor while one is open or a
-      // comment is half written, wherever the focus is: closing throws the text away.
+      // Not when an editor took the key (it is off the page by now), nor on the repeats of a held key.
       function onKey(e) {
-        if (e.key !== "Escape" || e.defaultPrevented) return;
-        if (!document.querySelector(".hermes-kanban-drawer [data-kanban-editing]")) props.onClose();
+        if (e.key === "Escape" && !e.defaultPrevented && !e.repeat) closeUnlessEditing();
       }
       window.addEventListener("keydown", onKey);
       return function () { window.removeEventListener("keydown", onKey); };
-    }, [props.onClose]);
+    }, [closeUnlessEditing]);
 
     const handleComment = function () {
       const body = newComment.trim();
@@ -4717,7 +4720,7 @@
         onClick: function () { setPatchErr(null); },
       }, "×")) : null;
 
-    return h("div", { className: "hermes-kanban-drawer-shade", onClick: props.onClose },
+    return h("div", { className: "hermes-kanban-drawer-shade", onClick: closeUnlessEditing },
       h("div", {
         className: "hermes-kanban-drawer",
         onClick: function (e) { e.stopPropagation(); },
@@ -5500,7 +5503,7 @@
           onChange: function (e) { setFreeText(e.target.value); },
           onKeyDown: function (e) {
             if (e.key === "Enter") { e.preventDefault(); saveFree(); }
-            if (e.key === "Escape") { e.preventDefault(); setEditing(false); }
+            if (e.key === "Escape") { e.preventDefault(); setFreeText(""); setEditing(false); }
           },
           className: "h-7 text-xs flex-1",
           style: { textTransform: "none" },

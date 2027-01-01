@@ -32,6 +32,8 @@ ROOT = Path(__file__).resolve().parents[2]
     "escape_keeps_a_description_being_edited",
     "escape_keeps_a_half_written_comment",
     "escape_closes_the_panel_with_nothing_open",
+    "held_escape_cancels_the_editor_only",
+    "click_beside_the_panel_keeps_text_being_edited",
     "editor_starts_from_the_newest_card_and_keeps_newer_text",
     "each_card_has_its_own_panel",
     "only_the_newest_save_shows_its_refusal",
