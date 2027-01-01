@@ -27,6 +27,7 @@ from agent.compression_marker import _COMPRESSION_MARKER_ARTIFACT_RE, _COMPRESSI
 from agent.fork_ext.relay_headers import on_duet_lane
 from agent.message_metadata import stamp_message_timestamp
 from agent.redact_secret_sources import redact_secret_source_values
+from agent.redaction.url_params import url_masked
 from agent.route_note_ingest import relabel_route_note_content, relabel_route_note_text
 from tools.builtin.files.v4a import PatchShape, patch_shape
 from tools.context import acting_for_tid
@@ -818,7 +819,7 @@ _CARD_MASK_EXEMPT_TOOLS = frozenset({"read_file", "search_files"})
 
 
 def mask_cards_for_tool(name: str, content):
-    """Card-number mask for a *name* tool's result; read_file/search_files pass through (disk byte-identity).
+    """Card-number mask and ``url_masked`` for a *name* tool's result; read_file/search_files pass through (disk byte-identity).
 
     Every tool, those two included, first gets the exact-value masks (vault fills, values served this
     session, every never-print op-cache value: ``redact_registered_vault_values``), so a tool that never
@@ -830,15 +831,20 @@ def mask_cards_for_tool(name: str, content):
         if isinstance(content.get("text_summary"), str):
             out["text_summary"] = mask_cards_for_tool(name, content["text_summary"])
         return out if out != content else content  # (Prism 7503132b3ef7)
+    exempt = name and _own_mcp_tool_name(name) in _CARD_MASK_EXEMPT_TOOLS
+
+    def mask(text: str) -> str:
+        text = redact_registered_vault_values(text)
+        return text if exempt else url_masked(text)
     if isinstance(content, str):
-        content = redact_registered_vault_values(content)
+        content = mask(content)
     elif isinstance(content, list):  # a list of parts: each text part, as the card mask walks it
-        parts = [{**p, "text": redact_registered_vault_values(p["text"])}
+        parts = [{**p, "text": mask(p["text"])}
                  if isinstance(p, dict) and isinstance(p.get("text"), str) else p for p in content]
         if any(isinstance(a, dict) and isinstance(b, dict) and a.get("text") != b.get("text")
                for a, b in zip(parts, content)):
             content = parts
-    if name and _own_mcp_tool_name(name) in _CARD_MASK_EXEMPT_TOOLS:
+    if exempt:
         return content
     from agent.redact_cards import mask_tool_result_content
     return mask_tool_result_content(content)

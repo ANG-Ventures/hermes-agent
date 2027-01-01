@@ -16,7 +16,6 @@ import logging
 import os
 import re
 import subprocess
-import tempfile
 import threading
 import time
 from dataclasses import dataclass, field, asdict, replace
@@ -25,8 +24,9 @@ from uuid import uuid4
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from hermes_cli.goals import rotation
+from hermes_cli.goals import rotation, status_due
 from hermes_cli.goals.freeze import freeze_digest
+from hermes_cli.goals.gate_scope import gate_env, gate_workspace
 from hermes_cli.goals.status_due import (GOAL_CHECKIN_PREFIX, GOAL_CHECKIN_PROMPT_TEMPLATE, GOAL_PARK_EXPIRED_LINE,
     GOAL_REPORT_LINE, GOAL_REPORT_PROMPT_TEMPLATE, GOAL_STUCK_CHECKIN_PROMPT_TEMPLATE, note_status, park_key, wait_again, wait_of)
 from hermes_cli.goals.progress import PROGRESS_RULES, _truncate, numbered_report, objective_changed_only, progress_prompt, reconcile, report_excerpt
@@ -420,53 +420,13 @@ class GoalGate:
         return changed
 
 
-def _gate_workspace() -> tuple[Optional[str], Optional[str]]:
-    """``(cwd, refusal)`` for this check's gates. A multi-session backend's process directory is not
-    the session's project, so gates run in the scoped session workspace (#125369). A declared
-    workspace that is not a directory on this host (deleted, remote, container) is a refusal: a
-    relative gate run anywhere else would check a different project and could pass a failing goal,
-    and no agent turn can fix it, so the caller pauses instead of retrying.
-    No declared workspace keeps the classic resolution (TERMINAL_CWD, else the launch directory)."""
-    from agent.runtime_cwd import resolve_agent_cwd, scoped_session_cwd
-
-    declared = scoped_session_cwd()
-    if declared:
-        path = Path(declared).expanduser()
-        if path.is_dir():
-            return str(path), None
-        return None, (f"the session workspace {declared} is not a directory on this host, "
-                      "and running gates anywhere else would check a different project")
-    try:
-        return str(resolve_agent_cwd()), None
-    except OSError:
-        return None, None  # deleted launch directory: subprocess reports it per gate
-
-
-@contextlib.contextmanager
-def _gate_env(gate: GoalGate):
-    """``None`` (inherit) for a plain gate. A frozen gate gets a fresh private
-    ``PYTHONPYCACHEPREFIX``: bytecode caches are outside the digest (the check writes them itself),
-    so without it Python and pytest would load a ``__pycache__`` entry the agent planted beside the
-    unchanged source instead of the source."""
-    if not gate.frozen:
-        yield None
-        return
-    from hermes_constants import get_scratch_dir
-    from terminal_backends.local import build_subprocess_env
-
-    with tempfile.TemporaryDirectory(prefix="goal-gate-pycache-", dir=get_scratch_dir(prune=False)) as cache:
-        # Same env a plain gate inherits (secrets kept, home untouched), plus the private prefix.
-        yield build_subprocess_env(scrub_secrets=False, inherit_profile_home=False,
-                                   extra={"PYTHONPYCACHEPREFIX": cache})
-
-
 def run_gate(gate: GoalGate, *, cwd: Optional[str] = None) -> tuple[bool, int, str]:
     """Run one gate through the shell. Returns ``(passed, exit_code, output_tail)``; a timeout kills
     the process and counts as exit code -1."""
     try:
         # Inside the try: a cache dir that cannot be made or removed (full disk, unwritable scratch)
         # is a failed gate the loop reports, not an exception that ends the goal check.
-        with _gate_env(gate) as env:
+        with gate_env(gate) as env:
             # utf-8/replace: operator-configured output is arbitrary bytes; strict codepage decoding
             # of one unmappable byte (emoji/CJK on a non-UTF-8 Windows console) kills the reader
             # thread and the tail the agent needs arrives empty.
@@ -525,6 +485,12 @@ class GoalState:
     # Events a timed park names (``card:t_x``, ``job:name``, ``pr:o/r#n``): a record for whoever looks at the
     # park. They lift nothing; ``waiting_until`` is the barrier.
     waiting_on_events: list[str] = field(default_factory=list)
+    # Everything left waits on the owner or an outside party: that list ("" = only dated steps are left; None = not
+    # this wait). Ends at a real event or at ``waiting_until``, the next dated step (0 = none). ``owner_told``: the
+    # list a status last named; ``owner_asked``: the list a wake last asked a status for.
+    waiting_on_owner: Optional[str] = None
+    owner_told: str = ""
+    owner_asked: str = ""
     # This goal's own timed checks while nothing is found, in minutes, in place of
     # ``goals.pre_turn_probe.quiet_schedule_minutes`` (empty = use that). ``repeats``: the last one recurs.
     quiet_schedule_minutes: list[int] = field(default_factory=list)
@@ -542,6 +508,9 @@ class GoalState:
     last_status_at: float = 0.0
     report_quiet: bool = False
     report_quiet_at: float = 0.0
+    # Status reads in a row that found no change, and the newest one: each doubles the interval (``status_due``).
+    report_unchanged: int = 0
+    report_unchanged_at: float = 0.0
     # Judged-continue turns in a row that made no tool call (no-progress stop).
     toolless_turns: int = 0
     contract: GoalContract = field(default_factory=GoalContract)
@@ -594,10 +563,10 @@ class GoalState:
         ints = {k: int(data.get(k) or 0) for k in (
             "turns_used", "consecutive_incomplete_turns", "consecutive_parse_failures", "consecutive_transport_failures",
             "waiting_on_delegations", "idle_wakes", "toolless_turns", "revision", "evaluation_writes", "blocker_checks", "round",
-            "report_minutes")}
+            "report_minutes", "report_unchanged")}
         floats = {k: float(data.get(k) or 0.0) for k in (
             "created_at", "last_turn_at", "waiting_until", "waiting_since", "last_idle_wake_at", "next_blocker_check_at",
-            "last_report_at", "last_status_at", "report_quiet_at")}
+            "last_report_at", "last_status_at", "report_quiet_at", "report_unchanged_at")}
         return cls(
             goal=data.get("goal", ""),
             status=data.get("status", "active"),
@@ -616,6 +585,9 @@ class GoalState:
             waiting_on_session=(str(data["waiting_on_session"]) if data.get("waiting_on_session") else None),
             waiting_reason=data.get("waiting_reason"),
             waiting_on_events=[str(e) for e in data.get("waiting_on_events") or []],
+            waiting_on_owner=data.get("waiting_on_owner"),
+            owner_told=str(data.get("owner_told") or ""),
+            owner_asked=str(data.get("owner_asked") or ""),
             quiet_schedule_minutes=[int(m) for m in data.get("quiet_schedule_minutes") or []],
             quiet_schedule_repeats=bool(data.get("quiet_schedule_repeats")),
             announced_park=data.get("announced_park"),
@@ -650,6 +622,7 @@ class GoalState:
         self.waiting_reason = None
         self.waiting_since = 0.0
         self.waiting_on_events = []
+        self.waiting_on_owner = None
 
 
 # ── Persistence (state_meta) ──────────────────────────────────────────
@@ -658,7 +631,7 @@ class GoalState:
 _IDLE_WAKE_FIELDS = (
     "idle_wakes", "last_idle_wake_at", "waiting_on_pid", "waiting_on_session", "waiting_until",
     "waiting_on_delegations", "waiting_reason", "waiting_since", "incomplete_retry_wait", "idle_wake_attempt",
-    "last_report_at", "woken_from", "waiting_on_events",
+    "last_report_at", "woken_from", "waiting_on_events", "waiting_on_owner", "owner_asked",
 )
 
 
@@ -1830,6 +1803,8 @@ class GoalManager:
                 return f"⏳ Goal (parked on {s.waiting_reason or f'session {s.waiting_on_session}'}, {meta}): {s.goal}"
             if s.waiting_on_pid and _pid_alive(s.waiting_on_pid):
                 return f"⏳ Goal (parked on {s.waiting_reason or f'pid {s.waiting_on_pid}'}, {meta}): {s.goal}"
+            if status_due.waits_on_owner(s) and not 0 < s.waiting_until <= time.time():
+                return f"⏳ Goal (waiting on the owner — {s.waiting_reason}, {meta}): {s.goal}"
             if s.waiting_until and time.time() < s.waiting_until:
                 remaining = int(s.waiting_until - time.time())
                 wr = s.waiting_reason or f"{remaining}s"
@@ -2114,7 +2089,7 @@ class GoalManager:
             raise ValueError("gate command is empty")
         frozen: dict[str, str] = {}
         if freeze:
-            cwd, refusal = _gate_workspace()
+            cwd, refusal = gate_workspace()
             if refusal:
                 raise ValueError(f"cannot freeze: {refusal}")
             for path in freeze:
@@ -2170,7 +2145,7 @@ class GoalManager:
         if state is None or not state.gates:
             return None
 
-        gate_cwd, refusal = _gate_workspace()
+        gate_cwd, refusal = gate_workspace()
         if refusal:
             return self._pause_decision(
                 f"quality gates not run: {refusal}", "gate_failed", f"gates not run: {refusal}",
@@ -2288,12 +2263,19 @@ class GoalManager:
         return self._mutate(state, lambda s: self._set_barrier(
             s, reason, waiting_until=time.time() + seconds, waiting_on_events=names))
 
+    def wait_on_owner(self, items: str, next_dated_at: float = 0.0) -> GoalState:
+        """Nothing of ours is left to do: no wake before a real event or ``next_dated_at``, after one status that
+        names ``items`` ("" = nothing waits on him, no status)."""
+        return self._mutate(self._require_active(), lambda s: self._set_barrier(
+            s, items or "only dated steps are left", waiting_until=next_dated_at, waiting_on_owner=items))
+
     def stop_waiting(self) -> bool:
         """Clear any active wait barrier (pid / session / time). Returns True if one was cleared."""
         s = self._state
         if s is None:
             return False
-        had_wait = bool(s.waiting_on_pid is not None or s.waiting_on_session is not None or s.waiting_until)
+        had_wait = bool(s.waiting_on_pid is not None or s.waiting_on_session is not None or s.waiting_until
+                        or s.waiting_on_owner is not None)
         if not had_wait and s.idle_wake_attempt is None:
             return False
         s.clear_wait()
@@ -2310,6 +2292,8 @@ class GoalManager:
             return False
         if resuming and count_active_delegations(self.session_id):
             return True  # a CLI reminder must not run ahead of the results
+        if status_due.lift_if_off(s, time.time()):
+            return False  # not written here: this copy may be stale, the idle scan clears the row (compare-and-set)
         if s.waiting_on_session is not None:
             still = _session_waiting(s.waiting_on_session)
         elif s.waiting_on_pid is not None:
@@ -2321,9 +2305,11 @@ class GoalManager:
                 live = count_active_delegations(self.session_id)
                 if live < s.waiting_on_delegations:
                     still = False
+        elif s.waiting_on_owner is not None:
+            still = True
         else:
             return False
-        if still and s.waiting_since and s.waiting_until == 0.0 and time.time() - s.waiting_since > _MAX_BARRIER_WAIT_S:
+        if still and s.waiting_since and s.waiting_until == 0.0 and s.waiting_on_owner is None and time.time() - s.waiting_since > _MAX_BARRIER_WAIT_S:
             logger.info("goal %s: wait barrier on %s exceeded %ds; resuming judging",
                         self.session_id, s.waiting_on_session or s.waiting_on_pid, _MAX_BARRIER_WAIT_S)
             still = False
@@ -2347,6 +2333,8 @@ class GoalManager:
             tgt = f"session {state.waiting_on_session}"
         elif state.waiting_on_pid is not None:
             tgt = f"pid {state.waiting_on_pid}"
+        elif state.waiting_on_owner is not None:  # its one status is the chat line
+            return _decision("active", False, None, "waiting", state.waiting_reason or "", "")
         else:
             tgt = f"{max(0, int(state.waiting_until - time.time()))}s remaining"
         reason = state.waiting_reason or tgt
@@ -2800,7 +2788,7 @@ class GoalManager:
 
         state.announced_park = None  # the goal moved on: its next park is a new one
         prompt = self.next_continuation_prompt()
-        if self._report_due(time.time()):
+        if status_due.report_due(state, time.time()):
             state.last_report_at = time.time()
             prompt = f"{prompt}\n\n{GOAL_REPORT_LINE}"
         self._save()
@@ -2815,14 +2803,8 @@ class GoalManager:
     def _note_turn(self, state: GoalState, last_response: str, *, turn_completed: bool, real_event: bool, turn_started_at: float) -> None:
         """What any finished turn tells the timers. A goal status in its reply moves the floor; a real event re-arms
         check-ins and quiet statuses, even when the agent turn fails before judging."""
-        rearm_reports = real_event and state.report_quiet and not 0 < turn_started_at <= state.report_quiet_at
-        rearm = rearm_reports or bool(real_event and state.idle_wakes)
-        status_sent = note_status(state, last_response, turn_completed, time.time())
-        if rearm:
-            state.idle_wakes = 0
-        if rearm_reports:  # work is out again: the first status is asked for one interval from now
-            state.report_quiet, state.last_report_at = False, time.time()
-        if rearm or status_sent:
+        rearmed = real_event and status_due.note_real_event(state, turn_started_at, time.time())
+        if note_status(state, last_response, turn_completed, time.time()) or rearmed:
             self._save()
 
     def _silent_decision(self, state: GoalState, real_event: bool) -> dict[str, Any]:
@@ -2854,12 +2836,6 @@ class GoalManager:
         base = max(last_turn_at, s.last_idle_wake_at, s.created_at)
         return _within_idle_horizon(max(time.time(), base + interval) + _IDLE_WAKE_POLL_SLACK_S, base)
 
-    def _report_due(self, now: float) -> bool:
-        s = self._state
-        return bool(
-            s is not None and s.status == "active" and s.report_minutes > 0 and not s.report_quiet
-            and now - max(s.last_report_at, s.last_status_at, s.created_at) >= s.report_minutes * 60)
-
     def idle_wake_prompt(
         self, now: Optional[float] = None, *, checkin_minutes: float = DEFAULT_CHECKIN_MINUTES,
         max_checkins: int = DEFAULT_MAX_IDLE_CHECKINS,
@@ -2868,13 +2844,17 @@ class GoalManager:
         status leaves everything else as it was: a park stays in place, no check-in is spent, and a check-in
         or an expired park that is also due fires on a later poll. Failed-turn retries go before it."""
         now = time.time() if now is None else now
+        if self._state and status_due.lift_if_off(self._state, now) and not self._claim_wake():
+            return None
         s = self._state
         idle_since = max(s.last_turn_at, s.last_idle_wake_at, s.waiting_since, s.last_report_at, s.last_status_at, s.created_at) if s else 0.0
-        if (not self._report_due(now) or s.incomplete_retry_wait or not _within_idle_horizon(now, idle_since)
+        if (not status_due.report_due(s, now) or s.incomplete_retry_wait
+                or not _within_idle_horizon(now, idle_since + status_due.extra_report_s(s))
                 or (s.idle_wake_attempt or "").startswith("retry:")):
             return self._checkin_wake_prompt(now, checkin_minutes=checkin_minutes, max_checkins=max_checkins)
         s.idle_wake_attempt, s.woken_from, s.last_report_at = "idle:" + uuid4().hex, None, now  # ty: ignore[invalid-assignment]
-        return GOAL_REPORT_PROMPT_TEMPLATE.format(goal=s.goal) if self._claim_wake() else None
+        prompt = GOAL_REPORT_PROMPT_TEMPLATE.format(goal=s.goal) + status_due.owner_status_line(s)
+        return prompt if self._claim_wake() else None
 
     def _claim_wake(self) -> bool:
         """Record a wake, compare-and-set against the row it was decided on. Lost (another process replaced,
@@ -2918,9 +2898,10 @@ class GoalManager:
             return None
         minutes = s.checkin_minutes if s.checkin_minutes >= 0 else checkin_minutes
         orphan = _orphaned_retry_claim(s.idle_wake_attempt)
-        if (checkin_minutes <= 0 or minutes <= 0) and not s.incomplete_retry_wait and not orphan:
+        owner = s.waiting_on_owner is not None  # its dated step is news: a silent turn does not put that wait back
+        if (checkin_minutes <= 0 or minutes <= 0) and not s.incomplete_retry_wait and not orphan and not (owner and s.waiting_until):
             return None
-        wait = None if (retry_wake := s.incomplete_retry_wait or orphan) else wait_of(s)
+        wait = None if (retry_wake := s.incomplete_retry_wait or orphan) or owner else wait_of(s)
         if not _within_idle_horizon(now, max(s.last_turn_at, s.last_idle_wake_at, s.waiting_since, s.waiting_until, s.created_at)):
             return None  # stale/abandoned goal: never wake it out of the blue (a timed park counts from its deadline)
         interval = minutes * 60 * min(2 ** s.idle_wakes, _CHECKIN_BACKOFF_CAP)
@@ -2929,7 +2910,8 @@ class GoalManager:
             if now < s.waiting_until:
                 return None
             s.clear_wait()  # persist timer consumption only with the claim CAS below
-            prompt = (self.next_continuation_prompt() or "") + (f"\n\n{GOAL_PARK_EXPIRED_LINE}" if wait else "")
+            prompt = (self.next_continuation_prompt() or "") + (
+                f"\n\n{status_due.GOAL_OWNER_DATED_LINE if owner else GOAL_PARK_EXPIRED_LINE}" if wait or owner else "")
             counted = False
         elif orphan:  # the claimant died before settling: re-offer the same retry
             prompt = self.next_continuation_prompt()
@@ -2945,6 +2927,8 @@ class GoalManager:
             )
             s.clear_wait()
             counted = True
+        elif owner:
+            return None
         else:
             wait = None
             quiet = now - max(s.last_turn_at, s.last_idle_wake_at, s.created_at)
@@ -3017,6 +3001,10 @@ class GoalManager:
         state = self._require_active()
         state.report_quiet, state.report_quiet_at = True, time.time()
         return self._save()
+
+    def note_report_read(self, changed: bool) -> GoalState:
+        """What the recorded read behind a status found (``status_due.note_read``)."""
+        return self._mutate(self._require_active(), lambda s: status_due.note_read(s, changed, time.time()))
 
     def next_continuation_prompt(self, *, queued: str = "") -> Optional[str]:
         s = self._state
