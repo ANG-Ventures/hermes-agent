@@ -294,10 +294,33 @@ def give_back(root: Path) -> list[str]:
     return [str(home / ".env") for home in homes if (home / ".env").is_file()]
 
 
+def _drops_a_drain(root: Path, sent: dict) -> str:
+    """Why this home's drain state (``ROLES_STATE``) is neither replaced nor removed, or "": it holds a drain that no
+    send wrote and that the first home's file does not have. With the mirror off it is the only copy of that record."""
+    path, digest, content = root / ROLES_STATE, sent["digests"].get(ROLES_STATE), sent["content"].get(ROLES_STATE)
+    if ROLES_STATE not in sent["digests"] or (digest is not None and content is None):
+        return ""                       # nothing would be written
+    try:
+        if _sha(path.read_bytes()) in (digest, (read_stamp(root).get("units") or {}).get(ROLES_STATE)):
+            return ""                   # still what the first home sent
+        own = (roles_runtime.read_state(root / FILES[0]) or {"hosts": {}})["hosts"]
+        drained = {h: r for h, r in own.items() if (r.get("state") or "active") != "active"}
+        theirs = json.loads(base64.b64decode(content["b64"]))["hosts"] if drained and content else {}
+        lost = sorted(h for h, r in drained.items() for t in [theirs.get(h) or {}]
+                      if (t.get("state") or "active") == "active" and roles_runtime._pick(r, t, False) == r)
+    except FileNotFoundError:
+        return ""
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        return f"{path} cannot be compared with what was sent, so it is not written over: {type(exc).__name__}: {exc}"
+    return (f"{path} has a drain of {', '.join(lost)} that the first home does not know; it is not written over. Drain "
+            "the host on the first home as well, or move this file away") if lost else ""
+
+
 def check(root: Path, sent: dict) -> dict:
     """What :func:`take` would not write of ``sent`` on this home, with why; nothing is written."""
-    return {unit: why for unit, content in sent["content"].items() if unit.startswith(_PROFILE)
-            for why in [_take_profile(root, unit[len(_PROFILE):], content, "", dry=True)] if why}
+    whys = {unit: _take_profile(root, unit[len(_PROFILE):], content, "", dry=True)
+            for unit, content in sent["content"].items() if unit.startswith(_PROFILE)}
+    return {unit: why for unit, why in {**whys, ROLES_STATE: _drops_a_drain(root, sent)}.items() if why}
 
 
 def staged_path(root: Path, token: str) -> Path:
@@ -333,7 +356,10 @@ def take(root: Path, sent: dict, *, at: Optional[float] = None) -> dict:
     held, want = dict(stamp.get("units") or {}), {}
     for unit, digest in sent["digests"].items():
         content = sent["content"].get(unit)
-        if digest is None:
+        kept = _drops_a_drain(root, sent) if unit == ROLES_STATE else ""
+        if kept:
+            want[unit] = kept
+        elif digest is None:
             if unit in FILES:
                 (root / unit).unlink(missing_ok=True)       # the first home has none: an old copy is not its answer
         elif content is None:

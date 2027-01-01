@@ -222,7 +222,7 @@ def test_a_roles_file_saved_with_a_bom_is_read_with_its_drain(tmp_path):
     assert cfg.refused is None and {h.name: h.state for h in cfg.pool_hosts} == {"ace-ai": "draining", "ace-media": "active"}
 
 
-@pytest.mark.parametrize("damage", ["{nope", "[]", '{"schema": 1, "hosts": {}}', None])
+@pytest.mark.parametrize("damage", ["{nope", "[]", '{"schema": 1, "hosts": {}}', '{"schema": 1, "mirror": true, "hosts": {"h": {}}}', None])
 def test_an_unreadable_state_file_refuses_the_pool(tmp_path, damage):
     """Also where the tracked copy says active: the newer drain may be what cannot be read."""
     fleet = _drain_pool(tmp_path, tracked=("active", 2), state=("draining", 3))

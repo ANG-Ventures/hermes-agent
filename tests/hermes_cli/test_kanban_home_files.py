@@ -110,6 +110,35 @@ def test_a_drain_on_the_first_home_reaches_the_moved_one(homes):
     assert not lost.pool_hosts and "ace-ai" in lost.warnings[0]
 
 
+def test_a_drain_only_the_destination_knows_is_not_dropped(homes):
+    """Prism 1065f0204e3a: its state file, mirror off, is the only copy of that record."""
+    first, moved, use = homes           # the first home: tracked `active`, no state file
+    own = moved / khf.ROLES_STATE
+    own.parent.mkdir()
+    record = json.dumps({"schema": 1, "mirror": False, "hosts": {"ace-ai": {"state": "draining"}}})
+    own.write_text(record, encoding="utf-8")
+    sent = khf.bundle(use(first))
+    use(moved)
+    assert "ace-ai" in khf.stage(moved, "tok", sent)["want"][khf.ROLES_STATE]       # the move is refused
+    assert "ace-ai" in khf.take(moved, sent)["want"][khf.ROLES_STATE]               # and so is a feed
+    assert own.read_text(encoding="utf-8") == record and "ace-ai" in khf.fault(moved)
+    with_state = kwp.roles_runtime.load(moved / "fleet" / kwp.ROLES_FILE)
+    assert with_state["hosts"]["ace-ai"]["state"] == "draining"
+
+    def first_says(word, at):
+        (first / khf.ROLES_STATE).write_text(json.dumps({"schema": 1, "mirror": False, "hosts": {
+            "ace-ai": {"state": word, "last_change": {"at": at}}}}), encoding="utf-8")
+        return khf.bundle(use(first))
+
+    drained = {"state": "draining", "last_change": {"at": "2026-12-31T10:00:00Z"}}
+    own.write_text(json.dumps({"schema": 1, "mirror": False, "hosts": {"ace-ai": drained}}), encoding="utf-8")
+    assert khf.ROLES_STATE in khf.check(moved, first_says("active", "2026-12-31T09:00:00Z"))    # resumed before it
+    assert khf.check(moved, first_says("active", "2026-12-31T11:00:00Z")) == {}                 # resumed since
+    assert khf.check(moved, first_says("draining", "2026-12-31T09:00:00Z")) == {}               # still drained
+    own.write_text("{damaged", encoding="utf-8")
+    assert khf.ROLES_STATE in khf.check(moved, first_says("active", "2026-12-31T11:00:00Z"))
+
+
 def test_a_move_judges_the_new_home_by_the_state_it_was_sent(homes):
     first, moved, use = homes
     _mirror_off(first, "draining")
