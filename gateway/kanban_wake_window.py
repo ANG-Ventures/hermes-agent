@@ -9,6 +9,8 @@ tunable without a restart. ``kanban.wake_window``, seconds, read at every releas
 * ``quiet_first``: a chat that got no card message for this long gets the next wake at once. 0 = off;
 * ``max_cards`` (default 12): most cards in one message; the rest leave right behind it.
 
+The section's one other key, ``straight_to_chat``, says which events come here with no helper (``kanban_wake_route``).
+
 A blocked worker's wake never waits and takes everything that waits for its chat along. A wake is a card wake when it
 is a kanban wake or names a card.
 
@@ -31,7 +33,7 @@ from types import SimpleNamespace
 from typing import Any, Iterator, Optional
 
 from gateway.dead_home_wake import wake_cards
-from gateway.kanban_wake_freshness import META_KEY, filter_event
+from gateway.kanban_wake_freshness import META_KEY, STRAIGHT, filter_event
 from gateway.wake_kind import CARD_ID_KEY, KANBAN, WAKE_SUB_KEY, kanban_wake_sub
 
 logger = logging.getLogger(__name__)
@@ -348,13 +350,15 @@ def _combined(events: list) -> Any:
     """The existing digest of *events*, oldest first, to the conversation the newest pinned one names."""
     from gateway.run_busy import _add_to_wake_digest, _new_wake_digest
     from gateway.wake import GATEWAY_WAKE_META
-    from gateway.wake_digest import whole_line
+    from gateway.wake_digest import CHILD_READ_KEY, whole_line
 
     digest: Any = _new_wake_digest(next((e for e in reversed(events) if e.metadata.get(_PIN)), events[-1]))
     digest._wake_digest["waited"] = True
     cards = []
     for event in events:
         event.metadata = {**event.metadata, **whole_line(event)}
+        if any(card.get("handback_action") == STRAIGHT for card in event.metadata.get(META_KEY) or ()):
+            event.metadata[CHILD_READ_KEY] = False   # its line says all of it: no copy below the card lines
         _add_to_wake_digest(digest, event, released=True)
         cards += event.metadata.get(META_KEY) or []
     # The gateway's own wake, for the saved queue; its cards, for the release log and a deleted chat's record; and a

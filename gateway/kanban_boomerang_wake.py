@@ -36,7 +36,9 @@ from pathlib import Path
 from typing import Optional
 
 from gateway import (
-    kanban_wake_facts as wake_facts, kanban_wake_pool as wake_pool, kanban_wake_queue as wake_queue, wake_digest)
+    kanban_wake_facts as wake_facts, kanban_wake_pool as wake_pool, kanban_wake_queue as wake_queue,
+    kanban_wake_route as wake_route, wake_digest,
+)
 from gateway.kanban_wake_live_parent import ParentStillBusy, _live_agent
 from utils.jsonl import read_keyed_jsonl
 from hermes_cli.sqlite_util import is_busy_error
@@ -54,7 +56,7 @@ RESET_KINDS = frozenset({"completed", "archived"})
 # ``restart_spent``, so the next restart cut gets its quiet redispatch again. ``failed``/``lost``/``stopped``/``dispatch_failed``/``redispatched_after_restart`` do not.
 HANDLED_OUTCOMES = frozenset({
     "complete", "request_changes", "redispatch", "retry", "handled", "acknowledge", "approve",
-    "comment_why_waits", "surfaced", "stale", "superseded", "superseded-by-terminal",
+    "comment_why_waits", "surfaced", "stale", "superseded", "superseded-by-terminal", wake_route.STRAIGHT,
 })
 
 _LOCK = threading.Lock()
@@ -3256,7 +3258,7 @@ async def resurface(runner: Any, entry: dict, text: Optional[str] = None, *,
                 "closed_news": await asyncio.to_thread(_closed_news, e),
                 "delegation_id": e.get("delegation_id"),   # t_a5b60f4b: release log + redundant check
                 "handback_action": e.get("action"),   # Prism 914ed5501793: the release check's exemption
-                "fork_died": bool(e.get("fork_died")),   # t_525de3f0 exception, kept at release
+                "claim_key": e.get("claim_key"), "fork_died": bool(e.get("fork_died")),   # t_525de3f0, kept at release
                 "items": [{"kind": e.get("kind"), "trigger": wake_digest.RESURFACE_TRIGGER,
                            "event_ts": e.get("event_ts")}]})
         ok = await wake_queue.bounded(_ow.deliver_turn(
@@ -4377,8 +4379,11 @@ async def dispatch(runner: Any, *, board: Optional[str], task: Any, event_id: in
         "child_session": None, "subagent_id": None, "state": STATE_CLAIMED,
         "claimed_at": _time.time(), "max_minutes": MAX_MINUTES, "resurfaced": False,
     }
-    pooled = await asyncio.to_thread(wake_pool.claim_fields, board, task_id, int(event_id), kind)
-    entry.update(pooled or await wake_queue.claim_fields(runner, entry, redispatch, queued_at))
+    straight = await asyncio.to_thread(wake_route.straight_event, board, task_id, event_id, disposition.row)
+    pooled = None
+    if straight is None:
+        pooled = await asyncio.to_thread(wake_pool.claim_fields, board, task_id, int(event_id), kind)
+        entry.update(pooled or await wake_queue.claim_fields(runner, entry, redispatch, queued_at))
     if redispatch:
         entry["restart_redispatch"] = True
         if _row_mode(state):
@@ -4386,6 +4391,9 @@ async def dispatch(runner: Any, *, board: Optional[str], task: Any, event_id: in
     if not await asyncio.to_thread(state.claim, key, entry):
         logger.info("kanban boomerang-wake: %s already claimed; %s does nothing", key, path)
         return False
+    if straight is not None:   # no helper: the event itself goes to the chat
+        track(key, wake_route.send(runner, entry, state, straight))
+        return True
     try:
         await asyncio.to_thread(ledger_append, {
             "event": "dispatch", "delegation_id": entry["delegation_id"],

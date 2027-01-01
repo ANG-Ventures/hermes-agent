@@ -1411,6 +1411,46 @@ card's home.
 A delivery to a chat that does not answer within 300 seconds gives up the wake's
 slot, stays owed and is retried.
 
+#### Events that skip the helper
+
+On a card at the `boomerang wake` level a background helper reads each event first. The
+types in `kanban.wake_window.straight_to_chat` start no helper: the event goes to the
+card's chat as one line, in the combined message when the window is on. The list is read
+at every event, with no restart. Empty (the default) means every event keeps its helper.
+
+The list is meant for events a helper seldom settles. In one measured week the helper
+settled 0% to 21% of each of the nine types below, and the chat then made the decision
+anyway, so the helper only added its run and its delay.
+
+| Name | Event | Why it goes straight to the chat |
+|---|---|---|
+| `blocked_assess` | a worker blocked; it does not wait in the window | the worker asks for a ruling, which only the chat gives |
+| `review-hold-landed` | a PR merged and its card is still open | the chat closes the card or says why it waits; the PR state is on the line |
+| `review-hold-held` | a card was handed back and sits in the review hold | the hold ends with the chat's own ruling |
+| `detached-run-ok` | a background job ended with exit code 0 | the chat started the job for a next step that it knows; exit code and last log line are on the line |
+| `detached-run-failed` | a background job ended with any other exit code | as above: the chat decides whether to run it again or to fix it |
+| `changes_requested` | a reviewer sent the work back | the worker starts again by itself; the chat only needs to know, and now and then rules on a finding |
+| `prism-sendback` | the notice of a reviewer's send-back | as above |
+| `closer-follow-ups` | follow-ups listed at close need a card or a drop | the chat decides, for each one, a card or a drop |
+| `obligation-reconciler` | an open obligation is due | the obligation is the chat's own open decision |
+
+Any other name is the event's `row` in the wake ledger, or for a `mechanical_wake` the
+`source` its producer gave.
+
+```yaml
+kanban:
+  wake_window:
+    straight_to_chat: [blocked_assess, detached-run-ok, detached-run-failed]
+```
+
+A line has the card's status and assignee, each PR with its state and head, for a job the
+exit code and the last log line, and then the event's own words. It is at most 400
+characters and ends with `more on the card` when it was cut. An event whose card is done
+or archived by the time it would leave is dropped, and so is one the chat has already
+acted on since the event (it closed the card, sent it back or approved it). That also
+holds for a combined message that waits behind the chat's running turn: a card's line
+leaves it when all its events are overtaken. The reason is in the wake ledger.
+
 #### The wake ledger
 
 Each wake that ends adds one line of JSON to
@@ -1421,7 +1461,7 @@ for seven days. Times are Unix seconds. A field is null when that stage did not 
 | Field | Meaning |
 |---|---|
 | `row` | the kind of read the event asked for |
-| `outcome` | what happened, for example `surfaced`, `complete`, `dropped`, `merged` |
+| `outcome` | what happened, for example `surfaced`, `complete`, `dropped`, `merged`, `straight_to_chat` |
 | `reason` | why, never empty; `no reason recorded` is a bug and is also logged as a warning |
 | `event_ts` | when the board event was written |
 | `claimed_at` | when the gateway took the event |
@@ -1460,7 +1500,7 @@ every wake, with no restart. Questions between sessions
 | Key | Default | Description |
 | --- | --- | --- |
 | `wake_defer_ceiling_s` | `1200` | A wake the contention gate (`wake_load_gate`) downgrades for a HUMAN-owned card (a `human:*` assignee or reviewer; kinds `review_requested`, `blocked`, `block_loop_detected`) is DEFERRED, never dropped: the passive line posts as usual and a pending-wake row (`<HERMES_HOME>/gateway/kanban_pending_wakes.json`, survives restart) is re-evaluated every notifier poll. The wake fires with its original handoff text plus `(deferred Nm under <reason>)` when the gate clears or after this many seconds, whichever comes first; a row whose owner acted on the card meanwhile, or whose card went done/archived, is dropped with a `kanban wake deferred dropped` log line. For a human-owned wake the HOST half of the gate is the dispatcher LoadGate's `proc_paused` state, not load1 alone; the lane-headroom probe still applies. |
-| `wake_window` | `{min_wait: 0, per_event: 0, max_wait: 0, quiet_first: 0, max_cards: 12}` | How long the card wakes for one chat wait, so that they leave as one combined message. Seconds, read at every release: `hermes config set kanban.wake_window.min_wait 120` needs no restart. `kanban.wake_window.min_wait`: the message leaves this long after the first waiting wake; `0` turns the window off. `kanban.wake_window.per_event`: and not before this long after the latest wake that joined. `kanban.wake_window.max_wait`: but never later than this after the first one; `0` means no later than `min_wait`. `kanban.wake_window.quiet_first`: a chat that got no card message for this long gets the next wake at once; `0` is off. `kanban.wake_window.max_cards`: most cards in one message, the rest follow right behind it. A blocked worker's wake never waits and takes everything that waits for its chat along. Each card has one line with all its wake says (handoff, review reason, red PR), the newest event first and its older ones after `also:`. Waiting wakes are kept in `kanban_pending_wakes.json` and survive a restart. Each release writes one `kanban_wake_window release` log line with the chat, the events, the cards, the oldest wait, the rule (`min`, `per_event`, `max`, `quiet_first`, `blocked`, or `retry` after the chat refused it) and the numbers it used. |
+| `wake_window` | `{min_wait: 0, per_event: 0, max_wait: 0, quiet_first: 0, max_cards: 12, straight_to_chat: []}` | How long the card wakes for one chat wait, so that they leave as one combined message. Seconds, read at every release: `hermes config set kanban.wake_window.min_wait 120` needs no restart. `kanban.wake_window.min_wait`: the message leaves this long after the first waiting wake; `0` turns the window off. `kanban.wake_window.per_event`: and not before this long after the latest wake that joined. `kanban.wake_window.max_wait`: but never later than this after the first one; `0` means no later than `min_wait`. `kanban.wake_window.quiet_first`: a chat that got no card message for this long gets the next wake at once; `0` is off. `kanban.wake_window.max_cards`: most cards in one message, the rest follow right behind it. A blocked worker's wake never waits and takes everything that waits for its chat along. Each card has one line with all its wake says (handoff, review reason, red PR), the newest event first and its older ones after `also:`. Waiting wakes are kept in `kanban_pending_wakes.json` and survive a restart. Each release writes one `kanban_wake_window release` log line with the chat, the events, the cards, the oldest wait, the rule (`min`, `per_event`, `max`, `quiet_first`, `blocked`, or `retry` after the chat refused it) and the numbers it used. While `min_wait` is above `0`, the older hold of ten minutes per card is off. `kanban.wake_window.straight_to_chat`: the card events that start no helper, see [Events that skip the helper](#events-that-skip-the-helper). |
 | `kanban.boomerang_wake_rows.timer_end` | `true` | When a parked card's timer ends and the card returns to review, a helper starts for it beside the chat's own wake for that timer. `false`: no helper starts, and the chat's own wake, which says why the card was parked, is the only message. If that wake would not go to the subscribed chat (`wake_owner_session` off, `wake: off` on the card, another home), the return to review wakes the chat itself. A card that a person unparks keeps its helper. Read at every event, no restart. |
 | `notify_suppress` | `{enabled: true, kinds: [completed, archived], self_window_min: 30, closers: [...]}` | Redundant-notification filter on both the subscription notifier and the owner wake. An event whose kind is in `kinds` is withheld from the chat (no line, no wake) when the receiving side caused it itself: the event's `actor_session_id` is the card's home / subscriber session, its `actor_profile` is the home session's operator profile (`default`/`apollo` are one operator), or it was written by one of `closers` (the review-card merge pass) within `self_window_min` minutes after that operator's own `review_coverage` APPROVE on the card. A `notify_suppressed` task event (`event_id`, `kind`, `reason`, `actor`, `path`) records every withheld event, and with `lifecycle_channel` set the line still posts there tagged `[suppressed:<reason>]`. `review_requested`, `changes_requested`, `blocked`, `block_loop_detected`, `crashed`, `timed_out`, `gave_up`, `stalled`, `skipped_nonspawnable` and the last-blocker-done owner wake are never suppressed, whatever `kinds` says; an event with no resolvable actor or operator is delivered (fails open to noise). Subscriptions whose only delivery is the wake (`delivery_mode: wake`, `api_server`) are exempt. `actionable_only` (default `true`) also withholds the WAKE, never the line, when it carries no decision for the owner: a red handback whose every red is inherited from main, a red already woken at the same (card, PR, head, red-set), a handback whose card left `review` before the wake ran, the home session's own `changes_requested`/`review_requested`/`blocked`/`archived` echoed to the home chat, and a `changes_requested` a closer stamped (`actor_profile` exactly one of `closers`). Every withheld event is listed by `kanban show` under "Withheld notifications" (`withheld_notifications` in `--json`). `enabled: false` is the kill switch. |
 
