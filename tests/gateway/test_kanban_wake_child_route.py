@@ -444,13 +444,13 @@ _RAISE = object()
     ({"status": "timeout", "summary": "child timed out after 600s"}, "timeout: child timed out after 600s"),
     ({"status": "error", "error": "401 unauthorized"}, "error: 401 unauthorized"),
     ({"status": "interrupted", "interrupt_message": "watchdog"}, "interrupted: watchdog"),
-    ({"status": "failed", "failure_reason": "content_policy_blocked", "summary": "refused"}, "refused: refused"),
     ({"status": "completed", "summary": ""}, "completed: empty final message"),
     ({"status": "failed", "error": "lane exhausted"}, "lane exhausted"),
     (_RAISE, "error: RuntimeError: delegate_task blew up"),
 ])
 def test_any_non_success_override_reruns_on_the_parent(monkeypatch, override_result, why):
-    """Ace msg 1573514581643370666: whatever goes wrong on the override, the wake runs on the parent."""
+    """Ace msg 1573514581643370666: whatever goes wrong on the override, the wake runs on the parent. Except a
+    safety refusal (1588115356671545405): test_a_safety_refusal_ends_the_chain."""
     from agent.subagents import spawn as delegate_tool
 
     calls = []
@@ -1448,3 +1448,41 @@ def test_citation_retry_runs_on_the_chain_route_that_answered(chain_run, monkeyp
     calls = []
     chain_run(dict(model="opus", fallback=["cpa/sol"]), _lanes(calls, ok=("cpa",)))
     assert [c[0] for c in calls] == ["claude-elr", "cpa", "cpa"]
+
+
+@pytest.fixture
+def recorded():
+    """The wake's record of what ran, as ``run_queued`` opens it."""
+    from gateway import kanban_wake_queue as wq
+
+    token = wq.CHILD_RUN.set(wq.ChildRun())
+    yield
+    wq.CHILD_RUN.reset(token)
+
+
+@pytest.mark.parametrize("fallback", [_CHAIN, None])
+def test_a_safety_refusal_ends_the_chain(chain_run, recorded, fallback):
+    """t_c5b7a0f1, house rule (Discord 1555798701384007701, 1588115356671545405): the owner moves a refused job to
+    another route by hand; no chain and no rerun on the chat's model does."""
+    calls = []
+    refused = {"status": "failed", "failure_reason": "content_policy_blocked", "summary": "blocked", "api_calls": 1, "model": _OPUS}
+    wc = dict(model="opus", **({"fallback": fallback} if fallback else {}))
+    entry, turns = chain_run(wc, _lanes(calls, result=refused), parent=_parent("claude-alr", _OPUS))
+    assert calls == [("claude-alr", _OPUS)]
+    assert turns == [entry["wake_text"]]
+    claim = ah.BoomerangWakeState().get_claim(entry["key"])
+    assert claim["outcome"] == "failed" and claim["child_route"] == f"claude-alr/{_OPUS}"
+    assert claim["reason"].startswith(f"child refused by the model provider's safety filter on claude-alr/{_OPUS}; ")
+
+
+def test_the_line_names_the_route_the_chats_own_list_moved_the_helper_to(chain_run, recorded):
+    calls = []
+    moved = {"status": "failed", "error": "lane down", "api_calls": 2,
+             "route": {"provider": "cpa", "model": "gpt-6.2-sol", "fallback_activated": True}}
+
+    def fake(**kw):
+        calls.append(kw.get("provider"))
+        return json.dumps({"results": [{"status": "failed", "error": "lane down"} if kw.get("provider") else moved]})
+    _, turns = chain_run(dict(model="opus", fallback=["claude-dtlr/opus"]), fake, parent=_parent("claude-alr", _OPUS))
+    assert calls == ["claude-alr", "claude-dtlr", None]
+    _surfaced(turns, f", ran on parent claude-alr/{_OPUS} and then on cpa/gpt-6.2-sol")
