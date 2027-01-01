@@ -36,7 +36,8 @@ from pathlib import Path
 from typing import Optional
 
 from gateway import (
-    kanban_wake_facts as wake_facts, kanban_wake_queue as wake_queue, kanban_wake_route as wake_route, wake_digest,
+    kanban_wake_facts as wake_facts, kanban_wake_pool as wake_pool, kanban_wake_queue as wake_queue,
+    kanban_wake_route as wake_route, wake_digest,
 )
 from gateway.kanban_wake_live_parent import ParentStillBusy, _live_agent
 from utils.jsonl import read_keyed_jsonl
@@ -1602,6 +1603,11 @@ def _moved(entry: dict, kb: Any, conn: Any, action: Optional[str] = None) -> Opt
     """RC-3 freshness: an event newer than the claim's cursor (rows by this claim's own
     child_session excepted, pass-5 RC-B; machine noise excepted, :func:`_moved_noise`), a status
     change, or a moved own-PR head."""
+    if entry.get("as_of") is not None:      # a pool helper's answer: from the event it read the card at, by one list
+        from hermes_cli.kanban_helper_record import newest
+        if newest(kb.list_events(conn, entry["task_id"])) > int(entry["as_of"]):
+            return "state moved"
+        return _state_moved(entry, kb, conn)
     child = str(entry.get("child_session") or "")
     cursor = int(entry.get("cursor_event_id") or entry["event_id"])
     rows = conn.execute("SELECT actor_session_id, kind, payload, created_at FROM task_events WHERE task_id = ? AND id > ?",
@@ -1617,6 +1623,11 @@ def _moved(entry: dict, kb: Any, conn: Any, action: Optional[str] = None) -> Opt
             rows = [r for r in rows if not _moved_noise(r, episode, action=action, conn=conn, task_id=entry["task_id"])]
     if any(not child or (r[0] or "") != child for r in rows):
         return "state moved"
+    return _state_moved(entry, kb, conn)
+
+
+def _state_moved(entry: dict, kb: Any, conn: Any) -> Optional[str]:
+    """The card's status or its own PR's head is not the claim's any more."""
     task = kb.get_task(conn, entry["task_id"])
     if task is None or getattr(task, "status", None) != entry.get("status"):
         return "state moved"
@@ -4120,6 +4131,9 @@ class _NoFallBack:
 
 async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState) -> None:
     """The dispatched task: parent → child → verdict executor → one origin line."""
+    if entry.get("runs_on"):
+        await wake_pool.run(runner, entry, state)
+        return
     key = entry["key"]
     if entry.get("blocked_budget_exhausted"):
         live = await asyncio.to_thread(state.get_claim, key) or entry
@@ -4366,8 +4380,10 @@ async def dispatch(runner: Any, *, board: Optional[str], task: Any, event_id: in
         "claimed_at": _time.time(), "max_minutes": MAX_MINUTES, "resurfaced": False,
     }
     straight = await asyncio.to_thread(wake_route.straight_event, board, task_id, event_id, disposition.row)
+    pooled = None
     if straight is None:
-        entry.update(await wake_queue.claim_fields(runner, entry, redispatch, queued_at))
+        pooled = await asyncio.to_thread(wake_pool.claim_fields, board, task_id, int(event_id), kind)
+        entry.update(pooled or await wake_queue.claim_fields(runner, entry, redispatch, queued_at))
     if redispatch:
         entry["restart_redispatch"] = True
         if _row_mode(state):
@@ -4385,7 +4401,7 @@ async def dispatch(runner: Any, *, board: Optional[str], task: Any, event_id: in
             "expected_artifacts": [], "max_minutes": MAX_MINUTES, "pgrep_pattern": None})
         if disposition.row == "crash_first_occurrence" and not redispatch:
             await asyncio.to_thread(state.bump_retry, task_id)   # D-13: one automatic retry
-        track(key, wake_queue.run_queued(runner, entry, state, run_entry))
+        track(key, run_entry(runner, entry, state) if pooled else wake_queue.run_queued(runner, entry, state, run_entry))
         logger.info("kanban notifier: boomerang-wake %s disposition=auto row=%s path=%s delegation=%s",
                     task_id, disposition.row, path, entry["delegation_id"])
     except Exception as exc:
@@ -4665,7 +4681,9 @@ async def reconcile(runner: Any, *, now: Optional[float] = None, state: Optional
                                     reason=wake_queue.ON_BOARD, handback=handback_row(entry, {"action": entry.get("action")}))
             await deliver_handbacks(runner, state, delegation_id=entry.get("delegation_id"))
             continue
-        if not await _superseded_by_terminal(runner, entry, "gateway restart", state):
+        if entry.get("runs_on") and st != STATE_CANCELLED:     # its helper outlived the gateway that started it
+            track(key, run_entry(runner, entry, state))
+        elif not await _superseded_by_terminal(runner, entry, "gateway restart", state):
             await _restart_redispatch_or_lost(runner, entry, state, now)
         handled += 1
     handled += await _release_deferred(runner, claims, state, now)

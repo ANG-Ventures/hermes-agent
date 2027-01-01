@@ -1367,6 +1367,32 @@ goes to the chat with a line naming the routes tried. `fallback: []` means no ot
 route, and still none on a flagship. An operator stop ends the child with no fallback.
 The chain shares the wake's 45-minute limit.
 
+`delegation.boomerang.wake_child.placement` names, per event type, where the child runs.
+`studio` (every type unless said otherwise) is a thread of the gateway. `pool` starts one
+short program per event whose model loop runs on a pool host, with the host's worker login:
+
+```yaml
+delegation:
+  boomerang:
+    wake_child:
+      placement:
+        main_train: pool     # results of a main-branch train; the only type that can say pool
+      pool_profile: helper   # required for pool: the worker profile whose settings and logins the host is sent
+```
+
+Both settings are read from the gateway's own `config.yaml`, also for a chat of another profile.
+A pool child reads the card first, in code. Its only board tools are `kanban_show`,
+`kanban_attachments` and `kanban_attachment_read`, and its answer
+is one record on the card (`boomerang_helper_answer`) that names the newest card event it saw.
+The gateway applies the answer once, and only if nothing that matters has happened to the card
+since: a status change, a send-back, a new PR head, or a comment by a person or a worker. An
+answer that came too late goes to the chat as a reading, marked `card moved since` (or `PR head could not be read`). The child
+is ended 10 minutes after it got its host, does not count against `max_concurrent`, and
+survives a gateway restart. When there is no answer, the event goes to the chat as it is, under
+`no helper answer: <reason>`. `<HERMES_HOME>/logs/kanban-helpers.log` has one line at each
+start and end, with the host and the seconds per model call and per tool call. To go back, set
+the type to `studio`: children already running finish, and no new one starts on the pool.
+
 When a waiting wake's turn comes, the emergency stop
 (`<HERMES_HOME>/state/boomerang-wake.disabled`), the card and its home session are
 read again. With the stop present, or when a child may no longer handle the card
@@ -1439,8 +1465,8 @@ for seven days. Times are Unix seconds. A field is null when that stage did not 
 | `reason` | why, never empty; `no reason recorded` is a bug and is also logged as a warning |
 | `event_ts` | when the board event was written |
 | `claimed_at` | when the gateway took the event |
-| `queued_at` | its place in line; a wake that took over an older one has the older one's place; null for a blocked card whose one assessment is spent, which goes straight to the owner |
-| `slot_at` | when its turn came; null if it never came, or with `max_concurrent: 0` |
+| `queued_at` | its place in line; a wake that took over an older one has the older one's place; null for a blocked card whose one assessment is spent, which goes straight to the owner, and for a `pool` child, which never waits in line |
+| `slot_at` | when its turn came; null if it never came, with `max_concurrent: 0`, or for a `pool` child |
 | `child_started_at` | when the first child that ran left the delegate queue and started; null when `child_ran` is `true` but its start is not known |
 | `finished_at` | when the claim closed |
 | `child_ran` | `true` when a child ran, else `false` |

@@ -262,6 +262,46 @@ async def test_claim_rechecks_freshness(monkeypatch, obligation):
 
 
 @pytest.mark.asyncio
+async def test_each_timer_end_in_a_saved_digest_leaves_its_row_when_it_is_delivered(monkeypatch):
+    """Prism 882941c8ca70: the stored digest kept no event ids, so its timer ends had no receipt."""
+    import json
+
+    from gateway import kanban_wake_freshness as freshness
+    from gateway.queue_mgmt import gate_stopped_event
+    from gateway.session_contract import SessionRef
+    from gateway.session_ingress import execute_admission
+    from hermes_constants import get_hermes_home
+
+    async with chat(monkeypatch, False) as (runner, _, authority, owner, key, send):
+        for n in range(8):
+            await wake(send, f'first {n}', f't_{n:08x}')
+        for n in (8, 9):
+            card = f't_{n:08x}'
+            await wake(send, f'timer {n}', card, **{freshness.META_KEY: [
+                freshness.card_entry('', card, ['schedule_elapsed'], 1, f'timer {n}', events=[100 + n])]})
+        await send('/queue clear')
+        runner._session_state(key).turn.agent = None
+        monkeypatch.setattr(freshness, 'read_status', lambda *_: 'review')
+        turns = []
+
+        async def dequeue(event):
+            assert not await gate_stopped_event(runner, key, event, runner._adapter_for_source(event.source))
+            assert await freshness.drop_stale(event) is False
+            turns.append(event.text)
+        monkeypatch.setattr(runner, '_handle_message', dequeue)
+        for row in saved_wakes(authority, owner)[:8]:
+            authority.persistence.admissions.cancel(epoch=authority.epoch, admission_id=row.admission_id)
+        ref = SessionRef(authority.profile_id, owner)
+        row, _ = await authority._claim_next(ref, authority.sessions[owner])
+        await execute_admission(authority, ref, row)
+        assert turns[0].startswith('[wake digest] 2 more cards')
+        rows = [json.loads(line) for log in (get_hermes_home() / 'logs' / freshness.RELEASE_LOG_DIR).glob('*.jsonl')
+                for line in log.read_text().splitlines()]
+        assert [(r['card'], r['event'], r['action'], r['stage'], r['message_cards'], r['chat']) for r in rows] == [
+            (f't_{n:08x}', 100 + n, 'delivered', 'digest', 2, 'discord:42') for n in (8, 9)]
+
+
+@pytest.mark.asyncio
 async def test_new_native_message_resumes_saved_wake(monkeypatch):
     from gateway.platforms.event import MessageEvent
     from gateway.session_contract import SessionRef
@@ -591,6 +631,7 @@ async def test_page_that_adds_a_card_to_a_digest_is_not_muted(monkeypatch, waiti
 async def test_new_leaves_pinned_wakes_out_of_the_fresh_conversation(monkeypatch, digest):
     """Prism c5550c0396fb: an owner wake follows a compression, never a /new. A notice for the chat moves on."""
     from gateway import turn_error_pager
+    from gateway.kanban_wake_freshness import META_KEY, card_entry
 
     paged = []
     monkeypatch.setattr(turn_error_pager, 'page_dropped_wake',
@@ -598,10 +639,11 @@ async def test_new_leaves_pinned_wakes_out_of_the_fresh_conversation(monkeypatch
     async with chat(monkeypatch, False) as (runner, adapter, authority, owner, key, send):
         for n in range(8 if digest else 0):
             await wake(send, f'first {n}', f't_{n:08x}')
-        await wake(send, 'for the chat', 't_00000008')
+        entry = {n: {META_KEY: [card_entry('', f't_{n:08x}', ['blocked'], 1, 'x', events=[n])]} for n in (8, 9)}
+        await wake(send, 'for the chat', 't_00000008', **entry[8])
         if digest:
             await wake(send, 'older', 't_00000009')
-        await wake(send, 'for the session', 't_00000009', gateway_session_key=key, gateway_session_id=owner)
+        await wake(send, 'for the session', 't_00000009', gateway_session_key=key, gateway_session_id=owner, **entry[9])
         await wake(send, 'page', 't_00000009', **PAGE)
         await send('/new')
         fresh = runner.session_store.peek_session_id(key)
@@ -609,6 +651,8 @@ async def test_new_leaves_pinned_wakes_out_of_the_fresh_conversation(monkeypatch
         moved = [r.payload['text'] for r in saved_wakes(authority, fresh)]
         assert any('for the chat' in text for text in moved)
         assert not any('for the session' in text or 't_00000009' in text for text in moved)
+        assert [c['task_id'] for r in saved_wakes(authority, fresh)
+                for c in r.payload.get('wake_freshness', {}).get(META_KEY, ())] == ['t_00000008']
         assert not saved_wakes(authority, owner)
         assert paged == ['t_00000009']
 
@@ -652,7 +696,8 @@ async def test_a_notice_keeps_the_childs_read_that_waits(monkeypatch, digest, su
         row = saved_wakes(authority, owner)[-1]
         assert category(row) == 'result'
         assert row.payload['text'].count(READ) == 1 and 'newest' in row.payload['text']
-        assert 'kanban_wake_cards' not in row.payload.get('wake_freshness', {})
+        entries = row.payload.get('wake_freshness', {}).get('kanban_wake_cards', [])
+        assert [c['text'] for c in entries] == ([''] if digest else []), "no text of its own: never dropped as stale"
         await wake(send, 'line 1 of', 't_00000009', **child)   # 91febcf433c4: quoted by the first, still its own read
         await wake(send, 'last', 't_00000009')
         text = saved_wakes(authority, owner)[-1].payload['text']
