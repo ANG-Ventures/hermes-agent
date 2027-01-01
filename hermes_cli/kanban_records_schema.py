@@ -375,9 +375,10 @@ def _add_columns(conn: sqlite3.Connection, columns) -> None:
             add_column_if_missing(conn, table, name, ddl)
 
 
-def migrate_holds(conn: sqlite3.Connection) -> None:
-    """For the record rebuild, which replays holds into a board or snapshot it opened without :func:`migrate`."""
-    _add_columns(conn, [c for c in COLUMNS if c[0] == "pr_holds"])
+def migrate_for_rebuild(conn: sqlite3.Connection) -> None:
+    """The columns the record rebuild needs, on a board or an old snapshot it opened without :func:`migrate`. A run that
+    gets ``role`` here has none: then its claim event tells whose it was."""
+    _add_columns(conn, [c for c in COLUMNS if c[0] in ("pr_holds", "task_runs")])
 
 
 def migrate(conn: sqlite3.Connection) -> None:
