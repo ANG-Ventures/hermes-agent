@@ -3389,8 +3389,7 @@ async def _fail(runner: Any, entry: dict, reason: str, state: BoomerangWakeState
         pass   # t_f53b9671: a refused fork delivers the original wake; its line is the handled receipt, not a failure
     else:
         handback[1]["line"] = f"⚠️ boomerang-wake failed {entry['task_id']}: {reason}"
-        if busy_s is not None:
-            handback[1].update(wake_queue.busy_lines(entry["task_id"], busy_s))
+        handback[1].update(wake_queue.no_helper_lines(entry["task_id"], reason, busy_s))
     await asyncio.to_thread(state.update_claim, entry["key"], state=STATE_TERMINAL,
                             outcome="superseded" if superseded else "stopped" if stopped else outcome or "failed",
                             reason=reason, resurfaced=True, resurface_delivered=False, handback=handback,
@@ -4390,7 +4389,7 @@ async def dispatch(runner: Any, *, board: Optional[str], task: Any, event_id: in
 
 async def dispatch_or_warn(runner: Any, entry_route: dict, **kw: Any) -> bool:
     """``dispatch`` for a wake path: True = a claim owns the event (this path's or the other
-    path's), so the caller withholds its wake. A raised dispatch posts the warning line and
+    path's), so the caller withholds its wake. A raised dispatch posts one line and
     returns False: the caller surfaces the wake (INV-6)."""
     if getattr(kw.get("disposition"), "row", None) == "blocked_assess":
         from gateway import kanban_owner_wake as _ow
@@ -4417,7 +4416,7 @@ async def dispatch_or_warn(runner: Any, entry_route: dict, **kw: Any) -> bool:
         tid = _field(kw.get("task"), "id")
         logger.warning("kanban boomerang-wake: dispatch for %s failed: %s", tid, exc)
         await post_line(runner, {"task_id": tid, "route": entry_route},
-                        f"⚠️ boomerang-wake failed {tid}: dispatch failed ({type(exc).__name__})")
+                        f"boomerang-wake {tid}: no helper ran (dispatch failed: {type(exc).__name__}); the wake goes out without one")
         return False
 
 

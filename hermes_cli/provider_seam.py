@@ -47,8 +47,11 @@ import contextvars
 import logging
 import sys
 import threading
+import time
 import types
 from typing import Any, Callable, Mapping, Optional
+
+from hermes_constants import get_hermes_home
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +62,7 @@ __all__ = [
     "GuardedList",
     "GuardedSet",
     "SeamCollision",
+    "UNANSWERED",
     "current",
     "publish",
     "refresh",
@@ -676,7 +680,13 @@ _refresh_state = threading.local()
 # How long a refresh called on an event-loop thread may hold that loop. A normal pass takes a few ms, so the
 # caller still sees its names and its refusal; a pass stalled on a slow disk costs the loop this much, once.
 _LOOP_WAIT_S = 0.25
+# What ``refresh`` returns when no callback answered in time: neither a refusal nor "no refusal". Compare with ``is``.
+UNANSWERED = "the provider table is still being read"
 _loop_pass = threading.Lock()  # held while a pass started from a loop thread runs
+# The answer of a pass its caller gave up on, for the next lookup of that name: where every pass is slower than
+# the wait, trying again would otherwise never get one. (home, reason, name) -> (finished at, refusal).
+_LATE_ANSWER_S = 60.0
+_late_answers: dict[tuple[str, str, Optional[str]], tuple[float, Optional[str]]] = {}
 
 
 def register_refresh(cb: Callable[[str, Optional[str]], Optional[str]]) -> None:
@@ -701,7 +711,9 @@ def refresh(reason: str, name: Optional[str] = None) -> Optional[str]:
 
     Callbacks read files. Called on a thread that runs an event loop, they run in a thread of their own and
     the caller waits at most ``_LOOP_WAIT_S``; past that, and while that pass is still running, it returns
-    None and the caller reads the committed generation (t_105248c9: a 30 s ``stat`` froze the gateway).
+    :data:`UNANSWERED` and the caller reads the committed generation (t_105248c9: a 30 s ``stat`` froze the
+    gateway). A name that generation does not know may then be one a callback would refuse: do not read it as
+    a model id (t_ad106364). The answer that pass finishes with serves the next lookup of the same name.
     """
     if reason not in REFRESH_REASONS:
         raise ValueError(f"unknown refresh reason: {reason!r}")
@@ -715,14 +727,24 @@ def refresh(reason: str, name: Optional[str] = None) -> Optional[str]:
 
 
 def _refresh_off_loop(reason: str, name: Optional[str]) -> Optional[str]:
+    key = (str(get_hermes_home()), reason, name)
+    finished_at, late_refusal = _late_answers.pop(key, (float("-inf"), None))
+    if time.monotonic() - finished_at < _LATE_ANSWER_S:
+        return late_refusal
     if not _loop_pass.acquire(blocking=False):
-        return None
+        return UNANSWERED
     done = threading.Event()
+    given_up = threading.Event()
     refusals: list[Optional[str]] = []
 
     def run() -> None:
         try:
             refusals.append(_run_callbacks(reason, name))
+            if given_up.is_set():
+                now = time.monotonic()
+                for old in [k for k, (at, _) in tuple(_late_answers.items()) if now - at >= _LATE_ANSWER_S]:
+                    _late_answers.pop(old, None)
+                _late_answers[key] = (now, refusals[0])
         finally:
             _loop_pass.release()
             done.set()
@@ -736,9 +758,10 @@ def _refresh_off_loop(reason: str, name: Optional[str]) -> Optional[str]:
         raise
     if done.wait(_LOOP_WAIT_S):
         return refusals[0] if refusals else None
+    given_up.set()
     logger.warning("provider refresh still running after %.2fs (reason=%s); serving the cached provider table",
                    _LOOP_WAIT_S, reason)
-    return None
+    return UNANSWERED
 
 
 def _run_callbacks(reason: str, name: Optional[str]) -> Optional[str]:

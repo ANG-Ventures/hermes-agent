@@ -36,7 +36,7 @@ async def test_unavailable_skill_scan_skips_known_commands_and_runs_off_loop():
     import gateway.run as gateway_run
 
     source = SessionSource(platform=Platform.DISCORD, chat_id="c1")
-    event = SimpleNamespace(text="/x", get_command_args=lambda: "")
+    event = SimpleNamespace(text="/x", get_command=lambda: None, get_command_args=lambda: "")
     scanned = []
     loop_was_free = []
     scan_started = threading.Event()

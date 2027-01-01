@@ -3037,25 +3037,8 @@ class GatewayKanbanWatchersMixin:
                                    and ev.id not in _suppressed_ids and ev.id not in _noise}
                                   if _ah_load_exempt else {})
                         )
-                        _wake_kinds = set(_wake_evs.values())
-                        if _wake_kinds:
-                            # t_07ffc6cb: re-read the card at SEND time; a wake
-                            # about a card now done/archived is dropped.
-                            from gateway import kanban_wake_freshness as _fresh
-                            try:
-                                _now_status = await asyncio.to_thread(
-                                    _fresh.read_status, board_slug, sub["task_id"],
-                                )
-                            except Exception as _st_exc:
-                                logger.debug("kanban notifier: status re-read for %s failed: %s",
-                                             sub["task_id"], _st_exc)
-                                _now_status = None
-                            _ev_ts = {ev.kind: ev.created_at for ev in d["events"]}
-                            for _k in sorted(_wake_kinds):
-                                if _fresh.is_stale_notice(_now_status, _k):
-                                    _fresh.log_dropped(sub["task_id"], _k, _ev_ts.get(_k),
-                                                       "notifier", _now_status)
-                                    _wake_kinds.discard(_k)
+                        from gateway import kanban_wake_freshness as _fresh
+                        _wake_kinds = await _fresh.live_kinds(board_slug, sub["task_id"], d["events"], _wake_evs)
                         await _defer.settle_filtered(d, _wake_evs, _wake_kinds, recorded, wake_downgrade, _defer_pending)
                         if wake_agent and (_self_ids or _suppressed_ids) and not _wake_kinds:
                             logger.info(
@@ -3328,7 +3311,6 @@ class GatewayKanbanWatchersMixin:
                             # push-capable adapters (the non-push /
                             # self-post branch is handled BEFORE the
                             # cursor advance above).
-                            from gateway import kanban_wake_freshness as _fresh
                             from gateway.wake_kind import kanban_wake_sub, wake_meta
                             await deliver_wake(
                                 adapter,
@@ -3343,6 +3325,8 @@ class GatewayKanbanWatchersMixin:
                                     board_slug, sub["task_id"], _wake_kinds,
                                     max((ev.created_at for ev in d["events"]), default=None),
                                     _synth,
+                                    events=[i for i, kind in _wake_evs.items()
+                                            if kind in _wake_kinds and i not in (d.get("suppressed") or ())],
                                 )]},
                                 # The receipt an idle classic CLI needs to open the turn (LOCAL only).
                                 display_text=_synth.partition("\n")[0],
