@@ -15,7 +15,7 @@ import pytest
 
 from tests.tools._child_env_fixtures import child_env as _isolated_child_env
 from tests.tools._child_env_fixtures import observe_child, observe_terminal
-from terminal_backends import local
+from terminal_backends import local, plugin_secret_env
 
 VALUE = "tok-TEST-plugin-value"
 KEPT_VALUE = "kept-value"
@@ -139,3 +139,28 @@ def test_plugin_editor_and_discovery_secret_names(isolated_home, monkeypatch):
     monkeypatch.setenv("EDITOR_TOKEN", VALUE)
     names = ["EDITOR_TOKEN", *PLUGIN_SECRETS, *KEPT]
     assert observe_child(local._sanitize_subprocess_env(dict(os.environ)), names) == {"EDITOR_TOKEN": None, **EXPECTED}
+
+
+def test_one_child_env_looks_at_each_manifest_once_and_the_next_one_sees_an_edit(isolated_home, monkeypatch):
+    """t_05ccf86e: a second pass over no names looked at every manifest again, on every tool call. An edit in
+    place, even one that keeps size and mtime, still counts for the very next child."""
+    home = isolated_home / "hermes"
+    _install_plugin(home)
+    manifest = home / "plugins" / "example-plugin" / "plugin.yaml"
+    monkeypatch.setenv("PROBE_CUSTOM_TOKEX", VALUE)
+    names = ["PROBE_CUSTOM_TOKEN", "PROBE_CUSTOM_TOKEX"]
+
+    def build() -> dict:
+        env = local.build_subprocess_env(scrub_secrets=True)
+        return {name: env.get(name) for name in names}
+
+    assert build() == {"PROBE_CUSTOM_TOKEN": None, "PROBE_CUSTOM_TOKEX": VALUE}
+    looks, real = [], plugin_secret_env._manifest_stamp
+    monkeypatch.setattr(plugin_secret_env, "_manifest_stamp", lambda *a: looks.append(a) or real(*a))
+    build()
+    assert len([a for a in looks if len(a) == 1]) == 1  # a nested category call carries a depth
+
+    st = manifest.stat()
+    manifest.write_text(MANIFEST.replace("PROBE_CUSTOM_TOKEN", "PROBE_CUSTOM_TOKEX"), encoding="utf-8")
+    os.utime(manifest, ns=(st.st_atime_ns, st.st_mtime_ns))
+    assert build() == {"PROBE_CUSTOM_TOKEN": VALUE, "PROBE_CUSTOM_TOKEX": None}
