@@ -532,6 +532,47 @@ def test_a_silent_stream_is_ended_at_the_hang_limit(fleet_home, monkeypatch, sta
     assert 900 <= entry["duration_seconds"] < 1000, entry
 
 
+@pytest.mark.parametrize(
+    "frame, status",
+    [({"type": "keepalive"}, "timeout"), ({"type": "response.reasoning_summary_text.delta", "delta": "hm"}, "completed")],
+    ids=["keepalives-only", "reasoning"],
+)
+def test_a_codex_stream_of_keepalives_is_ended_at_the_hang_limit(fleet_home, monkeypatch, frame, status):
+    """1,500 s of Codex frames in the real stream loop: reasoning keeps the child, keepalives alone do not."""
+    from agent.codex_runtime import run_codex_stream
+    from agent.subagents import spawn as delegate_tool
+    from run_agent import AIAgent
+
+    clock, submit = _Clock(), delegate_tool._submit_turn
+    monkeypatch.setattr(delegate_tool, "time", clock)
+    monkeypatch.setattr(delegate_tool, "_submit_turn", lambda *a, **k: _ClockedFuture(submit(*a, **k), clock))
+    real = AIAgent(api_key="test-key", base_url="https://example.com/v1", model="test/model",
+                   quiet_mode=True, skip_context_files=True, skip_memory=True)
+
+    def behavior(child):
+        child.get_activity_summary = real.get_activity_summary
+
+        def events(**_kw):
+            yield {"type": "response.created", "response": {"id": "r", "status": "in_progress"}}
+            clock.stuck.set()
+            while clock.now < 1000 + 1500 and not child.interrupt_seen.wait(0.001):
+                yield dict(frame)
+            yield {"type": "response.output_text.delta", "delta": "done"}
+            yield {"type": "response.completed", "response": {"id": "r", "status": "completed"}}
+
+        client = SimpleNamespace(base_url="https://example.com/v1", responses=SimpleNamespace(create=events))
+        result = run_codex_stream(real, {"model": "test/model", "input": []}, client=client)
+        return {"final_response": result.output_text, "completed": True, "api_calls": 1}
+
+    _Child = _real_agent_cls()
+    parent = _Child(None, depth=0)
+    child = _Child("sa-codex-stream", parent=parent, behavior=behavior)
+    entry = delegate_tool._run_single_child(0, "codex goal", child, parent)
+    assert entry["status"] == status, entry
+    if status == "timeout":
+        assert entry["timeout_phase"] == "no_progress" and 900 <= entry["duration_seconds"] < 1000, entry
+
+
 def test_a_stale_kill_of_a_non_streaming_call_is_not_progress():
     from agent.chat_completion_helpers import _touch_stale_kill_activity
     from run_agent import AIAgent
