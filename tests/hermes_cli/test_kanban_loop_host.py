@@ -72,6 +72,8 @@ sys.path.insert(0, @REPO@)
 os.environ["HOME"] = sys.argv[2]
 from hermes_cli import kanban_loop_attach as a
 a.loop_argv = lambda at: [sys.executable, sys.argv[1], str(at)]
+# Only a cgroup a test made: in a pool host's worker the tests' own holds that worker too, and the end of a run kills it.
+a._SCOPE = a.re.compile(a._SCOPE.pattern.replace("session-", "session-test", 1))
 @PATCH@
 a.main()
 """

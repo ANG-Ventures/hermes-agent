@@ -21,6 +21,7 @@ from gateway import kanban_wake_window as window
 from gateway import turn_error_pager
 from gateway.config import GatewayConfig, Platform
 from gateway.run import GatewayRunner
+from gateway.run_busy import digest_released_wakes
 from gateway.session import SessionSource
 from gateway.wake import deliver_wake
 from gateway.wake_digest import DIGEST_LINE_KEY
@@ -55,6 +56,8 @@ def _runner(adapter):
     runner._running_agents = {}
     runner.adapters = {Platform.DISCORD: adapter}
     runner._delivery_adapter_for = lambda source: adapter
+    runner.session_store = SimpleNamespace(current=None)               # the chat's conversation now
+    runner.session_store.peek_session_id = lambda _key: runner.session_store.current
     adapter.gateway_runner = runner
     return runner
 
@@ -274,8 +277,9 @@ async def test_each_chat_has_its_own_window(rig):
 
 @pytest.mark.asyncio
 async def test_wakes_pinned_to_two_conversations_never_share_a_message(rig):
-    """A pinned wake follows its conversation, never a /new; an unpinned one goes with the newest."""
+    """A pinned wake follows its conversation, never a /new; an unpinned one goes with the current one's."""
     _window(min_wait=120, max_wait=600)
+    rig.runner.session_store.current = "after-new"
     await rig.wake("t_aaaaaaa1", pin="before-new")
     await rig.wake("t_aaaaaaa2")
     await rig.wake("t_aaaaaaa3", pin="after-new")
@@ -534,7 +538,7 @@ async def test_the_give_up_and_retry_clocks_start_when_the_chat_refuses(rig, mon
     await rig.at(120)                                                 # refused at 180
     store = defer._state(rig.runner)
     assert store.window[0][window.REFUSED_AT] == 1_000_180.0
-    assert store.window_retry[store.window[0]["key"]] == 1_000_190.0
+    assert store.window[0][window.TRIED_AT] == 1_000_180.0
     slow[0] = 0
     await rig.at(180 + window.GIVE_UP_S)                              # not over: 24 h from 120 are
     assert paged == []
@@ -668,3 +672,180 @@ async def test_only_the_guidance_paragraph_goes_not_a_quote_of_it(rig):
     one, two = [ln for ln in text.splitlines() if ln.startswith("- ")]
     assert one.endswith(f"Result: the wake says '{guidance}' twice")
     assert guidance not in two and two.endswith("(deferred 3m under load)")
+
+
+async def _digest(rig, *wakes):
+    """The combined message of *wakes* (card, text), as the window releases it now."""
+    before = len(rig.adapter.handled)
+    for card, text in wakes:
+        await rig.wake(card, text)
+    await rig.at(rig.now[0] - 1_000_000.0 + 120)
+    (event,) = rig.adapter.handled[before:]
+    return event
+
+
+@pytest.mark.asyncio
+async def test_two_queued_digests_that_name_one_card_keep_both_its_texts(rig):
+    """Prism dce53bd1a16a, its repro: the first digest's text for a shared card erased the later one's."""
+    _window(min_wait=120, max_wait=600)
+    first = await _digest(rig, ("t_aaaaaaa1", "handed off"), ("t_aaaaaaa2", "b news"))
+    second = await _digest(rig, ("t_aaaaaaa1", "Task t_aaaaaaa1\nResult: PR #42 is blocked on lint"), ("t_aaaaaaa3", "c news"))
+    third = await _digest(rig, ("t_aaaaaaa1", "handed off"), ("t_aaaaaaa3", "c news"))
+    (digest,) = digest_released_wakes([first, second, third])
+    assert [ln for ln in digest.text.splitlines() if ln.startswith("- ")] == [
+        "- t_aaaaaaa1 (handback, handback, handback): handed off; also: Task t_aaaaaaa1 · Result: PR #42 is blocked on lint",
+        "- t_aaaaaaa2 (handback): b news", "- t_aaaaaaa3 (handback, handback): c news"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("step", ["filter_event", "_combined"])
+async def test_a_release_that_fails_before_the_chat_is_asked_is_a_refusal(rig, monkeypatch, step):
+    """Prism af26a584432b: no ``refused_at``, so it waited ``min_wait`` again and was never given up."""
+    paged, broken = [], [True]
+    monkeypatch.setattr(turn_error_pager, "page_dropped_wake", lambda event, *_a: paged.append(event.text))
+    works = getattr(window, step)
+
+    def fails(arg, **kwargs):
+        if broken[0] and (step == "_combined" or arg.metadata["card_id"].startswith("t_bbbbbbb")):
+            raise RuntimeError("cannot check")
+        return works(arg, **kwargs)
+    monkeypatch.setattr(window, step, fails)
+    _window(min_wait=120, max_wait=600)
+    await rig.wake("t_bbbbbbb1")
+    await rig.blocked("t_bbbbbbb2", "worker asks")
+    assert rig.adapter.texts == []
+    assert [r[window.REFUSED_AT] for r in defer._state(rig.runner).window] == [1_000_000.0] * 2
+    broken[0] = False
+    assert await rig.at(9) == []
+    (text,) = await rig.at(10)                                        # not after a new min_wait
+    assert "worker asks" in text and "t_bbbbbbb1 news" in text
+
+    broken[0] = True
+    await rig.wake("t_bbbbbbb1")
+    await rig.blocked("t_bbbbbbb2", "worker asks")
+    if step == "filter_event":                                        # it stops no other wake of its chat
+        await rig.blocked("t_aaaaaaa1", "another asks")
+        assert rig.adapter.texts[1:] == ["another asks"]
+    await rig.at(20 + window.GIVE_UP_S)
+    assert sorted(paged) == ["t_bbbbbbb1 news", "worker asks"]
+    assert not defer._state(rig.runner).window
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tries", [1, 3])
+async def test_a_restart_does_not_cut_the_retry_wait_short(rig, tries):
+    """Prism 81c9386d7afe: the deadline was in memory only, so a boot asked the chat again at once."""
+    _window(min_wait=120, max_wait=600)
+    await rig.wake("t_aaaaaaa1")
+    rig.adapter.refuse = True
+    for n in range(tries):
+        await rig.at(120 + 10 * n)
+    last = 120 + 10 * (tries - 1)
+    rig.restart()
+    assert await rig.at(last + 2) == []
+    assert await rig.at(last + 9) == []
+    assert await rig.at(last + 10) == ["t_aaaaaaa1 news"]
+
+
+@pytest.mark.asyncio
+async def test_a_stalled_write_holds_up_no_other_chat(rig, monkeypatch):
+    """Prism 7f7577fd808c: the watch waited for the write of what left before it looked for more due wakes."""
+    monkeypatch.setattr(window, "POLL_S", 0.01)
+    monkeypatch.setattr(fresh, "read_status", lambda board, tid: "done" if tid == "t_aaaaaaa2" else "running")
+    _window(min_wait=120, max_wait=600)
+    await rig.wake("t_aaaaaaa1")
+    rig.now[0] += 60
+    await rig.wake("t_aaaaaaa2", chat=OTHER, kinds=("stalled",))      # closed: its row leaves the file too
+    await rig.wake("t_aaaaaaa3", chat=OTHER)
+    replace, tries, stalled, go_on = defer.os.replace, [], threading.Event(), threading.Event()
+
+    def fail_then_stall(*args):
+        tries.append(args)
+        if len(tries) == 1:
+            raise OSError(28, "No space left on device")
+        stalled.set()
+        go_on.wait(20)
+        return replace(*args)
+    monkeypatch.setattr(defer.os, "replace", fail_then_stall)
+    try:
+        rig.now[0] += 60
+        await async_wait_until(stalled.is_set, timeout=5, what="the write that stalls")
+        assert rig.adapter.texts == ["t_aaaaaaa1 news"]
+        rig.now[0] += 60
+        await async_wait_until(lambda: len(rig.adapter.texts) == 2, timeout=5, what="the other chat's release")
+        assert rig.adapter.texts[1] == "t_aaaaaaa3 news"
+    finally:
+        go_on.set()
+    await async_wait_until(lambda: not _on_disk()[1], timeout=5, what="the write")
+
+
+@pytest.mark.asyncio
+async def test_an_unpinned_wake_does_not_join_a_closed_conversation(rig):
+    """Prism 11314b3c5ea3: it went with the newest pin, and was dropped with that pin's message after a /new."""
+    _window(min_wait=120, max_wait=600)
+    rig.runner.session_store.current = "A"
+    await rig.wake("t_aaaaaaa1", pin="A")
+    rig.runner.session_store.current = "B"                             # /new
+    await rig.wake("t_aaaaaaa2")
+    await rig.wake("t_aaaaaaa3")
+    await rig.at(120)
+    closed, live = rig.adapter.handled
+    assert (closed.text, closed.metadata["gateway_session_id"]) == ("t_aaaaaaa1 news", "A")
+    assert "t_aaaaaaa2 news" in live.text and "t_aaaaaaa3 news" in live.text
+    assert "gateway_session_id" not in live.metadata
+
+
+@pytest.mark.asyncio
+async def test_a_wake_that_cannot_be_rebuilt_is_paged_when_it_is_given_up(rig, monkeypatch):
+    """Prism a900f1036acb: its event is what cannot be built, so the page had no chat and was not sent."""
+    pages = []
+    monkeypatch.setattr(turn_error_pager, "_dispatch", lambda args, _key: pages.append(" ".join(args)))
+    monkeypatch.setattr(turn_error_pager, "_open_episodes", {})
+    _window(min_wait=120, max_wait=600)
+    await rig.wake("t_aaaaaaa1")
+    defer._state(rig.runner).window[0]["event"]["message_type"] = "obsolete-type"
+    await rig.at(120)
+    assert pages == [] and len(defer._state(rig.runner).window) == 1
+    await rig.at(121 + window.GIVE_UP_S)
+    (page,) = pages
+    assert f"discord:{CHAT}" in page and "t_aaaaaaa1" in page
+    assert not defer._state(rig.runner).window
+
+
+@pytest.mark.asyncio
+async def test_a_failed_conversation_lookup_stops_no_wake(rig):
+    """Prism e572cd5b2bd1: it ended the release before anything was sent, at every retry."""
+    def unreadable(_key):
+        raise OSError(5, "Input/output error")
+    rig.runner.session_store.peek_session_id = unreadable
+    _window(min_wait=120, max_wait=600)
+    await rig.wake("t_aaaaaaa1", pin="A")
+    await rig.wake("t_aaaaaaa2")
+    assert await rig.at(120) == ["t_aaaaaaa1 news", "t_aaaaaaa2 news"]
+
+
+@pytest.mark.asyncio
+async def test_any_release_that_fails_is_given_up_after_a_day(rig, monkeypatch):
+    paged = []
+    monkeypatch.setattr(turn_error_pager, "page_dropped_wake", lambda event, *_a: paged.append(event.text))
+
+    def broken(*_a):
+        raise RuntimeError("cannot group")
+    monkeypatch.setattr(window, "_batches", broken)
+    _window(min_wait=120, max_wait=600)
+    await rig.wake("t_aaaaaaa1")
+    await rig.at(120)
+    await rig.at(121 + window.GIVE_UP_S)
+    assert paged == ["t_aaaaaaa1 news"] and not defer._state(rig.runner).window
+
+
+@pytest.mark.asyncio
+async def test_a_wake_refused_before_the_last_try_was_kept_is_not_held_again(rig):
+    """Prism e7311aa2f039: a row of the version before has ``refused_at`` only."""
+    _window(min_wait=120, max_wait=600)
+    rig.adapter.refuse = True
+    await rig.blocked("t_bbbbbbb1", "worker asks")
+    del defer._state(rig.runner).window[0][window.TRIED_AT]
+    rig.adapter.refuse = False
+    assert await rig.at(9) == []
+    assert await rig.at(10) == ["worker asks"]

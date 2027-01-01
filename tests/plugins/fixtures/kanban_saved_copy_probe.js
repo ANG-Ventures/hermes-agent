@@ -77,7 +77,8 @@ function open(search) {
   global.PopStateEvent = class {};
   global.window = {
     location: { search: search || "", href: "http://x/kanban" + (search || "") }, innerWidth: 1440, localStorage,
-    addEventListener(name, fn) { (listeners[name] = listeners[name] || []).push(fn); }, removeEventListener() {},
+    addEventListener(name, fn) { (listeners[name] = listeners[name] || []).push(fn); }, 
+    removeEventListener(name, fn) { listeners[name] = (listeners[name] || []).filter((x) => x !== fn); },
     dispatchEvent() {}, history: { state: null, replaceState() {} }, __HERMES_BASE_PATH__: server.base,
     __HERMES_PLUGIN_SDK__: {
       React, hooks, fetchJSON, api, buildWsUrl: () => new Promise(() => {}),
@@ -175,6 +176,37 @@ function open(search) {
 
 const later = () => { let done; const p = new Promise((res, rej) => { done = { res, rej }; }); return Object.assign(p, done); };
 async function opened() { const p = await open().render(); assert.strictEqual(p.mark(), null); return p; }
+
+// An open card that takes key presses (t_60604770). ``escape`` goes as in the browser: the field's own
+// handler, then React draws, then the window's listener.
+async function openCard() {
+  server.task = Object.assign(card("t_2", "ready"), { body: "old", assignee: "bob", priority: 1 });
+  const p = await opened(), panel = await p.panel("t_2"), e = { p, panel, closed: 0 };
+  let shown = null;
+  global.document = { querySelector: (css) => {
+    assert.strictEqual(css, ".hermes-kanban-drawer [data-kanban-editing]");
+    return p.node((x) => x.props["data-kanban-editing"] !== undefined, [panel.tree, shown]);
+  } };
+  e.draw = async (name) => {
+    await panel.draw();
+    shown = name ? await panel.editor(name) : null;
+    return shown && p.node((x) => x.type === "textarea" || x.type === "Input", shown);
+  };
+  e.edit = async (name) => {
+    const detail = p.named("TaskDetail", panel.tree), from = name === "TitleEditor" ? detail.type(detail.props) : await panel.editor(name);
+    p.node((x) => x.props.onClick && /edit|drawer-title-text/.test(x.props.className || "") && x.type !== "Button", from).props.onClick();
+  };
+  e.beside = () => e.panel.tree.props.onClick();  // a click on the shade
+  e.escape = async (on, name, repeat = false) => {
+    const key = { key: "Escape", repeat, defaultPrevented: false, preventDefault() { key.defaultPrevented = true; } };
+    if (on && on.props.onKeyDown) on.props.onKeyDown(key);
+    const left = await e.draw(name);
+    p.listeners.keydown.forEach((fn) => fn(key));
+    return left;
+  };
+  await panel.refused({ onClose: () => { e.closed++; } });
+  return e;
+}
 
 const cases = {
   async one_request_per_load() {
@@ -533,6 +565,89 @@ const cases = {
         assert.strictEqual(await shown(), "theirs", "opened again, it starts from the card");
       }
     }
+  },
+
+  async escape_cancels_a_one_line_editor_only() {
+    for (const name of ["TitleEditor", "AssigneeEditor", "PriorityEditor", "ModelEditor"]) {
+      const e = await openCard();
+      await e.edit(name);
+      (await e.draw(name)).props.onChange({ target: { value: "7" } });
+      assert.ok(!await e.escape(await e.draw(name), name), name + " is cancelled");
+      assert.strictEqual(e.closed, 0, name + " only");
+      assert.deepStrictEqual(e.p.writes(), []);
+      await e.edit(name);
+      assert.notStrictEqual((await e.draw(name)).props.value, "7", name + " starts again without the cancelled text");
+      assert.ok(await e.escape(null, name));
+      assert.strictEqual(e.closed, 0, name + " is open and the focus is beside it");
+    }
+  },
+
+  async escape_keeps_a_description_being_edited() {
+    const e = await openCard();
+    await e.edit("BodyEditor");
+    (await e.draw("BodyEditor")).props.onChange({ target: { value: "a long text" } });
+    for (const on of [await e.draw("BodyEditor"), null]) {  // in the box, and beside it
+      assert.strictEqual((await e.escape(on, "BodyEditor")).props.value, "a long text");
+      assert.strictEqual(e.closed, 0);
+    }
+  },
+
+  async escape_keeps_a_half_written_comment() {
+    const e = await openCard();
+    const box = () => e.p.node((x) => /^Add a comment/.test(x.props.placeholder || ""), e.panel.tree);
+    box().props.onChange({ target: { value: "a comment" } });
+    await e.draw();
+    await e.escape(box());
+    assert.strictEqual(box().props.value, "a comment");
+    assert.strictEqual(e.closed, 0);
+  },
+
+  async escape_closes_the_panel_with_nothing_open() {
+    let e = await openCard();
+    await e.escape(null);
+    assert.strictEqual(e.closed, 1);
+    e = await openCard();
+    await e.escape(e.p.node((x) => /^Add a comment/.test(x.props.placeholder || ""), e.panel.tree));
+    assert.strictEqual(e.closed, 1, "an empty comment box is no open editor");
+    e = await openCard();
+    await e.edit("AssigneeEditor");
+    await e.escape(await e.draw("AssigneeEditor"), "AssigneeEditor");
+    await e.escape(null, "AssigneeEditor");
+    assert.strictEqual(e.closed, 1, "the next Escape after a cancel");
+  },
+
+  async held_escape_cancels_the_editor_only() {
+    const e = await openCard();
+    await e.edit("AssigneeEditor");
+    assert.ok(!await e.escape(await e.draw("AssigneeEditor"), "AssigneeEditor"));
+    await e.escape(null, "AssigneeEditor", true);
+    assert.strictEqual(e.closed, 0, "the key is still down");
+    await e.escape(null, "AssigneeEditor");
+    assert.strictEqual(e.closed, 1, "pressed again");
+  },
+
+  async click_beside_the_panel_keeps_text_being_edited() {
+    for (const name of ["TitleEditor", "AssigneeEditor", "PriorityEditor", "ModelEditor", "BodyEditor"]) {
+      const e = await openCard();
+      await e.edit(name);
+      (await e.draw(name)).props.onChange({ target: { value: "7" } });
+      await e.draw(name);
+      e.beside();
+      assert.strictEqual(e.closed, 0, name + " is open");
+      assert.strictEqual((await e.draw(name)).props.value, "7");
+    }
+    const e = await openCard();
+    const write = async (value) => {
+      e.p.node((x) => /^Add a comment/.test(x.props.placeholder || ""), e.panel.tree).props.onChange({ target: { value } });
+      await e.draw();
+      e.beside();
+    };
+    await write("a comment");
+    assert.strictEqual(e.closed, 0, "a comment is half written");
+    e.p.node((x) => x.props.className === "hermes-kanban-drawer-close", e.panel.tree).props.onClick();
+    assert.strictEqual(e.closed, 1, "the × closes anyway");
+    await write("");
+    assert.strictEqual(e.closed, 2, "with nothing open the click closes");
   },
 
   // Prism 450cbc089d10, 08ace486e1df, 028a524fb5f3: what an open editor starts from, and which save closes it.

@@ -3966,7 +3966,7 @@ def _cmd_complete(args: argparse.Namespace) -> int:
                     external=external,
                     watcher=watcher,
                     abandon_routed_pr=abandon_routed_pr,
-                    scheduled_ok=True,
+                    scheduled_ok=True, expect_status=getattr(args, "expect_status", None),
                 )
             except _dry.Ended as end:
                 print(end)

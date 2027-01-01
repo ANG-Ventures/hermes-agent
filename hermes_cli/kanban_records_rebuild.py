@@ -13,7 +13,7 @@ from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
-from hermes_cli import kanban_actors, kanban_records as rec, kanban_superseded_open
+from hermes_cli import kanban_actors, kanban_db_waits, kanban_event_status, kanban_records as rec, kanban_superseded_open
 from hermes_cli.sqlite_safe_read import connect_tracked
 from hermes_cli import kanban_records_close as close, kanban_records_decisions as decisions
 from hermes_cli import kanban_records_pr_state as state, kanban_records_prs as prs
@@ -26,6 +26,7 @@ _CLOSED_AT = ('coalesce(t.completed_at,(SELECT max(a.changed_at) FROM task_statu
               'WHERE a.task_id=t.id AND a.new_status=t.status))')
 _RATE = 50.0  # per minute: the fleet's gh shim refuses a caller after 600 requests in 10 minutes
 _WORKERS = 4
+_WAITS = ('blocked', 'scheduled', 'todo', 'triage')
 _BACKOFF_S, _BACKOFF_MAX_S = 5.0, 300.0
 _GIVE_UP = 8  # failures in a row; the pauses between them add up to 615 s, longer than the shim's window
 _RECHECK_S = 86400  # a PR that was not merged yet can change, so its kept answer counts for a day
@@ -194,9 +195,9 @@ def _undo(c, links):
             live.add(row_id)
         elif was:
             old = json.loads(was)
-            c.execute('UPDATE review_cycles SET closed_at=?,close_event=?,outcome=?,reviewer=? WHERE id=?',
+            c.execute('UPDATE review_cycles SET closed_at=?,close_event=?,outcome=?,reviewer=?,implementer=? WHERE id=?',
                       (*(old[k] for k in ('closed_at', 'close_event', 'outcome')),
-                       old['reviewer'] if now['reviewer'] == json.loads(wrote)['reviewer'] else now['reviewer'], row_id))
+                       *((old if now[k] == json.loads(wrote)[k] else now)[k] for k in _NAMES), row_id))
             # An interrupted undo runs again, and must not take this for live work.
             c.execute("UPDATE records_rebuilt SET wrote=was WHERE tab='review_cycles' AND row_id=?", (row_id,))
         yield
@@ -241,13 +242,16 @@ def _used(c, cycle, was, wrote):
         "WHERE tab='pr_verdicts')", (cycle['id'], json.loads(wrote or '{}').get('verdicts', None if was else 0))).fetchone() is not None
 
 
+_NAMES = ('reviewer', 'implementer')
+
+
 def _cycle_note(c, row_id):
     return c.execute("SELECT was,wrote FROM records_rebuilt WHERE tab='review_cycles' AND row_id=?", (row_id,)).fetchone()
 
 
 def _note_cycle(c, tid, had):
     """Note what this rebuild did to the card's last cycle, which was ``had`` before. Where nothing live came between
-    this rebuild and an earlier one, an undo goes back to before both: the end and the reviewer each on their own."""
+    this rebuild and an earlier one, an undo goes back to before both: the end and each name on their own."""
     from hermes_cli import kanban_db as kb
 
     now = kb._last_cycle(c, tid)
@@ -258,15 +262,93 @@ def _note_cycle(c, tid, had):
     if was and noted:
         first = json.loads(noted[0] or 'null')
         ended = _used(c, had, *noted)
-        renamed = json.loads(noted[1] or '{}').get('reviewer', had['reviewer']) != had['reviewer']
+        renamed = [k for k in _NAMES if json.loads(noted[1] or '{}').get(k, had[k]) != had[k]]
         if first is None:   # the earlier rebuild wrote the row: it goes, unless live work has used it
             was = was if ended or renamed else None
         else:
             was.update({k: first[k] for k in ((() if ended else ('closed_at', 'close_event', 'outcome'))
-                                              + (() if renamed else ('reviewer',)))})
+                                              + tuple(k for k in _NAMES if k not in renamed))})
     wrote = {**dict(now), 'verdicts': _last(c, 'pr_verdicts')}
     c.execute("INSERT OR REPLACE INTO records_rebuilt VALUES('review_cycles',?,?,?)",
               (now['id'], was and json.dumps(was), json.dumps(wrote)))
+
+
+def _named_outside(c, tid, before=sys.maxsize):
+    """``(named, back, ended)`` of the card's newest hand-over before the event ``before``. ``named``: the assignments made
+    while the review waited, newest first. An assignment says which status it was made in. That counts more than the order
+    of the events: the one that took the card out of review may be pruned, and then the order shows the builder an
+    operator named while the review waited as its next reviewer. ``back``: the review has gone on since. ``ended``: an
+    older hand-over in review is there to go by."""
+    from hermes_cli import kanban_db as kb
+
+    named, back, reopened = [], False, False
+    for event, kind, payload in c.execute(f"SELECT id,kind,payload {reviews._EVENTS} ('assigned','review_requested','reopened') "
+                                          'AND id<? ORDER BY id DESC', (tid, before)):
+        said = kb._json_dict(payload)
+        if kind == 'reopened':
+            if said.get('to_status') == 'review' and said.get('assignee'):   # it named the reviewer itself
+                return named, back, True
+            reopened = said.get('to_status') == 'review'
+        elif kind == 'review_requested':
+            # The wake of a review assigns nobody. The trigger or a reopen writes it; any other hand-off is a real one, also
+            # when the block between it and an unblock is pruned. Only a reopen writes ``provenance``, and other events of
+            # its own can come before ``reopened``.
+            if named or not (reopened and 'provenance' in said or said.get('source') == 'lifecycle_entry_repair'
+                             and reviews.brought_back(c, tid, event)):
+                return named, back, True
+            back, reopened = True, False
+        else:
+            status = kanban_event_status.status_after(payload)
+            # An assignment with no status (an older version's, or the stamp was off) leaves only the order to go by.
+            if status not in _WAITS and (status or kb._review_cycle_scan(c, tid, event + 1)[1]):
+                return named, back, True
+            named.append(said)
+    return named, back, False
+
+
+def _handed(c, tid, recorded=None, mine=False):
+    """``(reviewer, in_review)`` of the card's newest hand-over. ``recorded``: the reviewer the records name, who stands
+    when nothing older than an assignment made outside review is left: it may have replaced another builder. ``mine``: an
+    earlier rebuild wrote the card's stamp, so it is no evidence as long as the events still tell."""
+    from hermes_cli import kanban_db as kb
+
+    named, back, ended = _named_outside(c, tid)
+    if named:
+        if recorded and not back and not ended:
+            return recorded, False
+        return (not back and named[-1].get('from')) or kb._event_reviewer(c, tid), False
+    known = None if mine and ended else reviews.assignment_stamp(c, tid)
+    return kb._event_reviewer(c, tid), kb._review_cycle_scan(c, tid)[1] if known is None else bool(known)
+
+
+def _reopened_with(c, tid, opened):
+    """The builder an operator had named while the review waited, when the card was reopened to review after the event
+    ``opened``: the one who built what is reviewed since."""
+    from hermes_cli import kanban_db as kb
+
+    for event, payload in c.execute(f"SELECT id,payload {reviews._EVENTS} ('reopened') AND id>? ORDER BY id DESC",
+                                    (tid, opened)).fetchall():
+        if kb._json_dict(payload).get('to_status') != 'review':
+            continue
+        own = c.execute(f"SELECT id,payload {reviews._EVENTS} ('review_requested') AND id<? ORDER BY id DESC LIMIT 1",
+                        (tid, event)).fetchone()   # the reopen's own hand-off is no hand-over before it
+        named = _named_outside(c, tid, own[0] if own and 'provenance' in kb._json_dict(own[1]) else event)[0]
+        if named and reviews.is_builder(named[0].get('assignee')):
+            return named[0]['assignee']
+    return None
+
+
+def _built_again(c, tid, first, said):
+    """The hand-off ``said`` came from a builder, after the review that event ``first`` opened had let the card go. The
+    event that ended that review may be pruned; the status moves still tell."""
+    from hermes_cli import kanban_db as kb
+
+    left = said.get('review_exit_id') or 0
+    if left <= (kb._json_dict(c.execute('SELECT payload FROM task_events WHERE id=?', (first,)).fetchone()[0]).get('review_exit_id') or 0):
+        return False   # handed over inside the review
+    came = c.execute("SELECT old_status,old_run_id FROM task_status_audit WHERE task_id=? AND new_status='review' AND "
+                     "old_status!='review' AND id>? ORDER BY id LIMIT 1", (tid, left)).fetchone()
+    return came is not None and (came[0] == 'ready' or came[0] == 'running' and not reviews.review_run(c, tid, came[1]))
 
 
 def _cycle(c, tid, assignee, created):
@@ -285,11 +367,11 @@ def _cycle(c, tid, assignee, created):
             continue
         elif kind != 'review_requested':
             first, done = None, first if kind == 'completed' or (kind, said.get('to')) == ('triage_resolved', 'done') else None
-        elif first is None or (said.get('source') == 'lifecycle_entry_repair'
-                               and reviews._entered_again(c, tid, first[0], eid + 1)):
+        elif first is None or (reviews._entered_again(c, tid, first[0], eid + 1)
+                               if said.get('source') == 'lifecycle_entry_repair' else _built_again(c, tid, first[0], said)):
             first = (eid, said.get('implementer'), at)
     event, implementer, at = first or (None, None, created)
-    reviewer = kb._event_reviewer(c, tid) or assignee
+    reviewer = _handed(c, tid)[0] or assignee
     last = kb._last_cycle(c, tid)
     if last and event and last['open_event'] == event and last['outcome'] == reviews.WITHDRAWN:
         reviews._reopen(c, last['id'], reviewer)   # it was parked, and came back while nothing was recorded
@@ -317,18 +399,18 @@ def _cycle_at(c, tid, cid, at):
 
 def _review_block(c, tid):
     """An event of an older stall escalation or typed breaker block names no phase to go back to. The run it ended, or
-    the card's last status move, tells whether it stopped a review: 'seed', 'lost' (only to be listed) or None."""
+    the card's last status move, tells whether it stopped a review: 'seed', 'lost' (an unblock brings it back),
+    'gone' (too little is left to seed from) or None."""
     from hermes_cli import kanban_db as kb
 
     event = reviews._newest(c, tid, *reviews.BLOCKS, 'gave_up', 'scheduled', 'unblocked', 'changes_requested',
                             'sendback', 'completed', 'reopened')
     row = c.execute("SELECT payload,run_id FROM task_events WHERE id=? AND kind='blocked'", (event,)).fetchone()
-    if row is None:   # its event was pruned: too little is left to seed from
-        # The claim's event is older, so gone too: the run says itself what it was for.
-        role = c.execute("SELECT r.role FROM task_status_audit a LEFT JOIN task_runs r ON r.id=a.old_run_id WHERE a.task_id=? AND "
-                         "a.new_status='blocked' AND a.old_status!='blocked' ORDER BY a.id DESC LIMIT 1", (tid,)).fetchone()
-        return 'lost' if (reviews._was_review(c, tid, "new_status='blocked' AND old_status!='blocked' AND id<=?", sys.maxsize)
-                          or role and role[0] == 'review') else None
+    if row is None:   # its event was pruned
+        if not reviews._was_review(c, tid, "new_status='blocked' AND old_status!='blocked' AND id<=?", sys.maxsize):
+            return None
+        # With records.waits on, a wait row that is left brings the review back by itself.
+        return 'lost' if kanban_db_waits.pruned_resume(c, tid) == 'review' else 'gone'
     if not kb._json_dict(row[0]).keys().isdisjoint(kb.RESUME_PHASE_KEYS):
         return None
     was = (reviews.review_run(c, tid, row[1])
@@ -340,14 +422,16 @@ def _review(c, tid, status, assignee, created):
     """Seed the review the card is in, or waits to go back to, and say what the records still cannot tell about it."""
     from hermes_cli import kanban_db as kb
 
-    parked = status in ('blocked', 'scheduled', 'todo', 'triage')
+    parked, recorded = status in _WAITS, False
     if not (status == 'review' or status == 'running' and reviews.review_run(c, tid, kb._current_run_id(c, tid))
             or parked and kb._event_resume(c, tid) == 'review'):
         block = _review_block(c, tid) if status == 'blocked' else None
-        if block != 'seed':
-            return block if kb._cycle_resume(c, tid) != 'review' else None
+        # The records know the review, and go on with it once the switch is on. Only its stamp can be out of date.
+        recorded = block in ('gone', 'lost') and kb._cycle_resume(c, tid) == 'review'
+        if block != 'seed' and not recorded:
+            return block
     had = kb._last_cycle(c, tid)
-    if not parked or not (reviews._open_row(c, tid) or reviews._parked(c, tid, reviews._seen(c, tid))):
+    if not recorded and (not parked or not (reviews._open_row(c, tid) or reviews._parked(c, tid, reviews._seen(c, tid)))):
         _cycle(c, tid, assignee, created)
         row = reviews._open_row(c, tid)
         assert row is not None
@@ -361,17 +445,26 @@ def _review(c, tid, status, assignee, created):
                 if not had or had[0] != row[0]:
                     c.execute('DELETE FROM review_cycles WHERE id=?', (row[0],))
                 return 'lost'
+    last = kb._last_cycle(c, tid)
+    if last['open_event'] and (builder := _reopened_with(c, tid, last['open_event'])):
+        c.execute('UPDATE review_cycles SET implementer=? WHERE id=?', (builder, last['id']))
     given = reviews._newest(c, tid, 'assigned', 'review_requested') or 0
-    if not c.execute('SELECT 1 FROM review_assignments WHERE task_id=? AND event_id>=? AND cycle_id='
-                     '(SELECT max(id) FROM review_cycles WHERE task_id=?)', (tid, given, tid)).fetchone():
-        was, known = _stamp(c, tid), reviews.assignment_stamp(c, tid)
-        reviews._assignment(c, tid, reviews._Seen(given, 0, status), kb._review_cycle_scan(c, tid)[1] if known is None else bool(known))
+    fresh = c.execute('SELECT in_review FROM review_assignments WHERE task_id=? AND event_id>=? AND cycle_id=?',
+                      (tid, given, last['id'])).fetchone()
+    was = _stamp(c, tid)
+    # An earlier rebuild's stamp that live work has not moved since is no more right than that rebuild was.
+    mine = was and c.execute("SELECT 1 FROM records_rebuilt WHERE tab='review_assignments' AND wrote=? AND row_id="
+                             '(SELECT rowid FROM review_assignments WHERE task_id=?)', (was, tid)).fetchone()
+    same = had and had[0] == last['id']
+    reviewer, in_review = _handed(c, tid, had['reviewer'] if same else None, bool(mine)) if mine or not fresh else (None, None)
+    if not fresh or mine and in_review != bool(fresh[0]):
+        reviews._assignment(c, tid, reviews._Seen(given, 0, status), in_review)
         noted = had and _cycle_note(c, had['id'])   # an undo leaves the stamp live work has used, as it leaves the cycle
         c.execute("INSERT INTO records_rebuilt SELECT 'review_assignments',rowid,?,? FROM review_assignments WHERE task_id=? "
                   'ON CONFLICT DO UPDATE SET was=CASE WHEN wrote=excluded.was AND NOT ? THEN was ELSE excluded.was END,wrote=excluded.wrote',
                   (was, _stamp(c, tid), tid, bool(noted and _used(c, had, *noted))))
         # A new row has its reviewer. An older one follows the hand-over the stamp is about.
-        if had and had[0] == kb._last_cycle(c, tid)[0] and (reviewer := kb._event_reviewer(c, tid)):
+        if same and reviewer:
             c.execute('UPDATE review_cycles SET reviewer=? WHERE id=?', (reviewer, had[0]))
     return None if kb._row_get(kb._last_cycle(c, tid), 'implementer') else 'unnamed'
 
@@ -718,7 +811,7 @@ def _fill(c, scope, states, copy, local, apply):
     """Owners first, in the order of the hand-backs over all cards: the first one implements an open PR."""
     from hermes_cli import kanban_db as kb
 
-    owed = {'lost': [], 'unnamed': []}
+    owed = {'lost': [], 'gone': [], 'unnamed': []}
 
     def card(tid):
         # Read again: the board goes on between two batches.
@@ -865,6 +958,9 @@ def _command(args):
             print(f'{table}: {before[table]} -> {after[table]} (+{after[table] - before[table]})')
         print(f"reviews that would go on as implementation with records.reviews on, unblock them first: {len(owed['lost'])}",
               *owed['lost'])
+        print("blocked reviews with no history left, an unblock turns them into implementation with records.reviews off too, "
+              "restore the review first ('hermes kanban assign <id> <builder>', 'unblock <id>', then 'request-review <id> "
+              f"--reviewer <who>'): {len(owed['gone'])}", *owed['gone'])
         print("reviews with no known implementer, name one with 'hermes kanban assign <id> <worker>' (in review: "
               f"--request-changes \"<reason>\"): {len(owed['unnamed'])}", *owed['unnamed'])
         return 0

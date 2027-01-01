@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import json
-from typing import Any, Iterator, Optional, Sequence
+from typing import Any, Collection, Iterator, Optional, Sequence
 
 from dataclasses import replace
 from functools import partial
 
 from persistence import ProfileScope, RowVisibility
 from session_rules.fork_markers import OVERSIZED_USER_PROMPT, steer_origin_names
-from session_rules.media import ARCHIVE_POINTER_MARKERS
+from session_rules.media import retirement_candidates_in_text
 from session_rules.turns import STEER_DISPLAY_KIND, WITHHELD_PROMPT
 from persistence.conversation.messages import (
     CONTENT_JSON_PREFIX,
@@ -562,13 +562,10 @@ class MessageReadsMixin(MessageBase):
         scope = self._backend.scope
         return any(transcript.rows for transcript in self._ns(scope)["transcripts"].values())
 
-    def spillover_reference_rows(self) -> Iterator[tuple[Optional[str], Optional[str]]]:
-        scope = self._backend.scope
-        rows = sorted((row for transcript in self._ns(scope)["transcripts"].values() for row in transcript.rows), key=lambda row: row.id)
-        hits = [(_content_text(row.message.content), row.message.api_content) for row in rows
-                if any(marker in (_content_text(row.message.content) or "") or marker in (row.message.api_content or "")
-                       for marker in ARCHIVE_POINTER_MARKERS)]
-        return iter(hits)
+    def archives_named(self, names: Collection[str]) -> Optional[frozenset[str]]:
+        rows = [row for transcript in self._ns(self._backend.scope)["transcripts"].values() for row in transcript.rows]
+        return frozenset(names) & retirement_candidates_in_text(
+            *(text for row in rows for text in (_content_text(row.message.content), row.message.api_content)))
 
 
 def _has_text(content: Any) -> bool:

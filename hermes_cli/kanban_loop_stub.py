@@ -377,14 +377,14 @@ def _add_bytes(tar: tarfile.TarFile, name: str, data: bytes) -> None:
     tar.addfile(info, io.BytesIO(data))
 
 
-def home_tar(home: Path) -> bytes:
-    """The per-run home: derived config, soul, memory settings, and the provider and enabled plugins (the model lane is
+def home_tar(home: Path, over: Optional[dict] = None) -> bytes:
+    """The per-run home: derived config (``over`` replaces whole top-level settings of it), soul, memory settings, and the provider and enabled plugins (the model lane is
     one of them). The profile's ``prompt-trim.off`` is not sent: the config that is sent says off instead."""
     import hermes_yaml as yaml
     from agent.prompt_trim import OFF_FILE
     from hermes_cli.config import read_user_config_raw
     cfg = read_user_config_raw(home / "config.yaml")
-    sent = derive_config(cfg)
+    sent = derive_config(cfg) | (over or {})
     if (home / OFF_FILE).exists():
         sent["agent"] = {**(sent.get("agent") or {}), "prompt_trim": {"enabled": False}}
     text = yaml.safe_dump(sent, sort_keys=False).encode()
@@ -477,17 +477,14 @@ def import_transcript(data: bytes) -> tuple[int, int, int]:
 
 
 class Stub:
-    def __init__(self, commit: str):
+    def __init__(self, commit: str, task: Optional[str] = None):
         from hermes_cli.config import load_config
         from agent.shell_hooks.runner import _make_callback
         from agent.shell_hooks.spec import _parse_hooks_block
         from tools import kanban_tools
         self.kt, self.commit = kanban_tools, commit
-        self.task = os.environ["HERMES_KANBAN_TASK"]
-        # Names the run on its host; the loop is not sent it. A run with no id is named by this process, which is one
-        # run. Card and run ids are one board's: the board is named too, by this host and the board's file.
-        board = hashlib.sha256(f"{os.uname().nodename}:{os.path.realpath(os.environ['HERMES_KANBAN_DB'])}".encode())
-        self.fence = f"{board.hexdigest()[:12]}-{self.task}-{os.environ.get('HERMES_KANBAN_RUN_ID') or f'pid{os.getpid()}'}"
+        self.task = task or os.environ["HERMES_KANBAN_TASK"]
+        self.fence = self.named()
         from hermes_cli.kanban_loop_attach import FENCE
         if not FENCE.fullmatch(self.fence):
             raise SystemExit(f"loop stub: {self.fence!r} cannot name a run on a host")
@@ -501,6 +498,16 @@ class Stub:
         self.code_removed = False
         self.fault: Optional[str] = None    # the host's word on why its loop ended: a write of the run's files failed
         self.why = ""                       # the loop's own word on why it ended itself
+
+    def named(self) -> str:
+        """Names the run on its host; the loop is not sent it. A run with no id is named by this process, which is one
+        run. Card and run ids are one board's: the board is named too, by this host and the board's file."""
+        board = hashlib.sha256(f"{os.uname().nodename}:{os.path.realpath(os.environ['HERMES_KANBAN_DB'])}".encode())
+        return f"{board.hexdigest()[:12]}-{self.task}-{os.environ.get('HERMES_KANBAN_RUN_ID') or f'pid{os.getpid()}'}"
+
+    def die(self, signum: int) -> None:
+        """This process was told to end, and the host was asked to end the run."""
+        _die(signum)
 
     def _event(self, kind: str, **payload: Any) -> None:
         from hermes_cli.kanban_worker_route import _append_run_event
@@ -861,7 +868,7 @@ def serve(connect, start: dict, stub: Stub, tied: bool = False) -> int:
             stub._event(ENDED, how="dead", proof=(line.said or {}).get("proof"))
     except _Stopped as stop:
         line.end()
-        _die(stop.args[0])
+        stub.die(stop.args[0])
         raise
     finally:
         ended.set()

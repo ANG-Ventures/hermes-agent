@@ -239,6 +239,7 @@ def ingress_fingerprint(payload, raw=None):
     envelope = {**payload['native_text_v1']}
     envelope.pop('ingress_sha256', None)
     envelope.pop('written', None)  # an earlier build's fingerprint has no such field
+    envelope.pop('one_message', None)  # nor this one
     if 'media' in envelope:
         envelope['media'] = [[media['sha256'], media['size']] for media in envelope['media']]
     received = {**payload, 'native_text_v1': envelope}
@@ -781,8 +782,8 @@ def _unlink_unheld(references, held, identities, touched):
 def release_unheld_media(store, references, *, retain_history=True):
     """Delete unowned references, preserving accepted admission and retained transcript owners.
 
-    The history owner check is one read-snapshot pass over messages, outside the write lock; under
-    the lock only rows inserted after that snapshot (an indexed id range) are re-checked. A new
+    The history owner check is one pass over messages in short reads, outside the write lock; under
+    the lock only rows inserted after it began (an indexed id range) are re-checked. A new
     transcript mention of a retained image comes from an admission holding it (re-checked under the
     lock) or from a copied row (branch/compress insert, caught by the range). *store* is a storage
     interface handle: the held set is computed under its writer and the unlinks follow its commit,

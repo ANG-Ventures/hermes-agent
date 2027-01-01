@@ -262,6 +262,66 @@ def test_alerts_home_names_only_the_events_it_claimed(rig):
     assert wake(first, first + 1) == [first + 1]
 
 
+def _drop_after_restart(rig, monkeypatch, how):
+    """A gateway without the notifier's memory scans the blocked event and drops it: its card was archived, or the
+    event was held too long. Returns the actions of the event's release-log rows."""
+    import json
+
+    runner, state = rig.runner(), owner.WakeState(owner.state_path())
+    assert not getattr(runner, "_kanban_red_carried", None)
+    times = [10000]
+    if how == "stale":
+        rig.sql("UPDATE tasks SET status='archived'")
+    else:
+        monkeypatch.setattr(rig.store, "lookup_by_session_key", lambda key: None)
+        times.append(10001 + owner.PENDING_MAX_AGE_SECONDS)
+    for now in times:
+        asyncio.run(owner.tick(runner, state=state, now=now, use_default_pr_health=False))
+    assert not state.pending
+    (event,), = rig.sql("SELECT id FROM task_events WHERE kind='blocked'")
+    rows = [json.loads(line) for path in (rig.home / "logs" / "kanban-wake-releases").glob("*.jsonl")
+            for line in path.read_text(encoding="utf-8").splitlines()]
+    return [row["action"] for row in rows if row["event"] == event]
+
+
+@pytest.mark.parametrize("how", ["stale", "held too long"])
+@pytest.mark.parametrize("delivered", [True, False])
+def test_no_drop_row_for_an_event_with_a_delivered_receipt(rig, monkeypatch, how, delivered):
+    """t_59c188f2: the receipt is on the board; the gateway's own set is empty."""
+    from gateway import kanban_wake_freshness as fresh
+
+    fresh._LOGGED.clear()
+    block(rig)
+    if delivered:
+        with monkeypatch.context() as m:
+            m.setattr(owner, "resolve_settings", lambda: (False, ()))
+            rig.tick()
+        (wake,) = rig.adapter.handled
+        assert rig.states() == [("delivered",)]
+        fresh.filter_event(wake)
+    assert _drop_after_restart(rig, monkeypatch, how) == (["delivered"] if delivered else ["dropped"])
+
+
+@pytest.mark.parametrize("how", ["stale", "held too long"])
+def test_receipts_that_cannot_be_read_write_no_drop_row(rig, monkeypatch, caplog, how):
+    import sqlite3
+    from gateway import kanban_wake_freshness as fresh
+    from hermes_cli import kanban_wakes
+
+    fresh._LOGGED.clear()
+    block(rig)
+    real = kanban_wakes.gateway_op
+
+    def unreadable(action, board=None, **args):
+        if action == "delivered":
+            raise sqlite3.OperationalError("disk I/O error")
+        return real(action, board, **args)
+
+    monkeypatch.setattr(kanban_wakes, "gateway_op", unreadable)
+    assert _drop_after_restart(rig, monkeypatch, how) == []
+    assert len([r for r in caplog.records if "disk I/O error" in r.getMessage()]) == 1
+
+
 def test_legacy_commit_failure_and_replay(rig):
     rec.switch(rig.home, owed_wakes="off")
     rig.tick(paused=True)

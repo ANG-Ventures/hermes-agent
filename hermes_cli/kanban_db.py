@@ -3782,7 +3782,7 @@ def _recorded_route(conn, task_id, subject):
 
 
 def _route_allowed(conn, task_id, subject, legacy):
-    return _record_answer("decisions", task_id, subject, legacy, lambda: _recorded_route(conn, task_id, subject))
+    return _krec.answer("decisions", task_id, subject, legacy, lambda: _recorded_route(conn, task_id, subject))
 
 
 def model_force_comment_present(
@@ -5081,8 +5081,8 @@ def home_ruling_msg_id(
     def newest(msg):
         return max((mid for mid in (msg, event_msg) if mid is not None), default=None)
 
-    return _record_answer("decisions", task_id, "home_ruling_msg_id",
-                          lambda: newest(legacy()), lambda: newest(recorded()))
+    return _krec.answer("decisions", task_id, "home_ruling_msg_id",
+                        lambda: newest(legacy()), lambda: newest(recorded()))
 
 
 def _origin_channel(conn: sqlite3.Connection, task_id: str) -> str:
@@ -5742,7 +5742,7 @@ def _ruled_since_block(conn: sqlite3.Connection, task_id: str) -> bool:
                               lambda: _answered_after(conn, task_id, _kwaits.question_event(conn, task_id)),
                               hold=False)
 
-    return _record_answer("decisions", task_id, "answered", legacy, lambda: _recorded_answer(conn, task_id, latest()))
+    return _krec.answer("decisions", task_id, "answered", legacy, lambda: _recorded_answer(conn, task_id, latest()))
 
 
 def _recorded_answer(conn, task_id, block):
@@ -5752,6 +5752,9 @@ def _recorded_answer(conn, task_id, block):
     # The writer's proof is its process's, which a person typing in a chat borrows; the comment's stamp is not.
     stamped = actor_mode() == "on"
     for row in _trusted_decisions(conn, task_id, "ruling", str(block)):
+        # An OPERATOR OVERRIDE / CUT RULING line is a ruling too, but not the answer to the card's question.
+        if row.value == "answered" and not _is_ruling_answer(row.reason or ""):
+            continue
         try:
             if not stamped or _ruling_is_proven(conn, row.comment_id):
                 return row.value == "answered"
@@ -5892,15 +5895,13 @@ def needs_input_page_candidates(
             and not _ruled_since_block(conn, tid)}
 
     def answered(tid, eid):
-        def recorded():
-            try:
-                return _recorded_answer(conn, tid, eid)
-            except _krec.RecordsUnreadable as exc:
-                # waits.answer converts unreadable waits into a hold. A failed
-                # decisions read must escape that handler, not silence the pager.
-                raise RuntimeError(f"cannot read ruling for {tid}") from exc
-
-        return _record_answer("decisions", tid, "answered", lambda: _answered_after(conn, tid, eid), recorded)
+        try:
+            return _krec.answer("decisions", tid, "answered", lambda: _answered_after(conn, tid, eid),
+                                lambda: _recorded_answer(conn, tid, eid))
+        except _krec.RecordsUnreadable as exc:
+            # waits.answer converts unreadable waits into a hold. A failed
+            # decisions read must escape that handler, not silence the pager.
+            raise RuntimeError(f"cannot read ruling for {tid}") from exc
 
     def typed_questions():
         return {tid: (reason or '').strip() for tid, reason, eid in conn.execute(
@@ -8185,6 +8186,13 @@ def _flagship_comment(conn, task_id):
     )
 
 
+def _owes_flagship_row(conn, task_id):
+    """Shadow still admits legacy routes, but an explicit renewal must produce the missing decision before cutover."""
+    with contextlib.suppress(_krec.RecordsUnreadable):
+        return record_switch.mode("decisions") == "shadow" and not _recorded_route(conn, task_id, "flagship")
+    return False
+
+
 def _route_flagship_reason(
     conn: sqlite3.Connection,
     task_id: str,
@@ -8215,11 +8223,8 @@ def _route_flagship_reason(
         if not reason and _card_flagship_authorized(conn, task_id):
             return None
         raise FlagshipAssigneeRefused(f"cannot {verb} {task_id}: {exc}") from None
-    if allowed and _card_flagship_authorized(conn, task_id):
-        # Shadow still admits legacy routes, but an explicit renewal must
-        # produce the missing decision before cutover.
-        if record_switch.mode("decisions") != "shadow" or _recorded_route(conn, task_id, "flagship"):
-            return None
+    if allowed and _card_flagship_authorized(conn, task_id) and not _owes_flagship_row(conn, task_id):
+        return None
     # The override comment this reason will be written as, judged with every
     # add_comment refusal before the caller's first write (Prism 8b7984d6e364 r14).
     flagship_override_comment(actor, allowed, conn=conn, task_id=task_id)
@@ -10595,20 +10600,7 @@ RESUME_PHASE_KEYS: tuple[str, ...] = ("resume_status", "retry_status", "source_s
 
 
 def _review_answer(key, field, legacy, recorded):
-    return _record_answer("reviews", key, field, legacy, recorded)
-
-
-def _record_answer(name, key, field, legacy, recorded):
-    mode = record_switch.mode(name)
-    if mode == "off":
-        return legacy()
-    answer = recorded()
-    if mode == "on":
-        return answer
-    old = legacy()
-    if old != answer:
-        _log.warning("record_mismatch name=%s key=%s field=%s old=%r new=%r", name, key, field, old, answer)
-    return old
+    return _krec.answer("reviews", key, field, legacy, recorded)
 
 
 def _last_cycle(conn, task_id):
@@ -12985,20 +12977,20 @@ def _enforce_routed_pr_survivor(
 
 def _enforce_superseded_content(
     conn: sqlite3.Connection, task_id: str, superseded_by: Optional[str], *,
-    metadata: Optional[dict], survivor_pr, texts=(),
+    metadata: Optional[dict], survivor_pr, texts=(), query_fn=None, closed_only: bool = False,
 ) -> list:
-    """A SHA superseder must carry the card's own PR content (t_8035c8af).
+    """A SHA superseder must carry the content of the card's own PR it is named for (t_8035c8af).
 
     Ancestry alone let a commit that was merely ON main stand in for a PR whose
     content was not (hermes-home#4729 09:47). Every SHA the closed-unmerged
     gate would accept is checked here: ``--superseded-by`` and each
     ``SUPERSEDED-BY <sha>`` / ``RE-CARRIED-AS <sha>`` token in ``texts``
-    (result + summary; Prism abd009e5ca09 / 37e57666a117). For each of the
-    card's own fleet PRs, the PR's added lines must be present at the sha or on
-    the default branch, else :class:`kanban_supersede_content.SupersededContentError`
-    names the files that differ (audited, no mutation). The returned refs are
-    the survivor evidence :func:`kanban_survivor.preserve` records in place of
-    a separately bound ``--survivor-ref``.
+    (result + summary; Prism abd009e5ca09 / 37e57666a117). For each of the card's
+    own fleet PRs a sha is bound to (:func:`kanban_supersede_content.bound_shas`),
+    the PR's added lines must be present at the sha or on the default branch, else
+    :class:`kanban_supersede_content.SupersededContentError` names the files that differ
+    (audited, no mutation). The returned refs are the survivor evidence
+    :func:`kanban_survivor.preserve` records in place of a separately bound ``--survivor-ref``.
     """
     from hermes_cli import kanban_open_pr as _open_pr
     from hermes_cli import kanban_supersede_content as _content
@@ -13008,21 +13000,23 @@ def _enforce_superseded_content(
         return []
     prs = _open_pr.split_fleet(_open_pr.extract_pr_refs(
         *_card_recorded_pr_refs(conn, task_id), metadata=metadata, survivor_pr=survivor_pr))[0]
+    bound = _content.bound_shas(prs, *texts, superseded_by=superseded_by, query_fn=query_fn, closed_only=closed_only)
     try:
-        return _content.verify(task_id, prs, shas)
+        _content.refuse_unchecked(task_id, prs, bound, superseded_by=superseded_by,
+                                  verb="archive" if closed_only else "done")
+        return _content.verify(task_id, prs, bound)
+    except _open_pr.SupersederUncheckedError as err:
+        with write_txn(conn):
+            _append_event(conn, task_id, "completion_blocked_superseded_content", {"unchecked": err.shas, "shas": shas})
+        raise
     except _content.SupersededContentError as err:
-        # t_87e32ff7: an equivalent fix worded differently. Accepted when the PR's own trusted close record names
-        # the sha and that commit touched every file that differs; the PR must also have had no other failure.
-        if err.differs and not err.unverified and not err.off_default:
-            from hermes_cli import kanban_superseded_open as _sopen
-            covered = {pr: _sopen.sha_close_covers(pr, shas) for pr in err.differs}
-            if all(covered.values()):
-                with write_txn(conn):
-                    _append_event(conn, task_id, "routed_pr_superseded",
-                                  {"close_record_sha": covered, "differs": err.differs})
-                return [{"remote": f"https://github.com/{pr.rpartition('#')[0]}", "branch": "main", "sha": sha,
-                         "pr": pr, "external": True, "corroborated_by": "close-record+file-coverage"}
-                        for pr, sha in covered.items()]
+        from hermes_cli import kanban_superseded_open as _sopen
+        covered = _sopen.close_record_survivors(err, bound)
+        if covered:
+            with write_txn(conn):
+                _append_event(conn, task_id, "routed_pr_superseded",
+                              {"close_record_sha": {c["pr"]: c["sha"] for c in covered}, "differs": err.differs})
+            return err.survivors + covered
         with write_txn(conn):
             _append_event(conn, task_id, "completion_blocked_superseded_content",
                           {"differs": err.differs, "unverified": err.unverified, "shas": shas})
@@ -13052,13 +13046,13 @@ def complete_task(
     watcher: Optional[str] = None,
     abandon_routed_pr: Optional[str] = None,
     scheduled_ok: bool = False,
-    draft_kind: Optional[str] = None,
+    draft_kind: Optional[str] = None, expect_status: Optional[str] = None,
 ) -> bool:
     """Transition ``running|ready|blocked|review -> done`` and record ``result``.
 
     ``scheduled_ok`` (t_63ebf58b) lets an explicit operator close (no ``expected_run_id``)
     take a ``scheduled`` (or ``triage``, t_83fe8bf2) card in one step. Only the complete verbs pass it; internal callers
-    such as the review-policy fallback in :func:`request_review` never end a park.
+    such as the review-policy fallback in :func:`request_review` never end a park. ``expect_status``: any other refuses.
 
     ``abandon_routed_pr`` (t_829fce95) is the audited override for
     :func:`_enforce_routed_pr_survivor`: a survivor claim naming a different PR
@@ -13221,7 +13215,7 @@ def complete_task(
     # t_83fe8bf2: and a ``triage`` card too: one routed to triage after its PR merged needed a hand archive.
     if scheduled_ok and expected_run_id is None:
         closable += ('scheduled', 'triage')
-    if candidate is None or (candidate.status not in closable and not _operator_todo(candidate)):
+    if candidate is None or expect_status not in (None, candidate.status) or (candidate.status not in closable and not _operator_todo(candidate)):
         return False
     if expected_run_id is not None and candidate.current_run_id != expected_run_id:
         return False
@@ -13617,14 +13611,14 @@ def complete_task(
     # SUPERSEDED-BY / RE-CARRIED-AS token naming merged work for that PR; an
     # unreadable lookup refuses too. Every completion is gated, including a
     # reviewer approving a card parked in review. Raises before any mutation.
+    _closed_query = _pr_query or _open_pr.memo_query()
     content_survivors = _dry.gate(
         _enforce_superseded_content, conn, task_id, superseded_by, metadata=metadata, survivor_pr=survivor_pr,
-        texts=(result, summary))
+        texts=(result, summary), query_fn=_closed_query)
     if content_survivors:
         metadata = dict(metadata or {}, superseded_content=content_survivors)
     closed_abandoned: list = []
     card_covers: list = []
-    _closed_query = _pr_query or _open_pr.memo_query()
     card_cover = None
     sup_card = _open_pr.superseding_card(superseded_by)
     if sup_card and sup_card != task_id:
@@ -13771,7 +13765,7 @@ def complete_task(
         # Parent completion is a hard invariant even for direct human review
         # approval. A parent may have been reopened after this task entered
         # ``review`` or ``running``.
-        if not _parents_satisfied(conn, task_id):
+        if not _parents_satisfied(conn, task_id) or expect_status not in (None, _task_status(conn, task_id)):
             return False
         if acceptance is not None and not record_acceptance(conn, task_id, acceptance):
             return False
@@ -18657,13 +18651,10 @@ def _archive_closed_pr_gate(conn: sqlite3.Connection, task_id: str, query_fn=Non
         said, unread = list_comments(conn, task_id), str(exc)
     comments = [c.body for c in said if c.id not in external]
     # Prism a3069816b211: archive accepted a SHA superseder on ancestry alone. The same content gate as
-    # complete_task runs over every SHA token the closed-unmerged gate below would accept. Of the comments only a token
-    # that gate binds to a closed PR of this card: one about another PR is no evidence here (t_89ff1ee3).
-    query, tokens = query_fn or _open_pr.memo_query(), []
-    if named := [hit for text in comments for hit in _open_pr._bound_matches(text, _open_pr._SUPERSEDE_RE)]:
-        closed = _open_pr.closed_unmerged_refs(_open_pr.split_fleet(_open_pr.extract_pr_refs(*urls))[0], query_fn=query)
-        tokens = [m.group(0) for m, about in named if any(_open_pr._binds(c, about, sole=len(closed) == 1) for c in closed)]
-    _enforce_superseded_content(conn, task_id, None, metadata=None, survivor_pr=None, texts=[*texts, *tokens])
+    # complete_task runs over every SHA token the closed-unmerged gate below would accept, in a text or a comment.
+    query = query_fn or _open_pr.memo_query()
+    _enforce_superseded_content(conn, task_id, None, metadata=None, survivor_pr=None, texts=[*texts, *comments],
+                                query_fn=query, closed_only=True)
     try:
         _open_pr.enforce_not_closed_unmerged(
             task_id, *texts, recorded=urls,
@@ -23352,9 +23343,7 @@ def _extract_explicit_dispatch_file_paths(body: Optional[str]) -> set[str]:
 
 
 _SCOPE_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s*declared\s+file\s+scope\s*#*\s*$", re.IGNORECASE)
-_ANY_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s")
 _SCOPE_ANY_RE = re.compile(r"^\s*scope\s*:\s*any\s*$", re.IGNORECASE | re.MULTILINE)
-_SCOPE_ENTRY_TEXT_RE = re.compile(r"^\s*(?:[-*+]\s+)*[^\s*+-]")   # its text begins with no sign glued to it
 
 
 def card_declared_scope(body: Optional[str]) -> tuple[list[str], str]:
@@ -23368,32 +23357,15 @@ def card_declared_scope(body: Optional[str]) -> tuple[list[str], str]:
     """
     text = body or ""
     lines = _attrs.card_lines(text, _SCOPE_ANY_RE, _SCOPE_HEADING_RE)   # only a line at the top level declares
-    if any(top and _SCOPE_ANY_RE.match(ln) for ln, top, _ in lines):
+    if any(ln.top and _SCOPE_ANY_RE.match(ln.text) for ln in lines):
         return [], "any"
-    start = next((i for i, (ln, top, _) in enumerate(lines) if top and _SCOPE_HEADING_RE.match(ln)), None)
+    start = next((i for i, ln in enumerate(lines) if ln.top and _SCOPE_HEADING_RE.match(ln.text)), None)
     if start is None:
         return _attrs.ProsePaths(_extract_explicit_dispatch_file_paths(text)), "inferred"
     level = len(lines[start][0].strip()) - len(lines[start][0].strip().lstrip("#"))
-    entries: list[str] = []
-    for ln, top, bullet in lines[start + 1:]:
-        if _ANY_HEADING_RE.match(ln):
-            if top and len(ln.strip()) - len(ln.strip().lstrip("#")) <= level:
-                break
-            continue  # a nested sub-heading (``### repo``) stays inside the section
-        tokens = ln.strip().lstrip("-*+").strip().replace("`", " ").replace(",", " ").split()
-        if not tokens:
-            continue
-        if tokens[0].endswith(":"):
-            # A label (``owner/repo:`` / ``Files:``). Paths on the same line
-            # are still entries; dropping them emptied the scope, and an empty
-            # scope is unrestricted (Prism 994ce9334b80).
-            entries.extend(t for t in tokens[1:] if _normalize_dispatch_file_path(t))
-            continue
-        if tokens[0].lower() == "any":
-            if (top or bullet) and _SCOPE_ENTRY_TEXT_RE.match(ln):
-                return [], "any"
-            continue   # text inside a bullet, or a flag (`-any`): too little to lift the limit
-        entries.append(tokens[0])
+    entries = _attrs.scope_entries(lines[start:], level, _normalize_dispatch_file_path)
+    if entries is None:
+        return [], "any"
     if not entries:
         # A declaration that names nothing must not widen the scope to
         # unrestricted: fall back to the explicit-path inference it replaced

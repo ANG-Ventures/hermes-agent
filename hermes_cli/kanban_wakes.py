@@ -170,6 +170,26 @@ def local_owner_checkpoint(profile, snapshot, *, seed=False):
         return True, _checkpoint(conn, profile, "owner", snapshot, seed=seed)
 
 
+def _card(conn, task_id):
+    from hermes_cli import kanban_db_notify
+
+    row = conn.execute("SELECT session_id, body, title, status, assignee, home_conversation_id "
+                       "FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    if row is None:
+        return None
+    home = kanban_db_notify.inherited_home(conn, task_id) if kanban_db_notify.homes_mode() == "on" else {}
+    return {**dict(row), "subs": kanban_db_notify.list_notify_subs(conn, task_id), **home}
+
+
+def _delivered(conn, task_id):
+    """The ids of the card's events that a delivered wake carried, to any chat."""
+    return [row[0] for row in conn.execute(
+        "SELECT DISTINCT cause_event_id FROM owed_wakes WHERE task_id = ? AND state = 'delivered'", (task_id,))]
+
+
+_CARD_READS = {"card": _card, "delivered": _delivered}
+
+
 def gateway_op(action, board=None, **args):
     """Run the same transaction on the authoritative board for local and away gateways."""
     from hermes_cli import kanban_coordinator as coordinator, kanban_db as kb, kanban_db_connect as db
@@ -190,16 +210,9 @@ def gateway_op(action, board=None, **args):
         return slug is None if action == "gone" else slug
     if action == "pending":
         return _pending_rows(args["profile"])
-    if action == "card":
-        from hermes_cli import kanban_db_notify
+    if action in _CARD_READS:
         with db.connect_closing(board=board, readonly=True) as conn:
-            task_id = args["task_id"]
-            row = conn.execute("SELECT session_id, body, title, status, assignee, home_conversation_id "
-                               "FROM tasks WHERE id = ?", (task_id,)).fetchone()
-            if row is None:
-                return None
-            home = kanban_db_notify.inherited_home(conn, task_id) if kanban_db_notify.homes_mode() == "on" else {}
-            return {**dict(row), "subs": kanban_db_notify.list_notify_subs(conn, task_id), **home}
+            return _CARD_READS[action](conn, args["task_id"])
     with kb.pin_first_board_resolution(), db.connect_closing(board=board or None) as conn, kb.write_txn(conn):
         if action == "boom_write":
             return _boom_write(conn, **args)

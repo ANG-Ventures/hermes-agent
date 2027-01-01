@@ -20,7 +20,7 @@ import random
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Sequence
 
 from agent.subagents.effect_fence import has_fence as has_effect_fence, refusal as fenced_refusal
 from agent.subagents.progress import delegate_spinner_label
@@ -55,7 +55,7 @@ from agent.tool_dispatch_helpers import (
     _count_multimodal_image_parts, make_tool_result_message, mask_cards_for_tool, untrusted_bridge_entry,
 )
 from session_rules.turns import _is_multimodal_tool_result, _multimodal_text_summary
-from terminal_backends.delegated_child_qos import tier_note
+from terminal_backends.delegated_child_qos import recording_spawn_tiers, tier_note
 from terminal_backends.lifecycle import get_active_env
 from tools.arg_coercion import coerce_tool_args
 from tools.connectors.dispatch_facts import DispatchFacts, collect_dispatch_facts
@@ -585,6 +585,7 @@ class _ManagedToolResult:
     blocked: bool
     dispatched: bool
     facts: DispatchFacts = field(default_factory=DispatchFacts)
+    spawn_tiers: list[str] = field(default_factory=list)
 
 
 class _ToolTimeoutResult(str):
@@ -892,7 +893,7 @@ def _dispatch_authorized_once(
         from tools.mcp.elicitation import bound_form_asker
         with bound_tool_progress(agent.tool_progress_callback, ref.name, ref.call_id), collect_dispatch_facts() as facts, \
                 bound_form_asker(getattr(agent, "clarify_callback", None)), session_worktrees.recording_nested_calls(agent), \
-                enforcing(approved):
+                enforcing(approved), recording_spawn_tiers(state.spawn_tiers):
             try:
                 if receipt := fenced_refusal(_sid, ref.name, ref.args):
                     return _blocked(json.loads(receipt), "effect_fence")
@@ -1249,7 +1250,7 @@ def _commit_tool_result(
     observed: bool = False,
     facts: DispatchFacts = DispatchFacts(),
     error_preview: Callable[[Any], Any] = lambda result: result,
-    success_log_chars: Optional[int] = None,
+    success_log_chars: Optional[int] = None, spawn_tiers: Sequence[str] = (),
     verbose_text: Callable[[Any], Any] = lambda result: result,
     land: Optional[Callable[[dict, str, str], bool]] = None,
     guardrail: Optional[Callable[..., Any]] = None,
@@ -1277,8 +1278,7 @@ def _commit_tool_result(
         if is_error:
             logger.warning("Tool %s returned error (%.2fs): %s", function_name, tool_duration, error_preview(function_result))
         elif success_log_chars is not None:
-            logger.info("tool %s completed (%.2fs, %d chars)%s", function_name, tool_duration, success_log_chars,
-                        tier_note(function_name))
+            logger.info("tool %s completed (%.2fs, %d chars)%s", function_name, tool_duration, success_log_chars, tier_note(function_name, spawn_tiers))
         if not blocked:
             try:
                 agent._record_file_mutation_result(
@@ -1570,7 +1570,7 @@ class _ConcurrentBatch:
         # propagate_context_to_thread() at the submit site below (GHSA-qg5c-hvr5-hjgr, #13617).
         start = time.time()
         blocked = dispatched = False
-        facts = DispatchFacts()
+        facts, spawn_tiers = DispatchFacts(), []
         try:
             managed = _run_agent_tool_execution_middleware(
                 agent,
@@ -1590,7 +1590,7 @@ class _ConcurrentBatch:
                 emit_tool_start=resolve_invoke_tool_executor(agent, ref.name) is not None,
             )
             result, ref.args, ref.trace = managed.result, managed.args, managed.middleware_trace
-            blocked, dispatched, facts = managed.blocked, managed.dispatched, managed.facts
+            blocked, dispatched, facts, spawn_tiers = managed.blocked, managed.dispatched, managed.facts, managed.spawn_tiers
         except _BatchAbandoned:
             logger.info("tool %s abandoned at start-order gate; skipping dispatch", ref.name)
             return None
@@ -1612,7 +1612,7 @@ class _ConcurrentBatch:
             logger.info("tool %s failed (%.2fs): %s", ref.name, duration, str(result)[:200])
         else:
             result_chars = len(result) if isinstance(result, str) else len(str(result))
-            logger.info("tool %s completed (%.2fs, %d chars)%s", ref.name, duration, result_chars, tier_note(ref.name))
+            logger.info("tool %s completed (%.2fs, %d chars)%s", ref.name, duration, result_chars, tier_note(ref.name, spawn_tiers))
         return _ToolOutcome(ref, result, duration, is_error, blocked, facts)
 
     def run_worker(self, index: int, start_order: int) -> None:
@@ -2072,7 +2072,7 @@ def _publish_sequential_result(agent, messages: list, ref: _ToolCallRef, managed
         budget=budget, tool_duration=tool_duration, is_error=_is_error_result, blocked=managed.blocked,
         effect_disposition=("unknown" if managed.dispatched else "none") if _execution_timed_out else None, observed=True, facts=managed.facts,
         error_preview=lambda res: res[:200] if isinstance(res, str) and not agent.verbose_logging else res,
-        success_log_chars=_result_len,
+        success_log_chars=_result_len, spawn_tiers=managed.spawn_tiers,
         verbose_text=_multimodal_text_summary,
     )
     if committed is None:

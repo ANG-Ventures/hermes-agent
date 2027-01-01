@@ -748,7 +748,7 @@ class AdmissionRepository(Protocol):
         ...
 
     def history_mentions(self, references: Sequence[Mapping[str, Any]]) -> tuple[int, frozenset[str]]:
-        """One read: the highest ``messages.id`` and the reference paths a transcript row mentions by their ``<sha256>/<name>`` tail, raw or JSON-escaped."""
+        """The highest ``messages.id`` and the reference paths a transcript row up to it mentions by their ``<sha256>/<name>`` tail, raw or JSON-escaped."""
         ...
 
     def settled_media(self) -> builtins.list[Sequence[Mapping[str, Any]]]:

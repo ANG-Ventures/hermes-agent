@@ -46,6 +46,7 @@ from uuid import uuid4
 from agent.model_metadata import CHARS_PER_TOKEN
 from session_rules.recovery import NO_EFFECT_TOOL_NAMES, tool_may_have_side_effect
 from agent.redaction.exact_stream import redact_exact_values
+from agent.redaction.url_params import url_masked_head, url_masked_tail
 from hermes_constants import hermes_home_key
 from session_rules.media import PRUNED_SUBDIR, SPILLOVER_SUBDIR, archive_refs_in_text
 from tools.registry import _MAX_TOOL_ERROR_CHARS as _TOOL_ERROR_MAX_LEN, registry
@@ -236,7 +237,7 @@ def head_tail_split(budget: int) -> tuple[int, int]:
 
 def truncate_head_tail(text: str, max_chars: int, *, label: str = "OUTPUT") -> str:
     """``text`` unchanged when it fits ``max_chars``; otherwise head + notice + tail (the kept
-    text is exactly ``max_chars`` long, the notice rides on top)."""
+    text is ``max_chars`` long, less a URL credential a cut lands in; the notice rides on top)."""
     if len(text) <= max_chars:
         return text
     # A cut through a registered secret leaves a fragment no later exact-value scrub matches.
@@ -245,7 +246,7 @@ def truncate_head_tail(text: str, max_chars: int, *, label: str = "OUTPUT") -> s
         return text
     head, tail = head_tail_split(max_chars)
     omitted = len(text) - head - tail
-    return text[:head] + truncation_notice(omitted, len(text), label=label) + text[-tail:]
+    return url_masked_head(text, head) + truncation_notice(omitted, len(text), label=label) + url_masked_tail(text, tail)
 
 
 # --- Storage ---
@@ -315,35 +316,27 @@ def expired_archive_fields(path: str) -> dict:
             "may already have taken effect.")}
 
 
-def referenced_spillover_names(spill_dir) -> set | None:
-    """Basenames under *spill_dir* (``cache/spillover`` or ``cache/pruned``) still referenced by any
-    message in the home's ``state.db``; ``None`` when the reference set is unknown (see
-    :func:`referenced_archive_refs`)."""
-    refs = referenced_archive_refs(spill_dir.parent.parent)
-    prefix = f"cache/{spill_dir.name}/"
-    return None if refs is None else {ref[len(prefix):] for ref in refs if ref.startswith(prefix)}
-
-
-def referenced_archive_refs(home) -> set | None:
-    """``cache/<dir>/<name>`` archive references held by any message in *home*'s ``state.db``.
+def referenced_spillover_names(spill_dir, names) -> set | None:
+    """Those of *names*, files of *spill_dir* (``cache/spillover`` or ``cache/pruned``), that a message in the home's
+    ``state.db`` still references.
 
     ``set()`` when no database exists (no sessions → nothing references anything), ``None``
-    when the reference set is UNKNOWN (unreadable database/query) so callers fail closed
-    and keep the files; a read-only handle is enough, the write path owns the locks."""
+    when that is UNKNOWN (unreadable database/query, or an older store whose messages are not all read yet:
+    ``maintenance.index_archives``) so callers fail closed and keep the files; a read-only handle is enough."""
+    # health: allow PLC0415 -- every turn imports this module; the store is asked only when a file is to go
     from persistence.core.errors import STORE_FAILURES
-    from persistence_assembly import open_persistence_reader
+    from persistence_assembly import open_persistence_reader  # health: allow PLC0415 -- as above
 
-    db_path = home / "state.db"
+    db_path = spill_dir.parent.parent / "state.db"
     if not db_path.exists():
         return set()
+    prefix = f"{PRUNED_SUBDIR}/" if f"cache/{spill_dir.name}" == PRUNED_SUBDIR else ""  # as a retired candidate is named
     try:
-        refs: set = set()
         with open_persistence_reader(db_path) as store:
-            for content, api_content in store.messages.spillover_reference_rows():
-                refs.update(archive_refs_in_text(content, api_content))
+            named = store.messages.archives_named([prefix + name for name in names])
     except (OSError, *STORE_FAILURES):
         return None
-    return refs
+    return None if named is None else {ref.removeprefix(prefix) for ref in named}
 
 
 def cleanup_spillover_cache(max_age_hours: int | None = None) -> int:
@@ -378,10 +371,12 @@ def _sweep_archive_dir(archive_dir, cutoff: float) -> int:
             pass
     if not expired:
         return 0
-    referenced = referenced_spillover_names(archive_dir)
+    referenced = referenced_spillover_names(archive_dir, [f.name for f in expired])
     removed = 0
     for f in expired:
         if referenced is None or f.name in referenced:  # unknown set: fail closed, keep
+            continue
+        if referenced_spillover_names(archive_dir, [f.name]) != set():  # a chat may have come to name it since
             continue
         try:
             f.unlink()

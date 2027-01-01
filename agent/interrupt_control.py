@@ -962,6 +962,8 @@ class InterruptControlMixin:
                 if ticket is not None:
                     with _ic_lock(self, "_pending_steer_lock"):
                         _steer_fates(self)[ticket] = _UNCONFIRMED
+            # Before the request: the turn may end before its answer is read here. A refused one costs the citation too.
+            self._turn_message = None   # the turn is no longer one message's (``gateway.inbound_record.turn_message``)
             try:
                 accepted = bool(_native_steer(cleaned))
                 if accepted:

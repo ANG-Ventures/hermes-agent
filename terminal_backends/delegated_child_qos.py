@@ -25,14 +25,20 @@ read on every command (create it to stop, remove it to re-arm).
 
 Card-event helpers (t_a915cd39): with ``delegation.boomerang.wake_child.normal_priority: true``, read on every
 command, the child the gateway starts for one kanban card event runs its commands at normal priority. Not the
-subagents that helper starts itself.
+subagents that helper starts itself. A config that cannot be read now, or any other value, keeps the background tier.
 """
 from __future__ import annotations
 
 import os
 import sys
+from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
+from typing import Iterator, Optional, Sequence
+
+from utils import is_truthy_value
+from hermes_cli.config import load_config_readonly
+from hermes_cli.config_read_errors import FailedConfigRead
 
 TASKPOLICY = "/usr/sbin/taskpolicy"
 OFF_SWITCH_NAME = "delegated-background.disabled"
@@ -40,6 +46,17 @@ _IS_DARWIN = sys.platform == "darwin"
 
 #: Set by the gateway's wake path (``kanban_wake_queue.unless_stopped``) around the child it starts for a card event.
 CARD_EVENT_HELPER: ContextVar[bool] = ContextVar("card_event_helper", default=False)
+_spawn_tiers: ContextVar[Optional[list[str]]] = ContextVar("helper_spawn_tiers", default=None)
+
+
+@contextmanager
+def recording_spawn_tiers(tiers: list[str]) -> Iterator[None]:
+    """Append to ``tiers`` the tier of each local shell a card-event helper starts in the block."""
+    token = _spawn_tiers.set(tiers)
+    try:
+        yield
+    finally:
+        _spawn_tiers.reset(token)
 
 
 def off_switch_path() -> Path:
@@ -62,16 +79,26 @@ def _helper_at_normal_priority() -> bool:
     if not _in_card_event_helper():
         return False
     from gateway.kanban_wake_child_route import wake_child_cfg
-    from utils import is_truthy_value
 
-    return is_truthy_value(wake_child_cfg().get("normal_priority"), default=False)
+    config = load_config_readonly()
+    if isinstance(config, FailedConfigRead):  # the last good copy, not the file as it is now
+        return False
+    # Through str(): a mapping, a list or a number other than 1 is no recognised "on".
+    return is_truthy_value(str(wake_child_cfg(config.get("delegation") or {}).get("normal_priority")))
 
 
-def tier_note(tool_name: str) -> str:
-    """What the log line of a card-event helper's finished terminal call adds: the tier its commands start in."""
-    if tool_name != "terminal" or not _IS_DARWIN or not _in_card_event_helper():
-        return ""
-    return " tier=background" if background_prefix() else " tier=normal"
+def tier_note(tool_name: str, tiers: Sequence[str]) -> str:
+    """What the log line of a card-event helper's finished terminal call adds: the tier its command started in,
+    the last of ``tiers`` (a shell snapshot or sudo probe starts before it). Empty when no local shell started."""
+    return f" tier={tiers[-1]}" if tool_name == "terminal" and tiers else ""
+
+
+def spawn_prefix() -> list[str]:
+    """:func:`background_prefix` for a shell that starts now, recorded for that command's log line."""
+    prefix, tiers = background_prefix(), _spawn_tiers.get()
+    if tiers is not None and _IS_DARWIN and _in_card_event_helper():
+        tiers.append("background" if prefix else "normal")
+    return prefix
 
 
 def background_prefix() -> list[str]:
