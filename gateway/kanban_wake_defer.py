@@ -284,7 +284,9 @@ class PendingWakes:
                 row["sub"]["_wake_key"] = session_key
             row["wake_refs"] = (existing or {}).get("wake_refs", []) + wake_refs
             if owner_may_claim:     # an older receipt would send this text again after the owner side sent it
-                row["replaced_refs"], row["wake_refs"] = (existing or {}).get("wake_refs", []), wake_refs
+                ids = {ref[0] for ref in wake_refs}     # one of the same event, added again after a restart, is no older
+                row["replaced_refs"] = [ref for ref in (existing or {}).get("wake_refs", ()) if ref[0] not in ids]
+                row["wake_refs"] = wake_refs
         if existing and "_wake_key" in row["sub"]:
             # The key of the part that did not go by the stored chat, for when that chat or its record is gone. A
             # receipt says nothing about it: *shadow* and an import give that part one too.
@@ -695,6 +697,29 @@ async def park(runner: Any, d: dict, kb: Any, *, task: Any, sub_profile: Optiona
                             reason=reason)
 
 
+async def retire(runner: Any, d: dict) -> None:
+    """A later event of the card than the one that waits here has had its turn for the subscription of *d*, or a helper
+    took it: the waiting one is older news and takes none, as when the later event is deferred too (:func:`record`).
+    Never raises: that turn is out, and what cannot be ended now is sent once more at most."""
+    import asyncio
+    from gateway.kanban_watchers_notifier import finish_pending
+
+    try:
+        state = await asyncio.to_thread(_state, runner)
+        key = row_key(d.get("board"), d["sub"])
+        row = state.rows.get(key)
+        if row is None:
+            return
+        await finish_pending(row, "dropped")
+        state.rows.pop(key, None)
+        state.unimported.discard(key)
+        state.unlisted.discard(key)
+        await asyncio.to_thread(_fresh.log_deferred, row, "replaced", _fresh.REPLACED, reason="a later event of the card")
+        await asyncio.to_thread(state.write)    # a failed write is tried again by the tick
+    except Exception as exc:  # health: allow BLE001 -- see above
+        logger.warning("kanban wake deferred: the earlier wake of %s is not ended: %s", d["sub"]["task_id"], exc)
+
+
 async def settle_filtered(d, events, kinds):
     from gateway.kanban_watchers_notifier import finish_wakes
 
@@ -828,7 +853,7 @@ def _report_kept(runner, row, exc) -> None:
                    row["task_id"], row["platform"], row["chat_id"], exc, exc_info=exc)
 
 
-def _mark_delivered(runner, row, on) -> None:
+def _mark_delivered(runner, row, on, profile) -> None:
     """The chat had its turn for these events, and for the PR they said cannot land: the owner side does not say them
     again. In *on* the board's receipt says so for the events."""
     from gateway import kanban_owner_wake as owner
@@ -837,7 +862,7 @@ def _mark_delivered(runner, row, on) -> None:
         sub = row.get("sub") or {}
         owner.mark_carried(runner, row.get("board") or "default", row["task_id"], [i for i, _ in row["events"]],
                            row["platform"], row["chat_id"], row["thread_id"],
-                           who=(sub.get("user_id"), sub.get("user_id_alt")), profile=sub.get("notifier_profile"))
+                           who=(sub.get("user_id"), sub.get("user_id_alt")), profile=profile)
     if row.get("red_keys"):
         _ns.note_red_seen(owner.runner_state(runner).red_seen, row["red_keys"], time.time())
 
@@ -928,7 +953,7 @@ async def _fire_due(runner: Any, now: Optional[float], downgrade: Optional[Calla
         sub.setdefault("platform", platform_str)
         sub.setdefault("chat_id", chat_id)
         sub_profile = row.get("sub_profile") or None
-        age = now - float(row.get("first_seen") or now)
+        age, ran_as = now - float(row.get("first_seen") or now), ""
         try:
             recorded, drop, row = await _evaluate_row(state, key, row, on)
             try:
@@ -936,12 +961,13 @@ async def _fire_due(runner: Any, now: Optional[float], downgrade: Optional[Calla
             except ValueError:
                 drop = "unknown platform"
             if not drop:
+                ran_as = runner._wake_gate_profile(plat, sub, sub_profile)
                 if downgrade is not None:
                     reason = downgrade(row)
                 else:
                     reason = await _to_thread_process_service(
                         _wake_downgrade_reason, runner,
-                        runner._wake_gate_profile(plat, sub, sub_profile), bool(row.get("owner")),
+                        ran_as, bool(row.get("owner")),
                     )
                 if reason and age < ceiling:
                     continue
@@ -969,7 +995,7 @@ async def _fire_due(runner: Any, now: Optional[float], downgrade: Optional[Calla
         if not drop and not on and row.get("owner_may_claim"):
             from gateway.kanban_owner_wake import is_sent
 
-            row = {**row, "events": [e for e in row["events"] if not is_sent(runner, row, e[0])]}
+            row = {**row, "events": [e for e in row["events"] if not is_sent(runner, row, e[0], ran_as)]}
             if not row["events"]:       # that turn has their release rows
                 await finish_pending(row, "handled")
                 state.rows.pop(key, None)
@@ -996,7 +1022,7 @@ async def _fire_due(runner: Any, now: Optional[float], downgrade: Optional[Calla
             _report_kept(runner, row, exc)
             continue
         await finish_pending(row, "delivered")
-        _mark_delivered(runner, row, on)
+        _mark_delivered(runner, row, on, ran_as)
         fired += 1
         logger.info("kanban wake deferred-fire for %s on %s/%s after %dm: %s",
                     task_id, platform_str, chat_id, int(age // 60), why)

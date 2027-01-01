@@ -11,10 +11,11 @@ from gateway.session import build_session_key
 from tests.agent.test_steer_turn_closed import _SteerableStub
 from tests.gateway import test_kanban_notifier_conversation as conversation_board
 from tests.gateway.test_kanban_boomerang_wake_dispatch import REPO, _card, _claimed_entry, _handback, env  # noqa: F401
-from tests.gateway.test_kanban_owed_wakes_switch import MODES, chat, gateway, tick, turns
+from tests.gateway.test_kanban_owed_wakes_switch import MODES, chat, gateway, helpers, tick, turns  # noqa: F401
+from tests.gateway.test_kanban_wake_defer import FakeDispatcher
 from tests.gateway.test_steer_command import _make_runner, _make_source, _session_entry
 from tests.hermes_cli import kanban_records_board as rec
-from hermes_cli import kanban_db as kb, kanban_db_connect as kbc
+from hermes_cli import kanban_db as kb, kanban_db_connect as kbc, kanban_db_notify as kbn
 
 rig = conversation_board.rig
 
@@ -223,3 +224,80 @@ def test_the_receipt_of_a_replaced_event_sends_no_second_turn(busy):
     assert busy.go(1.0) == 1
     assert [r["action"] for r in rows(first)] == ["deferred", "replaced"]
     assert not busy.sql("SELECT id FROM owed_wakes WHERE state IN ('owed', 'deferred', 'claimed')")
+
+
+@MODES
+@pytest.mark.parametrize("owner", ["worker", "human:apollo"])
+def test_a_later_event_that_goes_out_at_once_ends_the_waiting_one(busy, mode, owner):
+    """The gate clears on the tick that reads the later event: that one's turn is the last word, not the older text
+    after it (Prism 0091eea6290a, 22a5327f8843)."""
+    rec.switch(busy.home, owed_wakes=mode)
+    busy.sql(f"UPDATE tasks SET status='review', assignee='{owner}'")
+    first = write(busy, "review_requested", summary="revision A")
+    gate = busy.gateway._kanban_wake_gate
+    admitting = gate._dispatcher_state
+    if owner != "worker":   # host load alone does not hold a person's handback back
+        gate._dispatcher_state = FakeDispatcher("proc_paused")
+    assert busy.go(184.0) == 0
+    gate._dispatcher_state = admitting
+    last = write(busy, "review_requested", summary="revision B")
+    assert busy.go(1.0) == 1 and busy.go(1.0) == 1
+    assert "revision B" in busy.adapter.handled[0].text
+    assert busy.adapter.handled[0].metadata[fresh.META_KEY][0]["events"] == [last]
+    assert [r["action"] for r in rows(first)] == ["deferred", "replaced"]
+    assert not defer.PendingWakes(defer.state_path()).rows      # a restart does not bring it back
+    assert not busy.sql("SELECT id FROM owed_wakes WHERE state IN ('owed', 'deferred', 'claimed')")
+
+
+def test_a_later_event_a_helper_takes_ends_the_waiting_one(busy, helpers):  # noqa: F811
+    first = complete(busy)
+    assert busy.go(184.0) == 0
+    with kbc.connect_closing() as conn:     # its close ended the subscription; the reopened card has it again
+        kbn.add_notify_sub(conn, task_id=busy.tid, platform="telegram", chat_id="chat-1", chat_type="dm",
+                           delivery_mode="notify+wake")
+    busy.sql("UPDATE tasks SET status='ready', boomerang_wake=1")
+    busy.sql(f"UPDATE kanban_notify_subs SET conversation_id='{busy.cid}', last_event_id={first}")
+    last = complete(busy)
+    assert busy.go(1.0) == 0 and [e["event_id"] for e in helpers] == [last]
+    assert [r["action"] for r in rows(first)] == ["deferred", "replaced"]
+
+
+@MODES
+def test_a_later_event_whose_turn_fails_leaves_the_waiting_one(busy, mode, monkeypatch):
+    rec.switch(busy.home, owed_wakes=mode)
+    busy.sql("UPDATE tasks SET status='review'")
+    write(busy, "review_requested", summary="revision A")
+    assert busy.go(184.0) == 0
+    write(busy, "review_requested", summary="revision B")
+    push, texts = busy.adapter.handle_message, []
+
+    async def fails_once(event):
+        texts.append(event.text)
+        if len(texts) == 1:
+            raise RuntimeError("down")
+        return await push(event)
+
+    monkeypatch.setattr(busy.adapter, "handle_message", fails_once)
+    assert busy.go(1.0) == 1 and "revision A" in busy.adapter.handled[0].text
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow"])
+def test_the_turn_of_another_profile_in_the_chat_is_not_this_ones(busy, mode, monkeypatch):
+    """The owner's session is another profile's in the same chat (Prism 40cfdc19e67c)."""
+    rec.switch(busy.home, owed_wakes=mode)
+    monkeypatch.setattr(type(busy.gateway), "_wake_route_profile", lambda *a: "aegis")
+    monkeypatch.setattr(type(busy.gateway), "_build_wake_source", lambda self, *a, **kw: (busy.entry.origin, None))
+    busy.sql("UPDATE tasks SET status='blocked'")
+    write(busy, "blocked", reason="which key?", kind="needs_input")
+    assert busy.go(184.0) == 1      # the owner side, as default
+    assert busy.go(1.0) == 2        # the subscription's own, as aegis
+
+
+def test_an_event_added_again_after_a_restart_does_not_replace_itself(tmp_path):
+    state = defer.PendingWakes(tmp_path / "pending.json")
+    sub = {"task_id": "t_1", "platform": "telegram", "chat_id": "chat-1", "conversation_id": "c"}
+    for _ in range(2):
+        row = state.add(board="default", sub=sub, sub_profile=None, cursor=5, kinds=["completed"], text="x",
+                        reason="busy", owner="", home_sid=None, session_key="k", event_ts=1, events=[[5, "completed"]],
+                        wake_refs=[[1, 2, 1]], owner_may_claim=True)
+    assert row["wake_refs"] == [[1, 2, 1]] and not row["replaced_refs"]

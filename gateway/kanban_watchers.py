@@ -3133,6 +3133,8 @@ class GatewayKanbanWatchersMixin:
                             _wake_kinds = await _ah.notifier_dispatch(
                                 self, d, sub, board_slug, task, _wake_kinds, _synth,
                             )
+                            if not _wake_kinds:     # a helper has all of it
+                                await _defer.retire(self, d)
                             if d.get("held"):
                                 await _settle.withhold_claimed(d)
                                 await finish_wakes(d, "handled", {i for i, kind in _wake_evs.items()
@@ -3196,6 +3198,7 @@ class GatewayKanbanWatchersMixin:
                                         wake_kind="kanban",
                                     )
                                 _owner.mark_red_carried(self, board_slug, sub, _red_ids, recorded, d)
+                                await _defer.retire(self, d)
                                 logger.info(
                                     "kanban notifier: woke agent for %s on %s/%s profile=%s events=%s",
                                     sub["task_id"], platform_str, sub["chat_id"], sub_profile or "default", _wake_kinds,
@@ -3236,6 +3239,7 @@ class GatewayKanbanWatchersMixin:
                                     _seen = _ow_home.runner_state(self).red_seen
                                     for _rid in _red_ids:
                                         _ns.note_red_seen(_seen, (d.get("red_keys") or {}).get(_rid) or (), time.time())
+                                await _defer.retire(self, d)
                                 return
 
                             _source, _wake_identity = await off_loop(
@@ -3287,6 +3291,7 @@ class GatewayKanbanWatchersMixin:
                                 ) else "result",
                             )
                             _owner.mark_red_carried(self, board_slug, sub, _red_ids, recorded, d)
+                            await _defer.retire(self, d)
                             logger.info(
                                 "kanban notifier: woke agent for %s on %s/%s profile=%s events=%s",
                                 sub["task_id"], platform_str, sub["chat_id"], sub_profile or "default", _wake_kinds,
