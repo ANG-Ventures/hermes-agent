@@ -1628,7 +1628,8 @@ hermes kanban claim <id> [--ttl SECONDS]
 hermes kanban comment <id> "<text>" [--author NAME]
 
 # Bulk verbs — accept multiple ids:
-hermes kanban complete <id>... [--result "..."] [--force]
+hermes kanban complete <id>... [--result "..."] [--force] [--dry-run]
+                                    # --dry-run: print every refusal the close would meet, or OK; writes nothing
 hermes kanban block <id> "<reason>" [--ids <id>...] [--kind KIND] [--until <ISO|+6h>]
                                     # --kind deferred --until T: park until T, wake to ready, no page
 hermes kanban unblock <id>... [--start-beside RUN]
