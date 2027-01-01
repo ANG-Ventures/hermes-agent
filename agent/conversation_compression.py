@@ -71,6 +71,7 @@ from storage_user_copy import error_type_name
 from agent.model_metadata import estimate_messages_tokens_rough, estimate_request_tokens_rough
 from agent.session_persistence import origin_parts, record_origin_parts, replace_context_note, settle_origin_spans
 from agent.session_activity import ActivityProvenance, compaction_persists_session_activity, normalize_activity_provenance
+from agent.stream_diag import note_model_call_started
 from agent.usage_anchor import set_usage_anchor
 from process_identity import holder_namespace_token
 from session_rules.origin import stamp as stamp_origin
@@ -3169,10 +3170,9 @@ def _run_summary_dispatch(
     # Publish progress to the commit fence so hosts extend deadlines while tokens
     # flow. Any active hook (even no-op) selects the streamed path: the timeout is
     # inactivity-based and a byte-trickling provider hits the stream total ceiling.
-    from agent.auxiliary_client import aux_cost_sink, aux_interrupt_protection, aux_progress_hook
+    from agent.auxiliary_client import _aux_dispatch, _aux_thread_local_hook, aux_cost_sink, aux_interrupt_protection, aux_progress_hook
     from agent.conversation_compression_deadline import compression_deadline_scope
     def _progress_hook() -> None:
-        agent._model_call_started = True  # a summary token came back: not stuck before a first call
         if commit_fence is not None:
             commit_fence.touch_progress()
     # Return leg: cancel frees the owner but the provider daemon streams on to its own larger
@@ -3207,9 +3207,9 @@ def _run_summary_dispatch(
             compressed = messages
         else:
             with (
-                aux_progress_hook(_progress_hook), compression_deadline_scope(commit_fence),
+                aux_progress_hook(_progress_hook), compression_deadline_scope(commit_fence), aux_cost_sink(cost_sink),
+                _aux_thread_local_hook(_aux_dispatch, lambda: note_model_call_started(agent)),  # the summary request goes out
                 aux_interrupt_protection(cancel_check=_compression_cancel_requested, cancel_event=_aux_cancel_signal),
-                aux_cost_sink(cost_sink),
             ):
                 # Working attempt now: later no-op claims (sit-outs, gates, the skip above) can't supersede it (#112482).
                 _mark_compressor_working_attempt(agent.context_compressor, attempt_generation)

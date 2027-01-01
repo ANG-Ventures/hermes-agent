@@ -111,7 +111,7 @@ from agent.fork_ext.seat_hint import merge_seat_hint, note_seat_binding
 from agent.stream_single_writer import claim_stream_writer, stream_writer_is_current, stream_writer_superseded
 from agent.codex_persistent_turn import apply_codex_persistent_turn
 from agent.codex_responses_adapter import classify_responses_route, downgrade_persistent_reasoning_for_toolless_request
-from agent.stream_diag import api_timed_open, api_timing_mark, note_first_output, note_refusal, note_replayed_tool
+from agent.stream_diag import api_timed_open, api_timing_mark, note_first_output, note_model_call_started, note_refusal, note_replayed_tool
 from terminal_backends.lifecycle import is_persistent_env
 from utils import base_url_host_matches, base_url_hostname, env_float, env_int, is_unrouted_base_url
 
@@ -1451,7 +1451,7 @@ def _report_stale_nonstream_kill(agent, api_kwargs: dict, elapsed: float, stale_
 
 def _touch_stale_kill_activity(agent, elapsed: float) -> None:
     try:
-        agent._touch_activity(f"stale non-streaming call killed after {int(elapsed)}s")
+        agent._touch_activity(f"stale non-streaming call killed after {int(elapsed)}s", progress=False)
     except Exception:
         logger.debug("stale activity touch failed", exc_info=True)
 
@@ -1630,7 +1630,7 @@ def _dispatch_nonstreaming_api_request(agent, api_kwargs: dict, *, make_client, 
             check_retired()
         if hooks is not None:
             hooks[0](True)
-        agent._model_call_started = True
+        note_model_call_started(agent)
 
     if agent.api_mode == "codex_responses":
         request_client = make_client("codex_stream_request")
