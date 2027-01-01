@@ -401,6 +401,38 @@ async def test_an_outage_start_that_prunes_a_lost_route_does_not_bring_a_revoked
     second.close_all_db_handles()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('record', ['read', 'unreadable'])
+async def test_an_outage_start_does_not_bring_back_a_yolo_revoked_on_a_recorded_lost_route(
+        tmp_path, start, monkeypatch, record):
+    """state.db lost the route with its `/yolo off`; only the record an earlier start made of it is left, and the outage
+    start cannot read that either. *record*: whether it can be read once the routing index can; if not, off wins."""
+    first, route, _ = await start('first', write_sessions_json=True)
+    first.flush()
+    assert first.set_session_yolo(route, False)
+    _edit_row(first, route)
+    first.close_all_db_handles()
+    await start('killed', client=False)
+    (tmp_path / 'sessions' / 'sessions.json').unlink()
+
+    start.unread = True
+    second, again, enabled = await start('second')
+    assert again == route
+    assert enabled is False
+    if record == 'unreadable':
+        def unreadable(_key):
+            raise sqlite3.OperationalError('disk I/O error')
+
+        monkeypatch.setattr(second._routing_persistence.state_meta, 'get', unreadable)
+    start.unread = False
+    assert second.lookup_by_session_key(route).yolo is False, 'the end of the outage revived a revoked --yolo'
+    second.close_all_db_handles()
+
+    third, _, enabled = await start('third')
+    assert enabled is False, 'the next start revived a revoked --yolo'
+    third.close_all_db_handles()
+
+
 @pytest.fixture
 def lost_routes(tmp_path, monkeypatch):
     """``lost_routes(n)``: a home whose sessions.json has the routes of *n* local sessions and whose state.db has only

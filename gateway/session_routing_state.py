@@ -161,6 +161,7 @@ class RoutingIndexState:
     staged_routes: set[str] = field(default_factory=set)  # local sessions this process created, until reconciled
     receipt_entries: list[SessionEntry] = field(default_factory=list)  # ``assume_yolo_off_locked``'s, until reconciled
     broken_rows: set[str] = field(default_factory=set)  # keys whose row was there and could not be parsed
+    lost_routes_unread: bool = False  # the record of the lost routes (``_note_file_only_routes``) could not be read
     routing_generation: int = 0  # one counter for fast AND full saves: they are totally ordered
     last_full_snapshot_generation: int = 0
     db_replace_floor: int = 0
@@ -206,9 +207,11 @@ class RoutingIndexState:
             for index in (self.entries, self.unparsed_routes, self.key_revisions, self.key_persistence_fences):
                 index.pop(key, None)
 
-    def drop_file_routes_locked(self, durable: set[str], current: dict[str, Any], *, finished_file: bool) -> None:
+    def drop_file_routes_locked(
+        self, durable: set[str], current: dict[str, Any], lost: frozenset[str], *, finished_file: bool) -> None:
         """Drop the routes of the fallback baseline that state.db (the keys *durable*) does not have and that only an old
-        file vouches for: a *finished_file*'s if unchanged here, and one whose session is another workspace's."""
+        file vouches for: a *finished_file*'s if unchanged here, and one whose session is another workspace's. An off
+        that was only assumed ends here, but not for a route state.db *lost*: a ``/yolo`` off may have gone with it."""
         baseline = self.routing_fallback_baseline or {}
         only_file = [key for key in baseline.keys() - durable if key in current]
         # The route itself, not its session id: a compression moves that, a /new or /resume makes another route.
@@ -218,8 +221,8 @@ class RoutingIndexState:
                      and not getattr(self.entries.get(key), "touched", None)]
         self.drop_routes_locked(disputed + unchanged)
         self.disputed_file_routes.clear()
-        for key in {entry.session_key for entry in self.receipt_entries} - durable:
-            if (entry := self.entries.get(key)) is not None and entry.yolo_unconfirmed:
+        for key in {entry.session_key for entry in self.receipt_entries} - durable - lost:
+            if (entry := self.entries.get(key)) is not None and entry.yolo_unconfirmed and not self.lost_routes_unread:
                 entry.yolo = None  # no row either: nobody's choice is recorded, so the launch decides
         self.receipt_entries.clear()
         self.staged_routes.clear()
@@ -441,8 +444,10 @@ class SessionStoreHost:
         found = self._routing_file.only_here.union(key for key in in_file if key.split(":")[2:3] == ["local"])
         if db_read and (store := self._routing_persistence) is not None:
             meta_key = f"gateway.sessions_json_only_routes.v1.{Path(self.sessions_dir).resolve()}"
+            self._state.lost_routes_unread = True
             try:
                 noted = frozenset(json.loads(store.state_meta.get(meta_key) or "[]"))
+                self._state.lost_routes_unread = False
                 found |= noted
                 if (kept := found.difference(in_db)) != noted:
                     store.state_meta.set(meta_key, json.dumps(sorted(kept)))

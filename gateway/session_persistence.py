@@ -1091,12 +1091,12 @@ class SessionPersistenceMixin(SessionStoreHost):
             elif key not in baseline or key in held:
                 self._entries[key] = durable_entry
                 held.pop(key, None)
-        state.drop_file_routes_locked({key for key, _, _ in parsed}, current, finished_file=finished_file)
+        state.drop_file_routes_locked(
+            {key for key, _, _ in parsed}, current, self._routing_file.only_here, finished_file=finished_file)
         for entry in self._entries.values():
             entry.stop_tracking()
         retired_ids.clear()
-        state.routing_db_loaded = True
-        state.routing_fallback_baseline = None
+        state.routing_db_loaded, state.routing_fallback_baseline = True, None
         state.forget_moves_locked()
         # Snapshots numbered up to here were taken before these rows were merged in.
         state.db_replace_floor = state.routing_generation
