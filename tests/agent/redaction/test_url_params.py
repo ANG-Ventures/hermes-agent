@@ -121,6 +121,10 @@ def test_an_mcp_result_keeps_every_entry_whose_keys_differ_only_in_the_credentia
     assert all(f"***{n}\"" in _pageable_text(shown).content for n in ("", "#2", "#3", "#4"))  # the spill file
     one = json.dumps({"a": [1.50, "\u00e9"], "u": f"ws://h/p?token={FAKE}"}, **dump)
     assert mask_cards_for_tool("mcp_hub_status", one) == one.replace(FAKE, "***")  # no equal keys: the text stays
+    twice = f'{{"status":"pending","status":"done","url":"ws://h/p?token={FAKE}"}}'  # equal before the mask: as it was
+    assert mask_cards_for_tool("mcp_hub_status", twice) == twice.replace(FAKE, "***")
+    both = f'{{"s":1,"s":2,"ws://h/p?token={FAKE}1":3,"ws://h/p?token={FAKE}2":4}}'
+    assert json.loads(mask_cards_for_tool("mcp_hub_status", both)) == {"s": 2, "ws://h/p?token=***": 3, "ws://h/p?token=***#2": 4}
 
 
 def test_many_json_keys_under_one_mask_are_renamed_in_linear_time():
@@ -273,7 +277,8 @@ def test_a_recovered_log_cut_inside_a_url_shows_no_credential(monkeypatch, tmp_p
 
 def test_code_output_masks_a_credential_after_an_escaped_equals_sign():
     text = '{"url":"ws://10.0.0.5/warm?token\\u003d%s"}'  # no literal ``=`` in the whole output
-    assert redact_code_output(text % FAKE, force=True) == text % "***"
+    for text in (text, text.replace("003d", "003D")):
+        assert redact_code_output(text % FAKE, force=True) == text % "***"
 
 
 def test_masking_twice_changes_nothing():
@@ -478,8 +483,20 @@ def test_an_escaped_bracket_quote_or_space_ends_the_url(between, backslashes, es
             assert mask_url_param_secrets(text.replace("{}", FAKE), "***") == text.replace("{}", "***")
 
 
+@pytest.mark.parametrize("text", ["http://localhost:9090/g?expr=up\\u003e0\\u0026token={}", "http://10.0.0.5/\\u003cid\\u003e?token={}&v=1",
+                                  "ws://h/p?q=\\u0022a\\u0020b\\u0022&v=1&sig={}", "ws://h/p?token={}\\u003e0&key={}"])
+def test_an_escaped_bracket_quote_or_space_inside_a_url_exposes_no_later_credential(monkeypatch, text):
+    from agent.redaction.url_params import mask_url_param_secrets, url_masked_head, url_masked_tail
+    monkeypatch.setattr("agent.redact._REDACT_ENABLED", True)
+    assert mask_url_param_secrets(text.replace("{}", FAKE), "***") == text.replace("{}", "***")
+    text = text.replace("{}", FAKE)
+    for limit in range(1, len(text)):
+        for shown in (_terminal(url_masked_tail(text, limit)), _terminal(url_masked_head(text, limit))):
+            assert not any(FAKE[i:i + 4] in shown for i in range(len(FAKE) - 3)), (limit, shown)
+
+
 @pytest.mark.parametrize("surface, mask", SURFACES)
-@pytest.mark.parametrize("between", ["),[download](", ")[a,b](", "),![](", ");[x]("])
+@pytest.mark.parametrize("between", ["),[Download the file](", "),[download](", ")[a,b](", "),![](", ");[x]("])
 def test_a_public_markdown_link_after_a_non_public_one_stays(surface, mask, between):
     for hub in ("[hub](ws://hub/status?v=1", "[hub](ws://hub/p?token={}"):
         text = f"{hub}{between}https://files.example/download?sig={FAKE})"
@@ -534,7 +551,7 @@ def test_a_process_view_cut_inside_a_url_shows_no_credential(monkeypatch, view, 
 
 @pytest.mark.parametrize("unit", ["://", "://a?token=", ":\\/\\/", "x?token=1&", "://a?" + "&token=" * 3, "://a?token=)",
                                   "https://a.example?token=1&", "https://a.example/", ",", ",ws", "\\n", ",ws://h?token=",
-                                  "\\", ":\\", "://a?token=\\", "://a?token=\\u0027", "\\u0027", "'", "\\u003c", "\\u003", "[", "[a](", "[a", ",![a", "\\n\\"])
+                                  "\\", ":\\", "://a?token=\\", "://a?token=\\u0027", "\\u0027", "'", "\\u003c", "\\u003", "[", "[a](", "[a", ",![a", "[a b", "\\u003e&token=", "\\u003e:\\", "\\n\\"])
 def test_repeated_url_parts_are_read_in_linear_time(unit):
     from agent.redaction.url_params import mask_url_param_secrets
 

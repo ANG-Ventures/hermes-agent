@@ -23,9 +23,10 @@ from agent.redact_db_url import _is_template_value, _is_userinfo_placeholder
 _ESCAPED_END = r"\\++u00(?i:0[09a-d]|2[02]|3[ce])"  # NUL, whitespace, ``"``, ``<`` or ``>`` as a JSON escape
 _URL_REST_RE = re.compile(
     r":(?:\\*+/){2}[^\s\"<>\x00,;|'`\[\]\\]*+"
-    r"(?:(?!(?:[,;|'`\[\]]|\\++[nrt]|(?:[,;|]!?)?\[[^\s\"<>\x00\[\]]*+\]\()[\w+.-]++:(?:\\*+/){2}|" + _ESCAPED_END +
+    r"(?:(?!(?:[,;|'`\[\]]|\\++[nrt]|(?:[,;|]!?)?\[[^\n\[\]]*+\]\()[\w+.-]++:(?:\\*+/){2}|" + _ESCAPED_END +
     r")(?:[,;|'`\[\]]|\\++)[^\s\"<>\x00,;|'`\[\]\\]*+)*+")
-_ESCAPED_END_RE = re.compile(_ESCAPED_END)
+# After such an escape, up to the next URL: ``?expr=up\u003e0\u0026token=…`` in Go's JSON is still one URL.
+_AFTER_ESCAPED_END_RE = re.compile(_ESCAPED_END + r"(?:(?!:(?:\\*+/){2})[^\s\"<>\x00])*+")
 _SEPARATORS = ",;|'`[]\\"  # what can stand where such a URL ends
 _NAME = (r"(?:[?&;#]|\\u0026)(?:token|key|secret|password|auth|api[_-]?key|access[_-]?token|refresh[_-]?token"
          r"|client[_-]?secret|sig|signature)(?:=|\\++u003d)")
@@ -77,7 +78,9 @@ def _secret_urls(text: str, start: int = 0) -> Iterator[tuple[int, int, int]]:
     after_secret, last, owner = False, -1, -1
     for url in _URL_REST_RE.finditer(text, start):
         begin, end = url.span()
-        after_secret = after_secret and text[last] in _SEPARATORS and not _ESCAPED_END_RE.match(text, last)
+        after_secret = after_secret and text[last] in _SEPARATORS
+        if rest := _AFTER_ESCAPED_END_RE.match(text, end):
+            end = rest.end()
         query = _secret_query(text, begin, end)
         own = _PARAMS_RE.search(text, begin, end)
         if after_secret and _SECRET_PARAM_RE.search(text, begin, own.start() if own else end):
@@ -86,7 +89,7 @@ def _secret_urls(text: str, start: int = 0) -> Iterator[tuple[int, int, int]]:
             owner = begin
         if query >= 0:
             yield owner, query, end
-        after_secret, last = query >= 0 or (after_secret and not own), end
+        after_secret, last = not rest and (query >= 0 or (after_secret and not own)), end
 
 
 _SCHEME_RE = re.compile(r"[\w+.-]*+")
@@ -125,39 +128,39 @@ def _enabled() -> bool:
     return _redact_enabled()
 
 
-def _numbered_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    """A JSON object's members; a key that is there already gets a number (``…=***#2``), as in agent.redact."""
-    out, taken, counts = {}, {key for key, _ in pairs}, {}
-    for key, value in pairs:
-        name = key
-        while name in out or (name != key and name in taken):
-            counts[key] = counts.get(key, 1) + 1
-            name = f"{key}#{counts[key]}"
-        out[name] = value
-    return out
-
-
-def _with_distinct_keys(text: str) -> str:
-    """``text``, if it is JSON in which the mask made keys equal, with those numbered: a parser keeps only the last."""
-    from agent.redact import _json_dumps_literals, _json_dup_keys_hook, _json_layout, _JsonNumberLiteral
-    body, numbers = text.strip(), {"parse_float": _JsonNumberLiteral, "parse_int": _JsonNumberLiteral}
+def _with_distinct_keys(text: str, masked: str) -> str:
+    """``masked``, and if it is JSON in which the mask made keys of one object equal, those numbered (``…=***#2``), as in
+    agent.redact: a parser keeps only the last. A key that ``text`` itself repeats stays one key."""
+    from agent.redact import _json_dumps_literals, _json_layout, _JsonNumberLiteral
+    body = masked.strip()
     if body[:1] not in ("{", "["):
-        return text
+        return masked
+    objects, collided = [], False  # the keys of each object of ``text``, in the order the parser closes them
+
+    def numbered(pairs):
+        nonlocal collided
+        out, names, counts, taken = {}, {}, {}, {key for key, _ in pairs}
+        for original, (key, value) in zip(next(originals), pairs, strict=True):
+            name = names.get(original, key)
+            while original not in names and (name in out or (name != key and name in taken)):
+                collided, counts[key] = True, counts.get(key, 1) + 1
+                name = f"{key}#{counts[key]}"
+            names[original] = name
+            out[name] = value
+        return out
     try:
-        json.loads(body, object_pairs_hook=_json_dup_keys_hook)
-    except (ValueError, RecursionError):  # equal keys, or no JSON
-        try:
-            doc = json.loads(body, object_pairs_hook=_numbered_keys, **numbers)
-            return _json_dumps_literals(doc, ensure_ascii=False, **_json_layout(doc, body))
-        except (ValueError, RecursionError):
-            return text
-    return text
+        json.loads(text, object_pairs_hook=lambda pairs: objects.append([key for key, _ in pairs]), parse_int=str)
+        originals = iter(objects)
+        doc = json.loads(body, object_pairs_hook=numbered, parse_float=_JsonNumberLiteral, parse_int=_JsonNumberLiteral)
+        return _json_dumps_literals(doc, ensure_ascii=False, **_json_layout(doc, body)) if collided else masked
+    except (ValueError, RecursionError):  # no JSON
+        return masked
 
 
 def url_masked(text: str) -> str:
     """``text`` as the model may see it, for a caller that runs no other pass; the opt-out holds."""
     masked = mask_url_param_secrets(text, "***") if _enabled() else text
-    return masked if masked == text else _with_distinct_keys(masked)
+    return masked if masked == text else _with_distinct_keys(text, masked)
 
 
 _URL_END_RE = re.compile(r"[\s\"<>\x00]")
