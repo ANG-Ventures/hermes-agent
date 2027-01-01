@@ -146,7 +146,7 @@ def rules_text(row: str) -> str:
 # accepts. Change the executor and this text together.
 
 ACTION_MEANINGS = {
-    "complete": "the work is done and you verified it. A card in review is closed with your summary; a card that is "
+    "complete": "your read finds the work done. A card in review is closed with your summary; a card that is "
                 "already done keeps its state and gets the receipt of your check.",
     "request_changes": "the handback has a gap you can name. The card goes from review back to its worker with your "
                        "`findings`, at least one, each a thing to fix. Refused on a card that is not in review.",
@@ -173,8 +173,7 @@ def verdict_rules(allowed: Iterable[str], quotes: str) -> str:
         "What each allowed action means. The gateway does the one write after it checked your verdict:\n"
         + "".join(f"- `{action}`: {ACTION_MEANINGS[action]}\n" for action in sorted(allowed))
         + "Rules for the verdict:\n"
-        "- Verify before you decide. Each `evidence` item is one check you ran in this run: the command and its result. "
-        "Say what you did not check; never report a check you did not run.\n"
+        "- `evidence` has one line for each check you ran: command and result.\n"
         "- Any other action is refused. Never land, merge or enqueue a PR, arm a lander, edit config or touch another "
         "card. The only board write you have is a comment, marked as a subagent's. Post the ones the steps below ask for; "
         "any other is rarely needed, because the gateway writes your summary, and it can read as `state moved`.\n"
