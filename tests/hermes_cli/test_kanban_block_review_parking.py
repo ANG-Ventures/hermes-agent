@@ -123,3 +123,53 @@ def test_triage_resolve_refusal_on_blocked_names_unblock(kanban_home: Path) -> N
         assert "hermes kanban unblock" in err
         # It must not offer the verbs that do NOT apply to a blocked card.
         assert "promote" not in err
+
+
+@pytest.mark.parametrize("parent", [False, True])
+@pytest.mark.parametrize("claimed", [False, True])
+def test_a_blocked_review_whose_block_event_is_pruned_stays_blocked(kanban_home: Path, parent: bool, claimed: bool) -> None:
+    """Nothing says any more that the block was a review's: the tick must not hand the card to its builder."""
+    with kb.connect_closing() as conn:
+        tid = _review_task(conn)
+        if parent:
+            done = kb.create_task(conn, title="parent", assignee="worker")
+            assert kb.complete_task(conn, done, summary="done")
+            kb.link_tasks(conn, done, tid)
+        assert not claimed or kb.claim_review_task(conn, tid)
+        assert kb.block_task(conn, tid, kind="needs_input", reason="x")
+        conn.execute("DELETE FROM task_events WHERE task_id = ? AND kind = 'blocked'", (tid,))
+        assert kb.recompute_ready(conn) == 0
+        assert kb.get_task(conn, tid).status == "blocked"
+
+
+def test_a_blocked_implementation_with_no_event_still_recovers(kanban_home: Path) -> None:
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="t", assignee="worker")
+        conn.execute("UPDATE tasks SET status = 'blocked' WHERE id = ?", (tid,))
+        assert kb.recompute_ready(conn) == 1
+        assert kb.get_task(conn, tid).status == "ready"
+
+
+@pytest.mark.parametrize("kind", ["blocks", "after-merge", "derived-from"])
+@pytest.mark.parametrize("closed", [False, True])
+def test_unsatisfied_parents_names_a_parent_exactly_when_one_gates(kanban_home: Path, kind: str, closed: bool) -> None:
+    with kb.connect_closing() as conn:
+        parent = kb.create_task(conn, title="parent", assignee="worker")
+        tid = kb.create_task(conn, title="t", assignee="worker", parents=[parent], parents_kind=kind)
+        if closed:
+            conn.execute("UPDATE tasks SET status = 'done' WHERE id = ?", (parent,))
+        named = [pid for pid, _ in kb.unsatisfied_parents(conn, tid)]
+        assert named == ([] if kb._parents_satisfied(conn, tid) else [parent])
+        assert bool(named) == (kind == "after-merge" or kind == "blocks" and not closed)
+
+
+def test_dropping_the_origin_of_a_blocked_card_passes_an_open_provenance_parent(kanban_home: Path, monkeypatch) -> None:
+    from hermes_cli import kanban_continuation as kc
+
+    monkeypatch.setattr(kc, "drop_origin", lambda *a, **kw: True)
+    with kb.connect_closing() as conn:
+        parent = kb.create_task(conn, title="survey", assignee="worker")
+        tid = kb.create_task(conn, title="t", assignee="worker", parents=[parent], parents_kind="derived-from")
+        conn.execute("UPDATE tasks SET status = 'blocked' WHERE id = ?", (tid,))
+        assert kb.requeue_task(conn, tid, actor="op", reason="host is gone", drop_origin=True) == (True, None)
+        assert kb.get_task(conn, tid).status == "ready"

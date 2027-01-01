@@ -112,7 +112,7 @@ def test_the_executor_refuses_approve_under_a_hold_the_claim_never_saw(env, comm
     tid, _turns = _held_handback(env, 3225)
     entry = ah.BoomerangWakeState().get_claim(env["dispatched"][-1]["key"])
     _comment(tid, "apollo", comment)
-    res = ah.execute_verdict(entry, _verdict(entry, "approve", head=HEAD, summary="read passes"))
+    res = ah.execute_verdict(entry, _verdict(entry, "approve", caught="nothing", head=HEAD, summary="read passes"))
     assert len(stamps) == stamped and res["action"] == ("approve" if stamped else "surface"), res
     assert stamped or ("merge-hold" in res["degraded"] and res.get("surface") and not res.get("stale")), res
 
@@ -150,7 +150,7 @@ def test_a_hold_posted_while_the_gateway_was_down_wakes_the_owner_once(env, bodi
     _reconcile(env)
     retry = env["dispatched"][-1]
     assert retry["restart_redispatch"] and retry["cursor_event_id"] > first["cursor_event_id"]
-    _run(env, retry, "completed", _verdict(retry, "approve", head=HEAD, summary="read passes"))
+    _run(env, retry, "completed", _verdict(retry, "approve", caught="nothing", head=HEAD, summary="read passes"))
     claim = _claims()[retry["key"]]
     assert stamps == [] and claim["outcome"] == ("stale" if stale else "surfaced"), claim
     delivered = [t.text for t in env["adapter"].handled]

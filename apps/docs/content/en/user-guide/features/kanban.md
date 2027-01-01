@@ -1338,7 +1338,8 @@ or the value is not a plain true, commands stay in the background tier. The chil
 the command started in; a command on another host (SSH) has no such suffix.
 
 With `delegation.boomerang.wake_child.model` set, a child runs on that model instead
-of the chat's own. A slot name (`opus`) runs on `wake_child.provider` when that is set,
+of the chat's own. It copies nothing of the chat, so it starts at once while the chat is in
+the middle of a turn. A slot name (`opus`) runs on `wake_child.provider` when that is set,
 else on the chat's provider when it lists the model, else on the provider
 `model.aliases` names for the slot (an alias written without a provider names none).
 A chat pinned to one seat keeps that seat for its own model: a child on another model runs
@@ -1361,9 +1362,12 @@ passed over. An entry that cannot be used (unknown name, a provider that does no
 the model, provider routing filters configured) or that names a flagship model is
 skipped with one warning in the log. A child that failed posts no "Subagent failed" notice in
 the chat, because the event is run again or reported there. A `model` that cannot be used starts on the first
-usable entry. When every entry has failed, the event runs on the chat's model only if
-that is not a flagship; for a flagship chat no further child runs, and the original wake
-goes to the chat with a line naming the routes tried. `fallback: []` means no other
+usable entry. When every entry has failed, the event runs on the chat's model, then on
+the chat's own fallback list without its flagship entries, only if the chat's model is not a
+flagship; for a flagship chat no further child runs, and the original wake
+goes to the chat with a line naming the routes tried. A child that the provider's safety filter
+refuses is not run on any other route: the wake goes to the chat with a line naming the route.
+With a chain set, a route that is overloaded or down is left after one `agent.auto_recovery_cycles` cycle. `fallback: []` means no other
 route, and still none on a flagship. An operator stop ends the child with no fallback.
 The chain shares the wake's 45-minute limit.
 

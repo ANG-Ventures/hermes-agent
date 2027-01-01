@@ -158,17 +158,17 @@ def _session_key_or_err(rid, session, module: str, label: str):
         return None, None, _err(rid, 5030, f"{label} unavailable: {exc}")
 
 
-def _user_turn_indices(session):
+def _user_turn_indices(session, retry=False):
     """(history, indices of user-originated turns) minus ephemeral scaffolding. Call under history_lock."""
     history = _history_without_ephemeral_scaffolding(session.get("history", []))
-    return history, _tools_mod("session_rules.origin").user_indices(history)
+    return history, _tools_mod("session_rules.origin").user_indices(history, retry)
 
 
 def _rewind_prelude(rid, session, cmd: str, empty_msg: str):
     """Under history_lock: re-check busy, then (history, user_indices, None) or (None, None, error)."""
     if busy := _busy_error(rid, session, cmd):
         return None, None, busy
-    history, user_indices = _user_turn_indices(session)
+    history, user_indices = _user_turn_indices(session, retry=cmd == "retry")
     if not user_indices:
         return None, None, _err(rid, 4018, empty_msg)
     return history, user_indices, None

@@ -56,7 +56,7 @@ def main() -> int:
         # name) from agent.conversation_loop into agent.turn_context; patch where it is read.
         import agent.turn_context as _loop
 
-        _loop.provider_owns_transcript = lambda _provider: False
+        _loop.provider_owns_transcript = lambda _provider, _model=None: False
 
     db = SessionDB()
     agent = _agent(provider, base_url, session_id, db)

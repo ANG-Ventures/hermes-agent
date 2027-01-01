@@ -519,7 +519,7 @@ def merge_pool_capability_headers(agent, api_kwargs):
 # ``x-hermes-call-id: <profile>:<16 hex>`` on every HTTP attempt to a claude-bpx
 # bridge lane and records the same value on that attempt's ``turn_api_calls``
 # row, so the attributor joins a ledger row to the bridge journal by id
-# instead of by timestamp. A bridge lane is a profile with ``owns_transcript``;
+# instead of by timestamp. A bridge lane is a profile with ``owns_transcript`` (for this model);
 # the lane's shape (claude-bpr, claude-bpx-N) holds where no profile is registered. The bridge hands the prompt to a
 # spawned CLI, so request headers never egress; direct vendors never get it.
 #
@@ -591,7 +591,7 @@ def stamp_call_id(agent, api_kwargs):
     from agent.message_sanitization import provider_owns_transcript
 
     if not (_plain_box_face(provider, "b") or _SESSION_PROVIDER_RE.fullmatch(provider)
-            or provider_owns_transcript(provider)):
+            or provider_owns_transcript(provider, getattr(agent, "model", None))):
         if CALL_ID_HEADER in eh:
             eh.pop(CALL_ID_HEADER)
             changed = True

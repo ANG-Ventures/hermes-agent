@@ -25,7 +25,7 @@ import secrets
 import sqlite3
 from dataclasses import dataclass, fields
 from datetime import UTC, datetime
-from typing import Iterator, Literal, Optional
+from typing import Any, Iterator, Literal, Optional, get_args
 
 from cron.constants import FIRE_CLAIM_SKEW_SECONDS
 from cron.occurrences import LedgerUnavailable, scheduled_instant
@@ -214,6 +214,128 @@ def hand_back(conn: sqlite3.Connection) -> None:
     """jobs.json holds the slots from here on: only the closed rows stay. A scan makes the open ones again."""
     conn.execute(f"DELETE FROM occurrences WHERE {_IS_OPEN}")
     conn.execute("DELETE FROM mirror_state WHERE k GLOB 'occ:*'")
+
+
+# --- the portable copy: what a staged jobs.json carries for a store that leaves its database behind ---
+#
+# Every row of the jobs in the file, closed ones too: a job's newest ``done`` row is its completion watermark, and a
+# retry names the row it repeats. ``deciding``: the jobs whose rows decide (their ``occ:`` marker). With both put back,
+# the next scan answers as the source's would, under any value of the switch.
+
+SNAPSHOT_KEY = "cron_occurrences"  # top level of jobs.json
+SNAPSHOT_VERSION = 1  # a change of the columns, or of what they mean, needs a new one
+_TEXT_OR_NULL = ("not_before", "hold_reason", "owner", "lease_until", "retry_of", "execution_id", "prompt")
+_INSTANTS = ("due_at", "not_before", "lease_until", "created_at", "updated_at")
+
+
+class SnapshotRefused(ValueError):
+    """The occurrences cannot be carried over without a guess."""
+
+
+def _job_counts(jobs: list[Any]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for job in jobs:
+        if isinstance(job, dict) and job.get("id"):
+            counts[str(job["id"])] = counts.get(str(job["id"]), 0) + 1
+    return counts
+
+
+def snapshot(conn: sqlite3.Connection, jobs: list[Any]) -> Optional[dict[str, Any]]:
+    """The portable copy of the occurrences of *jobs*; None when the store has none. Raises ``SnapshotRefused``."""
+    known = _job_counts(jobs)
+    deciding = {k.removeprefix("occ:") for (k,) in conn.execute("SELECT k FROM mirror_state WHERE k GLOB 'occ:*'")}
+    found = conn.execute(f"SELECT {_COLUMNS} FROM occurrences ORDER BY job_id, due_at, created_at, id").fetchall()
+    rows = [list(row) for row in found if row[1] in known]
+    # The history of a job that is gone stays behind, as its run state does. A slot it still owes does not.
+    if lost := sorted({str(row[1]) for row in found if row[1] not in known and row[1] in deciding
+                       and row[4] not in _CLOSED}):
+        raise SnapshotRefused(f"open occurrences of job(s) {', '.join(lost)}, which jobs.json does not define")
+    if not rows and not deciding & known.keys():
+        return None
+    out = {"version": SNAPSHOT_VERSION, "count": len(rows), "deciding": sorted(deciding & known.keys()),
+           "columns": [f.name for f in fields(Occurrence)], "rows": rows}
+    read_snapshot(out, jobs)
+    return out
+
+
+def read_snapshot(value: Any, jobs: list[Any]) -> tuple[list[Occurrence], list[str]]:
+    """``(rows, deciding)`` of a portable copy that belongs to *jobs*, checked in full before anything is written.
+    Raises ``SnapshotRefused``."""
+    version = value.get("version") if isinstance(value, dict) else None
+    if type(version) is int and version > SNAPSHOT_VERSION:
+        raise SnapshotRefused(f"its cron occurrences have version {version} and this Hermes reads {SNAPSHOT_VERSION}; "
+                              "update Hermes here first")
+    if (type(version) is not int or version != SNAPSHOT_VERSION
+            or value.keys() != {"version", "count", "deciding", "columns", "rows"}
+            or value["columns"] != [f.name for f in fields(Occurrence)]
+            or not isinstance(value["rows"], list) or type(value["count"]) is not int
+            or value["count"] != len(value["rows"])):
+        raise SnapshotRefused("its cron occurrences are incomplete or not in a known form")
+    known, deciding = _job_counts(jobs), value["deciding"]
+    if (not isinstance(deciding, list) or not all(isinstance(jid, str) and jid in known for jid in deciding)
+            or len(set(deciding)) != len(deciding)):
+        raise SnapshotRefused("its cron occurrences decide for a job that jobs.json does not define")
+    rows = []
+    for raw in value["rows"]:
+        if not isinstance(raw, list) or len(raw) != len(value["columns"]):
+            raise SnapshotRefused("a cron occurrence is cut short")
+        row = Occurrence(*raw)
+        if wrong := _row_fault(row, known):
+            raise SnapshotRefused(f"cron occurrence {row.id!r} of job {row.job_id!r} {wrong}")
+        rows.append(row)
+    _refuse_conflicts(rows)
+    return rows, deciding
+
+
+def _row_fault(row: Occurrence, known: dict[str, int]) -> Optional[str]:
+    """What is wrong with one row by itself, as the writers of this module would never leave it."""
+    for f in fields(row):
+        cell = getattr(row, f.name)
+        if f.name == "attempt":
+            if type(cell) is not int:
+                return "has no attempt number"
+        elif not (isinstance(cell, str) and cell) and not (f.name in _TEXT_OR_NULL and (cell is None or cell == "")):
+            return f"has no valid {f.name}"
+        elif f.name in _INSTANTS and cell is not None and scheduled_instant(cell) != cell:
+            return f"has a damaged {f.name}"
+    if row.job_id not in known:
+        return "belongs to no job in jobs.json"
+    if known[row.job_id] > 1:
+        return f"could belong to any of {known[row.job_id]} jobs with that id"
+    if row.cause not in get_args(Cause) or row.state not in get_args(State):
+        return "has an unknown cause or state"
+    if (row.state == "held") != (row.hold_reason in get_args(HoldReason)) or (
+            row.state != "held" and (row.hold_reason is not None or row.not_before is not None)):
+        return "has a hold that does not fit its state"
+    if (row.state in ("claimed", "running")) != (row.owner is not None) or (row.owner is None and row.lease_until):
+        return "has an owner that does not fit its state"
+    if row.state in _CLOSED and row.prompt is not None:
+        return "is over and still has a prompt"
+    return None
+
+
+def _refuse_conflicts(rows: list[Occurrence]) -> None:
+    by_id = {row.id: row for row in rows}
+    if len(by_id) != len(rows):
+        raise SnapshotRefused("two cron occurrences have one id")
+    slots: set[tuple[str, str, str]] = set()
+    for row in rows:
+        before = by_id.get(row.retry_of) if row.retry_of is not None else None
+        if row.retry_of is not None and (before is None or before.job_id != row.job_id):
+            raise SnapshotRefused(f"cron occurrence {row.id!r} of job {row.job_id!r} repeats a run that is missing")
+        if row.attempt != (before.attempt + 1 if before else 1):  # also what keeps the line free of a ring
+            raise SnapshotRefused(f"cron occurrence {row.id!r} of job {row.job_id!r} has a wrong attempt number")
+        for kind in (["the slot"] if row.cause == "schedule" else []) + (["a wait"] if row.state in ("due", "held") else []):
+            if (slot := (row.job_id, row.due_at, kind)) in slots:
+                raise SnapshotRefused(f"job {row.job_id!r} has {kind} at {row.due_at} twice")
+            slots.add(slot)
+
+
+def put_snapshot(conn: sqlite3.Connection, rows: list[Occurrence], deciding: list[str]) -> None:
+    """Write what ``read_snapshot`` returned into a new database (caller owns the transaction)."""
+    conn.executemany(f"INSERT INTO occurrences ({_COLUMNS}) VALUES ({','.join('?' * len(fields(Occurrence)))})",
+                     [tuple(getattr(row, f.name) for f in fields(row)) for row in rows])
+    conn.executemany("INSERT INTO mirror_state(k, v) VALUES (?, 1)", [(f"occ:{jid}",) for jid in deciding])
 
 
 def record_comparison(conn: sqlite3.Connection, mismatches: int) -> None:

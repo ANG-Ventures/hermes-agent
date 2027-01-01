@@ -35,8 +35,8 @@ def gh(env):
     mp = env["monkeypatch"]
     mp.setattr(yes, "pr_read_fn", lambda repo, n: prs.get((repo.lower(), int(n))))
 
-    def fake_stamp(card, head, pr, items, batch_id):
-        stamps.append((card, head, pr, items, batch_id))
+    def fake_stamp(card, head, pr, items, batch_id, caught):
+        stamps.append((card, head, pr, items, batch_id, caught))
         return stamp_answer["posted"], stamp_answer["detail"]
 
     mp.setattr(yes, "stamp_fn", fake_stamp)
@@ -113,9 +113,10 @@ def _human_entry(env, gh, pr=3201, head=HEAD):
 
 def test_approve_posts_one_stamp_and_a_receipt_card_stays_in_review(env, gh):
     entry = _human_entry(env, gh)
-    res = ah.execute_verdict(entry, _verdict(entry, "approve", head=HEAD, summary="read passes"))
+    res = ah.execute_verdict(entry, _verdict(entry, "approve", caught="nothing", head=HEAD, summary="read passes"))
     assert res["ok"] and res["action"] == "approve", res
-    assert gh["stamps"] == [(entry["task_id"], HEAD, f"{REPO}#3201", ["pytest -q: 3 passed"], entry["delegation_id"])]
+    assert gh["stamps"] == [(entry["task_id"], HEAD, f"{REPO}#3201", ["pytest -q: 3 passed"], entry["delegation_id"],
+                             "nothing")]
     rec = _receipts(entry["task_id"])
     assert len(rec) == 1 and rec[0]["action"] == "approve"
     assert _status(entry["task_id"]) == "review"
@@ -152,10 +153,35 @@ def test_approve_failure_surfaces_naming_why(env, gh, arm, needle):
         stop = get_hermes_home() / "state" / yes.APPROVE_STOP_FILE
         stop.parent.mkdir(parents=True, exist_ok=True)
         stop.write_text("", encoding="utf-8")
-    res = ah.execute_verdict(entry, _verdict(entry, "approve", head=head))
+    res = ah.execute_verdict(entry, _verdict(entry, "approve", caught="nothing", head=head))
     _assert_surfaced(res, entry, needle, "review")
     assert len(gh["stamps"]) == (1 if arm == "refused" else 0)
     assert ah.BoomerangWakeState().get_claim(entry["key"])["state"] != ah.STATE_TERMINAL
+
+
+def test_the_approve_brief_asks_what_the_read_caught(env, gh):
+    """t_787a0c6c: the child is asked for the field the executor refuses an approve without."""
+    goal = ah.build_goal(_human_entry(env, gh))
+    assert '"caught": "nothing"' in goal and "neither Prism nor CI had reported" in goal
+    assert '"caught"' in ah._review_human_brief({"task_id": "t_x"})   # noqa: SLF001
+    assert '"caught"' not in ah.build_goal({"delegation_id": "d", "verdict_nonce": "a", "task_id": "t_x",
+                                            "row": "blocked_assess"})
+
+
+def test_what_the_read_caught_reaches_the_stamp_as_one_line(env, gh):
+    entry = _human_entry(env, gh)
+    res = ah.execute_verdict(entry, _verdict(entry, "approve", head=HEAD, caught=" the undo line\n names no file "))
+    assert res["ok"] and res["action"] == "approve", res
+    assert [s[5] for s in gh["stamps"]] == ["the undo line names no file"]
+
+
+@pytest.mark.parametrize("extra", [{}, {"caught": None}, {"caught": "  "}, {"caught": ["nothing"]}])
+def test_an_approve_that_does_not_say_what_it_caught_surfaces(env, gh, extra):
+    """Never stamped with a guessed "nothing": the owner gets the read, and the line names the missing field."""
+    entry = _human_entry(env, gh)
+    res = ah.execute_verdict(entry, _verdict(entry, "approve", head=HEAD, **extra))
+    _assert_surfaced(res, entry, "no `caught` field", "review")
+    assert gh["stamps"] == []
 
 
 def test_approve_targets_a_pr_declared_only_in_handback_metadata(env, gh):
@@ -175,7 +201,7 @@ def test_approve_targets_a_pr_declared_only_in_handback_metadata(env, gh):
     _tick(env)
     entry = ah.BoomerangWakeState().get_claim(env["dispatched"][-1]["key"])
     assert entry["row"] == "own_repo_review_human" and entry["pr"] == f"{REPO}#3202", entry
-    res = ah.execute_verdict(entry, _verdict(entry, "approve", head=HEAD))
+    res = ah.execute_verdict(entry, _verdict(entry, "approve", caught="nothing", head=HEAD))
     assert res["ok"] and res["action"] == "approve", res
     assert [s[2] for s in gh["stamps"]] == [f"{REPO}#3202"]
 
@@ -186,7 +212,7 @@ def test_approve_refused_because_the_pr_merged_still_reaches_the_owner(env, gh):
     entry = _human_entry(env, gh)
     _pr(gh, 3201, state="merged")
     env["health"][(REPO, 3201)] = {"state": "merged", "merged": True, "failing": [], "head": HEAD}
-    res = ah.execute_verdict(entry, _verdict(entry, "approve", head=HEAD))
+    res = ah.execute_verdict(entry, _verdict(entry, "approve", caught="nothing", head=HEAD))
     assert res["action"] == "surface" and res.get("surface") and not res.get("stale"), res
     assert res.get("merged") == f"{REPO}#3201", res
     assert ah.handback_row(entry, res)[1]["merged_open"] is True
@@ -197,7 +223,7 @@ def test_approve_is_refused_on_other_rows(env, gh):
     tid = _card(env)
     _handback(tid, 3120)
     entry = _claimed_entry(env, tid, row="own_repo_review_red", kind="review_requested")
-    res = ah.execute_verdict(entry, _verdict(entry, "approve", head=HEAD))
+    res = ah.execute_verdict(entry, _verdict(entry, "approve", caught="nothing", head=HEAD))
     assert not res["ok"] and res.get("refused") and gh["stamps"] == [], res
 
 
@@ -217,19 +243,21 @@ def test_default_stamp_parses_the_writer(monkeypatch, tmp_path):
 
     monkeypatch.setattr(subprocess, "run", fake_run)
     monkeypatch.setenv("HERMES_DELEGATED_CHILD_CONTEXT", "1")
-    assert yes._default_stamp("t_x", HEAD, f"{REPO}#1", ["e1"], "deleg_1") == (True, "RELEASE=merged")
+    assert yes._default_stamp("t_x", HEAD, f"{REPO}#1", ["e1"], "deleg_1", "nothing") == (True, "RELEASE=merged")
     argv = seen["argv"]
     assert argv[argv.index("--by") + 1] == "boomerang/operator" and "--release" in argv
     assert argv[argv.index("--head") + 1] == HEAD and argv[argv.index("--item") + 1] == "e1"
+    assert "--caught=nothing" in argv
     assert "HERMES_DELEGATED_CHILD_CONTEXT" not in seen["env"]
     seen.update(rc=2, out="REFUSED -- open P1 a1b2\nBOARD=\nRELEASE=NOT-POSTED\n")
-    assert yes._default_stamp("t_x", HEAD, f"{REPO}#1", [], "deleg_1") == (False, "REFUSED -- open P1 a1b2")
+    assert yes._default_stamp("t_x", HEAD, f"{REPO}#1", [], "deleg_1", "nothing") == (
+        False, "REFUSED -- open P1 a1b2")
     seen.update(rc=3, out="BOARD=default\nRELEASE=held-by-label\n")
-    assert yes._default_stamp("t_x", HEAD, f"{REPO}#1", [], "deleg_1") == (True, "RELEASE=held-by-label")
+    assert yes._default_stamp("t_x", HEAD, f"{REPO}#1", [], "deleg_1", "nothing") == (True, "RELEASE=held-by-label")
     assert argv[argv.index("--batch-id") + 1] == "deleg_1"   # the writer's read gate skips exactly this claim
     late = "REFUSED-LATE -- SENDBACK re-read of t_x failed after the post (OSError: x); the APPROVE is on the card"
     seen.update(rc=2, out=f"{late}\nBOARD=default\nRELEASE=REFUSED-LATE\n")
-    assert yes._default_stamp("t_x", HEAD, f"{REPO}#1", [], "deleg_1") == ("late", late)
+    assert yes._default_stamp("t_x", HEAD, f"{REPO}#1", [], "deleg_1", "nothing") == ("late", late)
 
 
 # --- send-back round (Apollo 2026-12-07, outside read P1-P6) ---------------------------------------------------
@@ -242,7 +270,7 @@ def test_approve_guard_exception_surfaces_and_never_escapes(env, gh):
         raise OSError("gh exploded")
 
     env["monkeypatch"].setattr(yes, "pr_read_fn", boom)
-    res = ah.execute_verdict(entry, _verdict(entry, "approve", head=HEAD))
+    res = ah.execute_verdict(entry, _verdict(entry, "approve", caught="nothing", head=HEAD))
     _assert_surfaced(res, entry, "approve guard failed: OSError: gh exploded", "review")
     assert gh["stamps"] == []
 
@@ -255,7 +283,7 @@ def test_approve_writer_exception_surfaces_not_the_attempted_action(env, gh):
         raise RuntimeError("writer wiring broke")
 
     env["monkeypatch"].setattr(yes, "stamp", boom)
-    res = ah.execute_verdict(entry, _verdict(entry, "approve", head=HEAD))
+    res = ah.execute_verdict(entry, _verdict(entry, "approve", caught="nothing", head=HEAD))
     _assert_surfaced(res, entry, "write failed: RuntimeError: writer wiring broke", "review")
 
 
@@ -278,7 +306,7 @@ def test_an_operational_error_at_connect_on_a_valid_approve_surfaces(env, gh):
     """read749b Q2.4: kb.connect raising on a valid approve is a surface naming it; nothing escapes, no stamp."""
     entry = _human_entry(env, gh)
     _connect_fails_in_the_executor(env)
-    res = ah.execute_verdict(entry, _verdict(entry, "approve", head=HEAD))
+    res = ah.execute_verdict(entry, _verdict(entry, "approve", caught="nothing", head=HEAD))
     assert res["action"] == "surface" and res.get("surface") and not res["ok"], res
     assert "OperationalError: database is locked" in res["degraded"] and "OperationalError" in res["detail"]
     assert gh["stamps"] == [] and _receipts(entry["task_id"]) == [] and _status(entry["task_id"]) == "review"
@@ -288,7 +316,7 @@ def test_an_operational_error_at_connect_never_escapes_run_entry_and_keeps_the_w
     """Through the real run_entry: the claim ends terminal ``surfaced`` with the owner's turn pending/delivered."""
     entry = _human_entry(env, gh)
     _connect_fails_in_the_executor(env)
-    _run(env, entry, "completed", _verdict(entry, "approve", head=HEAD))
+    _run(env, entry, "completed", _verdict(entry, "approve", caught="nothing", head=HEAD))
     claim = ah.BoomerangWakeState().get_claim(entry["key"])
     assert claim["state"] == ah.STATE_TERMINAL and claim["outcome"] == "surfaced", claim
     assert claim.get("resurfaced") is True
@@ -298,7 +326,7 @@ def test_a_stamp_refused_late_surfaces_as_posted_then_refused(env, gh):
     """P5: writer rc 2 REFUSED-LATE after the post: the stamp IS on the card; the surface line says so."""
     entry = _human_entry(env, gh)
     gh["stamp"].update(posted="late", detail="REFUSED-LATE -- SENDBACK s1 committed after this stamp read the card")
-    res = ah.execute_verdict(entry, _verdict(entry, "approve", head=HEAD))
+    res = ah.execute_verdict(entry, _verdict(entry, "approve", caught="nothing", head=HEAD))
     _assert_surfaced(res, entry, "stamp posted then refused late; operator check", "review")
     assert "REFUSED-LATE -- SENDBACK s1" in res["degraded"] and len(gh["stamps"]) == 1
 
@@ -314,7 +342,7 @@ def test_an_unreadable_stop_file_disables_approve(env, gh, monkeypatch):
         return real_stat(path, *a, **k)
 
     monkeypatch.setattr(yes.os, "stat", stat)
-    res = ah.execute_verdict(entry, _verdict(entry, "approve", head=HEAD))
+    res = ah.execute_verdict(entry, _verdict(entry, "approve", caught="nothing", head=HEAD))
     _assert_surfaced(res, entry, "approve disabled", "review")
     assert gh["stamps"] == []
 
@@ -384,7 +412,7 @@ def test_cross_repo_the_writers_read_gate_skips_only_the_executors_own_claim(env
     entry = _human_entry(env, gh)
     seen: dict = {}
 
-    def gate_at_write_time(card, head, pr, items, batch_id):
+    def gate_at_write_time(card, head, pr, items, batch_id, caught):
         claims = ah.BoomerangWakeState().claims()
         assert claims[entry["key"]]["state"] == ah.STATE_EXECUTING   # the executor's own claim, right now
         env["monkeypatch"].setattr(oa, "WAKE_STATE", str(ah.BoomerangWakeState().path))
@@ -395,7 +423,7 @@ def test_cross_repo_the_writers_read_gate_skips_only_the_executors_own_claim(env
         return True, "RELEASE=merged"
 
     env["monkeypatch"].setattr(yes, "stamp_fn", gate_at_write_time)
-    res = ah.execute_verdict(entry, _verdict(entry, "approve", head=HEAD))
+    res = ah.execute_verdict(entry, _verdict(entry, "approve", caught="nothing", head=HEAD))
     assert res["ok"] and res["action"] == "approve", res
     assert seen["own"][0] is None, seen
     assert seen["none"][0] and "still running" in seen["none"][0] and entry["delegation_id"] in seen["none"][0]

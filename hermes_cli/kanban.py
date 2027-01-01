@@ -23,6 +23,7 @@ from typing import Any, Optional
 
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
+from hermes_cli.kanban_board_ref import swept
 from hermes_cli.kanban_constants import HOME_GUARDED_ACTIONS as _HOME_GUARDED_ACTIONS
 from hermes_cli.kanban_lazy import Module, handler as _lazy_handler
 kbd = Module("hermes_cli.kanban_db_dispatch")
@@ -4803,7 +4804,7 @@ def _resolve_change_coverage(args, tid: str, reason: str, text_error: Optional[s
             with kbc.connect_closing() as conn:
                 built, build_error = kvi.build_coverage(
                     conn, tid, findings=findings, lens_specs=lens_specs,
-                    overrides=json_cov if json_cov is not None else legacy)
+                    overrides=json_cov if json_cov is not None else legacy, reason=reason)
             if build_error:
                 problems.append(build_error)
     candidate = built if built is not None else args.coverage
@@ -5653,15 +5654,10 @@ def _cmd_notify_repair(args: argparse.Namespace) -> int:
 
     if getattr(args, "all_boards", False):
         results = []
-        # --all-boards sweeps every board on disk: enumeration, not addressing.
-        # The extent spans the body so the `connect_closing(board=slug)` below
-        # is covered too.
-        for meta in kb.enumerating_each(kb.list_boards(include_archived=False)):
-            slug = str(meta.get("slug") or "").strip()
-            if not slug:
-                continue
+        for ref in swept(kb.list_boards(include_archived=False)):
+            slug = ref.slug
             try:
-                with kb.connect_closing(board=slug) as conn:
+                with kb.connect_closing(board=ref) as conn:
                     board_rows = kb.backfill_notify_sub_user_ids(
                         conn, _resolve,
                         dry_run=bool(getattr(args, "dry_run", False)),
@@ -5737,11 +5733,9 @@ def _cmd_notify_repair_dedupe(args: argparse.Namespace) -> int:
     """
     apply = bool(getattr(args, "apply", False))
     if getattr(args, "all_boards", False):
-        slugs = [
-            str(m.get("slug") or "").strip()
-            for m in kb.enumerating_each(kb.list_boards(include_archived=False))
-        ]
-        slugs = [s for s in slugs if s]
+        # By plain name, not by handle: under a pin the other boards must fail here, not report the pinned board's
+        # cards (and drop its rows) under their names.
+        slugs = [str(m["slug"]) for m in kb.list_boards(include_archived=False)]
     else:
         slugs = [None]
     rows: list[dict] = []

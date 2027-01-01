@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -13,7 +14,7 @@ import pytest
 from gateway import kanban_boomerang_wake as ah
 from gateway import kanban_wake_child_route as wcr
 from tests.gateway.test_kanban_boomerang_wake_dispatch import (  # noqa: F401  (env is a fixture)
-    _REAL_RUN_ENTRY, _card, _claimed_entry, _worker_close, env,
+    _REAL_RUN_ENTRY, _card, _claimed_entry, _verdict, _worker_close, env,
 )
 
 SLOTS = {"opus": "claude-opus-5-5", "fable": "claude-fable-5-2"}
@@ -444,13 +445,13 @@ _RAISE = object()
     ({"status": "timeout", "summary": "child timed out after 600s"}, "timeout: child timed out after 600s"),
     ({"status": "error", "error": "401 unauthorized"}, "error: 401 unauthorized"),
     ({"status": "interrupted", "interrupt_message": "watchdog"}, "interrupted: watchdog"),
-    ({"status": "failed", "failure_reason": "content_policy_blocked", "summary": "refused"}, "refused: refused"),
     ({"status": "completed", "summary": ""}, "completed: empty final message"),
     ({"status": "failed", "error": "lane exhausted"}, "lane exhausted"),
     (_RAISE, "error: RuntimeError: delegate_task blew up"),
 ])
 def test_any_non_success_override_reruns_on_the_parent(monkeypatch, override_result, why):
-    """Ace msg 1573514581643370666: whatever goes wrong on the override, the wake runs on the parent."""
+    """Ace msg 1573514581643370666: whatever goes wrong on the override, the wake runs on the parent. Except a
+    safety refusal (1588115356671545405): test_a_safety_refusal_ends_the_chain."""
     from agent.subagents import spawn as delegate_tool
 
     calls = []
@@ -539,6 +540,91 @@ def test_busy_live_parent_with_model_override_runs_fresh_never_a_fold(env):
     assert kw["parent_agent"] is busy_view and kw["model"] == "claude-opus-5-5"
     assert not ({"inherit_context", "inherit_mode", "parent_route_only"} & set(kw)), kw
     assert kw["context"] == ah.FRESH_BRIEF
+
+
+def _busy_uncuttable(provider, history, **extra):
+    """A mid-turn agent ``_busy_fork_parent`` finds no cut in, with the attributes AIAgent declares."""
+    return _parent(provider, base_url="http://chat", api_key="synthetic", client=None, _client_kwargs={},
+                   _fallback_chain=[], _session_messages=history, _fork_compaction_pending=False,
+                   _cached_system_prompt="prompt", **extra)
+
+
+_MID_TURN = [{"role": "user", "content": "q"},
+             {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "function": {"name": "t"}}]}]
+
+
+def _no_turn_yet():
+    return _busy_uncuttable("claude-elr", list(_MID_TURN))
+
+
+def _duet_after_a_compaction():
+    """claude-duet names no seat, so its answers stamp no ``last_served_at``: after a compaction nothing ever says
+    the new rows are cached (``served_since_compaction``), although the chat has finished turns."""
+    from agent.fork_ext.relay_headers import note_main_turn_served_by
+
+    agent = _busy_uncuttable("claude-duet", [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}],
+                             _fork_compacted_at=1.0)
+    note_main_turn_served_by(agent, "claude-duet", {"x-duet-seat": "sub-vps-14"})
+    return agent
+
+
+def _run_on_busy_chat(rig, agent, **wake_child):
+    """The real resolver, dispatcher and child runner on a chat whose turn never ends. Each poll of the parent wait
+    moves the clock 100 s. Returns ``(polls, delegate calls, claim)``."""
+    import time
+
+    tid = _card(rig, body="do the thing")
+    _worker_close(tid)
+    entry = _claimed_entry(rig, tid)
+    mp, runner, polls, real_sleep = rig["monkeypatch"], rig["runner"], [], asyncio.sleep
+
+    async def sleep(seconds, *a):
+        if seconds == 1.0:
+            polls.append(seconds)
+        await real_sleep(0)
+
+    mp.setattr(ah, "_time", SimpleNamespace(**{**vars(time), "monotonic": lambda: 100.0 * len(polls)}))
+    mp.setattr(asyncio, "sleep", sleep)
+    mp.setattr(wcr, "_delegation_cfg", lambda: _cfg(**wake_child))
+    runner._running_agents, runner._provider_routing = {rig["group"].session_key: agent}, {}
+    calls, running = _capture_delegate(mp), {}
+
+    def child(*args):
+        running.update(ah.BoomerangWakeState().get_claim(entry["key"]))   # the closed claim keeps fewer fields
+        return ah._run_child_delegate(*args)
+
+    mp.setattr(ah, "run_child", child)
+    asyncio.run(_REAL_RUN_ENTRY(runner, entry, ah.BoomerangWakeState()))
+    return polls, calls, {**running, **ah.BoomerangWakeState().get_claim(entry["key"])}
+
+
+@pytest.mark.parametrize("busy", [_no_turn_yet, _duet_after_a_compaction])
+def test_helper_on_its_own_model_does_not_wait_for_a_chat_it_cannot_fork(env, busy):  # health: allow F811 -- pytest fixture
+    """t_cb78318b: it waited 300 s for a fork parent it never uses, then failed (276 events in 24 h)."""
+    from tools.delegate_tool_fork import _parent_history, fork_cut
+
+    agent = busy()
+    history = list(agent._session_messages)
+    assert ah._busy_fork_parent(agent) is None
+    polls, calls, claim = _run_on_busy_chat(env, agent, model="claude-alr/opus")
+    assert polls == []
+    [kw] = calls
+    assert (kw["provider"], kw["model"], kw["context"]) == ("claude-alr", "claude-opus-5-5", ah.FRESH_BRIEF)
+    assert not ({"inherit_context", "inherit_mode", "parent_route_only"} & set(kw)), kw
+    assert claim["inherit_mode"] == ah.MODE_FRESH and claim["wake_model_override"] == "claude-alr/claude-opus-5-5"
+    assert "not forkable" not in str(claim.get("reason"))
+    # What the fresh child reads of its parent is the chat's; the history is left out, so no later fork can use it.
+    parent = kw["parent_agent"]
+    assert (parent.session_id, parent.provider) == (agent.session_id, agent.provider)
+    assert fork_cut(parent, _parent_history(parent)) == (None, False)
+    assert agent._session_messages == history
+
+
+@pytest.mark.parametrize("wake_child", [{}, {"model": "no-such-model"}])
+def test_helper_on_the_chats_model_still_waits_for_a_fork_and_fails(env, wake_child):  # health: allow F811 -- pytest fixture
+    polls, calls, claim = _run_on_busy_chat(env, _no_turn_yet(), **wake_child)
+    assert len(polls) == 3 and calls == []   # 300 s at 100 s a poll
+    assert "live parent not forkable after 300 s" in claim["reason"] and claim["outcome"] == "failed"
 
 
 def test_default_unchanged_through_dispatch(env):
@@ -1448,3 +1534,63 @@ def test_citation_retry_runs_on_the_chain_route_that_answered(chain_run, monkeyp
     calls = []
     chain_run(dict(model="opus", fallback=["cpa/sol"]), _lanes(calls, ok=("cpa",)))
     assert [c[0] for c in calls] == ["claude-elr", "cpa", "cpa"]
+
+
+@pytest.fixture
+def recorded():
+    """The wake's record of what ran, as ``run_queued`` opens it."""
+    from gateway import kanban_wake_queue as wq
+
+    token = wq.CHILD_RUN.set(wq.ChildRun())
+    yield
+    wq.CHILD_RUN.reset(token)
+
+
+@pytest.mark.parametrize("fallback", [_CHAIN, None])
+def test_a_safety_refusal_ends_the_chain(chain_run, recorded, fallback):
+    """t_c5b7a0f1, house rule (Discord 1555798701384007701, 1588115356671545405): the owner moves a refused job to
+    another route by hand; no chain and no rerun on the chat's model does."""
+    calls = []
+    refused = {"status": "failed", "failure_reason": "content_policy_blocked", "summary": "blocked", "api_calls": 1, "model": _OPUS}
+    wc = dict(model="opus", **({"fallback": fallback} if fallback else {}))
+    entry, turns = chain_run(wc, _lanes(calls, result=refused), parent=_parent("claude-alr", _OPUS))
+    assert calls == [("claude-alr", _OPUS)]
+    assert turns == [entry["wake_text"]]
+    claim = ah.BoomerangWakeState().get_claim(entry["key"])
+    assert claim["outcome"] == "failed" and claim["child_route"] == f"claude-alr/{_OPUS}"
+    assert claim["reason"].startswith(f"child refused by the model provider's safety filter on claude-alr/{_OPUS}; ")
+
+
+def test_the_line_names_the_route_the_chats_own_list_moved_the_helper_to(chain_run, recorded):
+    calls = []
+    moved = {"status": "failed", "error": "lane down", "api_calls": 2,
+             "route": {"provider": "cpa", "model": "gpt-6.2-sol", "fallback_activated": True}}
+
+    def fake(**kw):
+        calls.append(kw.get("provider"))
+        return json.dumps({"results": [{"status": "failed", "error": "lane down"} if kw.get("provider") else moved]})
+    _, turns = chain_run(dict(model="opus", fallback=["claude-dtlr/opus"]), fake, parent=_parent("claude-alr", _OPUS))
+    assert calls == ["claude-alr", "claude-dtlr", None]
+    _surfaced(turns, f", ran on parent claude-alr/{_OPUS} and then on cpa/gpt-6.2-sol")
+
+
+@pytest.mark.parametrize("model, retried", [("gpt-6.2-sol", False), ("gpt-6.2-sol", True), ("team\\1q\\d", False)])
+def test_the_line_of_a_finished_read_names_the_route_it_was_moved_to(chain_run, recorded, monkeypatch, model, retried):
+    """The verdict is applied on a reloaded claim, and after a citation retry on another: the note survives both.
+    A model id is text, never a regex template."""
+    refusals = iter(["cite it"] if retried else [])
+    monkeypatch.setattr(ah, "_citation_refusal", lambda *_a: next(refusals, None))
+    calls = []
+
+    def fake(**kw):
+        calls.append(kw.get("provider"))
+        if kw.get("provider"):
+            return json.dumps({"results": [{"status": "failed", "error": "lane down"}]})
+        nonce = re.search(r"nonce=([0-9a-f]+)", kw["goal"]).group(1)
+        return json.dumps({"results": [{
+            "status": "completed", "summary": _verdict({"verdict_nonce": nonce}, "complete", summary="read"), "api_calls": 2,
+            "route": {"provider": "cpa", "model": model, "fallback_activated": True}}]})
+    _, turns = chain_run(dict(model="opus", fallback=["claude-dtlr/opus"]), fake, parent=_parent("claude-alr", _OPUS))
+    assert calls == ["claude-alr", "claude-dtlr", None, None][:4 if retried else 3]
+    assert "child completed" in turns[0]
+    _surfaced(turns, f", ran on parent claude-alr/{_OPUS} and then on cpa/{model}")

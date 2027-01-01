@@ -19,6 +19,8 @@ from tools.delegation_output_check import missing_output_location
 
 pytestmark = pytest.mark.usefixtures("fleet_home")
 _REAL_MARK = dpp._mark_workspace
+_REAL_LEFTOVERS = dpp._end_browser_leftovers
+watched: list[tuple[str, bool]] = []
 
 
 @pytest.fixture
@@ -32,6 +34,10 @@ def host(request, monkeypatch, tmp_path):
     monkeypatch.setattr(kwh, "prepare_remote_workspace", lambda _host, ws: subprocess.run(["mkdir", "-p", ws], check=True))
     real = kwp._ssh_argv
     monkeypatch.setattr(kwp, "_ssh_argv", lambda host, cmd: ["sh", "-c", cmd] if cmd else real(host, cmd))
+    # The watcher would judge this machine's own desktops and browsers: hand it to a recorder instead of a shell.
+    monkeypatch.setattr(dpp, "_end_browser_leftovers", lambda lease: watched.append(
+        (lease.workspace, (tmp_path / f"{lease.workspace}{dpp.KEEP_SUFFIX}").exists())))
+    watched.clear()
     return tmp_path
 
 
@@ -85,6 +91,28 @@ def test_the_marker_is_not_written_through_a_link(tmp_path):
     subprocess.run([sys.executable, "-c", dpp._HAND_BACK_SCRIPT, str(ws), "9"], check=True, capture_output=True)
     assert other.read_text() == "mine"
     assert json.loads((tmp_path / "delegate-x.keep.json").read_text()) == {"delete_after": 9}
+
+
+def test_a_finished_childs_host_is_asked_to_end_its_browser_leftovers(host, monkeypatch):
+    """Asked after the marker is written: the marker is the watcher's proof that the child ended (t_f593fad7)."""
+    import hermes_cli.kanban_worker_pool as kwp
+    from bots.desktop import host_watch
+    assert dpp.KEEP_SUFFIX == host_watch.KEEP_SUFFIX
+    ws = host / "delegate-sa-0-web"
+    _run("sa-0-web", [ws / "f"])
+    assert watched == [(str(ws), True)]
+    sent = host / "sent"
+    monkeypatch.setattr(kwp, "_ssh_argv", lambda _host, cmd: ["sh", "-c", f"cat > {sent}; exit 1", cmd])
+    lease = types.SimpleNamespace(pool_host=types.SimpleNamespace(target="ace@h"), host="h", workspace=str(ws), reservation_id="rid",
+                                  values={"TERMINAL_SSH_CONTROL_SCOPE": "dlg-sa-0-web-1"})
+    calls = []
+    real_run = subprocess.run
+    monkeypatch.setattr(dpp.subprocess, "run", lambda argv, **kw: calls.append(argv[-1]) or real_run(argv, **kw))
+    _REAL_LEFTOVERS(lease)  # the host refused: logged, never raised
+    # no-tmp: ok -- the pool host's path, never opened here
+    told = [host_watch.NAME, "/tmp/hermes-bot-desktop-ace", str(host), "dlg-sa-0-web-1"]
+    assert [shlex.split(c)[2:] for c in calls] == [told]
+    assert sent.read_text() == host_watch.source()
 
 
 def test_a_child_that_leaves_nothing_reports_nothing(host):

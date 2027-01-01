@@ -464,6 +464,75 @@ class TestSelfPacedBackoff:
         assert mgr.state.current_delay == floor * 2  # digest ignored the clock
 
 
+class TestBackoff:
+    """A loop an agent armed for itself stops paying for the same answer (t_949fdec4)."""
+
+    @staticmethod
+    def _loop(sid, prompt="watch the queue", backoff=True, every=1200):
+        from hermes_cli.loops import LoopManager
+
+        mgr = LoopManager(session_id=sid)
+        mgr.set(prompt, interval_seconds=every)
+        mgr.state.backoff = backoff
+        mgr._save()
+
+        def tick(reply, **kw):
+            mgr.state.next_due_at = time.time() - 1
+            mgr._save()
+            mgr.fire_tick()
+            mgr.complete_tick(reply, **kw)
+            assert mgr.state.next_due_at == pytest.approx(time.time() + mgr.state.current_delay, abs=5)
+            return mgr.state.current_delay / every
+        return mgr, tick
+
+    def test_two_unchanged_ticks_double_the_interval_and_a_change_restores_it(self, hermes_home):
+        mgr, tick = self._loop("b1")
+        assert [tick(r) for r in ("3 open", "3 open", "NO_REPLY", "", "3 open")] == [1, 1, 2, 4, 8]
+        assert "every 2h40m after 4 unchanged, else 20m" in mgr.status_line()
+        assert [tick("4 open"), tick("NO_REPLY")] == [1, 1]
+        assert mgr.status_line().startswith("↻ Loop (active, every 20m,")
+
+    def test_the_ceiling_is_a_day_and_never_under_the_interval(self, hermes_home):
+        assert [self._loop("b2", every=40000)[1](r) for r in ("",)] == [1]
+        _, tick = self._loop("b3", every=40000)
+        assert [tick("") for _ in range(4)][-1] == 86400 / 40000
+        _, tick = self._loop("b4", every=100000)
+        assert [tick("") for _ in range(3)] == [1, 1, 1]
+
+    def test_a_fixed_cadence_a_failed_turn_and_a_slash_tick_do_not_back_off(self, hermes_home):
+        mgr, tick = self._loop("b5", backoff=False)
+        mgr.state.next_due_at = 0
+        assert "NO_REPLY" not in mgr.fire_tick()
+        mgr.complete_tick("same")
+        assert [tick("same") for _ in range(4)] == [1] * 4
+        _, tick = self._loop("b6")
+        assert [tick("", no_evidence=True) for _ in range(4)] == [1] * 4
+        _, tick = self._loop("b7", prompt="/recap")
+        assert [tick("") for _ in range(4)] == [1] * 4
+
+    def test_the_tick_asks_for_silence(self, hermes_home):
+        mgr, _ = self._loop("b8")
+        mgr.state.next_due_at = 0
+        assert "reply with only NO_REPLY" in mgr.fire_tick()
+
+    def test_the_next_scheduled_card_of_the_session_caps_the_wait(self, hermes_home, monkeypatch):
+        from hermes_cli import kanban_db as kb, kanban_home_index as hi
+
+        for var in ("HERMES_KANBAN_DB", "HERMES_KANBAN_HOME", "HERMES_KANBAN_BOARD", "HERMES_KANBAN_TASK"):
+            monkeypatch.delenv(var, raising=False)
+        monkeypatch.setenv("HERMES_KANBAN_SANDBOX", "1")
+        hi._FLUSHED.clear()
+        hi._SLUG_CACHE.clear()
+        hi.resync()
+        now = int(time.time())
+        with kb.connect(hermes_home / "kanban.db") as conn:
+            for sid, wake in (("b9", now + 9000), ("b9", now + 3000), ("other", now + 1300)):
+                card = kb.create_task(conn, title="dated", session_id=sid)
+                assert kb.block_task(conn, card, reason="read it then", kind="deferred", until=wake)
+        _, tick = self._loop("b9")
+        assert [tick(""), tick(""), round(tick(""), 1)] == [1, 2, 2.5]
+
+
 # ──────────────────────────────────────────────────────────────────────
 # Controls (pause/resume/clear) + min interval + status
 # ──────────────────────────────────────────────────────────────────────
