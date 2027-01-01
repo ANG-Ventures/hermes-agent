@@ -965,6 +965,20 @@
    "placement:ObservedPlaced"
   ]
  },
+ "placed write: gateway/host_pin.py:note_when_free.note -> mirror_lock(home)": {
+  "actions": [
+   "placement:ObservedPlaced"
+  ],
+  "finding": "Card t_bfb084ff: only when the look could not be put on the disk (`note_look` answered False, logged). The message is written all the same, and a gateway killed before this look leaves it with no line: the state `look-dies-with-gateway` breaks on. Accepted: it takes an unwritable profile home and a kill in the same moment."
+ },
+ "placed write: gateway/host_pin.py:note_when_free.note -> _note_outside(home, session_id, Outside())": {
+  "actions": [
+   "placement:Mirror",
+   "placement:MirrorPlaced",
+   "placement:ObservedPlaced"
+  ],
+  "finding": "Card t_bfb084ff: only when the look could not be put on the disk (`note_look` answered False, logged). The message is written all the same, and a gateway killed before this look leaves it with no line: the state `look-dies-with-gateway` breaks on. Accepted: it takes an unwritable profile home and a kill in the same moment."
+ },
  "placed write: gateway/host_pin.py:look_late -> mirror_lock(home)": {
   "actions": [
    "placement:ObservedPlaced"
@@ -1019,7 +1033,7 @@
    "placement:ObservedPlaced"
   ]
  },
- "placed write: gateway/session_transcript.py:SessionTranscriptMixin._append_observed -> host_pin.note_when_free(home, session_id)": {
+ "placed write: gateway/session_transcript.py:SessionTranscriptMixin._append_observed -> host_pin.note_when_free(home, session_id, noted)": {
   "actions": [
    "placement:Mirror",
    "placement:MirrorPlaced",

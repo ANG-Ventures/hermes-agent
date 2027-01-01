@@ -255,6 +255,25 @@ def test_a_late_look_is_made_once_whoever_comes_first(tmp_path):
     assert _owed(tmp_path, "s2") == [HOST]
 
 
+def test_an_observed_message_is_written_when_its_look_cannot_be_noted(store):
+    """Prism 34bf7b25a01e: the adapter has accepted the update, so a folder of looks that cannot be written must not
+    cost the message. Its line is then owed as soon as the lock is free, and only a kill before that loses it."""
+    from gateway.run_exit_backstop import wait_for_shutdown_writes
+    session_id = store.get_or_create_session(
+        SessionSource(platform=Platform.TELEGRAM, chat_id="-100", chat_type="group", user_id="4242")).session_id
+    home = _on_a_pool_computer(store, session_id)
+    (home / host_pin.LOOKS_DIR).write_text("a file where the folder goes", encoding="utf-8")
+
+    async def observe():
+        store.append_to_transcript(session_id, {"role": "user", "content": "moved to 15:00", "observed": True})
+    with host_pin.mirror_lock(home):
+        asyncio.run(observe())
+    assert [row["content"] for row in transcript_rows(store.persistence, session_id)
+            if row.get("observed")] == ["moved to 15:00"]
+    wait_for_shutdown_writes()
+    assert _owed(home, session_id) == [HOST]
+
+
 def test_new_reads_the_ledger_of_the_home_it_is_given(tmp_path):
     """Prism 79c21a3ab913: a button's callback runs with the bot's profile bound; the conversation can be of
     another, and its line is in that one's home."""

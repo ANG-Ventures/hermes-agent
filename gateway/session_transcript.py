@@ -212,11 +212,11 @@ class SessionTranscriptMixin(SessionStoreHost):
         except BlockingIOError:
             if not wrote:
                 host_pin.note_mirrored(home, session_id)
-            host_pin.note_look(home, session_id)
+            noted = host_pin.note_look(home, session_id)
             if not wrote:
                 with self._get_transcript_drain_lock():
                     self._append_to_transcript_serialized(self._follow_reroutes(session_id), message)
-            host_pin.note_when_free(home, session_id)
+            host_pin.note_when_free(home, session_id, noted)
 
     def _follow_reroutes(self, session_id: str) -> str:
         """Follow the compression reroute chain (cycle-guarded)."""

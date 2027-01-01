@@ -265,13 +265,19 @@ def append_outside_a_turn(persistence: Any, session_id: str, message: Any) -> Ou
 _late_notes: Optional[ThreadPoolExecutor] = None    # one thread, made at the first late note
 
 
-def note_look(home: Path, session_id: str) -> None:
+def note_look(home: Path, session_id: str) -> bool:
     """Before a message that is no turn's is written without ``mirror_lock``: a look for the chat's computer is
     due. On the disk, because the gateway can be killed before the look is made (model ``look-dies-with-gateway``).
-    A file of its own per message, so that it needs no lock. Raises ``OSError`` when it cannot be written."""
+    A file of its own per message, so that it needs no lock. False when it cannot be written: the message, which
+    its adapter has accepted, is written all the same, and its look is in memory only (``note_when_free``)."""
     look = home / LOOKS_DIR / f"{_unseen_file(home, session_id).name}.{uuid.uuid4().hex}"
-    look.parent.mkdir(mode=0o700, exist_ok=True)
-    look.touch()
+    try:
+        look.parent.mkdir(mode=0o700, exist_ok=True)
+        look.touch()
+    except OSError:
+        logger.exception("fabric: that a look is due for session %s is not on the disk", session_id)
+        return False
+    return True
 
 
 def look_late(home: Path, session_id: str) -> None:
@@ -293,16 +299,20 @@ def look_late(home: Path, session_id: str) -> None:
             look.unlink()
 
 
-def note_when_free(home: Path, session_id: str) -> None:
+def note_when_free(home: Path, session_id: str, noted: bool) -> None:
     """A message that is no turn's was written into the gateway's transcript of *session_id* on a thread that may
-    not wait for ``mirror_lock`` (the event loop), and the lock was held: the look ``note_look`` noted is made on
-    a thread that waits. That thread writes no message and starts nothing; a gateway that stops waits for it as
+    not wait for ``mirror_lock`` (the event loop), and the lock was held: the look for it is made on a
+    thread that waits (*noted*: ``note_look``'s answer). That thread writes no message and starts nothing; a gateway that stops waits for it as
     for its transcript writes (``run_exit_backstop.exit_after_transcripts``)."""
     global _late_notes
 
     def note() -> None:
         try:
-            look_late(home, session_id)
+            if noted:
+                look_late(home, session_id)
+                return
+            with mirror_lock(home):
+                _note_outside(home, session_id, Outside())
         except Exception:   # health: allow BLE001 -- a thread of its own: nobody else hears of it
             logger.exception("fabric: what session %s is owed of an observed message was not noted", session_id)
     if _late_notes is None:
