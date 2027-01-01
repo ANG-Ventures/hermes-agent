@@ -294,9 +294,25 @@ def give_back(root: Path) -> list[str]:
     return [str(home / ".env") for home in homes if (home / ".env").is_file()]
 
 
+def _pool_rows(root: Path, sent: dict) -> dict:
+    """``{host: row}`` as this home's pool would read them once ``sent`` is written: the state file over the tracked
+    roles. ValueError when the state file sent is one that the pool refuses."""
+    texts = {unit: base64.b64decode(sent["content"][unit]["b64"]) for unit in (FILES[0], ROLES_STATE) if unit in sent["content"]}
+    if FILES[0] not in texts and sent["digests"].get(FILES[0]) and (root / FILES[0]).is_file():
+        texts[FILES[0]] = (root / FILES[0]).read_bytes()        # not sent again: this home has it
+    with tempfile.TemporaryDirectory(prefix="kanban-home-files-") as tmp:
+        for unit, data in texts.items():
+            _write(Path(tmp) / unit, data)
+        try:
+            doc = roles_runtime.overlay(Path(tmp) / FILES[0], json.loads(texts.get(FILES[0], b"{}").decode("utf-8-sig")))
+        except ValueError as exc:
+            raise ValueError(f"the first home's file is damaged: {str(exc).replace(tmp + os.sep, '')}") from None
+    return {**getattr(doc, "lost", {}), **doc["hosts"]}
+
+
 def _drops_a_drain(root: Path, sent: dict) -> str:
     """Why this home's drain state (``ROLES_STATE``) is neither replaced nor removed, or "": it holds a drain that no
-    send wrote and that the first home's file does not have. With the mirror off it is the only copy of that record."""
+    send wrote and that the pool would not read from the first home's files. With the mirror off it is the only copy of that record."""
     path, digest, content = root / ROLES_STATE, sent["digests"].get(ROLES_STATE), sent["content"].get(ROLES_STATE)
     if ROLES_STATE not in sent["digests"] or (digest is not None and content is None):
         return ""                       # nothing would be written
@@ -305,7 +321,7 @@ def _drops_a_drain(root: Path, sent: dict) -> str:
             return ""                   # still what the first home sent
         own = (roles_runtime.read_state(root / FILES[0]) or {"hosts": {}})["hosts"]
         drained = {h: r for h, r in own.items() if (r.get("state") or "active") != "active"}
-        theirs = json.loads(base64.b64decode(content["b64"]))["hosts"] if drained and content else {}
+        theirs = _pool_rows(root, sent) if drained else {}
         lost = sorted(h for h, r in drained.items() for t in [theirs.get(h) or {}]
                       if (t.get("state") or "active") == "active" and roles_runtime._pick(r, t, False) == r)
     except FileNotFoundError:

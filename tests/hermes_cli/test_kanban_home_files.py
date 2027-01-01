@@ -139,6 +139,32 @@ def test_a_drain_only_the_destination_knows_is_not_dropped(homes):
     assert khf.ROLES_STATE in khf.check(moved, first_says("active", "2026-12-31T11:00:00Z"))
 
 
+@pytest.mark.parametrize("incoming,tracked,kept", [
+    # Prism e7453b6e5d33: the first home's older drain is not its answer, the tracked resume after it is
+    ({"ace-ai": {"state": "draining", "last_change": {"at": "2026-12-29T00:00:00Z"}}}, "2026-12-30T00:00:00Z", True),
+    ({"ace-ai": {"state": "draining", "last_change": {"at": "2026-12-29T00:00:00Z"}}}, "2027-01-01T00:00:00Z", False),
+    # Prism b08078e63ed6: a file the pool refuses proves no drain
+    ({"ace-ai": {"state": "draining"}, "other": {}}, None, True),
+])
+@pytest.mark.parametrize("roles_sent", [True, False])       # False: unchanged, so only its digest comes
+def test_a_sent_drain_counts_only_as_the_pool_would_read_it(homes, incoming, tracked, kept, roles_sent):
+    first, moved, use = homes
+    row = {"roles": {"kanban-worker": {}}, **({"state": "active", "last_change": {"at": tracked}} if tracked else {})}
+    (first / "fleet" / kwp.ROLES_FILE).write_text(json.dumps({"schema": 1, "hosts": {"ace-ai": row}}), encoding="utf-8")
+    sent = khf.bundle(use(first))
+    data = json.dumps({"schema": 1, "mirror": False, "hosts": incoming}).encode()     # a feed reads no pool: as sent
+    sent["digests"][khf.ROLES_STATE] = khf._sha(data)
+    sent["content"][khf.ROLES_STATE] = {"b64": khf.base64.b64encode(data).decode()}
+    if not roles_sent:
+        khf._write(moved / khf.FILES[0], khf.base64.b64decode(sent["content"].pop(khf.FILES[0])["b64"]))
+    own = json.dumps({"schema": 1, "mirror": False, "hosts": {
+        "ace-ai": {"state": "draining", "last_change": {"at": "2026-12-31T00:00:00Z"}}}})
+    khf._write(moved / khf.ROLES_STATE, own.encode())
+    use(moved)
+    assert (khf.ROLES_STATE in khf.take(moved, sent)["want"]) is kept
+    assert ((moved / khf.ROLES_STATE).read_text(encoding="utf-8") == own) is kept
+
+
 def test_a_move_judges_the_new_home_by_the_state_it_was_sent(homes):
     first, moved, use = homes
     _mirror_off(first, "draining")
