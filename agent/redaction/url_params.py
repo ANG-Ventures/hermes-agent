@@ -21,12 +21,15 @@ from agent.redact_db_url import _is_template_value, _is_userinfo_placeholder
 # ends it only before the next ``scheme://``, or a Markdown link to it: each URL of a list is judged alone, and a
 # separator inside a credential leaves no tail of it behind.
 _ESCAPED_END = r"\\++u00(?i:0[09a-d]|2[02]|3[ce])"  # NUL, whitespace, ``"``, ``<`` or ``>`` as a JSON escape
+# A Markdown label; a quote that ends a string is none of it: what follows is the next field, not a link.
+_LABEL = r"""\[(?:[^\n\[\]"'\\]|'(?![,:}])|\\++(?!u0022))*+\]\("""
+_NEXT_URL = r"(?:[,;|'`\[\]]|\\++[nrt]|(?:[,;|]!?)?" + _LABEL + r")[\w+.-]++:(?:\\*+/){2}"
 _URL_REST_RE = re.compile(
     r":(?:\\*+/){2}[^\s\"<>\x00,;|'`\[\]\\]*+"
-    r"(?:(?!(?:[,;|'`\[\]]|\\++[nrt]|(?:[,;|]!?)?\[[^\n\[\]]*+\]\()[\w+.-]++:(?:\\*+/){2}|" + _ESCAPED_END +
-    r")(?:[,;|'`\[\]]|\\++)[^\s\"<>\x00,;|'`\[\]\\]*+)*+")
+    r"(?:(?!" + _NEXT_URL + "|" + _ESCAPED_END + r")(?:[,;|'`\[\]]|\\++)[^\s\"<>\x00,;|'`\[\]\\]*+)*+")
 # After such an escape, up to the next URL: ``?expr=up\u003e0\u0026token=…`` in Go's JSON is still one URL.
-_AFTER_ESCAPED_END_RE = re.compile(_ESCAPED_END + r"(?:(?!:(?:\\*+/){2})[^\s\"<>\x00])*+")
+_AFTER_ESCAPED_END_RE = re.compile(
+    _ESCAPED_END + r"(?:(?!" + _NEXT_URL + r"|:(?:\\*+/){2})(?:\\++|[^\s\"<>\x00\\]))*+")
 _SEPARATORS = ",;|'`[]\\"  # what can stand where such a URL ends
 _NAME = (r"(?:[?&;#]|\\u0026)(?:token|key|secret|password|auth|api[_-]?key|access[_-]?token|refresh[_-]?token"
          r"|client[_-]?secret|sig|signature)(?:=|\\++u003d)")
@@ -149,7 +152,7 @@ def _with_distinct_keys(text: str, masked: str) -> str:
             out[name] = value
         return out
     try:
-        json.loads(text, object_pairs_hook=lambda pairs: objects.append([key for key, _ in pairs]), parse_int=str)
+        json.loads(text.strip(), object_pairs_hook=lambda pairs: objects.append([key for key, _ in pairs]), parse_int=str)
         originals = iter(objects)
         doc = json.loads(body, object_pairs_hook=numbered, parse_float=_JsonNumberLiteral, parse_int=_JsonNumberLiteral)
         return _json_dumps_literals(doc, ensure_ascii=False, **_json_layout(doc, body)) if collided else masked

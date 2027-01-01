@@ -125,6 +125,7 @@ def test_an_mcp_result_keeps_every_entry_whose_keys_differ_only_in_the_credentia
     assert mask_cards_for_tool("mcp_hub_status", twice) == twice.replace(FAKE, "***")
     both = f'{{"s":1,"s":2,"ws://h/p?token={FAKE}1":3,"ws://h/p?token={FAKE}2":4}}'
     assert json.loads(mask_cards_for_tool("mcp_hub_status", both)) == {"s": 2, "ws://h/p?token=***": 3, "ws://h/p?token=***#2": 4}
+    assert json.loads(mask_cards_for_tool("mcp_hub_status", "\u00a0" + both).strip()) == json.loads(mask_cards_for_tool("mcp_hub_status", both))
 
 
 def test_many_json_keys_under_one_mask_are_renamed_in_linear_time():
@@ -503,6 +504,22 @@ def test_a_public_markdown_link_after_a_non_public_one_stays(surface, mask, betw
         assert surface(text.replace("{}", FAKE)) == text.replace("{}", mask)
 
 
+@pytest.mark.parametrize("text", ['{"url":"ws://h/p?token={}","note":"](https://example.com)"}', "{'url': 'ws://h/p?token={}', 'note': '](https://example.com)'}",
+                                  '{\\"url\\":\\"ws://h/p?token={}\\",\\"note\\":\\"](https://example.com)\\"}',
+                                  "\\u0022ws://h/p?token={}\\u0022,\\u0022](https://example.com)\\u0022"])
+@pytest.mark.parametrize("value", ["a1b2c3d4,[e5f6a7b8", "a1b2c3d4[e5f6a7b8"])
+def test_a_bracket_in_a_credential_and_a_link_in_the_next_string_are_no_markdown_link(text, value):
+    from agent.redaction.url_params import mask_url_param_secrets
+    assert mask_url_param_secrets(text.replace("{}", value), "***") == text.replace("{}", "***")
+
+
+@pytest.mark.parametrize("between", ["),[file](", "),[Don't \\u0026 go](", "),![a b](", ",", "|", "\\n"])
+def test_a_public_link_after_a_url_that_holds_an_escaped_bracket_stays(between):
+    from agent.redaction.url_params import mask_url_param_secrets
+    text = f"[hub](ws://hub/p?expr=up\\u003e0\\u0026token={{}}{between}https://files.example/download?sig={FAKE})"
+    assert mask_url_param_secrets(text.replace("{}", FAKE), "***") == text.replace("{}", "***")
+
+
 @pytest.mark.parametrize("name", REMOTE_TOOLS)
 @pytest.mark.parametrize("text", PUBLIC_LINKS)
 def test_an_mcp_or_browser_result_keeps_a_public_link(monkeypatch, name, text):
@@ -551,7 +568,7 @@ def test_a_process_view_cut_inside_a_url_shows_no_credential(monkeypatch, view, 
 
 @pytest.mark.parametrize("unit", ["://", "://a?token=", ":\\/\\/", "x?token=1&", "://a?" + "&token=" * 3, "://a?token=)",
                                   "https://a.example?token=1&", "https://a.example/", ",", ",ws", "\\n", ",ws://h?token=",
-                                  "\\", ":\\", "://a?token=\\", "://a?token=\\u0027", "\\u0027", "'", "\\u003c", "\\u003", "[", "[a](", "[a", ",![a", "[a b", "\\u003e&token=", "\\u003e:\\", "\\n\\"])
+                                  "\\", ":\\", "://a?token=\\", "://a?token=\\u0027", "\\u0027", "'", "\\u003c", "\\u003", "[", "[a](", "[a", ",![a", "[a b", "\\u003e&token=", "\\u003e:\\", "\\u003e[a", "\\n\\"])
 def test_repeated_url_parts_are_read_in_linear_time(unit):
     from agent.redaction.url_params import mask_url_param_secrets
 
