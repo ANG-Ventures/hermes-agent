@@ -108,8 +108,9 @@ def _delete(store, session_id, **fences) -> bool:
 _INDEX_BUDGET_S = 2.0
 
 
-#: Seconds ``hermes sessions optimize`` reads for what the messages of an older store name.
-_ARCHIVES_BUDGET_S = 60.0
+#: Seconds ``hermes sessions optimize`` reads for what the messages of an older store name: enough for about 35 GB on an
+#: idle host, and no longer than its VACUUM takes there. Run again, it would do the VACUUM again too.
+_ARCHIVES_BUDGET_S = 300.0
 
 
 def _say_files_waiting(count: int) -> None:
