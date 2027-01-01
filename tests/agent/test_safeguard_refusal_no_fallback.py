@@ -94,6 +94,17 @@ def test_recovery_hint_offers_rephrase_or_deliberate_switch():
     assert "safeguard_refusal" in cl._SAFEGUARD_REFUSAL_RECOVERY_HINT
 
 
+@pytest.mark.parametrize("body, said", [
+    (SDK_BODY, ["Provider message: Opus 5.5's safeguards flagged this session… (category: cyber)"]),
+    (TUI_BODY["error"], []),  # the bridge's own sentence only: the hint already says it
+    ({"error": {"code": "safeguard_refusal", "message": "flagged"}}, ["Provider message: flagged"]),
+], ids=["sdk", "tui", "plain"])
+def test_the_chat_text_says_the_refusal_once(body, said):
+    from agent.turn_failure_copy import safeguard_refusal_copy
+    text = safeguard_refusal_copy(_APIError("Error code: 400", status_code=400, body=body), "HINT")
+    assert text.split("\n\n")[1:] == [*said, "HINT"]
+
+
 # ── kanban worker: refused turn -> needs_input with the refusal line ──────────
 
 def _refused_result():
