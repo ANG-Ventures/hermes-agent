@@ -25,7 +25,15 @@ from typing import Any
 
 import pytest
 
-from tests.e2e.core.cli_tmux._classic import PROMPT, ClassicHome, Pane, assert_no_traceback, last_user, require_tmux
+from tests.e2e.core.cli_tmux._classic import (
+    PROMPT,
+    ClassicHome,
+    Pane,
+    assert_no_traceback,
+    last_user,
+    long_story,
+    require_tmux,
+)
 from tests.fakes.fake_llm_provider import FakeLLMServer, Text, ToolCall
 
 pytestmark = [
@@ -39,7 +47,7 @@ MARKDOWN_REPLY = ("# Heading Two\n\nSome intro text for the markdown check.\n\n-
 STEP3_CMD = 'bash -c "echo hi && seq 1 2500"'
 STEP3_DONE = "STEP3 done: the command printed hi."
 STEP4_DONE = "STEP4 done: notes.txt holds the fixture lines."
-LONG_REPLY = "STEP8 story: " + " ".join(f"w{i:03d}" for i in range(600)) + " THE-END"
+LONG_REPLY = long_story("STEP8 story:", 600)
 HELLO_REPLY = "STEP11 hello back from the fake model."
 TITLE = "Some Title"
 
