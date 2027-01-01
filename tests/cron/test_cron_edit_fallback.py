@@ -7,6 +7,7 @@ import pytest
 
 from cron import jobs
 from cron.jobs import create_job, get_job, mark_job_run
+from hermes_cli import model_registry
 from hermes_cli.cron import cron_edit, cron_list
 
 
@@ -107,3 +108,34 @@ def test_edit_made_while_a_run_is_being_recorded_waits_and_is_kept(job_id, monke
     assert edited.is_set()
     assert get_job(job_id)["last_status"] == "ok"
     assert _fields(job_id)[0] == [{"provider": "lane-a", "model": "m"}]
+
+
+@pytest.mark.parametrize("force", [(), ("--force-model", "why")])
+def test_model_lists_are_read_before_the_store_lock(job_id, monkeypatch, force):
+    """Also a list that comes back empty (lane down): that one is not memoized, so a second look is a new request."""
+    reads = []
+
+    def fetch(provider, **_):
+        reads.append((provider, getattr(jobs._jobs_lock_state, "depth", 0)))
+        return {"lane-a": ("m",)}.get(provider, ())
+
+    monkeypatch.setattr(model_registry, "_fetch_catalog", fetch)
+    model_registry.clear_catalog_memo()
+    assert _edit(job_id, "--fallback", "lane-a:m", "--fallback", "lane-down:m", *force) == 0
+    assert reads == [("lane-a", 0), ("lane-down", 0)]
+    assert _edit(job_id, "--fallback", "lane-a:unknown", *force) == (0 if force else 1)  # still refused
+    model_registry.clear_catalog_memo()
+
+
+@pytest.mark.parametrize("flags, skipped", [
+    (["--fallback", "codex:m", "--fallback", "openai-codex:m2"], ["codex:m"]),
+    (["--fallback", "OpenAI-Codex:m"], []),
+    (["--fallback", "codex:m", "--allow-cross-provider-fallback"], []),
+])
+def test_a_step_the_scheduler_will_skip_is_named(job_id, capsys, monkeypatch, flags, skipped):
+    monkeypatch.delenv("HERMES_CRON_ALLOW_CROSS_PROVIDER_FALLBACK", raising=False)
+    assert _edit(job_id, "--provider", "openai-codex", "--model", "main", *flags) == 0
+    warned = [line for line in capsys.readouterr().out.splitlines() if "skipped on every run" in line]
+    assert [line.split("fallback ")[1].split(" will")[0] for line in warned] == skipped
+    assert all("openai-codex:<model>" in line and "--allow-cross-provider-fallback" in line for line in warned)
+    assert _fields(job_id)[0][0]["provider"] == flags[1].split(":")[0]  # saved as written

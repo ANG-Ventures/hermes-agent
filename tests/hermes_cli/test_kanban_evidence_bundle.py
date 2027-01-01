@@ -21,11 +21,23 @@ def _reset_session_id_contextvar():
     _SESSION_ID.set(_UNSET)
 
 
+def _fleet_list(vhome):
+    """The two hermes-home files the secrets guard and home-mount-watch read, with a few of their real rows."""
+    (vhome / "fleet").mkdir(parents=True, exist_ok=True)
+    (vhome / "fleet" / "capability-allow.json").write_text(json.dumps({"G4": {
+        "secret_files": [{"value": "state/backup/.gpg-passphrase"}, {"value": "*.env"}],
+        "route_files": [{"value": "webhook_subscriptions.json*"}]}}), encoding="utf-8")
+    (vhome / "fleet" / "home-mounts.json").write_text(json.dumps({"secret_stores": [
+        "*/secrets", "*.key", "kanban/operator-token*", "state/alloc-tokens", "var/claude-pool/*token*"]}),
+        encoding="utf-8")
+
+
 @pytest.fixture
 def board(monkeypatch, tmp_path):
     """A board under a temp HERMES_HOME, a fake operator home with files, and the policy file (off)."""
     vhome = tmp_path / ".hermes"
     vhome.mkdir()
+    _fleet_list(vhome)
     monkeypatch.setenv("HERMES_HOME", str(vhome))
     monkeypatch.setenv("HERMES_PROFILE", "test-worker")
     monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
@@ -202,6 +214,48 @@ def test_agent_read_denylist_credential_stores_are_refused(board):
     assert list(_attachments(board, tid)) == [eb.MANIFEST_NAME]
 
 
+_FLEET_LISTED = ("var/claude-pool/admin-token", "kanban/operator-token", "kanban/operator-token.bak",
+                 "state/alloc-tokens/msa2-4", "webhook_subscriptions.json.bak", "state/backup/.gpg-passphrase",
+                 "var/relay.key", "profiles/p1/kanban/operator-token", "var/Claude-Pool/Admin-Token")
+
+
+@pytest.mark.parametrize("spelling", ["~/.hermes/{rel}", "{vhome}/{rel}", "~/link-{n}"])
+def test_file_on_the_fleet_credential_list_is_refused_unread(board, monkeypatch, spelling):
+    """t_ced069b5: a body that named a live 65-byte token, in no directory called secrets, attached it. An opaque
+    token passes the content scanner, so only the name can refuse it."""
+    _set_policy(board, "on")
+    names = {}
+    for n, rel in enumerate(_FLEET_LISTED):
+        p = board["vhome"] / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("not-a-real-value\n", encoding="utf-8")
+        (board["home"] / f"link-{n}").symlink_to(p)
+        names[rel] = spelling.format(rel=rel, vhome=board["vhome"], n=n)
+    read, reads = Path.read_bytes, []
+    monkeypatch.setattr(Path, "read_bytes", lambda self: reads.append(self) or read(self))
+    tid, task = _card(board, " and ".join([*names.values(), str(board["spec"])]))
+    _attach(board, task)
+    assert {p.resolve() for p in reads}.isdisjoint(board["vhome"] / rel for rel in _FLEET_LISTED)
+    items = {i["path"]: i for i in _manifest(board, tid)["items"]}
+    assert {rel: items[w]["status"] for rel, w in names.items()} == dict.fromkeys(_FLEET_LISTED, "refused")
+    assert not any({"sha256", "size", "attachment"} & set(items[w]) for w in names.values())
+    assert sorted(_attachments(board, tid)) == ["evidence-01-M1-result.md", eb.MANIFEST_NAME]
+
+
+@pytest.mark.parametrize("name,text", [("home-mounts.json", None), ("capability-allow.json", "{"),
+                                       ("capability-allow.json", '{"G4": {"secret_files": []}}'),
+                                       ("home-mounts.json", '{"secret_stores": []}')])
+def test_nothing_is_bundled_without_a_readable_fleet_credential_list(board, name, text):
+    _set_policy(board, "on")
+    listed = board["vhome"] / "fleet" / name
+    listed.unlink() if text is None else listed.write_text(text, encoding="utf-8")
+    tid, task = _card(board, f"Read {board['spec']}")
+    _attach(board, task)
+    (item,) = _manifest(board, tid)["items"]
+    assert item["status"] == "refused" and "credential list is unreadable" in item["reason"]
+    assert list(_attachments(board, tid)) == [eb.MANIFEST_NAME]
+
+
 # t_189c0063: t_59be7254's body named two Claude Code home files as a bug subject and both were attached.
 _HOME_STORES = (
     ".claude/settings.json", ".claude/.credentials.json", ".claude.json", ".claude.json.backup",
@@ -240,6 +294,7 @@ def test_home_credential_and_agent_state_paths_named_in_a_body_are_refused(board
 def test_store_symlinked_elsewhere_in_home_is_refused_by_its_real_location(tmp_path, store, target):
     """Prism 3e95d4408089: ``~/.claude`` -> ``~/agent-data``; naming ``~/agent-data/settings.json`` still refuses."""
     home = tmp_path / "home"
+    _fleet_list(home / ".hermes")
     (home / target).mkdir(parents=True)
     (home / target / "settings.json").write_text('{"theme":"dark"}')
     (home / store).parent.mkdir(parents=True, exist_ok=True)
@@ -258,6 +313,7 @@ def test_store_target_named_in_another_case_is_refused_by_file_identity(tmp_path
     ``~/.claude``), but ``realpath`` keeps the spelling it was given. Modelled on Linux: ``agent-data`` is an
     alias of ``Agent-Data`` that ``realpath`` does not fold, exactly as macOS does not fold case."""
     home = tmp_path / "home"
+    _fleet_list(home / ".hermes")
     (home / "Agent-Data").mkdir(parents=True)
     (home / "Agent-Data" / "settings.json").write_text('{"theme":"dark"}')
     (home / ".claude").symlink_to(home / "Agent-Data")
@@ -411,6 +467,7 @@ _PRIVATE_MARK = "PRIVATE-SESSION-CONTENT-7f3a"
 
 def _session_home(tmp_path):
     home = tmp_path / "home"
+    _fleet_list(home / ".hermes")
     for rel in (*_SESSION_STORES, ".hermes/var/oneshot/ok.md", "notes/plan.md"):
         p = home / rel
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -489,6 +546,7 @@ def test_relocated_session_store_is_refused_by_its_real_path(tmp_path, monkeypat
     home = tmp_path / "home"
     vh = home / ".hermes"
     (vh / "profiles").mkdir(parents=True)
+    _fleet_list(vh)
     ext = home / "data"  # candidates are home-tree paths only, so the relocation target lives under home
     for rel in ("sessions/sessions.json", "p2/sessions/t.jsonl", "p2/state.db", "db/main.sqlite", "ok.md"):
         (ext / rel).parent.mkdir(parents=True, exist_ok=True)
@@ -514,6 +572,7 @@ def test_relocated_store_sidecars_and_case_aliases_are_refused(tmp_path, monkeyp
     home = tmp_path / "home"
     vh = home / ".hermes"
     vh.mkdir(parents=True)
+    _fleet_list(vh)
     ext = home / "data"
     alias = home / "DATA"  # on APFS the same dir as ``data``; on a case-sensitive fs a stand-in with the same names
     for base, rel in ((ext, "db/main.sqlite"), (ext, "db/main.sqlite-wal"), (ext, "db/main.sqlite-shm"),
@@ -543,6 +602,7 @@ def test_case_variant_state_db_entry_is_discovered(tmp_path, monkeypatch):
     home = tmp_path / "home"
     vh = home / ".hermes"
     vh.mkdir(parents=True)
+    _fleet_list(vh)
     db = home / "data"
     db.mkdir()
     for n in ("main.sqlite", "main.sqlite-wal", "ok.md"):
