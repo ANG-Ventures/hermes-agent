@@ -42,6 +42,56 @@ print(json.dumps({"values": [pkg.lazy.OLD_NAME, pkg.moved.WHERE, pkg.plain.inner
 """
 
 
+_STORE = """
+import json, subprocess, sys
+from pathlib import Path
+from hermes_cli import pinned_imports
+import persistence                              # the package this test ships in, not a stand-in
+root = Path(sys.argv[1])
+persistence.__path__[:] = [str(root / "persistence")]
+head = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], check=True, capture_output=True, text=True)
+pinned_imports.pin_imports(root, head.stdout.strip())
+print("ready", flush=True)
+sys.stdin.readline()
+from persistence.sqlite import CAPABILITY_ATTRIBUTES
+print(json.dumps({"names": CAPABILITY_ATTRIBUTES,
+                  "loaded": sorted(m for m in sys.modules if m.startswith("persistence.sqlite."))}))
+"""
+
+
+def test_a_store_first_opened_after_a_deploy_loads_only_the_modules_of_its_commit(tmp_path):
+    """12-31: a deploy added ``persistence/sqlite/admin/moved_import.py``, and every worker started before it lost its
+    transcript: the package imports each file its directory holds (t_702019c3)."""
+    import json
+    import shutil
+
+    import persistence.sqlite
+
+    def git(*args):
+        subprocess.run(["git", "-C", str(tmp_path), "-c", "user.name=t", "-c", "user.email=t@t.invalid", *args],
+                       check=True, capture_output=True, timeout=60)
+
+    package = tmp_path / "persistence/sqlite"
+    _write(package, {"_backend.py": "CAPABILITY_ATTRIBUTES = []\nSQLiteBackend = SQLiteStore = None\n"
+                                    "register_repository = translated = CAPABILITY_ATTRIBUTES.append\n",
+                     "admin/__init__.py": "", "held.py": "KEPT = 'X'\n",
+                     "gone.py": "from ._backend import register_repository\nregister_repository('gone')\n"})
+    shutil.copy(persistence.sqlite.__file__, package / "__init__.py")
+    git("init", "-q")
+    git("add", "-Af")
+    git("commit", "-qm", "X")
+    proc = subprocess.Popen([sys.executable, "-c", _STORE, str(tmp_path)], stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, text=True)
+    assert proc.stdout.readline() == "ready\n"
+    _write(package, {"held.py": "ADDED = 'Y'\n", "admin/added.py": "from ..held import ADDED\n"})
+    (package / "gone.py").unlink()
+    git("add", "-A")
+    git("commit", "-qm", "Y")
+    out, _ = proc.communicate("go\n", timeout=60)
+    assert json.loads(out or "{}") == {"names": ["gone"], "loaded": [
+        f"persistence.sqlite.{m}" for m in ("_backend", "gone", "held")]}
+
+
 def _write(root, files):
     for name, text in files.items():
         (root / name).parent.mkdir(parents=True, exist_ok=True)
