@@ -216,6 +216,24 @@ def test_owner_checkpoint_only_on_default_claim(request, monkeypatch):
     assert wakes.local_owner_checkpoint("default", None) == (True, "snapshot")
 
 
+def test_owner_wake_without_mirror_is_delivered(request):
+    from hermes_cli import kanban_wakes as wakes
+    from tests.gateway.test_kanban_owed_wake_restart import block, scan
+
+    board = request.getfixturevalue("rig")
+    block(board)
+    state = bw.BoomerangWakeState()
+    claim = entry(board, 99)
+    assert state.claim(claim["key"], claim)   # the board now answers reads by event
+    state.update_claim(claim["key"], state="terminal", outcome="approve")
+    state.path.unlink(missing_ok=True)
+    _, claims = wakes.gateway_op("owner", "default", task_id=board.tid, recipient="other", boot_id="boot",
+                                 events=[(98, "blocked"), (99, "blocked")], outcome_profile="default")
+    assert claims == {"99": "approve"}
+    assert scan(board) == 1 and len(board.adapter.handled) == 1
+    assert board.sql(f"SELECT state FROM owed_wakes WHERE recipient='{board.cid}' AND cause_event_id<98") == [("delivered",)]
+
+
 def test_named_board_retry_is_atomic(request):
     from hermes_cli import kanban_db as kb, kanban_db_connect as db
 
