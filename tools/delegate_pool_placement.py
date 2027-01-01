@@ -943,7 +943,26 @@ def _mark_workspace(lease: PoolLease, until: float) -> dict:
     if r.returncode:
         raise RuntimeError(f"rc {r.returncode}: {r.stderr.strip()[:200]}")
     left = json.loads(r.stdout.strip().splitlines()[-1])
+    _end_browser_leftovers(lease, env)
     return {"files": int(left["files"]), "bytes": int(left["bytes"]), "whole": bool(left["whole"])}
+
+
+def _end_browser_leftovers(lease: PoolLease, env: Dict[str, str]) -> None:
+    """The child is marked finished: start the host's watcher, which ends its browser helper and any desktop there that
+    nobody uses, also one left by a gateway that died. Best effort: the next finished child on that host tries again."""
+    # health: allow PLC0415 -- these load only when a child was placed
+    from bots.desktop import host_watch
+    from hermes_cli.kanban_worker_pool import _ssh_argv
+    login, at, _host = lease.pool_host.target.rpartition("@")  # ty: ignore[unresolved-attribute] -- a PoolHost
+    # no-tmp: ok -- sandbox_host.remote_root on the pool host, whose ssh environment's temp dir is /tmp
+    cmd = host_watch.command("/tmp/hermes-bot-desktop" + (f"-{login}" if at else ""), os.path.dirname(lease.workspace))
+    try:
+        r = subprocess.run(_ssh_argv(lease.pool_host, cmd),  # ty: ignore[invalid-argument-type] -- as above
+                           input=host_watch.source(), capture_output=True, timeout=_HAND_BACK_TIMEOUT_S, env=env)
+        if r.returncode:
+            raise RuntimeError(f"rc {r.returncode}: {r.stderr.decode('utf-8', 'replace').strip()[:200]}")
+    except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
+        logger.warning("delegate pool placement: no desktop watcher on %s: %s", lease.host, exc)
 
 
 def release(lease: Optional[PoolLease]) -> None:
