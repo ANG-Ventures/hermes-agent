@@ -13,6 +13,7 @@ import re
 import stat
 import time
 import zipfile
+from functools import cached_property
 from pathlib import Path
 from typing import IO, Callable, Iterator, NamedTuple, Optional
 
@@ -20,6 +21,7 @@ from persistence.core.errors import PersistenceError
 from hermes_cli.sqlite_safe_read import SQLITE_SIDECARS, same_content
 from hermes_cli.archive_safe import archive_parts_or_empty
 from hermes_cli.backup_atomic import _ZIP_MEMBER_READ_ERRORS
+from hermes_cli.backup_links import _entries
 from hermes_cli.backup_restore import (
     _FOLDED, _file_door, _restore_snapshot_entry, folded_into_copy, restorable_store_copy, run_started_ns, session_file_place)
 
@@ -58,12 +60,67 @@ def in_a_shard(parts: tuple[str, ...]) -> bool:
     return session_file_place(parts) or is_heating(parts)
 
 
+def _which(path: Path) -> Optional[tuple[int, int]]:
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return None
+    return info.st_dev, info.st_ino
+
+
+def _in_trash(parts: tuple[str, ...]) -> bool:
+    """Whether a path under an install root is a file of a home's ``sessions/.trash``. The folders' names are matched in
+    any case, as a Mac's disk opens them: ``sessions/.TRASH`` is ``.trash`` there."""
+    parts = tuple(part.casefold() for part in parts)
+    return parts[-3:-1] == ("sessions", ".trash") and (len(parts) == 3 or (len(parts) == 5 and parts[0] == "profiles"))
+
+
 def _taken_in_trash(rel: str, dst: Path) -> bool:
-    """Whether ``rel`` (under the install root) is a file of a home's ``sessions/.trash`` whose name ``dst`` is taken.
-    The folders' names are matched in any case, as a Mac's disk opens them: ``sessions/.TRASH`` is ``.trash`` there."""
-    parts = tuple(part.casefold() for part in Path(rel).parts)
-    of_a_home = len(parts) == 3 or (len(parts) == 5 and parts[0] == "profiles")
-    return parts[-3:-1] == ("sessions", ".trash") and of_a_home and os.path.lexists(dst)
+    """Whether ``rel`` (under the install root) is a file of a home's ``sessions/.trash`` whose name ``dst`` is taken."""
+    return _in_trash(Path(rel).parts) and os.path.lexists(dst)
+
+
+class HeldSessionFiles:
+    """The session files the homes of the install at ``root`` hold when an import begins, each known by what it is
+    (device and inode): at a session's place or set aside in ``sessions/.trash``, of the root home and every profile."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+
+    @cached_property
+    def _by_identity(self) -> dict[tuple[int, int], Path]:
+        found: dict[tuple[int, int], Path] = {}
+        for home in (self.root, *_entries(self.root / "profiles")):
+            for folder in _entries(home / "sessions"):
+                if not re.fullmatch(r"[0-9a-f]{2}|\.trash", folder.name.casefold()):
+                    continue
+                for path in _entries(folder):
+                    parts = path.relative_to(self.root).parts
+                    if (session_file_place(parts) or _in_trash(parts)) and (which := _which(path)) is not None:
+                        found[which] = path
+        return found
+
+    def _second_name_of(self, target: Path) -> Optional[Path]:
+        """The session's file that ``target`` is another name of: through a folder that is a link (then also a place
+        with no file yet), a link to the file, or a hard link. None for a session file's own place, which the import
+        knows by its name, and for a name of another program's database."""
+        def own(parts: tuple[str, ...]) -> bool:
+            return session_file_place(parts) or _in_trash(parts)
+
+        held = self._by_identity
+        if own(target.relative_to(self.root).parts):
+            return None
+        real, root = Path(os.path.realpath(target)), Path(os.path.realpath(self.root))
+        place = real if real.is_relative_to(root) and own(real.relative_to(root).parts) else held.get(_which(real) or (0, 0))
+        return None if place is None or _file_door(place).is_other_programs_database() else place
+
+    def make_way(self, target: Path) -> None:
+        """Make the folder of ``target``, where an import is about to write a member. ``OSError``, with nothing made,
+        when that is a second name of a session's file: written there, the archive's older copy would replace its turns."""
+        if (place := self._second_name_of(target)) is not None:
+            raise OSError(f"this is another name of a session's file ({place}), through a link or a hard link. It was not "
+                          "written over, and the file is as it was")
+        target.parent.mkdir(parents=True, exist_ok=True)
 
 
 def _same_bytes(path: Path, size: int, opened: Callable[[], IO[bytes]]) -> bool:
@@ -169,14 +226,6 @@ def beside_live(rel: str, dst: Path, whose: str = "snapshot") -> Path:
         stamp += 1
     print(f"  {rel} is in the home already and stays as it is; the {whose}'s copy goes beside it as {new.name}")
     return new
-
-
-def _which(path: Path) -> Optional[tuple[int, int]]:
-    try:
-        info = os.lstat(path)
-    except OSError:
-        return None
-    return info.st_dev, info.st_ino
 
 
 def folded_and_lost(home: Path) -> list[Path]:

@@ -65,7 +65,7 @@ from hermes_cli.backup_restore import (
     _restore_auth_json, _safe_restore_db, _set_config_path_value,
     _validate_backup_zip, _is_database_member, quick_walk, without_listed_sidecars,
 )
-from hermes_cli.backup_session_files import SnapshotSessionFiles, ZippedSessionFiles, beside_live, in_a_shard, not_in_trash_yet, restore_beside, whose_side
+from hermes_cli.backup_session_files import HeldSessionFiles, SnapshotSessionFiles, ZippedSessionFiles, beside_live, in_a_shard, not_in_trash_yet, restore_beside, whose_side
 
 logger = logging.getLogger(__name__)
 
@@ -1559,7 +1559,7 @@ def _import_members_exclusive(
     # would otherwise create newly restored files as 0600.
     new_file_mode = _default_new_file_mode()
     live_here = set(unchecked_records) | _records_of_live_profiles(members, prefix, hermes_root)  # pre-flight's stay skipped
-    session_files = SessionFileMembers(zf, hermes_root)  # folded into their state.db, never written into a home
+    session_files, held = SessionFileMembers(zf, hermes_root), HeldSessionFiles(hermes_root)  # folded into their state.db, never written into a home
 
     for member in not_in_trash_yet(zf, members, prefix, hermes_root):
         # ``_external/`` provider state restores home-relative (e.g. ~/.honcho/config.json), NOT under HERMES_HOME.
@@ -1609,7 +1609,7 @@ def _import_members_exclusive(
             continue
 
         try:
-            target.parent.mkdir(parents=True, exist_ok=True)
+            held.make_way(target)
             if target.suffix == ".db" or _is_database_member(zf, member):
                 # Count before the write: afterwards the rows this import
                 # drops are gone and there is nothing left to compare.

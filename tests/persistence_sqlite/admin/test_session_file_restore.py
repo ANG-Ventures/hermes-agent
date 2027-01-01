@@ -387,11 +387,11 @@ def test_a_release_killed_between_its_two_renames_has_kept_what_was_in_the_wal(a
         assert Path(f"{at.file()}-wal").stat().st_size
         rename, renamed = os.rename, []
 
-        def killed(source, target):
+        def killed(source, target, **folders):
             renamed.append(source)
             if len(renamed) == 2:
                 raise KeyboardInterrupt
-            rename(source, target)
+            rename(source, target, **folders)
 
         with monkeypatch.context() as patch, pytest.raises(KeyboardInterrupt):
             patch.setattr(os, "rename", killed)

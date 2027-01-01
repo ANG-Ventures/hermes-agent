@@ -12,6 +12,7 @@ file is the home file's word (``sessions.file_state``), never the directory's. N
 from __future__ import annotations
 
 import ctypes
+import errno
 import hashlib
 import logging
 import os
@@ -230,8 +231,52 @@ def refuse_links(home: Path, session_ids: Iterable[str] = (), *, broken: bool = 
     goes on with the others."""
     for path in _linkable(home, session_ids):
         if _itself(path, stat.S_ISLNK) if broken else _leads_somewhere(path):
-            raise SessionFileRefused("linked", f"{path} is a symbolic link: session files must live inside the home; "
-                                               "nothing was changed. Put the folder or file itself there")
+            raise _linked(path, "nothing was changed")
+
+
+def _linked(path: Path, done: str) -> SessionFileRefused:
+    return SessionFileRefused("linked", f"{path} is a symbolic link: session files must live inside the home; "
+                                        f"{done}. Put the folder or file itself there")
+
+
+def refuse_link_at(path: Path) -> None:
+    """``refuse_links`` for the one file at ``path``, asked again by a verb that is under way: a link may have been put
+    there since. Asked AFTER a look at ``path``, so what the look found was the home's own."""
+    for place in (path.parent.parent, path.parent, path):
+        if _leads_somewhere(place):
+            raise _linked(place, "nothing was done through it")
+
+
+def _open_folder(place: Path, *, within: Optional[int] = None, follow: bool = False) -> int:
+    """A descriptor of the folder ``place`` (by its name in the folder ``within``), which may be no link unless
+    ``follow``. ``O_PATH``, where the system has it, opens a folder that may not be listed too."""
+    flags = os.O_DIRECTORY | getattr(os, "O_PATH", os.O_RDONLY) | (0 if follow else os.O_NOFOLLOW)
+    try:
+        return os.open(place if within is None else place.name, flags, dir_fd=within)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise _linked(place, "nothing was done through it") from exc
+        raise SessionFileRefused("unknown", f"{place} cannot be opened ({exc}); nothing was changed") from exc
+
+
+@contextmanager
+def inside(folder: Path, *, follow: bool = False) -> Iterator[int]:
+    """A descriptor of ``folder``, a folder of ``sessions/``, to make, rename and delete files by their names in it
+    (``dir_fd``): what is done so stays in that very folder, whatever is put at its path meanwhile. Neither it nor
+    ``sessions/`` may be a link, unless ``follow`` (a fold, the way back out of a linked home). SQLite opens files by
+    path only, so this does not hold for the files it makes itself. ``FileNotFoundError`` when it is not there."""
+    refuse_unsupported_system()
+    sessions = _open_folder(folder.parent, follow=follow)
+    try:
+        descriptor = _open_folder(folder, within=sessions, follow=follow)
+    finally:
+        os.close(sessions)
+    try:
+        yield descriptor
+    finally:
+        os.close(descriptor)
 
 
 def refuse_unsupported_system() -> None:
@@ -337,7 +382,8 @@ def create(path: Path, session_id: str, first_message_id: int, heat: int) -> sql
     ``session_move.heat`` is the only caller. The file must not be there and its directory must be."""
     _ensure_test_isolation(path)
     try:
-        os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+        with inside(path.parent) as shard:
+            os.close(os.open(path.name, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=shard))
     except FileNotFoundError as exc:
         raise SessionFileRefused("unprepared", f"{path.parent} is not there: run `hermes sessions prepare`") from exc
     conn = _connect(path, session_id, write=True, busy_s=1.0, new=True)
@@ -363,10 +409,32 @@ def create(path: Path, session_id: str, first_message_id: int, heat: int) -> sql
 
 def discard(made: Path) -> None:
     """Unlink a heat's own name for its file (``heating_path``) with its WAL and shared memory. Never a session's
-    path: by that name the file may be another heat's, registered."""
-    for side in ("", "-wal", "-shm"):
-        with suppress(FileNotFoundError):
-            os.unlink(f"{made}{side}")
+    path: by that name the file may be another heat's, registered. Behind a link put there since, nothing is unlinked."""
+    try:
+        with inside(made.parent) as shard:
+            for side in ("", "-wal", "-shm"):
+                with suppress(FileNotFoundError):
+                    os.unlink(f"{made.name}{side}", dir_fd=shard)
+    except FileNotFoundError:
+        pass  # the folder is gone, and the file with it
+    except SessionFileRefused as exc:
+        logger.warning("%s was not removed: %s", made, exc)
+
+
+def remove_aside(path: Path, was: Optional[os.stat_result], sides: Iterable[str]) -> bool:
+    """Unlink the set-aside file ``path`` with its ``sides``; False, with nothing unlinked, when the file of that name in
+    the home's own ``.trash/`` is not the one that was looked at (``was``)."""
+    with inside(path.parent) as trash:
+        try:
+            found = os.stat(path.name, dir_fd=trash, follow_symlinks=False)
+        except FileNotFoundError:
+            return False
+        if was is None or (found.st_dev, found.st_ino) != (was.st_dev, was.st_ino):
+            return False
+        for side in ("", *sides):
+            with suppress(FileNotFoundError):
+                os.unlink(f"{path.name}{side}", dir_fd=trash)
+    return True
 
 
 def publish(made: Path, path: Path) -> None:
@@ -378,7 +446,8 @@ def publish(made: Path, path: Path) -> None:
     if any(look(Path(f"{path}{side}")) is not None for side in ("-wal", "-shm")) and look(path) is None:
         to_trash(path)
     try:
-        os.link(made, path)
+        with inside(path.parent) as shard:
+            os.link(made.name, path.name, src_dir_fd=shard, dst_dir_fd=shard)
     except FileExistsError as exc:
         if not os.path.samefile(made, path):  # not this publication, run again
             raise SessionFileRefused("changed", f"{path} is there, put by another heat or a restore since this "
@@ -505,21 +574,23 @@ def aside_since(home: Path, since_ns: int) -> list[tuple[Path, Path]]:
     return [(path, place) for _stamp, path, place in sorted(found, reverse=True)]
 
 
-def to_trash(path: Path, *, suffix: str = "") -> Path:
+def to_trash(path: Path, *, suffix: str = "", follow: bool = False) -> Path:
     """Rename a file, with its WAL and shared memory, into ``sessions/.trash/``. The registry row was changed first,
     but for the file a release keeps (``session_move.release``).
-    Never a file this process has open, and refused with nothing moved when ``.trash/`` is not there."""
+    Never a file this process has open, and refused with nothing moved when ``.trash/`` is not there, or when it or the
+    file's folder is a link (``inside``; not with ``follow``)."""
     if has_live_connection(path):
         raise SessionFileRefused("in_use", f"{path} is open in this process")
     trash = path.parent.parent / ".trash"
     if not made(trash):
         raise SessionFileRefused("unprepared", f"{trash} is not there, so {path} was not moved: run `hermes sessions prepare`")
     target = trash_name(trash, path.name, suffix)
-    for side in ("", "-wal", "-shm"):
+    with inside(path.parent, follow=follow) as shard, inside(trash, follow=follow) as there:
+        for side in ("", "-wal", "-shm"):
+            with suppress(FileNotFoundError):
+                os.rename(f"{path.name}{side}", f"{target.name}{side}", src_dir_fd=shard, dst_dir_fd=there)
         with suppress(FileNotFoundError):
-            os.rename(f"{path}{side}", f"{target}{side}")
-    with suppress(FileNotFoundError):
-        os.utime(target)  # the 24 hours count from here
+            os.utime(target.name, dir_fd=there, follow_symlinks=follow)  # the 24 hours count from here
     return target
 
 
@@ -583,9 +654,24 @@ def _gives_wal(sessions: Path) -> bool:
                 os.unlink(f"{probe}{side}")
 
 
+def make_folder(folder: Path) -> bool:
+    """Make ``folder`` of ``sessions/`` when it is not there, and sync it to disk; whether it was made. Refused when it
+    or ``sessions/`` is a link."""
+    made, sessions = False, _open_folder(folder.parent)
+    try:
+        with suppress(FileExistsError):
+            os.mkdir(folder.name, 0o700, dir_fd=sessions)
+            made = True
+    finally:
+        os.close(sessions)
+    _fsync_dir(folder)
+    return made
+
+
 def prepare_home(home: Path) -> int:
     """Make ``sessions/``, its 256 directories and ``.trash/`` under ``home`` and sync each to disk; how many were
-    made. Refused on a network file system, where SQLite is not given WAL, and with too few free descriptors."""
+    made. Refused on a network file system, where SQLite is not given WAL, with too few free descriptors, and in a home
+    where one of them is a link already, to something or to nothing (``refuse_links``)."""
     refuse_unsupported_system()
     if reason := network_file_system(home):
         raise SessionFileRefused("host", f"{home} is on {reason}: session files need a local file system")
@@ -593,19 +679,12 @@ def prepare_home(home: Path) -> int:
     if limit is not None and used is not None and limit - used < PREPARE_FREE_FDS:
         raise SessionFileRefused("host", f"{limit - used} descriptors are free in this process (limit {limit}, open "
                                          f"{used}): session files need {PREPARE_FREE_FDS}")
+    refuse_links(Path(home), broken=True)
     sessions = Path(home) / "sessions"
     mkdir_under_hermes_home(sessions)
     if not _gives_wal(sessions):
         raise SessionFileRefused("host", wal_refusal())
-    made = 0
-    for name in (*(f"{byte:02x}" for byte in range(256)), ".trash"):
-        directory = sessions / name
-        try:
-            os.mkdir(directory, 0o700)
-            made += 1
-        except FileExistsError:
-            pass
-        _fsync_dir(directory)
+    made = sum(make_folder(sessions / name) for name in (*(f"{byte:02x}" for byte in range(256)), ".trash"))
     _fsync_dir(sessions)
     _fsync_dir(Path(home))
     return made
