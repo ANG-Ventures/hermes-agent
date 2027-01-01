@@ -145,7 +145,7 @@ async def admit_busy_wake(authority, key, event, adapter) -> bool:
     from agent.redact_cards import mask_card_numbers_deep, mask_user_message_content
     from gateway import session_queue_hold
     from gateway.inbound_record import submitted
-    from gateway.session_automation import route_wake_identity, snapshot_automation, _settle_coalesced
+    from gateway.session_automation import require_route_owner, route_wake_identity, snapshot_automation, _settle_coalesced
     from gateway.session_authority import LiveSession, admission_row
     from gateway.session_contract import SessionRef
     from gateway.session_envelope import restore_native_source
@@ -157,6 +157,8 @@ async def admit_busy_wake(authority, key, event, adapter) -> bool:
     authority._require_admission_open()
     meta = event.metadata or {}
     identity = route_wake_identity(runner, event.source, 'kanban-wake')
+    if line := meta.get(wake_digest.DIGEST_LINE_KEY):   # built from the raw reason: a digest shows it, not the text
+        meta[wake_digest.DIGEST_LINE_KEY] = mask_user_message_content(line, event.text)
     event.text = mask_user_message_content(event.text)
     if wake_digest.KEPT_READS_KEY in meta:   # the text holds them too, and is masked alike
         meta[wake_digest.KEPT_READS_KEY] = [mask_user_message_content(read) if isinstance(read, str) else read
@@ -187,6 +189,8 @@ async def admit_busy_wake(authority, key, event, adapter) -> bool:
     repeats = []
 
     def write():
+        require_route_owner(authority, key, ref)
+
         def admit(digest):
             # As in _coalesce_card_wake, one slot per card whatever its binding: the owner wake is pinned
             # to its session, the notifier's wake and the deadman's page for the same card are not.

@@ -2396,7 +2396,7 @@ def _build_anthropic_kwargs(agent, api_messages, tools_for_api, reasoning_config
         base_url=getattr(agent, "_anthropic_base_url", None),
         fast_mode=request_overrides.get("speed") == "fast",
         drop_context_1m_beta=bool(getattr(agent, "_oauth_1m_beta_disabled", False)),
-        preserve_thinking=preserve_thinking,
+        preserve_thinking=preserve_thinking, progress_notes=getattr(agent, "progress_notes", False) is True,
         thinking_window=thinking_window, header_identity=(*route[:2], getattr(agent, "_anthropic_api_key", None)))
     # Stamp the pool affinity header (per-request, pool-scoped) so the relay's
     # reset-weighted router can pin this conversation to one sub for the prompt

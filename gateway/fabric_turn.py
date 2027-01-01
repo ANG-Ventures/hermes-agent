@@ -457,6 +457,7 @@ def owed_on_leaving(home: Any, session_id: Optional[str]) -> str:
         if not session_id or not host_pin.placed_once(home):
             return ""
         from fabric.session import stub
+        host_pin.look_late(home, session_id)    # no turn of the conversation follows that would
         return owed_text(stub.all_owed(home, session_id)).replace("this chat", "the conversation that just ended")
     except OSError:     # a file of the hand-over that cannot be opened: the reset is not held for its line
         logger.warning("fabric: what session %s is owed could not be read at its reset", session_id, exc_info=True)
