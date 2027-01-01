@@ -193,6 +193,97 @@ def test_its_name_on_the_host_ends_no_run_of_the_card(req):
     assert fence != hs.HelperStub(COMMIT, {**req, "delegation_id": "del-2"}).fence
 
 
+NEW, OLD = "c" * 40, "d" * 40
+
+
+@pytest.fixture
+def two_builds(req, monkeypatch):
+    """Right after a deploy: ``full`` alone has the new commit, ``behind-1`` and ``behind-2`` the one before it."""
+    from hermes_cli import kanban_loop_host as klh, kanban_worker_pool as kwp
+    names = ("full", "behind-1", "behind-2")
+    monkeypatch.setattr(klh, "green_hosts", lambda: frozenset(names))
+    monkeypatch.setattr(klh, "commit_on", lambda host: NEW if host == "full" else OLD)
+    monkeypatch.setattr(klh, "_has_commit", lambda _c, floor: floor == hs.LIMITS_COMMIT)
+    monkeypatch.setattr(hs.loop, "login_url", lambda _task: "http://rig.test/v1")
+    monkeypatch.setattr(klh, "_door_hosts", lambda _url: None)
+    monkeypatch.setattr(kwp, "load_pool", lambda *_a, **_k: (
+        [SimpleNamespace(name=n, state="active", profiles=("alpha",)) for n in names], []))
+    monkeypatch.setattr("hermes_cli.kanban_headroom.load_table", lambda *_a: None)
+    return klh
+
+
+def test_with_the_one_host_of_the_new_build_full_it_runs_on_one_a_deploy_behind(req, two_builds, allocator, monkeypatch, tmp_path):
+    """Both ends at that host's commit, under the lease already held (t_2f759473)."""
+    from hermes_cli.fleet_placement import alloc_client
+
+    def admit(_consumer, candidates, job_id, **_kw):     # "full" has no room
+        allocator.asks.append(job_id)
+        free = [c for c in candidates if c != "full"]
+        return SimpleNamespace(host=free[0] if free else None, reservation_id="rid" if free else None, reason="no_headroom")
+    monkeypatch.setattr(alloc_client, "admit", admit)
+    monkeypatch.setattr("hermes_cli.kanban_worker_hosts.apply_placement", lambda *_a: None)
+    monkeypatch.setattr(hs, "_start", lambda _req, stub, *_a: {"commit": stub.commit})
+    served = []
+    monkeypatch.setattr(hs.loop, "serve", lambda _connect, start, stub: served.append((stub.commit, start["commit"])))
+    with pytest.raises(hs._OtherCommit) as other:
+        hs._run(req, NEW, tmp_path / "x.at")
+    assert other.value.commit == OLD and not served and not allocator.released
+    assert hs._run(req, OLD, tmp_path / "x.at")["host"].startswith("behind-")     # started again at that commit
+    assert served == [(OLD, OLD)] and allocator.released == ["rid"] and len(set(allocator.asks)) == 1
+
+
+def test_the_refusal_says_how_many_hosts_had_which_commit(req, two_builds, allocator, tmp_path):
+    allocator.answers = [None]
+    with pytest.raises(hs.NoHelper, match=f"no_capacity; hosts asked: 2 on {OLD[:12]}, 1 on {NEW[:12]}"):
+        hs._run(req, NEW, tmp_path / "x.at")
+
+
+def test_no_helper_runs_at_a_commit_without_the_credential_limits(two_builds, monkeypatch):
+    from gateway import kanban_wake_pool as pool
+    monkeypatch.setattr(two_builds, "_has_commit", lambda commit, _floor: commit == NEW)
+    assert hs.builds() == {"full": NEW}
+    monkeypatch.setattr(two_builds, "_has_commit", lambda *_a: None)      # git cannot say
+    assert hs.builds() == {}
+    with pytest.raises(pool.NoAnswer, match="no pool host is ready"):
+        pool._commit()
+
+
+_AGAIN = """
+import fcntl, json, os, sys
+sys.path.insert(0, @REPO@)
+from hermes_cli import kanban_helper_stub as hs
+def run(req, commit, at):
+    if commit == "c" * 40:
+        os.environ["A_LOADED_SECRET"] = "fake"
+        raise hs._OtherCommit("d" * 40)
+    lock = os.open(at.with_suffix(".lock"), os.O_RDWR)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        held = False
+    except BlockingIOError:
+        held = True
+    return {"ok": True, "pid": os.getpid(), "commit": commit, "held": held, "secret": "A_LOADED_SECRET" in os.environ}
+hs._run = run
+hs.record = lambda req, result: at_end.write_text(json.dumps(result))
+at_end = hs.Path(sys.argv[3]).with_suffix(".said")
+sys.exit(hs.main())
+"""
+
+
+def test_it_starts_again_at_the_other_commit_as_the_same_process_under_the_same_lock(req, tmp_path):
+    import fcntl
+    request = tmp_path / "x.json"
+    request.write_text(json.dumps(req), encoding="utf-8")
+    lock = os.open(tmp_path / "x.lock", os.O_CREAT | os.O_RDWR, 0o600)
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    child = subprocess.Popen([sys.executable, "-P", "-c", _AGAIN.replace("@REPO@", repr(str(REPO))), str(REPO), NEW, str(request)],
+                             pass_fds=(lock,), env=os.environ | {"HERMES_HOME": req["home"]})
+    os.close(lock)
+    assert child.wait(timeout=120) == 0
+    assert json.loads((tmp_path / "x.said").read_text()) == {
+        "ok": True, "pid": child.pid, "commit": OLD, "held": True, "secret": False}
+
+
 class _Clock:
     def __init__(self):
         self.now = 0.0
@@ -230,7 +321,7 @@ HOST = SimpleNamespace(name="pool-1")
 
 def test_the_lease_is_its_own_small_class_and_ends_by_itself(req, allocator):
     allocator.answers = [None, "pool-1"]
-    assert hs.lease(req, [HOST]) == (HOST, "rid")
+    assert hs.lease(req, [HOST], "") == (HOST, "rid")
     first, second = allocator.asks
     assert first["job_id"] == second["job_id"] and first["job"] == {"job_class": "kanban-helper"}
     assert first["footprint"]["ram_gb"] == 1.0 and first["ttl_s"] == hs.LIMIT_SECONDS + hs.LEASE_SPARE
@@ -242,7 +333,7 @@ def test_the_lease_is_its_own_small_class_and_ends_by_itself(req, allocator):
 def test_no_host_is_an_answer_within_a_minute(req, allocator, answers, why):
     allocator.answers = answers
     with pytest.raises(hs.NoHelper, match=why):
-        hs.lease(req, [HOST])
+        hs.lease(req, [HOST], "")
     assert allocator.clock.now <= hs.HOST_SECONDS
     assert allocator.released == (["rid"] if answers == ["elsewhere"] else [])
 
