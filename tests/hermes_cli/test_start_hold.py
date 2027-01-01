@@ -35,6 +35,17 @@ def tick(c, now=None):
     kb.recompute_ready(c, repair_waits=True)
 
 
+def merge(c, monkeypatch):
+    """The PR gate of one tick, with every PR merged. It runs before the tick repairs the waits."""
+    from hermes_cli import kanban_pr_gate as gate
+    monkeypatch.setenv('HERMES_KANBAN_SANDBOX', '1')
+    gate.clear_cache()
+    seen = gate.prefetch_pr_gate_states(
+        c, query_fn=lambda repo, n: {'state': 'MERGED', 'mergeCommit': {'oid': 'a' * 40}}, deploy_fn=lambda *_: False)
+    gate.reevaluate_pr_gates(c, prefetched=seen)
+    gate.clear_cache()
+
+
 def kinds(c, tid):
     return sorted(w.kind for w in waits.open_waits(c, tid, scope='park'))
 
@@ -76,17 +87,11 @@ def test_a_date_does_not_release_the_hold(c, home, mode, written):
 @pytest.mark.parametrize('mode', MODES)
 def test_a_merge_named_by_a_new_reason_does_not_release_the_hold(c, home, monkeypatch, mode):
     """Off starts the card when the PR merges."""
-    from hermes_cli import kanban_pr_gate as gate
-    monkeypatch.setenv('HERMES_KANBAN_SANDBOX', '1')
-    gate.clear_cache()
     rec.switch(home, waits=mode)
     tid = held(c)
     assert kb.block_task(c, tid, kind='capability', reason=PR)
     tick(c)
-    seen = gate.prefetch_pr_gate_states(
-        c, query_fn=lambda repo, n: {'state': 'MERGED', 'mergeCommit': {'oid': 'a' * 40}}, deploy_fn=lambda *_: False)
-    gate.reevaluate_pr_gates(c, prefetched=seen)
-    gate.clear_cache()
+    merge(c, monkeypatch)
     tick(c)
     if mode == 'off':
         assert status(c, tid) == 'ready'
@@ -131,6 +136,48 @@ def test_a_reconcile_that_withdrew_the_hold_is_repaired(c):
     c.execute("UPDATE task_waits SET state='withdrawn',closed_by='wait_reconcile' WHERE kind='start_hold'")
     tick(c)
     assert kinds(c, tid) == ['start_hold', 'time']
+
+
+@pytest.mark.parametrize('moment', ['date', 'merge'])
+def test_a_repark_that_withdrew_the_hold_without_a_closer_did_not_release_it(c, home, monkeypatch, moment):
+    """How the code before t_b4c6350f closed the hold at shadow, whenever the card was parked again."""
+    due = int(time.time()) + 600
+    rec.switch(home, waits='shadow')
+    tid = held(c)
+    if moment == 'date':
+        assert kb.schedule_task(c, tid, wake_at=due)
+    else:
+        assert kb.block_task(c, tid, kind='capability', reason='land it', wait='pr_merged:o/r#1')
+    c.execute("UPDATE task_waits SET state='withdrawn',closed_at=opened_at WHERE kind='start_hold'")
+    rec.switch(home, waits='on')
+    if moment == 'merge':
+        merge(c, monkeypatch)
+    tick(c, due)
+    assert (status(c, tid), kinds(c, tid)) == ('blocked', ['pr_merged'] * (moment == 'merge') + ['start_hold'])
+    assert waits.reconcile(c, apply=False) == []
+
+
+@pytest.mark.parametrize('release', ['merge', 'host', 'sweep'])
+def test_no_release_comes_before_the_first_repair(c, home, monkeypatch, release):
+    """A card held while the switch was off has no row for its hold until it is repaired."""
+    rec.switch(home, waits='off')
+    tid = held(c)
+    rec.switch(home, waits='on')
+    if release == 'host':
+        assert kb.block_task(c, tid, kind='transient', reason='out of process slots')
+        assert kb.requeue_host_transient_blocks(c, note='ok', now=int(time.time()) + 600) == []
+    else:
+        assert kb.block_task(c, tid, kind='capability', reason='land it', wait='pr_merged:o/r#1')
+        if release == 'merge':
+            merge(c, monkeypatch)
+        else:
+            seen = ','.join(str(w.id) for w in waits.open_waits(c, tid, scope='park') if w.kind != 'start_hold')
+            assert not kb.unblock_task(c, tid, expect_waits=seen)
+    assert status(c, tid) == 'blocked'
+    tick(c)
+    assert (status(c, tid), 'start_hold' in kinds(c, tid)) == ('blocked', True)
+    assert kb.unblock_task(c, tid)
+    assert status(c, tid) == 'ready'
 
 
 def test_the_hold_outlives_its_event(c):

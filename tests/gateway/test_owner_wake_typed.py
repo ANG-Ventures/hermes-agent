@@ -136,7 +136,7 @@ def test_a_date_that_passes_under_a_start_hold_wakes_the_owner(board):
     assert scan('on') == []
     kb.wake_due_scheduled(conn, now=due)
     assert kb.get_task(conn, task).status == 'blocked'
-    assert wake.TRIGGER_PRECONDITION in [trigger for _, trigger in scan('on')]
+    assert wake.TRIGGER_NEEDS_INPUT in [trigger for _, trigger in scan('on')]
 
 
 @pytest.mark.parametrize('decision', [True, False])

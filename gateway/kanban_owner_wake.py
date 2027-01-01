@@ -213,7 +213,7 @@ def classify_block(legacy: Optional[str], *, conn: sqlite3.Connection, task_id: 
 
 def _legacy_block(payload: Optional[dict]) -> Optional[str]:
     p = payload or {}
-    if str(p.get("kind") or "") == "needs_input":
+    if str(p.get("kind") or "") == "needs_input" or p.get("asks") == "release":   # kanban_db_waits.PAST_DATE
         return TRIGGER_NEEDS_INPUT
     if names_precondition(str(p.get("reason") or "")):
         return TRIGGER_PRECONDITION

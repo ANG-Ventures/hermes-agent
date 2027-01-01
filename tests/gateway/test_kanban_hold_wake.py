@@ -7,6 +7,8 @@ the block woke nobody: 11:37:33 "wake for t_b8cc2b1e ... sent as notify (host cp
 """
 from __future__ import annotations
 
+import time
+
 import pytest
 
 from gateway import kanban_owner_wake as ow
@@ -43,9 +45,10 @@ def gate(monkeypatch):
     return verdict
 
 
-def _operator_card(chat=CHAT, mode="notify+wake", assignee="daedalus"):
+def _operator_card(chat=CHAT, mode="notify+wake", assignee="daedalus", **kw):
     with kb.connect_closing() as conn:
-        tid = kb.create_task(conn, title="closer", assignee=assignee, session_id="operator:apollo", boomerang_wake=True)
+        tid = kb.create_task(conn, title="closer", assignee=assignee, session_id="operator:apollo", boomerang_wake=True,
+                             **kw)
         kbn.add_notify_sub(conn, task_id=tid, platform="discord", chat_id=chat, chat_type="group", user_id=HUMAN,
                            delivery_mode=mode, notifier_profile="default")
     return tid
@@ -71,6 +74,24 @@ def test_block_on_an_operator_card_wakes_the_subscribed_session_when_the_host_is
     assert len(handled) == 1 and tid in handled[0].text and "Need: approve hermes-home#21505" in handled[0].text
     assert handled[0].metadata["gateway_session_key"] == env["owner"].session_key
     assert len(_tick(env)) == 1, "one turn per block"
+
+
+@pytest.mark.parametrize("why", [BUSY, None])
+def test_a_date_that_passes_under_a_start_hold_is_one_turn(env, gate, waits_mode, why):  # health: allow F811 -- a pytest fixture
+    """With waits on, the card goes back to its hold and asks for the release. With them off it starts."""
+    gate["why"] = why
+    due = int(time.time()) + 600
+    tid = _operator_card(initial_status="blocked")
+    with kb.connect_closing() as conn:
+        assert kb.schedule_task(conn, tid, wake_at=due)
+    assert _tick(env) == []
+    with kb.connect_closing() as conn:
+        kb.wake_due_scheduled(conn, now=due)
+        assert kb.get_task(conn, tid).status == ("blocked" if waits_mode == "on" else "ready")
+    handled = _tick(env)
+    assert len(handled) == (waits_mode == "on")
+    assert all(tid in e.text and (why is None or "release the start hold" in e.text) for e in handled)
+    assert len(_tick(env)) == len(handled), "one turn per date"
 
 
 def test_block_the_subscription_woke_itself_is_one_turn(env, gate):  # health: allow F811 -- a pytest fixture

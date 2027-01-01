@@ -1103,7 +1103,9 @@ def _repair(conn, task_id, status, body, waits, *, apply):
             stale = False
         if state != 'open':
             # A deliberate close is not a hole. Never resurrect a predicate from this park.
-            if closer != 'wait_reconcile' and not stale and (carried or origin is not None or (eid is None and audit)):
+            # A hold that a later park withdrew (no closer, before t_b4c6350f) was not released.
+            superseded = closer == 'wait_reconcile' or (wid in holds and state == 'withdrawn' and closer is None)
+            if not superseded and not stale and (carried or origin is not None or (eid is None and audit)):
                 missing.discard((name, target, due))
         elif (name == 'breaker' and writer in ('event', 'backfill') and kind == 'gave_up'
               and (_counter_only(data) or (not data.get('block_kind') and release_by != 'auto'))):
@@ -1205,7 +1207,9 @@ def recheck(conn, task_ids):
 
 
 # The block that puts a card back under its start hold. "waiting for" makes it a wake (kanban_owner_wake).
-PAST_DATE = {'reason': 'its date has passed; waiting for the operator to release the start hold', 'source': 'initial_status'}
+# ``asks``: it is a question to the operator, so it reaches the subscriber of an operator-homed card too.
+PAST_DATE = {'reason': 'its date has passed; waiting for the operator to release the start hold',
+             'source': 'initial_status', 'asks': 'release'}
 
 
 def held_past_date(conn, task_id):
@@ -1255,12 +1259,10 @@ def pr_cards(conn, contexts=None):
             snapshot = tuple(rows)
             if contexts is None or contexts.get(tid) == (snapshot, None):
                 cards[tid] = snapshot, refs
-        # Edits while projection was off leave even corrected writers stale.
-        # Preview only projected candidates; explicit waits are authoritative.
-        projected = [tid for tid, (rows, refs) in cards.items()
-                     if any(r.id in refs and r.source in ('event', 'backfill') for r in rows)]
-        if projected:
-            for tid in reconcile(conn, projected, apply=False):
+        # Edits while projection was off leave even corrected writers stale. Beside an explicit wait, a start hold from
+        # that time can have no row yet. The tick repairs both after this gate.
+        if cards:
+            for tid in reconcile(conn, list(cards), apply=False):
                 cards.pop(tid, None)
         return cards
     except (records.RecordsUnreadable, sqlite3.Error, ValueError, AttributeError) as exc:

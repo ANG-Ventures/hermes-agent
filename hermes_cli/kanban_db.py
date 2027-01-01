@@ -18032,6 +18032,9 @@ def _unblock_expectation_holds(
     status = _task_status(conn, task_id)
     if status not in ("blocked", "scheduled"):
         return False
+    # A start hold can have no row yet: repaired first, it is a wait the caller did not see.
+    if expect_waits is not None and not _kwaits.recheck(conn, [task_id]):
+        return False
     if expect_waits is not None and {w.id for w in _kwaits.open_waits(conn, task_id, scope="park")} != {
             int(n) for n in expect_waits.split(",") if n.strip()}:
         return False
@@ -18125,7 +18128,7 @@ def unblock_task(
                     _append_event(conn, task_id, "blocked", _kwaits.PAST_DATE)
                 return held == 'start_hold'
         if expect_host_wait is not None:
-            if _kwaits.mode() != 'on' or _task_status(conn, task_id) != 'blocked':
+            if _kwaits.mode() != 'on' or _task_status(conn, task_id) != 'blocked' or not _kwaits.recheck(conn, [task_id]):
                 return False
             current = _kwaits.answer('host_check', task_id, lambda: None,
                                      lambda: _kwaits.host_wait(conn, task_id), hold=None)
