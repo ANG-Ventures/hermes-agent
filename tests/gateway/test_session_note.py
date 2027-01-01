@@ -6,6 +6,7 @@ placed files. What the model is sent is proved in ``tests/e2e/core/chaos/test_ga
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import threading
 import time
@@ -258,6 +259,30 @@ def test_a_line_waits_while_a_message_is_queued(env):
     assert _write_owed(env) is True and len(_rows(env)) == 2
     queued.clear()
     assert _write_owed(env) is False and _rows(env)[-1] == ("user", LINE)
+
+
+def test_a_message_queued_while_the_profile_is_bound_keeps_the_line_waiting(env, monkeypatch):
+    """Binding the chat's profile awaits; a message queued meanwhile must still be seen."""
+    _save(env)
+    queued = env.runner._session_state(env.chat.session_key).conversation.queued_events
+
+    @contextlib.asynccontextmanager
+    async def binding(_source):
+        queued.append(_message(env, "next"))
+        yield
+
+    monkeypatch.setattr(env.runner, "_async_profile_scope_for_source", binding)
+    assert _write_owed(env) is True and len(_rows(env)) == 2
+
+
+def test_the_saved_line_is_made_durable_before_the_answer(env, monkeypatch):
+    synced = []
+    monkeypatch.setattr(sn, "fsync_directory", lambda path: synced.append((path, env.state.path.exists())))
+
+    async def body(send):
+        assert await send() == {"written": True}
+        assert synced == [(env.state.path.parent, True)]
+    _with_verb(env, body)
 
 
 def test_a_crash_between_the_row_and_the_state_write_does_not_repeat_the_line(env, monkeypatch):

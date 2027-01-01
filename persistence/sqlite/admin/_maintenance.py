@@ -31,12 +31,13 @@ from .._schema_ddl import (
     _FTS5_SHADOW_SUFFIXES, FTS_SQL, FTS_STALE_KEY, FTS_STORAGE_VERSION, FTS_TOOL_CONTENT_PREFIX_CHARS, FTS_TRIGRAM_SQL,
     SCHEMA_VERSION, fts_layout_current, fts_layout_drift,
 )
+from ..conversation._store.retirement import INDEX_SCRUB_DUE
 from ..conversation._store.search import (
     _BASE_BOUNDARY_SWEEP_SQL, _CHUNK_INSERT_SQL, _HOLDER_SCAN_INTERVAL_S, _OPTIMIZE_CHUNK_ATTEMPTS,
     _TRIGRAM_BOUNDARY_SWEEP_SQL, _TRIGRAM_CHUNK_INSERT_SQL, _VACUUM_TICK_S, _backfill_progress, _BackfillProgress,
     fts_rebuild_status,
 )
-from ..housekeeping._index_scrub import optimize_index
+from ..housekeeping._index_scrub import optimize_index, settle_index_scrub
 from . import _reconcile
 from ._base import AdminFile
 
@@ -84,10 +85,15 @@ def _optimize_fts(holder: StoreHolder) -> int:
     with holder._lock:
         holder._raise_if_db_replaced()
         conn = holder._conn if holder._conn is not None else holder._reopen_after_close_locked(context="write")
-        for tbl in _present_fts_tables(holder):
+        tables, due = _present_fts_tables(holder), None
+        for tbl in tables:
             try:
                 conn.execute("BEGIN IMMEDIATE")
+                if not optimized:  # a delete after this is newer than the merge of the first index
+                    due = _meta_row(conn, INDEX_SCRUB_DUE)
                 optimize_index(conn, tbl)
+                if optimized == len(tables) - 1:  # else the gateway's pass would write them all again
+                    settle_index_scrub(conn, due[0] if due else None)
                 conn.commit()
                 optimized += 1
             except sqlite3.DatabaseError as exc:  # SQLITE_CORRUPT is not an OperationalError

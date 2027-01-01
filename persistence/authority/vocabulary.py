@@ -86,6 +86,7 @@ def admission_fingerprint(*, canonical_target: str, payload: Any) -> str:
 
 
 REPLY_SURFACES = frozenset({"desktop", "cli", "tui"})
+_NATIVE_NOTES = frozenset({"written", "one_message", "delivery_id"})
 
 
 def retry_input(payload: Any) -> Any:
@@ -104,12 +105,12 @@ def retry_input(payload: Any) -> Any:
             for row in turn["history"]
         ]
         payload = {**payload, "api_turn_v1": {**turn, "history": history}}
-    # Who wrote which part of the text, and whether it is one message: the gateway's own notes, absent from a row an
-    # earlier build committed.
+    # Who wrote which part of the text, whether it is one message and what its adapter names the delivery by: the
+    # gateway's own notes, absent from a row an earlier build committed.
     native = payload.get("native_text_v1") if isinstance(payload, dict) else None
-    if isinstance(native, dict) and ("written" in native or "one_message" in native):
+    if isinstance(native, dict) and not native.keys().isdisjoint(_NATIVE_NOTES):
         payload = {**payload, "native_text_v1": {key: value for key, value in native.items()
-                                                 if key not in ("written", "one_message")}}
+                                                 if key not in _NATIVE_NOTES}}
     cli = payload.get("cli_turn_v1") if isinstance(payload, dict) else None
     if isinstance(cli, dict) and "host_prompt" in cli:
         cli = {key: value for key, value in cli.items() if key != "host_prompt"}

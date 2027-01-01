@@ -203,7 +203,7 @@ def test_atomic_yaml_write_restores_owner_on_real_symlink_target(
     monkeypatch.setattr("utils.files.preserve_file_owner", lambda _path: (123, 456))
     monkeypatch.setattr(
         "utils.files.os.chown",
-        lambda path, uid, gid: chown_calls.append((Path(path), uid, gid)),
+        lambda path, uid, gid, **_: chown_calls.append((Path(path), uid, gid)),
     )
 
     atomic_yaml_write(link, {"new": True})
@@ -228,7 +228,7 @@ def test_atomic_roundtrip_yaml_save_restores_owner(
     monkeypatch.setattr("utils.files.preserve_file_owner", lambda _path: (345, 678))
     monkeypatch.setattr(
         "utils.files.os.chown",
-        lambda path, uid, gid: chown_calls.append((Path(path), uid, gid)),
+        lambda path, uid, gid, **_: chown_calls.append((Path(path), uid, gid)),
     )
 
     atomic_roundtrip_yaml_save(target, {"model": {"provider": "nvidia"}})

@@ -29,6 +29,15 @@ from hermes_cli import kanban_records as rec
 from hermes_cli.kanban_records_prs import IMPLEMENTS, _key, prs_for_card
 from hermes_cli.kanban_review_schema import HEAD_SHA_PATTERN
 
+
+def _said(payload: Optional[str]) -> dict:
+    """An event's payload. One that is no JSON object says nothing, as for the event readers: the card must stay
+    completable."""
+    from hermes_cli.kanban_db import _json_dict
+
+    return _json_dict(payload)
+
+
 APPROVED, CHANGES_REQUESTED, WITHDRAWN = "approved", "changes_requested", "withdrawn"
 BLOCKS = ("blocked", "block_loop_detected", "dependency_wait")
 WAITS = ("blocked", "scheduled", "todo", "triage")
@@ -167,7 +176,7 @@ def _conclude(conn: sqlite3.Connection, task_id: str, cycle_id: Optional[int], o
     NULL, and nothing is taken from a record about another PR. ``by`` None: another process ended it."""
     event = None if raw else conn.execute(
         "SELECT kind, payload, actor_profile, run_id FROM task_events WHERE id = ?", (seen.event,)).fetchone()
-    kind, said, actor = (event[0], json.loads(event[1] or "{}") or {}, event[2]) if event else ("", {}, None)
+    kind, said, actor = (event[0], _said(event[1]), event[2]) if event else ("", {}, None)
     if event:
         have = conn.execute("SELECT id FROM pr_verdicts WHERE task_id = ? AND event_id = ?", (task_id, seen.event)).fetchone()
         if have:   # another process saw this end first; who did it is known here
@@ -178,8 +187,8 @@ def _conclude(conn: sqlite3.Connection, task_id: str, cycle_id: Optional[int], o
     # may belong to a different reviewer and a different head.
     run_id = event[3] if kind == "changes_requested" else None
     if run_id is None:
-        run = conn.execute(f"SELECT run_id {_EVENTS} ('claimed') AND id > ? AND id <= ? AND json_extract(payload, "
-                           "'$.source_status') = 'review' ORDER BY id DESC LIMIT 1", (task_id, opened, seen.event)).fetchone()
+        run = conn.execute(f"SELECT run_id {_EVENTS} ('claimed') AND id > ? AND id <= ? AND json_valid(payload) AND "
+                           "json_extract(payload, '$.source_status') = 'review' ORDER BY id DESC LIMIT 1", (task_id, opened, seen.event)).fetchone()
         run_id = run[0] if run else None
     record, comment_id = _run_record(conn, task_id, run_id) if run_id is not None else ({}, None)
     target = _pr({"pr": f"{said.get('repo')}#{said.get('pr')}"}) if kind == "sendback" else \
@@ -228,7 +237,7 @@ def _routed(conn: sqlite3.Connection, task_id: str) -> tuple:
 
     for (metadata,) in conn.execute("SELECT metadata FROM task_runs WHERE task_id = ? AND metadata IS NOT NULL "
                                     "ORDER BY id DESC", (task_id,)):
-        refs = split_fleet(extract_pr_refs(*recorded_pr_refs(json.loads(metadata))))[0]
+        refs = split_fleet(extract_pr_refs(*recorded_pr_refs(_said(metadata))))[0]
         if refs:
             return _key(refs[0].repo, refs[0].number)
     return None, None
@@ -264,7 +273,7 @@ def _ended_by_event(conn: sqlite3.Connection, task_id: str, after: int, before: 
     for event, kind, payload, at in conn.execute(
             f"SELECT id, kind, payload, created_at {_EVENTS} ('changes_requested', 'sendback', 'completed', 'archived', "
             "'triage_resolved', 'reopened') AND id > ? AND id < ? ORDER BY id", (task_id, after, before)):
-        said = json.loads(payload or "{}") or {}
+        said = _said(payload)
         if kind == "reopened":   # voids the completion: the review goes on, or was withdrawn
             if end and said.get("to_status") != "review":
                 return WITHDRAWN, end[1]
@@ -348,7 +357,7 @@ def _entered_again(conn: sqlite3.Connection, task_id: str, after: int, before: i
     """Between the two events a raw move brought the card back to review after its review had ended."""
     for event, left in conn.execute(
             f"SELECT id, json_extract(payload, '$.review_exit_id') {_EVENTS} ('review_requested') AND id > ? AND id < ? "
-            "AND json_extract(payload, '$.source') = 'lifecycle_entry_repair'", (task_id, after, before)).fetchall():
+            "AND json_valid(payload) AND json_extract(payload, '$.source') = 'lifecycle_entry_repair'", (task_id, after, before)).fetchall():
         came = conn.execute("SELECT old_status FROM task_status_audit WHERE task_id = ? AND new_status = 'review' AND "
                             "old_status != 'review' AND id > ? ORDER BY id LIMIT 1", (task_id, left)).fetchone()
         if brought_back(conn, task_id, event):
@@ -364,7 +373,7 @@ def _ended_raw(conn: sqlite3.Connection, task_id: str, row: tuple, seen: _Seen) 
     With the event that opened the cycle gone, an older hand-off is another round's: the times tell the entry."""
     opened = conn.execute(f"SELECT payload {_EVENTS} ('review_requested') AND id <= ? AND EXISTS (SELECT 1 FROM "
                           "task_events WHERE id = ?) ORDER BY id DESC LIMIT 1", (task_id, row[1] or 0, row[1])).fetchone()
-    gone = json.loads(opened[0] or "{}").get("review_exit_id") if opened else None
+    gone = _said(opened[0]).get("review_exit_id") if opened else None
     entries = "FROM task_status_audit WHERE task_id = ? AND new_status = 'review' AND old_status != 'review'"
     entered = conn.execute(f"SELECT min(id) {entries} AND id > ?", (task_id, gone)).fetchone()[0] or gone \
         if gone is not None else conn.execute(f"SELECT max(id) {entries} AND changed_at <= ?", (task_id, row[2])).fetchone()[0]
@@ -400,7 +409,7 @@ def _current(conn: sqlite3.Connection, task_id: str, seen: _Seen) -> Optional[tu
     swaps = _review_cycle_scan(conn, task_id, seen.event)[0]
     if swaps or given:
         conn.execute("UPDATE review_cycles SET reviewer = ? WHERE id = ?",
-                     (swaps[-1] if swaps else json.loads(given[0]).get("reviewer"), row[0]))
+                     (swaps[-1] if swaps else _said(given[0]).get("reviewer"), row[0]))
     return row
 
 
@@ -511,7 +520,8 @@ def assignment_stamp(conn: sqlite3.Connection, task_id: str, before: int = sys.m
     return int(_review_cycle_scan(conn, task_id, before, stamp=(row[1], bool(row[0]), bool(row[0] or woke)))[1])
 
 
-def named_outside(conn: sqlite3.Connection, task_id: str, event: int, payload: Any) -> bool:
+def named_outside(conn: sqlite3.Connection, task_id: str, event: int, payload: Any,
+                  waits: tuple[str, ...] = WAITS) -> bool:
     """The ``assigned`` event was made while the review waited outside review. It says which status it was made in; that
     counts more than the order of the events, for the one that took the card out of review may be pruned. Without a
     status (an older version's, or the stamp was off) only the order is left, and a finished card waits for nothing."""
@@ -520,7 +530,7 @@ def named_outside(conn: sqlite3.Connection, task_id: str, event: int, payload: A
 
     status = status_after(payload)
     if status:
-        return status in WAITS
+        return status in waits
     last = conn.execute(f"SELECT kind {_EVENTS} ('completed', 'reopened', 'descendant_invalidated') AND id < ? "
                         "ORDER BY id DESC LIMIT 1", (task_id, event)).fetchone()
     return not (last and last[0] == "completed") and not _review_cycle_scan(conn, task_id, event + 1)[1]
@@ -698,7 +708,7 @@ def record_reopened(conn: sqlite3.Connection, task_id: str, to_status: str, revi
     def read() -> tuple[_Seen, Optional[int], Optional[int], dict]:
         asked = _newest(conn, task_id, "review_requested")
         row = conn.execute("SELECT payload FROM task_events WHERE id = ?", (asked,)).fetchone()
-        return _seen(conn, task_id, "reopened", moved=True), _newest(conn, task_id, "completed"), asked, json.loads(row[0]) if row else {}
+        return _seen(conn, task_id, "reopened", moved=True), _newest(conn, task_id, "completed"), asked, _said(row[0]) if row else {}
 
     now = rec.prepare("reviews", read)
     if now is None:

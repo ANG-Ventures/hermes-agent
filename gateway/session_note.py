@@ -27,6 +27,7 @@ from gateway import host_pin
 from gateway.control_address import AddressRefused, control_address
 from gateway.inbound_record import off_loop
 from gateway.kanban_boomerang_wake import BoomerangWakeState, _gateway_stopping
+from utils import fsync_directory
 
 logger = logging.getLogger(__name__)
 
@@ -106,10 +107,6 @@ async def _write(runner: Any, note_id: str, row: dict) -> bool:
     adapter = runner._delivery_adapter_for(source) if source is not None else None
     if adapter is None:
         return False
-    state = runner._peek_session_state(key)
-    if adapter._pending_messages.get(adapter._source_session_key(source)) or (
-            state is not None and state.conversation.queued_events):
-        return False
 
     async def between_turns() -> bool:
         # The chat's guard is held: a message that arrives now starts its turn, and reads the history, after this.
@@ -121,6 +118,11 @@ async def _write(runner: Any, note_id: str, row: dict) -> bool:
         return True
 
     async with runner._async_profile_scope_for_source(source):
+        # No await from here until ``run_when_idle`` has the guard: nothing can be queued after this look.
+        state = runner._peek_session_state(key)
+        if adapter._pending_messages.get(adapter._source_session_key(source)) or (
+                state is not None and state.conversation.queued_events):
+            return False
         return await run_when_idle(runner, key, source, between_turns) is True
 
 
@@ -193,6 +195,7 @@ def verb(runner: Any, loop: asyncio.AbstractEventLoop) -> Any:
         note_id = secrets.token_hex(8)
         try:    # on this thread, after the wait above: a refused call can never have saved its line
             state.put_handback(note_id, row)
+            fsync_directory(state.path.parent)  # the rename too, before the caller is told and forgets the line
         except OSError as exc:
             return refuse(f"the line could not be saved: {type(exc).__name__}")
         logger.info("control note %s: saved (%d characters)", note_id, len(row["text"]))

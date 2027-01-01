@@ -124,6 +124,18 @@ def _default_rows(cls, table, tail, args):
                     c.execute(f'SELECT * FROM {table} WHERE repo=? AND number=? {tail}', args)]
 
 
+def card_held(c, tid):
+    """An operator's ``merge-hold:`` comment holds the card: its row is open. Always False while ``records.holds`` is not
+    on, and on a board that has no rows yet."""
+    from hermes_cli import record_switch
+
+    if record_switch.mode('holds') != 'on' or not c.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pr_holds'").fetchone():
+        return False
+    return c.execute("SELECT 1 FROM pr_holds WHERE task_id=? AND repo IS NULL AND blocks='derived' AND cause='operator' "
+                     'AND lifted_at IS NULL', (tid,)).fetchone() is not None
+
+
 def change_of(repo, number, head):
     rows = _default_rows(Change, 'pr_changes', 'AND head_sha=?', (*_key(repo, number), head.lower()))
     return rows[0] if rows else None
@@ -429,13 +441,13 @@ def _parks(c, tid):
 
 
 def _from_parks(rows, parks):
-    """``rows`` with a park's successor in another repo counted from the park. Its hand-back is of the run that the park
-    ended, so :func:`_history` counts it from the start of that run, next to the PR it replaced or even before it
-    (296b8c5694d5). Half a second after: what the same hand-back gave, and a line of that second, come first."""
+    """``rows`` with a park's successor counted from the park. Its hand-back is of the run that the park ended, so
+    :func:`_history` counts it from the start of that run, next to the PR it replaced or even before it (296b8c5694d5).
+    Half a second after: what the same hand-back gave, and a line of that second, come first."""
     def dated(row):
         # The park writes its event after the row: it can be of the next second.
-        first = min((when for old, new, when in parks
-                     if new == row.pr and old[0] != new[0] and row.since < when <= row.given + 1), default=None)
+        first = min((when for _, new, when in parks
+                     if new == row.pr and row.since < when <= row.given + 1), default=None)
         if first is None or row.since == row.given:   # the card's own record says when it got the PR
             return row
         at = min(first, row.given) + .5
@@ -701,7 +713,7 @@ def link_declared(c, tid):
         _write_links(c, declared, when=lines)
         on_commit(c, lambda: _end_closed(made))
 
-    if record_switch.mode('prs') == 'shadow':   # its row is written after the commit, whatever the mode of links
+    if record_switch.write_mode('prs') == 'shadow':   # its row is written after the commit, whatever the mode of links
         on_commit(c, write)
     else:
         write()

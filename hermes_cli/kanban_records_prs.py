@@ -190,6 +190,41 @@ def record_handback(conn: sqlite3.Connection, task_id: str, metadata: Optional[d
     _link_declared(conn, task_id)
 
 
+def record_edited(conn: sqlite3.Connection, task_id: str, was: Optional[dict], metadata: Optional[dict], *,
+                  run_id: int) -> None:
+    """An operator replaced the metadata ``was`` of the finished run. A PR that only it named was never the card's: its
+    row ends as a mistake, and the card that had claimed the PR after this one implements it. A row that a correction by
+    hand, the PR's own branch or another run stands behind stays."""
+    if metadata is None:
+        return
+    from hermes_cli import kanban_db as kb
+
+    given: list[str] = []
+
+    def rows() -> None:
+        from hermes_cli.kanban_open_pr import extract_pr_refs, recorded_pr_refs
+
+        def named(said) -> set:
+            return {_key(ref.repo, ref.number) for ref in extract_pr_refs(*recorded_pr_refs(said))}
+
+        for repo, number in named(was) - {key for run in kb.list_runs(conn, task_id) for key in named(run.metadata)}:
+            conn.execute("UPDATE card_prs SET ended_at = ?, end_reason = 'mistake' WHERE task_id = ? AND repo = ? AND number = ? "
+                         "AND source IN ('handback', 'rebuilt') AND (run_id IS NULL OR run_id = ?) "
+                         "AND (ended_at IS NULL OR end_reason = 'merged')", (int(time.time()), task_id, repo, number, run_id))
+            # Only a claim that lost to another card's is a hand-back or an opened PR with the role works_on.
+            heir = _implementer(conn, repo, number) is None and conn.execute(
+                "SELECT id, task_id FROM card_prs WHERE repo = ? AND number = ? AND role = 'works_on' AND ended_at IS NULL "
+                "AND task_id != ? AND source IN ('handback', 'opened') ORDER BY id LIMIT 1", (repo, number, task_id)).fetchone()
+            if heir:
+                conn.execute("UPDATE card_prs SET role = 'implements', created_at = ? WHERE id = ?", (int(time.time()), heir[0]))
+                given.append(heir[1])
+
+    rec.write(conn, "prs", rows)
+    for card in given:
+        _link_declared(conn, card)
+    record_handback(conn, task_id, metadata, run_id=run_id)
+
+
 def record_comment(conn: sqlite3.Connection, task_id: str, body: str, *, run_id: Optional[int]) -> None:
     """An approval that names a fleet PR this board has no row for: the card works on it."""
     if "review_coverage:" not in body:
