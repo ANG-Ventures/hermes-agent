@@ -10,7 +10,7 @@ import logging
 import os
 import re
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Collection, NamedTuple, Optional
 
 from hermes_cli.providers import (
@@ -2117,6 +2117,24 @@ def _build_switch_result(st: _Switch) -> ModelSwitchResult:
         model_info=model_info, is_global=st.is_global, alias_endpoint_applied=st.alias_endpoint_applied)
 
 
+def _listed_local_tag(st: _Switch) -> Optional[_Switch]:
+    """The switch that keeps an Ollama-style tag (``solar:10.7b``, ``mistral:7b``) on the user's own server when that
+    server lists it, although its first word also names a provider. None: it is ``provider:model``."""
+    from hermes_cli.models import fetch_api_models
+    from hermes_cli.models_validate import _is_self_hosted_provider
+    if (not st.probe_catalog or st.new_model.count(":") != 1 or "/" in st.new_model
+            or not (_is_self_hosted_provider(st.current_provider) or st.current_provider in (st.user_providers or {}))):
+        return None
+    # A short first look (the probe makes up to four tries): a switch away from a server that hangs must not wait long.
+    if st.new_model not in (fetch_api_models(st.current_api_key, st.current_base_url, timeout=1.5) or ()):
+        return None
+    local = replace(st)
+    try:
+        return local if _resolve_switch_credentials(local) is None and _validate_switch(local) is None else None
+    except LoopbackLaneRefused:
+        return None
+
+
 def switch_model(
     raw_input: str, current_provider: str, current_model: str, current_base_url: str = "",
     current_api_key: str = "", is_global: bool = False, explicit_provider: str = "",
@@ -2165,6 +2183,8 @@ def switch_model(
     if not explicit_provider:
         inline_provider = _parse_inline_provider_model(raw_input, current_provider, user_providers, custom_providers)
         if inline_provider is not None:
+            if (local := _listed_local_tag(st)) is not None:
+                return _build_switch_result(local)
             st.explicit_provider, st.new_model = inline_provider
         else:
             _raw_slug = raw_input.strip()

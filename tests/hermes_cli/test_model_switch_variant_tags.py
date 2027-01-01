@@ -108,3 +108,25 @@ def test_a_local_server_gets_the_id_it_lists(local_server, monkeypatch, provider
     monkeypatch.setenv("LM_BASE_URL", url)
     result = switch_model(typed, provider, "other", current_base_url=url, current_api_key="test-value")
     assert (result.success, result.target_provider, result.new_model) == (True, provider, listed), result.error_message
+
+
+@pytest.mark.parametrize("provider", ["lmstudio", "ollama", "local", "custom", "vllm", "box"])
+@pytest.mark.parametrize("typed, selects", [  # Ollama models whose first word also names a provider
+    ("solar:10.7b", "upstage"), ("nemotron:70b", "nvidia"), ("mistral:7b", "mistral")])
+def test_a_tag_the_local_server_lists_is_not_a_provider(local_server, monkeypatch, provider, typed, selects):
+    url = f"http://127.0.0.1:{local_server.server_port}/v1"
+    monkeypatch.setenv("LM_BASE_URL", url)
+    monkeypatch.setenv(f"{selects.upper()}_API_KEY", "test-value")
+    providers = {"box": {"base_url": url, "api_key": "test-value"},
+                 "mistral": {"base_url": "http://127.0.0.1:1/v1", "api_key": "test-value"}}  # models.dev is off in tests
+
+    def switch(raw):
+        result = switch_model(raw, provider, "other", current_base_url=url, current_api_key="test-value",
+                              user_providers=providers)
+        return result.target_provider, result.new_model, result.base_url
+
+    local_server.listed = [typed]
+    assert switch(typed) == (provider, typed, url)
+    assert switch(f"{selects}:other-model")[0] == selects
+    local_server.listed = ["other:1b"]
+    assert switch(typed)[0] == selects  # not on the server: still provider:model
