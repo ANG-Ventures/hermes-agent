@@ -1231,6 +1231,28 @@ def test_the_flat_form_records_the_pr_its_reason_names(home, conn, github, monke
     assert (said["pr"], said["head_sha"]) == (f"{REPO}#{number}", head if isinstance(head, str) else f"{head:040x}")
 
 
+@pytest.mark.parametrize("reason, finding, want", [
+    # live send-backs 4944673 and 5187814: the opening PR is approved or merged, the fault is in the routed one
+    ("Apollo's call. (1) hermes-home#12 read whole. Sound. Stamping.\n" + "x " * 50 + "(2) hermes-home#11: drop your row.",
+     "hermes-home#11 adds a key main already has", 11),
+    ("half in. hermes-home#12 merged and live. " + "x " * 50 + "One round on #11", "#11 red in setup", 11),
+    ("hermes-home#12 lands as it is, " + "x " * 50 + "but only after #11: fix its P1", "a false confirmation", 11),   # nobody says which
+    ("hermes-home#12 and " + "x " * 50 + "#11", "#12 and #11 are both red", 11),
+    ("hermes-home#12 is sound, stamping. One fault left.", "hermes-home#11 adds a key main already has", 11),
+    # 4587965: the PR left alone is named too; the finding says which one is sent back
+    ("hermes-home#12 only: its lint is red. " + "x " * 50 + "Do NOT push to hermes-home#11.", "hermes-home#12 lint red", 12),
+])
+def test_a_reason_that_names_several_prs_moves_the_record_only_to_the_one_its_finding_names(
+        home, conn, github, reason, finding, want):
+    from tests.hermes_cli.test_kanban_records_prs import _cli
+
+    tid = _in_review(conn, metadata={"pr_urls": [OWN, OTHER]})
+    assert _cli("request-changes", tid, "--body", reason, "--finding", finding, "--lens", "all=done",
+                "--operator", "apollo: reader") == 0
+    said = [e.payload for e in kb.list_events(conn, tid) if e.kind == "changes_requested"][-1]
+    assert (said["pr"], said["head_sha"]) == (f"{REPO}#{want}", f"{want:040x}")
+
+
 @pytest.mark.parametrize("record, head, base", [
     # GitHub's base is not the base the reviewer saw: with none in the record there is none
     ({"head_sha": "n/a: not read"}, None, None),                         # nor is GitHub's head the one he read
