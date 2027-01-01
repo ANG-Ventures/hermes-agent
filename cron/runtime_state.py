@@ -1448,13 +1448,18 @@ RESTORABLE_TABLES = ("job_runtime", *_RESTORED_TABLES)
 SALVAGED_TABLES = (*RESTORABLE_TABLES, "pending_runtime")
 
 
+# The ``occ:`` rows of mirror_state, which say for which jobs the occurrences decide: they go with the occurrences.
+_OCC_MARKERS = "mirror_state"
+
+
 def restorable_rows(conn: sqlite3.Connection) -> Dict[str, List[tuple]]:
-    return {t: conn.execute(f"SELECT * FROM {t}").fetchall() for t in RESTORABLE_TABLES}
+    return {**{t: conn.execute(f"SELECT * FROM {t}").fetchall() for t in RESTORABLE_TABLES},
+            _OCC_MARKERS: conn.execute("SELECT * FROM mirror_state WHERE k GLOB 'occ:*'").fetchall()}
 
 
 def _put_rows(conn: sqlite3.Connection, tables: Dict[str, List[Any]]) -> None:
     for table, rows in tables.items():
-        conn.execute(f"DELETE FROM {table}")
+        conn.execute(f"DELETE FROM {table}" + (" WHERE k GLOB 'occ:*'" if table == _OCC_MARKERS else ""))
         for row in rows:
             conn.execute(f"INSERT INTO {table} VALUES ({','.join('?' * len(row))})", row)
 
@@ -1496,6 +1501,8 @@ def stage_restored_rows(conn: sqlite3.Connection, gen: str, shown: Dict[str, Lis
     shown = {table: shown.get(table, []) for table in restored}
     _put_rows(conn, shown)
     changed = {t: restored[t] for t in _RESTORED_TABLES if restored[t] != shown[t]}
+    if restored[_OCC_MARKERS]:  # also unchanged ones: applying the generation takes the marker of each job in it
+        changed[_OCC_MARKERS] = restored[_OCC_MARKERS]
     stage_pending(conn, gen, rows, {row[0] for row in shown["job_runtime"]} - rows.keys(),
                   records={"restored": changed} if changed else None)
 
@@ -1780,8 +1787,6 @@ def merged_jobs(jobs_file: Path, *, strict: bool = False,
         try:
             conn.execute("BEGIN")
             if complete:
-                if has_authoritative_open_occurrences(conn, jobs_file.parent.parent):
-                    raise OpenOccurrencesNotPortable(OPEN_OCCURRENCES_HINT)
                 records = _portable_records(conn)
             for job_id, fields in conn.execute(
                     "SELECT job_id, fields FROM job_runtime").fetchall():
@@ -1833,10 +1838,6 @@ OPEN_OCCURRENCES_HINT = ("open occurrences under row authority: set records.cron
                          "scan once on each owning host, then export")
 
 
-class OpenOccurrencesNotPortable(ValueError):
-    """The fields alone cannot represent the authoritative slots yet."""
-
-
 def has_authoritative_open_occurrences(conn: sqlite3.Connection, home: Path) -> bool:
     from hermes_cli.record_switch import profile_mode
 
@@ -1854,7 +1855,8 @@ def fold_staged_copy(cron_dir: Path) -> bool:
     """For a STAGED copy of a cron dir (profile export): rewrite its jobs.json as the merged view
     and delete the database + sidecars, so the archive carries runtime text only inside jobs.json,
     where the export's secret scrubber reads it. Never call on a live store (no lock taken).
-    Raises OpenOccurrencesNotPortable when an open slot is still authoritative.
+    The occurrences go into it too, under ``occurrence_store.SNAPSHOT_KEY``; ``store_pair`` puts them back on the
+    other side. Raises ``occurrence_store.SnapshotRefused``, nothing written, when they are damaged or ambiguous.
     All or nothing (Prism 93002a296759): returns False (database kept, nothing written) when it
     cannot fold EVERY row: no definitions, the database cannot be read in full, a row is not a
     JSON object, or a row's job is not in jobs.json (dropping the db would lose it, and keeping it
@@ -1862,6 +1864,8 @@ def fold_staged_copy(cron_dir: Path) -> bool:
     The copy holds the jobs this store would run, with their overrides. A retirement does not follow a
     job to another home, cleared or not; raises ``RetiredJobsNotPortable``, nothing written, when
     dropping one would lose the definition or overrides it keeps."""
+    from cron import occurrence_store  # late: readers load this file by path
+
     cron_dir = Path(cron_dir)
     jobs_file = cron_dir / "jobs.json"
     if not db_path(cron_dir).exists():
@@ -1882,14 +1886,22 @@ def fold_staged_copy(cron_dir: Path) -> bool:
         # complete=True: resolves a pending generation the file names, raises on any row it
         # cannot place.
         merged = merged_jobs(jobs_file, complete=True)
-    except (RetiredJobsNotPortable, OpenOccurrencesNotPortable):
+        gen = data.get("runtime_gen") if isinstance(data, dict) else None
+        # Settled: a save that stopped before its rows followed leaves the decision to the fields.
+        with reading(cron_dir, settle=True, file_gen=gen if isinstance(gen, str) else None) as conn:
+            assert conn is not None  # the database is there
+            occurrences = occurrence_store.snapshot(conn, merged)
+    except (RetiredJobsNotPortable, occurrence_store.SnapshotRefused):
         raise
     except (OSError, ValueError, sqlite3.Error):
         return False
     payload = dict(data) if isinstance(data, dict) else {}
-    for key in ("runtime_gen", MIRROR_SEQ_KEY, MIRROR_EPOCH_KEY):  # they describe the dropped db
+    # The first three describe the dropped db. An older copy of the occurrences: the store ran from its database.
+    for key in ("runtime_gen", MIRROR_SEQ_KEY, MIRROR_EPOCH_KEY, occurrence_store.SNAPSHOT_KEY):
         payload.pop(key, None)
     payload["jobs"] = merged
+    if occurrences is not None:
+        payload[occurrence_store.SNAPSHOT_KEY] = occurrences
     tmp = jobs_file.with_name(FOLD_TMP_NAME)
     try:
         # Never through a preserved entry at that name (a symlink would truncate its target
