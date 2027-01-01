@@ -70,7 +70,7 @@ class RoutingFile:
     loaded: Optional[str] = None  # the version the routing load read
     on_disk: Optional[str] = None  # the version last read or written here; None when not known
     finished: Optional[str] = None  # the version state.db is recorded to have replaced (``_finish_routing_file``)
-    only_here: frozenset[str] = frozenset()  # the routes the load found in the file and not in state.db
+    only_here: frozenset[str] = frozenset()  # local routes state.db lost (``_note_file_only_routes``)
 
 
 def authority_persistence(authority):
@@ -1000,6 +1000,7 @@ class SessionPersistenceMixin(SessionStoreHost):
         except Exception as exc:  # health: allow BLE001 -- say_unread logs it; the cold load logged the traceback
             self._state.say_unread(exc)
             return
+        self._note_file_only_routes((), durable)
         parsed = self._parsed_durable_routes(durable)
         self._heal_missing_origins([entry for _, entry, _ in parsed if entry is not None])
         durable_rows = self._parsed_routing_rows(durable)
@@ -1332,12 +1333,12 @@ class SessionPersistenceMixin(SessionStoreHost):
         """Legacy import: sessions.json fills only keys *entries*/*held* lack. Returns how many mirror entries it
         skipped as retired routes. A finished file (``_finish_routing_file``) is not imported again, unless state.db
         could not be read (*db_loaded* false). A ``/yolo`` ON in the file always reads as OFF, and so does no choice (a
-        ``--yolo`` launch is ON then) unless the file is the only copy: it may be older than the OFF that revoked it, and
-        a state.db that cannot be read, or has no such route (made new, or it lost the route), cannot say so. That holds
-        for a route not imported or pruned again too (``RoutingFile.only_here``). ``write_sessions_json`` proves nothing."""
+        ``--yolo`` launch is ON then) unless the file is the only copy: it may be older than the OFF that revoked it, which
+        a state.db that is unread, new, or without the route cannot tell (so too later: ``_note_file_only_routes``)."""
         from gateway.session import SessionEntry
         sessions_file = self.sessions_dir / "sessions.json"
-        retired = 0
+        retired, in_db = 0, {*entries, *held}
+        self._note_file_only_routes((), in_db, db_read=db_loaded)  # an earlier load's, also without a file now
         if not sessions_file.exists():
             return retired
         try:
@@ -1345,7 +1346,7 @@ class SessionPersistenceMixin(SessionStoreHost):
             file = self._routing_file
             file.loaded = file.on_disk = file_version(raw)
             data = json.loads(raw.decode("utf-8-sig"))
-            file.only_here = frozenset() if self._routing_file_is_only_copy else frozenset(data) - {*entries, *held}
+            self._note_file_only_routes(data, in_db, db_read=db_loaded)
             if db_loaded and self._loaded_a_finished_file():
                 return retired
             imported = 0
@@ -1556,6 +1557,7 @@ class SessionPersistenceMixin(SessionStoreHost):
         except Exception as exc:  # health: allow BLE001 -- say_unread logs it; the cold load logged the traceback
             self._state.say_unread(exc)
             return False
+        self._note_file_only_routes((), durable)
         parsed = self._parsed_durable_routes(durable)
         if not self._merge_recovered_routing_locked(parsed, finished_file=self._loaded_a_finished_file()):
             return False

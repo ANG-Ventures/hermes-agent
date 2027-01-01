@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+import sqlite_support
 from gateway.config import Platform
 from gateway.session import SessionSource, build_session_key
 from hermes_cli import conversations as store
@@ -435,13 +436,62 @@ def test_a_write_right_after_a_restore_in_place_reaches_the_restored_store(tmp_p
     backup = Path(shutil.copy(path, tmp_path / "backup.db"))
     store.get(cid), store.get(cid)
     assert has_live_connection(path)
-    _upsert(session="s2")  # its frames stay in the WAL: this close is not the last one
+    _upsert(session="s2")
     for name in ("-wal", "-shm"):
         path.with_name(path.name + name).unlink()
     path.write_bytes(backup.read_bytes())
     assert _upsert(session="s3") == cid
     assert store.get(cid).current_session_id == "s3"
     assert _rows("PRAGMA integrity_check") == [("ok",)]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows cannot replace an open file")
+@pytest.mark.requires_wal
+def test_a_backup_renamed_over_the_store_beside_its_sidecars_is_what_everyone_reads(tmp_path):
+    cid, path = _upsert(session="s1"), store.conversations_db_path()
+    backup = shutil.copy(path, tmp_path / "backup.db")
+    store.get(cid), store.get(cid)
+    assert has_live_connection(path)
+    for n in range(50):  # with the idle connection open, no close of these writers is the last one
+        _upsert(_source(f"N{n}"), key=f"agent:main:discord:group:N{n}", session=f"n{n}")
+    _upsert(session="s2")
+    os.replace(backup, path)
+    assert [store.get(cid).current_session_id for _ in range(3)] == ["s1"] * 3
+    assert _rows("SELECT conversation_id, current_session_id FROM conversations") == [(cid, "s1")]
+    assert _upsert(session="s3") == cid
+    assert _rows("PRAGMA integrity_check") == [("ok",)]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows cannot replace an open file")
+@pytest.mark.requires_wal
+@pytest.mark.parametrize("first", ["a lookup", "a write"])
+def test_a_backup_in_delete_mode_copied_over_the_store_takes_writes(tmp_path, first):
+    cid, path = _upsert(session="s1"), store.conversations_db_path()
+    backup = Path(shutil.copy(path, tmp_path / "backup.db"))
+    conn = sqlite3.connect(backup)
+    assert conn.execute("PRAGMA journal_mode = DELETE").fetchone() == ("delete",)
+    conn.close()
+    _upsert(session="s2")
+    store.get(cid), store.get(cid)
+    assert has_live_connection(path)
+    assert path.with_name(path.name + "-wal").stat().st_size == 0
+    path.write_bytes(backup.read_bytes())  # neither inode changes
+    if first == "a lookup":
+        assert store.get(cid).current_session_id == "s1"
+    assert _upsert(session="s3") == cid
+    assert store.get(cid).current_session_id == "s3"
+    assert _rows("PRAGMA integrity_check") == [("ok",)]
+
+
+@pytest.mark.requires_wal
+def test_a_write_leaves_the_wal_alone_on_a_sqlite_with_the_wal_reset_bug(monkeypatch):
+    cid, path = _upsert(session="s1"), store.conversations_db_path()
+    store.get(cid), store.get(cid)
+    assert has_live_connection(path)
+    monkeypatch.setattr(sqlite_support, "is_sqlite_wal_reset_vulnerable", lambda *_: True)
+    _upsert(session="s2")
+    assert path.with_name(path.name + "-wal").stat().st_size
+    assert store.get(cid).current_session_id == "s2"
 
 
 _FORK = """
