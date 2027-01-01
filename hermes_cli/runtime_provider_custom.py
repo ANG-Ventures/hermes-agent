@@ -518,6 +518,29 @@ def dispatched_entry_key(requested_provider: Any, base_url: Any, api_mode: Any) 
     return None if up.lane_name_on_foreign_host(key, _clean(base_url)) else key
 
 
+def resumable_billing_provider(provider: Any, base_url: Any) -> Optional[str]:
+    """The ``billing_provider`` of a session row as the route a resume reads. A ``providers:`` entry's name
+    counts while the entry still dials the recorded endpoint. Once it moved, or was renamed or removed, the
+    row is what it was before names were recorded: bare ``custom`` at that endpoint, which every reader heals."""
+    name = _clean(provider)
+    if name.lower() in {"", "custom", "auto"} or not _route_key(base_url):
+        return name or None
+    entry = _get_named_custom_provider(name, resolve_credentials=False)
+    if entry:
+        return name if _route_key(_entry_url(entry)) == _route_key(base_url) else "custom"
+    from hermes_cli import provider_seam
+    # Asked first: a seat pin is registered only when something requests it, and a refusal is its own answer.
+    if provider_seam.refresh("request", name):
+        return name
+    from hermes_cli.auth import AuthError, resolve_provider
+    from hermes_cli.left_core_migration import provider_left_core
+    try:
+        resolve_provider(name)
+    except AuthError:  # not in the registry: an alias or a provider whose plugin left core is still one
+        return name if provider_left_core(name) or is_routable_provider(name) else "custom"
+    return name
+
+
 def entry_shadows_plugin(provider: str, base_url: str) -> bool:
     """True when ``base_url`` is that of the ``providers:`` entry with registered plugin ``provider``'s own key,
     and not the plugin's address: a child delegated there carries the bare key. Reads no credential."""
