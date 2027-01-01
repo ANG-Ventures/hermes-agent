@@ -154,7 +154,7 @@ class RoutingIndexState:
         baseline = self.routing_fallback_baseline or {}
         only_file = [key for key in baseline.keys() - durable if key in current]
         disputed = [key for key in only_file if key in self.disputed_file_routes
-                    and current[key]["session_id"] == baseline[key]["session_id"]]
+                    and current[key]["session_id"] == baseline[key].get("session_id")]  # {}: made here
         unchanged = [key for key in only_file if finished_file and current[key] == baseline[key]
                      and not getattr(self.entries.get(key), "touched", None)]
         self.drop_routes_locked(disputed + unchanged)

@@ -998,6 +998,83 @@ def test_an_old_files_slack_route_does_not_refuse_the_sessions_owner(open_store,
         recover = lambda: None
 
 
+def _set_durable_route(store, session: str, route) -> None:
+    """state.db's only route: *session* under the old key for the workspace *route* (None: unnamed), or none ("absent")."""
+    key = MOVES["slack workspace"][0]
+    row = json.dumps(_row(key, _slack(route), session, datetime.now()))
+
+    def write(conn):
+        conn.execute("DELETE FROM gateway_routing")
+        if route != "absent":
+            conn.execute("INSERT INTO gateway_routing(scope, session_key, entry_json, updated_at) VALUES (?,?,?,0)",
+                         (store._routing_scope(), key, row))
+
+    raw_holder(store._routing_persistence)._execute_write(write)
+
+
+@pytest.mark.parametrize("durable", ["T2", "absent"])
+@pytest.mark.parametrize("scoped", [False, True])
+@pytest.mark.parametrize("restarted", [False, True])
+def test_a_slack_claim_saved_in_the_old_file_does_not_refuse_the_sessions_owner(
+        open_store, unread, monkeypatch, durable, scoped, restarted):
+    """T1 claims while state.db cannot be used at all, so the gateway itself saves T2's session under T1's own key. The
+    session row still names T2: once it can be read, T2 is on its session, and T1 is off it when the index answers."""
+    session, old = _slack_dm_of_t2(open_store, scoped=scoped), MOVES["slack workspace"][0]
+    store = open_store()
+    if durable == "absent":
+        _set_durable_route(store, session, durable)
+    recover = unread(store)
+
+    def unusable(*_args, **_kwargs):
+        raise OSError("state.db cannot be used")
+
+    with monkeypatch.context() as full:
+        persistence = store._persistence_for_key(old)
+        full.setattr(persistence.sessions, "get", unusable)
+        full.setattr(persistence.routing, "record_session_peer", unusable)
+        full.setattr(persistence.routing, "latest_session_for_peer", unusable)
+        assert store.get_or_create_session(_slack("T1")).session_id == session
+    assert json.loads(_file(store).read_text())["agent:main:slack:dm:T1:D1"]["session_id"] == session
+    if restarted:
+        store.close_all_db_handles()
+        store = open_store()
+        recover = unread(store)
+    assert store.get_or_create_session(_slack("T2")).session_id == session
+    recover()
+    for _ in ("after the outage", "after a restart"):
+        assert store.get_or_create_session(_slack("T1")).session_id != session
+        assert store.get_or_create_session(_slack("T2")).session_id == session
+        store.flush()
+        store.close_all_db_handles()
+        store = open_store()
+
+
+@pytest.mark.parametrize("durable, recovered_between", [("T2", False), (None, True), ("absent", False), ("absent", True)])
+def test_an_old_files_slack_route_refuses_another_workspace_when_the_row_names_none(
+        open_store, unread, durable, recovered_between):
+    """The session row names nobody, so the old file's route is all there is, and it says T2: T1 never gets it."""
+    old = open_store(write_sessions_json=True)
+    entry = old.get_or_create_session(_slack())
+    session, key = entry.session_id, entry.session_key
+    old.close_all_db_handles()
+    store = open_store()
+    _file(store).write_text(json.dumps({key: _row(key, _slack("T2"), session, datetime.now())}))
+    _set_durable_route(store, session, durable)
+    recover = unread(store)
+    assert store.get_or_create_session(_slack("T1")).session_id != session
+    if recovered_between:
+        recover()
+    assert store.get_or_create_session(_slack("T2")).session_id == session
+    if not recovered_between:
+        recover()
+    for _ in ("after the outage", "after a restart"):
+        assert store.get_or_create_session(_slack("T1")).session_id != session
+        assert store.get_or_create_session(_slack("T2")).session_id == session
+        store.flush()
+        store.close_all_db_handles()
+        store = open_store()
+
+
 def _drop_route_origins(store) -> None:
     raw_holder(store._routing_persistence)._execute_write(lambda conn: conn.execute(
         "UPDATE gateway_routing SET entry_json = json_remove(entry_json, '$.origin')"))
