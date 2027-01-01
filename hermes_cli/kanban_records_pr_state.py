@@ -440,14 +440,12 @@ def _parks(c, tid):
     return parks
 
 
-def _from_parks(rows, parks):
+def _from_parks(rows, parks, had):
     """``rows`` with a park's successor counted from the park. Its hand-back is of the run that the park ended, so
     :func:`_history` counts it from the start of that run, next to the PR it replaced or even before it (296b8c5694d5).
     Half a second after: what the same hand-back gave, and a line of that second, come first. Not when the card has no
     row for the closed PR, one in the same repo: nothing then leads from the line to the park, and its wait would go to
-    another PR."""
-    had = {row.pr for row in rows}
-
+    another PR. ``had``: the PRs the card has a row for, also one it only works on."""
     def dated(row):
         # The park writes its event after the row: it can be of the next second.
         first = min((when for old, new, when in parks if new == row.pr and (old in had or old[0] != new[0])
@@ -528,7 +526,8 @@ def _comment_links(c, tid, body, by, proof, *, local=False, said_at=None, change
     # What a line without a repo, or without its child, is about: the card can have been given other PRs since.
     history = [] if said_at is None else _history(c, tid, merged)
     parks = [] if said_at is None else _parks(c, tid)
-    dated = _from_parks(history, parks)   # not for _spent: the later date would end waits
+    had = {tuple(r) for r in c.execute('SELECT repo,number FROM card_prs WHERE task_id=?', (tid,))} if parks else set()
+    dated = _from_parks(history, parks, had)   # not for _spent: the later date would end waits
     repos = {repo for repo, _ in (sources if said_at is None else [row.pr for row in _had(dated, said_at)])}
     for value in _markers(body, 'lands-after', 'stacked-on'):
         parts, parent = value.split(), _PARENT_AT.fullmatch(value)
