@@ -19,8 +19,11 @@ MIXED VERSIONS, for one release:
   new writer, old reader   while the state file says `mirror: true` (how it is born), store() also leaves the fields in
                            the tracked file, where code from before this change looks. `fleet-roles-state.py mirror off`
                            ends that and leaves the tracked file as committed.
-  old writer, new reader   load() still looks at the tracked fields. The newer last_change.at wins; when the times
-                           cannot settle it, the row that is not active wins.
+  old writer, new reader   load() still looks at the tracked fields. While the mirror is on, a tracked row that is not
+                           active wins, whatever its time: a hand edit may keep the old stamp, a clock may step back.
+                           A reset of the file to the commit needs no rule: committed rows hold no runtime fields. Were
+                           they ever committed, the row that is not active would win there too. Otherwise the newer
+                           last_change.at wins; when the times cannot settle it, the row that is not active wins.
   no state file            load() takes the tracked fields and says so once on stderr.
 Delete `mirror`, `_pick` and the tracked fallback together, once the mirror has been off for one release: the card that
 cuts fleet/ to the release (t_25558caa) does that.
@@ -98,15 +101,17 @@ def _at(fields: dict) -> float | None:
     return (d if d.tzinfo else d.replace(tzinfo=timezone.utc)).timestamp()
 
 
-def _pick(ours: dict, tracked: dict) -> dict:
+def _pick(ours: dict, tracked: dict, mirror: bool) -> dict:
     """The fields that count for one host: `ours` from the state file, `tracked` from the tracked one."""
     if not tracked or tracked == ours:
         return ours
     if not ours:
         return tracked
-    blank = ["state" in f and not f["state"] for f in (ours, tracked)]
-    if blank[0] != blank[1]:           # null or "" is damage that readers take for active: it hides no drain
+    blank = [not f.get("state") for f in (ours, tracked)]
+    if blank[0] != blank[1]:           # null, "" or no state at all reads as active: it hides no drain
         return tracked if blank[0] else ours
+    if mirror and tracked.get("state", "active") != "active":
+        return tracked
     a, b = _at(ours), _at(tracked)
     if a is not None and b is not None and a != b:
         return ours if a > b else tracked
@@ -114,11 +119,11 @@ def _pick(ours: dict, tracked: dict) -> dict:
 
 
 def _join(tracked: dict, state: dict | None) -> dict:
-    ours = _rows(state)
+    ours, mirror = _rows(state), state is None or state["mirror"]
     out = {}
     for h, row in _rows(tracked).items():
         if isinstance(row, dict):
-            row = {**{k: v for k, v in row.items() if k not in FIELDS}, **_pick(_fields(ours.get(h)), _fields(row))}
+            row = {**{k: v for k, v in row.items() if k not in FIELDS}, **_pick(_fields(ours.get(h)), _fields(row), mirror)}
         out[h] = row
     return {**tracked, "hosts": out}
 
@@ -170,35 +175,54 @@ def _lock(roles_path):
     return _lib("file_lock").file_lock(state_path(roles_path).with_suffix(".lock"))
 
 
+def _drains_first(doc: dict, now: dict) -> dict:
+    """The tracked file as it is, with only the not-active rows of `doc` put in."""
+    return {**now, "hosts": {**now["hosts"], **{h: r for h, r in doc["hosts"].items()
+                                                if r.get("state", "active") != "active"}}}
+
+
 def store(roles_path, doc: dict, mirror: bool | None = None, write=_write) -> None:
     """Write `doc` (load()'s shape). `mirror` None keeps the switch as it is. `write(path, doc)` replaces the tracked file.
-    When that fails the state file goes back to what it was, so a refused resume admits nobody."""
+    A failure puts back what this call wrote, so a refused resume admits nobody.
+
+    While the mirror is on, a kill or a failed rollback at any point leaves no reader, on old code or new, with a drained
+    host active: drains go to the tracked file first, then the state file, then the rest of the tracked file. So a resume
+    still reads as drained until its tracked row is written, the last step that matters."""
     roles_path, sp = Path(roles_path), state_path(roles_path)
     _valid(doc, roles_path)
+
+    def on_disk() -> dict | None:
+        try:
+            return _valid(json.loads(roles_path.read_text(encoding="utf-8")), roles_path)
+        except (OSError, ValueError):
+            return None
     with _lock(roles_path):
         was = read_state(roles_path)
         old = was or {"schema": 1, "mirror": True, "hosts": {}}
+        now = on_disk()
+        # Only a host this call removes loses its record: one the tracked file did not have was lost from it, not removed.
+        kept = {h: r for h, r in old["hosts"].items() if h not in _rows(now)}
         new = {**old, "mirror": old["mirror"] if mirror is None else mirror,
-               "hosts": {h: _fields(r) for h, r in _rows(doc).items() if _fields(r)}}
-        # A removed host keeps its state until its tracked row is gone: no reader sees the row without the drain.
-        _write(sp, {**new, "hosts": {**old["hosts"], **new["hosts"]}})
+               "hosts": {**kept, **{h: _fields(r) for h, r in _rows(doc).items() if _fields(r)}}}
         tracked = doc if new["mirror"] else strip(doc)
-        tried = False
-
-        def landed() -> bool:
-            try:
-                return json.loads(roles_path.read_text(encoding="utf-8")) == tracked
-            except (OSError, ValueError):
-                return False
+        first = _drains_first(doc, now) if new["mirror"] and now else now
+        tried = wrote_first = False
         try:
+            if first != now:
+                wrote_first = True
+                write(roles_path, first)
+            # A removed host keeps its state until its tracked row is gone: no reader sees the row without the drain.
+            _write(sp, {**new, "hosts": {**old["hosts"], **new["hosts"]}})
             # On the medium before the tracked copy goes, also when the bytes were already there from an import.
             _lib("fsmini").fsync_dir(sp.parent, full=True)
-            if not landed():
+            if on_disk() != tracked:
                 tried = True
                 write(roles_path, tracked)
         except BaseException:
-            if not (tried and landed()):   # this call's write did land: the state file may hold the only record, keep it
+            if not (tried and on_disk() == tracked):   # this call's write did land: the state file may hold the only record
                 sp.unlink(missing_ok=True) if was is None else _write(sp, was)
+                if wrote_first and on_disk() != now:
+                    write(roles_path, now)
             raise
         _write(sp, new)
 
@@ -209,9 +233,9 @@ def import_tracked(roles_path, apply: bool = False) -> dict:
     with _lock(roles_path) if apply else open(os.devnull):
         state = read_state(roles_path)
         tracked = _valid(json.loads(Path(roles_path).read_text(encoding="utf-8")), roles_path)["hosts"]
-        have = _rows(state)
+        have, mirror = _rows(state), state is None or state["mirror"]
         found = {h: _fields(r) for h, r in tracked.items() if _fields(r)}
-        take = {h: f for h, f in found.items() if _pick(_fields(have.get(h)), f) != _fields(have.get(h))}
+        take = {h: f for h, f in found.items() if _pick(_fields(have.get(h)), f, mirror) != _fields(have.get(h))}
         if apply and (take or state is None):
             _write(state_path(roles_path), {**(state or {"schema": 1, "mirror": True}), "hosts": {**have, **take}})
     return {"rows": len(tracked), "with_fields": len(found), "imported": len(take),

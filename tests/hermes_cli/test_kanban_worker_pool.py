@@ -196,7 +196,8 @@ def _drain_pool(tmp_path, *, tracked, state):
     (("draining", 2), ("active", 2), "draining"),
     (("draining", 2), None, "draining"),                # no state file: the tracked values
     (("active", 2), None, "active"),
-    (("draining", 2), ("active", 3), "active"),         # resumed since
+    (("draining", 2), ("active", 3), "draining"),       # mirror on: a tracked drain wins with an older stamp too
+    (("active", 3), ("draining", 2), "active"),         # resumed by old code since
     ({}, ("active", 2), "active"),
 ])
 def test_reader_takes_the_drain_from_the_state_file_and_the_tracked_one(tmp_path, tracked, state, want):
