@@ -94,8 +94,8 @@ def test_a_refresh_does_not_bring_back_a_tool_the_search_bridge_deferred(parent)
 @pytest.mark.parametrize("cap", [["file"], ["file_read"], ["file", "web", "delegation"], ["web"], ["delegation"]])
 def test_a_lean_helper_never_gets_a_tool_its_route_does_not_allow(parent, cap):
     """The cap comes first and lean narrows what it leaves; a cap without one lean tool is built as if not lean."""
-    plain, _ = _request(parent, lean=False, cap=cap)
-    child, _ = _request(parent, lean=True, cap=cap)
+    plain, _ = _request(parent, lean=False, cap=cap, config={"max_spawn_depth": 2})
+    child, _ = _request(parent, lean=True, cap=cap, config={"max_spawn_depth": 2})
     try:
         allowed = _names(plain)
         assert allowed and "terminal" not in allowed
