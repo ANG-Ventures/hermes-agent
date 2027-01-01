@@ -2889,7 +2889,7 @@ def redact_code_output(output: str, *, force: bool = False) -> str:
     """Redaction for execute_code stdout/stderr: code_file=True, plus the ENV-assignment pass on
     lines shaped like an env dump so opaque prefix-less credentials are masked."""
     redacted = redact_sensitive_text(output, force=force, code_file=True)
-    if not redacted or "=" not in redacted or not (force or _redact_enabled()):
+    if not redacted or ("=" not in redacted and "u003d" not in redacted) or not (force or _redact_enabled()):
         return redacted
     if (masked := mask_url_param_secrets(redacted, "***")) != redacted:  # object keys can become equal
         redacted = _json_structural_guard(output, masked, lambda s: redact_code_output(s, force=force), None)
