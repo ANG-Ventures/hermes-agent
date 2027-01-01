@@ -27,7 +27,7 @@ def parent():
         skill.write_text(f"---\nname: {name}\ndescription: about {name}\n---\nbody\n", encoding="utf-8")
     agent = AIAgent(model="claude-opus-5-6", provider="anthropic", api_key="synthetic", base_url="http://localhost:1",  # literal-model-ok: a fixture
                     api_mode="anthropic_messages", quiet_mode=True, skip_context_files=True, skip_memory=True,
-                    enabled_toolsets=["terminal", "file", "skills", "code_execution", "web", "todo", "context_engine"])
+                    enabled_toolsets=["terminal", "file", "skills", "code_execution", "web", "todo", "context_engine", "mcp-someserver"])
     yield agent
     agent.close()
 
@@ -56,6 +56,7 @@ def test_a_lean_helper_is_built_with_the_short_tool_list_and_skills_index(parent
         assert not {"tool_search", "tool_call"} & _names(child)   # every tool is called by its name
         assert {"terminal", "process_manage", "read_file", "write_file", "search_files", "execute_code", "skill_view"} <= _names(child)
         assert _names(child) <= card_event.LEAN_TOOLS and child.valid_tool_names == _names(child)
+        assert set(child.enabled_toolsets) <= set(card_event.LEAN_TOOLSETS)   # no MCP server of the chat's either
         assert set(index_entries(prompt)) == {"worker-test-gate", "prism-review-ops"}
         assert "about worker-test-gate" in prompt
     finally:
@@ -80,7 +81,7 @@ def test_every_other_child_is_built_as_before(parent, lean, helper):
     plain, plain_prompt = _request(parent, lean=False, helper=False)
     child, prompt = _request(parent, lean=lean, helper=helper)
     try:
-        assert child.tools == plain.tools and "skill_manage" in _names(child)
+        assert child.tools == plain.tools and "skill_manage" in _names(child) and "mcp-someserver" in child.enabled_toolsets
         assert prompt == plain_prompt and "some-other-skill" in prompt
     finally:
         plain.close()
