@@ -631,3 +631,146 @@ def test_an_export_refuses_a_board_another_process_keeps_locked(kanban_root, tmp
     assert len(refusals) == 2 and all(f"PID {proc.pid} " in why and "run the copy again" in why for why in refusals)
     assert not out.exists() and not copy.exists()
     assert kt.export_board("alpha", str(out))["counts"]["tasks"] == 2
+
+
+def test_imported_attachment_rows_cannot_point_outside_the_board(kanban_root, tmp_path):
+    """Archive rows are untrusted: a task_id like '../../../../victim' must not re-home an
+    attachment row onto an existing host file — else removing that innocuous-looking attachment
+    (dashboard / `hermes kanban attach-rm`) deletes the host file."""
+    import os
+
+    _seed_board()
+    archive = Path(kt.export_board("alpha", str(tmp_path / "alpha"))["archive"])
+    staged = tmp_path / "restage"
+    safe_extract_targz(archive, staged)
+
+    target_root = kanban_root("target")
+    victim = target_root / "victim" / "precious.txt"
+    victim.parent.mkdir()
+    victim.write_text("keep me", encoding="utf-8")
+    escape = os.path.relpath(victim.parent, kb.attachments_root("alpha"))
+    db = next(staged.rglob("kanban.db"))
+    raw = sqlite3.connect(db)
+    raw.execute("UPDATE task_attachments SET task_id = ?, stored_path = ?", (escape, f"x/{victim.name}"))
+    raw.commit()
+    raw.execute("PRAGMA wal_checkpoint(TRUNCATE)")  # the snapshot is WAL; import reads kanban.db only
+    raw.close()
+    tampered = tmp_path / "tampered.tar.gz"
+    with tarfile.open(tampered, "w:gz") as tf:
+        tf.add(staged / "alpha", arcname="alpha")
+
+    with pytest.raises(ValueError, match="single path component"):
+        kt.import_board(str(tampered))
+
+    assert not kb.board_dir("alpha").exists()
+    assert victim.read_text(encoding="utf-8") == "keep me"
+
+
+def _repack_archive_with_sql(
+    archive: Path,
+    tmp_path: Path,
+    label: str,
+    statements: list[tuple[str, tuple]],
+) -> Path:
+    """Extract an exported archive, mutate its SQLite copy, and re-tar it."""
+    staged = tmp_path / f"restage-{label}"
+    safe_extract_targz(archive, staged)
+    db = next(staged.rglob("kanban.db"))
+    with contextlib.closing(sqlite3.connect(db)) as raw:
+        for sql, params in statements:
+            raw.execute(sql, params)
+        raw.commit()
+    out = tmp_path / f"{label}.tar.gz"
+    with tarfile.open(out, "w:gz") as tf:
+        tf.add(staged / "alpha", arcname="alpha")
+    return out
+
+
+@pytest.mark.parametrize("kind", ["abs_task", "rel_task", "orphan_attachment"])
+def test_import_refuses_non_segment_task_ids_before_creating_board_dir(kanban_root, tmp_path, monkeypatch, kind):
+    import os
+
+    ids = _seed_board()
+    archive = Path(kt.export_board("alpha", str(tmp_path / "alpha"))["archive"])
+
+    kanban_root("target")
+    kb.create_board("existing", name="Existing")
+    with kbc.connect_closing(board="existing") as conn:
+        kb.create_task(conn, title="keep existing")
+
+    outside = tmp_path / f"outside-{kind}"
+    outside.mkdir()
+    sentinel = outside / "notes.txt"
+    sentinel.write_text("unchanged", encoding="utf-8")
+    rel_escape = os.path.relpath(outside, kb.attachments_root("alpha"))
+
+    if kind == "abs_task":
+        stmts = [
+            ("UPDATE tasks SET id = ? WHERE id = ?", (str(outside), ids["scratch"])),
+            ("UPDATE task_attachments SET task_id = ? WHERE task_id = ?", (str(outside), ids["scratch"])),
+        ]
+    elif kind == "rel_task":
+        stmts = [
+            ("UPDATE tasks SET id = ? WHERE id = ?", (rel_escape, ids["scratch"])),
+            ("UPDATE task_attachments SET task_id = ? WHERE task_id = ?", (rel_escape, ids["scratch"])),
+        ]
+    else:
+        stmts = [
+            (
+                "INSERT INTO task_attachments (task_id, filename, stored_path, size, created_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (rel_escape, "notes.txt", "x/notes.txt", 9, int(time.time())),
+            ),
+        ]
+
+    bad_archive = _repack_archive_with_sql(archive, tmp_path, kind, stmts)
+    boards_root = kb.boards_root().resolve()
+    mkdirs_under_boards: list[Path] = []
+    real_os_mkdir = os.mkdir
+
+    def _recording_mkdir(path, *args, **kwargs):
+        resolved = Path(path).resolve(strict=False)
+        if resolved == boards_root or resolved.is_relative_to(boards_root):
+            mkdirs_under_boards.append(resolved)
+        return real_os_mkdir(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "mkdir", _recording_mkdir)
+    with pytest.raises(ValueError, match="single path component"):
+        kt.import_board(str(bad_archive))
+    monkeypatch.setattr(os, "mkdir", real_os_mkdir)
+
+    assert mkdirs_under_boards == []
+    assert not kb.board_dir("alpha").exists()
+    assert not kb.board_exists("alpha")
+    assert sentinel.read_text(encoding="utf-8") == "unchanged"
+    assert sorted(p.name for p in outside.iterdir()) == ["notes.txt"]
+    assert set(_tasks_by_title("existing")) == {"keep existing"}
+
+    # Clean archive still imports under ``alpha`` (and suffixes on a second import).
+    retried = kt.import_board(str(archive))
+    assert retried["board"] == "alpha"
+    assert retried["counts"]["tasks"] == 2
+    assert retried["attachments_restored"] == 1
+    second = kt.import_board(str(archive))
+    assert second["board"] == "alpha-2"
+    assert second["renamed"] is True
+    assert second["attachments_restored"] == 1
+
+
+def test_a_board_row_outside_the_attachments_root_keeps_its_file(kanban_root, tmp_path):
+    """Removing an attachment whose row names a host file drops the row and leaves the file."""
+    ids = _seed_board()
+    victim = tmp_path / "precious.txt"
+    victim.write_text("keep me", encoding="utf-8")
+    with kbc.connect_closing(board="alpha") as conn:
+        att = kb.list_attachments(conn, ids["scratch"])[0]
+        own = Path(att.stored_path)
+        other = conn.execute(
+            "INSERT INTO task_attachments (task_id, filename, stored_path, size, created_at) VALUES (?, 'x', ?, 7, 0)",
+            (ids["scratch"], str(victim))).lastrowid
+        conn.commit()
+        for att_id in (other, att.id):
+            assert kb.delete_attachment(conn, att_id, board="alpha") is not None
+        assert kb.list_attachments(conn, ids["scratch"]) == []
+    assert victim.read_text(encoding="utf-8") == "keep me"
+    assert not own.exists()

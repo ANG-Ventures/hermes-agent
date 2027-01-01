@@ -36,7 +36,7 @@ import psutil
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, BinaryIO, Callable, Iterable, Mapping, Optional, Sequence, Union
+from typing import Any, Callable, Iterable, Mapping, Optional, Sequence, Union
 from hermes_cli.sqlite_util import add_column_if_missing as _add_column_if_missing
 from hermes_cli.kanban_lazy import Module
 _kbd = Module("hermes_cli.kanban_db_dispatch")
@@ -64,6 +64,7 @@ from hermes_cli.kanban_constants import (  # names the CLI parser needs live the
     VALID_LINK_KINDS,
     VALID_SORT_ORDERS,
     VALID_STATUSES,
+    task_path_segment,
 )
 from hermes_cli.kanban_db_project_link import board_project_link, lookup_project, project_from_source_task
 from tools.toolsets import get_toolset_names
@@ -1926,7 +1927,7 @@ def attachments_root(board: Optional[str] = None) -> Path:
 
 def task_attachments_dir(task_id: str, board: Optional[str] = None) -> Path:
     """Return the per-task attachment directory ``<root>/<task_id>/``."""
-    return attachments_root(board=board) / task_id
+    return attachments_root(board=board) / task_path_segment(task_id)
 
 
 def worker_logs_dir(board: Optional[str] = None) -> Path:
@@ -1987,7 +1988,7 @@ def _worker_log_run_segment(
     never as "same as last time".
     """
     try:
-        path = worker_logs_dir(board=board) / f"{task_id}.log"
+        path = worker_log_path(task_id, board=board)
         with path.open("rb") as log_f:
             log_f.seek(0, os.SEEK_END)
             size = log_f.tell()
@@ -2067,7 +2068,7 @@ def _worker_log_stderr_tail(
     is absent, unreadable, or contains malformed bytes.
     """
     try:
-        path = worker_logs_dir(board=board) / f"{task_id}.log"
+        path = worker_log_path(task_id, board=board)
         with path.open("rb") as log_f:
             log_f.seek(0, os.SEEK_END)
             size = log_f.tell()
@@ -3888,7 +3889,8 @@ class OrchestratorHomeRequired(ValueError):
 # Set by cron/scheduler_script.py on every script-job child (HERMES_CRON_SCRIPT
 # is also set there when the gh shim is installed).
 CRON_JOB_ID_ENV = "HERMES_CRON_JOB_ID"
-from hermes_cli.kanban_slash_surface import FORWARDED_GATEWAY_SLASH, HAND_TYPED_SLASH  # noqa: E402
+from hermes_cli.kanban_slash_surface import (  # noqa: E402
+    FORWARDED_GATEWAY_SLASH, HAND_TYPED_SLASH, handoff_metadata, handoff_payload, refuse_worker_stop)
 
 
 def asked_from_gateway() -> bool:
@@ -9873,6 +9875,15 @@ def drop_cron_receipts(conn: sqlite3.Connection) -> int:
     return int(cur.rowcount or 0)
 
 
+def check_archive_task_ids(db_path: Path) -> None:
+    """``ValueError`` unless every card id of an imported archive's staged database is one plain path component."""
+    from hermes_cli.sqlite_safe_read import connect_tracked
+
+    with contextlib.closing(connect_tracked(db_path)) as conn:
+        for row in conn.execute("SELECT id FROM tasks UNION SELECT task_id FROM task_attachments"):
+            task_path_segment(row[0])
+
+
 def scrub_archive_cron_receipts(db_path: Path) -> None:
     """Clear the receipts in an imported archive's private staged database BEFORE it is published as a board, with its own
     triggers off, and raise ``ValueError`` if any survive (Prism 5287aa206aa9: one could skip the clearing UPDATE)."""
@@ -10032,8 +10043,10 @@ def get_attachment(conn: sqlite3.Connection, attachment_id: int) -> Optional[Att
     return None if r is None else Attachment.from_row(r)
 
 
-def delete_attachment(conn: sqlite3.Connection, attachment_id: int) -> Optional[Attachment]:
-    """Delete the row (source of truth) and best-effort its blob; None when no row matched."""
+def delete_attachment(conn: sqlite3.Connection, attachment_id: int, board: Optional[str] = None) -> Optional[Attachment]:
+    """Delete the row (source of truth) and best-effort its blob; None when no row matched. The blob goes only when
+    it lies under *board*'s attachments root (``conn``'s board; None = the current one): a tampered or imported row
+    must not make this delete a host file."""
     with write_txn(conn):
         att = get_attachment(conn, attachment_id)
         if att is None:
@@ -10047,7 +10060,7 @@ def delete_attachment(conn: sqlite3.Connection, attachment_id: int) -> Optional[
     if not has_remaining_blob_reference:
         with contextlib.suppress(OSError):
             p = Path(att.stored_path)
-            if p.is_file():
+            if p.is_file() and attachments_root(board=board).resolve() in p.resolve().parents:
                 p.unlink()
     return att
 
@@ -10128,6 +10141,7 @@ def _append_event(
         payload["after_comment_id"] = conn.execute(
             "SELECT COALESCE(MAX(id), 0) FROM task_comments WHERE task_id = ?", (task_id,),
         ).fetchone()[0]
+    payload = handoff_payload(kind, payload)
     payload = _kes.stamp(conn, task_id, kind, payload, landing=_status_after)  # resulting status, same txn (t_52958ca7)
     actor_profile, actor_session_id = _task_actors.event_writer(kind)
     if kind in _task_actors.STAMPED_KINDS:
@@ -10360,6 +10374,7 @@ def _end_or_synthesize_run(
     ``profile`` overrides the profile read off the task row for the synthesized
     run — transitions that reassign the task (e.g. review handoff) pass the
     acting profile captured before the rewrite."""
+    metadata = handoff_metadata(metadata)
     run_id = _end_run(conn, task_id, outcome=outcome, status=status, summary=summary, metadata=metadata)
     if run_id is None and synthesize:
         run_id = _synthesize_ended_run(conn, task_id, outcome=outcome, summary=summary, metadata=metadata, profile=profile)
@@ -14101,6 +14116,7 @@ def _persist_scratch_completion_artifacts(
     conn: sqlite3.Connection, task_id: str, metadata: dict,
 ) -> None:
     """Copy scratch-workspace completion artifacts before cleanup removes them."""
+    metadata.pop("_staged_artifacts", None)  # set below only: a caller's would register any file as an attachment
     raw_artifacts = metadata.get("artifacts")
     if not isinstance(raw_artifacts, (list, tuple)):
         return
@@ -14124,7 +14140,7 @@ def _persist_scratch_completion_artifacts(
     changed = False
 
     def _discard_copies() -> None:
-        _discard_staged_copies(used_destinations, attachment_dir)
+        _files.discard_staged(used_destinations, attachment_dir)
 
     for item in raw_artifacts:
         artifact = str(item).strip() if isinstance(item, str) else ""
@@ -14163,7 +14179,8 @@ def _persist_scratch_completion_artifacts(
             dest, out = _files.create_new(functools.partial(
                 _files.unique_attachment_path, attachment_dir, resolved_src.name, used_destinations))
             with out:
-                _copy_capped(resolved_src, out, artifact)
+                _files.copy_capped(resolved_src, out, KANBAN_ATTACHMENT_MAX_BYTES, ArtifactPreservationError(
+                    f"declared scratch artifact grew beyond the size limit: {artifact}"))
         except Exception as exc:
             _files.discard(() if dest is None else (dest,))
             _discard_copies()
@@ -14182,27 +14199,6 @@ def _persist_scratch_completion_artifacts(
         # Only copies made HERE need an attachment row: an already-stored
         # path in the list (a routed copy carried onto an approval) has one.
         metadata["_staged_artifacts"] = copied_paths
-
-
-def _discard_staged_copies(copies: Iterable[Path], attachment_dir: Path) -> None:
-    """Remove staged attachment copies whose DB rows never committed; a leaked
-    copy would make the retry stage ``name_1.ext`` next to an orphan."""
-    _files.discard(copies)
-    with contextlib.suppress(OSError):
-        attachment_dir.rmdir()
-
-
-def _copy_capped(src: Path, destination_file: BinaryIO, artifact: str) -> None:
-    """Chunked copy that aborts if the file grows past the attachment cap mid-copy."""
-    with src.open("rb") as source_file:
-        copied = 0
-        while chunk := source_file.read(1024 * 1024):
-            copied += len(chunk)
-            if copied > KANBAN_ATTACHMENT_MAX_BYTES:
-                raise ArtifactPreservationError(
-                    f"declared scratch artifact grew beyond the size limit: {artifact}"
-                )
-            destination_file.write(chunk)
 
 
 def _stage_routed_scratch_artifacts(
@@ -16491,7 +16487,7 @@ def request_review(
         )
     except Exception:
         if staged_copies:
-            _discard_staged_copies(_without_row(conn, staged_copies), staged_copies[0].parent)
+            _files.discard_staged(_without_row(conn, staged_copies), staged_copies[0].parent)
         raise
 
 
@@ -18753,6 +18749,7 @@ def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None,
             (task_id,),
         ).fetchone()
         live_pid = int(prior["worker_pid"]) if prior is not None and prior["worker_pid"] else None
+        refuse_worker_stop(task_id, prior["status"] if prior is not None else None, live_pid)
         prior_lock = prior["claim_lock"] if prior is not None else None
         prior_run_id = prior["current_run_id"] if prior is not None else None
         prior_started = prior["worker_started_at"] if prior is not None else None
@@ -22311,7 +22308,7 @@ def detect_progress_stalls(
             continue  # No agent progress signal: unknown, never reclaim.
         try:
             log_time = int(worker_log_path(row["id"], board=board).stat().st_mtime)
-        except OSError:
+        except (OSError, ValueError):
             log_time = start
         age = now - max(start, log_time, progress_at)
         if age < stall_seconds:
@@ -24873,19 +24870,19 @@ def gc_worker_logs(*, older_than_seconds: int = 30 * 24 * 3600, board: Optional[
 # Worker log accessor
 # ---------------------------------------------------------------------------
 def worker_log_path(task_id: str, *, board: Optional[str] = None) -> Path:
-    """Worker log path (may not exist). The dispatcher always passes ``board``
-    explicitly to avoid resolution ambiguity."""
-    return worker_logs_dir(board=board) / f"{task_id}.log"
+    """Worker log path (may not exist), always inside the logs dir: ``task_id`` must be one path component
+    (``ValueError``). The dispatcher always passes ``board`` explicitly to avoid resolution ambiguity."""
+    return worker_logs_dir(board=board) / f"{task_path_segment(task_id)}.log"
 
 
 def read_worker_log(
     task_id: str, *, tail_bytes: Optional[int] = None, board: Optional[str] = None,
 ) -> Optional[str]:
-    """Worker log text (last ``tail_bytes`` when set); None when the file is missing."""
-    path = worker_log_path(task_id, board=board)
-    if not path.exists():
-        return None
+    """Worker log text (last ``tail_bytes`` when set); None when the file is missing or the id names none."""
     try:
+        path = worker_log_path(task_id, board=board)
+        if not path.exists():
+            return None
         if tail_bytes is None:
             return path.read_text(encoding="utf-8-sig", errors="replace")
         size = path.stat().st_size
@@ -24898,7 +24895,7 @@ def read_worker_log(
                 if not f.readline().endswith(b"\n") and f.tell() >= size:
                     f.seek(probe)
             return f.read().decode("utf-8", errors="replace")
-    except OSError:
+    except (OSError, ValueError):
         return None
 
 
