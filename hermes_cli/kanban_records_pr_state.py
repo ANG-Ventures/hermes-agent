@@ -395,8 +395,8 @@ class _Row(NamedTuple):
     end, so its PR counts from the start of its run. ``pr-link`` gives the card the PR when it runs. ``given`` is when it
     got the PR: a rebuilt row has the start of the run as ``created_at``, and the hand-back was at the run's end."""
     pr: tuple
-    given: int
-    since: int
+    given: float
+    since: float
     ended: Optional[int]
     reason: Optional[str]
 
@@ -428,18 +428,30 @@ def _parks(c, tid):
     return parks
 
 
-def _had(rows, at, parks=()):
-    """Those of ``rows`` that the card can have had at ``at``, or when it had none, the first it got after that.
-    ``parks``: next to another PR, a successor in another repo that the card first got by a later one does not count.
-    Its hand-back is of the run that the park ended, so it counts from the start of that run (296b8c5694d5)."""
+def _from_parks(rows, parks):
+    """``rows`` with a park's successor in another repo counted from the park. Its hand-back is of the run that the park
+    ended, so :func:`_history` counts it from the start of that run, next to the PR it replaced or even before it
+    (296b8c5694d5). Half a second after: what the same hand-back gave, and a line of that second, come first."""
+    def dated(row):
+        # The park writes its event after the row: it can be of the next second.
+        first = min((when for old, new, when in parks
+                     if new == row.pr and old[0] != new[0] and row.since < when <= row.given + 1), default=None)
+        if first is None or row.since == row.given:   # the card's own record says when it got the PR
+            return row
+        at = min(first, row.given) + .5
+        return row._replace(since=at, given=at)
+
+    return [dated(row) for row in rows]
+
+
+def _had(rows, at):
+    """Those of ``rows`` that the card can have had at ``at``, or when it had none, the first it got after that."""
     rows = [row for row in rows if row.ended is None or row.ended >= at]
     had = [row for row in rows if row.since <= at]
     if rows and not had:
-        at = min(row.given for row in rows)
-        had = [row for row in rows if row.since <= at]
-    # The park writes its event after the row: it can be of the next second.
-    return [row for row in had if not any(new == row.pr and old[0] != new[0] and at < when <= row.given + 1
-                                          for old, new, when in parks)] or had
+        first = min(row.given for row in rows)
+        had = [row for row in rows if row.since <= first]
+    return had
 
 
 def _child(every, repo, at, sources, parks):
@@ -449,7 +461,7 @@ def _child(every, repo, at, sources, parks):
     ``repo``: the line is about a PR of that one, but a park can name a successor in another. The one after that is
     then looked for in both, and of PRs the card had at the same time the one in the successor's repo counts."""
     rows = [row for row in every if repo in (None, row.pr[0])]
-    prs, near = {row.pr for row in _had(rows, at, parks)}, []
+    prs, near = {row.pr for row in _had(rows, at)}, []
     while len(prs) == 1:
         pr, = prs
         if pr in sources:
@@ -466,7 +478,7 @@ def _child(every, repo, at, sources, parks):
             near = [row for row in every if row.pr[0] == successor[0] != repo] if repo else []
         else:
             rows, near = ([row for row in some if row.pr != pr] for some in (rows, near))
-            prs = {row.pr for row in _had(near + rows, at, parks)}
+            prs = {row.pr for row in _had(near + rows, at)}
             prs = prs & {row.pr for row in near} or prs
     return None
 
@@ -500,7 +512,8 @@ def _comment_links(c, tid, body, by, proof, *, local=False, said_at=None, change
     # What a line without a repo, or without its child, is about: the card can have been given other PRs since.
     history = [] if said_at is None else _history(c, tid, merged)
     parks = [] if said_at is None else _parks(c, tid)
-    repos = {repo for repo, _ in (sources if said_at is None else [row.pr for row in _had(history, said_at, parks)])}
+    dated = _from_parks(history, parks)   # not for _spent: the later date would end waits
+    repos = {repo for repo, _ in (sources if said_at is None else [row.pr for row in _had(dated, said_at)])}
     for value in _markers(body, 'lands-after', 'stacked-on'):
         parts, parent = value.split(), _PARENT_AT.fullmatch(value)
         if not sources and (parent or len(parts) == 1 or proof != 'operator'):
@@ -528,7 +541,7 @@ def _comment_links(c, tid, body, by, proof, *, local=False, said_at=None, change
                     children = [s for s in sources if s != target and repo in (None, s[0])]
                     source = children[0] if len(children) == 1 else None
                 else:
-                    source = _child([row for row in history if row.pr != target], repo, said_at, sources, parks)
+                    source = _child([row for row in dated if row.pr != target], repo, said_at, sources, parks)
                 if source is None:
                     continue
             else:
