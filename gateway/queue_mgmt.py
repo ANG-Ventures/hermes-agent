@@ -467,7 +467,7 @@ def _unpark(runner: Any, key: str, event: Any) -> bool:
 def mark_inflight(runner: Any, key: str, event: Any, *, generation: Any = None) -> bool:
     """The ONE record of a popped, unclaimed user follow-up (Apollo ruling on PR 573): a user event
     sets it, None or a system event clears it. A fold digest sets it too, while it is checked
-    (``wake_queue_fold.start_turn``). Nothing is written on the event. With *generation* (the
+    (``wake_queue_fold.dequeue_next``). Nothing is written on the event. With *generation* (the
     writer's run generation) a stale writer writes nothing, so it cannot clear a successor's record
     (PR-B). A person item already marked when another is written is held first (at the front, or at
     its leftover place) and logged at ERROR. True on a write. Never raises."""

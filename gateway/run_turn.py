@@ -41,7 +41,7 @@ from gateway.response_filters import (
     reply_expected_metadata, silence_allowed, wake_chrome_muted, wake_progress_header,
 )
 from gateway.wake_kind import STEER, wake_display_metadata
-from gateway.wake_queue_fold import fold_old_wakes, read_fold_after, start_turn
+from gateway.wake_queue_fold import dequeue_next, fold_old_wakes
 from gateway.warning_notifications import diagnostic_metadata, diagnostic_turn_muted, diagnostic_wake_muted
 from gateway.run_runtime import note_turn_timeout
 from gateway.session import (
@@ -1896,24 +1896,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                                                             run_generation))
         queue_mgmt.clear_steer_place(self, session_key, adapter)   # the recorded place lives one drain
         if result and adapter and session_key:
-            # Behind the steer's insert: a /stop during this read finds the steer in the queue and holds it.
-            fold_after = await asyncio.to_thread(read_fold_after)
-            if not owns_queue():
-                return None, None
-            pending_event = self._select_and_dequeue(session_key, adapter, fold_after)
-            queue_mgmt.mark_inflight(self, session_key, pending_event,   # popped: in no store now
-                                     generation=run_generation)
-            from gateway.job_wake_read import drop_handled_job
-            from gateway.kanban_wake_freshness import drop_stale
-            # A person item (an absorbed wake included) is kept even when judged stale: its text runs.
-            while (pending_event is not None
-                   and (await drop_stale(pending_event) or await drop_handled_job(pending_event, session_id))
-                   and not queue_mgmt.is_person_item(self, pending_event)):
-                if not owns_queue():
-                    return None, None   # superseded during the await: the stale wake is dropped, nothing popped
-                pending_event = self._select_and_dequeue(session_key, adapter, fold_after)
-                queue_mgmt.mark_inflight(self, session_key, pending_event, generation=run_generation)
-            if not start_turn(self, session_key, adapter, pending_event):
+            owned, pending_event = await dequeue_next(self, session_key, adapter, session_id, owns_queue, run_generation)
+            if not owned:
                 return None, None
             if self._park_past_failed_settlement(result, adapter, source, session_key, pending_event,
                                                  channel_prompt, steer_queued=steer_queued):

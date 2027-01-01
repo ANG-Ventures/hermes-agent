@@ -18,7 +18,7 @@ import yaml
 
 from gateway import kanban_wake_freshness as fresh
 from gateway import queue_mgmt as qm
-from gateway import run_turn
+from gateway import wake_queue_fold
 from gateway.platforms.base import MessageEvent
 from gateway.run_busy import digest_released_wakes
 from gateway.wake import deliver_wake
@@ -257,6 +257,7 @@ async def test_every_folded_card_has_its_release_row(chat):
         await _card_wake(adapter, source, f"t_{i:08x}", f"W{i}")
     _waited(_queued(runner, adapter, key), 31)
     [digest] = await _turns(runner, adapter, source, key)
+    assert runner._session_state(key).conversation.inflight_followup is None   # or a later /stop queues it twice
     assert sorted((r["card"], r["action"], r["stage"], r["message"]) for r in _rows()) == [
         (f"t_{i:08x}", "delivered", "digest", digest.metadata[fresh.DIGEST_ID_KEY]) for i in range(3)]
 
@@ -300,13 +301,15 @@ async def test_a_stop_while_the_digest_is_checked_loses_no_wake(chat, monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_a_stop_while_the_number_is_read_holds_the_unread_steer(chat, monkeypatch):
+@pytest.mark.parametrize("command, left", [("stop_command", ["steer", "W"]), ("new_command", ["W"])])   # /new drops people's
+async def test_a_stop_while_the_number_is_read_leaves_the_queue_to_it(chat, monkeypatch, command, left):
     runner, adapter, source, key = chat
     await _card_wake(adapter, source, "t_0000000a", "W")
     assert await _interrupted_drain(
         runner, adapter, source, key, {"final_response": "ok", "pending_steer": "steer"}, monkeypatch,
-        run_turn, "read_fold_after", "stop_command") == (None, None)
-    assert [e.text for e in qm.held_list(runner, key)] == ["steer", "W"]
+        wake_queue_fold, "read_fold_after", command) == (None, None)
+    queue = qm.held_list(runner, key) if command == "stop_command" else _queued(runner, adapter, key)
+    assert [e.text for e in queue] == left
 
 
 @pytest.mark.asyncio

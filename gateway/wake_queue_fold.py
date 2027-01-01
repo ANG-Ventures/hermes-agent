@@ -9,11 +9,12 @@ dequeue, as every queued item is. A goal continuation goes last, and runs next o
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
 import time
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Callable, Optional
 
 from gateway import queue_mgmt, wake_digest
 from gateway.dead_home_wake import wake_cards
@@ -101,18 +102,39 @@ def fold_old_wakes(runner: Any, key: str, adapter: Any, fold_after: float) -> No
                 key, len(fold), len(digests), oldest, fold_after)
 
 
-def start_turn(runner: Any, key: str, adapter: Any, event: Any) -> bool:
-    """*event* is dequeued and checked, and takes the next turn. False: a /stop or /new during the check put this
-    digest back into the queue. From here on a digest is handed back as any wake is (``_followup_superseded``)."""
+async def dequeue_next(runner: Any, key: str, adapter: Any, session_id: Optional[str], owns_queue: Callable[[], bool],
+                       generation: Optional[int]) -> tuple[bool, Any]:
+    """The turn-end drain's next item, checked, or None. False, and nothing in hand, once a /stop, /new or newer turn
+    owns the queue. An unread steer is in the queue by now, so a /stop during the first read holds it."""
+    from gateway.job_wake_read import drop_handled_job
+    from gateway.kanban_wake_freshness import drop_stale
+
+    fold_after = await asyncio.to_thread(read_fold_after)
+    if not owns_queue():
+        return False, None
+    event = runner._select_and_dequeue(key, adapter, fold_after)
+    queue_mgmt.mark_inflight(runner, key, event, generation=generation)   # popped: in no store now
+    # A person item (an absorbed wake included) is kept even when judged stale: its text runs.
+    while (event is not None and (await drop_stale(event) or await drop_handled_job(event, session_id))
+           and not queue_mgmt.is_person_item(runner, event)):
+        if not owns_queue():
+            return False, None   # superseded during the await: the stale wake is dropped, nothing popped
+        event = runner._select_and_dequeue(key, adapter, fold_after)
+        queue_mgmt.mark_inflight(runner, key, event, generation=generation)
+    return _start_turn(runner, key, adapter, event), event
+
+
+def _start_turn(runner: Any, key: str, adapter: Any, event: Any) -> bool:
+    """*event* is checked and takes the next turn. False: a /stop or /new during the check put this digest back into
+    the queue. From here on a digest is handed back as any wake is (``_followup_superseded``)."""
     if event is None:
         return True
     event._fold_passed = False
     if not queue_mgmt.is_fold_digest(event):
         return True
-    conversation = runner._session_state(key).conversation
-    if conversation.inflight_followup is not event:
+    if runner._session_state(key).conversation.inflight_followup is not event:
         return False
-    conversation.inflight_followup = None
+    queue_mgmt.mark_inflight(runner, key, None)
     for waiting in queue_mgmt.active_items(runner, key, adapter):
         if is_goal_synthetic_event(waiting):
             waiting._fold_passed = True
