@@ -27,7 +27,8 @@ logger = logging.getLogger(__name__)
 
 OFF = ("state", "kanban-operator-home-events-off")
 LINE_KEY = "|line"   # suffix of a WakeState.pending key: a held line never waits for, or delays, the card's turn
-INBOX_KINDS = frozenset({"blocked", "review_requested", "changes_requested", "crashed"})
+INBOX_KINDS = frozenset({"blocked", "review_requested", "changes_requested", "crashed", "gave_up", "timed_out", "stalled",
+                         "block_loop_detected", "schedule_elapsed"})
 LINE_MAX = 600
 RETRY_FIRST_S, RETRY_MAX_S = 30.0, 600.0   # the wait after a card's second failed try, doubled up to the max
 _PERMANENT = frozenset({"forbidden", "not_found"})   # SEND_ERROR_KINDS no later try of the same bot and chat mends
@@ -79,7 +80,7 @@ def _file(kb: Any, slug: str, r: Any) -> None:
     fault = lib.stamp_key(f"card-event-{slug}-{int(r['id'])}")
     title = " ".join(str(card["title"]).split())[:160]
     text = (f"kanban: {r['task_id']} \"{title}\" (board {slug}): {r['kind']}, and no chat is subscribed to the card "
-            f"(home {r['home_sid']})\n{_why(r['payload'])}\n"
+            f"(home {r['home_sid']})\n{_why(slug, r)}\n"
             f"-# fault={fault}\n-# family=gateway:card-event")
     if inbox.get(lib.item_id(INBOX_PRODUCER, lib.family_key(text))) is None:
         item = inbox.record(INBOX_PRODUCER, "warn", text)
@@ -87,13 +88,27 @@ def _file(kb: Any, slug: str, r: Any) -> None:
                     r["kind"], r["task_id"], r["id"], item["id"])
 
 
-def _why(payload: Any) -> str:
+def _why(slug: str, r: Any) -> str:
     """What the event says of its cause, on one line: a quoted ``-# fault=`` line would be read as the item's own."""
-    p = json.loads(payload or "{}")
+    p = json.loads(r["payload"] or "{}")
     why = p.get("reason") or p.get("summary") or p.get("error")
+    if r["kind"] == "schedule_elapsed":     # the event names no cause: a park ended, or a todo got its daily reminder
+        why = "a todo with no date has been quiet for 24 hours" if p.get("idle_todo") else _parked_for(slug, r)
     if not why and p.get("exit_kind"):     # a crash the reaper found says it in these two only
         why = f"{p['exit_kind']} {p.get('exit_code')}"
     return " ".join(str(why or "(no reason given)").split())[:LINE_MAX]
+
+
+def _parked_for(slug: str, r: Any) -> Any:
+    """The reason of the park that the timer end ``r`` ended, as ``kanban_owner_wake.park_facts`` picks it."""
+    from hermes_cli.kanban_db_notify import read_wake_card
+
+    reason = None
+    for e in read_wake_card(r["task_id"], r["id"], board=slug).events:
+        said = (e.payload or {}).get("reason")
+        if e.id < r["id"] and (e.kind == "scheduled" or (e.kind == "schedule_wake_set" and said)):
+            reason = said
+    return reason
 
 
 def is_handback(actor_profile: Any, home_sid: Any) -> bool:
