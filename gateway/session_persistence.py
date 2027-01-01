@@ -487,11 +487,11 @@ class ConversationWriter:
     def _rename(self, rename: conversations.Rename, own: bool = False,
                 first: Mapping[str, tuple[str, float]] = MappingProxyType({})) -> None:
         """A row that this store wrote under the old name meanwhile moves too: any one when the rename is its *own*,
-        else that of a route it had before (*first*)."""
+        else that of a route it had before (*first*). A repair says itself which rows are its profile's."""
         from gateway.session import named_profile_key_prefix
         old, new = named_profile_key_prefix(rename.old), named_profile_key_prefix(rename.new)
         late = {key: row[0] for key, row in self._written.items()
-                if key.startswith(old) and (own or key in first and first[key][1] < rename.at)}
+                if key.startswith(old) and (own or rename.only is None and key in first and first[key][1] < rename.at)}
         for loser, survivor in conversations.rename_profile(rename, old, new, late):
             logger.info("gateway.session: conversation %s merged into %s (profile %s is now %s)",
                         loser, survivor, rename.old, rename.new)
@@ -514,18 +514,16 @@ class ConversationWriter:
         """*was* is the key this route has here, when another gateway has renamed it to *key* since: the chat has run
         its session, and what it runs now is what state.db says, whoever ended before it wrote that down."""
         profile, store = self._profile_of(key), self._store
-        also_ran = functools.partial(
-            conversations.also_ran, key, route.session_id, profile=profile,
-            current=lambda: conversations.saved_session(store._routing_persistence, store._routing_scope(), key, was or key))
-        if was is None or not also_ran():
+        current = None if was is None else functools.partial(
+            conversations.saved_session, store._routing_persistence, store._routing_scope(), key, was)
+        if current is None or not conversations.also_ran(key, route.session_id, profile=profile, current=current):
             upsert = functools.partial(conversations.upsert, route.origin, profile=profile, session_key=key,
-                                       session_id=route.session_id, transport_profile=route.transport_profile)
+                                       session_id=route.session_id, transport_profile=route.transport_profile,
+                                       current=current)
             try:
                 upsert()
             except conversations.ConversationConflict as exc:
                 self._settle_conflict(key, exc, upsert, routes)
-            if was is not None:
-                also_ran()
             self._found.discard(key)
         if was is None or (live := routes.get(key)) and live.row() == route.row():
             self._written[key] = route.row()

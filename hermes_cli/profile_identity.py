@@ -243,6 +243,9 @@ def _migrate_profile_identity(old_canon: str, new_canon: str, live_mux: bool, *,
     new_dir = get_profile_dir(new_canon)
     try:
         rename = conversations.rename_to_repeat(old_canon, new_canon, new_dir) if retry else None
+        # A repair: by now a deleted profile may have left conversations under the old name.
+        repair = retry and (rename is None or rename.moved) and not profile_exists(old_canon)
+        only = conversations.conversations_of(old_canon, new_dir) if repair else None
     except OSError as exc:
         print(f"⚠ Cannot tell whether this rename was migrated already ({exc}). Nothing was moved.", file=sys.stderr)
         return False
@@ -254,8 +257,11 @@ def _migrate_profile_identity(old_canon: str, new_canon: str, live_mux: bool, *,
             return checkpoint_migrated  # done: what has the old name now belongs to that later profile
         rename = None  # what has it now came back: a gateway that missed the rename, or one made with the switch off
     if rename is None:
-        rename = conversations.new_rename(old_canon, new_canon)
-        checkpoint_migrated = _record_conversation_rename(rename, new_dir) and checkpoint_migrated
+        rename = conversations.new_rename(old_canon, new_canon, only)
+        recorded = _record_conversation_rename(rename, new_dir)
+        if only is not None and not recorded:
+            return False  # a gateway that finds no record makes one of its own, and that is no repair
+        checkpoint_migrated = recorded and checkpoint_migrated
 
     if live_mux:
         from hermes_constants import get_default_hermes_root
