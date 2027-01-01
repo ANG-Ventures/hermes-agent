@@ -146,7 +146,7 @@ def test_nothing_of_a_card_linear_holds_or_an_open_child_needs(fake):
 
 def test_refusals_change_nothing(fake, tmp_path, monkeypatch):
     before = _comments()
-    assert "7 days" in _run("run", "--closed-before", str(NOW - 6 * 86400))["stderr"]
+    assert "2 days" in _run("run", "--closed-before", str(NOW - 86400))["stderr"]
     assert "not " in _run("run", "--closed-before", str(CUT), "--db", str(tmp_path / "kanban.db"))["stderr"]
     with _open(write=True) as conn:
         cp.detach(conn)
@@ -154,11 +154,11 @@ def test_refusals_change_nothing(fake, tmp_path, monkeypatch):
     assert _comments() == before and not _archive().exists()
 
 
-def test_a_card_closed_eight_days_ago_moves(fake):
-    """t_7c740ff6: the retention job's age for every board."""
+def test_a_card_closed_three_days_ago_moves(fake):
+    """t_9265c862: two days on a board under the checkpoint, and the default age."""
     with _open(write=True) as conn:
-        conn.execute("UPDATE tasks SET completed_at = ? WHERE id = ?", (NOW - 8 * 86400, FRESH))
-    assert _run("run", "--closed-before", str(NOW - 7 * 86400))["cards"] == 4 and FRESH in _moved()
+        conn.execute("UPDATE tasks SET completed_at = ? WHERE id = ?", (NOW - 3 * 86400, FRESH))
+    assert _run("run")["cards"] == 4 and FRESH in _moved()
 
 
 def test_a_run_drops_the_spent_tables_of_earlier_enrolments_and_linear_reads_the_same(tmp_path, monkeypatch,

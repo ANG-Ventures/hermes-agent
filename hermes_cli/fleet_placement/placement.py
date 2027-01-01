@@ -2131,12 +2131,16 @@ def no_reading(host: str, now: Optional[float], stale_after_s: Optional[float], 
         return head + f"the last pushed file is {_ago(age)} old too"
     why = "it is not among the readings this caller was given"
     try:
-        row = json.loads((base / ROLES_REL).read_text(encoding="utf-8"))["hosts"][host]
+        try:
+            from . import roles_runtime  # noqa: PLC0415
+        except ImportError:
+            import roles_runtime  # noqa: PLC0415
+        row = roles_runtime.load(base / ROLES_REL)["hosts"][host]
         if row.get("state", "active") != "active":
             lc = row.get("last_change") or {}
             why = (f"the host is {row['state']} in {ROLES_REL} since {lc.get('at') or '?'} (card "
                    f"{lc.get('card') or 'none'}) and the kanban dispatcher does not probe such a host")
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+    except (ImportError, OSError, ValueError, KeyError, TypeError, AttributeError):
         pass
     return head + f"pushed file {_ago(age)} old not accepted because {why}"
 

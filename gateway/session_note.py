@@ -34,6 +34,8 @@ logger = logging.getLogger(__name__)
 STATE_FILENAME = "session_note.json"
 TEXT_MAX = 400
 RETRY_S = 1.0                   # between looks at a busy chat; no look at all while nothing is owed
+FAST_FOR_S = 300.0              # so long after the start or the newest line; then a chat that is gone costs little
+SLOW_RETRY_S = 30.0
 GIVE_UP_S = 7 * 24 * 3600.0     # the chat is gone, or never free: kept under ``dead_letters``, logged
 
 
@@ -152,6 +154,7 @@ async def write_owed(runner: Any, state: BoomerangWakeState) -> bool:
 
 
 async def _loop(runner: Any, state: BoomerangWakeState, saved: asyncio.Event) -> None:
+    fast_from = time.monotonic()
     while True:     # for the life of the process: shutdown cancels the task
         saved.clear()
         try:
@@ -159,8 +162,10 @@ async def _loop(runner: Any, state: BoomerangWakeState, saved: asyncio.Event) ->
         except Exception:
             logger.exception("control note: the saved lines could not be read or updated")
             owed = True
+        pause = RETRY_S if time.monotonic() - fast_from < FAST_FOR_S else SLOW_RETRY_S
         try:
-            await asyncio.wait_for(saved.wait(), RETRY_S if owed else None)
+            await asyncio.wait_for(saved.wait(), pause if owed else None)
+            fast_from = time.monotonic()
         except TimeoutError:
             pass
 

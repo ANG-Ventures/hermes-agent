@@ -411,7 +411,12 @@
     "out_contains": [
      "parity second"
     ],
-    "no_writes": true
+    "new_events": [
+     {
+      "card": "C",
+      "kind": "attachment_read"
+     }
+    ]
    }
   },
   {

@@ -742,6 +742,7 @@ _MAY_NAME_IT = {
     "agent/turn_lineage.py": ("the lineage tag guards against a nested process: it stays", {"<module>", "_carries_marker"}),
     "gateway/kanban_boomerang_yes.py": (_STARTS, {"_default_stamp"}),
     "gateway/kanban_wake_pool.py": (_STARTS, {"_env"}),
+    "gateway/kanban_wake_wide.py": (_STARTS, {"_closer_script"}),
     "gateway/session_kanban.py": ("sets it for the managed worker, which enters right after", {"bind_worker_context"}),
     "hermes_cli/gateway_runtime_start.py": (_STARTS, {"<module>", "spawn_unmanaged_gateway"}),
     "hermes_cli/kanban.py": (_LATER, {

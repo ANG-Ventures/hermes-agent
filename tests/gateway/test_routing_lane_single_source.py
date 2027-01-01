@@ -10,7 +10,7 @@ Three call sites compared lanes. Two of them canonicalized ONE operand and
 hand-built the other from raw strings:
 
 * ``gateway/kanban_watchers.py::_live_chat_participants`` — the live wake path
-* ``hermes_cli/kanban.py::_cmd_notify_repair`` — the repair path
+* ``hermes_cli/kanban.py::_cmd_notify_repair`` — the repair path (removed since)
 
 Both produced a structural 0% match rate for any ``channel``-spelled
 subscription row: the wake found no identity, keyed a bare ``group:<chat>``
@@ -35,7 +35,6 @@ ROOT = Path(__file__).resolve().parents[2]
 #: Modules that compare routing lanes. A new consumer belongs here.
 LANE_CONSUMERS = (
     "gateway/kanban_watchers.py",
-    "hermes_cli/kanban.py",
     "gateway/routing_identity.py",
 )
 

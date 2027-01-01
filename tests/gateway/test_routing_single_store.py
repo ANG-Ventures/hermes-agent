@@ -331,6 +331,45 @@ def _after(open_store, store: SessionStore, key: str, recover) -> SessionEntry:
     return entry
 
 
+@pytest.mark.parametrize("renamed", [False, True])
+@pytest.mark.parametrize("durable", [None, False, True])
+def test_a_resume_in_the_outage_does_not_record_an_off_nobody_sent(open_store, unread, durable, renamed):
+    """/resume keeps the chat's /yolo. Until state.db answers that is only the OFF the import assumed."""
+    profile = "old" if renamed else None
+    source = SessionSource(platform=Platform.TELEGRAM, chat_id="1", chat_type="dm", user_id="1", profile=profile)
+    old = open_store(write_sessions_json=True, multiplex_profiles=renamed)
+    key = old.get_or_create_session(source).session_key
+    old.close_all_db_handles()
+    store = open_store(multiplex_profiles=renamed)
+    _routes(store)
+    store.set_session_yolo(key, durable)
+    store.close_all_db_handles()
+
+    broken = open_store(multiplex_profiles=renamed)
+    recover = unread(broken)
+    _routes(broken)
+    assert broken.switch_session(key, "first").yolo is False
+    assert broken.switch_session(key, "second").yolo is False
+    if renamed:
+        assert broken.rekey_profile_routing("old", "new") == 1
+        key = key.replace("agent:old:", "agent:new:")
+    entry = _after(open_store, broken, key, recover)
+    assert (entry.session_id, entry.yolo) == ("second", durable)
+
+
+@pytest.mark.parametrize("sent_first", [False, True])
+@pytest.mark.parametrize("sent", [False, True])
+def test_a_yolo_sent_around_a_resume_in_the_outage_stays(open_store, unread, sent, sent_first):
+    """Also an OFF, which is what the import had assumed anyway."""
+    store, key, _, recover = _outage_store(open_store, unread, file={}, durable={"yolo": not sent})
+    if sent_first:
+        store.set_session_yolo(key, sent)
+    store.switch_session(key, "resumed")
+    if not sent_first:
+        store.set_session_yolo(key, sent)
+    assert _after(open_store, store, key, recover).yolo is sent
+
+
 @pytest.mark.parametrize("file", [None, {}, {"yolo": True}])
 def test_a_new_session_of_the_outage_does_not_get_the_old_ones_yolo(open_store, unread, file):
     store, key, old, recover = _outage_store(open_store, unread, file=file, durable={"yolo": True})

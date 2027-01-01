@@ -190,7 +190,7 @@ def stamp_missing_config() -> bool:
     runs on the home. When its .env still carries AGENT_BROWSER_* settings, create config.yaml with its
     first stamp (:func:`note_first_stamp`) now, before callers trust that shortcut, or the browser those
     settings chose is lost. A home without them stays without a config.yaml. Returns whether one was written."""
-    from hermes_cli.config import _secure_file, atomic_config_write, get_config_path, is_managed
+    from hermes_cli.config import _secure_user_file, atomic_config_write, get_config_path, is_managed
     from hermes_cli.config_backend import config_exists
     path = get_config_path()
     if config_exists(path) or is_managed():
@@ -200,5 +200,5 @@ def stamp_missing_config() -> bool:
         return False
     path.parent.mkdir(parents=True, exist_ok=True)
     atomic_config_write(path, config)
-    _secure_file(path)
+    _secure_user_file(path)
     return True
