@@ -48,7 +48,7 @@ def test_external_validator_checkout_uses_requested_ref_and_preserves_caller(tmp
            "GIT_CONFIG_VALUE_0": "https://github.com/NousResearch/hermes-agent.git"}
     # The step is a CI runner's shell, not code under the test's budget: under the harness's
     # 6 GiB RLIMIT_AS the local `git upload-pack` cannot start pack-objects' threads on a
-    # 128-core box ("unable to create thread", ci-box, t_e9a7a83f).
+    # 128-core box ("unable to create thread", a CI host, t_e9a7a83f).
     subprocess.run(uncapped_argv(["bash", "-c", source_step["run"]]), cwd=caller, env=env, check=True,
                    capture_output=True, text=True, timeout=60)
     outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())

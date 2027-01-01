@@ -380,6 +380,14 @@ async def note_joined(adapter: Any, event: Any) -> None:
         await note(event)
 
 
+def in_durable_queue(adapter: Any, message_id: Any) -> bool:
+    """A turn saved under this message's id waits in the durable queue, or runs from it, and no transcript row says so
+    yet (``gateway.chat_queue_in_process: false``)."""
+    from gateway.session_authorities import all_authorities
+    return any(row.status in ("queued", "started") for authority in all_authorities(adapter.gateway_runner)
+               for row in authority.persistence.admissions.match(request_id=str(message_id)))
+
+
 def typing_pause_key(chat_id: Any, metadata: Optional[dict]) -> tuple:
     """``_typing_paused`` entry that pauses ONE turn's keep-alive: the chat plus the thread its
     typing metadata (``typing_metadata_for_turn``) targets. A bare ``chat_id`` entry still pauses

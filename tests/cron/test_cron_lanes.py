@@ -415,7 +415,7 @@ def test_the_start_line_holds_no_cron_job_by_default_and_the_operator_pause_does
     tick(verbose=False, sync=True)
     assert runs() == ["new"] and hold_reason(job_id) is None
 
-    _pause_agents()  # what `fleet-pause kind pause mac-studio --work agents` writes
+    _pause_agents()  # what `fleet-pause kind pause <the Studio> --work agents` writes
     clock.advance(301)
     tick(verbose=False, sync=True)
     why = "studio_agent_pause (by ace: hot)"

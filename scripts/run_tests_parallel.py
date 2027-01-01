@@ -137,7 +137,7 @@ def effective_cpu_count(cgroup_root: Path = _CGROUP_ROOT) -> tuple[int, str]:
     CFS-capped container: ``docker run --cpus 2`` on a 24-core box still
     reports 24 because ``--cpus`` sets a *quota*, not a cpuset. Sizing the
     worker pool off that number oversubscribes the quota by the ratio of the
-    two (6x on the ACE-AI CI runners), and the resulting CFS throttling blows
+    two (6x on the self-hosted CI runners), and the resulting CFS throttling blows
     every wall-clock window and sqlite busy-timeout in the suite.
 
     Resolution order, first hit wins:

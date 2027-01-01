@@ -96,7 +96,7 @@ LEASE_EXPIRY_FACTOR = 3
 # written (ignoring the fields below) is skipped until the last write is this
 # old, so an idle publisher writes every 10 s instead of every 2 s. Each
 # write was mkstemp + fsync + rename + dir fsync on the checkout's drive (on
-# ACE-AI ~2.7k of them per 30 min drove the OS drive's ext4 journal; the
+# one host ~2.7k of them per 30 min drove the OS drive's ext4 journal; the
 # fsyncs are gone too, see write_consumer). Kept
 # well under DEFAULT_STALE_AFTER so published_at never reads stale; any change
 # (a new hold epoch, a ticket, a work count) still writes on the next tick.

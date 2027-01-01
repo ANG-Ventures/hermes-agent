@@ -37,14 +37,14 @@ def table(tmp_path):
     return placement.load_hosts(p)
 
 
-def test_saturated_ci_box_admits_with_a_penalty(table, tmp_path):
+def test_saturated_host_admits_with_a_penalty(table, tmp_path):
     d = placement.choose(table, "kanban", {"ci-box": _sample(169.0, 150.0)}, candidates=["ci-box"], now=NOW,
                          exclusions_path=tmp_path / "none.json")
     assert d.host == "ci-box"
     assert d.rows[0].binding == "cpu-saturated" and d.rows[0].score == pytest.approx((128 - 169.0 - 1) / 128)
 
 
-def test_saturated_ci_box_loses_to_a_host_with_room(table, tmp_path):
+def test_saturated_host_loses_to_a_host_with_room(table, tmp_path):
     d = placement.choose(table, "kanban", {"ci-box": _sample(169.0, 150.0), "ace-media": _sample(6.0, 60.0)},
                          now=NOW, exclusions_path=tmp_path / "none.json")
     assert d.host == "ace-media"

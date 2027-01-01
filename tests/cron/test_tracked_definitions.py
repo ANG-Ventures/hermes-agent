@@ -224,6 +224,39 @@ def test_an_update_that_names_a_skill_still_aligns_both_keys(untracked):
         assert (_stored(untracked)["skills"], _stored(untracked)["skill"]) == (skills, skills[0] if skills else None)
 
 
+@pytest.mark.parametrize("mode", ["both", "only"])  # unset: one transaction, which rolls back
+def test_an_update_of_a_row_with_a_malformed_skills_value_saves_nothing(untracked, monkeypatch, mode):
+    _mode(monkeypatch, mode)
+    untracked.write_text(json.dumps({"jobs": [_definition(FILE, skills=42)]}))
+    merged, stored = cj.load_jobs(), untracked.read_bytes()  # the first load may reformat a hand-written file
+    for updates in ({"deliver": "origin"}, {"name": "renamed"}):
+        with pytest.raises(TypeError):
+            cj.update_job(FILE, updates)
+        assert untracked.read_bytes() == stored and cj.load_jobs() == merged
+
+
+def test_a_claim_of_a_row_with_a_malformed_skills_value_is_not_left_behind(untracked):
+    untracked.write_text(json.dumps({"jobs": [_definition(FILE, skills=42)]}))
+    with pytest.raises(TypeError):
+        cj.claim_job_for_fire(FILE, manual=True, return_job=True)
+    assert not cj.load_jobs()[0].get("fire_claim")
+
+
+@pytest.mark.live_system_guard_bypass  # a tmp_path stub; its path plus the op reads as `hermes update`
+@NO_SKILL_KEYS
+def test_the_write_guard_reads_both_skill_keys_of_a_row_stored_without_them(untracked, absent):
+    _without(untracked, *absent)
+    seen = untracked.parent / "seen.json"
+    guard = untracked.parent.parent / "scripts/cron-write-guard"
+    guard.parent.mkdir(exist_ok=True)
+    guard.write_text(f"#!/bin/sh\ncat > '{seen}'\n")
+    guard.chmod(0o755)
+    assert cj.trigger_job(FILE)
+    row = json.loads(seen.read_text())
+    assert (row["skills"], row["skill"]) == ([], None)
+    assert not set(absent) & set(_stored(untracked))
+
+
 def test_a_row_without_any_payload_key_is_still_refused_as_empty(untracked):
     _without(untracked, "skill", "skills", "prompt", "script")
     with pytest.raises(ValueError, match="nothing to run"):

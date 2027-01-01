@@ -4,7 +4,7 @@
 INVARIANT (t_8749a807): a systemd unit / launchd plist for gateway G is written or removed only by a
 process whose HERMES_HOME is the home G's definition pins. ``hermes_cli.gateway_service_owner.
 assert_may_mutate`` is THE chokepoint. On 2026-10-04 a scratch-home gateway's on-boot refresh rewrote
-ACE-AI's real unit because the writer checked the service NAME and nothing checked the file's owner.
+one host's real unit because the writer checked the service NAME and nothing checked the file's owner.
 
 Dominance, not presence. A chokepoint call that merely appears somewhere in the function proves nothing:
 ``if False: assert_may_mutate(...)``, or the call placed AFTER the write, still "mentions" it and reopens

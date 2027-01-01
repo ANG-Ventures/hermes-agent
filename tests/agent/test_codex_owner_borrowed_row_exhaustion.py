@@ -5,7 +5,7 @@ and the fallback chain activates (t_f343f944).
 Before the fix, ``to_dict()`` sanitized the row's tokens, so the owner
 baseline never matched the disk generation: the exhausted status was never
 persisted and ``sync()`` reset it from disk on every select. The pool handed
-the same dead entry back forever (257 rotations in 63 s on ACE-AI, no
+the same dead entry back forever (257 rotations in 63 s on a pool host, no
 fallback, no route-change sink line).
 
 Real filesystem + real pool + real recovery helper; nothing in the pool is

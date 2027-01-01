@@ -72,7 +72,7 @@ def _kanban_cfg(kanban_cfg: Optional[dict]) -> dict:
 #: Slots a fresh worker tree is always left above the uid's CURRENT task
 #: count: 2 x the per-run cap (256), so a healthy worker can never be spawned
 #: into a ceiling it already sits on. RLIMIT_NPROC is uid-wide and on Linux
-#: counts threads (ACE-AI 2026-10-02: 260 procs, 2,629 threads), and
+#: counts threads (a pool host 2026-10-02: 260 procs, 2,629 threads), and
 #: ``setrlimit`` succeeds even below the current count, after which every
 #: fork in the worker fails EAGAIN.
 WORKER_NPROC_HEADROOM = 2 * DEFAULT_WORKER_MAX_PROCS_PER_RUN
@@ -298,7 +298,7 @@ def census_worker_trees(
     sid_hits: list[tuple[int, int, str]] = []
     profile_hits: dict[int, tuple[tuple[str, str], str]] = {}
     # uid first: name/create_time cost a /proc/<pid>/stat read (+ boot_time) per process, and
-    # on a shared 12.8k-process host reading them for every uid took ~22 s per pass (ci-box).
+    # on a shared 12.8k-process host reading them for every uid took ~22 s per pass (a CI host).
     for proc in psutil.process_iter(["pid", "ppid", "uids"]):
         info = proc.info
         pid = info.get("pid") or 0

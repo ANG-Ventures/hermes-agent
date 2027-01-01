@@ -2505,7 +2505,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # spawn, so a flip and its rollback are one edit. Q8 (a), t_405acdf0.
         "local_worker_uid": None,
         # Browser Sandboxes s7 join (P1-4b, t_2828292d): true = a ready card whose browser gate verdict is a
-        # ``browser:ephemeral`` lease on another host (ci-box for an ace-ai worker) gets that lease from
+        # ``browser:ephemeral`` lease on another host (the T3 host for a pool worker) gets that lease from
         # hermes-home scripts/browsers/dispatch_relay.py at spawn, into the worker's BROWSER_LEASE_* env only.
         # false = every lease plan waits ``browser_join_off``. Read per tick from the ROOT config.
         "browser_join": False,

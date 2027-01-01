@@ -5600,7 +5600,7 @@ def _run_cron_write_guard(job: dict[str, Any], op: str) -> None:
 
     try:
         proc = subprocess.run(
-            [str(guard), op], input=json.dumps(job, default=str), capture_output=True,
+            [str(guard), op], input=json.dumps(_apply_skill_fields(job), default=str), capture_output=True,
             text=True, encoding="utf-8", errors="replace", timeout=CRON_WRITE_GUARD_TIMEOUT_S)
     except subprocess.TimeoutExpired:
         raise ValueError(
@@ -6180,9 +6180,10 @@ def update_job(job_id: str, updates: dict[str, Any]) -> Optional[dict[str, Any]]
                 updates["model"], allow_flagship_reason=updates.get("allow_flagship_reason")
             )
 
-        updated = {**job, **updates}
-        if {"skill", "skills"}.intersection(updates):  # else a fill is an edit of the tracked jobs.json
-            updated = _apply_skill_fields(updated)
+        merged = {**job, **updates}
+        aligned = _apply_skill_fields(merged)  # a malformed stored value raises here, before the save
+        # Without a named skill the fill would be an edit of the tracked jobs.json.
+        updated = aligned if {"skill", "skills"}.intersection(updates) else merged
         # A legacy row persisted before this guard may still hold "auto"; any update of
         # it heals the MERGED record so the write cannot carry the sentinel forward
         # (e.g. a no_agent=False flip).
@@ -7348,6 +7349,8 @@ def claim_job_for_fire(
                 save_jobs(jobs)
             return False
         was_enabled = job.get("enabled", True)
+        # Filled in the run's copy only, so an empty payload is seen; a malformed value raises unclaimed.
+        skills = _normalize_skill_list(job.get("skill"), job.get("skills"))
         if force:
             _activate_job_record(job)
         # Per-acquisition token: a process may legitimately reclaim its own stale lease, and the
@@ -7361,7 +7364,8 @@ def claim_job_for_fire(
             _journal_toggled(was_enabled, job, reason="forced run")
         if not return_job:
             return True
-        claimed = dict(copy.deepcopy(job), _scheduled_instant=instant)
+        claimed = dict(copy.deepcopy(job), _scheduled_instant=instant, skills=skills,
+                       skill=skills[0] if skills else None)
         if _occurrence_mode() == "on" and _split_store() and not _jobs_lock_state.occ_unavailable:
             # Admission rollback compares this snapshot to the persisted schedule.
             claimed.pop(NEXT_RUN_EXPR_KEY, None)
