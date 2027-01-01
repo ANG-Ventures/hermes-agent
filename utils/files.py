@@ -122,10 +122,13 @@ def _restore_file_metadata(path: Path, owner: tuple[int, int] | None, mode: int 
     ``os.replace`` swaps in the temp file's owner, so privileged callers chown it back. ``mkstemp``
     creates 0o600 files; without re-applying *mode* the target would inherit that and break
     volume mounts relying on broader permissions.
+
+    The chown never follows a link: who can write the directory can swap the published file for one,
+    and root would give its target away. A caller that wrote through a link passes the real file.
     """
     if owner is not None and hasattr(os, "chown"):
         with suppress(OSError):
-            os.chown(path, owner[0], owner[1])
+            os.chown(path, owner[0], owner[1], follow_symlinks=False)
     if mode is not None:
         with suppress(OSError):
             os.chmod(path, mode)
