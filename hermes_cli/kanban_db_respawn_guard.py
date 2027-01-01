@@ -502,6 +502,10 @@ def _spawn_check(conn, task_id, lane, detail, now):
     except (sqlite3.Error, waits.records.RecordsUnreadable, ValueError) as exc:
         _log.warning("spawn waits unreadable for %s: %s", task_id, exc)
         return "waits_unreadable", (), False
+    # One that an operator opened by hand has no event, and mostly no end: it holds until he closes it.
+    if until is None and any(r.kind == "overlap" and r.opened_event_id is None
+                             and (r.due_at is None or r.due_at > now) for r in rows):
+        return "overlap_hold", rows, writable
     if until is not None:
         if detail is not None:
             detail["eligible_at"] = until

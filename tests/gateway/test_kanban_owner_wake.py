@@ -307,7 +307,7 @@ def test_hold_handoff_to_operator_wakes_on_red_pr_from_run_metadata(env):
         run_id = conn.execute("SELECT current_run_id FROM tasks WHERE id=?", (tid,)).fetchone()[0]
         assert kb.complete_task(conn, tid, summary="shipped", metadata={"pr_url": url},
                                 expected_run_id=run_id) is True
-        assert conn.execute("SELECT assignee FROM tasks WHERE id=?", (tid,)).fetchone()[0] == "worker"
+        assert conn.execute("SELECT assignee FROM tasks WHERE id=?", (tid,)).fetchone()[0] == "review-hold"
     assert _tick(env) == []   # parked on the hold: no decision yet
     env["adapter"].handled.clear()
     env["health"][("ANG-Ventures/hermes-agent", 1703)] = {

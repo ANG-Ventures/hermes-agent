@@ -563,6 +563,11 @@ def pinned_by_hand(rows) -> bool:
     return [r.source in ("flag", "operator") for r in rows if r.name == "host" and r.source != "body"][-1:] == [True]
 
 
+def studio_reason_added(conn, task_id) -> bool:
+    """Whether the card's Studio pin got its reason from the work the text names, not from its author."""
+    return any(_generated(row) and row.value == "studio-state" for row in read_attrs(conn, task_id, "requires"))
+
+
 def _generated(row):
     return row.source == "reroute" and (row.reason or "").startswith(STUDIO_NOTE)
 

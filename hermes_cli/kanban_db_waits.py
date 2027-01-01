@@ -593,6 +593,16 @@ def _review_prs(conn, args):
 
 
 def _approved(conn, task_id, repo, number):
+    try:
+        return _approval(conn, task_id, repo, number)
+    except sqlite3.Error as exc:
+        if record_switch.write_mode("reviews") == "on":
+            raise
+        records.failed("reviews", exc)   # the break-glass: a verb goes on without the record, and nothing lands by it
+        return False
+
+
+def _approval(conn, task_id, repo, number):
     from hermes_cli import kanban_records_reviews as reviews
 
     # D1 clears the head when an approval is invalidated by its own comment.
@@ -824,8 +834,10 @@ def pr_release(conn, task_id, expected):
 
 
 def on_event(conn, task_id, kind, payload, *, event_id, run_id, landing=None):
-    if kind == 'attachment_read':
-        return      # an audit row: reading a file neither satisfies nor moves a wait (t_4948f32a)
+    from .kanban_db_capability_gap import EVENT_KIND
+
+    if kind in ('attachment_read', EVENT_KIND):
+        return      # an audit row: neither a read nor a gap report satisfies or moves a wait (t_4948f32a)
     release = _pr_release.get()
     if release and release[:2] == (conn, task_id) and kind == 'unblocked':
         expected = release[2]

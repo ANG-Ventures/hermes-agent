@@ -32,7 +32,7 @@ def _card(board, tmp_path, body, attach=True, by="worker"):
 
 
 def test_dir_no_pr_with_attachment_completes_as_artifact(board, tmp_path):
-    tid, _ = _card(board, tmp_path, "A/B cell. No-PR by design; do not use git.")
+    tid, _ = _card(board, tmp_path, "A/B cell; do not use git.\nno-pr: by design")
     assert kb.complete_task(board, tid, metadata={"changed_files": ["result.json"]})
     saved = kb.latest_run(board, tid).metadata["survivor"]
     assert saved["kind"] == "artifact"
@@ -41,19 +41,21 @@ def test_dir_no_pr_with_attachment_completes_as_artifact(board, tmp_path):
 
 
 def test_dir_without_no_pr_declaration_still_refuses(board, tmp_path):
-    tid, _ = _card(board, tmp_path, "implement a thing")
-    with pytest.raises(survivor.SurvivorUnavailable):
+    """Words in the text declare nothing; the refusal names the way out."""
+    tid, _ = _card(board, tmp_path, "Report only, no PR: one reader for the 50 sites.")
+    with pytest.raises(survivor.SurvivorUnavailable, match="metadata no_pr: true"):
         kb.complete_task(board, tid, metadata={"changed_files": ["result.json"]})
+    assert kb.complete_task(board, tid, metadata={"changed_files": ["result.json"], "no_pr": True})
 
 
 def test_dir_no_pr_without_attachment_still_refuses(board, tmp_path):
-    tid, _ = _card(board, tmp_path, "No-PR by design.", attach=False)
+    tid, _ = _card(board, tmp_path, "no-pr: by design", attach=False)
     with pytest.raises(survivor.SurvivorUnavailable):
         kb.complete_task(board, tid, metadata={"changed_files": ["result.json"]})
 
 
 def test_repo_workspace_no_pr_never_records_artifact(board, tmp_path):
-    tid, ws = _card(board, tmp_path, "No-PR by design.")
+    tid, ws = _card(board, tmp_path, "no-pr: by design")
     subprocess.run(["git", "init", "-q", str(ws)], check=True, stdin=subprocess.DEVNULL)
     try:
         kb.complete_task(board, tid, metadata={"changed_files": ["result.json"]})
@@ -64,11 +66,11 @@ def test_repo_workspace_no_pr_never_records_artifact(board, tmp_path):
 
 @pytest.mark.parametrize("by", ["dashboard", "harness", "kanban_complete", None])
 def test_non_worker_input_attachment_is_not_a_survivor(board, tmp_path, by):
-    tid, _ = _card(board, tmp_path, "No-PR by design.", by=by)
+    tid, _ = _card(board, tmp_path, "no-pr: by design", by=by)
     with pytest.raises(survivor.SurvivorUnavailable):
         kb.complete_task(board, tid, metadata={"changed_files": ["result.json"]})
 
 
 def test_agent_tagged_upload_is_a_survivor(board, tmp_path):
-    tid, _ = _card(board, tmp_path, "No-PR by design.", by="agent")
+    tid, _ = _card(board, tmp_path, "no-pr: by design", by="agent")
     assert kb.complete_task(board, tid, metadata={"changed_files": ["result.json"]})

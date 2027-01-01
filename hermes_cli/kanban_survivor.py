@@ -3967,7 +3967,8 @@ def _preserve(conn, task_id, metadata=None, *, cleanup=False, workspace=None,
             if loose:
                 raise SurvivorUnavailable(
                     "survivor_unavailable: workspace holds files outside any repository that "
-                    f"no inferred survivor vouches for; {_ext.HINT}"
+                    f"no inferred survivor vouches for; {_ext.HINT}. If the card has no PR by design and the result is "
+                    "attached to it, complete with metadata no_pr: true"
                 )
             raise SurvivorUnavailable(
                 "survivor_unavailable: empty patch despite claimed code changes and no "

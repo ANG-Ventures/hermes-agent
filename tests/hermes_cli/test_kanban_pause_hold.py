@@ -15,7 +15,6 @@ from pathlib import Path
 
 import pytest
 
-from hermes_cli import kanban_db_waits as waits
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_pause_hold as kph
@@ -104,7 +103,6 @@ def _cards(conn):
     _set(conn, ids["B"], status="scheduled", origin_host="ci-box", next_eligible_at=int(time.time()) - 60)
     _set(conn, ids["C"], status="ready", origin_host="ace-ai")
     _set(conn, ids["E"], status="review", origin_host="ci-box")
-    waits.reconcile(conn, [ids["E"]])   # _set writes the row by hand: give it the review wait a tick gives it
     return ids
 
 

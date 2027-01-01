@@ -6727,7 +6727,8 @@ def ssh_root_problem(conn, task_id, text=None):
     if 'sudo' not in (new or '').lower():   # most bodies: spare them the map and the rows
         return None
     rows = attrs.read_attrs(conn, task_id, *attrs.PLACEMENT)
-    req = attrs.from_attrs(rows if text is None else attrs.after_edit(rows, body, text))
+    req = attrs.from_attrs(rows if text is None else attrs.after_edit(
+        rows, body, text, attrs.removed_by_hand(conn, task_id)))
     return khc.ssh_root_refusal(new, _json_or(skills) or [], req, kanban_home() / 'fleet')
 
 
@@ -7503,7 +7504,8 @@ def create_task(
                     _kri.attrs.set_attr(conn, task_id, 'requires', word, source=source, reason=reason)
                 if typed_attrs:
                     apply_card_flags(conn, task_id, typed_attrs, creator_task_id=creator_task_id, creating=True, overrides=flag_overrides)
-                _refuse_ssh_root(conn, task_id)
+                if _fixed_id is None:   # a Linear issue stays a card: it is held, and its text still binds at dispatch
+                    _refuse_ssh_root(conn, task_id)
                 _krc.created(conn, task_id, condition, now)
                 bring_back_parents(conn, parents, parents_kind)
                 for pid in parents:
@@ -11394,8 +11396,7 @@ def _open_review_run(
     (t_be5633d4: a pause made operator review verbs refuse, 2026-10-18 05:58).
     """
     if spawns and not operator_claim:
-        gate = review_spawn_filter()
-        if gate and not conn.execute('SELECT 1 FROM tasks WHERE id=?' + gate, (task_id,)).fetchone():
+        if not conn.execute('SELECT 1 FROM tasks WHERE id=?' + review_spawn_filter(), (task_id,)).fetchone():
             return None
         from hermes_cli.kanban_pause_hold import refuse_if_held
         refuse_if_held(conn, task_id)
@@ -15854,13 +15855,23 @@ def review_on_hold(conn, task_id, lane):
 
 
 def review_spawn_filter():
-    """Shared by dispatch, telemetry and the final claim under the board lock."""
-    return """ AND EXISTS (
+    """Shared by dispatch, telemetry and the final claim under the board lock.
+
+    The assignee of a review may claim it. The exception is a card handed back to the review hold before ruling
+    t_79ee9922-review-claim: it kept its worker as assignee, who reviews it only when the verdict is his.
+    """
+    hold = (configured_review_hold_assignee() or '').replace("'", "''")
+    if not hold:
+        return ''
+    return f""" AND (NOT EXISTS (
+        SELECT 1 FROM review_cycles c WHERE c.task_id=tasks.id AND c.closed_at IS NULL
+        AND c.implementer=tasks.assignee AND c.reviewer='{hold}')
+        OR EXISTS (
         SELECT 1 FROM task_waits w WHERE w.task_id=tasks.id AND w.scope='review' AND w.state='open'
         AND w.kind='verdict' AND w.on_actor=tasks.assignee)
         AND NOT EXISTS (
         SELECT 1 FROM task_waits w WHERE w.task_id=tasks.id AND w.scope='review' AND w.state='open'
-        AND w.kind!='verdict') """
+        AND w.kind!='verdict')) """
 
 
 @_home_session_guarded("assign")
@@ -16498,20 +16509,15 @@ def _request_review_txn(
             )
         if reviewer_error is not None:
             return _ret(False, reviewer_error)
-        # Keep the lane in the review event (including for delayed delivery),
-        # not in tasks.assignee. A factory card already on the lane stays there.
-        routed_prs = (metadata or {}).get('auto_routed_open_prs')
-        keep_worker = (routed_prs and is_review_hold_assignee(reviewer)
-                       and is_worker_assignee(trow['assignee']) and trow['assignee'] != reviewer)
-        assignee_sql = ", assignee = ?" if reviewer is not None and not keep_worker else ""
+        assignee_sql = ", assignee = ?" if reviewer is not None else ""
         params: tuple[Any, ...]
         if expected_run_id is None:
-            params = (reviewer, task_id) if assignee_sql else (task_id,)
+            params = (reviewer, task_id) if reviewer is not None else (task_id,)
             run_guard = ""
         else:
             params = (
                 (reviewer, task_id, int(expected_run_id))
-                if assignee_sql
+                if reviewer is not None
                 else (task_id, int(expected_run_id))
             )
             run_guard = " AND current_run_id = ?"
@@ -16566,7 +16572,8 @@ def _request_review_txn(
                 if not _neg.draft_note_fits(cmds):
                     _insert_comment(conn, task_id, "kanban", _neg.draft_note_comment(cmds), int(time.time()))
         _append_event(conn, task_id, "review_requested", payload, run_id=run_id)
-        if keep_worker:
+        routed_prs = (metadata or {}).get('auto_routed_open_prs')
+        if routed_prs and is_review_hold_assignee(reviewer):
             # PR records may still be off. T2b preserves a checks turn only
             # with a target; the routed references came from the open-PR read.
             turn = _kwaits.card_turn(conn, task_id)
@@ -17314,17 +17321,19 @@ def _review_handoff_implementer(conn: sqlite3.Connection, task_id: str) -> Optio
         requested = _latest_event(conn, task_id, "review_requested")
         return _nonblank_str(_json_dict(_row_get(requested, "payload")).get("implementer"))
 
-    task = get_task(conn, task_id)
-    cycle = _last_cycle(conn, task_id)
-    if (task and task.status == 'review' and is_worker_assignee(task.assignee)
-            and not is_review_hold_assignee(task.assignee) and cycle and cycle['closed_at'] is None
-            and is_review_hold_assignee(cycle['reviewer'])):
-        # A retained owner is not a reviewer. Never redirect a send-back
-        # to another worker on conflicting provenance.
-        return task.assignee if task.assignee == cycle['implementer'] else None
+    def recorded():
+        cycle = _last_cycle(conn, task_id)
+        known = _nonblank_str(_row_get(cycle, "implementer"))
+        task = get_task(conn, task_id)
+        if (task and task.status == 'review' and is_worker_assignee(task.assignee) and task.assignee != known
+                and not is_review_hold_assignee(task.assignee)
+                and cycle and cycle['closed_at'] is None and is_review_hold_assignee(cycle['reviewer'])):
+            # A worker who kept his card on the review hold is not a reviewer. Never redirect a send-back
+            # to another worker on conflicting provenance.
+            return None
+        return known
 
-    return _review_answer(task_id, "implementer", legacy,
-                          lambda: _nonblank_str(_row_get(_last_cycle(conn, task_id), "implementer")))
+    return _review_answer(task_id, "implementer", legacy, recorded)
 
 
 def _implementer_or(conn, task_id, named):

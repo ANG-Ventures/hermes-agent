@@ -44,7 +44,7 @@ def parked(c, kind='checks', assignee='worker', actor=None):
 def test_handback_and_sendback(c):
     tid = handback(c)
     task = kb.get_task(c, tid)
-    assert (task.status, task.assignee) == ('review', 'worker')
+    assert (task.status, task.assignee) == ('review', HOLD)
     assert waits.card_turn(c, tid).kind == 'checks'
     assert kb._last_cycle(c, tid)['implementer'] == 'worker'
     coverage = dict(lenses=dict.fromkeys(('contract', 'execution', 'mutation'), 'done'),

@@ -175,3 +175,39 @@ def test_a_footprint_line_is_text(board):
     tid = kb.create_task(board, title="t", body="footprint: ram_gb=8 threads=4")
     row = board.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone()
     assert kanban_headroom.job_for_row(board, row).footprint is None
+
+
+def test_an_overlap_wait_opened_by_hand_holds_until_it_is_closed(board):
+    tid = kb.create_task(board, title="t", assignee="alpha")
+    kb.card_records("waits", ["open", tid, "overlap:t_123"], conn=board)
+    assert guard(board, tid) == "overlap_hold"
+    waits.close_waits(board, tid, scope="spawn", kind="overlap", state="released")
+    assert guard(board, tid) is None
+
+
+def test_a_requirement_taken_out_by_hand_does_not_excuse_an_edit(board):
+    tid = kb.create_task(board, title="t", body="requires: none\nwork", assignee="alpha")
+    assert attrs.remove_attr(board, tid, "requires", "none")
+    assert "nas-admin" in kb.ssh_root_problem(board, tid, "requires: none\n" + SSH)
+
+
+@pytest.mark.parametrize("held", [True, False])
+def test_a_reviewer_claims_his_card_and_a_kept_worker_does_not(board, monkeypatch, held):
+    """ruling t_79ee9922-review-claim: the hold takes the card; one handed back before it kept its worker."""
+    monkeypatch.setattr(kb, "configured_review_hold_assignee", lambda: "_review-hold")
+    tid = kb.create_task(board, title="t", assignee="alpha")
+    kb.claim_task(board, tid)
+    assert kb.request_review(board, tid, summary="s", reviewer="_review-hold", force=True)
+    assert kb.get_task(board, tid).assignee == "_review-hold"
+    board.execute("UPDATE tasks SET assignee=? WHERE id=?", ("alpha" if held else "reader", tid))
+    assert bool(kb.claim_review_task(board, tid)) is not held
+
+
+def test_a_linear_issue_with_a_quoted_command_becomes_a_held_card(board):
+    from hermes_cli import kanban_linear_intake as intake
+
+    enrolled = intake.Enrollment(enrollment_id="e", workspace_id="w", team_id="t")
+    issue = "11111111-2222-4333-8444-555555555555"
+    got = intake.intake_issue(board, enrolled, intake.IssueCreated(
+        workspace_id="w", team_id="t", issue_id=issue, title="NAS", description=SSH))
+    assert got.outcome == intake.CREATED and kb.get_task(board, got.task_id).status == "blocked"
