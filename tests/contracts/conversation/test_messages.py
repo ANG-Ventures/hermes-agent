@@ -345,7 +345,7 @@ def test_has_platform_message_id_counts_every_visibility_within_the_session(back
 
 
 def test_has_gateway_input_owner_predicate(backend, scope_a):
-    """CONTRACT: a user row, not observed, active or compaction-archived (never rewound), whose display_metadata.gateway_input_owner equals the owner."""
+    """CONTRACT: a user row, not observed, active or compaction-archived (never rewound, unless ``taken_back``), whose display_metadata.gateway_input_owner equals the owner."""
     store_a = backend.open(scope_a)
     repo = backend.open(scope_a).messages
     store_a.sessions.create(NewSession(session_id=SESSION, source="cli"))
@@ -361,6 +361,8 @@ def test_has_gateway_input_owner_predicate(backend, scope_a):
     rewound = repo.append(SESSION, new("user", "d", 3, display_metadata={"gateway_input_owner": "peer-D"}))
     rewind_from(repo, SESSION, rewound)
     assert repo.has_gateway_input_owner(SESSION, "peer-D") is False
+    assert repo.has_gateway_input_owner(SESSION, "peer-D", taken_back=True) is True      # taken out, and still known
+    assert repo.has_gateway_input_owner(SESSION, "peer-B", taken_back=True) is False     # an observed row never owns
 
 
 def test_gateway_input_owner_row_is_the_newest_active_marked_user_row(backend, scope_a):

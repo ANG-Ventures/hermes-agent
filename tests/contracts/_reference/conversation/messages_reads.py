@@ -504,11 +504,12 @@ class MessageReadsMixin(MessageBase):
                                             or (row.message.display_kind == STEER_DISPLAY_KIND and named(row.message.api_content)))
             for row in transcript.rows)
 
-    def has_gateway_input_owner(self, session_id: SessionId, owner: str) -> bool:
+    def has_gateway_input_owner(self, session_id: SessionId, owner: str, *, taken_back: bool = False) -> bool:
         scope = self._backend.scope
         transcript = self._transcript(scope, session_id)
         return transcript is not None and any(
-            row.message.role == "user" and not row.message.observed and row.visibility is not RowVisibility.REWOUND
+            row.message.role == "user" and not row.message.observed
+            and (taken_back or row.visibility is not RowVisibility.REWOUND)
             and (row.message.display_metadata or {}).get("gateway_input_owner") == owner
             for row in transcript.rows)
 

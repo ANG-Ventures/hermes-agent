@@ -435,6 +435,27 @@ class SessionHost:
         store = open_persistence(profile_scope(home=self.home))
         return [message.as_openai_message() for message in store.messages.read_conversation(session_id)]
 
+    def _close_unanswered(self, session_id: str, after_calls: bool) -> dict:
+        """The conversation ends in a message no turn answered: its turn was ended here (a kill, a stop) before
+        an answer was a row. The turn that begins has a message of its own, and the agent joins user rows that
+        follow one another: the provider would be asked the old message again as part of the new one, though it
+        is left out of the turn. The row a stopped turn of the agent ends with is written after it (hidden; the
+        model is sent its placeholder). That row, as read back. A turn with no message of its own (the one a
+        restart resumes) goes on with the unanswered one, as before.
+
+        ``after_calls``: the stored rows end in tool calls a kill left with no result, and this row is stored
+        after them. Every later read joins the two assistant rows and drops the calls; a row with nothing else
+        is dropped whole, and the two messages follow one another again. The placeholder is then its content
+        too, which the join keeps (a row of that content is one the agent's replay knows)."""
+        from agent.agent_runtime_helpers_placeholders import hidden_interrupt_placeholder_row
+        from persistence.conversation.messages import NewMessage
+        from persistence_assembly import open_persistence, profile_scope
+        row = {**hidden_interrupt_placeholder_row(), "finish_reason": "interrupted"}
+        if after_calls:
+            row["content"] = row["api_content"]
+        open_persistence(profile_scope(home=self.home)).messages.append(session_id, NewMessage.from_live(row))
+        return self._history(session_id)[-1]
+
     def _retain_refused(self, session_id: str, boundary_row_id: Optional[int]) -> None:
         """The provider refused the turn. The agent wrote its user row before that, and the owner of the transcript
         takes the turn out of what the model is sent (kept for display), as the gateway does for a turn it runs: a
@@ -503,6 +524,16 @@ class SessionHost:
                     ran = {"already_ran": True}
                 else:
                     history = self._history(session_id)
+                    if new:
+                        # As a turn that runs at the gateway reads them: a tool call a kill left with no result
+                        # keeps its row and gets the "not known" result. The agent's repair before a request
+                        # drops a bare one (here too, where no result can be told), and the message before it is
+                        # the last row again: the closing row goes after the rows as repaired, not as stored.
+                        from session_rules.turns import repair_message_sequence
+                        after_calls = bool(history and history[-1].get("tool_calls"))
+                        repair_message_sequence(None, history, store_read=True)
+                        if history and history[-1].get("role") == "user":
+                            history.append(self._close_unanswered(session_id, after_calls))
                     if new:     # the last step before the agent: a turn that fails before it began nothing
                         note_ran(self.home, session_id, [delivery["id"] for delivery in new])
                     ran = agent.run_conversation(

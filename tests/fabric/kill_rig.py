@@ -1,12 +1,17 @@
 """A kill rig for a chat turn on a pool computer: real processes, a real ``kill -9`` of the gateway.
 
-``python -m tests.fabric.kill_rig drive --root DIR --runs 50 --then redeliver|next`` runs, per run and in a
+``python -m tests.fabric.kill_rig drive --root DIR --runs 50 --then redeliver|next|batch`` runs, per run and in a
 directory of its own:
 
 1. a gateway process that sends message A to its pinned computer and is killed (SIGKILL, by itself, from a timer)
    a random time after the send. The session process on the far end of its pipe ends with it;
 2. a second gateway process on the same home, the restart. ``--then redeliver``: the platform delivers A again
    (the same message id), as it does for a message the gateway never answered. ``--then next``: the user sends B.
+
+``--then batch`` (Prism 6bbdd43a4b42) is three gateway processes: the first is killed between the send of A and
+A's row, so A still waits; the second sends B with it (the batch [A, B]) and is killed after both rows are
+written and before they are released from the waiting file; to the third the platform delivers B again. The
+count is of B.
 
 ``--kill host`` kills the session process instead (the gateway lives, and answers that the turn gave no reply);
 the second step is then a new gateway process with the same message id.
@@ -19,7 +24,16 @@ Real: ``fabric_turn.run_off_host``, ``SessionHosts`` and its connection (a pipe 
 ssh), ``SessionHost`` with its link, lease client, holder link and ``arrive``, the gateway's session store.
 Faked: the coordinator (``coordinator_fake``'s grant rule, its row in a file), the central copy (it holds
 nothing), and the agent: its turn appends one line to ``tools.jsonl`` (the tool call), writes its rows and answers
-after ``TURN_S``. The count is read from that file: how often a turn that holds A's text ran.
+after ``TURN_S``. The count is read from that file: how often a turn that holds A's text ran. Each line also
+holds what the provider would be asked for that turn (``asked``): the turn's message after the agent's own repair
+of the rows it sends (``session_rules.turns.repair_message_sequence``, which joins user rows that follow one
+another). A message is asked twice when a later turn's request holds it again (Prism 9fa4183fdb50).
+
+``--then next`` goes on with a third gateway process that sends C, and each line also holds the user rows of the
+whole request (``said``): A is joined when one of them holds A's text and more (Prism 4983f52458a9: the row
+that closes the killed turn has to be there on every later read, not only on the first). ``--tool``: the agent
+writes the row of a tool call before its turn takes its time and the call's result after, as the real one
+does, so a kill leaves a call with no result.
 """
 import argparse
 import asyncio
@@ -40,6 +54,8 @@ KEY = b"k" * 32
 HOST = "host-b"
 TURN_S = 0.3
 A, B = "message A: the code word is BANANA", "message B: and the other one is CHERRY"
+C = "message C: and the last one is DAMSON"
+TOOL = "KILL_RIG_TOOL_CALL"   # set by ``--tool`` for the processes of a run
 
 
 def _grant(session_id):
@@ -73,7 +89,7 @@ def gateway(root: Path, text: str, message_id: str, kill_after_ms: float, slow_r
 
     def send(self, message):
         sent(self, message)
-        if message.get("op") == "turn" and kill_after_ms >= 0:
+        if message.get("op") == "turn" and kill_after_ms >= 0 and kill != "release":
             pid = os.getpid() if kill == "gateway" else int((root / "host.pid").read_text())
             threading.Timer(kill_after_ms / 1000, os.kill, (pid, signal.SIGKILL)).start()
     stub._Process.send = send
@@ -83,6 +99,14 @@ def gateway(root: Path, text: str, message_id: str, kill_after_ms: float, slow_r
         time.sleep(slow_record_ms / 1000)   # health: allow HX013 -- the delay is the fault the rig injects
         return write(*args)
     fabric_turn._write_held = slow
+    release = fabric_turn.release
+
+    def killed_at_release(*args):
+        if kill == "release" and kill_after_ms >= 0:    # the rows are written; the waiting file still names them
+            time.sleep(kill_after_ms / 1000)    # health: allow HX013 -- the delay is the fault the rig injects
+            os.kill(os.getpid(), signal.SIGKILL)
+        return release(*args)
+    fabric_turn.release = killed_at_release
 
     async def run():
         store = SessionStore(home / "sessions", GatewayConfig())
@@ -140,15 +164,25 @@ def host(root: Path) -> None:
     far._central = lambda name, _session_id: [] if name == "tails" else None
 
     def run(user_message, conversation_history):
+        from session_rules.turns import repair_message_sequence
+        request = [dict(row) for row in conversation_history] + [{"role": "user", "content": user_message}]
+        repair_message_sequence(None, request)
         held = os.open(root / "tools.jsonl", os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-        os.write(held, (json.dumps({"boot": start["boot"], "text": user_message}) + "\n").encode())
+        os.write(held, (json.dumps({"boot": start["boot"], "text": user_message, "asked": request[-1]["content"],
+                                    "said": [row["content"] for row in request if row["role"] == "user"]})
+                        + "\n").encode())
         os.fsync(held)
         os.close(held)
         session_id = next(iter(far.fence.agents))
         if not conversation_history:
             seed_session(far_store(), session_id, "cli", system_prompt="sys")
         seed_messages(far_store(), session_id, {"role": "user", "content": user_message})
+        if os.environ.get(TOOL):
+            seed_messages(far_store(), session_id, {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "call-1", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]})
         time.sleep(TURN_S)  # health: allow HX013 -- a turn takes time: the kill lands in it
+        if os.environ.get(TOOL):
+            seed_messages(far_store(), session_id, {"role": "tool", "tool_call_id": "call-1", "content": "read"})
         answer = f"{HOST} answers: {user_message}"
         seed_messages(far_store(), session_id, {"role": "assistant", "content": answer})
         return {"final_response": answer, "completed": True}
@@ -175,29 +209,58 @@ def one(root: Path, then: str, max_delay_ms: float, seed: int, slow_record_ms: f
     (root / "far").mkdir()
     (root / "keys.json").write_text(json.dumps({"k1": KEY.hex()}))
     delay = random.Random(seed).uniform(0, max_delay_ms)
-    killed = _role(root, "gateway", str(root), A, "mA", str(delay), str(slow_record_ms), kill)
+    counted = B if then == "batch" else A
+    # batch: A must still wait when B is sent, so the first gateway dies between A's send and A's row
+    killed = _role(root, "gateway", str(root), A, "mA", str(delay), str(500.0 if then == "batch" else slow_record_ms), kill)
     assert killed.returncode == (-signal.SIGKILL if kill == "gateway" else 0), (killed.returncode, killed.stdout)
+    _far_process_gone(root)
+    if then == "batch":
+        killed = _role(root, "gateway", str(root), B, "mB", str(delay), "0", "release")
+        assert killed.returncode == -signal.SIGKILL, (killed.returncode, killed.stdout)
+        _far_process_gone(root)
+    ran_first = _runs(root, counted)
+    again = _role(root, "gateway", str(root), *((A, "mA") if then == "redeliver" else (B, "mB")), "-1", "0", kill)
+    # Prism 2050fec56d25: a restart that failed before it sent anything is no trial, not "ran once"
+    valid = again.returncode == 0 and bool(again.stdout.strip())
+    said = json.loads(again.stdout.splitlines()[-1]) if valid else {"reply": f"(no result, rc {again.returncode})"}
+    if then == "next" and valid:
+        third = _role(root, "gateway", str(root), C, "mC", "-1", "0", kill)
+        valid = third.returncode == 0 and bool(third.stdout.strip())
+    return {"delay_ms": round(delay, 1), "ran_before_restart": ran_first, "ran": _runs(root, counted),
+            "asked": _runs(root, A, "asked"), "joined": _joined(root, A), "valid": valid, **said}
+
+
+def _far_process_gone(root: Path) -> None:
+    """The far process of the killed gateway is gone."""
     pid = root / "host.pid"
     deadline = time.monotonic() + 30
-    while pid.exists() and time.monotonic() < deadline:     # the far process of the killed gateway is gone
+    while pid.exists() and time.monotonic() < deadline:
         try:
             os.kill(int(pid.read_text()), 0)
         except (ProcessLookupError, ValueError):
             break
-        time.sleep(0.05)
-    ran_first = _runs(root)
-    again = _role(root, "gateway", str(root), *((A, "mA") if then == "redeliver" else (B, "mB")), "-1", "0", kill)
-    said = json.loads(again.stdout.splitlines()[-1]) if again.stdout.strip() else {"reply": "(no result)", "failed": True}
-    return {"delay_ms": round(delay, 1), "a_ran_before_restart": ran_first, "a_ran": _runs(root), **said}
+        time.sleep(0.05)    # health: allow HX013 -- another process's exit: nothing here to wait on
 
 
-def _runs(root: Path) -> int:
-    """How many turns that hold A's text ran on the pool computer."""
+def _runs(root: Path, text: str, what: str = "text") -> int:
+    """How many turns on the pool computer held *text* in their message (*what* ``asked``: in what the provider
+    would be asked for them)."""
     try:
         lines = (root / "tools.jsonl").read_text().splitlines()
     except FileNotFoundError:
         return 0
-    return sum(A in json.loads(line)["text"] for line in lines)
+    return sum(text in json.loads(line)[what] for line in lines)
+
+
+def _joined(root: Path, text: str) -> int:
+    """How many turns' requests held *text* in a user row that held more than it and was no turn's own
+    message (a message that never began is sent with the next one, as one turn)."""
+    try:
+        turns = [json.loads(line) for line in (root / "tools.jsonl").read_text().splitlines()]
+    except FileNotFoundError:
+        return 0
+    sent = {turn["text"] for turn in turns}
+    return sum(any(text in said and said not in sent for said in turn["said"]) for turn in turns)
 
 
 def drive(root: Path, runs: int, then: str, max_delay_ms: float, workers: int, slow_record_ms: float,
@@ -205,13 +268,18 @@ def drive(root: Path, runs: int, then: str, max_delay_ms: float, workers: int, s
     with ThreadPoolExecutor(workers) as pool:
         results = list(pool.map(lambda index: one(root / f"{then}-{index:03d}", then, max_delay_ms, index,
                                                   slow_record_ms, kill), range(runs)))
+    name = "B" if then == "batch" else "A"
     for index, result in enumerate(results):
-        print(f"run {index:03d} delay={result['delay_ms']:>6} ms  A ran {result['a_ran_before_restart']} -> "
-              f"{result['a_ran']}  reply={result['reply'][:70]!r}")
-    twice = sum(result["a_ran"] >= 2 for result in results)
-    never = sum(result["a_ran"] == 0 for result in results)
-    print(f"kill {kill}, then {then}: {runs} runs, pid {os.getpid()}: A ran twice in {twice}, once in {runs - twice - never}, "
-          f"never in {never}; A had run before the restart in {sum(r['a_ran_before_restart'] > 0 for r in results)}")
+        print(f"run {index:03d} delay={result['delay_ms']:>6} ms  {name} ran {result['ran_before_restart']} -> "
+              f"{result['ran']}  A asked in {result['asked']} turn(s)  reply={result['reply'][:70]!r}")
+    valid = [result for result in results if result["valid"]]
+    twice = sum(result["ran"] >= 2 for result in valid)
+    never = sum(result["ran"] == 0 for result in valid)
+    print(f"kill {kill}, then {then}: {runs} runs, {len(valid)} valid, pid {os.getpid()}: {name} ran twice in {twice}, "
+          f"once in {len(valid) - twice - never}, never in {never}; {name} had run before the restart in "
+          f"{sum(r['ran_before_restart'] > 0 for r in valid)}; the provider was asked A in two turns or more in "
+          f"{sum(r['asked'] >= 2 for r in valid)}; A was joined to another message in a request in "
+          f"{sum(r['joined'] > 0 for r in valid)}")
 
 
 if __name__ == "__main__":
@@ -223,10 +291,13 @@ if __name__ == "__main__":
         parser = argparse.ArgumentParser(prog="python -m tests.fabric.kill_rig drive")
         parser.add_argument("--root", required=True, type=Path)
         parser.add_argument("--runs", type=int, default=50)
-        parser.add_argument("--then", choices=("redeliver", "next"), default="redeliver")
+        parser.add_argument("--then", choices=("redeliver", "next", "batch"), default="redeliver")
         parser.add_argument("--max-delay-ms", type=float, default=150.0)
         parser.add_argument("--workers", type=int, default=4)
         parser.add_argument("--slow-record-ms", type=float, default=0.0)
         parser.add_argument("--kill", choices=("gateway", "host"), default="gateway")
+        parser.add_argument("--tool", action="store_true")
         args = parser.parse_args(sys.argv[2:])
+        if args.tool:
+            os.environ[TOOL] = "1"
         drive(args.root, args.runs, args.then, args.max_delay_ms, args.workers, args.slow_record_ms, args.kill)
