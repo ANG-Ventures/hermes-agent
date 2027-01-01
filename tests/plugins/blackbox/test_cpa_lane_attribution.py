@@ -24,6 +24,7 @@ from agent.usage_pricing import (
 )
 from plugins import blackbox
 from plugins.blackbox import store
+from scripts.backfill_blackbox_cache_monitoring import backfill_cache_monitoring
 from plugins.blackbox.last_turn import render_last_turn_record
 from plugins.blackbox.record import TurnRecord
 
@@ -177,7 +178,7 @@ def test_backfill_retires_stored_other(db):
     with sqlite3.connect(db) as conn:
         conn.execute("INSERT INTO turn_api_calls (turn_id, seq, provider, lane_family) "
                      "VALUES ('old', 0, 'kimi-code', 'other')")
-    store.backfill_cache_monitoring()
+    backfill_cache_monitoring()
     with sqlite3.connect(db) as conn:
         assert conn.execute("SELECT lane_family FROM turn_api_calls "
                             "WHERE turn_id='old'").fetchone()[0] == "cpa"
