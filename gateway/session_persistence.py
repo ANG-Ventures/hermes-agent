@@ -1098,10 +1098,7 @@ class SessionPersistenceMixin(SessionStoreHost):
             elif key not in baseline or key in held:
                 self._entries[key] = durable_entry
                 held.pop(key, None)
-        if finished_file:
-            dropped = baseline.keys() - {key for key, _, _ in parsed}
-            state.drop_routes_locked([key for key in dropped if current.get(key) == baseline[key]
-                                      and not getattr(self._entries.get(key), "touched", None)])
+        state.drop_file_routes_locked({key for key, _, _ in parsed}, current, finished_file=finished_file)
         for entry in self._entries.values():
             entry.stop_tracking()
         retired_ids.clear()
@@ -1337,9 +1334,9 @@ class SessionPersistenceMixin(SessionStoreHost):
         """Legacy import: sessions.json fills only keys *entries*/*held* lack. Returns how many
         mirror entries it skipped as retired routes. A finished file (``_finish_routing_file``) is
         not imported again, unless state.db could not be read (*db_loaded* false). A ``/yolo`` ON in the file
-        always reads as OFF: the file may be older than the OFF that revoked it, and a state.db that cannot be
-        read, or that was deleted and made new, cannot say so. ``write_sessions_json`` proves nothing here: it
-        may have been off until this start."""
+        always reads as OFF, and so does no choice (a ``--yolo`` launch is ON then) when state.db could not be read:
+        the file may be older than the OFF that revoked it, and a state.db that cannot be read, or was deleted and
+        made new, cannot say so. ``write_sessions_json`` proves nothing: it may have been off until this start."""
         from gateway.session import SessionEntry
         sessions_file = self.sessions_dir / "sessions.json"
         retired = 0
@@ -1363,7 +1360,7 @@ class SessionPersistenceMixin(SessionStoreHost):
                         "Skipping invalid session entry %r: expected dict, got %s", key,
                         type(entry_data).__name__)
                     continue
-                if entry_data.get("yolo_toggle") or entry_data.get("yolo"):
+                if not (db_loaded or self._routing_file_is_only_copy) or entry_data.get("yolo_toggle") or entry_data.get("yolo"):
                     entry_data = {**entry_data, "yolo": False, "yolo_toggle": False}
                 try:
                     store = self._routing_persistence
@@ -1371,7 +1368,10 @@ class SessionPersistenceMixin(SessionStoreHost):
                             {'session_id': entry_data['session_id']})):
                         retired += 1
                         continue
-                    entries[key] = SessionEntry.from_dict(entry_data)
+                    entry = SessionEntry.from_dict(entry_data)
+                    if self._disputed_file_route(key, entry) and db_loaded:
+                        continue
+                    entries[key] = entry
                     imported += 1
                 except (ValueError, KeyError, TypeError) as e:
                     logger.warning("Skipping invalid session entry %r: %s", key, e)
