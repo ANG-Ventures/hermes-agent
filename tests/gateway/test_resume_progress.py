@@ -927,6 +927,106 @@ async def test_a_stop_gives_up_a_credit_read_that_hangs_and_names_the_chat(tmp_p
     db.close()
 
 
+def _resumed_chats(tmp_path, monkeypatch, n):
+    """*n* resumed chats, each with two replay marks in the window and one finished step after the resume."""
+    import time
+
+    from gateway.session import SessionSource
+    from gateway.stuck_loop_counts import add_restart_failure_counts
+
+    runner, _, db = dispatch_runner(tmp_path, monkeypatch)
+    keys = []
+    for i in range(n):
+        source = SessionSource(platform=_entry(runner).origin.platform, chat_id=f"c{i}", chat_type="dm", user_id=f"c{i}")
+        entry = runner.session_store.get_or_create_session(source)
+        keys.append(entry.session_key)
+        _seed_session(db, entry, [
+            {"role": "user", "content": "work"}, {"role": "assistant", "finish_reason": "interrupt_close"},
+            {"role": "user", "content": ""}, {"role": "assistant", "tool_calls": [_tool_call("read_file", "read")]},
+            {"role": "tool", "tool_call_id": "read", "content": "receipt"}])
+        add_restart_failure_counts(runner._stuck_loop_counts_path(), {entry.session_key: (entry.session_id, "cut")})
+        for ago in (60, 30):
+            runner._record_restart_replay_mark(entry.session_key, now=time.time() - ago)
+        runner._get_auto_resume_attempt_store().record_session_attempt(entry.session_key)
+        runner._running_agents[entry.session_key] = object()
+    runner._resumed_this_boot = set(keys)
+    runner._replay_marked_during_stop = set()
+    return runner, db, keys
+
+
+@pytest.mark.asyncio
+async def test_a_stalled_credit_write_does_not_hold_the_stop(tmp_path, monkeypatch, caplog):
+    """The writer's thread keeps the counts lock after the limit; every chat is still marked and named."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from gateway import stuck_loop_counts as slc
+
+    runner, db, keys = _resumed_chats(tmp_path, monkeypatch, 5)
+    asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(3))
+    monkeypatch.setattr(slc, "STOP_CREDIT_LIMIT_S", 1.0)
+    monkeypatch.setattr(slc, "STOP_LOCK_WAIT_S", 0.1, raising=False)
+    disk, stalled, real = threading.Event(), threading.Event(), slc._write_entries
+
+    def stall(*args, **kwargs):
+        stalled.set()
+        disk.wait(30)
+        real(*args, **kwargs)
+
+    monkeypatch.setattr(slc, "_write_entries", stall)
+    quiet = keys[0]  # finished its read with no step to credit: its replay mark does need the lock
+    rows = runner._stored_message_rows
+
+    async def read(sid, *, session_key, **page):
+        return [] if session_key == quiet else await rows(sid, session_key=session_key, **page)
+
+    monkeypatch.setattr(runner, "_stored_message_rows", read)
+    try:
+        marked = await asyncio.wait_for(
+            runner._mark_running_sessions_resume_pending("mark_resume_pending", interrupted=True), 10)
+        assert stalled.is_set() and sorted(marked) == sorted(keys)
+        # The last step of a stop, on the event loop in production.
+        await asyncio.wait_for(asyncio.to_thread(runner._increment_restart_failure_counts, dict.fromkeys(keys)), 5)
+    finally:
+        disk.set()
+    warning = next(m for m in caplog.messages if "no progress credit" in m)
+    assert "4 of 5" in warning and "not read: none" in warning
+    assert all(key in warning.split("not written: ")[1] for key in keys[1:])
+    assert f"no replay mark for {quiet}" in caplog.text and "not counted for 5 chat(s)" in caplog.text
+    db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read", ["hangs", "fails", "works", "no_progress"])
+async def test_an_unread_chat_gets_no_replay_mark_in_a_stop(tmp_path, monkeypatch, read):
+    """The third mark suspends the chat in the stop itself, so the next boot cannot credit it any more."""
+    from gateway import stuck_loop_counts as slc
+
+    runner, db, [key] = _resumed_chats(tmp_path, monkeypatch, 1)
+    monkeypatch.setattr(slc, "STOP_CREDIT_LIMIT_S", 0.2)
+    rows = runner._stored_message_rows
+
+    async def stored(*args, **kwargs):
+        if read == "hangs":
+            await asyncio.Event().wait()
+        if read == "fails":  # the store gives up a read by itself after 5 s
+            raise OSError("no free reader")
+        return [] if read == "no_progress" else await rows(*args, **kwargs)
+
+    monkeypatch.setattr(runner, "_stored_message_rows", stored)
+    await runner._mark_running_sessions_resume_pending("mark_resume_pending", interrupted=True)
+    assert runner.session_store._entries[key].suspended is (read == "no_progress")
+    # The restart count of an unread chat may still rise: boot reads it again and credits it before it suspends.
+    for token in ("one", "two"):
+        slc.add_restart_failure_counts(runner._stuck_loop_counts_path(), {key: (_entry(runner).session_id, token)})
+    if read in ("hangs", "fails"):
+        monkeypatch.setattr(runner, "_stored_message_rows", rows)
+        await slc.credit_interrupted_progress(runner)
+        assert slc.read_restart_failure_counts(runner._stuck_loop_counts_path())[key] == 1
+        assert runner._suspend_stuck_loop_sessions() == 0
+    db.close()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("tail", ["open", "finished", "voice_note", "stopped", "after_stop"])
 async def test_boot_checks_read_the_last_turn_and_decide_as_the_whole_transcript(tmp_path, monkeypatch, tail):
