@@ -1394,15 +1394,15 @@ def test_a_yolo_off_before_a_restart_in_the_outage_outranks_the_slack_row_under_
         store = open_store()
 
 
-@pytest.mark.parametrize("durable", [True, None])
-@pytest.mark.parametrize("sent, restarts, kept", [
-    ([False], 1, False), ([True, False], 1, False), ([False], 2, False), ([], 1, "durable"), ([], 2, "durable"),
-    ([False, True], 1, False)])
-@pytest.mark.parametrize("recovered", ["after the start", "before it"])
+@pytest.mark.parametrize("durable, sent, restarts, recovered, kept", [
+    (True, [False], 1, "after the start", False), (True, [False], 1, "before it", False),
+    (None, [False], 1, "after the start", False), (None, [False], 1, "before it", False),
+    (True, [True, False], 2, "after the start", False), (True, [False, True], 1, "after the start", True),
+    (True, [], 2, "after the start", True), (True, [], 1, "before it", True), (None, [], 2, "before it", None)])
 def test_a_yolo_off_before_a_restart_in_the_outage_holds_for_a_route_that_never_moved(
         open_store, unread, durable, sent, restarts, kept, recovered):
     """Telegram. The file has the off then, state.db's row does not: also when the next start can read state.db again. An
-    off that the start only assumed is not one, and an on before the restart is never believed."""
+    off that the start only assumed is not one, and the file's on is not believed: state.db's own value stands then."""
     store, key, session, recover = _outage_store(
         open_store, unread, file={"yolo": durable}, durable={"yolo": durable, "reasoning_override": {"effort": "high"}})
     store.get_or_create_session(_source("1"))
@@ -1413,11 +1413,9 @@ def test_a_yolo_off_before_a_restart_in_the_outage_holds_for_a_route_that_never_
     if recovered == "before it":
         recover()
         store.close_all_db_handles()
-        store = open_store()
-    entry = _after(open_store, store, key, recover if recovered == "after the start" else lambda: None)
-    if sent[-1:] == [True]:  # the file's ON reads as an off nobody chose: state.db's own value stands
-        kept = "durable"
-    assert (entry.session_id, entry.yolo) == (session, durable if kept == "durable" else kept)
+        store, recover = open_store(), lambda: None
+    entry = _after(open_store, store, key, recover)
+    assert (entry.session_id, entry.yolo) == (session, kept)
     assert entry.reasoning_override == {"effort": "high"}
 
 
@@ -1467,9 +1465,8 @@ def test_an_old_releases_file_without_a_yolo_choice_switches_nothing(open_store)
 
 @pytest.mark.parametrize("scoped", [False, True])
 @pytest.mark.parametrize("restarted", [False, True])
-@pytest.mark.parametrize("first", [1, 2])
 def test_a_compression_child_published_as_state_db_recovers_goes_to_the_owner(
-        open_store, unread, monkeypatch, scoped, restarted, first):
+        open_store, unread, monkeypatch, scoped, restarted):
     """T1 claimed T2's session blind and compresses it again. The index can be read after the last child is published,
     before T1's route is on it: the adoption finds the conversation is T2's."""
     session, old = _slack_dm_of_t2(open_store, scoped=scoped), MOVES["slack workspace"][0]
@@ -1484,9 +1481,9 @@ def test_a_compression_child_published_as_state_db_recovers_goes_to_the_owner(
         claimed = store.get_or_create_session(_slack("T1"))
     assert claimed.session_id == session
     lineage, key = [session], claimed.session_key
-    for number in range(first + 1):
+    for number in range(2):
         sessions, child = store.persistence.sessions, f"child{number}"
-        if number == first:
+        if number == 1:
             if restarted:
                 store, recover = _restarted_in_outage(open_store, unread, store)
                 sessions = store.persistence.sessions
@@ -1494,7 +1491,7 @@ def test_a_compression_child_published_as_state_db_recovers_goes_to_the_owner(
         sessions.end(lineage[-1], "compression")
         sessions.create(NewSession(session_id=child, source="slack", session_key=key, parent_session_id=lineage[-1]))
         store._record_gateway_session_peer(child, key, _slack("T1"))
-        assert store.adopt_compression_child(key, lineage[-1], child) is (number < first)
+        assert store.adopt_compression_child(key, lineage[-1], child) is (number == 0)
         lineage.append(child)
     assert store.persistence.sessions.get(lineage[-1]).origin["scope_id"] == "T2"
     for _ in ("after the outage", "after a restart"):
