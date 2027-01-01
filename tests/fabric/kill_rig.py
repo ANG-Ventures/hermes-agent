@@ -10,7 +10,7 @@ directory of its own:
 
 ``--then batch`` (Prism 6bbdd43a4b42) is three gateway processes: the first is killed between the send of A and
 A's row, so A still waits; the second sends B with it (the batch [A, B]) and is killed after both rows are
-written and before they are released from the waiting file; to the third the platform delivers B again. The
+written, and B began, before they are released from the waiting file; to the third the platform delivers B again. The
 count is of B.
 
 ``--then voice`` (Prism 9a590d41b3f1) is ``redeliver`` for a voice note with no caption, by the gateway's two paths to

@@ -8,8 +8,8 @@ its environment, as a worker loop gets them. After it both sides write lines:
   ``{"op": "end", "session_id"}`` (the session is leaving);
 * this process asks, and the gateway answers each ask: ``hello`` (with ``boot``, this process's own name: the
   gateway takes "the session left" only from the process whose hold it accepted), ``hold`` (the grants of the
-  sessions that may work, every ``HOLD_EVERY_S``), ``frame`` (one outbound action with its frame header), ``done``
-  (a turn's end) and ``released`` (the answer to ``end``).
+  sessions that may work, every ``HOLD_EVERY_S``), ``frame`` (one outbound action with its frame header), ``began``
+  (a turn's messages are noted as begun here: the gateway keeps them no more), ``done`` (a turn's end) and ``released`` (the answer to ``end``).
 
 The fleet's files on a session host are under ``ROOT`` (``~/.hermes-worker/fabric``): ``sync.json`` is the sync
 loop's config, and this process reads its ``host``, ``receiver``, ``keys`` and ``grants`` from it, so both agree. ``grants`` is a directory: this
@@ -550,6 +550,8 @@ class SessionHost:
                         history.append(self._close_unanswered(session_id, after_calls))
                     if new:     # the last step before the agent: a turn that fails before it began nothing
                         note_ran(self.home, session_id, names)
+                        with contextlib.suppress(LinkClosed):   # not heard: it sends them again, and they are left out
+                            self.link.request("began", turn=message["turn"])
                     ran = agent.run_conversation(
                         user_message=asked if new else message["message"],
                         conversation_history=history)

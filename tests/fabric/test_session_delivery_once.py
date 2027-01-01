@@ -79,6 +79,86 @@ async def killed_after_the_send(rig, monkeypatch, turn, text="buy one ticket"):
     return sent["deliveries"]
 
 
+async def killed_before_it_began(rig, store, session_id, turn, text="buy one ticket"):
+    """The gateway is killed after it wrote the sent message's row, and the computer never began it. What was sent."""
+    first = turn(text, [])
+    sent = await sent_to(rig, first)
+    await async_wait_until(lambda: users(store.load_transcript(session_id)) == [text], what="the message's row")
+    first.cancel()
+    await asyncio.gather(first, return_exceptions=True)
+    rig.conns["host-b"].sent.clear()
+    return sent["deliveries"]
+
+
+@pytest.mark.parametrize("next_message", ["", "and a coffee"], ids=["the restart resumes", "the user writes again"])
+def test_a_message_that_never_began_is_sent_again_though_its_row_is_written(tmp_path, monkeypatch, next_message):
+    """Card t_b2ef8857: the row let the message go, and a kill before the computer began it lost it. Its row is no
+    earlier conversation either: a computer that has nothing of the chat would refuse the turn for it."""
+    async def steps(rig, store, key, session_id, turn):
+        before = await killed_before_it_began(rig, store, session_id, turn)
+        resumed = turn(next_message, store.load_transcript(session_id), message_id="m2" if next_message else None)
+        sent = await sent_to(rig, resumed)
+        assert sent["deliveries"][0] == before[0] and len(sent["deliveries"]) == 1 + bool(next_message)
+        assert sent["has_history"] is False
+        await persisted(store, key, session_id, await answered(rig, resumed))
+        rows = store.load_transcript(session_id, repair_alternation=False)
+        assert users(rows) == ["buy one ticket", *filter(None, [next_message])]
+        assert fabric_turn.waiting(tmp_path, session_id) == []
+    chat(tmp_path, monkeypatch, steps)
+
+
+def test_a_message_that_was_sent_to_another_computer_is_not_sent_to_this_one(tmp_path, monkeypatch):
+    """Only the computer it was sent to knows whether it ran."""
+    async def steps(rig, store, key, session_id, turn):
+        await killed_before_it_began(rig, store, session_id, turn)
+        [waited] = fabric_turn.waiting(tmp_path, session_id)
+        assert fabric_turn._not_sent_elsewhere(store, tmp_path, session_id, [waited], None, "host-b") == [waited]
+        assert fabric_turn._not_sent_elsewhere(store, tmp_path, session_id, [waited], None, "host-c") == []
+        assert fabric_turn.waiting(tmp_path, session_id) == []
+    chat(tmp_path, monkeypatch, steps)
+
+
+@pytest.mark.parametrize("first", ["the row", "the begin"])
+def test_a_message_waits_no_more_once_its_row_is_written_and_it_began(tmp_path, monkeypatch, first):
+    """Whichever comes last: the turn goes on for minutes after it, and a restart resumes it then as before."""
+    write, go = fabric_turn._write_held, threading.Event()
+    if first == "the row":
+        go.set()
+    monkeypatch.setattr(fabric_turn, "_write_held", lambda *args: go.wait(30) and write(*args))
+
+    async def steps(rig, store, key, session_id, turn):
+        running = turn("buy one ticket", [])
+        sent = await sent_to(rig, running)
+
+        def rows():
+            return users(store.load_transcript(session_id))
+        if first == "the row":
+            await async_wait_until(rows)
+        assert len(fabric_turn.waiting(tmp_path, session_id)) == 1
+        rig.hosts._answer(rig.conns["host-b"], {"op": "began", "turn": sent["turn"]})
+        assert bool(fabric_turn.waiting(tmp_path, session_id)) is (first == "the begin")
+        go.set()
+        await async_wait_until(lambda: rows() and not fabric_turn.waiting(tmp_path, session_id))
+        assert not running.done()
+        await answered(rig, running)
+    chat(tmp_path, monkeypatch, steps)
+
+
+def test_the_computer_says_that_a_message_began_once_it_has_noted_it_and_before_the_agent_is_asked(tmp_path, monkeypatch):
+    async def run():
+        stack = Stack(tmp_path, monkeypatch)
+        try:
+            there = Computer(stack, "host-b")
+            seen = []
+            for _ in range(2):      # the second time it is left out: nothing begins
+                await stack.say("host-b", A["message"], has_history=bool(seen), deliveries=[A], on_began=lambda: seen.append(
+                    (session_host.ran_before(there.home, SID), there.rows())))
+            assert seen == [(["placed-a"], [])]
+        finally:
+            stack.close()
+    asyncio.run(run())
+
+
 def test_a_refusal_of_the_new_message_leaves_the_one_that_ran_before_in_the_gateways_record(tmp_path, monkeypatch):
     """Prism c040b7ac5098: the refused turn's cleanup took every message the turn named out of the record, also
     the one the computer had left out of it. (Prism e8445b52b5fb, an edit of a message is another delivery:
@@ -166,8 +246,8 @@ def test_a_message_delivered_again_is_named_also_when_its_row_is_in_the_record_a
 
         again = turn("and a coffee", store.load_transcript(session_id), message_id="m2")
         resent = await sent_to(rig, again, count=2)
-        assert resent["deliveries"] == [sent[1]]
-        await answered(rig, again, reply="", result={"already_ran": True, "left_out": [sent[1]["id"]]}, count=2)
+        assert resent["deliveries"] == sent
+        await answered(rig, again, reply="", result={"already_ran": True, "left_out": [d["id"] for d in sent]}, count=2)
         assert users(store.load_transcript(session_id, repair_alternation=False)) == ["buy one ticket", "and a coffee"]
         assert fabric_turn.waiting(tmp_path, session_id) == []
     chat(tmp_path, monkeypatch, steps)
