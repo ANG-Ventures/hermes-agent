@@ -51,7 +51,7 @@ from ..conversation._store.sessions import _cwd_prefix_clause, _end_and_bump, _s
 from ..conversation._store.sql_common import _CONTINUATION_EDGE_SQL, _not_pinned_sql
 from ..conversation._store.write_guards import _guarded_ids, _write_guards_reject
 from ..gateway._routes import _sql_session_last_active
-from ._index_scrub import CHECKPOINT_STEPS, room_for_steps, scrub_index_step
+from ._index_scrub import CHECKPOINT_STEPS, pass_waits, room_for_steps, scrub_index_step
 from ._portability import SessionPortability
 from ._retirement import prune_retired_tombstones
 from ._settled_results import compact_settled_results, settled_results_due
@@ -688,20 +688,29 @@ class SQLiteSessionMaintenance(SessionPortability):
                     "DELETE FROM state_meta WHERE key=? AND value=?", (WAL_SCRUB_DUE, due)))
             return True
 
-    def scrub_index(self, *, budget_s: float) -> bool:
+    def scrub_index(self, *, budget_s: float) -> Optional[bool]:
         with translated():
             holder = self._store.holder()
             if holder.get_meta_committed(INDEX_SCRUB_DUE) is None:
                 return True
             if holder._fts_stale:  # set aside as damaged: its rebuild drops the words, and no merge may touch it
                 return False
-            steps, done = _scrub_steps(holder, budget_s)
+            waits = False
+
+            def step(conn) -> bool:
+                nonlocal waits
+                waits = pass_waits(conn)  # again in each step: the pass can end, here or in another process
+                return waits or scrub_index_step(conn)
+            with holder._read_ctx() as conn:  # first without the write lock and the checkpoint that steps begin with
+                if pass_waits(conn):
+                    return None
+            steps, done = _scrub_steps(holder, budget_s, step)
             holder._index_scrub_stalled = 0 if steps or done else holder._index_scrub_stalled + 1
             if holder._index_scrub_stalled == INDEX_SCRUB_STALLED_CALLS:
                 logger.warning("The words of deleted sessions are still in the search index of %s: clearing them got nowhere "
                                "in %d tries in a row, because other connections keep the store busy or the disk is short of "
                                "room. It goes on by itself when that ends", holder.db_path, INDEX_SCRUB_STALLED_CALLS)
-            return done
+            return None if waits else done
 
     def context_forget_due(self) -> dict[SessionId, str]:
         with translated():
