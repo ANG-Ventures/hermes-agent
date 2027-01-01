@@ -443,7 +443,7 @@ def _child(every, repo, at, sources, parks):
     the card, the one after it: the successor its park names, or without a park (it was reassigned, or the event is
     pruned) the only one the card had then or got next. Once the PR has merged, no later one takes up its wait.
     ``repo``: the line is about a PR of that one, but a park can name a successor in another. The one after that is
-    then looked for in the successor's repo first."""
+    then looked for in both, and of PRs the card had at the same time the one in the successor's repo counts."""
     rows = [row for row in every if repo in (None, row.pr[0])]
     prs, near = {row.pr for row in _had(rows, at)}, []
     while len(prs) == 1:
@@ -462,7 +462,8 @@ def _child(every, repo, at, sources, parks):
             near = [row for row in every if row.pr[0] == successor[0] != repo] if repo else []
         else:
             rows, near = ([row for row in some if row.pr != pr] for some in (rows, near))
-            prs = {row.pr for row in _had(near, at) or _had(rows, at)}
+            prs = {row.pr for row in _had(near + rows, at)}
+            prs = prs & {row.pr for row in near} or prs
     return None
 
 

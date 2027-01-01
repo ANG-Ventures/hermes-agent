@@ -1046,10 +1046,13 @@ def test_rebuild_reads_a_short_line_of_a_card_that_has_the_parent_too(home, monk
 
 
 @pytest.mark.parametrize('later, waits', [
-    ([(HOME, 14)], [(HOME, 14)]),
-    ([(HOME, 14), (REPO.lower(), 12)], [(HOME, 14)]),   # the successor's repo comes first
-    ([(REPO.lower(), 12)], [(REPO.lower(), 12)]),       # nothing there: the repo of the line, as before
-    ([(HOME, 14), (HOME, 15)], []),
+    ([(HOME, 14, 30)], [(HOME, 14)]),
+    ([(HOME, 14, 30), (REPO.lower(), 12, 30)], [(HOME, 14)]),   # both at once: the successor's repo comes first
+    ([(REPO.lower(), 12, 30)], [(REPO.lower(), 12)]),           # nothing there: the repo of the line, as before
+    ([(HOME, 14, 30), (HOME, 15, 30)], []),
+    ([(REPO.lower(), 12, 25), (HOME, 14, 50)], [(REPO.lower(), 12)]),   # 8651c143b844: it had #12 when #13 left
+    ([(REPO.lower(), 12, 40), (HOME, 14, 50)], [(REPO.lower(), 12)]),   # it had none then: the next one it got
+    ([(HOME, 14, 40), (REPO.lower(), 12, 50)], [(HOME, 14)]),
 ])
 def test_the_wait_stays_in_the_repo_of_a_named_successor_that_is_reassigned(home, monkeypatch, later, waits):
     """Prism da017ce7ffdd: after a park into another repo, the next PR was looked for in the repo of the line only."""
@@ -1058,13 +1061,13 @@ def test_the_wait_stays_in_the_repo_of_a_named_successor_that_is_reassigned(home
         tid, run = _builder(home, monkeypatch, c)
         _said(c, tid, run, 10, 'lands-after: #7')
         for (repo, number), at, ended, reason in [((REPO.lower(), 11), 5, 20, 'superseded'), ((HOME, 13), 20, 30, 'reassigned'),
-                                                  *((pr, 30, None, None) for pr in later)]:
+                                                  *((pr[:2], pr[2], None, None) for pr in later)]:
             c.execute("INSERT INTO card_prs(task_id,repo,number,role,source,created_at,ended_at,end_reason) "
                       "VALUES(?,?,?,'implements','handback',?,?,?)", (tid, repo, number, at, ended, reason))
         c.execute("INSERT INTO task_events(task_id,kind,payload,created_at) VALUES(?,'routed_pr_superseded',?,20)",
                   (tid, json.dumps({'targets': [dict(closed=PR, successor=f'{HOME}#13')]})))
         c.commit()
-        assert prs._cli('--board', 'default', 'records', 'rebuild', '--apply') == 0
+        assert prs._cli('--board', 'default', 'records', 'rebuild', '--apply', '--rate', '60000') == 0
         assert [tuple(r) for r in c.execute('SELECT repo,number FROM pr_links WHERE to_repo=? AND to_number=7',
                                             (REPO.lower(),))] == waits
 
