@@ -42,6 +42,9 @@ def root(monkeypatch):
 
 
 def _prepared(home, monkeypatch):
+    # A pack lists the profiles with their aliases, which reads this folder: on a real machine its wrappers can lead
+    # into the real install.
+    monkeypatch.setattr(profiles, "_get_wrapper_dir", lambda: home / "no-wrappers")
     (home / "config.yaml").write_text("persistence:\n  provider: sqlite-sessions\n", encoding="utf-8")
     monkeypatch.setenv("HERMES_HOME", str(home))
     store, door = _opened(home)
