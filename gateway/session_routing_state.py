@@ -154,7 +154,7 @@ class RoutingIndexState:
     outage_moved_keys: set[str] = field(default_factory=set)  # every key in those lists: each row has one owner
     disputed_file_routes: dict[str, SessionEntry] = field(default_factory=dict)  # the session's row names another workspace
     file_yolo_offs: dict[str, dict[str, Any]] = field(default_factory=dict)  # the loaded sessions.json's rows with a /yolo off
-    # The live Slack sessions' latest compression continuations, as of the last read of state.db's routes.
+    # The routed Slack sessions' latest compression continuations, as of the last read of state.db's routes.
     slack_tips: dict[str, str] = field(default_factory=dict)
     # Sessions given back whose rows still name the claimer, each with its owner's route once that is known.
     undone_claims: dict[str, Optional[SessionEntry]] = field(default_factory=dict)
@@ -247,10 +247,11 @@ class RoutingIndexState:
     def _off_in_file(self, key: str, row: dict[str, Any]) -> bool:
         """Whether sessions.json has a /yolo off for the route of state.db's *row*, which lacks it. An old release's
         ``yolo: false`` also meant no choice, so it is an off against an on only. One old Slack key may be another
-        workspace's in the file."""
+        workspace's in the file; a key that names one of the two is that workspace's in both."""
         if (off := self.file_yolo_offs.get(key)) is None or row.get("yolo_toggle") is False:
             return False
-        if key.split(":")[2:3] == ["slack"] and None not in (_scope(off), _scope(row)) and _scope(off) != _scope(row):
+        scopes, parts = {_scope(off), _scope(row)} - {None}, key.split(":")
+        if parts[2:3] == ["slack"] and len(scopes) == 2 and scopes.isdisjoint(parts):
             return False
         return "yolo_toggle" in off or row.get("yolo") is True
 
@@ -280,12 +281,29 @@ class RoutingIndexState:
 
     def outage_note(self) -> dict[str, Any]:
         """What a sessions.json saved while state.db's index is unread says of itself: whose /yolo off the start only
-        assumed, which is no choice after a restart either, and when, so that it is no version state.db ever finished."""
+        assumed, which is no choice after a restart either, whose is an old release's ``yolo: false`` (``_off_in_file``),
+        and when, so that it is no version state.db ever finished. A route that moved has its off under its old key."""
         if not self.awaits_db_reconcile:
             return {}
-        assumed = [key for key, entry in list(self.entries.items())
-                   if entry.yolo is False and entry.yolo_unconfirmed and key not in self.file_yolo_offs]
-        return {OUTAGE_NOTE: {"saved_at": datetime.now().isoformat(), "yolo_assumed": assumed}}
+        assumed, legacy = [], []
+        for key, entry in list(self.entries.items()):
+            if entry.yolo is False and entry.yolo_unconfirmed:
+                off = self.file_yolo_offs.get(self.outage_moves.get(key, [key])[0])
+                if off is None:
+                    assumed.append(key)
+                elif "yolo_toggle" not in off:
+                    legacy.append(key)
+        return {OUTAGE_NOTE: {"saved_at": datetime.now().isoformat(), "yolo_assumed": assumed, "yolo_legacy": legacy}}
+
+    def note_file_offs(self, in_file: dict[str, Any]) -> None:
+        """Keep the rows of sessions.json that have a /yolo off, by what its ``outage_note`` says of them."""
+        note = in_file.get(OUTAGE_NOTE)
+        assumed, legacy = ((note.get(name) or () for name in ("yolo_assumed", "yolo_legacy"))
+                           if isinstance(note, dict) else ((), ()))
+        self.file_yolo_offs = {
+            key: {name: value for name, value in row.items() if name != "yolo_toggle"} if key in legacy else row
+            for key, row in in_file.items()
+            if isinstance(row, dict) and row.get("yolo_toggle", row.get("yolo")) is False and key not in assumed}
 
     def forget_moves_locked(self) -> None:
         self.outage_moves.clear()
@@ -317,7 +335,7 @@ class RoutingIndexState:
             if left:  # sessions.json has the move that is undone here: the next save rewrites it
                 self.db_retirements.add(key)
             if (owner := self._other_workspaces_route(key, live, parsed)) is not None:
-                self._owe_to_owner(live["session_id"], owner)
+                self.owe_to_owner(live["session_id"], owner)
                 if not found:
                     self.db_retirements.add(key)
                     self.drop_routes_locked([key])
@@ -355,7 +373,7 @@ class RoutingIndexState:
                 continue
             touched = self.entries[key].touched
             if current[key]["session_id"] == row.get("session_id") or touched is None:
-                if key in self.file_yolo_offs and touched is not None and "yolo" not in touched:
+                if self._off_in_file(key, row) and touched is not None and "yolo" not in touched:
                     self.entries[key].yolo = False  # now it counts as set here, and the row does not replace it
                 del followed[old]
                 followed[key] = self._row_under_new_key(key, row, current[key], {}, parse)
@@ -375,7 +393,7 @@ class RoutingIndexState:
                 continue
             owner = self._other_workspaces_route(key, live, parsed) if _scope(live) is not None else None
             if owner is not None:
-                self._owe_to_owner(live["session_id"], owner)
+                self.owe_to_owner(live["session_id"], owner)
                 if row is None:
                     self.db_retirements.add(key)
                     self.drop_routes_locked([key])
@@ -383,7 +401,7 @@ class RoutingIndexState:
     def _tip(self, session_id: str) -> str:
         return self.slack_tips.get(session_id, session_id)
 
-    def _owe_to_owner(self, session_id: str, owner: SessionEntry) -> None:
+    def owe_to_owner(self, session_id: str, owner: SessionEntry) -> None:
         """Note that the rows of *session_id*, and of a compression child not adopted yet, are to name *owner* again."""
         for owed in {session_id, self._tip(session_id)}:
             self.undone_claims.setdefault(owed, owner)
@@ -545,11 +563,7 @@ class SessionStoreHost:
         if self._routing_file_is_only_copy:
             return
         if isinstance(in_file, dict):  # the file's own words: the import reads an on, or no choice, as off too
-            note = in_file.get(OUTAGE_NOTE)
-            assumed = note.get("yolo_assumed") or () if isinstance(note, dict) else ()
-            self._state.file_yolo_offs = {
-                key: row for key, row in in_file.items()
-                if isinstance(row, dict) and row.get("yolo_toggle", row.get("yolo")) is False and key not in assumed}
+            self._state.note_file_offs(in_file)
         found = self._routing_file.only_here.union(key for key in in_file if key.split(":")[2:3] == ["local"])
         if db_read and (store := self._routing_persistence) is not None:
             meta_key = f"gateway.sessions_json_only_routes.v1.{Path(self.sessions_dir).resolve()}"
@@ -595,6 +609,8 @@ class SessionStoreHost:
         def _slack_source_of_key(self, source: SessionSource, key: str) -> Optional[SessionSource]: ...
         def _give_back_claimed_sessions(self) -> None: ...
         def _parsed_durable_routes(self, durable: dict[str, str]) -> list[tuple[str, Any, str]]: ...
+        def _stored_origin(self, entry: SessionEntry, *, slack_route: bool = False) -> Optional[SessionSource]: ...
+        def _undo_file_claims(self, in_file: dict[str, Any], durable: dict[str, SessionEntry]) -> None: ...
         def _disputed_file_route(self, key: str, entry: SessionEntry) -> bool: ...
         def _poisoned_route_owner(self, session_key: str, session_id: str) -> Optional[str]: ...
         def _recover_session_from_db(self, *, session_key: str, source: SessionSource, now: datetime, raise_on_lookup_error: bool = False) -> Optional[SessionEntry]: ...

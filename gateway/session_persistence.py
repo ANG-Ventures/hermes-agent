@@ -1337,7 +1337,7 @@ class SessionPersistenceMixin(SessionStoreHost):
         a state.db that is unread, new, or without the route cannot tell (so too later: ``_note_file_only_routes``)."""
         from gateway.session import SessionEntry
         sessions_file = self.sessions_dir / "sessions.json"
-        retired, in_db = 0, {*entries, *held}
+        retired, imported, in_db = 0, 0, {*entries, *held}
         self._note_file_only_routes((), in_db, db_read=db_loaded)  # an earlier load's, also without a file now
         if not sessions_file.exists():
             return retired
@@ -1350,7 +1350,7 @@ class SessionPersistenceMixin(SessionStoreHost):
             if db_loaded and self._loaded_a_finished_file():
                 return retired
             self._state.file_offs_over_loaded(entries, held)  # state.db's rows, none if it was not read
-            imported = 0
+            self._undo_file_claims(data, entries)
             for key, entry_data in data.items():
                 # "_"-prefixed keys are sentinels (e.g. "_README"). A held unparsed DB row is the newer copy too.
                 if key.startswith("_") or key in entries or key in held:

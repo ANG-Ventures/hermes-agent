@@ -14,7 +14,7 @@ from datetime import datetime
 from gateway.config import Platform
 from gateway.session_lifecycle import CHAT_ADOPTED_MARKER, is_delegate_child_row
 from gateway.session_persistence import OWNER_HAND_BACK_RESET
-from gateway.session_routing_state import ROUTING_DB_RETRY_INTERVAL_S, SessionStoreHost, _json_object
+from gateway.session_routing_state import ROUTING_DB_RETRY_INTERVAL_S, SessionStoreHost, _json_object, _scope
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
 if TYPE_CHECKING:
@@ -532,13 +532,49 @@ class SessionRecoveryMixin(SessionStoreHost):
                     raw = json.dumps({**data, "origin": {**data["origin"], "scope_id": workspace}})
                     entry = self._routing_entry_from_json(key, raw)
             if live and entry is not None and key.split(":")[2:3] == ["slack"]:
-                tip = self._compression_tip_for_session_id(entry.session_id, session_key=key)
-                behind = None if entry.session_id in live else next((sid for sid in live if tips[sid] == tip), None)
-                if tip and (on := tip if tip in live else behind) and on != entry.session_id:
+                chain = self._compression_chain(key, entry.session_id)
+                tip = tips[entry.session_id] = chain[-1]
+                # Forward only: a live route on an older session than this row's is the one behind.
+                behind = None if entry.session_id in live else next((sid for sid in reversed(chain) if sid in live), None)
+                if (on := tip if tip in live else behind) and on != entry.session_id:
                     entry.session_id = on
                     raw = json.dumps({**json.loads(raw), "session_id": on})
             parsed.append((key, entry, raw))
         return parsed
+
+    def _compression_chain(self, key: str, session_id: str) -> tuple[str, ...]:
+        """*session_id* and its compression continuations, oldest first; itself alone when they cannot be read."""
+        store = self._persistence_for_key(key)
+        try:
+            return (store.lineage.chain(session_id) if store is not None else ()) or (session_id,)
+        except Exception as exc:
+            logger.debug("Compression chain of session %s could not be read: %s", session_id, exc, exc_info=True)
+            return (session_id,)
+
+    def _undo_file_claims(self, in_file: dict[str, Any], durable: dict[str, SessionEntry]) -> None:
+        """``_undo_loaded_claims`` for a start that could read state.db's routes (*durable*): drop from *in_file*
+        (sessions.json) each Slack route on a conversation that state.db routes for another workspace. The claim rewrote
+        the session's row, so that says nothing; it is owed to the owner, also where the key has a route of its own."""
+        routes = {key: entry for key, entry in durable.items() if key.split(":")[2:3] == ["slack"]}
+        claims = [(key, row, scope) for key, row in in_file.items() if routes and key.split(":")[2:3] == ["slack"]
+                  and isinstance(row, dict) and isinstance(row.get("session_id"), str) and (scope := _scope(row))
+                  and (key not in routes or routes[key].session_id != row["session_id"])]
+        tips = self._state.slack_tips = {entry.session_id: self._compression_chain(key, entry.session_id)[-1]
+                                         for key, entry in routes.items()} if claims else {}
+        for key, row, scope in claims:
+            session_id, own = row["session_id"], routes.get(key)
+            tip = tips[session_id] = tips.get(session_id) or self._compression_chain(key, session_id)[-1]
+            if own is not None and tips[own.session_id] == tip:
+                continue
+            for route_key, route in routes.items():
+                if tips[route.session_id] != tip:
+                    continue
+                route.origin = route.origin or self._stored_origin(route, slack_route=True)
+                if route_key != key and route.origin is not None and route.origin.scope_id not in (None, scope):
+                    self._state.owe_to_owner(session_id, route)
+                    if own is None:
+                        del in_file[key]
+                    break
 
     def _disputed_file_route(self, key: str, entry: SessionEntry) -> bool:
         """Whether sessions.json gives a Slack session to another workspace than the session's own row does. Noted for
