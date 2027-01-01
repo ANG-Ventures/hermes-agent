@@ -1338,7 +1338,8 @@ or the value is not a plain true, commands stay in the background tier. The chil
 the command started in; a command on another host (SSH) has no such suffix.
 
 With `delegation.boomerang.wake_child.model` set, a child runs on that model instead
-of the chat's own. A slot name (`opus`) runs on `wake_child.provider` when that is set,
+of the chat's own. It copies nothing of the chat, so it starts at once while the chat is in
+the middle of a turn. A slot name (`opus`) runs on `wake_child.provider` when that is set,
 else on the chat's provider when it lists the model, else on the provider
 `model.aliases` names for the slot (an alias written without a provider names none).
 A chat pinned to one seat keeps that seat for its own model: a child on another model runs

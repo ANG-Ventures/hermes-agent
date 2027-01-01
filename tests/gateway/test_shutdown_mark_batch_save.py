@@ -270,14 +270,30 @@ def test_cancel_while_the_closing_save_is_queued_still_closes_the_batch(tmp_path
 
 
 @pytest.mark.asyncio
-async def test_a_stop_waits_less_for_busy_threads():
-    """A stop is thousands of short waits for the GIL while turns still run (t_046f5a98)."""
+async def test_a_stop_waits_less_for_busy_threads_when_a_tick_ends_inside_it(monkeypatch):
+    """A stop is thousands of short waits for the GIL while turns still run (t_046f5a98). A dispatcher tick
+    in flight when it begins puts the long interval back when it ends, unless the stop is counted too."""
     import sys
 
+    from gateway.run import GatewayRunner
+    from utils.gil import SHORT_SWITCH_INTERVAL_S, short_switch_interval
+
     runner, _adapter = make_restart_runner()
+    drain, seen = GatewayRunner._stop_drain_active_work, []
     before = sys.getswitchinterval()
+    sys.setswitchinterval(0.005)
+    tick = short_switch_interval()
+    tick.__enter__()
+
+    async def tick_ends_then_drain(*args):
+        tick.__exit__(None, None, None)
+        seen.append(sys.getswitchinterval())
+        await drain(*args)
+        seen.append(sys.getswitchinterval())
+
+    monkeypatch.setattr(GatewayRunner, "_stop_drain_active_work", tick_ends_then_drain)
     try:
         await runner.stop()
-        assert sys.getswitchinterval() < before / 5
+        assert seen == [pytest.approx(SHORT_SWITCH_INTERVAL_S)] * 2
     finally:
         sys.setswitchinterval(before)

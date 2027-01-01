@@ -54,6 +54,9 @@ _FORKING_MODULES = {"ptyprocess", "pexpect", "multiprocessing"}
 
 # (path, enclosing qualname, kind) -> why this launch must keep forking.
 ALLOWED: dict[tuple[str, str, str], str] = {
+    ("bots/desktop/host_watch.py", "main", "call:os.fork"):
+        "runs only as a script on the ssh host (the gateway sends the file's text to a python3 there and imports it for "
+        "command() and source()); the fork detaches that small interpreter, never the gateway.",
     ("agent/shell_hook_dispatcher.py", "_start", "call:os.fork"):
         "runs inside the warm shell-hook dispatcher CHILD process (agent/shell_hooks_batch.py starts it "
         "with plain Popen, which the hook covers); forking that small interpreter is the design "
