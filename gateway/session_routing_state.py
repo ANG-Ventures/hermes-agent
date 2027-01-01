@@ -155,6 +155,7 @@ class RoutingIndexState:
     retired_during_load: set[str] = field(default_factory=set)
     rows_pending: set[str] = field(default_factory=set)  # routed ids whose state.db row is not live yet
     session_owner_hints: dict[str, str] = field(default_factory=dict)  # proven ids not yet in ``entries``
+    made_at: float = field(default_factory=time.time)
     routing_generation: int = 0  # one counter for fast AND full saves: they are totally ordered
     last_full_snapshot_generation: int = 0
     db_replace_floor: int = 0
@@ -170,6 +171,13 @@ class RoutingIndexState:
     @property
     def awaits_db_reconcile(self) -> bool:
         return not self.routing_db_loaded and self.routing_fallback_baseline is not None
+
+    def assume_yolo_off_locked(self, entry: SessionEntry) -> None:
+        """*entry* comes from a creation receipt alone, which never has a later ``/yolo``. While state.db's index is
+        unread it may have been switched off, so it reads as off until then, unless this process created it."""
+        if self.awaits_db_reconcile and entry.created_at.timestamp() < self.made_at:
+            entry.yolo = False
+            entry.yolo_unconfirmed = True
 
     def route_keys_for_sessions_locked(self, session_ids: Collection[str]) -> list[str]:
         live = [key for key, entry in self.entries.items() if entry.session_id in session_ids]

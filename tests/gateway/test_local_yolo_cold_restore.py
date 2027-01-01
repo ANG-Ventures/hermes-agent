@@ -5,10 +5,12 @@ import pytest
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('mirrored', [True, False])
 @pytest.mark.parametrize('chosen', [None, False, True])
-async def test_an_outage_start_saves_no_off_over_the_choice_state_db_has(tmp_path, monkeypatch, chosen):
+async def test_an_outage_start_saves_no_off_over_the_choice_state_db_has(tmp_path, monkeypatch, chosen, mirrored):
     """The start restores a ``--yolo`` session while state.db's routing index cannot be read: off until it answers,
-    then what state.db says, also at the next start. None: nobody switched it, so the launch decides."""
+    then what state.db says, also at the next start. None: nobody switched it, so the launch decides. Not *mirrored*:
+    there is no sessions.json, as by default, so only the creation receipt is left."""
     from gateway import run
     from gateway.config import GatewayConfig
     from gateway.session import SessionStore
@@ -34,17 +36,19 @@ async def test_an_outage_start_saves_no_off_over_the_choice_state_db_has(tmp_pat
         runner = SimpleNamespace(session_store=store, _session_db=store.persistence, adapters={}, _draining=False)
         return store, await initialize_session_authority(runner, profile_id='fixture', instance_id=instance)
 
-    def enabled(authority):
+    def enabled(authority, sid, route):
         clear_session(route)  # what a new process starts with
         policy = local_adapter(authority).policies[authority.sessions[sid].source.chat_id]
         assert policy.yolo is True
         return _session_yolo(authority, route, policy)
 
-    first, authority = await start('first', write_sessions_json=True)
+    first, authority = await start('first', write_sessions_json=mirrored)
     sid = create_local_session(authority, actor, params).session_id
     route = authority.sessions[sid].route
     first.flush()
     first.close_all_db_handles()
+    assert (tmp_path / 'sessions' / 'sessions.json').exists() is mirrored
+    new_route = None
     try:
         second, _ = await start('second')
         second.set_session_yolo(route, chosen)
@@ -52,16 +56,22 @@ async def test_an_outage_start_saves_no_off_over_the_choice_state_db_has(tmp_pat
 
         with monkeypatch.context() as outage:
             broken, authority = await start('broken', outage=outage)
-            assert enabled(authority) is False
+            assert enabled(authority, sid, route) is False
+            # Launched in the outage: nobody can have switched it off before.
+            new = create_local_session(authority, actor, {**params, 'request_id': 'new'}).session_id
+            new_route = authority.sessions[new].route
+            assert enabled(authority, new, new_route) is True
         assert broken.lookup_by_session_key(route).yolo is chosen
         broken.close_all_db_handles()
 
         again, authority = await start('again')
         assert again.lookup_by_session_key(route).yolo is chosen
-        assert enabled(authority) is (chosen is not False)
+        assert enabled(authority, sid, route) is (chosen is not False)
+        assert enabled(authority, new, new_route) is True
         again.close_all_db_handles()
     finally:
         clear_session(route)
+        clear_session(new_route)
 
 
 @pytest.mark.asyncio
