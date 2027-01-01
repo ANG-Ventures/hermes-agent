@@ -108,31 +108,35 @@ def _delete(store, session_id, **fences) -> bool:
 _INDEX_BUDGET_S = 2.0
 
 
+#: Seconds ``hermes sessions optimize`` reads for what the messages of an older store name.
+_ARCHIVES_BUDGET_S = 60.0
+
+
+def _say_files_waiting(count: int) -> None:
+    if count:
+        print(f"{count} file(s) of saved tool output of deleted sessions are still on disk, until it is known whether another "
+              "chat names them. The next ticks of a running gateway check and remove them, or run: hermes sessions optimize "
+              "(again if it says that some are left)")
+
+
 def _finish_files(store) -> None:
-    """The tool output of deleted chats goes once it is known what the other chats name. An older store is read for that
-    once, which takes minutes when it is large; stopped, it goes on from there the next time."""
+    """The saved tool output of deleted chats that waits, for a bounded time: the reading goes on where it stopped."""
     from session_retention import finish_archives
-    print("Removing the saved tool output of deleted sessions. The first time after an update this reads all of state.db; "
-          "Ctrl-C stops it, and 'hermes sessions optimize' goes on with it…")
     try:
-        if finish_archives(store):
-            return
-        reason = "another process keeps state.db busy"
-    except KeyboardInterrupt:
-        reason = "interrupted"
-    except Exception as exc:  # health: allow BLE001 -- the delete has committed, and the files are still noted
-        reason = str(exc)
-    print(f"Saved tool output of deleted sessions is still on disk ({reason}). Run: hermes sessions optimize")
+        _say_files_waiting(finish_archives(store, budget_s=_ARCHIVES_BUDGET_S))
+    except Exception as exc:  # health: allow BLE001 -- said here, and it does not stop the merge
+        print(f"Warning: saved tool output of deleted sessions could not be removed: {exc}")
 
 
 def _clear_search_index(store) -> None:
     """The profile's own gateway does this on its next minutes. Without one, this command may be the only process there
-    is, so it stays until the messages themselves are gone, however long the chat was, and then their files."""
-    from session_retention import context_text_left, finish_deletes, weekly_context_cleanup
+    is, so it stays until the messages themselves are gone, however long the chat was. Files that have
+    to wait for the one reading of an older store are only counted here."""
+    from session_retention import context_text_left, finish_deletes, waiting_archives, weekly_context_cleanup
     from hermes_cli.profiles import _check_gateway_running
-    alone = not _check_gateway_running(store.scope.profile_dir)
     try:
-        done = finish_deletes(store, index_budget_s=_INDEX_BUDGET_S, rows_budget_s=float("inf") if alone else _INDEX_BUDGET_S)
+        stay_s = _INDEX_BUDGET_S if _check_gateway_running(store.scope.profile_dir) else float("inf")
+        done = finish_deletes(store, index_budget_s=_INDEX_BUDGET_S, rows_budget_s=stay_s)
     except Exception:  # health: allow BLE001 -- the delete has committed, and the mark it left stays: said below
         done = False
     if not done:
@@ -146,8 +150,7 @@ def _clear_search_index(store) -> None:
         print(f"Text of what you deleted is still in the context engine's store: {left}. A running gateway tries again "
               "every minute; without one, run 'hermes sessions delete' with its full id again")
     weekly_context_cleanup(store, budget_s=_INDEX_BUDGET_S)
-    if alone and store.admissions.retired_candidates("spillover"):
-        _finish_files(store)
+    _say_files_waiting(waiting_archives(store))
 
 
 def _print_dry_run_preview(candidates, filters) -> None:
@@ -1222,6 +1225,7 @@ def _finish_rows(persistence) -> bool:
     finish_hooks(persistence)
     try:
         if persistence.maintenance.drop_deleted_rows(budget_s=float("inf")) is not False:
+            _finish_files(persistence)
             return True
     except Exception as exc:  # health: allow BLE001 -- said here, and tried again by every later pass
         print(f"Warning: some messages of deleted sessions could not be removed: {exc}")
@@ -1240,8 +1244,6 @@ def _cmd_optimize(args, *, persistence=None):
     try:
         if not _finish_rows(persistence):
             return 1
-        if persistence.admissions.retired_candidates("spillover"):
-            _finish_files(persistence)
         n = admin.vacuum()  # merges FTS5 segments then VACUUMs; returns indexes merged
     except Exception as e:
         print(f"Error: optimization failed: {e}")

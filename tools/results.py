@@ -375,6 +375,8 @@ def _sweep_archive_dir(archive_dir, cutoff: float) -> int:
     for f in expired:
         if referenced is None or f.name in referenced:  # unknown set: fail closed, keep
             continue
+        if referenced_spillover_names(archive_dir, [f.name]) != set():  # a chat may have come to name it since
+            continue
         try:
             f.unlink()
             removed += 1

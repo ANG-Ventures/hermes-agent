@@ -298,13 +298,20 @@ def finish_deletes(store, *, index_budget_s: float = INDEX_SCRUB_BUDGET_S, rows_
     return done
 
 
-def finish_archives(store) -> bool:
-    """Read all that is left to read of which archives messages name, however long that takes, and remove the files of
-    deleted chats that waited for it -> False when another process kept the store too busy; what was read stays read."""
-    if not store.maintenance.index_archives(budget_s=float("inf")):
-        return False
-    collect_retired_spillover(store, store.scope.profile_dir)
-    return True
+def finish_archives(store, *, budget_s: float) -> int:
+    """Remove the files of deleted chats that wait until it is known which archives the other chats name; what is left to
+    read for that is read for about *budget_s* seconds -> ``waiting_archives`` after it. What was read stays read."""
+    if store.maintenance.index_archives(budget_s=budget_s):
+        collect_retired_spillover(store, store.scope.profile_dir)
+    return waiting_archives(store)
+
+
+def waiting_archives(store) -> int:
+    """How many files of deleted chats are still to be checked and removed, whoever noted them, older releases included."""
+    from session_rules.media import PRUNED_SUBDIR, SPILLOVER_SUBDIR
+    home = Path(store.scope.profile_dir)
+    return sum((home / (ref if ref.startswith(PRUNED_SUBDIR + "/") else f"{SPILLOVER_SUBDIR}/{ref}")).exists()
+               for _key, ref in store.admissions.retired_candidates("spillover"))
 
 
 def finish_hooks(store) -> None:
@@ -471,6 +478,7 @@ def collect_retired_spillover(store, store_home) -> None:
     except STORE_FAILURES as exc:  # the tick says so (``finish_deletes``)
         logger.debug("what other chats name of the retired archives is not known: %s", exc)
         return
+    key_ref = dict(candidates)
     for key, ref in candidates:
         subdir, name = (PRUNED_SUBDIR, ref[len(PRUNED_SUBDIR) + 1:]) if ref.startswith(PRUNED_SUBDIR + "/") else (SPILLOVER_SUBDIR, ref)
         by_dir.setdefault(subdir, []).append((key, name))
@@ -482,7 +490,11 @@ def collect_retired_spillover(store, store_home) -> None:
         for key, name in rows:
             try:
                 if name not in referenced:
-                    (archive_dir / name).unlink(missing_ok=True)
+                    # Asked again for this one file: a chat may have come to name it since. An index lookup.
+                    if (named := store.messages.archives_named([key_ref[key]])) is None:
+                        continue
+                    if not named:
+                        (archive_dir / name).unlink(missing_ok=True)
             except OSError:
                 continue  # stays a candidate for the next delete/prune pass
             done.append(key)

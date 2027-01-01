@@ -1,5 +1,8 @@
 """Which chats still name an archived file: answered from ``message_archives``, which a store from before it fills in short reads."""
+import argparse
+import json
 import sqlite3
+import time
 from contextlib import closing, contextmanager
 
 import pytest
@@ -8,6 +11,7 @@ import session_retention
 from persistence.conversation.messages import NewMessage
 from persistence.conversation.sessions import NewSession
 from persistence.sqlite._holder import StoreHolder
+from persistence.sqlite._schema_ddl import MESSAGE_ARCHIVE_TRIGGERS
 from persistence.sqlite.conversation._store import archive_names
 from persistence_assembly import open_persistence, profile_scope
 from session_retention import after_sessions_removed, finish_deletes
@@ -207,42 +211,101 @@ def test_a_delete_command_leaves_a_long_chats_rows_to_a_running_gateway(store, t
     assert budgets == [2.0 if running else float("inf")]
 
 
-@pytest.mark.parametrize("running", [True, False])
-def test_without_a_gateway_the_delete_command_stays_until_the_files_are_gone(store, tmp_path, monkeypatch, one_row_reads, running):
-    from hermes_cli import profiles, sessions_cmd
+def _before_the_table(store, tmp_path):
+    """What an older release leaves of a delete that died: the file is noted, the rows are gone, and there is no table."""
     own, shared = _archive(tmp_path, "own.txt"), _archive(tmp_path, "shared.txt")
     _say(store, "kept", f"see {shared}")
     for n in range(20):
         _say(store, "kept", f"the bittern number {n} walked past")
-    _say(store, "gone", f"see {own} and {shared}")
-    _older(store)
-    _delete(store, tmp_path)
-    monkeypatch.setattr(profiles, "_check_gateway_running", lambda home: running)
-    monkeypatch.setattr(sessions_cmd, "_INDEX_BUDGET_S", 0)
-    sessions_cmd._clear_search_index(store)
-    assert own.exists() is running and shared.exists()
+
+    def old_shape(conn):
+        conn.execute("DROP TABLE message_archives")
+        for name in MESSAGE_ARCHIVE_TRIGGERS:
+            conn.execute(f"DROP TRIGGER {name}")
+        conn.executemany("INSERT INTO state_meta(key, value) VALUES(?, ?)",
+                         [(f"gateway.spillover.retired.v1.{name}", json.dumps(name)) for name in ("own.txt", "shared.txt")])
+    raw_holder(store)._execute_write(old_shape)
+    store.close()
+    return own, shared
 
 
-def test_optimize_goes_on_with_the_files_a_stopped_delete_left(store, tmp_path, monkeypatch, capsys, one_row_reads):
-    import argparse
-
+@pytest.mark.parametrize("entry", ["delete", "optimize", "tick"])
+def test_files_an_older_release_noted_are_found_and_removed(store, tmp_path, monkeypatch, capsys, entry):
+    """Each entry reads on for its budget and says what is left; no call waits for the whole reading."""
     from hermes_cli import profiles, sessions_cmd
+    own, shared = _before_the_table(store, tmp_path)
+    monkeypatch.setattr(archive_names, "READ_S", 0)
+    monkeypatch.setattr(session_retention, "CALLER_ARCHIVES_BUDGET_S", 0)
+    monkeypatch.setattr(profiles, "_check_gateway_running", lambda home: False)
+    for name in ("_INDEX_BUDGET_S", "_ARCHIVES_BUDGET_S"):
+        monkeypatch.setattr(sessions_cmd, name, 0)
+    with open_persistence(profile_scope(home=tmp_path)) as again:
+        run = {"delete": lambda: sessions_cmd._clear_search_index(again),
+               "optimize": lambda: sessions_cmd._cmd_optimize(argparse.Namespace(), persistence=again),
+               "tick": lambda: finish_deletes(again, index_budget_s=0)}[entry]
+        run()
+        said = capsys.readouterr().out
+        assert own.exists() and (entry == "tick" or "2 file(s) of saved tool output" in said and "run: hermes sessions optimize" in said)
+        calls = 1
+        while own.exists():
+            run()
+            calls += 1
+            assert calls < 40
+        assert calls > 5 and shared.exists() and again.admissions.retired_candidates("spillover") == []
+        capsys.readouterr()
+        run()
+        assert "saved tool output" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("how", ["edit_before_its_page", "edit_after_its_page", "copy"])
+def test_a_chat_that_comes_to_name_a_file_between_two_pages_keeps_it(store, tmp_path, monkeypatch, one_row_reads, how):
     own = _archive(tmp_path, "own.txt")
     for n in range(20):
         _say(store, "kept", f"the bittern number {n} walked past")
     _say(store, "gone", f"see {own}")
     _older(store)
-    _delete(store, tmp_path)
+    _delete(store, tmp_path)  # has read the newest messages
+    read_down, pages = archive_names.read_down, []
 
-    def stopped(_store):
-        raise KeyboardInterrupt
-    monkeypatch.setattr(profiles, "_check_gateway_running", lambda home: False)
-    monkeypatch.setattr(sessions_cmd, "_INDEX_BUDGET_S", 0)
-    with monkeypatch.context() as patch:
-        patch.setattr(session_retention, "finish_archives", stopped)
-        sessions_cmd._clear_search_index(store)
-    assert own.exists() and "still on disk (interrupted)" in capsys.readouterr().out
-    assert not sessions_cmd._cmd_optimize(argparse.Namespace(), persistence=store) and not own.exists()
+    def then_named(*args):
+        found = read_down(*args)
+        pages.append(args[-1])
+        if len(pages) == 5:  # the pages go down from the newest message
+            if how == "copy":
+                store.sessions.create_with_transcript(NewSession("branch", "cli"), [NewMessage("user", f"see {own}")])
+            else:
+                with closing(sqlite3.connect(tmp_path / "state.db")) as conn, conn:
+                    target = args[-1] - 3 if how == "edit_before_its_page" else args[-1] + 1
+                    assert conn.execute("UPDATE messages SET content=? WHERE id=?", (f"see {own}", target)).rowcount == 1
+        return found
+    monkeypatch.setattr(archive_names, "read_down", then_named)
+    while store.admissions.retired_candidates("spillover"):
+        finish_deletes(store, index_budget_s=0)
+        assert len(pages) < 40
+    assert len(pages) > 10 and own.exists() and store.messages.archives_named(["own.txt"]) == {"own.txt"}
+
+
+@pytest.mark.parametrize("sweep", [False, True])
+def test_a_file_named_after_the_lookup_is_not_removed(store, tmp_path, monkeypatch, sweep):
+    """The lookup for all files has answered; the one for this file, right before it goes, sees the new message."""
+    from tools import results
+    own = _archive(tmp_path, "own.txt")
+    _say(store, "gone", f"see {own}")
+    lookup, asked = results.referenced_spillover_names, []
+
+    def then_named(*args):
+        found = lookup(*args)
+        if not asked:
+            _say(store, "kept", f"see {own}")
+        asked.append(args)
+        return found
+    monkeypatch.setattr(results, "referenced_spillover_names", then_named)
+    if sweep:
+        raw_holder(store)._execute_write(lambda conn: conn.execute("DELETE FROM messages"))
+        assert results._sweep_archive_dir(own.parent, time.time() + 60) == 0
+    else:
+        _delete(store, tmp_path)
+    assert asked and own.exists()
 
 
 def test_a_deletes_first_write_does_not_read_every_session(store, tmp_path):
