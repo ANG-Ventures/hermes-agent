@@ -8,6 +8,7 @@ A loop stops when the agent ends a wakeup reply with ``LOOP_COMPLETE`` on its ow
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import logging
 import re
@@ -31,6 +32,10 @@ DEFAULT_MAX_TICKS = 100
 # ceiling, snap back to the floor on any change.
 DEFAULT_SELF_PACED_FLOOR_SECONDS = 60
 DEFAULT_SELF_PACED_CEILING_SECONDS = 15 * 60
+# A ``backoff`` loop (one an agent armed for itself): from this many unchanged ticks in a row on, each one doubles
+# the interval, up to the ceiling or the session's next dated card. Any change restores the interval.
+BACKOFF_AFTER_UNCHANGED = 2
+BACKOFF_CEILING_SECONDS = 24 * 3600
 
 # Completion sentinel the wakeup prompt teaches the agent to emit.
 LOOP_COMPLETE_MARKER = "LOOP_COMPLETE"
@@ -68,6 +73,11 @@ WAKEUP_PROMPT_WITH_UNTIL_TEMPLATE = (
     "If the stop condition is met, or the task is no longer applicable, say "
     f"so and end your reply with {LOOP_COMPLETE_MARKER} on its own line — "
     "that stops the loop."
+)
+
+BACKOFF_PROMPT_LINE = (
+    "\nIf nothing changed since your last report, reply with only NO_REPLY. After two unchanged wakeups in a row "
+    "the interval doubles each time; any change restores it."
 )
 
 
@@ -190,6 +200,9 @@ class LoopState(_StoredLoopState):
     (the one owner, so worker compression and the store migrations round-trip every field)."""
 
     def cadence_label(self) -> str:
+        if self.backoff and self.unchanged_ticks >= BACKOFF_AFTER_UNCHANGED:
+            usual = format_interval(self.interval_seconds) if self.interval_seconds else "self-paced"
+            return f"every {format_interval(self.current_delay)} after {self.unchanged_ticks} unchanged, else {usual}"
         if self.mode == "self_paced":
             live = f", currently {format_interval(self.current_delay)}" if self.current_delay else ""
             return f"self-paced{live}"
@@ -386,6 +399,34 @@ def _digest_response(response: str) -> str:
     return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
 
 
+def _is_silent(response: str) -> bool:
+    from gateway.response_filters import is_intentional_silence_response
+
+    return not (response or "").strip() or is_intentional_silence_response(response)
+
+
+def next_dated_card(session_id: str, now: float) -> Optional[float]:
+    """When the first scheduled card of this session's home lineage wakes, or None (none, or not readable)."""
+    from hermes_cli import kanban_db, kanban_home_index
+
+    try:
+        ids = kanban_home_index.known_home(session_id) or {session_id}
+        by_board: dict[str, list[str]] = {}
+        for card in kanban_home_index.open_cards(sorted({*ids, session_id})):
+            if card["status"] == "scheduled":
+                by_board.setdefault(card["board"], []).append(card["id"])
+        paths, due = dict(kanban_home_index.board_dbs()), []
+        for board, cards in by_board.items():
+            with contextlib.closing(kanban_db.connect_readonly(paths[board])) as conn:
+                due += [row[0] for row in conn.execute(
+                    f"SELECT next_eligible_at FROM tasks WHERE status='scheduled' AND next_eligible_at>? "
+                    f"AND id IN ({','.join('?' * len(cards))})", (int(now), *cards))]
+        return min(due, default=None)
+    except Exception as exc:
+        logger.debug("LoopManager: dated cards of %s not read: %s", session_id, exc)
+        return None
+
+
 class LoopManager:
     """Per-session /loop state + tick decisions.
 
@@ -569,7 +610,8 @@ class LoopManager:
             return s.prompt.strip()
         cadence = f", {s.cadence_label()}" if s.mode == "interval" else ", self-paced"
         template = WAKEUP_PROMPT_WITH_UNTIL_TEMPLATE if s.until else WAKEUP_PROMPT_TEMPLATE
-        return template.format(tick=s.ticks_fired, cadence=cadence, prompt=s.prompt, until=s.until)
+        text = template.format(tick=s.ticks_fired, cadence=cadence, prompt=s.prompt, until=s.until)
+        return text + BACKOFF_PROMPT_LINE if s.backoff else text
 
     def abandon_tick(self, *, keep_due: bool = False) -> None:
         """Roll back a fired tick whose injection failed (nothing ran); a loop changed since is left alone.
@@ -603,13 +645,30 @@ class LoopManager:
         s = self._state
         return {"status": s.status if s else None, "stopped": False, "reason": "tick claim lost", "message": ""}
 
-    def complete_tick(self, last_response: str, *, defer_judge: bool = False) -> dict[str, Any]:
+    def _back_off(self, s: LoopState, last_response: str, now: float) -> None:
+        """Set a ``backoff`` loop's next delay from what its tick found."""
+        base = s.interval_seconds or float(self_paced_floor_seconds())
+        digest = _digest_response(last_response)
+        if _is_silent(last_response) or digest == s.last_response_digest:
+            s.unchanged_ticks += 1
+        else:  # a silent tick keeps the digest: the same report after it is still no news
+            s.unchanged_ticks, s.last_response_digest = 0, digest
+        if s.unchanged_ticks < BACKOFF_AFTER_UNCHANGED:
+            s.current_delay = base
+            return
+        ceiling = float(BACKOFF_CEILING_SECONDS)
+        if dated := next_dated_card(self.session_id, now):
+            ceiling = min(ceiling, dated - now)
+        s.current_delay = max(base, min(max(s.current_delay, base) * 2, ceiling))
+
+    def complete_tick(self, last_response: str, *, defer_judge: bool = False, no_evidence: bool = False) -> dict[str, Any]:
         """Evaluate the finished wakeup turn and schedule what's next.
 
         Returns ``{"status": "active|done|paused", "stopped": bool, "reason": str, "message": str}``;
         ``message`` is a user-visible one-liner, "" in the common still-looping case. ``defer_judge``
         skips the --until judge (an aux-LLM call) and returns ``judge_pending`` = ``(until, ticks_fired,
         created_at)`` instead; the caller runs ``judge_until`` later and applies it via ``apply_until_verdict``.
+        ``no_evidence``: the turn failed or was stopped, so its silence does not count as "nothing changed".
         """
         s = self._state
         if s is None or not s.awaiting_response:
@@ -652,7 +711,10 @@ class LoopManager:
             )
 
         # 5. Still looping — schedule the next tick from turn end.
-        if s.mode == "self_paced":
+        if s.backoff and not s.prompt.lstrip().startswith("/"):  # a slash tick settles before its turn: no reply to compare
+            if not no_evidence:
+                self._back_off(s, last_response, now)
+        elif s.mode == "self_paced":
             digest = _digest_response(last_response)
             floor = self_paced_floor_seconds()
             if digest and digest == s.last_response_digest:

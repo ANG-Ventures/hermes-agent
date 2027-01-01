@@ -2966,7 +2966,8 @@ class GoalManager:
         if (checkin_minutes <= 0 or minutes <= 0) and not s.incomplete_retry_wait and not orphan:
             return None
         wait = None if (retry_wake := s.incomplete_retry_wait or orphan) else wait_of(s)
-        if not _within_idle_horizon(now, max(s.last_turn_at, s.last_idle_wake_at, s.waiting_since, s.created_at)):
+        # A timed park counts from its deadline: one longer than the horizon is waiting, not abandoned.
+        if not _within_idle_horizon(now, max(s.last_turn_at, s.last_idle_wake_at, s.waiting_since, s.waiting_until, s.created_at)):
             return None  # stale/abandoned goal: never wake it out of the blue
         interval = minutes * 60 * min(2 ** s.idle_wakes, _CHECKIN_BACKOFF_CAP)
         capped = s.idle_wakes >= max(0, int(max_checkins))

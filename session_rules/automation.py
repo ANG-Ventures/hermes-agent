@@ -229,6 +229,9 @@ class LoopState:
     queued_turn: str = ""
     # Set in the /heartbeat form (``--later --forever``): ticks deliver as quietly as heartbeats did.
     quiet: bool = False
+    # Ticks that find nothing new slow the loop down (``LoopManager._back_off``). Off for a cadence its owner chose.
+    backoff: bool = False
+    unchanged_ticks: int = 0          # in a row, with ``backoff``
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), ensure_ascii=False)
