@@ -2838,7 +2838,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # review_requested / blocked / block_loop_detected) is deferred, never dropped. It fires when the gate
         # clears or after this many seconds. wake_window: how long a chat's card wakes wait to leave as one message.
         "wake_defer_ceiling_s": 1200,
-        "wake_window": {"min_wait": 0, "per_event": 0, "max_wait": 0, "quiet_first": 0, "max_cards": 12},
+        "wake_window": {"min_wait": 0, "per_event": 0, "max_wait": 0, "quiet_first": 0, "max_cards": 12, "straight_to_chat": []},
         "reconcile_orphans": True,
         # Notify subscriptions survive `done` (completion is reversible) and are removed on archive.
         # On boards that never archive, the notifier GC purges subscriptions for tasks done with no

@@ -30,6 +30,8 @@ STILL_NEWS_KINDS = frozenset({"completed", "archived"})
 # MessageEvent.metadata key: [{board, task_id, kinds, event_ts, text}, ...].
 META_KEY = "kanban_wake_cards"
 GONE = "gone"
+#: The handback action of an event that went to the chat with no helper (``kanban_wake_route``, t_bde160ae).
+STRAIGHT = "straight_to_chat"
 OBLIGATION_META_KEY = "kanban_wake_obligations"
 _OBLIGATION_HEADER = re.compile(
     r"\[obligations\] card (t_[0-9a-f]+) has (\d+) open decision\(s\); claim one to hold it:")
@@ -231,7 +233,8 @@ def log_dropped(task_id: str, kind: str, event_ts: Any, stage: str, status: Opti
 
 def card_entry(board: Optional[str], task_id: str, kinds: Iterable[str], event_ts: Any,
                text: str, closed_news: bool = False, *, delegation_id: Optional[str] = None,
-               status: Optional[str] = None, action: Optional[str] = None, fork_died: bool = False) -> dict:
+               status: Optional[str] = None, action: Optional[str] = None, fork_died: bool = False,
+               claim_key: Optional[str] = None) -> dict:
     # t_a5b60f4b: wake_id / enqueued_at / status_at_enqueue / delegation feed the release log and the
     # release-time checks (a card entry is built right before the wake is handed to the adapter).
     entry = {"board": board or "", "task_id": task_id, "kinds": sorted(set(kinds)),
@@ -241,6 +244,8 @@ def card_entry(board: Optional[str], task_id: str, kinds: Iterable[str], event_t
         entry["delegation_id"] = str(delegation_id)
         if action is not None:   # the boomerang handback's action (Prism 914ed5501793)
             entry["handback_action"] = str(action)
+            if action == STRAIGHT:   # a drop at release writes its reason there
+                entry["claim_key"] = claim_key
         if fork_died:   # a dead fork's original wake: the owner-comment rule does not apply (t_525de3f0)
             entry["fork_died"] = True
     if closed_news:   # t_28b3f37c: the wake carries an owner notice, news on a done/archived card
@@ -382,7 +387,7 @@ def _drops(card: dict, cls: str, drops_off: bool = False) -> bool:
     """Terminal and notice classes drop every wake (t_07ffc6cb, t_05badfca). Superseded and redundant
     drop a BOOMERANG wake (it carries a delegation; its read is already on the card); for every other
     wake, and for every wake while the :data:`DROPS_OFF` switch is set, they are logged only."""
-    if card.get("delegation_id") and card.get("handback_action") not in (None, "surface"):
+    if card.get("delegation_id") and card.get("handback_action") not in (None, "surface", STRAIGHT):
         # Prism 914ed5501793: the same exemption as the send-time guard (_deliver_one): only a surface
         # (or a legacy row with no action) goes stale. A superseded_read, a lost-wake resurface or a write
         # receipt is delivered on a moved card on purpose, and it is the only copy of the child's read.
@@ -396,6 +401,20 @@ def _drops(card: dict, cls: str, drops_off: bool = False) -> bool:
         # still owes that turn; an owner action after enqueue does not cover it (send-time t_525de3f0).
         return False
     return cls in (STALE_SUPERSEDED, REDUNDANT) and bool(card.get("delegation_id")) and not drops_off
+
+
+def _close_dropped(card: dict, cls: str, status: Optional[str]) -> None:
+    """t_bde160ae: the reason of a drop at release, on the ledger row of an event that went straight to the chat."""
+    from gateway import kanban_boomerang_wake as ah
+    from gateway.kanban_watchers_common import _run_in_fresh_context
+
+    why = (f"the card is {status}" if cls in (STALE_TERMINAL, STALE_NOTICE)
+           else f"the chat acted on the card after this event ({cls})")
+    try:   # an empty context: the claim is in the gateway's own state, not in that of the profile that runs the turn
+        _run_in_fresh_context(lambda: ah.BoomerangWakeState().update_claim(
+            card["claim_key"], outcome="dropped", reason=why))
+    except Exception as exc:  # health: allow BLE001 -- the release log has the drop too
+        logger.warning("kanban wake freshness: drop of %s not in the ledger: %s", card.get("claim_key"), exc)
 
 
 def filter_event(event: Any, *, now: Optional[float] = None, stage: str = "dequeue") -> bool:
@@ -431,6 +450,8 @@ def filter_event(event: Any, *, now: Optional[float] = None, stage: str = "deque
         if drop and cls in (STALE_TERMINAL, STALE_NOTICE):
             for k in card.get("kinds") or []:
                 log_dropped(str(card.get("task_id")), k, card.get("event_ts"), stage, status, now)
+        if drop and card.get("claim_key"):
+            _close_dropped(card, cls, status)
         if not drop:
             live.append(card)
         rows.append((card, cls, status, drop))

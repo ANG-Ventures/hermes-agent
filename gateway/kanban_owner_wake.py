@@ -1744,7 +1744,8 @@ async def deliver_turn(runner: Any, entry: Any, text: str,
                                   or any(_fresh.closed_card_news(i.get("kind"), i.get("payload"))
                                          for i in c.get("items") or []),
                                   delegation_id=c.get("delegation_id"), status=statuses.get(c["task_id"]),
-                                  action=c.get("handback_action"), fork_died=bool(c.get("fork_died")))
+                                  action=c.get("handback_action"), fork_died=bool(c.get("fork_died")),
+                                  claim_key=c.get("claim_key"))
                 for c in cards or []
             ],
         },
@@ -1857,7 +1858,7 @@ async def tick(runner: Any, *, now: Optional[float] = None,
     """One owner-wake pass. Returns the number of turns enqueued."""
     import asyncio
 
-    from gateway import kanban_home_route as _hr
+    from gateway import kanban_home_route as _hr, kanban_wake_window
     from hermes_cli import kanban_db as kb
 
     enabled, profiles = resolve_settings()
@@ -1891,6 +1892,8 @@ async def tick(runner: Any, *, now: Optional[float] = None,
             logger.warning("record_mismatch name=owed_wakes key=%s shadow finish: %s", board, exc)
 
     auto_on = board.boomerang_on()
+    # With ``kanban.wake_window.min_wait`` above 0 the wakes wait in the chat's window, and a blocked one not at all.
+    windowed = bool(state.pending) and (await asyncio.to_thread(kanban_wake_window.read_settings)).min_wait > 0
     by_session: dict[str, tuple[Any, list[tuple[str, dict]]]] = {}
     for key, card in list(state.pending.items()):
         if mode != "on":
@@ -1898,7 +1901,7 @@ async def tick(runner: Any, *, now: Optional[float] = None,
         if not card.get("items"):
             state.pending.pop(key, None)
             continue
-        if now - state.last_wake.get(key, 0.0) < COALESCE_SECONDS:
+        if not windowed and now - state.last_wake.get(key, 0.0) < COALESCE_SECONDS:
             continue  # held: the next turn after the window lists it
         try:
             if mode == "on":
