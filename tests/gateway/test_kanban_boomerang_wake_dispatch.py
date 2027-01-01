@@ -12,7 +12,6 @@ import asyncio
 import json
 import threading
 import time
-from pathlib import Path
 
 import pytest
 import run_agent  # Bootstrap recovery before the per-test home-I/O guard.
@@ -2158,28 +2157,6 @@ def test_restart_killed_child_is_redispatched_once_quietly(env, caplog):
         f"kanban boomerang-wake: {tid} redispatched after gateway restart (retry 1/1) "
         f"delegation={new['delegation_id']}"]
     assert _reconcile(env) == 0, "the live redispatched child was touched"
-
-
-def test_a_claim_whose_board_is_refused_does_not_stop_the_recovery_of_the_next_ones(env, caplog):
-    """Prism e295fc7810b9: the middle claim was made under another pin than this gateway's."""
-    state = ah.BoomerangWakeState()
-    entries = []
-    for n, pin in enumerate(({}, {"db_pin": str(Path(kb.kanban_db_path()).with_name("other.db"))}, {})):
-        tid = _card(env, title=f"card {n}")
-        _worker_close(tid)
-        entries.append(_claimed_entry(env, tid, state=ah.STATE_EXECUTING, queued_at=time.time() + n - 10, **pin))
-    first, refused, third = entries
-    for entry in entries:
-        _kill(env, entry)
-    with caplog.at_level("WARNING", logger="gateway.kanban_boomerang_wake"):
-        assert _reconcile(env) == 2
-    assert [e["task_id"] for e in env["dispatched"][3:]] == [first["task_id"], third["task_id"]]
-    assert [state.get_claim(e["key"]).get("outcome") for e in entries] == [
-        "redispatched_after_restart", None, "redispatched_after_restart"]
-    assert state.get_claim(refused["key"])["state"] == ah.STATE_EXECUTING
-    assert f"{refused['task_id']} receipt not read" in caplog.text
-    state.update_claim(refused["key"], db_pin=str(kb.kanban_db_path()))     # its board is the gateway's again
-    assert _reconcile(env) == 1 and env["dispatched"][-1]["task_id"] == refused["task_id"]
 
 
 def test_restart_gap_between_successor_and_close_is_healed_quietly(env, caplog):

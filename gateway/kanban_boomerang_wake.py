@@ -4608,17 +4608,6 @@ async def _maybe_prune_claims(state: BoomerangWakeState, now: float) -> int:
     return n
 
 
-async def _write_landed(entry: dict) -> Optional[bool]:
-    """Whether the board has the receipt of an executing claim. None: its board was refused or cannot be read, so the
-    claim stays as it is for the next tick, and the claims after it still get their turn."""
-    try:
-        return await asyncio.to_thread(
-            _fresh.on_board, entry, board_has_receipt, entry.get("board"), entry["task_id"], entry["delegation_id"])
-    except Exception as exc:  # health: allow BLE001 -- one claim's board must not stop the recovery of the others
-        logger.warning("kanban boomerang-wake: %s receipt not read (%s); its claim waits", entry["task_id"], exc)
-        return None
-
-
 async def reconcile(runner: Any, *, now: Optional[float] = None, state: Optional[BoomerangWakeState] = None,
                     cancel_wait_s: float = CANCEL_WAIT_S) -> int:
     """Gateway startup + every tick. Open claims with no terminal handoff: a dead child →
@@ -4666,11 +4655,9 @@ async def reconcile(runner: Any, *, now: Optional[float] = None, state: Optional
                   _cancel_then_resurface(runner, dict(entry, state=STATE_CANCELLED), state, cancel_wait_s))
             handled += 1
             continue
-        if wake_queue.never_started(entry):
-            continue   # it changed since ``claims`` was read; the next tick has it
-        landed = st == STATE_EXECUTING and await _write_landed(entry)
-        if landed is None:
-            continue
+        landed = st == STATE_EXECUTING and await wake_queue.write_landed(entry)
+        if landed is None or wake_queue.never_started(entry):
+            continue   # its board was not read, or it changed since ``claims`` was read; the next tick has it
         if landed:
             # The write landed before the exit: its handback is owed too, in the same state write.
             await asyncio.to_thread(state.update_claim, key, state=STATE_TERMINAL, outcome=entry.get("action"),

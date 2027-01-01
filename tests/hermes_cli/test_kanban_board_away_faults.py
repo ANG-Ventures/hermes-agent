@@ -1244,7 +1244,7 @@ def test_a_pinned_gateways_deferred_wake_fires_at_the_ceiling_while_the_board_is
     a, _task = _board_on_b_stale_copy_on_a(hosts)
     task = _review_handoff_on_b(hosts)
     hosts("a")
-    monkeypatch.delenv("HERMES_KANBAN_SANDBOX", raising=False)      # it switches the pin off
+    monkeypatch.delenv("HERMES_KANBAN_SANDBOX", raising=False)  # kanban-sandbox: off — it drops the pin under test; both homes are in tmp_path
     monkeypatch.setenv("HERMES_KANBAN_DB", str(a / "kanban.db"))
     assert kb.claim_pin() == str((a / "kanban.db").resolve())
     send, asked, sent, ended = kco._send, [], [], []

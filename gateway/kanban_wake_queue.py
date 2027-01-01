@@ -773,6 +773,19 @@ async def _drop(entry: dict, state: Any, reason: str, *, comment: bool = True) -
                             state=ah.STATE_TERMINAL, outcome="dropped", reason=reason, slot_at=entry.get("slot_at"))
 
 
+async def write_landed(entry: dict) -> Optional[bool]:
+    """Whether the board has the receipt of an executing claim. None: its board was refused or cannot be read, so the
+    claim stays as it is for the next tick, and the claims after it still get their turn."""
+    from gateway import kanban_boomerang_wake as ah
+
+    try:
+        return await asyncio.to_thread(
+            fresh.on_board, entry, ah.board_has_receipt, entry.get("board"), entry["task_id"], entry["delegation_id"])
+    except Exception as exc:  # health: allow BLE001 -- one claim's board must not stop the recovery of the others
+        logger.warning("kanban boomerang-wake: %s receipt not read (%s); its claim waits", entry["task_id"], exc)
+        return None
+
+
 def done_parts(row: dict, delegation_id: str) -> Optional[set]:
     """The parts of a pending handback the board has a receipt for (blocking). None: the board is busy, and they may
     have been sent already, so the next drain asks again."""
