@@ -222,6 +222,18 @@ def keeps_card_wake(runner: Any, event: Any) -> bool:
             and not runner._queue_during_drain_enabled(runner._effective_busy_input_mode(event.source)))
 
 
+async def store_card_wake(runner: Any, event: Any, route: str) -> bool:
+    """Store a card wake (``keeps_card_wake``) to replay after what its chat had queued before the drain: the stop
+    writes that queue later (``spool_time``), and replayed last an older wake of a card replaces the newer one."""
+    state = kept(runner)
+    event._hermes_sent_in_drain = True
+    state.since.setdefault(route, time.time())  # before the write: the stop may store the queue meanwhile
+    state.owed = True  # a drain that is called off must clear ``since``
+    event._gateway_accepted = await runner._preserve_followup_across_restart(route, event, None)
+    replay_carried(runner)
+    return event._gateway_accepted
+
+
 async def carry_silently(runner: Any, event: Any, route: str) -> bool:
     """With restart notices off, keep a person's message for the next process instead of answering it with a
     drain notice. False when the caller must answer as usual: notices on, an internal turn, what is never kept
@@ -229,8 +241,7 @@ async def carry_silently(runner: Any, event: Any, route: str) -> bool:
     (``keeps_card_wake``); its producer is told it was taken, so it does not send it again."""
     from gateway.session_ingress import executing_admission
     if keeps_card_wake(runner, event):
-        event._gateway_accepted = await runner._preserve_followup_across_restart(route, event, None)
-        return event._gateway_accepted
+        return await store_card_wake(runner, event, route)
     if getattr(event, "internal", False) or not restart_notices_off(runner, event.source):
         return False
     if executing_admission.get():

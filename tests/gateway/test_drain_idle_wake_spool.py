@@ -16,10 +16,11 @@ from types import SimpleNamespace
 
 import pytest
 
+from gateway.drain_notice import kept, replay_carried
 from gateway.fork_ext import restart_followups as rf
 from gateway.kanban_owner_wake import deliver_turn
 from gateway.platforms.base import MessageEvent, MessageType
-from gateway.wake import WakeRefused, deliver_wake
+from gateway.wake import WakeRefused, deliver_wake, offer
 from tests.gateway.restart_test_helpers import (
     RestartTestAdapter,
     make_restart_runner,
@@ -142,23 +143,6 @@ async def test_owner_wake_caught_by_a_shutdown_is_delivered_once_after_the_next_
 
 
 @pytest.mark.asyncio
-async def test_card_wake_whose_admission_a_shutdown_overtakes_is_kept_once(home):
-    """The producer must not be told "refused" as well: it would send again what the spool replays."""
-    runner, adapter = _draining_runner(restart_requested=False)
-    runner._draining = False
-    take_in = adapter.handle_message
-
-    async def _shutdown_begins(event):
-        runner._draining = True
-        await take_in(event)
-
-    adapter.handle_message = _shutdown_begins
-    await deliver_wake(adapter, text="kanban: t_x done", source=make_restart_source(chat_id="5"), wake_kind="kanban")
-    await _settle(adapter)
-    assert [r["text"] for r in rf.take_followups()[0]] == ["kanban: t_x done"]
-
-
-@pytest.mark.asyncio
 async def test_card_wake_for_a_busy_chat_in_a_shutdown_is_kept_and_accepted(home):
     runner, _adapter = _draining_runner(restart_requested=False)
     event = MessageEvent(text="wake", message_type=MessageType.TEXT, internal=True, wake_kind="kanban",
@@ -230,3 +214,39 @@ async def test_card_wake_queued_behind_a_turn_as_a_shutdown_begins_is_stored_by_
     await runner._spool_queued_for_restart()  # what stop() runs before it waits for the turns
     assert not adapter._pending_messages
     assert [r["text"] for r in rf.take_followups()[0]] == ["kanban: t_x done"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caught_by", ["offer", "drain gate"])
+async def test_card_wake_stored_in_a_shutdown_replays_after_the_older_ones_queued_before_it(home, caught_by):
+    """The stop stores the queue last. Replayed newest first, the older wake of a card would replace the newer one."""
+    runner, adapter = _draining_runner(restart_requested=False)
+    src = make_restart_source(chat_id="7")
+    key = runner._session_key_for_source(src)
+
+    def _wake(text):
+        return MessageEvent(text=text, message_type=MessageType.TEXT, source=src, internal=True, wake_kind="kanban",
+                            metadata={"card_id": "t_x"})
+
+    adapter._pending_messages[key] = _wake("older")
+    runner._session_state(key).conversation.queued_events.append(_wake("old"))
+    if caught_by == "offer":
+        assert await offer(adapter, _wake("new")) is True
+    else:
+        await runner._send_busy_drain_notice(_wake("new"), key, "queue")
+    await runner._spool_queued_for_restart()
+    assert [r["text"] for r in rf.take_followups()[0]] == ["older", "old", "new"]
+
+
+@pytest.mark.asyncio
+async def test_a_called_off_shutdown_leaves_no_old_time_for_the_next_one(home):
+    """Else what a later shutdown stores would sort, and expire, by the time of the first."""
+    runner, adapter = _draining_runner(restart_requested=False)
+    src = make_restart_source(chat_id="7")
+    event = MessageEvent(text="wake", message_type=MessageType.TEXT, source=src, internal=True, wake_kind="kanban")
+    assert await offer(adapter, event) is True
+    assert kept(runner).since
+    runner._draining = False
+    replay_carried(runner)
+    await asyncio.gather(*runner._background_tasks)
+    assert not kept(runner).since
