@@ -335,7 +335,7 @@ def _create_session(rid, params: dict, *, copy_parent_history: bool = False) -> 
             "create_reasoning_override": create_reasoning_override,
             "create_service_tier_override": create_service_tier_override,
             "cache_scope": cache_scope,
-            "parent_session_id": parent_session_id, "pending_title": _str_param(params, "title") or None,
+            "parent_session_id": parent_session_id, "pending_title": _typed_title(_str_param(params, "title"), profile_home) or None,  # ty: ignore[unresolved-reference]
             "pending_hidden": _flag(params, "hidden"), "room_plumbing": _flag(params, "room_plumbing"),
             "follow_profile_config": _flag(params, "follow_profile_config"),
             "profile_home": str(profile_home) if profile_home is not None else None,
@@ -1141,7 +1141,7 @@ def _(rid, params: dict, session: dict, persistence) -> dict:
     key = session["session_key"]
     if "title" not in params:
         result = {"title": _title_read(session, persistence, key), "session_key": key}
-    elif not (title := (params.get("title", "") or "").strip()):
+    elif not (title := _typed_title((params.get("title", "") or "").strip(), session.get("profile_home"))):  # ty: ignore[unresolved-reference]
         return _err(rid, 4021, "title required")
     else:
         try:
@@ -2042,12 +2042,12 @@ def _(rid, params: dict, session: dict) -> dict:
     if _session_uses_compute_host(session):
         return _save_via_compute_host(rid, params)
     from hermes_cli.session_export import load_save_snapshot, render_session_for_save
-    from persistence.core.errors import ExportTooLarge
+    from persistence.core.errors import ExportTooLarge, SessionFileRefused
     # As CLI/messaging /save json, under the SESSION's profile config + home (runs unscoped); a failed read falls back.
     try:
         with _session_profile_runtime_scope(session, hydrate_secrets=False), _session_db(session) as db, _persistence_for(db) as persistence:
             data = db and load_save_snapshot(db, _submit_row_target_key(session), "json", persistence=persistence)
-    except ExportTooLarge as e:
+    except (ExportTooLarge, SessionFileRefused) as e:
         return _err(rid, 4131, str(e))
     except Exception:
         logger.warning("session.save: stored-session read failed; saving the in-memory history", exc_info=True)

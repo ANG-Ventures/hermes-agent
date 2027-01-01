@@ -117,6 +117,85 @@ def test_non_profile_home_gets_no_shared_escape(tmp_path, monkeypatch):
     assert "outside the scripts directory" in output
 
 
+@pytest.fixture
+def deploy_mid_check(profile_env, monkeypatch):
+    """Root scripts/ is a link into a release, as in production. ``arm(n)`` moves ``current``
+    right after the n-th later resolve() that went through it; the result says if it moved."""
+    root, home = profile_env
+    for release in ("old", "new"):
+        scripts = root / "releases" / release / "scripts"
+        scripts.mkdir(parents=True)
+        (scripts / "job.py").write_text('print("job ok")\n')
+    current = root / "releases" / "current"
+    current.symlink_to("old")
+    (root / "scripts").rmdir()
+    (root / "scripts").symlink_to("releases/current/scripts")
+    (home / "scripts" / "job.py").symlink_to(root / "scripts" / "job.py")
+    real_resolve = Path.resolve
+
+    def arm(nth):
+        current.unlink()
+        current.symlink_to("old")
+        reads = []
+
+        def resolve(self, strict=False):
+            out = real_resolve(self, strict=strict)
+            if "releases" in out.parts and "releases" not in self.parts:
+                reads.append(self)
+                if len(reads) == nth:
+                    current.unlink()
+                    current.symlink_to("new")
+            return out
+
+        monkeypatch.setattr(Path, "resolve", resolve)
+        return lambda: len(reads) >= nth
+
+    return root, home, arm
+
+
+@pytest.mark.parametrize("case", ["root", "root-absolute", "profile-shared"])
+def test_deploy_between_the_reads_does_not_refuse_a_good_script(deploy_mid_check, monkeypatch, case):
+    """t_c3ac8fde: ``releases/current`` moved between two reads of scripts/; a good job was refused."""
+    root, home, arm = deploy_mid_check
+    from cron.job_args import _validate_cron_script_path
+    from cron.scheduler_script import _resolve_script_path
+
+    monkeypatch.setenv("HERMES_HOME", str(home if case == "profile-shared" else root))
+    script = str(root / "scripts" / "job.py") if case == "root-absolute" else "job.py"
+    moves = 0
+    for nth in range(1, 6):  # wherever the move lands
+        moved = arm(nth)
+        path, error = _resolve_script_path(script)
+        assert error is None, (nth, error)
+        assert path.read_text() == 'print("job ok")\n'
+        moves += moved()
+        if case != "root-absolute":  # create time takes relative paths only
+            arm(nth)
+            assert _validate_cron_script_path(script) is None, nth
+    assert moves
+
+
+@pytest.mark.parametrize("profile", [False, True])
+def test_deploy_between_the_reads_admits_nothing_from_outside(deploy_mid_check, monkeypatch, profile):
+    root, home, arm = deploy_mid_check
+    from cron.scheduler_script import _resolve_script_path
+
+    owner = home if profile else root
+    monkeypatch.setenv("HERMES_HOME", str(owner))
+    outside = [root / "evil.py", *(root / "releases" / r / "evil.py" for r in ("old", "new"))]
+    for evil in outside:
+        evil.write_text("")
+    (home / "scripts" / "sneaky.py").symlink_to(root / "evil.py")
+    for release in ("old", "new"):
+        (root / "releases" / release / "scripts" / "sneaky.py").symlink_to(root / "evil.py")
+    scripts = owner / "scripts"
+    for script in ("../evil.py", "../../../evil.py", str(root / "evil.py"), f"{scripts}/../evil.py", "sneaky.py"):
+        for nth in range(1, 6):
+            arm(nth)
+            path, error = _resolve_script_path(script)
+            assert path is None and "outside the scripts directory" in error, (script, nth, error)
+
+
 def test_create_time_validation_matches_fire_time_guard(profile_env, tmp_path):
     root, home = profile_env
     from tools.cronjob_tools import _validate_cron_script_path
@@ -130,6 +209,25 @@ def test_create_time_validation_matches_fire_time_guard(profile_env, tmp_path):
     assert _validate_cron_script_path("shared.py") is None
     assert "escapes" in (_validate_cron_script_path("sneaky.py") or "")
     assert "escapes" in (_validate_cron_script_path("../../../scripts/shared.py") or "")
+
+
+@pytest.mark.parametrize("profile", [False, True])
+def test_create_time_validation_refuses_outside_scripts_with_a_relative_home(profile_env, monkeypatch, profile):
+    """t_20d01bf3: the check joined scripts_dir twice, so a relative HERMES_HOME let ``..`` and links out pass."""
+    root, home = profile_env
+    from cron.job_args import _validate_cron_script_path
+
+    owner = home if profile else root
+    monkeypatch.chdir(root.parent)
+    monkeypatch.setenv("HERMES_HOME", str(owner.relative_to(root.parent)))
+    _shared_script(root, "shared.py", "")
+    (home / "scripts" / "shared.py").symlink_to(root / "scripts" / "shared.py")
+    (owner / "evil.py").write_text("")
+    (owner / "scripts" / "sneaky.py").symlink_to("../evil.py")
+
+    assert _validate_cron_script_path("shared.py") is None
+    for script in ("../evil.py", "sneaky.py", "../scripts/../evil.py"):
+        assert "escapes" in (_validate_cron_script_path(script) or ""), script
 
 
 # ---------------------------------------------------------------------------

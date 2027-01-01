@@ -14,6 +14,7 @@ import sys
 from functools import partial
 from pathlib import Path
 
+from agent.redact_cards import mask_title
 from hermes_cli.cli_hint import hint_arg
 from hermes_cli.cli_output import print_truncated
 from hermes_cli.sessions_cmd_browse import _relative_time, _session_browse_picker
@@ -107,15 +108,43 @@ def _delete(store, session_id, **fences) -> bool:
 _INDEX_BUDGET_S = 2.0
 
 
-def _clear_search_index(store) -> None:
-    """A gateway does this on its next minutes; a command may be the only process there is. So it stays until the
-    messages themselves are gone, however long the chat was."""
-    from session_retention import context_text_left, finish_deletes, weekly_context_cleanup
+#: Seconds ``hermes sessions optimize`` reads for what the messages of an older store name: enough for about 35 GB on an
+#: idle host, and no longer than its VACUUM takes there. Run again, it would do the VACUUM again too.
+_ARCHIVES_BUDGET_S = 300.0
+
+
+def _say_files_waiting(count: int) -> None:
+    if count:
+        print(f"{count} file(s) of saved tool output or media of deleted sessions are still on disk, until it is known "
+              "whether another chat names them. The next ticks of a running gateway check and remove them, or run: "
+              "hermes sessions optimize (again if it says that some are left)")
+
+
+def _finish_files(store) -> None:
+    """The saved tool output and media of deleted chats that wait, for a bounded time: the reading goes on where it stopped."""
+    from session_retention import finish_archives
     try:
-        done = finish_deletes(store, index_budget_s=_INDEX_BUDGET_S, rows_budget_s=float("inf"))
+        _say_files_waiting(finish_archives(store, budget_s=_ARCHIVES_BUDGET_S))
+    except Exception as exc:  # health: allow BLE001 -- said here, and it does not stop the merge
+        print(f"Warning: saved tool output or media of deleted sessions could not be removed: {exc}")
+
+
+def _clear_search_index(store) -> None:
+    """The profile's own gateway does this on its next minutes. Without one, this command may be the only process there
+    is, so it stays until the messages themselves are gone, however long the chat was. Files that have
+    to wait for the one reading of an older store are only counted here."""
+    from session_retention import context_text_left, finish_deletes, waiting_archives, weekly_context_cleanup
+    from hermes_cli.profiles import _check_gateway_running
+    try:
+        stay_s = _INDEX_BUDGET_S if _check_gateway_running(store.scope.profile_dir) else float("inf")
+        done = finish_deletes(store, index_budget_s=_INDEX_BUDGET_S, rows_budget_s=stay_s)
     except Exception:  # health: allow BLE001 -- the delete has committed, and the mark it left stays: said below
         done = False
-    if not done:
+    if done is None:
+        print("Words of what you deleted stay in the search index of state.db until its next weekly pass, for up to seven "
+              "days: the index is large, and each pass writes all of it again. No list or search shows them. To clear them "
+              "now, stop the gateway and run: hermes sessions optimize")
+    elif not done:
         print("Some text of what you deleted is still in state.db or its search index. No list or search shows it. A running "
               "gateway clears it in the next minutes; without one, run: hermes sessions optimize")
     try:
@@ -126,6 +155,7 @@ def _clear_search_index(store) -> None:
         print(f"Text of what you deleted is still in the context engine's store: {left}. A running gateway tries again "
               "every minute; without one, run 'hermes sessions delete' with its full id again")
     weekly_context_cleanup(store, budget_s=_INDEX_BUDGET_S)
+    _say_files_waiting(waiting_archives(store))
 
 
 def _print_dry_run_preview(candidates, filters) -> None:
@@ -589,6 +619,13 @@ def _export_flat(kind, args, collect):
         _write_output(args.output, *render(args, sessions))
 
 
+def _refuse_in_files(store, session_ids) -> None:
+    """``SessionFileRefused`` before the first file of an export is written, or of one that reads no export verb (a
+    trace), when a session of it is in a file of its own: the store does not hold its last turns."""
+    for session_id in session_ids:
+        store.maintenance.assert_export_safe(session_id, sys.maxsize - 1)
+
+
 def _export_trace(store, args, filters):
     """Claude Code JSONL trace export — local file or HF upload. Redaction is ON by default (traces
     leave the machine with --upload); --no-redact opts out."""
@@ -606,6 +643,7 @@ def _export_trace(store, args, filters):
         if not session_id:
             print("--upload exports one session: pass --session-id (or drop filters to use the most recent).")
             return 1
+        _refuse_in_files(store, [session_id])
         store.close()
         print(upload_session_trace(session_id, cwd="", redact=redact_trace, private=not getattr(args, "public", False)))
         return
@@ -617,6 +655,7 @@ def _export_trace(store, args, filters):
         if args.dry_run:
             return _print_dry_run_preview(candidates, filters)
         ids = [row.session_id for row in candidates]
+    _refuse_in_files(store, ids)
 
     def _render_trace(sid):
         meta = store.sessions.get(sid)
@@ -690,6 +729,7 @@ def _export_markdown(store, args, filters, redact):
     candidates = store.maintenance.list_prune_candidates(**bounds, criteria=criteria)
     if args.dry_run:
         return _print_dry_run_preview(candidates, filters)
+    _refuse_in_files(store, [row.session_id for row in candidates])
     exported = 0
     for row in candidates:
         try:
@@ -1063,7 +1103,7 @@ def _cmd_rename(args, *, persistence=None):
         print("Error: title cannot contain newlines.")
         return 1
     try:
-        if not persistence.sessions.set_title(resolved_session_id, title):
+        if not persistence.sessions.set_title(resolved_session_id, mask_title(title)):
             return _not_found(args.session_id)
     except ValueError as e:
         print(f"Error: {e}")
@@ -1200,6 +1240,7 @@ def _finish_rows(persistence) -> bool:
     finish_hooks(persistence)
     try:
         if persistence.maintenance.drop_deleted_rows(budget_s=float("inf")) is not False:
+            _finish_files(persistence)
             return True
     except Exception as exc:  # health: allow BLE001 -- said here, and tried again by every later pass
         print(f"Warning: some messages of deleted sessions could not be removed: {exc}")
@@ -1622,6 +1663,7 @@ _PRE_DB_HANDLERS = {
     "adopt": _cmd_adopt,  # native resumes on the owner; reads its own store read-only
     # a session's own file: each opens the profile-repair door itself
     "prepare": _cmd_session_files, "heat": _cmd_session_files, "fold": _cmd_session_files, "release": _cmd_session_files,
+    "restore-file": _cmd_session_files,
     "status": _cmd_session_files, "purge": _cmd_session_files,
 }
 _OBSERVATIONAL_DB_ACTIONS = frozenset({"list", "stats", "pinned"})
@@ -1714,6 +1756,11 @@ def cmd_sessions(args, sessions_parser=None):
                 return 1
         try:
             return handler(args, persistence=persistence)
+        except SessionFileRefused as e:
+            if action != "export":
+                raise
+            print(f"Error: {e}")
+            return 1
         except (sqlite3.OperationalError, PermanentStoreError) as e:
             from sqlite_support import schema_not_built
 

@@ -19,7 +19,8 @@ import sqlite3
 import textwrap
 import time
 from dataclasses import dataclass, field, replace
-from typing import Iterable, Optional
+from itertools import accumulate, pairwise
+from typing import Callable, Iterable, NamedTuple, Optional
 
 from hermes_cli import kanban_records as records, record_switch
 
@@ -33,6 +34,19 @@ PLACEMENT = ("host", "requires", "reach")
 PLACEMENT_DIFFS_PER_DAY = 4   # per card; a pair holds host lists that move with the pool
 BY_HAND = "removed by hand"   # ``set_by`` of a closed row a person took out; a row the code closes carries no mark
 STUDIO_NOTE = "auto: card names "   # kanban_studio_pin.prepare_body's reason: the word was generated, nobody wrote it
+
+
+class ProsePaths(list):
+    """The handback scope of a card that declares none: the repo-relative paths its prose names (t_9b1f298d).
+
+    Only these can limit a handback. A name without a directory (``model.default``, ``agent.log``) or a path that is
+    not repo-relative limits nothing. It is kept in ``also``: next to a path that does limit, its file stays allowed.
+    """
+
+    def __init__(self, tokens: Iterable[str]):
+        tokens = sorted(tokens)
+        super().__init__(t for t in tokens if "/" in t.strip("/") and t[0] not in "/~" and ".." not in t.split("/"))
+        self.also = [t for t in tokens if t not in self]
 
 
 @dataclass(frozen=True)
@@ -102,12 +116,20 @@ def is_repo(value: str) -> bool:
     return bool(_VALIDATORS["repo"](value))
 
 
-def card_lines(body: Optional[str], *declarations: re.Pattern) -> list[tuple[str, bool, bool]]:
-    """``(line, top, bullet)`` for each line of a card that can declare something: not one in a code block (fenced or
-    indented), an HTML comment or a block quote, nor one from a heading inside a list item to the end of that item.
-    ``top``: it stands in no list item and is not indented like code. ``bullet``: a list item begins on it, and it is
-    no heading. CommonMark says where a block ends, so nothing begun inside a container reaches past it. Empty if no line reads as one of ``declarations``. Raises when markdown-it is missing or
-    fails: a caller must not take that for a card that declares nothing."""
+class CardLine(NamedTuple):
+    text: str
+    top: bool         # it stands in no list item and is not indented like code
+    bullet: bool      # a list item begins on it, and it is no heading
+    example: bool     # from a heading inside a list item or quote to the end of that container; no scope entry unless ``top``
+    underlined: int   # the level of the underlined heading at the top level it is part of (``===`` 1, ``---`` 2), or 0
+    headings: int     # how many headings of the card begin on or above it, also those in a quote, whose lines are left out
+
+
+def card_lines(body: Optional[str], *declarations: re.Pattern) -> list[CardLine]:
+    """Each line of a card that can declare something: not one in a code block (fenced or indented), an HTML comment or
+    a block quote. CommonMark says where a block ends, so nothing begun inside a container reaches past it. Empty if no
+    line reads as one of ``declarations``. Raises when markdown-it is missing or fails: a caller must not take that for
+    a card that declares nothing."""
     lines = (body or "").splitlines()
     if not any(rule.match(line) for line in lines for rule in declarations):
         return []
@@ -116,34 +138,122 @@ def card_lines(body: Optional[str], *declarations: re.Pattern) -> list[tuple[str
     indent = [len(text) - len(text.lstrip()) for text in (line.expandtabs(4) for line in lines)]
     markdown, tokens = MarkdownIt("commonmark"), []
     markdown.block.parse("\n".join(lines).replace("\0", " "), markdown, {}, tokens)
-    hidden, nested, bullets, items = set(), set(), set(), []
+    hidden, nested, bullets, examples, underlined, containers = set(), set(), set(), set(), {}, []
+    begins = [0] * len(lines)
     for token in tokens:
+        if token.type == "heading_open":
+            begins[token.map[0]] += 1
         if token.type in ("fence", "code_block") or token.type == "html_block" and token.content.lstrip().startswith("<!--"):
             hidden.update(range(*token.map))
         elif token.type == "blockquote_open":
             # a line that only goes on with the quote's text, at the margin, was meant as a line of the card
             hidden.update(i for i in range(*token.map) if indent[i] or lines[i].lstrip().startswith(">"))
-            items.append([])   # a heading in the quote says nothing about the item around it
+            containers.append([*token.map, False])   # a heading in the quote says nothing about the item around it
         elif token.type == "list_item_open":
             first, end = token.map
-            items.append([i for i in range(first, end) if i == first or indent[i]])   # so was this one
-            nested.update(items[-1])
+            containers.append([*token.map, False])
+            nested.update(i for i in range(first, end) if i == first or indent[i])   # so was this one
             bullets.add(first)
         elif token.type in ("list_item_close", "blockquote_close"):
-            items.pop()
-        elif token.type == "heading_open" and items and items[-1]:
-            own, start = items[-1][0], token.map[0]
+            containers.pop()
+        elif token.type == "heading_open" and containers:
+            (own, end, seen), start = containers[-1], token.map[0]
+            if seen:
+                continue   # the first heading's lines reach to the end of the container
+            containers[-1][2] = True
             # underlining makes the item's own line a heading too: `- src/a.py` over `---` still names a path, but
             # `- any` there is no bullet that lifts the limit
-            hidden.update(i for i in items[-1] if i >= start and (i != own or token.markup.startswith("#")))
+            examples.update(i for i in range(start, end) if i != own or token.markup.startswith("#"))
             if start == own:
                 bullets.discard(own)
-    return [(line, i not in nested and indent[i] < 4, i in bullets) for i, line in enumerate(lines) if i not in hidden]
+        elif token.type == "heading_open" and not token.markup.startswith("#"):
+            underlined.update(dict.fromkeys(range(*token.map), int(token.tag[1:])))
+    return [CardLine(line, i not in nested and indent[i] < 4, i in bullets, i in examples, underlined.get(i, 0), above)
+            for i, (line, above) in enumerate(zip(lines, accumulate(begins))) if i not in hidden]
+
+
+_HEADING = re.compile(r"^\s{0,3}#{1,6}\s")
+_ENTRY_TEXT = re.compile(r"^\s*(?:[-*+]\s+)*[^\s*+-]")   # its text begins with no sign glued to it
+_MARKERS = re.compile(r"^\s*(?:[-*+]\s+)*")
+_HTML_HEADING = re.compile(r"<h[1-6]\b", re.I)
+_EMPHASIS = re.compile(r"([*_])\1{0,2}[^\s/*_]")   # not a glob: `*/x`, `**/x`
+
+
+def _words(line: str) -> list[str]:
+    return line.strip().lstrip("-*+").strip().replace("`", " ").replace(",", " ").split()
+
+
+def _like_heading(line: str) -> bool:
+    """Whether people read the line as a heading though CommonMark does not: ``##Options``, ``<h2>``, a line that is
+    all bold, ``Options:``."""
+    text = _MARKERS.sub("", line, count=1).rstrip()
+    emphasis = _EMPHASIS.match(text)
+    return (text.startswith("#") or bool(_HTML_HEADING.match(text)) or text.rstrip("*_` \t").endswith(":")
+            or bool(emphasis) and text.endswith(emphasis[1]))
+
+
+def _begins_with_path(line: str, is_path: Callable[[str], object]) -> bool:
+    """Whether a line reads as a scope entry, not as a heading that mentions a path (``Any src/x.py``)."""
+    tokens = _words(line)
+    if not tokens:
+        return False
+    first = tokens[1] if tokens[0].endswith(":") and len(tokens) > 1 else tokens[0]
+    # ``is_path`` is made for prose: it knows no ``scripts/`` and no ``evals/**``
+    return bool(is_path(first)) or first.endswith("/") or "/*" in first
+
+
+def scope_entries(section: list[CardLine], level: int, is_path: Callable[[str], object]) -> Optional[list[str]]:
+    """The entries of a ``## Declared file scope`` section, or None when ``any`` lifts the limit. ``section``: the lines
+    from its own heading on. ``level``: of that heading."""
+    entries: list[str] = []
+    nested = False   # below another heading, also one inside a bullet or a quote: a bare ``any`` there declares nothing
+    below = False    # below a heading of the section itself: no ``any`` there does, a bullet neither
+    # an underlined heading may span lines, and is judged once: by the line right above its underline (the last write
+    # per heading wins here), and by whether the section had an entry where it begins
+    above_rule = {line.headings: before.text for before, line in pairwise(section) if line.underlined}
+    judged, had_entry = 0, False
+    for ln, top, bullet, example, underlined, headings in section[1:]:
+        nested = nested or headings > section[0].headings
+        if example and not top:
+            continue
+        if _HEADING.match(ln):
+            if top and len(ln.strip()) - len(ln.strip().lstrip("#")) <= level:
+                break
+            nested, below = True, below or top
+            continue  # a nested sub-heading (``### repo``) stays inside the section
+        if _like_heading(ln):
+            nested, below = True, below or top
+        if underlined and headings != judged:
+            judged, had_entry = headings, bool(entries)
+        tokens = _words(ln)
+        if not tokens:
+            continue
+        # a heading too, but ``---`` right under a path was meant as a rule: the lines above it stay entries;
+        # and an empty scope is unrestricted, so a section does not end before its first entry
+        if underlined and not (
+                underlined == 2 and any(_begins_with_path(text, is_path) for text in (ln, above_rule[headings]))):
+            if had_entry and underlined <= level:
+                break
+            below = True
+            if had_entry or not ln.strip("= \t"):
+                continue   # ``===`` itself is no entry
+        if tokens[0].endswith(":"):
+            # A label (``owner/repo:`` / ``Files:``). Paths on the same line
+            # are still entries; dropping them emptied the scope, and an empty
+            # scope is unrestricted (Prism 994ce9334b80).
+            entries.extend(t for t in tokens[1:] if is_path(t))
+            continue
+        if tokens[0].lower() == "any":
+            if len(tokens) == 1 and not below and (bullet or top and not nested) and _ENTRY_TEXT.match(ln):
+                return None
+            continue   # more words, text inside a bullet, below a heading, or a flag (`-any`): too little to lift the limit
+        entries.append(tokens[0])
+    return entries
 
 
 def declared_no_pr(body: Optional[str]) -> Optional[str]:
     """The reason of the card's own ``no-pr`` line, or None. A line in a code block, fenced or indented, is an example."""
-    for line, _top, _bullet in card_lines(body, _NO_PR):
+    for line, *_ in card_lines(body, _NO_PR):   # one under a heading in a list item counts
         if not line.expandtabs(4).startswith("    ") and (m := _NO_PR.fullmatch(line)):
             return (m[1] or "").strip() or "no-pr"
     return None

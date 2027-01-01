@@ -41,11 +41,9 @@ def install(conn: sqlite3.Connection) -> None:
 
 
 def install_session(conn: sqlite3.Connection) -> None:
-    """Per connection, unless ``records.reviews`` is off as it opens: the raw moves of a card into and out of review
-    reach its review cycle (ontology D1 A2). In: the hand-off that ``tasks_review_handoff*`` made up, with no
-    implementer. TEMP triggers, because in the file they would break every writer without the function. They name no
-    record table, and no exception leaves the function in ``shadow``, so a cycle that cannot be written does not fail
-    the status write."""
+    """Per connection: the raw moves of a card into and out of review reach its review cycle (ontology D1 A2). In: the
+    hand-off that ``tasks_review_handoff*`` made up, with no implementer. TEMP triggers, because in the file they would
+    break every writer without the function. A cycle that cannot be written fails the status write."""
     from hermes_cli import record_switch
 
     # The persistent guard must work for raw SQLite writers too. A board last opened with
@@ -53,9 +51,9 @@ def install_session(conn: sqlite3.Connection) -> None:
     guard = conn.execute("SELECT sql FROM sqlite_master WHERE name='tasks_scheduled_wake_update'").fetchone()
     if guard and 'task_waits' not in guard[0]:
         install(conn)
-    if record_switch.mode("reviews") == "off":
+    if record_switch.write_mode("reviews") == "off":
         return
-    from hermes_cli.kanban_records import failed, left_review
+    from hermes_cli.kanban_records import failed, left_review, refused_in_trigger
     from hermes_cli.kanban_records_reviews import record_entry, record_exit
 
     own = weakref.ref(conn)   # the connection owns the function: no cycle that keeps it open
@@ -63,7 +61,7 @@ def install_session(conn: sqlite3.Connection) -> None:
     def moved(task_id: str, event_id: Optional[int], reviewer: Optional[str], at: Optional[int]) -> None:
         mode = "shadow"
         try:
-            mode, caller = record_switch.mode("reviews"), own()
+            mode, caller = record_switch.write_mode("reviews"), own()
             if mode == "off" or caller is None:
                 return
             if event_id is None or at is None:
@@ -73,6 +71,7 @@ def install_session(conn: sqlite3.Connection) -> None:
                 record_entry(caller, task_id, event_id, reviewer, at)
         except BaseException as exc:   # SQLite would fail the board's statement for any of them
             if mode == "on":
+                refused_in_trigger(exc)
                 raise
             failed("reviews", exc)
 

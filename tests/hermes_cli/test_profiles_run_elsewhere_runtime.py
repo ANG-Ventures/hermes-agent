@@ -304,8 +304,9 @@ def test_cli_gateway_run_of_an_unmarked_profile_still_starts_discovery(root, mon
     started = []
     monkeypatch.setattr(main_mod, "_guard_noninteractive_user_config", lambda _a: None)
     monkeypatch.setitem(sys.modules, "hermes_cli.plugins", types.SimpleNamespace(
-        start_background_plugin_discovery=lambda: started.append("plugins")))
+        start_background_plugin_discovery=lambda: started.append("plugins"),
+        discover_plugins=lambda: started.append("joined")))
     monkeypatch.setattr("agent.shell_hooks.register_from_config", lambda *a, **k: started.append("hooks"))
     monkeypatch.setattr("agent.outbound_webhooks.register_from_config", lambda *a, **k: None)
     main_mod._prepare_agent_startup(_gateway_run_args())
-    assert started == ["plugins", "hooks"]
+    assert started == ["plugins", "joined", "hooks"]

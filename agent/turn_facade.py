@@ -12,6 +12,7 @@ from contextvars import ContextVar
 from typing import Any, Dict, Generator, Iterator, List, Optional
 
 from agent.lazy_forward import forward as _forward
+from agent.plugin_live_notes import end_turn_notes
 from terminal_backends.terminal_scope import bind_terminal_task
 
 # Same logger name as the origin module so log records / caplog filters are unchanged.
@@ -329,6 +330,7 @@ class TurnFacadeMixin:
                 finish_task_run(**task_context, error=exc)
             raise
         finally:
+            end_turn_notes(self)   # before the lease goes: the next turn's notes are not this one's to end
             from agent.turn_step_timing import StepTimer
             _release = StepTimer()  # the gap between "Turn ended" and the gateway's "response ready"
             try:

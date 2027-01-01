@@ -38,7 +38,7 @@ def turn(c, tid, kind, actor=None):
 
 def approve(c, tid, pr="o/r#11"):
     kb.add_comment(c, tid, "worker", 'review_coverage: ' + json.dumps(
-        {"verdict": "APPROVE", "head_sha": "a" * 40, "pr": pr}))
+        {"verdict": "APPROVE", "head_sha": "a" * 40, **({"pr": pr} if pr else {})}))
 
 
 def test_review_missing_task_writes_nothing(c):

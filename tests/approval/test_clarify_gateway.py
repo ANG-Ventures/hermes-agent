@@ -330,6 +330,13 @@ class TestMultiSelectTextFallback:
         entry = cm.register("s5", "sk", "Q?", ["red", "green", "B"])
         assert cm._coerce_text_response_detailed(entry, typed) == bound
 
+    def test_letter_outside_ascii_is_its_own_text(self):
+        """"İ" lowers to two code points: it names no position, and must not raise."""
+        from approval import clarify_gateway as cm
+        entry = cm.register("s6", "sk", "Q?", ["İ", "No"])
+        assert cm._coerce_text_response_detailed(entry, "İ") == ("İ", None)
+        assert cm._option_index("İ") == -1
+
 
 class TestNativeRejectClassification:
     """Rejected typed replies must distinguish free prose from bad selections.

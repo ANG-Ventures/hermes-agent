@@ -128,6 +128,10 @@ _UNMASKED = {
         def keep(path, conversation_history):
             path.write_text(conversation_history)
         """,
+    "named argument": """
+        def keep(path, event):
+            path.write_text(data=event.text)
+        """,
     "instructions": """
         def keep(path, ephemeral_system_prompt):
             path.write_text(ephemeral_system_prompt)

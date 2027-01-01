@@ -22,14 +22,25 @@ import re
 import sqlite3
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Iterable, NamedTuple, Optional
 
 from hermes_cli import kanban_records as rec
-from hermes_cli.kanban_records_prs import _key
+from hermes_cli.kanban_records_prs import IMPLEMENTS, _key, prs_for_card
+from hermes_cli.kanban_review_schema import HEAD_SHA_PATTERN
+
+
+def _said(payload: Optional[str]) -> dict:
+    """An event's payload. One that is no JSON object says nothing, as for the event readers: the card must stay
+    completable."""
+    from hermes_cli.kanban_db import _json_dict
+
+    return _json_dict(payload)
+
 
 APPROVED, CHANGES_REQUESTED, WITHDRAWN = "approved", "changes_requested", "withdrawn"
 BLOCKS = ("blocked", "block_loop_detected", "dependency_wait")
+WAITS = ("blocked", "scheduled", "todo", "triage")
 OUT = ("ready", "blocked", "done", "archived")   # a card with one of these statuses is in no review
 _OPERATOR_PROOFS = ("operator", "grant")
 _VERDICTS = {**dict.fromkeys(("approve", "approved"), "approve"),
@@ -44,6 +55,7 @@ _PROSE = re.compile(r"\b(?:CHANGES[-_ ]REQUESTED|REQUEST[-_ ]CHANGES)\b")
 _LEADS = re.compile(r"[\s>*_#`~+\-]*(?:(?i:verdict)\s*[:=]\s*[*_`]*\s*)?(?:CHANGES[-_ ](?:REQUESTED|NEEDED)|"
                     r"REQUEST[-_ ]CHANGES|REJECT(?:ED)?|BLOCK(?:ED)?)\b")
 _SHA = re.compile(r"[0-9a-fA-F]{40}")
+_SHORT_SHA = re.compile(HEAD_SHA_PATTERN)
 
 
 @dataclass(frozen=True)
@@ -141,52 +153,71 @@ def _seen(conn: sqlite3.Connection, task_id: str, *kinds: str, moved: bool = Fal
 
 def _close(conn: sqlite3.Connection, task_id: str, cycle: tuple, outcome: str, seen: _Seen,
            by: Optional[tuple[str, str]], *, raw: bool = False) -> None:
-    """The one place a review ends, whoever ended it: ``cycle`` (:func:`_open_row`) is closed and its verdict written.
+    """The one place a review ends, whoever ended it: ``cycle`` (:func:`_open_row`) is closed and its verdict written,
+    both or neither. Inside a trigger's statement there is no transaction to undo, so the verdict comes first and is
+    taken back if the close fails: a closed cycle is never looked at again.
     ``raw``: the move left no event, so ``close_event`` is the card's newest one: :func:`_parked` counts from there."""
     at = conn.execute("SELECT created_at FROM task_events WHERE id = ?", (seen.event,)).fetchone()
-    conn.execute("UPDATE review_cycles SET closed_at = ?, close_event = ?, outcome = ? WHERE id = ?",
-                 (int(time.time()) if raw or at is None else at[0], seen.event - raw, outcome, cycle[0]))
-    _conclude(conn, task_id, cycle[0], cycle[1] or 0, outcome, seen, by, raw=raw)
+    verdict = _conclude(conn, task_id, cycle[0], cycle[1] or 0, outcome, seen, by, raw=raw)
+    try:
+        conn.execute("UPDATE review_cycles SET closed_at = ?, close_event = ?, outcome = ? WHERE id = ?",
+                     (int(time.time()) if raw or at is None else at[0], seen.event - raw, outcome, cycle[0]))
+    except sqlite3.Error:
+        with contextlib.suppress(sqlite3.Error):   # the first error is the one to report
+            conn.execute("DELETE FROM pr_verdicts WHERE id = ?", (verdict,))
+        raise
 
 
 def _conclude(conn: sqlite3.Connection, task_id: str, cycle_id: Optional[int], opened: int, outcome: str, seen: _Seen,
-              by: Optional[tuple[str, str]], *, raw: bool = False) -> None:
-    """The verdict a review ended with: ``changes_requested``, else ``no_verdict``. A completed card is no approval of a
-    head: only a posted record is. The PR and the head come from the newest record the reviewer's run posted, then from
-    the event and the card's own PR; what nobody named stays NULL. ``by`` None: another process ended it."""
+              by: Optional[tuple[str, str]], *, raw: bool = False) -> Optional[int]:
+    """The verdict a review ended with: ``changes_requested``, else ``no_verdict``; its id when the row is new. A
+    completed card is no approval of a head: only a posted record is. The PR and the head come from what the send-back
+    names, then from the newest record the reviewer's run posted, then from the card's own PR; what nobody named stays
+    NULL, and nothing is taken from a record about another PR. ``by`` None: another process ended it."""
     event = None if raw else conn.execute(
         "SELECT kind, payload, actor_profile, run_id FROM task_events WHERE id = ?", (seen.event,)).fetchone()
-    kind, said, actor = (event[0], json.loads(event[1] or "{}") or {}, event[2]) if event else ("", {}, None)
+    kind, said, actor = (event[0], _said(event[1]), event[2]) if event else ("", {}, None)
     if event:
         have = conn.execute("SELECT id FROM pr_verdicts WHERE task_id = ? AND event_id = ?", (task_id, seen.event)).fetchone()
         if have:   # another process saw this end first; who did it is known here
             if by:
                 conn.execute("UPDATE pr_verdicts SET by_actor = ?, proof = ? WHERE id = ?", (*by, have[0]))
-            return
+            return None
     # The closing verb knows which run it ended. A surviving earlier claim
     # may belong to a different reviewer and a different head.
     run_id = event[3] if kind == "changes_requested" else None
     if run_id is None:
-        run = conn.execute(f"SELECT run_id {_EVENTS} ('claimed') AND id > ? AND id <= ? AND json_extract(payload, "
-                           "'$.source_status') = 'review' ORDER BY id DESC LIMIT 1", (task_id, opened, seen.event)).fetchone()
+        run = conn.execute(f"SELECT run_id {_EVENTS} ('claimed') AND id > ? AND id <= ? AND json_valid(payload) AND "
+                           "json_extract(payload, '$.source_status') = 'review' ORDER BY id DESC LIMIT 1", (task_id, opened, seen.event)).fetchone()
         run_id = run[0] if run else None
     record, comment_id = _run_record(conn, task_id, run_id) if run_id is not None else ({}, None)
-    pr, head = _pr(record), _sha(record.get("head_sha"))
-    named = _pr({"pr": f"{said.get('repo')}#{said.get('pr')}"}) if kind == "sendback" else _routed(conn, task_id)
+    target = _pr({"pr": f"{said.get('repo')}#{said.get('pr')}"}) if kind == "sendback" else \
+        _pr(said) if kind == "changes_requested" else (None, None)
+    named = target if kind == "sendback" or target[1] else _routed(conn, task_id)
     read = _sha(said.get("head" if kind == "sendback" else "head_sha"))   # the head of ``named``
-    if pr[1] is None:
+    if target[1] and _pr(record) != target and (kind == "sendback" or _pr(record)[1]):
+        record, comment_id = {}, None   # about another PR, or about one it does not name
+    pr, head = _pr(record), _sha(record.get("head_sha"))
+    if target[1]:   # a producer's payload names the head it judged; beside a reviewer's record it was only looked up
+        pr, head = target, read or head if kind == "sendback" else head or read
+    elif pr[1] is None:
         mine = conn.execute("SELECT repo, number FROM card_prs WHERE task_id = ? AND role = 'implements' "
                             "AND ended_at IS NULL", (task_id,)).fetchall()
-        pr = named if kind == "sendback" and named[1] else tuple(mine[0]) if len(mine) == 1 else \
-            named if head in (None, read) else pr
+        pr = tuple(mine[0]) if len(mine) == 1 else named if head in (None, read) else pr
     if head is None and pr in (named, (None, None)):   # never another PR's head
         head = read
     who, proof = by or (actor or "unknown", "unverified")
     if kind == "sendback" or _text(said.get("operator_kind")) == "machine":
         record = {**record, "operator_kind": "machine"}
-    _add(conn, task_id, record, verdict=CHANGES_REQUESTED if outcome == CHANGES_REQUESTED else "no_verdict", head=head,
-         by=who, proof=proof, posted=json.dumps(record) if comment_id else "{}", pr=pr, cycle_id=cycle_id,
-         comment_id=comment_id, event_id=seen.event if event else None, run_id=run_id)
+    posted = json.dumps(record) if comment_id else "{}"
+    # A base goes with the head it was read with. A producer's own words come first, else the reviewer's.
+    told = [(_sha(record.get("head_sha")), record), (read, said)]
+    order = reversed(told) if kind == "sendback" else told
+    bases = [_sha(by.get("base_sha")) for at, by in order if head and at == head]
+    record = {**record, "base_sha": next(filter(None, bases), None)}
+    return _add(conn, task_id, record, verdict=CHANGES_REQUESTED if outcome == CHANGES_REQUESTED else "no_verdict",
+                head=head, by=who, proof=proof, posted=posted, pr=pr, cycle_id=cycle_id, comment_id=comment_id,
+                event_id=seen.event if event else None, run_id=run_id)
 
 
 def _run_record(conn: sqlite3.Connection, task_id: str, run_id: int) -> tuple[dict, Optional[int]]:
@@ -206,7 +237,7 @@ def _routed(conn: sqlite3.Connection, task_id: str) -> tuple:
 
     for (metadata,) in conn.execute("SELECT metadata FROM task_runs WHERE task_id = ? AND metadata IS NOT NULL "
                                     "ORDER BY id DESC", (task_id,)):
-        refs = split_fleet(extract_pr_refs(*recorded_pr_refs(json.loads(metadata))))[0]
+        refs = split_fleet(extract_pr_refs(*recorded_pr_refs(_said(metadata))))[0]
         if refs:
             return _key(refs[0].repo, refs[0].number)
     return None, None
@@ -242,7 +273,7 @@ def _ended_by_event(conn: sqlite3.Connection, task_id: str, after: int, before: 
     for event, kind, payload, at in conn.execute(
             f"SELECT id, kind, payload, created_at {_EVENTS} ('changes_requested', 'sendback', 'completed', 'archived', "
             "'triage_resolved', 'reopened') AND id > ? AND id < ? ORDER BY id", (task_id, after, before)):
-        said = json.loads(payload or "{}") or {}
+        said = _said(payload)
         if kind == "reopened":   # voids the completion: the review goes on, or was withdrawn
             if end and said.get("to_status") != "review":
                 return WITHDRAWN, end[1]
@@ -277,6 +308,12 @@ def _was_review(conn: sqlite3.Connection, task_id: str, which: str, bound: int) 
                        f"new_status AND {which} ORDER BY id DESC LIMIT 1", (task_id, bound)).fetchone()
     return row is not None and (row[0] == "review" or (
         row[0] == "running" and review_run(conn, task_id, row[1])))
+
+
+def block_lost(conn: sqlite3.Connection, task_id: str) -> bool:
+    """The blocked card was in review when it was blocked. Asked when no event says so any more (the block's own was
+    pruned): what the block waits for is unknown, so only a person ends it."""
+    return _was_review(conn, task_id, "new_status = 'blocked' AND id <= ?", sys.maxsize)
 
 
 def _blocked(conn: sqlite3.Connection, task_id: str, after: int, before: int) -> bool:
@@ -320,7 +357,7 @@ def _entered_again(conn: sqlite3.Connection, task_id: str, after: int, before: i
     """Between the two events a raw move brought the card back to review after its review had ended."""
     for event, left in conn.execute(
             f"SELECT id, json_extract(payload, '$.review_exit_id') {_EVENTS} ('review_requested') AND id > ? AND id < ? "
-            "AND json_extract(payload, '$.source') = 'lifecycle_entry_repair'", (task_id, after, before)).fetchall():
+            "AND json_valid(payload) AND json_extract(payload, '$.source') = 'lifecycle_entry_repair'", (task_id, after, before)).fetchall():
         came = conn.execute("SELECT old_status FROM task_status_audit WHERE task_id = ? AND new_status = 'review' AND "
                             "old_status != 'review' AND id > ? ORDER BY id LIMIT 1", (task_id, left)).fetchone()
         if brought_back(conn, task_id, event):
@@ -336,7 +373,7 @@ def _ended_raw(conn: sqlite3.Connection, task_id: str, row: tuple, seen: _Seen) 
     With the event that opened the cycle gone, an older hand-off is another round's: the times tell the entry."""
     opened = conn.execute(f"SELECT payload {_EVENTS} ('review_requested') AND id <= ? AND EXISTS (SELECT 1 FROM "
                           "task_events WHERE id = ?) ORDER BY id DESC LIMIT 1", (task_id, row[1] or 0, row[1])).fetchone()
-    gone = json.loads(opened[0] or "{}").get("review_exit_id") if opened else None
+    gone = _said(opened[0]).get("review_exit_id") if opened else None
     entries = "FROM task_status_audit WHERE task_id = ? AND new_status = 'review' AND old_status != 'review'"
     entered = conn.execute(f"SELECT min(id) {entries} AND id > ?", (task_id, gone)).fetchone()[0] or gone \
         if gone is not None else conn.execute(f"SELECT max(id) {entries} AND changed_at <= ?", (task_id, row[2])).fetchone()[0]
@@ -372,7 +409,7 @@ def _current(conn: sqlite3.Connection, task_id: str, seen: _Seen) -> Optional[tu
     swaps = _review_cycle_scan(conn, task_id, seen.event)[0]
     if swaps or given:
         conn.execute("UPDATE review_cycles SET reviewer = ? WHERE id = ?",
-                     (swaps[-1] if swaps else json.loads(given[0]).get("reviewer"), row[0]))
+                     (swaps[-1] if swaps else _said(given[0]).get("reviewer"), row[0]))
     return row
 
 
@@ -412,6 +449,7 @@ def _hand_over(conn: sqlite3.Connection, task_id: str, reviewer: Optional[str], 
         _insert(conn, task_id, None, reviewer, seen.event)
 
 
+@rec.guarded("reviews")
 def record_entry(conn: sqlite3.Connection, task_id: str, event_id: int, reviewer: Optional[str], at: int) -> None:
     """The card entered review with no hand-off (:func:`kanban_lifecycle_guards.install_session`): nobody is known to
     have built it. Nothing while a board import copies old events, which it does with the board's triggers dropped."""
@@ -427,9 +465,10 @@ def record_entry(conn: sqlite3.Connection, task_id: str, event_id: int, reviewer
     rec.write(conn, "reviews", rows, in_statement=True)
 
 
-def record_exit(conn: sqlite3.Connection, task_id: str) -> None:
+@rec.guarded("reviews")
+def record_exit(conn: sqlite3.Connection, task_id: str, *, in_statement: bool = True) -> None:
     """The card was moved out of review and no verb has recorded it (:func:`kanban_lifecycle_guards.install_session`,
-    :func:`kanban_records.journal_at_commit`)."""
+    and after a verb's commit, so in no statement, :func:`kanban_records.journal_at_commit`)."""
     seen, by = _seen(conn, task_id), []
 
     def open_now() -> bool:
@@ -442,7 +481,7 @@ def record_exit(conn: sqlite3.Connection, task_id: str) -> None:
         cycle = _current(conn, task_id, seen) if by or open_now() else None
         if cycle is not None:
             _close(conn, task_id, cycle, WITHDRAWN, seen, by[0], raw=True)
-    rec.write(conn, "reviews", rows, in_statement=True, when=open_now)
+    rec.write(conn, "reviews", rows, in_statement=in_statement, when=open_now)
 
 
 def _assignment(conn: sqlite3.Connection, task_id: str, seen: _Seen, in_review: bool) -> None:
@@ -457,10 +496,11 @@ def _assignment(conn: sqlite3.Connection, task_id: str, seen: _Seen, in_review: 
     )
 
 
-def assignment_stamp(conn: sqlite3.Connection, task_id: str) -> Optional[int]:
+def assignment_stamp(conn: sqlite3.Connection, task_id: str, before: int = sys.maxsize) -> Optional[int]:
     """Was the card given to its assignee in review: 1, 0, or None when its last cycle has no stamp. A later cycle must
     not inherit an older stamp. When the card was given to somebody after the stamp (the switch was off), the events
-    tell: from the newest hand-off, or from the stamp when no hand-off came after it (its own may be gone)."""
+    tell: from the newest hand-off, or from the stamp when no hand-off came after it (its own may be gone). Events from
+    ``before`` on are not read."""
     from hermes_cli.kanban_db import _review_cycle_scan
 
     row = conn.execute("SELECT a.in_review, a.event_id FROM review_cycles c LEFT JOIN review_assignments a "
@@ -468,16 +508,38 @@ def assignment_stamp(conn: sqlite3.Connection, task_id: str) -> Optional[int]:
                        (task_id,)).fetchone()
     if row is None or row[0] is None:
         return None
-    handed = conn.execute(f"SELECT max(kind = 'review_requested') {_EVENTS} ('assigned', 'review_requested') AND id > ? "
+    handed = conn.execute(f"SELECT max(kind = 'review_requested') {_EVENTS} ('assigned', 'review_requested') AND id > ? AND id < ? "
                           "AND NOT (json_valid(payload) AND json_extract(payload, '$.source') IS 'lifecycle_entry_repair')",
-                          (task_id, row[1])).fetchone()[0]
+                          (task_id, row[1], before)).fetchone()[0]
     if handed is None:
         return row[0]
     if handed:
-        return int(_review_cycle_scan(conn, task_id)[1])
+        return int(_review_cycle_scan(conn, task_id, before)[1])
     # A rebuild can stamp the hand-off of a wake: the card is in review then, whoever was named before it.
     woke = conn.execute("SELECT 1 FROM task_events WHERE id = ? AND kind = 'review_requested'", (row[1],)).fetchone()
-    return int(_review_cycle_scan(conn, task_id, stamp=(row[1], bool(row[0]), bool(row[0] or woke)))[1])
+    return int(_review_cycle_scan(conn, task_id, before, stamp=(row[1], bool(row[0]), bool(row[0] or woke)))[1])
+
+
+def named_outside(conn: sqlite3.Connection, task_id: str, event: int, payload: Any,
+                  waits: tuple[str, ...] = WAITS) -> bool:
+    """The ``assigned`` event was made while the review waited outside review. It says which status it was made in; that
+    counts more than the order of the events, for the one that took the card out of review may be pruned. Without a
+    status (an older version's, or the stamp was off) only the order is left, and a finished card waits for nothing."""
+    from hermes_cli.kanban_db import _review_cycle_scan
+    from hermes_cli.kanban_event_status import status_after
+
+    status = status_after(payload)
+    if status:
+        return status in waits
+    last = conn.execute(f"SELECT kind {_EVENTS} ('completed', 'reopened', 'descendant_invalidated') AND id < ? "
+                        "ORDER BY id DESC LIMIT 1", (task_id, event)).fetchone()
+    return not (last and last[0] == "completed") and not _review_cycle_scan(conn, task_id, event + 1)[1]
+
+
+def is_builder(name: Optional[str]) -> bool:
+    from hermes_cli import kanban_db as kb
+
+    return kb.is_worker_assignee(name) and not kb.is_review_hold_assignee(name)
 
 
 def sendback_target(conn: sqlite3.Connection, task_id: str, assignee: Optional[str]) -> Optional[str]:
@@ -485,13 +547,14 @@ def sendback_target(conn: sqlite3.Connection, task_id: str, assignee: Optional[s
     the implementer of the hand-off. With no stamp, nobody is known to have been named outside review."""
     from hermes_cli import kanban_db as kb
 
-    if (kb.is_worker_assignee(assignee) and not kb.is_review_hold_assignee(assignee) and not kb._review_answer(
+    if (is_builder(assignee) and not kb._review_answer(
             task_id, "assignment", lambda: kb._review_cycle_scan(conn, task_id)[1],
             lambda: assignment_stamp(conn, task_id) != 0)):
         return assignee
     return kb._review_handoff_implementer(conn, task_id)
 
 
+@rec.guarded("reviews")
 def record_review(conn: sqlite3.Connection, task_id: str, implementer: Optional[str], reviewer: Optional[str], *,
                   status: str, run_id: Optional[int]) -> None:
     """The card was handed to ``reviewer``. ``status`` and ``run_id`` are the card's before the hand-off: from review,
@@ -526,6 +589,7 @@ def record_review(conn: sqlite3.Connection, task_id: str, implementer: Optional[
     rec.write(conn, "reviews", rows)
 
 
+@rec.guarded("reviews")
 def record_assigned(conn: sqlite3.Connection, task_id: str, reviewer: Optional[str], *, status: str) -> None:
     """A card in review was given to another reviewer. One that waits outside it (todo, scheduled, blocked) keeps the
     reviewer who held it: :func:`record_resume` names the new one when the card is back."""
@@ -542,6 +606,7 @@ def record_assigned(conn: sqlite3.Connection, task_id: str, reviewer: Optional[s
     rec.write(conn, "reviews", rows)
 
 
+@rec.guarded("reviews")
 def record_blocked_again(conn: sqlite3.Connection, task_id: str) -> None:
     """A blocked card got another block event and never left its block: its parked cycle now waits from that event, or
     :func:`_parked` would take the event for a later stay outside review."""
@@ -572,10 +637,13 @@ def close_ended(conn: sqlite3.Connection, task_id: str) -> None:
         _close(conn, task_id, tuple(row[:3]), end[0], _seen(conn, task_id)._replace(event=end[1]), None)
 
 
-def record_end(conn: sqlite3.Connection, task_id: str, outcome: str, *kinds: str, parked: bool = False) -> None:
+@rec.guarded("reviews")
+def record_end(conn: sqlite3.Connection, task_id: str, outcome: str, *kinds: str, parked: bool = False,
+               always: bool = False) -> None:
     """A verb ended the review, if the card was in one, with the newest event of ``kinds``. ``parked``: also one that a
     block has withdrawn and that still waits to go on. Its reviewer stays the one who held it: whoever the card was
-    given to since then never did."""
+    given to since then never did. ``always``: a producer's send-back holds its PR also when the card is in no review;
+    its verdict then has no cycle."""
     def read() -> tuple[_Seen, bool]:
         return _seen(conn, task_id, *kinds, moved=True), _was_review(conn, task_id, "id <= ?", sys.maxsize)
 
@@ -586,7 +654,8 @@ def record_end(conn: sqlite3.Connection, task_id: str, outcome: str, *kinds: str
     rec.end_named(task_id)
 
     def ended() -> bool:
-        if not in_review and _open_row(conn, task_id) is None and not (parked and _parked(conn, task_id, seen)):
+        if not (always or in_review) and _open_row(conn, task_id) is None and not (
+                parked and _parked(conn, task_id, seen)):
             return False
         by.append(rec.caller_proof())
         return True
@@ -600,12 +669,15 @@ def record_end(conn: sqlite3.Connection, task_id: str, outcome: str, *kinds: str
             cycle = conn.execute("SELECT id, open_event, opened_at FROM review_cycles WHERE id = ?", (waits,)).fetchone()
         if cycle is not None:
             _close(conn, task_id, cycle, outcome, seen, by[0])
-        elif in_review:   # it began before the switch was on, or another process has closed it
+        elif in_review and not always:   # it began before the switch was on, or another process has closed it
             asked = _newest(conn, task_id, "review_requested") or 0
             _conclude(conn, task_id, None, asked, outcome, seen, by[0])
+        elif always:   # the card's last move may be the end of an older review: its record is not about this
+            _conclude(conn, task_id, None, seen.event, outcome, seen, by[0])
     rec.write(conn, "reviews", rows, when=ended)
 
 
+@rec.guarded("reviews")
 def record_resume(conn: sqlite3.Connection, task_id: str) -> None:
     """The card goes back to review from a block or a wait: the same cycle, with the card's assignee of now. Call it
     before the status write, so that the entry finds the cycle open."""
@@ -629,23 +701,40 @@ def record_resume(conn: sqlite3.Connection, task_id: str) -> None:
     rec.write(conn, "reviews", rows)
 
 
+@rec.guarded("reviews")
 def record_reopened(conn: sqlite3.Connection, task_id: str, to_status: str, reviewer: Optional[str]) -> None:
-    """``reopen_task`` voided a completion: the cycle it closed goes on, or was withdrawn."""
+    """``reopen_task`` voided a completion: the cycle it closed goes on, or was withdrawn. One that goes on is from then
+    on about the work of the builder an operator had named while the review was parked, if he still had the card."""
     def read() -> tuple[_Seen, Optional[int], Optional[int], dict]:
         asked = _newest(conn, task_id, "review_requested")
         row = conn.execute("SELECT payload FROM task_events WHERE id = ?", (asked,)).fetchone()
-        return _seen(conn, task_id, "reopened", moved=True), _newest(conn, task_id, "completed"), asked, json.loads(row[0]) if row else {}
+        return _seen(conn, task_id, "reopened", moved=True), _newest(conn, task_id, "completed"), asked, _said(row[0]) if row else {}
 
     now = rec.prepare("reviews", read)
     if now is None:
         return
     seen, done, asked, handed = now
 
+    def named() -> Optional[str]:
+        if to_status != "review" or asked is None or assignment_stamp(conn, task_id, asked) != 0:
+            return None
+        row = conn.execute(f"SELECT json_extract(payload, '$.assignee'), id, payload {_EVENTS} ('assigned') AND id < ? "
+                           "ORDER BY id DESC LIMIT 1", (task_id, asked)).fetchone()
+        if row and row[1] > (done or 0):   # named on the finished card: he built nothing of it
+            return None
+        about = conn.execute("SELECT event_id FROM review_assignments WHERE task_id = ?", (task_id,)).fetchone()
+        if row and row[1] != about[0] and not named_outside(conn, task_id, row[1], row[2]):
+            row = None   # an earlier reviewer's: the assignment the stamp is about is gone
+        name = row[0] if row else None if reviewer else handed.get("reviewer")   # with nobody named, the card's assignee
+        return name if is_builder(name) else None
+
     def rows() -> None:
-        cycle = _current(conn, task_id, seen)
+        builder, cycle = named(), _current(conn, task_id, seen)
         if cycle is not None:   # the completion was a raw move that no row knows
             if to_status != "review":
                 _close(conn, task_id, cycle, WITHDRAWN, seen, None)
+            elif builder:
+                conn.execute("UPDATE review_cycles SET implementer = ? WHERE id = ?", (builder, cycle[0]))
             return
         row = conn.execute("SELECT id FROM review_cycles WHERE task_id = ? AND close_event = ?", (task_id, done)).fetchone()
         if to_status != "review":
@@ -653,6 +742,7 @@ def record_reopened(conn: sqlite3.Connection, task_id: str, to_status: str, revi
                 conn.execute("UPDATE review_cycles SET outcome = ? WHERE id = ?", (WITHDRAWN, row[0]))
         elif row:
             _reopen(conn, row[0], reviewer)
+            conn.execute("UPDATE review_cycles SET implementer = COALESCE(?, implementer) WHERE id = ?", (builder, row[0]))
         else:   # closed without a review: the reopen's own hand-off event names the implementer it bound
             _insert(conn, task_id, handed.get("implementer"), handed.get("reviewer"), asked)
         if to_status == "review" and reviewer:
@@ -682,15 +772,111 @@ def fill_open_run_roles(conn: sqlite3.Connection, *, apply: bool = False) -> lis
     return ids
 
 
+# --- the diff a send-back judged, before its transaction -------------------------------------------
+
+def _fleet(*texts: str) -> dict:
+    from hermes_cli.kanban_open_pr import extract_pr_refs, split_fleet
+
+    return {_key(ref.repo, ref.number): ref for ref in split_fleet(extract_pr_refs(*texts))[0]}
+
+
+def _named_by(reason: str, own: dict) -> tuple[Any, bool]:
+    """``(the one PR of the card's ``own`` that a send-back's reason names, or None; whether it names any PR)``."""
+    from hermes_cli.kanban_open_pr import extract_pr_refs
+    from hermes_cli.kanban_pr_gate import _QUALIFIED_RE, _URL_RE
+
+    full = {_key(ref.repo, ref.number) for ref in extract_pr_refs(reason)}
+    short = _QUALIFIED_RE.sub(" ", _URL_RE.sub(" ", reason))   # a number alone, or with the name of its own repository
+    said = [ref for key, ref in own.items() if key in full or re.search(
+        rf"(?<![\w.-])(?:PRs?|{re.escape(ref.repo.split('/')[-1])})?#{ref.number}\b|(?<![\w./-])/?pull/{ref.number}\b",
+        short, re.IGNORECASE)]
+    # A PR of another card is not one of this card's. ``name#12`` does not count: reasons use it for related PRs.
+    some = bool(said or full or re.search(r"(?<![\w.-])PRs?\s*#\d+\b|(?<![\w./-])/?pull/\d+\b", short, re.IGNORECASE))
+    return (said[0] if len(said) == 1 else None), some
+
+
+def pr_of_reason(conn: sqlite3.Connection, task_id: str, reason: str, findings: str) -> Any:
+    """The card's one own PR that the reason of a send-back opens with, or None. Further down a reason mentions PRs it is
+    not about ("land order stays: router first, then hermes-home#12"). A send-back that names more of the card's PRs may
+    open with one it approves ("#12 is sound. #11: one fault"): that one counts only when the ``findings`` name it alone."""
+    from hermes_cli import kanban_db as kb
+
+    own = _fleet(*kb._card_recorded_pr_refs(conn, task_id))
+    opening = re.match(r"(?s).{0,100}(?!\S)", reason.lstrip())   # whole words: half a number is another PR
+    first = _named_by(opening[0] if opening else "", own)[0]
+    return first if first in (_named_by(f"{reason}\n{findings}", own)[0], _named_by(findings, own)[0]) else None
+
+
+def _send_back_pr(conn: sqlite3.Connection, task_id: str, record: dict, reason: str) -> Any:
+    """The PR a send-back is about, or None when nobody said which: the one its review ``record`` names, else the card's
+    own one its reason names, else the only one of the newest hand-back that is still to be landed."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_open_pr import extract_pr_refs, recorded_pr_refs
+
+    if record.get("pr"):
+        named = extract_pr_refs(str(record["pr"]))
+        return next(iter(_fleet(str(record["pr"])).values()), None) if len(named) == 1 else None
+    own = _fleet(*kb._card_recorded_pr_refs(conn, task_id))
+    said, some = _named_by(reason, own)
+    if some:
+        return said
+    if rec.record_switch.mode("prs") == "on":   # as the routed reader: the refs include what the card has already landed
+        rows = [row for row in prs_for_card(task_id, open_only=False, conn=conn) if row.role == IMPLEMENTS]
+        for row in rows:
+            if row.end_reason in ("merged", "abandoned") and not any(
+                    r.ended_at is None and (r.repo, r.number) == (row.repo, row.number) for r in rows):
+                own.pop((row.repo, row.number), None)
+    for run in reversed(kb.list_runs(conn, task_id)):
+        handed = [own[key] for key in _fleet(*recorded_pr_refs(run.metadata)) if key in own]
+        if handed:
+            return handed[0] if len(handed) == 1 else None
+    return None
+
+
+def send_back_target(conn: sqlite3.Connection, task_id: str, coverage_text: str, reason: str) -> dict:
+    """``pr``, ``head_sha`` and ``base_sha`` of the diff a send-back judged, for its event: what its review record says
+    was read. GitHub is asked for a head only when the record gives a short one, which its answer must complete, or when
+    there is no record. A head the record says nobody read, and a base nobody recorded, stay unset. With no PR to name,
+    the routed head alone. A send-back never fails for it."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_handback_head as hh
+
+    known: dict = {}
+    try:
+        reader = hh._default_reader()
+        record = json.loads(coverage_text) if coverage_text else {}
+        if not coverage_text and reader is not None:
+            run = conn.execute("SELECT current_run_id FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            record = _run_record(conn, task_id, run[0])[0] if run and run[0] else {}
+        read = _sha(record.get("head_sha"), _SHORT_SHA) or ""   # whole, short, or "" for none
+        unread = bool(record.get("head_sha")) and not read
+        ref = _send_back_pr(conn, task_id, record, reason) if reader is not None else None
+        if ref is not None and reader is not None:
+            known["pr"] = f"{ref.repo}#{ref.number}"
+            head = None if unread else _sha(read) or _sha((reader(ref.repo, ref.number) or {}).get("head"), _SHORT_SHA)
+            if head and head.startswith(read):
+                known["head_sha"] = head
+                base = _sha(record.get("base_sha")) if read else None   # a base alone is of no known diff
+                if base:
+                    known["base_sha"] = base
+            return known
+    except Exception as exc:  # health: allow BLE001 -- fail-open: the reader side holds a headless send-back; logged
+        kb._log.warning("send-back of %s: its PR could not be read (%s: %s)", task_id, type(exc).__name__, exc)
+        return known
+    routed = None if unread else kb._send_back_routed_head(conn, task_id)
+    # Another head than the record's: a later push, or another PR of the card. A reader then takes the record's.
+    return {"head_sha": routed} if routed and routed.lower().startswith(read) else {}
+
+
 # --- pr_verdicts ----------------------------------------------------------------------------------
 
 def _text(value: Any) -> str:
     return re.sub(r"[-\s]+", "_", str(value).strip().lower())
 
 
-def _sha(value: Any) -> Optional[str]:
+def _sha(value: Any, shape: re.Pattern = _SHA) -> Optional[str]:
     text = str(value or "").strip()
-    return text.lower() if _SHA.fullmatch(text) else None
+    return text.lower() if shape.fullmatch(text) else None
 
 
 def _machine(record: dict) -> bool:
@@ -708,20 +894,20 @@ def _pr(record: dict) -> tuple[Optional[str], Optional[int]]:
 
 def _add(conn: sqlite3.Connection, task_id: str, record: dict, *, verdict: str, head: Optional[str], by: str, proof: str,
          posted: str, pr: tuple, cycle_id: Optional[int], comment_id: Optional[int], event_id: Optional[int] = None,
-         grant_id: Optional[str] = None, run_id: Optional[int] = None) -> None:
+         grant_id: Optional[str] = None, run_id: Optional[int] = None) -> Optional[int]:
     if _machine(record) and proof in _OPERATOR_PROOFS:
         proof = "machine"
     kind = _KINDS.get(_text(record.get("kind"))) or ("operator" if proof in _OPERATOR_PROOFS else "review")
     read, over = record.get("sendback_read"), record.get("over_sendback")
     horizon = read.get("horizon_event_id") if isinstance(read, dict) else None
     why = over.get("why") if isinstance(over, dict) else None
-    conn.execute(
+    return conn.execute(
         "INSERT INTO pr_verdicts (task_id, cycle_id, repo, number, head_sha, base_sha, verdict, kind, by_actor, proof, "
         "read_event, override_why, record, comment_id, event_id, grant_id, run_id, created_at) "
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (task_id, cycle_id, *pr, head, _sha(record.get("base_sha")), verdict, kind, by, proof,
          horizon if type(horizon) is int else None, str(why) if why else None, posted, comment_id, event_id, grant_id,
-         run_id, int(time.time())))
+         run_id, int(time.time()))).lastrowid
 
 
 @dataclass(frozen=True)
@@ -761,16 +947,40 @@ def read_comment(author: str, body: str, *, run_id: Optional[int], grant_id: Opt
     return rec.prepare("reviews", read)
 
 
+def sent_back(conn: sqlite3.Connection, task_id: str, comment: Optional[Said], *, run_id: int, held_run: Optional[int],
+              session_ref: Optional[str], machine: bool = False) -> Optional[Said]:
+    """``comment`` (:func:`read_comment` with no run) as the record a send-back posts on the run it closes. That link is
+    no proof of its author: the rules are those of the comment's own stamp (:func:`kanban_actors.stamp_comment`).
+    ``machine``: automation sent the card back, so what it posts is no operator's word either."""
+    def read() -> Optional[Said]:
+        from hermes_cli import kanban_actors as actors
+
+        if comment is None:
+            return None
+        run, proof = actors._send_back_proof(conn, task_id, comment.author, actors.resolve(comment.author), run_id,
+                                             held_run, session_ref)
+        if proof == "none" or actors._typed_in_chat():
+            proof = "unverified"
+        elif run is not None:
+            proof = "worker_run"
+        else:
+            proof = "machine" if machine and comment.proof in _OPERATOR_PROOFS else comment.proof
+        return replace(comment, run_id=run_id, proof=proof, holds=comment.holds and proof in _OPERATOR_PROOFS)
+    return rec.prepare("reviews", read)
+
+
+@rec.guarded("reviews")
 def record_comment(conn: sqlite3.Connection, task_id: str, comment: Optional[Said], comment_id: Optional[int]) -> None:
-    """The comment is stored."""
+    """The comment is stored. One that a verb adds while it runs does not end the review: the verb does."""
     if comment is None:
         return
+    at_rest = not rec.in_verb()   # a shadow row is written later
     seen = rec.prepare("reviews", lambda: _seen(conn, task_id))
     if seen is None:
         return
 
     def rows() -> None:
-        cycle = _now(conn, task_id, seen)
+        cycle = (_now if at_rest else _current)(conn, task_id, seen)
         common: dict[str, Any] = {"by": comment.author, "proof": comment.proof, "cycle_id": cycle[0] if cycle else None,
                                   "comment_id": comment_id, "grant_id": comment.grant_id, "run_id": comment.run_id}
         if comment.holds:
@@ -780,7 +990,7 @@ def record_comment(conn: sqlite3.Connection, task_id: str, comment: Optional[Sai
             record, verdict = posted.record, _verdict(posted.record)
             pr, head = _pr(record), _sha(record.get("head_sha"))
             if verdict == "approve" and (
-                    record.get("pr") and pr[1] is None   # a PR nobody can read: it must not permit the card's others
+                    "pr" in record and pr[1] is None   # a PR nobody can read: it must not permit the card's others
                     or comment.holds or pr in held or held and (None, None) in (pr, *held)):
                 head = None   # nor may an approval permit what its own comment holds
             _add(conn, task_id, record, verdict=verdict, head=head, posted=posted.text, pr=pr, **common)

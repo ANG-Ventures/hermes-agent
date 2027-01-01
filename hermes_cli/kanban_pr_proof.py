@@ -37,6 +37,8 @@ import time
 from pathlib import Path
 from typing import Callable, Optional
 
+from hermes_cli import kanban_close_dry_run as _dry
+
 _log = logging.getLogger(__name__)
 
 NAME = "worker-proof"
@@ -407,7 +409,7 @@ def applier(*, task_id: str, title: str = "", run_id=None, summary: Optional[str
 def applier_for_task(conn, task_id: str, summary: Optional[str], metadata: Optional[dict],
                      run_id=None, result: Optional[str] = None, identity=None) -> Optional[ProofFn]:
     """The handback's applier from the board row; None (logged) on any failure."""
-    if not enabled():
+    if not enabled() or _dry.active():
         return None
     try:
         from hermes_cli.kanban_db import get_task

@@ -159,6 +159,10 @@ CREATE TABLE IF NOT EXISTS pr_holds (
     lift_reason  TEXT,
     held_head    TEXT,              -- approval stamp; NULL = every head
     operator_heads TEXT,            -- heads an operator released, space separated: these outlive a grant's lift
+    -- What the setter said beside the reason. NULL = this row does not know (older writers); '' = he gave none.
+    session      TEXT,              -- fingerprint of the session that set it
+    until        TEXT,              -- the event that ends it, as given
+    set_head     TEXT,              -- the head he was reading; the hold is for every head all the same
     CHECK ((repo IS NOT NULL AND number IS NOT NULL) OR task_id IS NOT NULL)
 );
 CREATE INDEX IF NOT EXISTS idx_pr_holds_pr ON pr_holds(repo, number, id);
@@ -187,7 +191,7 @@ CREATE TABLE IF NOT EXISTS pr_links (
     to_number   INTEGER NOT NULL,
     to_head     TEXT,
     set_by      TEXT NOT NULL,
-    proof       TEXT NOT NULL,
+    proof       TEXT NOT NULL,      -- operator | worker_run | rebuilt (from an operator's line) | rebuilt_worker
     created_at  INTEGER NOT NULL,
     ended_at    INTEGER
 );
@@ -331,6 +335,9 @@ TABLES_SQL = D1_SQL + D2_SQL + D3_SQL
 COLUMNS = (
     ("pr_holds", "held_head", "held_head TEXT"),
     ("pr_holds", "operator_heads", "operator_heads TEXT"),
+    ("pr_holds", "session", "session TEXT"),
+    ("pr_holds", "until", "until TEXT"),
+    ("pr_holds", "set_head", "set_head TEXT"),
     ("close_conditions", "seq", "seq INTEGER"),
     ("task_events", "line_id", "line_id TEXT"),   # its journal line; NULL: from an older build, or not by _append_event
     ("tasks", "close_kind", "close_kind TEXT"),
@@ -433,6 +440,17 @@ CLAIM_MIRROR_TRIGGERS = (
 
 def _has_claim_mirror(conn: sqlite3.Connection) -> bool:
     return conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = 'trg_runs_claim_change'").fetchone() is not None
+
+
+def lost_run_ids(conn: sqlite3.Connection) -> dict[str, int]:
+    """Running cards that name a run the board no longer has (a restored backup), with that run's id. The worker goes on
+    under the id it was started with, so the run gets it back, unless a run, an event or a pointer of another card has it.
+    Read this before :func:`end_finished_runs`, which clears such pointers."""
+    return {r[0]: r[1] for r in conn.execute("""
+        SELECT id, current_run_id FROM tasks WHERE status = 'running' AND typeof(current_run_id) = 'integer'
+        AND NOT EXISTS (SELECT 1 FROM task_runs WHERE id = tasks.current_run_id)
+        AND NOT EXISTS (SELECT 1 FROM tasks o WHERE o.current_run_id = tasks.current_run_id AND o.id <> tasks.id)
+        AND NOT EXISTS (SELECT 1 FROM task_events WHERE run_id = tasks.current_run_id AND task_id <> tasks.id)""")}
 
 
 def end_finished_runs(conn: sqlite3.Connection) -> None:

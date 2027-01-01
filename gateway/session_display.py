@@ -110,8 +110,8 @@ def row_display(committed, hide, text=''):
     """What the user row keeps of a committed ``display_v1``; *hide* masks its words as the row's own are
     (``inbound_record.row_content``). *text*: the admitted prompt, where *hide* does not know it."""
     preview, reply = committed.get('title_preview') or '', committed.get('reply_to') or {}
-    from gateway.inbound_record import _turn_words
-    hide = partial(hide, turn=_turn_words(text, display_words(committed)))
+    from agent.redact_cards import said_words
+    hide = partial(hide, turn=said_words(text, display_words(committed)))
     return {**({'title_preview': hide(preview)} if preview else {}),
             **({'reply_to': {**reply, 'excerpt': hide(reply['excerpt'])}} if reply else {})}
 

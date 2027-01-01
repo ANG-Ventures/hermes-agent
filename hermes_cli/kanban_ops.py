@@ -136,17 +136,16 @@ def _recent_local_starts(since: float) -> list:
     is the same load on this host (Prism d88c700fe427). Each DB file once; an
     unreadable board contributes nothing (its running count reads unknown)."""
     from gateway.kanban_gate_tick import live_boards
-    from hermes_cli import kanban_worker_pool as _kwp
+    from hermes_cli import kanban_board_ref as refs, kanban_worker_pool as _kwp
 
     out, seen = [], set()
-    for meta in kb.enumerating_each(live_boards()):
-        slug = (meta.get("slug") if isinstance(meta, dict) else None) or kb.DEFAULT_BOARD
+    for ref in refs.swept(live_boards()):
         try:
-            path = str(kb.kanban_db_path(slug).expanduser().resolve())
+            path = str(ref.db_path.resolve())
             if path in seen:
                 continue
             seen.add(path)
-            with kbc.connect_closing(board=slug) as bconn:
+            with kbc.connect_closing(board=ref) as bconn:
                 out.extend(float(r[0]) for r in bconn.execute(
                     f"SELECT r.started_at FROM task_runs r WHERE r.started_at >= ? AND {_kwp.RUN_HOST_SQL} = ?",
                     (int(since), _kwp.PIN_STUDIO)).fetchall())

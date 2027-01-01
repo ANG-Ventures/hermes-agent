@@ -495,6 +495,10 @@ class InMemoryMaintenance:
         """Its deletes note the archives themselves."""
         return False
 
+    def index_archives(self, *, budget_s: float) -> bool:
+        """It asks the messages themselves."""
+        return True
+
     def drop_deleted_rows(self, *, budget_s: float) -> Optional[bool]:
         """Its deletes take every message with them."""
         return None
@@ -507,7 +511,7 @@ class InMemoryMaintenance:
         """It keeps no write-ahead log."""
         return True
 
-    def scrub_index(self, *, budget_s: float) -> bool:
+    def scrub_index(self, *, budget_s: float) -> Optional[bool]:
         """It searches the messages themselves."""
         return True
 

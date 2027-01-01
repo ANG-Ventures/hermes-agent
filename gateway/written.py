@@ -18,6 +18,11 @@ from session_rules.origin import ORIGIN_SPANS, Part, fit_parts, join_parts, know
 _AUTHOR_ORIGINS = {"wake": "wake", "plugin": "wake", "goal": "continuation", "resume": "continuation", "cron": "cron",
                    "api": "client"}
 _HOST_PROMPTS_MAX = 32
+# Who can have written a text a TUI command hands its client, as the backend tells the chat's owner (``host_prompt``).
+# /goal resume: ``continuation``. A hosted room's task: ``client``. /retry: the writer of the row it sends again, and
+# every origin here is one of a row it can pick. Not ``human``: the backend sends no field for a person's text. Not
+# ``review``: a background review's transcript is never stored, and /retry passes over an imported one.
+COMMAND_ORIGINS = frozenset({"steer", "client", "wake", "cron", "continuation", "branch_task", "summary", "context_note"})
 
 
 def recorded(text: Any, typed: Any, source: Any) -> tuple:
@@ -165,6 +170,13 @@ def client_origin(prompts: Any, text: Any) -> Optional[str]:
     if not isinstance(text, str):
         return None
     return known_origin(noted["origin"]) if (noted := host_prompt(prompts, text)) else "human"
+
+
+def command_may_name(sent: Any) -> bool:
+    """Whether the ``host_prompt`` *sent* names a writer in ``COMMAND_ORIGINS``, or none this release knows (a newer
+    backend's origin is stored as unknown). Its shape is ``session_cli_turn.admit_cli_turn``'s to check."""
+    origin = known_origin(sent.get("origin")) if isinstance(sent, dict) else None
+    return origin is None or origin in COMMAND_ORIGINS
 
 
 def _key(text: str) -> str:

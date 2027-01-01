@@ -1,6 +1,7 @@
 """Persist acceptance with the same ownership snapshot as the terminal write."""
 from __future__ import annotations
 
+from hermes_cli import kanban_close_dry_run as _dry
 from hermes_cli.kanban_db_connect import write_txn
 from hermes_cli.kanban_open_pr import RoutedPrOpenError
 from hermes_cli.kanban_pr_acceptance import _PR, collect_acceptance
@@ -86,7 +87,7 @@ def prepare_acceptance(conn, task_id, expected_run_id, metadata, superseded=(), 
                               {"named": sibling, "routed": list(routed)}, run_id=run_id)
             raise RoutedPrBindError(task_id, sibling, list(routed),
                                     all_closed=_all_closed_unmerged(routed, query_fn))
-        if routed:
+        if routed or _dry.active():
             # A routed card (its own PR or an abandoned sibling) binds only in the done txn (the third item,
             # written by complete_task): a refused read leaves the bare contract, so a retry is not pinned to a
             # PR that can never be accepted (t_db947ef8). The snapshot stays bare for record_acceptance.
@@ -127,4 +128,5 @@ def record_acceptance(conn, task_id, acceptance):
     if not receipt["ok"]:
         detail = f"PR acceptance {receipt['classification']}: {receipt.get('detail', '')} {receipt['recovery']}"
         conn.execute("UPDATE tasks SET last_failure_error=? WHERE id=?", (detail, task_id))
+        _dry.refuse_and_stop(detail)
     return receipt["ok"]

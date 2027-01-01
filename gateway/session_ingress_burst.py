@@ -19,6 +19,7 @@ import logging
 import time
 
 from gateway.platforms.event import MessageEvent, MessageType
+from gateway.platforms.helpers import note_joined
 from hermes_cli.observability.shared_metrics_busy import note_busy_merged, settle_busy_arrival, stamp_busy_arrival
 
 logger = logging.getLogger(__name__)
@@ -152,6 +153,7 @@ async def _commit(adapter, session_key, burst, previous):
     if previous is not None:
         await asyncio.wait({previous})
     try:
+        await note_joined(adapter, burst.head)  # the row names the first message only
         # Durable: this task is what the chat's next burst, a command barrier and /restart wait on, so
         # it ends once the row is committed, not when its FIFO position is fixed behind a capture.
         await dispatch_shared_busy(adapter, burst.head, session_key, durable=True)

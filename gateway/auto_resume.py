@@ -41,6 +41,7 @@ from hermes_cli.config import cfg_get
 from session_rules.recovery import DANGLING_NOTICES, RENAMED_MEMORY_TOOLS, is_projected_orphan
 from session_rules.tool_outcomes import is_unfinished_tool_result
 from session_rules.turns import STEER_DISPLAY_KIND
+from utils.gil import short_switch_interval
 
 logger = logging.getLogger(__name__)
 
@@ -344,6 +345,29 @@ def _turn_segment(messages: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
         if _is_nonempty_human_message(row):
             start = index
     return rows[start:]
+
+
+async def read_wire_rows(db: Any, session_id: str, *, last_turn: bool = False, **page: Any) -> list[dict[str, Any]]:
+    """Stored rows as wire dicts; *page* is ``TranscriptRead`` paging. ``last_turn`` reads only the rows
+    ``_turn_segment`` keeps: sqlite3 gives up the GIL on every row, so with one busy thread a whole transcript
+    costs about 10 ms a row (18.7 s of a 50 s stop for 19 resumed chats, t_046f5a98)."""
+    from persistence.conversation.messages import TranscriptRead
+
+    async def read(**paging: Any) -> list[dict[str, Any]]:
+        rows = await db.aio.messages.read_transcript(
+            session_id, TranscriptRead(preserve_unparseable_tool_calls=True, **paging))
+        return [row.as_wire_row() for row in rows]
+
+    # The store also counts a steer and a blank line as user text: step back over those, one row each.
+    # With no opening message at all, the whole transcript is the last turn.
+    offset = 0
+    with short_switch_interval():
+        while last_turn and (start := await db.aio.messages.latest_row_id(session_id, offset=offset)) is not None:
+            first = await read(after_id=start - 1, limit=1)
+            if first and first[0].get("display_kind") != STEER_DISPLAY_KIND and _is_nonempty_human_message(first[0]):
+                return first + await read(after_id=first[0]["id"])
+            offset += 1
+        return await read(**page)
 
 
 def _real_resume_result(row: dict[str, Any]) -> bool:
@@ -1252,7 +1276,9 @@ class AutoResumeAttemptStore:
     def credit_progress(
         self, session_key: str, checkpoint: int, apply_breaker_credit: Callable[[int], int],
     ) -> bool:
-        """Spend a transcript checkpoint once across boots, before either loop gate runs."""
+        """Spend a transcript checkpoint once across boots, before either loop gate runs.
+
+        False only when the store cannot account for it; True also when there is nothing left to credit."""
         state = self._load_state()
         if state is None or self._credits_lost:
             return False
@@ -1261,14 +1287,14 @@ class AutoResumeAttemptStore:
         if counter is None:
             from gateway.fork_ext.restart_policy import _auto_resume_max_attempts
             if _auto_resume_max_attempts() > 0:
-                return False
+                return True
             # Disabled attempt accounting still needs a durable breaker watermark.
             counter = counters[session_key] = {}
         if checkpoint <= counter.get("progress_rowid", 0):
-            return False
+            return True
         if any(item["session_key"] == session_key and item["assistant_rowid"] >= checkpoint
                for item in attempts):
-            return False
+            return True
         # The breaker records its reset atomically with its own watermark.
         # On retry it can skip an applied reset while we finish this write.
         # After a partial write, subtract only the attempts covered by that reset.

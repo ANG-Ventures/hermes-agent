@@ -911,20 +911,20 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         hint = "" if platform == Platform.LOCAL or has_skip_button(self._status_adapter_now()) else f"\n{t('gateway.clarify.skip_hint')}"
         for index, entry in enumerate(questions):
             question = f"{entry['question']}{hint}"
-            self._asked = Asked([entry])
+            self._asked, raw, answered = Asked([entry]), CANCELLED, False  # CANCELLED: also when asking raises
             try:
                 raw, answered = self._ask_clarify_question(
                     question, entry["choices"], bool(entry["multi_select"]), rearm=index == last)
             finally:
-                self._asked.closed()
+                undelivered = raw in (UNDELIVERED, UNDELIVERED_DECLINED, UNDELIVERED_NO_SURFACE)
+                if answered or undelivered or raw == CANCELLED:  # else the wait timed out: he is still reached about it
+                    self._asked.closed()
             if raw == CANCELLED:
                 reply["outcome"] = "cancelled"
                 break
             if not answered:
-                # The surface's own no-answer text ("could not be delivered", "did not respond
-                # within Nm") rides along as ``notice``: blank answers alone read as user
-                # inactivity, which is the misreport #112684 describes for an undelivered card.
-                undelivered = raw in (UNDELIVERED, UNDELIVERED_DECLINED, UNDELIVERED_NO_SURFACE)
+                # The surface's own no-answer text ("could not be delivered", "did not respond within Nm") rides along
+                # as ``notice``: blank answers alone read as user inactivity (#112684, an undelivered card).
                 reply.update(outcome="undelivered" if undelivered else "timed_out", notice=raw)
                 break
             answers[entry["qid"]] = None if raw == SKIPPED else raw
@@ -1442,8 +1442,8 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 kwargs["relay_metadata"] = api['relay_metadata']  # main: api_server forwards body.metadata
             if _accepts_keyword(agent.run_conversation, "turn_author"):
                 # Sent on every transport: a provider gating durable writes needs the bot flag in a DM too.
-                from gateway.inbound_record import turn_author, turn_writers
-                (kwargs["turn_author"], agent._turn_authored), (agent._turn_parts, agent._turn_shared, agent._turn_labelled, agent._turn_uncounted) = turn_author(api, ctx.source), turn_writers(ctx.source)
+                from gateway.inbound_record import turn_author, turn_message, turn_writers
+                (kwargs["turn_author"], agent._turn_authored), (agent._turn_parts, agent._turn_shared, agent._turn_labelled, agent._turn_uncounted), agent._turn_message = turn_author(api, ctx.source), turn_writers(ctx.source), turn_message(api, ctx.inbound_message_id)
             if ctx.title_user_message is not None:
                 kwargs["title_user_message"] = ctx.title_user_message
             if persist_user_message is not None:
@@ -1747,9 +1747,9 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         state = peek(key) if key else None
         return is_persistent_config(getattr(getattr(state, "conversation", None), "reasoning_override", None))
 
-    def _announce_served_route(self, model, provider, result, final_response) -> None:
+    def _announce_served_route(self, model, provider, result, final_response):
         from gateway.route_episode import announce_served_route
-        announce_served_route(self, model, provider, result, final_response)
+        return announce_served_route(self, model, provider, result, final_response)
 
     def _run_sync_scoped(self):
         """Executor-thread body of the turn; returns the gateway result dict.
@@ -2038,7 +2038,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             **usage,
             **({"persisted_turn": persisted_turn} if persisted_turn else {}),
         }
-        self._announce_served_route(resolved_model, resolved_provider, result, final_response)
+        final_response = self._announce_served_route(resolved_model, resolved_provider, result, final_response)
         previewed = result.get("response_previewed", False)
         viewer_meta = {}
         if local_sinks is not None:

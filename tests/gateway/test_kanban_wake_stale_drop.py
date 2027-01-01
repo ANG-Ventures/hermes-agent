@@ -244,6 +244,13 @@ OWNER_NOTICE = {"by": "card-mechanical-wake", "source": "main-train",
                 "episode": "main-train-owner:ANG-Ventures/hermes-home#11647:mt-12202",
                 "text": "[main-train] your PR turned main red"}
 DETACHED = {"by": "card-mechanical-wake", "source": "detached-run", "episode": "detached:r1", "text": "job x rc=1"}
+# hermes-home wake_request writes the sender's closed_ok into the event (t_90bd3c58).
+HOLD_READY = {"by": "card-mechanical-wake", "source": "hold-ready-page", "closed_ok": True,
+              "episode": "hold-ready-page:ANG-Ventures/hermes-home#20405:4b45b3af6010",
+              "text": "[hold-ready-page] ANG-Ventures/hermes-home#20405 has been ready for 60 min"}
+BUILD_TRIAL = {"by": "card-mechanical-wake", "source": "prism-build-trial", "closed_ok": True,
+               "episode": "prism-build-trial:cut:6718bb173eb5",
+               "text": "[prism-build-trial] the automatic cut of build 6718bb173eb5 was NOT kept"}
 
 
 def _close(tid, status="done"):
@@ -258,17 +265,20 @@ def test_owner_notice_on_a_closed_card_is_not_stale(status):
     assert fresh.is_stale(status, "mechanical_wake") is True
     assert fresh.is_stale(status, "gave_up", OWNER_NOTICE) is True, "only the mechanical_wake kind"
     for bad in ({**OWNER_NOTICE, "source": "detached-run"}, {**OWNER_NOTICE, "episode": "detached:r1"},
-                {**OWNER_NOTICE, "by": "someone"}):
+                {**OWNER_NOTICE, "by": "someone"}, {**HOLD_READY, "by": "someone"},
+                {**HOLD_READY, "closed_ok": False}, {**HOLD_READY, "closed_ok": "true"},
+                {k: v for k, v in BUILD_TRIAL.items() if k != "closed_ok"}):
         assert fresh.is_stale(status, "mechanical_wake", bad) is True, bad
     assert fresh.is_stale(fresh.GONE, "mechanical_wake", OWNER_NOTICE) is True, "a gone card stays stale"
 
 
+@pytest.mark.parametrize("notice", [OWNER_NOTICE, HOLD_READY, BUILD_TRIAL], ids=lambda n: n["source"])
 @pytest.mark.parametrize("status", ["done", "archived"])
-def test_owner_wake_delivers_an_owner_notice_on_a_closed_card(env, caplog, status):
+def test_owner_wake_delivers_an_owner_notice_on_a_closed_card(env, caplog, status, notice):  # health: allow F811 -- env is the imported pytest fixture
     caplog.set_level(logging.INFO)
     tid = _card(env)
     _close(tid, status)
-    _event(tid, "mechanical_wake", OWNER_NOTICE)
+    _event(tid, "mechanical_wake", notice)
     handled = [e for e in _tick(env) if tid in (e.text or "")]
     assert len(handled) == 1, "one turn for the owner notice"
     assert handled[0].metadata["gateway_session_key"] == env["owner"].session_key

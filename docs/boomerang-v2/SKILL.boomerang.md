@@ -173,18 +173,22 @@ unless the wake needs human judgment.
   is absent at main, or the family is red in main's newest grade. It also needs the operator coverage at the
   head and zero open P0/P1. Any miss surfaces it.
 - **Chat lines:** `[boomerang-wake] <card> — <Outcome>` (one per handled wake; read it, act only if
-  wrong); `⚠️ boomerang-wake failed <card>: <reason>` or `⚠️ boomerang-wake lost <card> (reason:
-  …)` → the original wake was re-surfaced; handle it like any wake. `…; the wake was NOT delivered` at its end: not
+  wrong); `⚠️ boomerang-wake failed <card>: <reason>` → no helper handled the wake and its session will not get it:
+  read the card. `boomerang-wake <card>: no helper handled it (<reason>); the wake was handed over here instead; …` →
+  handle the wake that follows like any other (`…; the wake is not handed over yet`: the gateway tries it again).
+  `⚠️ boomerang-wake lost <card> (reason: …)` → the original wake was re-surfaced; handle it like any wake. `…; the wake was NOT delivered` at its end: not
   yet; the gateway retries it until it is delivered or dead-lettered (`boomerang-wake dead-letter <card>` in its log). `boomerang-wake <card>: helper cut by a gateway restart (<why>); the wake was
-  delivered to this session` → nothing was lost; the wake is here (`…delivered to the card's owner session, not to
-  this chat`: the wake is in the owner's chat, this one is only subscribed). `boomerang-wake <card>: no helper
-  ran (this session was busy for 300 s); the wake was delivered here instead` → nothing failed. `; a later wake for this
-  card is queued` (or `has started`) at the end of a `lost` or `helper cut` line: the card is being handled too.
+  handed over to this session; whether a turn ran on it is not known` → the session accepted the wake, which can still be
+  lost in its queue (a stop, a crash): if no turn on the card follows, read the card (`…handed over to the card's owner
+  session, not to this chat`: in the owner's chat, this one is only subscribed). `boomerang-wake <card>: no helper ran
+  (this session was busy for 300 s); the wake was handed over here instead; …` → the same, and no helper failed. `; a
+  later wake for this card is queued` (or `has started`) at the end of a `lost` or `helper cut` line: another wake of the
+  card was open when the line was posted. Its helper can die too, so this does not say that the card is handled.
 - **Gateway restart:** a child killed by a restart is re-run once on the new boot, silently (one
   INFO line `redispatched after gateway restart` in the gateway log), when the card has not moved,
   its D-13 retry is unspent and the claim is inside `max_minutes`. That spends the retry: a failure
   of the re-run child, or a second restart, surfaces as `boomerang-wake <card>: helper cut
-  by a gateway restart (retry spent|card moved|budget expired|redispatch failed); the wake was delivered to this session`,
+  by a gateway restart (retry spent|card moved|budget expired|redispatch failed); the wake was handed over to this session; …`,
   or as `⚠️ boomerang-wake lost <card> (…); the wake was NOT delivered`.
 
 - **The child cannot write the board (D-19).** It runs inside the delegated-child kanban fence:
@@ -192,7 +196,8 @@ unless the wake needs human judgment.
   `<<<BOOMERANG-VERDICT nonce=…>>>` block (`complete|request_changes|redispatch|retry|handled|acknowledge|
   comment_why_waits|approve|surface` + evidence). The gateway executor checks the nonce, the allowed-action list
   and that the card has not moved, then does the ONE write, signed `[boomerang-wake]` as a machine. One "yes"
-  verb is executor-guarded (t_671c1ea1): `approve` on `own_repo_review_human` (with the 40-hex `head`) posts one
+  verb is executor-guarded (t_671c1ea1): `approve` on `own_repo_review_human` (with the 40-hex `head`, and `caught`:
+  `nothing` or the fault the read found that neither Prism nor CI had reported) posts one
   operator APPROVE stamp as `boomerang/operator` at that head when the PR is open, not draft and on that head, and
   land-on-approve merges it (a sensitive PR still waits for an independent reader). Any failed check surfaces,
   naming it. `complete` is not offered on mechanical_wake / review_park_return / blocked_assess. It never merges or

@@ -5,6 +5,7 @@ forward, the owner's dispatch, its contract check and its admission are real; th
 """
 import asyncio
 import contextlib
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -13,6 +14,7 @@ from gateway import written
 from gateway.session_authority import LiveSession, SessionAuthority, admission_row
 from gateway.session_controls import AuthorityConnection
 from persistence_assembly import open_persistence, profile_scope
+from session_rules import origin
 from tests.fixtures.storage_seed import seed_session
 from tui_gateway import owner_forward, server
 from hermes_cli.gateway_client import GatewayClientError, rpc_error
@@ -106,7 +108,8 @@ async def test_a_forwarded_text_keeps_its_writer(owner, monkeypatch, tmp_path, k
 @pytest.mark.asyncio
 @pytest.mark.parametrize("identity, sent", [
     ({"user_id": "desktop"}, {"origin": "wake"}), (NATIVE, {"origin": "wake"}),
-    (BACKEND, {"origin": 1}), (BACKEND, {"origin": "wake", "extra": 1})])
+    (BACKEND, {"origin": 1}), (BACKEND, {"origin": "wake", "extra": 1}),
+    (BACKEND, {"origin": "human"}), (BACKEND, {"origin": "review"})])  # no TUI command's text has these writers
 async def test_a_client_does_not_name_the_writer(owner, identity, sent):
     connection = _connection(owner, identity)
     try:
@@ -116,5 +119,31 @@ async def test_a_client_does_not_name_the_writer(owner, identity, sent):
         assert reply["error"]["data"]["reason"] == "invalid_params" and _stored_origins(owner) == []
         reply = await connection.dispatch({"id": 3, "method": "prompt.submit", "params": params})
         assert "result" in reply and _stored_origins(owner) == ["human"]
+    finally:
+        await connection.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
+async def test_every_writer_a_retry_names_is_one_the_owner_takes(owner, monkeypatch, tmp_path, mode):
+    """A refused origin is resent without the field and stored as the person's, so none a command can name is refused."""
+    monkeypatch.setattr(origin, "_mode", lambda *_a: mode)
+    connection = _connection(owner, BACKEND)
+    _wire(monkeypatch, connection)
+    expected = []
+    try:
+        for writer in origin.ORIGINS:
+            session = {"session_key": KEY, "profile_home": str(tmp_path), "history_lock": threading.RLock(), "history_version": 0,
+                       "history": [{"role": "user", "content": f"by {writer}", "origin": writer},
+                                   {"role": "assistant", "content": "ok"}]}
+            server._note_retried_prompt(session, session["history"][0], f"by {writer}")
+            if writer == "review":  # a review's transcript is never stored; were one sent, it would name nobody
+                assert server._forwarded_host_prompt(session, "by review", {}) == {"origin": None}
+                continue
+            if not origin.user_indices(session["history"]):
+                continue  # /retry cannot pick this row under this switch
+            await _submit(session, f"by {writer}")
+            expected.append(writer)
+        assert _stored_origins(owner) == expected and len(expected) >= 5
     finally:
         await connection.close()

@@ -30,7 +30,8 @@ def _here():
 def test_every_switch_ships_off_and_only_the_three_words_are_modes(home):
     from hermes_cli.config_defaults import DEFAULT_CONFIG
 
-    ships = {name: "on" if name in record_switch.RETIRED else "off" for name in DEFAULT_CONFIG["records"]}
+    ships = {name: "on" if name in (*record_switch.RETIRED, "mandatory_writes") else "off"   # mandatory_writes: a break-glass
+             for name in DEFAULT_CONFIG["records"]}
     assert DEFAULT_CONFIG["records"] == ships
     assert record_switch.modes() == {name: ships[name] for name in record_switch.NAMES}
     for written, mode in (("'on'", "on"), ('"shadow"', "shadow"), ("shadow", "shadow"), ("off", "off"), ("yes", "off"),

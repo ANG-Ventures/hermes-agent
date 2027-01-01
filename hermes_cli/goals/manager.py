@@ -1588,7 +1588,7 @@ def kanban_handoff_rejection(
     """
     if not task or not getattr(task, "goal_mode", False) or not judge_available():
         return None
-    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_close_dry_run as _dry, kanban_db as kb
 
     if judge is None:
         judge = judge_goal
@@ -1612,7 +1612,9 @@ def kanban_handoff_rejection(
             reason = f"judge error: {type(exc).__name__}"
         if not (parse_failed or transport_failed):
             return reason if verdict != "done" else None
-    if conn is not None and task_id:
+    if _dry.active() and worker_run_id is not None:
+        return f"{reason}; the real handoff would block the task transient"
+    if conn is not None and task_id and not _dry.active():
         kb._append_event(conn, task_id, "judge_error", {"reason": reason}, run_id=worker_run_id)
         conn.commit()
         if worker_run_id is not None:
@@ -2964,8 +2966,8 @@ class GoalManager:
         if (checkin_minutes <= 0 or minutes <= 0) and not s.incomplete_retry_wait and not orphan:
             return None
         wait = None if (retry_wake := s.incomplete_retry_wait or orphan) else wait_of(s)
-        if not _within_idle_horizon(now, max(s.last_turn_at, s.last_idle_wake_at, s.waiting_since, s.created_at)):
-            return None  # stale/abandoned goal: never wake it out of the blue
+        if not _within_idle_horizon(now, max(s.last_turn_at, s.last_idle_wake_at, s.waiting_since, s.waiting_until, s.created_at)):
+            return None  # stale/abandoned goal: never wake it out of the blue (a timed park counts from its deadline)
         interval = minutes * 60 * min(2 ** s.idle_wakes, _CHECKIN_BACKOFF_CAP)
         capped = s.idle_wakes >= max(0, int(max_checkins))
         if s.waiting_until:

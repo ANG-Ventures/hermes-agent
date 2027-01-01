@@ -121,6 +121,18 @@ def test_a_paused_goal_and_an_abandoned_goal_are_not_woken(mgr):
     assert mgr.idle_wake_prompt() is None
 
 
+def test_a_park_longer_than_the_idle_horizon_still_ends(mgr):
+    """A goal parked to a dated read a day out was taken for an abandoned one and never woken (t_949fdec4)."""
+    mgr.set_report_minutes(0)
+    mgr.wait_for_seconds(24 * 3600, reason="the dated read")
+    mgr.clock["t"] += 24 * 3600 - 1
+    assert mgr.idle_wake_prompt() is None
+    mgr.clock["t"] += goals._IDLE_WAKE_HORIZON_S + 2
+    assert goals.GoalManager("sess").idle_wake_prompt() is None     # nobody polled for 6 h after it: abandoned
+    mgr.clock["t"] -= goals._IDLE_WAKE_HORIZON_S
+    assert goals.GoalManager("sess").idle_wake_prompt()
+
+
 def _race(mgr, monkeypatch, write):
     """Run ``write`` (another process) between the scan's read of the row and its claim."""
     orig = goals.uuid4

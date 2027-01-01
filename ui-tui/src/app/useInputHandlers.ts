@@ -1043,6 +1043,7 @@ export function useInputHandlers(ctx: InputHandlerContext): InputHandlerResult {
       const row = cState.completions[cState.compIdx]
 
       if (row?.text) {
+        cActions.markInserted(row.text)
         cActions.setInput(applyCompletion(cState.input, row.text, cState.compReplace))
       }
 

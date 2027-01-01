@@ -10,6 +10,7 @@ from pathlib import Path
 
 from persistence.sqlite._schema_ddl import NOT_DELETED_ROW_SQL
 from persistence.sqlite._state.keys import prefix_range
+from persistence.sqlite.conversation._store.input_names import inputs_named
 from session_rules.media import hosted_document_references
 
 __all__ = [
@@ -48,42 +49,41 @@ def _held_media_paths(conn, media_root):
     return held
 
 
-def _history_mentions(conn, references, after_id=0):
-    """Candidate paths any transcript row (id > after_id) mentions raw or JSON-escaped, in ONE
-    messages pass. Rows are prefiltered in SQL on the literal text before each candidate's digest
-    directory, so only rows that could name a candidate reach Python's exact substring test. The rows a deleted chat
-    left behind (``deleted_rows``) mention nothing."""
-    # Matched by the content-addressed tail ``<sha256>/<name>`` with either separator, so every
-    # spelling a note can carry (the host path, a sandbox backend's ``to_agent_visible_cache_path``)
-    # counts as a mention.
-    needles = {}
-    for reference in references:
-        raw = reference['path']
-        for tail in (reference['sha256'] + sep + Path(raw).name for sep in ('/', '\\')):
-            needles[tail] = needles[json.dumps(tail)[1:-1]] = raw
-    prefixes = sorted({reference['sha256'] for reference in references})
-    # The digests are ONE bound JSON array, never one ``instr`` term each: the statement's size
-    # must not grow with the candidate count (SQLite's expression-depth limit fails at ~1000 terms).
-    query = ('WITH digests(value) AS MATERIALIZED (SELECT value FROM json_each(?)) SELECT content FROM messages '
-             f'WHERE {NOT_DELETED_ROW_SQL} AND EXISTS (SELECT 1 FROM digests WHERE instr(content, digests.value))' + (' AND id>?' if after_id else ''))
+# The digests are ONE bound JSON array, never one ``instr`` term each: the statement's size
+# must not grow with the candidate count (SQLite's expression-depth limit fails at ~1000 terms).
+# The rows a deleted chat left behind (``deleted_rows``) mention nothing.
+_MENTIONS_SQL = ('WITH digests(value) AS MATERIALIZED (SELECT value FROM json_each(?)) SELECT CAST(content AS BLOB) FROM messages '
+                 f'WHERE id>? AND {NOT_DELETED_ROW_SQL} AND EXISTS (SELECT 1 FROM digests WHERE instr(content, digests.value))')
+
+
+def _needles(reference):
+    """How a message can mention *reference*: by the content-addressed tail ``<sha256>/<name>`` with either separator, raw
+    or JSON-escaped, so every spelling a note can carry (the host path, a sandbox backend's
+    ``to_agent_visible_cache_path``) counts."""
+    tails = [reference['sha256'] + sep + Path(reference['path']).name for sep in ('/', '\\')]
+    return sorted({*tails, *(json.dumps(tail)[1:-1] for tail in tails)})
+
+
+def _mentioned_after(conn, references, after_id):
+    """The paths that a message with an id above *after_id* mentions. SQL picks the messages on the literal text before each
+    candidate's digest directory, so only rows that could name a candidate reach the exact test."""
+    digests = json.dumps(sorted({reference['sha256'] for reference in references}))
+    needles = {needle: reference['path'] for reference in references for needle in _needles(reference)}
     mentioned = set()
-    for (content,) in conn.execute(query, (json.dumps(prefixes), *((after_id,) if after_id else ()))):
-        text = content.decode('utf-8', 'replace') if isinstance(content, bytes) else str(content)
+    for (content,) in conn.execute(_MENTIONS_SQL, (digests, after_id)):
+        text = content.decode('utf-8', 'replace')
         mentioned.update(raw for needle, raw in needles.items() if needle in text)
     return mentioned
 
 
 def history_mentions(holder, references):
-    """``(watermark, mentioned)``: the highest ``messages.id`` and the mentioned paths, from one read snapshot."""
+    """``(watermark, mentioned)``: the highest ``messages.id`` and the paths a message up to it mentions, an index lookup
+    (``input_names``); None while the store cannot tell. A message that comes to mention a path meanwhile has a higher id, or
+    an admission holds the path."""
     with holder._read_ctx() as conn:
-        conn.execute('BEGIN')  # one snapshot: the id watermark and the scan agree
-        try:
-            last_id = conn.execute('SELECT coalesce(max(id), 0) FROM messages').fetchone()[0]
-            seen = _history_mentions(conn, references)
-        finally:
-            if conn.in_transaction:
-                conn.execute('ROLLBACK')
-    return last_id, seen
+        last_id = conn.execute('SELECT coalesce(max(id), 0) FROM messages').fetchone()[0]
+        named = inputs_named(conn, {reference['path']: (reference['sha256'], _needles(reference)) for reference in references})
+    return None if named is None else (last_id, named)
 
 
 def unheld_media(holder, references, *, after_id, retain_history, media_root):
@@ -91,7 +91,7 @@ def unheld_media(holder, references, *, after_id, retain_history, media_root):
     def collect(conn):
         held = _held_media_paths(conn, media_root)
         if retain_history:
-            held |= _history_mentions(conn, references, after_id=after_id)
+            held |= _mentioned_after(conn, references, after_id)
         return [reference for reference in references if reference['path'] not in held], held
     return holder._execute_write(collect)
 

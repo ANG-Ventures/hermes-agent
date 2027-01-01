@@ -60,6 +60,7 @@ from hermes_cli.auth_oauth_grants import (
     uses_single_use_refresh_grants,
 )
 from hermes_cli.config import get_env_value_prefer_dotenv
+from hermes_cli.shared_reads import live_reads, reads_are_shared
 from hermes_constants import OPENROUTER_BASE_URL
 
 logger = logging.getLogger("agent.credential_pool")
@@ -889,6 +890,11 @@ def load_pool(provider: str) -> CredentialPool:
     stored_priority = {entry.id: entry.priority for entry in entries}
     seeded, owns_provider = hydrate_pool_rows(provider, entries, disk_ids)
     changed |= seeded
+    if changed and reads_are_shared():
+        # Fork: a key this picker listing read earlier looks like a rotation of a newer stored row, and writing that
+        # clears the row's cooldown. Only what the files say now is written (t_84b088a6).
+        with live_reads():
+            return load_pool(provider)
     # A key variable first seen on this load can take a stored row's place (declared order): that order is
     # this load's to write, or the store's old priority for the moved row comes back and ties with the new one.
     reordered |= provider != "anthropic" and any(stored_priority.get(e.id, e.priority) != e.priority for e in entries)

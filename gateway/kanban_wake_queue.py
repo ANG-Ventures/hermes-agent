@@ -17,6 +17,14 @@ status since the older one was claimed (its verdict would be refused as ``state 
 takes the older one's place in line and carries its text; the older claim closes with outcome ``merged``
 and ``merged_into``, in the same write. A ``mechanical_wake`` never merges either way: each one reports its
 own job. A wake whose child has started is never merged.
+
+The line of a lost wake ends with "; a later wake for this card ..." when :func:`_later_wake` finds one. That read
+chooses words only, so a slow one never holds the line: when it takes over ``WORDING_WAIT_S``, or is skipped because
+an earlier one has not ended, the line goes out without the suffix. A line without it does not say that there is no
+later wake. The read waits for ``kanban_boomerang_wake._LOCK``, which every read and write of the wake state holds.
+With ``records.owed_wakes`` on **or in shadow** that includes asking the cards' boards, over ssh when they are on
+another computer: one hold may then last ``kanban_coordinator.CALL_S`` (see ``kanban_wake_rows``). So nothing on the
+event loop may take that lock, and building a ``BoomerangWakeState`` takes it.
 """
 from __future__ import annotations
 
@@ -24,18 +32,22 @@ import asyncio
 import bisect
 import contextvars
 import hashlib
+import itertools
 import json
 import logging
 import os
 import re
 import time
+from concurrent.futures import Future
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Awaitable, Callable, Literal, Optional
 
+from agent.daemon_pool import DaemonThreadPoolExecutor
 from gateway.kanban_watchers_common import _run_in_fresh_context, _tick_step_failed
+from terminal_backends.delegated_child_qos import CARD_EVENT_HELPER
 from hermes_cli.kanban_identity import actor_evaluation
 from hermes_cli.sqlite_util import is_busy_error
 from hermes_constants import get_hermes_home
@@ -59,6 +71,7 @@ HOUSEKEEPING_KINDS = frozenset({
     "continuation_observed", "placement_affinity_warn", "retention_shadow",   # a log of what a switched-off rule would do
     "allocation_wait",                                              # no host is free yet: the card stays ready
     "dispatch_scope_partial", "dispatch_scope_unknown", "dispatch_collision_warning",   # the file overlap check's notes
+    "boomerang_helper_answer",                                      # another event's helper answered
     "notify_suppressed"})                                           # a chat line was withheld
 #: An unreadable board is tried this often before the wake goes to the home its claim names.
 _CHECK_TRIES, _CHECK_RETRY_S = 3, 2.0
@@ -153,6 +166,119 @@ class WakeQueue:
 QUEUE = WakeQueue()
 
 
+# --- the ledger row of a closed claim (t_54a213a4) ----------------------------------------
+
+#: What every row has, null when that stage did not happen (each field: the kanban docs page, "The wake ledger").
+_ROW_FIELDS = ("event_ts", "queued_at", "slot_at", "child_started_at", "child_mode", "child_route", "fallback")
+LEDGER_FIELDS = frozenset({*_ROW_FIELDS, "child_ran"})
+NO_REASON = "no reason recorded"
+EPISODE_ANSWERED = "the review's first helper already answered it"
+ON_BOARD = "its verdict was already on the board"
+RESTART_CUT = "a gateway restart cut it; the wake runs again"
+
+
+def ledger_row(claim: dict, was: Optional[str] = None) -> dict:
+    """``claim``, completed as its ledger row when this write closes it; ``was``: its state before. Every close goes
+    through here. A missing reason is a bug that must not cost the wake: the row says so and the log warns. A session
+    ask (no board event) is not a card event and stays as it is."""
+    if claim.get("state") != "terminal" or was == "terminal" or claim.get("event_id") is None:
+        return claim
+    row = {**dict.fromkeys(_ROW_FIELDS), **claim, "child_ran": bool(claim.get("child_mode"))}
+    row["finished_at"] = claim.get("finished_at") or time.time()
+    if claim.get("blocked_budget_exhausted"):   # past the queue (``run_queued``); open, it keeps them for a restart
+        row["queued_at"] = row["slot_at"] = None
+    if not str(claim.get("reason") or "").strip():
+        logger.warning("kanban boomerang-wake: %s closed without a reason (outcome %s)", claim.get("key"), claim.get("outcome"))
+        row["reason"] = NO_REASON
+    return row
+
+
+class ChildRun:
+    """The helpers of one wake, as its ledger row names them. Filled from the child's thread and its watcher."""
+
+    def __init__(self) -> None:
+        self.fields: dict = {}   # of the claim; no ``child_*`` while no helper has run
+        self._routes: list[str] = []
+        self._ids: dict[str, str] = {}   # a planned route that names a slot -> the same route with its model id
+        self._mode = ""
+        self.moved_to: Optional[str] = None   # where the last helper's own fallback list took it
+
+    def trying(self, route: str, mode: str) -> None:
+        self._routes.append(route)
+        self._mode, self.moved_to = mode, None
+        self._note_tried()
+
+    def _note_tried(self) -> None:
+        tried = [route for route, _again in itertools.groupby(self._ids.get(r, r) for r in self._routes)]
+        if len(tried) > 1:   # also when the last one never started
+            self.fields = {**self.fields, "fallback": tried}   # a new dict: the watcher may be reading the old one
+
+    def ran(self, started_at: Optional[float]) -> None:
+        last = self._routes[-1]
+        self.fields = {"child_started_at": started_at, **self.fields, "child_mode": self._mode,
+                       "child_route": self._ids.get(last, last)}
+
+    def ended(self, result: dict) -> dict:
+        """``result``, the child's entry of ``delegate_task``. One that made no call and did not complete never ran."""
+        if not (result.get("api_calls") or result.get("status") == "completed"):
+            return result
+        on, planned = result.get("route") or {}, self._routes[-1]
+        if on.get("fallback_activated"):   # its own chain took over: the route it ended on
+            self.moved_to = f"{on.get('provider') or '?'}/{on.get('model') or '?'}"
+            self._routes.append(self.moved_to)
+        elif result.get("model"):
+            self._ids[planned] = f"{planned.partition('/')[0]}/{result['model']}"
+        self._note_tried()
+        # Its own clock, which starts after the delegate queue; it stops before the child is torn down, so a start the
+        # watcher missed reads late by that much. No clock: null, never a guess.
+        took = result.get("duration_seconds")
+        self.ran(None if took is None else time.time() - float(took))
+        return result
+
+
+#: The run of the wake whose task this is; None in a session ask.
+CHILD_RUN: contextvars.ContextVar[Optional[ChildRun]] = contextvars.ContextVar("wake_child_run", default=None)
+
+
+def child_run(route: str, mode: str) -> ChildRun:
+    """A helper is about to be asked for on ``route``: the wake's record (a throwaway one in a session ask)."""
+    run = CHILD_RUN.get() or ChildRun()
+    run.trying(route, mode)
+    return run
+
+
+def moved_to() -> Optional[str]:
+    run = CHILD_RUN.get()
+    return run.moved_to if run else None
+
+
+def child_seen(record: dict) -> dict:
+    """The claim's fields once the child is in the live registry: a restart may leave nothing else that says it ran."""
+    child = {"child_session": record["session_id"], "subagent_id": record.get("subagent_id")}
+    run = CHILD_RUN.get()
+    if run is None or record.get("status") == "queued":
+        return child
+    run.ran(record.get("started_at"))
+    return {**child, **run.fields}
+
+
+async def recorded(entry: dict, state: Any, child: Awaitable[tuple]) -> tuple:
+    """``child``'s result, with what ran put on the claim before anything closes it."""
+    from gateway import kanban_boomerang_wake as ah
+
+    try:
+        return await child
+    finally:
+        run = CHILD_RUN.get()
+        if run is not None and run.fields:
+            try:
+                live = await asyncio.to_thread(state.get_claim, entry["key"]) or {}
+                if any(live.get(k) != v for k, v in run.fields.items()):   # else the watcher wrote all of it
+                    await asyncio.to_thread(state.update_claim, entry["key"], unless_state=(ah.STATE_TERMINAL,), **run.fields)
+            except Exception as exc:  # health: allow BLE001 -- the row is a record: the verdict goes on without it
+                logger.warning("kanban boomerang-wake: what ran for %s not recorded: %s", entry["key"], exc)
+
+
 def _merged_text(new: dict, old: dict) -> str:
     text, earlier = str(new.get("wake_text") or ""), str(old.get("wake_text") or "")
     head = f"[merged: an earlier wake on this card, row {old.get('row')}, event {old.get('event_id')}, waited behind this one]"
@@ -217,14 +343,65 @@ def restart_successors(claims: dict) -> dict:
     return {k.rpartition("#restart")[0]: k for _n, k in found}
 
 
+def started_as(key: str) -> Optional[str]:
+    """The key under which the helper now running for the claim *key* was started, or None when none runs. The files
+    call a retried claim ``<key>#restartN`` and the rows call it *key*: with ``records.owed_wakes`` switched on while
+    that helper runs, its task keeps the name of the files."""
+    from gateway import kanban_boomerang_wake as ah
+
+    task = ah._INFLIGHT.get(key)
+    if task is not None and not task.done():
+        return key
+    return next((k for k, t in list(ah._INFLIGHT.items())
+                 if k.startswith(key + "#") and not k.endswith("#cancel") and not t.done()), None)
+
+
+def keep_started_names(data: dict, archived: dict) -> None:
+    """The other way round, for that helper's own reads and writes, which go on through the state it was started with:
+    its claim, which the import stored under *key*, is ``<key>#restartN`` to it again. Of the
+    claim that was cut the import kept nothing: *archived* has it, or it is said here as the files say it."""
+    from gateway import kanban_boomerang_wake as ah
+
+    claims = data.get("claims")
+    if not isinstance(claims, dict):
+        return
+    for name, task in list(ah._INFLIGHT.items()):
+        key, renamed, _ = name.partition("#")
+        if not renamed or name.endswith("#cancel") or name in claims or key not in claims or task.done():
+            continue
+        claim = claims[key]
+        claims[name] = dict(claim, key=name)
+        if claim.get("state") != ah.STATE_TERMINAL:
+            claims[key] = archived.get(key) or dict(claim, state=ah.STATE_TERMINAL, outcome="redispatched_after_restart",
+                                                    redispatched_as=name, reason=RESTART_CUT)
+        for did, row in ah.BoomerangWakeState._handbacks_of(data).items():
+            if row.get("claim_key") == key:
+                data["handbacks"][did] = dict(row, claim_key=name)
+
+
+#: State files last written by a state that does not mirror to the shadow rows: one made before the switch went to
+#: shadow, which its helper or its reconcile pass still uses. The next read in shadow records what differs.
+UNMIRRORED: set[Path] = set()
+
+
+def mark_write(state: Any, data: dict) -> None:
+    """What a write of the state file says of its writer, for the states of the other modes."""
+    mode = getattr(state, "mode", None)
+    if mode != "on":
+        data.pop("rows", None)   # kanban_wake_rows.ROWS_MARK
+    if mode != "shadow":
+        UNMIRRORED.add(state.path)
+
+
 def claim_outcomes(board: Optional[str], task_id: str, event_ids: list) -> dict:
     """event id -> the outcome so far of the claim that owns the event's wake; no entry without a claim (blocking)."""
     from gateway import kanban_boomerang_wake as ah
 
     state = ah.BoomerangWakeState()
-    if not event_ids or not state.path.exists():
+    rows = ah._row_mode(state)   # they are on the board, also when the file is gone
+    if not event_ids or not (rows or state.path.exists()):
         return {}
-    if ah._row_mode(state):   # the closed ones are read by event
+    if rows:   # the closed ones are read by event
         claims = state.claims_of([ah.claim_key(board, task_id, i) for i in event_ids])
     else:
         with ah._LOCK:
@@ -259,7 +436,7 @@ async def back_in_line(runner: Any, state: Any, claims: dict, run: Callable[[Any
     await refresh_cap()
     entries = [e for e in await asyncio.to_thread(_free_slots, state, keys) if not ah._alive(e["key"])]
     for entry in sorted(entries, key=lambda e: float(e["queued_at"])):
-        ah._INFLIGHT[entry["key"]] = asyncio.ensure_future(run_queued(runner, entry, state, run))
+        ah.track(entry["key"], run_queued(runner, entry, state, run))
     logger.info("kanban boomerang-wake: %d waiting wakes back in line", len(entries))
     return {e["key"] for e in entries}
 
@@ -284,6 +461,7 @@ async def run_queued(runner: Any, entry: dict, state: Any,
         return
     key, was_waiting = entry["key"], never_started(entry) and not entry.get("slot_at")
     _SLOT.set(key)
+    CHILD_RUN.set(ChildRun())
     ticket, absorbed = QUEUE.enter(entry)
     waited = not ticket.turn.done()
     if QUEUE.restored:   # else the boot's reconcile_tick publishes once for all of them
@@ -335,8 +513,9 @@ def _write_wait(entry: dict, absorbed: list[dict], state: Any, waited: bool) -> 
             return []
         done = [old for old in absorbed if (claims.get(old["key"]) or {}).get("state") not in closed]
         for old in done:
-            claims[old["key"]] = {**claims[old["key"]], "state": ah.STATE_TERMINAL, "outcome": "merged",
-                                  "merged_into": entry["key"], "finished_at": time.time()}
+            claims[old["key"]] = ledger_row({
+                **claims[old["key"]], "state": ah.STATE_TERMINAL, "outcome": "merged", "merged_into": entry["key"],
+                "reason": "a newer wake of this card took it over while it waited"})
         data["claims"] = claims
         state._write(data)
     return done
@@ -371,11 +550,13 @@ def merge_hold_stop_file_path() -> Path:
     return get_hermes_home() / "state" / MERGE_HOLD_STOP_FILE
 
 
-def merge_hold(task_id: str, read_comments: Callable[[], list]) -> bool:
+def merge_hold(task_id: str, read_comments: Callable[[], list], row_open: Callable[[], bool]) -> bool:
     """An operator's ``merge-hold: <reason>`` comment is active on the card, by the lander's own rule (hermes-home
     ``land_on_approve.merge_hold_reason``): the newest line of an operator writing outside a worker run wins, and
-    ``merge-hold: release`` lifts it. Comments that cannot be read count as a hold. False while the row's stop file
-    is present."""
+    ``merge-hold: release`` lifts it. A comment is stored without its indent, so an indented release, which is an
+    example, reads here like a real one: ``row_open`` (``kanban_records_pr_state.card_held``) also holds the card. A card
+    held before it had rows goes by its comments alone. What cannot be read counts as a hold. False while the row's
+    stop file is present."""
     from hermes_cli.kanban_close_on_guard import comment_can_hold
 
     if merge_hold_stop_file_path().exists():
@@ -386,15 +567,18 @@ def merge_hold(task_id: str, read_comments: Callable[[], list]) -> bool:
             lines = _MERGE_HOLD_RE.findall(c.body or "")
             if lines and c.run_id is None and comment_can_hold(c.author, c.body):
                 held = lines[-1].strip().lower() != "release"
+        return held or row_open()
     except Exception as exc:  # health: allow BLE001 -- unread comments may hold a hold: the owner reads the PR
         logger.warning("kanban boomerang-wake: comments of %s not read for a merge-hold (%s); surfacing", task_id, exc)
         return True
-    return held
 
 
-def classify_now(kb: Any, conn: Any, task: Any, ev: Any, retries: int, pr_health: Any, memo: dict) -> Any:
-    """The disposition of one card event against ``task`` as given (blocking: PR health)."""
+def classify_now(kb: Any, conn: Any, task: Any, ev: Any, retries: int, pr_health: Any, memo: dict,
+                 hold_open: Optional[bool] = None) -> Any:
+    """The disposition of one card event against ``task`` as given (blocking: PR health). ``hold_open``: the card's
+    hold row, when the caller read it; else it is read on ``conn``."""
     from gateway import kanban_boomerang_wake as ah
+    from hermes_cli.kanban_records_pr_state import card_held
 
     payload = ev.payload
     if ev.kind == "review_requested":
@@ -403,7 +587,8 @@ def classify_now(kb: Any, conn: Any, task: Any, ev: Any, retries: int, pr_health
                                     pr_health, memo)
         payload["human_reviewer"] = ah.human_reviewer(ev.payload, task)
         payload["operator_read"] = ah.operator_read(task)
-        payload["merge_hold"] = merge_hold(tid, lambda: kb.list_comments(conn, tid))
+        payload["merge_hold"] = merge_hold(tid, lambda: kb.list_comments(conn, tid),
+                                           lambda: card_held(conn, tid) if hold_open is None else hold_open)
         payload["park_return"] = ah.park_return(ev.payload, task)
     return ah.classify_event(ev.kind, payload, task, retries)
 
@@ -510,9 +695,9 @@ def start_check(runner: Any, claim: dict, state: Any) -> StartCheck:
         return StartCheck("drop", "the review was answered", home)
     # A crash wake already counted its own retry when it was claimed.
     retries = 0 if claim.get("row") == "crash_first_occurrence" else state.retries(tid)
-    # The review's own run and the comments are all the classifier reads from the board: they are on ``card``.
+    # The review's own run, the comments and the hold row are all the classifier reads from the board: they are on ``card``.
     read = SimpleNamespace(get_run=lambda _conn, _run_id: card.run, list_comments=lambda _conn, _tid: card.comments)
-    disp = classify_now(read, None, card.task, ev, retries, ah._health_fn(), {})
+    disp = classify_now(read, None, card.task, ev, retries, ah._health_fn(), {}, card.hold_open)
     switched = disp.row in (ah.ROW_REVIEW_DEADMAN, ah.ROW_MECHANICAL_WAKE) and not ah.row_enabled(disp.row)
     if disp.verdict != AUTO or switched:
         return StartCheck("surface", f"the card is now the owner's to read (row {disp.row}{', off' if switched else ''})", home)
@@ -549,6 +734,7 @@ async def _start(runner: Any, entry: dict, state: Any) -> Optional[dict]:
     live = await asyncio.to_thread(state.get_claim, entry["key"]) or entry
     if live.get("state") in closed:
         return None
+    live = {**live, "slot_at": time.time()}   # its turn came, and ends here
     logger.info("kanban boomerang-wake: %s starts no child after its wait: %s (%s) delegation=%s", entry["task_id"],
                 check.reason, check.verdict, entry.get("delegation_id"))
     await _close_ledger(entry, "owner_review" if check.verdict == "surface" else "dropped")
@@ -584,7 +770,7 @@ async def _drop(entry: dict, state: Any, reason: str, *, comment: bool = True) -
     if comment:
         await asyncio.to_thread(_drop_comment, entry, reason)
     await asyncio.to_thread(state.update_claim, entry["key"], unless_state=(ah.STATE_CANCELLED, ah.STATE_TERMINAL),
-                            state=ah.STATE_TERMINAL, outcome="dropped", reason=reason, finished_at=time.time())
+                            state=ah.STATE_TERMINAL, outcome="dropped", reason=reason, slot_at=entry.get("slot_at"))
 
 
 def done_parts(row: dict, delegation_id: str) -> Optional[set]:
@@ -602,20 +788,47 @@ def done_parts(row: dict, delegation_id: str) -> Optional[set]:
 
 
 LOST_PREFIX = "⚠️ boomerang-wake lost "
+HANDED_OVER = "the wake was handed over"   # the session accepted it; a busy queue, a stop or a crash can still lose it
+TO_HERE = " to this session"
+INSTEAD = " here instead"
+TO_OWNER = " to the card's owner session, not to this chat"
+# limit-reason: two local reads take ms; each may wait for a board on another computer for 600 s (CALL_S)
+WORDING_WAIT_S = 10.0
+_WORDING_READS = DaemonThreadPoolExecutor(max_workers=1, thread_name_prefix="wake-line-read")
+_unanswered: Optional[Future] = None   # the read that outlived its wait; until it ends, lines go out without a read
 
 
 def lost_lines(task_id: str, reason: str) -> dict:
     """The chat line of a wake whose helper gave no result, for each end of its re-surface: ``send_part`` posts
-    ``delivered_line`` once the owner session has the wake (nothing is lost then), else ``line``. The line goes to the
+    ``delivered_line`` once the owner session accepted the wake, else ``line``. The line goes to the
     claim's ``route``; ``delivered_away_line`` is for a route that is not the owner session's chat."""
     why = reason.removeprefix("gateway restart, ")
     cut = why != reason
-    delivered = (f"boomerang-wake {task_id}: {'helper cut by a gateway restart' if cut else 'no helper result'} "
-                 f"({why}); the wake was delivered to ")
+    accepted = (f"boomerang-wake {task_id}: {'helper cut by a gateway restart' if cut else 'no helper result'} "
+                f"({why}); {HANDED_OVER}")
     return {
         "line": f"{LOST_PREFIX}{task_id} (reason: {reason})" + ("; the wake was NOT delivered" if cut else ""),
-        "delivered_line": delivered + "this session",
-        "delivered_away_line": delivered + "the card's owner session, not to this chat"}
+        "delivered_line": accepted + TO_HERE,
+        "delivered_away_line": accepted + TO_OWNER}
+
+
+def no_helper_lines(task_id: str, reason: str, busy_s: Optional[float] = None) -> dict:
+    """The chat lines of a wake no helper handled: it failed (``reason``), or none ran because the session stayed busy
+    for ``busy_s``. ``delivered_line`` once the session accepted the wake (t_71436b28), ``owed_line`` while a refused
+    wake is still tried again (t_afe3da49). One that was given up on keeps the row's ``line``, which says failed."""
+    cause = reason.removeprefix("child failed: ").removeprefix("dispatch failed: ") or "no reason given"
+    why = (f"boomerang-wake {task_id}: "
+           + (f"no helper handled it ({cause}); " if busy_s is None else
+              f"no helper ran (this session was busy for {busy_s:.0f} s); "))
+    return {"owed_line": why + "the wake is not handed over yet", "delivered_line": why + HANDED_OVER + INSTEAD,
+            "delivered_away_line": why + HANDED_OVER + TO_OWNER}
+
+
+def line_kind(text: str) -> str:
+    """Which line this is, for the log: its fixed opening words and whether it says the wake was handed over. The rest
+    can hold a card's own text."""
+    opening = " ".join(word for word in text.split(":", 1)[0].split() if not word.startswith(("t_", "(")))
+    return f"{opening!r}, wake handed over: {'yes' if HANDED_OVER in text else 'not said'}"
 
 
 def _route_is_home(runner: Any, handback: dict) -> bool:
@@ -638,6 +851,26 @@ def _route_is_home(runner: Any, handback: dict) -> bool:
     return hr.same_chat(target, getattr(origin.platform, "value", origin.platform), origin.chat_id, origin.thread_id)
 
 
+async def _for_wording(read: Callable[..., Any], *args: Any, unread: Any) -> Any:
+    """``read(*args)`` off the loop, or ``unread`` when it fails or takes over ``WORDING_WAIT_S``. Only the wording of
+    an owed line depends on it, so it must not hold the line. The wait ends, the read does not: all of them share one
+    thread, and none is tried while an unanswered one still has it."""
+    global _unanswered
+    try:
+        if _unanswered is not None and not _unanswered.done():
+            raise TimeoutError("an earlier read has not ended")
+        job = _WORDING_READS.submit(read, *args)
+        try:
+            return await asyncio.wait_for(asyncio.wrap_future(job), WORDING_WAIT_S)
+        finally:
+            if not job.cancel():   # running or done; one that still waited for the thread is dropped
+                _unanswered = job
+    except Exception as exc:  # health: allow BLE001 -- the line is owed whatever this read says
+        logger.warning("kanban boomerang-wake: %s for the line of %s not read: %r", read.__name__,
+                       args[-1].get("task_id"), exc)
+        return unread
+
+
 def _later_wake(state: Any, handback: dict) -> str:
     """What a lost line adds when a later wake of its card is open (blocking), else "". It never replaces the line: the
     later wake does not carry this one's text."""
@@ -655,8 +888,8 @@ def _later_wake(state: Any, handback: dict) -> str:
 
 
 async def send_part(runner: Any, state: Any, handback: dict, part: str, failure: dict, *, handled: bool,
-                    arrived: bool, turn_failed: bool) -> bool:
-    """One part of a pending handback; ``failure`` says why it was not taken."""
+                    arrived: bool, turn_failure: Optional[dict]) -> bool:
+    """One part of a pending handback; ``failure`` says why it was not taken, ``turn_failure`` why its turn just was not."""
     from gateway import kanban_boomerang_wake as ah
 
     token = ah._SEND_FAILURE.set(failure)
@@ -664,20 +897,24 @@ async def send_part(runner: Any, state: Any, handback: dict, part: str, failure:
         if part == ah.PART_TURN:
             return await ah.resurface(runner, handback, handback.get("turn"))
         if handled:
-            return await ah._deliver_handled_line(runner, handback, handback, turn_failed=turn_failed)
-        # ``delivered_line`` says the wake arrived: only on the turn part's receipt (``arrived``), never for a turn
-        # that is still owed or was dead-lettered.
-        line = (handback.get("delivered_line") if arrived else None) or handback.get("line")
+            refused = turn_failure is not None or bool(handback.get("turn_failed"))
+            return await ah._deliver_handled_line(runner, handback, handback, turn_failed=refused)
+        # ``delivered_line``: only on the turn part's receipt (``arrived``), never for a turn that is still owed or
+        # was dead-lettered. That receipt is the session's acceptance, not a turn, so the line never says delivered.
+        accepted = handback.get("delivered_line") if arrived else None
         away = handback.get("delivered_away_line") if arrived else None
-        if away and not await asyncio.to_thread(_route_is_home, runner, handback):
-            line = away
-        line = str(line or "")
+        if away and not (here := await _for_wording(_route_is_home, runner, handback, unread=None)):
+            # unread: names no session
+            accepted = away if here is False else accepted.removesuffix(TO_HERE).removesuffix(INSTEAD)
+        later = ""
         if str(handback.get("line") or "").startswith(LOST_PREFIX):
-            try:
-                line += await asyncio.to_thread(_later_wake, state, handback)
-            except Exception as exc:  # health: allow BLE001 -- the line is owed whatever the other claims say
-                logger.warning("kanban boomerang-wake: later wakes of %s not read: %s", handback.get("task_id"), exc)
-        return await ah.post_line(runner, handback, line)
+            later = await _for_wording(_later_wake, state, handback, unread="")
+        if accepted:   # the replace: a line stored by a gateway from before t_b43bcc62
+            accepted = accepted.replace("the wake was delivered", HANDED_OVER) + "; whether a turn ran on it is not known"
+        # Refused, but not for good: the turn is tried again, so its wake has not failed.
+        owed = turn_failure is not None and not (turn_failure.get("ended") or turn_failure.get("permanent"))
+        line = accepted or (handback.get("owed_line") if owed else None) or handback.get("line")
+        return await ah.post_line(runner, handback, str(line or "") + later)
     finally:
         ah._SEND_FAILURE.reset(token)
 
@@ -703,7 +940,8 @@ async def _surface(runner: Any, entry: dict, state: Any, reason: str) -> None:
         text = ah.finding_text(entry, {"summary": why}, "owner assessment required")
     handback = ah.handback_row(entry, {"summary": why, "action": "resurface"}, turn_text=text)
     await asyncio.to_thread(state.update_claim, entry["key"], state=ah.STATE_TERMINAL, outcome="owner_review",
-                            reason=why, resurfaced=True, resurface_delivered=False, handback=handback)
+                            reason=why, slot_at=entry.get("slot_at"), resurfaced=True, resurface_delivered=False,
+                            handback=handback)
     if blocked:
         try:
             await asyncio.to_thread(ah.record_surface, entry, why)
@@ -751,6 +989,7 @@ def unless_stopped(entry: dict, state: Any, run: Callable[..., tuple], *args: An
     and has its own switch."""
     if entry.get("event_id") is not None:
         refuse_if_stopped(state)
+        CARD_EVENT_HELPER.set(True)   # in this child's own copy of the context (_run_child_watched)
     return run(*args)
 
 
@@ -834,6 +1073,24 @@ def _page_unreadable(path: Path, exc: OSError) -> None:
     logger.error("kanban boomerang-wake: %s", fault)
     if not start_page(_PAGER, f"{path.stem}.unreadable-{version}{path.suffix}", f"⚠️ boomerang-wake: {fault}."):
         logger.error("kanban boomerang-wake: the unreadable state file %s was not paged", path)
+
+
+def append_records(path: Path, records: list) -> None:
+    """Append ``records`` as JSON lines, fsynced. A torn tail (crash mid-append) is closed with a
+    newline first, so a new record never joins the fragment (Prism e9d482d1e7d6 / 12cc7535efb9)."""
+    if not records:
+        return
+    payload = "".join(json.dumps(r, sort_keys=True) + "\n" for r in records).encode("utf-8")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a+b") as fh:
+        fh.seek(0, os.SEEK_END)
+        if fh.tell():
+            fh.seek(-1, os.SEEK_END)
+            if fh.read(1) != b"\n":
+                payload = b"\n" + payload
+        fh.write(payload)
+        fh.flush()
+        os.fsync(fh.fileno())
 
 
 def read_state(path: Path) -> tuple[dict, Optional[str]]:

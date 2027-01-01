@@ -123,7 +123,7 @@ class GatewayGoalCommandsMixin:
                     text=text,
                     message_type=event.message_type if media else MessageType.TEXT,
                     source=event.source,
-                    message_id=event.message_id if kickoff else None,
+                    message_id=event.message_id if kickoff else None, delivery_id=event.delivery_id if kickoff else None,
                     metadata=inbound_record.display_metadata(event) if kickoff else {},
                     edit_revision=event.edit_revision if kickoff else None,  # an edited /goal: own admission id
                     channel_prompt=event.channel_prompt if kickoff else None,
@@ -133,6 +133,7 @@ class GatewayGoalCommandsMixin:
                     media_types=list(event.media_types) if media else [],
                     media_text_inlined=list(event.media_text_inlined) if media else [],
                     media_filenames=list(event.media_filenames) if media else [],
+                    _one_message=inbound_record.one_message(event),
                 )
                 if not kickoff:
                     from session_rules.automation import goal_round_key

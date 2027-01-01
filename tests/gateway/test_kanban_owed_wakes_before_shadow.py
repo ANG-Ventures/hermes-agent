@@ -8,12 +8,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from gateway import kanban_home_link as khl, kanban_wake_defer as defer, kanban_watchers_notifier as notifier
-from gateway.config import GatewayConfig
+from gateway import kanban_home_link as khl, kanban_owner_wake as owner, kanban_wake_defer as defer
+from gateway import kanban_watchers_notifier as notifier
+from gateway.config import GatewayConfig, Platform
 from gateway.kanban_home_link import home_link
-from gateway.session import SessionStore
+from gateway.session import SessionSource, SessionStore
 from tests.gateway import test_kanban_notifier_conversation as conversation_board
-from tests.gateway.test_kanban_owed_wakes_switch import MODES, Away, chat, gateway, mismatches, tick, turns
+from tests.gateway.test_kanban_owed_wakes_switch import MODES, Away, block, chat, gateway, mismatches, tick, turns
 from tests.gateway.test_kanban_wake_defer import _human_review_task
 from tests.hermes_cli import kanban_records_board as rec
 from hermes_cli import conversations, kanban_db as kb, kanban_db_connect as kbc, kanban_db_notify as kbn
@@ -353,17 +354,17 @@ def three_wakes(rig, request):
     assert rig.states() == [(request.param,)] * 3
 
 
-def test_wakes_held_for_an_unread_routing_index_are_paged_once(rig, three_wakes, unread_routes, monkeypatch, caplog):
+@pytest.fixture
+def episode(rig, monkeypatch, caplog):
+    """``at(runner, seconds)``: one tick then. ``pages`` sent, and what was ``said()`` in the log about wakes."""
     clock, pages = [1000.0], []
     monkeypatch.setattr(khl, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     monkeypatch.setattr("hermes_cli.kanban._notify_script_path", lambda: "notify.py")
     monkeypatch.setattr(khl, "subprocess", SimpleNamespace(
         DEVNULL=None, SubprocessError=OSError,
         run=lambda cmd, **kw: pages.append(cmd[cmd.index("--send") + 1]) or SimpleNamespace(returncode=0)))
-    runner = gateway(rig)
-    runner.session_store = rig.store
 
-    def at(seconds):
+    def at(runner, seconds):
         clock[0] = 1000.0 + seconds
         tick(rig, monkeypatch, runner)
         for thread in threading.enumerate():
@@ -371,7 +372,19 @@ def test_wakes_held_for_an_unread_routing_index_are_paged_once(rig, three_wakes,
                 thread.join()
 
     def said():
-        return [r for r in caplog.records if "wake" in r.getMessage() and r.levelname in ("WARNING", "ERROR")]
+        return [r for r in caplog.records if r.name.startswith("gateway") and "wake" in r.getMessage()
+                and r.levelname in ("WARNING", "ERROR")]
+
+    return SimpleNamespace(at=at, pages=pages, said=said)
+
+
+def test_wakes_held_for_an_unread_routing_index_are_paged_once(rig, three_wakes, unread_routes, episode, caplog):
+    pages, said = episode.pages, episode.said
+    runner = gateway(rig)
+    runner.session_store = rig.store
+
+    def at(seconds):
+        episode.at(runner, seconds)
 
     for seconds in (0, 5, 299):
         at(seconds)
@@ -392,6 +405,108 @@ def test_wakes_held_for_an_unread_routing_index_are_paged_once(rig, three_wakes,
     assert "read again after 604s" in said()[-1].getMessage()
     at(1000)
     assert len(pages) == 1 and len(said()) == 3
+
+
+@pytest.mark.parametrize("restarted, damaged", [(False, "file"), (True, "file"), (False, "rows")])
+def test_wakes_held_for_an_unread_conversation_store_are_paged_once(rig, episode, monkeypatch, caplog, restarted,
+                                                                    damaged):
+    pages, said, store = episode.pages, episode.said, str(rig.home / "chats.db")
+    _entry, cid = chat(rig, "chat-2")
+    rig.sql(f"UPDATE kanban_notify_subs SET chat_id='chat-2', conversation_id='{cid}', user_id=NULL "
+            f"WHERE task_id='{_human_review_task()}'")
+    rig.tick(paused=True)
+    runner = gateway(rig)
+    if not restarted:
+        defer.prepare(runner)       # the store is lost while the gateway runs
+    with monkeypatch.context() as outage:
+        def unavailable(cid):
+            if cid or damaged == "file":
+                raise conversations.ConversationStoreUnavailable("chats.db cannot be read")
+        outage.setattr(conversations, "get", unavailable)
+        outage.setattr(rig.store, "lookup_by_session_key", lambda key: None)
+        for seconds in (0, 5, 299):
+            episode.at(runner, seconds)
+        line, = said()
+        assert "2 wake(s) held" in line.getMessage() and store in line.getMessage() and not pages
+        for seconds in (301, 306, 599):
+            episode.at(runner, seconds)
+        page, = pages
+        assert "2 wake(s) held" in page and store in page and len(said()) == 2
+        assert not [r for r in caplog.records if r.exc_info] and not turns(rig)
+        assert rig.states() == [("deferred",)] * 2
+    episode.at(runner, 604)
+    assert turns(rig) == ["chat-1", "chat-2"] and rig.states() == [("delivered",)] * 2
+    assert "read again after 604s" in said()[-1].getMessage()
+    episode.at(runner, 1000)
+    assert len(pages) == 1 and len(said()) == 3
+
+
+def unread_store(monkeypatch, *reads):
+    def unavailable(*args, **kwargs):
+        raise conversations.ConversationStoreUnavailable("chats.db cannot be read")
+
+    for read in reads:
+        monkeypatch.setattr(conversations, read, unavailable)
+
+
+def one_episode(rig, runner, episode, caplog, outage, wakes):
+    """The store cannot be read for 599 s: one line, one page, one line more, and nothing else is logged."""
+    def told():
+        return [r.getMessage() for r in caplog.records if r.name.startswith("gateway") and r.levelname in ("WARNING", "ERROR")]
+
+    caplog.clear()
+    for seconds in (0, 5, 299):
+        episode.at(runner, seconds)
+    line, = told()
+    assert f"{wakes} wake(s) held, the conversation store" in line and not episode.pages
+    for seconds in (301, 306, 599):
+        episode.at(runner, seconds)
+    page, = episode.pages
+    assert f"{wakes} wake(s) held" in page and len(told()) == 2 and not turns(rig)
+    outage.undo()
+    episode.at(runner, 604)
+    assert len(episode.pages) == 1 and "read again after 604s" in told()[-1]
+
+
+@pytest.mark.parametrize("away", [False, True])
+def test_new_wakes_held_for_an_unread_conversation_store_are_paged_once(rig, episode, monkeypatch, caplog, away):
+    _entry, cid = chat(rig, "chat-2")
+    rig.sql(f"UPDATE kanban_notify_subs SET chat_id='chat-2', conversation_id='{cid}', user_id=NULL "
+            f"WHERE task_id='{_human_review_task()}'")
+    rig.sql(f"UPDATE kanban_notify_subs SET conversation_id='{cid}', last_event_id=999 "      # nothing waits for it
+            f"WHERE task_id='{_human_review_task()}'")
+    if away:
+        Away(monkeypatch)
+    with pytest.MonkeyPatch.context() as outage:
+        unread_store(outage, "get")
+        one_episode(rig, gateway(rig), episode, caplog, outage, 2)
+    assert turns(rig) == ["chat-1", "chat-2"] and rig.states() == [("delivered",)] * 2
+
+
+@pytest.mark.parametrize("reads", [("get", "of_key"), ("of_key",)])
+def test_owner_wakes_held_for_an_unread_conversation_store_are_paged_once(rig, episode, monkeypatch, caplog, reads):
+    block(rig)
+    rig.sql("DELETE FROM kanban_notify_subs")
+    with pytest.MonkeyPatch.context() as outage:
+        unread_store(outage, *reads)
+        one_episode(rig, gateway(rig), episode, caplog, outage, 1)
+    assert turns(rig) == ["chat-1"] and rig.states() == [("delivered",)]
+
+
+def test_alerts_home_wake_waits_for_the_conversation_store(rig, episode, monkeypatch, caplog):
+    """Its session is known, its conversation cannot be read: no strike against the subscription."""
+    from tests.gateway.test_kanban_notify_alerts_home_wake import ALERTS, HUMAN
+
+    entry, _cid = chat(rig, ALERTS, HUMAN, Platform.DISCORD)
+    block(rig)
+    rig.sql(f"UPDATE tasks SET session_id='{entry.session_key}', home_conversation_id=NULL")
+    monkeypatch.setattr(owner, "resolve_settings", lambda: (False, ()))
+    runner = gateway(rig)
+    runner.adapters[Platform.DISCORD] = rig.adapter
+    with pytest.MonkeyPatch.context() as outage:
+        unread_store(outage, "of_key")
+        one_episode(rig, runner, episode, caplog, outage, 1)
+    assert turns(rig) == [ALERTS]
 
 
 def test_joined_wake_waits_for_the_conversation_store(rig, monkeypatch):
@@ -500,6 +615,105 @@ def test_away_gateway_imports_when_the_home_says_on(rig, monkeypatch, home, own)
     tick(rig, monkeypatch, runner)
     assert turns(rig) == ["chat-1" if home == "off" else "chat-2"]
     assert rig.states() == ([] if home == "off" else [("delivered",)])
+
+
+SWITCHES = pytest.mark.parametrize("home, own", [("on", "off"), ("off", "on")])
+
+
+def switched(monkeypatch, home, own):
+    away = Away(monkeypatch)
+    monkeypatch.setattr(record_switch, "mode", lambda name, **kw: home if away.co.away() is None else own)
+    return away
+
+
+@SWITCHES
+def test_control_wake_goes_by_the_switch_of_the_boards_home(rig, monkeypatch, home, own):
+    from tests.gateway.test_control_socket_wake import RecordingAdapter, _human_turn, _params, _runner
+
+    away = switched(monkeypatch, home, own)
+    _human_turn(rig.store)
+    adapter = RecordingAdapter()
+    runner = _runner(rig.store, adapter)
+    home_link(runner).said_mode(away.pointer, home)
+    params = _params(text="opaque", card_id=rig.tid, obligation_ids=["ob_123456789abc"])
+    assert asyncio.run(runner._deliver_control_wake(params))["delivered"]
+    event, = adapter.handled
+    assert event.metadata.get("obligation_ids") == (params["obligation_ids"] if home == "on" else None)
+
+
+# A subscription whose chat was not recorded is woken without a record of the wake, also in *on*.
+RECORDED_SUB = pytest.mark.parametrize("recorded_sub", [True, False])
+
+
+@SWITCHES
+@RECORDED_SUB
+def test_away_owner_is_woken_once_by_the_switch_of_the_boards_home(rig, monkeypatch, home, own, recorded_sub):
+    block(rig)
+    rig.sql("UPDATE kanban_notify_subs SET user_id='member', chat_type='group', delivery_metadata=NULL")
+    if not recorded_sub:
+        rig.sql("UPDATE kanban_notify_subs SET conversation_id=NULL")
+    switched(monkeypatch, home, own)
+    runner = gateway(rig)
+    for _ in range(2):
+        tick(rig, monkeypatch, runner)
+    assert turns(rig) == ["chat-1"]
+    assert rig.states() == ([("delivered",)] if home == "on" and recorded_sub else [])
+
+
+@SWITCHES
+@RECORDED_SUB
+def test_away_alerts_home_is_woken_once_by_the_switch_of_the_boards_home(rig, monkeypatch, home, own, recorded_sub):
+    from tests.gateway.test_kanban_notify_alerts_home_wake import ALERTS, HUMAN
+
+    entry, cid = chat(rig, ALERTS, HUMAN, Platform.DISCORD)
+    block(rig)
+    # Off goes by the session; only the recorded home still finds the chat of a session that is gone.
+    sid = "operator:old" if home == "on" else entry.session_key
+    rig.sql(f"UPDATE tasks SET session_id='{sid}', home_conversation_id='{cid}'")
+    if not recorded_sub:
+        rig.sql("UPDATE kanban_notify_subs SET conversation_id=NULL")
+    switched(monkeypatch, home, own)
+    runner = gateway(rig)
+    runner.adapters[Platform.DISCORD] = rig.adapter
+    with monkeypatch.context() as notifier_only:
+        notifier_only.setattr(owner, "resolve_settings", lambda: (False, ()))
+        tick(rig, monkeypatch, runner)
+    assert turns(rig) == [ALERTS]
+    assert rig.sql(f"SELECT state FROM owed_wakes WHERE recipient='{cid}'") == ([("delivered",)] if home == "on" else [])
+    tick(rig, monkeypatch, runner)
+    assert turns(rig) == [ALERTS]
+
+
+@MODES
+def test_alerts_home_that_is_not_listed_is_woken_once(rig, monkeypatch, mode):
+    """A live #alerts session from before the conversation store: no wake can be recorded for it."""
+    from tests.gateway.test_kanban_notify_alerts_home_wake import ALERTS, HUMAN
+
+    entry = rig.store.get_or_create_session(SessionSource(Platform.DISCORD, ALERTS, chat_type="group", user_id=HUMAN))
+    block(rig)
+    rig.sql(f"UPDATE tasks SET session_id='{entry.session_key}', home_conversation_id=NULL")
+    rec.switch(rig.home, owed_wakes=mode)
+    runner = gateway(rig)
+    runner.adapters[Platform.DISCORD] = rig.adapter
+    for _ in range(2):
+        tick(rig, monkeypatch, runner)
+    assert turns(rig) == [ALERTS]
+    assert not rig.sql("SELECT 1 FROM owed_wakes WHERE state NOT IN ('delivered', 'handled')")
+
+
+def test_away_owner_waits_until_the_switch_is_known(rig, monkeypatch):
+    """A home whose scan does not say its switch, before the notifier has heard from it."""
+    block(rig)
+    away = switched(monkeypatch, "on", "off")
+    answer = away.at_home
+    monkeypatch.setattr(away.co, "at_home", lambda reader, pointer, **kw: {
+        k: v for k, v in answer(reader, pointer, **kw).items() if k != "owed_wakes"})
+    runner = gateway(rig)
+    assert asyncio.run(owner.tick(runner, use_default_pr_health=False)) == 0 and not turns(rig)
+    home_link(runner).said_mode(away.pointer, "on")
+    monkeypatch.setattr(away.co, "at_home", answer)
+    assert asyncio.run(owner.tick(runner, use_default_pr_health=False)) == 1
+    assert turns(rig) == ["chat-1"] and rig.states() == [("delivered",)]
 
 
 # --- the claim on the board --------------------------------------------------

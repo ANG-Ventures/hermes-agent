@@ -12,8 +12,9 @@ this gateway (``gateway.kanban_owner_wake.home_scan``): it is another call, and 
 about it. A board that is moving is not silent: only a move that lasts longer than :data:`MOVING_PAGE_S` is paged,
 and every silence counted before it ends with it.
 
-A gateway's own routing index can be silent too: a wake whose chat cannot be looked up while state.db's index cannot be
-read is held, for as long as that lasts. :class:`HeldWakes` says so, on the same clock and with the same page.
+A gateway's own stores can be silent too: a wake whose chat cannot be looked up while state.db's routing index or the
+conversation store cannot be read is held, for as long as that lasts. :class:`HeldWakes` says so, one for each of the two,
+on the same clock and with the same page.
 """
 from __future__ import annotations
 
@@ -148,10 +149,31 @@ class HomeLink:
                         False, self.held)
 
 
-class HeldWakes:
-    """The wakes held because the routing index cannot be read: one episode, however many wakes and ticks."""
+def wake_mode(runner: Any) -> tuple[str, bool]:
+    """``(mode, known)`` of ``records.owed_wakes`` where the board is. Not known: the board is away and its home has
+    not answered since the board came to it or this gateway started, or the pointer to it cannot be read."""
+    from hermes_cli import kanban_coordinator, record_switch
 
-    def __init__(self) -> None:
+    here = record_switch.mode("owed_wakes")
+    link = home_link(runner)
+    try:
+        pointer = kanban_coordinator.away()
+    except (OSError, ValueError):
+        return link.wake_mode or here, False
+    if pointer is None:
+        return here, True
+    mode = link.mode_at(pointer)
+    return mode or here, mode is not None
+
+
+ROUTES, CHATS = "routing index", "conversation store"
+
+
+class HeldWakes:
+    """The wakes held because *store* cannot be read: one episode, however many wakes and ticks."""
+
+    def __init__(self, store: str) -> None:
+        self.store = store
         self.silence: Optional[_Silence] = None
         self.held = 0           # in this tick
         self.said_at = float("-inf")
@@ -161,8 +183,8 @@ class HeldWakes:
         if self.silence is None:
             self.silence = _Silence()
 
-    def ticked(self, index: Any, unread: bool) -> None:
-        """The end of a tick of an open episode. *index*: the store that has the routing index."""
+    def ticked(self, path: Any, unread: bool) -> None:
+        """The end of a tick of an open episode. *path*: the file of the store."""
         held, self.held = self.held, 0
         silence, now = self.silence, time.monotonic()
         if silence is None:
@@ -170,34 +192,48 @@ class HeldWakes:
         if not unread:
             self.silence = None
             if silence.ticks:
-                logger.warning("kanban wake: the routing index in %s is read again after %ds; the held wakes are sent",
-                               index, now - silence.since)
+                logger.warning("kanban wake: the %s in %s is read again after %ds; the held wakes are sent",
+                               self.store, path, now - silence.since)
             return
         if not held:            # each of them waits for another reason now, or has ended
             return
         if not silence.ticks or now - self.said_at >= SILENT_PAGE_S:
             self.said_at = now
-            logger.warning("kanban wake: %d wake(s) held, the routing index in %s cannot be read; they are sent when "
-                           "it can", held, index)
+            logger.warning("kanban wake: %d wake(s) held, the %s in %s cannot be read; they are sent when it can",
+                           held, self.store, path)
         silence.ticks += 1
         if silence.page_due(SILENT_PAGE_S):
             from agent.memory_provider import spawn_context_thread
-            spawn_context_thread(_send_page, args=(_held_message(held, index, int(now - silence.since)),
-                                                   "unread routing index"), name="kanban-held-wakes-page").start()
+            spawn_context_thread(_send_page, args=(_held_message(held, self.store, path, int(now - silence.since)),
+                                                   f"unread {self.store}"), name="kanban-held-wakes-page").start()
 
 
-def held_wakes(runner: Any) -> HeldWakes:
+def held_wakes(runner: Any, store: str) -> HeldWakes:
+    """*store*: :data:`ROUTES` or :data:`CHATS`."""
     held = getattr(runner, "_kanban_held_wakes", None)
     if held is None:
-        held = runner._kanban_held_wakes = HeldWakes()
-    return held
+        held = runner._kanban_held_wakes = {name: HeldWakes(name) for name in (ROUTES, CHATS)}
+    return held[store]
 
 
-def _held_message(held: int, index: Any, seconds: int) -> str:
-    return (f"🛑 **Kanban notifier** · {held} wake(s) held for {seconds // 60} min: the routing index in `{index}` "
+def held_unread(runner: Any, exc: Exception) -> bool:
+    """Whether *exc* is the fault of one of the two stores. If so the wake it stopped is counted as held, which
+    :meth:`HeldWakes.ticked` reports once for all of them; the caller logs nothing and tries again."""
+    from gateway.wake import StoredRouteUnread
+    from hermes_cli.conversations import ConversationStoreUnavailable
+
+    for fault, store in ((StoredRouteUnread, ROUTES), (ConversationStoreUnavailable, CHATS)):
+        if isinstance(exc, fault) or isinstance(exc.__cause__, fault):
+            held_wakes(runner, store).hold()
+            return True
+    return False
+
+
+def _held_message(held: int, store: str, path: Any, seconds: int) -> str:
+    return (f"🛑 **Kanban notifier** · {held} wake(s) held for {seconds // 60} min: the {store} in `{path}` "
             "cannot be read\n"
             "Without it this gateway cannot tell which chat a wake belongs to, so it sends none of them to an older "
-            "address. They are kept, also over a restart, and sent when the index can be read. Check that the file "
+            "address. They are kept, also over a restart, and sent when it can be read. Check that the file "
             "opens and is not damaged; the gateway's log names the fault.")
 
 

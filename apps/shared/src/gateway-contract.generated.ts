@@ -6040,7 +6040,7 @@ export interface CanonicalTurnAuthor {
   is_bot?: boolean
   origin?: string | null
 }
-/** Who wrote a text no person typed (``session_rules.origin.ORIGINS``); null: nobody can be named. */
+/** Who wrote a text no person typed (``gateway.written.COMMAND_ORIGINS``); null: nobody can be named. */
 export interface CanonicalHostPrompt {
   origin?: string | null
 }

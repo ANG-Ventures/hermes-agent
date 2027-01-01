@@ -9,6 +9,7 @@ import asyncio
 import pytest
 
 from gateway.platforms.event import MessageEvent
+from gateway.queue_mgmt import claim_inflight
 from gateway.wake import deliver_wake
 from tests.gateway.restart_test_helpers import make_restart_runner, make_restart_source
 
@@ -56,6 +57,7 @@ async def test_wake_queued_before_drain_survives_the_pending_discard():
         {"final_response": "done"}, adapter, source, key
     )
     assert text == WAKE and event.internal  # runs next instead of being discarded
+    assert claim_inflight(runner, key, event)
 
     runner._enqueue_fifo(key, MessageEvent(text="a human follow-up", source=source), adapter)
     event, text = await runner._run_agent_drain_pending(

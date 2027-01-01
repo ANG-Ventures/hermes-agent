@@ -2152,7 +2152,7 @@ def _capture_cron_pair(profile_dir: Path, staged_cron: Path) -> None:
 def export_profile(name: str, output_path: str, extra_files: Optional[dict[str, str]] = None) -> Path:
     """Export a profile to a tar.gz archive; credential files are excluded and staged text is
     force-redacted first. Returns the output file path."""
-    import tempfile
+    from hermes_cli.backup_leased_staging import EXPORT_PREFIX, swept_staging
     canon, profile_dir = _existing_profile_dir(name)
     base = str(Path(output_path)).removesuffix(".tar.gz").removesuffix(".tgz")  # writer appends .tar.gz
 
@@ -2172,8 +2172,8 @@ def export_profile(name: str, output_path: str, extra_files: Optional[dict[str, 
         return ignored
 
     ignore = _default_export_ignore(profile_dir) if canon == "default" else _ignore_credentials
-    with tempfile.TemporaryDirectory() as tmpdir:
-        staged = Path(tmpdir) / canon
+    with swept_staging(EXPORT_PREFIX) as tmpdir:
+        staged = tmpdir / canon
         stage_export_tree(profile_dir, staged, ignore)  # a state.db it carries holds what the session files it names hold
         # Cron runtime fields (prompts, errors) live in cron/runtime_state.db since t_94e91559: fold
         # them back into the staged jobs.json so the text scrubber below sees them, and drop the
@@ -2190,8 +2190,8 @@ def export_profile(name: str, output_path: str, extra_files: Optional[dict[str, 
         # stray *.pre-restore copy, a nested profile store) is folded or dropped: the scrubber
         # below skips binaries (Prism 0191332b0702).
         store_pair.scrub(staged)
-        _scrub_export_secrets(staged)
-        return Path(make_targz(base, tmpdir, canon, link_source=profile_dir))  # import refuses absolute links
+        _scrub_export_secrets(staged, profile_dir)
+        return Path(make_targz(base, str(tmpdir), canon, link_source=profile_dir))  # import refuses absolute links
 
 
 def import_profile(archive_path: str, name: Optional[str] = None) -> Path:

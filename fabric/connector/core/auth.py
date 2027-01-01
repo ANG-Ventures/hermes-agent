@@ -8,9 +8,10 @@ from __future__ import annotations
 import base64
 import hmac
 import time
-from typing import Callable, Iterable
+from typing import Any, Callable, Iterable, Mapping, Optional
 
-from gateway.relay.auth import link_proof, sign
+from gateway.relay.auth import sign
+from gateway.relay.link_seal import HOLDER, LinkSeal
 
 #: Every secret now valid for a gateway id (several during a rotation); none for an unknown or revoked one.
 SecretsFor = Callable[[str], Iterable[str]]
@@ -44,8 +45,11 @@ def verify_token(authorization: str | None, secrets_for: SecretsFor, now: Callab
     return gateway_id
 
 
-def proves_link(gateway_id: str, nonce: str, proof: object, secrets_for: SecretsFor) -> bool:
-    """Whether *proof* answers the challenge *nonce* with a secret of *gateway_id*."""
-    return isinstance(proof, str) and any(
-        secret and hmac.compare_digest(link_proof(nonce, secret).encode("ascii"), proof.encode("utf-8"))
-        for secret in secrets_for(gateway_id))
+def link_seal(gateway_id: str, nonce: str, answer: Mapping[str, Any], secrets_for: SecretsFor) -> Optional[LinkSeal]:
+    """The holder's side of the link whose ``link_proof`` is *answer*, to the challenge *nonce*. None when no secret
+    of *gateway_id* made that proof."""
+    for secret in filter(None, secrets_for(gateway_id)):
+        seal = LinkSeal(secret, gateway_id, nonce, str(answer.get("nonce")), str(answer.get("link")), HOLDER)
+        if seal.proves(answer.get("proof")):
+            return seal
+    return None

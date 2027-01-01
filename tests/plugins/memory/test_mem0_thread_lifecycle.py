@@ -1,12 +1,19 @@
 """Thread-lifecycle regressions for the Mem0 provider."""
 
+import gc
 import threading
 import time
+import weakref
 from unittest.mock import MagicMock
+
+import pytest
 
 from plugins.memory.mem0 import Mem0MemoryProvider
 from plugins.memory.mem0.capture_pipeline import CapturePipeline
 from plugins.memory.mem0.capture_scrub import filter_facts
+from tests.plugins.memory import test_mem0_hindsight_backend as backend
+
+stores, make = backend.stores, backend.make
 
 
 class _FakeStore:
@@ -152,3 +159,29 @@ def test_idle_drain_worker_exits_and_restarts_for_later_work(tmp_path):
     assert _wait_until(lambda: len(store.rows) == 2)
     assert pipeline._worker._thread is not first_thread
     pipeline.stop()
+
+
+@pytest.fixture
+def no_collector():
+    gc.collect()
+    gc.disable()
+    yield
+    gc.enable()
+
+
+def test_an_answered_request_frees_its_deadline_thread_without_the_collector(make, monkeypatch, no_collector):
+    """An ended thread keeps its stack (8 MB of address space) for as long as its Timer object lives."""
+    client = make("hindsight")._get_client()
+    timers, start = [], threading.Timer.start
+    monkeypatch.setattr(threading.Timer, "start", lambda self: (timers.append(weakref.ref(self)), start(self))[1])
+    client.search("where the NAS is", deadline=time.monotonic() + 60)
+    assert timers and _wait_until(lambda: not any(ref() for ref in timers))
+
+
+def test_a_failed_request_closes_its_answer(stores, make):
+    _, hs, _ = stores
+    client = make("hindsight")._get_client()
+    hs.fail_status = 500
+    with pytest.raises(RuntimeError) as failed:
+        client._request("GET", "/ext/fleet/status")
+    assert failed.value.http.fp.closed

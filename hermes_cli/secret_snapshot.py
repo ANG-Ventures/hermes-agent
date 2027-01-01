@@ -315,6 +315,27 @@ def current_profile_secret_snapshot() -> ProfileSecretSnapshot:
     return _walk(home, layers, process_home=owned, template_env=None)
 
 
+def reader_values(name: str) -> Mapping[str, str]:
+    """The current profile's values for ``config.get_env_value_prefer_dotenv``, read once per picker listing
+    (``shared_reads``). An ``op://`` reference is always read live: the reader records what it resolved to as this
+    ``.env``'s value, and that is right only while the line is there."""
+    from agent.secret_scope import current_secret_scope, current_secret_scope_home, is_multiplex_active
+    from hermes_cli.shared_reads import live_reads, reads_are_shared, shared_read
+    from hermes_constants import get_hermes_home
+
+    def read() -> Mapping[str, str]:
+        from hermes_cli.config import load_env
+        load_env()  # notes the profile's redaction policy (``_note_policy``) and the .env values (``dotenv_revoked``)
+        return current_profile_secret_snapshot().values
+
+    values = shared_read(("profile_secrets", str(get_hermes_home()), str(current_secret_scope_home() or ""),
+                          current_secret_scope() is None, is_multiplex_active()), read)
+    if reads_are_shared() and (values.get(name) or "").lstrip().startswith("op://"):
+        with live_reads():
+            return read()
+    return values
+
+
 def prefer_profile_value(name: str, values: Mapping[str, str],
                          fallback: Callable[[str], Optional[str]]) -> Optional[str]:
     """*name* from a profile's snapshot *values*, cleaned as the load leaves ``os.environ`` (a credential's

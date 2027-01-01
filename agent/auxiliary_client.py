@@ -1663,15 +1663,15 @@ def _responses_fields_from_extra_body(extra_body: Any, model: str, host: str, ro
     if isinstance(reasoning_cfg, dict):
         # Shared per-model vocabulary with the main transport ("minimal"/"ultra" clamp to a listed level; ``()`` = no
         # ``reasoning`` field at all, #76255); ``enabled: False`` is ``effort: none`` where listed (#75227).
-        from agent.reasoning_effort import clamp_effort
+        from agent.reasoning_effort import clamp_effort, xai_wire_effort
         from agent.transports.codex import _codex_efforts_for_route
-        supported = _codex_efforts_for_route(model, host, is_codex_backend=route.is_codex_backend)
-        if supported and reasoning_cfg.get("enabled") is not False:
+        supported = () if is_xai else _codex_efforts_for_route(model, host, is_codex_backend=route.is_codex_backend)
+        if (is_xai or supported) and reasoning_cfg.get("enabled") is not False:
             # Truthy-only: Codex 400s on e.g. {"effort": null}, so falsy → default.
-            effort = clamp_effort(reasoning_cfg.get("effort") or "medium", supported)
-            fields["reasoning"] = {"effort": effort, "summary": "auto"}
-            fields["include"] = ["reasoning.encrypted_content"]
-        elif "none" in supported and not is_xai:
+            asked = reasoning_cfg.get("effort") or "medium"
+            effort = xai_wire_effort(asked, model) if is_xai else clamp_effort(asked, supported)
+            fields.update({"reasoning": {"effort": effort, "summary": "auto"}} if effort else {}, include=["reasoning.encrypted_content"])
+        elif "none" in supported:
             fields["reasoning"] = {"effort": "none"}
     return fields
 
@@ -8611,10 +8611,12 @@ def _elapsed_ms(started_at: float, now: Optional[float] = None) -> int:
     return max(0, int(((time.monotonic() if now is None else now) - started_at) * 1000))
 
 
-def _stamp_latency_once(latency_info: Optional[dict[str, int]], key: str, started_at: float) -> None:
-    """Record ``key`` in ``latency_info`` the first time it fires."""
+def _stamp_latency_once(latency_info: Optional[dict[str, int]], key: str, started_at: float, outer: Any = None) -> None:
+    """Record ``key`` in ``latency_info`` the first time it fires, then run the caller's own hook."""
     if latency_info is not None and key not in latency_info:
         latency_info[key] = _elapsed_ms(started_at)
+    if outer is not None:
+        outer()
 
 
 @_relay_auxiliary_call
@@ -8653,12 +8655,10 @@ def call_llm(
         with (
             scoped_runtime_main(main_runtime), bind_session_data_use(data_use),
             aux_progress_hook(
-                prior_progress_hook
-                if callable(prior_progress_hook)
-                else ((lambda: None) if latency_info is not None else None)
-            ),
+                prior_progress_hook if callable(prior_progress_hook) or latency_info is None else (lambda: None)),
             _aux_thread_local_hook(_aux_dispatch, functools.partial(
-                _stamp_latency_once, latency_info, "provider_dispatch_ms", request_started_at)),
+                _stamp_latency_once, latency_info, "provider_dispatch_ms", request_started_at,
+                getattr(_aux_dispatch, "hook", None))),
             _aux_thread_local_hook(_aux_provider_response, functools.partial(
                 _stamp_latency_once, latency_info, "time_to_first_progress_ms", request_started_at)),
             _aux_route_scope() as aux_route,

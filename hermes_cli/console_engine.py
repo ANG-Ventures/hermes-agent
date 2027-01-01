@@ -15,6 +15,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Iterable, Literal, NoReturn, Sequence
 
+from agent.redact_cards import mask_title
 from utils.text import strip_ansi as _strip_ansi
 
 
@@ -662,13 +663,23 @@ def _guard_exports(store, session_ids: list[str]) -> None:
         raise ConsoleCommandError(str(exc)) from exc
 
 
+@contextlib.contextmanager
+def _refusals_told():
+    """A session that is in a file of its own is not exported, and the console says why."""
+    from persistence.core.errors import SessionFileRefused
+    try:
+        yield
+    except SessionFileRefused as exc:
+        raise ConsoleCommandError(str(exc)) from exc
+
+
 @_captured
 def _sessions_export(_engine: HermesConsoleEngine, args: list[str]) -> None:
     from hermes_cli.session_export import export_projection, to_legacy_export_dict
     from persistence.conversation.sessions import SessionWindow
 
     ns = _parse("sessions export", args, "output", "--source", "--session-id")
-    with _session_db() as store:
+    with _session_db() as store, _refusals_told():
         if ns.session_id:
             resolved_session_id = store.sessions.resolve_id(ns.session_id)
             if not resolved_session_id:
@@ -699,7 +710,7 @@ def _sessions_rename(_engine: HermesConsoleEngine, args: list[str]) -> None:
     ns = _parse("sessions rename", args, "session_id", (("title",), dict(nargs="+")))
     with _session_db(read_only=False) as store:
         resolved_session_id = store.sessions.resolve_id(ns.session_id)
-        title = " ".join(ns.title)
+        title = mask_title(" ".join(ns.title))
         if not resolved_session_id or not store.sessions.set_title(resolved_session_id, title):
             raise ConsoleCommandError(f"Session '{ns.session_id}' not found.")
         print(f"Session '{resolved_session_id}' renamed to: {title}")

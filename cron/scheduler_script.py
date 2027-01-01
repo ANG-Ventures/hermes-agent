@@ -168,13 +168,25 @@ def _posix_cron_script_argv(script: Path) -> tuple[list[str], dict[str, str]]:
     Lazy installs are off for the script's process tree: a script importing ``hermes_bootstrap``
     could otherwise complete a source update and ``execv`` itself onto the bare store Python.
     A committed environment built for another Python is skipped when this interpreter is a venv's:
-    the script runs here, on the packages ``activate_dependencies`` kept for this process."""
+    the script runs here, on the packages ``activate_dependencies`` kept for this process.
+    A process outside the supervisor's checkout contract (a hand run from a session) asks the live
+    script runner first, so a hand run and a scheduled run of one job use the same Python."""
     from hermes_cli._launchers import resolve_store_python
-    from pm.environments import _foreign_python, committed_venv, project_python
+    from pm.environments import _checkout_venv, _foreign_python, committed_venv, project_python
 
     repo = Path(project_root_str())
     if resolve_store_python(repo) is None:
         return [sys.executable, str(script)], {}
+    if _checkout_venv(repo) is None:
+        from cron.lanes import runner_script_python
+
+        shared = runner_script_python(_sched._get_hermes_home(), repo)
+        if shared is not None:
+            # With the runner's checkout contract: a script importing ``hermes_bootstrap`` would
+            # otherwise activate the recorded environment over this venv's packages.
+            return ([str(shared), "-c", _POSIX_SCRIPT_BOOTSTRAP, str(repo), str(script)],
+                    {"HERMES_DISABLE_LAZY_INSTALLS": "1",
+                     "HERMES_CHECKOUT_VENV": str(shared.parent.parent)})
     committed = committed_venv(repo)
     # Not on the bare store Python (prefix == base_prefix): it owns no packages to run on (#123044).
     if committed is not None and _foreign_python(committed) and sys.prefix != sys.base_prefix:
@@ -625,7 +637,6 @@ def _resolve_script_path(script_path: str) -> tuple[Optional[Path], Optional[str
     traversal / absolute-path injection); contract of lifecycle_guard._expand_candidate_path."""
     scripts_dir = _sched._get_hermes_home() / "scripts"
     _ensure_cron_dir(scripts_dir)
-    scripts_dir_resolved = scripts_dir.resolve()
 
     # Reject NUL eagerly: on Windows Path ops raise ValueError *after* expanduser so the try below
     # would not catch it. str() first so the guard itself cannot raise on a non-str script_path.
@@ -642,18 +653,13 @@ def _resolve_script_path(script_path: str) -> tuple[Optional[Path], Optional[str
     except (ValueError, RuntimeError, OSError):
         # RuntimeError: unexpandable ``~`` (no resolvable HOME).
         return None, f"Blocked: script path is not a valid filesystem path: {script_path!r}"
-    if raw.is_absolute():
-        lexical = Path(os.path.abspath(raw))
-        path = raw.resolve()
-    else:
-        lexical = Path(os.path.abspath(scripts_dir / raw))
-        path = (scripts_dir / raw).resolve()
 
     # Traversal / absolute-path / symlink escape guard — MUST stay inside HERMES_HOME/scripts/.
     # One exception (fork t_04822736): an entry that lives lexically in a named profile's scripts
     # dir and is a symlink into the fleet-shared <root>/scripts is admitted — profiles legitimately
     # share scripts, and refusing that symlink left a job failing identically every tick for 19 h.
-    if not _sched._script_path_admitted(path, lexical, scripts_dir, _sched._get_hermes_home()):
+    path, scripts_dir_resolved, admitted = _sched._judge_script_path(raw, scripts_dir, _sched._get_hermes_home())
+    if not admitted:
         return None, (
             f"Blocked: script path resolves outside the scripts directory "
             f"({scripts_dir_resolved}): {script_path!r}"

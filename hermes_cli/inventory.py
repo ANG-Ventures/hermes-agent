@@ -13,6 +13,7 @@ from hermes_cli import provider_seam
 from datetime import UTC
 
 from agent.allowance.route import SessionUsageRoute
+from hermes_cli.shared_reads import shared_reads
 
 _pricing_prewarm_lock = Lock()
 _pricing_prewarm_threads: dict[tuple[str, tuple[tuple[str, str], ...]], Thread] = {}
@@ -313,6 +314,7 @@ def _apply_desktop_picker_prefs(
         return kept
 
 
+@shared_reads()
 def build_model_options_payload(
     ctx: ConfigContext, *, explicit_only: bool = False, include_unconfigured: bool = False,
     refresh: bool = False, picker_usage: bool = False,

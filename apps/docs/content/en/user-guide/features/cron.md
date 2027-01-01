@@ -415,6 +415,10 @@ as the agent's `cronjob_manage` action `cancel`, and in the Desktop: a job with 
 shows **Stop** in its header (it reads **Stopping…** until the run has booked its `cancelled`
 row, then a *Run cancelled* toast confirms it).
 
+A run started with `hermes cron run <job> --wait` stops the same way, and leaves the job's status, `repeat`
+count and next run as they were. So does a run whose `--wait` command was killed. Either way
+`hermes cron runs <job_id>` keeps the run's row.
+
 **Removing a job stops its live run.** `hermes cron remove` (and the dashboard/Desktop delete or
 the agent's `remove` action) cancels a run that is in flight, booked `cancelled` with the reason
 "job removed while running", instead of letting it keep spending tokens on a result nothing
@@ -713,8 +717,14 @@ boundary; a second quota failure waits for the natural schedule. Dense
 schedules, manual runs and interval jobs retain their natural next run.
 Otherwise, missed occurrences are coalesced and
 `next_run_at` moves to the first scheduled occurrence after the window. The
-parked instant is stored as `quota_hold_until`; nothing fires or alerts before
-it. Any run that reaches the model clears the hold. One-shot jobs are not held.
+parked instant is stored as `quota_hold_until`, and the boundary itself as
+`quota_hold_deadline.at`; nothing fires or alerts before the parked instant. Any run
+that reaches the model clears the hold. One-shot jobs are not held.
+If you change the cron expression in `jobs.json` before the boundary (or before the
+scheduler's first look at the job after it), the job is parked until the boundary. A slot of the new schedule inside the closed window
+(the slot that failed counts, if the new schedule still has it) then runs once. In a
+dense schedule, the next slot after the boundary stands for it. Without such a slot,
+the job goes on with its first slot after the boundary.
 
 ### Failure incidents: alert once, remind on a cooldown, acknowledge
 
@@ -1378,6 +1388,15 @@ If the primary API key is rate-limited or the provider returns an error, the cro
 - **Fall back to an alternate provider** from `fallback_providers` (or the legacy `fallback_model`) in `config.yaml` — **unpinned jobs only**. That covers a failure while resolving credentials before the run starts and a provider error mid-run.
 
 A job with its own `provider`, `model` or `base_url` (set with `--provider` / `--model`, `--pin`, the dashboard, or `jobs.json`) never falls back to the global chain. The pin says which route the job runs on, and a fallback entry is a different provider and usually a different model, so when the pinned route fails the run fails and the failure alert says so. This is the same rule [subagent delegation](./delegation.md) applies to a pinned child. To keep fallback for a job, leave it unpinned: it follows `cron.model` / `cron.model_provider` (or the main model) and walks the chain like any other unpinned job.
+
+A pinned job can also name its own fallbacks, tried in the order given. Steps on another provider are skipped unless the job allows them, and a flagship model is refused:
+
+```bash
+hermes cron edit <job_id> --fallback <provider>:<model> --fallback <provider>:<model> --allow-cross-provider-fallback
+hermes cron edit <job_id> --fallback none --no-allow-cross-provider-fallback   # clear the list, same provider only
+```
+
+The second command has two limits. `--fallback none` clears only the job's own list: a job pinned to a provider can still use the steps of the global `fallback_providers` chain on that provider. And the environment switch `HERMES_CRON_ALLOW_CROSS_PROVIDER_FALLBACK=1` still overrides `--no-allow-cross-provider-fallback`: while it is set, every job may fall back to another provider.
 
 One exception: a new job pinned to a `claude-a*` lane (such as `claude-alr`) that names no fallback of its own is stored with a fallback list, on the same model. Set the lanes, in order, or `[]` to keep such a job on its own lane:
 

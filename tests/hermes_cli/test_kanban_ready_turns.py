@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+import utils.files
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
@@ -171,6 +172,8 @@ def test_a_tick_resolves_a_profiles_route_once_and_the_next_tick_again(
         kanban_home, all_assignees_spawnable, monkeypatch):
     (kanban_home / "profiles" / "alpha").mkdir(parents=True)
     (kanban_home / "profiles" / "alpha" / "config.yaml").write_text("model:\n  default: some-model\n", encoding="utf-8")
+    # The memo's stamp changes once more when a fresh file turns 2 s old; on a loaded host that fell inside the tick.
+    monkeypatch.setattr(utils.files, "RACY_MTIME_WINDOW_NS", 0)
     reads = []
     real = model_policy._resolve_profile_default_model
 

@@ -1,4 +1,4 @@
-"""``hermes import --keep-host`` of a backup without a cron store, while another process holds this agent's."""
+"""``hermes import --keep-host`` of the undo point of an agent that had no cron store, while another process holds this agent's."""
 
 import contextlib
 import sqlite3
@@ -6,13 +6,13 @@ import sqlite3
 from cron import jobs as cj
 from cron import runtime_state as rs
 
-from .helpers import _backup, _run
+from .helpers import _backup, _import, _run, _undo_point
 
 
 def test_a_held_cron_store_ends_in_the_refusal_not_a_traceback(homes, monkeypatch, capsys):
     src, dst, tmp = homes
-    (src / "cron/jobs.json").unlink()
-    archive = _backup(monkeypatch, src, tmp / "src.zip")
+    _import(monkeypatch, dst, _backup(monkeypatch, src, tmp / "src.zip"), keep_host=True)
+    archive = _undo_point(dst)
     monkeypatch.setenv("HERMES_HOME", str(dst))
     with cj.use_cron_store(dst):
         cj.create_job(prompt="p", schedule="every 5m", name="mine")

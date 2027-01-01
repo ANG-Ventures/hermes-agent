@@ -10,7 +10,9 @@ import re
 import shutil
 import stat
 from pathlib import Path
+from typing import Any, Callable, Iterator
 
+from agent.redact_partial_keys import _PRIVATE_KEY_ARMOR_RE
 from hermes_cli.sqlite_safe_read import SQLITE_SIDECARS, has_live_connection, read_header_bytes_preopen
 
 # The machine's saved-gateways list and its OAuth sign-ins (``hermes_cli.gateway_connections``), with
@@ -62,11 +64,301 @@ def _mask_secret_envelopes(text: str) -> str:
     return text if masked == doc else json.dumps(masked, indent=2)
 
 
-def scrub_export_secrets(staged: Path) -> None:
+# One part of a private key: its armor lines and base64 lines, and nothing else. The prose beside a part is not one.
+_KEY_PART_RE = re.compile(
+    r"(?:\s*(?:-----(?:BEGIN|END) [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|[A-Za-z0-9+/=]{16,}+))+\s*")
+# One line on the key's side of an armor line in the same text: a key line there can have any length.
+_KEY_TEXT_LINE_RE = re.compile(r"[ \t]*[A-Za-z0-9+/=]*[ \t]*")
+_KEY_LINE_RE = re.compile(r"[A-Za-z0-9+/=]{16,}")
+_LONG_KEY_LINE_RE = re.compile(r"[A-Za-z0-9+/=]{40,}")  # in a field that holds ids, channels and paths
+_FREE_TEXT = frozenset({"prompt", "manual_run_prompt", "name"})
+
+
+def _dumped(node: Any) -> str:
+    return json.dumps(node, indent=2, ensure_ascii=False)
+
+
+def _in_split_secret(parts: list[Any], redact: Callable[[str], str]) -> list[int] | None:
+    """Which of *parts* a secret match that runs over more than one of them touches; None when there is no such match."""
+    dumped = [_dumped(part) for part in parts]
+    # Not a JSON document, so no syntax is kept: plain matches. The redactor leaves out some of its passes for a text
+    # with a URL anywhere in it, so a URL in one part must count for each part alone as it does for all together.
+    head = "#://\n" if any("://" in text for text in dumped) else "#\n"
+
+    def plain(text: str) -> str:
+        return redact(head + text).removeprefix(head)
+
+    ends = [f"\n#{n}\n" for n in range(len(parts))]  # own to each part, so a match that runs on takes it along
+    alone = [plain(text) + end for text, end in zip(dumped, ends)]
+    together = plain("".join(text + end for text, end in zip(dumped, ends)))
+    if together == "".join(alone):
+        return None
+    touched, pos = [], 0
+    for n, text in enumerate(alone):
+        at = together.find(text, pos)
+        if at < 0:
+            touched.append(n)
+        else:
+            pos = at + len(text)
+    return touched
+
+
+def _without_key_parts(node: Any, field: str = "") -> Any:
+    """*node* with each free text that is only a part of a private key masked. ValueError for a text that may hold a
+    part and more: what of it is secret cannot be told."""
+    if isinstance(node, dict):
+        return {key: _without_key_parts(value, key) for key, value in node.items()}
+    if isinstance(node, list):
+        return [_without_key_parts(value, field) for value in node]
+    if not isinstance(node, str):
+        return node
+    if field in _FREE_TEXT and _KEY_PART_RE.fullmatch(node):
+        return "[REDACTED PRIVATE KEY]"
+    if (_KEY_LINE_RE if field in _FREE_TEXT else _LONG_KEY_LINE_RE).search(node):
+        raise ValueError(field)
+    return node
+
+
+def _open_ends(text: str) -> set[str]:
+    """``BEGIN`` when a private key that begins in *text* does not end in it, ``END`` when one ends that did not begin."""
+    found, inside = set(), False
+    for mark in _PRIVATE_KEY_ARMOR_RE.finditer(text):
+        if mark[1] == "END" and not inside:
+            found.add("END")
+        inside = mark[1] == "BEGIN"
+    return found | {"BEGIN"} if inside else found
+
+
+def _with_split_key_ends(entries: list[Any]) -> list[int]:
+    """Which of *entries* hold the BEGIN or the END of a private key that is split over several of them, in any order."""
+    ends = {n: found for n, entry in enumerate(entries) if (found := set().union(*map(_open_ends, _texts(entry))))}
+    return list(ends) if len(ends) > 1 and {"BEGIN", "END"} <= set().union(*ends.values()) else []
+
+
+def _only_key_text(text: str) -> bool:
+    """Whether *text*, which has an armor line in it, holds nothing but key lines between a BEGIN (or its start) and an
+    END (or its end): a word after an END or before a BEGIN is no part of the key."""
+    marks = list(_PRIVATE_KEY_ARMOR_RE.finditer(text))
+    inside, pos = marks[0][1] == "END", 0
+    for kind, start, end in (*((mark[1], *mark.span()) for mark in marks), ("", len(text), len(text))):
+        part = text[pos:start]
+        if part.strip() and not (inside and (_KEY_PART_RE.fullmatch(part) or all(map(_KEY_TEXT_LINE_RE.fullmatch, part.splitlines())))):
+            return False
+        inside, pos = kind == "BEGIN", end
+    return True
+
+
+def _without_key_ends(node: Any) -> Any:
+    """*node* with each text masked that holds the BEGIN or the END of a split private key and else only lines of it,
+    however short. ValueError for a text with more in it: what of it is secret cannot be told."""
+    if isinstance(node, dict):
+        return {key: _without_key_ends(value) for key, value in node.items()}
+    if isinstance(node, list):
+        return [_without_key_ends(value) for value in node]
+    if not isinstance(node, str) or not _open_ends(node):
+        return node
+    if _only_key_text(node):
+        return "[REDACTED PRIVATE KEY]"
+    raise ValueError("text beside a key")
+
+
+def _mask_split_secret(jobs: list[Any], rows: list[Any], columns: list[str], header: Any, key_ends: list[int],
+                       redact: Callable[[str], str]) -> tuple[list[Any], list[Any]]:
+    """*jobs* and occurrence *rows* with a secret that is split over several of them (a private key in three prompts)
+    masked in each, and nothing else of them changed. *key_ends*: ``_with_split_key_ends`` of them. ValueError that
+    names the jobs when that cannot be done."""
+    entries = [*jobs, *rows]
+
+    def refusal(touched: list[int]) -> ValueError:
+        ids = [str(entry.get("id") if isinstance(entry, dict) else entry[1]) for entry in (entries[n - 1] for n in touched if n)]
+        named = ", ".join(dict.fromkeys(ids)) or "unknown"
+        return ValueError(f"refusing export: a secret in cron/jobs.json is split over several jobs or queued runs, and "
+                          f"it cannot be masked without losing part of job(s) {named}; take it out of their prompts "
+                          "and export again")
+
+    touched = _in_split_secret([header, *entries], redact)
+    if touched is None and not key_ends:
+        return jobs, rows
+    unsafe = [0] if touched == [] else []
+    for n in key_ends:
+        try:
+            entries[n] = _without_key_ends(entries[n])
+        except ValueError:
+            unsafe.append(n + 1)
+    touched = [n for n in touched or [] if n not in unsafe]
+    for n in touched:
+        entry = entries[n - 1] if n else None
+        try:
+            if isinstance(entry, dict):
+                entries[n - 1] = _without_key_parts(entry)
+            elif isinstance(entry, list) and len(entry) == len(columns):
+                entries[n - 1] = list(_without_key_parts(dict(zip(columns, entry))).values())
+            else:
+                unsafe.append(n)
+        except ValueError:
+            unsafe.append(n)
+    if not unsafe:
+        unsafe = _in_split_secret([header, *entries], redact)
+    if unsafe is not None:
+        raise refusal(unsafe)
+    return entries[:len(jobs)], entries[len(jobs):]
+
+
+def _kept_whole(node: Any, left: Any) -> bool:
+    """Whether *left*, *node* with its secrets masked, still has every field and every list item of it."""
+    if isinstance(node, dict):
+        return isinstance(left, dict) and len(left) == len(node) and all(map(_kept_whole, node.values(), left.values()))
+    if isinstance(node, list):
+        return isinstance(left, list) and len(left) == len(node) and all(map(_kept_whole, node, left))
+    return not isinstance(left, (dict, list))
+
+
+def _texts(node: Any) -> Iterator[str]:
+    if isinstance(node, str):
+        yield node
+    elif isinstance(node, (dict, list)):
+        for value in node.values() if isinstance(node, dict) else node:
+            yield from _texts(value)
+
+
+def _refuse_split_key(fields: dict[str, Any], what: str) -> None:
+    """ValueError that names *what* and the fields when the BEGIN and the END of a private key are in different texts
+    of *fields*, one entry of the cron ``jobs.json``, in either order. A short piece of the key may then stand alone in
+    any other text of it, where it reads like a word: what would have to be masked cannot be told."""
+    begins, ends = [], []  # (field, number of the text) of a BEGIN with no END after it, of an END with no BEGIN before it
+    for at, (field, text) in enumerate((field, text) for field, value in fields.items() for text in _texts(value)):
+        found = _open_ends(text)
+        if "BEGIN" in found:
+            begins.append((field, at))
+        if "END" in found:
+            ends.append((field, at))
+    if begins and ends and len({*begins, *ends}) > 1:
+        split = {field for field, _ in (*begins, *ends)}
+        raise ValueError(f"refusing export: a private key in {what} in cron/jobs.json is split, and a piece of it cannot "
+                         f"be told from other text; its BEGIN and END are in field(s) "
+                         f"{', '.join(field for field in fields if field in split)}; take the key out and export again")
+
+
+def _masked_entry(node: Any, what: str, redact: Callable[[str], str], columns: list[str] | None = None) -> Any:
+    """*node*, one entry of the cron ``jobs.json`` (an occurrence: its values under *columns*), with its secrets masked
+    and every field still there. ValueError that names *what* and the fields when that fails."""
+    def masked(entry: Any) -> Any:
+        try:
+            left = json.loads(redact(_dumped(entry)))
+        except ValueError:
+            return None
+        return left if _kept_whole(entry, left) else None
+
+    if (left := masked(node)) is not None:
+        return left
+    fields = dict(zip(columns, node)) if columns and isinstance(node, list) and len(columns) == len(node) else node
+    if not isinstance(fields, dict):
+        raise ValueError(f"refusing export: {what} in cron/jobs.json cannot be masked without losing part of it")
+    names = list(fields)
+    touched = _in_split_secret([{name: fields[name]} for name in names], redact) or []
+    lost = ({names[n] for n in (*touched[:1], *touched[-1:])}  # where the secret starts and ends
+            or {name for name in names if masked({name: fields[name]}) is None})
+    raise ValueError(f"refusing export: a secret in {what} in cron/jobs.json cannot be masked without losing part of "
+                     f"its field(s) {', '.join(name for name in names if name in lost) or 'unknown'}; take it out of "
+                     "them and export again")
+
+
+def _cron_entries(doc: Any) -> tuple[list[Any], list[Any]] | None:
+    """The jobs and the occurrence rows of a cron ``jobs.json``; None when *doc* is not one."""
+    from cron.occurrence_store import SNAPSHOT_KEY
+
+    if not isinstance(doc, dict) or not isinstance(doc.get("jobs"), list):
+        return None
+    occurrences = doc.get(SNAPSHOT_KEY)
+    rows = occurrences.get("rows") if isinstance(occurrences, dict) else None
+    return doc["jobs"], rows if isinstance(rows, list) else []
+
+
+def _redacted_cron_jobs(text: str, whole: str, redact: Callable[[str], str]) -> str:
+    """*whole*, the cron ``jobs.json`` *text* redacted in one pass, when it is still JSON with every job, every
+    occurrence and every field of them in it, and no private key is split over several of them. Else *text* with each
+    of them redacted by itself: the redactor keeps the syntax of a document only up to a size, which a store with its
+    occurrences can pass, and the mask of a secret that is split over several jobs takes those between its ends out of
+    the file. Raises ValueError when that cannot be done, and for a private key that is split over the texts of one
+    job or occurrence."""
+    from cron.occurrence_store import SNAPSHOT_KEY
+
+    try:
+        doc = json.loads(text)
+    except ValueError:
+        return whole
+    if (entries := _cron_entries(doc)) is None:
+        return whole
+    jobs, rows = entries
+    columns = doc[SNAPSHOT_KEY].get("columns") or [] if rows else []
+    job_names = [f"job {job.get('id', n) if isinstance(job, dict) else n}" for n, job in enumerate(jobs, 1)]
+    row_names = [f"a queued run of job {row[1]}" if isinstance(row, list) and len(row) > 1 else f"queued run {n}"
+                 for n, row in enumerate(rows, 1)]
+    for entry, what in (*zip(jobs, job_names), *zip(rows, row_names)):
+        if isinstance(entry, list) and len(entry) == len(columns):
+            entry = dict(zip(columns, entry))
+        if isinstance(entry, dict):
+            _refuse_split_key(entry, what)
+    key_ends = _with_split_key_ends([*jobs, *rows])
+    try:
+        if not key_ends and _kept_whole(doc, json.loads(whole)):
+            return whole
+    except ValueError:
+        pass
+    doc["jobs"] = []
+    if rows:
+        doc[SNAPSHOT_KEY]["rows"] = []
+    jobs, rows = _mask_split_secret(jobs, rows, columns, doc, key_ends, redact)
+    doc = _masked_entry(doc, "the header", redact)
+    doc["jobs"] = [_masked_entry(job, what, redact) for job, what in zip(jobs, job_names)]
+    if rows:
+        doc[SNAPSHOT_KEY]["rows"] = [_masked_entry(row, what, redact, columns) for row, what in zip(rows, row_names)]
+    return json.dumps(doc, indent=2)
+
+
+def _refuse_unreadable_occurrences(text: str, redacted: str) -> None:
+    """ValueError when the import would refuse the occurrences in *redacted*, a store's ``jobs.json`` *text* with its
+    secrets masked. It names the jobs whose masks did that: one mask can make the ids of two jobs the same."""
+    from cron.occurrence_store import SNAPSHOT_KEY, SnapshotRefused, read_snapshot
+
+    try:
+        doc, left = json.loads(text), json.loads(redacted)
+    except ValueError:
+        return  # not JSON before the masks either
+    if _cron_entries(doc) is None or SNAPSHOT_KEY not in doc:
+        return
+    try:
+        rows, _ = read_snapshot(doc[SNAPSHOT_KEY], doc["jobs"])
+    except SnapshotRefused as exc:
+        raise ValueError(f"refusing export: cron/jobs.json could not be imported: {exc}") from exc
+    try:
+        read_snapshot(left[SNAPSHOT_KEY], left["jobs"])
+    except SnapshotRefused as exc:
+        names = [str(job["id"]) for job, masked in zip(doc["jobs"], left["jobs"])
+                 if isinstance(job, dict) and job.get("id") != masked.get("id")]
+        prompt = doc[SNAPSHOT_KEY]["columns"].index("prompt")  # any text will do there
+        names += [row.job_id for row, was, now in zip(rows, doc[SNAPSHOT_KEY]["rows"], left[SNAPSHOT_KEY]["rows"])
+                  if was[:prompt] + was[prompt + 1:] != now[:prompt] + now[prompt + 1:]]
+        raise ValueError(f"refusing export: with its secrets masked, cron/jobs.json could not be imported: {exc}; masked "
+                         f"were fields of job(s) {', '.join(dict.fromkeys(names)) or 'unknown'}; create them again "
+                         "(a new job gets a new id) and export again") from exc
+
+
+def scrub_export_secrets(staged: Path, home: Path) -> None:
     """Force-redact secret-shaped strings in a staged export tree (same pass as ``hermes
     sessions export --redact``). Runs on the staged copy only; symlinks to text files are
-    materialized when content changes so redaction never follows a link back into the source."""
+    materialized when content changes so redaction never follows a link back into the source.
+    Masked besides: the credentials of *home*, the exported profile, which need not be the running one."""
     from agent.redact import redact_sensitive_text
+    from agent.redact_secret_sources import redact_secret_source_values
+    from cron.store_pair import pair_home
+    from hermes_constants import hermes_home_key
+
+    source = hermes_home_key(home)
+
+    def redact(part: str) -> str:
+        return redact_sensitive_text(redact_secret_source_values(part, source), force=True)
+
     for path in staged.rglob("*"):
         try:
             is_link = path.is_symlink()
@@ -80,7 +372,12 @@ def scrub_export_secrets(staged: Path) -> None:
             text = path.read_text(encoding="utf-8-sig")
         except (UnicodeDecodeError, OSError):
             continue
-        redacted = redact_sensitive_text(_mask_secret_envelopes(text), force=True)
+        enveloped = _mask_secret_envelopes(text)
+        redacted = redact(enveloped)
+        if path.name == "jobs.json" and path.parent.name == "cron":
+            redacted = _redacted_cron_jobs(enveloped, redacted, redact)
+            if pair_home(path.relative_to(staged).parts) is not None:  # a store: the import reads it
+                _refuse_unreadable_occurrences(enveloped, redacted)
         if redacted == text:
             continue
         if is_link:
@@ -154,26 +451,40 @@ def _snapshot_database(source: Path, target: Path) -> str | None:
     return f"{source}: its copy fails the integrity check ({check['message']})"
 
 
-def _snapshotting_databases(ignore, profile_dir: Path, staged: Path, refused: list[str]):
+def _snapshotting_databases(ignore, profile_dir: Path, staged: Path, refused: list[str], files):
     """*ignore* for the tree copy that also takes every SQLite database out of the raw copy, with its ``-wal``,
     ``-shm`` and ``-journal``, and stages it itself (``_snapshot_database``) when the walk reaches its folder; one
-    with no sound copy is named in *refused*. The cron store's database is only left out: the capture of its
+    with no sound copy is named in *refused*. A session's file goes through *files* (``SessionFiles``), which finds
+    one that is moved meanwhile. The cron store's database is only left out: the capture of its
     pair copies it under the cron lock (``profiles._capture_cron_pair``)."""
     from cron.runtime_state import DB_NAME as CRON_DB_NAME
     from hermes_cli.backup_restore import _STORE_FILE_NAMES
+    from hermes_cli.backup_session_files import in_a_shard, is_heating, whose_side
 
     def wrapped(directory: str, contents: list) -> set:
         ignored = set(ignore(directory, contents))
         folder = Path(directory)
+        ignored.update(entry for entry in contents if files.left_to_second_look(folder / entry))
         databases: list[str] = []
         for entry in sorted((e for e in contents if e not in ignored), key=len):  # a database before its sidecars
             if any(entry == database + side for database in databases for side in SQLITE_SIDECARS):
                 continue  # part of that database, never one of its own
-            if _is_database(folder / entry, folder == profile_dir and entry in _STORE_FILE_NAMES):
+            if is_heating((*folder.relative_to(profile_dir).parts, entry)) or _is_database(folder / entry, folder == profile_dir and entry in _STORE_FILE_NAMES):
                 databases.append(entry)
+        for entry in contents:  # a session's file that was listed and is gone, or its sidecar: it was being moved
+            parts = (*folder.relative_to(profile_dir).parts, entry)
+            owner = whose_side(folder / entry, parts) or (folder / entry if in_a_shard(parts) else None)
+            if owner is not None and owner.name not in databases and not os.path.lexists(folder / entry):
+                ignored.add(entry)
+                if why := files.carry(owner):
+                    refused.append(why)
         for entry in databases:
             ignored.update((entry, *(entry + side for side in SQLITE_SIDECARS if not (folder / (entry + side)).is_dir())))
             if folder == profile_dir / "cron" and entry == CRON_DB_NAME:
+                continue
+            if in_a_shard((*folder.relative_to(profile_dir).parts, entry)):
+                if why := files.carry(folder / entry):
+                    refused.append(why)
                 continue
             target = staged / folder.relative_to(profile_dir) / entry
             target.parent.mkdir(parents=True, exist_ok=True)  # the walk makes the folder after this listing
@@ -198,6 +509,31 @@ def stage_export_tree(profile_dir: Path, staged: Path, ignore) -> None:
 
 
 def _stage_tree(profile_dir: Path, staged: Path, ignore) -> None:
+    """:func:`_stage_whole` as one run, then the session files that were moved while it ran: ValueError for one that is
+    not found again. One that ``ignore`` names, or a folder it lies in, is left out as the walk leaves it out."""
+    from hermes_cli.backup_restore import copy_out_run
+    from hermes_cli.backup_session_files import SessionFiles
+
+    def staged_at(path: Path) -> Path:
+        return staged / path.relative_to(profile_dir)
+
+    def left_out(path: Path) -> bool:
+        parts = path.relative_to(profile_dir).parts
+        return any(part in ignore(str(profile_dir.joinpath(*parts[:at])), [part]) for at, part in enumerate(parts))
+
+    def take(path: Path) -> str | None:
+        staged_at(path).parent.mkdir(parents=True, exist_ok=True)
+        return _snapshot_database(path, staged_at(path))
+
+    files = SessionFiles(profile_dir, take, lambda path: left_out(path) or staged_at(path).exists())
+    with copy_out_run() as folded:
+        _stage_whole(profile_dir, staged, ignore, files, folded)
+        if faults := files.second_look():
+            raise ValueError("refusing export: no archive was written, because a session file is not in it. "
+                             + "; ".join(f"{fault.path}: {fault.why}" for fault in faults))
+
+
+def _stage_whole(profile_dir: Path, staged: Path, ignore, files, folded: dict) -> None:
     """Copy a profile to ``staged`` for an archive, links kept, without what ``ignore`` names. Every SQLite
     database is copied with the backup API and checked (``_snapshotting_databases``), never as raw files: a writer may
     be running. The staged ``state.db`` is then asked once which sessions it says are in files of their
@@ -216,7 +552,8 @@ def _stage_tree(profile_dir: Path, staged: Path, ignore) -> None:
     from persistence_assembly import open_store_admin
     from hermes_cli.backup_links import _linked_place  # heavy: not at CLI start
     from hermes_cli.backup_restore import (
-        copy_out_run, folded_into_copy, sessions_named_by, whole_store_copy)
+        copy_not_kept, folded_into_copy, sessions_named_by, whole_store_copy)
+    from hermes_cli.backup_integrity import verify_sqlite_integrity
 
     source, copy = profile_dir / "state.db", staged / "state.db"
     if (source.is_symlink() and "state.db" not in ignore(str(profile_dir), ["state.db"])
@@ -228,7 +565,7 @@ def _stage_tree(profile_dir: Path, staged: Path, ignore) -> None:
                          "itself at that place and run the export again")
     refused: list[str] = []
     shutil.copytree(profile_dir, staged, symlinks=True, dirs_exist_ok=True,
-                    ignore=_snapshotting_databases(ignore, profile_dir, staged, refused))
+                    ignore=_snapshotting_databases(ignore, profile_dir, staged, refused, files))
     if refused:
         raise ValueError("refusing export: no archive was written, because a database in it would not be readable. "
                          + "; ".join(refused))
@@ -254,18 +591,20 @@ def _stage_tree(profile_dir: Path, staged: Path, ignore) -> None:
     own = staged.with_name(f".{staged.name}.state")  # make_whole fetches beside the copy: not among the staged files
     own.mkdir()
     try:
-        with copy_out_run() as folded:
-            if not whole_store_copy(fresh_copy, source, own / "state.db"):
-                raise ValueError(f"refusing export: the copy of {source} does not hold every message of the "
-                                 "sessions that are in files of their own (the reason is printed above)")
-            for side in ("", "-wal", "-shm", "-journal"):
-                copy.with_name(copy.name + side).unlink(missing_ok=True)
-            shutil.move(own / "state.db", copy)
-            for place in folded:  # only the very file that was folded, or an earlier version of it
-                # noqa: root-equality  place is a session's file, sessions/<shard>/<id>.db: never the profile folder itself
-                taken = staged / place.relative_to(profile_dir)
-                if folded_into_copy(taken, place=place):
-                    for side in ("", "-wal", "-shm", "-journal"):
-                        taken.with_name(taken.name + side).unlink(missing_ok=True)
+        if not whole_store_copy(fresh_copy, source, own / "state.db"):
+            raise ValueError(f"refusing export: the copy of {source} does not hold every message of the "
+                             "sessions that are in files of their own (the reason is printed above)")
+        if copy_not_kept(source, unless=lambda: verify_sqlite_integrity(own / "state.db")["valid"]):
+            raise ValueError(f"refusing export: the copy of {source} fails the integrity check, and session files "
+                             "were folded into it")
+        for side in ("", "-wal", "-shm", "-journal"):
+            copy.with_name(copy.name + side).unlink(missing_ok=True)
+        shutil.move(own / "state.db", copy)
+        for place in folded:  # only the very file that was folded, or an earlier version of it
+            # noqa: root-equality  place is a session's file, sessions/<shard>/<id>.db: never the profile folder itself
+            taken = staged / place.relative_to(profile_dir)
+            if folded_into_copy(taken, place=place):
+                for side in ("", "-wal", "-shm", "-journal"):
+                    taken.with_name(taken.name + side).unlink(missing_ok=True)
     finally:
         shutil.rmtree(own, ignore_errors=True)

@@ -47,10 +47,35 @@ def test_claim_role_and_switch(conn, tmp_path, caplog):
     assert kb._retry_status_for_run(conn, tid) == "ready"
     assert f"record_mismatch name=reviews key={tid}" in caplog.text
     conn.execute("DROP TABLE review_cycles")
+    for mode in ("shadow", "off"):
+        rec.switch(home, reviews=mode)
+        assert kb._review_handoff_implementer(conn, tid) == "worker"
+    assert "field=implementer old='worker' new=unreadable" in caplog.text
+    rec.switch(home, reviews="on")
     with pytest.raises(sqlite3.Error):
         kb._review_handoff_implementer(conn, tid)
-    rec.switch(home, reviews="off")
-    assert kb._review_handoff_implementer(conn, tid) == "worker"
+
+
+@pytest.mark.parametrize("verb", ["unblock", "request_changes", "request_sendback"])
+def test_unreadable_cycles_change_no_verb_in_shadow_and_refuse_it_in_on(conn, tmp_path, caplog, verb):
+    def run():
+        if verb == "unblock":
+            return kb.unblock_task(conn, tid)
+        if verb == "request_sendback":
+            return kb.request_sendback(conn, tid, payload={"reason": "redo", "source": "ci-red", "summary": "fix"})[0]
+        return kb.request_changes(conn, tid, reason="redo", claimer="reviewer", coverage=json.dumps(board.LENSES))[0]
+    home, tid = tmp_path / ".hermes", board._in_review(conn)
+    assert verb != "unblock" or kb.block_task(conn, tid, kind="needs_input", reason="x")
+    conn.execute("DROP TABLE review_cycles")
+    before = tuple(kb.get_task(conn, tid).__dict__.items())
+    rec.switch(home, reviews="on")
+    with pytest.raises(sqlite3.Error):
+        run()
+    assert tuple(kb.get_task(conn, tid).__dict__.items()) == before
+    rec.switch(home, reviews="shadow", mandatory_writes="shadow")
+    assert run() and "new=unreadable" in caplog.text
+    task = kb.get_task(conn, tid)
+    assert (task.status, task.assignee) == (("review", "human:one") if verb == "unblock" else ("ready", "worker"))
 
 
 def test_unknown_implementer_refuses_both_sendbacks(conn):
@@ -147,7 +172,7 @@ def test_off_does_not_access_assignment_table(tmp_path, monkeypatch):
     home = rec.isolate(tmp_path, monkeypatch)
     rec.switch(home, reviews="off")
     kb.init_db()
-    with kb.connect_closing() as c:
+    with rec.older_writers(), kb.connect_closing() as c:   # the writers need the table; the readers may not ask for it
         c.execute("DROP TABLE review_assignments")
         tid = board._in_review(c, reviewer="reviewer-a")
         assert kb.assign_task(c, tid, "reviewer-b")

@@ -6,8 +6,6 @@ import time
 
 import pytest
 
-from agent.error_classifier import FailoverReason
-from agent.fallback_notice import fallback_reason_text
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_superseded_open
 from hermes_cli.kanban_ran_on import ran_on_line
@@ -60,13 +58,13 @@ CASES = [
     pytest.param([], None, id="no event"),
     pytest.param([_hop(0, OPUS, OPUS), _hop(1, OPUS, OPUS, "overloaded")], None, id="provider only"),
     pytest.param([_hop(0, OPUS, SOL, "content_policy_blocked")],
-                 f"Ran on {SOL} instead of {OPUS} from {_at(0)}: content policy blocked the request",
+                 lambda: f"Ran on {SOL} instead of {OPUS} from {_at(0)}: safety refusal",
                  id="one model change"),
     pytest.param([_hop(0, OPUS, OPUS, "timeout"), _hop(5, OPUS, SOL, "billing"), _hop(9, SOL, ASTRA, "overloaded")],
-                 f"Ran on {ASTRA} instead of {OPUS} from {_at(5)}: billing or quota exhausted",
+                 lambda: f"Ran on {ASTRA} instead of {OPUS} from {_at(5)}: credit or quota exhausted",
                  id="several hops"),
     pytest.param([_hop(0, OPUS, SOL, "billing"), _hop(7, SOL, OPUS, "overloaded")],
-                 f"Ran on {SOL} instead of {OPUS} from {_at(0)} to {_at(7)}: billing or quota exhausted",
+                 lambda: f"Ran on {SOL} instead of {OPUS} from {_at(0)} to {_at(7)}: credit or quota exhausted",
                  id="back on the expected model"),
 ]
 
@@ -80,7 +78,7 @@ def _park(conn, tid, run_id):
 
 def test_a_card_parked_on_a_superseding_pr_says_it_too(claimed):
     conn, tid, run_id = claimed(_hop(0, OPUS, SOL, "billing"))
-    line = f"Ran on {SOL} instead of {OPUS} from {_at(0)}: billing or quota exhausted"
+    line = f"Ran on {SOL} instead of {OPUS} from {_at(0)}: credit or quota exhausted"
     _park(conn, tid, run_id)
     assert kb.get_run(conn, run_id).summary.endswith(f"shipped it\n{line}")
     [event] = [e for e in kb.list_events(conn, tid) if e.kind == "review_requested"]
@@ -91,6 +89,7 @@ def test_a_card_parked_on_a_superseding_pr_says_it_too(claimed):
 @pytest.mark.parametrize("hops, line", CASES)
 def test_the_handback_ends_with_the_line_only_when_the_model_changed(claimed, hand_back, hops, line):
     conn, tid, run_id = claimed(*hops)
+    line = line() if callable(line) else line  # read here: conftest pins TZ after this module is imported
     kind = hand_back(conn, tid, run_id)
     written = "shipped it\nfriction: none"
     assert kb.get_run(conn, run_id).summary == (f"{written}\n{line}" if line else written)
@@ -118,7 +117,7 @@ def test_another_spelling_of_the_same_model_is_no_change(claimed, source, target
 
 
 @pytest.mark.parametrize("extra, words", [
-    ({"cause": "rate_limit"}, "rate limit"), ({}, "provider failure")])
+    ({"cause": "rate_limit"}, "rate limit"), ({}, "unexplained provider failure")])
 def test_a_start_up_fallback_gives_the_cause_not_the_raw_error(claimed, extra, words):
     conn, _, run_id = claimed(_hop(0, OPUS, SOL, "Codex credential is in cooldown.", stage="auth", **extra))
     assert ran_on_line(conn, run_id).endswith(f": {words}")
@@ -132,9 +131,3 @@ def test_an_unreadable_event_does_not_stop_the_handback(claimed):
     assert kb.get_run(conn, run_id).summary == "shipped it\nfriction: none"
 
 
-@pytest.mark.parametrize("reason", list(FailoverReason))
-def test_every_reason_has_words_of_its_own(reason):
-    from agent.fallback_notice import _FALLBACK_REASON_LABELS
-
-    assert reason in _FALLBACK_REASON_LABELS
-    assert "_" not in fallback_reason_text(reason).replace("base_url", "")

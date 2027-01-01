@@ -87,7 +87,7 @@ class TestPreserveMode:
         monkeypatch.setattr("utils.files.preserve_file_owner", lambda _p: (123, 456))
         monkeypatch.setattr(
             "utils.files.os.chown",
-            lambda path, uid, gid: chown_calls.append((Path(path), uid, gid)),
+            lambda path, uid, gid, **_: chown_calls.append((Path(path), uid, gid)),
         )
 
         atomic_write_text(link, "export B=2\n", preserve_mode=True)
@@ -105,7 +105,7 @@ class TestPreserveMode:
         chown_calls: list[tuple] = []
         monkeypatch.setattr("utils.files.preserve_file_owner", lambda _p: (123, 456))
         monkeypatch.setattr(
-            "utils.files.os.chown", lambda *a: chown_calls.append(a)
+            "utils.files.os.chown", lambda *a, **_: chown_calls.append(a)
         )
 
         atomic_write_text(target, "new\n")

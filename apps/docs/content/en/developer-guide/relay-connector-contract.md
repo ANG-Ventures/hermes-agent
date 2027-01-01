@@ -122,6 +122,11 @@ connector MAY attach two optional, additive fields to the inbound `MessageEvent`
 Both absent ⇒ byte-identical to today. A connector that never sends them, or a
 `dm`, or a no-context platform, yields no `channel_context`.
 
+**One message or several.** `one_message` (bool, optional, additive) is `true` when the
+inbound `MessageEvent` is exactly one platform message. A connector that joined several
+(a split text, an album) under one `message_id` leaves it out. Without it the gateway does
+not know, so a memory captured from that turn names no source message.
+
 `PassthroughForward` is the wire form of a forwarded passthrough-plane request
 (Class-2/3 webhooks — Discord interactions, Twilio): `{platform, botId, method, path, headers: [[k,v],…], bodyB64, profile?}`. `profile` is optional — the
 connector stamps it when NAS resolves the target agent for a Team-Gateway
@@ -710,13 +715,25 @@ upgrade. It is an HMAC-SHA256 scheme with a multi-secret rotation verify list
 | Gateway → connector WS upgrade | per-gateway secret | An `Authorization` bearer header on the `/relay` upgrade. The token is `base64url(payload:exp:sig)` where `payload = gatewayId` and `sig = HMAC(payload:exp, secret)`. Connector verifies and rejects the upgrade (**close 4401**) on mismatch/absence/revocation. The authenticated tenant comes from the connector's store, never the `hello` frame. |
 | Connector → gateway inbound (`inbound` / `interrupt_inbound` frames) | — (rides the authenticated WS) | Inbound is pushed down the gateway's already-authenticated outbound socket (§3), so no per-message signature is needed. A **per-tenant delivery key** is still issued at enroll/provision and retained for forward-compat, but is no longer used to sign inbound. |
 
-The in-repo connector (`fabric/connector`, the Discord holder) also asks for proof on the socket: after a good
-upgrade it writes `{"type": "link_challenge", "nonce": …}` and takes the link into use only once the gateway answers
-`{"type": "link_proof", "proof": HMAC("link:" + nonce + ":proof", secret)}` (`gateway/relay/auth.py: link_proof`) within 10 s;
-a wrong proof is closed 4401, and none in time 4408 (`no link_proof in time`), which a gateway retries: it may be slow,
-or of a version from before the challenge. A bearer is good for 300 s and any number of uses, and the gateway shows it to whoever
-listens on the port it dials, so a bearer alone opens no link there. A process that relays the whole socket between
-the gateway and the connector is not stopped by this; that needs TLS on the link.
+On the link to the in-repo connector (`fabric/connector`, the Discord holder) both sides also prove themselves on the
+socket (`gateway/relay/link_seal.py`). A bearer is good for 300 s and any number of uses, and the gateway shows it to
+whoever listens on the port it dials, so a bearer alone opens no link there. After a good upgrade:
+
+1. connector: `{"type": "link_challenge", "nonce": …}`
+2. gateway, within 10 s: `{"type": "link_proof", "nonce": …, "link": …, "proof": …}`. `link` is the TCP connection as the
+   gateway sees it, `<its address>><the address it dialled>`, or `forwarded` (`platforms.discord.holder.forwarded`).
+3. connector: `{"type": "link_proven", "proof": …}`, when the proof is good and `link` is what the connector sees too.
+
+All of it is the HMAC-SHA256 hex digest of `gateway/relay/auth.py: sign`. The key of the link is `HMAC(secret,
+"hermes-link:" + JSON [gateway id, connector nonce, gateway nonce, link])`; the proofs are `HMAC(key,
+"gateway:proof")` and `HMAC(key, "holder:proof")`. The gateway sends nothing but its proof, and takes nothing, before
+step 3. After it each frame, both ways, has one more last field, `"seal": "<n>.<mac>"`, with `mac = HMAC(key,
+"<gateway|holder>:<n>:<the line up to the seal>")` and `n` higher than in every line before it. A line without a good
+seal ends the link.
+
+The connector closes 4401 for a proof of another secret, and 4408 for none in time, one of another connection, or a line
+without a good seal, and logs each. The gateway retries after any of them: whoever took the port can send any close
+code. Nothing is encrypted: on a `forwarded` link, a program that passes the whole socket on can read it and cut it.
 
 This is the **channel** authenticator — distinct from platform crypto, which the
 relay path still sheds entirely (§6). The gateway holds zero platform secrets;

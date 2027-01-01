@@ -5,10 +5,13 @@ the snapshot and is not) and ``left_out`` (an unreadable old copy beside a datab
 was left out this way. A restore leaves the home's own file as it is, and says so.
 
 A full backup leaves out the conversation stores of named profiles: ``left_out_record`` and ``print_left_out`` say so.
+One that is incomplete says that too (``archive_comment``), and ``hermes import --keep-host`` refuses it.
 """
 
 from __future__ import annotations
 
+import re
+import sys
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
@@ -17,6 +20,9 @@ from agent.redact_approval_display import sanitize_command_for_display
 from hermes_cli.home_data_layout import PROFILE_HISTORY_STORES
 
 _KEY = "left_out_on_request"
+# In an undo point: the profiles the agent had and those introduced by this transfer. It tells an undo point from any
+# other archive, so a plain restore does not write it into a home and a backup of a home that has one leaves it out.
+UNDO_MANIFEST = ".keep-host-profiles.json"
 # One store in two files: a snapshot with jobs.json alone would clear the live rows of the other at restore.
 _CRON_PAIR = frozenset({"cron/jobs.json", "cron/runtime_state.db"})
 
@@ -64,9 +70,39 @@ def left_out_record(hermes_root: Path) -> bytes:
     return "\n".join((_LEFT_OUT_HEADER, *lines)).encode() if stores else b""
 
 
+_INCOMPLETE = "Incomplete backup: "
+
+
+def archive_comment(left_out: bytes, errors: list[str]) -> bytes:
+    """The zip comment of a full backup: *left_out* (:func:`left_out_record`), after a line that marks the archive when
+    *errors* names files it should hold and does not. First, so a long list never cuts it off."""
+    mark = f"{_INCOMPLETE}{len(errors)} file(s) could not be added".encode() if errors else b""
+    return b"\n".join(filter(None, (mark, left_out)))
+
+
+def incomplete_mark(comment: bytes) -> str:
+    """What :func:`archive_comment` said of an incomplete archive; ``""`` for any other. Only the count is taken from
+    *comment*: anyone can write one, and this is printed to a terminal."""
+    if not comment.startswith(_INCOMPLETE.encode()):
+        return ""
+    count = re.match(rb"(\d{1,9}) file", comment[len(_INCOMPLETE):])
+    return f"{_INCOMPLETE}{count[1].decode() if count else 'some'} file(s) could not be added"
+
+
+def refuse_incomplete(args: Any, comment: bytes) -> None:
+    """End ``hermes import --keep-host`` of an archive marked incomplete, before anything is read or written."""
+    if getattr(args, "keep_host", False) and (mark := incomplete_mark(comment)):
+        print(f"\nImport refused; no files restored: {mark} when it was made, and --keep-host removes what a backup does "
+              "not have. Make the backup again (it names each file it could not add), or import without --keep-host")
+        sys.exit(1)
+
+
 def print_left_out(record: bytes, limit: int | None = 10) -> None:
     """Tell the user what :func:`left_out_record` recorded; silent for any other zip comment. ``limit``: files
     named before the list points at the archive; None names them all, for an archive the user will not have."""
+    if mark := incomplete_mark(record):
+        print(f"\n  {mark} when it was made, so they were not restored.")
+        record = record.partition(b"\n")[2]
     header, *stores = record.decode("utf-8", "replace").split("\n")
     if header != _LEFT_OUT_HEADER:
         return

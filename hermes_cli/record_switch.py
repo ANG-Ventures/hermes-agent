@@ -12,6 +12,11 @@ on       yes                  the rows
 
 ``actors`` differs: every comment is stamped, in every mode and while no switch can be read (``kanban_actors``); its
 switch only tells the readers whether to use the stamps.
+``prs``, ``reviews`` and ``decisions`` (:data:`MANDATORY`) are written on every board, whatever their switch says, in the
+transaction of the board write: for them the switch chooses only what the readers use (:func:`write_mode`).
+``records.mandatory_writes: 'shadow'`` is the break-glass for a row that cannot be written: until it is taken out, the
+rows of all three are written after the commit and a failure is only logged. Any other value, no key and a config that
+cannot be read mean mandatory.
 
 Read from the board owner's ``config.yaml`` (``kanban_home()``) only, as written: a board is shared by every profile,
 so two profiles must never write one board under different modes. A record in ``PROFILE_NAMES`` is not on a board: it
@@ -52,9 +57,12 @@ PROFILE_NAMES = ("delegation_units",   # D3, tools/delegation_store/units.py
 RETIRED = ("waits", "attrs", "placement")
 
 _BOARD_NAMES = frozenset(NAMES)
+MANDATORY = frozenset({"prs", "reviews", "decisions"})   # their writers have no switch of their own
+BREAK_GLASS = "mandatory_writes"
 
 _log = logging.getLogger(__name__)
-_OFF: Mapping[str, Mode] = {name: "on" if name in RETIRED else "off" for name in NAMES + PROFILE_NAMES}
+_OFF: Mapping[str, Mode] = {**{name: "on" if name in RETIRED else "off" for name in NAMES + PROFILE_NAMES},
+                            BREAK_GLASS: "on"}
 # One ``stat`` of a config answers every read of it for this long. A stat is 2 to 5 us, so 0.1 s keeps it under 0.01 %
 # of a caller's time, and under 1 % where the file system takes 1 ms for one.
 RECHECK_S = 0.1
@@ -102,6 +110,8 @@ def _parse(section: Any) -> Mapping[str, Mode]:
         if name in RETIRED:
             if value != "on":
                 _log.warning("records.%s: %r ignored; the switch is retired and always on", name, value)
+        elif name == BREAK_GLASS and value not in ("on", "shadow"):
+            _log.warning("records.%s: %r is neither 'on' nor 'shadow'; ignored (the rows stay mandatory)", name, value)
         elif name in out and value in MODES:
             out[name] = value
         elif name in out and value is True:
@@ -155,6 +165,11 @@ def mode(name: str, *, home: Path | None = None, fresh: bool = False) -> Mode:
         raise KeyError(f"unknown record switch {name!r}")
     path = _board_config() if home is None else os.path.join(home, "config.yaml")
     return _read(path, _board_owner_config, fresh=fresh)[name]
+
+
+def write_mode(name: str) -> Mode:
+    """What the writer of a board record does. :func:`mode` is for its readers."""
+    return _read(_board_config(), _board_owner_config)[BREAK_GLASS] if name in MANDATORY else mode(name)
 
 
 def profile_mode(name: str, home: Path) -> Mode:

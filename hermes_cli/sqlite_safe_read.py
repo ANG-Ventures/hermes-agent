@@ -18,7 +18,7 @@ import threading
 import time
 from collections import deque
 from pathlib import Path
-from typing import Any, Optional
+from typing import IO, Any, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +46,29 @@ TURN_END_WAIT_SECONDS = 5.0
 _OFFLINE_POLL_SECONDS = 0.05
 
 
+# What SQLite counts on in a database's header when it writes the same content again (its backup API does): the change
+# counter, the schema cookie, and the change counter and SQLite version of the last write. None of it is content.
+_HEADER_MAGIC, _HEADER_BYTES = b"SQLite format 3\0", 100
+_HEADER_COUNTERS = ((24, 28), (40, 44), (92, 100))
+
+
+def same_content(one: IO[bytes], other: IO[bytes]) -> bool:
+    """Whether two open files hold the same bytes, but for the counters in the header of a database. No look at a WAL."""
+    def head(file: IO[bytes]) -> bytearray:
+        first = bytearray(file.read(_HEADER_BYTES))
+        if first.startswith(_HEADER_MAGIC):
+            for start, end in _HEADER_COUNTERS:
+                first[start:end] = bytes(end - start)
+        return first
+
+    if head(one) != head(other):
+        return False
+    while (chunk := one.read(1 << 20)) == other.read(1 << 20):
+        if not chunk:
+            return True
+    return False
+
+
 class UntrackableConnectionError(RuntimeError):
     """A connection to a probe-able database could not be tracked. Raised rather than returning an
     untracked connection: on these paths tracking is part of the correctness contract."""
@@ -59,7 +82,9 @@ def _key(path: Path | str) -> str:
     """Canonicalise a *filesystem* path for use as a registry key."""
     try:
         return str(Path(path).resolve())
-    except OSError:
+    except RecursionError:
+        raise  # also a RuntimeError, but it says nothing about the path
+    except (OSError, RuntimeError):  # RuntimeError: a symlink loop, Python 3.12 and older
         return str(path)
 
 

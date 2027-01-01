@@ -17,7 +17,8 @@ after a crash cannot know whether the work survived, so it never replays.
    runner owns their lifecycle and the child may outlive the gateway.
 4. A hard kill (SIGKILL, OOM, power loss) has no drain and no marker. At boot a claim whose owner
    process on this host is gone, and which has no marker, is released and paged once. It is
-   never replayed (``release_orphaned_claims``, before execution recovery).
+   never replayed (``release_orphaned_claims``, before execution recovery). A one-shot is retired
+   in the same save: the page asks for its re-run by hand, so no later scan may run it too.
 """
 
 from __future__ import annotations
@@ -224,16 +225,49 @@ def _execution_live(job_id: str) -> bool:
         return True
 
 
+def _unstarted_attempts(job_id, instant):
+    from cron.executions import _transaction
+
+    with _transaction() as ledger:
+        return ledger.execute(
+            "SELECT count(*) FROM executions WHERE job_id=? AND scheduled_instant=? AND source='builtin' "
+            "AND started_at IS NULL", (job_id, instant)).fetchone()[0]
+
+
+def _unstarted_slot(job, owner):
+    """A builtin attempt still before mark_execution_running, never an unknown run.
+    Called only after both owner checks, before boot settles abandoned executions."""
+    from cron import jobs, executions
+
+    if jobs._occurrence_mode() != 'on' or (job.get('schedule') or {}).get('kind') not in ('cron', 'interval'):
+        return None
+    if job.get('manual_run_at') or job.get('restart_requeue'):
+        return None
+    for row in jobs.deciding_rows(str(job['id'])):
+        if row.state != 'claimed' or row.owner != owner or row.cause != 'schedule' or not row.execution_id:
+            continue
+        attempt = executions.get_execution(row.execution_id)
+        if (attempt and attempt['job_id'] == row.job_id and attempt['source'] == 'builtin'
+                and attempt['scheduled_instant'] == row.due_at and attempt['status'] == 'claimed'
+                and not attempt.get('handoff_pending') and not attempt.get('started_at')
+                and not executions._owner_is_live(attempt['pid'], attempt['process_started_at'])):
+            if _unstarted_attempts(row.job_id, row.due_at) > 1:
+                return None  # it died before its start on two boots: page, do not loop
+            # The scan treats a changed wall offset as a profile timezone migration.
+            return jobs._ensure_aware(datetime.fromisoformat(row.due_at)).isoformat()
+    return None
+
+
 def release_orphaned_claims() -> List[str]:
     """Boot pass BEFORE execution recovery: release hard-kill claims and page once each.
 
     A claim whose every owner is a process on this host that no longer exists, on an agent-lane
     job with no ``replay_pending`` marker, was left by a stop that never drained (SIGKILL, OOM,
-    power). Nothing can tell whether that run's work survived, so the claim is released and
-    paged, never replayed. Runs before recovery because recovery's reconcile clears these claims
+    power). Only an exact, unstarted builtin attempt proves a recurring slot is owed.
+    Otherwise release and page, never replay. Runs before recovery because recovery clears these claims
     itself (``mark_job_run``) and would hide the episode.
     """
-    from cron import jobs as J
+    from cron import extra_fire, jobs as J
 
     released: List[str] = []
     pages: List[Tuple[str, str]] = []
@@ -248,17 +282,34 @@ def release_orphaned_claims() -> List[str]:
             name = job.get("name") or job_id
             claim = job.get("fire_claim") or job.get("run_claim") or {}
             owner = claim.get("by")
+            unstarted = _unstarted_slot(job, owner)
+            extra = extra_fire.is_extra(job)  # a run-now ahead of the slot: the slot is still to come
             job["fire_claim"] = None
             if job.get("run_claim") is not None:
                 job["run_claim"] = None
             job.pop("pending_slot", None)
             released.append(job_id)
+            if unstarted:
+                # Do not re-park a coalesced slot when saving the release:
+                # recovery reconciles unknown attempts unless this row is due.
+                from cron import quota_hold
+                if (J._occ_instant(job.get('quota_hold_until')) == J._occ_instant(unstarted)
+                        and not quota_hold.hold_active(job, J._hermes_now())):
+                    quota_hold.clear_state(job)
+                job["next_run_at"] = unstarted
+                logger.warning("cron.shutdown_replay.unstarted job=%s restored slot=%s", job_id, unstarted)
+                continue
             logger.warning(
                 "cron.shutdown_replay.orphaned_claim job='%s' id=%s owner=%s: claim owner is "
                 "gone and left no replay marker (hard kill); released, not replayed",
                 name, job_id, owner)
             # Nothing ends this page, so its key names the one stop; without a readable time, the boot that found it.
             key = _cutoff_key(f"orphaned-{job_id}", _parse(claim.get("at")) or J._hermes_now())
+            if _is_once(job) and not extra:
+                _retire_unreplayed(
+                    J, job, J._hermes_now().isoformat(),
+                    f"Interrupted: {owner} died without a shutdown drain; not replayed, its outcome is unknown.",
+                    status="unknown")
             pages.append((key, (
                 f"cron job '{name}' ({job_id}) was claimed by {owner}, which died without a "
                 f"shutdown drain (hard kill). Its claim was released; the run was NOT replayed "
@@ -325,7 +376,7 @@ def consume_replay_markers() -> Dict[str, List[str]]:
                 kind = "uncertain" if verdict == "uncertain" else "stale"
                 why = detail if kind == "uncertain" else (
                     f"the next boot came after its replay window ({int(_max_age_s() // 60)} min)")
-                _retire_unreplayed(J, job, stamp, why)
+                _retire_unreplayed(J, job, stamp, f"Interrupted by gateway shutdown; not replayed: {why}.")
                 out[kind].append(job_id)
                 logger.warning(
                     "cron.shutdown_replay.%s job='%s' id=%s run_id=%s age=%s: %s; retired, "
@@ -350,12 +401,13 @@ def consume_replay_markers() -> Dict[str, List[str]]:
     return out
 
 
-def _retire_unreplayed(J, job: Dict[str, Any], stamp: str, why: str) -> None:
-    """Close a marked one-shot that will not be replayed: record the interruption, take back the
-    dispatch slot the marker gave back and retire the record. ``hermes cron resume <id>
+def _retire_unreplayed(
+    J, job: Dict[str, Any], stamp: str, error: str, *, status: Optional[str] = None,
+) -> None:
+    """Close a one-shot that will not be replayed: record the interruption, take back the
+    dispatch slot a marker gave back and retire the record. ``hermes cron resume <id>
     --run-now`` (``rearm_oneshot``) re-arms it by hand."""
-    J._record_run_outcome(
-        job, False, f"Interrupted by gateway shutdown; not replayed: {why}.", None, None, stamp)
+    J._record_run_outcome(job, False, error, None, status, stamp)
     repeat = job.get("repeat")
     if isinstance(repeat, dict) and isinstance(repeat.get("times"), int) and repeat["times"] > 0:
         repeat["completed"] = repeat["times"]

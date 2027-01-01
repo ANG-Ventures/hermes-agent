@@ -30,6 +30,7 @@ const buildCtx = (appended: Msg[]) =>
   ({
     composer: {
       dequeue: () => undefined,
+      markInserted: vi.fn(),
       queueEditRef: ref<null | number>(null),
       sendQueued: vi.fn(),
       setInput: vi.fn()

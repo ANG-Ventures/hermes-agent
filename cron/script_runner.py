@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from cron import lanes
+from hermes_cli._startup_fast import project_root_str
 from hermes_cli.cron_runner_parent import ParentLink, take_link
 
 logger = logging.getLogger(__name__)
@@ -375,6 +376,16 @@ def runner_may_tick(name: str, home) -> bool:
     return runner_gate_reason(name, home) is None
 
 
+def _own_script_python() -> Optional[str]:
+    """The Python of the checkout venv this runner's service owns, which its ``.py`` scripts run on.
+    Published for hand runs (``lanes.runner_script_python``). None without that contract: every
+    process then reads the same install record."""
+    from pm.environments import _checkout_venv, venv_python
+
+    owned = _checkout_venv(Path(project_root_str()))
+    return str(venv_python(owned)) if owned is not None else None
+
+
 class ScriptRunner:
     """Per-process runner state: the gate, the heartbeat writer, the tick watchdog and drain."""
 
@@ -428,6 +439,7 @@ class ScriptRunner:
         self._pid = os.getpid()
         self._pid_start = self._own_start_time()
         self._code_sha = _boot_code_sha()
+        self._script_python = _own_script_python()
 
     @staticmethod
     def _own_start_time():
@@ -836,6 +848,7 @@ class ScriptRunner:
             "tick_started_at": self._tick_started.get(key),
             "last_ok_at": self._last_ok.get(key), "last_outcome": outcome,
             "code_sha": self._code_sha,
+            "script_python": self._script_python, "project_root": project_root_str(),
         }
         if state == "draining":
             lanes.write_runner_heartbeat(home, payload, draining_pid=self._pid)

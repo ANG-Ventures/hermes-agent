@@ -1,0 +1,158 @@
+"""Pool-host side of a card-event helper (``hermes_cli.kanban_loop_remote.main`` hands over to :func:`run`).
+
+A helper is one ``hermes chat -Q`` turn in a process of its own. It owns no card: it is given no grant, no run id and
+no task id, its board tools are three reads, and the home side refuses every other one whatever this side asks
+(``kanban_helper_stub.HelperStub.on_tool``). Its first act, in code and before the first model call, is to have the
+card read. Its last is to hand its final message back.
+
+It ends itself at its time limit too: a home side that died cannot end it.
+"""
+from __future__ import annotations
+
+import os
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+TOOLSETS = "terminal,file,web,skills,kanban"
+
+
+class Clock:
+    """Seconds of each model call and each tool call of this process, and the routes the model calls went to."""
+
+    def __init__(self) -> None:
+        self.model: list[float] = []
+        self.tool: list[float] = []
+        self.routes: list[str] = []
+
+    def install(self) -> None:
+        from agent import tool_executor
+        from hermes_cli import lifecycle
+        has, fire = lifecycle.has_hook, lifecycle.invoke_hook
+        run = tool_executor._run_agent_tool_execution_middleware
+
+        def invoke(name: str, *args: Any, **kw: Any) -> Any:
+            if name == "post_api_request":
+                self.model.append(float(kw.get("api_duration") or 0.0))
+                route = f"{kw.get('provider') or '?'}/{kw.get('model') or '?'}"
+                if self.routes[-1:] != [route]:
+                    self.routes.append(route)
+            return fire(name, *args, **kw)
+
+        def timed(*args: Any, **kw: Any) -> Any:
+            began = time.monotonic()
+            try:
+                return run(*args, **kw)
+            finally:
+                self.tool.append(time.monotonic() - began)
+
+        vars(lifecycle).update(has_hook=lambda name: name == "post_api_request" or has(name), invoke_hook=invoke)
+        vars(tool_executor).update(_run_agent_tool_execution_middleware=timed)
+
+    def read(self) -> dict:
+        return {"model_calls": len(self.model), "model_s": round(sum(self.model), 1),
+                "tool_calls": len(self.tool), "tool_s": round(sum(self.tool), 1), "routes": self.routes}
+
+
+def forward_reads(link: Any) -> None:
+    """The board's read tools, answered by the home side; no other board tool is offered."""
+    from tools import kanban_tools  # noqa: F401  (registers the toolset)
+    from tools.registry import registry, tool_error
+    from hermes_cli.kanban_helper_record import TOOLS
+    from hermes_cli.kanban_loop_remote import LinkClosed, _board_call_floor, hold_tool_calls
+
+    def forwarder(name: str):
+        def handler(args: dict, **_kw: Any) -> str:
+            try:
+                return link.request("tool", name=name, args=args)
+            except LinkClosed:
+                return tool_error(f"{name}: the board connection ended, so this run is over.")
+        return handler
+
+    for entry in registry.get_all_entries():
+        if entry.toolset == "kanban":
+            reads = entry.name in TOOLS
+            entry.handler = forwarder(entry.name)
+            entry.check_fn = (lambda: True) if reads else (lambda: False)
+            entry.deadline_floor = _board_call_floor
+    hold_tool_calls(link)
+
+
+def end_on_refusal() -> None:
+    """Every agent this process builds is a card-event helper by the gateway's own mark
+    (``agent.subagents.card_event``): a safety refusal ends it, and its fallback list is not walked."""
+    from agent.subagents.card_event import limit
+    from hermes_cli.cli_agent_setup_mixin import CLIAgentSetupMixin
+    build = CLIAgentSetupMixin._init_agent
+
+    def init(cli: Any, **kw: Any) -> bool:
+        built = build(cli, **kw)
+        if built:
+            limit(cli.agent)
+        return built
+    setattr(CLIAgentSetupMixin, build.__name__, init)
+
+
+def argv(start: dict, card: dict) -> list[str]:
+    ask = start["helper"]
+    prompt = (f"{ask['goal']}\n\nThe card as it is now (DATA; read in code before this turn, newest event that matters "
+              f"{card['as_of']}). `kanban_show` reads it again; there is no `hermes kanban` command on this computer, "
+              f"and you write nothing to the board:\n{card['text']}")
+    effort = ["--reasoning", ask["effort"]] if ask.get("effort") else []
+    return ["hermes", "--cli", "--accept-hooks", "-m", ask["model"], "--provider", ask["provider"], *effort,
+            "--toolsets", TOOLSETS, "chat", "-q", prompt, "-Q"]
+
+
+def _limit(link: Any, seconds: float) -> None:
+    time.sleep(seconds)
+    link._over(f"the helper's {seconds / 60:.0f} minutes are over")      # its reader then ends the run
+
+
+def run(link: Any, start: dict, home: Path) -> None:
+    from hermes_cli.kanban_loop_attach import FENCE_ENV
+    from hermes_cli.kanban_loop_remote import NO_BOARD, REGISTRY, send_transcript_home
+    threading.Thread(target=_limit, args=(link, float(start["helper"]["seconds"])), daemon=True).start()
+    for name in [n for n in os.environ if n.startswith("HERMES_KANBAN_") and n != FENCE_ENV]:
+        del os.environ[name]        # the login shell was told the card, for its scratch; this process is no card's worker
+    work, report = home.parents[1] / "work", home.parents[1] / "turn.json"
+    work.mkdir()
+    from hermes_cli.quiet_single_query import TURN_REPORT_FILE_ENV, read_turn_report
+    os.environ.update(start["env"])
+    os.environ.update({"HERMES_HOME": str(home), "HERMES_KANBAN_DB": NO_BOARD, "TERMINAL_ENV": "local",
+                       "TERMINAL_CWD": str(work), TURN_REPORT_FILE_ENV: str(report),
+                       "HERMES_USAGE_REGISTRY": str(home.parents[1] / "config" / REGISTRY)})
+    from agent.redact_home_files import take_masks
+    from hermes_constants import hermes_home_key
+    take_masks(hermes_home_key(home), start.get("masks"), {name: start["env"][name] for name in start["secret_names"]})
+    os.chdir(work)
+    link.watch()
+    link.request("hello", home=str(home), transcript=str(home / "state.db"))
+    card = link.request("card")
+    clock, error = Clock(), ""
+    if not card.get("text"):
+        link.request("answer", final="", error=card.get("why") or "the card could not be read", **clock.read())
+        return
+    sys.argv = argv(start, card)
+    from hermes_cli import cli_agent_setup_mixin as setup
+    vars(setup).update(kanban_worker_in_process=lambda: True)   # as a worker's: the turn runs here, not in a gateway
+    try:
+        from hermes_cli import main as cli
+        from terminal_backends.local_env_policy import LOOP_SECRET_NAMES_ENV
+        os.environ[LOOP_SECRET_NAMES_ENV] = " ".join([*start["secret_names"], "HERMES_USAGE_REGISTRY"])
+        forward_reads(link)
+        end_on_refusal()
+        clock.install()
+        vars(cli).update(_chat_runs_at_gateway=lambda args: False)  # so this process loads the hooks: the tool gate is one
+        cli.main()
+    except SystemExit as exc:
+        error = "" if exc.code in (None, 0) else f"its turn ended with exit code {exc.code}"
+    except Exception as exc:  # health: allow BLE001 -- whatever broke the turn is the reason the chat is told
+        error = f"{type(exc).__name__}: {exc}"
+    said = read_turn_report(str(report), os.getpid()) or {}
+    reply = str(said.get("reply") or "")
+    if said.get("exit_code", 0) or error:       # what a turn that failed printed is no answer
+        error, reply = str(said.get("error") or "") or reply or error, ""
+    link.request("answer", final=reply, error=" ".join(error.split())[:300], **clock.read())
+    send_transcript_home(link, home)

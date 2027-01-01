@@ -65,6 +65,7 @@ from cron.fork_ext import fallback_alert_target, fallback_notice_gate, fallback_
 from agent.delegation_context import (
     enter_non_dispatcher_owned_context, exit_non_dispatcher_owned_context)
 from agent.memory_provider import ctx_bound
+from agent.route_reasons import failover_phrase
 from agent.session_activity import AwakeIdleMeter
 from agent.turn_failure_copy import is_max_iteration_handoff
 from hermes_cli._startup_fast import project_root_str
@@ -626,18 +627,14 @@ def _summarize_cron_failure_for_delivery(job: dict, error: str | None) -> str:
         # ``RuntimeError: HTTP 503: {"error":"no eligible sub"}`` blob. Only a recurring job
         # self-heals on the next tick; a one-shot must not be told it will retry.
         if "no eligible sub" in lower or "all_capped" in lower or "pool at capacity" in lower:
-            cap = (
-                "sub pool momentarily at capacity"
-                if "pool at capacity" in lower
-                else "Claude sub pool capped (no un-capped subscription available)"
-            )
+            cap = failover_phrase("pool_pressure" if "pool at capacity" in lower else "pool_exhausted")
             retry_note = (
                 "Transient; retrying on the next scheduled tick. "
                 if _job_is_recurring(job)
                 else "Transient; this job will not retry automatically. "
             )
             return (
-                f"⚠️ Cron '{job_name}' failed: provider capacity — {cap}. "
+                f"⚠️ Cron '{job_name}' failed: {cap}. "
                 f"{retry_note}"
                 "Full details saved in cron output."
             )
@@ -977,7 +974,7 @@ def _resolve_job_reasoning_config(job: dict, cfg: dict, model: str) -> dict | No
 
 
 from cron.jobs import (
-    LATE_FIRE_KEY, AmbiguousJobReference, _ensure_cron_dir, advance_next_run, advance_next_runs, claim_dispatch, claim_job_for_fire, fire_claim_fence,
+    _occurrence_mode, LATE_FIRE_KEY, AmbiguousJobReference, _ensure_cron_dir, advance_next_run, advance_next_runs, claim_dispatch, claim_job_for_fire, fire_claim_fence,
     clear_run_claim, get_due_jobs, heartbeat_fire_claim, heartbeat_run_claim, is_declared_findings_exit, is_deferred_exit,
     mark_job_run,
     get_job, live_fire_claim_owner, resolve_job_ref, running_outcome, save_job_output, self_removal_delivery_allowed, self_removal_delivery_scope, use_cron_store)
@@ -985,7 +982,7 @@ from cron import job_args as _job_args, run_outcome, store_health
 from cron.runs_on import rows_for_this_host
 from cron.execution_identity import enter_cron_execution, exit_cron_execution
 from cron.executions import (
-    FIRER_FINISHED_STATES, _TERMINAL_STATES, HANDOFF_ADOPTION_GRACE_SECONDS, create_execution, finish_execution,
+    FIRER_FINISHED_STATES, _TERMINAL_STATES, HAND_RUN_SOURCE, HANDOFF_ADOPTION_GRACE_SECONDS, create_execution, finish_execution,
     get_execution, mark_execution_handoff_pending, mark_execution_running,
     recover_interrupted_executions, settle_unstarted_execution, terminalize_dead_owner)
 from cron.scheduler_liveness import (
@@ -994,8 +991,8 @@ from cron.scheduler_bookkeeping import (
     _BoundedCronSessionDB, _classify_delivery_outcome, end_and_release_cron_session,
     finish_interrupted_run as _finish_interrupted_run)
 from cron.fire_claim_loss import adopt_worker_fire_claim, record_discarded_result
-from cron.cancellation import (CancelRequest, _CancelEventLike, _CombinedCancelEvent, cancel_reason,
-                               clear_cancel, finish_lost_execution,
+from cron.cancellation import (CancelRequest, HandRunCancelled, _CancelEventLike, _CombinedCancelEvent, cancel_reason,
+                               clear_cancel, finish_lost_execution, run_hand_job,
                                run_job_unless_cancelled as _run_job_unless_cancelled)
 from cron.scheduler_turn_verdict import CRON_FAILURE_MARKER, _cron_failure_marker_error, refused_turn_error
 
@@ -2289,28 +2286,31 @@ def _shared_scripts_dir(home: Path) -> Optional[Path]:
         return None
 
 
-def _script_path_admitted(
-    path: Path, lexical: Path, scripts_dir: Path, home: Path
-) -> bool:
-    """Whether a resolved cron script path passes the scripts-dir guard.
+def _judge_script_path(raw: Path, scripts_dir: Path, home: Path) -> tuple[Path, Path, bool]:
+    """``(path, resolved scripts dir, admitted)``: the scripts-dir guard for *raw*.
 
-    *path* is the fully resolved target, *lexical* the absolute, ``..``
-    normalised but NOT symlink-resolved path. Admitted when the realpath is
-    inside the profile's own scripts dir, or when the entry sits lexically in
-    that dir and resolves (via symlink) into the fleet-shared
-    ``<root>/scripts``. ``..`` traversal, absolute paths and symlinks
-    pointing anywhere else stay refused.
+    Admitted when the realpath is inside the profile's own scripts dir, or when
+    the entry sits lexically in that dir and resolves (via symlink) into the
+    fleet-shared ``<root>/scripts``. ``..`` traversal, absolute paths and
+    symlinks pointing anywhere else stay refused.
+
+    A deploy moves the link behind ``scripts`` at any moment (t_c3ac8fde), so the
+    dir is resolved ONCE and an entry under it is resolved from that result. A
+    profile's symlink goes through the shared link by itself, so that link is
+    read before and after: the entry went through one of the two.
     """
-    scripts_dir_resolved = scripts_dir.resolve()
-    if _path_within(path, scripts_dir_resolved):
-        return True
-    shared = _shared_scripts_dir(home)
-    if shared is None or shared == scripts_dir_resolved:
-        return False
-    lexically_in_profile = _path_within(
-        lexical, Path(os.path.abspath(scripts_dir))
-    ) or _path_within(lexical, scripts_dir_resolved)
-    return lexically_in_profile and _path_within(path, shared)
+    resolved_dir = scripts_dir.resolve()
+    shared_before = _shared_scripts_dir(home)
+    entry = scripts_dir / raw  # an absolute raw replaces scripts_dir
+    under_dir = _path_within(entry, scripts_dir)
+    path = (resolved_dir / entry.relative_to(scripts_dir) if under_dir else entry).resolve()
+    if _path_within(path, resolved_dir):
+        return path, resolved_dir, True
+    lexical = Path(os.path.abspath(entry))  # ``..`` normalised, symlinks kept
+    in_profile = _path_within(lexical, Path(os.path.abspath(scripts_dir))) or _path_within(lexical, resolved_dir)
+    admitted = in_profile and any(
+        shared is not None and _path_within(path, shared) for shared in (shared_before, _shared_scripts_dir(home)))
+    return path, resolved_dir, admitted
 
 
 # Fleet default GitHub lane for cron script children (t_f0780685). A plain script
@@ -4007,7 +4007,7 @@ def _process_one_job(
         if execution_id:
             mark_execution_running(execution_id)
 
-        success, output, final_response, error = run_job(job)
+        success, output, final_response, error = run_hand_job(run_job, job, str(execution_id or ""))
 
         output_file = save_job_output(job["id"], output)
         if verbose:
@@ -4072,7 +4072,10 @@ def _process_one_job(
             "output_file": output_file,
         }
 
+    except HandRunCancelled as e:  # an operator cancel stopped it; its ledger row is already booked
+        failure = str(e)
     except Exception as e:
+        failure = str(e)
         logger.error("Error processing job %s: %s", job['id'], e)
         from cron.scheduler_authority import CronExecutionUnknown
         if isinstance(e, CronExecutionUnknown) and execution_id:
@@ -4085,15 +4088,15 @@ def _process_one_job(
             mark_job_run(job["id"], False, str(e), **_defer_kw)
             if execution_id:
                 finish_execution(execution_id, success=False, error=str(e))
-        return {
-            "processed": False,
-            "success": False,
-            "job_id": job["id"],
-            "final_response": "",
-            "error": str(e),
-            "delivery_error": None,
-            "output_file": None,
-        }
+    return {
+        "processed": False,
+        "success": False,
+        "job_id": job["id"],
+        "final_response": "",
+        "error": failure,
+        "delivery_error": None,
+        "output_file": None,
+    }
 
 
 def run_job_now(job_id: str, *, verbose: bool = True, adapters=None, loop=None) -> dict:
@@ -4173,11 +4176,11 @@ def run_job_now(job_id: str, *, verbose: bool = True, adapters=None, loop=None) 
         }
     if verbose:
         logger.info("Running job '%s' (%s) synchronously now", job.get("name", job_id), job_id)
-    if not job.get("no_agent"):
-        # The canonical admission journals this fire under its execution id. Without a ledger row
-        # the next gateway tick's receipt recovery would find no firer, and save and deliver the
-        # same result a second time.
-        job = dict(job, execution_id=create_execution(job["id"], source="direct")["id"])
+    # The canonical admission journals an agent fire under its execution id. Without a ledger row
+    # the next gateway tick's receipt recovery would find no firer, and save and deliver the
+    # same result a second time. A script run needs the row too: without it an older failure stays
+    # the job's ``latest_execution`` after a good hand run.
+    job = dict(job, execution_id=create_execution(job["id"], source=HAND_RUN_SOURCE)["id"])
     # Preserve scheduler-scoped ContextVar state, mirroring the tick passes.
     with run_outcome.scope(job["id"], job.get("execution_id")):
         return contextvars.copy_context().run(
@@ -5787,7 +5790,8 @@ def _process_due_job(job: dict, adapters, loop, verbose: bool) -> bool:
     """Run one due job via the shared ``run_one_job`` body."""
     # Claim only when the worker actually starts, so a queued lease can't expire first.
     try:
-        claimed = claim_job_for_fire(job["id"], return_job=True)
+        attempt = {"execution_id": job["execution_id"]} if job.get("execution_id") and _occurrence_mode() == "on" else {}
+        claimed = claim_job_for_fire(job["id"], return_job=True, **attempt)
     except OSError as exc:
         store_health.note_unwritable(exc, f"skipped job '{job.get('name') or job['id']}'", "claim", [job])
         settle_unstarted_execution(

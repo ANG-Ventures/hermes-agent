@@ -19,8 +19,10 @@ directories, Hermes session data of the root and every profile home (``sessions/
 ``state.db*``; by path, by resolved alias and by the resolved target of a relocated store, before any read,
 with a fixed reason), sealed files (``_SEALED_PATHS``, reason ``sealed``), home credential and
 agent-state stores (``_HOME_CREDENTIAL_PATHS``: Claude / Codex homes, gh and 1Password CLI config, ...), the trust-root names the Prism key custody scanner lists (hermes-home
-``scripts/lib/prism_custody.py`` ``TRUST_ROOT_PATTERNS`` / ``TRUST_ROOT_PATH_PATTERNS``), and any text the secret
-scanner (:func:`agent.redact.redact_sensitive_text`, forced) would change.
+``scripts/lib/prism_custody.py`` ``TRUST_ROOT_PATTERNS`` / ``TRUST_ROOT_PATH_PATTERNS``), every file the fleet's own
+credential list names (:func:`fleet_credential_globs`: the hermes root's ``fleet/capability-allow.json`` and
+``fleet/home-mounts.json``, read per bundle; unreadable = every item is refused), and any text the secret scanner
+(:func:`agent.redact.redact_sensitive_text`, forced) would change.
 
 Toggle, read on every call: ``<hermes root>/config/landing-policy.json`` ``"dispatch_evidence_bundle": "on"``
 (missing or anything else = off), and the kill file ``<hermes root>/state/dispatch-evidence-bundle.disabled``
@@ -88,6 +90,7 @@ _AGENT_STATE_NAMES = (".claude.json*", ".credentials.json", "*op-service*token*"
 # Files no model may read, relative to a hermes home: a copy on a card is readable by every worker. The blind recall
 # set was attached to four cards on 2026-12-30 because their bodies named it, to say "never read it" (t_5caf7634).
 _SEALED_PATHS = ("state/recall-blind.json",)
+_UNLISTED = "the fleet credential list is unreadable; nothing is bundled without it"
 _PEM_PRIVATE = re.compile(rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY( BLOCK)?-----")
 
 
@@ -199,6 +202,35 @@ def _name_refusal(path: Path) -> Optional[str]:
     hit = _AGENT_STATE_DIRS.intersection(part.lower() for part in path.parts[:-1])
     if hit:
         return f"inside an agent-state directory ({sorted(hit)[0]})"
+    return None
+
+
+def fleet_credential_globs(root: Path) -> Optional[tuple[str, ...]]:
+    """The secrets guard's own list (t_ced069b5: a body that named a live relay token attached it), lowercased: the
+    globs hermes-home ``scripts/home-mount-watch.py`` ``load()`` joins, G4 ``secret_files`` + ``route_files`` and
+    ``secret_stores``. None when any part is missing, unreadable or empty: a caller then bundles nothing."""
+    try:
+        g4 = json.loads((root / "fleet" / "capability-allow.json").read_text(encoding="utf-8-sig"))["G4"]
+        stores = json.loads((root / "fleet" / "home-mounts.json").read_text(encoding="utf-8-sig"))["secret_stores"]
+        parts = ([row["value"].lower() for row in g4["secret_files"]], [row["value"].lower() for row in g4["route_files"]],
+                 [glob.lower() for glob in stores])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        _log.warning("evidence bundle: fleet credential list under %s unreadable: %s", root, exc.__class__.__name__)
+        return None
+    return tuple(glob for part in parts for glob in part) if all(parts) else None
+
+
+def _fleet_refusal(path: Path, globs: Optional[tuple[str, ...]]) -> Optional[str]:
+    """``path`` is, or sits under, an entry of :func:`fleet_credential_globs`. The list is relative to a hermes home
+    and also matches bare names; here every trailing part of the path is tried, so a profile home, a backup or a
+    checkout that holds a copy counts too."""
+    if globs is None:
+        return _UNLISTED
+    parts = [p.lower() for p in path.parts[1:]]
+    for tail in ("/".join(parts[i:]) for i in range(len(parts))):
+        for glob in globs:
+            if fnmatch.fnmatchcase(tail, glob) or fnmatch.fnmatchcase(tail, glob + "/*"):
+                return f"credential file by the fleet's list ({glob})"
     return None
 
 
@@ -334,7 +366,8 @@ def _read_guard_refusal(path: Path) -> Optional[str]:
 
 
 def _path_refusal(expanded: Path, real: Path, homes: tuple[Path, ...],
-                  sessions: tuple[tuple[Path, ...], tuple[Path, ...], frozenset]) -> Optional[str]:
+                  sessions: tuple[tuple[Path, ...], tuple[Path, ...], frozenset],
+                  globs: Optional[tuple[str, ...]]) -> Optional[str]:
     """The first refusal that needs no read of the file, for the path as written and as resolved."""
     roots, session_dirs, session_files = sessions
     return (_sealed_refusal(real, roots)
@@ -342,7 +375,8 @@ def _path_refusal(expanded: Path, real: Path, homes: tuple[Path, ...],
             or _session_store_refusal(real, roots, session_dirs, session_files)
             or _home_refusal(expanded, homes) or _home_refusal(real, homes)
             or _name_refusal(expanded) or _name_refusal(real)
-            or _read_guard_refusal(expanded) or _read_guard_refusal(real))
+            or _read_guard_refusal(expanded) or _read_guard_refusal(real)
+            or _fleet_refusal(expanded, globs) or _fleet_refusal(real, globs))
 
 
 def _hash_file(path: Path) -> tuple[int, str]:
@@ -387,6 +421,7 @@ def build_bundle(body: str, *, session_id: Optional[str], home: Path,
     home_real = Path(os.path.realpath(home))
     sessions = _session_locations(
         tuple(dict.fromkeys(Path(b) for b in (hermes_root, home / ".hermes") if b is not None)))
+    globs = fleet_credential_globs(hermes_root or home / ".hermes") if candidates else ()
     items: list[dict] = []
     blobs: list[tuple[str, bytes]] = []
     total = 0
@@ -404,7 +439,7 @@ def build_bundle(body: str, *, session_id: Optional[str], home: Path,
             item.update({k: v for k, v in first.items() if k not in ("origin", "path")}, duplicate_of=first["path"])
             continue
         seen[real] = item
-        refusal = _path_refusal(expanded, real, (home, home_real), sessions)
+        refusal = _path_refusal(expanded, real, (home, home_real), sessions, globs)
         if refusal:
             item.update(status="refused", reason=refusal)
             continue

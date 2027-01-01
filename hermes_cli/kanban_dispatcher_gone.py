@@ -55,6 +55,7 @@ import psutil
 from hermes_cli import kanban_db as _kb
 from hermes_cli import kanban_db_dispatch as _kbd
 from hermes_cli import kanban_headroom as _kh
+from hermes_cli import kanban_records as _krec
 from hermes_cli.process_identity import process_birth
 
 MARK = "dispatcher"
@@ -238,10 +239,16 @@ def _release(conn: sqlite3.Connection, claim: _Claim, failure_limit: Optional[in
         else:
             _kh.release_reservation(rid)
     if started:
-        _kbd._record_task_failure(conn, claim.task, error, outcome="reclaimed", failure_limit=failure_limit,
-                                  release_claim=False, end_run=False, closed_run_id=run_id,
-                                  event_payload_extra={"worker_pid": None, "retry_status": retry})
+        _krec.count_failure(conn, claim.task, error, outcome="reclaimed", failure_limit=failure_limit,
+                             release_claim=False, end_run=False, closed_run_id=run_id,
+                             event_payload_extra={"worker_pid": None, "retry_status": retry})
     return True
+
+
+def _released(conn: sqlite3.Connection, claim: _Claim, failure_limit: Optional[int]) -> bool:
+    with _krec.one_card(conn, claim.task, "gone dispatcher"):
+        return _release(conn, claim, failure_limit)
+    return False    # refused: the TTL sweep settles the claim
 
 
 def recover(conn: sqlite3.Connection, *, failure_limit: Optional[int] = None) -> int:
@@ -263,7 +270,7 @@ def recover(conn: sqlite3.Connection, *, failure_limit: Optional[int] = None) ->
                                  claim.mark.get("pid"), pid, "keeps the claim" if kept else "no longer holds it")
             elif table.may_hide(claim):
                 held += 1
-            elif _release(conn, claim, failure_limit):
+            elif _released(conn, claim, failure_limit):
                 released += 1
                 _kb._log.warning("kanban dispatch: released %s run %s: dispatcher %s is gone and no worker of the "
                                  "run exists", claim.task, claim.run, claim.mark.get("pid"))

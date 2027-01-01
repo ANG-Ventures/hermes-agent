@@ -33,6 +33,7 @@ from agent.error_classifier import (
     FailoverReason, PROVIDER_STREAM_EMPTY_FRAME_ERROR_CODE, PROVIDER_STREAM_NON_JSON_ERROR_CODE,
     _extract_status_code, is_read_phase_stall)
 from agent.sdk_transform_bypass import bypass_chat_sdk_request_transform
+from agent.served_model import forget_duet_served_model, note_duet_served_model
 from agent.errors import EmptyStreamError, ProviderStreamParseError
 from agent.notice_text import NoticeKind, NoticeText
 from agent.confab_notice import (
@@ -47,15 +48,16 @@ from agent.chat_completion_headers import _chat_completion_capturing_headers
 from agent.dispatch_route import live_route, recorded_provider
 from agent.chat_completion_stream_monitor import ProbeReceiptKey, ReceiptKey, StreamingWaitMonitor, StreamLifetimeExceeded
 from agent.transports.chat_completions import is_router_timeout_shim, router_timeout_shim_may_follow
-from agent.fallback_notice import shown_failure
+from agent.fallback_notice import recorded_cause, shown_failure
 from agent.fast_mode import effective_request_overrides
 from agent.lane_facts import pool_capabilities
 from agent.refused_routes import note_other_failure
 from agent.relay_lanes import is_relay_backed
+from agent.route_reasons import MODEL_OUT, UNEXPLAINED, USAGE_OUT, failover_phrase
 from agent.reasoning_effort import clamp_config_to_levels
 from agent.turn_context import substitute_api_content
 from agent.wire_projection import project_tool_calls
-from agent.request_compat import apply_stream_policy, request_compat_inputs, resolve_request_compat
+from agent.request_compat import apply_stream_policy, rejects_stream_options, request_compat_inputs, resolve_request_compat
 # Never fingerprint a remote endpoint: Ollama-compat routes misidentify and 401 without a key (#89863).
 from agent.model_metadata import is_local_endpoint, _ceil_chars_to_tokens
 from agent.usage_pricing import has_chat_usage_counts
@@ -67,6 +69,7 @@ from agent.message_metadata import (
     take_answered_call_id,
 )
 from agent.message_sanitization import (
+    provider_owns_transcript,
     _sanitize_messages_surrogates, _sanitize_surrogates, _SurrogateSplicer, _splice_surrogates, _repair_tool_call_arguments,
     normalize_finish_reason as _normalize_finish_reason, strip_images_for_rejecting_model,
 )
@@ -109,7 +112,7 @@ from agent.fork_ext.seat_hint import merge_seat_hint, note_seat_binding
 from agent.stream_single_writer import claim_stream_writer, stream_writer_is_current, stream_writer_superseded
 from agent.codex_persistent_turn import apply_codex_persistent_turn
 from agent.codex_responses_adapter import classify_responses_route, downgrade_persistent_reasoning_for_toolless_request
-from agent.stream_diag import api_timed_open, api_timing_mark, note_first_output, note_refusal, note_replayed_tool
+from agent.stream_diag import api_timed_open, api_timing_mark, note_first_output, note_model_call_started, note_refusal, note_replayed_tool
 from terminal_backends.lifecycle import is_persistent_env
 from utils import base_url_host_matches, base_url_hostname, env_float, env_int, is_unrouted_base_url
 
@@ -729,6 +732,7 @@ def _record_successful_api_call(
     # drop or mis-gate this call's ledger row.
     _route = _serving_route(agent, dispatch)
     provider = _route["provider"].strip().lower()
+    note_duet_served_model(agent, response, provider)
     if "seat_attribution" in pool_capabilities(provider) and not hasattr(response, "pool_headers"):
         _note_api_call_recording_failure(agent)
         logger.warning(
@@ -1448,7 +1452,7 @@ def _report_stale_nonstream_kill(agent, api_kwargs: dict, elapsed: float, stale_
 
 def _touch_stale_kill_activity(agent, elapsed: float) -> None:
     try:
-        agent._touch_activity(f"stale non-streaming call killed after {int(elapsed)}s")
+        agent._touch_activity(f"stale non-streaming call killed after {int(elapsed)}s", progress=False)
     except Exception:
         logger.debug("stale activity touch failed", exc_info=True)
 
@@ -1627,7 +1631,7 @@ def _dispatch_nonstreaming_api_request(agent, api_kwargs: dict, *, make_client, 
             check_retired()
         if hooks is not None:
             hooks[0](True)
-        agent._model_call_started = True
+        note_model_call_started(agent)
 
     if agent.api_mode == "codex_responses":
         request_client = make_client("codex_stream_request")
@@ -2229,6 +2233,7 @@ def interruptible_api_call(agent, api_kwargs: dict, *, dispatch: Optional[dict] 
     per-request client (interrupts close only that one); a stale-call detector
     kills the connection and raises so the main retry loop can back off / rotate
     credentials / fall back."""
+    forget_duet_served_model(agent)
     # Nested-pool contexts (cron, delegated children) wedge on a worker thread
     # (#62151): run inline. See should_use_direct_api_call.
     # One fresh correlation id per HTTP attempt (bridge lanes only); the ledger
@@ -2500,7 +2505,7 @@ def _build_chat_completions_kwargs(agent, api_messages, tools_for_api, reasoning
     # Strip image parts on both paths; registered providers used to bypass this.
     compat = resolve_request_compat(**request_compat_inputs(agent, profile=_profile))
     api_messages = agent._prepare_messages_for_non_vision_model(api_messages)
-    _envelope = request_envelope(agent, api_messages) if getattr(_profile, "owns_transcript", False) is True else None
+    _envelope = request_envelope(agent, api_messages) if provider_owns_transcript(agent.provider, agent.model) else None
     _common = dict(request_compat=compat, model=agent.model, messages=api_messages,
         tools=tools_for_api, base_url=agent.base_url, timeout=agent._resolved_api_call_timeout(),
         max_tokens=agent.max_tokens, ephemeral_max_output_tokens=_ephemeral_out,
@@ -2920,53 +2925,8 @@ def _append_route_change(
         pass  # telemetry never breaks a turn
 
 
-# Friendly, user-facing labels for WHY a failover fired — rendered as a suffix in
-# the fallback announce (``🔄 Model fallback (safety refusal): fable → opus``) so a
-# content-policy refusal is distinguishable from a rate-limit blip in-session.
-# EVERY classifiable FailoverReason maps to a short, human-readable label so the
-# announce always says WHY a route changed. Reasons that are structurally
-# invisible to the user (context_overflow → compressed in place, never a
-# route-change announce; malformed_conversation → aborts, never fails over) are
-# intentionally omitted and resolve to the generic "connection issue" bucket via
-# ``_GENERIC_FALLBACK_LABEL`` rather than a bare, reason-less line.
-_FALLBACK_ANNOUNCE_LABELS = {
-    "content_policy_blocked": "safety refusal",
-    "provider_policy_blocked": "provider policy",
-    "rate_limit": "rate limit",
-    "upstream_rate_limit": "rate limit",
-    "pool_exhausted": "sub pool capped",
-    "pool_stalled": "pool sub stalled mid-turn",
-    "relay_draining": "relay deploying",
-    "relay_door_down": "relays down",
-    "session_busy": "session busy",
-    "pin_refused": "pinned seat unavailable",
-    "billing": "credit exhausted",
-    "overloaded": "provider overloaded",
-    "server_error": "provider error",
-    "timeout": "connection dropped",
-    "stream_parse": "malformed stream",
-    "decode_error": "corrupt response",
-    "ssl_cert_verification": "TLS error",
-    "auth": "auth refresh",
-    "auth_permanent": "auth failed",
-    "account_blocked": "account blocked",
-    "extra_usage_only": "sub refused plan billing",
-    "model_not_found": "model unavailable",
-    "endpoint_not_found": "endpoint not found, check base_url",
-    "body_too_large": "request body too large",
-    "payload_too_large": "payload too large",
-    "image_too_large": "image too large",
-    "format_error": "bad request",
-    "lane_incapable": "lane cannot serve this request",
-}
-
-
-# Any classified-but-unmapped reason (or a reason we couldn't classify) still
-# gets a rider so the announce is never silent about WHY — a bare
-# "Model fallback: A → B" left the user guessing (the 2026-07-10 peer-closed
-# stream-drop that failed over with no reason). "connection issue" is the honest
-# floor: a transport/stream fault we routed around but can't name precisely.
-_GENERIC_FALLBACK_LABEL = "connection issue"
+# A reason outside ``FailoverReason`` still gets a label, so the announce is never silent about WHY.
+_GENERIC_FALLBACK_LABEL = UNEXPLAINED
 
 
 def _quota_window_suffix(agent) -> str:
@@ -3023,7 +2983,7 @@ def _quota_window_suffix(agent) -> str:
 def _pool_scope_label(agent, old_model: str) -> str | None:
     """Narrow the pool-exhaustion label to the MODEL when the pool said so.
 
-    ``sub pool capped`` names neither the model nor the fact that caps are
+    ``every account is out of quota`` names neither the model nor the fact that caps are
     per-(sub x model), so the only inference available to a reader is "the whole
     pool is out" — which is false whenever a single model's budget is the thing
     that ran out, and is exactly the wrong mental model to hand an operator.
@@ -3042,35 +3002,22 @@ def _pool_scope_label(agent, old_model: str) -> str | None:
     model = (old_model or "").strip()
     if not model:
         # Scope known, model not — still better than implying a fleet outage.
-        return "this model capped pool-wide, other models unaffected"
-    return f"{model} capped pool-wide, other models unaffected"
+        return f"this model {MODEL_OUT}"
+    return f"{model} {MODEL_OUT}"
 
 
 def _fallback_reason_label(reason: Any | None) -> str | None:
-    """Map a FailoverReason (enum or its .value string) to a short user-facing
-    label. A known reason maps to its specific label; an unknown/unclassifiable
-    reason resolves to the generic ``connection issue`` floor so a failover
-    announce is NEVER reason-less. Returns None only when there is genuinely no
-    reason object at all (a no-op call)."""
+    """The plain phrase of a FailoverReason (enum or its .value string), from ``agent/route_reasons.py``.
+    A value outside the enum gets the generic floor, so a failover announce is NEVER reason-less. None
+    only when there is no reason object at all (a no-op call)."""
     if reason is None:
         return None
-    val = getattr(reason, "value", reason)
-    try:
-        val = str(val).strip().lower()
-    except Exception:
-        return _GENERIC_FALLBACK_LABEL
-    return _FALLBACK_ANNOUNCE_LABELS.get(val, _GENERIC_FALLBACK_LABEL)
+    return failover_phrase(reason) or _GENERIC_FALLBACK_LABEL
 
 
 def _fallback_reason_label_is_floor(reason: Any | None) -> bool:
-    """True when ``_fallback_reason_label`` renders the generic floor because
-    the reason has no mapping (not because a mapping says so). t_a716610d."""
-    if reason is None:
-        return False
-    try:
-        return str(getattr(reason, "value", reason)).strip().lower() not in _FALLBACK_ANNOUNCE_LABELS
-    except Exception:
-        return True
+    """True when the label names no cause: ``unknown``, or a value outside the enum. t_a716610d."""
+    return reason is not None and _fallback_reason_label(reason) == _GENERIC_FALLBACK_LABEL
 
 
 def _resolve_failover_reason(agent, reason: Any | None) -> Any | None:
@@ -3226,7 +3173,7 @@ def _emit_fallback_announce(
                 # "really confusing"). Pool-scoped labels already name it.
                 if reason in {FailoverReason.rate_limit, FailoverReason.upstream_rate_limit}:
                     _who = (old_model or "").strip()
-                    _reason_label = f"{_who} usage exhausted" if _who else "usage exhausted"
+                    _reason_label = f"{_who} {USAGE_OUT}" if _who else USAGE_OUT
                 _reason_label = f"{_reason_label} · {_window}"
         _reason_suffix = f" ({_reason_label})" if _reason_label else ""
     msg = f"{icon} {verb}{_reason_suffix}: {old_label} → {new_label}"
@@ -3302,7 +3249,7 @@ def _emit_fallback_announce(
                                             old_model, _fallback_reason_label(reason)),
                 # The head label the 🔄 line rendered (head override included).
                 "head_label": _reason_label if kind != "recovery" else None,
-                # Why the expected route was left, for gateway/route_episode.py.
+                # Why the expected route was left, for gateway/route_episode.py and the note the model reads.
                 "away": (_fbc.away_fields(agent, ledger_row, _reason_label, (old_provider, old_model))
                          if kind != "recovery" else None),
                 "reason": (str(getattr(reason, "value", reason))
@@ -3888,6 +3835,11 @@ def _note_pool_exhausted_model(agent) -> None:
 from agent.route_snapshot import route_mutation
 
 
+def _refusal_ends_helper(agent, reason) -> bool:
+    """A safety refusal of a card-event helper: its owner moves the job to another route, never a list (t_c5b7a0f1)."""
+    return reason is FailoverReason.content_policy_blocked and getattr(agent, "_card_event_helper", False) is True
+
+
 @route_mutation
 def try_activate_fallback(
     agent,
@@ -3920,6 +3872,8 @@ def try_activate_fallback(
 
     if is_persistent_config(getattr(agent, "reasoning_config", None)):
         return False  # an explicit persistent session never fails over to another route (t_470c9456)
+    if _refusal_ends_helper(agent, reason):
+        return False
     from agent import fallback_wiring as _fw
     from agent.fallback_cooldown import (
         _RATE_LIMIT_FAILOVER_REASONS, _fallback_chain_exhausted, _on_primary_route, _provider_reset_delay,
@@ -4461,12 +4415,11 @@ def _announce_fallback_switch(
         # Kanban worker: put the swap on the card's run (t_4fe0700a) so
         # a pinned route that ended up elsewhere is visible on the board.
         from hermes_cli.kanban_worker_route import record_worker_route_substitution
-        _shown = shown_failure(display_reason if display_reason is not None else reason, _ledger_row)
         record_worker_route_substitution(
             stage="runtime", from_provider=old_provider, from_model=old_model,
             to_provider=fb_provider, to_model=fb_model,
             reason=getattr(reason, "value", reason),
-            cause=None if _shown == reason else str(getattr(_shown, "value", _shown)),  # what the banner says
+            cause=recorded_cause(reason, display_reason, _ledger_row),  # what the banner says
         )
         # Chat announce — gated on model.announce_route_change (default on).
         _announce_on = True
@@ -4813,18 +4766,6 @@ def _build_partial_stream_stub(role, full_content, full_reasoning, model_name, u
 _SSE_CONN_PHRASES = ("connection lost", "connection reset", "connection closed", "connection terminated",
     "network error", "network connection", "terminated", "peer closed", "broken pipe",
     "upstream connect error")
-
-
-def _rejects_stream_options(exc: BaseException) -> bool:
-    """A 400/422 whose body names ``stream_options`` as an unknown/extra field: strict
-    OpenAI-compatible endpoints (Azure AI Foundry MaaS, Pydantic ``extra_forbidden``) reject
-    the usage extension outright (#9705). Distinct from "stream not supported", which turns
-    streaming off on this route (``_disable_streaming`` is a route verdict)."""
-    if getattr(exc, "status_code", None) not in (400, 422):
-        return False
-    body = f"{getattr(exc, 'body', '') or ''} {exc}".lower()
-    return "stream_options" in body and any(
-        k in body for k in ("extra", "not supported", "unrecognized", "unexpected", "unknown"))
 
 
 def _wait_stream_retry_backoff(agent, delay: float, cancelled=None) -> None:
@@ -5569,6 +5510,7 @@ class _StreamingCall(StreamingWaitMonitor):
             if _late_receipt:   # t_21b1116c: the head left before the answer's message and spend were known
                 self._attempt_duet_headers = _late_receipt
                 response_id = "chatcmpl-" + _late_receipt.get(duet_receipt.MESSAGE, "")   # its id when not streamed
+            duet_receipt.note_chunk(chunk, self._attempt_duet_headers)
             if not chunk.choices:
                 usage, finish_reason = self._choiceless_chunk(_diag, chunk, finish_reason)
                 usage_obj = usage if usage and (usage_obj is None or has_chat_usage_counts(usage)) else usage_obj  # {} never replaces counts
@@ -5829,7 +5771,10 @@ class _StreamingCall(StreamingWaitMonitor):
                 "Clean EOF, no finish_reason: server ended the stream (no transport exception) after delivering "
                 "text with no tool calls. The server or a proxy closed the stream cleanly.")
             return _build_partial_stream_stub(role, full_content, full_reasoning, model_name, usage_obj, clean_eof=True)
-        effective_finish_reason = "length" if has_truncated_tool_args else (finish_reason or "stop")
+        # A helper's content_filter stop is kept: as "length" the cut call would be asked again (t_c5b7a0f1).
+        refused = finish_reason == "content_filter" and _refusal_ends_helper(
+            self.agent, FailoverReason.content_policy_blocked)
+        effective_finish_reason = "length" if has_truncated_tool_args and not refused else (finish_reason or "stop")
         provider_stream_error = _provider_stream_error_from_text(
             full_content or "", effective_finish_reason, response=getattr(stream, "response", None))
         if provider_stream_error is not None:
@@ -6147,7 +6092,7 @@ class _StreamingCall(StreamingWaitMonitor):
         _is_sse_conn_err = not _is_timeout and not _is_conn_err and _is_sse_connection_error(e)
         _is_transient = _is_timeout or _is_conn_err or _is_sse_conn_err or _is_stream_parse_err
 
-        if not self.deltas_were_sent["yes"] and not getattr(self.agent, "_stream_options_unsupported", False) and _rejects_stream_options(e):
+        if not self.deltas_were_sent["yes"] and not getattr(self.agent, "_stream_options_unsupported", False) and rejects_stream_options(e):
             # Nothing streamed yet: drop the usage extension on this route and re-open.
             self.agent._stream_options_unsupported = True
             self._compat_retries = 1
@@ -6510,6 +6455,7 @@ class _StreamingCall(StreamingWaitMonitor):
             # (t_997efe88, #1660). The partial-stream stub below would turn it into a length
             # continuation / content-filter fallback; re-raise it so the loop's exception path
             # classifies it (content_policy_blocked, should_fallback=False) and ends the turn.
+            # A card-event helper ends on every classified refusal: the stub would be continued.
             try:
                 from agent.error_classifier import classify_api_error as _sgr_classify, is_safeguard_refusal as _sgr_is
                 _sgr_cls = _sgr_classify(
@@ -6519,7 +6465,7 @@ class _StreamingCall(StreamingWaitMonitor):
                 )
             except Exception:
                 _sgr_cls = None
-            if _sgr_cls is not None and _sgr_is(_sgr_cls):
+            if _sgr_cls is not None and (_sgr_is(_sgr_cls) or _refusal_ends_helper(self.agent, _sgr_cls.reason)):
                 raise error
             if self.deltas_were_sent["yes"]:
                 return self._partial_stream_stub(error)
@@ -6544,6 +6490,7 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
     streaming codex runner; cron turns and delegated children run inline."""
     if agent._interrupt_requested:
         raise InterruptedError("Agent interrupted before streaming API call")
+    forget_duet_served_model(agent)
     if agent.api_mode == "codex_responses":
         return _stream_codex_passthrough(agent, api_kwargs, on_first_delta)
     if agent.api_mode == "bedrock_converse":

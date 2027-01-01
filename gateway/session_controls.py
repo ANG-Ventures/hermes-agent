@@ -1190,6 +1190,7 @@ class AuthorityConnection:
         if ref.session_id not in self.subscriptions:
             raise AuthorityRefusal('permission_denied', **SUBSCRIPTION_REQUIRED)
         from gateway.session_client_label import submit_params
+        from gateway.written import command_may_name
         params = submit_params(self, ref, params)
         forbidden = set(params) - {'session_id', 'text', 'submission_id', 'input_id', 'queued', 'attachments', 'finite', 'unattended',
                                    'hermes_launched', 'surface', 'voice_context', 'interrupted', 'voice_turn', 'voice_aside',
@@ -1197,7 +1198,8 @@ class AuthorityConnection:
                                    'turn_author', 'api_text', 'goal_resume', 'host_prompt', 'model_override', 'clarify_batch',
                                    'observe_computer', 'system_context', 'client_turn_id'}
         if (forbidden or (params.get('observe_computer') and not self.native_owner)
-                or (params.get('host_prompt') is not None and not self.backend_forward)):
+                or ((sent := params.get('host_prompt')) is not None
+                    and not (self.backend_forward and command_may_name(sent)))):
             raise AuthorityRefusal('invalid_params')
         request_id = params.get('submission_id') or params.get('input_id')
         if not isinstance(request_id, str) or not request_id:

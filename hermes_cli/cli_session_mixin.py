@@ -13,6 +13,7 @@ import shutil
 import sys
 
 from agent.i18n import t
+from agent.redact_cards import mask_title
 from hermes_constants import get_hermes_home
 from session_rules.session_ids import new_session_id
 from pathlib import Path
@@ -122,7 +123,7 @@ def _apply_new_session_title(cli, title: str) -> Optional[str]:
     from cli import _cprint
     from persistence.conversation.sessions import sanitize_title
     try:
-        sanitized = sanitize_title(title)
+        sanitized = sanitize_title(mask_title(title))
     except ValueError as e:
         _cprint(f"  {t('cli.session.title_rejected', error=e)}")
         return None
@@ -764,10 +765,10 @@ class CLISessionMixin:
         _db = getattr(self, "_session_db", None)
         _sid = getattr(self, "session_id", None)
         if _db and _sid:
-            from persistence.core.errors import ExportTooLarge
+            from persistence.core.errors import ExportTooLarge, SessionFileRefused
             try:
                 session_data = load_save_snapshot(_db, _sid, fmt, persistence=getattr(_db, "persistence", None))
-            except ExportTooLarge as e:
+            except (ExportTooLarge, SessionFileRefused) as e:
                 print(f"(._.) {e}")
                 return
             except Exception:

@@ -377,14 +377,14 @@ def _add_bytes(tar: tarfile.TarFile, name: str, data: bytes) -> None:
     tar.addfile(info, io.BytesIO(data))
 
 
-def home_tar(home: Path) -> bytes:
-    """The per-run home: derived config, soul, memory settings, and the provider and enabled plugins (the model lane is
+def home_tar(home: Path, over: Optional[dict] = None) -> bytes:
+    """The per-run home: derived config (``over`` replaces whole top-level settings of it), soul, memory settings, and the provider and enabled plugins (the model lane is
     one of them). The profile's ``prompt-trim.off`` is not sent: the config that is sent says off instead."""
     import hermes_yaml as yaml
     from agent.prompt_trim import OFF_FILE
     from hermes_cli.config import read_user_config_raw
     cfg = read_user_config_raw(home / "config.yaml")
-    sent = derive_config(cfg)
+    sent = derive_config(cfg) | (over or {})
     if (home / OFF_FILE).exists():
         sent["agent"] = {**(sent.get("agent") or {}), "prompt_trim": {"enabled": False}}
     text = yaml.safe_dump(sent, sort_keys=False).encode()
@@ -450,9 +450,11 @@ def _log(msg: str) -> None:
 
 def import_transcript(data: bytes) -> tuple[int, int, int]:
     """Import a per-run store into this profile's store: (sessions added, already present, in the sent store). A
-    session already here is left as it is; one that could not be exported counts only in the last number. The file is
+    session already here is left as it is; one that could not be exported counts only in the last number. An empty
+    session the gateway's ledger references is in none of them: it cannot move, and holds nothing to keep. The file is
     checked and read whole before the first write. This is the store-to-store move, not the session-file import, which
     refuses a session over 5 MiB and drops its usage rows."""
+    from persistence import SessionLedgered
     from persistence.conversation.sessions import SessionWindow
     from persistence_assembly import (
         AdminUnsupported, open_persistence_reader, open_profile_repair, open_store_admin, profile_scope)
@@ -471,23 +473,28 @@ def import_transcript(data: bytes) -> tuple[int, int, int]:
             raise ValueError(check["message"])
         with open_persistence_reader(path) as store:
             ids = [e.session.session_id for e in store.sessions.search_sessions(window=SessionWindow(limit=None))]
-        sent = _parents_first([p for p in map(source.export_session_for_move, ids) if p is not None])
+        payloads = []
+        for sid in ids:
+            try:
+                payloads.append(source.export_session_for_move(sid))
+            except SessionLedgered:
+                if source.count_messages_all(sid):
+                    raise
+                _log(f"transcript: {sid} is ledgered and empty, left out")
+        sent = _parents_first([p for p in payloads if p is not None])
     landed = [target.import_moved_session(p, profile_name=os.environ["HERMES_PROFILE"]) for p in sent]
-    return landed.count("imported"), landed.count("present"), len(ids)
+    return landed.count("imported"), landed.count("present"), len(payloads)
 
 
 class Stub:
-    def __init__(self, commit: str):
+    def __init__(self, commit: str, task: Optional[str] = None):
         from hermes_cli.config import load_config
         from agent.shell_hooks.runner import _make_callback
         from agent.shell_hooks.spec import _parse_hooks_block
         from tools import kanban_tools
         self.kt, self.commit = kanban_tools, commit
-        self.task = os.environ["HERMES_KANBAN_TASK"]
-        # Names the run on its host; the loop is not sent it. A run with no id is named by this process, which is one
-        # run. Card and run ids are one board's: the board is named too, by this host and the board's file.
-        board = hashlib.sha256(f"{os.uname().nodename}:{os.path.realpath(os.environ['HERMES_KANBAN_DB'])}".encode())
-        self.fence = f"{board.hexdigest()[:12]}-{self.task}-{os.environ.get('HERMES_KANBAN_RUN_ID') or f'pid{os.getpid()}'}"
+        self.task = task or os.environ["HERMES_KANBAN_TASK"]
+        self.fence = self.named()
         from hermes_cli.kanban_loop_attach import FENCE
         if not FENCE.fullmatch(self.fence):
             raise SystemExit(f"loop stub: {self.fence!r} cannot name a run on a host")
@@ -501,6 +508,16 @@ class Stub:
         self.code_removed = False
         self.fault: Optional[str] = None    # the host's word on why its loop ended: a write of the run's files failed
         self.why = ""                       # the loop's own word on why it ended itself
+
+    def named(self) -> str:
+        """Names the run on its host; the loop is not sent it. A run with no id is named by this process, which is one
+        run. Card and run ids are one board's: the board is named too, by this host and the board's file."""
+        board = hashlib.sha256(f"{os.uname().nodename}:{os.path.realpath(os.environ['HERMES_KANBAN_DB'])}".encode())
+        return f"{board.hexdigest()[:12]}-{self.task}-{os.environ.get('HERMES_KANBAN_RUN_ID') or f'pid{os.getpid()}'}"
+
+    def die(self, signum: int) -> None:
+        """This process was told to end, and the host was asked to end the run."""
+        _die(signum)
 
     def _event(self, kind: str, **payload: Any) -> None:
         from hermes_cli.kanban_worker_route import _append_run_event
@@ -861,7 +878,7 @@ def serve(connect, start: dict, stub: Stub, tied: bool = False) -> int:
             stub._event(ENDED, how="dead", proof=(line.said or {}).get("proof"))
     except _Stopped as stop:
         line.end()
-        _die(stop.args[0])
+        stub.die(stop.args[0])
         raise
     finally:
         ended.set()
@@ -903,7 +920,7 @@ def main() -> int:
     from hermes_cli.kanban_db_graph import fences_let_go
     from hermes_cli.env_loader import load_hermes_dotenv
     from hermes_cli.kanban_provider_health import _usage_registry_path
-    from hermes_cli.model_registry import model_meta_view, slot_view
+    from hermes_cli.model_registry import model_meta_view, plugin_views_to_send, slot_view
     from hermes_cli.process_env_files import apply_process_env_files
     from hermes_constants import hermes_home_key
     env, secret_names = loop_env(home)  # before this process loads the profile's .env for its own handlers
@@ -939,6 +956,7 @@ def main() -> int:
              "beside": fences_let_go(stub.task, SENT, ENDED),
              "slots": slot_view(),      # a file of the root, not the profile; a bare ``opus`` gets no cache markers
              "meta": model_meta_view(),  # this process is new: it knows no tier the file has lost
+             "plugin_views": plugin_views_to_send(),
              "registry": registry.read_text(encoding="utf-8-sig") if registry.is_file() else ""}
     def connect() -> subprocess.Popen:
         pipe = subprocess.PIPE

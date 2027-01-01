@@ -732,7 +732,9 @@ handoff. "Tick" = `kanban.dispatch_interval_seconds`, default 60 s.
 - Privilege: tools run as the gateway's uid, as today's in-process child's do (I5). The
   `kanban.local_worker_uid` boundary is a kanban-card policy; extending it to background units is a
   separate decision, not part of C.
-- Logs: worker stdout/stderr in the board's `logs/<task>.log`; registry lifecycle events
+- Logs: worker stdout/stderr in the board's `logs/<task>.log`, with one `start step=` line and its
+  seconds per step from process start to the first child (`cli`, `load_code`, `read_card`, `hooks`,
+  `parent`, `session_store`, `first_child`); registry lifecycle events
   `kanban_spawned`, `kanban_card_ended`; gateway log lines `async_delegation_kanban_spawn_failed`,
   `async_delegation_kanban_drained delegation_id= event_id=`.
 - Rollback: knob to `in_process` (I7). Reverting P2 code is safe only once no record has
@@ -740,8 +742,9 @@ handoff. "Tick" = `kanban.dispatch_interval_seconds`, default 60 s.
 
 ## 12. Risks
 
-- **R1 Boot cost under load.** 3-5 s measured at load1 10-18; the slow tail at higher load is
-  unmeasured. AT-9 thresholds catch it.
+- **R1 Boot cost under load.** 3-5 s measured at load1 10-18; the slow tail: process
+  start to the first heartbeat took p50 18 s, p99 603 s, max 1,364 s over 3,006 units (to 2026-12-31,
+  worst in the 2026-12-26 host overload). AT-9 thresholds catch it.
 - **R2 Memory.** 82 units/day peak; with `max_concurrent_children` 32 the worst case is 32 x
   ~250 MB = 8 GB on a 512 GB Studio. Smaller hosts: the same cap applies; no new limit.
 - **R3 `kanban.db` write load.** One card + ~1 heartbeat/min per unit; at the 82/day peak this is

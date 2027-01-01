@@ -913,6 +913,7 @@ async def relay(bot_api, holders, monkeypatch):
         monkeypatch.setenv(f"GATEWAY_RELAY_{name}", value)
     assert register_relay_adapter()
     host = platform_registry.create_adapter("relay", PlatformConfig(enabled=True))
+    host._transport._to_holder = True  # as platforms.discord.connection: holder makes it
     assert await host.connect()
     host.set_message_handler(AsyncMock(return_value=None))
     yield holder, host

@@ -15,7 +15,9 @@ for can read it, so a cancel can never bleed into the job's next fire.
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
+import sqlite3
 import tempfile
 import time
 from pathlib import Path
@@ -24,6 +26,8 @@ from typing import Any, Dict, Optional, Protocol
 from hermes_constants import get_hermes_home
 
 from cron.executions import cancellable_execution
+
+logger = logging.getLogger(__name__)
 
 # A marker whose run was SIGKILLed before it could clean up is unreadable garbage. Canceling a
 # job is rare, so the prune rides along with the write instead of needing its own sweep.
@@ -102,7 +106,24 @@ def cancel_requested(execution_id: str) -> bool:
 def clear_cancel(execution_id: str) -> None:
     """Called by the run itself once it has wound down, so a finished attempt leaves no marker."""
     with contextlib.suppress(ValueError, OSError):
-        _marker_path(execution_id).unlink(missing_ok=True)
+        marker = _marker_path(execution_id)
+        marker.unlink(missing_ok=True)
+        marker.with_suffix(".stopped").unlink(missing_ok=True)
+
+
+def _confirm_stopped(execution_id: str) -> None:
+    """Leave word for recovery that the cancel took effect. The request alone does not say so: a script can
+    outlive a CLI that was killed right after the request."""
+    with contextlib.suppress(ValueError, OSError):
+        _marker_path(execution_id).with_suffix(".stopped").touch()
+
+
+def stopped_reason(execution_id: str) -> Optional[str]:
+    """The reason of a cancel that stopped its run but never reached the ledger; None for any other run."""
+    with contextlib.suppress(ValueError, OSError):
+        if _marker_path(execution_id).with_suffix(".stopped").exists():
+            return CancelRequest(execution_id).reason
+    return None
 
 
 class _CancelEventLike(Protocol):
@@ -219,6 +240,40 @@ def run_job_unless_cancelled(run_job, job, run_kwargs, teardown, fence, executio
     teardown()
     finish_cancelled_run(job, execution_id, fire_owner)
     return None
+
+
+class HandRunCancelled(Exception):
+    """An operator cancel stopped a hand run; its ledger row is already booked."""
+
+
+def run_hand_job(run_job, job: dict[str, Any], execution_id: str):
+    """``run_job``'s result for a hand run (``cron run --wait``); ``HandRunCancelled`` once a cancel stopped it.
+
+    Only the ledger row is booked: a hand run holds no claim and takes no slot, so stopping it must not
+    spend the job's repeat or move its next run."""
+    from cron import scheduler
+
+    request = CancelRequest(execution_id)
+    unbooked = False
+    try:
+        try:
+            result = run_job(job, cancel_event=request)
+        except Exception:
+            if not request.is_set():
+                raise
+            result = None
+        if not request.is_set():
+            return result
+        try:
+            scheduler.finish_execution(execution_id, success=False, error=request.reason, cancelled=True)
+        except (sqlite3.Error, OSError):  # recovery books the row; the job must not be written for it
+            unbooked = True  # the marker stays: it tells recovery that this run was cancelled
+            _confirm_stopped(execution_id)
+            logger.warning("Job '%s': could not book the cancelled hand run %s", job["id"], execution_id, exc_info=True)
+        raise HandRunCancelled(f"Cancelled: {request.reason}")
+    finally:
+        if not unbooked:
+            clear_cancel(execution_id)
 
 
 def cancel_run(job_id: str, *, reason: Optional[str] = None) -> dict[str, Any]:

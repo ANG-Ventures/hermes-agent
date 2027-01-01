@@ -120,7 +120,7 @@ def test_stop_model_switch_and_fallback_in_home_do_not_end_the_wake_child(env):
     assert fake.calls == 1
     claim = ah.BoomerangWakeState().get_claim(entry["key"])
     assert claim["state"] == ah.STATE_TERMINAL and claim.get("outcome") != "failed"
-    assert not any("boomerang-wake failed" in s for s in env["adapter"].sent)
+    assert not any(f"boomerang-wake {tid}" in s or "boomerang-wake failed" in s for s in env["adapter"].sent)
     [turn] = env["adapter"].handled
     assert f"child completed {tid}" in turn.text and "verified: the PR merged" in turn.text
 
@@ -435,6 +435,31 @@ def test_owner_stop_on_the_live_supervisor_runs_one_child_and_keeps_the_wake(env
     assert claim["outcome"] == "failed"
     assert claim["reason"] == f"child interrupted: {reg.EXPLICIT_STOP_PREFIX}{fake.child._subagent_id})"
     assert [t.text for t in env["adapter"].handled] == [entry["wake_text"]]
+
+
+def test_a_wake_childs_own_turn_runs_its_commands_at_normal_priority_with_the_key_on(env):
+    """t_a915cd39: the mark crosses every thread between the wake's dispatch and the child's own turn."""
+    from terminal_backends import delegated_child_qos as qos
+
+    env["monkeypatch"].setattr(
+        qos, "load_config_readonly", lambda: {"delegation": {"boomerang": {"wake_child": {"normal_priority": True}}}})
+    env["monkeypatch"].setattr("agent.subagents.child_run._get_child_timeout", lambda: None)
+    env["monkeypatch"].setattr(qos, "_IS_DARWIN", True)
+    env["monkeypatch"].setattr(qos.os, "access", lambda path, mode: True)
+    prefixes = []
+
+    def turn(self, user_message, task_id=None, stream_callback=None):
+        prefixes.append(qos.background_prefix())
+        return {"final_response": "done", "messages": [], "api_calls": 1, "completed": True}
+
+    env["monkeypatch"].setattr(_StubChild, "run_conversation", turn)
+    tid = _card(env)
+    _worker_close(tid)
+    th = _start(env, _claimed_entry(env, tid), LiveSupervisorDelegate(), _bare_agent())
+    th.join(10)
+    assert not th.is_alive()
+    delegate_tool._run_single_child(0, "an ordinary task", _StubChild("sa-ordinary"), _bare_agent())
+    assert prefixes == [[], [qos.TASKPOLICY, "-b"]]
 
 
 def test_summary_mode_child_is_kept_off_the_live_parent(env):

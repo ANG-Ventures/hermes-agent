@@ -6,7 +6,7 @@ docs of config.yaml.
 
 from typing import Any
 from hermes_cli.config_defaults_auxiliary import _aux
-from hermes_cli.config_defaults_operator import OPERATOR_DEFAULTS
+from hermes_cli.config_defaults_operator import BOOMERANG_DEFAULTS, OPERATOR_DEFAULTS
 from hermes_cli.config_defaults_voice import VOICE_DEFAULTS
 from hermes_cli.config_schema import (
     AttachmentsSection,
@@ -1653,7 +1653,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # No host can be leased: "opt_in" runs the child here and the reply's first line says so; "default" never
         # does, waits pool_wait_seconds, then fails. A finished child's workspace stays on its host workspace_retention_days (>= 1).
         "pool_placement": "off", "pool_wait_seconds": 600, "workspace_retention_days": 3,
-        "surface_child_process_notifications": False, "storage_retry": False,
+        "surface_child_process_notifications": False, "storage_retry": False, "boomerang": BOOMERANG_DEFAULTS,
         "resumable_ttl_hours": 48, "max_resumable": 32, "auto_resume": False, "auto_resume_deadline_minutes": 360,
     },
     # Ephemeral prefill messages file — JSON list of {role, content} dicts injected at the start of
@@ -1940,8 +1940,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
 
     "telegram": {
         "reactions": False,  # add 👀/✅/❌ reactions to messages during processing
-        # per-chat/topic ephemeral system prompts (topics inherit from parent group)
-        "channel_prompts": {},
+        "ask_buttons": True, "ask_owner_id": "",  # as the discord keys of these names
+        "channel_prompts": {},  # per-chat/topic ephemeral system prompts (topics inherit from parent group)
         "allowed_chats": "",  # if set, ONLY respond in these group/supergroup chat IDs
         "extra": {
             # Bot API 10.1 native rich messages (tables/task lists/math). Off = legacy MarkdownV2,
@@ -2291,8 +2291,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # <kanban.workspaces_root>/.templates; refresh keeps a template in every root.
         "templates_roots": [],
     },
-    # Typed records (hermes_cli/record_switch.py): off | shadow | on, quoted (YAML reads a bare on as true: off here).
-    # prs, reviews, run_workers, workspaces: the board owner's (root) config.yaml. off writes nothing; shadow writes rows, a failed row never fails the board write; on: it does.
+    # Typed records (hermes_cli/record_switch.py): off | shadow | on, quoted (YAML reads a bare on as true: off here). In the board owner's (root) config.yaml: off writes nothing; shadow writes rows, a failed row never fails the board write; on: it does. prs, reviews, decisions: always written, the switch is for the readers.
     # delegation_units, executions, turn_facts, cron_occurrences: each profile's own; executions is read once per process (a change waits for a restart).
     # conversations: the root config.yaml too, rows in gateway/conversations.db; card_homes: the root config.yaml too, needs conversations, never fails the board write
     # attrs, placement, waits: always on, a value here changes nothing (record_switch.RETIRED). One key per line, A to Z, so two PRs that each add a key merge without a conflict.
@@ -2312,6 +2311,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "holds": "off",
         "landing": "off",
         "links": "off",
+        "mandatory_writes": "on",  # break-glass for prs, reviews, decisions: "shadow" = a failed row is only logged
         "message_origin": "off",
         "owed_wakes": "off",
         "placement": "on",
@@ -2614,7 +2614,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # review_deadman: a review-deadman tier-1 event on a boomerang-wake card
         # forks a child for the attended read (why-waits comment or surface);
         # false = the owner-wake delivers it as a plain turn (t_1e0ffee4).
-        "boomerang_wake_rows": {"review_all_answered": True, "review_deadman": True},
+        # timer_end: the end of a parked card's timer starts a child beside the chat's own
+        # wake for that timer; false = no child, only that wake (t_ab4a0ffa).
+        "boomerang_wake_rows": {"review_all_answered": True, "review_deadman": True, "timer_end": True},
         # "platform:chat_id" (e.g. "discord:1480525090331561984"). When set,
         # the notifier posts done / ready-for-review / blocked lines there
         # instead of the subscriber's chat; the wake still goes to the
@@ -2834,12 +2836,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "lane_headroom": True,
             "sample_seconds": 15,
         },
-        # t_b7b31563 (Ace 2026-10-12 06:25): a downgraded wake for a HUMAN-owned
-        # card (human:* assignee/reviewer; review_requested / blocked /
-        # block_loop_detected) is deferred, never dropped. It fires when the
-        # gate clears or after this many seconds, whichever comes first.
-        "wake_defer_ceiling_s": 1200,
-        "reconcile_orphans": True,
+        # t_b7b31563 (Ace 2026-10-12 06:25): a downgraded wake for a HUMAN-owned card (human:* assignee/reviewer;
+        # review_requested / blocked / block_loop_detected) waits, never dropped, until the gate clears or this many s.
+        # wake_window: how long a chat's card wakes wait to leave as one; wake_queue: how long in a busy chat's queue.
+        "wake_defer_ceiling_s": 1200, "wake_queue": {"fold_after": 0},
+        "wake_window": {"min_wait": 0, "per_event": 0, "max_wait": 0, "quiet_first": 0, "max_cards": 12, "straight_to_chat": [],
+                        "sendback_line_only": False}, "reconcile_orphans": True,
         # Notify subscriptions survive `done` (completion is reversible) and are removed on archive.
         # On boards that never archive, the notifier GC purges subscriptions for tasks done with no
         # activity for this many days so stale rows aren't scanned forever. 0 = off.
@@ -3074,12 +3076,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # twice and launchd relaunched into a 12-minute boot. When
         # load1 > max(liveness_starvation_load_factor * ncpu, an absolute
         # floor), the watchdog logs PHASE=liveness_starved and HOLDS instead of
-        # exiting. The hold is bounded: after liveness_starvation_max_hold_s of
-        # continuous starvation with no successful probe it exits 75 anyway with
-        # PHASE=liveness_starved_giveup.
+        # exiting. The hold is bounded: after liveness_starvation_max_hold_s of continuous
+        # starvation with no successful probe it exits 75 anyway with PHASE=liveness_starved_giveup.
         "liveness_starvation_load_factor": 2.0,
         "liveness_starvation_max_hold_s": 900.0,
         "gc_full_collection_threshold": 10,  # third gc.set_threshold value, read at start; higher = fewer all-thread stops, cycles freed later
+        "object_count_interval_hours": 0,  # hours between two PHASE=object_count log lines (live objects by type), read at start; 0 = never
         "write_sessions_json": False,
         # One gateway for every profile on this host: the DEFAULT profile's gateway also connects
         # each named profile's bots (their own .env / config.yaml, per-profile secret scope) and
