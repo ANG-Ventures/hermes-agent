@@ -24,6 +24,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
+from gateway.wake_kind import CARD_ID_KEY
 from utils.files import atomic_json_write, read_json_or_empty
 
 logger = logging.getLogger(__name__)
@@ -298,6 +299,8 @@ STALE_SUPERSEDED, REDUNDANT = "stale-superseded", "redundant"
 REPLACED, REPEATED, EXPIRED = "replaced", "repeats-queued", "expired"
 #: Event metadata: the id of a ``[wake digest]``; its cards' entries are under :data:`META_KEY`.
 DIGEST_ID_KEY = "kanban_wake_digest_id"
+#: In the card entry of a wake about several cards: a digest shows that wake's text, and no line for the card.
+NO_LINE = "no_digest_line"
 STALE_REPARKED = "stale-reparked"   # t_cf95bcf6: a timer turn on a card its own session re-timed since
 BUSY_META_KEY = "kanban_wake_busy_at_enqueue"
 #: The note busy-queue coalescing appends to a folded card wake (run_busy._coalesce_card_wake).
@@ -458,8 +461,12 @@ def carry_cards(digest: Any, event: Any) -> dict:
     """*digest* takes over the card entries of *event*, for their rows when it is delivered. Not their text: the
     digest has what it shows of it. An event that went straight to the chat keeps it, one line: :func:`_drop_digest_lines`
     compares it. Returns the digest's state."""
-    cards = (getattr(event, "metadata", None) or {}).get(META_KEY) or ()
+    meta = getattr(event, "metadata", None) or {}
+    cards = meta.get(META_KEY) or ()
     if cards:
+        if getattr(event, "_wake_digest", None) is None and not meta.get(CARD_ID_KEY):
+            for card in cards:
+                card[NO_LINE] = True
         digest.metadata[META_KEY] = [*(digest.metadata.get(META_KEY) or ()), *(
             c if c.get("handback_action") == STRAIGHT else {**c, "text": ""} for c in cards)]
     return digest._wake_digest
@@ -589,11 +596,17 @@ def _close_dropped(card: dict, cls: str, status: Optional[str]) -> None:
         logger.warning("kanban wake freshness: drop of %s not in the ledger: %s", card.get("claim_key"), exc)
 
 
+def _leaves_digest(card: dict, cls: str, drops_off: bool) -> bool:
+    """A card's wake in a digest is over: its card closed with no news for a closed card (t_88c1c931), or it went
+    straight to the chat and is overtaken (t_bde160ae)."""
+    return _drops(card, cls, drops_off) and (cls == STALE_TERMINAL or card.get("handback_action") == STRAIGHT)
+
+
 def _drop_digest_lines(event: Any, judged: list) -> set:
-    """t_bde160ae: a combined message that waited behind the chat's turn loses the line of each card whose wakes all went
-    straight to the chat and are all overtaken. *judged*: ``(card, overtaken)``. Every other line stays whole, also one
-    that holds a text with no entry, and so does a message that is no longer the digest's own text. Returns the cards whose
-    line is gone."""
+    """A combined message that waited behind the chat's turn loses the line of each card whose wakes are all over.
+    *judged*: ``(card, over)``. Every other line stays whole, also one that holds a helper's read or a text with no
+    entry, and so does a message that is no longer the digest's own text. Returns the cards whose line is gone. A
+    message with nothing left keeps its text: a /stop can hold it during this check, and it is then checked again."""
     from gateway.run_busy import _render_wake_digest
 
     state = getattr(event, "_wake_digest", None)
@@ -601,13 +614,14 @@ def _drop_digest_lines(event: Any, judged: list) -> set:
         return set()
     gone = set()
     for task_id, line in state["cards"].items():
-        wakes = [old and card.get("handback_action") == STRAIGHT for card, old in judged if card.get("task_id") == task_id]
+        mine = [(card, over) for card, over in judged if card.get("task_id") == task_id and not card.get(NO_LINE)]
         # A text kept from the card's queue slot, a helper's read or an older event, has no entry (Prism a862afbae078).
-        judged_texts = [card.get("text") for card, _old in judged if card.get("task_id") == task_id]
-        own = all(read in judged_texts for read in line.get("full") or ())
-        if own and all(wakes) and len(wakes) == len(line["kinds"]):   # a wake in the line that left no entry keeps it
+        lines = [card.get("text") for card, _over in mine if card.get("handback_action") == STRAIGHT]
+        own = all(read in lines for read in line.get("full") or ())
+        # a wake in the line that left no entry keeps it
+        if own and all(over for _card, over in mine) and len(mine) == len(line["kinds"]):
             gone.add(task_id)
-    if gone:
+    if gone and (state["other"] or len(gone) < len(state["cards"])):
         state["cards"] = {task_id: line for task_id, line in state["cards"].items() if task_id not in gone}
         event.text = _render_wake_digest(state)
     return gone
@@ -643,9 +657,9 @@ def filter_event(event: Any, *, now: Optional[float] = None, stage: str = "deque
                          card.get("task_id"), exc)
             status = None
         read.append((card, status, _classify(card, status, session_id)))
-    gone = _drop_digest_lines(event, [(c, _drops(c, cls, drops_off)) for c, _status, cls in read]) if merged else set()
+    gone = _drop_digest_lines(event, [(c, _leaves_digest(c, cls, drops_off)) for c, _status, cls in read]) if merged else set()
     for card, status, cls in read:
-        drop = card.get("task_id") in gone if merged else _drops(card, cls, drops_off)
+        drop = card.get("task_id") in gone and not card.get(NO_LINE) if merged else _drops(card, cls, drops_off)
         if drop and cls in (STALE_TERMINAL, STALE_NOTICE):
             for k in card.get("kinds") or []:
                 log_dropped(str(card.get("task_id")), k, card.get("event_ts"), stage, status, now)
@@ -655,7 +669,7 @@ def filter_event(event: Any, *, now: Optional[float] = None, stage: str = "deque
             live.append(card)
         rows.append((card, cls, status, drop))
     # A combined message can still hold a wake that has no entry here (Prism 5bb39e42500c).
-    left = bool(live or (merged and (event._wake_digest["cards"] or event._wake_digest["other"])))
+    left = bool(live or (merged and (event._wake_digest["cards"].keys() - gone or event._wake_digest["other"])))
     if left and len(live) != len(cards):
         if not merged:
             event.text = "\n\n".join(str(c.get("text") or "") for c in live)

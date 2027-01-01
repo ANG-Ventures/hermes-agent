@@ -18,6 +18,7 @@ from typing import Any, Callable, Optional
 
 from gateway import queue_mgmt, wake_digest
 from gateway.dead_home_wake import wake_cards
+from gateway.kanban_wake_route import LINE_MAX, cut
 from gateway.kanban_watchers_common import _run_in_fresh_context
 from gateway.wake_kind import DIGEST, KANBAN
 from hermes_cli.goals import is_goal_synthetic_event
@@ -49,17 +50,22 @@ def _among(event: Any, events: list) -> bool:
     return any(event is e for e in events)
 
 
-def show_whole(event: Any) -> None:
-    """*event*'s line in a digest becomes all it says; not the reads its slot kept, which stand whole below the lines."""
-    said = SimpleNamespace(text=wake_digest.base_text(event), metadata=event.metadata)
-    event.metadata = {**event.metadata, **wake_digest.whole_line(said)}
+def show_whole(event: Any, *, past_budget: bool = False) -> None:
+    """*event*'s line in a digest becomes all it says; not the reads its slot kept, which stand whole below the lines.
+    *past_budget*: as long as the line of an event that went straight to the chat (t_88c1c931), or as the line its
+    producer built, if that is longer."""
+    meta = event.metadata or {}
+    line = wake_digest.whole_line(SimpleNamespace(text=wake_digest.base_text(event), metadata=meta))
+    if past_budget:
+        built = meta.get(wake_digest.DIGEST_LINE_KEY) or ""
+        line = {wake_digest.DIGEST_LINE_KEY: built if len(built) > LINE_MAX else cut(line[wake_digest.DIGEST_LINE_KEY])}
+    event.metadata = {**meta, **line}
 
 
 def join_fold(digest: Any, event: Any) -> None:
     """Before *event*, which arrives, takes its card's line in a waiting *digest*. One that the fold made exists below
     the wake budget too, where the card's own slot would have shown all of *event* (Prism 23196fd1dd41)."""
-    if queue_mgmt.is_fold_digest(digest):
-        show_whole(event)
+    show_whole(event, past_budget=not queue_mgmt.is_fold_digest(digest))
 
 
 def foldable_wakes(events: list[Any]) -> list[Any]:
