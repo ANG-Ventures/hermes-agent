@@ -30,7 +30,7 @@ from typing import Any, Callable, Iterator
 
 import pytest
 
-from tests.e2e.core.cli_tmux._classic import ClassicHome, Pane, last_user, require_tmux, text_of
+from tests.e2e.core.cli_tmux._classic import ClassicHome, Pane, last_user, long_story, require_tmux, text_of
 from tests.fakes.fake_llm_provider import FakeLLMServer, Text, ToolCall
 
 # Process discovery, cleanup and the witness's pid accounting read /proc.
@@ -78,8 +78,7 @@ def _main(record: dict[str, Any]):
         "LIVE10": lambda: ToolCall("terminal", {"command": "sleep 3; echo live10-bg-finished", "background": True,
                                                 "notify_on_complete": True}),
         "LIVE14": lambda: Text("LIVE14 background answer: computed in the background."),
-        "LIVE20": lambda: Text("LIVE20 " + " ".join(f"w{i:03d}" for i in range(500)) + " THE-END",
-                               chunk_chars=6, delay_per_chunk=0.04),
+        "LIVE20": lambda: Text(long_story("LIVE20", 500), chunk_chars=6, delay_per_chunk=0.04),
     }
     fn = table.get(mark)
     return fn() if fn else Text(f"{mark or 'plain'} ok.")
