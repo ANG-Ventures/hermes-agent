@@ -13,7 +13,7 @@ from typing import Any, Optional
 from agent.subagents.child_run import DETACHED_FROM_PARENT_TURN
 from terminal_backends.delegated_child_qos import CARD_EVENT_HELPER
 
-#: Set by the gateway around a helper's start: the wake has a fallback chain of its own.
+#: The helper has a fallback chain: set by the gateway around its start, and by a helper on a pool host for itself.
 HAS_CHAIN: ContextVar[bool] = ContextVar("card_event_helper_has_chain", default=False)
 
 
