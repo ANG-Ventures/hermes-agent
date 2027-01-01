@@ -713,7 +713,7 @@ def _verdicts(c, row, said, copy, opened):
                   'WHERE id>?', (last,))
 
 
-def _comment(c, row, *, copy, opened, local, journal=False, tables=_TABLES, merged=None):
+def _comment(c, row, *, copy, opened, local, journal=False, tables=_TABLES, merged=None, machine=False):
     tid, cid, body, at = (row[k] for k in ('task_id','id','body','created_at'))
     by, proof, grant = _author(c, row)
     run = row.get('run_id')
@@ -723,12 +723,14 @@ def _comment(c, row, *, copy, opened, local, journal=False, tables=_TABLES, merg
             prs.record_comment(c, tid, body, run_id=run)
             c.execute('UPDATE card_prs SET source=?,created_at=? WHERE id>?', ('stamp' if copy or journal else 'rebuilt', at, last))
         if 'pr_verdicts' in tables and 'review_cycles' in tables:
-            said = reviews.read_comment(by, body, run_id=run, grant_id=grant)
+            said = reviews.read_comment(by, body.strip(), run_id=run, grant_id=grant)   # as the live writer reads it
+            if said and machine:   # as reviews.sent_back has it
+                said = replace(said, proof='machine', holds=False)
             _verdicts(c, row, said, copy, opened)
         decision = decisions.read_comment(by, body, run_id=run, grant_id=grant) if 'decisions' in tables else None
         if decision and not c.execute('SELECT 1 FROM decisions WHERE task_id=? AND comment_id=?', (tid, cid)).fetchone():
             decisions.record_comment(c, tid, decision if copy else replace(decision, proof='rebuilt'), cid, at)
-        gate = close.for_comment(c, tid, by, body, None, grant) if 'close_conditions' in tables else None
+        gate = close.for_comment(c, tid, by, body, None, grant) if 'close_conditions' in tables and not machine else None
         if gate and not journal and not copy and c.execute("SELECT 1 FROM close_conditions WHERE task_id=? AND proof!='rebuilt'",
                                                                (tid,)).fetchone():
             gate = None
@@ -799,9 +801,10 @@ def _project_holds(c, tid, comments, copy):
                                tuple(row)[1:]).lastrowid)
 
 
-def restored(c, cid, *, actor_proof=None, links=True):
+def restored(c, cid, *, actor_proof=None, links=True, indent='', machine=False):
     """The records of a comment a journal restore put back. ``links=False``: the board is not the default one, whose
-    file holds every link; the restore lists the comment for the operator instead."""
+    file holds every link; the restore lists the comment for the operator instead. ``indent``: what stood before the
+    stored text when it was posted. ``machine``: a machine's send-back posted it."""
     tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     if tables.isdisjoint(_TABLES):
         return  # pre-D1 snapshot
@@ -811,8 +814,10 @@ def restored(c, cid, *, actor_proof=None, links=True):
     row = dict(c.execute('SELECT * FROM task_comments WHERE id=?', (cid,)).fetchone())
     if actor_proof in ('token', 'gateway'):
         row['actor_proof'] = actor_proof
+    row['body'] = indent + row['body']
     status = c.execute('SELECT status FROM tasks WHERE id=?', (row['task_id'],)).fetchone()[0]
-    _comment(c, row, copy=False, opened=status not in ('done','archived'), local=True, journal=True, tables=tables)
+    _comment(c, row, copy=False, opened=status not in ('done','archived'), local=True, journal=True, tables=tables,
+             machine=machine)
 
 
 def _fill(c, scope, states, copy, local, apply):

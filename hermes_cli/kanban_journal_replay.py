@@ -289,7 +289,8 @@ def replay_into(
                 try:
                     from hermes_cli.kanban_records_rebuild import restored
 
-                    restored(conn, cur.lastrowid, actor_proof=payload.get("actor_proof"), links=own_links)
+                    restored(conn, cur.lastrowid, actor_proof=payload.get("actor_proof"), links=own_links,
+                             indent=payload.get("indent") or "", machine=payload.get("operator_kind") == "machine")
                 except Exception as exc:
                     conn.execute("ROLLBACK TO comment_records")
                     result.comment_record_failures += 1
