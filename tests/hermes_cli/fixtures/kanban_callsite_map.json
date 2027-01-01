@@ -90,6 +90,7 @@
    "hermes_cli.kanban_db.set_task_session",
    "hermes_cli.kanban_db.set_task_skills",
    "hermes_cli.kanban_db.stranded_workspace_candidates",
+   "hermes_cli.kanban_db.studio_reason_added",
    "hermes_cli.kanban_db.workspace_refusal_state",
    "hermes_cli.kanban_db_notify.add_notify_sub",
    "hermes_cli.kanban_db_notify.card_waker",
@@ -320,6 +321,7 @@
   "hermes_cli.kanban_db.set_task_skills": "local_only",
   "hermes_cli.kanban_db.store_attachment_bytes": "record",
   "hermes_cli.kanban_db.stranded_workspace_candidates": "local_only",
+  "hermes_cli.kanban_db.studio_reason_added": "local_only",
   "hermes_cli.kanban_db.task_graph_context": "record",
   "hermes_cli.kanban_db.task_graph_contexts": "record",
   "hermes_cli.kanban_db.triage_resolve_task": "record",
@@ -816,6 +818,12 @@
     },
     {
      "callee": "hermes_cli.kanban_db.resolve_signature",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
+     "callee": "hermes_cli.kanban_db.studio_reason_added",
      "count": 1,
      "kind": "handle",
      "mode": "positional"
