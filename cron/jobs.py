@@ -6104,6 +6104,8 @@ def _apply_schedule_update(updated: dict[str, Any], updates: dict[str, Any], job
         updated["schedule"] = updated_schedule
     updated["schedule_display"] = updates.get(
         "schedule_display", updated_schedule.get("display", updated.get("schedule_display")))
+    if updated["schedule_display"] is None:  # the row has none; a read shows the schedule's own
+        del updated["schedule_display"]
     if updated.get("state") != "paused":
         updated["next_run_at"] = _next_run_or_reject_past_oneshot(
             updated_schedule, updated.get("name", job_id), updated_schedule, "update ",
@@ -6148,7 +6150,7 @@ def update_job(job_id: str, updates: dict[str, Any]) -> Optional[dict[str, Any]]
         raise ValueError(f"Cron job field(s) cannot be updated: {', '.join(sorted(bad_fields))}")
 
     def apply(jobs, i, job):
-        kept_schedule = keep_tracked_schedule(job, updates)
+        keep_tracked_schedule(job, updates)
         _rederive_repeat_for_schedule_change(job, updates)
         _normalize_job_updates(job, updates)
         if updates.get("reasoning_effort") is not None and "fallback" not in updates:
@@ -6243,8 +6245,6 @@ def update_job(job_id: str, updates: dict[str, Any]) -> Optional[dict[str, Any]]
             jobs_time.prune_inherited_knobs(updated)
         if "schedule" in updates:
             _apply_schedule_update(updated, updates, job_id)
-            if kept_schedule and "schedule_display" not in job:
-                del updated["schedule_display"]
             # next_run_at now follows the new schedule; a stale quota_hold_until would only shield
             # the record from the stale-error re-arm while no longer describing where it is
             # parked. The next fire re-parks (with a fresh notice) if the window is still closed.

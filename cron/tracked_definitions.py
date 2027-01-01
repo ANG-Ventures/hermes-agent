@@ -67,28 +67,27 @@ def _same_time(old: Any, old_zone: Any, new: Any, new_zone: Any) -> bool:
         return False
 
 
-def keep_tracked_schedule(job: dict[str, Any], updates: dict[str, Any]) -> bool:
+def keep_tracked_schedule(job: dict[str, Any], updates: dict[str, Any]) -> None:
     """An editor sends the schedule of *job* along with every save, in its own spelling. When the time is the one the
     job has, put the tracked spelling back in *updates*: what else they change is then no edit of the schedule.
-    True when it did. The caller holds the jobs lock."""
+    The caller holds the jobs lock."""
     from cron.jobs import _current_cron_store, _peek_jobs_unlocked, parse_schedule
 
     if "schedule" not in updates or _rs.overrides_mode() != "only":
-        return False
+        return
     zone = updates.get("timezone", job.get("timezone"))
     if isinstance(updates["schedule"], str):
         updates["schedule"] = parse_schedule(updates["schedule"], timezone=zone)
     if not _same_time(job.get("schedule"), job.get("timezone"), updates["schedule"], zone):
-        return False
+        return
     if not any(isinstance(j, dict) and j.get("id") == job.get("id") for j in _peek_jobs_unlocked() or []):
-        return False  # made through the tool: its definition is a record
+        return  # made through the tool: its definition is a record
     try:
         if _tracked_as(_current_cron_store().jobs_file) is None:
-            return False
+            return
     except TrackedEditRefused:
         pass  # git cannot say: the spelling on file is right either way
     updates.update(schedule=job["schedule"], schedule_display=job.get("schedule_display"))
-    return True
 
 
 def _edited_fields(before: dict[str, Any], after: dict[str, Any], resumed: bool) -> list[str]:
