@@ -28,6 +28,7 @@ from __future__ import annotations
 import contextvars
 import json
 import logging
+import sqlite3
 import threading
 import time
 import urllib.error
@@ -217,9 +218,7 @@ def sweep_profiles(url: str) -> None:
     for ledger in sorted(get_hermes_home().glob("profiles/*/blackbox/turns.db")):
         try:
             sweep(url, ledger)
-        except OSError:
-            raise   # the shim is away for the next ledger too
-        except Exception as exc:
+        except sqlite3.Error as exc:   # this ledger's own fault; a shim that is away (OSError) ends it for all
             _log_failure("ledger %s" % ledger, exc)
 
 
