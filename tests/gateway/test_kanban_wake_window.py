@@ -793,3 +793,59 @@ async def test_an_unpinned_wake_does_not_join_a_closed_conversation(rig):
     assert (closed.text, closed.metadata["gateway_session_id"]) == ("t_aaaaaaa1 news", "A")
     assert "t_aaaaaaa2 news" in live.text and "t_aaaaaaa3 news" in live.text
     assert "gateway_session_id" not in live.metadata
+
+
+@pytest.mark.asyncio
+async def test_a_wake_that_cannot_be_rebuilt_is_paged_when_it_is_given_up(rig, monkeypatch):
+    """Prism a900f1036acb: its event is what cannot be built, so the page had no chat and was not sent."""
+    pages = []
+    monkeypatch.setattr(turn_error_pager, "_dispatch", lambda args, _key: pages.append(" ".join(args)))
+    monkeypatch.setattr(turn_error_pager, "_open_episodes", {})
+    _window(min_wait=120, max_wait=600)
+    await rig.wake("t_aaaaaaa1")
+    defer._state(rig.runner).window[0]["event"]["message_type"] = "obsolete-type"
+    await rig.at(120)
+    assert pages == [] and len(defer._state(rig.runner).window) == 1
+    await rig.at(121 + window.GIVE_UP_S)
+    (page,) = pages
+    assert f"discord:{CHAT}" in page and "t_aaaaaaa1" in page
+    assert not defer._state(rig.runner).window
+
+
+@pytest.mark.asyncio
+async def test_a_failed_conversation_lookup_stops_no_wake(rig):
+    """Prism e572cd5b2bd1: it ended the release before anything was sent, at every retry."""
+    def unreadable(_key):
+        raise OSError(5, "Input/output error")
+    rig.runner.session_store.peek_session_id = unreadable
+    _window(min_wait=120, max_wait=600)
+    await rig.wake("t_aaaaaaa1", pin="A")
+    await rig.wake("t_aaaaaaa2")
+    assert await rig.at(120) == ["t_aaaaaaa1 news", "t_aaaaaaa2 news"]
+
+
+@pytest.mark.asyncio
+async def test_any_release_that_fails_is_given_up_after_a_day(rig, monkeypatch):
+    paged = []
+    monkeypatch.setattr(turn_error_pager, "page_dropped_wake", lambda event, *_a: paged.append(event.text))
+
+    def broken(*_a):
+        raise RuntimeError("cannot group")
+    monkeypatch.setattr(window, "_batches", broken)
+    _window(min_wait=120, max_wait=600)
+    await rig.wake("t_aaaaaaa1")
+    await rig.at(120)
+    await rig.at(121 + window.GIVE_UP_S)
+    assert paged == ["t_aaaaaaa1 news"] and not defer._state(rig.runner).window
+
+
+@pytest.mark.asyncio
+async def test_a_wake_refused_before_the_last_try_was_kept_is_not_held_again(rig):
+    """Prism e7311aa2f039: a row of the version before has ``refused_at`` only."""
+    _window(min_wait=120, max_wait=600)
+    rig.adapter.refuse = True
+    await rig.blocked("t_bbbbbbb1", "worker asks")
+    del defer._state(rig.runner).window[0][window.TRIED_AT]
+    rig.adapter.refuse = False
+    assert await rig.at(9) == []
+    assert await rig.at(10) == ["worker asks"]
