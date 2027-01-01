@@ -685,7 +685,7 @@
    "placement:PlaceStopped"
   ]
  },
- "placed write: fabric/session/stub.py:SessionHosts._write_place.place -> host_pin.mirror_lock(home)": {
+ "placed write: fabric/session/stub.py:SessionHosts._write_place.place -> host_pin.mirror_lock(home, PLACE_WAIT_S)": {
   "actions": [
    "placement:Place",
    "placement:PlaceDown",
@@ -979,7 +979,7 @@
   ],
   "finding": "Card t_bfb084ff: only when the look could not be put on the disk (`note_look` answered False, logged). The message is written all the same, and a gateway killed before this look leaves it with no line: the state `look-dies-with-gateway` breaks on. Accepted: it takes an unwritable profile home and a kill in the same moment."
  },
- "placed write: gateway/host_pin.py:look_late -> mirror_lock(home)": {
+ "placed write: gateway/host_pin.py:look_late -> mirror_lock(home, wait_s)": {
   "actions": [
    "placement:ObservedPlaced"
   ]
@@ -1006,7 +1006,7 @@
    "placement:ObservedPlaced"
   ]
  },
- "placed write: fabric/session/stub.py:_looked -> asyncio.to_thread(host_pin.look_late, home, session_id)": {
+ "placed write: fabric/session/stub.py:_looked -> asyncio.to_thread(host_pin.look_late, home, session_id, host_pin.LOOK_WAIT_S)": {
   "actions": [
    "placement:ObservedPlaced"
   ]
@@ -1016,7 +1016,7 @@
    "placement:ObservedPlaced"
   ]
  },
- "placed write: gateway/fabric_turn.py:owed_on_leaving -> host_pin.look_late(home, session_id)": {
+ "placed write: gateway/fabric_turn.py:owed_on_leaving -> host_pin.look_late(home, session_id, host_pin.LOOK_WAIT_S)": {
   "actions": [
    "placement:ObservedPlaced"
   ]

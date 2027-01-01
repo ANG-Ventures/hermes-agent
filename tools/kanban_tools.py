@@ -25,6 +25,7 @@ from hermes_cli.goals import judge_goal
 from hermes_cli.kanban_identity import actor_evaluation, ask_once, harness_of, inherited_card, safe_comment_provenance, verified_profile_author
 from tools.kanban_attach_source import Unreadable, read_attach_path
 from tools.registry import no_cache_check_fn, registry, tool_error
+from utils.url_safety import create_ssrf_safe_client, is_safe_url
 from hermes_cli.config import cfg_get, load_config
 from hermes_cli.kanban_create_warnings import brief_warnings
 from hermes_cli.kanban_db_project_link import same_dir_workspace
@@ -1281,8 +1282,8 @@ def _handle_complete(args: dict, **kw) -> str:
                 raise _Reject(
                     f"could not complete {tid}: unsatisfied parent dependencies: "
                     f"{detail}; complete the parents first (done or archived)")
-            _check(False, (task.last_failure_error if task else None) or
-                   f"could not complete {tid}: "
+            # Never tasks.last_failure_error: it can be an older attempt's. This call's own PR refusal is in the explanation.
+            _check(False, f"could not complete {tid}: "
                    f"{store.explain_complete_refusal(tid, expected_run_id=_worker_run_id(tid))}")
         from hermes_cli import kanban_handback_new_head as _nh
         # From THIS run's ended row, before the card's status: a successor can be claimed or reach
@@ -1612,12 +1613,11 @@ _MAX_ATTACH_URL_REDIRECTS = 5
 def _download_url_with_cap(url: str, max_bytes: int) -> tuple[bytes, Optional[str]]:
     """Fetch ``url`` over http(s) capped at ``max_bytes`` -> ``(data, content_type)``.
     Every hop is SSRF-checked (redirects followed manually) so a model-controlled URL, or a
-    public host 302ing, cannot reach loopback/private/cloud-metadata ranges. ``ValueError``
+    public host 302ing, cannot reach loopback/private/cloud-metadata ranges; the client checks
+    again as it connects, so a name that rebinds in between is refused too. ``ValueError``
     for bad scheme, blocked target, too many redirects, or a body over the cap (checked
     while streaming, so nothing oversize is buffered)."""
     from urllib.parse import urljoin, urlparse
-    import httpx
-    from utils.url_safety import is_safe_url
     current_url = url
     for _ in range(_MAX_ATTACH_URL_REDIRECTS + 1):
         scheme = (urlparse(current_url).scheme or "").lower()
@@ -1628,8 +1628,8 @@ def _download_url_with_cap(url: str, max_bytes: int) -> tuple[bytes, Optional[st
                 f"URL blocked by SSRF protection (private/internal address): {current_url}")
         chunks: list[bytes] = []
         total = 0
-        with httpx.stream("GET", current_url, headers={"User-Agent": "hermes-kanban/attach"},
-                          timeout=30, follow_redirects=False) as resp:
+        with create_ssrf_safe_client(headers={"User-Agent": "hermes-kanban/attach"}, timeout=30) as client, \
+                client.stream("GET", current_url) as resp:
             if resp.is_redirect:
                 location = resp.headers.get("location")
                 if not location:

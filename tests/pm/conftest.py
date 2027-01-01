@@ -14,7 +14,7 @@ def bounded_malloc_arenas():
     """Keep uv's glibc malloc arenas under the harness's 6 GiB RLIMIT_AS (tests/_fixtures/bounds.py).
 
     uv spawns one rayon thread per CPU and glibc reserves a 64 MiB arena per thread, so on a
-    32-thread host (ace-media) `uv sync` dies ``memory allocation of 15 bytes failed`` (rc -6) under
+    32-thread host (a pool host) `uv sync` dies ``memory allocation of 15 bytes failed`` (rc -6) under
     the address-space cap while the box has 70 GB free: 18 errors in test_source_update_launch.py on
     every main sweep there (deploy-green 6c5b8c1b62, 8b83c39559, 2026-11-02). Two arenas keep it
     under the cap; test_plugin_survival_contract.py set this per-test for the same reason, every PM

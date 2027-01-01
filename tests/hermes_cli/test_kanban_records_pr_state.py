@@ -1292,6 +1292,38 @@ def test_a_successor_keeps_the_wait_when_the_closed_pr_has_no_row(home, monkeypa
             assert waiting() == [12]
 
 
+@pytest.mark.parametrize('line', [f'stacked-on: #7@{"a" * 40}', 'lands-after: #7'])
+@pytest.mark.parametrize('links', ['shadow', 'off'])
+def test_a_park_of_a_pr_the_card_only_works_on_leaves_the_wait_of_its_own(home, monkeypatch, line, links):
+    """d860446be36e: #11 has a row, of another role, so its delivery was not missed: the line is about #13."""
+    clock = [1000]
+    monkeypatch.setattr(time, 'time', lambda: float(clock[0]))
+    monkeypatch.setattr(kanban_open_pr, 'query_pr_state', lambda repo, n, **_: {'state': 'CLOSED' if n == 11 else 'OPEN'})
+    monkeypatch.setattr(kanban_open_pr, '_default_query', lambda: kanban_open_pr.query_pr_state)   # None under pytest
+    monkeypatch.setattr(kanban_superseded_open, '_default_thread', lambda: lambda repo, n: {
+        'body': f'for {tid}', 'comments': [{'body': f'CLOSED: SUPERSEDED-BY #12 [card {tid}]',
+                                           'login': 'ang-fleet-interactive[bot]', 'assoc': 'NONE'}] if n == 11 else []})
+    boards.switch(home, links=links, prs='on')
+    with kb.connect_closing() as c:
+        other, tid = (kb.create_task(c, title='x', assignee='builder') for _ in range(2))
+        assert kb.claim_task(c, tid)
+        run = _run_here(c, tid)
+        clock[0] = 1005
+        for card, repo, number in ((other, REPO, 11), (tid, REPO, 11), (tid, HOME, 13)):
+            assert cli('pr-opened', repo, str(number), '--head-ref', f'builder/{card}-x') == 0
+        clock[0] = 1010
+        kb.add_comment(c, tid, 'builder', line, run_id=run)
+        clock[0] = 1020
+        kb.complete_task(c, tid, summary='done', superseded_by=f'{REPO}#12', expected_run_id=run,
+                         metadata={'pr_urls': [f'https://github.com/{REPO}/pull/11']})
+        assert c.execute("SELECT count(*) FROM task_events WHERE kind='routed_pr_superseded'").fetchone()[0] == 1
+        assert c.execute("SELECT role FROM card_prs WHERE task_id=? AND number=11", (tid,)).fetchone()[0] == 'works_on'
+        if links == 'off':
+            assert prs._cli('--board', 'default', 'records', 'rebuild', '--apply', '--rate', '60000') == 0
+        assert [tuple(r) for r in c.execute('SELECT repo,number,to_repo,to_number FROM pr_links WHERE ended_at IS NULL')] == [
+            (HOME, 13, HOME, 7)]
+
+
 @pytest.mark.parametrize('first, successor, parked, line, waits', [
     # d40bde7308d7: the line came before the first PR, so a bare number is of that one's repo, not the successor's.
     (('opened', 15), ('handback', 20), 20, 'lands-after: #7', [(HOME, 13, REPO.lower(), 7)]),

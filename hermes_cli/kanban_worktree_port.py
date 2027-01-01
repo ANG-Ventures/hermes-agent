@@ -3,10 +3,10 @@
 A ``--workspace worktree:`` card used to be Studio-only (``portable()`` rule
 ``workspace_kind``): its checkout is a linked worktree of a Studio repo. When
 the repo has a mirror on a pool host (``/srv/ci/git-mirrors/*.git`` on
-ci-box / ace-ai / ace-media), the card can run there instead (t_6d9e7d90):
+the pool hosts), the card can run there instead (t_6d9e7d90):
 the dispatcher clones origin into the card's scratch path on that host with
 the mirror as ``--reference --dissociate`` (~13 s for hermes-home on
-ci-box), checks out the card's branch (``wt/<id>`` unless set), and converts
+a CI host), checks out the card's branch (``wt/<id>`` unless set), and converts
 the card to ``scratch`` at that path. Every rerun binds to that host
 (:func:`ported_host`, independent of ``placement.continuation``). Remote GC
 (``kanban_survivor.remove_workspace_dir`` remote path) deletes the clone
@@ -17,7 +17,7 @@ Which repos: ``<fleet>/kanban-worktree-mirrors.json`` (schema 1)::
 
     {"schema": 1, "repos": {"ANG-Ventures/hermes-home":
         {"mirror": "/srv/ci/git-mirrors/hermes-home-mirror.git",
-         "hosts": ["ci-box", "ace-ai", "ace-media"]}}}
+         "hosts": ["host-a", "host-b", "host-c"]}}}
 
 Absent / unreadable / malformed file = no repo ports (fail closed; the card
 stays Studio-local as before). That file is the kill switch: drop a row.
@@ -161,7 +161,7 @@ def read_mirrors(fleet_dir: Path) -> Dict[str, Tuple[str, Tuple[str, ...], Dict[
     """``{owner/repo (lower): (mirror path, hosts, {host: mirror path})}``; {} on any doubt.
 
     ``mirrors`` (optional, beside ``mirror``) overrides the path per host: macOS
-    hosts have a sealed root and cannot hold ``/srv`` (mbp-2026 keeps them under
+    hosts have a sealed root and cannot hold ``/srv`` (a laptop keeps them under
     ``/Users/Shared/git-mirrors``). A malformed ``mirrors`` drops the whole row."""
     try:
         doc = json.loads((Path(fleet_dir) / MIRRORS_FILE).read_text(encoding="utf-8-sig"))
@@ -432,7 +432,7 @@ def derived_route(slug: str, fleet_dir: Path, pool_hosts, why: Optional[List[str
     return (default or f"{DERIVED_MIRROR_ROOT}/{slug}.git"), hosts, dict(per_host)
 
 
-# A failed port clone is a HOST fault, not the card's (t_4d8fb733: 3 identical 0 s rc=128 clones on ci-box and a
+# A failed port clone is a HOST fault, not the card's (t_4d8fb733: 3 identical 0 s rc=128 clones on a CI host and a
 # give-up, 11-23..11-27). The (host, repo) pair is skipped by derived_route for PORT_FAULT_SECONDS, so the next tick
 # places the card on another pool host, or keeps it on the Studio named WHY_CLONE_FAILED. In-process, like
 # kanban_worker_pool._board_faults: the gateway's dispatcher is long-lived.
@@ -1661,8 +1661,8 @@ def ported_host(conn, task_id: str, workspace_path: Optional[str]) -> Optional[s
 
 
 # -- hand-over off a port host that cannot serve the card any more (t_f914c529) ---------------------------------
-# t_cf13ff3b (2026-11-12): ported to ci-box, blocked kind=capability there, re-routed with `requires: studio-state`.
-# The port bind kept it on ci-box, which cannot serve studio-state, so it waited not_portable:requires:studio-state
+# t_cf13ff3b (2026-11-12): ported to a CI host, blocked kind=capability there, re-routed with `requires: studio-state`.
+# The port bind kept it on that host, which cannot serve studio-state, so it waited not_portable:requires:studio-state
 # for 4.5 h and never reached the Studio default-deny check (no studio_default_deny code, no wake, admit/override
 # inert). The bind ends ONLY for that case: a hard requirement the bound host cannot serve. And only after the clone
 # there is proven clean and fully pushed (kanban_survivor._REMOTE_PROOF): the

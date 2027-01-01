@@ -383,7 +383,7 @@ def _card(body="host:any"):
         return kb.create_task(conn, title="e2e", assignee="alpha", body=body)
 
 
-def test_e2e_hot_ace_ai_places_on_ace_media(board, caplog):
+def test_e2e_hot_target_places_on_the_other_host(board, caplog):
     caplog.set_level(logging.INFO)
     fleet = Fleet()
     builder = _gate_tick(board, fleet)
@@ -437,7 +437,7 @@ def test_e2e_stale_pressure_waits_unknown_naming_staleness(board):
     assert plan.take("alpha", pin="ace-ai") is None and plan.refusal.startswith("pin_host_unknown")
 
 
-def test_e2e_one_hot_probe_then_ok_still_places_on_ace_ai(board):
+def test_e2e_one_hot_probe_then_ok_still_places_on_the_target(board):
     fleet = Fleet()
     builder = _gate_tick(board, fleet)
     fleet.set("ace-ai", 0.95)

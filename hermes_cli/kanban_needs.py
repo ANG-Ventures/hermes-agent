@@ -131,7 +131,7 @@ class LaneRegistry:
     legacy: Tuple[str, ...] = ()
     mode: str = "off"   # browsers.mode (AC-1.13 kill switch); absent = off
     # browsers.local_ephemeral_hosts (t_2dca69d0): Linux hosts whose OWN browserd serves their workers'
-    # browser:ephemeral (ace-ai, ace-media). Absent/empty = every non-browserd worker host uses ci-box.
+    # browser:ephemeral (pool hosts). Absent/empty = every non-browserd worker host uses the T3 host.
     local_ephemeral: Tuple[str, ...] = ()
 
     @property

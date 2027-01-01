@@ -149,7 +149,7 @@ STATE_FILENAME = "load_gate.json"
 # The only admission this gate runs (t_b20850d2). Published in load_gate.json for readers that key on it.
 ADMISSION = "utilization"
 UTIL_CLASS = "kanban-worker-llm-wait"
-UTIL_HOST_ALIAS = "local"     # the dispatcher's own row of config/fleet-hosts.json (mac-studio carries it)
+UTIL_HOST_ALIAS = "local"     # the dispatcher's own row of config/fleet-hosts.json (the Studio carries it)
 # Every attribute this module reads off the vendored placement modules. A re-vendor that drops one
 # (af0437b0a63 dropped admission.estimate, t_865feb4e) is logged at import and fails
 # tests/hermes_cli/test_kanban_load_gate_admission_contract.py.

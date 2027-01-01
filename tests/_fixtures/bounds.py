@@ -3,7 +3,7 @@
 2026-10-12 (t_69572750): ``tests/hermes_cli/test_kanban_pr_owner.py`` at a WIP tree
 monkeypatched ``os.kill`` with a recorder that never raises. ``_dead_pid()`` is a
 poll-until-``ProcessLookupError`` loop, so it never returned and the test process grew
-to 34.6 GiB; ACE-AI (MemAvailable 35 GB -> 3 GB) hard-reset twice. Nothing in the run
+to 34.6 GiB; one pool host (MemAvailable 35 GB -> 3 GB) hard-reset twice. Nothing in the run
 bounded time or memory per test: the only ceiling was the per-FILE wall clock of
 ``scripts/run_tests_parallel.py``, which a bare ``pytest`` (kanban worker, test-gate,
 a developer shell) never goes through.
@@ -33,7 +33,7 @@ test, not a dead host:
    below the hard limit (``setrlimit`` -> EINVAL, measured on 26.7), so there the
    ceiling is rule 3 only. ``RLIMIT_DATA`` is NOT used on Linux: it caps ``brk``/private
    anonymous maps only and a 6 GiB cap let a 25 GiB ``bytearray`` loop run (measured);
-   ``RLIMIT_AS`` caught it at the cap. A torch/CUDA import on ACE-AI under a 6 GiB AS
+   ``RLIMIT_AS`` caught it at the cap. A torch/CUDA import on a pool host under a 6 GiB AS
    cap reports ``cuda.is_available() == False`` (CUDA reserves address space), so a
    test that must initialise CUDA sets ``HERMES_TEST_RLIMIT_GB=0`` for its run; no
    test in this tree imports torch.
@@ -104,14 +104,14 @@ _PROCESS_RLIMIT_GB = 6.0
 _RSS_POLL_SECONDS = 0.02  # the incident allocated at ~2 GB/s: 20 ms is ~40 MB of overshoot
 _ESCALATE_AFTER_SECONDS = 3.0
 _CGROUP_HEADROOM_MIN = 96 * 1024 ** 2
-# Measured under a 1 GiB cgroup on ace-media (memory.current traced at 10 ms): detection
+# Measured under a 1 GiB cgroup on a pool host (memory.current traced at 10 ms): detection
 # lands one poll late and the test thread allocates another ~150 MB before the async
 # exception stops it, so a 1 GiB cgroup needs ~0.35 GiB above the budget.
 _CGROUP_HEADROOM_FRACTION = 0.35
 # The overshoot is allocator speed x stop latency, not a share of the cgroup, so the fraction
 # stops growing here. Uncapped, a 4 GiB ci-runner container (8 workers, ~630 MiB of /_work tmpfs)
 # reserved 1.4 GiB and every test on a busy slice got the 16 MiB floor ("grew 0.02 GiB of RSS
-# (limit 0.02 GiB)" on hundreds of unrelated tests, measured on ci-box, t_b56f9e1e).
+# (limit 0.02 GiB)" on hundreds of unrelated tests, measured on a CI host, t_b56f9e1e).
 _CGROUP_HEADROOM_MAX = 512 * 1024 ** 2
 _CGROUP_RECHECK_SECONDS = 0.5  # re-read the cgroup tree's room this often while a test runs
 _MIN_GROWTH = 16 * 1024 ** 2
@@ -230,7 +230,7 @@ def _level_used(base: str) -> int | None:
 
     Clean file pages are reclaimed before ``memory.max`` OOM-kills, active or not. Subtracting only
     ``inactive_file`` (t_123bafee) counted a CI runner's git/pip cache as used: under MGLRU the
-    kernel reports it as ``active_file`` (measured on ci-box, 4 GiB containers: active_file ~3 GiB,
+    kernel reports it as ``active_file`` (measured on a CI host, 4 GiB containers: active_file ~3 GiB,
     inactive_file 0, anon ~150 MiB), so the clamp left no room above the 35 % headroom and every
     test got the 16 MiB floor ("grew 0.02 GiB of RSS (limit 0.02 GiB)" on unrelated tests).
     ``shmem`` (counted inside ``file``), dirty and writeback pages are not freely reclaimable and
@@ -437,7 +437,7 @@ def _apply_process_rlimit() -> str | None:
     # mallopt() bounds THIS interpreter only; every child inherits the cap too. uv (glibc malloc, one rayon
     # thread per CPU) aborts "memory allocation of 15 bytes failed" (rc -6) under it on a 32-thread host:
     # tests/hermes_cli/test_{memory_dependency_admission,update_missing_configured_deps,
-    # web_memory_provider_setup_install}.py red on ACE-AI, green with the variable set (t_c2a562c9).
+    # web_memory_provider_setup_install}.py red on a pool host, green with the variable set (t_c2a562c9).
     # tests/pm/conftest.py exported it for tests/pm only; the cap is suite-wide, so is this.
     os.environ.setdefault("MALLOC_ARENA_MAX", _CHILD_MALLOC_ARENA_MAX)
     soft, hard = resource.getrlimit(resource.RLIMIT_AS)
@@ -454,7 +454,7 @@ def _apply_process_rlimit() -> str | None:
 
 
 # glibc gives each new thread its own malloc arena, up to 8 x ncpu, and every arena reserves
-# a 64 MiB heap of ADDRESS SPACE up front. On a 128-core host (ci-box: limit 1024 arenas) a
+# a 64 MiB heap of ADDRESS SPACE up front. On a 128-core host (a CI host: limit 1024 arenas) a
 # test process with ~100 threads (plugin loaders, env-probe, executors) reserves ~6 GiB
 # while its RSS is under 200 MiB: measured 2026-10-19, VmSize pinned at 6.00 GiB under the
 # cap above, then "can't start new thread", "failed to map segment from shared object", and
@@ -480,7 +480,7 @@ def _bound_malloc_arenas() -> None:
 # A soft RLIMIT_AS is inherited across fork/exec. Chromium reserves far more address space
 # than it touches: chrome-headless-shell exits on SIGTRAP (rc -5) under a 6 or a 16 GiB AS
 # cap and starts under 64, and Playwright's ``chromium.launch()`` fails at 6 (measured on
-# ci-box, Linux 7.0, Chromium 1243, t_4a3eba50). The cap is for THIS interpreter, so a
+# a CI host, Linux 7.0, Chromium 1243, t_4a3eba50). The cap is for THIS interpreter, so a
 # browser child (and the Playwright node driver, which spawns the browser) is started with
 # the soft limit the process had before the harness lowered it (Prism c8672c954293).
 # Not every browser death is the cap: ``rc -6`` (SIGABRT) with "Failed to move to new
@@ -527,7 +527,7 @@ def uncapped_argv(argv) -> list[str]:
     program the test drives, not code under the test's own budget. The cap is inherited through
     every exec, so it reaches grandchildren the browser match above never sees: the e2e upgrade
     sandbox runs install.sh / ``hermes update``, whose ``node`` builds start one V8 isolate per
-    worker (~1 GiB of address space each, measured on ACE-AI: 16 workers peak at 16 GiB VmPeak)
+    worker (~1 GiB of address space each, measured on a pool host: 16 workers peak at 16 GiB VmPeak)
     and died with \"JavaScript heap out of memory\" at a 75 MB heap under 6 GiB (t_b56f9e1e).
     Unchanged when the harness did not lower the cap."""
     argv = [os.fsdecode(a) for a in argv]

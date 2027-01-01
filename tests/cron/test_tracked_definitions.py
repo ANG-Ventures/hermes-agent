@@ -9,6 +9,7 @@ import pytest
 from cron import jobs as cj
 from cron import runtime_state as rs
 from cron import tracked_definitions
+from cron.extra_fire import RESTORE_KEY
 from tests.cron.test_override_records import _definition
 from tools.cronjob_tools import cronjob
 
@@ -89,6 +90,177 @@ def test_runtime_fields_stay_live(tracked):
     assert cj.trigger_job(FILE)
     job = cj.get_job(FILE)
     assert job["last_run_at"] and job["last_status"] == "error" and job["manual_run_at"]
+    assert tracked.read_bytes() == before
+
+
+SLOT = "2099-01-01T09:00:00+00:00"
+
+
+@pytest.fixture
+def waiting(tracked):
+    """A job with a run budget that waits for SLOT, and the committed bytes of its file."""
+    tracked.write_text(json.dumps({"jobs": [_definition(FILE, repeat={"times": 3})]}))
+    cj.update_job(FILE, {"next_run_at": SLOT})
+    return tracked, tracked.read_bytes()
+
+
+def _claim_and_finish():
+    claimed = cj.claim_job_for_fire(FILE, return_job=True)
+    after_claim = cj.get_job(FILE)
+    assert after_claim["next_run_at"] == SLOT and RESTORE_KEY not in after_claim
+    assert cj.claim_dispatch(FILE)
+    assert cj.mark_job_run(FILE, True, expected_fire_owner=claimed["fire_claim"]["by"])
+    done = cj.get_job(FILE)
+    assert (done["next_run_at"], done["repeat"]["times"], done["repeat"].get("completed") or 0) == (SLOT, 3, 0)
+
+
+@pytest.mark.parametrize("triggers", [1, 2])
+def test_a_run_now_keeps_the_slot_it_replaced_out_of_the_file(waiting, triggers):
+    path, before = waiting
+    for _ in range(triggers):
+        assert cj.trigger_job(FILE)
+        assert cj.get_job(FILE)[RESTORE_KEY] == SLOT
+        assert path.read_bytes() == before
+    cj.maybe_flush_runtime_mirror(force=True)
+    mirror = json.loads((path.parent / rs.RUNTIME_MIRROR_NAME).read_text())
+    assert next(j for j in mirror["jobs"] if j["id"] == FILE)[RESTORE_KEY] == SLOT
+    _claim_and_finish()
+    assert path.read_bytes() == before
+
+
+def test_a_run_now_survives_a_deploy_that_replaces_the_file(waiting):
+    path, committed = waiting
+    assert cj.trigger_job(FILE)
+    fresh = path.with_name("deployed.json")
+    fresh.write_bytes(committed)
+    fresh.replace(path)
+    _claim_and_finish()
+    assert path.read_bytes() == committed
+
+
+def test_a_restart_refire_with_no_slot_under_it_stays_out_of_the_file(tracked, monkeypatch):
+    (tracked.parent.parent / "config.yaml").write_text("records: {cron_occurrences: 'on'}\n")
+    monkeypatch.setattr(cj, "_occ_brought_up", set())
+    now = {"now": datetime(2026, 12, 28, 8, tzinfo=timezone.utc)}
+    monkeypatch.setattr(cj, "_hermes_now", lambda: now["now"])
+    _store(tracked, DAILY)
+    cj.update_job(FILE, {"next_run_at": "2026-12-28T23:30:00+00:00"})
+    before = tracked.read_bytes()
+    now["now"] = datetime(2026, 12, 28, 23, 30, tzinfo=timezone.utc)
+    assert FILE in [job["id"] for job in cj.get_due_jobs()]
+    cj.advance_next_runs([FILE])
+    owner = cj.claim_job_for_fire(FILE, return_job=True)["fire_claim"]["by"]
+    assert cj.mark_job_run(FILE, False, expected_fire_owner=owner)
+    assert cj.request_restart_requeue(FILE, "restart")
+    assert FILE in [job["id"] for job in cj.get_due_jobs()]
+    job = cj.get_job(FILE)
+    assert RESTORE_KEY in job and job[RESTORE_KEY] is None  # present: extra_fire.queued() reads the key, not its value
+    assert tracked.read_bytes() == before
+
+
+def test_a_replaced_slot_left_in_the_file_moves_to_the_runtime_row(tracked):
+    """A job with no runtime row yet. Beside an existing row the file's runtime keys count as cleared, as for every key."""
+    asked = datetime.now(timezone.utc).isoformat()
+    definition = _definition(FILE, repeat={"times": 3})
+    tracked.write_text(json.dumps({"jobs": [
+        {**definition, "next_run_at": asked, "manual_run_at": asked, RESTORE_KEY: SLOT}]}))
+    assert cj.get_job(FILE)[RESTORE_KEY] == SLOT
+    cj.maybe_flush_runtime_mirror(force=True)
+    assert json.loads(tracked.read_text())["jobs"] == [definition]
+    assert rs.read_all(tracked.parent)[FILE][RESTORE_KEY] == SLOT
+    _claim_and_finish()
+
+
+NO_SKILL_KEYS = pytest.mark.parametrize("absent", [("skill", "skills"), ("skill",)], ids=["both", "skill"])
+
+
+def _without(path, *absent):
+    row = {key: value for key, value in _definition(FILE).items() if key not in absent}
+    path.write_text(json.dumps({"jobs": [row]}))
+
+
+def _stored(path):
+    return json.loads(path.read_text())["jobs"][0]
+
+
+@NO_SKILL_KEYS
+def test_an_update_that_names_no_skill_leaves_a_row_without_skill_keys_alone(tracked, absent):
+    _without(tracked, *absent)
+    before = tracked.read_bytes()
+    state = {"last_output_hash": "abc"}
+    for update, key, value in [
+            (lambda: cj.pause_job(FILE, reason="hold"), "enabled", False),
+            (lambda: cj.resume_job(FILE), "enabled", True),
+            (lambda: cj.update_job(FILE, {"monitor_state": state}), "monitor_state", state),
+            (lambda: cj.update_job(FILE, {"deliver": "origin"}), "deliver", "origin")]:
+        returned = update()
+        assert (returned["skills"], returned["skill"]) == ([], None)
+        assert cj.get_job(FILE)[key] == value
+        assert tracked.read_bytes() == before, key
+
+
+@NO_SKILL_KEYS
+def test_a_run_now_adds_no_skill_key(tracked, absent):
+    _without(tracked, *absent)
+    assert cj.trigger_job(FILE)["manual_run_at"]
+    assert not set(absent) & set(_stored(tracked))
+
+
+@NO_SKILL_KEYS
+@pytest.mark.parametrize("mode", [None, "both"])
+def test_a_pause_adds_no_skill_key_in_the_other_modes(tracked, monkeypatch, mode, absent):
+    monkeypatch.delenv("HERMES_CRON_OVERRIDES") if mode is None else _mode(monkeypatch, mode)
+    _without(tracked, *absent)
+    assert cj.pause_job(FILE, reason="hold")["enabled"] is False
+    assert cj.get_job(FILE)["enabled"] is False
+    assert not set(absent) & set(_stored(tracked))
+
+
+def test_an_update_that_names_a_skill_still_aligns_both_keys(untracked):
+    _without(untracked, "skill", "skills")
+    for updates, skills in [({"skills": ["a", "b"]}, ["a", "b"]), ({"skills": []}, []),
+                            ({"skill": "c", "skills": None}, ["c"])]:
+        assert cj.update_job(FILE, updates)["skills"] == skills
+        assert (_stored(untracked)["skills"], _stored(untracked)["skill"]) == (skills, skills[0] if skills else None)
+
+
+@pytest.mark.parametrize("mode", ["both", "only"])  # unset: one transaction, which rolls back
+def test_an_update_of_a_row_with_a_malformed_skills_value_saves_nothing(untracked, monkeypatch, mode):
+    _mode(monkeypatch, mode)
+    untracked.write_text(json.dumps({"jobs": [_definition(FILE, skills=42)]}))
+    merged, stored = cj.load_jobs(), untracked.read_bytes()  # the first load may reformat a hand-written file
+    for updates in ({"deliver": "origin"}, {"name": "renamed"}):
+        with pytest.raises(TypeError):
+            cj.update_job(FILE, updates)
+        assert untracked.read_bytes() == stored and cj.load_jobs() == merged
+
+
+def test_a_claim_of_a_row_with_a_malformed_skills_value_is_not_left_behind(untracked):
+    untracked.write_text(json.dumps({"jobs": [_definition(FILE, skills=42)]}))
+    with pytest.raises(TypeError):
+        cj.claim_job_for_fire(FILE, manual=True, return_job=True)
+    assert not cj.load_jobs()[0].get("fire_claim")
+
+
+@pytest.mark.live_system_guard_bypass  # a tmp_path stub; its path plus the op reads as `hermes update`
+@NO_SKILL_KEYS
+def test_the_write_guard_reads_both_skill_keys_of_a_row_stored_without_them(untracked, absent):
+    _without(untracked, *absent)
+    seen = untracked.parent / "seen.json"
+    guard = untracked.parent.parent / "scripts/cron-write-guard"
+    guard.parent.mkdir(exist_ok=True)
+    guard.write_text(f"#!/bin/sh\ncat > '{seen}'\n")
+    guard.chmod(0o755)
+    assert cj.trigger_job(FILE)
+    row = json.loads(seen.read_text())
+    assert (row["skills"], row["skill"]) == ([], None)
+    assert not set(absent) & set(_stored(untracked))
+
+
+def test_a_row_without_any_payload_key_is_still_refused_as_empty(untracked):
+    _without(untracked, "skill", "skills", "prompt", "script")
+    with pytest.raises(ValueError, match="nothing to run"):
+        cj.update_job(FILE, {"no_agent": False})
 
 
 def test_a_finished_one_shot_still_resumes_at_a_new_time(tracked):

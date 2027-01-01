@@ -6071,7 +6071,7 @@
       "tests/tools/test_browser_lease_screenless.py",
       "tests/fork_canaries/test_fork_canary_kanban_browser_rail.py::test_placed_worker_does_not_resolve_its_endpoint_to_this_machine_s_browser",
       "tests/fork_canaries/test_fork_canary_kanban_browser_rail.py::test_browser_cdp_names_the_missing_rail_and_its_fix",
-      "tests/hermes_cli/test_browser_resolution_gate.py::test_join_spawns_the_ace_ai_ephemeral_with_the_lease_env_only"
+      "tests/hermes_cli/test_browser_resolution_gate.py::test_join_spawns_the_pool_host_ephemeral_with_the_lease_env_only"
     ],
     "paths": [
       "agent/tool_executor.py",
@@ -9535,5 +9535,23 @@
       "gateway",
       "cli"
     ]
+  },
+  {
+    "feature": "/kanban host forms of the fork's own verbs take an admin in a chat with an admin list",
+    "tests": [
+      "tests/hermes_cli/test_kanban_host_forms.py",
+      "tests/gateway/test_kanban_member_files.py"
+    ],
+    "paths": [
+      "hermes_cli/kanban_host_forms.py",
+      "hermes_cli/kanban_slash_surface.py",
+      "gateway/slash_commands.py",
+      "gateway/slash_commands_*.py"
+    ],
+    "why": "Upstream's gate (bda6aeb589a, f7c854dd735, aa61dcd0564) lists its own verbs inline in kanban.py. The fork has more that read, write or run on the host (clone, base-check, coordinator, admit, comment-archive, resource release, --json @PATH, ...); taking upstream's list in a merge would open them to chat members. Card t_09201cee.",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": ["gateway", "cli"]
   }
 ]

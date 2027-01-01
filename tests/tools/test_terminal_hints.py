@@ -1,5 +1,6 @@
 """Tests for tools/terminal_hints.py — output-pattern failure hints."""
 
+import json
 import shlex
 import subprocess
 from unittest.mock import patch as mock_patch
@@ -298,3 +299,43 @@ class TestProcessLimit:
     def test_says_nothing_when_the_limit_was_not_the_cause(self, tmp_path, monkeypatch, session, output):
         self._session(tmp_path, monkeypatch, **session)
         assert process_limit_note(output) is None
+
+    @pytest.mark.platforms("linux")
+    def test_a_command_on_another_machine_is_not_told_this_machines_limit(self, tmp_path, monkeypatch):
+        from tools.terminal_tool_result import _failure_hint
+
+        self._session(tmp_path, monkeypatch)
+        assert "process limit" in _failure_hint("make", 254, self.REFUSED, None, "local")
+        for env_type in ("ssh", "docker"):
+            assert "process limit" not in (_failure_hint("make", 254, self.REFUSED, None, env_type) or "")
+
+    @pytest.mark.platforms("linux")
+    @pytest.mark.parametrize("action, key", [("poll", "output_preview"), ("log", "output"), ("wait", "output")])
+    def test_a_background_process_gets_the_note_only_in_this_sessions_group(self, tmp_path, monkeypatch, action, key):
+        from tools import process_manage_tool as pm
+        from terminal_backends.process_registry import ProcessSession
+
+        self._session(tmp_path, monkeypatch)
+        session = ProcessSession(id="proc_0123456789ab", command="make", task_id="t", exited=True, exit_code=254,
+                                 output_buffer=self.REFUSED)
+        monkeypatch.setitem(pm.process_registry._finished, session.id, session)
+
+        def hint():
+            result = json.loads(pm._handle_process({"action": action, "session_id": session.id}, task_id="t"))
+            assert self.REFUSED in result[key]
+            return result.get("hint") or ""
+
+        assert "process limit: 8192" in hint()
+        session.systemd_unit = "hermes-bg-1.scope"      # its own group, so its own limit
+        assert not hint()
+        session.systemd_unit, session.pid_scope = "", "sandbox"
+        assert not hint()
+
+    @pytest.mark.platforms("linux")
+    def test_execute_code_gets_the_note(self, tmp_path, monkeypatch):
+        from tools.code_execution_tool import execute_code
+
+        self._session(tmp_path, monkeypatch)
+        for code in ("raise BlockingIOError(11, 'Resource temporarily unavailable')", f"print({self.REFUSED!r})"):
+            assert "process limit: 8192" in json.loads(execute_code(code, task_id="limit-note", enabled_tools=[]))["hint"]
+        assert "hint" not in json.loads(execute_code("print('fine')", task_id="limit-note", enabled_tools=[]))

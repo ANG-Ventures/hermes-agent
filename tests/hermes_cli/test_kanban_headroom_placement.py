@@ -123,14 +123,14 @@ def _row(plan, name):
 
 # -- the five verify cases ---------------------------------------------------
 
-def test_three_hosts_ok_ci_box_under_cores_takes_ci_box(home):
+def test_three_hosts_ok_default_first_under_cores_is_taken(home):
     plan = _plan(home, Fleet())
     assert plan.take("alpha").name == "ci-box"
     assert plan.last_decision.rule == "default_first"
     assert all(r.eligible for r in plan.last_decision.rows)
 
 
-def test_ci_box_at_cores_falls_to_most_headroom(home):
+def test_default_first_at_cores_falls_to_most_headroom(home):
     f = Fleet()
     f.load["ci-box"] = 127.0      # 127 + 2 threads > 128 physical cores: past its comfortable ceiling
     f.mem["ci-box"] = 100.0       # still eligible (100 - 40 - 3 = 57 GB) but no longer the best fraction
@@ -148,7 +148,7 @@ def test_continuity_beats_the_default(home):
     assert plan.last_decision.rule == "continuity"
 
 
-def test_stale_ace_ai_is_closed(home):
+def test_stale_host_is_closed(home):
     f = Fleet()
     f.age["ace-ai"] = 600.0
     plan = _plan(home, f)
