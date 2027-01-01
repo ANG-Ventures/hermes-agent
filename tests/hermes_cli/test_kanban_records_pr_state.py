@@ -1065,7 +1065,7 @@ def test_a_hold_is_recorded_from_the_lines_the_lander_reads(home, body, holds):
     with kb.connect_closing() as c:
         tid = kb.create_task(c, title='held')
         kb.add_comment(c, tid, 'apollo', body)
-        assert merge_hold(tid, lambda: kb.list_comments(c, tid)) is holds
+        assert merge_hold(tid, lambda: kb.list_comments(c, tid), lambda: False) is holds
         assert bool(c.execute('SELECT 1 FROM pr_holds WHERE lifted_at IS NULL').fetchall()) is holds
 
 
@@ -1235,6 +1235,26 @@ def test_a_successor_recorded_on_the_declaring_run_keeps_the_wait(home, monkeypa
         assert prs._cli('--board', 'default', 'records', 'rebuild', '--apply', '--rate', '60000') == 0
         assert [tuple(r) for r in c.execute('SELECT repo,number FROM pr_links WHERE to_repo=? AND to_number=7',
                                             (REPO.lower(),))] == waits
+
+
+@pytest.mark.parametrize('line', ['lands-after: #7', f'lands-after: {REPO}#7'])
+@pytest.mark.parametrize('recorded', [20, 1])   # by the hand-back; as `records rebuild` stores it, from the run's start
+def test_a_successor_in_the_same_repo_recorded_on_the_declaring_run_keeps_the_wait(home, monkeypatch, line, recorded):
+    boards.switch(home, links='off', prs='on')
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c)
+        c.execute('UPDATE task_runs SET started_at=1,ended_at=20 WHERE id=?', (run,))
+        _said(c, tid, run, 10, line)
+        for number, source, run_id, at, end in [(11, 'opened', None, 5, 20), (12, 'handback', run, recorded, None)]:
+            c.execute("INSERT INTO card_prs(task_id,repo,number,role,source,run_id,created_at,ended_at,end_reason) "
+                      "VALUES(?,?,?,'implements',?,?,?,?,?)",
+                      (tid, REPO.lower(), number, source, run_id, at, end, end and 'superseded'))
+        c.execute("INSERT INTO task_events(task_id,kind,payload,created_at) VALUES(?,'routed_pr_superseded',?,20)",
+                  (tid, json.dumps({'targets': [dict(closed=PR, successor=f'{REPO}#12')]})))
+        c.commit()
+        assert prs._cli('--board', 'default', 'records', 'rebuild', '--apply', '--rate', '60000') == 0
+        assert [tuple(r) for r in c.execute('SELECT repo,number,to_repo,to_number FROM pr_links')] == [
+            (REPO.lower(), 12, REPO.lower(), 7)]
 
 
 @pytest.mark.parametrize('first, successor, parked, line, waits', [

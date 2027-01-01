@@ -323,6 +323,7 @@ def _job_rows(job: dict[str, Any]) -> list[tuple[str, str]]:
         ("Jitter", f"up to {job['jitter_seconds']}s" if job.get("jitter_seconds") else ""),
         ("Workdir", job.get("workdir")),
         ("Python", job.get("interpreter")),
+        ("Fallback", _fallback_display(job)),
         ("Last run", f"{job.get('last_run_at', '?')}  {_last_run_display(job)}"
          if job.get("last_status") else ""),
         ("Dispatch", _dispatch_display(job.get("last_dispatch"))),
@@ -1335,6 +1336,8 @@ def cron_edit(args):
                        prompt=getattr(args, "prompt", None), skills=final_skills,
                        no_agent=getattr(args, "no_agent", None),
                        fallback_alert_deliver=getattr(args, "fallback_alert_deliver", None),
+                       fallback=getattr(args, "fallback", None),
+                       allow_cross_provider_fallback=getattr(args, "allow_cross_provider_fallback", None),
                        **_job_api_kwargs(args))
     if not result.get("success"):
         print(color(f"Failed to update job: {result.get('error', 'unknown error')}", Colors.RED))
@@ -1354,7 +1357,25 @@ def cron_edit(args):
         print(f"  Reasoning effort: {after.get('reasoning_effort') or 'config default (pin cleared)'}")
         for line in _fallback_effort_lines(job, after):
             print(line)
+    if getattr(args, "fallback", None) is not None or getattr(args, "allow_cross_provider_fallback", None) is not None:
+        from cron.jobs import get_job
+
+        print(f"  Fallback: {_fallback_display(get_job(job['id']) or {}) or 'none of its own'}")
     return 0
+
+
+def _fallback_chain(job: dict) -> list:
+    """The job's own ``fallback`` as a list; the scheduler also accepts a single dict."""
+    fb = job.get("fallback")
+    return [fb] if isinstance(fb, dict) else (fb if isinstance(fb, list) else [])
+
+
+def _fallback_display(job: dict) -> str:
+    """Both fallback fields in the words of the ``cron edit`` flags that set them; "" when neither is set."""
+    steps = ", ".join(
+        f"{e.get('provider') or '?'}:{e.get('model') or '?'}" for e in _fallback_chain(job) if isinstance(e, dict))
+    switch = job.get("allow_cross_provider_fallback")
+    return f"{steps} (allow-cross-provider-fallback: {switch})".lstrip() if switch is not None else steps
 
 
 def _fallback_effort_lines(before: dict, after: dict) -> list:
@@ -1363,12 +1384,8 @@ def _fallback_effort_lines(before: dict, after: dict) -> list:
     An entry with its own ``reasoning_effort`` overrides the job pin on the
     fallback turn, so an edit that leaves one behind must say so (t_ef1ba08b).
     """
-    def _chain(job):
-        fb = job.get("fallback")
-        return [fb] if isinstance(fb, dict) else (fb if isinstance(fb, list) else [])
-
-    prev_chain, lines = _chain(before), []
-    for i, entry in enumerate(_chain(after)):
+    prev_chain, lines = _fallback_chain(before), []
+    for i, entry in enumerate(_fallback_chain(after)):
         if not isinstance(entry, dict):
             continue
         label = f"{entry.get('provider') or '?'}/{entry.get('model') or '?'}"
