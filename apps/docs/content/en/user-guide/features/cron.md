@@ -1389,6 +1389,13 @@ If the primary API key is rate-limited or the provider returns an error, the cro
 
 A job with its own `provider`, `model` or `base_url` (set with `--provider` / `--model`, `--pin`, the dashboard, or `jobs.json`) never falls back to the global chain. The pin says which route the job runs on, and a fallback entry is a different provider and usually a different model, so when the pinned route fails the run fails and the failure alert says so. This is the same rule [subagent delegation](./delegation.md) applies to a pinned child. To keep fallback for a job, leave it unpinned: it follows `cron.model` / `cron.model_provider` (or the main model) and walks the chain like any other unpinned job.
 
+A pinned job can also name its own fallbacks, tried in the order given. Steps on another provider are skipped unless the job allows them, and a flagship model is refused:
+
+```bash
+hermes cron edit <job_id> --fallback <provider>:<model> --fallback <provider>:<model> --allow-cross-provider-fallback
+hermes cron edit <job_id> --fallback none --no-allow-cross-provider-fallback   # clear the list, same provider only
+```
+
 One exception: a new job pinned to a `claude-a*` lane (such as `claude-alr`) that names no fallback of its own is stored with a fallback list, on the same model. Set the lanes, in order, or `[]` to keep such a job on its own lane:
 
 ```yaml
