@@ -105,13 +105,16 @@ def test_captured_siblings(profile, extracts, mode, capsys):
         assert len([b for _, path, b, *_ in hs.calls if path == ROUTE and b["action"] == "receipt"]) == len(receipts)
 
 
-def test_another_agents_id_is_named(profile, monkeypatch, capsys):
+@pytest.mark.parametrize("in_file,in_env", [(None, "apollo"), ("apollo", "aegis")])
+def test_another_agents_id_is_named(profile, monkeypatch, capsys, in_file, in_env):
+    """mem0.json wins over the environment, so setting MEM0_AGENT_ID alone does not always help."""
     hs, home = profile
     conf = home / "mem0.json"
-    conf.write_text(json.dumps({k: v for k, v in json.loads(conf.read_text()).items() if k != "agent_id"}))
-    monkeypatch.setenv("MEM0_AGENT_ID", "apollo")
+    conf.write_text(json.dumps({**json.loads(conf.read_text()), "agent_id": in_file}))
+    monkeypatch.setenv("MEM0_AGENT_ID", in_env)
     assert aegis_probe.main(["--apply-aegis"]) == 1 and not hs.calls
-    assert "agent id is apollo, set MEM0_AGENT_ID=aegis" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "agent id is apollo: agent_id in this profile's mem0.json must be aegis, or absent with MEM0_AGENT_ID=aegis" in out
 
 
 @pytest.mark.parametrize("edit", [False, True])
@@ -139,6 +142,81 @@ def test_a_lost_save_leaves_its_ids_and_its_step(profile, edit, capsys):
     after = capsys.readouterr().out
     assert f"Error at step: save the {'first text' if edit else 'turn'}" in after and "quoted" not in after
     assert hs.docs[doc]["content"] not in before[0] + after
+
+
+@pytest.fixture
+def edited(profile, monkeypatch):
+    """The keyed store with replace, undo and history. ``hs.fault`` may answer a request first; ``hs.kept``: text an erase leaves."""
+    hs, home = profile
+    conf = home / "mem0.json"
+    conf.write_text(json.dumps({**json.loads(conf.read_text()), "hindsight_update": True}))
+    handle, receipts, events, known = hs.handle, {}, [], {}
+    hs.fault, hs.kept = lambda *request: None, None
+
+    def put(doc, state):
+        for f in hs.facts.values():
+            if f["document_id"] == doc:
+                f["state"] = state
+
+    def keyed(body):
+        mid, action, key = body["id"], body["action"], body.get("operation_key")
+        if action == "history":
+            gone = {"erased": True, **({"text": hs.kept} if hs.kept else {})}
+            return 200, {"events": events, "memories": {d: {"text": hs.docs[d]["content"]} if d in hs.docs else gone for d in known}}
+        rows = [f for f in hs.facts.values() if f["document_id"] == mid]
+        if action == "inspect":
+            return 200, dict(document_id=mid, generation="v1", hard=False, stored=mid in hs.docs, queued=0, facts=len(rows),
+                             live=sum(f["state"] == "valid" for f in rows), **({"edited_into": known[mid]} if known.get(mid) else {}))
+        if action == "receipt":
+            return 200, receipts[key]
+        said = dict(action=action, generation="v1", operation_key=key, stored=True, erased=action == "erase", facts=len(rows), queued_dropped=0)
+        if action == "replace":
+            known.update({mid: "new", "new": None})
+            put(mid, "invalidated")
+            hs.retain({"document_id": "new", "content": body["text"], "tags": ["agent_id:aegis"]})
+        elif action == "undo":
+            known[mid] = None
+            put(mid, "valid")
+            put("new", "invalidated")
+        else:
+            hs.memory_delete(mid)
+        if action != "erase":
+            said.update(id=mid, document_id=mid, fact_ids=[f["id"] for f in rows], successor="new", actor="aegis")
+        events.append({"event": {"replace": "EDIT", "undo": "UNDO", "erase": "DELETE"}[action], "actor": "aegis"})
+        receipts[key] = said
+        return 200, said
+
+    def serve(method, path, body, params):
+        if (answer := hs.fault(method, path, body)) is not None:
+            return answer
+        return keyed(body) if path == ROUTE else handle(method, path, body, params)
+    monkeypatch.setattr(hs, "handle", serve)
+    return hs
+
+
+@pytest.mark.parametrize("kept", [None, "a fragment without the label"])
+def test_an_edit_passes_only_when_no_erased_text_is_left_in_the_history(edited, capsys, kept):
+    edited.kept = kept
+    rc = aegis_probe.main(["--apply-aegis", "--edit"])
+    out = capsys.readouterr().out
+    assert not edited.docs and (rc, "PASS edit=1" in out) == ((1, False) if kept else (0, True))
+    assert ("the history by an erased fact's id lacks a change or still has text" in out) is bool(kept)
+    assert "fragment" not in out
+
+
+@pytest.mark.parametrize("kept,step", [(1, "inspect the first text"), (0, "erase the planted text, of which too few facts were kept")])
+def test_a_failure_after_the_save_is_not_called_a_failed_save(edited, extracts, capsys, kept, step):
+    """The store stops answering inspections after the save, or after the erase of a save that left no fact."""
+    extracts["n"], erased = kept, []
+
+    def answer(method, path, body):
+        if path == ROUTE and body["action"] == "receipt":
+            erased.append(1)
+        return (500, {"detail": "quoted"}) if path == ROUTE and body["action"] == "inspect" and (kept or erased) else None
+    edited.fault = answer
+    assert aegis_probe.main(["--apply-aegis", "--edit"]) == 1
+    out = capsys.readouterr().out
+    assert f"at step: {step} " in out and "quoted" not in out
 
 
 @pytest.fixture

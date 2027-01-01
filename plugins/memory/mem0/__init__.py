@@ -1731,7 +1731,7 @@ class Mem0MemoryProvider(MemoryProvider):
     # (cosine >= dedup_cosine_threshold against what search returns) -> write. A fact that CHANGES a
     # stored one is written only with ``supersedes`` naming the stored text, so recall shows both and
     # the newer row says what it replaces; nothing is overwritten or deleted. With
-    # ``supersedes_retires`` (backend hindsight) the stored fact is forgotten instead. Cosine cannot tell a
+    # ``supersedes_retires`` (backend hindsight) the one stored fact it names is forgotten instead. Cosine cannot tell a
     # paraphrase from a value flip (2026-06-27 calibration: both land 0.6-0.99), which is why a
     # near-match is returned to the reviewer to decide rather than guessed at here.
 
@@ -1823,6 +1823,8 @@ class Mem0MemoryProvider(MemoryProvider):
             norm_hash = self._bgr_norm_hash(fact)
             retires = bool(supersedes) and self._supersedes_retires()
             old, why = client.find_superseded(supersedes) if retires else ([], "")
+            if old and supersedes.startswith("fact:"):   # the saved row says what it replaced in words
+                supersedes = old[0]["text"]
             # A replayed correction may be stored already (its hide failed, or the process died): only the hide is left.
             again = retires and self._replay_at is not None
             hit = [] if supersedes and not again else self._drop_forgotten(self._unwrap_results(
@@ -1850,12 +1852,14 @@ class Mem0MemoryProvider(MemoryProvider):
                         meta["source_turn_at"] = _iso_utc(self._replay_at)
                     content = fact
                     # As in _forget_ids, a replay is not counted against the hourly cap.
-                    if old and self._replay_at is None and (
+                    if old and not why and self._replay_at is None and (
                             self._velocity_count("forget") >= self._destructive_cfg["max_forget_per_hour"]):
                         old, why = [], "the hourly forget limit is reached"
                     if supersedes:
                         meta["supersedes"] = supersedes[:500]
-                    if supersedes and not old:  # else the old value would live on as a fact of the new one
+                    # Else the old value would live on as a fact of the new one. Of several facts none is replaced yet,
+                    # and the call that names one saves this same text, so the same document, again.
+                    if supersedes and not old:
                         content = f'{fact} (Supersedes: "{supersedes[:300]}")'
                     # Waiting: the old fact goes only once the new one can be found.
                     saved = client.add([{"role": "user", "content": content}], **filters, infer=False,
