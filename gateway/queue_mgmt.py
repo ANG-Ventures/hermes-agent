@@ -294,7 +294,8 @@ async def _save(runner: Any, key: str, adapter: Any, event: Any, reason: str) ->
     held = any(e is event for e in held_list(runner, key) or ())
     inflight = runner._session_state(key).conversation.inflight_followup
     waits = held or any(e is event for e in (*active_items(runner, key, adapter), inflight))
-    if not waits and event._followup_files:  # its turn began while it was written, and its row names the files it had
+    if not waits and (event._followup_files or event._update_files):
+        # Its turn began while it was written, and its row names the files it had.
         kept(runner).queued.discard(str(path))
         path.unlink(missing_ok=True)
         await waits_in_queue(runner, key, event)

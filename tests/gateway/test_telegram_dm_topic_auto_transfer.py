@@ -287,3 +287,18 @@ async def test_transferred_root_dm_takes_the_topics_prompt_inputs(tmp_path, monk
     assert event.source.thread_id == target
     assert (event.source.chat_topic, event.auto_skill, event.channel_prompt) == ("Research", "arxiv", "topic prompt")
     db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("auto_transfer", [True, False])
+async def test_a_prompt_queue_stored_is_not_read_as_a_command(tmp_path, monkeypatch, auto_transfer):
+    """``/queue edit 1 restart gateway``, a hard kill, and the start gives it to the adapter: it restarted the
+    gateway. The ingress here rewrites before ``BasePlatformAdapter.handle_message`` does (t_dc907dc1)."""
+    _runner, adapter, db, runs = _rig(tmp_path, monkeypatch, extra={"dm_topic_auto_transfer": auto_transfer})
+    event = MessageEvent(text="restart gateway", source=_make_source(thread_id=None), message_id="4242")
+    event._queue_saved = ("queue_edited", event.text, 1.0)
+    await adapter.handle_message(event)
+    await async_wait_until(lambda: runs and all(t.done() for t in adapter._session_tasks.values()), what="a turn ran")
+    await asyncio.gather(*adapter._session_tasks.values(), return_exceptions=True)
+    db.close()
+    assert event.text == "restart gateway" and len(runs) == 1

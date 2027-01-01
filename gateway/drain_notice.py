@@ -368,7 +368,8 @@ def mark_loaded(event: Any, record: dict) -> None:
     event._hermes_restart_followup_path = record["_spool_path"]
     event._followup_files = (record["_spool_path"],)
     if record.get("reason") in (HELD, EDITED) and not record.get("_missed"):
-        event._queue_saved = (record["reason"], record["text"], record.get("ts"))
+        # One in work was released: the next /stop must store it as held again.
+        event._queue_saved = (EDITED if record.get("_offered") else record["reason"], record["text"], record.get("ts"))
     event._spooled_updates = tuple(record.get("updates") or ())
     event._hermes_kept_ts = record.get("ts")
     if record.get("_offered"):
@@ -378,20 +379,26 @@ def mark_loaded(event: Any, record: dict) -> None:
         event.internal = True  # nobody waits for a turn on it: it must not hold back the chat's own resume
 
 
+def note_has(runner: Any, event: Any) -> None:
+    """The gateway has every message *event* stands for: no sweep gives one again, unless the replay is refused."""
+    from session_rules.fork_markers import steer_origin_ids
+    event.source._restart_followup_message_ids = (  # an unread steer has no id of its own
+        event.message_id, *getattr(event, "merged_message_ids", ()), *steer_origin_ids(event.text))
+    for mid in event.source._restart_followup_message_ids:
+        runner._note_held_platform_message(event.source, mid)
+
+
 async def restore_held(runner: Any, record: dict, event: Any) -> bool:
     """A /queue item that /stop held when its process ended goes back into the held store, never replayed as a turn
     (spec 2026-10-12 D22/I13). One the dead process had released (in work) is no longer held: it runs. A person's
     keeps its file: the next kill may come before anything else stores it."""
     from gateway import queue_mgmt
     from gateway.fork_ext.restart_followups import acknowledge_followup
-    from session_rules.fork_markers import steer_origin_ids
-    for mid in steer_origin_ids(event.text):  # an unread steer has no id of its own
-        runner._note_held_platform_message(event.source, mid)
     if record.get("reason") != HELD or record.get("_offered"):
         return False
     runner._session_state(record["session_key"]).conversation.held_queue.append(event)
     queue_mgmt.log_items(runner, "restart_restore", record["session_key"], [event], with_preview=False)
-    runner._note_held_platform_message(event.source, event.message_id)
+    note_has(runner, event)
     if not queue_mgmt.is_person_item(runner, event):
         event._followup_files = ()
         await asyncio.to_thread(acknowledge_followup, record["_spool_path"])

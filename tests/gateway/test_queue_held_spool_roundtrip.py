@@ -16,6 +16,7 @@ from gateway.config import Platform, PlatformConfig
 from gateway.fork_ext import restart_followups as rf
 from gateway.platforms.base import BasePlatformAdapter, MessageEvent, MessageType, SendResult
 from gateway.session import SessionSource
+from gateway.update_files import UpdateFiles
 from tests.gateway.test_queue_verbs_durable import chat, decisions  # noqa: F401
 from tests.waiting import async_wait_until
 
@@ -194,6 +195,63 @@ async def test_a_released_prompt_runs_after_a_kill_until_it_is_answered(tmp_path
 
 
 @pytest.mark.asyncio
+async def test_a_second_stop_holds_a_released_prompt_over_the_next_kill(tmp_path, monkeypatch):
+    """Released, killed, queued again by the start: that one counted as stored as held, so the /stop wrote nothing
+    and the start after the next kill ran it."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    before, adapter = _runner()
+    before._session_key_for_source = lambda source: KEY
+    before._is_session_running = lambda key: True
+    adapter._pending_messages[KEY] = _ev("held")
+    queue_mgmt.hold_user_items(before, KEY, adapter)
+    await async_wait_until(lambda: not before._background_tasks, what="stored as held")  # not after the release
+    assert queue_mgmt.restage_held(before, KEY, adapter) == 1
+    await async_wait_until(lambda: list(rf.spool_dir().glob("*.work-*.json")), what="marked as in work")
+
+    after, held, runs = await _next_process()
+    assert (held, runs) == ([], ["held"])
+    [adapter] = after.adapters.values()
+    [adapter._pending_messages[KEY]] = after._restore_queue
+    await queue_mgmt.hold_and_save(after, KEY, adapter)
+    assert (await _next_process())[1:] == (["held"], [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refused_by", ["runner", "adapter"])
+async def test_every_message_of_a_restored_joined_prompt_is_held_until_it_is_refused(tmp_path, monkeypatch, refused_by):
+    """An unread steer leads the joined turn, so it has no id of its own: a platform that reads its chats again after
+    the start (Discord) gave the later prompt once more, beside the turn that has it."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    before, adapter = _runner()
+    before._queue_release_mode = "merged"
+    before._session_key_for_source = lambda source: KEY
+    before._is_session_running = lambda key: True
+    steers = [_ev("steer one"), _ev("steer two")]
+    steers[0].message_id, steers[1].message_id = "81", "82"
+    unread, later = _ev("\n\n".join(before._steer_text_with_origin(e.text, e) for e in steers)), _ev("later")
+    later.message_id = "90"
+    adapter._pending_messages[KEY] = unread
+    before._enqueue_fifo(KEY, later, adapter)
+    queue_mgmt.hold_user_items(before, KEY, adapter)
+    await queue_mgmt.save_queue(before, KEY, adapter)
+    assert queue_mgmt.restage_held(before, KEY, adapter) == 2
+    await async_wait_until(lambda: list(rf.spool_dir().glob("*.work-*.json")), what="stored as one")
+
+    after, _, _ = await _next_process()
+    [event], [adapter] = after._restore_queue, after.adapters.values()
+    assert event.message_id is None and after._held_platform_message_ids == {Platform.TELEGRAM: {"81", "82", "90"}}
+    assert all(map(adapter.platform_message_is_held, ("81", "82", "90")))
+    if refused_by == "runner":
+        after._report_refused_restart_followup(event.source, "unauthorized")
+    else:
+        adapter.gateway_runner, event.source.profile_route_rejected = after, True
+        monkeypatch.setattr(adapter, "_canonicalize", lambda source: None)
+        assert adapter._drop_unresolved(event)
+    assert after._held_platform_message_ids == {Platform.TELEGRAM: set()}
+    assert not any(map(adapter.platform_message_is_held, ("81", "82", "90")))
+
+
+@pytest.mark.asyncio
 async def test_prompts_released_as_one_turn_are_one_file(tmp_path, monkeypatch):
     """``display.queue_release_mode: merged``: with a file each, a kill during their turn ran the later ones twice,
     once in that turn and once alone."""
@@ -288,6 +346,40 @@ async def test_a_turn_that_begins_while_its_joined_file_is_written_keeps_its_fil
     await async_wait_until(lambda: row and not drain_notice.kept(before).queue_lock.locked(), what="written")
     assert sorted(map(drain_notice.followup_id, rf.spool_dir().glob("*.json"))) == sorted(row)
     assert (await _next_process())[1:] == ([], ["one", "two"])
+
+
+@pytest.mark.asyncio
+async def test_a_turn_that_begins_while_its_edit_is_written_keeps_its_update(tmp_path, monkeypatch):
+    """A Telegram prompt is on disk as its update. The edit deleted that and then its own file, so a kill before the
+    turn was in the transcript lost the prompt."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    before, adapter = _runner()
+    before._startup_restore_in_progress = False
+    before._session_key_for_source = lambda source: KEY
+    before._is_session_running = lambda key: True
+    updates = UpdateFiles(before, adapter, tmp_path / "updates", 7, lambda: (set(), False))
+    await updates.store([{"update_id": 1, "text": "one"}])
+    updates.dispatching(1)
+    event = _ev("one")
+    updates.attach(event, 1)
+    async with updates.handing_over(event):
+        adapter._pending_messages[KEY] = event
+    row, write = [], queue_mgmt.spool_followup
+
+    def begins_meanwhile(**call):
+        row.extend(drain_notice.followup_metadata(adapter._pending_messages.pop(KEY))[drain_notice.FOLLOWUPS_KEY])
+        return write(**call)
+
+    monkeypatch.setattr(queue_mgmt, "spool_followup", begins_meanwhile)
+    queue_mgmt._retype(event, "one again", None)
+    await queue_mgmt.save_queue(before, KEY, adapter)
+    assert list(rf.spool_dir().glob("*.json")) == [], "not both: it would run twice"
+    [left] = updates.directory.glob("*.json")
+    assert row == [drain_notice.followup_id(left)], "the turn's row answers for it"
+
+    after, _ = _runner()
+    found = await UpdateFiles(after, adapter, tmp_path / "updates", 7, lambda: (set(), False)).leftovers()
+    assert [update["text"] for _work, update, _late in found] == ["one"]
 
 
 @pytest.mark.asyncio

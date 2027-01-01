@@ -277,20 +277,26 @@ def event_fields(event: Any) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
         except (TypeError, ValueError):
             return None, f.name
         out[f.name] = value
+    if joined := getattr(event, JOINED_IDS, ()):  # not a dataclass field
+        out[JOINED_IDS] = list(joined)
     return out, None
 
 
 # init=False MessageEvent flags that ARE carried: set on the rebuilt event by ``restore_carried_flags``.
 CARRIED_FLAGS = ("_leftover_steer", "_absorbed_person_input", "_maybe_answered")
+JOINED_IDS = "merged_message_ids"  # the platform ids of all the messages it was joined from (``mark_merged``)
 
 
 def restore_carried_flags(event: Any, fields: Any) -> None:
-    """Set each ``CARRIED_FLAGS`` flag the spooled ``fields`` hold as True on the rebuilt ``event``."""
+    """Set each ``CARRIED_FLAGS`` flag the spooled ``fields`` hold as True on the rebuilt ``event``, and its
+    ``JOINED_IDS``."""
     if not isinstance(fields, dict):
         return
     for name in CARRIED_FLAGS:
         if fields.get(name) is True:
             setattr(event, name, True)
+    if fields.get(JOINED_IDS):
+        setattr(event, JOINED_IDS, tuple(fields[JOINED_IDS]))
 
 
 def event_kwargs(fields: Dict[str, Any]) -> Dict[str, Any]:
@@ -306,7 +312,7 @@ def event_kwargs(fields: Dict[str, Any]) -> Dict[str, Any]:
     known = {f.name for f in dataclasses.fields(MessageEvent) if f.init} - set(NOT_CARRIED_FIELDS)
     kwargs: Dict[str, Any] = {}
     for name, value in fields.items():
-        if name in CARRIED_FLAGS:
+        if name in CARRIED_FLAGS or name == JOINED_IDS:
             continue   # restored by restore_carried_flags after construction
         if name not in known:
             logger.warning("restart follow-up field %r is unknown to this build; dropped", name)
