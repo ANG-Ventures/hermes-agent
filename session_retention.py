@@ -515,7 +515,8 @@ def collect_retired_media(store, store_home) -> None:
     rows = store.admissions.retired_candidates("media")
     if rows:
         store.maintenance.index_archives(budget_s=CALLER_ARCHIVES_BUDGET_S)  # at once in a store that is through with it
-        release_unheld_media(store, [reference for _key, reference in rows])
+        with _bound_to_profile_of(store_home):  # only files of the bound profile are released, and a tick has none bound
+            release_unheld_media(store, [reference for _key, reference in rows])
         gone = [key for key, reference in rows if not Path(reference["path"]).exists()]
         if gone:
             store.admissions.drop_retired_candidates(gone)

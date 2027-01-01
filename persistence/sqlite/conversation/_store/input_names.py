@@ -5,7 +5,7 @@ it removes one another chat may still need.
 digest in a text, so nothing is noted when a message is added: what is read is a range of ids, and the lookup itself reads
 the messages above it. ``index_inputs`` moves its upper end up to the newest message, and its lower end down to the first in
 a store that is older than the table; until it is there, the answer is "not known" and every file stays. Triggers note,
-under the empty name, a message that changes or gets an id below the newest, whoever writes it.
+under the empty name, a message that changes or gets an id that is not above all there ever were, whoever writes it.
 
 Not in ``message_archives``: a release that has only that table takes back every note there, and every name of a message
 that changes, and keeps only the archives.
@@ -52,8 +52,9 @@ def _set(conn, **read: int) -> None:
 
 def begin_if_empty(cursor) -> None:
     """A store without messages has nothing to read. Asked first: the write alone would take the lock at every open."""
-    if cursor.execute("SELECT 1 FROM messages LIMIT 1").fetchone() is None and _read_so_far(cursor).at is None:
-        _set(cursor, at=0, top=0)
+    if cursor.execute("SELECT 1 FROM messages LIMIT 1").fetchone() is None and None in _read_so_far(cursor):
+        # One statement: the connection commits each, and one end without the other says nothing.
+        cursor.execute("INSERT OR IGNORE INTO message_inputs(name, message_id) VALUES(?, 0), (?, 0)", (_AT, _TOP))
 
 
 def _digests(text: Optional[bytes]) -> set[str]:
@@ -147,7 +148,8 @@ def inputs_named(conn, asked: Mapping[str, tuple[str, Sequence[str]]]) -> Option
         by_digest.setdefault(digest, []).append(key)
     named = {key for key in keys if not _DIGEST.fullmatch(asked[key][0])}  # of such a one the table says nothing
     deadline = time.monotonic() + archive_names.READ_S
-    if _read_so_far(conn).at != 0:
+    at, top = _read_so_far(conn)
+    if at != 0 or top is None:
         return None
     if not keys:
         return named

@@ -240,3 +240,46 @@ def test_a_lookup_gives_up_on_many_unread_messages(store, monkeypatch):
     monkeypatch.setattr(input_names, "_digests", lambda text: read.append(1) or set())
     monkeypatch.setattr(archive_names, "READ_S", 3)
     assert _mentioned(store, own) is None and len(read) < 10
+
+
+@pytest.mark.parametrize("ids", [(3,), (4, 5), (5,)], ids=["gap", "again in order", "newest again"])
+def test_a_message_that_gets_a_removed_id_is_read(store, home, ids):
+    """Below the end of what is read, and the newest there is when it comes."""
+    own = _image("own")
+    for n in range(5):
+        _say(store, "kept", f"the bittern number {n} walked past")
+    assert store.maintenance.index_archives(budget_s=60)
+    _write(home, "DELETE FROM messages WHERE id>=?", (ids[0] if len(ids) > 1 else 3,))
+    for message_id in ids:
+        _write(home, "INSERT INTO messages(id, session_id, role, content, timestamp) VALUES(?, 'kept', 'user', ?, 1)",
+               (message_id, f"see {own}" if message_id == ids[0] else "the heron"))
+    assert _mentioned(store, own) == {str(own)}
+    assert store.maintenance.index_archives(budget_s=60) and _mentioned(store, own) == {str(own)}
+
+
+@pytest.mark.parametrize("marker", ["*", "^"])
+def test_a_store_with_one_of_its_two_markers_does_not_know(store, home, marker):
+    own = _image("own")
+    _write(home, "DELETE FROM message_inputs WHERE name=?", (marker,))
+    _say(store, "kept", f"see {own}")
+    assert _mentioned(store, own) is None
+    assert store.maintenance.index_archives(budget_s=60) and _mentioned(store, own) == {str(own)}
+
+
+def test_the_tick_removes_the_waiting_images_of_a_profile_that_is_not_bound(home, monkeypatch, one_row_reads):
+    """The gateway's tick goes over the stores of all its profiles under the launch profile."""
+    profile = home / "profiles" / "heron"
+    profile.mkdir(parents=True)
+    with monkeypatch.context() as bound:
+        bound.setenv("HERMES_HOME", str(profile))
+        own = _image("own")
+    assert profile in own.parents
+    with open_persistence(profile_scope(home=profile)) as store:
+        store.sessions.create(NewSession("kept", "cli"))
+        for n in range(3):
+            _say(store, "kept", f"the bittern number {n} walked past")
+        store.admissions.record_retired_media([_ref(own)])
+        _older(profile)
+        for _ in range(10):
+            finish_deletes(store, index_budget_s=0)
+    assert not own.exists()
