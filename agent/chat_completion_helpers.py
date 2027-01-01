@@ -3835,6 +3835,11 @@ from agent.route_snapshot import route_mutation
 
 
 @route_mutation
+def _refusal_ends_helper(agent, reason) -> bool:
+    """A safety refusal of a card-event helper: its owner moves the job to another route, never a list (t_c5b7a0f1)."""
+    return reason is FailoverReason.content_policy_blocked and getattr(agent, "_card_event_helper", False) is True
+
+
 def try_activate_fallback(
     agent,
     reason: FailoverReason | None = None,
@@ -3866,8 +3871,8 @@ def try_activate_fallback(
 
     if is_persistent_config(getattr(agent, "reasoning_config", None)):
         return False  # an explicit persistent session never fails over to another route (t_470c9456)
-    if reason is FailoverReason.content_policy_blocked and getattr(agent, "_card_event_helper", False) is True:
-        return False  # a refused helper's job is moved by its owner, never by a list (t_c5b7a0f1)
+    if _refusal_ends_helper(agent, reason):
+        return False
     from agent import fallback_wiring as _fw
     from agent.fallback_cooldown import (
         _RATE_LIMIT_FAILOVER_REASONS, _fallback_chain_exhausted, _on_primary_route, _provider_reset_delay,
@@ -6446,6 +6451,7 @@ class _StreamingCall(StreamingWaitMonitor):
             # (t_997efe88, #1660). The partial-stream stub below would turn it into a length
             # continuation / content-filter fallback; re-raise it so the loop's exception path
             # classifies it (content_policy_blocked, should_fallback=False) and ends the turn.
+            # A card-event helper ends on every classified refusal: the stub would be continued.
             try:
                 from agent.error_classifier import classify_api_error as _sgr_classify, is_safeguard_refusal as _sgr_is
                 _sgr_cls = _sgr_classify(
@@ -6455,7 +6461,7 @@ class _StreamingCall(StreamingWaitMonitor):
                 )
             except Exception:
                 _sgr_cls = None
-            if _sgr_cls is not None and _sgr_is(_sgr_cls):
+            if _sgr_cls is not None and (_sgr_is(_sgr_cls) or _refusal_ends_helper(self.agent, _sgr_cls.reason)):
                 raise error
             if self.deltas_were_sent["yes"]:
                 return self._partial_stream_stub(error)

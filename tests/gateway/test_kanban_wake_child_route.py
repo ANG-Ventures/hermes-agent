@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -13,7 +14,7 @@ import pytest
 from gateway import kanban_boomerang_wake as ah
 from gateway import kanban_wake_child_route as wcr
 from tests.gateway.test_kanban_boomerang_wake_dispatch import (  # noqa: F401  (env is a fixture)
-    _REAL_RUN_ENTRY, _card, _claimed_entry, _worker_close, env,
+    _REAL_RUN_ENTRY, _card, _claimed_entry, _verdict, _worker_close, env,
 )
 
 SLOTS = {"opus": "claude-opus-5-5", "fable": "claude-fable-5-2"}
@@ -1571,3 +1572,25 @@ def test_the_line_names_the_route_the_chats_own_list_moved_the_helper_to(chain_r
     _, turns = chain_run(dict(model="opus", fallback=["claude-dtlr/opus"]), fake, parent=_parent("claude-alr", _OPUS))
     assert calls == ["claude-alr", "claude-dtlr", None]
     _surfaced(turns, f", ran on parent claude-alr/{_OPUS} and then on cpa/gpt-6.2-sol")
+
+
+@pytest.mark.parametrize("model, retried", [("gpt-6.2-sol", False), ("gpt-6.2-sol", True), ("team\\1q\\d", False)])
+def test_the_line_of_a_finished_read_names_the_route_it_was_moved_to(chain_run, recorded, monkeypatch, model, retried):
+    """The verdict is applied on a reloaded claim, and after a citation retry on another: the note survives both.
+    A model id is text, never a regex template."""
+    refusals = iter(["cite it"] if retried else [])
+    monkeypatch.setattr(ah, "_citation_refusal", lambda *_a: next(refusals, None))
+    calls = []
+
+    def fake(**kw):
+        calls.append(kw.get("provider"))
+        if kw.get("provider"):
+            return json.dumps({"results": [{"status": "failed", "error": "lane down"}]})
+        nonce = re.search(r"nonce=([0-9a-f]+)", kw["goal"]).group(1)
+        return json.dumps({"results": [{
+            "status": "completed", "summary": _verdict({"verdict_nonce": nonce}, "complete", summary="read"), "api_calls": 2,
+            "route": {"provider": "cpa", "model": model, "fallback_activated": True}}]})
+    _, turns = chain_run(dict(model="opus", fallback=["claude-dtlr/opus"]), fake, parent=_parent("claude-alr", _OPUS))
+    assert calls == ["claude-alr", "claude-dtlr", None, None][:4 if retried else 3]
+    assert "child completed" in turns[0]
+    _surfaced(turns, f", ran on parent claude-alr/{_OPUS} and then on cpa/{model}")

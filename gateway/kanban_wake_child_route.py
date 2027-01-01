@@ -465,7 +465,7 @@ def _configured_slot_runtime(model_id: str) -> dict:
 
 def moved_note(note: str, moved_to: Optional[str]) -> str:
     """``note`` naming the route the parent's helper ended on, when its own fallback list moved it (t_c5b7a0f1)."""
-    return re.sub(r"(, ran on parent [^\s;]+)", rf"\1 and then on {moved_to}", note) if moved_to else note
+    return re.sub(r", ran on parent [^\s;]+", lambda m: f"{m[0]} and then on {moved_to}", note) if moved_to else note
 
 
 def refused_reason(entry: dict, status: str) -> str:

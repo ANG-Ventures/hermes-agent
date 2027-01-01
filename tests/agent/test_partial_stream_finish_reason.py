@@ -571,6 +571,31 @@ class TestContentFilterStallActivatesFallback:
         )
 
 
+    def test_a_card_event_helper_ends_on_a_refusal_after_partial_output(self, loop_agent, monkeypatch):
+        """t_c5b7a0f1: no continuation and no other route, whatever was already streamed: only the owner moves it."""
+        def _filtered():
+            yield _make_stream_chunk(content="Writing the file: ")
+            yield _make_stream_chunk(tool_calls=[
+                _make_tool_call_delta(index=0, tc_id="call_1", name="write_file", arguments='{"path": '),
+            ])
+            raise RuntimeError("output new_sensitive (1027) [MiniMax-M2.7]")
+
+        monkeypatch.setenv("HERMES_STREAM_RETRIES", "0")
+        client = MagicMock()
+        client.chat.completions.create.side_effect = lambda *a, **kw: _filtered()
+        loop_agent._card_event_helper = True
+        loop_agent._fallback_chain, loop_agent._fallback_index = [{"provider": "cpa", "model": "sol"}], 0
+        with (
+            patch.object(loop_agent, "_create_request_openai_client", return_value=client),
+            patch.object(loop_agent, "_close_request_openai_client"),
+            patch.object(loop_agent, "_persist_session"),
+            patch.object(loop_agent, "_save_trajectory"),
+            patch.object(loop_agent, "_cleanup_task_resources"),
+        ):
+            result = loop_agent.run_conversation("read the card", stream_callback=lambda _text: None)
+        assert result["failure_reason"] == "content_policy_blocked"
+        assert client.chat.completions.create.call_count == 1 and loop_agent._fallback_index == 0
+
     def test_tagged_stub_activates_fallback_first_pass(self, loop_agent):
         """Layer 3: a tagged stub activates fallback on the FIRST pass, with
         zero continuation retries burned, and the fallback provider then
