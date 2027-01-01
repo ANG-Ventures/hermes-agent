@@ -6,7 +6,6 @@ Real parks, the board's own waker, the real notifier and owner-wake; the receipt
 from __future__ import annotations
 
 import asyncio
-import json
 import time
 
 import pytest
@@ -78,12 +77,11 @@ def test_a_cluster_that_waited_in_the_window_leaves_one_receipt_each(env):
     async def go():
         await ow.tick(env["runner"], use_default_pr_health=False)
         assert env["adapter"].handled == [], "all wait"
-        _window(min_wait=0.001, max_wait=0.001)
-        await asyncio.sleep(0.01)
+        store = kanban_wake_defer._state(env["runner"])
+        store.window_watch.cancel()   # one releaser: this test
+        _window(min_wait=0)
         for send in await kanban_wake_window.release_due(env["runner"]) or ():
             await send
-        store = kanban_wake_defer._state(env["runner"])
-        store.window_watch.cancel()
         assert store.window == [], "none is left behind"
 
     asyncio.run(go())

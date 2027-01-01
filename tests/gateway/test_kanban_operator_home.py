@@ -3,6 +3,7 @@ subscribed chat, and a handback is a turn there, also while it is parked on the 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 
@@ -204,3 +205,39 @@ def test_a_timer_end_posted_as_a_line_leaves_a_receipt(env, gate, monkeypatch): 
     (row,) = _rows()
     assert (row["card"], row["event"], row["kinds"], row["action"], row["chat"]) == (
         tid, _events(tid, "schedule_elapsed")[0], ["schedule_elapsed"], "delivered", f"discord:{CHAT}")
+
+
+@pytest.mark.parametrize("fell_back, where", [(False, f"discord:{CHAT}:77"), (True, f"discord:{CHAT}")])
+def test_a_timer_line_names_where_it_was_sent_in_its_senders_log(env, tmp_path, monkeypatch, fell_back, where):  # health: allow F811 -- a pytest fixture
+    """Prism b49bac82c5bb, 8e00f5930dd6: the topic the line went to, not the row's; the log of the profile that sent it."""
+    from tests.gateway.test_kanban_wake_rows import _rows
+
+    monkeypatch.setattr(oph._fresh, "_LOGGED", {})
+    other = tmp_path / "other-profile"
+    other.mkdir()
+    sent = []
+
+    async def send(chat_id, text, metadata=None):
+        sent.append(metadata)
+        return SendResult(success=True, raw_response={"thread_fallback": fell_back})
+
+    monkeypatch.setattr(env["adapter"], "send", send)
+    runner = env["runner"]
+    runner.config = GatewayConfig(multiplex_profiles=True)
+    runner._resolve_profile_home_for_source = lambda source: {"other": other}[source.profile]
+    sub = {"platform": "discord", "chat_id": CHAT, "thread_id": "", "delivery_metadata": {"thread_id": "77"},
+           "notifier_profile": "other"}
+    monkeypatch.setattr(oph, "_target", lambda *_: (env["adapter"], sub))
+    item = {"event_id": 7, "kind": "schedule_elapsed", "trigger": "schedule_elapsed", "event_ts": 1}
+    card = {"board": "default", "task_id": "t_0000abcd", "title": "t", "items": [item]}
+    assert asyncio.run(oph.post_lines(runner, card, {"subs": [sub]}, time.time())) == []
+    assert sent == [{"thread_id": "77"}] and _rows() == []
+    (log,) = (other / "logs" / "kanban-wake-releases").glob("*.jsonl")
+    row = json.loads(log.read_text())
+    assert (row["card"], row["event"], row["stage"], row["chat"]) == ("t_0000abcd", 7, "line", where)
+
+    def gone(source):
+        raise RuntimeError("profile not served")
+
+    runner._resolve_profile_home_for_source = gone
+    assert asyncio.run(oph.post_lines(runner, card, {"subs": [sub]}, time.time())) == [], "sent once, never again"

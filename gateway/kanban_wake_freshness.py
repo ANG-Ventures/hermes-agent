@@ -361,10 +361,10 @@ def log_unsent(board: Optional[str], task_id: str, kind: str, event: int, *, cls
                "events": [event], "enqueued_at": now}, {}, action="dropped", cls=cls, stage=stage, now=now, status=status)
 
 
-def log_line(card: dict, item: dict, sub: dict) -> None:
-    """The row of an event the chat of *sub* got as a plain line, with no wake."""
+def log_line(card: dict, item: dict, sub: dict, thread_id: Any) -> None:
+    """The row of an event the chat of *sub* got as a plain line in *thread_id*, with no wake."""
     now = time.time()
-    chat = _chat_name(sub.get("platform"), sub.get("chat_id"), sub.get("thread_id"))
+    chat = _chat_name(sub.get("platform"), sub.get("chat_id"), thread_id)
     _log_card({"wake_id": f"{card.get('board') or 'default'}|{item['event_id']}", "board": card.get("board"),
                "task_id": card["task_id"], "kinds": [item["kind"]], "events": [item["event_id"]], "enqueued_at": now},
               {}, action="delivered", cls=LIVE, stage="line", now=now, chat=chat)

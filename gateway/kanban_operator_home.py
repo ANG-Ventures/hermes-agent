@@ -168,7 +168,9 @@ async def post_lines(runner: Any, card: dict, current: dict, now: float) -> list
             logger.info("kanban operator-home: posted %s line for %s to %s/%s", item.get("trigger"),
                         card["task_id"], sub["platform"], sub["chat_id"])
             if item["kind"] == "schedule_elapsed":   # t_ab4a0ffa: no wake has a row for this timer
-                await asyncio.to_thread(_fresh.log_line, card, item, sub)
+                raw = getattr(res, "raw_response", None)
+                fell_back = isinstance(raw, dict) and raw.get("thread_fallback")   # a deleted topic: sent to the chat
+                await _log_line(runner, card, item, sub, None if fell_back else metadata.get("thread_id"))
         elif kind in _PERMANENT:
             logger.warning("kanban operator-home: %s/%s refuses the lines of %s (%s); %d event(s) dropped",
                            sub["platform"], sub["chat_id"], card["task_id"], why, len(owed) + len(news) - n)
@@ -184,6 +186,20 @@ async def post_lines(runner: Any, card: dict, current: dict, now: float) -> list
     else:
         card.pop("line_retry", None)
     return owed
+
+
+async def _log_line(runner: Any, card: dict, item: dict, sub: dict, thread_id: Any) -> None:
+    """The line's row, in the log of the profile that sent it. The line is out: no fault here may send it again."""
+    from gateway.config import Platform
+    from gateway.kanban_watchers_notifier import _served_profile_scope
+
+    try:
+        async with _served_profile_scope(runner, Platform(str(sub["platform"]).lower()), sub,
+                                         sub.get("notifier_profile") or None):
+            await asyncio.to_thread(_fresh.log_line, card, item, sub, thread_id)
+    except Exception as exc:  # health: allow BLE001 -- see above
+        logger.warning("kanban operator-home: no release-log row for the line of %s (event %s): %r",
+                       card["task_id"], item.get("event_id"), exc)
 
 
 def _failure(res: Any) -> tuple[Optional[str], Optional[str]]:
