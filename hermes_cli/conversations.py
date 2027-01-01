@@ -215,7 +215,7 @@ class _IdleConnection:
                 return
             again = now is not None and self._seen == now[:2]
             self._seen = now and now[:2]
-            if again:
+            if now and again:
                 self._open(path, now)
 
     def _open(self, path: Path, now: tuple) -> None:
