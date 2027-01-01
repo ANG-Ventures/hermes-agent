@@ -1689,7 +1689,9 @@ def every_job_id(cron_dir: Path) -> set:
     finished): for an error that names what is there."""
     found: set = set()
     with contextlib.suppress(sqlite3.Error), reading(cron_dir) as conn:
-        for table in (*_RECORD_TABLES, "job_runtime", "pending_runtime") if conn is not None else ():
+        if conn is None:
+            return found
+        for table in (*_RECORD_TABLES, "job_runtime", "pending_runtime"):
             conn.text_factory = _text_or_bytes
             with contextlib.suppress(sqlite3.Error):  # a damaged page: the ids before it count
                 for jid, in conn.execute(f"SELECT job_id FROM {table}"):

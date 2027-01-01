@@ -1793,10 +1793,15 @@ def _warn_kill_switch_refused(exc: Exception) -> None:
         logger.warning("cron runtime-state: staying on sqlite: %s", exc)
 
 
+def _traceless() -> bool:
+    """Records on: a load that refuses creates nothing."""
+    return _rs.enabled() and _rs.overrides_mode() != "0"
+
+
 def load_jobs(*, _reread: bool = False) -> list[dict[str, Any]]:
     """Load all jobs from storage. ``_reread``: this load already starts over on a replaced file."""
     jobs_file = _current_cron_store().jobs_file
-    traceless = _rs.enabled() and _rs.overrides_mode() != "0"  # records on: a load that refuses creates nothing
+    traceless = _traceless()
     if not traceless:
         ensure_dirs()
     # Stamp BEFORE reading (fail-safe, see _record_load_stamp): a racing write then forces the
@@ -1805,8 +1810,7 @@ def load_jobs(*, _reread: bool = False) -> list[dict[str, Any]]:
     missing = not jobs_file.exists()
     if missing and not _effective_disk_jobs([]) and (
             _record_mode() == "0" or not (_retired_entries() or _lost_job_ids({}, []))):  # else no new store
-        if traceless:
-            ensure_dirs()
+        ensure_dirs()
         _record_load_stamp(None)
         _record_load_baseline([])
         return []
@@ -1905,8 +1909,7 @@ def load_jobs(*, _reread: bool = False) -> list[dict[str, Any]]:
         # with no row but runtime in the file (first load after upgrade, or after the json kill
         # switch) has that runtime ADOPTED into a row under the lock; the file is not rewritten.
         file_gen = data.get("runtime_gen") if isinstance(data, dict) else None
-        if traceless and not locked:
-            _refuse_before_first_lock(data, jobs)
+        _refuse_before_first_lock(data, jobs)
         if (repair or _runtime_pending()) and not locked:
             with _jobs_lock():
                 return load_jobs()
@@ -1915,12 +1918,11 @@ def load_jobs(*, _reread: bool = False) -> list[dict[str, Any]]:
             ensure_dirs()
         relock = unshown is not None and not locked
         rows = {} if relock else _read_runtime_rows(file_gen)  # that creates the database; the locked load may refuse
-        adopt = [j for j in jobs if str(j.get("id") or "") and str(j.get("id")) not in rows
-                 and _rs.has_runtime(j)]
         # Records on, a job hidden by an unreadable override too: a repair strips the file and a flush
         # rewrites the mirror, and without a row either one drops the last copy of its runtime.
-        hidden = _hidden_jobs(jobs, file_jobs) if traceless else []
-        adopt += [j for j in hidden if str(j["id"]) not in rows and _rs.has_runtime(j)]
+        known = [*jobs, *_hidden_jobs(jobs, file_jobs)]
+        adopt = [j for j in known if str(j.get("id") or "") and str(j.get("id")) not in rows
+                 and _rs.has_runtime(j)]
         # t_3c8fa4d6: a definitions-only jobs.json carries no runtime, so the untracked merged
         # mirror is the only runtime copy outside the database. Recovery is per job id (Prism
         # 1885b4c72bf2): every job with NO row adopts its mirror runtime, so a lost database
@@ -1929,7 +1931,7 @@ def load_jobs(*, _reread: bool = False) -> list[dict[str, Any]]:
         # files can still be definitions-only, and the merged flush that follows removes the
         # mirror, so it must be adopted here first. A merged jobs.json leaves no candidates
         # (runtime-carrying jobs adopt from the file above), and a missing mirror adopts nothing.
-        adopt += _runtime_from_mirror([*jobs, *hidden], rows)
+        adopt += _runtime_from_mirror(known, rows)
         if relock or (adopt and not locked):
             with _jobs_lock():
                 return load_jobs()
@@ -2198,7 +2200,7 @@ def _view_stamp(jobs, shown, stamp, locked: bool):
 def _hidden_jobs(jobs: list[dict[str, Any]], file_jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """The jobs of jobs.json and ``job_local`` that *jobs*, the effective ones, lack because a record of theirs is
     unreadable."""
-    records = _stored_records(_record_mode())
+    records = _stored_records(_record_mode()) if _traceless() else None
     if records is None or not records.unreadable:
         return []
     ids = records.unreadable - {str(j.get("id")) for j in jobs}
@@ -2286,7 +2288,7 @@ def _refuse_before_first_lock(data, jobs: list[dict[str, Any]]) -> None:
     """``_refuse_lossy_repair`` ahead of the lock while the store has no lock file, so that a refusal creates none.
     Whoever writes the store creates that file first and nobody removes it: still absent afterwards, nothing
     changed while this looked. Else the locked load decides."""
-    if _jobs_lock_file().exists():
+    if not _traceless() or getattr(_jobs_lock_state, "depth", 0) or _jobs_lock_file().exists():
         return
     try:
         _refuse_lossy_repair(data, _one_per_id([j for j in jobs if j])[0])
