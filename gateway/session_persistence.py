@@ -1334,9 +1334,9 @@ class SessionPersistenceMixin(SessionStoreHost):
         """Legacy import: sessions.json fills only keys *entries*/*held* lack. Returns how many
         mirror entries it skipped as retired routes. A finished file (``_finish_routing_file``) is
         not imported again, unless state.db could not be read (*db_loaded* false). A ``/yolo`` ON in the file
-        always reads as OFF, and so does no choice (a ``--yolo`` launch is ON then) when state.db could not be read:
-        the file may be older than the OFF that revoked it, and a state.db that cannot be read, or was deleted and
-        made new, cannot say so. ``write_sessions_json`` proves nothing: it may have been off until this start."""
+        always reads as OFF, and so does no choice (a ``--yolo`` launch is ON then) unless the file is the only copy:
+        it may be older than the OFF that revoked it, and a state.db that cannot be read, or has no such route
+        (deleted and made new), cannot say so. ``write_sessions_json`` proves nothing: it may have been off until this start."""
         from gateway.session import SessionEntry
         sessions_file = self.sessions_dir / "sessions.json"
         retired = 0
@@ -1360,7 +1360,7 @@ class SessionPersistenceMixin(SessionStoreHost):
                         "Skipping invalid session entry %r: expected dict, got %s", key,
                         type(entry_data).__name__)
                     continue
-                if not (db_loaded or self._routing_file_is_only_copy) or entry_data.get("yolo_toggle") or entry_data.get("yolo"):
+                if not self._routing_file_is_only_copy or entry_data.get("yolo_toggle") or entry_data.get("yolo"):
                     entry_data = {**entry_data, "yolo": False, "yolo_toggle": False}
                 try:
                     store = self._routing_persistence

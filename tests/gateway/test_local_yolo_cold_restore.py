@@ -41,3 +41,51 @@ async def test_cold_restore_keeps_the_persisted_yolo_toggle_and_untoggled_follow
     finally:
         clear_session(revoked_route)
         clear_session(untouched_route)
+
+
+@pytest.mark.asyncio
+async def test_a_new_state_db_does_not_bring_a_revoked_launch_yolo_back(tmp_path, monkeypatch):
+    """sessions.json is older than the `/yolo off`; state.db, which had it, was moved away. The client creates its
+    session again (same request, so same id and route) with ``--yolo``."""
+    from gateway import run
+    from gateway.config import GatewayConfig
+    from gateway.session import SessionStore
+    from gateway.session_authority import initialize_session_authority
+    from gateway.session_contract import SessionActor
+    from gateway.session_local import create_local_session
+    from gateway.session_local_recovery import local_adapter
+    from gateway.session_managed_worker import _session_yolo
+    from approval.gate import clear_session
+    from hermes_constants import get_hermes_home
+
+    monkeypatch.setattr(run, '_load_gateway_config', lambda: {'platform_toolsets': {'cli': []}})
+    actor = SessionActor('owner', 'fixture', frozenset({'session:create', 'session:read'}), 'socket')
+    params = {'source': 'cli', 'cwd': str(tmp_path), 'model': 'frozen', 'toolsets': [], 'yolo': True,
+              'request_id': 'revoked'}
+
+    async def start(instance, **config):
+        store = SessionStore(tmp_path / 'sessions', GatewayConfig(**config))
+        runner = SimpleNamespace(session_store=store, _session_db=store.persistence, adapters={}, _draining=False)
+        authority = await initialize_session_authority(runner, profile_id='fixture', instance_id=instance)
+        live = authority.sessions[create_local_session(authority, actor, params).session_id]
+        policy = local_adapter(authority).policies[live.source.chat_id]
+        return store, live.route, _session_yolo(authority, live.route, policy)
+
+    first, route, enabled = await start('first', write_sessions_json=True)
+    try:
+        assert enabled is True
+        first.flush()
+        old_file = (tmp_path / 'sessions' / 'sessions.json').read_bytes()
+        assert first.set_session_yolo(route, False)
+        first.close_all_db_handles()
+        (tmp_path / 'sessions' / 'sessions.json').write_bytes(old_file)
+        for part in get_hermes_home().glob('state.db*'):
+            part.rename(tmp_path / part.name)
+        clear_session(route)
+
+        second, again, enabled = await start('second')
+        assert again == route
+        assert enabled is False, 'a new state.db revived a revoked --yolo'
+        second.close_all_db_handles()
+    finally:
+        clear_session(route)
