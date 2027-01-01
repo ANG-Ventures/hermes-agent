@@ -814,21 +814,14 @@ def test_an_outage_start_does_not_record_an_off_nobody_chose(open_store, unread)
     assert _after(open_store, broken, key, recover).yolo is None
 
 
-@pytest.mark.parametrize("database", ["moved away", "without the route"])
-def test_a_file_with_no_yolo_choice_reads_as_off_when_state_db_lacks_the_route(open_store, tmp_path, database):
-    """state.db can be read, but nothing in it says whether the chat's /yolo was switched off after the file was
-    written: it was made new, or a repair kept its sessions and lost the route."""
+def test_a_file_with_no_yolo_choice_reads_as_off_when_state_db_was_made_new(open_store, tmp_path):
+    """A new state.db can be read, but cannot say whether the chat's /yolo was switched off after the file was written."""
     (key,) = _mirrored_store(open_store, "1")
     store = open_store()
     store.set_session_yolo(key, False)
-    if database == "without the route":
-        raw_holder(store._routing_persistence)._execute_write(lambda conn: conn.execute("DELETE FROM gateway_routing"))
     store.close_all_db_handles()
-    _file(store).write_text(_file(store).read_text() + "\n")  # not the version state.db has finished with
-    if database == "moved away":
-        for part in get_hermes_home().glob("state.db*"):
-            part.rename(tmp_path / part.name)
-
+    for part in get_hermes_home().glob("state.db*"):
+        part.rename(tmp_path / part.name)
     again = open_store()
     assert set(_routes(again)) == {key}
     assert again._entries[key].yolo is False

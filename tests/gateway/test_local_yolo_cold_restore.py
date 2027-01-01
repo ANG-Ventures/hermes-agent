@@ -1,4 +1,5 @@
 """An explicit /yolo OFF on a local session survives a cold owner restore of its creation receipt."""
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -44,9 +45,11 @@ async def test_cold_restore_keeps_the_persisted_yolo_toggle_and_untoggled_follow
 
 
 @pytest.mark.asyncio
-async def test_a_new_state_db_does_not_bring_a_revoked_launch_yolo_back(tmp_path, monkeypatch):
+@pytest.mark.parametrize('compacted', [False, True])
+async def test_a_new_state_db_does_not_bring_a_revoked_launch_yolo_back(tmp_path, monkeypatch, compacted):
     """sessions.json is older than the `/yolo off`; state.db, which had it, was moved away. The client creates its
-    session again (same request, so same id and route) with ``--yolo``."""
+    session again (same request, so same id and route) with ``--yolo``. *compacted*: the file names a compression
+    child, which the new state.db does not know."""
     from gateway import run
     from gateway.config import GatewayConfig
     from gateway.session import SessionStore
@@ -75,10 +78,12 @@ async def test_a_new_state_db_does_not_bring_a_revoked_launch_yolo_back(tmp_path
     try:
         assert enabled is True
         first.flush()
-        old_file = (tmp_path / 'sessions' / 'sessions.json').read_bytes()
+        old_file = json.loads((tmp_path / 'sessions' / 'sessions.json').read_text())
+        if compacted:
+            old_file[route]['session_id'] = 'child'
         assert first.set_session_yolo(route, False)
         first.close_all_db_handles()
-        (tmp_path / 'sessions' / 'sessions.json').write_bytes(old_file)
+        (tmp_path / 'sessions' / 'sessions.json').write_text(json.dumps(old_file))
         for part in get_hermes_home().glob('state.db*'):
             part.rename(tmp_path / part.name)
         clear_session(route)
