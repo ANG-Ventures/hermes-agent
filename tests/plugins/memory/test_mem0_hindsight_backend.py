@@ -423,7 +423,7 @@ def test_hindsight_automatic_recall_names_its_wait_and_logs_a_late_answer(stores
     assert "late=" not in turn()
     assert 0 < int(said[-1]) <= 60000
     answer["fleet"] = {"late": "keywords"}
-    assert "outcome=ok" in (line := turn()) and line.endswith(" late=keywords")
+    assert "outcome=ok" in (line := turn()) and " late=keywords sent_ms=" in line
     _call(p, "memory_search", query=q)
     assert said[-1] is None   # an agent's own search waits for the full answer
 

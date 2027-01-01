@@ -5,6 +5,7 @@
 - ``kanban_loop``: the kanban worker goal loop (a goal-mode worker driven turn by turn until it
   finishes its card), judged by ``manager``'s judge.
 - ``status_due``: the goal status the owner is owed: the prompts that ask for it, how a sent one is seen.
+- ``freeze``: the digest of a path a frozen gate pins.
 - ``rotation``: a judged goal or loop write that raced a rotating compression lands on the continuation.
 """
 import hermes_cli.goal_judge_chain  # loaded with the judge's caller, so both come from one tree (t_ea52c190)

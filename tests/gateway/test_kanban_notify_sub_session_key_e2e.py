@@ -1,6 +1,6 @@
 """End-to-end acceptance for the "phantom second session per channel" bug.
 
-The unit suites pin the DB column and the repair verb. This one drives the
+The unit suites pin the DB column. This one drives the
 *whole* chain the card describes — subscribe -> notify-sub row -> the wake
 injector's own scope-rebuild code -> ``build_session_key`` — and asserts the
 property Ace actually reported: a kanban notification delivered into a
@@ -15,14 +15,12 @@ to either side shows up here.
 
 from __future__ import annotations
 
-import argparse
 from pathlib import Path
 
 import pytest
 
 from gateway.config import Platform
 from gateway.session import SessionSource, build_session_key
-from hermes_cli import kanban as kc
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_notify as kbn
 
@@ -114,41 +112,6 @@ def test_gateway_turn_create_yields_one_key_for_the_channel(kanban_home, monkeyp
     keys = {_wake_key(_only_sub(tid)), _creator_key()}
     assert len(keys) == 1, f"two session keys for one channel: {sorted(keys)}"
     assert next(iter(keys)).endswith(f":{USER}")
-
-
-def test_repairing_a_legacy_row_collapses_two_keys_into_one(kanban_home, monkeypatch):
-    """The historical rows: BEFORE the repair the wake resolves to a second,
-    chat-unreachable key; AFTER it, to the creator's own. This is the card's
-    acceptance criterion stated as a before/after differential."""
-    conn = kb.connect()
-    try:
-        tid = kb.create_task(
-            conn, title="legacy row", assignee="worker",
-            session_id=_creator_key(),
-        )
-        kbn.add_notify_sub(
-            conn, task_id=tid, platform="discord", chat_id=CHAT, chat_type="group",
-        )
-    finally:
-        conn.close()
-
-    before = _wake_key(_only_sub(tid))
-    assert before != _creator_key(), "fixture did not reproduce the split"
-    assert not before.endswith(f":{USER}")
-
-    monkeypatch.setattr(
-        kc, "_routing_participant_index",
-        lambda: {("discord", CHAT, "group", ""): {(
-            USER, "", "", _creator_key(),
-        )}},
-    )
-    assert kc._cmd_notify_repair(
-        argparse.Namespace(dry_run=False, json=False)
-    ) == 0
-
-    after = _wake_key(_only_sub(tid))
-    assert after == _creator_key()
-    assert after != before
 
 
 def test_userless_subscription_keeps_delivering_to_the_shared_session(kanban_home):

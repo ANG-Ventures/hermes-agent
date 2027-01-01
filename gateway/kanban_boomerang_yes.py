@@ -19,12 +19,13 @@ verdict: ``state/boomerang-wake-approve.disabled`` (unreadable = disabled).
 """
 from __future__ import annotations
 
+import functools
 import logging
 import os
 import re
 import subprocess
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -49,12 +50,13 @@ def caught_of(verdict: dict) -> str:
     return " ".join(caught.split())[:300] if isinstance(caught, str) else ""
 
 
-def _stop(name: str) -> bool:
-    """True when the stop file is present OR cannot be read: an unknown switch is off (fail closed)."""
+def _stop(name: str, home: Any = None) -> bool:
+    """True when the stop file is present OR cannot be read: an unknown switch is off (fail closed).
+    ``home``: another home than the active profile's."""
     from hermes_constants import get_hermes_home
 
     try:
-        os.stat(get_hermes_home() / "state" / name)
+        os.stat((home or get_hermes_home()) / "state" / name)
     except FileNotFoundError:
         return False
     except Exception:   # noqa: BLE001 -- unreadable = disabled
@@ -136,7 +138,8 @@ def approve_refusal(entry: dict, verdict: dict) -> tuple:
         return f"approve disabled (state/{APPROVE_STOP_FILE} present or unreadable)", pr, head
     # The claim can be older than the hold: a restart starts it again without classifying the wake again (t_4759f1ab).
     tid, event_id = str(entry["task_id"]), int(entry["event_id"])
-    if merge_hold(tid, lambda: read_wake_card(tid, event_id, board=entry.get("board")).comments):
+    card = functools.cache(lambda: read_wake_card(tid, event_id, board=entry.get("board")))
+    if merge_hold(tid, lambda: card().comments, lambda: card().hold_open):
         return MERGE_HOLD_REFUSAL, pr, head
     if not SHA40.match(head):
         return "the verdict carries no 40-hex head", pr, head

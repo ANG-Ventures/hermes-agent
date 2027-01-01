@@ -65,6 +65,19 @@ def older_build():
         yield
 
 
+@contextmanager
+def older_writers():
+    """Inside, this process writes a board as a build before the mandatory rows did: ``records.prs``, ``reviews`` and
+    ``decisions`` also switch the writers. Boards keep such history, and such processes run on for a while."""
+    from hermes_cli import record_switch
+
+    now, record_switch.MANDATORY = record_switch.MANDATORY, frozenset()
+    try:
+        yield
+    finally:
+        record_switch.MANDATORY = now
+
+
 def columns(conn: sqlite3.Connection, table: str) -> list:
     return [r[1] for r in conn.execute(f"PRAGMA table_info({table})")]
 

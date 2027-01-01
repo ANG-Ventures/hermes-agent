@@ -22,7 +22,7 @@ import threading
 
 import pytest
 
-from cron import jobs
+from cron import jobs, store_pair
 
 
 pytestmark = pytest.mark.platforms("posix")  # POSIX-only: uid/gid ownership semantics
@@ -76,7 +76,7 @@ class TestSaveJobsOwnershipPreservation:
         monkeypatch.setattr(jobs.os, "geteuid", lambda: 0)
         monkeypatch.setattr(jobs.os, "getegid", lambda: 0)
         monkeypatch.setattr(
-            jobs.os, "chown", lambda path, uid, gid: chown_calls.append((str(path), uid, gid))
+            jobs.os, "chown", lambda path, uid, gid, **_: chown_calls.append((str(path), uid, gid))
         )
 
         jobs.save_jobs([{"id": "seed", "prompt": "updated"}])
@@ -130,6 +130,62 @@ class TestSaveJobsOwnershipPreservation:
 
         jobs.save_jobs([{"id": "seed", "prompt": "updated"}])  # must not raise
         assert jobs.load_jobs()[0]["prompt"] == "updated"
+
+
+@pytest.fixture()
+def root_writer(monkeypatch):
+    """This process as root; the list gets the real file each chown would change."""
+    given = []
+
+    def chown(path, _uid, _gid, *, follow_symlinks=True):
+        given.append(os.path.realpath(path) if follow_symlinks else os.fspath(path))
+
+    monkeypatch.setattr(jobs.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(jobs.os, "getegid", lambda: -1)  # no file is ours already
+    monkeypatch.setattr(jobs.os, "chown", chown)
+    return given
+
+
+STORE_WRITES = {
+    "save": ("jobs.json", lambda: jobs.save_jobs([{"id": "seed", "prompt": "new"}])),
+    "definitions": ("jobs.json", lambda: jobs._write_definitions_file([{"id": "seed", "prompt": "new"}])),
+    "mirror": (jobs._rs.RUNTIME_MIRROR_NAME, lambda: jobs._publish_runtime_mirror([{"id": "seed"}], None)),
+    "restore": ("jobs.json", lambda: store_pair._publish_jobs(jobs, jobs.JOBS_FILE, b'{"jobs": []}')),
+}
+
+
+@pytest.mark.require_symlinks
+@pytest.mark.parametrize("name, write", STORE_WRITES.values(), ids=STORE_WRITES)
+def test_root_hands_back_the_file_it_published_never_a_link(cron_store, tmp_path, monkeypatch, root_writer, name, write):
+    """A store file that is a link keeps working: the real file goes back to its owner. A link swapped in for
+    the published file (its folder is the gateway user's) does not get its target given away."""
+    jobs.save_jobs([{"id": "seed", "prompt": "old"}])
+    store_file, real, secret = cron_store / name, tmp_path / "real.json", tmp_path / "secret"
+    real.write_text('{"jobs": []}')
+    secret.write_text("root's")
+    store_file.unlink(missing_ok=True)
+    store_file.symlink_to(real)
+    root_writer.clear()
+    write()
+    assert store_file.is_symlink() and str(real) in root_writer
+
+    secured = []
+    monkeypatch.setattr(jobs, "_secure_file", secured.append)
+    write()
+    assert real in secured and store_file not in secured  # the shared helper refuses a link
+
+    def swap(path):  # runs between the publish and the chown
+        if path == store_file:
+            path.unlink()
+            path.symlink_to(secret)
+
+    store_file.unlink()
+    store_file.write_text('{"jobs": []}')
+    monkeypatch.setattr(jobs, "_secure_file", swap)
+    root_writer.clear()
+    write()
+    assert store_file.is_symlink() and str(store_file) in root_writer and str(secret) not in root_writer
+
 
 # =========================================================================
 # 2. Zombie-ticker surfacing (ticker_last_error marker)

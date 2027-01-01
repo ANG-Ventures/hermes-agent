@@ -435,8 +435,8 @@ def _assert_not_delegated_child_mutation(path: str | Path | None = None) -> None
     lineage's own board (``kanban_home()``).
 
     Reads are allowed: a child's :func:`connect` opens the existing DB with
-    ``PRAGMA query_only=ON`` and skips schema/migration writes. The only write
-    exception is :func:`add_comment` (append-only, author marked as subagent).
+    ``PRAGMA query_only=ON`` and skips schema/migration writes. The write
+    exceptions are :func:`add_comment` and :func:`record_attachment_read` (both append-only).
     """
     if _DELEGATED_CHILD_COMMENT_GRANT.get():
         return
@@ -755,6 +755,13 @@ def pin_first_board_resolution():
         yield
     finally:
         _PIN_FIRST_BOARD_RESOLUTION.reset(token)
+
+
+def claim_pin() -> str:
+    """What a record that names a swept board keeps beside the name, as ``db_pin``: the file the name was read under.
+    Empty without a pin, and then it is not kept."""
+    pin = _kanban_path_override("HERMES_KANBAN_DB")
+    return str(Path(pin).expanduser().resolve(strict=False)) if pin else ""
 
 
 @contextlib.contextmanager
@@ -4126,60 +4133,6 @@ def _resolve_birth_session(
         return UNHOMED_SESSION, None, None
     sid = (str(session_id).strip() if session_id else "")
     return (sid or UNHOMED_SESSION), None, None
-UNHOMED_BACKFILL_COMMENT = (
-    "origin: unknown (pre-stamp or cron) \u00b7 homed-by triage -- this card "
-    "had no home session; stamped '" + UNHOMED_SESSION + "' so no chat session "
-    "adopts it implicitly. The home session (or the triage sweep) re-homes "
-    "it with: hermes kanban update <id> --session <sid> --takeover \"<reason>\""
-)
-
-
-def find_homeless_open_tasks(conn: sqlite3.Connection) -> list[str]:
-    """Open (non-terminal, non-archived) cards with a NULL/empty home."""
-    return [
-        r["id"] for r in conn.execute(
-            "SELECT id FROM tasks WHERE (session_id IS NULL OR "
-            "TRIM(session_id) = '') AND status NOT IN ('done', 'archived') "
-            "ORDER BY created_at, id"
-        )
-    ]
-
-
-def backfill_unhomed(
-    conn: sqlite3.Connection, *, dry_run: bool = False, author: str = "kanban-home-lint"
-) -> list[str]:
-    """Stamp every homeless OPEN card ``unhomed`` + an explanatory comment.
-
-    Execution-lane write (no mutation actor): it restamps only rows that
-    have no home at all, so there is no home session to trespass on.
-    ``task_comments`` carries only a one-way ``session_ref`` fingerprint,
-    so a home cannot be recovered from comments; ``unhomed`` is the
-    honest value. Idempotent: a second run finds nothing.
-    """
-    ids = find_homeless_open_tasks(conn)
-    if dry_run:
-        return ids
-    done: list[str] = []
-    for tid in ids:
-        with write_txn(conn, allow_nested=True):
-            cur = conn.execute(
-                f"UPDATE tasks SET session_id = ?, {_kbn.HOME_NOT_RECORDED} WHERE id = ? AND "
-                "(session_id IS NULL OR TRIM(session_id) = '')",
-                (UNHOMED_SESSION, tid),
-            )
-            if cur.rowcount != 1:
-                continue
-            _kbn.home_changed(conn, tid)
-            _append_event(
-                conn, tid, "session_restamped",
-                {"session_id": UNHOMED_SESSION, "backfill": True},
-            )
-            # Same transaction as the stamp: a failed comment must roll the
-            # stamp back, or the next run skips the card and the audit
-            # comment is lost for good (C5 backfill, PR #987 review).
-            add_comment(conn, tid, author=author, body=UNHOMED_BACKFILL_COMMENT)
-        done.append(tid)
-    return done
 
 
 class ForeignSessionMutationError(ValueError):
@@ -8449,7 +8402,7 @@ def assign_task(
                 f"(changes_requested, status ready) or land/close the PR first."
             )
     implementer = None
-    with _krec.journal_at_commit(conn), write_txn(conn):
+    with _krec.journal_at_commit(conn, task_id), write_txn(conn):
         # Judge before any write, under the writer lock: the route the card
         # ends on is ``profile``'s (a send-back only moves the assignee), and
         # a pin cleared since the preflight is seen here (Prism 5df499a16242,
@@ -8814,7 +8767,7 @@ def _set_model_override_locked(
 
 def _force_author(actor):
     # A creator or audit label is not the identity approving the forced pin.
-    if record_switch.mode("decisions") != "off":
+    if record_switch.write_mode("decisions") != "off":
         who, proof = _krec.caller_proof()
         if proof == "operator":
             return who
@@ -10125,6 +10078,7 @@ def _insert_comment(
     _krp.record_comment(conn, task_id, body, run_id=run_id)
     _krstate.record_comment(conn, task_id, author, body, run_id=run_id)
     _krv.record_comment(conn, task_id, _krv.read_comment(author, body, run_id=run_id), cur.lastrowid)
+    _krd.record_comment(conn, task_id, _krd.read_comment(author, body, run_id=run_id, grant_id=None), cur.lastrowid, created_at)
     _krc.commented(conn, task_id, _krc.for_comment(conn, task_id, author, body, run_id), cur.lastrowid, created_at)
 
 
@@ -10774,15 +10728,14 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None, 
                 resume_status = _promotes_to(conn, row, failure_limit) if row is not None else None
                 if resume_status is None:
                     continue
-                if resume_status == "review":
-                    _krv.record_resume(conn, task_id)
-                conn.execute("UPDATE tasks SET status = ? WHERE id = ? AND status = ?",
-                             (resume_status, task_id, row["status"]))
-                _append_event(
-                    conn, task_id, "promoted",
-                    {"status": resume_status} if resume_status != "ready" else None,
-                )
-                promoted += 1
+                with _krec.one_card(conn, task_id, "promotion"):
+                    if resume_status == "review":
+                        _krv.record_resume(conn, task_id)
+                    conn.execute("UPDATE tasks SET status = ? WHERE id = ? AND status = ?",
+                                 (resume_status, task_id, row["status"]))
+                    _append_event(conn, task_id, "promoted",
+                                  {"status": resume_status} if resume_status != "ready" else None)
+                    promoted += 1
     except (sqlite3.Error, _krec.RecordsUnreadable):
         if judged:
             raise
@@ -11959,7 +11912,7 @@ def release_stale_claims(
                 reason="ttl_expired_worker_alive",
             )
             continue
-        with write_txn(conn):
+        with _krec.one_card(conn, row["id"], "expired claim") as step, write_txn(conn):
             if _dead_claim_release_voided(conn, row["id"], termination):
                 continue    # late worker evidence: the next sweep re-judges it (t_bf2c4ade)
             # Again under the write lock: an interpreter that bound since the check above
@@ -12000,6 +11953,8 @@ def release_stale_claims(
                 _kdb.park_event(conn, row["id"], outcome="reclaimed",
                                 retry_status=retry_status, run_id=run_id)
             reclaimed += 1
+        if step.refused:
+            continue
         # Own txn, after the reclaim commit (same shape as ``enforce_max_runtime``):
         # the run ended without a verdict, so it counts toward the breaker and a
         # trip flips the task to ``blocked`` + ``gave_up`` on top of ``reclaimed``.
@@ -12009,7 +11964,7 @@ def release_stale_claims(
         # ``review`` uncounted. A dispatcher reviewer run (spawn failed, wedged)
         # still counts: that loop is what the breaker exists for.
         if not operator_review and not _kbd._kdg.never_started(conn, row["id"], row["current_run_id"], row["claim_lock"]):
-            _record_task_failure(
+            _krec.count_failure(
                 conn, row["id"], error,
                 outcome="reclaimed", failure_limit=failure_limit,
                 release_claim=False, end_run=False, closed_run_id=run_id,
@@ -13220,15 +13175,15 @@ def complete_task(
     candidate = get_task(conn, task_id)
     # An external close also takes a ``triage`` card: the external-wait card
     # parked there by a block loop is exactly what the verb exists to end.
-    closable = ('running', 'ready', 'blocked', 'review') + (('triage',) if external else ())
+    closable = ('running', 'ready', 'blocked', 'review') + (('triage',) if external else ()) \
+        + (('todo',) if _operator_todo(candidate) else ())
     # An operator closes a ``scheduled`` card in one step (t_63ebf58b): no unblock first, so no
     # lifecycle-repair review_requested and no park-return wake for a card that is done seconds later.
     # t_83fe8bf2: and a ``triage`` card too: one routed to triage after its PR merged needed a hand archive.
     if scheduled_ok and expected_run_id is None:
         closable += ('scheduled', 'triage')
-    if candidate is None or expect_status not in (None, candidate.status) or (candidate.status not in closable and not _operator_todo(candidate)):
-        return False
-    if expected_run_id is not None and candidate.current_run_id != expected_run_id:
+    if candidate is None or expect_status not in (None, candidate.status) or candidate.status not in closable \
+            or (expected_run_id is not None and candidate.current_run_id != expected_run_id):
         return False
     # A card parked from review closes as the review approval the unblock+complete pair recorded.
     parked_review = (candidate.status == "scheduled"
@@ -13769,10 +13724,10 @@ def complete_task(
                                   + [pr for pr in routed_own if pr.lower() not in have])
     from hermes_cli import kanban_ran_on as _kro   # before the write lock
     acceptance = _dry.gate(prepare_acceptance, conn, task_id, expected_run_id, metadata, superseded=content_survivors,
-                           routed=routed_own, abandoned=bind_abandoned, query_fn=_closed_query)
+                           routed=routed_own, abandoned=bind_abandoned, query_fn=_closed_query, closable=closable)
     if acceptance is False:
         return False
-    with _krec.journal_at_commit(conn), write_txn(conn):
+    with _krec.journal_at_commit(conn, task_id), write_txn(conn):
         # Parent completion is a hard invariant even for direct human review
         # approval. A parent may have been reopened after this task entered
         # ``review`` or ``running``.
@@ -14388,7 +14343,7 @@ def edit_task(
         field for field, value in (("title", title), ("body", body), ("priority", priority))
         if value is not None
     ]
-    with write_txn(conn):
+    with _krec.journal_at_commit(conn), write_txn(conn):
         status = _task_status(conn, task_id)
         if status is None or (result is not None and status != "done"):
             return False
@@ -14424,15 +14379,8 @@ def edit_task(
             if metadata is not None:
                 changed_fields.append("metadata")
             run = conn.execute(
-            """
-            SELECT id FROM task_runs
-             WHERE task_id = ?
-               AND outcome = 'completed'
-             ORDER BY COALESCE(ended_at, started_at, 0) DESC, id DESC
-             LIMIT 1
-            """,
-            (task_id,),
-        ).fetchone()
+                "SELECT id, metadata FROM task_runs WHERE task_id = ? AND outcome = 'completed' "
+                "ORDER BY COALESCE(ended_at, started_at, 0) DESC, id DESC LIMIT 1", (task_id,)).fetchone()
             if run is None:
                 run_id = _synthesize_ended_run(
                     conn, task_id, outcome="completed", summary=handoff_summary, metadata=metadata,
@@ -14441,10 +14389,9 @@ def edit_task(
                 run_id = int(run["id"])
                 conn.execute("UPDATE task_runs SET summary = ? WHERE id = ?", (handoff_summary, run_id))
                 if metadata is not None:
-                    conn.execute(
-                        "UPDATE task_runs SET metadata = ? WHERE id = ?",
-                        (json.dumps(metadata, ensure_ascii=False), run_id),
-                    )
+                    conn.execute("UPDATE task_runs SET metadata = ? WHERE id = ?",
+                                 (json.dumps(metadata, ensure_ascii=False), run_id))
+            _krp.record_edited(conn, task_id, _json_dict(run["metadata"]) if run else None, metadata, run_id=run_id)
             _append_event(
                 conn, task_id, "edited",
                 {
@@ -15502,7 +15449,7 @@ def block_task(
         except ValueError as exc:
             raise BlockRefused(str(exc)) from None
     recurrences = 0
-    with _krec.journal_at_commit(conn), write_txn(conn):
+    with _krec.journal_at_commit(conn, task_id), write_txn(conn):
         cur_row = conn.execute(
             "SELECT status, block_kind, block_recurrences, claim_lock, current_run_id, body FROM tasks WHERE id = ?",
             (task_id,),
@@ -17284,6 +17231,7 @@ def request_changes(
             _krp.record_comment(conn, task_id, coverage_body, run_id=int(current_run_id))
             _krv.record_comment(conn, task_id, sent := _krv.sent_back(conn, task_id, said, run_id=int(
                 current_run_id), held_run=expected_run_id, session_ref=session_ref, machine=kind == "machine"), comment_cur.lastrowid)
+            _krd.record_send_back(conn, task_id, comment_author, coverage_body, int(current_run_id), comment_cur.lastrowid, now)
             _append_event(
                 conn, task_id, "commented",
                 {"author": comment_author, "len": len(coverage_body)},
@@ -17366,7 +17314,7 @@ def request_changes(
         return True, implementer
 
     try:
-        with _krec.journal_at_commit(conn), write_txn(conn, allow_nested=nested):
+        with _krec.journal_at_commit(conn, task_id, proven["ahead"]), write_txn(conn, allow_nested=nested):
             ok, detail = _in_txn()
             # A refusal rolls back everything this call wrote: the opened
             # claim AND a posted coverage comment the gate just rejected
@@ -17540,7 +17488,7 @@ def request_sendback(
     for key in ("implementer", "reviewer", *RESUME_PHASE_KEYS):
         record.pop(key, None)
 
-    with _krec.journal_at_commit(conn), write_txn(conn):
+    with _krec.journal_at_commit(conn, task_id), write_txn(conn):
         row = conn.execute(
             "SELECT status, assignee, current_run_id FROM tasks WHERE id = ?", (task_id,),
         ).fetchone()
@@ -18276,8 +18224,9 @@ def requeue_host_transient_blocks(
             f"kind=transient for a host condition: {reason[:300]}"
         )
         guard = {'expect_host_wait': wait_ids[task_id]} if task_id in wait_ids else {}
-        if unblock_task(conn, task_id, comment=("kanban-dispatcher", body, None, None), **guard):
-            out.append(task_id)
+        with _krec.one_card(conn, task_id, "host recovered"):
+            if unblock_task(conn, task_id, comment=("kanban-dispatcher", body, None, None), **guard):
+                out.append(task_id)
     return out
 
 
@@ -18521,13 +18470,14 @@ def triage_resolve_task(
             return False, close_on_error
         _run_id, _sess_ref = _inline_comment_provenance(task_id)
         said = _krv.read_comment(actor, f"TRIAGE-RESOLVE -> {to}: {reason}", run_id=_run_id)
+        rulings = _krd.read_comment(actor.strip(), f"TRIAGE-RESOLVE -> {to}: {reason}", run_id=_run_id, grant_id=None)
         gate = _krc.for_comment(conn, task_id, actor, f"TRIAGE-RESOLVE -> {to}: {reason}", _run_id)
         ahead = _actors.look_ahead(conn, task_id, actor, run_id=_run_id)
 
     from hermes_cli.kanban_ruling_citation import validate_fields
     validate_fields(conn, [("reason", reason)])
     now = int(time.time())
-    with _krec.journal_at_commit(conn), write_txn(conn):
+    with _krec.journal_at_commit(conn, task_id), write_txn(conn):
         row = conn.execute(
             "SELECT status FROM tasks WHERE id = ?", (task_id,),
         ).fetchone()
@@ -18602,6 +18552,7 @@ def triage_resolve_task(
             _krstate.record_comment(conn, task_id, actor, reason, run_id=_run_id)
             _krp.record_comment(conn, task_id, reason, run_id=_run_id)
             _krv.record_comment(conn, task_id, said, cur.lastrowid)
+            _krd.record_comment(conn, task_id, rulings, cur.lastrowid, now)
             _krc.commented(conn, task_id, gate, cur.lastrowid, now)
         _append_event(
             conn, task_id, "triage_resolved",
@@ -18792,7 +18743,7 @@ def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None,
     # it was never signalled, and its workspace was reaped. Inside the txn a
     # later stamp is fenced by _set_worker_pid's run check (the run is ended
     # below) and the spawner terminates that orphan.
-    with _krec.journal_at_commit(conn), write_txn(conn, journals=True):
+    with _krec.journal_at_commit(conn, task_id), write_txn(conn, journals=True):
         if reparent:
             _reparent_children(conn, task_id, reparent)
         elif not release_children:
@@ -19784,7 +19735,7 @@ def _release_claim_for_workspace_refusal(conn, task_id, result, reason, *, expec
     stranded = bool(task.workspace_path) and reason.startswith((
         "stranded_by_mount_loss:", "workspaces_root_unmounted:",
     ))
-    with write_txn(conn):
+    with _krec.one_card(conn, task_id, "workspace refusal"), write_txn(conn):
         row = conn.execute(
             "SELECT status, current_run_id FROM tasks WHERE id=?", (task_id,),
         ).fetchone()
@@ -19968,7 +19919,7 @@ def idle_apollo_todos(conn: sqlite3.Connection, cutoff: int, limit: int,
     sql = """
         SELECT t.id, max(t.created_at, coalesce((
             SELECT max(e.created_at) FROM task_events e WHERE e.task_id = t.id
-            AND e.kind NOT IN ('mechanical_wake', 'needs_operator')
+            AND e.kind NOT IN ('mechanical_wake', 'needs_operator', 'attachment_read')
         ), t.created_at)) AS quiet_since
         FROM tasks t WHERE t.status = 'todo' AND t.assignee = 'human:apollo'
         AND t.next_eligible_at IS NULL AND t.created_at <= ?
@@ -22398,7 +22349,7 @@ def detect_progress_stalls(
         ).fetchone()[0]
         escalate = attempts >= 2
         reason = f"worker progress stalled for {age}s; {evidence['signals']}; heartbeat age {evidence['heartbeat_age_seconds']}s"
-        with _krec.journal_at_commit(conn), write_txn(conn):
+        with _krec.one_card(conn, row["id"], "stalled worker") as step, _krec.journal_at_commit(conn, row["id"]), write_txn(conn):
             if _dead_claim_release_voided(conn, row["id"], termination):
                 continue    # late worker evidence: the next pass re-judges it (t_bf2c4ade)
             retry_status = _retry_status_for_run(conn, row["id"], rid)
@@ -22421,7 +22372,8 @@ def detect_progress_stalls(
             if not escalate and status == _kdb.PARKED_STATUS:
                 _kdb.park_event(conn, row["id"], outcome="stalled",
                                 retry_status=retry_status, run_id=ended)
-        reclaimed.append(row["id"])
+        if not step.refused:
+            reclaimed.append(row["id"])
     return reclaimed
 ORPHANED_TERMINAL_TASK_OUTCOME = "orphaned_terminal_task"
 
@@ -24199,10 +24151,11 @@ def _card_skills_refused(conn, task_id, assignee, result, *, dry_run, confirm=No
         return True
     _log.warning("PHASE=kanban_skill_refused task=%s assignee=%s missing=%s",
                  task_id, assignee, ",".join(missing))
-    if block_task(conn, task_id, reason=reason, kind="capability", require_unclaimed_ready=confirm is not None):
-        with write_txn(conn):
-            _append_event(conn, task_id, "skill_refused",
-                          {"assignee": assignee, "missing": missing})
+    with _krec.one_card(conn, task_id, "missing skill"):
+        if block_task(conn, task_id, reason=reason, kind="capability", require_unclaimed_ready=confirm is not None):
+            with write_txn(conn):
+                _append_event(conn, task_id, "skill_refused",
+                              {"assignee": assignee, "missing": missing})
     return True
 
 
@@ -24826,226 +24779,6 @@ def _retention_seconds(older_than_seconds: int) -> int:
     return older_than_seconds
 
 
-def backfill_notify_sub_user_ids(
-    conn: sqlite3.Connection,
-    resolve_identity: Callable[[dict], Optional[Mapping[str, Any]]],
-    *,
-    dry_run: bool = False,
-    evidence_unavailable: bool = False,
-) -> list[dict]:
-    """Backfill missing session-key identity on legacy subscription rows.
-
-    The wake rebuilds its :class:`SessionSource` from ``user_id``,
-    ``user_id_alt``, and ``scope_id``. Rows written before those fields were
-    fully plumbed can therefore wake the WRONG session: alt-keyed adapters use
-    ``user_id_alt or user_id`` for the participant segment, while Slack inserts
-    ``scope_id`` before the chat id.
-
-    ``resolve_identity`` receives a row dict and returns a mapping containing
-    the complete identity observed in durable gateway routing, or ``None``.
-    Returning ``None`` MUST leave the row untouched. A cron / CLI / home-channel
-    subscription is legitimately user-less, and inventing an identity would
-    route a system notification into some human's private session. The caller
-    owns that evidence and refuses chats with zero or multiple candidates; this
-    function owns the fill-a-hole-only write. ``evidence_unavailable``
-    distinguishes an empty but readable index from a failed index read, so even
-    named-but-incomplete rows remain visible in the operator report.
-
-    Existing values are authoritative and are never overwritten. In particular,
-    an alt id is added to a named row only when the routing entry's raw
-    ``user_id`` agrees, preventing a different participant's alt id from being
-    grafted onto the row. Rows for platforms that legitimately have no alt or
-    scope stay idempotent: if the resolver supplies no missing value, the row is
-    omitted from the result instead of being reported forever.
-
-    Returns records for rows changed (or changeable under ``dry_run``) and for
-    incomplete rows that could not be repaired safely. Each record includes all
-    fields, ``backfilled_fields``, and ``action`` (``"backfilled"``,
-    ``"skipped_no_evidence"``, ``"skipped_evidence_unavailable"``, or
-    ``"skipped_raced"``).
-    """
-    rows = conn.execute(
-        """
-        SELECT n.task_id, n.platform, n.chat_id, n.chat_type, n.thread_id,
-               n.user_id, n.user_id_alt, n.scope_id, n.notifier_profile,
-               n.delivery_metadata, t.session_id AS creator_session_id
-          FROM kanban_notify_subs AS n
-          LEFT JOIN tasks AS t ON t.id = n.task_id
-         WHERE n.user_id IS NULL OR n.user_id = ''
-            OR n.user_id_alt IS NULL OR n.user_id_alt = ''
-            OR n.scope_id IS NULL OR n.scope_id = ''
-        """
-    ).fetchall()
-
-    fields = ("user_id", "user_id_alt", "scope_id")
-
-    def _clean(value: Any) -> str:
-        return str(value or "").strip()
-
-    results: list[dict] = []
-    pending: list[dict[str, Any]] = []
-    for row in rows:
-        item = dict(row)
-        if is_unhomed(item.get("creator_session_id")):
-            # The 'unhomed' sentinel means "no creator provenance", exactly
-            # like a legacy NULL. Normalize at this reader so no resolver can
-            # mistake it for a raw session id and adopt on lane evidence.
-            item["creator_session_id"] = None
-        if "delivery_metadata" in item:
-            item["delivery_metadata"] = _decode_notify_delivery_metadata(
-                item.get("delivery_metadata")
-            )
-        try:
-            raw_identity = resolve_identity(item)
-        except Exception:
-            raw_identity = None
-        if isinstance(raw_identity, Mapping):
-            resolved = {
-                field: _clean(raw_identity.get(field)) for field in fields
-            }
-        else:
-            # Compatibility with the original user-id-only callback contract.
-            resolved = {
-                "user_id": _clean(raw_identity),
-                "user_id_alt": "",
-                "scope_id": "",
-            }
-        existing = {field: _clean(item.get(field)) for field in fields}
-        row_key = {
-            "task_id": item["task_id"],
-            "platform": item["platform"],
-            "chat_id": item["chat_id"],
-            "thread_id": item.get("thread_id") or "",
-        }
-
-        if not any(resolved.values()):
-            # A readable index with no matching creator evidence is still an
-            # incomplete row, not "nothing to repair". Keep it visible while
-            # refusing to invent identity.
-            results.append({
-                **row_key,
-                **{field: existing[field] or None for field in fields},
-                "backfilled_fields": [],
-                "action": (
-                    "skipped_evidence_unavailable"
-                    if evidence_unavailable else "skipped_no_evidence"
-                ),
-            })
-            continue
-
-        conflicts = any(
-            existing[field]
-            and resolved[field]
-            and existing[field] != resolved[field]
-            for field in fields
-        )
-        # ``user_id_alt`` outranks ``user_id`` in build_session_key. Never graft
-        # an alt id onto a named row unless the same routing entry proves its
-        # lower-priority raw id is the row's existing owner.
-        if (
-            resolved["user_id_alt"]
-            and existing["user_id"]
-            and resolved["user_id"] != existing["user_id"]
-        ):
-            conflicts = True
-        if conflicts:
-            if not existing["user_id"] and not existing["user_id_alt"]:
-                results.append({
-                    **row_key,
-                    **{field: existing[field] or None for field in fields},
-                    "backfilled_fields": [],
-                    "action": "skipped_no_evidence",
-                })
-            continue
-
-        backfilled_fields = [
-            field for field in fields if not existing[field] and resolved[field]
-        ]
-        if not backfilled_fields:
-            continue
-        final_identity = {
-            field: existing[field] or resolved[field] or None for field in fields
-        }
-        result = {
-            **row_key,
-            **final_identity,
-            "backfilled_fields": backfilled_fields,
-            "action": "backfilled",
-        }
-        if dry_run:
-            results.append(result)
-        else:
-            pending.append({
-                "identity": {**row_key, **resolved},
-                "result": result,
-            })
-
-    if pending:
-        with write_txn(conn):
-            for change in pending:
-                identity = change["identity"]
-                row_params = (
-                    identity["task_id"], identity["platform"],
-                    identity["chat_id"], identity["thread_id"],
-                )
-                cursor = conn.execute(
-                    """
-                    UPDATE kanban_notify_subs
-                       SET user_id = CASE
-                               WHEN user_id IS NULL OR user_id = ''
-                               THEN COALESCE(NULLIF(?, ''), user_id)
-                               ELSE user_id END,
-                           user_id_alt = CASE
-                               WHEN user_id_alt IS NULL OR user_id_alt = ''
-                               THEN COALESCE(NULLIF(?, ''), user_id_alt)
-                               ELSE user_id_alt END,
-                           scope_id = CASE
-                               WHEN scope_id IS NULL OR scope_id = ''
-                               THEN COALESCE(NULLIF(?, ''), scope_id)
-                               ELSE scope_id END,
-                           conversation_id = NULL
-                     WHERE task_id = ? AND platform = ?
-                       AND chat_id = ? AND thread_id = ?
-                       AND (user_id IS NULL OR user_id = '' OR user_id = ?)
-                       AND (user_id_alt IS NULL OR user_id_alt = ''
-                            OR user_id_alt = ?)
-                       AND (scope_id IS NULL OR scope_id = '' OR scope_id = ?)
-                    """,
-                    (
-                        identity["user_id"], identity["user_id_alt"],
-                        identity["scope_id"], *row_params,
-                        identity["user_id"], identity["user_id_alt"],
-                        identity["scope_id"],
-                    ),
-                )
-                if cursor.rowcount:
-                    results.append(change["result"])
-                    _kbn.record_home(conn, identity["task_id"])
-                    continue
-
-                # Another writer changed or deleted the row after the scan. The
-                # tuple guards correctly refused a partial/interleaved repair;
-                # report that refusal instead of claiming a write that did not
-                # commit.
-                current = conn.execute(
-                    """
-                    SELECT user_id, user_id_alt, scope_id
-                      FROM kanban_notify_subs
-                     WHERE task_id = ? AND platform = ?
-                       AND chat_id = ? AND thread_id = ?
-                    """,
-                    row_params,
-                ).fetchone()
-                raced = dict(change["result"])
-                raced.update({
-                    field: (_clean(current[field]) or None) if current else None
-                    for field in fields
-                })
-                raced["backfilled_fields"] = []
-                raced["action"] = "skipped_raced"
-                results.append(raced)
-    return results
-
 # Task statuses at which a notify subscription has served its purpose. The
 # notifier consumers (gateway ``_kanban_notifier_watcher`` and the TUI poller)
 # delete a subscription once it has DELIVERED the events it claimed while the
@@ -25257,6 +24990,7 @@ def explain_complete_refusal(
     task_id: str,
     *,
     expected_run_id: Optional[int] = None,
+    expect_status: Optional[str] = None,
 ) -> str:
     """Why ``complete_task`` returned False, in one clause, read after the fact.
 
@@ -25286,6 +25020,8 @@ def explain_complete_refusal(
     if task.status not in closable and not _operator_todo(task):
         return (f"status is {task.status!r}; complete needs running/ready/blocked/review "
                 f"(scheduled or triage from an operator, or todo on a human-assigned operator card)")
+    if expect_status not in (None, task.status):
+        return f"status is {task.status!r}, not the expected {expect_status!r}"
     if expected_run_id is not None and task.current_run_id != expected_run_id:
         return (
             f"run {expected_run_id} is no longer the current run "
@@ -25293,22 +25029,15 @@ def explain_complete_refusal(
         )
     if not _parents_satisfied(conn, task_id):
         return "a parent task is not done"
-    # The PR acceptance gate refuses by recording a receipt as the card's newest event;
-    # name it instead of guessing at a race (t_b5b407c8).
-    last = conn.execute(
-        "SELECT kind, payload FROM task_events WHERE task_id = ? ORDER BY id DESC LIMIT 1",
-        (task_id,),
-    ).fetchone()
-    if last is not None and last["kind"] == "pr_acceptance":
-        try:
-            receipt = json.loads(last["payload"] or "{}")
-        except (TypeError, ValueError):
-            receipt = {}
-        if not receipt.get("ok"):
-            stage = f" at stage '{receipt['stage']}'" if receipt.get("stage") else ""
-            return (f"PR acceptance refused ({receipt.get('classification', 'unknown')}{stage}): "
-                    f"{receipt.get('detail') or ''} {receipt.get('recovery') or ''}").strip()
-    return f"refused while status is {task.status!r} (state changed concurrently?)"
+    from hermes_cli.kanban_pr_acceptance_store import recorded_refusal
+    recorded = recorded_refusal(conn.execute(
+        "SELECT kind, payload FROM task_events WHERE task_id = ? ORDER BY id DESC LIMIT 1", (task_id,)).fetchone())
+    if recorded:
+        return recorded
+    # Every refusal with a standing cause is named above; what is left is a status, run or contract that moved
+    # between the first check and the write.
+    return (f"the card changed while the close was being checked (now status is {task.status!r}); "
+            "nothing was written, run it again")
 
 
 def latest_summary(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
@@ -25456,13 +25185,12 @@ from hermes_cli.kanban_db_notify import (
     ONE_WAKER_INDEX,
     _ensure_single_waker_index,
     card_waker,
-    _decode_notify_delivery_metadata,
     _drop_notify_subs,
     _log_sub_kept,
     _notify_sub_admission,
     card_home_chat,
     dedupe_notify_subs,
-    notify_chat_is_live,
+    notify_chat_is_live, record_attachment_read,
 )
 
 

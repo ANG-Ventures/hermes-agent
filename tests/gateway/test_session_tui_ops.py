@@ -2,6 +2,8 @@
 import asyncio
 import json
 import os
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -63,6 +65,31 @@ def test_session_export_returns_the_rendered_transcript_for_the_client_to_write(
                                        ({}, 'invalid_params')]:
                     assert (await rpc(ws, 'session.export', **params))['error']['message'] == reason, params
         asyncio.run(probe())
+
+
+@pytest.mark.platforms("linux")
+def test_a_save_of_a_session_in_a_file_of_its_own_names_the_command_to_run(tmp_path, capsys):
+    """The wire message is the bare code; the detail says what to run, and the terminal client prints it."""
+    from hermes_cli.cli_session_mixin import _print_save_refusal
+    from hermes_cli.gateway_client import GatewayRPCError, _bounded_error_data
+
+    with owner(tmp_path) as (home, _peer, desc):
+        async def probe():
+            async with websocket(home, desc) as ws:
+                sid = (await rpc(ws, 'session.create', request_id='file', source='tui', toolsets=[]))['result']['session_id']
+                await rpc(ws, 'prompt.submit', session_id=sid, input_id='first', text='SAVE_ME')
+                await settled(home)
+                with closing(sqlite3.connect(home / 'state.db')) as conn:  # the registry's word for a heated session
+                    if not conn.execute("SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'file_state'").fetchone():
+                        conn.execute('ALTER TABLE sessions ADD COLUMN file_state TEXT')
+                    conn.execute("UPDATE sessions SET file_state = 'file'")
+                    conn.commit()
+                return sid, [(await rpc(ws, method, session_id=sid))['error'] for method in ('session.save', 'session.export')]
+        sid, refused = asyncio.run(probe())
+    for error in refused:
+        assert error['message'] == 'session_in_file'
+        _print_save_refusal(GatewayRPCError(error['message'], error['code'], _bounded_error_data(error['data'])))
+        assert f'`hermes sessions fold {sid}`' in capsys.readouterr().out
 
 
 @pytest.mark.platforms("linux")

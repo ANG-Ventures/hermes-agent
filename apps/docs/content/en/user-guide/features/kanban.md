@@ -1395,9 +1395,60 @@ reads itself with its tools: the card, its comments, the PR with its checks and 
 logs. Neither kind can change the board. A write is refused, except a comment, which is marked
 as a subagent's. The helper returns a verdict, and the gateway checks it and carries it out.
 
+With `delegation.boomerang.wake_child.lean: true` (default `false`) a separate helper starts small:
+
+- its brief says what each allowed action means and which verdict the gateway accepts, so it loads no
+  skill for that
+- it has ten tools (`terminal`, `process_manage`, `read_file`, `write_file`, `patch`, `search_files`,
+  `execute_code`, `skill_view`, `skill_search`, `lcm_status`), less any the chat leaves out, and no
+  MCP tools. A `toolsets` cap on a [delegation route](delegation.md#delegation-strategies-delegationbackend)
+  does not limit it: a helper runs on the chat's own route or on one set under `wake_child`, and
+  neither carries a cap
+- its skills index lists the skills such helpers load; it can still find and load every other one with
+  `skill_search` and `skill_view`
+
+The key is read each time a helper starts, so a change needs no restart and leaves running helpers
+alone. A copy is the same with the key on or off, and so is a helper that runs on a pool host.
+
+```bash
+hermes config set delegation.boomerang.wake_child.lean true
+```
+
 A separate helper cannot know what is only in the chat: a decision, an exception or a
 preference that was said there and written down nowhere else. Put decisions in a comment on
 the card, where every helper reads them.
+
+**More bookkeeping for one chat's helpers.** By default a helper settles few events itself and passes
+the rest to the chat. This key lets the helpers of one chat's cards do more:
+
+```bash
+hermes config set delegation.boomerang.wake_child.wide_actions.20261231_004328_33bff217 true
+```
+
+| Event | The helper may also |
+|---|---|
+| a worker finished (`completed`) | drop a follow-up with a reason, leave a note |
+| a report on a card (`mechanical_wake`) | close, park, resolve the finished job's obligation, drop a follow-up, leave a note |
+| a park that ran out (`review_park_return`) | close, park again, drop a follow-up |
+
+- **Off** is the default: no entry, or anything but `true`. The key is read at each event and again at
+  each verdict, with no restart. `hermes config unset` on the same key turns it off. The id is that of the
+  session the chat has now, also for a card made in an older session of it; after `/new` set the new one.
+- **Close** asks the installation's card closer first (`scripts/kanban-review-merge-pass.py` in the Hermes root, as
+  a dry run). When it says no, or is not installed, the event goes to the chat with the reason. A card
+  with an open PR, a `merge-hold:` comment, `operator-read: required`, another open obligation or a
+  card that waits for it (by a link, or parked on any board with `card_done:<its id>`) is never closed. Nor is one whose merged PR the board cannot tie to the card, by
+  its branch for example.
+- **Park** takes only a card in review, and needs the time it comes back. It may also end early on
+  `pr_merged:<owner/repo#n>` or `card_done:<card id>`.
+- No verdict starts a worker.
+- **The chat** gets no turn for an event its helper finished. One line per event comes with the next
+  message the chat gets for any reason, and the full text is a comment on the card. A line stays until the
+  chat's transcript has it, for at most three messages.
+- A report type on `kanban.wake_window.straight_to_chat` keeps its helper in such a chat.
+- **Stop one action for every chat** with an empty file in `state/` of the Hermes root (in a profile's own
+  `state/` it stops that profile's chats): `boomerang-wake-close.disabled`,
+  `-park`, `-resolve-obligation`, `-drop-followup` or `-note` in the same form.
 
 The trade, measured from 2026-12-30 to 2027-01-01 on one fleet (yours will differ):
 
@@ -1468,10 +1519,13 @@ delegation:
     wake_child:
       placement:
         main_train: pool     # results of a main-branch train; the only type that can say pool
-      pool_profile: helper   # required for pool: the worker profile whose settings and logins the host is sent
+      pool_profile: helper   # required for pool: the worker profile whose settings the host is sent, and the login of the child's model routes
 ```
 
 Both settings are read from the gateway's own `config.yaml`, also for a chat of another profile.
+Nothing else of the profile's `.env` is sent, so a pool child has no memory store, and a web
+search backend that needs a key does not work in it. Its processes start with a fixed list of the
+host's environment variables.
 A pool child reads the card first, in code. Its only board tools are `kanban_show`,
 `kanban_attachments` and `kanban_attachment_read`, each for the event's own card only, and its answer
 is one record on the card (`boomerang_helper_answer`) that names the newest card event it saw.
@@ -1481,7 +1535,9 @@ other card, any other command, and everything once the event has its answer.
 The gateway applies the answer once, and only if nothing that matters has happened to the card
 since: a status change, a send-back, a new PR head, or a comment by a person or a worker. An
 answer that came too late goes to the chat as a reading, marked `card moved since` (or `PR head could not be read`). The child
-is ended 10 minutes after it got its host, does not count against `max_concurrent`, and
+may run on any ready pool host with either of the last two deployed versions, so a deploy that has
+not reached every host yet does not hold it up; when no host is free within a minute, the reason says
+how many hosts had which version. It is ended 10 minutes after it got its host, does not count against `max_concurrent`, and
 survives a gateway restart. When there is no answer, the event goes to the chat as it is, under
 `no helper answer: <reason>`. `<HERMES_HOME>/logs/kanban-helpers.log` has one line at each
 start and end, with the host and the seconds per model call and per tool call. To go back, set
@@ -1547,6 +1603,30 @@ acted on since the event (it closed the card, sent it back or approved it). That
 holds for a combined message that waits behind the chat's running turn: a card's line
 leaves it when all its events are overtaken. The reason is in the wake ledger.
 
+#### Send-backs whose worker is already running again
+
+With `kanban.wake_window.sendback_line_only: true`, the line of a send-back
+(`changes_requested`, `prism-sendback`) starts no turn while the card's worker is on it
+again. The line waits in the window and leaves with the next card message the chat gets for
+any other reason; a person's message or a background job's result does not take it along.
+It fills the room the other cards leave under `max_cards`, so with `max_cards: 1` it leaves
+only with another wake of its own card. It needs the window (`min_wait` above `0`) and the
+event's type on `straight_to_chat`; otherwise, and with the key off (the default), nothing
+changes. The key is read at every event and while a line waits, with no restart.
+
+"On it again" is read from the board: a worker claimed the card after the send-back, and
+that run is open, or it ended by handing the work back (`review_requested` or `completed`).
+A run that began before the send-back, or a reviewer's run, does not count. The board is
+asked when the event arrives, every 10 seconds while the line waits, and right before a
+message leaves, so a worker that starts within `min_wait` counts too. A chat that gets the
+event at once under `quiet_first` gets it before its worker has started, and so as a turn.
+
+When the run ends any other way (crash, timeout, block, reclaim), the line is an ordinary
+wake again: its wait counts from the event, so it normally leaves within 10 seconds of the
+board recording the end. The same happens when the board cannot be read, and after a gateway
+restart the board is asked again. The `reason` in the wake ledger says which run was read and
+that the line starts no turn, or why it may start one again.
+
 #### The wake ledger
 
 Each wake that ends adds one line of JSON to
@@ -1595,8 +1675,8 @@ every wake, with no restart. Questions between sessions
 
 | Key | Default | Description |
 | --- | --- | --- |
-| `wake_defer_ceiling_s` | `1200` | A wake the contention gate (`wake_load_gate`) downgrades for a HUMAN-owned card (a `human:*` assignee or reviewer; kinds `review_requested`, `blocked`, `block_loop_detected`) is DEFERRED, never dropped: the passive line posts as usual and a pending-wake row (`<HERMES_HOME>/gateway/kanban_pending_wakes.json`, survives restart) is re-evaluated every notifier poll. The wake fires with its original handoff text plus `(deferred Nm under <reason>)` when the gate clears or after this many seconds, whichever comes first; a row whose owner acted on the card meanwhile, or whose card went done/archived, is dropped with a `kanban wake deferred dropped` log line. For a human-owned wake the HOST half of the gate is the dispatcher LoadGate's `proc_paused` state, not load1 alone; the lane-headroom probe still applies. |
-| `wake_window` | `{min_wait: 0, per_event: 0, max_wait: 0, quiet_first: 0, max_cards: 12, straight_to_chat: []}` | How long the card wakes for one chat wait, so that they leave as one combined message. Seconds, read at every release: `hermes config set kanban.wake_window.min_wait 120` needs no restart. `kanban.wake_window.min_wait`: the message leaves this long after the first waiting wake; `0` turns the window off. `kanban.wake_window.per_event`: and not before this long after the latest wake that joined. `kanban.wake_window.max_wait`: but never later than this after the first one; `0` means no later than `min_wait`. `kanban.wake_window.quiet_first`: a chat that got no card message for this long gets the next wake at once; `0` is off. `kanban.wake_window.max_cards`: most cards in one message, the rest follow right behind it. A blocked worker's wake never waits and takes everything that waits for its chat along. Each card has one line with all its wake says (handoff, review reason, red PR), the newest event first and its older ones after `also:`. Waiting wakes are kept in `kanban_pending_wakes.json` and survive a restart. Each release writes one `kanban_wake_window release` log line with the chat, the events, the cards, the oldest wait, the rule (`min`, `per_event`, `max`, `quiet_first`, `blocked`, or `retry` after the chat refused it) and the numbers it used. While `min_wait` is above `0`, the older hold of ten minutes per card is off. `kanban.wake_window.straight_to_chat`: the card events that start no helper, see [Events that skip the helper](#events-that-skip-the-helper). |
+| `wake_defer_ceiling_s` | `1200` | A wake the contention gate (`wake_load_gate`) downgrades is DEFERRED, never dropped, whatever its kind and whoever owns the card: the passive line posts as usual and a pending-wake row (`<HERMES_HOME>/gateway/kanban_pending_wakes.json`, survives restart) is re-evaluated every notifier poll. The wake fires with its original handoff text plus `(deferred Nm under <reason>)` when the gate clears or after this many seconds, whichever comes first; a row whose owner acted on the card meanwhile, or whose card went done/archived, is dropped with a `kanban wake deferred dropped` log line. A wake the card's owner already got from the owner side meanwhile is not sent again. Each event gets a `deferred` row with the reason in `<HERMES_HOME>/logs/kanban-wake-releases/`, and one for how it ended. For a human-owned card (a `human:*` assignee or reviewer) the HOST half of the gate is the dispatcher LoadGate's `proc_paused` state, not load1 alone; the lane-headroom probe still applies. |
+| `wake_window` | `{min_wait: 0, per_event: 0, max_wait: 0, quiet_first: 0, max_cards: 12, straight_to_chat: [], sendback_line_only: false}` | How long the card wakes for one chat wait, so that they leave as one combined message. Seconds, read at every release: `hermes config set kanban.wake_window.min_wait 120` needs no restart. `kanban.wake_window.min_wait`: the message leaves this long after the first waiting wake; `0` turns the window off. `kanban.wake_window.per_event`: and not before this long after the latest wake that joined. `kanban.wake_window.max_wait`: but never later than this after the first one; `0` means no later than `min_wait`. `kanban.wake_window.quiet_first`: a chat that got no card message for this long gets the next wake at once; `0` is off. `kanban.wake_window.max_cards`: most cards in one message, the rest follow right behind it. A blocked worker's wake never waits and takes everything that waits for its chat along. Each card has one line with all its wake says (handoff, review reason, red PR), the newest event first and its older ones after `also:`. Waiting wakes are kept in `kanban_pending_wakes.json` and survive a restart. Each release writes one `kanban_wake_window release` log line with the chat, the events, the cards, the oldest wait, the rule (`min`, `per_event`, `max`, `quiet_first`, `blocked`, or `retry` after the chat refused it) and the numbers it used. While `min_wait` is above `0`, the older hold of ten minutes per card is off. `kanban.wake_window.straight_to_chat`: the card events that start no helper, see [Events that skip the helper](#events-that-skip-the-helper). `kanban.wake_window.sendback_line_only`: a send-back whose worker is already running again starts no turn, see [Send-backs whose worker is already running again](#send-backs-whose-worker-is-already-running-again). |
 | `wake_queue` | `{fold_after: 0}` | `kanban.wake_queue.fold_after`: how old, in seconds, the oldest card wake waiting in a busy chat's queue may get. `0`, the default, turns the fold off. Read at every turn end, no restart: `hermes config set kanban.wake_queue.fold_after 1800` turns it on, `0` turns it off again. The queue gives one item per turn. At the first turn end past this age with no person's message waiting, all waiting wakes are folded into one `[wake digest]` per destination. It takes the place of its first wake, so it runs next, after anything older that cannot fold (a wake alone for its destination, a plugin message), and ahead of a goal continuation, which keeps its own turn. Once a digest had its turn ahead of a continuation, the continuation runs next, before any new fold. Each card has one line with all its wake says (a wake that already sat in a digest keeps the line it has there); a card that closed while its wake waited has no line, unless its wake is news for a closed card or the line holds a helper's read, and a digest with nothing left takes no turn. A turn that is running is never cut short. A turn that ends with a job result or steer it has not read yet does not fold; the next turn end does. Each fold writes one `queue_mgmt op=fold_wakes` log line. |
 | `kanban.boomerang_wake_rows.timer_end` | `true` | When a parked card's timer ends and the card returns to review, a helper starts for it beside the chat's own wake for that timer. `false`: no helper starts, and the chat's own wake, which says why the card was parked, is the only message. If that wake would not go to the subscribed chat (`wake_owner_session` off, `wake: off` on the card, another home), the return to review wakes the chat itself. A card that a person unparks keeps its helper. Read at every event, no restart. |
 | `notify_suppress` | `{enabled: true, kinds: [completed, archived], self_window_min: 30, closers: [...]}` | Redundant-notification filter on both the subscription notifier and the owner wake. An event whose kind is in `kinds` is withheld from the chat (no line, no wake) when the receiving side caused it itself: the event's `actor_session_id` is the card's home / subscriber session, its `actor_profile` is the home session's operator profile (`default`/`apollo` are one operator), or it was written by one of `closers` (the review-card merge pass) within `self_window_min` minutes after that operator's own `review_coverage` APPROVE on the card. A `notify_suppressed` task event (`event_id`, `kind`, `reason`, `actor`, `path`) records every withheld event, and with `lifecycle_channel` set the line still posts there tagged `[suppressed:<reason>]`. `review_requested`, `changes_requested`, `blocked`, `block_loop_detected`, `crashed`, `timed_out`, `gave_up`, `stalled`, `skipped_nonspawnable` and the last-blocker-done owner wake are never suppressed, whatever `kinds` says; an event with no resolvable actor or operator is delivered (fails open to noise). Subscriptions whose only delivery is the wake (`delivery_mode: wake`, `api_server`) are exempt. `actionable_only` (default `true`) also withholds the WAKE, never the line, when it carries no decision for the owner: a red handback whose every red is inherited from main, a red already woken at the same (card, PR, head, red-set), a handback whose card left `review` before the wake ran, the home session's own `changes_requested`/`review_requested`/`blocked`/`archived` echoed to the home chat, and a `changes_requested` a closer stamped (`actor_profile` exactly one of `closers`). Every withheld event is listed by `kanban show` under "Withheld notifications" (`withheld_notifications` in `--json`). `enabled: false` is the kill switch. |
@@ -2420,6 +2500,7 @@ Every transition appends a row to `task_events`. Each row carries an optional `r
 | `assigned` | `{assignee}` | Assignee changed (including unassignment). |
 | `edited` | `{fields}` | Title or body updated. |
 | `reprioritized` | `{priority}` | Priority changed. |
+| `attachment_read` | `{attachment_id, by, session, user?}` | An attachment's bytes were handed out: `kanban_attachment_read` (one event per call, so one per range) or a dashboard download. `by` is the reader's profile, or `dashboard` for a download; `session` is the session id of the writing process or `null`; `user` is the name of the person signed in to the dashboard, present only when one is. A refused or missing read writes none. |
 | `status` | `{status}` | Dashboard drag-drop wrote a status directly (e.g. `todo → ready`). Carries the `run_id` of the run that was reclaimed when dragging off `running`; otherwise `run_id` is NULL. |
 
 **Worker telemetry** (about the execution process, not the logical task):

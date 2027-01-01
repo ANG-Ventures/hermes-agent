@@ -72,13 +72,77 @@ def test_a_save_over_a_damaged_row_without_a_mirror_copy_keeps_it_too(store):
 def test_the_file_goes_to_the_owner_of_the_folder(tmp_path, monkeypatch):
     """Root's file would be unreadable to the gateway, whose next entry would then replace all of root's."""
     chowned = []
-    monkeypatch.setattr("os.chown", lambda path, uid, gid: chowned.append((path, uid, gid)))
+    monkeypatch.setattr("os.chown", lambda path, uid, gid, **_: chowned.append((path, uid, gid)))
     with rs.transaction(tmp_path) as conn:
         _damage(conn, "a", TORN)
         chowned.clear()
         rs.upsert_rows(conn, {"a": MIRROR})
     folder = tmp_path.stat()
     assert chowned == [(tmp_path / damaged_rows.FILE_NAME, folder.st_uid, folder.st_gid)]
+
+
+@pytest.mark.require_symlinks
+@pytest.mark.platforms("posix")
+def test_a_link_swapped_in_for_the_file_does_not_give_its_target_away(tmp_path, monkeypatch):
+    """Who can write the folder can swap the published file before root hands it over."""
+    cron_dir, secret = tmp_path / "cron", tmp_path / "secret"
+    cron_dir.mkdir()
+    secret.write_text("root's")
+    archive = cron_dir / damaged_rows.FILE_NAME
+    write, given = damaged_rows.atomic_json_write, []
+
+    def write_then_swap(path, *args, **kwargs):
+        write(path, *args, **kwargs)
+        path.unlink()
+        path.symlink_to(secret)
+
+    def chown(path, _uid, _gid, *, follow_symlinks=True):
+        given.append(path.resolve() if follow_symlinks else path)
+
+    with rs.transaction(cron_dir) as conn:
+        _damage(conn, "a", TORN)
+        monkeypatch.setattr(damaged_rows, "atomic_json_write", write_then_swap)
+        monkeypatch.setattr("os.chown", chown)
+        rs.upsert_rows(conn, {"a": MIRROR})
+    assert archive.is_symlink() and given == [archive]
+
+
+@pytest.mark.require_symlinks
+@pytest.mark.parametrize("there", [True, False], ids=["existing", "dangling"])
+def test_a_link_at_the_archives_name_is_refused(tmp_path, caplog, there):
+    """Root would read and write the file it points at. The row is still replaced."""
+    cron_dir, target = tmp_path / "cron", tmp_path / "target.json"
+    cron_dir.mkdir()
+    if there:
+        target.write_text("{}")
+    (cron_dir / damaged_rows.FILE_NAME).symlink_to(target)
+    with rs.transaction(cron_dir) as conn:
+        _damage(conn, "a", TORN)
+        rs.upsert_rows(conn, {"a": MIRROR})
+    assert rs.read_all(cron_dir)["a"] == MIRROR
+    assert (target.read_text() == "{}") if there else not target.exists()
+    assert "is a link" in caplog.text and "2026-02-" not in caplog.text
+
+
+@pytest.mark.require_symlinks
+def test_a_link_planted_between_the_read_and_the_write_is_not_followed(tmp_path, monkeypatch):
+    """Who can write the folder can plant it at any step: it is replaced, and the text is still kept."""
+    cron_dir, secret = tmp_path / "cron", tmp_path / "secret"
+    cron_dir.mkdir()
+    secret.write_text("root's")
+    archive, read = cron_dir / damaged_rows.FILE_NAME, damaged_rows.read_json_or_empty
+
+    def read_then_plant(path, **kwargs):
+        kept = read(path, **kwargs)
+        archive.symlink_to(secret)
+        return kept
+
+    monkeypatch.setattr(damaged_rows, "read_json_or_empty", read_then_plant)
+    with rs.transaction(cron_dir) as conn:
+        _damage(conn, "a", TORN)
+        rs.upsert_rows(conn, {"a": MIRROR})
+    assert secret.read_text() == "root's"
+    assert not archive.is_symlink() and _kept(cron_dir) == {"a": TORN}
 
 
 def test_one_bounded_entry_per_job(tmp_path, monkeypatch):

@@ -44,7 +44,7 @@ from agent.secret_scope import override_scope_read
 from cron.env_settings import cron_env_setting
 from cron.jobs_invariants import _validate_job_mode_invariants, validate_pause_options, validate_schedule_knobs
 from cron.jobs_tristate import normalize_catch_up as _normalize_catch_up, normalize_wrap_response
-from cron.jobs_model_pin import _apply_pin_update, _main_model_pin, resolve_model_update
+from cron.jobs_model_pin import _apply_pin_update, _main_model_pin, resolve_model_update, route_lists_read_first
 from cron.jobs_normalize import (
     _jobs_from_id_map, _normalize_base_url, _normalize_context_from, _normalize_failure_deliver, _normalize_job_optional_text,
 )
@@ -52,6 +52,7 @@ from cron import jobs_time
 from cron.script_findings import failure_key, persisted_error, script_exit
 from cron import runtime_state as _rs
 from cron.scheduler_ownership import _claim_owner_is_dead
+from cron.tracked_definitions import drop_unchanged_schedule, refuse_tracked_edits
 from cron import extra_fire, jobs_error_text, jobs_lock_holder, occurrence_store, quota_hold, run_outcome, script_outcome_records, skew_cuts, store_health
 from typing import Optional, Dict, List, Any, Callable, Set, Tuple, Union, Collection
 
@@ -911,7 +912,8 @@ def _secure_file(path: Path):
 def _preserve_file_ownership(path: Path, before: Optional[os.stat_result]) -> None:
     """Restore a rewritten file's previous owner (POSIX, root writer only): atomic replace makes the
     file owned by the writer's euid, so a root CLI write (e.g. ``docker exec``) against the
-    unprivileged gateway's store would flip jobs.json to root:root 0600 and lock the ticker out."""
+    unprivileged gateway's store would flip jobs.json to root:root 0600 and lock the ticker out.
+    Never follows a link, which the directory's owner can swap in: pass the path the publish returned."""
     if before is None or os.name != "posix":
         return
     geteuid = getattr(os, "geteuid", None)
@@ -922,7 +924,7 @@ def _preserve_file_ownership(path: Path, before: Optional[os.stat_result]) -> No
         euid = geteuid()
         if euid != 0 or (before.st_uid, before.st_gid) == (euid, getegid()):
             return  # unprivileged writer, or already ours before the rewrite
-        os.chown(path, before.st_uid, before.st_gid)
+        os.chown(path, before.st_uid, before.st_gid, follow_symlinks=False)
     except OSError as e:
         logger.warning(
             "Could not restore ownership of %s to uid=%s gid=%s after rewrite: %s "
@@ -2658,12 +2660,16 @@ def _save_with_records(jobs: list[dict[str, Any]], mode: str, *, removed_ids: Op
     with _rs.connect(_current_cron_store().cron_dir) as conn:
         records = _rs.read_records(conn, isolate=True)  # ty: ignore[invalid-argument-type]
     baseline = getattr(_jobs_lock_state, "load_baseline", None)
+    file_defs = (_strip_runtime_list(disk) if mode == "only"  # adopts the runtime of a job this read hides
+                 else [_rs.strip_runtime(j) if isinstance(j, dict) else j for j in disk])
     plan = _rs.plan_records(
-        _strip_runtime_list(disk) if mode == "only"  # adopts the runtime of a job this read hides
-        else [_rs.strip_runtime(j) if isinstance(j, dict) else j for j in disk], records,
+        file_defs, records,
         [_rs.strip_runtime(j) if isinstance(j, dict) else j for j in jobs],
         None if baseline is None else {jid: _rs.strip_runtime(j) for jid, j in baseline.items()},
         removed=removed_ids or (), finished=finished)
+    if mode == "only" and plan.file_changed:
+        refuse_tracked_edits(_current_cron_store().jobs_file, file_defs, plan.file_defs, resumed={
+            jid for (jid, group), row in plan.overrides.items() if group == "pause" and row["value"]["enabled"]})
     if plan.local and not _current_cron_store().jobs_file.exists():
         plan.file_changed = True  # no jobs.json reads as "no store": a local job needs one, if empty
     before, stamp = None, _jobs_file_stamp(_current_cron_store().jobs_file)
@@ -3289,8 +3295,8 @@ def _write_definitions_file(defs: list[dict[str, Any]], *, removed_ids: Collecti
         _unlink_quiet(tmp_path)
         raise
     fsync_directory(replaced.parent)
-    _secure_file(jobs_file)
-    _preserve_file_ownership(jobs_file, stat_before)
+    _secure_file(replaced)
+    _preserve_file_ownership(replaced, stat_before)
     _record_load_stamp(None)
 
 
@@ -4781,8 +4787,8 @@ def _save_jobs_unlocked(
                 return False  # a newer mirror, or not the file of *over*; _publish_jobs_json dropped tmp
             tmp_path = None
             fsync_directory(replaced.parent)
-            _secure_file(jobs_file)
-            _preserve_file_ownership(jobs_file, _stat_before)
+            _secure_file(replaced)
+            _preserve_file_ownership(replaced, _stat_before)
             # Invalidate (never refresh) the stamp: a refresh would let a nested save certify disk
             # against an OUTER caller's stale payload. Later saves take the full merge (fail-safe).
             _record_load_stamp(None)
@@ -5100,8 +5106,8 @@ def _publish_runtime_mirror(jobs: list[Any], mirror_mark: Optional[tuple[float, 
         _unlink_quiet(tmp_path)
         raise
     fsync_directory(replaced.parent)
-    _secure_file(path)
-    _preserve_file_ownership(path, stat_before)
+    _secure_file(replaced)
+    _preserve_file_ownership(replaced, stat_before)
     return True
 
 
@@ -6143,6 +6149,7 @@ def update_job(job_id: str, updates: dict[str, Any]) -> Optional[dict[str, Any]]
         raise ValueError(f"Cron job field(s) cannot be updated: {', '.join(sorted(bad_fields))}")
 
     def apply(jobs, i, job):
+        drop_unchanged_schedule(job, updates)
         _rederive_repeat_for_schedule_change(job, updates)
         _normalize_job_updates(job, updates)
         if updates.get("reasoning_effort") is not None and "fallback" not in updates:
@@ -6268,7 +6275,8 @@ def update_job(job_id: str, updates: dict[str, Any]) -> Optional[dict[str, Any]]
             logger.info("flagship override: cron update id=%s model=%s reason=%s", job_id, updated.get("model"), updates["allow_flagship_reason"])
         return _normalize_job_record(updated)
 
-    return _with_job(job_id, apply)
+    with route_lists_read_first(job_id, updates):
+        return _with_job(job_id, apply)
 
 
 def pause_job(job_id: str, reason: Optional[str] = None, *,
@@ -7915,7 +7923,10 @@ def _retire_expired_oneshot(d: _DueJob, manual_run: bool = False) -> bool:
         d.job[LATE_FIRE_KEY] = int(overdue_s)
         return False
     catchup_s = _oneshot_catchup_seconds()
-    if (unclaimed and not manual_run and overdue_s <= catchup_s and not d.job.get("last_run_at")
+    # A run before this slot (a run-now, ``extra_fire.settle``) is not a run of it.
+    last_run = _parse_aware(d.job.get("last_run_at"))
+    ran = last_run is not None and _instant_after(last_run, d.next_run_dt)
+    if (unclaimed and not manual_run and overdue_s <= catchup_s and not ran
             and d.job.get("catch_up") is not False):
         d.job[LATE_FIRE_KEY] = int(overdue_s)
         logger.warning(
@@ -7934,6 +7945,12 @@ def _retire_expired_oneshot(d: _DueJob, manual_run: bool = False) -> bool:
         logger.info("Job '%s' missed its one-shot time %s; firing it once now (catch_up on).",
                     d.label, d.next_run)
         return False
+    if unclaimed and (raw := d.scan.find(d.job["id"])) and extra_fire.drop_expired(raw):
+        logger.warning("Job '%s': the run-now asked for at %s was not started within its grace; dropped. The job is "
+                       "still due at %s", d.label, d.next_run, raw["next_run_at"])
+        _note_occurrence(d.job["id"], ended="missed")
+        d.scan.needs_save = True
+        return True
     if unclaimed:
         from cron.jobs_oneshot_diagnostics import write_missed
 

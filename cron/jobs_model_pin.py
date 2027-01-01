@@ -119,3 +119,22 @@ def job_as_stored(job: dict[str, Any], updates: dict[str, Any]) -> dict[str, Any
         updates.update(model=job.get("model"), provider=job.get("provider"))
     resolve_model_update(job, updates)
     return {**job, **updates}
+
+
+@contextlib.contextmanager
+def route_lists_read_first(job_id: str, updates: dict[str, Any]):
+    """Read the model lists ``update_job`` checks this edit's route against BEFORE it takes the store lock: a slow
+    lane must not hold up the scheduler's own writes. The check under the lock decides, on the merged job and these
+    lists, so an error here is left to it. Only a lane another writer put on the job in between is read there."""
+    if not {"model", "provider", "fallback", "pinned"}.intersection(updates):
+        yield
+        return
+    from cron.jobs import _require_known_job_route, get_job
+    from hermes_cli.model_registry import catalogs_read_once, slot_canonicalise
+    with catalogs_read_once():
+        with contextlib.suppress(Exception):
+            stored = job_as_stored(get_job(job_id) or {}, updates)
+            _require_known_job_route(stored.get("model"), stored.get("provider"), stored.get("fallback"),
+                                     force_model_reason=updates.get("force_model_reason"))
+            slot_canonicalise(stored.get("model"), stored.get("provider"))
+        yield

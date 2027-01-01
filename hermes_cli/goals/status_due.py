@@ -63,7 +63,7 @@ def note_status(state: Any, reply: Any, turn_completed: bool, now: float) -> boo
 
 
 _WAIT_FIELDS = ("waiting_on_pid", "waiting_on_session", "waiting_until", "waiting_on_delegations", "waiting_reason",
-                "waiting_since")
+                "waiting_since", "waiting_on_events")
 
 
 def wait_of(state: Any) -> dict[str, Any]:
@@ -76,7 +76,17 @@ def wait_again(state: Any, wait: dict[str, Any], now: float) -> None:
     length again and a process wait its full time before ``is_waiting`` gives up on it."""
     state.clear_wait()
     for name in _WAIT_FIELDS:
-        setattr(state, name, wait[name])
+        if name in wait:  # a wait stored by an older version lacks the newer fields
+            setattr(state, name, wait[name])
     state.waiting_since = now
     if wait["waiting_until"]:
         state.waiting_until = now + wait["waiting_until"] - wait["waiting_since"]
+
+
+def park_key(state: Any) -> str:
+    """The park's identity: the reason with digits folded (a re-park that only moved a duration or
+    a count is the same park; a different reason is a new park), plus the exact pid/session it
+    waits on, so a new process to wait on is a new park."""
+    what = state.waiting_reason or "timer"
+    target = state.waiting_on_session or (str(state.waiting_on_pid) if state.waiting_on_pid else "")
+    return " ".join(re.sub(r"\d+", "N", what).lower().split()) + (f" @{target}" if target else "")

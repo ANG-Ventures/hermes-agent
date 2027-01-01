@@ -627,6 +627,19 @@ def wire_api_observers(agent, owner, want_interim):
         agent.interim_assistant_callback = interim_assistant_callback
 
 
+def publish_api_status(owner, kind, message):
+    """One status line from the turn itself (not its agent) to this admission's API observers. Returns whether
+    one took it; False outside an API admission."""
+    if owner is None or api_execution.get() is None:
+        return False
+    authority, session_id, generation = owner
+    try:
+        return authority.with_running_generation(
+            session_id, generation, lambda: _notify_observers(authority, session_id, 'status_callback', kind, message))
+    except AuthorityRefusal:
+        return False
+
+
 def publish_api_event(authority, session_id, event_type, payload):
     if event_type == 'message.delta' and payload['text'] is not None:  # a None segment boundary is viewer-only
         return _notify_observers(authority, session_id, 'stream_delta_callback', payload['text'])

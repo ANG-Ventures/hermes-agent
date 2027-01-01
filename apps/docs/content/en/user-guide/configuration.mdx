@@ -241,7 +241,11 @@ records:
 | `"shadow"` | Rows are written. A row that fails is logged and the board write still succeeds. Readers use the old source and log `record_mismatch` when a row differs from it |
 | `"on"` | Rows are written, and readers use them. A row that fails also fails the board write |
 
-Keep the quotes: YAML reads a bare `on` as `true`, which counts as `off`. A change takes effect without a restart. With `records.prs` in `shadow` or `on`, `hermes kanban records pr-link <card> <owner/repo#N> --role implements` corrects which card has a pull request.
+`records.prs`, `records.reviews` and `records.decisions` are different: their rows are written on every board whatever the value is, in the transaction of the board write, and a row that fails fails the board write. For them the value only chooses what the readers use. A board that is older than these rows needs its history first: `hermes kanban --board <board> records rebuild --apply` writes it, and `hermes kanban --board <board> records rebuild --check` prints what is still missing and exits with 0 when nothing is. Set one of the three to `"on"` only when the check is 0 on every board.
+
+If such a row cannot be written and board writes fail because of it, set `records.mandatory_writes: "shadow"`. The rows of all three are then written after the board write, and a failure is only logged. It takes effect without a restart. Remove the key to make the rows mandatory again (the default, also while `config.yaml` is missing or cannot be read), and run `records rebuild --check` on each board: it finds the rows that are missing since, and `--apply` writes them.
+
+Keep the quotes: YAML reads a bare `on` as `true`, which counts as `off`. A change takes effect without a restart. `hermes kanban records pr-link <card> <owner/repo#N> --role implements` corrects which card has a pull request.
 
 To take `records.landing` back, set it to `"off"` and then run `hermes kanban records landing-undo --apply`. A child card whose after-merge dependency was already satisfied waits again until you do. The command copies each board to `kanban.db.before-landing-undo-<time>-<random>` next to it, gives satisfied dependencies the form they have with the switch off, and clears the stored close reasons. It covers every board; `--board` limits it to one, and without `--apply` it only counts.
 
@@ -1541,6 +1545,22 @@ gateway:
 
 Only the root agent's `config.yaml` sets it. A change takes effect at once, without a restart.
 
+## Notes From Scripts
+
+A script on the gateway's computer can leave one line, at most 400 characters, in a chat's record without starting a
+turn. The agent reads it at the chat's next turn. The line goes in once the chat has no running and no queued turn; until
+then the gateway keeps it on disk, also across a restart.
+
+```yaml
+gateway:
+  control_note: false   # default; true lets local scripts use it
+```
+
+Only the root agent's `config.yaml` sets it. A change takes effect at once, without a restart. Scripts send it with the
+internal verb `note` of the [local control socket](../developer-guide/gateway-internals.md#local-control-socket-public-client-contract),
+which takes the same address as `wake`. The reply is `{"written": true}`, or `{"written": false, "error": "<reason>"}`
+when nothing was kept: the switch is off, the gateway has no session for the chat, or the chat runs on another computer.
+
 ## Gateway Restart Drain
 
 When the gateway stops or restarts (SIGTERM, `hermes update`, `hermes gateway stop`, or the final
@@ -2767,6 +2787,15 @@ agent:
 
 The same gate also enables **result-reference stubbing**: when a re-issued identical tool call returns a byte-identical fresh result, the duplicate payload enters context as a short reference stub pointing at the earlier result (tool name, `tool_call_id`, an args summary, and — if the first result was persisted to disk — its spillover path) instead of repeating the full output. The tool still executes every time, so polling semantics are preserved: a changed result always flows through whole. Results under 512 characters, error results, and multimodal results are never stubbed, and pollers *are* stubbed (an unchanged poll is exactly the case where the duplicate payload carries no information).
 
+### Masked numbers on `claude-duet`
+
+On the `claude-duet` provider the vendor replaces some numbers in the model's output with the text `[REDACTED-PAN]`. A tool call whose arguments hold that text is not run: the model gets `masked_number_in_arguments` with the argument paths and is told to read the value from its source. Read-only tools (`read_file`, `web_search`, ...) still run, replies are not checked, and other providers are unaffected. A call that quotes the placeholder on purpose is refused too. To switch the check off, for example while working on such text (applies to the next call, no restart):
+
+```yaml
+agent:
+  refuse_masked_arguments: false
+```
+
 ### Turn liveness watchdog
 
 `agent.turn_liveness` bounds how long a conversation turn may make **no observable progress** before Hermes force-recovers it. The watchdog keys off the activity clock (the same signal that stamps API waits, stream tokens, and tool heartbeats — lease renewal never counts), so a turn that silently wedges mid-flight (observed as issue #95548: no tool execution, no API call, no error, but the session stays "busy" indefinitely) is surfaced loudly, interrupted so it unwinds as a retriable interrupted turn, and — when the interrupt cannot unwind the wedge — its durable turn lease stops renewing so stale-turn cleanup can reclaim the session instead of it hanging until the process is killed.
@@ -2840,6 +2869,7 @@ display:
   focus_view: false       # CLI focus view (/verbose focus) — reduced output, display-only
   platforms: {}           # Per-platform display overrides (see below)
   interim_assistant_messages: true  # Gateway: send natural mid-turn assistant updates as separate messages
+  progress_notes: false   # Messaging, newer Claude models: post the notes they write between tool calls (see below)
   suppress_warning_notifications: false  # Opt-in: hide automatic warning/diagnostic notices, incl. the silence-marker notice (see messaging guide)
   show_commentary: true   # Codex models: deliver commentary-channel progress narration as visible mid-turn updates
   skin: default           # Built-in or custom CLI skin (see user-guide/features/skins)
@@ -3022,6 +3052,16 @@ Platforms without an override fall back to the global `tool_progress` value. Val
 Signal is listed as a valid platform key because the setting can be saved per platform, but the current Signal adapter cannot edit sent messages and does not render tool-progress bubbles. Keep Signal `tool_progress` set to `off`; use the CLI or an editing-capable messaging platform if you need to watch each tool call live.
 
 `interim_assistant_messages` is gateway-only. When enabled, Hermes sends completed mid-turn assistant updates as separate chat messages. This is independent from `tool_progress` and does not require gateway streaming. When disabled, text the model writes in the same message as a `clarify` question is still sent just before the question. The question waits up to 15 seconds in total for that send; a send that is still running after that does not hold the question back, so on a very slow connection the choices can arrive before the end of their explanation.
+
+`progress_notes` (default `false`) is for newer Claude models (Fable 5 and later, Opus and Sonnet 5.5 and later), which return any note longer than a sentence or two as a thinking block instead of text, so a long turn looks silent. When enabled, Hermes asks the API for those notes (`thinking.display: updates`, a beta) and sends each one as an interim message. Reasoning text is never sent: the API leaves it empty on these requests. It needs `interim_assistant_messages`, and applies to messaging chats on the Anthropic API or a provider with `preserve_thinking`. A chat that shows reasoning (`show_reasoning` or `thinking_progress`) keeps its reasoning summary instead. To try it in one chat, set it under `display.channels`:
+
+```yaml
+display:
+  channels:
+    discord:
+      "1480000000000000002":
+        progress_notes: true
+```
 
 ### Per-channel display overrides
 
@@ -3644,7 +3684,7 @@ security:
 ```
 
 - `redact_secrets` — when `true`, automatically detects and redacts patterns that look like API keys, tokens, and passwords in tool output before it enters the conversation context and logs. **On by default**. Set to `false` explicitly only when you need raw credential-like strings for debugging or redactor development. Reading a secret-bearing file (`.env`-style files, shell rc/profile files, credential stores such as `~/.aws/credentials`, `~/.aws/config`, `.netrc` (`_netrc`), `.pgpass`, `.npmrc`, `.pypirc` and `.git-credentials`, the Hermes `config.yaml` under `HERMES_HOME` and its `backups/config/` copies) with `read_file`, `search_files` or a terminal `cat`/`grep` also masks credential-shaped assignments (`SOME_API_TOKEN: …`) and the password field of those credential stores with a non-reusable `«redacted-secret»` marker, whatever the value looks like; ordinary source and project config files keep only the vendor-prefix patterns so fixtures such as `MAX_TOKENS: 100` are never mangled.
-  - **Credentials in URLs.** Terminal, `execute_code`, `read_file` and `search_files` output masks the value of a query parameter named `token`, `key`, `secret`, `password`, `auth`, `apikey`, `api_key`, `access_token` or `signature` in a URL that is not a public web link, whatever variable holds it (`HUB_URL=ws://host/path?token=***`). That is every scheme except `http` and `https`, and `http(s)` when the host is a private, loopback, link-local or CGNAT (`100.64.0.0/10`) address, a name without a dot such as `localhost`, or a name ending in `.ace`, `.local`, `.lan`, `.internal`, `.ts.net` or `.localhost`. `http(s)` links to public hosts stay as they are, so sign-in links and pre-signed downloads still work. Values under 8 characters stay. Replies, cron delivery and browser results keep all these links.
+  - **Credentials in URLs.** Tool results (MCP and browser tools included) and the script output in a cron job's prompt mask the value of a query or fragment parameter named `token`, `key`, `secret`, `password`, `auth`, `apikey`, `api_key`, `access_token`, `refresh_token`, `client_secret`, `sig` or `signature` in a URL that is not a public web link, whatever variable holds it (`HUB_URL=ws://host/path?token=***`). That is every scheme except `http` and `https`, and `http(s)` when the host is a private, loopback, link-local or CGNAT (`100.64.0.0/10`) address, a name without a dot such as `localhost`, or a name ending in `.ace`, `.local`, `.lan`, `.internal`, `.ts.net` or `.localhost`. `http(s)` links to public hosts stay as they are, so sign-in links and pre-signed downloads still work. Values under 8 characters stay. Replies and cron delivery keep all these links.
   - **Masked test counters.** A bare `PASS` key is also a common password variable, so `PASS=<n>` is normally masked. Only one shape passes through: an unquoted all-digit `PASS=<n>` with a numeric `FAIL=`/`FAILED=`/`FAILURES=`/`ERRORS=` counter on the same line (for example `test-x.sh: PASS=174 FAIL=0`). A lone `PASS=174`, or a counter split across lines, still egresses as `PASS=***`. That means the value was hidden, not that the result was faked. To report a count without disabling redaction, print both counters on one line or use a non-secret key (`passed=174 failed=0`, `174 passed, 0 failed`). Never set `redact_secrets: false` just to read a counter.
 - `redact_phone_numbers` — when `true` (default), phone numbers in E.164 form (`+15551234567`) are masked (`+155****4567`) in the agent's replies and in everything the gateway sends to a chat platform, even with `redact_secrets: false`. Set it to `false` on a trusted single-operator setup whose assistant must show exact phone numbers (a contact list, a call log). Only E.164 numbers are affected: API keys, bot tokens, bearer tokens, passwords and every other secret pattern stay masked in chat, and logs and tool output keep masking phone numbers. Any value other than `true` or `false` keeps them masked and logs a warning.
 
@@ -3777,8 +3817,10 @@ delegation:
       max_concurrent: 10                    # Board-wake children (the forks that assess a card event before it reaches the chat) running at once in this gateway; the rest wait in arrival order. 0 = no cap. Read at every wake. See Kanban → Board-wake children.
       # model: opus                         # Model these children run on: a slot, a model id or provider/model. Unset = the chat's own model.
       # fallback: [cpa/sol]                 # Routes tried in order when a model or effort override fails, same values as model. When set, such a child never runs on a flagship chat's model. Unset = one rerun on the chat's model. See Kanban → Board-wake children.
+      # wide_actions: {<home session id>: true}   # Helpers of that chat's card events may also close, park, resolve a job's obligation, drop a follow-up and leave a note. Unset = they may not. Read at every event and verdict. See Kanban → Copy of the chat, or a separate helper.
       brief_facts: false                    # true = the gateway reads the card, its PR, checks, changed files and diff right before a board-wake child starts and puts them in the child's brief, with the rules for that kind of event. Read at every wake. See Kanban → Board-wake children.
       brief_diff_lines: 400                 # With brief_facts: a PR with more changed lines than this gets its file list and the command to read the diff, not the diff itself.
+      lean: false                           # true = a board-wake child that is no copy of the chat starts with the verdict rules in its brief, ten tools and a short skills index, instead of the chat's tools and every skill name. Read at each start. See Kanban → Copy of the chat, or a separate helper.
   oneshot_max_children: 2                   # Total subagents a one-shot run (hermes chat -q / --oneshot) may spawn; 0 = unlimited. Interactive and gateway sessions are never capped by this.
   resumable_ttl_hours: 48                   # A child stopped by a restart, crash or provider failure stays continuable (delegate_task action=continue) this long, and its worktree is kept from the startup sweep.
   max_resumable: 32                         # Per profile, how many such children keep their worktree pinned; the oldest beyond it loses its pin (the record stays).

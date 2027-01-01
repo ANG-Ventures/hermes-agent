@@ -85,6 +85,19 @@ class TestHomeChanges:
         assert key_two == _uncached(str(second))
 
 
+    def test_a_literal_dollar_directory_does_not_answer_for_the_expanded_home(
+        self, tmp_path, monkeypatch,
+    ):
+        literal, work = tmp_path / "$HX_PROFILE", tmp_path / "work"
+        literal.mkdir()
+        work.mkdir()
+        hc.hermes_home_key(literal)
+        monkeypatch.setenv("HX_PROFILE", "work")
+        monkeypatch.setenv("HERMES_HOME", str(literal))
+        assert hc.hermes_home_key() == _uncached() == _uncached(work)
+        assert hc.hermes_home_text() == str(hc.get_hermes_home())
+
+
 class TestSymlinks:
     def test_a_link_resolves_to_its_target(self, tmp_path):
         target = tmp_path / "target"

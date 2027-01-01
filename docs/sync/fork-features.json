@@ -5973,6 +5973,8 @@
       "tests/gateway/test_kanban_boomerang_wake_state_archive.py",
       "tests/gateway/test_kanban_boomerang_yes_verbs.py",
       "tests/gateway/test_kanban_notifier_wake_load_gate.py",
+      "tests/fork_canaries/test_fork_canary_wake_carry.py",
+      "tests/gateway/test_kanban_wake_wide.py",
       "tests/gateway/test_kanban_wake_child_hook_pass.py",
       "tests/gateway/test_kanban_wake_child_route.py",
       "tests/tools/test_cold_wake_opus_slot.py",
@@ -5990,6 +5992,8 @@
     "paths": [
       "gateway/kanban_boomerang_wake.py",
       "gateway/kanban_boomerang_yes.py",
+      "gateway/kanban_wake_carry.py",
+      "gateway/kanban_wake_wide.py",
       "gateway/kanban_wake_child_route.py",
       "gateway/kanban_wake_defer.py",
       "gateway/kanban_wake_disposition.py",

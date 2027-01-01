@@ -1,7 +1,7 @@
 """Managed tool worker lifecycle across history resume, background survivors, and MCP tools."""
 import pytest
 
-from tests.gateway.test_managed_worker_launch import run_managed_worker_launch_case
+from tests.gateway.test_managed_worker_launch import managed_case  # noqa: F401 -- a fixture
 
 
 @pytest.mark.platforms("linux")
@@ -9,5 +9,5 @@ from tests.gateway.test_managed_worker_launch import run_managed_worker_launch_c
 # (through its own daemon), but pid_exists() on it is outside pytest's subtree for the live guard.
 @pytest.mark.live_system_guard_bypass
 @pytest.mark.parametrize('worker_action', ['history', 'background', 'mcp'])
-def test_ordinary_owner_launches_tool_worker_lifecycle(tmp_path, worker_action):
-    run_managed_worker_launch_case(tmp_path, worker_action)
+def test_ordinary_owner_launches_tool_worker_lifecycle(managed_case, worker_action):  # noqa: F811
+    managed_case()

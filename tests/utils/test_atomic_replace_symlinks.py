@@ -203,7 +203,7 @@ def test_atomic_yaml_write_restores_owner_on_real_symlink_target(
     monkeypatch.setattr("utils.files.preserve_file_owner", lambda _path: (123, 456))
     monkeypatch.setattr(
         "utils.files.os.chown",
-        lambda path, uid, gid: chown_calls.append((Path(path), uid, gid)),
+        lambda path, uid, gid, **_: chown_calls.append((Path(path), uid, gid)),
     )
 
     atomic_yaml_write(link, {"new": True})
@@ -228,7 +228,7 @@ def test_atomic_roundtrip_yaml_save_restores_owner(
     monkeypatch.setattr("utils.files.preserve_file_owner", lambda _path: (345, 678))
     monkeypatch.setattr(
         "utils.files.os.chown",
-        lambda path, uid, gid: chown_calls.append((Path(path), uid, gid)),
+        lambda path, uid, gid, **_: chown_calls.append((Path(path), uid, gid)),
     )
 
     atomic_roundtrip_yaml_save(target, {"model": {"provider": "nvidia"}})
@@ -672,3 +672,44 @@ def test_windows_readonly_target_still_raises(tmp_path: Path) -> None:
         assert target.read_text(encoding="utf-8") == "old"
     finally:
         subprocess.run(["attrib", "-R", str(target)], capture_output=True, check=False)
+
+
+# ─── follow_symlinks=False: the folder belongs to a less privileged user ─────────────────────────
+
+
+@pytest.mark.require_symlinks
+def test_no_follow_json_write_replaces_a_link_and_carries_nothing_of_its_target(tmp_path: Path) -> None:
+    folder, secret = tmp_path / "folder", tmp_path / "elsewhere" / "secret"
+    folder.mkdir()
+    secret.parent.mkdir()
+    secret.write_text("root's", encoding="utf-8")
+    os.chmod(secret, 0o644)
+    target = folder / "state.json"
+    target.symlink_to(secret)
+
+    atomic_json_write(target, {"a": 1}, follow_symlinks=False)
+
+    assert secret.read_text(encoding="utf-8") == "root's"
+    assert not target.is_symlink() and json.loads(target.read_text(encoding="utf-8")) == {"a": 1}
+    if os.name == "posix":
+        assert target.stat().st_mode & 0o777 == 0o600
+    assert [p.name for p in folder.iterdir()] == ["state.json"]
+
+
+@pytest.mark.require_symlinks
+def test_no_follow_json_write_raises_instead_of_copying_through_a_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The EBUSY/EXDEV fallback opens the target by name, so a link planted by then would be followed."""
+    secret, target = tmp_path / "secret", tmp_path / "state.json"
+    secret.write_text("root's", encoding="utf-8")
+
+    def plant_then_busy(_src, dst):
+        Path(dst).symlink_to(secret)
+        raise OSError(errno.EBUSY, "busy")
+
+    monkeypatch.setattr("utils.files.os.replace", plant_then_busy)
+    with pytest.raises(OSError, match="busy"):
+        atomic_json_write(target, {"a": 1}, follow_symlinks=False)
+    assert secret.read_text(encoding="utf-8") == "root's"
+    assert not list(tmp_path.glob(".state_*"))

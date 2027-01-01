@@ -47,6 +47,7 @@ from cron.env_settings import cron_env_setting
 from cron.scheduler_failure_copy import (
     cron_output_dir_display, runner_failure_line, script_display, without_captured_output)
 from cron.script_findings import failure_key, findings_in_lines, script_exit
+from agent.fallback_notice import lane_name
 from agent.inactivity_watch import (
     POLL_INTERVAL_SECONDS,
     build_activity_diagnostic,
@@ -3727,7 +3728,7 @@ def run_job(
             # No agent existed when the primary was refused: record the switch for the fallback alert.
             agent._last_fallback_event = {
                 "old_provider": job.get("provider"), "old_model": jc.model,
-                "new_provider": setup.runtime.get("provider"), "new_model": setup.model,
+                "new_provider": lane_name(setup.runtime), "new_model": setup.model,
                 "reason_label": fable_refusal.REASON}
         _audit = _FireAudit(job, job_id, model)
         prompt = _bind_cron_delivery_target_hint(prompt, _resolve_delivery_target(job))

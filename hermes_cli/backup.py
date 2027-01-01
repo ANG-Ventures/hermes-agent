@@ -65,7 +65,7 @@ from hermes_cli.backup_restore import (
     _restore_auth_json, _safe_restore_db, _set_config_path_value,
     _validate_backup_zip, _is_database_member, quick_walk, without_listed_sidecars,
 )
-from hermes_cli.backup_session_files import SnapshotSessionFiles, ZippedSessionFiles, beside_live, in_a_shard, not_in_trash_yet, restore_beside, whose_side
+from hermes_cli.backup_session_files import HeldSessionFiles, SnapshotSessionFiles, ZippedSessionFiles, beside_live, in_a_shard, not_in_trash_yet, restore_beside, whose_side
 
 logger = logging.getLogger(__name__)
 
@@ -1274,15 +1274,15 @@ def _run_backup_locked(args, hermes_root: Path) -> bool:
 def _import_skipped(rel: str, root: Path = Path()) -> bool:
     """Skip runtime and host-managed state, PM roots and SQLite sidecars. At publication,
     *root* also lets us check the actual destination of import state. A ``.db`` member is
-    page-restored into the live file, and a sidecar from a different image would replay a foreign
-    WAL on next open (older archives may ship these)."""
+    page-restored into the live file, and a sidecar from a different image (in any case: a Mac's disk
+    opens ``one.DB-WAL`` as the live WAL) would replace its last turns or replay a foreign WAL."""
     try:
         parts = tuple(normalize_archive_parts(rel))
     except ValueError:
         return False  # A rejected traversal is still reported by the import itself.
     return (parts[-1] in _IMPORT_SKIP_NAMES or parts[0] in HOST_MANAGED_ROOT_DIRS or
             profile_root_entry(parts) in PM_RUNTIME_ROOT_DIRS or is_proxy_token_path(parts) or
-            rel.endswith(_SQLITE_SIDECAR_SUFFIXES) or is_profile_staging(parts) or protected_destination(root.joinpath(*parts)))
+            parts[-1].casefold().endswith(_SQLITE_SIDECAR_SUFFIXES) or is_profile_staging(parts) or protected_destination(root.joinpath(*parts)))
 
 
 def _import_member_rel(member: str, prefix: str) -> tuple[str, bool]:
@@ -1559,7 +1559,7 @@ def _import_members_exclusive(
     # would otherwise create newly restored files as 0600.
     new_file_mode = _default_new_file_mode()
     live_here = set(unchecked_records) | _records_of_live_profiles(members, prefix, hermes_root)  # pre-flight's stay skipped
-    session_files = SessionFileMembers(zf, hermes_root)  # folded into their state.db, never written into a home
+    session_files, held = SessionFileMembers(zf, hermes_root), HeldSessionFiles(hermes_root)  # folded into their state.db, never written into a home
 
     for member in not_in_trash_yet(zf, members, prefix, hermes_root):
         # ``_external/`` provider state restores home-relative (e.g. ~/.honcho/config.json), NOT under HERMES_HOME.
@@ -1609,7 +1609,7 @@ def _import_members_exclusive(
             continue
 
         try:
-            target.parent.mkdir(parents=True, exist_ok=True)
+            held.make_way(target)
             if target.suffix == ".db" or _is_database_member(zf, member):
                 # Count before the write: afterwards the rows this import
                 # drops are gone and there is nothing left to compare.

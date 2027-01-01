@@ -76,6 +76,9 @@ PLACED_DAMAGED = PLACED_FILE + ".damaged"
 #: name ("" when it is not known). The computer never sees such a message, so the chat's next reply says so. A
 #: line leaves the file in one way: acknowledged by its id (``said_unseen``; the ledger of ``fabric.session.stub``).
 UNSEEN_DIR = "fabric-unseen"
+#: In the profile home: an empty file per message that was written while ``MIRROR_LOCK`` was busy, so that nobody has
+#: looked yet whether it is owed a line in ``UNSEEN_DIR``. ``look_late`` looks and removes it.
+LOOKS_DIR = "fabric-looks"
 #: The lock of a placed profile's home between a message written into a transcript outside a turn (any process)
 #: and the gateway's last look before it sends a turn to a pool computer.
 MIRROR_LOCK = "fabric-mirror.lock"
@@ -262,15 +265,52 @@ def append_outside_a_turn(persistence: Any, session_id: str, message: Any) -> Ou
 _late_notes: Optional[ThreadPoolExecutor] = None    # one thread, made at the first late note
 
 
-def note_when_free(home: Path, session_id: str) -> None:
+def note_look(home: Path, session_id: str) -> bool:
+    """Before a message that is no turn's is written without ``mirror_lock``: a look for the chat's computer is
+    due. On the disk, because the gateway can be killed before the look is made (model ``look-dies-with-gateway``).
+    A file of its own per message, so that it needs no lock. False when it cannot be written: the message, which
+    its adapter has accepted, is written all the same, and its look is in memory only (``note_when_free``)."""
+    look = home / LOOKS_DIR / f"{_unseen_file(home, session_id).name}.{uuid.uuid4().hex}"
+    try:
+        look.parent.mkdir(mode=0o700, exist_ok=True)
+        look.touch()
+    except OSError:
+        logger.exception("fabric: that a look is due for session %s is not on the disk", session_id)
+        return False
+    return True
+
+
+def look_late(home: Path, session_id: str) -> None:
+    """Make every look that is due for *session_id* (``note_look``). Whoever comes first makes it: the thread of
+    ``note_when_free``, or the chat's next turn or `/new`, also after a restart. The line is written before
+    the look is removed: a gateway that dies between the two says it twice, not never. Blocking; takes
+    ``mirror_lock`` only when a look is due. Raises ``OSError``."""
+    def due() -> list[Path]:
+        try:
+            held = list((home / LOOKS_DIR).iterdir())
+        except FileNotFoundError:
+            return []
+        return [look for look in held if look.name.startswith(_unseen_file(home, session_id).name)]
+    if not due():
+        return
+    with mirror_lock(home):
+        for look in due():      # again: the other one may have made them while this one waited
+            _note_outside(home, session_id, Outside())
+            look.unlink()
+
+
+def note_when_free(home: Path, session_id: str, noted: bool) -> None:
     """A message that is no turn's was written into the gateway's transcript of *session_id* on a thread that may
-    not wait for ``mirror_lock`` (the event loop), and the lock was held: what the chat is owed of it is noted on
-    a thread that waits. That thread writes no message and starts nothing; a gateway that stops waits for it as
+    not wait for ``mirror_lock`` (the event loop), and the lock was held: the look for it is made on a
+    thread that waits (*noted*: ``note_look``'s answer). That thread writes no message and starts nothing; a gateway that stops waits for it as
     for its transcript writes (``run_exit_backstop.exit_after_transcripts``)."""
     global _late_notes
 
     def note() -> None:
         try:
+            if noted:
+                look_late(home, session_id)
+                return
             with mirror_lock(home):
                 _note_outside(home, session_id, Outside())
         except Exception:   # health: allow BLE001 -- a thread of its own: nobody else hears of it
@@ -299,6 +339,19 @@ def _on_pool_computer(home: Path, session_id: str) -> Optional[str]:
     if place in (None, "", FRESH):      # never placed, ran here since, or pinned before its first message
         return None
     return "" if place == LEFT else str(place)
+
+
+def placed_on(home: Path, session_id: str) -> Optional[str]:
+    """The pool computer the session is on ("" for one that cannot be named); None when it is the gateway's.
+    Raises ``OSError`` when that cannot be read. A look only: a writer asks again in ``writing_outside_a_turn``."""
+    return _on_pool_computer(home, session_id) if placed_once(home) else None
+
+
+def pinned_to(home: Path, store, session_key: str) -> Optional[str]:
+    """The pool computer the conversation's next message goes to by its pin, or None. Raises ``ValueError`` for a
+    pin that cannot be read. Blocking."""
+    config = load_user_config_effective(home / "config.yaml")
+    return resolve(store, session_key, config).host if sessions_mode(config) == FABRIC else None
 
 
 def was_mirrored(home: Path, session_id: str) -> bool:

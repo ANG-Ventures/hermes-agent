@@ -241,21 +241,27 @@ def _comment(tid, author, body="I took this one"):
         kb.add_comment(conn, tid, author, body)
 
 
-def test_both_settings_are_the_gateways_own_also_for_a_chat_of_another_profile(rig, tmp_path):
-    from hermes_constants import get_hermes_home_override, reset_hermes_home_override, set_hermes_home_override
-    own = {"placement": {"main_train": "pool"}, "pool_profile": "default"}
-    rig["mp"].setattr("gateway.kanban_wake_child_route.wake_child_cfg", lambda *_a: {} if get_hermes_home_override() else own)
+def _chat_of_another_profile(rig, home):
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
     class Runner(type(rig["runner"])):
         @staticmethod
         @contextlib.asynccontextmanager
         async def _async_profile_scope_for_source(_source):
-            token = set_hermes_home_override(str(ah.state_path().parents[1]))
+            token = set_hermes_home_override(str(home))
             try:
                 yield
             finally:
                 reset_hermes_home_override(token)
     rig["runner"].__class__ = Runner
+
+
+def test_both_settings_are_the_gateways_own_also_for_a_chat_of_another_profile(rig, tmp_path):
+    from hermes_constants import get_hermes_home_override
+    own = {"placement": {"main_train": "pool"}, "pool_profile": "default"}
+    rig["mp"].setattr("gateway.kanban_wake_child_route.wake_child_cfg", lambda *_a: {} if get_hermes_home_override() else own)
+
+    _chat_of_another_profile(rig, ah.state_path().parents[1])
     _go(rig, "answer('acknowledge', 'nothing to do')")
     assert _claim()["outcome"] == "acknowledge"
 
@@ -352,6 +358,48 @@ def test_a_gateway_restart_mid_run_loses_nothing_and_applies_once(rig, ends):
     assert _claim()["outcome"] == "acknowledge"
     with kb.connect_closing() as conn:
         assert [e.kind for e in kb.list_events(conn, tid)].count(ah.RECEIPT_KIND) == 1
+
+
+def test_two_gateways_past_the_same_check_apply_one_answer_once(rig):
+    """t_c8e96ae5: the other gateway's whole write lands after this one looked for a receipt and before it writes."""
+    real = ah._write_action
+
+    def late(kb_, conn, entry, verdict):
+        with kb.connect_closing() as other:
+            real(kb_, other, entry, verdict)
+        return real(kb_, conn, entry, verdict)
+    rig["mp"].setattr(ah, "_write_action", late)
+    tid = _go(rig, "answer('acknowledge', 'nothing to do')")
+    with kb.connect_closing() as conn:
+        assert [e.kind for e in kb.list_events(conn, tid)].count(ah.RECEIPT_KIND) == 1
+        assert [c.author for c in kb.list_comments(conn, tid)].count(ah.AUTHOR) == 1
+    assert _claim()["outcome"] == "acknowledge" and not _turns(rig)
+
+
+@pytest.mark.parametrize("other_profile", [False, True])
+def test_the_files_of_a_gateway_killed_after_the_outcome_go_on_the_next_tick(rig, tmp_path, other_profile):
+    """t_c8e96ae5: and those of a helper that works on stay, whatever profile the chat has."""
+    if other_profile:
+        _chat_of_another_profile(rig, tmp_path / "profiles" / "chat")
+    settled = pool._settled
+    rig["mp"].setattr(pool, "_settled", lambda _entry: None)        # killed right before it
+    _go(rig, "answer('acknowledge', 'nothing to do')")
+    done = _claim()["delegation_id"]
+    assert {p.name for p in rig["files"].iterdir()} == {f"{done}{s}" for s in (".json", ".lock", ".log")}
+    rig["mp"].setattr(pool, "_settled", settled)
+    rig["helper"]("wait('go'); answer('acknowledge', 'nothing to do')")
+    tid, eid = _start(rig)
+
+    async def go():
+        await _dispatch(rig, tid, eid)
+        (works,) = [c for c in _claims().values() if c["delegation_id"] != done]
+        await async_wait_until(lambda: pool._at_work(works))
+        await ah.reconcile(rig["runner"])
+        assert {p.stem for p in rig["files"].iterdir()} == {works["delegation_id"]}
+        (rig["files"] / "go").touch()
+        await _settle()
+    asyncio.run(go())
+    assert [p.name for p in rig["files"].iterdir()] == ["go"]
 
 
 def test_an_unread_board_keeps_the_claim_for_the_next_tick(rig):
