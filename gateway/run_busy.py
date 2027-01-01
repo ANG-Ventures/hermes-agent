@@ -18,9 +18,10 @@ import json
 import os
 import threading
 import time
+import uuid
 from agent.i18n import t
 from agent.session_activity import format_iteration_progress
-from gateway import inbound_record, inbox_log, owner_inbox_note, owner_inbox_steer, wake_digest, written
+from gateway import inbound_record, inbox_log, kanban_wake_freshness, owner_inbox_note, owner_inbox_steer, wake_digest, written
 from approval.slash_confirm import approval_input_words  # catalog plugins import it from here (scripts/ci/catalog_core_imports)
 from gateway.config import Platform
 from gateway.drain_notice import carry_silently, drain_notice, queues_in_drain, replay_busy_mode, replied
@@ -29,10 +30,11 @@ from gateway.run_compression_hold import CompressionLockRead, compression_active
 from gateway.platforms.base import EphemeralReply
 from gateway.platforms.base_asks import reply_reached_turn
 from gateway.platforms.event import MessageEvent, MessageType
+from gateway.platforms.helpers import note_inbound_settled, note_joined
 from gateway.queue_mgmt import _refusal_log_reset, _refusal_log_suffix
 from gateway.session import SessionSource
 from gateway.session_authorities import all_authorities
-from gateway.wake_kind import DEADMAN_WAKE_NAME
+from gateway.wake_kind import CARD_ID_KEY, DEADMAN_WAKE_NAME, DIGEST
 from gateway.session_identity import receiving_bridge_home
 from gateway.turn_setup_io import ExecutorShutdownError, run_compression_probe_io
 from gateway.whatsapp_identity import canonical_whatsapp_identifier
@@ -111,11 +113,10 @@ def _is_pinned(event: Any) -> bool:
 
 def _new_wake_digest(event: Any) -> MessageEvent:
     """An empty ``[wake digest]`` item under *event*'s source and destination binding."""
-    from gateway.wake_kind import DIGEST
     meta = getattr(event, "metadata", None) or {}
     digest = MessageEvent(text="", message_type=MessageType.TEXT, source=event.source, internal=True,
                           allow_gateway_control=False, wake_kind=DIGEST,
-                          metadata={"notification_category": "result",
+                          metadata={"notification_category": "result", kanban_wake_freshness.DIGEST_ID_KEY: uuid.uuid4().hex[:12],
                                     **{k: meta[k] for k in _BINDING_META_KEYS if k in meta}})
     digest._wake_digest = {"cards": {}, "other": [], "binding": _wake_binding(event), "pinned": _is_pinned(event)}
     return digest
@@ -124,16 +125,16 @@ def _new_wake_digest(event: Any) -> MessageEvent:
 def _add_to_wake_digest(digest: MessageEvent, event: Any, *, released: bool = False) -> Optional[str]:
     """Fold *event* into *digest* (one line per card, deduped; a no-card wake keeps its whole text);
     returns the card id, if any. *released*: both waited, *event* behind what the digest holds; it does not arrive."""
-    from gateway.wake_kind import CARD_ID_KEY
-    state = digest._wake_digest
+    state = kanban_wake_freshness.carry_cards(digest, event)
     card = (getattr(event, "metadata", None) or {}).get(CARD_ID_KEY)
     if card:
         line = state["cards"].setdefault(card, {"text": "", "kinds": []})
         line["kinds"].append(_wake_notice_kind(event))
-        if not line["text"] or not _is_deadman_wake(event):
+        # A page that repeats a card adds no text, except out of the wake window: no other turn carries it.
+        if not line["text"] or not _is_deadman_wake(event) or (released and state.get("waited")):
             # Of this card: a saved digest can hold other bindings' cards. Newer text never unpins the line.
             line["pinned"] = line.get("pinned", False) or _is_pinned(event)
-            line["text"] = wake_digest.line_text(event)
+            wake_digest.set_line(line, event, keep_older=state.get("waited"))
         line["full"] = wake_digest.line_reads(line.get("full"), event, released=released)
     else:
         state["other"].append(getattr(event, "text", None) or "")
@@ -174,7 +175,7 @@ def digest_released_wakes(events: list[Any]) -> list[Any]:
         if getattr(e, "_wake_digest", None) is not None:   # a second digest: fold its lines in
             for card, line in e._wake_digest["cards"].items():
                 wake_digest.merge_card_line(digest._wake_digest["cards"], card, line)
-            digest._wake_digest["other"].extend(e._wake_digest["other"])
+            kanban_wake_freshness.carry_cards(digest, e)["other"].extend(e._wake_digest["other"])
             digest.text = _render_wake_digest(digest._wake_digest)
         else:
             _add_to_wake_digest(digest, e, released=True)
@@ -198,10 +199,10 @@ def _render_wake_digest(state: dict) -> str:
     head = f"[wake digest] {n} more card{'s' if n != 1 else ''} need you: {', '.join(cards) or '-'}"
     if other:
         head += f" (+{len(other)} other wake{'s' if len(other) != 1 else ''} below)"
-    lines = [head, "These wakes arrived past the session's wake budget; each card is named once. Read a card "
+    lines = [head, f"{wake_digest.why_combined(state)}; each card is named once. Read a card "
                    "with `hermes kanban show <id>` before acting on it."]
     for card, line in cards.items():
-        lines.append(f"- {card} ({', '.join(line['kinds'])}): {line['text']}")
+        lines.append(f"- {card} ({', '.join(line['kinds'])}): {'; also: '.join([line['text'], *line.get('also', ())])}")
     for card, line in cards.items():   # the child's read, kept whole (Prism c4c851944a6d)
         if line.get("full"):
             lines.append(wake_digest.reads_block(card, line["full"]))
@@ -1532,7 +1533,6 @@ class GatewayBusySessionMixin:
         Other earlier text is dropped, not merged: the slot runs under the newest wake's own security
         context, and with a read under the read's session pin. A slot that absorbed a person's input,
         and plugin injections, are never touched. User messages are never coalesced."""
-        from gateway.wake_kind import CARD_ID_KEY
         meta = getattr(event, "metadata", None) or {}
         card = meta.get(CARD_ID_KEY)
         if not (getattr(event, "internal", False) and card) or _is_plugin_wake(event):
@@ -1567,6 +1567,7 @@ class GatewayBusySessionMixin:
             event.text = wake_digest.with_reads(_with_folded_note(base, kinds), card, reads)
             store[idx] = event
             event._gateway_accepted = True
+            kanban_wake_freshness.log_replaced(old, event)
             logger.info("Coalesced %s wake for %s into its queued slot in session %s (%d folded: %s)",
                         _wake_notice_kind(event), card, session_key, len(kinds), ", ".join(kinds))
             return True
@@ -1588,6 +1589,7 @@ class GatewayBusySessionMixin:
         queued.text = wake_digest.with_reads(
             _with_folded_note(base, kinds), card, qmeta.get(wake_digest.KEPT_READS_KEY) or [])
         page._gateway_accepted = True
+        kanban_wake_freshness.log_replaced(page, queued, kanban_wake_freshness.REPEATED)
         inbox_log.log_disposition("merged-into-head", session_key, page, path="deadman_suppressed")
 
     @staticmethod
@@ -2214,9 +2216,7 @@ class GatewayBusySessionMixin:
 
     async def _route_plaintext_approval_while_busy(self, event: MessageEvent, session_key: str) -> bool:
         """Route a bare "yes"/"no" to the approval handlers while a dangerous-command approval blocks.
-
-        Returns True when the message was consumed as an approval response.
-        """
+        Returns True when the message was consumed as an approval response."""
         # A bare "yes" while blocked on a dangerous-command approval must reach the approval handler,
         # not queue behind a turn that can't start until it resolves (auto-deny deadlock). Gated on
         # has_blocking_approval so a conversational "yes" never fires a command.
@@ -2252,6 +2252,7 @@ class GatewayBusySessionMixin:
                         session_key, _verb, _normalized_args,
                     )
                     _adapter = self._delivery_adapter_for(event.source)
+                    note_inbound_settled(_adapter, event)
                     if _adapter and _reply:
                         _text, _eph_ttl = _adapter._unwrap_ephemeral(_reply)
                         if _text:
@@ -2602,6 +2603,7 @@ class GatewayBusySessionMixin:
         ):
             return False
 
+        await note_joined(adapter, event)  # a steer's row names one message id
         _busy_state = self._peek_session_state(session_key)
         running_agent = _busy_state.turn.agent if _busy_state else None
         _steer_asked = effective_mode == "steer"
@@ -2930,6 +2932,7 @@ class GatewayBusySessionMixin:
                     logger.warning('Queue write failed for %s', quick_key, exc_info=True)
                     return ALREADY_ADMITTED_REPLY
                 return None
+            event._prompt_waits = True  # in memory: a kill loses it, so the command stays unfinished until its turn
             await self._queue_command_turn(quick_key, event, _queued_event, adapter, t("gateway.queue.queued"))
             queue_mgmt.log_items(self, "add", quick_key, [_queued_event])
         depth = self._queue_depth(quick_key, adapter=adapter)

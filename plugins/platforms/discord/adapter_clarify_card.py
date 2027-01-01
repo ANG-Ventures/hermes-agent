@@ -21,6 +21,7 @@ from typing import Any, Callable, Optional
 
 from agent.i18n import t
 from approval import clarify_gateway
+from gateway import ask_taps
 from gateway.approval_actor import clarify_refusal
 from gateway.platforms.base import _prefix_within_utf16_limit, utf16_len
 from gateway.platforms.helpers import numbered_clarify_choices
@@ -224,9 +225,9 @@ def build_clarify_choice_view(discord, base, *, unauthorized):
             if entry and entry.choices and index < len(entry.choices):
                 choice = entry.choices[index]
                 if self.asks_dir:  # before the waiting agent gets the answer
-                    await ask_buttons.record_tap(
-                        self.asks_dir, interaction, ref=self.clarify_id, ask_id=self.clarify_id, number=1,
-                        question=entry.question, choice=choice, choice_index=index, session_key=entry.session_key)
+                    await ask_taps.record_tap(self.asks_dir, ask_buttons.tap_record(
+                        interaction, ref=self.clarify_id, ask_id=self.clarify_id, number=1,
+                        question=entry.question, choice=choice, choice_index=index, session_key=entry.session_key))
             resolved = clarify_gateway.resolve_gateway_clarify(self.clarify_id, choice)
             logger.info("Discord clarify button resolved (id=%s, choice_index=%d, user=%s, ok=%s)",
                         self.clarify_id, index, getattr(getattr(interaction, "user", None), "id", "?"), resolved)
@@ -236,7 +237,7 @@ def build_clarify_choice_view(discord, base, *, unauthorized):
                 return
             await self._finish(interaction, "platform.discord.prompt.expired_footer")
             if self.asks_dir:
-                await ask_buttons.void_tap(self.asks_dir, self.clarify_id)
+                await ask_taps.void_tap(self.asks_dir, self.clarify_id)
 
         async def _on_skip(self, interaction: discord.Interaction) -> None:
             """The same as typing "skip". The card changes only when that took: a question he answered by a reply keeps

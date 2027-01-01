@@ -35,6 +35,19 @@ BY_HAND = "removed by hand"   # ``set_by`` of a closed row a person took out; a 
 STUDIO_NOTE = "auto: card names "   # kanban_studio_pin.prepare_body's reason: the word was generated, nobody wrote it
 
 
+class ProsePaths(list):
+    """The handback scope of a card that declares none: the repo-relative paths its prose names (t_9b1f298d).
+
+    Only these can limit a handback. A name without a directory (``model.default``, ``agent.log``) or a path that is
+    not repo-relative limits nothing. It is kept in ``also``: next to a path that does limit, its file stays allowed.
+    """
+
+    def __init__(self, tokens: Iterable[str]):
+        tokens = sorted(tokens)
+        super().__init__(t for t in tokens if "/" in t.strip("/") and t[0] not in "/~" and ".." not in t.split("/"))
+        self.also = [t for t in tokens if t not in self]
+
+
 @dataclass(frozen=True)
 class Attr:
     name: str

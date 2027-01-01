@@ -999,7 +999,7 @@ def _runner(platform_name="DISCORD"):
     ctx = TurnContext(source=SimpleNamespace(chat_id="c", platform=getattr(Platform, platform_name)),
                       progress_queue=queue.Queue(), _run_still_current=lambda: True)
     runner = SimpleNamespace(_delivery_adapter_for=lambda source: None, _session_initiated_restart={},
-                             _deliver_platform_notice=lambda source, line: line)
+                             _deliver_platform_notice=lambda source, line, **_kw: line)
     return TurnRunner(runner, ctx), ctx
 
 

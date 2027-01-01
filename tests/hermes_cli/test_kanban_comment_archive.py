@@ -388,6 +388,49 @@ def test_an_archive_that_stays_in_use_is_a_named_refusal_and_the_next_run_moves_
     assert _run()["cards"] == 3
 
 
+@contextlib.contextmanager
+def _board_held(monkeypatch):
+    """Another writer has the board's write lock past the busy timeout. Yields the error of each attempt that met it, and
+    the call that ends it."""
+    monkeypatch.setenv("HERMES_KANBAN_BUSY_TIMEOUT_MS", "50")
+    met, patiently = [], ca._patiently
+
+    def watched(attempt, so_far):
+        def one():
+            try:
+                return attempt()
+            except sqlite3.OperationalError as exc:
+                met.append(str(exc))
+                if len(met) == 2:
+                    release()
+                raise
+        return patiently(one, so_far)
+
+    with contextlib.closing(sqlite3.connect(kb.kanban_db_path(), isolation_level=None)) as other:
+        release = lambda: other.in_transaction and other.execute("ROLLBACK")
+        monkeypatch.setattr(ca, "_patiently", watched)
+        with _open() as conn:
+            other.execute("BEGIN IMMEDIATE")
+            yield conn, met
+
+
+def test_the_drop_before_the_batches_waits_for_a_board_writer_too(fake, monkeypatch):
+    """t_e41da817: it was outside the retry, so a writer that outlasted the busy timeout ended the run before any move."""
+    with _board_held(monkeypatch) as (conn, met):
+        got = ca.move(conn, CUT)
+    assert met == ["database is locked"] * 2 and (got["cards"], got["comments"]) == (3, 6) and _moved() == [OLD, UP, LONE]
+
+
+def test_a_board_that_stays_locked_at_the_drop_is_a_named_refusal(fake, monkeypatch):
+    before = _comments()
+    monkeypatch.setattr(ca, "GIVE_UP_S", 0)
+    with _board_held(monkeypatch) as (conn, met):
+        with pytest.raises(ca.CommentsNotMoved, match=f"{ca.BUSY}: .*0 comment.* of 0 card.* run it again"):
+            ca.move(conn, CUT)
+    assert len(met) == 1 and _comments() == before and not _archive().exists()
+    assert _run()["cards"] == 3
+
+
 def test_what_changes_between_the_copy_and_the_delete_stays(fake, monkeypatch):
     before, store = _comments(), ca._store
     monkeypatch.setenv("HERMES_KANBAN_BUSY_TIMEOUT_MS", "500")   # a copy made under the board's lock would wait for itself

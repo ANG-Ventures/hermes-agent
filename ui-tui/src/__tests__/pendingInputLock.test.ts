@@ -374,11 +374,10 @@ for (const name of ['darwin', 'win32'] as const) {
       const [a] = saved('A')
       holdLock({ at: Date.now() - 60_000 })
       const slow = slowStartTime()
-      const started = performance.now()
 
       expect(() => savePendingInput({ ...a!, text: 'A2', display: 'A2' })).toThrow(/another TUI client is still writing/)
 
-      expect(performance.now() - started).toBeLessThan(journalLockTiming.wait + 50)
+      // One query, given no more than the wait. No stopwatch: on a busy machine the rest of the call takes any time.
       expect(slow.timeouts).toHaveLength(1)
       expect(slow.timeouts[0]).toBeLessThanOrEqual(journalLockTiming.wait)
       expect(onDisk()).toEqual(['A'])

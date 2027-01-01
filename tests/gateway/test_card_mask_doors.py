@@ -341,10 +341,11 @@ def test_a_number_typed_again_and_again_on_lines_is_no_column_of_figures():
 
 
 def test_only_a_block_of_bare_figures_is_a_column():
-    """Prism 6d3958d02fc6."""
+    """Prism 6d3958d02fc6, 65719b230786."""
     rows = "\n".join([*_FOUR, *"123456"])
     with _setting(True):
-        assert VISA not in _digits(inbound_record.row_content(f"Card number: {rows}"))
+        for words in (f"Card number: {rows}", f"pay 7 {rows}", "\n".join([*"123456", *_FOUR]) + " 7 is mine"):
+            assert VISA not in _digits(inbound_record.row_content(words))
 
 
 def test_two_copies_of_a_column_of_figures_are_no_repeated_number():
@@ -419,7 +420,7 @@ async def test_a_cancel_while_a_proxied_message_is_masked_keeps_the_notes_owed(m
     monkeypatch.setenv("GATEWAY_PROXY_URL", "http://host:8642")
     runner, taken = proxy._make_runner(), []
     monkeypatch.setattr(runner, "_consume_pending_turn_sidecar_notes", lambda key: taken.append(key) or ["note"])
-    monkeypatch.setattr(inbound_record, "off_loop_if_long", AsyncMock(side_effect=asyncio.CancelledError))
+    monkeypatch.setattr(inbound_record, "sent_history", AsyncMock(side_effect=asyncio.CancelledError))
     with patch("gateway.run._load_gateway_config", return_value={}), _setting(True), pytest.raises(asyncio.CancelledError):
         await runner._run_agent_via_proxy(message=CARD, context_prompt="", history=[], source=proxy._make_source(),
                                           session_id="s", session_key="k")
@@ -573,6 +574,33 @@ def test_a_file_outside_the_workspace_is_not_read_to_compare(tmp_path, monkeypat
         context_references._resolve_path(room, f"{HIDDEN}.txt", allowed_root=room)
 
 
+@pytest.mark.parametrize("same", [True, False])
+def test_a_file_of_another_profile_is_not_read_to_compare(tmp_path, monkeypatch, same):
+    """Prism 566c0b129888."""
+    from agent import context_references
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+    own, other = (tmp_path / ".hermes" / "profiles" / name for name in ("own", "other"))
+    for home in (own, other):
+        (home / "work").mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(own))
+    (own / "work" / f"{HIDDEN}.txt").write_text("words")
+    (other / "work" / "theirs.txt").write_text("words" if same else "other")
+    (own / "work" / f"{VISA}.txt").symlink_to(other / "work" / "theirs.txt")
+    monkeypatch.setattr(context_references.filecmp, "cmp", lambda *_a, **_k: pytest.fail("read it"))
+    with _setting(True), pytest.raises(ValueError, match="rename one of them"):
+        context_references._resolve_path(own / "work", f"{HIDDEN}.txt", allowed_root=tmp_path, own_home=own)
+
+
+def test_a_link_of_the_masked_name_is_not_taken_for_the_file(tmp_path):
+    """Prism 24c944e2f352, third round."""
+    from agent import context_references
+    (tmp_path / f"{VISA}.txt").write_text("the one he meant")
+    (tmp_path / "other.txt").write_text("another")
+    (tmp_path / f"{HIDDEN}.txt").symlink_to(tmp_path / "other.txt")
+    with _setting(True), pytest.raises(ValueError, match="rename one of them"):
+        context_references._resolve_path(tmp_path, f"{HIDDEN}.txt", allowed_root=tmp_path)
+
+
 def test_a_tool_result_keeps_the_id_of_its_call():
     """Prism 97813226331b."""
     history = [{"role": "assistant", "content": "", "tool_calls": [{"id": f"call_{VISA}", "function": {"arguments": "{}"}}]},
@@ -586,7 +614,8 @@ def test_a_tool_result_keeps_the_id_of_its_call():
 async def test_a_cvc_whose_number_only_the_stored_copy_shows_is_not_sent():
     """Prism aa76001ac6fc."""
     with _setting(True):
-        [row] = await inbound_record.sent_history([{"role": "user", "content": "CVC: 817"}], None, None, [f"CVC: 817\n{VISA}"])
+        _, [row] = await inbound_record.sent_history(
+            "", [{"role": "user", "content": "CVC: 817"}], None, None, [f"CVC: 817\n{VISA}"])
     assert row["content"] == "CVC: XXX"
 
 
@@ -623,6 +652,215 @@ async def test_a_renamed_session_is_masked_as_the_store_keeps_its_title(monkeypa
     with _setting(masking), pytest.raises(RuntimeError, match="seen"):
         await session_mutations._mutate_session(None, None, SimpleNamespace(session_id="s"), params)
     assert (VISA in _digits(sanitize_title(seen[0]))) is not masking and (masking or seen == [title])
+
+
+def test_a_sidecar_of_only_a_cvc_is_masked_beside_its_row():
+    """Prism 0c2c8349b3c4."""
+    with _setting(True):
+        _, [row] = inbound_record.client_words("", [
+            {"role": "user", "content": f"Use {VISA}, CVC: 817", "api_content": "CVC: 817"}])
+    assert row["api_content"] == "CVC: XXX" and "817" not in row["content"]
+
+
+@pytest.mark.parametrize("gap", [" " * 4, "\t \t \t ", " \n      \n "], ids=ascii)
+def test_a_preview_is_masked_as_it_is_shown(gap):
+    """Prism 6d0fccb71547: the queue's preview puts one blank where many were."""
+    from gateway import queue_mgmt
+    with _setting(True):
+        assert VISA not in _digits(queue_mgmt.preview(SimpleNamespace(text=gap.join(_FOUR), media_urls=[])))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("masking", [True, False])
+async def test_an_api_session_is_created_under_a_masked_title(api, owner, masking):
+    """Prism 46ec17b3ae6c."""
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+    app = web.Application()
+    app.router.add_post("/api/sessions", api._handle_create_session)
+    async with TestClient(TestServer(app)) as client:
+        with _setting(masking):
+            answer = await client.post("/api/sessions", json={
+                "id": "invoice-test", "title": f"Invoice {VISA}", "system_prompt": f"receipt{VISA}"})
+            body = await answer.text()
+    assert answer.status == 201, body
+    assert (VISA in body) is not masking
+    assert (VISA in owner.persistence.sessions.get_title("invoice-test")) is not masking
+    assert (VISA in owner.persistence.sessions.get("invoice-test").system_prompt) is not masking
+
+
+@pytest.mark.parametrize("typed", [*SHAPES.values()], ids=[*SHAPES])
+def test_a_masked_caption_of_any_shape_still_marks_a_cvc(typed):
+    """Prism 1eec105c76ad: the caption is masked at the admission, the voice note is written out later."""
+    with _setting(True):
+        caption = inbound_record.row_content(f"Card: {typed}")
+        assert VISA not in _digits(caption) and inbound_record.row_content("CVC: 817", turn=caption) == "CVC: XXX"
+
+
+def test_the_cvc_of_one_card_hides_no_digits_the_other_is_known_by():
+    """Prism 2299dfd40ddf: a cell beside the CVV of the first card is the first group of the second, split one."""
+    amex = "3412567890" + "12347"
+    split = f"{_FOUR[0]} @accounts {' '.join(_FOUR[1:])}"
+    with _setting(True):
+        kept = inbound_record.row_content(f"Card: {amex}\na\nb\nc\n| CVV | 123 | {split} |\nCVC: 817", numbers={VISA})
+    assert kept == f"Card: {'X' * 11}2347\na\nb\nc\n| CVV | XXX | XXXX @accounts XXXX XXXX {LAST} |\nCVC: XXX"
+
+
+def test_the_cvc_of_one_card_hides_no_digits_of_another_split_over_two_texts():
+    """Prism 56953dd4eae1: two text parts, two messages of a queued turn, a record's text and transcript."""
+    first = f"Card: {'3412567890' + '12347'}\na\nb\nc\n| CVV | 123 | {_FOUR[0]} @accounts"
+    rest, hidden = f"{' '.join(_FOUR[1:])} |\nCVC: 817", f"XXXX XXXX {LAST} |"
+    numbers, whole = {VISA}, f"{first}\n\n{rest}"
+    with _setting(True):
+        parts = inbound_record.row_content([{"type": "text", "text": one} for one in (first, rest)], numbers=numbers)
+        said = inbound_record._masked_said([inbound_record.Said(first), inbound_record.Said(rest)], whole, numbers, True)
+        rec = inbound_record._masked({"text": first, "transcript": rest}, whole, numbers, True)
+    for kept in (parts[1]["text"], said[1].typed, rec["transcript"]):
+        assert kept == f"{hidden}\nCVC: XXX"
+
+
+def test_an_order_number_that_ends_a_known_card_is_hidden():
+    """Prism d6ba70073d79, answered: with the CVC before it, it spells the whole card, so it stays hidden."""
+    with _setting(True):
+        kept = inbound_record.row_content(f"Card: {'3412567890' + '12347'}\nCVC: {_FOUR[0]}\nOrder: {VISA[4:]}\nVisa: {VISA}")
+    assert kept == f"Card: {'X' * 11}2347\nCVC: XXXX\nOrder: XXXXXXXX{LAST}\nVisa: {HIDDEN}"
+
+
+def test_a_number_of_15_digits_before_a_line_of_one_digit():
+    """Prism b5c813a9474c."""
+    amex = "3412567890" + "12347"
+    with _setting(True):
+        for words in (f"Card: {amex}\n1", f"Amex: {amex[:4]}\n{amex[4:8]}\n{amex[8:12]}\n{amex[12:]}\n1 item", [{"type": "text", "text": f"Card: {amex}"}, {"type": "text", "text": "1"}]):
+            assert amex not in _digits(inbound_record.row_content(words))
+
+
+@pytest.mark.parametrize("masking", [True, False])
+@pytest.mark.parametrize("more", ["", " " + "x" * 100], ids=["stored", "too long"])
+def test_a_typed_title_is_masked_as_the_store_keeps_it_or_refuses_it(masking, more):
+    """Prism 56d4883f29d5, 59f7fa86235f: the chat shows also one the store refuses, which must still refuse it."""
+    from agent.redact_cards import mask_title
+    from persistence.conversation.sessions import sanitize_title
+    title = f"Invoice {VISA[:8]}\u200e{VISA[8:]}{more}"
+    with _setting(masking):
+        for kept in (inbound_record.typed_title(title), mask_title(title)):
+            assert (VISA in _digits(kept)) is not masking and (masking or kept == title)
+            with pytest.raises(ValueError, match="too long") if more else nullcontext():
+                sanitize_title(kept)
+
+
+@pytest.mark.parametrize("cut", range(1, 16))
+@pytest.mark.parametrize("gap", ["\n", "\r\n", "\\n", " \n "], ids=ascii)
+def test_a_masked_number_with_a_line_break_anywhere_still_marks_a_cvc(cut, gap):
+    """Prism ee7bd38e2051."""
+    with _setting(True):
+        caption = inbound_record.row_content(f"Card: {VISA[:cut]}{gap}{VISA[cut:]}")
+        assert VISA not in _digits(caption) and inbound_record.row_content("CVC: 817", turn=caption) == "CVC: XXX"
+
+
+@pytest.mark.parametrize("before, masked", [("\U0001f4b3 ", True), ("Card ", True), ("", False), ("$ ", False), ("- ", False)], ids=ascii)
+def test_a_card_emoji_in_its_line_is_a_word(before, masked):
+    """Prism f929ba7084eb: a number typed once down a long column of figures is read only beside a word."""
+    with _setting(True):
+        kept = inbound_record.row_content(before + "\n".join([*_FOUR, *"123456"]))
+    assert (VISA not in _digits(kept)) is masked
+
+
+@pytest.mark.parametrize("masking, same", [(True, False), (True, True), (False, False)])
+def test_a_link_with_a_plain_name_is_judged_by_the_file_it_leads_to(tmp_path, masking, same):
+    """Prism 70a0f7ae2ac9."""
+    from agent import context_references
+    (tmp_path / f"{VISA}.txt").write_text("original")
+    (tmp_path / f"{HIDDEN}.txt").write_text("original" if same else "different")
+    (tmp_path / "latest.txt").symlink_to(tmp_path / f"{HIDDEN}.txt")
+    refused = masking and not same
+    with _setting(masking), pytest.raises(ValueError, match="rename one of them") if refused else nullcontext():
+        found = context_references._resolve_path(tmp_path, "latest.txt", allowed_root=tmp_path)
+        assert not refused and found.name == f"{HIDDEN}.txt"
+
+
+def test_a_link_through_a_folder_that_is_gone_is_judged_by_the_file_it_leads_to(tmp_path):
+    """Prism cd3f9ed9dd04, round 2: ``resolve`` reads past the missing folder, the operating system does not."""
+    from agent import context_references
+    (tmp_path / f"{VISA}.txt").write_text("original")
+    (tmp_path / f"{HIDDEN}.txt").write_text("different")
+    (tmp_path / "latest.txt").symlink_to(f"staging/../{HIDDEN}.txt")
+    with _setting(True), pytest.raises(ValueError, match="rename one of them"):
+        context_references._resolve_path(tmp_path, "latest.txt", allowed_root=tmp_path)
+
+
+def test_a_link_with_a_plain_name_is_judged_by_every_name_on_its_way(tmp_path):
+    """Prism cd3f9ed9dd04."""
+    from agent import context_references
+    (tmp_path / f"{VISA}.txt").write_text("original")
+    (tmp_path / "report.txt").write_text("different")
+    (tmp_path / f"{HIDDEN}.txt").symlink_to("report.txt")
+    (tmp_path / "latest.txt").symlink_to(f"{HIDDEN}.txt")
+    for name in ("latest.txt", f"{HIDDEN}.txt"):
+        with _setting(True), pytest.raises(ValueError, match="rename one of them"):
+            context_references._resolve_path(tmp_path, name, allowed_root=tmp_path)
+
+
+def test_a_link_with_a_plain_name_whose_file_is_gone_leads_to_no_other(tmp_path):
+    """Prism fd42a2ad21b3."""
+    from agent import context_references
+    (tmp_path / f"{VISA}.txt").write_text("unrelated")
+    (tmp_path / "latest.txt").symlink_to(f"{HIDDEN}.txt")
+    with _setting(True):
+        assert not context_references._resolve_path(tmp_path, "latest.txt", allowed_root=tmp_path).exists()
+
+
+def test_with_the_mask_off_no_other_name_is_looked_for(tmp_path):
+    """Prism ffedc81e92fb."""
+    from agent import context_references
+    (tmp_path / f"{HIDDEN}.txt").write_text("mine")
+    (tmp_path / "latest.txt").symlink_to(f"{HIDDEN}.txt")
+    with _setting(False), patch("agent.redact_cards.all_behind_card_mask", side_effect=AssertionError):
+        assert context_references._resolve_path(tmp_path, "latest.txt", allowed_root=tmp_path).read_text() == "mine"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("masking", [True, False])
+async def test_a_used_id_is_a_conflict_whatever_the_title(api, owner, masking):
+    """Prism a6df1ddc35d2: the title was judged first, and the refusal came out as a 500."""
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+    app = web.Application()
+    app.router.add_post("/api/sessions", api._handle_create_session)
+    async with TestClient(TestServer(app)) as client:
+        with _setting(masking):
+            answers = [(await client.post("/api/sessions", json={"id": "used", **more})).status
+                       for more in ({}, {"title": "x" * 101})]
+    assert answers == [201, 409]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("message", ["{} CVC: 817", "{} CVC: 817\n1\n2\n3\n4\nand " + VISA, [{"type": "text", "text": "{}"}, {"type": "text", "text": "CVC: 817"}]],
+                         ids=["text", "whole further on", "parts"])
+async def test_a_proxied_message_hides_the_cvc_beside_a_number_only_its_history_shows(monkeypatch, message):
+    """Prism dd3b13af6e55."""
+    split = f"{_FOUR[0]} @accounts {' '.join(_FOUR[1:])},"
+    message = json.loads(json.dumps(message).replace("{}", split))
+    monkeypatch.setenv("GATEWAY_PROXY_URL", "http://host:8642")
+    session = proxy._FakeSession(proxy._FakeSSEResponse(sse_chunks=["data: [DONE]\n\n"]))
+    with patch("gateway.run._load_gateway_config", return_value={}), proxy._patch_aiohttp(session), _setting(True):
+        result = await proxy._make_runner()._run_agent_via_proxy(
+            message=message, context_prompt="", history=[{"role": "user", "content": CARD}],
+            source=proxy._make_source(), session_id="s")
+    for kept in (session.captured_json["messages"], result["messages"]):
+        assert "817" not in json.dumps(kept) and VISA not in _digits(json.dumps([m["content"] for m in kept]))
+
+
+@pytest.mark.asyncio
+async def test_a_proxied_message_hides_the_number_its_history_shows(monkeypatch):
+    """Prism c1b02da8a95a, second round."""
+    monkeypatch.setenv("GATEWAY_PROXY_URL", "http://host:8642")
+    session = proxy._FakeSession(proxy._FakeSSEResponse(sse_chunks=["data: [DONE]\n\n"]))
+    with patch("gateway.run._load_gateway_config", return_value={}), proxy._patch_aiohttp(session), _setting(True):
+        result = await proxy._make_runner()._run_agent_via_proxy(
+            message=f"{_FOUR[0]} @accounts {' '.join(_FOUR[1:])}", context_prompt="",
+            history=[{"role": "user", "content": CARD}], source=proxy._make_source(), session_id="s")
+    for kept in (session.captured_json["messages"], result["messages"]):
+        assert VISA not in _digits([m["content"] for m in kept])
 
 
 @pytest.mark.parametrize("launch, work", [(False, True), (True, False)])

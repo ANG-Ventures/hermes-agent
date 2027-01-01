@@ -135,8 +135,10 @@ def test_safe_remove_refuses_a_card_holding_an_unexpired_claim_lock(kanban_home)
     root = _scratch_root()
     task_id = _mktask("claimed one")
     with kb.connect_closing() as conn:
-        assert kb.claim_task(conn, task_id)   # its run is open: a claim without one is cleared with the status
-        conn.execute("UPDATE tasks SET status='todo' WHERE id=?", (task_id,))
+        conn.execute(
+            "UPDATE tasks SET claim_lock='host:1', claim_expires=? WHERE id=?",
+            (int(time.time()) + 900, task_id),
+        )
         conn.commit()
 
     ws = root / task_id
@@ -150,8 +152,7 @@ def test_safe_remove_allows_a_card_whose_claim_lock_expired(kanban_home):
     task_id = _mktask("stale claim")
     with kb.connect_closing() as conn:
         conn.execute(
-            "UPDATE tasks SET status='todo', claim_lock='host:1', claim_expires=? "
-            "WHERE id=?",
+            "UPDATE tasks SET claim_lock='host:1', claim_expires=? WHERE id=?",
             (int(time.time()) - 60, task_id),
         )
         conn.commit()
@@ -267,12 +268,13 @@ def test_gc_skips_an_archived_row_that_still_holds_a_live_claim(kanban_home):
     (ws / "work.txt").write_text("keep me\n", encoding="utf-8")
 
     with kb.connect_closing() as conn:
-        assert kb.claim_task(conn, task_id)   # its run is open: a claim without one is cleared with the status
         conn.execute(
-            "UPDATE tasks SET status='archived', workspace_kind='scratch', "
-            "workspace_path=? WHERE id=?",
+            "UPDATE tasks SET status='archived', workspace_kind='scratch', workspace_path=? WHERE id=?",
             (str(ws), task_id),
         )
+        # After the status: a status change clears the claim of a card that is not running.
+        conn.execute("UPDATE tasks SET claim_lock='host:9', claim_expires=? WHERE id=?",
+                     (int(time.time()) + 600, task_id))
         conn.commit()
 
     assert kanban_cli._cmd_gc(argparse.Namespace()) == 0

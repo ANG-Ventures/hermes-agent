@@ -144,7 +144,8 @@ def _as_it_was(conn, there: set) -> tuple[list, int]:
 def seed(board: str, fake, home: Path, work: Path, verb, at_home) -> dict:
     """Fill ``fake`` with what the copied ``board`` in ``home`` has in Linear; the counts, and what could not be made."""
     from hermes_cli import kanban_db as kb, kanban_db_connect as kbc, kanban_linear_checkpoint as cp
-    from hermes_cli import kanban_linear_transport as lt
+    from hermes_cli import kanban_comment_archive as ca, kanban_linear_transport as lt
+    from hermes_cli.kanban_archive_read import link_beside
     was = work / f"earlier-{board}"
     was.mkdir()
     shutil.copyfile(home / "config.yaml", was / "config.yaml")
@@ -152,14 +153,18 @@ def seed(board: str, fake, home: Path, work: Path, verb, at_home) -> dict:
         if (home / name).exists():
             (was / name).symlink_to(home / name)
     with kbc.connect_closing(board=board) as conn:
-        there, unread, uncertain = _confirmed(conn)
         ids = {tuple(r) for r in conn.execute("SELECT kind, key FROM kanban_linear_out_sent")}
         with at_home(was):
             dest = kb.kanban_db_path(board)
         dest.parent.mkdir(parents=True, exist_ok=True)
         conn.execute("VACUUM INTO ?", (str(dest),))
+        link_beside(str(kb.kanban_db_path(board)), dest)   # Linear holds the comments that were moved there too
     with at_home(was), _unlimited(fake):
         with kbc.connect_closing(board=board) as conn:
+            if not ca.enrol_refusal(conn, board):   # else what is lost is named below
+                with kb.write_txn(conn):
+                    ca.enrol_restore(conn, board)
+            there, unread, uncertain = _confirmed(conn)
             removed, made_up = _as_it_was(conn, there)
             have = {str(cid) for cid, in conn.execute("SELECT id FROM task_comments")}
         if lost := sorted(f"comment {key}" for kind, key in there if kind == "comment" and key not in have):

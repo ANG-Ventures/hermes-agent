@@ -46,11 +46,13 @@ def _admit(connection, ref, params, prefix, required='text', optional=(), attach
     if ref.session_id not in connection.subscriptions:
         raise AuthorityRefusal('permission_denied', **SUBSCRIPTION_REQUIRED)
     authority._require_admission_open()
+    from gateway.inbound_record import row_content
     from gateway.session_policy import policy_for_source
     live = authority.sessions[ref.session_id]
     policy = policy_for_source(authority.runner, live.source)
     if policy is None:
         raise AuthorityRefusal('permission_denied')
+    text = row_content(text, authority.runner, live.source)
     return live, policy, text, f'{prefix}_{uuid.uuid4().hex[:6]}'
 
 

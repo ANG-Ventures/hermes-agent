@@ -5922,6 +5922,9 @@ class GatewayRunner(
         eventless ``pending``: ``source`` names only the turn's opener.
         """
         from gateway.fork_ext import restart_followups
+        from gateway.platforms.helpers import note_joined
+        if (origin := getattr(pending_event, "source", None)) is not None:
+            await note_joined(self._delivery_adapter_for(origin), pending_event)
         call = self._followup_to_spool(session_key, pending_event, pending, source, reason=reason, writers=writers)
         path = None
         if call is not None:
@@ -7853,8 +7856,8 @@ class GatewayRunner(
             ids = list(getattr(event, "_constituent_message_ids", None) or [])
         except Exception:
             return
-        if len(ids) < 2:
-            return  # single-message turn — the turn row already carries its id
+        if len(ids) < 2 or getattr(getattr(event, "source", None), "platform", None) == Platform.DISCORD:
+            return  # one message: the turn row carries its id. Discord: its adapter records a batch itself (a row here, before the turn ran, lost the batch to a kill)
         first = str(getattr(event, "message_id", "")) if getattr(event, "message_id", None) is not None else None
         session_id = getattr(session_entry, "session_id", None)
         if session_id is None:

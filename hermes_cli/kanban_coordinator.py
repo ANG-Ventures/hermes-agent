@@ -49,6 +49,7 @@ import contextlib
 import errno
 import itertools
 import json
+import math
 import os
 import random
 import re
@@ -1713,6 +1714,20 @@ def _serve_tool(payload: dict) -> int:
 
 # -- readers inside a long-lived process ------------------------------------------------------------------------------
 
+_ANSWER_BY: ContextVar[float] = ContextVar("kanban_answer_by", default=math.inf)
+
+
+@contextlib.contextmanager
+def answer_by(deadline: float) -> Iterator[None]:
+    """Inside, no :func:`at_home` call waits past ``deadline`` (``time.monotonic()``), and none starts after it: one
+    limit for a caller that asks several times."""
+    token = _ANSWER_BY.set(deadline)
+    try:
+        yield
+    finally:
+        _ANSWER_BY.reset(token)
+
+
 def at_home(reader: str, pointer: Optional[Pointer] = None, /, **kwargs: Any) -> Any:
     """The answer of ``READERS[reader]`` run on the board's home. Raises :class:`KanbanBoardAway` when the home cannot be
     asked (the board is moving, this computer has no route) or does not answer; nothing is read from the copy here."""
@@ -1722,10 +1737,14 @@ def at_home(reader: str, pointer: Optional[Pointer] = None, /, **kwargs: Any) ->
     if pointer.state == MOVING or not pointer.ssh:
         raise KanbanBoardAway(pointer.line())
     typed = reader.startswith("slash") and kvi._typed_in_agent_shell()
+    left = _ANSWER_BY.get() - time.monotonic()
+    if left <= 0:
+        raise KanbanBoardAway(f"{pointer.line()}; {reader} was not sent: the calls before it used up its time")
+    limit = NOTIFY_S if reader.startswith("notify-") else READER_S.get(reader, CALL_S)
     try:
         done = _send(pointer, "serve-reader", {"reader": reader, "kwargs": kwargs, "env": _forwarded_env(), "typed": typed,
                                                 "chats": _caller_chats(kwargs.get("session_id"))},
-                     capture=True, timeout=NOTIFY_S if reader.startswith("notify-") else READER_S.get(reader, CALL_S))
+                     capture=True, timeout=min(limit, left))
     except subprocess.TimeoutExpired as exc:    # the home may have run it: for the caller, an answer that was lost
         raise HomeUnanswered(f"{pointer.line()}; it did not answer {reader} within {exc.timeout:.0f} s") from None
     except OSError as exc:                      # ssh did not start (no file handle, no process slot): not asked

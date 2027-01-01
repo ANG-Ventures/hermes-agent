@@ -24,6 +24,8 @@ import time
 import socket
 from dataclasses import dataclass, field
 from agent.deadline import poll_until
+from hermes_cli.kanban_archive_read import link_beside
+from hermes_cli import kanban_close_dry_run as _dry
 from hermes_cli.kanban_board_ref import BoardRef, check_pin
 from hermes_cli.kanban_db_busy_cap import capped_ms, capped_seconds
 from hermes_cli.kanban_db_header import _validate_sqlite_header
@@ -127,11 +129,8 @@ def _sqlite_connect(path: Path) -> sqlite3.Connection:
 
 @contextlib.contextmanager
 def linear_dry_run_copy(source: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
-    """Yield a disposable board clone without the live checkpoint wiring.
-
-    Own the destination here so cleanup cannot be applied to a caller's board.
-    Keep capture and enrollment data to exercise the ordinary sync logic.
-    """
+    """Yield a disposable board clone without the live checkpoint wiring. Own the destination here so cleanup cannot be
+    applied to a caller's board. Keep capture and enrollment data to exercise the ordinary sync logic."""
     from hermes_cli.kanban_linear_checkpoint import detach
     from hermes_cli.sqlite_safe_read import connect_tracked
 
@@ -139,6 +138,7 @@ def linear_dry_run_copy(source: sqlite3.Connection) -> Iterator[sqlite3.Connecti
         path = Path(tmp) / "kanban.db"
         with contextlib.closing(connect_tracked(path)) as dst:
             source.backup(dst)
+        link_beside(next(r[2] for r in source.execute("PRAGMA database_list") if r[1] == "main"), path)
         with contextlib.closing(connect(path)) as copy:
             with write_txn(copy):
                 detach(copy)
@@ -2299,6 +2299,7 @@ def write_txn(conn: sqlite3.Connection, *, allow_nested: bool = False, journals:
             yield conn
             if guarded_before is not None:
                 _kb._record_pending_foreign_action(conn, guarded_before)
+            _dry.discard()
         except BaseException as exc:    # a Ctrl-C too: the next write on this connection needs it closed
             # SQLite may already have auto-rolled-back (EIO, contention, corruption): that must not hide the real error.
             with contextlib.suppress(sqlite3.OperationalError):
@@ -2325,6 +2326,8 @@ def write_txn(conn: sqlite3.Connection, *, allow_nested: bool = False, journals:
             # Cross-board home index (t_11f2cf60): mirror the cards this board's commits touched, from the committed
             # rows. Every guarded mutator and execution-lane writer commits here. Best-effort, never raises.
             _kb._sync_home_index(conn)
+    except _dry.Discarded:
+        pass    # a dry run: rolled back above
     finally:
         clock.detach()      # a KeyboardInterrupt can come between the branches above
 

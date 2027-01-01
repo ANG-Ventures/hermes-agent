@@ -812,10 +812,10 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         api_messages: list[dict[str, Any]] = [{"role": "system", "content": context_prompt}] if context_prompt else []
         _api_text = self._proxy_history_text
         sent = [msg for msg in history if msg.get("role") in {"user", "assistant"} and _api_text(msg)]
-        api_messages = await inbound_record.sent_history(   # beside the text each was made from
-            [*api_messages, *({"role": msg.get("role"), "content": _api_text(msg)} for msg in sent)], self, source,
-            [*("" for _ in api_messages), *(msg.get("content") for msg in sent), message])
-        message = await inbound_record.off_loop_if_long(message, self, source, inbound_record.row_content, message, self, source)  # two stores: the remote's, and the row below; before the notes are taken, which a cancel here would lose
+        # Beside the text each was made from; the message is for two stores. Before the notes are taken: a cancel loses them.
+        message, api_messages = await inbound_record.sent_history(
+            message, [*api_messages, *({"role": msg.get("role"), "content": _api_text(msg)} for msg in sent)], self, source,
+            [*("" for _ in api_messages), *(msg.get("content") for msg in sent)])
         # The gateway's one-shot must-deliver notes (the /branch thread correction, voice-channel
         # state, onboarding) are consumed by the local TurnRunner only; a proxied turn forwards them
         # on the user message the same way (Prism f813c37414ba), persisting the sent bytes as the

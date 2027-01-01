@@ -17,6 +17,7 @@ import hermes_cli.plugins as plugins_mod
 from gateway.config import Platform
 from gateway.platforms.event import MessageEvent
 from gateway.session import SessionSource
+from tests.agent.test_redact_cards import VISA
 
 _BODY = (
     "def register(ctx):\n"
@@ -134,3 +135,15 @@ async def test_a_quick_command_shadowing_a_dispatch_plugin_command_never_runs_mi
     assert await runner._hm_busy_slash_or_photo(busy, busy.source, "k") == (False, None)
     assert await runner._handle_active_session_busy_message(_event("/side-look x"), "k") is False
     runner._hm_run_plugin_handler.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("masking", [True, False])
+async def test_a_plugins_command_beside_a_running_turn_is_given_no_number(sidecar, masking):
+    runner = _busy_runner()
+    runner._hm_run_plugin_handler = AsyncMock(side_effect=lambda _handler, event, _source: event.get_command_args())
+    config = Path(os.environ["HERMES_HOME"]) / "config.yaml"
+    config.write_text(config.read_text(encoding="utf-8") + yaml.safe_dump(
+        {"security": {"mask_card_numbers_user_messages": masking}}), encoding="utf-8")
+    assert await runner._handle_active_session_busy_message(_event(f"/side-look {VISA}"), "k") is True
+    assert runner.replies == ["X" * 12 + VISA[-4:] if masking else VISA]

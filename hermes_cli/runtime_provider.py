@@ -26,6 +26,7 @@ from agent.credential_pool import (  # custom_provider_pool_key_candidates is re
     AUTH_TYPE_OAUTH, CredentialPool, PooledCredential, _is_manual_source, credential_pool_matches_provider,
     custom_provider_pool_key_candidates, load_pool,
 )
+from agent.command_token_source import materialize_probe_api_key
 from agent.secret_scope import get_secret_str
 from hermes_cli.runtime_readiness import runtime_has_credentials
 from hermes_cli.auth import (  # resolve_external_process_provider_credentials is read via origin by runtime_provider_backends
@@ -36,7 +37,7 @@ from hermes_cli.auth import (  # resolve_external_process_provider_credentials i
     resolve_external_process_provider_credentials,
     has_usable_secret, is_actual_local_base_url, looks_like_openrouter_key, normalize_actual_base_url,
 )
-from hermes_cli.auth_declared_providers import provider_env_base_url
+from hermes_cli.auth_declared_providers import POOLED_KEY_STAYS_ON_ROW, provider_env_base_url, resolve_provider_base_url
 from hermes_cli import config as _config_mod
 from hermes_cli import models as _models  # attribute access keeps ``hermes_cli.models.<name>`` patches effective
 from hermes_constants import OPENROUTER_BASE_URL, get_hermes_home
@@ -206,7 +207,7 @@ def _parse_api_mode(raw: Any) -> Optional[str]:
     return normalized if normalized in _VALID_API_MODES or normalized in registered_api_modes() else None
 
 
-def _fallback_api_mode(provider: str, base_url: str, model: str = "") -> str:
+def _fallback_api_mode(provider: str, base_url: str, model: str = "", *, allow_network: bool = True) -> str:
     """api_mode when no explicit/persisted mode applies: URL detection (host-mandated wire shapes)
     first, then the transport the provider overlay declares via ``providers.determine_api_mode``
     (``openai-api`` pointed at us.api.openai.com 400'd on every tool call without it), then
@@ -217,7 +218,7 @@ def _fallback_api_mode(provider: str, base_url: str, model: str = "") -> str:
     detected = _detect_api_mode_for_url(base_url)
     if detected:
         return detected
-    declared = determine_api_mode(provider, base_url, model)
+    declared = determine_api_mode(provider, base_url, model, allow_network=allow_network)
     if declared == "anthropic_messages" and not _on_declared_anthropic_endpoint(provider, base_url):
         # The declared Anthropic transport describes the provider's own endpoint. A base_url
         # override at a foreign host (OpenAI-compatible relay, LiteLLM, egress proxy) or at the
@@ -335,7 +336,7 @@ def _azure_inferred_api_mode(effective_model: str, api_mode: str) -> str:
 
 
 def _configured_or_fallback_api_mode(provider: str, model_cfg: dict[str, Any], base_url: str, effective_model: Any, *,
-                                     opencode_by_model: bool) -> str:
+                                     opencode_by_model: bool, allow_network: bool = True) -> str:
     """Persisted ``model.api_mode`` when it belongs to this provider, else URL/transport fallback.
     OpenCode Zen/Go serve both anthropic_messages and chat_completions models, so (when
     ``opencode_by_model``) their mode is always re-derived from the effective model."""
@@ -346,7 +347,8 @@ def _configured_or_fallback_api_mode(provider: str, model_cfg: dict[str, Any], b
         return "chat_completions"
     if opencode_by_model and _models.opencode_provider_family(provider) is not None:
         return _models.opencode_model_api_mode(provider, effective_model)
-    return _configured_api_mode(provider, model_cfg) or _fallback_api_mode(provider, base_url, effective_model)
+    return _configured_api_mode(provider, model_cfg) or _fallback_api_mode(
+        provider, base_url, effective_model, allow_network=allow_network)
 
 
 def _api_key_provider_api_mode(provider: str, model_cfg: dict[str, Any], api_key: str, base_url: str, effective_model: Any, *,
@@ -637,7 +639,6 @@ def _finalize_base_url(provider: str, api_mode: str, base_url: str) -> str:
     if _models.opencode_provider_family(provider) is not None:
         base_url = _models.normalize_opencode_base_url(provider, api_mode, base_url)
     if provider == "lmstudio":
-        from hermes_cli.auth_declared_providers import resolve_provider_base_url
         base_url = resolve_provider_base_url("lmstudio", "", base_url, base_url, bundled_only=True)
     if provider == "actual":
         base_url = normalize_actual_base_url(base_url)
@@ -753,8 +754,15 @@ _POOL_ENTRY_SIMPLE_MODES: dict[str, tuple] = {
 }
 
 
-def _pool_entry_mode_and_url(provider, entry, model_cfg, effective_model, base_url) -> tuple:
+def _pool_entry_mode_and_url(provider, entry, model_cfg, effective_model, base_url, *, allow_network=True) -> tuple:
     """(api_mode, base_url) for a pool entry of ``provider``."""
+    pconfig = PROVIDER_REGISTRY.get(provider)
+    if (isinstance(entry, PooledCredential) and pconfig and pconfig.auth_type == "api_key"
+            and provider not in POOLED_KEY_STAYS_ON_ROW
+            and (entry.base_url or "").rstrip("/") in ("", default := (pconfig.inference_base_url or "").rstrip("/"))):
+        # Also a relay with its own key, which the row's effective URL leaves out: the caller swaps that key in.
+        configured = _config_base_url_for_provider(model_cfg, provider)
+        base_url = configured if configured != default and configured else base_url
     if provider == "actual" and str(getattr(entry, "source", "")).startswith("env:"):
         base_url = _config_base_url_for_provider(model_cfg, provider) or base_url
     if provider in _POOL_ENTRY_SIMPLE_MODES:
@@ -795,10 +803,10 @@ def _pool_entry_mode_and_url(provider, entry, model_cfg, effective_model, base_u
         return api_mode, (re.sub(r"/v1/?$", "", base_url) if api_mode == "anthropic_messages" else base_url)
     # Missing and registry-default endpoints may use this provider's configured URL.
     # An explicit per-credential endpoint remains authoritative.
-    pconfig = PROVIDER_REGISTRY.get(provider)
     if pconfig and (not base_url or base_url.rstrip("/") == pconfig.inference_base_url.rstrip("/")):
         base_url = _config_base_url_for_provider(model_cfg, provider) or base_url or pconfig.inference_base_url
-    return _configured_or_fallback_api_mode(provider, model_cfg, base_url, effective_model, opencode_by_model=True), base_url
+    return _configured_or_fallback_api_mode(provider, model_cfg, base_url, effective_model, opencode_by_model=True,
+                                            allow_network=allow_network), base_url
 
 
 def _resolve_runtime_from_pool_entry(*, provider: str, entry: PooledCredential, requested_provider: str,
@@ -1246,6 +1254,62 @@ def _anthropic_env_runtime(requested_provider: str, model_cfg: dict[str, Any], t
     return _runtime("anthropic", "anthropic_messages", base_url, token, source="env", requested_provider=requested_provider)
 
 
+def _unpooled_key_base_url(provider: str, model_cfg: dict[str, Any], creds: dict[str, Any]) -> str:
+    """Endpoint of an API-key provider's key that no pool row holds: ``model.base_url`` when the configured provider
+    matches (e.g. api.minimaxi.com China endpoint), else the credentials' own. For Kimi the registry default that
+    ``/model`` saves is no choice: ``KIMI_BASE_URL`` or the key's prefix decides."""
+    configured = _config_base_url_for_provider(model_cfg, provider)
+    default = (PROVIDER_REGISTRY[provider].inference_base_url or "").rstrip("/")
+    if configured == default and provider in ("kimi-coding", "kimi-coding-cn"):
+        configured = ""
+    return _actual_url(provider, configured or creds.get("base_url", "").rstrip("/"))
+
+
+def _turn_pool_row(provider: str, key: str = "") -> tuple[Any, str]:
+    """``(row, key)`` a turn on ``provider`` picks from the pool, read-only; when every row is resting, the row that
+    holds ``key``, so a key bound to a URL is never listed elsewhere. ``(None, key)`` without either."""
+    pool = _optional_runtime_pool(provider)
+    if picked := choose_pool_key(pool, provider, mode="choose"):
+        return picked.entry, picked.api_key
+    rows = pool.entries() if pool is not None and key else ()
+    return next((r for r in rows if key in (r.access_token, r.runtime_api_key)), None), key
+
+
+def _pool_row_url(provider: str, row: Any, model_cfg: dict[str, Any]) -> str:
+    """The row's URL alone, so without the network: its protocol, which this drops, may need the models.dev catalog."""
+    return _pool_entry_mode_and_url(provider, row, model_cfg, _effective_model(model_cfg, None),
+                                    _pool_entry_base_url(row).rstrip("/"), allow_network=False)[1]
+
+
+def listing_credentials(provider: str, model_cfg: dict[str, Any]) -> tuple[str, str]:
+    """``(key, endpoint)`` for a model list of an API-key ``provider``: the pair a turn sends. The provider's URL is
+    resolved only for a key outside the pool, because Z.AI's is found by probing its hosts with the key."""
+    if (pconfig := PROVIDER_REGISTRY.get(provider)) is None:  # a ``providers.<id>`` entry: its own key and URL
+        creds = auth_mod.resolve_api_key_provider_credentials(provider)
+        return str(creds.get("api_key") or "").strip(), str(creds.get("base_url") or "").strip()
+    row, key = _turn_pool_row(provider, auth_mod._resolve_api_key_provider_secret(provider, pconfig)[0])
+    if row is None:
+        creds = auth_mod.resolve_api_key_provider_credentials(provider)
+        key, url = str(creds.get("api_key") or "").strip(), _unpooled_key_base_url(provider, model_cfg, creds)
+    else:
+        url = _pool_row_url(provider, row, model_cfg)
+    declared, entry_key = _owned_url_credential(url, model_cfg, provider)
+    return (materialize_probe_api_key(entry_key) if declared else key), url
+
+
+def config_url_takes_key(provider: str, model_cfg: dict[str, Any], base_url: str) -> bool:
+    """Whether a turn on ``provider`` calls ``base_url``, the config's ``model.base_url``, so its model list may too.
+    A turn ignores that URL under an alias (``provider: glm``) and for a pool key bound to another endpoint. Reads
+    the key without its URL: a cache check runs this, and resolving Z.AI's URL would probe."""
+    pconfig = PROVIDER_REGISTRY.get(provider)
+    if pconfig is None or pconfig.auth_type != "api_key" or provider == "anthropic":
+        return True  # other sign-ins have their own endpoint rules
+    if not _config_base_url_for_provider(model_cfg, provider):
+        return False
+    row, _key = _turn_pool_row(provider, auth_mod._resolve_api_key_provider_secret(provider, pconfig)[0])
+    return row is None or _pool_row_url(provider, row, model_cfg).rstrip("/") == _actual_url(provider, base_url).rstrip("/")
+
+
 def _api_key_provider_runtime(provider, pconfig, requested_provider, model_cfg, target_model) -> dict[str, Any]:
     """Registry ``api_key`` providers (z.ai/GLM, Kimi, MiniMax, …) from env/config."""
     creds = resolve_api_key_provider_credentials(provider)
@@ -1255,8 +1319,7 @@ def _api_key_provider_runtime(provider, pconfig, requested_provider, model_cfg, 
         cfg_url = _config_base_url_for_provider(model_cfg, provider)
         if is_actual_local_base_url(normalize_actual_base_url(cfg_url or creds.get("base_url", "").rstrip("/"))):
             creds = {**creds, "api_key": ACTUAL_LOCAL_NOAUTH_PLACEHOLDER, "source": creds.get("source") or "local-offline"}
-    # Honour model.base_url when the configured provider matches (e.g. api.minimaxi.com China endpoint).
-    base_url = _actual_url(provider, _config_base_url_for_provider(model_cfg, provider) or creds.get("base_url", "").rstrip("/"))
+    base_url = _unpooled_key_base_url(provider, model_cfg, creds)
     declared, entry_key = _owned_url_credential(base_url, model_cfg, provider)
     if declared:  # the URL's owner supplies the key; the built-in's env key is another account's
         creds = {**creds, "api_key": entry_key, "source": "config:providers"}
@@ -1447,7 +1510,7 @@ def resolve_runtime_provider(*, requested: Optional[str] = None, explicit_api_ke
     OpenCode Zen/Go where different models route through different API surfaces)."""
     # Hot registration: publish the requested provider (only) if newly configured.
     refusal = provider_seam.refresh("request", (requested or "").strip() or None)
-    if refusal:
+    if refusal and refusal is not provider_seam.UNANSWERED:
         # t_5d8a357f: a plugin recognised the requested name as its own provider grammar and will not
         # serve it (an unserved seat pin). ValueError, not AuthError: misconfiguration, so no caller's
         # fallback chain reroutes it onto a provider the operator did not ask for.
@@ -1471,7 +1534,13 @@ def resolve_runtime_provider(*, requested: Optional[str] = None, explicit_api_ke
     else:
         requested_provider, explicit_base_url = expand_direct_api_alias(requested_provider, explicit_base_url)
         _raise_if_local_alias_missing_endpoint(requested_provider, explicit_base_url)
-        runtime = next(r for r in _ladder_rungs(requested_provider, explicit_api_key, explicit_base_url, target_model) if r)
+        try:
+            runtime = next(r for r in _ladder_rungs(requested_provider, explicit_api_key, explicit_base_url, target_model) if r)
+        except AuthError as exc:
+            if refusal is provider_seam.UNANSWERED and requested and requested.strip() and exc.code == "invalid_provider":
+                # Its refusal may only be late: same ValueError as above, no fallback chain (t_ad106364).
+                raise ValueError(f"Unknown provider '{requested.strip()}': {refusal}. No fallback was tried. Try again.") from exc
+            raise
     from agent.fork_ext.relay_headers import require_loopback_lane
     require_loopback_lane(runtime.get("base_url"), runtime.get("provider"), requested_provider, just_resolved=True)
     _raise_for_credentialless_bare_custom(requested_provider, runtime)

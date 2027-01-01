@@ -86,6 +86,7 @@ async def _goal_mutation(connection, ref, params, action, args):
     """An objective or criterion button on the session's goal manager. A goal that is gone or an index that no longer exists is a refusal the card shows; the typed /subgoal command reports the same cases as text."""
     from pathlib import Path
     from agent.i18n import t
+    from gateway.inbound_record import row_content
     from gateway.platforms.base import MessageEvent
     from gateway.run import _profile_runtime_scope
     from gateway.session_busy_controls import authorize
@@ -97,6 +98,8 @@ async def _goal_mutation(connection, ref, params, action, args):
         raise AuthorityRefusal('permission_denied')
     authority._require_admission_open()
     with _profile_runtime_scope(Path(authority.profile_id)):
+        if 'text' in args:
+            args = {**args, 'text': row_content(args['text'])}
         mgr, _entry = await authority.runner._get_goal_manager_for_event(
             MessageEvent(text='/goal', source=live.source))
         if mgr is None:

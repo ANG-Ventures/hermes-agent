@@ -16,7 +16,7 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional
 
@@ -33,6 +33,9 @@ logger = logging.getLogger(__name__)
 # home.
 EXECUTIONS_FILE: Optional[Path] = None
 MAX_TERMINAL_EXECUTIONS = 1000
+# A failed run stays readable this long whatever the fleet-wide cap says: on a busy host the cap
+# holds about 20 minutes of runs, so ``hermes cron runs`` had lost a morning's failures by mid-morning.
+FAILED_EXECUTION_RETENTION = timedelta(days=1)
 HANDOFF_ADOPTION_GRACE_SECONDS = 30.0
 # Floor for the live-owner stale-claim bound (#115692); see _live_owner_stale_after_seconds.
 LIVE_OWNER_STALE_CLAIM_FLOOR_SECONDS = 7200.0
@@ -214,15 +217,21 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
     # ``_v2``: the predicates cover ``cancelled``/``missed``. SQLite only uses a partial index whose
     # predicate the query repeats, so a process still running the older code keeps creating and
     # reading its own three-status pair under the old names instead of failing on these.
+    # ``prunable`` is ``_v3``: failed rows left it for an index of their own, so pruning never walks
+    # the day of failures it keeps. ``_v2`` stays in a ledger that has it, for the same reason.
     for name, predicate in (
-        ("terminal", "status IN ('completed','failed','unknown','cancelled','missed')"),
-        ("prunable", "status IN ('completed','failed','unknown','cancelled','missed') AND rewind_proof=0"),
+        ("terminal_finish_v2", "status IN ('completed','failed','unknown','cancelled','missed')"),
+        ("prunable_finish_v3", "status IN ('completed','unknown','cancelled','missed') AND rewind_proof=0"),
     ):
         conn.execute(
-            f"CREATE INDEX IF NOT EXISTS idx_executions_{name}_finish_v2 ON executions "
+            f"CREATE INDEX IF NOT EXISTS idx_executions_{name} ON executions "
             "(julianday(finished_at) DESC, finished_at DESC, julianday(claimed_at) DESC, "
             f"claimed_at DESC, id DESC) WHERE {predicate}"
         )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_executions_failed_finish "
+        "ON executions(coalesce(julianday(finished_at), 0)) WHERE status='failed'"
+    )
 
 
 # What each thread's ledger transaction is doing right now, and who holds ``_lock``: the script
@@ -505,17 +514,53 @@ def _prune_unlocked(conn: sqlite3.Connection) -> None:
         _advance_rewind_proof(conn, row["id"])
     conn.execute("DELETE FROM execution_proof_pending")
     cap = max(0, int(MAX_TERMINAL_EXECUTIONS))
+    # In UTC: subtracting from a local time counts wall-clock hours, 23 real ones across a DST start.
+    cutoff = (_hermes_now().astimezone(timezone.utc) - FAILED_EXECUTION_RETENTION).isoformat()
+    outside_cap = (
+        "id NOT IN (SELECT id FROM executions "
+        "WHERE status IN ('completed','failed','unknown','cancelled','missed') "
+        "ORDER BY julianday(finished_at) DESC, finished_at DESC, "
+        "julianday(claimed_at) DESC, claimed_at DESC, id DESC LIMIT ?)"
+    )
     # Indexed scans visit at most cap retained rows plus non-proof rows actually deleted,
     # even when thousands of old per-job proofs survive outside the history cap.
     conn.execute(
         "DELETE FROM executions WHERE id IN ("
-        "SELECT id FROM executions INDEXED BY idx_executions_prunable_finish_v2 "
-        "WHERE status IN ('completed','failed','unknown','cancelled','missed') AND rewind_proof=0 "
-        "AND id NOT IN (SELECT id FROM executions "
-        "WHERE status IN ('completed','failed','unknown','cancelled','missed') "
-        "ORDER BY julianday(finished_at) DESC, finished_at DESC, "
-        "julianday(claimed_at) DESC, claimed_at DESC, id DESC LIMIT ?))", (cap,),
+        "SELECT id FROM executions INDEXED BY idx_executions_failed_finish "
+        "WHERE status='failed' AND coalesce(julianday(finished_at), 0) < julianday(?) "
+        f"AND {outside_cap})", (cutoff, cap),
     )
+    # The newest attempt of a job whose failure is kept stays with it: without it a later good run
+    # aged out first and ``latest_execution`` called the job failed.
+    conn.execute(
+        "DELETE FROM executions WHERE id IN ("
+        "SELECT id FROM executions AS e INDEXED BY idx_executions_prunable_finish_v3 "
+        "WHERE status IN ('completed','unknown','cancelled','missed') AND rewind_proof=0 "
+        f"AND {outside_cap} "
+        "AND (NOT EXISTS (SELECT 1 FROM executions f WHERE f.job_id=e.job_id AND f.status='failed') "
+        "OR EXISTS (SELECT 1 FROM executions n WHERE n.job_id=e.job_id "
+        "AND (julianday(n.claimed_at), n.claimed_at, n.id) "
+        "> (julianday(e.claimed_at), e.claimed_at, e.id))))", (cap,),
+    )
+
+
+# ``hermes cron run --wait``: runs in the CLI, holds no fire claim and takes no scheduled slot. Its own source, because
+# a ``direct`` row can be a claimed fire that recovery must still book.
+HAND_RUN_SOURCE = "hand"
+
+
+def is_hand_run(record: Optional[dict[str, Any]]) -> bool:
+    """A hand run that did not finish keeps its ledger row and changes nothing on the job: the schedule is still owed."""
+    return record is not None and record.get("source") == HAND_RUN_SOURCE
+
+
+def started_by_hand(execution_id: str) -> bool:
+    """``is_hand_run`` for a receipt about to be written. The receipt keeps the answer because retention can prune
+    the row first. Best-effort: a ledger that cannot be read must not cost the run its receipt."""
+    try:
+        return is_hand_run(get_execution(execution_id))
+    except (sqlite3.Error, OSError):
+        return False
 
 
 def create_execution(
@@ -803,7 +848,7 @@ def record_missed_occurrences(
     return record
 
 
-def recover_receipted_execution(execution_id, job_id, *, success, error=None, delivery_outcome=None):
+def recover_receipted_execution(execution_id, job_id, *, success, error=None, delivery_outcome=None, cancelled=False):
     """Settle a verified canonical receipt after owner loss, including its unknown audit row.
 
     Terminal verdicts stay immutable. A live firer still owns its bookkeeping
@@ -820,7 +865,8 @@ def recover_receipted_execution(execution_id, job_id, *, success, error=None, de
         conn.execute(
             """UPDATE executions SET status=?, finished_at=?, error=?, handoff_pending=0,
                handoff_started_at=NULL, delivery_outcome=? WHERE id=?""",
-            ('completed' if success else 'failed', now, detail, delivery_outcome, execution_id))
+            ('cancelled' if cancelled else 'completed' if success else 'failed', now, detail, delivery_outcome,
+             execution_id))
         _prune_unlocked(conn)
         record = _fetch(conn, execution_id)
     _emit_execution_state(record, delivery_outcome=delivery_outcome)
@@ -930,7 +976,10 @@ def settle_unstarted_execution(execution_id: str, job_id: str, error: str) -> No
 def recover_interrupted_executions() -> int:
     """Mark abandoned attempts unknown without scheduling retries: rows whose owner is provably
     dead, plus rows whose live owner holds a claim older than the derived stale bound (the
-    process is not killed)."""
+    process is not killed). A hand run whose cancel stopped it but could not be booked is ``cancelled``."""
+    from cron.cancellation import clear_cancel, stopped_reason
+    from cron.jobs_error_text import sanitize_persisted_error
+
     now = _hermes_now().isoformat()
     changed = 0
     recovered: list[dict[str, Any]] = []
@@ -983,17 +1032,20 @@ def recover_interrupted_executions() -> int:
                 < HANDOFF_ADOPTION_GRACE_SECONDS
             ):
                 continue
+            stopped = stopped_reason(row["id"])
+            status = "unknown" if stopped is None else "cancelled"
+            detail = reason if stopped is None else sanitize_persisted_error(stopped)
             # The SELECT ran outside a write transaction and the liveness probe takes time: the
             # owner may have stamped progress since, so act only on the snapshot that was judged.
             cur = conn.execute(
                 """UPDATE executions
-                   SET status='unknown', finished_at=?, error=?,
+                   SET status=?, finished_at=?, error=?,
                        handoff_pending=0, handoff_started_at=NULL
                    WHERE id=? AND status=? AND process_id=? AND pid=?
                      AND handoff_pending=?
                      AND handoff_started_at IS ?
                      AND claimed_at=? AND progress_at IS ?""",
-                (now, reason, row["id"], row["status"], row["process_id"], row["pid"],
+                (status, now, detail, row["id"], row["status"], row["process_id"], row["pid"],
                  row["handoff_pending"], row["handoff_started_at"],
                  row["claimed_at"], row["progress_at"]),
             )
@@ -1008,6 +1060,8 @@ def recover_interrupted_executions() -> int:
         if changed:
             _prune_unlocked(conn)
     for record in recovered:
+        if record["status"] == "cancelled":
+            clear_cancel(record["id"])
         _emit_execution_state(record)
     _end_orphaned_cron_sessions(orphan_windows)
     return changed

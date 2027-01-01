@@ -9,6 +9,7 @@ from prompt_toolkit.history import FileHistory
 from gateway.session_authority import SessionAuthority
 from gateway.session_controls import AuthorityConnection
 from persistence_assembly import open_persistence, profile_scope
+from tests.agent.test_redact_cards import VISA, _cfg
 
 
 @pytest.fixture
@@ -114,3 +115,14 @@ async def test_desktop_adds_no_credential_to_the_shared_file(connect):
             path.chmod(0o644)
             await call('prompt.history.add', {'text': 'one more plain prompt'})
             assert stat.S_IMODE(path.stat().st_mode) == 0o600, repeated
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("masking", [True, False])
+async def test_desktop_adds_no_number_to_the_history_file(connect, masking):
+    connect, path = connect
+    call = connect({"user_id": "web", "provider": "session-token"})
+    with _cfg(mask_card_numbers_user_messages=masking):
+        for _ in range(2):   # the second is the same prompt again
+            assert (await call("prompt.history.add", {"text": f" /goal {VISA} "}))["result"]["remembered"]
+    assert list(FileHistory(str(path)).load_history_strings()) == [f"/goal {'X' * 12 + VISA[-4:] if masking else VISA}"]

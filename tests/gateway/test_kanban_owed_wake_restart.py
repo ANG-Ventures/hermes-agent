@@ -164,7 +164,7 @@ def test_away_owner_round_trip(rig, monkeypatch):
     monkeypatch.setattr(coordinator, "away", lambda: pointer)
     monkeypatch.setattr(coordinator, "at_home", rpc)
     assert scan(rig, home_said_on(rig.runner())) == 1
-    assert calls == ["pending", "notify-owner-scan", "card", "owner", "finish"]
+    assert calls == ["notify-owner-scan", "pending", "card", "owner", "finish"]
 
 
 def test_control_metadata(rig):
@@ -238,6 +238,25 @@ def test_alerts_home_that_refuses_costs_no_attempt(rig, monkeypatch):
         asyncio.run(alerts.wake_home(runner, rig.entry, "blocked", board=None, task_id=rig.tid, title="t",
                                      kinds={"blocked"}, event_ts=None, events=[(event_id, "blocked")]))
     assert rig.sql("SELECT state, attempts FROM owed_wakes") == [("owed", 0)]
+
+
+def test_alerts_home_names_only_the_events_it_claimed(rig):
+    """t_e50060b2: an event settled before is in no second release-log row."""
+    from gateway import kanban_alerts_home as alerts
+    from gateway import kanban_wake_freshness as fresh
+
+    block(rig)
+    runner = rig.runner()
+    runner._adapter_for_source = lambda source: rig.adapter
+    (first,), = rig.sql("SELECT id FROM task_events WHERE kind='blocked'")
+
+    def wake(*ids):
+        asyncio.run(alerts.wake_home(runner, rig.entry, "blocked", board=None, task_id=rig.tid, title="t",
+                                     kinds={"blocked"}, event_ts=None, events=[(i, "blocked") for i in ids]))
+        return rig.adapter.handled[-1].metadata[fresh.META_KEY][0]["events"]
+
+    assert wake(first) == [first]
+    assert wake(first, first + 1) == [first + 1]
 
 
 def test_legacy_commit_failure_and_replay(rig):

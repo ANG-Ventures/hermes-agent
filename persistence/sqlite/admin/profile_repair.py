@@ -25,6 +25,7 @@ from persistence.sqlite._state.common import _id_chunks, _placeholders as _sessi
 from persistence import SessionId, SessionLedgered
 from persistence.core.admin import (
     MoveProgress, ProfileRepairAdmin, SessionCopyMarks, SessionFileMove, SessionFileRecord, SessionFileRelease,
+    SessionFileRestored,
 )
 from persistence.core.keys import session_key_profile
 from session_retention import emit_session_deleted
@@ -42,7 +43,7 @@ from ..conversation._store.deleted_rows import drop_rows_set_aside, leave_rows_b
 from ..conversation._store.local import API_BINDING_PREFIX, POLICY_PREFIX
 from ..gateway._local_lineage import _receipt
 from .._backend import translated
-from . import moved_import, moved_session, session_blocks, session_copy, session_file, session_move
+from . import moved_import, moved_session, session_blocks, session_copy, session_file, session_move, session_restore
 from ._base import AdminFile
 from .moved_session import _session_row_payload, _table_columns
 
@@ -434,6 +435,14 @@ class SQLiteProfileRepairAdmin(AdminFile):
 
     def kept_session_files(self) -> dict[str, int]:
         return dict.fromkeys(session_move.KEPT_KEYS, 0) if self._absent() else session_move.kept_files(self)
+
+    def carried_session_files(self) -> list[tuple[Path, str]]:
+        return [] if self._absent() else session_restore.rowless(self)
+
+    def restore_session_file(self, which: str) -> SessionFileRestored:
+        self._require_writable("restore_session_file")
+        with translated():
+            return session_restore.restore(self, which)
 
     def purge_session_files(self, *, dry_run: bool = False) -> list[dict[str, Any]]:
         return [] if self._absent() else session_move.purge(self, dry_run=dry_run)

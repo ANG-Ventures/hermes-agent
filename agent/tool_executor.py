@@ -55,6 +55,7 @@ from agent.tool_dispatch_helpers import (
     _count_multimodal_image_parts, make_tool_result_message, mask_cards_for_tool, untrusted_bridge_entry,
 )
 from session_rules.turns import _is_multimodal_tool_result, _multimodal_text_summary
+from terminal_backends.delegated_child_qos import tier_note
 from terminal_backends.lifecycle import get_active_env
 from tools.arg_coercion import coerce_tool_args
 from tools.connectors.dispatch_facts import DispatchFacts, collect_dispatch_facts
@@ -1276,7 +1277,8 @@ def _commit_tool_result(
         if is_error:
             logger.warning("Tool %s returned error (%.2fs): %s", function_name, tool_duration, error_preview(function_result))
         elif success_log_chars is not None:
-            logger.info("tool %s completed (%.2fs, %d chars)", function_name, tool_duration, success_log_chars)
+            logger.info("tool %s completed (%.2fs, %d chars)%s", function_name, tool_duration, success_log_chars,
+                        tier_note(function_name))
         if not blocked:
             try:
                 agent._record_file_mutation_result(
@@ -1610,9 +1612,7 @@ class _ConcurrentBatch:
             logger.info("tool %s failed (%.2fs): %s", ref.name, duration, str(result)[:200])
         else:
             result_chars = len(result) if isinstance(result, str) else len(str(result))
-            logger.info(
-                "tool %s completed (%.2fs, %d chars)", ref.name, duration, result_chars
-            )
+            logger.info("tool %s completed (%.2fs, %d chars)%s", ref.name, duration, result_chars, tier_note(ref.name))
         return _ToolOutcome(ref, result, duration, is_error, blocked, facts)
 
     def run_worker(self, index: int, start_order: int) -> None:

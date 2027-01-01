@@ -4,6 +4,7 @@ the expected route is back (owner order 2026-12-31; audit t_6b949172 section E, 
 A new ``FailoverReason`` or relay refusal reason without a plain phrase in ``agent/route_reasons.py`` fails here.
 """
 
+import json
 import re
 import time
 from types import SimpleNamespace
@@ -16,8 +17,13 @@ from agent import fallback_policy as fp
 from agent.chat_completion_helpers import _emit_fallback_announce, _fallback_reason_label
 from agent.error_classifier import FailoverReason
 from agent.fallback_cause import _away_reason, away_line
-from agent.fallback_notice import fallback_reason_text
+from agent.fallback_notice import fallback_reason_text, recorded_cause
 from agent.route_identity import MAX_NOTE_CHARS, Known, Now, RouteIdentity, _current_reason, render_note
+from agent.subagents.progress import format_subagent_failure_line
+from agent.turn_failure_copy import nonretryable_copy
+from cron.scheduler import _summarize_cron_failure_for_delivery
+from hermes_cli import kanban_db, kanban_db_dispatch, kanban_worker_exit
+from hermes_cli.kanban_ran_on import _why
 
 # claude-pool relay_outcome.PIN_REFUSAL_REASONS and CREDIT_PIN_REFUSAL_STATES: a copy. Its own test
 # (tests/test_pin_refusal_reasons.py) proves the relay writes nothing else.
@@ -85,7 +91,7 @@ def model_note(agent):
 def test_every_failover_reason_has_one_plain_phrase(reason):
     phrase = route_reasons.FAILOVER_PHRASES[reason]
     assert_plain(phrase)
-    assert fallback_reason_text(reason) == _fallback_reason_label(reason) == phrase
+    assert fallback_reason_text(reason) == _fallback_reason_label(reason) == _why({"reason": reason.value}) == phrase
 
 
 def test_the_relays_refusal_reasons_all_have_a_phrase():
@@ -132,6 +138,35 @@ def test_the_chat_line_and_the_models_note_say_why_the_relay_refused_the_pin(why
     assert line.endswith(f"— pinned seat {phrase}; back when it is available"), line
     assert_plain(line)
     assert f"(pinned seat {phrase})" in model_note(agent)
+
+
+def subagent_line(reason, summary):
+    """The "Subagent failed" chat line of a child that ended with ``reason``, from the child's own chat copy."""
+    copy = nonretryable_copy(SimpleNamespace(reason=reason, is_auth=False), provider=PINNED, model=EXPECTED, summary=summary)
+    return format_subagent_failure_line("read the card", "failed", error=copy, duration_seconds=23, failure_reason=reason.value)
+
+
+@pytest.mark.parametrize("reason", list(FailoverReason), ids=lambda r: r.value)
+def test_the_subagent_failed_line_gives_every_failover_reason(reason):
+    line = subagent_line(reason, "HTTP 500: internal detail")
+    assert f" after 23s: {route_reasons.FAILOVER_PHRASES[reason]}. Details: /agents" in line
+    assert_plain(line)
+    assert "/model" not in line and "Seat" not in line and "agent.log" not in line
+
+
+@pytest.mark.parametrize("why", PIN_REASONS)
+def test_the_subagent_failed_line_says_why_the_relay_refused_the_pin(why):
+    line = subagent_line(FailoverReason.pin_refused, f'HTTP 503: {{"error":"pinned sub unavailable: {why}; a pinned '
+                                                     'request is never re-routed"}')
+    assert f": pinned seat {route_reasons.PIN_REFUSAL_PHRASES.get(why, 'is reserved for other work')}. Details" in line
+    assert line.endswith("Details: /agents.") and CARD not in line   # nothing a smaller task would change
+
+
+@pytest.mark.parametrize("state", sorted(RELAY_CREDIT_STATES))
+def test_the_subagent_failed_line_says_why_the_credit_key_was_refused(state):
+    line = subagent_line(FailoverReason.pin_refused, f"HTTP 503: pinned credit key sub-vps-1 unavailable: {state}; a pinned "
+                                                     "request is never re-routed")
+    assert f": pinned credit key {route_reasons.CREDIT_PIN_PHRASES[state]}. Details" in line and "sub-vps" not in line
 
 
 @pytest.mark.parametrize("state", sorted(RELAY_CREDIT_STATES))
@@ -226,6 +261,11 @@ def test_a_connection_never_made_is_not_called_dropped(provider, error, status, 
     agent = hop(new_agent(), (provider, EXPECTED), ("openai-codex", SERVING), FailoverReason.timeout, error, status)
     assert chat_reason(agent) == said
     assert f"({said})" in model_note(agent)
+    fallback_events.stash_api_error(agent, error, status)
+    row = fallback_events.build_row(agent, "failover", from_provider=provider, from_model=EXPECTED,
+                                    to_provider="openai-codex", to_model=SERVING, reason=FailoverReason.timeout)
+    cause = recorded_cause(FailoverReason.timeout, None, row)
+    assert _why({"reason": "timeout", "cause": cause}) == said
 
 
 def test_a_refused_certificate_keeps_its_own_reason():
@@ -264,3 +304,34 @@ def test_the_chat_line_puts_the_relays_own_labels_in_plain_words(label):
     line = away_line("B", "A", {"why": _away_reason({"trigger_class": "pool_pressure"}, label)}, time.time())
     assert f"— {route_reasons.LABEL_PHRASES[label]}; " in line and "relay" not in line
     assert_plain(line)
+
+
+@pytest.mark.parametrize("error,key", [("no eligible sub", "pool_exhausted"), ("all_capped", "pool_exhausted"),
+                                       ("pool at capacity", "pool_pressure")])
+def test_the_cron_failure_notice_uses_the_shared_phrase(error, key):
+    job = {"id": "j", "name": "nightly", "schedule": {"kind": "cron"}}
+    notice = _summarize_cron_failure_for_delivery(job, f'RuntimeError: HTTP 503: {{"error":"{error}"}}')
+    assert f"failed: {route_reasons.failover_phrase(key)}. " in notice
+    assert_plain(notice)
+
+
+@pytest.mark.parametrize("exit_class", sorted(
+    value for name, value in vars(kanban_worker_exit).items() if name.startswith("EXIT_CLASS_")))
+def test_a_rate_limited_cards_text_is_plain(exit_class, tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "board.db"))
+    monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
+    monkeypatch.setattr(kanban_db, "_pid_alive", lambda pid: False)
+    kanban_db.init_db()
+    with kanban_db.connect_closing() as conn:
+        tid = kanban_db.create_task(conn, title="t", assignee="worker")
+        run_id = kanban_db.claim_task(conn, tid).current_run_id
+        kanban_db_dispatch._set_worker_pid(conn, tid, 99999999)
+        receipt = kanban_db.kanban_db_path().parent / "runs" / f"{tid}.{run_id}.exit.json"
+        receipt.parent.mkdir(parents=True, exist_ok=True)
+        receipt.write_text(json.dumps({"exit_code": 75, "exit_class": exit_class, "ts": time.time()}))
+        kanban_db_dispatch.detect_crashed_workers(conn)
+        text = kanban_db.get_task(conn, tid).last_failure_error
+    assert "exited rate-limited (" in text
+    assert_plain(text)
+    if exit_class == kanban_worker_exit.EXIT_CLASS_POOL_EXHAUSTED:
+        assert f"({route_reasons.FAILOVER_PHRASES[FailoverReason.pool_exhausted]})" in text

@@ -29,6 +29,9 @@ async def _boot(home, phase):
     runner._wire_adapter_handlers(adapter)
     if (home / 'relay').exists():
         _deliver_through_relay(runner, adapter, lambda line: log(line))
+    if (home / 'private').exists() and phase != 'finish':
+        # Slack's answer for a channel slash command: only the process that received it can reply privately.
+        adapter.reply_is_private = lambda event: event.message_id == 'question'
     from gateway.session_ingress_context import register_transport_home
     register_transport_home(runner, None, home)
     owner = await initialize_session_authority(runner, profile_id=str(home), instance_id=str(os.getpid()))
@@ -364,6 +367,16 @@ def test_stored_reply_survives_later_chatter_and_names_its_relay_tenant(tmp_path
     events = _recovered(tmp_path, 'chatter', 'relay')
     assert _runs(events) == ['question', 'next']
     assert "relayed 1 to {'user_id': '42'}" in events
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize('phase', ['reply', 'flush', 'cut', 'unasked'])
+def test_private_reply_is_not_recovered_into_the_channel(tmp_path, phase):
+    """The next process can answer only in public: neither the stored reply nor a second run. The chat is told."""
+    events = _recovered(tmp_path, phase, 'private')
+    assert _runs(events) == ['question', 'next']
+    assert not any('stored answer' in line for line in events)
+    assert sum('not be run again' in line for line in events) == 1
 
 
 @pytest.mark.platforms("posix")

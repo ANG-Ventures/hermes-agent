@@ -66,18 +66,19 @@ FAILOVER_PHRASES: Mapping[FailoverReason, str] = {
 }
 UNEXPLAINED = FAILOVER_PHRASES[_R.unknown]
 
-# The failure classes of ``fallback_events`` that are not also a ``FailoverReason`` value.
+# The failure classes of ``fallback_events`` that are not also a ``FailoverReason`` value, and ``connect_failed``:
+# a connection that was never made ("connection dropped" is only for one that was).
 CLASS_PHRASES: Mapping[str, str] = {
     "rate_upstream": "rate limit",
     "quota_seat": "seat out of quota",
     "quota_model": "model out of quota",
     "pool_pressure": "our own servers had no free seat",
     "conn": "connection dropped",
+    "connect_failed": "could not connect",
     "refusal": "safety refusal",
 }
 
-# A connection that was never made; "connection dropped" is only for one that was.
-CONNECT_FAILED = "could not connect"
+CONNECT_FAILED = CLASS_PHRASES["connect_failed"]
 
 # Labels composed with the model's name: ``<model> is out of quota ...``, ``<model> usage exhausted · 7d limit``.
 MODEL_OUT = "is out of quota on every account, other models unaffected"
@@ -168,6 +169,20 @@ def refusal_phrase(row: Mapping[str, Any]) -> Optional[str]:
         return f"pinned seat {PIN_REFUSAL_PHRASES[pin]}"
     state = CREDIT_PIN_PHRASES.get(str(row.get("credit_pin_state") or ""))
     return f"pinned credit key {state}" if state else None
+
+
+_PIN_REFUSED_TEXT_RE = re.compile(r"pinned sub unavailable:\s*([\w:]+)", re.IGNORECASE)
+
+
+def failure_phrase(reason: Any, text: Any = None) -> Optional[str]:
+    """Why a call that ended with ``reason`` failed: what the relay said of the pinned seat or credit key when the
+    failure's ``text`` holds it, else the phrase of ``reason``. None when ``reason`` is no provider failure."""
+    phrase = failover_phrase(reason)
+    if phrase != FAILOVER_PHRASES[_R.pin_refused]:
+        return phrase
+    seat, key = (rx.search(str(text or "")) for rx in (_PIN_REFUSED_TEXT_RE, _CREDIT_PIN_RE))
+    return refusal_phrase({"pin_refusal": seat and seat.group(1),
+                           "credit_pin_state": key and key.group(1).lower()}) or phrase
 
 
 # The phrases of this module the model-facing note may carry (``route_identity`` adds the fixed labels of the
