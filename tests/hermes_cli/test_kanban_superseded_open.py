@@ -91,6 +91,18 @@ def test_e2e_superseded_by_open_pr_parks_on_it(board, monkeypatch):
         assert any(op.ROUTE_COMMENT in b and f"#{NEW}" in b for b in comments)
 
 
+def test_e2e_a_card_that_cannot_wait_in_review_says_so(board, monkeypatch):
+    """t_7ccfade5: the park's own status list refused an operator's todo card as "state changed concurrently?"."""
+    with kb.connect() as conn:
+        tid = _blocked_card(conn, monkeypatch)
+        assert kb.unblock_task(conn, tid) and kb.assign_task(conn, tid, "human:apollo")
+        assert _status(conn, tid) == "todo"
+        assert kb.complete_task(conn, tid, superseded_by=f"{REPO}#{NEW}") is False
+        said = kb.explain_complete_refusal(conn, tid)
+        assert f"{REPO}#{NEW} supersedes" in said and "after it merges" in said
+        assert _status(conn, tid) == "todo"
+
+
 def test_e2e_abandon_flag_also_parks(board, monkeypatch):
     with kb.connect() as conn:
         tid = _blocked_card(conn, monkeypatch)

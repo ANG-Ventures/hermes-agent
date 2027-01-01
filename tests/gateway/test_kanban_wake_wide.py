@@ -323,6 +323,63 @@ def test_close_never_starts_a_waiting_card(rig):
     assert _status(child) == "todo"
 
 
+def _parked_card(how, tid, board=None):
+    """A worker's card whose park ends when ``tid`` is done, said in one of the ways the unblock sweep acts on."""
+    spec = f"unblock_when: card_done:{tid}"
+    with kb.connect_closing(board=board) as conn:
+        card = kb.create_task(conn, title="next", assignee="worker", body=spec if how == "body" else None)
+        if how in ("deferred", "body"):
+            assert kb.block_task(conn, card, reason=f"waits\n{spec}" if how == "deferred" else "waits", kind="deferred",
+                                 until=int(time.time()) + 3600)
+        else:
+            reason = f"waits\n{spec.replace('done:', 'done:default:') if how == 'board' else spec}"
+            assert kb.block_task(conn, card, reason="waits" if how == "comment" else reason, kind="capability")
+        if how == "comment":
+            kb.add_comment(conn, card, "apollo", spec)
+    return card
+
+
+@pytest.mark.parametrize("how", ["reason", "board", "comment", "deferred", "body"])
+def test_close_never_starts_a_card_that_is_parked_on_this_one(rig, how):
+    tid, entry = rig.mechanical()
+    card = _parked_card(how, tid)
+    before = _status(card)
+    _passed_on(_do(entry, "close"), tid, f"could start {card}")
+    assert _status(card) == before in ("blocked", "scheduled")
+
+
+def test_close_never_starts_a_card_that_another_board_parked_on_this_one(rig):
+    kb.create_board("other")
+    tid, entry = rig.mechanical()
+    card = _parked_card("reason", tid, board="other")
+    _passed_on(_do(entry, "close"), tid, f"could start other:{card}")
+
+
+def test_close_reads_a_declared_wait(rig):
+    from hermes_cli import kanban_db_waits as waits
+
+    rig.mp.setattr(waits, "mode", lambda: "on")
+    tid, entry = rig.mechanical()
+    card = _parked_card("reason", "t_00000000")
+    with kb.connect_closing() as conn, kb.write_txn(conn):
+        waits.open_wait(conn, card, scope="park", kind="card_done", target=f"default:{tid}")
+    _passed_on(_do(entry, "close"), tid, f"could start {card}")
+
+
+def test_close_is_refused_when_a_board_cannot_be_read_and_not_by_a_park_on_another_card(rig):
+    tid, entry = rig.mechanical()
+    _parked_card("reason", "t_00000000")
+    with kb.connect_closing() as conn:
+        assert kb.unblock_task(conn, _parked_card("reason", tid))   # it waits no more
+    kb.create_board("other")
+    path = get_default_hermes_root() / "kanban" / "boards" / "other" / "kanban.db"
+    good = path.read_bytes()
+    path.write_bytes(b"no board")
+    _passed_on(_do(entry, "close"), tid, "could not be read")
+    path.write_bytes(good)
+    assert _do(entry, "close")["ok"] and _status(tid) == "done"
+
+
 def test_close_settles_the_jobs_obligation_only_when_told_to(rig):
     tid, entry, ob = rig.job()
     _passed_on(_do(entry, "close"), tid, f"open obligation: {ob}")
