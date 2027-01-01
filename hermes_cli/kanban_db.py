@@ -12985,20 +12985,20 @@ def _enforce_routed_pr_survivor(
 
 def _enforce_superseded_content(
     conn: sqlite3.Connection, task_id: str, superseded_by: Optional[str], *,
-    metadata: Optional[dict], survivor_pr, texts=(),
+    metadata: Optional[dict], survivor_pr, texts=(), query_fn=None, closed_only: bool = False,
 ) -> list:
-    """A SHA superseder must carry the card's own PR content (t_8035c8af).
+    """A SHA superseder must carry the content of the card's own PR it is named for (t_8035c8af).
 
     Ancestry alone let a commit that was merely ON main stand in for a PR whose
     content was not (hermes-home#4729 09:47). Every SHA the closed-unmerged
     gate would accept is checked here: ``--superseded-by`` and each
     ``SUPERSEDED-BY <sha>`` / ``RE-CARRIED-AS <sha>`` token in ``texts``
-    (result + summary; Prism abd009e5ca09 / 37e57666a117). For each of the
-    card's own fleet PRs, the PR's added lines must be present at the sha or on
-    the default branch, else :class:`kanban_supersede_content.SupersededContentError`
-    names the files that differ (audited, no mutation). The returned refs are
-    the survivor evidence :func:`kanban_survivor.preserve` records in place of
-    a separately bound ``--survivor-ref``.
+    (result + summary; Prism abd009e5ca09 / 37e57666a117). For each of the card's
+    own fleet PRs a sha is bound to (:func:`kanban_supersede_content.bound_shas`),
+    the PR's added lines must be present at the sha or on the default branch, else
+    :class:`kanban_supersede_content.SupersededContentError` names the files that differ
+    (audited, no mutation). The returned refs are the survivor evidence
+    :func:`kanban_survivor.preserve` records in place of a separately bound ``--survivor-ref``.
     """
     from hermes_cli import kanban_open_pr as _open_pr
     from hermes_cli import kanban_supersede_content as _content
@@ -13008,21 +13008,23 @@ def _enforce_superseded_content(
         return []
     prs = _open_pr.split_fleet(_open_pr.extract_pr_refs(
         *_card_recorded_pr_refs(conn, task_id), metadata=metadata, survivor_pr=survivor_pr))[0]
+    bound = _content.bound_shas(prs, *texts, superseded_by=superseded_by, query_fn=query_fn, closed_only=closed_only)
     try:
-        return _content.verify(task_id, prs, shas)
+        _content.refuse_unchecked(task_id, prs, bound, superseded_by=superseded_by,
+                                  verb="archive" if closed_only else "done")
+        return _content.verify(task_id, prs, bound)
+    except _open_pr.SupersederUncheckedError as err:
+        with write_txn(conn):
+            _append_event(conn, task_id, "completion_blocked_superseded_content", {"unchecked": err.shas, "shas": shas})
+        raise
     except _content.SupersededContentError as err:
-        # t_87e32ff7: an equivalent fix worded differently. Accepted when the PR's own trusted close record names
-        # the sha and that commit touched every file that differs; the PR must also have had no other failure.
-        if err.differs and not err.unverified and not err.off_default:
-            from hermes_cli import kanban_superseded_open as _sopen
-            covered = {pr: _sopen.sha_close_covers(pr, shas) for pr in err.differs}
-            if all(covered.values()):
-                with write_txn(conn):
-                    _append_event(conn, task_id, "routed_pr_superseded",
-                                  {"close_record_sha": covered, "differs": err.differs})
-                return [{"remote": f"https://github.com/{pr.rpartition('#')[0]}", "branch": "main", "sha": sha,
-                         "pr": pr, "external": True, "corroborated_by": "close-record+file-coverage"}
-                        for pr, sha in covered.items()]
+        from hermes_cli import kanban_superseded_open as _sopen
+        covered = _sopen.close_record_survivors(err, bound)
+        if covered:
+            with write_txn(conn):
+                _append_event(conn, task_id, "routed_pr_superseded",
+                              {"close_record_sha": {c["pr"]: c["sha"] for c in covered}, "differs": err.differs})
+            return err.survivors + covered
         with write_txn(conn):
             _append_event(conn, task_id, "completion_blocked_superseded_content",
                           {"differs": err.differs, "unverified": err.unverified, "shas": shas})
@@ -13052,13 +13054,13 @@ def complete_task(
     watcher: Optional[str] = None,
     abandon_routed_pr: Optional[str] = None,
     scheduled_ok: bool = False,
-    draft_kind: Optional[str] = None,
+    draft_kind: Optional[str] = None, expect_status: Optional[str] = None,
 ) -> bool:
     """Transition ``running|ready|blocked|review -> done`` and record ``result``.
 
     ``scheduled_ok`` (t_63ebf58b) lets an explicit operator close (no ``expected_run_id``)
     take a ``scheduled`` (or ``triage``, t_83fe8bf2) card in one step. Only the complete verbs pass it; internal callers
-    such as the review-policy fallback in :func:`request_review` never end a park.
+    such as the review-policy fallback in :func:`request_review` never end a park. ``expect_status``: any other refuses.
 
     ``abandon_routed_pr`` (t_829fce95) is the audited override for
     :func:`_enforce_routed_pr_survivor`: a survivor claim naming a different PR
@@ -13221,7 +13223,7 @@ def complete_task(
     # t_83fe8bf2: and a ``triage`` card too: one routed to triage after its PR merged needed a hand archive.
     if scheduled_ok and expected_run_id is None:
         closable += ('scheduled', 'triage')
-    if candidate is None or (candidate.status not in closable and not _operator_todo(candidate)):
+    if candidate is None or expect_status not in (None, candidate.status) or (candidate.status not in closable and not _operator_todo(candidate)):
         return False
     if expected_run_id is not None and candidate.current_run_id != expected_run_id:
         return False
@@ -13617,14 +13619,14 @@ def complete_task(
     # SUPERSEDED-BY / RE-CARRIED-AS token naming merged work for that PR; an
     # unreadable lookup refuses too. Every completion is gated, including a
     # reviewer approving a card parked in review. Raises before any mutation.
+    _closed_query = _pr_query or _open_pr.memo_query()
     content_survivors = _dry.gate(
         _enforce_superseded_content, conn, task_id, superseded_by, metadata=metadata, survivor_pr=survivor_pr,
-        texts=(result, summary))
+        texts=(result, summary), query_fn=_closed_query)
     if content_survivors:
         metadata = dict(metadata or {}, superseded_content=content_survivors)
     closed_abandoned: list = []
     card_covers: list = []
-    _closed_query = _pr_query or _open_pr.memo_query()
     card_cover = None
     sup_card = _open_pr.superseding_card(superseded_by)
     if sup_card and sup_card != task_id:
@@ -13771,7 +13773,7 @@ def complete_task(
         # Parent completion is a hard invariant even for direct human review
         # approval. A parent may have been reopened after this task entered
         # ``review`` or ``running``.
-        if not _parents_satisfied(conn, task_id):
+        if not _parents_satisfied(conn, task_id) or expect_status not in (None, _task_status(conn, task_id)):
             return False
         if acceptance is not None and not record_acceptance(conn, task_id, acceptance):
             return False
@@ -18657,13 +18659,10 @@ def _archive_closed_pr_gate(conn: sqlite3.Connection, task_id: str, query_fn=Non
         said, unread = list_comments(conn, task_id), str(exc)
     comments = [c.body for c in said if c.id not in external]
     # Prism a3069816b211: archive accepted a SHA superseder on ancestry alone. The same content gate as
-    # complete_task runs over every SHA token the closed-unmerged gate below would accept. Of the comments only a token
-    # that gate binds to a closed PR of this card: one about another PR is no evidence here (t_89ff1ee3).
-    query, tokens = query_fn or _open_pr.memo_query(), []
-    if named := [hit for text in comments for hit in _open_pr._bound_matches(text, _open_pr._SUPERSEDE_RE)]:
-        closed = _open_pr.closed_unmerged_refs(_open_pr.split_fleet(_open_pr.extract_pr_refs(*urls))[0], query_fn=query)
-        tokens = [m.group(0) for m, about in named if any(_open_pr._binds(c, about, sole=len(closed) == 1) for c in closed)]
-    _enforce_superseded_content(conn, task_id, None, metadata=None, survivor_pr=None, texts=[*texts, *tokens])
+    # complete_task runs over every SHA token the closed-unmerged gate below would accept, in a text or a comment.
+    query = query_fn or _open_pr.memo_query()
+    _enforce_superseded_content(conn, task_id, None, metadata=None, survivor_pr=None, texts=[*texts, *comments],
+                                query_fn=query, closed_only=True)
     try:
         _open_pr.enforce_not_closed_unmerged(
             task_id, *texts, recorded=urls,

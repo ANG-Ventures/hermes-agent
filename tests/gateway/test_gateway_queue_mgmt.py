@@ -118,6 +118,7 @@ def test_an_edit_marks_the_inbound_record_edited_and_keeps_the_original_words(ri
     [item] = _seed(runner, adapter, "place it")
     item.metadata = {inbound_record.KEY: {"text": "place it", "edited": False, "quoted": False}, "other": 1}
     copied = copy.copy(item)
+    assert inbound_record.one_message(item)
     if held:
         assert qm.rewrite_active(runner, KEY, adapter, [])
         runner._session_state(KEY).conversation.held_queue = [item]
@@ -126,6 +127,7 @@ def test_an_edit_marks_the_inbound_record_edited_and_keeps_the_original_words(ri
     assert inbound_record.display_metadata(item) == {
         inbound_record.KEY: {"text": "place it", "edited": True, "quoted": False}}
     assert copied.metadata[inbound_record.KEY]["edited"] is False   # a copy of the message keeps its own record
+    assert not inbound_record.one_message(item) and inbound_record.one_message(copied)   # no message said the new text
 
 
 def test_rewrite_keeps_overflow_list_identity(rig):

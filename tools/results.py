@@ -46,6 +46,7 @@ from uuid import uuid4
 from agent.model_metadata import CHARS_PER_TOKEN
 from session_rules.recovery import NO_EFFECT_TOOL_NAMES, tool_may_have_side_effect
 from agent.redaction.exact_stream import redact_exact_values
+from agent.redaction.url_params import url_masked_head, url_masked_tail
 from hermes_constants import hermes_home_key
 from session_rules.media import PRUNED_SUBDIR, SPILLOVER_SUBDIR, archive_refs_in_text
 from tools.registry import _MAX_TOOL_ERROR_CHARS as _TOOL_ERROR_MAX_LEN, registry
@@ -236,7 +237,7 @@ def head_tail_split(budget: int) -> tuple[int, int]:
 
 def truncate_head_tail(text: str, max_chars: int, *, label: str = "OUTPUT") -> str:
     """``text`` unchanged when it fits ``max_chars``; otherwise head + notice + tail (the kept
-    text is exactly ``max_chars`` long, the notice rides on top)."""
+    text is ``max_chars`` long, less a URL credential a cut lands in; the notice rides on top)."""
     if len(text) <= max_chars:
         return text
     # A cut through a registered secret leaves a fragment no later exact-value scrub matches.
@@ -245,7 +246,7 @@ def truncate_head_tail(text: str, max_chars: int, *, label: str = "OUTPUT") -> s
         return text
     head, tail = head_tail_split(max_chars)
     omitted = len(text) - head - tail
-    return text[:head] + truncation_notice(omitted, len(text), label=label) + text[-tail:]
+    return url_masked_head(text, head) + truncation_notice(omitted, len(text), label=label) + url_masked_tail(text, tail)
 
 
 # --- Storage ---

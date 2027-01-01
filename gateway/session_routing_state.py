@@ -2,19 +2,22 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import threading
 import time
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
+from datetime import datetime
 from pathlib import Path
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Callable, Generic, Optional, Protocol, TypeVar, overload
 
 from persistence.core.io_guard import MemoryLock
+from utils import atomic_write_bytes
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Iterable
-    from datetime import datetime
 
     from gateway.config import GatewayConfig
     from gateway.session import SessionEntry, SessionSource
@@ -27,6 +30,46 @@ logger = logging.getLogger("gateway.session")
 # Spacing between retries of a whole-index save that reached sessions.json but not state.db.
 ROUTING_DB_RETRY_INTERVAL_S = 5.0
 ROUTING_UNREAD_SAY_S = 300.0
+
+
+def file_version(raw: bytes) -> str:
+    """The version of a sessions.json with the bytes *raw*."""
+    return hashlib.sha256(raw).hexdigest()
+
+
+def write_routing_file(path: Path, data: dict[str, Any]) -> str:
+    """Replace the sessions.json *path* atomically. Returns the version written, from the bytes themselves:
+    another process may have replaced the file by the time it could be read back."""
+    try:
+        raw = json.dumps(data, indent=2, ensure_ascii=False).encode()
+    except UnicodeEncodeError:  # a lone surrogate (``os.fsdecode`` of a non-UTF-8 name) only survives escaped
+        raw = json.dumps(data, indent=2).encode()
+    atomic_write_bytes(path, raw, mode=0o600, preserve_owner=True)
+    return file_version(raw)
+
+
+def moved_route(entry: SessionEntry, key: str, origin: Optional[SessionSource]) -> SessionEntry:
+    """*entry* under another *key*, with what an outage noted of it, which ``replace`` drops."""
+    moved = replace(entry, session_key=key, origin=origin)
+    if entry.touched is not None:
+        moved.track_changes(*entry.touched)
+    return moved
+
+
+def _json_object(raw: str) -> Optional[dict[str, Any]]:
+    try:
+        value = json.loads(raw)
+    except ValueError:
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _updated_at(row: dict[str, Any]) -> float:
+    """When routing *row* was updated, as an instant: rows may have different UTC offsets, or none (local time)."""
+    try:
+        return datetime.fromisoformat(str(row.get("updated_at"))).timestamp()
+    except (ValueError, OverflowError):
+        return float("-inf")
 
 
 class RoutingLock(Protocol):
@@ -55,6 +98,8 @@ class RoutingIndexState:
     loaded: bool = False
     routing_db_loaded: bool = False
     routing_fallback_baseline: Optional[dict[str, Any]] = None  # a fallback-only load, until reconciled
+    outage_moves: dict[str, set[str]] = field(default_factory=dict)  # key -> the keys its route's row may be under
+    outage_moved_keys: set[str] = field(default_factory=set)  # every key in those sets: each row has one owner
     reconcile_in_progress: bool = False
     retired_during_load: set[str] = field(default_factory=set)
     rows_pending: set[str] = field(default_factory=set)  # routed ids whose state.db row is not live yet
@@ -66,6 +111,7 @@ class RoutingIndexState:
     key_persistence_fences: dict[str, tuple[int, str]] = field(default_factory=dict)
     persisted_routing_generation: int = 0  # ``save_lock`` from here down
     fast_persisted_entries: dict[str, tuple[int, str]] = field(default_factory=dict)
+    db_retirements: set[str] = field(default_factory=set)  # keys left in an outage, until a save drops their rows
     routing_db_sync_pending: bool = False
     routing_db_retry_at: float = 0.0
     unread_said_until: float = float("-inf")  # ``load_lock``
@@ -84,6 +130,61 @@ class RoutingIndexState:
         for key in keys:
             for index in (self.entries, self.unparsed_routes, self.key_revisions, self.key_persistence_fences):
                 index.pop(key, None)
+
+    def route_moved_locked(self, key: str, old_keys: Iterable[str]) -> None:
+        """The route of *old_keys* is now *key*'s. Noted while state.db's index is unread: its row for that route
+        is still under an old key. A key one route has left is not the row of the next route to use that name."""
+        if not self.routing_db_loaded:
+            keys: set[str] = set()
+            for old in {key, *old_keys}:
+                keys |= self.outage_moves.pop(old, set() if old in self.outage_moved_keys else {old})
+            if keys - {key}:
+                self.outage_moves[key] = keys
+                self.outage_moved_keys |= keys
+
+    def forget_moves_locked(self) -> None:
+        self.outage_moves.clear()
+        self.outage_moved_keys.clear()
+
+    def follow_moves_locked(
+        self, parsed: list[tuple[str, Any, str]], current: dict[str, Any], parse: Callable[[str, str], Any],
+    ) -> list[tuple[str, Any, str]]:
+        """state.db's rows (*parsed*: key, entry, JSON) with each route that moved since the outage start under the
+        key it has in the *current* index, so that it is reconciled with its own row; its loaded row moves too."""
+        assert self.routing_fallback_baseline is not None
+        rows = {row[0]: row for row in parsed}
+        loaded = dict(self.routing_fallback_baseline)  # read here, written there: one route's new key can be another's old
+        followed = {key: row for key, row in rows.items() if key not in self.outage_moved_keys}
+        for key, keys in self.outage_moves.items():
+            if (live := current.get(key)) is None:
+                continue  # dropped here since
+            self.db_retirements |= keys - current.keys()
+            found = {old: data for old in keys & rows.keys() if (data := _json_object(rows[old][2])) is not None}
+            newest = max(found, key=lambda old: (_updated_at(found[old]), old == key), default=None)
+            row = found[newest] if newest is not None else live
+            was = max((loaded[old] for old in keys & loaded.keys()), default={}, key=lambda was: (
+                was.get("session_id") == row.get("session_id"), _updated_at(was)))
+            if newest is not None and newest != key:
+                followed[key] = self._row_under_new_key(key, row, live, was, parse)
+            elif newest is not None:
+                followed[key] = rows[key]
+            if key in self.unparsed_routes:  # a held row is compared whole, and its new key is no change
+                was = {**was, "session_key": key, "origin": live["origin"]}
+            elif newest is None and (touched := self.entries[key].touched) is not None and not touched:
+                was = live  # nothing but its key changed: a finished file's route still goes
+            self.routing_fallback_baseline[key] = was
+        return list(followed.values())
+
+    @staticmethod
+    def _row_under_new_key(
+        key: str, row: dict[str, Any], live: dict[str, Any], was: dict[str, Any], parse: Callable[[str, str], Any],
+    ) -> tuple[str, Any, str]:
+        """state.db's *row* with the address the move gave the *live* route. *was*: that route as loaded."""
+        origin, old = live.get("origin") or {}, was.get("origin") or {}
+        kept = {name: value for name, value in (row.get("origin") or origin).items() if name in origin or name not in old}
+        kept.update((name, value) for name, value in origin.items() if name not in old or old[name] != value)
+        raw = json.dumps({**row, **{name: live[name] for name in ("session_key", "platform", "chat_type")}, "origin": kept})
+        return key, parse(key, raw), raw
 
     def next_generation_locked(self) -> int:
         self.routing_generation += 1
@@ -167,7 +268,6 @@ class SessionStoreHost:
     route_named: Optional[Callable[..., Any]]
     _has_active_processes_fn: Optional[Callable[[str], Any]]
     _write_sessions_json: bool
-    _sessions_json_cv: threading.Condition
     _db_pinned: object
     _db_handle_cache: RecoverableHandleCache
     _profile_home_cache: dict[str, Optional[Path]]
@@ -211,7 +311,6 @@ class SessionStoreHost:
         def _persist_routing_data(self, data: dict[str, Any], generation: int) -> bool: ...
         @staticmethod
         def _loop_is_running() -> bool: ...
-        def _queue_sessions_json_save(self, data: dict[str, Any], generation: int, *, retired_keys: Any = ()) -> None: ...
         def _save_entry(self, session_key: str, *, entry_data: Optional[dict[str, Any]] = None, lock_held: bool = False, revision: Optional[int] = None) -> bool: ...
         def _persist_entry_candidate(self, session_key: str, prepare_locked: Any, publish_locked: Any) -> bool: ...
         def _generate_session_key(self, source: SessionSource, key_source: Optional[SessionSource] = None) -> str: ...

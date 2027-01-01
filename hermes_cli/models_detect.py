@@ -81,6 +81,17 @@ def owned_models(provider: str) -> list[str]:
     return [mid for mid in static_catalog(provider) if mid.lower() not in relisted]
 
 
+def static_catalog_lists(model_name: str, provider: str) -> bool:
+    """Whether *provider*'s static catalog (retired aliases included) lists *model_name*, either side
+    spelled bare or behind the provider's own ``provider/`` prefix. No network."""
+    from hermes_cli.model_registry import _bare_id
+    from hermes_cli.models import _provider_catalog_names, _provider_keys
+
+    return any(
+        _bare_id(key, listed).lower() == _bare_id(key, model_name).lower()
+        for key in _provider_keys(provider) for listed in _provider_catalog_names(key))
+
+
 def native_vendor(provider: str) -> Optional[str]:
     """The one vendor whose first-party home *provider* is: every id it OWNS
     (``owned_models``) classifies to that vendor. ``None`` for aggregators, custom endpoints

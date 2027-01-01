@@ -682,7 +682,17 @@ _refresh_state = threading.local()
 _LOOP_WAIT_S = 0.25
 # What ``refresh`` returns when no callback answered in time: neither a refusal nor "no refusal". Compare with ``is``.
 UNANSWERED = "the provider table is still being read"
+# What it returns instead once that pass is older than ``_PASS_MAX_AGE_S`` (the longest stat measured to return
+# took 30 s). No second pass replaces the stuck one: a plugin reads under its own lock, so each would hang there too.
+STUCK = "a read of the provider table has hung"
+_PASS_MAX_AGE_S = 60.0
+# Both answers mean "nobody knows"; the value is what to tell the user about asking again.
+NO_ANSWER = {
+    UNANSWERED: "Try again",
+    STUCK: "Trying again cannot help until that read ends or Hermes is restarted",
+}
 _loop_pass = threading.Lock()  # held while a pass started from a loop thread runs
+_loop_pass_began = float("inf")
 # The answer of a pass its caller gave up on, for the next lookup of that name: where every pass is slower than
 # the wait, trying again would otherwise never get one. (home, reason, name) -> (finished at, refusal).
 _LATE_ANSWER_S = 60.0
@@ -711,9 +721,9 @@ def refresh(reason: str, name: Optional[str] = None) -> Optional[str]:
 
     Callbacks read files. Called on a thread that runs an event loop, they run in a thread of their own and
     the caller waits at most ``_LOOP_WAIT_S``; past that, and while that pass is still running, it returns
-    :data:`UNANSWERED` and the caller reads the committed generation (t_105248c9: a 30 s ``stat`` froze the
-    gateway). A name that generation does not know may then be one a callback would refuse: do not read it as
-    a model id (t_ad106364). The answer that pass finishes with serves the next lookup of the same name.
+    :data:`UNANSWERED`, or :data:`STUCK` once the pass is older than ``_PASS_MAX_AGE_S``, and the caller reads
+    the committed generation (t_105248c9: a 30 s ``stat`` froze the gateway). A name that generation does not
+    know may then be one a callback would refuse: do not read it as a model id (t_ad106364). The answer that pass finishes with serves the next lookup of the same name.
     """
     if reason not in REFRESH_REASONS:
         raise ValueError(f"unknown refresh reason: {reason!r}")
@@ -722,31 +732,40 @@ def refresh(reason: str, name: Optional[str] = None) -> Optional[str]:
     try:
         asyncio.get_running_loop()
     except RuntimeError:
-        return _run_callbacks(reason, name)
+        return _run_callbacks(reason, name)[0]
     return _refresh_off_loop(reason, name)
 
 
 def _refresh_off_loop(reason: str, name: Optional[str]) -> Optional[str]:
+    global _loop_pass_began
     key = (str(get_hermes_home()), reason, name)
     finished_at, late_refusal = _late_answers.pop(key, (float("-inf"), None))
     if time.monotonic() - finished_at < _LATE_ANSWER_S:
         return late_refusal
     if not _loop_pass.acquire(blocking=False):
-        return UNANSWERED
+        return STUCK if time.monotonic() - _loop_pass_began >= _PASS_MAX_AGE_S else UNANSWERED
+    _loop_pass_began = time.monotonic()
     done = threading.Event()
     given_up = threading.Event()
     refusals: list[Optional[str]] = []
 
+    def end_pass() -> None:
+        global _loop_pass_began
+        _loop_pass_began = float("inf")
+        _loop_pass.release()
+
     def run() -> None:
         try:
-            refusals.append(_run_callbacks(reason, name))
-            if given_up.is_set():
+            refusal, complete = _run_callbacks(reason, name)
+            refusals.append(refusal)
+            # A callback that failed may be the one that refuses the name: its silence is not kept.
+            if given_up.is_set() and (refusal or complete):
                 now = time.monotonic()
                 for old in [k for k, (at, _) in tuple(_late_answers.items()) if now - at >= _LATE_ANSWER_S]:
                     _late_answers.pop(old, None)
-                _late_answers[key] = (now, refusals[0])
+                _late_answers[key] = (now, refusal)
         finally:
-            _loop_pass.release()
+            end_pass()
             done.set()
 
     try:
@@ -754,7 +773,7 @@ def _refresh_off_loop(reason: str, name: Optional[str]) -> Optional[str]:
         threading.Thread(target=contextvars.copy_context().run, args=(run,),
                          name="provider-refresh", daemon=True).start()
     except BaseException:
-        _loop_pass.release()
+        end_pass()
         raise
     if done.wait(_LOOP_WAIT_S):
         return refusals[0] if refusals else None
@@ -764,18 +783,21 @@ def _refresh_off_loop(reason: str, name: Optional[str]) -> Optional[str]:
     return UNANSWERED
 
 
-def _run_callbacks(reason: str, name: Optional[str]) -> Optional[str]:
+def _run_callbacks(reason: str, name: Optional[str]) -> tuple[Optional[str], bool]:
+    """``(first refusal, whether every callback answered)``."""
     _refresh_state.depth = 1
     refusal: Optional[str] = None
+    complete = True
     try:
         for cb in tuple(_refresh_callbacks):
             try:
                 out = cb(reason, name)
             except Exception:
                 logger.warning("provider refresh callback failed (reason=%s)", reason, exc_info=True)
+                complete = False
                 continue
             if refusal is None and isinstance(out, str) and out.strip():
                 refusal = out.strip()
     finally:
         _refresh_state.depth = 0
-    return refusal
+    return refusal, complete

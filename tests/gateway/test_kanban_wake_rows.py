@@ -111,8 +111,7 @@ def test_a_wake_that_waited_in_the_window_is_recorded_when_its_message_is(env):
         await ow.tick(env["runner"], state=_from_start())
         assert env["adapter"].handled == [], "both wait"
         _window(min_wait=0.001, max_wait=0.001)
-        for send in await kanban_wake_window.release_due(env["runner"]) or ():
-            await send
+        await asyncio.gather(*await kanban_wake_window.release_due(env["runner"]))
         watch = kanban_wake_defer._state(env["runner"]).window_watch
         if watch:
             watch.cancel()

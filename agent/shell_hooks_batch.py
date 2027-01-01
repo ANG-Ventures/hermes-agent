@@ -271,7 +271,9 @@ def _start_dispatcher(python: str, items: List[Tuple[Any, str, List[str]]], slot
 
     try:
         env = {**build_subprocess_env(scrub_secrets=is_multiplex_active()), **hook_env()}
-        call_env = {name: env.pop(name) for name in list(env) if _CALL_ENV.fullmatch(name)}
+        # The exact bytes Popen would pass, spelled as surrogateescaped UTF-8 for the JSON line.
+        call_env = {name: os.fsencode(env.pop(name)).decode("utf-8", "surrogateescape")
+                    for name in list(env) if _CALL_ENV.fullmatch(name)}
         request = (json.dumps({"hooks": [{"script": os.path.expanduser(script), "args": args, "timeout": spec.timeout}
                                          for spec, script, args in items],
                                "env": call_env, "stdin": stdin_json}) + "\n").encode("utf-8")

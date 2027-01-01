@@ -243,13 +243,12 @@ def keep_reads(meta: dict, old: Any, text: str) -> list:
 
 
 def merge_card_line(cards: dict, card: str, line: dict) -> None:
-    """Fold another digest's *line* for *card* into *cards*. ``full`` holds the children's reads, the only full
-    copies: the merge never replaces one (Prism 4fbb1ac36284)."""
-    mine = cards.setdefault(card, {"text": line["text"], "kinds": []})
+    """Fold another digest's *line* for *card* into *cards*: what the earlier digest says, then what the later one
+    adds, since a line can be the only turn that says it (Prism dce53bd1a16a). ``full`` holds the children's reads,
+    the only full copies: the merge never replaces one (Prism 4fbb1ac36284)."""
+    mine = cards.setdefault(card, {"text": "", "kinds": []})
     mine["kinds"].extend(line["kinds"])
-    if line.get("also"):
-        mine["also"] = [*line["also"], *mine.get("also", ())]
+    said = [*dict.fromkeys(text for one in (mine, line) for text in (one["text"], *one.get("also", ())))]
+    mine["text"], *mine["also"] = [text for text in said if text] or [""]
     if line.get("full"):
-        if not mine.get("full"):
-            mine["text"] = line["text"]
         mine["full"] = join_reads(mine.get("full"), line["full"])
