@@ -135,8 +135,9 @@ async def test_a_program_that_answers_as_the_holder_is_told_nothing_and_heard_in
         await ws.prepare(request)
         if len(said) % 2:
             await ws.send_str(line({"type": "link_challenge", "nonce": "0"}) + line({"type": "link_proven", "proof": "0"}))
-        await ws.send_str(line({"type": "descriptor", "descriptor": json.loads(discord_descriptor(2000, ["send"]).to_json())})
-                          + line(TYPED))
+        else:
+            await ws.send_str(line({"type": "descriptor", "descriptor": json.loads(
+                discord_descriptor(2000, ["send"]).to_json())}) + line(TYPED))
         said.append([message.data async for message in ws])
         await ws.close(code=4401)
         return ws
