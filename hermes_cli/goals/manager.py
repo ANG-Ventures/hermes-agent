@@ -11,12 +11,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import functools
-import hashlib
 import json
 import logging
 import os
 import re
-import stat
 import subprocess
 import tempfile
 import threading
@@ -28,6 +26,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from hermes_cli.goals import rotation
+from hermes_cli.goals.freeze import freeze_digest
 from hermes_cli.goals.status_due import (GOAL_CHECKIN_PREFIX, GOAL_CHECKIN_PROMPT_TEMPLATE, GOAL_PARK_EXPIRED_LINE,
     GOAL_REPORT_LINE, GOAL_REPORT_PROMPT_TEMPLATE, GOAL_STUCK_CHECKIN_PROMPT_TEMPLATE, note_status, wait_again, wait_of)
 from hermes_cli.goals.progress import PROGRESS_RULES, _truncate, numbered_report, objective_changed_only, progress_prompt, reconcile, report_excerpt
@@ -89,13 +88,6 @@ DEFAULT_MAX_INCOMPLETE_TURNS = 3
 # Turn effects (hermes_cli.goal_turn_effects) after which no continuation is queued unless the user
 # spoke: a wake/page/NO_REPLY answered with reads only changed nothing the next turn could act on.
 _NO_NUDGE_TURN_EFFECTS = frozenset({"read", "none"})
-# ``/goal gate add --freeze <path>``: the cache directories a check regenerates on every run are the
-# only entries left out of the digest (their contents are never read by a frozen gate, which gets a
-# private bytecode prefix); everything else, stray ``.pyc`` files included, is hashed. A tree holding
-# a repository (``.git``) is refused at add time: its hooks and config run code yet change on every
-# commit. The entry cap keeps one hash pass bounded at every turn boundary.
-_FREEZE_SKIP_DIRS = frozenset({"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"})
-_FREEZE_MAX_FILES = 10_000
 
 
 _STEERING_PRIORITY = (
@@ -428,67 +420,6 @@ class GoalGate:
         return changed
 
 
-def _file_sha256(path: Path) -> str:
-    # Non-blocking open + fstat: an entry swapped for a FIFO after the type scan must not hang the
-    # hash pass; anything but a regular file reads as changed.
-    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
-    if not stat.S_ISREG(os.fstat(fd).st_mode):
-        os.close(fd)
-        raise ValueError(f"{path} is no longer a regular file")
-    h = hashlib.sha256()
-    with os.fdopen(fd, "rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def _freeze_entries(root: Path, path: str, adding: bool):
-    """``(kind, relative path, value)`` for every entry under ``root``, read with ``lstat`` so
-    nothing is followed and only regular files are opened (a FIFO would block the hash pass).
-    A symlink records its target text; at add time one is refused, because what it points to
-    lies outside the snapshot and could be rewritten without changing it."""
-    stack, count = [root], 0
-    while stack:
-        current = stack.pop()
-        with os.scandir(current) as it:
-            entries = sorted(it, key=lambda e: e.name)
-        for entry in entries:
-            rel = Path(entry.path).relative_to(root).as_posix()
-            count += 1
-            if count > _FREEZE_MAX_FILES:
-                raise ValueError(f"{path} holds more than {_FREEZE_MAX_FILES} entries; freeze a narrower path")
-            if adding and entry.name == ".git":
-                raise ValueError(f"{path} contains a repository ({rel}); freeze the test files, not the repo")
-            if entry.is_symlink():
-                if adding:
-                    raise ValueError(f"{path} contains a symlink ({rel}); freeze the path it points to instead")
-                yield "link", rel, os.readlink(entry.path)
-            elif entry.is_dir(follow_symlinks=False):
-                if entry.name not in _FREEZE_SKIP_DIRS:
-                    yield "dir", rel, ""
-                    stack.append(Path(entry.path))
-            elif entry.is_file(follow_symlinks=False):
-                yield "file", rel, _file_sha256(Path(entry.path))
-            else:
-                yield "special", rel, ""
-
-
-def freeze_digest(path: str, cwd: Optional[str], *, adding: bool = False) -> str:
-    """SHA-256 of a file, or of every entry under a directory (names, types, file contents,
-    symlink targets), so an added, removed, retyped or edited entry anywhere changes the digest.
-    Raises ``FileNotFoundError`` for a missing path, ``ValueError`` past ``_FREEZE_MAX_FILES``
-    entries or, when ``adding``, for a symlink or repository inside the tree."""
-    root = (Path(cwd or ".") / Path(path).expanduser()).resolve()
-    if root.is_file():
-        return _file_sha256(root)
-    if not root.is_dir():
-        raise FileNotFoundError(f"no such file or directory: {path}")
-    h = hashlib.sha256()
-    for kind, rel, value in _freeze_entries(root, path, adding):
-        h.update(f"{kind}\0{rel}\0{value}\n".encode())
-    return h.hexdigest()
-
-
 def _gate_workspace() -> tuple[Optional[str], Optional[str]]:
     """``(cwd, refusal)`` for this check's gates. A multi-session backend's process directory is not
     the session's project, so gates run in the scoped session workspace (#125369). A declared
@@ -591,6 +522,13 @@ class GoalState:
     waiting_on_delegations: int = 0
     waiting_reason: Optional[str] = None
     waiting_since: float = 0.0
+    # Events a timed park names (``card:t_x``, ``job:name``, ``pr:o/r#n``): a record for whoever looks at the
+    # park. They lift nothing; ``waiting_until`` is the barrier.
+    waiting_on_events: list[str] = field(default_factory=list)
+    # This goal's own timed checks while nothing is found, in minutes, in place of
+    # ``goals.pre_turn_probe.quiet_schedule_minutes`` (empty = use that). ``repeats``: the last one recurs.
+    quiet_schedule_minutes: list[int] = field(default_factory=list)
+    quiet_schedule_repeats: bool = False
     # Idle wakes since the last real event (see DEFAULT_CHECKIN_MINUTES) and when the last one fired.
     idle_wakes: int = 0
     last_idle_wake_at: float = 0.0
@@ -677,6 +615,9 @@ class GoalState:
             waiting_on_pid=(int(data["waiting_on_pid"]) if data.get("waiting_on_pid") else None),
             waiting_on_session=(str(data["waiting_on_session"]) if data.get("waiting_on_session") else None),
             waiting_reason=data.get("waiting_reason"),
+            waiting_on_events=[str(e) for e in data.get("waiting_on_events") or []],
+            quiet_schedule_minutes=[int(m) for m in data.get("quiet_schedule_minutes") or []],
+            quiet_schedule_repeats=bool(data.get("quiet_schedule_repeats")),
             announced_park=data.get("announced_park"),
             report_quiet=bool(data.get("report_quiet", False)),
             incomplete_retry_wait=bool(data.get("incomplete_retry_wait", False)),
@@ -708,6 +649,7 @@ class GoalState:
         self.waiting_on_delegations = 0
         self.waiting_reason = None
         self.waiting_since = 0.0
+        self.waiting_on_events = []
 
 
 # ── Persistence (state_meta) ──────────────────────────────────────────
@@ -716,7 +658,7 @@ class GoalState:
 _IDLE_WAKE_FIELDS = (
     "idle_wakes", "last_idle_wake_at", "waiting_on_pid", "waiting_on_session", "waiting_until",
     "waiting_on_delegations", "waiting_reason", "waiting_since", "incomplete_retry_wait", "idle_wake_attempt",
-    "last_report_at", "woken_from",
+    "last_report_at", "woken_from", "waiting_on_events",
 )
 
 
@@ -2332,6 +2274,15 @@ class GoalManager:
             raise ValueError("seconds must be a positive integer")
         return self._park(reason, waiting_until=time.time() + seconds, waiting_on_delegations=max(0, int(on_delegations)))
 
+    def wait_on_events(self, events: list[str], max_wait_seconds: int, reason: str = "") -> GoalState:
+        """Park for at most ``max_wait_seconds`` on named events. Each event starts its own turn when it comes; the
+        names are only recorded, so the clock is the one barrier."""
+        self._require_active()
+        names, seconds = list(dict.fromkeys(e.strip() for e in events if e.strip())), int(max_wait_seconds)
+        if not names or seconds <= 0:
+            raise ValueError("wait_on_events needs at least one event and a positive max_wait_seconds")
+        return self._park(reason, waiting_until=time.time() + seconds, waiting_on_events=names)
+
     def stop_waiting(self) -> bool:
         """Clear any active wait barrier (pid / session / time). Returns True if one was cleared."""
         s = self._state
@@ -3035,6 +2986,14 @@ class GoalManager:
         """Per-goal check-in interval (minutes; 0 = off for this goal; -1 = config default)."""
         state = self._require_active()
         state.checkin_minutes = max(-1, int(minutes))
+        return self._save()
+
+    def set_quiet_schedule(self, minutes: list[int], *, repeats: bool = False) -> GoalState:
+        """This goal's own timed checks while nothing is found (empty = the config's)."""
+        state = self._require_active()
+        if any(m <= 0 for m in minutes):
+            raise ValueError("quiet schedule minutes must be positive")
+        state.quiet_schedule_minutes, state.quiet_schedule_repeats = list(minutes), bool(minutes) and repeats
         return self._save()
 
     def set_report_minutes(self, minutes: int) -> GoalState:
