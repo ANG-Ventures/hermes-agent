@@ -870,6 +870,58 @@ def test_the_operators_other_name_holds_a_card_when_the_token_proves_it(home, mo
         assert not held()
 
 
+@pytest.mark.parametrize('author', ['apollo', 'default', 'apollo/operator'])
+@pytest.mark.parametrize('line', [
+    'merge-hold: release -- read by the operator at c69e5cdc',
+    'merge-hold: release (both diffs read)',
+    'Merge-Hold: Release. Lands now.',
+    '  merge-hold: release wave 3 drafts stay held until their parent has merged',   # stored without the indent
+    'Read whole.\nmerge-hold: release for x/y#7 only',
+    '```\nmerge-hold: release -- quoted\n```'])   # the lander reads inside a code block
+def test_an_operators_release_with_text_on_its_line_is_refused(home, monkeypatch, author, line):
+    monkeypatch.setattr(kb, '_operator_token_state', lambda *a, **k: 'ok')
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='held')
+        kb.add_comment(c, tid, 'apollo', 'merge-hold: wait')
+        before = list(c.iterdump())
+        with pytest.raises(ValueError, match='alone on its line.*on the next line.*another word than `release`'):
+            kb.add_comment(c, tid, author, line)
+        assert list(c.iterdump()) == before
+
+
+def test_the_comment_command_refuses_a_release_with_a_reason(home, monkeypatch, capsys):
+    monkeypatch.setattr(kb, '_operator_token_state', lambda *a, **k: 'ok')
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='held')
+    assert prs._cli('comment', tid, 'merge-hold: release -- read', '--author', 'apollo') != 0
+    assert 'nothing was posted' in capsys.readouterr().err
+    with kb.connect_closing() as c:
+        assert not kb.list_comments(c, tid)
+
+
+@pytest.mark.parametrize('body', ['merge-hold: release', 'merge-hold: release\nRead by the operator at c69e5cdc.',
+                                  'Read whole.\r\nmerge-hold: RELEASE  \r\nIt lands now.'])
+def test_a_bare_release_lifts_with_its_reason_on_the_next_line(home, body):
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='held')
+        kb.add_comment(c, tid, 'apollo', 'merge-hold: wait')
+        kb.add_comment(c, tid, 'apollo', body)
+        assert [r[0] for r in c.execute('SELECT lift_reason FROM pr_holds WHERE lifted_at IS NOT NULL')] in (
+            ['release'], ['RELEASE'])
+        assert not c.execute('SELECT 1 FROM pr_holds WHERE lifted_at IS NULL').fetchall()
+
+
+def test_what_is_no_operators_release_line_is_still_stored(home):
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='held')
+        for author, body in [('worker', 'merge-hold: release -- mine'), ('unverified:apollo', 'merge-hold: release -- x'),
+                             ('apollo', 'I wrote merge-hold: release -- read'),
+                             ('apollo', 'merge-hold: released only after the roll')]:
+            kb.add_comment(c, tid, author, body)
+        assert [r[0] for r in c.execute('SELECT reason FROM pr_holds WHERE lifted_at IS NULL')] == [
+            'released only after the roll']
+
+
 def _live(c):
     return [tuple(r) for r in c.execute('SELECT number, to_number FROM pr_links WHERE ended_at IS NULL ORDER BY number, to_number')]
 
