@@ -2391,6 +2391,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 current_tokens=current_tokens,
                 focus_topic=focus_topic,
             )
+        finally:
+            # Serves the map calls of one compaction; kept longer it holds the whole chat (frontier 0 after in-place).
+            self._stored_row_identity_cache = {}
         self._mark_compression_not_degraded()
         self._last_compression_made_progress = self._last_compression_status == "compacted"
         return strip_unbound_thinking(messages, compressed, self.provider, self.base_url)
