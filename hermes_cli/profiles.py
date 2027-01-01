@@ -2190,7 +2190,7 @@ def export_profile(name: str, output_path: str, extra_files: Optional[dict[str, 
         # stray *.pre-restore copy, a nested profile store) is folded or dropped: the scrubber
         # below skips binaries (Prism 0191332b0702).
         store_pair.scrub(staged)
-        _scrub_export_secrets(staged)
+        _scrub_export_secrets(staged, profile_dir)
         return Path(make_targz(base, str(tmpdir), canon, link_source=profile_dir))  # import refuses absolute links
 
 
