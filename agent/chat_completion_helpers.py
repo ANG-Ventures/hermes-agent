@@ -4372,7 +4372,7 @@ def _announce_fallback_switch(
         )
         # Durable audit sink — always, gate-independent, dedupe-independent.
         _append_route_change(
-            "failover", old_name, old_model, fb_provider, fb_model,
+            "failover", old_name, old_model, lane_name(agent), fb_model,
             old_effort=_old_eff, new_effort=_new_eff,
         )
         # Fallback ledger row beside the sink line (spec Phase 1): same
@@ -4409,7 +4409,8 @@ def _announce_fallback_switch(
                 reason=reason, error_context=error_context,
                 cooldown_s=_cool, extra={**(_policy_extra or {}), **_same_err},
             )
-            _ledger_row["from_provider"] = old_name or None  # classed on the runtime id, shown by its name
+            # Classed on the runtime ids, shown by the configured names.
+            _ledger_row["from_provider"], _ledger_row["to_provider"] = old_name or None, lane_name(agent) or None
             if display_reason is not None and display_reason != reason:
                 # Display-only class (Codex safety text): the banner's label and
                 # rider both read it; trigger_class and the policy never do.
@@ -4421,7 +4422,7 @@ def _announce_fallback_switch(
         from hermes_cli.kanban_worker_route import record_worker_route_substitution
         record_worker_route_substitution(
             stage="runtime", from_provider=old_name, from_model=old_model,
-            to_provider=fb_provider, to_model=fb_model,
+            to_provider=lane_name(agent), to_model=fb_model,
             reason=getattr(reason, "value", reason),
             cause=recorded_cause(reason, display_reason, _ledger_row),  # what the banner says
         )

@@ -81,13 +81,15 @@ def _served_route_line(turn: Any, model: Any, provider: Any, result: dict, final
             if notice and final_response:
                 _tell(turn, notice)
             return None
-        # A route the turn itself asked for is the expected one.
-        if agent is None or turn_selects_route(turn):
+        if agent is None:
             return None
         # A wake whose text the chat never gets: a muted diagnostic, or the placeholder of a cut turn.
         if machinery and (ctx.mute_notification_reply or is_interrupt_placeholder(final_response)):
             return None
-        episode = _Episode(turn, store, agent, pin or _own_route(agent), pinned=bool(pin))
+        if turn_selects_route(turn):  # the route the turn itself asked for is the expected one
+            episode: _Episode = _SelectedRouteEpisode(turn, store, agent, _own_route(agent), pinned=False)
+        else:
+            episode = _Episode(turn, store, agent, pin or _own_route(agent), pinned=bool(pin))
         if failed:  # no route's reply: the episode stays as it is
             return episode.failed_line(served, result.get("failure_reason"))
         episode.step(served)
@@ -190,7 +192,10 @@ def _provider_id(route: dict) -> str:
 
 def _same_route(a: dict, b: dict) -> bool:
     from agent.chat_completion_helpers import _model_matches_pin, _route_matches_pin
-    if _route_matches_pin(a, b) or _route_matches_pin(*({**r, "provider": lane_name(r)} for r in (a, b))):
+    if _route_matches_pin(*({**r, "provider": lane_name(r)} for r in (a, b))):
+        return True
+    # Every ``providers:`` entry runs as ``custom``: with both endpoints known, that word alone is no match.
+    if _route_matches_pin(a, b) and not (a.get("provider") == "custom" and a.get("base_url") and b.get("base_url")):
         return True
     return bool(a.get("model")) and _model_matches_pin(a["model"], b) and _provider_id(a) == _provider_id(b) != ""
 
@@ -312,8 +317,9 @@ class _Episode:
         self.store.set_session_metadata(self.turn._ctx.session_key, METADATA_KEY, state)
 
 
-class _InProcessEpisode(_Episode):
-    """No gateway turn, store or outbox: what the agent's own status callback takes is told."""
+class _SelectedRouteEpisode(_Episode):
+    """A turn that names its own route (an API request's model, ``/model --once``). Kept on the agent built for
+    that route: the session's own episode and its queued line are about another route and stay as they are."""
 
     def _resend_unsent(self) -> None:
         pass
@@ -321,14 +327,18 @@ class _InProcessEpisode(_Episode):
     def _discard_unsent(self) -> list:
         return []
 
+    def _load(self) -> Optional[dict]:
+        return getattr(self.agent, "_selected_route_episode", None)
+
+    def _save(self, state: Optional[dict]) -> None:
+        self.agent._selected_route_episode = state
+
+
+class _InProcessEpisode(_SelectedRouteEpisode):
+    """No gateway turn, store or outbox: what the agent's own status callback takes is told."""
+
     def _muted(self) -> bool:
         return False
 
     def _post(self, line: str) -> bool:
         return self.agent._emit_status(NoticeText(line, NoticeKind.ROUTE_CHANGE))
-
-    def _load(self) -> Optional[dict]:
-        return getattr(self.agent, "_route_episode", None)
-
-    def _save(self, state: Optional[dict]) -> None:
-        self.agent._route_episode = state

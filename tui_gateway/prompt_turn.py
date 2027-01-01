@@ -1004,10 +1004,10 @@ def _invoke_agent(
                 from agent.session_persistence import input_origin
                 with input_origin(agent, "client" if turn_author else session.pop("_prompt_origin", None)):
                     st.result = agent.run_conversation(run_message, **st.run_kwargs)
-                announce_in_process_route(agent, st.result, display_kind)
                 # A held last line that never became a marker is part of the reply: deliver it.
                 if hold is not None and (rest := hold.finish()) and not getattr(agent, "_mute_notification_reply", False):
                     _emit_delta(rest)
+                announce_in_process_route(agent, st.result, display_kind)
         finally:
             user_device_sidecar.release(device_token)
     finally:

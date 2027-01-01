@@ -184,6 +184,34 @@ def test_a_providers_lane_is_called_by_its_configured_name(chat, host):
     assert f": {B} → {lane}" in hop and back == f"✅ back on {lane}", hop
 
 
+def test_the_same_model_on_another_custom_endpoint_is_another_route(monkeypatch, tmp_path):
+    """Both entries run as provider ``custom``; the endpoint tells them apart."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    (tmp_path / "config.yaml").write_text("providers:\n" + "".join(
+        f"  lane-{x}:\n    base_url: https://{x}.example/v1\n    api_key: k\n" for x in "ab"))
+    a, b, bare = ({"provider": "custom", "model": "m", **url} for url in (
+        {"base_url": "https://a.example/v1"}, {"base_url": "https://b.example/v1"}, {}))
+    assert not route_episode._same_route(a, b)
+    assert route_episode._same_route(a, {**a, "base_url": "https://a.example/v1/"})
+    assert route_episode._same_route(a, {"provider": "lane-a", "model": "m"})
+    assert route_episode._same_route(a, bare)  # a pin saved without its endpoint
+
+
+def test_a_turn_that_names_its_own_route_is_told_when_another_one_answers(monkeypatch, tmp_path):
+    """An API request's model or ``/model --once``: its own line, and the session's open episode stays."""
+    chat, session_episode = Chat(monkeypatch, tmp_path, pinned=False), {"expected": {"provider": "x", "model": "y"}}
+    chat.store.set_session_metadata(KEY, route_episode.METADATA_KEY, session_episode)
+    monkeypatch.setattr("gateway.session_cli_turn.turn_selects_route", lambda turn: True)
+    assert chat.turn() == []
+    chat.down["primary/model"] = drained()
+    [left] = chat.turn()
+    assert left.startswith(f"⚠️ replying on {B}, not {A} — "), left
+    assert chat.turn() == []
+    chat.reopen()
+    assert chat.turn() == [f"✅ back on {A}"]
+    assert chat.store.get_session_metadata(KEY, route_episode.METADATA_KEY) == session_episode
+
+
 def test_a_drain_without_a_time_promises_none(chat):
     chat.down["primary/model"] = drained()
     assert chat.turn() == [f"⚠️ replying on {B}, not {A} — pinned seat is set aside for maintenance; back when it is available"]
