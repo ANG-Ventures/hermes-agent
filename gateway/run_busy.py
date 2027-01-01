@@ -979,8 +979,8 @@ class GatewayBusySessionMixin:
             depth += 1
         return depth
 
-    def _has_queued_human_followup(self, session_key: str, adapter: Any) -> bool:
-        """True when the pending slot or the overflow queue holds a message from a person.
+    def _has_queued_human_followup(self, session_key: str, adapter: Any, source=None) -> bool:
+        """True when the active in-process or saved queue contains a message from a person.
 
         A busy steer or redirect must not overtake such a message: it would reach the running turn
         before the earlier queued one (t_086da8be: a voice note steered in ahead of a queued
@@ -988,7 +988,16 @@ class GatewayBusySessionMixin:
         """
         head = (getattr(adapter, "_pending_messages", None) or {}).get(session_key)
         queued = [head, *(self._overflow_queue(session_key) or ())]
-        return any(item is not None and not getattr(item, "internal", False) for item in queued)
+        if any(item is not None and not getattr(item, "internal", False) for item in queued):
+            return True
+        from gateway import queue_mgmt
+        authority = queue_mgmt.chat_authority(self, source)
+        if authority is None:
+            return False
+        ref, rows = queue_mgmt._chat_rows(self, authority, session_key)
+        live = authority.sessions.get(ref.session_id)
+        return any(row.principal_id.startswith('messaging:') and row.author_kind in (None, 'person')
+                   and not (live and row.request_id in live.held_requests) for row in rows)
 
     def _session_has_queued_event(self, session_key: str, adapter: Any) -> bool:
         """True when anything (a person's message or an internal wake) is queued for the session."""
@@ -1868,7 +1877,7 @@ class GatewayBusySessionMixin:
             # pre-#569 behaviour (STT then steer, no re-check).
             awaited = lock.locked()
             async with lock:
-                if self._has_queued_human_followup(session_key, self._delivery_adapter_for(event.source)):
+                if self._has_queued_human_followup(session_key, self._delivery_adapter_for(event.source), event.source):
                     # Checked first: a held voice note or image is prepared when its own turn runs.
                     self._log_busy_followup_held(session_key, "steer")
                     inbox_log.log_disposition("held", session_key, event, path="steer_behind_queued")
@@ -2310,7 +2319,7 @@ class GatewayBusySessionMixin:
             and hasattr(running_agent, "redirect")
         ):
             await owner_inbox_note.stage(self, event)  # a turn that ends meanwhile refuses the redirect
-            if self._has_queued_human_followup(session_key, self._delivery_adapter_for(event.source)):
+            if self._has_queued_human_followup(session_key, self._delivery_adapter_for(event.source), event.source):
                 # Not redirected: the caller queues this event behind the earlier one and interrupts.
                 self._log_busy_followup_held(session_key, "redirect")
                 inbox_log.log_disposition("held", session_key, event, path="redirect_behind_queued")
@@ -2853,7 +2862,7 @@ class GatewayBusySessionMixin:
         logger.info("STOP for session %s — agent interrupted, session lock released", quick_key)
         suffix = ""
         try:  # never let the queue reminder break /stop
-            suffix = queue_mgmt.stop_reply_suffix(self, quick_key, self._delivery_adapter_for(source))
+            suffix = queue_mgmt.stop_reply_suffix(self, quick_key, self._delivery_adapter_for(source), source)
         except Exception:
             logger.warning("queue suffix skipped on /stop for %s", quick_key, exc_info=True)
         return EphemeralReply(t("gateway.stop.stopped") + suffix)
