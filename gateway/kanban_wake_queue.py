@@ -46,7 +46,7 @@ from types import SimpleNamespace
 from typing import Any, Awaitable, Callable, Literal, Optional
 
 from agent.daemon_pool import DaemonThreadPoolExecutor
-from gateway import kanban_wake_freshness as fresh
+from gateway import kanban_wake_carry as wake_carry, kanban_wake_freshness as fresh
 from gateway.kanban_watchers_common import _run_in_fresh_context, _tick_step_failed
 from terminal_backends.delegated_child_qos import CARD_EVENT_HELPER
 from hermes_cli.kanban_identity import actor_evaluation
@@ -910,6 +910,9 @@ async def send_part(runner: Any, state: Any, handback: dict, part: str, failure:
     try:
         if part == ah.PART_TURN:
             return await ah.resurface(runner, handback, handback.get("turn"))
+        if handback.get("carry") and not await wake_carry.keep(runner, handback):
+            failure["error"] = "line not kept for the chat's next message"
+            return False
         if handled:
             refused = turn_failure is not None or bool(handback.get("turn_failed"))
             return await ah._deliver_handled_line(runner, handback, handback, turn_failed=refused)

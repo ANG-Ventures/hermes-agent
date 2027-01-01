@@ -10,7 +10,9 @@ from types import SimpleNamespace
 import pytest
 
 from gateway import kanban_wake_child_route as wcr
-from gateway import kanban_boomerang_wake, kanban_wake_facts, kanban_wake_pool, kanban_wake_queue
+from gateway import (
+    kanban_boomerang_wake, kanban_wake_facts, kanban_wake_pool, kanban_wake_queue, kanban_wake_wide,
+)
 from terminal_backends import delegated_child_qos
 from hermes_cli import config as config_module
 from hermes_cli.config import DEFAULT_CONFIG, set_config_value
@@ -21,6 +23,7 @@ SET = {
     "model": "set-model", "provider": "set-lane", "fallback": ["set-lane/set-model"], "sessions": {HOME_SID: "set-model"},
     "effort": "low", "effort_sessions": {HOME_SID: "low"}, "max_concurrent": 3, "brief_facts": True,
     "brief_diff_lines": 7, "lean": True, "normal_priority": True, "placement": {"main_train": "pool"}, "pool_profile": "helper",
+    "wide_actions": {HOME_SID: True},
 }
 
 
@@ -55,6 +58,7 @@ def effective(tmp_path, monkeypatch):
                 "lean": kanban_boomerang_wake._lean_on(),
                 "normal_priority": delegated_child_qos._helper_at_normal_priority(),
                 "placement, pool_profile": kanban_wake_pool._settings(),
+                "wide_actions": kanban_wake_wide.on({"home_chat_sid": HOME_SID}),
             }
     return read
 

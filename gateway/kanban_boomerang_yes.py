@@ -25,7 +25,7 @@ import os
 import re
 import subprocess
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -50,12 +50,13 @@ def caught_of(verdict: dict) -> str:
     return " ".join(caught.split())[:300] if isinstance(caught, str) else ""
 
 
-def _stop(name: str) -> bool:
-    """True when the stop file is present OR cannot be read: an unknown switch is off (fail closed)."""
+def _stop(name: str, home: Any = None) -> bool:
+    """True when the stop file is present OR cannot be read: an unknown switch is off (fail closed).
+    ``home``: another home than the active profile's."""
     from hermes_constants import get_hermes_home
 
     try:
-        os.stat(get_hermes_home() / "state" / name)
+        os.stat((home or get_hermes_home()) / "state" / name)
     except FileNotFoundError:
         return False
     except Exception:   # noqa: BLE001 -- unreadable = disabled
