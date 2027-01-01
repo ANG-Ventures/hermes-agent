@@ -208,7 +208,7 @@ def _render_wake_digest(state: dict) -> str:
     return "\n".join(lines)
 
 
-# Agent attributes for steer provenance. ``_STEER_ENTRIES_ATTR`` holds one ``(text, internal)`` entry per
+# Agent attributes for steer provenance. ``_STEER_ENTRIES_ATTR`` holds one ``(text, internal, .., wake)`` entry per
 # gateway steer accepted into the agent's CURRENT steer buffer. It lives on the agent because the buffer
 # does: a recursive follow-up reuses the cached agent while the session slot may still hold the previous
 # turn's context (Prism e08366573530). Every drain of the buffer MOVES those entries into
@@ -308,11 +308,11 @@ def _provenance_lock(agent: Any) -> Optional[threading.Lock]:
                 _attrs[_STEER_ENTRIES_ATTR].extend(restored)
 
         def _wipe_with_entries(wipe, _attrs=attrs, _lock=lock):
-            """A hard cancel wipes the buffer without a drain: drop the entries that described it
-            (Prism 7c35492cc023)."""
+            """A hard cancel wipes the buffer without a drain: drop the entries that described it (Prism 7c35492cc023)."""
             with _lock:
                 wipe()
-                _attrs.pop(_STEER_ENTRIES_ATTR, None)
+                wiped = _attrs.pop(_STEER_ENTRIES_ATTR, None)
+            kanban_wake_freshness.log_steer_dropped(wiped, "the turn was stopped before it read the wake")
 
         attrs["_drain_pending_steer"] = _drain_with_snapshot
         if callable(orig_steer):
@@ -346,10 +346,10 @@ def steer_with_provenance(agent: Any, verb: Any, text: str, *, internal: bool, e
         finally:
             _RECORDING.active = False
         if accepted and lock is not None:
-            consent = _steer_consent(event, internal)   # bound to the turn it arrived in
+            consent = _steer_consent(event, internal)   # bound to the turn it arrived in; no row: for the leftover alone
             row = getattr(agent, "_turn_user_row", None)
             _record_steer_entry(agent, text, internal=internal, fresh=fresh, record=record,
-                                consent=(row, *consent) if consent else None)   # no row: for the leftover alone
+                                consent=(row, *consent) if consent else None, wake=event if internal else None)
     return accepted
 
 
@@ -435,14 +435,14 @@ def take_unread_person_steer(agent: Any) -> tuple:
 
 
 def _record_steer_entry(agent: Any, text: str, *, internal: bool, fresh: bool, record: Any = None,
-                        consent: Optional[tuple] = None, ticket: Any = None) -> None:
+                        consent: Optional[tuple] = None, ticket: Any = None, wake: Any = None) -> None:
     if not (cleaned := (text or "").strip()):
         return
     attrs = agent.__dict__
     if fresh or not isinstance(attrs.get(_STEER_ENTRIES_ATTR), list):
         attrs[_STEER_ENTRIES_ATTR] = []  # a buffer wiped without a drain (hard cancel) leaves stale entries
     ledger = attrs[_STEER_ENTRIES_ATTR]
-    ledger.append((cleaned, bool(internal), record if isinstance(record, dict) else None, consent, ticket))
+    ledger.append((cleaned, bool(internal), record if isinstance(record, dict) else None, consent, ticket, wake))
     # A consent trimmed here still counts toward its turn's cap: mark that turn over the cap.
     over = [(e[3][0], None, None) for e in ledger[:-_STEER_ENTRIES_MAX] if len(e) > 3 and e[3]]
     if over:
@@ -1897,6 +1897,7 @@ class GatewayBusySessionMixin:
                 if steered:
                     self._fold_into_running_turn(running_agent, session_key, event)
                     inbox_log.log_disposition("steered", session_key, event, path="steer")
+                    kanban_wake_freshness.log_steered(event)
                     return "steered"
                 if self._busy_steer_image_paths(event):
                     logger.info(
@@ -2007,6 +2008,7 @@ class GatewayBusySessionMixin:
                 setattr(item, queue_mgmt._AHEAD_OF_STEER, False)
         self._fold_into_running_turn(running_agent, session_key, event)
         inbox_log.log_disposition("steered", session_key, event, path="steer_queued")
+        kanban_wake_freshness.log_steered(event)
         return True
 
     @staticmethod

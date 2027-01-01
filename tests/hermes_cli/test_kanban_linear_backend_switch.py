@@ -874,6 +874,8 @@ def test_every_cli_subcommand_goes_through_the_linear_wrapper(tmp_path, monkeypa
     for action in actions:
         ran.clear(), marked.clear()
         argv = ["--board", "default", action, *_minimal_argv(_subparsers(parser).choices[action])]
+        if action in kc._REMOVED_WITHOUT:   # only the form with this flag is left
+            argv.append("--" + kc._REMOVED_WITHOUT[action][0].replace("_", "-"))
         err = io.StringIO()
         try:
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):

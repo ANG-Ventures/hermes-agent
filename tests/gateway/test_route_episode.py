@@ -12,7 +12,7 @@ import openai
 import pytest
 
 from agent import fallback_policy, fallback_wiring
-from agent.fallback_notice import announce_fallback_switch, fallback_notice_hidden
+from agent.fallback_notice import announce_fallback_switch, fallback_notice_hidden, lane_name
 from gateway import route_episode
 from gateway.config import GatewayConfig, Platform
 from gateway.run import TurnRunner
@@ -51,7 +51,7 @@ class Chat:
     def __init__(self, monkeypatch, tmp_path, pinned):
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))
         self.monkeypatch, self.tmp_path = monkeypatch, tmp_path
-        self.down, self.adapter, self.reply = {}, RecordingAdapter(), "Recovered"
+        self.down, self.adapter, self.reply, self.switches = {}, RecordingAdapter(), "Recovered", {}
         self.store = SessionStore(sessions_dir=tmp_path, config=GatewayConfig())
         self.store._db = None
         self.new_agent()
@@ -69,20 +69,22 @@ class Chat:
         self.agent = make_agent(self.monkeypatch)
         self.agent.reasoning_config = {"effort": "medium"}  # the turn owner's: no effort line
         self.agent._primary_runtime["reasoning_config"] = {"effort": "medium"}
-        # The Studio's setting: both per-hop lines off.
-        self.monkeypatch.setattr("hermes_cli.config.read_raw_config", lambda: {
-            "model": {"announce_route_change": False, "announce_recovery": False}})
+        # Nothing set: what a new install shows.
+        self.monkeypatch.setattr("hermes_cli.config.read_raw_config", lambda: {"model": self.switches})
 
         def call(*_a, **_kw):
             asyncio.run_coroutine_threadsafe(_drain_scheduled_sends(), self.loop).result()
-            if error := self.down.get(self.agent.model):
-                raise error
-            answer = response()
-            answer.choices[0].message.content = self.reply
-            return answer
+            return self.answer()
 
         self.monkeypatch.setattr(self.agent, "_interruptible_api_call", call)
         self.monkeypatch.setattr(self.agent, "_interruptible_streaming_api_call", call)
+
+    def answer(self):
+        if error := self.down.get(self.agent.model):
+            raise error
+        answer = response()
+        answer.choices[0].message.content = self.reply
+        return answer
 
     def reopen(self):
         """The expected route answers again and every gate lets the session back."""
@@ -146,6 +148,69 @@ def test_leave_stay_return_is_exactly_two_lines(chat):
     chat.reopen()
     assert chat.turn() == [f"✅ back on {A}"]
     assert chat.turn() == []
+
+
+def test_the_per_hop_lines_come_back_only_when_switched_on(chat):
+    chat.switches.update(announce_route_change=True, announce_recovery=True)
+    chat.down["primary/model"] = drained()
+    hop, left = chat.turn()
+    assert hop.startswith("🔄 Model fallback (") and left.startswith(f"⚠️ replying on {B}, not {A} — ")
+    chat.reopen()
+    hop, back = chat.turn()
+    assert hop.startswith("🔄 Model recovery (") and back == f"✅ back on {A}"
+
+
+@pytest.mark.parametrize("host", ["primary", "elsewhere"], ids=["entry", "entry-moved"])
+def test_a_providers_lane_is_called_by_its_configured_name(chat, host):
+    """A ``providers:`` entry runs as provider ``custom``; every line names the entry (t_33a8862a)."""
+    (chat.tmp_path / "config.yaml").write_text(
+        f"providers:\n  lane-a:\n    base_url: https://{host}.example/v1\n    api_key: k\n")
+    chat.agent.provider, chat.agent.requested_provider = "custom", "lane-a"
+    chat.agent._primary_runtime.update(provider="custom", requested_provider="lane-a")
+    if chat.store.get_chat_model_pin(KEY)[1]:  # pinned in another session: this one only runs the pin
+        chat.monkeypatch.setattr(chat.store, "get_chat_model_pin", lambda key: (False, None))
+        chat.monkeypatch.setattr(SessionStore, "lookup_chat_model_pin", lambda store, source: (
+            True, {"provider": "lane-a", "model": "primary/model"}))
+    chat.switches.update(announce_route_change=True, announce_recovery=True)
+    lane = "lane-a/primary/model"
+    assert chat.turn() == []
+    chat.down["primary/model"] = refusal(503, {"message": "Service temporarily unavailable: overloaded"})
+    hop, left = chat.turn()
+    assert f": {lane} → {B} — " in hop and "lane-a 503 said" in hop and "custom" not in hop, hop
+    assert left.startswith(f"⚠️ replying on {B}, not {lane} — provider overloaded; lane-a 503 said "), left
+    assert chat.turn() == []
+    chat.reopen()
+    hop, back = chat.turn()
+    assert f": {B} → {lane}" in hop and back == f"✅ back on {lane}", hop
+
+
+def test_the_same_model_on_another_custom_endpoint_is_another_route(monkeypatch, tmp_path):
+    """Both entries run as provider ``custom``; the endpoint tells them apart."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    (tmp_path / "config.yaml").write_text("providers:\n" + "".join(
+        f"  lane-{x}:\n    base_url: https://{x}.example/v1\n    api_key: k\n" for x in "ab"))
+    a, b, bare = ({"provider": "custom", "model": "m", **url} for url in (
+        {"base_url": "https://a.example/v1"}, {"base_url": "https://b.example/v1"}, {}))
+    assert not route_episode._same_route(a, b)
+    assert route_episode._same_route(a, {**a, "base_url": "https://a.example/v1/"})
+    assert route_episode._same_route(a, {"provider": "lane-a", "model": "m"})
+    assert [lane_name(r) for r in (a, b, {"provider": "custom:lane-a"})] == ["lane-a", "lane-b", "lane-a"]
+    assert route_episode._same_route(a, bare)  # a pin saved without its endpoint
+
+
+def test_a_turn_that_names_its_own_route_is_told_when_another_one_answers(monkeypatch, tmp_path):
+    """An API request's model or ``/model --once``: its own line, and the session's open episode stays."""
+    chat, session_episode = Chat(monkeypatch, tmp_path, pinned=False), {"expected": {"provider": "x", "model": "y"}}
+    chat.store.set_session_metadata(KEY, route_episode.METADATA_KEY, session_episode)
+    monkeypatch.setattr("gateway.session_cli_turn.turn_selects_route", lambda turn: True)
+    assert chat.turn() == []
+    chat.down["primary/model"] = weekly_limit()
+    [left] = chat.turn()
+    assert left.startswith(f"⚠️ replying on {B}, not {A} — "), left
+    assert chat.turn() == []
+    chat.reopen()
+    assert chat.turn() == [f"✅ back on {A}"]
+    assert chat.store.get_session_metadata(KEY, route_episode.METADATA_KEY) == session_episode
 
 
 def test_a_drain_without_a_time_promises_none(chat):
@@ -482,6 +547,31 @@ def test_an_identical_refusal_after_a_return_tells_the_twenty_minute_bench(chat)
     assert still.startswith(f"⚠️ still replying on {B}, not {A} — pinned seat is set aside for maintenance; next try after ")
     back_at = chat.store.get_session_metadata(KEY, route_episode.METADATA_KEY)["back_at"]
     assert back_at - time.time() == pytest.approx(1200, abs=30)
+
+
+def test_a_process_without_a_gateway_tells_the_same_two_lines(monkeypatch, tmp_path):
+    """``hermes serve`` in legacy mode runs its turns itself (tui_gateway/prompt_turn.py)."""
+    chat, lines = Chat(monkeypatch, tmp_path, pinned=False), []
+    agent = chat.agent
+    monkeypatch.setattr(agent, "_interruptible_api_call", lambda *a, **kw: chat.answer())
+    monkeypatch.setattr(agent, "_interruptible_streaming_api_call", lambda *a, **kw: chat.answer())
+    agent.status_callback = lambda kind, text: lines.append(text)
+
+    def turn(**fields):
+        lines.clear()
+        result = agent.run_conversation("hello")
+        route_episode.announce_in_process_route(agent, {**result, **fields}, None)
+        return list(lines)
+
+    assert turn() == []
+    chat.down["primary/model"] = drained()
+    [failed] = turn(failed=True, failure_reason="timeout")
+    assert failed.startswith(f"⚠️ {A} could not answer (") and f"so {B} was tried in its place and failed too" in failed
+    [left] = turn()
+    assert left.startswith(f"⚠️ replying on {B}, not {A} — pinned seat is set aside for maintenance; "), left
+    chat.reopen()
+    assert turn() == [f"✅ back on {A}"]
+    assert turn() == []
 
 
 SPARK, FABLE = "spark-ds41f/deepseek-v4.1-flash", "claude-dtlr/claude-fable-5-2"

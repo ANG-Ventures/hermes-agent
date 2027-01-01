@@ -358,7 +358,6 @@ async def finish_release(authority, live, ref):
     """This owner's first read of a hold an earlier one left: the turn that was to release it may have been settled
     with the process gone before its reply was out. Boot is sending that reply now: the release waits for it beside
     the drain, which leaves the held rows queued meanwhile. A restart before then finds the same record again."""
-    from gateway.obligation_resend import chat_resends
     from gateway.session_results import admission_result
     store = authority_persistence(authority)
 
@@ -367,18 +366,25 @@ async def finish_release(authority, live, ref):
         row = turn and store.admissions.get(admission_id=turn)
         if row and (row.status, row.outcome) == ('terminal', 'completed'):
             return turn, (admission_result(store, turn) or {}).get('result') or {}
-    if not (found := await store.aio.call(settled)) or not _releases(found[1]):
-        return
+    if (found := await store.aio.call(settled)) and _releases(found[1]):
+        await release_once_sent(authority, live, ref, found[0])
+
+
+async def release_once_sent(authority, live, ref, turn):
+    """Release the hold of *turn*, answered before this boot, when the replies boot still resends to its chat are out.
+    A turn that recovery settled is ``interrupted``, so ``finish_release`` does not take it up after one more restart
+    during this wait: its messages then stay held until the chat's next completed answer or /queue run."""
+    from gateway.obligation_resend import chat_resends
     runner = authority.runner
     sending = chat_resends(runner).unsettled(live.route)
     if not sending:
-        return await release_hold_of(authority, live, ref, found[0], 0)
+        return await release_hold_of(authority, live, ref, turn, 0)
 
     async def once_sent():
         await asyncio.wait(sending)
         if runner._draining:
             return  # a stop ends the sends too: the next owner sends the reply and then releases
-        await release_hold_of(authority, live, ref, found[0], 0)
+        await release_hold_of(authority, live, ref, turn, 0)
     runner._track_task_in(runner._background_tasks, asyncio.create_task(once_sent(), name='release-stopped-chat'))
 
 

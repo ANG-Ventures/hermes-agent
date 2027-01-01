@@ -1195,6 +1195,18 @@ def write_helper_answer(task_id: str, event_id: int, kind: str, record: dict, *,
     return True
 
 
+def record_attachment_read(conn: sqlite3.Connection, task_id: str, attachment_id: int, *, by: str,
+                           user: str = "") -> None:
+    """One ``attachment_read`` event: who was handed the bytes, never what they are or where they lie (t_4948f32a).
+    ``user``: who is signed in to ``by``, if known. A delegate child may read, so it may also leave this row:
+    fixed payload, no card state."""
+    _, session_id = _kb._task_actors.event_writer("attachment_read")
+    lift = _kb.delegated_child_write(conn) if _kb._is_delegated_child() else nullcontext()
+    with lift, _kb.write_txn(conn, journals=True):
+        _kb._append_event(conn, task_id, "attachment_read",
+                          {"attachment_id": attachment_id, "by": by, "session": session_id, **({"user": user} if user else {})})
+
+
 def board_events_after(cursor: Optional[int], *, board: Optional[str] = None,
                        conn: Optional[sqlite3.Connection] = None) -> list:
     """``[new cursor, events]`` of a board's ``task_events`` with ``id > cursor``, at most 200, payloads decoded
@@ -1408,6 +1420,31 @@ def notifier_wakes(conn, *, task_id, platform, chat_id, thread_id, action, refs=
 def claim_text(old_cursor: int, new_cursor: int, stamp: Optional[str]) -> Optional[str]:
     """The ``open_claim`` that ``claim_unseen_events_for_sub`` recorded for ``stamp`` with these cursors."""
     return f"{old_cursor}:{new_cursor}:{stamp}" if stamp else None
+
+
+def _result_names_files(conn: sqlite3.Connection, task_id: str) -> bool:
+    """False when the card's current ``result`` was written by a chat member who may not name files of this machine
+    (``kanban_slash_surface.handoff_payload``): the notifier reads the result when it sends, whoever wrote it last."""
+    for row in conn.execute("SELECT kind, payload FROM task_events WHERE task_id = ? AND kind IN ('completed', 'edited') "
+                            "ORDER BY id DESC", (task_id,)):
+        payload = _kb._json_dict(row["payload"])
+        if row["kind"] == "completed" or "result_len" in payload:   # a title edit leaves the result alone
+            return payload.get("deliver_files") is not False
+    return True
+
+
+def task_and_result_files(conn: sqlite3.Connection, task_id: str) -> tuple[Any, bool]:
+    """The card, and whether files its result names may be sent, from one snapshot: a result written in between would
+    vouch for the text read before it."""
+    own = not conn.in_transaction
+    if own:
+        conn.execute("BEGIN")
+    try:
+        task = _kb.get_task(conn, task_id)
+        return task, not (task and task.result) or _result_names_files(conn, task_id)
+    finally:
+        if own and conn.in_transaction:
+            conn.execute("ROLLBACK")
 
 
 def give_up_claim(

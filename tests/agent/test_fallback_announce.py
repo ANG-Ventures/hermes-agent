@@ -22,6 +22,12 @@ from agent.error_classifier import FailoverReason
 
 
 @pytest.fixture(autouse=True)
+def _per_hop_line_on(monkeypatch):
+    """The 🔄 line is off by default: gateway/route_episode.py tells the chat."""
+    monkeypatch.setattr("hermes_cli.config.read_raw_config", lambda: {"model": {"announce_route_change": True}})
+
+
+@pytest.fixture(autouse=True)
 def _isolate_runtime_globals():
     ac.clear_runtime_main()
     try:

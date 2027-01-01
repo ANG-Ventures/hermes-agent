@@ -43,6 +43,16 @@ def test_the_order_of_steers_is_compared():
     assert replay.differences(left, right) == {'1': {'steers'}, '2': {'steers'}}
 
 
+@pytest.mark.platforms('posix')
+def test_a_temp_folder_behind_a_symlink_is_accepted(tmp_path, monkeypatch):
+    """As on a Mac, where the temp folder is under /var, a link to /private/var."""
+    (tmp_path / 'real').mkdir()
+    (tmp_path / 'link').symlink_to(tmp_path / 'real')
+    monkeypatch.setattr(replay.tempfile, 'tempdir', str(tmp_path / 'link'))
+    left, right = replay.compare([['2026-12-24T01:00:00', '1', '1', 'start']])
+    assert left['turns'] == right['turns'] == [['1']]
+
+
 def test_steer_waits_for_older_queue_entry():
     day = [[f'2026-12-24T01:00:0{i}', '1', str(i), action]
            for i, action in enumerate(('start', 'busy', 'steer'))]
@@ -53,9 +63,9 @@ def test_steer_waits_for_older_queue_entry():
 
 @pytest.mark.platforms('posix')
 @pytest.mark.slow_test(280, reason='three gateway processes, one after another, on a loaded host')
-@pytest.mark.parametrize('phase', replay.HELLO_CUTS)
-def test_a_cut_fresh_turn_still_releases_the_stopped_messages(tmp_path, phase):
-    replay.hello_cut(tmp_path, phase)
+@pytest.mark.parametrize('phase, blocked', replay.HELLO_BOOTS)
+def test_a_cut_fresh_turn_still_releases_the_stopped_messages(tmp_path, phase, blocked):
+    replay.hello_cut(tmp_path, phase, blocked)
 
 
 @pytest.mark.platforms('posix')

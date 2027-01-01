@@ -533,6 +533,7 @@ class Stub:
         self.code_removed = False
         self.fault: Optional[str] = None    # the host's word on why its loop ended: a write of the run's files failed
         self.why = ""                       # the loop's own word on why it ended itself
+        self.store: Optional[str] = None    # the run's store on the host, until all of it is here
 
     def named(self) -> str:
         """Names the run on its host; the loop is not sent it. A run with no id is named by this process, which is one
@@ -561,7 +562,16 @@ class Stub:
     def on_hello(self, msg: dict) -> None:
         if not self.started:
             self.started = True
+            self.store = msg["transcript"]
             self._event(STARTED, home=msg["home"], transcript=msg["transcript"], fence=self.fence)
+
+    def over_there(self, **word: Any) -> None:
+        """Write on the run that it is over on its host, and how that is known; before it, that its transcript is
+        still there, when the loop did not live to send it or it was refused here."""
+        from hermes_cli.kanban_loop_transcript import OWED
+        if self.store:
+            self._event(OWED, transcript=self.store)
+        self._event(ENDED, **word)
 
     def on_tool(self, msg: dict) -> str:
         """The registry's own handler, behind the Studio's gate. Only the kanban toolset: the loop must not reach any
@@ -610,6 +620,8 @@ class Stub:
             _log(f"transcript refused, it stays on {self.host}: {type(exc).__name__}: {exc}")
             return False
         whole = added + present == total
+        if whole:
+            self.store = None
         _log(f"transcript: {added} added, {present} present, of {total} sessions"
              + ("" if whole else f"; incomplete, it stays on {self.host}"))
         return whole
@@ -842,7 +854,7 @@ class Line:
         """:meth:`stop`, and the word on the run that it is dead, when the host proved it."""
         said = self.stop() or {}
         if said.get("dead"):
-            self.stub._event(ENDED, how="dead", proof=said.get("proof"))
+            self.stub.over_there(how="dead", proof=said.get("proof"))
         return bool(said.get("dead"))
 
     def where(self) -> str:
@@ -891,7 +903,7 @@ def serve(connect, start: dict, stub: Stub, tied: bool = False) -> int:
                 output = {"output": f"read up to byte {line.log_at}; what follows stays in {line.where()}"}
                 _log(f"no connection to {stub.host} for {away:.0f} s: its loop has ended itself. Its output was "
                      f"{output['output']}")
-                stub._event(ENDED, how="unreachable", seconds=int(away))
+                stub.over_there(how="unreachable", seconds=int(away))
                 break
             pause = min(2 ** line.tries, RETRY_MAX_SECONDS)
             line.tries += 1
@@ -900,7 +912,7 @@ def serve(connect, start: dict, stub: Stub, tied: bool = False) -> int:
             time.sleep(pause)
             rc = line.run(**({} if stub.started or line.gone else {"start": start}))
         if (line.said or {}).get("dead"):   # also of a start the host refused: its loop came and went
-            stub._event(ENDED, how="dead", proof=(line.said or {}).get("proof"))
+            stub.over_there(how="dead", proof=(line.said or {}).get("proof"))
     except _Stopped as stop:
         line.end()
         stub.die(stop.args[0])

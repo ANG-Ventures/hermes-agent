@@ -53,6 +53,7 @@ def _agent(monkeypatch, chain):
     from tests.agent.test_fallback_events_ledger import _patch_resolver
 
     _patch_resolver(monkeypatch)
+    monkeypatch.setattr("hermes_cli.config.read_raw_config", lambda: {"model": {"announce_route_change": True}})  # the per-hop line, off by default
     monkeypatch.setattr(fbe, "time", types.SimpleNamespace(
         time=lambda: TS, monotonic=time.monotonic, strftime=time.strftime))
     a = _alr_agent()

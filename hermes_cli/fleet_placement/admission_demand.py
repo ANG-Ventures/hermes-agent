@@ -16,7 +16,7 @@ reads its two inputs from disk and gives every caller the same kill switch.
                                                      ``unified``), for a reader in another process
 
 Demand file (one per class, atomic replace; the class's own scheduler writes it every tick):
-  {"schema": 1, "workload": "prism", "at": <epoch>, "queued": 64, "hosts": ["ci-box", "ace-ai"] | null,
+  {"schema": 1, "workload": "prism", "at": <epoch>, "queued": 64, "hosts": ["host-a", "host-b"] | null,
    "unit": {"cpus": 1.0, "ram_gb": 4.0, "gpu_mib": 0}, "unified": true}
 ``unified`` = the publisher's <WORKLOAD>_UNIFIED_ADMIT switch (absent in a file from an older publisher).
 ``hosts`` null = may run anywhere. A file older than demand_max_age_s, unreadable, or malformed holds nothing back

@@ -24,7 +24,7 @@ from contextlib import nullcontext, suppress
 from contextvars import Context, copy_context
 from agent.async_utils import consume_detached_task_result
 from session_rules.shared_turns import each_shared_row_marked
-from gateway import inbound_record, inbox_log, owner_inbox_note
+from gateway import inbound_record, inbox_log, kanban_wake_carry, kanban_wake_freshness, owner_inbox_note
 from gateway.bot_peer_notices import automatic_notices_allowed
 from gateway.config import Platform
 from gateway.fabric_turn import run_off_host
@@ -1768,7 +1768,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         leftover = MessageEvent(text=text, message_type=MessageType.TEXT, source=source, metadata=dict(meta or {}),
                                 message_id=inbound_record.leftover_message_id(meta), channel_prompt=channel_prompt,
                                 _said=inbound_record.leftover_said(meta, source) or (), **inbound_record.leftover_writers(meta, source))
-        leftover._leftover_steer = True
+        leftover._leftover_steer, leftover._steered_wakes = True, inbound_record.steered_wakes(meta)
         return leftover
 
     def _insert_leftover_steer(self, result: Any, adapter: Any, source: SessionSource, session_key: str,
@@ -2255,6 +2255,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             await _run_followup_processing_hook(_hook_adapter, _turn_event, "on_processing_start")
             # Re-baseline now (the outer handler refreshes only after recursion): else the coherence guard (#45966) takes our own writes for another process's and rebuilds the cached agent (#46237).
             await self._refresh_agent_cache_message_count(session_key, session_id)
+            carried = await kanban_wake_carry.peek(next_session_key, updated_history)
             if self._followup_superseded(session_key, run_generation, pending_event):  # ty: ignore[missing-attribute]  # recheck after the hook and refresh awaits
                 return await _close_superseded_followup(_hook_adapter, _turn_event, result)
 
@@ -2270,14 +2271,13 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             if pending_event is not None and not queue_mgmt.claim_inflight(self, session_key, pending_event):
                 # A /stop or other invalidation put it back into held meanwhile: never run it twice.
                 return await _close_superseded_followup(_hook_adapter, _turn_event, result)
-            owner_inbox_note.add_to_turn(self, next_session_key, inbox_note)
+            owner_inbox_note.add_to_turn(self, next_session_key, "\n\n".join(filter(None, (inbox_note, kanban_wake_carry.rides(carried)))))
             inbox_log.log_disposition("became-next-turn", next_session_key, pending_event, path="followup")
             reply_reached_turn(self, pending_event)
             _followup_started_at = time.time()
             # The follow-up is its own sender's turn: approvals it raises name that sender, not the opener.
             with self._follow_up_turn_scope(session_key, source, _turn_event, pending, private=_private):
-                # A late /steer shares the admission. The first reply can keep streaming after
-                # the steer is accepted, so close it only when the next turn actually starts.
+                # A late /steer shares the admission: the first reply can stream on until the next turn really starts.
                 if seal := getattr(turn_ctx, "seal_streamed_reply", None):
                     seal()
                 followup_result = await self._run_agent(
@@ -2689,8 +2689,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                     _steer_meta = leftover_steer_display_metadata(_steer_agent, _stale_steer)
                     if (leftover_steer_is_internal(_steer_agent, _stale_steer)
                             or self._held_steer_is_a_command(_stale_steer)):
-                        logger.info("Discarding the leftover /steer of stale turn %s (internal or a command)",
-                                    session_key)
+                        logger.info("Discarding the leftover /steer of stale turn %s (internal or a command)", session_key)
+                        kanban_wake_freshness.log_steer_dropped(_steer_meta, "left unread by a turn that was stopped")
                     else:
                         queue_mgmt.hold_leftover_steer(self, session_key, self._leftover_steer_event(
                             _stale_steer, _steer_meta, source, turn_ctx.channel_prompt),

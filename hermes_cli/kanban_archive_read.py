@@ -1,8 +1,8 @@
 """Read-only view of a card's rows moved off the board into ``kanban-archive.db``.
 
 The fleet retention job (hermes-home ``scripts/kanban-events-retention.py`` rule R8, t_d1b5fc83)
-moves the comments and runs of done/archived cards completed more than 7 days ago from
-``kanban.db`` into ``kanban-archive.db`` beside it. It keeps the ``tasks`` row. The archive
+moves the comments and runs of done/archived cards completed more than 2 days ago
+from ``kanban.db`` into ``kanban-archive.db`` beside it. It keeps the ``tasks`` row. The archive
 tables use the live table names and columns, plus ``moved_at``. ``kanban show`` (CLI and the
 ``kanban_show`` tool) lists them labelled archived; the worker context (prior attempts, parent
 handoffs, comment thread) and the PR -> card lookup (``kanban_pr_owner.pr_cards``) merge them in,
@@ -203,6 +203,17 @@ def comments_with_archive(conn: sqlite3.Connection, task_id: str) -> list:
     comments = live + kb.comments_from_rows(conn, full_rows(conn, "task_comments", task_id,
                                                             live_ids=[c.id for c in live]))
     return sorted(comments, key=lambda c: (c.created_at, c.id))
+
+
+def newest_run(conn: sqlite3.Connection, task_id: str, having: str = "id") -> Any:
+    """The card's newest ``Run`` whose field ``having`` is set: from the board, else from the archive. None: it has none."""
+    from hermes_cli import kanban_db as kb
+
+    for read in (kb.list_runs, runs_with_archive):   # most cards still have theirs on the board: no archive is opened
+        runs = [r for r in read(conn, task_id) if getattr(r, having) is not None]
+        if runs:
+            return max(runs, key=lambda r: r.id)
+    return None
 
 
 def run_metadatas(conn: sqlite3.Connection, task_id: str) -> list:
