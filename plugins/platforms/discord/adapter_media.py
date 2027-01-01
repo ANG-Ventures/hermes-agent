@@ -462,6 +462,8 @@ class DiscordMediaMixin:
                 try:
                     return await self._post_voice_message(channel, *voice, reply_to=reply_to, reference=reference)
                 except Exception as voice_err:
+                    if isinstance(voice_err, TimeoutError) and not request_never_left(voice_err):
+                        raise  # it may be in the chat: as a file it would be there twice
                     logger.debug("Voice message flag failed, falling back to file: %s", voice_err)
             else:
                 logger.warning(
@@ -479,6 +481,8 @@ class DiscordMediaMixin:
             return SendResult(success=True, message_id=str(msg.id))
         except Exception as e:  # pragma: no cover - defensive logging
             logger.error("[%s] Failed to send audio: %s", self.name, e, exc_info=True)
+            if isinstance(e, TimeoutError) and not request_never_left(e):
+                return SendResult(success=False, error=str(e) or "timed out", raw_response={"delivery_uncertain": True})
             return SendResult(success=False, error=str(e))
 
     @staticmethod

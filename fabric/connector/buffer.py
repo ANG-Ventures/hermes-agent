@@ -182,6 +182,18 @@ class Buffer:
             logger.error("connector: not written that messages %s are settled: a restart of this holder may run them",
                          ids, exc_info=True)
 
+    def forget_taken(self, message_id: str) -> None:
+        """Take a note of ``note_taken`` back. A locked file keeps it."""
+        self._taken_aside.discard(message_id)
+        self._db.execute(f"PRAGMA busy_timeout = {_NOTE_BUSY_MS}")
+        try:
+            with self._db:
+                self._db.execute("DELETE FROM taken WHERE message_id = ?", (message_id,))
+        except sqlite3.OperationalError as refused:
+            logger.warning("connector: the note of %s stays in %s: %s", message_id, self.path, refused)
+        finally:
+            self._db.execute(f"PRAGMA busy_timeout = {_BUSY_MS}")
+
     @contextmanager
     def _notes_aside(self) -> Iterator[BinaryIO]:
         """The notes file, for one reader or writer at a time: a holder that starts while another still runs has the

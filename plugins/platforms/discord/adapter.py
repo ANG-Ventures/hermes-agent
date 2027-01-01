@@ -3622,7 +3622,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         # The rest of the text under ``send()``'s own contract: a refused part fails the send and is named, so it is
         # posted again in the thread or its loss is said. It used to count as delivered, with a warning nobody read.
         result = await self._send_chunks(
-            thread_channel, thread_id, chunks[1:], [message_id], reply_to=None, metadata=metadata, content=content)
+            thread_channel, thread_id, chunks[1:], [message_id], reply_to=None, metadata=metadata, content=content,
+            past_refused=self._goes_past_a_refused_part)
         result.raw_response = {**(result.raw_response or {}), "thread_id": thread_id}
         return result
 

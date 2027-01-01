@@ -1534,6 +1534,7 @@ async def test_a_forum_reply_with_a_refused_part_is_not_counted_as_delivered(ser
     answer = await _raw(host, op="send", chat_id="12", content=text)
     assert not answer["success"] and answer["partial_overflow"]
     assert client.shown()[-1] == {**client.shown()[-1], "in": 77, "text": outbound_module.INCOMPLETE_LINE}
+    assert "z" * 1900 in client.shown()[-2]["text"], "given up, the refused part does not keep back the one after it"
 
 
 @pytest.mark.asyncio
@@ -1615,3 +1616,97 @@ async def test_a_forum_post_discord_never_answered_for_is_opened_once(held, host
     held._client.channels[12].create_thread = unanswered
     sent = (host if behind_holder else held)._send_with_retry("12", "a" * 1900 + "\n" + "b" * 1900, base_delay=0.01)
     assert not (await asyncio.wait_for(sent, 20)).success and len(opened) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call", ["send_document", "send_image_file"])
+async def test_a_file_a_killed_holder_was_posting_is_not_posted_by_the_next_one(call, server, held, host, monkeypatch,
+                                                                                tmp_path):
+    """Discord had the file, the holder was killed before it read the answer, and the next holder posted it again."""
+    for where in ("gateway.relay.adapter.discord_holder", "gateway.relay.holder_link.discord_holder"):
+        monkeypatch.setattr(where, lambda: object())  # this host is behind a holder
+    monkeypatch.setattr(host._transport._redial, "next_delay", lambda: 0.01)
+    path = tmp_path / "holder.db"
+    chats = Buffer(path=path)
+    chats.add(("discord", "1", "12"), {"source": {"chat_id": "12", "thread_id": CHAT}})
+    server.out._chats = chats
+    channel, posted = held._client.channels[13], asyncio.Event()
+    send, first = channel.send, server.outbound
+
+    async def never_answered(*args, **more):
+        made = await send(*args, **more)
+        if more.get("file") or more.get("files"):
+            posted.set()
+            await asyncio.Event().wait()  # the killed process never goes on
+        return made
+    channel.send = never_answered
+
+    async def until_killed(link, frame):
+        if frame["action"]["op"] != "send_media":
+            return await first(link, frame)
+        going = asyncio.create_task(first(link, frame))
+        await posted.wait()
+        channel.send = send
+        server.out = DiscordOutbound(held, server, chats=Buffer(path=path))  # the next holder, on the same file
+        await link.ws.close()
+        return await going
+    server.outbound = until_killed
+    (tmp_path / "report.png").write_bytes(b"data")
+    result = await asyncio.wait_for(getattr(host, call)(CHAT, str(tmp_path / "report.png")), 30)
+    shown = held._client.shown()
+    assert sum(bool(m["files"]) for m in shown) == 1
+    assert result.raw_response["ambiguous"] and "could not confirm" in shown[-1]["text"]
+
+
+@pytest.mark.asyncio
+async def test_a_file_discord_refused_is_posted_by_the_next_try_of_its_key(held, tmp_path):
+    """Also by another holder: only a try whose end is not known keeps the next one from posting."""
+    path = tmp_path / "holder.db"
+    out = DiscordOutbound(held, ConnectorServer(lambda _: []), chats=Buffer(path=path))
+    channel = held._client.channels[13]
+    send, channel.send = channel.send, AsyncMock(side_effect=RuntimeError("500 Internal Server Error"))
+    uploaded = out._store("report.txt", b"data")
+    action = {"op": "send_media", "chat_id": CHAT, "media_kind": "document", "content": "", "metadata": {},
+              "source_url": "http://holder/relay/media/id", "send_key": "k"}
+    out._server.media = {"id": uploaded}
+    refused = await out._send_media(action)
+    assert not refused["success"] and not refused.get("delivery_uncertain")
+    channel.send = send
+    after = DiscordOutbound(held, ConnectorServer(lambda _: []), chats=Buffer(path=path))
+    after._server.media = {"id": uploaded}
+    assert (await after._send_media(action))["success"]
+    assert [m["files"] for m in held._client.shown()] == [[("report.txt", b"data")]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unanswered", ["native", "file"])
+@pytest.mark.parametrize("behind_holder", [True, False])
+async def test_a_voice_message_discord_never_answered_for_is_posted_once(held, host, monkeypatch, tmp_path, unanswered,
+                                                                         behind_holder):
+    """It was posted again as a file, so the chat had it twice."""
+    monkeypatch.setattr("gateway.relay.adapter.discord_holder", lambda: object())
+    monkeypatch.setattr(held, "_ogg_opus_voice_payload", AsyncMock(
+        return_value=(b"OggS", 1.0) if unanswered == "native" else None))
+    tries = []
+
+    async def no_answer(*_, **more):
+        tries.append(more)
+        raise TimeoutError
+    held._client.request = no_answer
+    channel, send = held._client.channels[13], held._client.channels[13].send
+    channel.send = lambda *args, **more: (no_answer if "file" in more else send)(*args, **more)
+    (tmp_path / "note.ogg").write_bytes(b"OggS")
+    sent = (host if behind_holder else held).send_voice(CHAT, str(tmp_path / "note.ogg"))
+    result = await asyncio.wait_for(sent, 20)
+    assert len(tries) == 1
+    assert result.raw_response["ambiguous" if behind_holder else "delivery_uncertain"]
+    assert result.success is behind_holder  # "could not confirm" is said in the chat, and counts as sent
+
+
+@pytest.mark.asyncio
+async def test_a_native_voice_message_discord_refused_still_goes_out_as_a_file(held, monkeypatch, tmp_path):
+    monkeypatch.setattr(held, "_ogg_opus_voice_payload", AsyncMock(return_value=(b"OggS", 1.0)))
+    held._client.request = AsyncMock(side_effect=RuntimeError("400 Bad Request"))
+    (tmp_path / "note.ogg").write_bytes(b"OggS")
+    assert (await held.send_voice(CHAT, str(tmp_path / "note.ogg"))).success
+    assert [m["files"] for m in held._client.shown()] == [[("note.ogg", b"OggS")]]
