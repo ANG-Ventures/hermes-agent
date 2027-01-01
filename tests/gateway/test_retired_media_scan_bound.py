@@ -49,8 +49,9 @@ def test_candidates_share_one_messages_pass(owner, tmp_path, monkeypatch):
         [(retired_media_key(str(index)), json.dumps(reference)) for index, reference in enumerate(references)]))
     scans = _trace_messages_scans(raw_holder(store))
     collect_retired_media(store, store.scope.profile_dir)
-    full = [sql for sql in scans if 'id>' not in sql.replace(' ', '')]
-    assert len(full) == 1, f'{len(references)} candidates must share one messages scan, saw {len(full)}'
+    lookups = [sql for sql in scans if 'message_inputs' in sql]
+    assert len(lookups) == 1 + 3, f'{len(references)} candidates share one lookup, and each of 3 files has one before it goes'
+    assert all('id>' in sql.replace(' ', '') for sql in scans if sql not in lookups)
     assert [Path(reference['path']).exists() for reference in references] == [True] * 3 + [False] * 3
     left = store.admissions.retired_candidates('media')
     assert sorted(key for key, _reference in left) == [retired_media_key(str(index)) for index in range(3)]

@@ -464,7 +464,7 @@ class SessionMaintenance(Protocol):
         ...
 
     def index_archives(self, *, budget_s: float) -> bool:
-        """Get the store ready to answer ``messages.archives_named`` at once -> whether it is. A store from before the verb has all its messages read for that, once: in short reads, for about ``budget_s`` seconds, and the next call, of any process, carries on."""
+        """Get the store ready to answer ``messages.archives_named`` and ``admissions.history_mentions`` at once -> whether it is. A store from before one of them has all its messages read for that, once: in short reads, for about ``budget_s`` seconds, and the next call, of any process, carries on."""
         ...
 
     def drop_deleted_rows(self, *, budget_s: float) -> Optional[bool]:

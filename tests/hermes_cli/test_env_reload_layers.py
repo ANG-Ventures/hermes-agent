@@ -402,6 +402,17 @@ def test_a_changed_root_key_reaches_a_line_beside_a_source_that_fills_it(tmp_pat
     assert rig.reloaded() == rig.reloaded() == ["vault", "new"]
 
 
+@pytest.mark.parametrize("shell", [None, "shell"])
+@pytest.mark.parametrize("root", [None, "old", "vault"])
+def test_a_root_value_equal_to_the_overriding_sources_leaves_it_in_place(tmp_path, monkeypatch, root, shell):  # 89e85e9877a1
+    rig = Rig(tmp_path, monkeypatch, source="override")
+    rig.start({"root": root}, True, shell=shell)
+    rig.set("root", "vault")
+    for step in (rig.load, rig.load, reload_env, rig.load):
+        step()
+        assert rig.now() == ["vault", None]
+
+
 @pytest.mark.platforms("posix")
 @pytest.mark.skipif(getattr(os, "geteuid", lambda: 1)() == 0, reason="root reads any file")
 @pytest.mark.parametrize("refused", ["file", "folder"])

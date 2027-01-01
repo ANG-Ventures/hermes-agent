@@ -115,18 +115,18 @@ _ARCHIVES_BUDGET_S = 300.0
 
 def _say_files_waiting(count: int) -> None:
     if count:
-        print(f"{count} file(s) of saved tool output of deleted sessions are still on disk, until it is known whether another "
-              "chat names them. The next ticks of a running gateway check and remove them, or run: hermes sessions optimize "
-              "(again if it says that some are left)")
+        print(f"{count} file(s) of saved tool output or media of deleted sessions are still on disk, until it is known "
+              "whether another chat names them. The next ticks of a running gateway check and remove them, or run: "
+              "hermes sessions optimize (again if it says that some are left)")
 
 
 def _finish_files(store) -> None:
-    """The saved tool output of deleted chats that waits, for a bounded time: the reading goes on where it stopped."""
+    """The saved tool output and media of deleted chats that wait, for a bounded time: the reading goes on where it stopped."""
     from session_retention import finish_archives
     try:
         _say_files_waiting(finish_archives(store, budget_s=_ARCHIVES_BUDGET_S))
     except Exception as exc:  # health: allow BLE001 -- said here, and it does not stop the merge
-        print(f"Warning: saved tool output of deleted sessions could not be removed: {exc}")
+        print(f"Warning: saved tool output or media of deleted sessions could not be removed: {exc}")
 
 
 def _clear_search_index(store) -> None:
