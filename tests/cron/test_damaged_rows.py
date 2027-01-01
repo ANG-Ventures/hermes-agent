@@ -107,6 +107,23 @@ def test_a_link_swapped_in_for_the_file_does_not_give_its_target_away(tmp_path, 
     assert archive.is_symlink() and given == [archive]
 
 
+@pytest.mark.require_symlinks
+@pytest.mark.parametrize("there", [True, False], ids=["existing", "dangling"])
+def test_a_link_at_the_archives_name_is_refused(tmp_path, caplog, there):
+    """Root would read and write the file it points at. The row is still replaced."""
+    cron_dir, target = tmp_path / "cron", tmp_path / "target.json"
+    cron_dir.mkdir()
+    if there:
+        target.write_text("{}")
+    (cron_dir / damaged_rows.FILE_NAME).symlink_to(target)
+    with rs.transaction(cron_dir) as conn:
+        _damage(conn, "a", TORN)
+        rs.upsert_rows(conn, {"a": MIRROR})
+    assert rs.read_all(cron_dir)["a"] == MIRROR
+    assert (target.read_text() == "{}") if there else not target.exists()
+    assert "is a link" in caplog.text and "2026-02-" not in caplog.text
+
+
 def test_one_bounded_entry_per_job(tmp_path, monkeypatch):
     monkeypatch.setattr(damaged_rows, "MAX_JOBS", 2)
     monkeypatch.setattr(damaged_rows, "MAX_BYTES", 4)
