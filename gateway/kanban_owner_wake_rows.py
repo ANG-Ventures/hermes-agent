@@ -1,9 +1,11 @@
-"""Release-log rows for card events the owner-wake drops: out of date, or held too long. The row itself is
-``gateway.kanban_wake_freshness``'s. Nothing here changes what is delivered or dropped."""
+"""Release-log rows for card events the owner-wake drops: out of date, or held too long; and for those the notifier
+dropped, once the owner-wake had its pass. The row itself is ``gateway.kanban_wake_freshness``'s. Nothing here changes
+what is delivered or dropped."""
 from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from typing import Any
 
 from gateway import kanban_wake_freshness as _fresh
@@ -75,3 +77,37 @@ def _log_stale(runner: Any, card: dict, gone: list, current: dict, now: float, m
         for i in _undelivered(runner, card, gone, mode):
             _fresh.log_stale(card.get("board"), card["task_id"], str(i.get("kind")), i["event_id"], "owner-wake",
                              current.get("status"), now)
+
+
+async def tick(runner: Any) -> None:
+    """The owner-wake's pass, then the rows of what the notifier dropped before it."""
+    from gateway import kanban_owner_wake as owner
+
+    await asyncio.to_thread(_fresh.load_parked)
+    try:
+        await owner.tick(runner)
+    finally:
+        if _fresh.PARKED:
+            await asyncio.to_thread(settle_parked, runner, time.time())
+
+
+def settle_parked(runner: Any, now: float) -> None:
+    """Blocking. Write the row of each event the notifier dropped, unless another wake of it was handed on. One that
+    the owner side still holds, or has not read yet, waits for a later pass."""
+    from gateway.kanban_owner_wake import PENDING_MAX_AGE_SECONDS, owed_ids, resolve_settings, runner_state
+
+    state, enabled = runner_state(runner), resolve_settings()[0]
+    held = {(c.get("board"), c.get("task_id"), i.get("event_id"))
+            for c in list(state.pending.values()) for i in c.get("items") or ()}
+    settled = False
+    for key, (kind, status, at) in list(_fresh.PARKED.items()):
+        board, task_id, event = key
+        unread = (now - at <= PENDING_MAX_AGE_SECONDS
+                  and (event > state.cursors.get(board, event) or event in owed_ids(state, board)))
+        if enabled and (key in held or unread):
+            continue
+        if _fresh.PARKED.pop(key, None):   # not handed on since the list was made
+            _fresh.log_stale(board, task_id, kind, event, "notifier", status, at)
+            settled = True
+    if settled:
+        _fresh.save_parked()

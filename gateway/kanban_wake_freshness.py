@@ -18,9 +18,13 @@ import json
 import logging
 import re
 import sqlite3
+import threading
 import time
 import uuid
+from pathlib import Path
 from typing import Any, Iterable, Optional
+
+from utils.files import atomic_json_write, read_json_or_empty
 
 logger = logging.getLogger(__name__)
 
@@ -238,7 +242,7 @@ def log_stale(board: Optional[str], task_id: str, kind: str, event: int, stage: 
 
 async def live_kinds(board: Optional[str], task_id: str, events: list, waking: dict) -> set:
     """t_07ffc6cb: the notifier re-reads the card at SEND time. The kinds of *waking* (event id -> kind) that are still
-    news; the others are dropped."""
+    news; the others are dropped, and their rows wait in :data:`PARKED` for the owner side's pass."""
     if not waking:
         return set()
     try:
@@ -246,10 +250,13 @@ async def live_kinds(board: Optional[str], task_id: str, events: list, waking: d
     except Exception as exc:  # health: allow BLE001 -- an unreadable status keeps the wake: a duplicate is the safe failure
         logger.debug("kanban notifier: status re-read for %s failed: %s", task_id, exc)
         status = None
-    for ev in events:
-        if ev.id in waking and is_stale_notice(status, ev.kind):
+    gone = [ev for ev in events if ev.id in waking and is_stale_notice(status, ev.kind)]
+    if gone:
+        await asyncio.to_thread(load_parked)
+        for ev in gone:
             log_dropped(task_id, ev.kind, ev.created_at, "notifier", status)
-            await asyncio.to_thread(log_stale, board, task_id, ev.kind, ev.id, "notifier", status)
+            PARKED[(board or "default", task_id, ev.id)] = (ev.kind, status, time.time())
+        await asyncio.to_thread(save_parked)
     return {kind for kind in waking.values() if not is_stale_notice(status, kind)}
 
 
@@ -295,6 +302,15 @@ _FOLD_NOTE = re.compile(r"\n\n\[\d+ earlier notices? for this card(?: folded int
 # (board, card, delegation) -> wake_id of the boomerang wake released as a turn; wake ids already logged.
 _RELEASED: dict = {}
 _LOGGED: dict = {}
+# (card, event) of every wake a chat, its wake window or a helper took: that wake writes the event's row.
+_HANDED: dict = {}
+#: (board, card, event) -> (kind, status, time) of the notifier's drops. The owner side may still send a turn for the
+#: event, so ``kanban_owner_wake_rows.settle_parked`` decides on the row (t_a4cb9b28). Kept in a file as well: a
+#: gateway that stops before that pass leaves the row to the next one.
+PARKED: dict = {}
+PARKED_FILENAME = "kanban_parked_rows.json"
+_parked_path: Optional[Path] = None   # of the gateway's own home: a wake is handed on in its chat's profile
+_PARKED_LOCK = threading.Lock()
 _MEMO_MAX = 4096
 
 
@@ -353,9 +369,59 @@ def _log_card(card: dict, metadata: dict, *, action: str, cls: str, stage: str, 
             _remember(_LOGGED, (wake_id, event), action)
 
 
+def load_parked() -> None:
+    """Blocking, in the gateway's own home: take over what the gateway before this one left. Once per home."""
+    global _parked_path
+    from hermes_constants import get_hermes_home
+
+    path = get_hermes_home() / "gateway" / PARKED_FILENAME
+    with _PARKED_LOCK:
+        if path == _parked_path:
+            return
+        PARKED.clear()
+        try:
+            PARKED.update({(board, task_id, event): (kind, status, float(at)) for board, task_id, event, kind, status, at
+                           in read_json_or_empty(path).get("rows") or ()})
+        except (TypeError, ValueError) as exc:   # another version's file: its rows are lost, the wakes are not
+            logger.warning("kanban wake rows: cannot read %s: %s", path, exc)
+        _parked_path = path
+
+
+def save_parked() -> None:
+    """Blocking. A failed write costs a row only if the gateway stops before the owner side's pass."""
+    with _PARKED_LOCK:
+        if _parked_path is None:
+            return
+        try:
+            atomic_json_write(_parked_path, {"rows": [[*key, *row] for key, row in list(PARKED.items())]}, indent=None)
+        except OSError as exc:
+            logger.warning("kanban wake rows: cannot save %s: %s", _parked_path, exc)
+
+
+def note_handed(task_id: Any, events: Iterable[Any]) -> None:
+    """On the event loop. The save is not awaited: a handed wake never waits for its record."""
+    events = set(events)
+    for event in events:
+        _remember(_HANDED, (task_id, event), True)
+    parked = [key for key in list(PARKED) if key[1] == task_id and key[2] in events]
+    for key in parked:
+        PARKED.pop(key, None)
+    if parked:
+        asyncio.get_running_loop().run_in_executor(None, save_parked)
+
+
+def note_accepted(event: Any) -> None:
+    """A chat, or its wake window, took the wake *event*."""
+    for card in (getattr(event, "metadata", None) or {}).get(META_KEY) or ():
+        note_handed(card.get("task_id"), card.get("events") or ())
+
+
 def log_unsent(board: Optional[str], task_id: str, kind: str, event: int, *, cls: str, stage: str,
                status: Optional[str] = None, now: Optional[float] = None) -> None:
-    """The row of an event dropped before a wake was sent for it, once per event."""
+    """The row of an event dropped before a wake was sent for it, once per event. None when another wake of the event
+    was handed on: that one has the row."""
+    if (task_id, event) in _HANDED:
+        return
     now = time.time() if now is None else now
     _log_card({"wake_id": f"{board or 'default'}|{event}", "board": board, "task_id": task_id, "kinds": [kind],
                "events": [event], "enqueued_at": now}, {}, action="dropped", cls=cls, stage=stage, now=now, status=status)
