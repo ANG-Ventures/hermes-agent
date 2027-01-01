@@ -1,7 +1,8 @@
 """``/reload`` and the layers of a profile's keys: root ``.env``, own ``.env``, ``.op.env``, project ``.env``, the shell,
 a secret source and a managed pin. For a profile that lists the name in ``secrets.inherit_env``:
 
-P1  with no file changed it changes nothing, after every load sequence with and without the project file;
+P1  with no file changed it changes nothing, after every load sequence with and without the project file, and what the
+    loads left is what the first load of a fresh process gives;
 P2  after the files are deleted in any order it gives what a fresh process that loads the remaining files gives.
 
 A profile that lists no name keeps what ``/reload`` did before (``env_reload_unlisted.json``). Values are labels.
@@ -12,6 +13,7 @@ import os
 from pathlib import Path
 
 import pytest
+from hypothesis import HealthCheck, given, settings, strategies as st
 
 from agent.secret_sources import registry
 from agent.secret_sources.base import FetchResult
@@ -23,7 +25,7 @@ try:
 except ImportError:  # the recording below was made on a commit without it
     env_reload = None
 
-NAME, PIN = "OPENROUTER_API_KEY", "XAI_API_KEY"
+NAME, PIN, OTHER = NAMES = "OPENROUTER_API_KEY", "XAI_API_KEY", "GROQ_API_KEY"
 LAYERS = ("root", ".env", ".op.env", "project")
 LABELS = dict(zip(LAYERS, ("root", "env", "openv", "project")))
 STATE = ("_DOTENV_PUBLISHED", "_INHERITED_SEEN", "_INHERITED_LIVE", "_SECRET_SOURCE_VALUES_BY_HOME",
@@ -51,7 +53,7 @@ class Rig:
         monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
         if source:
             self._source(override=source == "override")
-        self.clean = {k: v for k, v in os.environ.items() if k not in (NAME, PIN, "OP_SERVICE_ACCOUNT_TOKEN")}
+        self.clean = {k: v for k, v in os.environ.items() if k not in (*NAMES, "OP_SERVICE_ACCOUNT_TOKEN")}
 
     def _source(self, override):
         class Fake:
@@ -145,9 +147,89 @@ grid = pytest.mark.parametrize("pin, equal", list(itertools.product((False, True
 
 @grid
 def test_reload_with_no_file_changed_changes_nothing(tmp_path, monkeypatch, pin, equal):
-    rig = Rig(tmp_path, monkeypatch, pin=pin)
-    changed = [row for row in _p1(rig, equal) if not row[1] == row[2] == row[3]]
-    assert not changed, f"{len(changed)} of 160, first {changed[:5]}"
+    """Judged by a fresh process, not by what the loads left: a second load must not differ from the first either."""
+    rig, rows = Rig(tmp_path, monkeypatch, pin=pin), []
+    for state, *results in list(_p1(rig, equal)):
+        present, shell, loads = state
+        rig.start({layer: "same" if equal else LABELS[layer] for layer in present}, any(loads), shell=shell)
+        if any(result != rig.now() for result in results):
+            rows.append((state, results, rig.now()))
+    assert not rows, f"{len(rows)} of 160, first {rows[:5]}"
+
+
+def test_a_second_load_keeps_a_managed_pin_on_an_op_env_value(tmp_path, monkeypatch):
+    rig = Rig(tmp_path, monkeypatch)
+    rig.managed.write_text(f"{PIN}=${{{NAME}:-none}}\n")
+    for extra in ("", "OP_SERVICE_ACCOUNT_TOKEN=token\n"):  # with the token there the next load used to skip the file
+        rig.start({})
+        rig.files[".op.env"].write_text(f"{NAME}=op\n{extra}")
+        for step in (rig.load, rig.load, reload_env, rig.load):
+            step()
+            assert rig.now() == ["op", "op"]
+
+
+def test_a_line_that_refers_to_itself_keeps_the_launch_value(tmp_path, monkeypatch):
+    """The launch value is then no copy of a line: it stays after other lines change, and after this one goes."""
+    rig = Rig(tmp_path, monkeypatch)
+    for line in (f"{PIN}=${{{PIN}}}\n", f"{OTHER}=${{{PIN}}}\n{PIN}=${{{OTHER}}}\n"):  # itself, or by way of another
+        rig.start({}, **{PIN: "launch"})
+        own = rig.files[".env"]
+        own.write_text(line)
+        rig.load()
+        assert rig.now() == [None, "launch"]
+        for text in (f"{line}{NAME}=first\n", f"{line}{NAME}=second\n", f"{NAME}=second\n", ""):
+            own.write_text(text)
+            reload_env()
+            assert rig.now() == [dict(x.split("=") for x in text.split()).get(NAME), "launch"]
+            rig.load()
+            assert rig.now()[1] == "launch"
+
+
+def _lines(layer):
+    """Any lines of one file: labels, blanks and references to the same or another name."""
+    values = st.sampled_from([f"{layer}-1", f"{layer}-2", "", *(f"${{{n}}}" for n in NAMES), *(f"${{{n}:-d}}" for n in NAMES)])
+    return st.dictionaries(st.sampled_from(NAMES), values, max_size=3)
+
+
+FILES = (*LAYERS, "managed")
+STEP = st.one_of(st.booleans(), st.just("reload"), st.sampled_from(FILES).flatmap(
+    lambda layer: st.tuples(st.just(layer), st.none() | _lines(layer.strip(".")))))
+
+
+@settings(max_examples=150, suppress_health_check=[HealthCheck.function_scoped_fixture])
+@given(st.tuples(*(_lines(layer.strip(".")) for layer in FILES)), st.sets(st.sampled_from(NAMES)), st.lists(STEP, max_size=6))
+def test_reload_equals_a_fresh_load_when_lines_refer_to_each_other(tmp_path_factory, monkeypatch, files, shell, steps):
+    """A step is a load (with the project file or not), a ``/reload`` or a file's new content."""
+    rig = Rig(tmp_path_factory.mktemp("rig"), monkeypatch)
+    launch, files = {name: f"launch-{name}" for name in shell}, dict(zip(FILES, files))
+
+    def write():
+        for layer, lines in files.items():
+            path = rig.files.get(layer, rig.managed)
+            if lines is None and layer != "root":
+                path.unlink(missing_ok=True)
+            else:
+                path.write_text("".join(f"{name}={value}\n" for name, value in (lines or {}).items()))
+
+    def now():
+        return [os.environ.get(name) for name in NAMES]
+
+    rig.start({}, **launch)
+    write()
+    rig.load()
+    for step in (*steps, "reload", True):
+        if step == "reload":
+            reload_env()
+        elif isinstance(step, tuple):
+            files[step[0]] = step[1]
+            write()
+        else:
+            rig.load(step)
+    got = now()
+    rig.start({}, **launch)
+    write()
+    rig.load()
+    assert got == now()
 
 
 @grid

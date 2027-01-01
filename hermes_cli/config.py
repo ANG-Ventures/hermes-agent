@@ -2540,25 +2540,21 @@ def save_env_value_secure(key: str, value: str) -> dict[str, Any]:
 
 def reload_env() -> int:
     """Re-read .env into os.environ (returns the change count); drop a removed var Hermes knows, unless unreadable."""
-    from hermes_cli.config_env_routing import loaded_plugin_env
     from hermes_cli import env_loader as loader, env_reload
+    from hermes_cli.config_env_routing import loaded_plugin_env
     before, home = dict(os.environ), get_hermes_home()
     env_vars = {process_env_key(key): value for key, value in load_env().items()}
-    known = set() if loader.dotenv_unreadable(get_env_path()) else set(
-        map(process_env_key, {*OPTIONAL_ENV_VARS, *_EXTRA_ENV_KEYS, *loaded_plugin_env()}))
+    known = set() if loader.dotenv_unreadable(get_env_path()) else {*OPTIONAL_ENV_VARS, *_EXTRA_ENV_KEYS, *loaded_plugin_env()}
     layers = env_reload.replay(home, known)  # of a profile that lists secrets.inherit_env; names none for any other
-    dropped = {key for key in known - env_vars.keys() - layers.names  # keep launch-*
+    dropped = {key for key in set(map(process_env_key, known)) - env_vars.keys() - layers.names  # keep launch-*
                if key in before and not is_launch_only_env_key(key) and not loader.launch_supplied(key)}
     staged = {key: value for key, value in os.environ.items() if key not in dropped}
     for key in (k for k in env_vars if not is_launch_only_env_key(k) and not loader.given_with_the_card(k)):  # #135200
         loader.disown_launch_value(key)  # .env names it, even at the launch value: deleting the line drops it
         staged[key] = env_vars[key]
-    layers.settle(staged)
     # config.yaml owns terminal.*: settled before publishing, no lookup sees a stale backend. No-op for a routed home.
-    loader._reapply_terminal_config_bridge(home, env=staged)
-    changed = loader.publish_env_changes(before, staged, (env_vars.keys() - layers.names) | layers.published)
-    layers.record()
-    return changed  # net changes, config.yaml terminal settings included
+    loader._reapply_terminal_config_bridge(home, env=layers.settle(staged))
+    return layers.record(loader.publish_env_changes(before, staged, {*env_vars.keys() - layers.names, *layers.published}))
 
 
 def _scoped_environ_get(key: str) -> Optional[str]:
