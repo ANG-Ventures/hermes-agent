@@ -261,6 +261,51 @@ def test_control_follows_merge(request):
     assert board.adapter.handled[0].source.user_id == "survivor"
 
 
+def _same_chat_route(board, **ids):
+    """Another route in the asked chat, and the conversation that lists the asked member's old session under it."""
+    from dataclasses import replace
+    from hermes_cli import conversations
+
+    asked = board.store.get_or_create_session(replace(board.entry.origin, user_id="asked"))
+    other = board.store.get_or_create_session(replace(board.entry.origin, **ids))
+    assert other.session_key != asked.session_key
+    cid = conversations.upsert(other.origin, profile="default", session_key=other.session_key,
+                               session_id=asked.session_id)
+    assert conversations.of_session(asked.session_id, profile="default") == cid
+    return cid
+
+
+def _control_to_asked(board):
+    import asyncio
+
+    params = dict(platform="telegram", chat_id="chat-1", chat_type="group", text="hello", user_id="asked")
+    return asyncio.run(board.runner()._deliver_control_wake(params))
+
+
+def test_control_refuses_another_members_chat_in_the_same_group(request):
+    """It lists the asked member's session and took in a third member's conversation, never the asked member's."""
+    import pytest
+    from gateway.config import Platform
+    from gateway.routing_identity import StoredRouteGone
+    from hermes_cli import conversations
+
+    board = request.getfixturevalue("rig")
+    cid = _same_chat_route(board, user_id="other")
+    assert conversations.merge(board.cid, cid) and len(conversations.ids_for(cid)) == 2
+    sub = dict(chat_id="chat-1", chat_type="group", thread_id="", user_id="asked", user_id_alt="", scope_id="")
+    with pytest.raises(StoredRouteGone):
+        board.runner()._control_source(Platform.TELEGRAM, board.adapter, sub, None)
+    assert not _control_to_asked(board)["delivered"] and not board.adapter.handled
+
+
+def test_control_follows_the_member_to_their_new_key(request):
+    """The member's route is keyed by their other id now; nothing was merged."""
+    board = request.getfixturevalue("rig")
+    _same_chat_route(board, user_id="asked", user_id_alt="asked-alt")
+    assert _control_to_asked(board)["delivered"]
+    assert board.adapter.handled[0].source.user_id_alt == "asked-alt"
+
+
 def test_control_refuses_a_chat_that_only_resumed_the_session(request):
     """An unrelated merge into the chat that now runs the asked route's session proves nothing about that route."""
     import asyncio

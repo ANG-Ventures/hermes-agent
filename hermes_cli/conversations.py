@@ -1001,6 +1001,14 @@ def ids_for(conversation_id: str) -> frozenset[str]:
             (live, live)))
 
 
+def took_in(conversation_id: str, session_id: str, *, profile: str) -> bool:
+    """Whether a conversation that ran *session_id* was merged into *conversation_id*. A merge wipes the key and address
+    of the merged row, and leaves what it ran."""
+    with _read() as conn:
+        return conn.execute("SELECT 1 FROM conversations WHERE merged_into = ? AND current_session_id = ? "
+                            "AND profile = ?", (conversation_id, session_id, profile)).fetchone() is not None
+
+
 def get(conversation_id: str) -> Optional[Conversation]:
     """The conversation *conversation_id* leads to: the survivor for a merged id."""
     with _read() as conn:

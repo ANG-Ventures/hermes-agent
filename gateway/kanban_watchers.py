@@ -1949,10 +1949,15 @@ class GatewayKanbanWatchersMixin:
                 candidate = conversations.of_session(old.session_id, profile=owner)
                 survivor = conversations.get(candidate) if candidate else None
                 asked = conversations.address_of(source, shared=True)
-                if (survivor and len(conversations.ids_for(candidate)) > 1
-                        and (survivor.platform, survivor.chat_id, survivor.thread_id)
+                if (survivor and (survivor.platform, survivor.chat_id, survivor.thread_id)
                         == (asked.platform, asked.chat_id, asked.thread_id)
-                        and asked.scope_id in ("", survivor.scope_id)):
+                        and asked.scope_id in ("", survivor.scope_id)
+                        # Another member of a group can list that session too (/resume): only the member's own
+                        # conversation, or the one theirs was merged into, answers for them.
+                        and (({source.user_id, source.user_id_alt} - {None, ""})
+                             & {survivor.participant_id, survivor.participant_alt_id}
+                             or conversations.took_in(survivor.conversation_id, old.session_id,
+                                                      profile=owner))):
                     cid = candidate
         chat = conversations.get(cid) if cid else None
         if not chat or chat.profile != owner or chat.state != "live" or not chat.session_key:
