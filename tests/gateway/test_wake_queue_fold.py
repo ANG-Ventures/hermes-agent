@@ -304,6 +304,23 @@ async def test_a_stop_while_the_digest_is_checked_loses_no_wake(chat, monkeypatc
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["stop_command", "new_command", "newer_turn"])
+@pytest.mark.parametrize("fold_after, steer", [(0, {}), (1800, {"pending_steer": "JOB", "_pending_steer_internal": True})],
+                         ids=["fold-off", "unread-job-result"])
+async def test_a_stop_while_a_lone_wake_is_checked_loses_no_wake(chat, monkeypatch, command, fold_after, steer):
+    """Prism 2db2c7715485: a wake that leaves on its own had left the queue too, and nothing marked it."""
+    _fold_after(fold_after)
+    runner, adapter, source, key = chat
+    for i in range(2):
+        await _card_wake(adapter, source, f"t_{i:08x}", f"W{i}")
+    _waited(_queued(runner, adapter, key), 31)
+    assert await _interrupted_drain(runner, adapter, source, key, {"final_response": "ok", **steer}, monkeypatch,
+                                    fresh, "read_status", command) == (None, None)
+    left = [e.text for e in (qm.held_list(runner, key) or []) + _queued(runner, adapter, key)]
+    assert sorted(left) == ["W0", "W1"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("command, left", [("stop_command", ["steer", "W"]), ("new_command", ["W"])])   # /new drops people's
 async def test_a_stop_while_the_number_is_read_leaves_the_queue_to_it(chat, monkeypatch, command, left):
     runner, adapter, source, key = chat

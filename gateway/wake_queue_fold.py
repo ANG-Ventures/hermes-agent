@@ -133,4 +133,7 @@ async def dequeue_next(runner: Any, key: str, adapter: Any, session_id: Optional
         for waiting in queue_mgmt.active_items(runner, key, adapter):
             if is_goal_synthetic_event(waiting):
                 waiting._fold_passed = True
+    elif event is not None and not queue_mgmt.is_person_item(runner, event) and not owns_queue():
+        runner._requeue_event_at_front(key, event, adapter)   # no mark keeps a wake: back, as _followup_superseded does
+        return False, None
     return True, event
