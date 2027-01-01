@@ -8,7 +8,7 @@
     else:      r.reason says why; the caller queues (a refusal is final, it never spills)
 
 ONE scorer, ONE ledger. allocd (scripts/allocd.py) is a process on the Studio that runs ``placement.admit`` -- the merged
-scorer (headroom gate -> ci-box default_first -> overrides) with its reserve-at-dispatch ledger
+scorer (headroom gate -> the default_first host -> overrides) with its reserve-at-dispatch ledger
 (var/placement/headroom-reservations.json + admissions.jsonl) -- for every generator, so the kanban dispatcher, ci-placement,
 the Prism pool and test-gate share one reservation ledger instead of one each. allocd adds no second accounting: its
 answer IS ``placement.admit``'s answer on the same files, with the P0 reserve held back for non-P0 classes.

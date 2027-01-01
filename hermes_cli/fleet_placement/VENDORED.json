@@ -1,35 +1,35 @@
 {
   "_doc": "Byte copies of hermes-home files (card t_29403e19). Never edit the copies; re-vendor and update this pin. tests/hermes_cli/test_fleet_placement_vendored.py checks each sha256 and fails once vendored_at is older than max_age_days. Fork-side differences live in __init__.py (the state root), never in a copy.",
   "source_repo": "ANG-Ventures/hermes-home",
-  "source_ref": "30b9da2d7e53984eb99bca1da961e1abab0a502e",
+  "source_ref": "dc08af0daaa09d119ee6ec48fe0c37c7a766889a",
   "source_note": "Automated byte-equal five-file re-vendor from the named home main commit.",
   "vendored_at": "2027-01-01",
   "max_age_days": 21,
   "files": {
     "admission.py": {
       "source_path": "scripts/lib/admission.py",
-      "source_ref": "30b9da2d7e53984eb99bca1da961e1abab0a502e",
-      "sha256": "42959629e1f0572ff52872ef835affca7c3227266201cd65291a6aca9bd1c93d"
+      "source_ref": "dc08af0daaa09d119ee6ec48fe0c37c7a766889a",
+      "sha256": "001104cb874b098a50f5473b264486da6039c570801cafb7d1868d69a04c26d9"
     },
     "admission_demand.py": {
       "source_path": "scripts/lib/admission_demand.py",
-      "source_ref": "30b9da2d7e53984eb99bca1da961e1abab0a502e",
-      "sha256": "69bbe7774f92ea27b91a90ba29cd38d07a85eea1f249541cb593a258f44bc0ba"
+      "source_ref": "dc08af0daaa09d119ee6ec48fe0c37c7a766889a",
+      "sha256": "50e185c17b4615792d9171444f89e8816db6ec11aa537a086f47d31c71d86330"
     },
     "alloc_client.py": {
       "source_path": "scripts/lib/alloc_client.py",
-      "source_ref": "30b9da2d7e53984eb99bca1da961e1abab0a502e",
-      "sha256": "057a3fdd414ce8200a71dd5a41f8eb8c388010ecc31a74356af89cb9213d44ae"
+      "source_ref": "dc08af0daaa09d119ee6ec48fe0c37c7a766889a",
+      "sha256": "4d12789bfc8817e5f4707c3caa0e31d9053e040a2766da11429acfe6cfe4376c"
     },
     "placement.py": {
       "source_path": "scripts/lib/placement.py",
-      "source_ref": "30b9da2d7e53984eb99bca1da961e1abab0a502e",
-      "sha256": "fe2fbf9e5381d5738e9886c0ca2e66fa34d912f600b5814dba3e2ef72b542a9b"
+      "source_ref": "dc08af0daaa09d119ee6ec48fe0c37c7a766889a",
+      "sha256": "f89bf832a31809f02baeccfb3b951007364c79fdad40b6db647b7d344f424d8c"
     },
     "work_estimate.py": {
       "source_path": "scripts/lib/work_estimate.py",
-      "source_ref": "30b9da2d7e53984eb99bca1da961e1abab0a502e",
-      "sha256": "bb7703d11ff8ca80dd77061b23fcf61a18512fb0f4bc75f8bce20afd262fdd15"
+      "source_ref": "dc08af0daaa09d119ee6ec48fe0c37c7a766889a",
+      "sha256": "409c364a6dfe2b6e598e73601ec18ca259742fdb9934e0387763cc94884b5045"
     }
   }
 }
