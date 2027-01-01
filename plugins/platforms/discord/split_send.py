@@ -5,7 +5,7 @@ import hashlib
 import logging
 from typing import Any, Optional
 
-from gateway.platforms._shared import request_never_left, thread_archived
+from gateway.platforms._shared import answer_lost, request_never_left, thread_archived
 from gateway.platforms.base import SendResult
 
 logger = logging.getLogger(__name__)
@@ -117,7 +117,8 @@ class DiscordSplitSendMixin:
                     msg = await channel.send(content=chunk, reference=None, **once)
             except Exception as e:  # health: allow BLE001 -- every send failure becomes a typed result
                 failure = await self._failed_send(e, target)
-                unknown = isinstance(e, TimeoutError) and not request_never_left(e)
+                # A lost connection is a retry in a plain channel; in a forum post it is not a refusal to go past.
+                unknown = answer_lost(e) and not failure.retryable and (past_refused or isinstance(e, TimeoutError))
                 archived = _is_archived_thread_error(e)
                 if archived:
                     await self._archived_thread_receipt(channel, target, content, reply_to, metadata)

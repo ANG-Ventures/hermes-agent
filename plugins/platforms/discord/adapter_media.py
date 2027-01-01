@@ -191,6 +191,17 @@ class DiscordMediaMixin:
             logger.debug("[%s] Failed to send oversized-file notice for %s", self.name, filename, exc_info=True)
         return SendResult(success=False, error=error, raw_response={"failure_notice_sent": True} if told else None)
 
+    async def _upload_channel(self, chat_id: str, metadata: Optional[dict[str, Any]]) -> Any:
+        """The channel of an upload. A lookup with no answer is raised as another error: no file was posted yet."""
+        from plugins.platforms.discord.adapter import _prompt_target_id
+
+        try:
+            return await self._resolve_channel(_prompt_target_id(chat_id, metadata))
+        except Exception as e:
+            if answer_lost(e):
+                raise RuntimeError(f"channel {chat_id} could not be looked up: {str(e) or type(e).__name__}") from e
+            raise
+
     async def _send_file_attachment(
         self, chat_id: str, file_path: str, caption: Optional[str] = None,
         file_name: Optional[str] = None, metadata: Optional[dict[str, Any]] = None,
@@ -201,13 +212,13 @@ class DiscordMediaMixin:
 
         See #66797.
         """
-        from plugins.platforms.discord.adapter import _prompt_target_id, discord
+        from plugins.platforms.discord.adapter import discord
 
         if not self._client:
             return SendResult(success=False, error="Not connected")
         if not os.path.isfile(file_path):
             return SendResult(success=False, error=f"File not found: {file_path}")
-        channel = await self._resolve_channel(_prompt_target_id(chat_id, metadata))
+        channel = await self._upload_channel(chat_id, metadata)
         if not channel:
             return SendResult(success=False, error=f"Channel {chat_id} not found")
         filename = file_name or os.path.basename(file_path)
@@ -436,11 +447,11 @@ class DiscordMediaMixin:
                 chat_id, audio_path, caption, not_found="Audio file not found", kind="audio",
                 metadata=metadata,
             )
-        from plugins.platforms.discord.adapter import _prompt_target_id, discord
+        from plugins.platforms.discord.adapter import discord
 
         try:
             import io
-            channel = await self._resolve_channel(_prompt_target_id(chat_id, metadata))
+            channel = await self._upload_channel(chat_id, metadata)
             if not channel:
                 return SendResult(success=False, error=f"Channel {chat_id} not found")
             if not os.path.exists(audio_path):

@@ -1735,3 +1735,13 @@ async def test_a_native_voice_message_discord_refused_still_goes_out_as_a_file(h
     (tmp_path / "note.ogg").write_bytes(b"OggS")
     assert (await held.send_voice(CHAT, str(tmp_path / "note.ogg"))).success
     assert [m["files"] for m in held._client.shown()] == [[("note.ogg", b"OggS")]]
+
+
+@pytest.mark.asyncio
+@NO_ANSWER
+@pytest.mark.parametrize("call", ["send_voice", "send_document"])
+async def test_a_channel_lookup_without_an_answer_is_no_possible_upload(held, monkeypatch, tmp_path, call, error):
+    monkeypatch.setattr(held, "_resolve_channel", AsyncMock(side_effect=error))
+    (tmp_path / "note.ogg").write_bytes(b"OggS")
+    result = await getattr(held, call)(CHAT, str(tmp_path / "note.ogg"))
+    assert not result.success and result.error and not result.raw_response

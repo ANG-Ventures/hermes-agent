@@ -14,6 +14,7 @@ import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import aiohttp
 import pytest
 
 from gateway.config import PlatformConfig
@@ -218,6 +219,16 @@ class TestForumPostWithARefusedPart:
         raw = result.raw_response
         assert [part[:2] for part in raw["undelivered_chunks"]] == ["P1"]
         assert (raw["delivered_chunks"], raw["total_chunks"]) == (3, 4)
+
+    @pytest.mark.asyncio
+    async def test_a_part_whose_answer_was_lost_is_not_called_refused(self, monkeypatch, tmp_path):
+        """Discord may have it: it is not named as missing, nor posted again."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        adapter = _make_adapter()
+        posted = self._forum(adapter, {2: aiohttp.ServerDisconnectedError()})
+        result = await adapter._send_with_retry("555", self.TEXT, base_delay=0)
+        assert posted == ["P0"] and not result.success
+        assert "undelivered_chunks" not in result.raw_response
 
     @pytest.mark.asyncio
     async def test_a_lost_connection_after_it_still_stops_and_the_rest_goes_on_in_the_post(self, monkeypatch, tmp_path):
