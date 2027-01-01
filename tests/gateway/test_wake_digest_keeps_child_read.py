@@ -402,3 +402,19 @@ def test_a_masked_restart_masks_an_obligation_wake():
     kept = fields["metadata"]["kanban_wake_obligations"]
     assert VISA not in masked and VISA not in str(kept)
     assert kept["text"] == masked == "\n".join([kept["header"], kept["rows"][0]["text"]])
+
+
+@pytest.mark.parametrize("dot", ["", "."], ids=["unbroken", "dots"])
+def test_a_line_is_not_cut_inside_a_card_number(dot):
+    """Prism e430f3a0a9f7: the mask does not know a cut number, and the masked turn shows the four digits it lacks."""
+    from gateway import inbound_record, wake_digest
+    from tests.agent.test_redact_cards import VISA
+    from tests.gateway.test_inbound_record_card_mask import KNOB, _cfg
+    number = dot.join(VISA[i:i + 4] for i in range(0, 16, 4))
+    for shown in range(1, len(number) + 2):   # how much of the number stands before the cut
+        reason = "a" * (wake_digest._ACTION_LINE_MAX - 2 - shown) + f" {number} was declined at the shop"
+        meta = wake_digest.mechanical_line_meta([{"trigger": "mechanical_wake", "reason": reason}], str)
+        with _cfg(**{KNOB: True}):
+            text, fields = inbound_record.spooled(None, {"metadata": meta}, None, reason)
+        line = fields["metadata"]["wake_digest_line"]
+        assert VISA[-4:] in text and line.endswith("…") and VISA[:4] not in line
