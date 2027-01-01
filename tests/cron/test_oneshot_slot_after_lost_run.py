@@ -286,6 +286,32 @@ def test_a_fresh_run_now_outlives_the_slots_own_lost_run(home, clock, monkeypatc
 
 
 @pytest.mark.parametrize("mode", ["off", "shadow", "on"])
+@pytest.mark.parametrize("outcome", ["finished", "delivered", "unprovable"])
+def test_a_fresh_run_now_outlives_the_slots_own_drained_run(home, clock, monkeypatch, pages, mode, outcome):  # health: allow F811 -- pytest fixtures
+    """The stop marked the slot's run, which is recorded, not replayed: the run-now behind it still runs once."""
+    jid = _lost_run(home, clock, monkeypatch, mode=mode, lane="agent", case="own slot", started=True)
+    jobs.trigger_job(jid, "Follow up.")
+    run_id = executions.latest_execution(jid)["id"]
+    assert shutdown_replay.mark_replay_pending(jid, fire_owner=jobs.get_job(jid)["fire_claim"]["by"], run_id=run_id)
+    if outcome != "unprovable":
+        executions.finish_execution(run_id, success=outcome == "finished", error=(
+            shutdown_replay.INTERRUPTED_AFTER_DELIVERY_ERROR if outcome == "delivered" else None))
+    clock["now"] += timedelta(seconds=30)
+    _boot(monkeypatch, "the next boot")
+    InProcessCronScheduler().recover_interrupted()
+    assert jobs.get_job(jid)["last_status"] == ("ok" if outcome == "finished" else "error")
+    assert len(pages) == (outcome == "unprovable")
+    assert _dispatch() == [jid]
+    again = InProcessCronScheduler().claim_fire(jid)
+    assert again and again["manual_run_prompt"] == "Follow up."
+    assert jobs.claim_dispatch(jid) and jobs.mark_job_run(jid, True, expected_fire_owner=again["fire_claim"]["by"])
+    executions.finish_execution(again["execution_id"], success=True)
+    clock["now"] += timedelta(minutes=5)
+    assert _dispatch() == []
+    assert jobs.get_job(jid)["state"] == "completed"
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
 def test_an_old_queued_run_now_does_not_take_a_slot_that_came_during_the_stop(home, clock, monkeypatch, pages, mode):  # health: allow F811 -- pytest fixtures
     jid = _lost_run(home, clock, monkeypatch, mode=mode, lane="agent", case="run-now", started=True)
     clock["now"] = datetime.fromisoformat(SLOT) - timedelta(minutes=7)

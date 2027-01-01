@@ -180,9 +180,10 @@ def keep_slot(job: dict[str, Any], attempt: dict[str, Any]) -> None:
         repeat["completed"] = min(int(repeat.get("completed") or 0), times - 1)
 
 
-def keep_run_now(job: dict[str, Any], attempt: dict[str, Any], lost: str) -> bool:
-    """A one-shot's slot died with *attempt*, and a run-now asked for since is still within its grace: record the
-    lost run as *lost* and leave only the run-now due, with no slot under it to come back. False: nothing written."""
+def keep_run_now(job: dict[str, Any], attempt: dict[str, Any], error: Optional[str], *,
+                 success: bool = False, status: Optional[str] = "unknown") -> bool:
+    """*attempt* used up a one-shot's slot, and a run-now asked for since is still within its grace: record that
+    run's outcome (by default lost) and leave only the run-now due, with no slot under it to come back. False: nothing written."""
     from cron.jobs import ONESHOT_GRACE_SECONDS, _elapsed_seconds, _parse_aware, _record_run_outcome, _hermes_now
 
     claimed, now = _parse_aware(attempt.get("claimed_at")), _hermes_now()
@@ -190,7 +191,7 @@ def keep_run_now(job: dict[str, Any], attempt: dict[str, Any], lost: str) -> boo
             or _elapsed_seconds(now, _parse_aware(job["manual_run_at"])) > ONESHOT_GRACE_SECONDS):
         return False
     run_now = {**held_markers(job), RESTORE_KEY: None}
-    _record_run_outcome(job, False, lost, None, "unknown", now.isoformat())
+    _record_run_outcome(job, success, error, None, status, now.isoformat())
     job.update(run_now)
     keep_slot(job, attempt)
     return True

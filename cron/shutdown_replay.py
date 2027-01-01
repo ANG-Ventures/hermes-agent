@@ -395,6 +395,9 @@ def consume_replay_markers() -> Dict[str, List[str]]:
                 continue
             if verdict == "terminal":
                 success, error = detail
+                if extra_fire.keep_run_now(job, attempt, error, success=success, status=None):
+                    out["terminal"].append(job_id)
+                    continue
                 repeat = job.get("repeat")
                 if isinstance(repeat, dict) and isinstance(repeat.get("times"), int) and repeat["times"] > 0:
                     repeat["completed"] = min(repeat["times"], int(repeat.get("completed") or 0) + 1)
@@ -410,10 +413,12 @@ def consume_replay_markers() -> Dict[str, List[str]]:
                 kind = "uncertain" if verdict == "uncertain" else "stale"
                 why = detail if kind == "uncertain" else (
                     f"the next boot came after its replay window ({int(_max_age_s() // 60)} min)")
+                lost = f"Interrupted by gateway shutdown; not replayed: {why}."
+                kept = bool(slot) or extra_fire.keep_run_now(job, attempt, lost, status=None)
                 if slot:
                     extra_fire.keep_slot(job, attempt)
-                else:
-                    _retire_unreplayed(J, job, stamp, f"Interrupted by gateway shutdown; not replayed: {why}.")
+                elif not kept:
+                    _retire_unreplayed(J, job, stamp, lost)
                 out[kind].append(job_id)
                 logger.warning(
                     "cron.shutdown_replay.%s job='%s' id=%s run_id=%s age=%s: %s; "
@@ -422,7 +427,7 @@ def consume_replay_markers() -> Dict[str, List[str]]:
                 key = _cutoff_key(f"{kind}-{job_id}", marked_at or now)
                 pages.append((key, (
                     f"cron one-shot '{name}' ({job_id}) was interrupted by a gateway shutdown, "
-                    f"but it was not re-run: {why}. Re-run it by hand: {_rerun_command(job, keep_slot=bool(slot))}")))
+                    f"but it was not re-run: {why}. Re-run it by hand: {_rerun_command(job, keep_slot=kept)}")))
                 continue
             if slot:
                 if (due := _parse(slot)) is None or due <= now:
