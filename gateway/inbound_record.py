@@ -997,6 +997,14 @@ def sender_words(event: Any) -> tuple:
     return () if getattr(event, "internal", False) else _words(getattr(event, "_said", None))
 
 
+def sender_typed(event: Any) -> str | None:
+    """What the sender of *event* typed in it, and nothing heard in a clip: the same for the same message
+    however often it is transcribed (``fabric_turn._entry`` names a message by it). None when nothing is
+    recorded as his."""
+    recorded = None if getattr(event, "internal", False) else getattr(event, "_said", None)
+    return "\n".join(typed for typed, _clips, _heard in recorded) if recorded else None
+
+
 def _words(recorded: Any) -> tuple:
     return tuple("\n".join([*spoken, typed]).strip() for typed, _c, spoken in recorded or ())
 

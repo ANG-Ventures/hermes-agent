@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from gateway import fabric_turn
+from gateway import fabric_turn, inbound_record
 from gateway.config import GatewayConfig, Platform
 from gateway.platforms.event import MessageEvent
 from gateway.run import GatewayRunner
@@ -24,7 +24,7 @@ class _TurnObserved(BaseException):
     """Stop where the turn is handed to ``run_off_host``."""
 
 
-async def _handed_over(tmp_path, monkeypatch, *, new_session, said):
+async def _handed_over(tmp_path, monkeypatch, *, new_session, said, heard=None):
     """``run_off_host``'s arguments for one delivery of the message ``m1``."""
     monkeypatch.setattr("agent.skill_commands._load_skill_payload", lambda name, **kw: (
         {"name": name, "content": "# alpha\nFollow alpha procedures.\n"}, tmp_path / name, name))
@@ -34,6 +34,9 @@ async def _handed_over(tmp_path, monkeypatch, *, new_session, said):
     event = MessageEvent(text=QUESTION, source=source, message_id="m1", auto_skill="alpha")
     if said:
         event.record_said(QUESTION)     # as an adapter that notes what the sender typed
+    if heard:                           # a voice note with no caption, as the transcription step leaves it
+        event.record_said("", ["voice.ogg"])
+        inbound_record.heard(event, [{"path": "/cache/voice.ogg", "transcript": heard}])
     entry = SessionEntry(session_id="words-test", session_key="discord:words-test",
                          created_at=datetime(2026, 1, 1), updated_at=datetime(2026, 1, 1))
     runner = GatewayRunner.__new__(GatewayRunner)
@@ -84,3 +87,14 @@ async def test_a_message_delivered_again_to_a_session_that_is_no_longer_new_has_
     assert names[0] == names[1]
     edited = {**again["persist"], "words": QUESTION + " (edited)"}
     assert fabric_turn._entry("words-test", again["message"], "m1", edited)["owner"] != names[0]
+
+
+@pytest.mark.asyncio
+async def test_a_voice_note_delivered_again_has_the_same_name_whatever_was_heard_in_it(tmp_path, monkeypatch):
+    """Prism 1f86b07c69bc: what was heard in a clip is among its sender's words, and hearing the same clip
+    again can give other words. The name is of what he typed."""
+    first = await _handed_over(tmp_path, monkeypatch, new_session=False, said=False, heard="Buy one ticket")
+    again = await _handed_over(tmp_path, monkeypatch, new_session=False, said=False, heard="Buy one ticket.")
+    names = [fabric_turn._entry("words-test", turn["message"], turn["inbound_message_id"], turn["persist"])["owner"]
+             for turn in (first, again)]
+    assert names[0] == names[1]

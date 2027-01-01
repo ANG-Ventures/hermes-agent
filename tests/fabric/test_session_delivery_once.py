@@ -273,3 +273,36 @@ def test_a_message_whose_turn_was_cut_short_is_not_sent_to_the_model_as_part_of_
         finally:
             stack.close()
     asyncio.run(run())
+
+
+def test_a_turn_cut_short_while_a_tool_ran_is_not_sent_to_the_model_as_part_of_the_next_one(tmp_path, monkeypatch):
+    """Prism d2585f852611: the agent writes the row of its tool calls before the tools run, so a turn killed
+    meanwhile ends in that row and not in the message. The agent's repair of what it sends drops a call with
+    no result, and the message before it is the last row again: the provider was asked ``A\\n\\nB``."""
+    from session_rules.turns import repair_message_sequence
+    from tests.fabric.handoff_rig import seed_messages
+
+    async def run():
+        stack = Stack(tmp_path, monkeypatch)
+        try:
+            there = Computer(stack, "host-b")
+            far, asked = there.process(connect=True), []
+            run_turn = far.run
+
+            def run_and_note(user_message, conversation_history):
+                request = [dict(row) for row in conversation_history] + [{"role": "user", "content": user_message}]
+                repair_message_sequence(None, request)
+                asked.append(request[-1]["content"])
+                ran = run_turn(user_message, conversation_history)
+                if far.silent:      # killed while the tool ran: the call is a row, its result is not
+                    seed_messages(there.store(), SID, {"role": "assistant", "content": "", "tool_calls": [
+                        {"id": "call-1", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]})
+                return ran
+            far.run, far.silent = run_and_note, True
+            await stack.say("host-b", A["message"], has_history=False, deliveries=[A])
+            far.silent = False
+            await stack.say("host-b", "buy one ticket\n\nand a coffee", deliveries=[A, B])
+            assert asked == ["buy one ticket", "and a coffee"]
+        finally:
+            stack.close()
+    asyncio.run(run())

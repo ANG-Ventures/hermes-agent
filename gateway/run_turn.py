@@ -294,7 +294,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 run_generation=run_generation, event_message_id=self._reply_anchor_for_event(event),
                 inbound_message_id=str(event.message_id) if event.message_id else None,
                 channel_prompt=_turn_channel_prompt,
-                title_user_message=prepared.title_user_message, sender_words=inbound_record.sender_words(event),
+                title_user_message=prepared.title_user_message, sender_words=inbound_record.sender_words(event), typed_words=inbound_record.sender_typed(event),
                 persist_user_message=prepared.persist_user_message,
                 persist_user_timestamp=prepared.persist_user_timestamp,
                 persist_user_display_kind=prepared.persist_user_display_kind,
@@ -2287,7 +2287,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                     event_message_id=next_message_id, inbound_message_id=next_inbound_id,
                     channel_prompt=next_channel_prompt, message_type=next_message_type,
                     persist_user_message=next_persist_message, persist_user_timestamp=next_persist_timestamp,
-                    sender_words=inbound_record.followup_words(pending_event, _leftover_steer_meta(result, pending), source),
+                    sender_words=inbound_record.followup_words(pending_event, _leftover_steer_meta(result, pending), source), typed_words=inbound_record.sender_typed(pending_event),
                     persist_user_display_kind=next_display_kind, reply_expected=next_reply_expected, persist_user_display_metadata={
                         **await inbound_record.turn_display(pending_event, next_message, None, display_metadata_for_event),
                         **reply_expected_metadata(next_reply_expected), **diagnostic_metadata(pending_event),
@@ -2566,7 +2566,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         persist_user_display_metadata: Optional[dict] = None,
         reply_expected: Optional[bool] = None,
         scheduled_heartbeat: bool = False,
-        title_user_message: Optional[str] = None, sender_words: Optional[tuple] = None,
+        title_user_message: Optional[str] = None, sender_words: Optional[tuple] = None, typed_words: Optional[str] = None,
     ) -> dict[str, Any]:
         """Run the agent; returns the full run_conversation result dict.
 
@@ -2588,7 +2588,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         result = await run_off_host(  # the conversation's pinned pool host, else the proxy; None: it runs here
             self, message=message, context_prompt=context_prompt, history=history, source=source, session_id=session_id, session_key=session_key,
             run_generation=run_generation, event_message_id=event_message_id, scheduled_heartbeat=scheduled_heartbeat, channel_prompt=channel_prompt, inbound_message_id=inbound_message_id,
-            persist={"message": persist_user_message, "timestamp": persist_user_timestamp, "display_kind": persist_user_display_kind, "display_metadata": persist_user_display_metadata, "words": "\n".join(sender_words) if sender_words else title_user_message})
+            persist={"message": persist_user_message, "timestamp": persist_user_timestamp, "display_kind": persist_user_display_kind, "display_metadata": persist_user_display_metadata, "words": typed_words if typed_words is not None else "\n".join(sender_words) if sender_words else title_user_message})
         if result is not None:
             # The remote turn is this admission's executed turn (``TurnRunner.run_sync`` records
             # the local one): without it a finite run would settle as a no-execution refusal.
