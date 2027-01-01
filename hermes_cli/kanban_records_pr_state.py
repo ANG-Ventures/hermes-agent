@@ -403,10 +403,10 @@ def _child(rows, at, sources):
         pr, = prs
         if pr in sources:
             return pr
-        last = max((row for row in rows if row.pr == pr), key=lambda row: row.ended)
-        if last.reason == 'merged':
+        ends = [row for row in rows if row.pr == pr and row.ended >= at]
+        if any(row.reason == 'merged' for row in ends):
             return None
-        at = last.ended
+        at = min(row.ended for row in ends)
         rows = [row for row in rows if row.pr != pr]
     return None
 

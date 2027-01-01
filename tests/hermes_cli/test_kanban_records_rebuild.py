@@ -1783,16 +1783,20 @@ def test_rebuild_reads_a_line_without_its_child_by_the_pr_the_card_had_then(boar
 
 
 @pytest.mark.parametrize('reason, waits', [('merged', []), ('superseded', [(12, 7)]), ('reassigned', [(12, 7)]),
-                                           ('reassigned, given back, merged', [])])
+                                           ('reassigned, given back, merged', []),
+                                           ('reassigned, #13 merged, given back, reassigned', [])])
 def test_only_a_replacement_takes_up_the_wait_of_an_ended_pr(board, monkeypatch, reason, waits):
     """0f58c67968cb: a line without its child was given to the one PR still open, although #11 was its child."""
     c, tid = board
     monkeypatch.setattr(kanban_open_pr, 'query_pr_state', lambda repo, number: {'state': 'OPEN'})
     linked(c, tid, 11, at=5)
     c.execute('UPDATE card_prs SET ended_at=20,end_reason=?', (reason.split(',')[0],))
+    if '#13' in reason:   # 50154fb20868: #13 took the line up, and its merge spent it
+        linked(c, tid, 13, at=20)
+        c.execute("UPDATE card_prs SET ended_at=21,end_reason='merged' WHERE ended_at IS NULL")
     if 'given back' in reason:
         linked(c, tid, 11, at=22)
-        c.execute("UPDATE card_prs SET ended_at=25,end_reason='merged' WHERE ended_at IS NULL")
+        c.execute('UPDATE card_prs SET ended_at=25,end_reason=? WHERE ended_at IS NULL', (reason.split(', ')[-1],))
     linked(c, tid, 12, at=30)
     c.execute("INSERT INTO card_prs(task_id,repo,number,role,source,created_at) VALUES(?,'acme/other',20,'implements','opened',30)", (tid,))
     post(c, tid, 'lands-after: #7')   # at 10
