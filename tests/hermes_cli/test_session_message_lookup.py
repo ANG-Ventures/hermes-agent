@@ -10,9 +10,12 @@ import pytest
 from agent.prompt_builder import steer_user_row
 from agent.session_persistence import record_origin_parts
 from gateway import written
-from gateway.inbound_record import steer_display_metadata, telegram_record
-from gateway.session import _hash_id, _hash_sender_id
+from gateway.config import Platform
+from gateway.inbound_record import display_metadata, steer_display_metadata, telegram_record
+from gateway.platforms.event import MessageEvent
+from gateway.session import SessionSource, _hash_id, _hash_sender_id
 from persistence_assembly import open_persistence, profile_scope
+from plugins.platforms.discord.adapter_authorization import sent_as
 from plugins.platforms.telegram.telegram_entities import typed_text
 from session_rules.fork_markers import STEER_ORIGIN_HEADER, steer_origins
 from session_rules.origin import fit_parts
@@ -354,6 +357,22 @@ def test_it_writes_nothing_and_says_what_is_missing_on_stderr(home, seed, find, 
         monkeypatch.setenv("HERMES_SESSION_ID", session)
         status, out, err = find("here")
         assert (status, out) == (1, "") and err
+
+
+def test_a_discord_message_that_opened_a_turn_is_found_by_its_recorded_sender(seed, find):
+    """The record is the one the Discord adapter makes of the message; someone else there has the owner's name."""
+    def row(text, message_id, user_id, **fields):
+        message = SimpleNamespace(author=SimpleNamespace(id=int(user_id)), channel=SimpleNamespace(id=9), attachments=[], **fields)
+        event = MessageEvent(text=text, message_id=message_id, source=SessionSource(platform=Platform.DISCORD, chat_id="9"))
+        event.record_sender(**sent_as(message, text, None))
+        return _said(f"[Ace] {text}", message_id, sender=None, display_metadata=display_metadata(event))
+
+    forward = row("the purple launch plan", "5002", OWNER, message_snapshots=[SimpleNamespace(content="the purple launch plan")])
+    seed(row("land the router fix", "5001", OWNER), row("drop the router", "6001", BOB), forward)
+    assert find("purple launch plan")[:2] == (1, ""), "he forwarded someone else's words (Prism 21fc1c0e9573)"
+    assert find("land the router") == (0, "5001\n", "")
+    status, out, err = find("drop the router")
+    assert (status, out) == (1, "") and "someone else" in err
 
 
 def test_json_adds_the_time_and_the_words(seed, find):

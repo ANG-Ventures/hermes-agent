@@ -24,7 +24,7 @@ from contextlib import nullcontext, suppress
 from contextvars import Context, copy_context
 from agent.async_utils import consume_detached_task_result
 from session_rules.shared_turns import each_shared_row_marked
-from gateway import inbound_record, inbox_log, kanban_wake_carry, owner_inbox_note
+from gateway import inbound_record, inbox_log, kanban_wake_carry, kanban_wake_freshness, owner_inbox_note
 from gateway.bot_peer_notices import automatic_notices_allowed
 from gateway.config import Platform
 from gateway.fabric_turn import run_off_host
@@ -294,7 +294,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 run_generation=run_generation, event_message_id=self._reply_anchor_for_event(event),
                 inbound_message_id=str(event.message_id) if event.message_id else None,
                 channel_prompt=_turn_channel_prompt,
-                title_user_message=prepared.title_user_message, sender_words=inbound_record.sender_words(event), typed_words=inbound_record.sender_typed(event), delivery_id=inbound_record.delivery_name(event),
+                title_user_message=prepared.title_user_message, sender_words=inbound_record.sender_words(event), sent=inbound_record.sent(event),
                 persist_user_message=prepared.persist_user_message,
                 persist_user_timestamp=prepared.persist_user_timestamp,
                 persist_user_display_kind=prepared.persist_user_display_kind,
@@ -1768,7 +1768,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         leftover = MessageEvent(text=text, message_type=MessageType.TEXT, source=source, metadata=dict(meta or {}),
                                 message_id=inbound_record.leftover_message_id(meta), channel_prompt=channel_prompt,
                                 _said=inbound_record.leftover_said(meta, source) or (), **inbound_record.leftover_writers(meta, source))
-        leftover._leftover_steer = True
+        leftover._leftover_steer, leftover._steered_wakes = True, inbound_record.steered_wakes(meta)
         return leftover
 
     def _insert_leftover_steer(self, result: Any, adapter: Any, source: SessionSource, session_key: str,
@@ -2147,7 +2147,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         next_source, next_message, next_session_key = source, pending, session_key
         # message_type is carried into the recursive call so queued voice turns can stream TTS.
         # Key delivery by inbound ID, not the reply anchor (None in topics), so identical turns stay distinct.
-        next_message_id = next_channel_prompt = next_message_type = next_inbound_id = next_words = None
+        next_message_id = next_channel_prompt = next_message_type = next_inbound_id = None
         # Queued Discord turns carry the same routing note as first turns; persist the authored text.
         next_persist_message = None
         next_display_kind = display_kind_for_event(pending_event)
@@ -2163,7 +2163,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                     queue_mgmt.claim_inflight(self, session_key or "", pending_event)
                     return result
                 shed_goal_prompt(pending_event)
-            next_words = inbound_record.follow_up_typed(pending_event)
+            inbound_record.note_sent(pending_event)
             # Resolve the follow-up's session key BEFORE preparing the inbound text: native image
             # paths are buffered under the key given and consumed under next_session_key.
             try:
@@ -2287,7 +2287,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                     event_message_id=next_message_id, inbound_message_id=next_inbound_id,
                     channel_prompt=next_channel_prompt, message_type=next_message_type,
                     persist_user_message=next_persist_message, persist_user_timestamp=next_persist_timestamp,
-                    sender_words=inbound_record.followup_words(pending_event, _leftover_steer_meta(result, pending), source), typed_words=next_words, delivery_id=inbound_record.delivery_name(pending_event),
+                    sender_words=inbound_record.followup_words(pending_event, _leftover_steer_meta(result, pending), source), sent=inbound_record.sent(pending_event) if pending_event is not None else inbound_record.leftover_sent(_leftover_steer_meta(result, pending), source),
                     persist_user_display_kind=next_display_kind, reply_expected=next_reply_expected, persist_user_display_metadata={
                         **await inbound_record.turn_display(pending_event, next_message, None, display_metadata_for_event),
                         **reply_expected_metadata(next_reply_expected), **diagnostic_metadata(pending_event),
@@ -2566,7 +2566,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         persist_user_display_metadata: Optional[dict] = None,
         reply_expected: Optional[bool] = None,
         scheduled_heartbeat: bool = False,
-        title_user_message: Optional[str] = None, sender_words: Optional[tuple] = None, typed_words: Optional[str] = None, delivery_id: Optional[str] = None,
+        title_user_message: Optional[str] = None, sender_words: Optional[tuple] = None, sent: tuple = (),
     ) -> dict[str, Any]:
         """Run the agent; returns the full run_conversation result dict.
 
@@ -2588,7 +2588,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         result = await run_off_host(  # the conversation's pinned pool host, else the proxy; None: it runs here
             self, message=message, context_prompt=context_prompt, history=history, source=source, session_id=session_id, session_key=session_key,
             run_generation=run_generation, event_message_id=event_message_id, scheduled_heartbeat=scheduled_heartbeat, channel_prompt=channel_prompt, inbound_message_id=inbound_message_id,
-            persist={"message": persist_user_message, "timestamp": persist_user_timestamp, "display_kind": persist_user_display_kind, "display_metadata": persist_user_display_metadata, "words": typed_words if typed_words is not None else "\n".join(sender_words) if sender_words else title_user_message, "delivery_id": delivery_id})
+            persist={"message": persist_user_message, "timestamp": persist_user_timestamp, "display_kind": persist_user_display_kind, "display_metadata": persist_user_display_metadata, "sent": sent})
         if result is not None:
             # The remote turn is this admission's executed turn (``TurnRunner.run_sync`` records
             # the local one): without it a finite run would settle as a no-execution refusal.
@@ -2689,8 +2689,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                     _steer_meta = leftover_steer_display_metadata(_steer_agent, _stale_steer)
                     if (leftover_steer_is_internal(_steer_agent, _stale_steer)
                             or self._held_steer_is_a_command(_stale_steer)):
-                        logger.info("Discarding the leftover /steer of stale turn %s (internal or a command)",
-                                    session_key)
+                        logger.info("Discarding the leftover /steer of stale turn %s (internal or a command)", session_key)
+                        kanban_wake_freshness.log_steer_dropped(_steer_meta, "left unread by a turn that was stopped")
                     else:
                         queue_mgmt.hold_leftover_steer(self, session_key, self._leftover_steer_event(
                             _stale_steer, _steer_meta, source, turn_ctx.channel_prompt),

@@ -323,9 +323,10 @@ def test_close_never_starts_a_waiting_card(rig):
     assert _status(child) == "todo"
 
 
-def _parked_card(how, tid, board=None):
-    """A worker's card whose park ends when ``tid`` is done, said in one of the ways the unblock sweep acts on."""
-    spec = f"unblock_when: card_done:{tid}"
+def _parked_card(how, tid, board=None, kind="card_done"):
+    """A worker's card whose park ends when ``tid`` is done (or, by ``kind``, when that obligation is resolved), said in
+    one of the ways the unblock sweep acts on."""
+    spec = f"unblock_when: {kind}:{tid}"
     with kb.connect_closing(board=board) as conn:
         card = kb.create_task(conn, title="next", assignee="worker", body=spec if how == "body" else None)
         if how in ("deferred", "body"):
@@ -378,6 +379,35 @@ def test_close_is_refused_when_a_board_cannot_be_read_and_not_by_a_park_on_anoth
     _passed_on(_do(entry, "close"), tid, "could not be read")
     path.write_bytes(good)
     assert _do(entry, "close")["ok"] and _status(tid) == "done"
+
+
+def _while_the_closer_runs(rig, act):
+    """``act`` happens after the first checks of a close and before the closer has answered."""
+    real = wide._closer_agrees
+
+    def slow(*args):
+        act()
+        return real(*args)
+
+    rig.mp.setattr(wide, "_closer_agrees", slow)
+
+
+def _linked_card(tid):
+    with kb.connect_closing() as conn:
+        return kb.create_task(conn, title="next", assignee="worker", parents=[tid])
+
+
+@pytest.mark.parametrize("waits", ["parked", "other board", "linked"])
+def test_close_sees_a_card_that_came_to_wait_while_the_closer_ran(rig, waits):
+    tid, entry, ob = rig.job()
+    came = []
+    if waits == "other board":
+        kb.create_board("other")
+    _while_the_closer_runs(rig, lambda: came.append(
+        _linked_card(tid) if waits == "linked" else
+        _parked_card("reason", tid, board="other" if waits == "other board" else None)))
+    _passed_on(_do(entry, "close", resolve_obligation="it is merged"), tid, "could start ")
+    assert rig.calls(CLOSER) and came and _open_obligations(tid) == [ob]   # nothing was written
 
 
 def test_close_settles_the_jobs_obligation_only_when_told_to(rig):
@@ -517,6 +547,40 @@ def test_resolve_through_the_executor(rig):
     tid, entry, _ = rig.job()
     assert _do(entry, "resolve_obligation")["ok"]
     assert not _open_obligations(tid) and _status(tid) == "review"
+
+
+@pytest.mark.parametrize("how", ["reason", "comment", "deferred", "body"])
+@pytest.mark.parametrize("action,said", [("resolve_obligation", {}), ("close", {"resolve_obligation": "it is merged"})])
+def test_resolve_never_starts_a_card_that_is_parked_on_the_obligation(rig, action, said, how):
+    tid, entry, ob = rig.job()
+    card = _parked_card(how, ob, kind="obligation_resolved")
+    before = _status(card)
+    _passed_on(_do(entry, action, **said), tid, f"could start {card}")
+    assert _open_obligations(tid) == [ob] and _status(card) == before and not rig.calls(CLOSER)
+
+
+def test_resolve_never_starts_the_jobs_own_card(rig):
+    tid = _card(rig.env)
+    with kb.connect_closing() as conn:
+        own, _ = obligations.open_obligation(conn, tid, "detached:r1", job_name="job")
+        assert kb.block_task(conn, tid, reason=f"job runs\nunblock_when: obligation_resolved:{own.id}", kind="capability")
+    _raw_event(tid, "mechanical_wake", {"source": "detached-run", "rc": "0", "episode": "detached:r1", "text": "job"})
+    entry = _claimed_entry(rig.env, tid, row="mechanical_wake", kind="mechanical_wake")
+    _passed_on(_do(entry, "resolve_obligation"), tid, f"could start {tid}", status="blocked")
+    assert _open_obligations(tid) == [own.id]
+
+
+def test_close_sees_a_card_that_was_parked_on_the_obligation_while_the_closer_ran(rig):
+    tid, entry, ob = rig.job()
+    _while_the_closer_runs(rig, lambda: _parked_card("reason", ob, kind="obligation_resolved"))
+    _passed_on(_do(entry, "close", resolve_obligation="it is merged"), tid, "could start ")
+    assert _open_obligations(tid) == [ob]
+
+
+def test_resolve_is_not_refused_by_a_park_on_another_obligation(rig):
+    tid, entry, _ = rig.job()
+    _parked_card("reason", "ob_000000000000", kind="obligation_resolved")
+    assert _do(entry, "resolve_obligation")["ok"] and not _open_obligations(tid)
 
 
 def test_resolve_refuses_an_event_without_a_job_and_a_held_one(rig):

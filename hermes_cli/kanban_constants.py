@@ -7,6 +7,8 @@ or ``tools.toolsets``.
 
 from __future__ import annotations
 
+import re
+
 from hermes_cli.kanban_workflow import DEFAULT_STATUSES as VALID_STATUSES
 
 VALID_INITIAL_STATUSES = {"running", "blocked"}
@@ -49,6 +51,17 @@ VALID_SORT_ORDERS: dict[str, str] = {
 # Notifier reaction to a terminal event: "notify" = passive adapter.send only
 # (default); "notify+wake" = send AND wake the destination agent; "wake" = wake only.
 NOTIFY_DELIVERY_MODES = ("notify", "notify+wake", "wake")
+
+# A task id joined onto a filesystem root is one plain path component (every id minted here is).
+_TASK_PATH_SEGMENT_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}")
+
+
+def task_path_segment(task_id: str) -> str:
+    """``task_id`` if it is a single plain path component, else ``ValueError``."""
+    if not isinstance(task_id, str) or not _TASK_PATH_SEGMENT_RE.fullmatch(task_id):
+        raise ValueError(f"invalid task id {task_id!r}: must be a single path component")
+    return task_id
+
 
 # Dependency edge kinds (why each exists: ``kanban_db``).
 LINK_KIND_BLOCKS = "blocks"
@@ -143,4 +156,5 @@ __all__ = [
     "VALID_LINK_KINDS",
     "VALID_SORT_ORDERS",
     "VALID_STATUSES",
+    "task_path_segment",
 ]

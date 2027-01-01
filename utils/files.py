@@ -588,30 +588,53 @@ def atomic_json_write(
                   prefix=f".{path.stem}_", mode=mode, fsync_dir=fsync_dir, follow_symlinks=follow_symlinks)
 
 
-def _open_no_follow(path: str, flags: int) -> int:
-    """An ``open`` *opener* that raises :func:`_link_error` for a link."""
+# What :func:`_read_no_follow` refuses: a link, a file that is not regular, one over the cap.
+_READ_REFUSALS = (errno.ELOOP, errno.EINVAL, errno.EFBIG)
+
+
+def _read_no_follow(path: str | Path, max_bytes: int | None) -> bytes:
+    """The bytes of the regular file at *path*. What a less privileged user can put there instead raises
+    one of ``_READ_REFUSALS``, and none of it can block: ``O_NONBLOCK`` opens a FIFO without a writer, and
+    the checks are on the open file. No more is read than the size that was checked."""
     if not hasattr(os, "O_NOFOLLOW") and os.path.islink(path):  # Windows
         raise _link_error(path)
+    flags = os.O_RDONLY | sum(getattr(os, name, 0) for name in ("O_NOFOLLOW", "O_NONBLOCK", "O_BINARY"))
     try:
-        return os.open(path, flags | getattr(os, "O_NOFOLLOW", 0))
+        fd = os.open(path, flags)
     except OSError as exc:
-        raise (_link_error(path) if exc.errno == errno.ELOOP else exc) from None
+        if exc.errno == errno.ELOOP:
+            raise _link_error(path) from None
+        if exc.errno in (errno.ENXIO, errno.EOPNOTSUPP):  # a socket: Linux, macOS
+            raise OSError(errno.EINVAL, "is not a regular file", str(path)) from None
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, "is not a regular file", str(path))
+        if max_bytes is not None and st.st_size > max_bytes:
+            raise OSError(errno.EFBIG, f"is {st.st_size} bytes, over the limit of {max_bytes}", str(path))
+        with open(fd, "rb", closefd=False) as f:
+            return f.read(st.st_size)
+    finally:
+        os.close(fd)
 
 
-def read_json_or_empty(path: str | Path, *, follow_symlinks: bool = True) -> dict:
+def read_json_or_empty(path: str | Path, *, follow_symlinks: bool = True, max_bytes: int | None = None) -> dict:
     """The JSON object at *path*, or ``{}`` when the file is missing, unreadable, malformed or
     not an object. The read half of every ``read → merge → atomic_json_write`` config store
     (memory-provider ``save_config``), so a corrupt sidecar degrades to defaults instead of
-    taking the provider down. ``follow_symlinks=False`` raises ``OSError`` (``ELOOP``) for a link."""
+    taking the provider down. ``follow_symlinks=False`` is for a folder a less privileged user can write:
+    a link, anything else that is not a regular file, and a file over *max_bytes* (checked in this mode only)
+    raise ``OSError``."""
     try:
+        # utf-8-sig: a Windows-editor BOM must not wipe the config
         if follow_symlinks:
-            text = Path(path).read_text(encoding="utf-8-sig")  # utf-8-sig: a Windows-editor BOM must not wipe the config
+            text = Path(path).read_text(encoding="utf-8-sig")
         else:
-            with open(path, encoding="utf-8-sig", opener=_open_no_follow) as f:
-                text = f.read()
+            text = _read_no_follow(path, max_bytes).decode("utf-8-sig")
         data = json.loads(text)
-    except (OSError, ValueError) as exc:
-        if not follow_symlinks and getattr(exc, "errno", None) == errno.ELOOP:
+    except (OSError, ValueError, RecursionError) as exc:  # RecursionError: nested too deep
+        if not follow_symlinks and getattr(exc, "errno", None) in _READ_REFUSALS:
             raise
         return {}
     return data if isinstance(data, dict) else {}

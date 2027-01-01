@@ -97,8 +97,10 @@ def _said(text: str, labelled: bool) -> str:
 
 
 def _may_quote(record: Mapping[str, Any]) -> bool:
-    """Whether *record*'s message can hold a native Telegram quote, which its text does not show. ``quoted`` is None when
-    the update could not say; a voice note has no text to quote in."""
+    """Whether *record*'s message can hold another's words that its text does not show as such: a forward's, or a native
+    Telegram quote. ``quoted`` is None when the update could not say; a voice note has no text to quote in."""
+    if record.get("forwarded"):
+        return True
     if record.get("platform") != "telegram" or "quoted" not in record or record["quoted"] is False:
         return False
     return bool(record["quoted"]) or record.get("kind") not in ("voice", "audio")
