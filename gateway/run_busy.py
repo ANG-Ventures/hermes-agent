@@ -173,8 +173,9 @@ def digest_released_wakes(events: list[Any]) -> list[Any]:
             digest = digests[binding] = _new_wake_digest(e)
             out.append(digest)
         if getattr(e, "_wake_digest", None) is not None:   # a second digest: fold its lines in
+            waited = digest._wake_digest["waited"] = digest._wake_digest.get("waited") or e._wake_digest.get("waited")
             for card, line in e._wake_digest["cards"].items():
-                wake_digest.merge_card_line(digest._wake_digest["cards"], card, line)
+                wake_digest.merge_card_line(digest._wake_digest["cards"], card, line, keep_older=waited)
             kanban_wake_freshness.carry_cards(digest, e)["other"].extend(e._wake_digest["other"])
             digest.text = _render_wake_digest(digest._wake_digest)
         else:

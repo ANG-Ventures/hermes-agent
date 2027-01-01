@@ -242,9 +242,14 @@ def keep_reads(meta: dict, old: Any, text: str) -> list:
     return reads
 
 
-def merge_card_line(cards: dict, card: str, line: dict) -> None:
+def merge_card_line(cards: dict, card: str, line: dict, *, keep_older: Any = False) -> None:
     """Fold another digest's *line* for *card* into *cards*. ``full`` holds the children's reads, the only full
-    copies: the merge never replaces one (Prism 4fbb1ac36284)."""
+    copies: the merge never replaces one (Prism 4fbb1ac36284). *keep_older*: no other turn carries the text of either
+    line, so the newer one leads and the older one is listed after it (Prism aeff960a31eb)."""
+    if keep_older and card in cards:
+        mine = cards[card]
+        line = {**line, "also": [*line.get("also", ()), mine["text"]]}
+        mine["text"] = line["text"]
     mine = cards.setdefault(card, {"text": line["text"], "kinds": []})
     mine["kinds"].extend(line["kinds"])
     if line.get("also"):

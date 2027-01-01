@@ -19,7 +19,7 @@ import re
 import time
 from typing import Any, Callable, NamedTuple, Optional
 
-from gateway.kanban_wake_freshness import GONE, STRAIGHT, is_stale
+from gateway.kanban_wake_freshness import GONE, STRAIGHT, STRAIGHT_TAG, is_stale
 
 logger = logging.getLogger(__name__)
 
@@ -144,7 +144,7 @@ def line(entry: dict, event: Event) -> str:
     title = str(entry.get("title") or "")
     title = title if len(title) <= _TITLE_MAX else title[:_TITLE_MAX - 1] + "…"
     facts = f"card {entry.get('status')}, {entry.get('assignee') or 'no assignee'}{_pr_facts(entry, event.payload)}"
-    text = " ".join(f"[card event] {entry['task_id']} \"{title}\": {label}. At {time.strftime('%H:%M')}: {facts}. "
+    text = " ".join(f"{STRAIGHT_TAG}{entry['task_id']} \"{title}\": {label}. At {time.strftime('%H:%M')}: {facts}. "
                     f"{detail(event.payload)}".split())
     return text if len(text) <= LINE_MAX else text[:LINE_MAX - len(_MORE)].rstrip() + _MORE
 

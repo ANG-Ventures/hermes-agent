@@ -6,6 +6,7 @@ the ``env`` fixture's ``run_entry``.
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import time
 
@@ -16,6 +17,8 @@ from gateway import kanban_owner_wake as ow
 from gateway import kanban_wake_freshness as fresh
 from gateway import kanban_wake_window as window
 from gateway import run_busy
+from gateway.platforms.base import MessageEvent, MessageType
+from gateway.wake_digest import KEPT_READS_KEY, with_reads
 from gateway.wake_kind import CARD_ID_KEY
 from hermes_constants import get_hermes_home
 from tests.gateway._kanban_wake_tick import tick
@@ -304,6 +307,70 @@ def test_a_combined_message_with_a_persons_words_is_not_rewritten(env):
     _status(other, "done")
     before = digest.text
     assert fresh.filter_event(digest) is False and digest.text == before
+
+
+def _plain_wake(like, tid, text):
+    """A wake for *tid* to the conversation of *like*, with no card entry (``META_KEY``)."""
+    meta = {k: v for k, v in like.metadata.items() if k in run_busy._BINDING_META_KEYS}
+    return MessageEvent(text=text, message_type=MessageType.TEXT, source=like.source, internal=True, wake_kind="kanban",
+                        metadata={**meta, CARD_ID_KEY: tid})
+
+
+def test_a_wake_without_a_card_entry_keeps_the_message_when_every_other_line_leaves(env):
+    """Prism 5bb39e42500c."""
+    tid, other = _open_card(env), _open_card(env)
+    digest, _ids = _digest(env, (tid, "detached-run-failed"), (other, "detached-run-ok"))
+    run_busy._add_to_wake_digest(digest, _plain_wake(digest, "t_untracked", "read this one"))
+    _status(tid, "done")
+    _status(other, "done")
+    for _check in range(2):   # the queue checks a turn at more than one place
+        assert fresh.filter_event(digest) is False
+        assert "t_untracked" in digest.text and "read this one" in digest.text
+        assert tid not in digest.text and other not in digest.text
+    (log,) = fresh.release_log_dir().glob("*.jsonl")
+    rows = [json.loads(ln) for ln in log.read_text().splitlines()]
+    assert [(r["card"], r["action"]) for r in rows if r["stage"] == "digest"] == [(tid, "dropped"), (other, "dropped")]
+
+
+@pytest.mark.parametrize("plain_first", [False, True])
+def test_two_combined_messages_made_one_keep_every_event_of_a_shared_card(env, plain_first):
+    """``/queue run`` and a /stop release. Prism aeff960a31eb."""
+    tid, other = _open_card(env), _open_card(env)
+    first, _ids = _digest(env, (tid, "detached-run-ok"), (other, "detached-run-ok"))
+    env["adapter"].handled.clear()
+    _write(tid, EVENTS["detached-run-failed"][0])
+    _write(other, EVENTS["prism-sendback"][0])
+    assert tick(env) == []
+    (_text,) = _release(env, after=20_000.0)
+    (second,) = env["adapter"].handled
+    waiting = [first, second, _plain_wake(first, tid, "a newer notice")]
+    if plain_first:   # the message they fold into is then not one of the window's
+        waiting.insert(0, _plain_wake(first, tid, "an older notice"))
+    (whole,) = run_busy.digest_released_wakes(waiting)
+    (line,) = [ln for ln in whole.text.splitlines() if ln.startswith(f"- {tid}")]
+    said = [line.index(part) for part in ("a newer notice", "Exit 4, job tg-7", "Exit 0, job tg-7")]
+    assert said == sorted(said) and line.count("Exit 4") == line.count("Exit 0") == 1   # newest first, each once
+    assert "open P1 9" in whole.text
+
+
+def test_an_overtaken_line_that_holds_a_helpers_read_stays(env):
+    """The read of a helper waited in the card's slot when the event took the slot. Prism a862afbae078."""
+    tid, other = _open_card(env), _open_card(env)
+    _window(straight_to_chat=list(EVENTS))
+    _write(tid, EVENTS["detached-run-failed"][0])
+    _write(other, EVENTS["detached-run-ok"][0])
+    slots = {e.metadata[CARD_ID_KEY]: e for e in tick(env)}
+    for read, left in (([], False), (["the helper's read"], True)):
+        mine, its = (copy.deepcopy(slots[t]) for t in (tid, other))
+        if read:
+            mine.metadata[KEPT_READS_KEY] = read
+            mine._wake_base_text = mine.text
+            mine.text = with_reads(mine.text, tid, read)
+        (digest,) = run_busy.digest_released_wakes([mine, its])
+        _status(tid, "done")
+        assert fresh.filter_event(digest) is False
+        assert (tid in digest.text, "the helper's read" in digest.text) == (left, left)
+        _status(tid, "review")
 
 
 def test_an_owner_comment_does_not_drop_a_blocked_worker(env):

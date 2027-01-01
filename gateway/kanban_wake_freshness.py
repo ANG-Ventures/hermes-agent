@@ -32,6 +32,8 @@ META_KEY = "kanban_wake_cards"
 GONE = "gone"
 #: The handback action of an event that went to the chat with no helper (``kanban_wake_route``, t_bde160ae).
 STRAIGHT = "straight_to_chat"
+#: How the line of such an event starts.
+STRAIGHT_TAG = "[card event] "
 OBLIGATION_META_KEY = "kanban_wake_obligations"
 _OBLIGATION_HEADER = re.compile(
     r"\[obligations\] card (t_[0-9a-f]+) has (\d+) open decision\(s\); claim one to hold it:")
@@ -505,8 +507,9 @@ def _close_dropped(card: dict, cls: str, status: Optional[str]) -> None:
 
 def _drop_digest_lines(event: Any, judged: list) -> set:
     """t_bde160ae: a combined message that waited behind the chat's turn loses the line of each card whose wakes all went
-    straight to the chat and are all overtaken. *judged*: ``(card, overtaken)``. Every other line stays whole, and so
-    does a message that is no longer the digest's own text. Returns the cards whose line is gone."""
+    straight to the chat and are all overtaken. *judged*: ``(card, overtaken)``. Every other line stays whole, also one
+    that holds a helper's read, and so does a message that is no longer the digest's own text. Returns the cards whose
+    line is gone."""
     from gateway.run_busy import _render_wake_digest
 
     state = getattr(event, "_wake_digest", None)
@@ -515,7 +518,9 @@ def _drop_digest_lines(event: Any, judged: list) -> set:
     gone = set()
     for task_id, line in state["cards"].items():
         wakes = [old and card.get("handback_action") == STRAIGHT for card, old in judged if card.get("task_id") == task_id]
-        if all(wakes) and len(wakes) == len(line["kinds"]):   # a wake in the line that left no entry keeps it
+        # A helper's read can wait in the line with no entry of its own (Prism a862afbae078).
+        own = all(isinstance(read, str) and read.startswith(STRAIGHT_TAG) for read in line.get("full") or ())
+        if own and all(wakes) and len(wakes) == len(line["kinds"]):   # a wake in the line that left no entry keeps it
             gone.add(task_id)
     if gone:
         state["cards"] = {task_id: line for task_id, line in state["cards"].items() if task_id not in gone}
@@ -564,7 +569,9 @@ def filter_event(event: Any, *, now: Optional[float] = None, stage: str = "deque
         if not drop:
             live.append(card)
         rows.append((card, cls, status, drop))
-    if live and len(live) != len(cards):
+    # A combined message can still hold a wake that has no entry here (Prism 5bb39e42500c).
+    left = bool(live or (merged and (event._wake_digest["cards"] or event._wake_digest["other"])))
+    if left and len(live) != len(cards):
         if not merged:
             event.text = "\n\n".join(str(c.get("text") or "") for c in live)
         event.metadata[META_KEY] = live
@@ -589,7 +596,7 @@ def filter_event(event: Any, *, now: Optional[float] = None, stage: str = "deque
             # comments carry the capped summary). Kept here, not on the card (child text stays out of comments).
             **({"dropped_text": card.get("text")} if drop and card.get("delegation_id") else {}),
             **({"merged": True} if merged and not digest else {}))
-    return not live and not (merged and event._wake_digest["other"])
+    return not left
 
 
 async def drop_stale(event: Any) -> bool:
