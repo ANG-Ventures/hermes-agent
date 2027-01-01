@@ -86,7 +86,12 @@ def ask(op: str, board: Optional[str] = None, **args: Any) -> Any:
     return home_op(op, board, **args)
 
 
-def moved(seen: dict, board: Optional[str], task_id: str) -> bool:
-    """Whether anything that matters happened to the card since a helper read it as ``seen``."""
+def moved(seen: dict, board: Optional[str], task_id: str) -> Optional[str]:
+    """Why an answer about the card as ``seen`` is not applied now: something that matters happened since, or GitHub did
+    not name its PR's head, then or now, so nobody can say. None: nothing moved."""
     now = ask("state", board, task_id=task_id)
-    return now["as_of"] > int(seen["as_of"]) or any(now[k] != seen.get(k) for k in ("status", "pr", "head"))
+    if now["as_of"] > int(seen["as_of"]) or any(now[k] != seen.get(k) for k in ("status", "pr")):
+        return "card moved since"
+    if now["pr"] and not (now["head"] and seen.get("head")):
+        return "PR head could not be read"
+    return "card moved since" if now["head"] != seen.get("head") else None

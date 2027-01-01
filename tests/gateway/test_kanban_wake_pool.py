@@ -137,6 +137,13 @@ def test_a_token_in_an_answer_is_masked_on_the_card_and_the_answer_still_applies
         assert token not in str([e.payload for e in kb.list_events(conn, tid)])
 
 
+def test_a_plain_verdict_is_stored_as_the_helper_said_it(rig):
+    tid = _go(rig, "answer('acknowledge', 'nothing to do'); (path.parent.parent / 'said').write_text(verdict('acknowledge', 'nothing to do'))")
+    with kb.connect_closing() as conn:
+        (stored,) = [e.payload["final"] for e in kb.list_events(conn, tid) if e.kind == rec.KIND]
+    assert stored == (rig["files"].parent / "said").read_text()
+
+
 @pytest.mark.parametrize("script, why", [
     ("write(ok=False, why='no host was free within 60 s')", "no host was free within 60 s"),
     ("raise SystemExit(1)", "its process ended without a word"),
@@ -296,6 +303,23 @@ def test_a_card_that_moved_mid_run(rig, change, moved):
         assert claim["outcome"] == "acknowledge"
     with kb.connect_closing() as conn:
         assert ah._receipt_exists(conn, tid, claim["delegation_id"]) is not moved
+
+
+@pytest.mark.parametrize("then, now, why", [
+    ("a1", "a1", None), ("a1", "b2", "card moved since"), (None, "b2", "PR head could not be read"),
+    ("a1", None, "PR head could not be read"), (None, None, "PR head could not be read")])
+def test_a_pr_head_nobody_could_read_is_not_called_a_move(rig, then, now, why):
+    """The helper reads the card in its own process, without GitHub; this side's answer is the test's."""
+    rig["mp"].setattr(ah, "_pr_and_head", lambda *_a: ("https://github.com/o/r/pull/1", now))
+    tid = _go(rig, f"card.update(pr='https://github.com/o/r/pull/1', head={then!r}); answer('acknowledge', 'nothing to do')")
+    claim = _claim()
+    if why is None:
+        assert claim["outcome"] == "acknowledge" and not _turns(rig)
+        return
+    (turn,) = _turns(rig)
+    assert f"acknowledge not applied, {why}" in turn and "MAIN IS RED" in turn and claim["reason"] == why
+    with kb.connect_closing() as conn:
+        assert not ah._receipt_exists(conn, tid, claim["delegation_id"])
 
 
 @pytest.mark.parametrize("ends", ["before the next gateway looks", "while the next gateway waits"])

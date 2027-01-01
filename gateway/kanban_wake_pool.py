@@ -387,11 +387,11 @@ async def _apply(runner: Any, live: dict, state: Any, final: str) -> None:
                    reason=reason, outcome="failed")
 
 
-async def _moved_since(runner: Any, live: dict, state: Any, result: dict) -> None:
+async def _moved_since(runner: Any, live: dict, state: Any, result: dict, why: str = "card moved since") -> None:
     from gateway import kanban_boomerang_wake as ah
-    said = f"{result.get('action')} not applied, card moved since"
+    said = f"{result.get('action')} not applied, {why}"
     await _to_chat(runner, live, state, turn=ah.finding_text(live, result, said), line=f"{live['task_id']}: {said}",
-                   action=MOVED, reason="card moved since", outcome=MOVED)
+                   action=MOVED, reason=why, outcome=MOVED)
 
 
 async def run(runner: Any, entry: dict, state: Any) -> None:
@@ -416,9 +416,10 @@ async def run(runner: Any, entry: dict, state: Any) -> None:
             verdict = None              # the executor names what is wrong with it
         applied = live.get("state") == ah.STATE_EXECUTING and await asyncio.to_thread(
             ah.board_has_receipt, live.get("board"), live["task_id"], live["delegation_id"])
-        if verdict is not None and not applied and await asyncio.to_thread(
-                moved, seen, live.get("board"), live["task_id"]):
-            await _moved_since(runner, live, state, {**verdict, **ah._finding(verdict)})
+        why = None if verdict is None or applied else await asyncio.to_thread(
+            moved, seen, live.get("board"), live["task_id"])
+        if verdict is not None and why:
+            await _moved_since(runner, live, state, {**verdict, **ah._finding(verdict)}, why)
         else:
             await _apply(runner, live, state, final)
     except _Unread as exc:
