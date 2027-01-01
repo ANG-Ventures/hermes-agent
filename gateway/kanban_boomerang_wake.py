@@ -674,6 +674,8 @@ from concurrent.futures import ThreadPoolExecutor  # noqa: E402
 
 from gateway import kanban_boomerang_yes as _yes  # noqa: E402
 from gateway import kanban_wake_freshness as _fresh, kanban_wake_land_note as _land_note, kanban_wake_timer  # noqa: E402
+from gateway.kanban_wake_rules import rules_text, verdict_rules  # noqa: E402
+from gateway.kanban_wake_verdict import ACTIONS, VERDICT_REASONS, WHY_WAITS_FIELDS, VerdictError, _first_line, parse_verdict  # noqa: E402, F401
 import re  # noqa: E402
 import secrets  # noqa: E402
 import time as _time  # noqa: E402
@@ -703,8 +705,6 @@ STATE_CLAIMED, STATE_RUNNING, STATE_EXECUTING = "claimed", "running", "executing
 STATE_TERMINAL, STATE_CANCELLED = "terminal", "cancelled"
 OPEN_STATES = frozenset({STATE_CLAIMED, STATE_RUNNING, STATE_EXECUTING, STATE_CANCELLED})
 
-ACTIONS = frozenset({"complete", "request_changes", "redispatch", "retry", "surface", "handled",
-                     "comment_why_waits", "acknowledge", "approve"})
 # RC-2: kind × action, keyed on the row stored at claim time (pass-5 RC-A).
 ALLOWED = {
     "completed": frozenset({"complete", "request_changes", "surface"}),
@@ -734,7 +734,6 @@ ALLOWED = {
 }
 
 #: comment_why_waits: the verdict's ``why_waits`` object; each field a non-empty line, clipped.
-WHY_WAITS_FIELDS = ("pr_state", "last_operator_action", "flips_when")
 WHY_WAITS_MAX = 200
 #: Prefix of the why-waits comment; the review deadman reads it as the owner's answer (hermes-home).
 WHY_WAITS_TAG = f"{MARKER} why-waits:"
@@ -743,17 +742,17 @@ GOAL = ("Handle this kanban card event per the disposition table: verify, then r
         "<<<BOOMERANG-VERDICT>>> block per spec §5.8; you cannot write the board (D-19). "
         "Report the structured handoff.")
 
-CHILD_GOALS = (GOAL, "Answer a question another agent session asks this session")   # [1]: gateway/session_ask.py
+#: t_443be00d: GOAL of a lean helper. Its brief holds the rules themselves, so it names no table and no spec to look up.
+LEAN_GOAL = ("Handle this kanban card event: verify, then return ONE <<<BOOMERANG-VERDICT>>> block by the rules below; "
+             "you cannot write the board. Report the structured handoff.")
+
+CHILD_GOALS = (GOAL, "Answer a question another agent session asks this session", LEAN_GOAL)   # [1]: gateway/session_ask.py
 #: t_cbd87e59: a wake child that cannot be a fork of a live parent (no live parent, or a model/effort
 #: override the fork cannot carry) runs FRESH: the parent's route, none of its history, this brief.
 MODE_FRESH = "fresh"
 FRESH_BRIEF = ("You are a fresh subagent: you do not have the home session's conversation. Everything you "
                "need is in this task and on the card; read the card, its comments and the linked PR yourself "
                "before you decide.")
-
-_VERDICT_OPEN = "<<<BOOMERANG-VERDICT"
-_VERDICT_RE = re.compile(
-    r"<<<BOOMERANG-VERDICT\s+nonce=(?P<nonce>[0-9a-f]+)>>>\s*(?P<body>.*?)\s*<<<END-VERDICT>>>", re.S)
 
 # claim key -> asyncio.Task of the running child. A restart empties it: that is how the
 # reconciler knows a claimed child is dead.
@@ -1378,14 +1377,26 @@ YES_HINTS = {"own_repo_review_human": _yes.APPROVE_HINT}
 
 
 def build_goal(entry: dict) -> str:
+    return _goal_text(entry, GOAL)
+
+
+def lean_goal(entry: dict, *, row_quotes: bool = True) -> str:
+    """:func:`build_goal` with the verdict rules in it, for a helper that loads no skill for them (t_443be00d).
+    ``row_quotes`` False: the gateway's own reads, added after this text, quote the row's skill rules already."""
+    row = entry.get("row") or ""
+    return _goal_text(entry, LEAN_GOAL, verdict_rules(ALLOWED.get(row, ()), rules_text(row) if row_quotes else ""))
+
+
+def _goal_text(entry: dict, opening: str, rules: str = "") -> str:
     quoted = "\n".join("> " + ln for ln in str(entry.get("wake_text") or "").splitlines()) or "> (empty)"
     allowed = ", ".join(sorted(ALLOWED.get(entry.get("row") or "", ())))
     brief = ROW_BRIEFS.get(entry.get("row") or "")
     return (
-        f"{GOAL}\n\nDelegation ID `{entry['delegation_id']}`: include it verbatim in your final summary.\n"
+        f"{opening}\n\nDelegation ID `{entry['delegation_id']}`: include it verbatim in your final summary.\n"
         f"verdict_nonce: {entry['verdict_nonce']}\n"
         f"Card {entry['task_id']} (board {entry.get('board') or 'default'}), wake row `{entry.get('row')}`; "
         f"allowed actions: {allowed}.\n"
+        f"{rules}"
         f"{brief(entry) if brief else ''}"
         "End your final message with exactly ONE block, last:\n"
         f"<<<BOOMERANG-VERDICT nonce={entry['verdict_nonce']}>>>\n"
@@ -1400,60 +1411,6 @@ def build_goal(entry: dict) -> str:
 
 
 # --- verdict parsing (RC-1) ---------------------------------------------------------------
-
-class VerdictError(ValueError):
-    pass
-
-
-#: t_93adb918: the fixed reason each parse_verdict check raises (plus "<n> verdict blocks"). Parser strings
-#: only: the child's text and the nonce never reach a reason, since a reason lands in the owner's chat.
-VERDICT_REASONS = frozenset({
-    "no verdict block", "malformed verdict block", "text after the verdict block", "nonce mismatch",
-    "verdict body is not JSON", "verdict body is not a JSON object", "unknown action", "findings is not a list",
-    "send-back without findings", "why_waits incomplete"})
-
-
-def parse_verdict(entry: dict, final_message: Any) -> dict:
-    """The one verdict block of the child's OWN final message, or :class:`VerdictError`.
-    Exactly one block, last in the message, carrying this claim's nonce, valid JSON,
-    a known action (and >= 1 finding on a send-back). Each check raises its own fixed reason."""
-    text = final_message if isinstance(final_message, str) else ""
-    blocks = text.count(_VERDICT_OPEN)
-    if blocks == 0:
-        raise VerdictError("no verdict block")
-    if blocks != 1:
-        raise VerdictError(f"{blocks} verdict blocks")
-    m = _VERDICT_RE.search(text)
-    if m is None:
-        raise VerdictError("malformed verdict block")
-    if "<<<" in text[m.end():] or "```" in text[m.end():]:
-        raise VerdictError("text after the verdict block")
-    if not secrets.compare_digest(m.group("nonce"), str(entry.get("verdict_nonce") or "")):
-        raise VerdictError("nonce mismatch")
-    body = m.group("body").strip()
-    if body.startswith("```"):
-        body = body.strip("`").strip()
-        body = body[4:].strip() if body.startswith("json") else body
-    try:
-        verdict = json.loads(body)
-    except ValueError as exc:
-        raise VerdictError("verdict body is not JSON") from exc
-    # Prism 5b4459d62a74: a non-string action (unhashable) or non-list findings would raise TypeError below.
-    if not isinstance(verdict, dict):
-        raise VerdictError("verdict body is not a JSON object")
-    if not isinstance(verdict.get("action"), str) or verdict["action"] not in ACTIONS:
-        raise VerdictError("unknown action")
-    if not isinstance(verdict.get("findings") or [], list):
-        raise VerdictError("findings is not a list")
-    if verdict["action"] == "request_changes" and not [
-            f for f in verdict.get("findings") or [] if str(f).strip()]:
-        raise VerdictError("send-back without findings")
-    if verdict["action"] == "comment_why_waits":
-        ww = verdict.get("why_waits")
-        if not isinstance(ww, dict) or not all(_first_line(ww.get(k)) for k in WHY_WAITS_FIELDS):
-            raise VerdictError("why_waits incomplete")
-    return verdict
-
 
 def failure_reason(result: dict) -> str:
     """The reason a failed verdict carries: the fixed check reason, then the LENGTH of the child's final message
@@ -1636,11 +1593,6 @@ def _state_moved(entry: dict, kb: Any, conn: Any) -> Optional[str]:
         if pr != entry.get("pr") or head != entry.get("head"):
             return "state moved"
     return None
-
-
-def _first_line(text: Any, limit: int = 300) -> str:
-    lines = str(text or "").strip().splitlines()
-    return lines[0][:limit] if lines else ""
 
 
 #: The card writes keep the 300-char first-line cap (a longer line carries child prose to proof readers that
@@ -3272,6 +3224,8 @@ HOOK_REFUSED = "hook_refused"
 #: t_478681c6: operator off switch for the hook pass below, read per child: a regular file here = the child starts
 #: as before t_7ad272f2 (no hook call). Unreadable or not a file = the pass runs.
 HOOK_PASS_STOP_FILE = "boomerang-wake-hook-pass.disabled"
+#: The claim whose child is being started, for the brief of a lean helper (t_443be00d). None in a session ask.
+_WAKE_ENTRY: "contextvars.ContextVar[Optional[dict]]" = contextvars.ContextVar("wake_entry", default=None)
 _WAKE_DELEGATION: "contextvars.ContextVar[Optional[str]]" = contextvars.ContextVar("wake_delegation", default=None)
 
 
@@ -3634,9 +3588,33 @@ def _run_child_delegate(parent: Any, goal: str, mode: str) -> tuple:
         mode, name, tried = MODE_FRESH, route_name(step), tried + ", "
 
 
+def _lean_on() -> bool:
+    from gateway.kanban_wake_child_route import wake_child_cfg
+
+    return wake_child_cfg().get("lean") is True
+
+
+def _lean_brief(goal: str, mode: str) -> Optional[str]:
+    """The brief of a helper that starts lean, None when it does not: a fork, ``wake_child.lean`` off (read at every
+    start), or a goal that is no wake's. What follows the plain brief (the gateway's reads, a retry note) is kept."""
+    entry = _WAKE_ENTRY.get()
+    if mode == "fork" or entry is None:
+        return None
+    try:
+        if not _lean_on():
+            return None
+    except Exception as exc:  # health: allow BLE001 -- an unreadable key is off; the helper starts as it always did
+        logger.warning("kanban boomerang-wake: wake_child.lean not read (%s); %s starts as usual", exc, entry.get("task_id"))
+        return None
+    plain = build_goal(entry)
+    if not goal.startswith(plain):
+        return None
+    return lean_goal(entry, row_quotes=not wake_facts.has_facts(goal)) + goal[len(plain):]
+
+
 def _run_child_once(parent: Any, goal: str, mode: str, route: Optional[dict]) -> tuple:
     from gateway.kanban_wake_child_route import CURRENT_ROUTE, child_text, delegate_kwargs, ran_on, route_name
-    from agent.subagents.card_event import HAS_CHAIN
+    from agent.subagents.card_event import HAS_CHAIN, LEAN
     from agent.subagents.spawn import delegate_task
     from agent.subagents.child_run import DETACHED_FROM_PARENT_TURN
 
@@ -3645,6 +3623,8 @@ def _run_child_once(parent: Any, goal: str, mode: str, route: Optional[dict]) ->
     # child of that session: the 12-06 21:42:55 /stop killed four, 0.2-3 s later.
     from tools.delegate_tool_fork import FORK_REFUSAL, LiveParentForkRefused
 
+    lean = _lean_brief(goal, mode)
+    goal = lean or goal
     fresh = {"context": wake_facts.FRESH_BRIEF if wake_facts.has_facts(goal) else FRESH_BRIEF} if mode != "fork" else {}
     # t_7ad272f2: the start is seen by every pre_tool_call hook, once, through invoke_tool's own hook pass.
     # A hook's MODIFIED args are ignored here: the gateway wrote this brief, and the call below is unchanged.
@@ -3663,10 +3643,12 @@ def _run_child_once(parent: Any, goal: str, mode: str, route: Optional[dict]) ->
     run = wake_queue.child_run(route_name(route) if route and route.get("model") else ran_on(parent), mode)
     refusal_token = FORK_REFUSAL.set(refusal)
     chain_token = HAS_CHAIN.set((CURRENT_ROUTE.get() or {}).get("chain") is not None)
+    lean_token = LEAN.set(lean is not None)
     try:
         raw = delegate_task(goal=goal, parent_agent=parent, **fresh, **delegate_kwargs(route, mode),
                             studio_reason="boomerang wake: works on the live board with this host's operator scripts")
     finally:
+        LEAN.reset(lean_token)
         HAS_CHAIN.reset(chain_token)
         FORK_REFUSAL.reset(refusal_token)
         DETACHED_FROM_PARENT_TURN.reset(token)
@@ -3705,7 +3687,9 @@ def find_live_child(delegation_id: str) -> Optional[dict]:
 
     with _reg._active_subagents_lock:  # noqa: SLF001
         for rec in _reg._active_subagents.values():  # noqa: SLF001
-            if str(rec.get("goal") or "").startswith((f"{GOAL}\n\nDelegation ID `{delegation_id}`", f"{CHILD_GOALS[1]} (ask {delegation_id},")):
+            if str(rec.get("goal") or "").startswith((
+                    *(f"{goal}\n\nDelegation ID `{delegation_id}`" for goal in (GOAL, LEAN_GOAL)),
+                    f"{CHILD_GOALS[1]} (ask {delegation_id},")):
                 return {**{k: rec.get(k) for k in ("subagent_id", "agent", "started_at", "status")},
                         "session_id": str(getattr(rec.get("agent"), "session_id", "") or "")}
     return None
@@ -3780,6 +3764,7 @@ async def _run_child_watched(runner: Any, entry: dict, state: BoomerangWakeState
             return "interrupted", "claim closed before the child started"
         if _shutdown_reason(runner):
             return "interrupted", _shutdown_reason(runner)
+    _WAKE_ENTRY.set(entry if entry.get("event_id") is not None else None)
     watcher = asyncio.ensure_future(_note_child_session(entry, state, runner))
     try:
         try:

@@ -580,10 +580,11 @@ def tool_selection_key(enabled: Optional[list[str]], disabled: Optional[list[str
 
 
 def agent_tool_drops(agent: Any) -> frozenset:
-    """Tool names *agent* never carries, whatever its toolsets resolved to: the side-agent drops and
-    the toolsets its session platform does not get. Applied at load, MCP refresh and prefix restore."""
+    """Tool names *agent* never carries, whatever its toolsets resolved to: the side-agent drops, a lean card-event
+    helper's (``agent.subagents.card_event``) and the toolsets its session platform does not get. Applied at load, MCP refresh and prefix restore."""
     from tools.connectors.turn import side_agent_tool_drops
-    return side_agent_tool_drops(agent) | session_platform_tool_drops(getattr(agent, "platform", None))
+    lean = vars(agent).get("_lean_tool_drops", frozenset())
+    return side_agent_tool_drops(agent) | session_platform_tool_drops(getattr(agent, "platform", None)) | lean
 
 
 def notebook_definition(td: dict[str, Any]) -> dict[str, Any]:
@@ -618,6 +619,11 @@ def agent_tool_surface(agent: Any, tools: list[dict[str, Any]]) -> list[dict[str
     from agent.subagents.config import agent_joins_delegation
     from tools.user_device.schema import apply_device_parameter
     drops = agent_tool_drops(agent)
+    if "_lean_tool_drops" in vars(agent):
+        # A lean helper has too few tools to defer any: process_manage sat behind the search bridge, one more call away.
+        from tools.schemas import get_tool_definitions
+        tools = get_tool_definitions(agent.enabled_toolsets, agent.disabled_toolsets, quiet_mode=True,
+                                     skip_tool_search_assembly=True)
     tools = [tool for tool in tools if (tool.get("function") or {}).get("name") not in drops] if drops else list(tools)
     tools = apply_device_parameter(agent, tools, selected=lambda: _select_tool_names(
         getattr(agent, "enabled_toolsets", None), getattr(agent, "disabled_toolsets", None), quiet_mode=True))

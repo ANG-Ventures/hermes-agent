@@ -1545,6 +1545,22 @@ gateway:
 
 Only the root agent's `config.yaml` sets it. A change takes effect at once, without a restart.
 
+## Notes From Scripts
+
+A script on the gateway's computer can leave one line, at most 400 characters, in a chat's record without starting a
+turn. The agent reads it at the chat's next turn. The line goes in once the chat has no running and no queued turn; until
+then the gateway keeps it on disk, also across a restart.
+
+```yaml
+gateway:
+  control_note: false   # default; true lets local scripts use it
+```
+
+Only the root agent's `config.yaml` sets it. A change takes effect at once, without a restart. Scripts send it with the
+internal verb `note` of the [local control socket](../developer-guide/gateway-internals.md#local-control-socket-public-client-contract),
+which takes the same address as `wake`. The reply is `{"written": true}`, or `{"written": false, "error": "<reason>"}`
+when nothing was kept: the switch is off, the gateway has no session for the chat, or the chat runs on another computer.
+
 ## Gateway Restart Drain
 
 When the gateway stops or restarts (SIGTERM, `hermes update`, `hermes gateway stop`, or the final
@@ -3783,6 +3799,7 @@ delegation:
       # fallback: [cpa/sol]                 # Routes tried in order when a model or effort override fails, same values as model. When set, such a child never runs on a flagship chat's model. Unset = one rerun on the chat's model. See Kanban → Board-wake children.
       brief_facts: false                    # true = the gateway reads the card, its PR, checks, changed files and diff right before a board-wake child starts and puts them in the child's brief, with the rules for that kind of event. Read at every wake. See Kanban → Board-wake children.
       brief_diff_lines: 400                 # With brief_facts: a PR with more changed lines than this gets its file list and the command to read the diff, not the diff itself.
+      lean: false                           # true = a board-wake child that is no copy of the chat starts with the verdict rules in its brief, ten tools and a short skills index, instead of the chat's tools and every skill name. Read at each start. See Kanban → Copy of the chat, or a separate helper.
   oneshot_max_children: 2                   # Total subagents a one-shot run (hermes chat -q / --oneshot) may spawn; 0 = unlimited. Interactive and gateway sessions are never capped by this.
   resumable_ttl_hours: 48                   # A child stopped by a restart, crash or provider failure stays continuable (delegate_task action=continue) this long, and its worktree is kept from the startup sweep.
   max_resumable: 32                         # Per profile, how many such children keep their worktree pinned; the oldest beyond it loses its pin (the record stays).
