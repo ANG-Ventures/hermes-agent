@@ -125,7 +125,7 @@ class HelperStub(loop.Stub):
         args = {"task_id": self.task, **dict(msg.get("args") or {}), "board": self.req["board"] or "default"}
         if msg["name"] == "kanban_attachment_read":
             args["task_id"] = self.task         # a file of another card is then refused, as for a worker
-        return super().on_tool({"name": msg["name"], "args": args})
+        return super().on_tool({"name": msg["name"], "args": args, "session": msg.get("session")})
 
     def on_tick(self, msg: dict) -> list[str]:
         return []

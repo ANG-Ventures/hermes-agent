@@ -51,10 +51,8 @@ def is_lean(parent: Any) -> bool:
 
 def toolset_cap(parent: Any, cap: Optional[list[str]]) -> Optional[list[str]]:
     """The toolsets a child of ``parent`` is built from. Lean: its route's cap when it has one (``_make_lean`` narrows that
-    by tool name), without the delegation toolset, because a lean helper starts no subagents."""
-    if not is_lean(parent):
-        return cap
-    return [name for name in cap if name != "delegation"] or cap if cap else list(LEAN_TOOLSETS)
+    by tool name). A lean helper starts no subagents: it is built as a leaf, which takes the delegation toolset out."""
+    return cap or list(LEAN_TOOLSETS) if is_lean(parent) else cap
 
 
 def without_parent_mcp(parent: Any, resolved: list[str], cap: Optional[list[str]]) -> list[str]:
@@ -75,6 +73,7 @@ def _make_lean(child: Any) -> None:
     capped helper never gains a tool here; one whose cap holds no lean tool keeps the tools of its cap."""
     from tools.toolsets import agent_tool_surface
 
+    child._skills_index_only = LEAN_SKILLS   # read at the first prompt build; holds for a helper that keeps its cap's tools too
     engine = [t for t in child.tools if t["function"]["name"] in child._context_engine_tool_names]
     # Read by agent_tool_drops and agent_tool_surface, so a later tools[] refresh gives the same list. Set empty first:
     # the names to drop come from the full surface, which also holds the tools the search bridge defers.
@@ -87,4 +86,3 @@ def _make_lean(child: Any) -> None:
     child._lean_tool_drops = (frozenset(child.valid_tool_names) | {t["function"]["name"] for t in surface}) - LEAN_TOOLS
     child.tools = tools
     child.valid_tool_names = {t["function"]["name"] for t in tools}
-    child._skills_index_only = LEAN_SKILLS   # read at the first prompt build

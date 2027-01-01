@@ -6,6 +6,8 @@ import re
 import secrets
 from typing import Any
 
+from gateway import kanban_wake_wide as wake_wide
+
 ACTIONS = frozenset({"complete", "request_changes", "redispatch", "retry", "surface", "handled",
                      "comment_why_waits", "acknowledge", "approve"})
 WHY_WAITS_FIELDS = ("pr_state", "last_operator_action", "flips_when")
@@ -59,7 +61,8 @@ def parse_verdict(entry: dict, final_message: Any) -> dict:
     # Prism 5b4459d62a74: a non-string action (unhashable) or non-list findings would raise TypeError below.
     if not isinstance(verdict, dict):
         raise VerdictError("verdict body is not a JSON object")
-    if not isinstance(verdict.get("action"), str) or verdict["action"] not in ACTIONS:
+    if not isinstance(verdict.get("action"), str) or verdict["action"] not in ACTIONS and not (
+            verdict["action"] in wake_wide.ACTIONS and wake_wide.on(entry)):
         raise VerdictError("unknown action")
     if not isinstance(verdict.get("findings") or [], list):
         raise VerdictError("findings is not a list")

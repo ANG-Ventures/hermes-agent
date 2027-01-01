@@ -538,3 +538,14 @@ def test_output_line_names_the_answering_model_and_is_absent_when_the_own_model_
     agent.provider, agent.model = ALR  # primary restored inside the run
     assert fallback_route.output_line(agent) is None
     assert fallback_route.output_line(object()) is None
+
+
+def test_output_line_names_a_providers_lane_as_the_config_does():
+    """Such a lane runs as provider ``custom`` (t_33a8862a), on either side of the line."""
+    from cron.fork_ext import fallback_route
+    agent = _walked((("lane-a", "model-a"), ("lane-b", "model-b"), "overloaded"))
+    agent.provider, agent.requested_provider = "custom", "lane-b"
+    assert fallback_route.output_line(agent) == (
+        "⚠️ lane-b/model-b answered instead of lane-a/model-a. Reason: provider overloaded.")
+    agent.requested_provider, agent.model = "lane-a", "model-a"  # primary restored inside the run
+    assert fallback_route.output_line(agent) is None

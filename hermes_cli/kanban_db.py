@@ -435,8 +435,8 @@ def _assert_not_delegated_child_mutation(path: str | Path | None = None) -> None
     lineage's own board (``kanban_home()``).
 
     Reads are allowed: a child's :func:`connect` opens the existing DB with
-    ``PRAGMA query_only=ON`` and skips schema/migration writes. The only write
-    exception is :func:`add_comment` (append-only, author marked as subagent).
+    ``PRAGMA query_only=ON`` and skips schema/migration writes. The write
+    exceptions are :func:`add_comment` and :func:`record_attachment_read` (both append-only).
     """
     if _DELEGATED_CHILD_COMMENT_GRANT.get():
         return
@@ -755,6 +755,13 @@ def pin_first_board_resolution():
         yield
     finally:
         _PIN_FIRST_BOARD_RESOLUTION.reset(token)
+
+
+def claim_pin() -> str:
+    """What a record that names a swept board keeps beside the name, as ``db_pin``: the file the name was read under.
+    Empty without a pin, and then it is not kept."""
+    pin = _kanban_path_override("HERMES_KANBAN_DB")
+    return str(Path(pin).expanduser().resolve(strict=False)) if pin else ""
 
 
 @contextlib.contextmanager
@@ -19912,7 +19919,7 @@ def idle_apollo_todos(conn: sqlite3.Connection, cutoff: int, limit: int,
     sql = """
         SELECT t.id, max(t.created_at, coalesce((
             SELECT max(e.created_at) FROM task_events e WHERE e.task_id = t.id
-            AND e.kind NOT IN ('mechanical_wake', 'needs_operator')
+            AND e.kind NOT IN ('mechanical_wake', 'needs_operator', 'attachment_read')
         ), t.created_at)) AS quiet_since
         FROM tasks t WHERE t.status = 'todo' AND t.assignee = 'human:apollo'
         AND t.next_eligible_at IS NULL AND t.created_at <= ?
@@ -25187,7 +25194,7 @@ from hermes_cli.kanban_db_notify import (
     _notify_sub_admission,
     card_home_chat,
     dedupe_notify_subs,
-    notify_chat_is_live,
+    notify_chat_is_live, record_attachment_read,
 )
 
 
