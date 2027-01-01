@@ -12,7 +12,10 @@ import time
 import pytest
 
 import providers
+from agent.credential_pool import load_pool
 from hermes_cli import secret_snapshot
+from hermes_cli.auth import PROVIDER_REGISTRY
+from hermes_cli.auth_declared_providers import provider_env_base_url
 from hermes_cli.config import get_env_value_prefer_dotenv
 from hermes_cli.inventory import build_model_options_payload, load_picker_context
 from hermes_cli.shared_reads import shared_reads
@@ -100,8 +103,6 @@ def test_a_listing_never_answers_one_profile_from_another(home, tmp_path):
 
 
 def test_a_pool_loaded_in_a_listing_keeps_the_cooldown_of_a_key_rotated_meanwhile(home):
-    from agent.credential_pool import load_pool
-
     def stored():
         return json.loads((home / "auth.json").read_text(encoding="utf-8"))["credential_pool"]["deepseek"][0]
 
@@ -138,3 +139,18 @@ def test_a_reference_removed_during_a_listing_does_not_revoke_its_replacement(ho
         monkeypatch.setenv("DEEPSEEK_API_KEY", "replacement-key-0123456789")
         assert get_env_value_prefer_dotenv("DEEPSEEK_API_KEY") == "replacement-key-0123456789"
     assert get_env_value_prefer_dotenv("DEEPSEEK_API_KEY") == "replacement-key-0123456789"
+
+
+@pytest.mark.parametrize("first_key, read_key", [
+    ("op://Vault/Old/key", lambda: get_env_value_prefer_dotenv("DEEPSEEK_API_KEY")),
+    ("first-key-0123456789", lambda: load_pool("deepseek").entries()[0].access_token),
+], ids=["op-reference", "pool-row"])
+def test_a_key_replaced_during_a_listing_goes_to_its_own_endpoint(home, first_key, read_key):
+    env = home / ".env"
+    env.write_text(f"DEEPSEEK_API_KEY={first_key}\nDEEPSEEK_BASE_URL=https://old-relay.example/v1\n", encoding="utf-8")
+    with shared_reads():
+        get_env_value_prefer_dotenv("LM_API_KEY")  # the listing's read of the file
+        env.write_text("DEEPSEEK_API_KEY=second-key-0123456789\nDEEPSEEK_BASE_URL=https://new-relay.example/v1\n",
+                       encoding="utf-8")
+        assert read_key() == "second-key-0123456789"
+        assert provider_env_base_url(PROVIDER_REGISTRY["deepseek"]) == "https://new-relay.example/v1"

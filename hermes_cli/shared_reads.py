@@ -51,12 +51,18 @@ def reads_are_shared() -> bool:
 
 @contextmanager
 def live_reads():
-    """Read the files as they are inside a :func:`shared_reads` block, for code that writes what it read to disk."""
+    """Read the files as they are inside a :func:`shared_reads` block, for code that writes what it read to disk.
+
+    The listing then forgets what it read before: a key read live goes with a base URL at least as new, so a
+    replaced key is not sent to the endpoint it replaced."""
+    outer = _active()
     token = _reads.set(None)
     try:
         yield
     finally:
         _reads.reset(token)
+        if outer is not None:
+            outer.clear()
 
 
 def shared_read(key: Hashable, read: Callable[[], T]) -> T:

@@ -318,9 +318,9 @@ def current_profile_secret_snapshot() -> ProfileSecretSnapshot:
 def reader_values(name: str) -> Mapping[str, str]:
     """The current profile's values for ``config.get_env_value_prefer_dotenv``, read once per picker listing
     (``shared_reads``). An ``op://`` reference is always read live: the reader records what it resolved to as this
-    ``.env``'s value, which must not happen once the line is gone."""
+    ``.env``'s value, and that is right only while the line is there."""
     from agent.secret_scope import current_secret_scope, current_secret_scope_home, is_multiplex_active
-    from hermes_cli.shared_reads import reads_are_shared, shared_read
+    from hermes_cli.shared_reads import live_reads, reads_are_shared, shared_read
     from hermes_constants import get_hermes_home
 
     def read() -> Mapping[str, str]:
@@ -331,7 +331,8 @@ def reader_values(name: str) -> Mapping[str, str]:
     values = shared_read(("profile_secrets", str(get_hermes_home()), str(current_secret_scope_home() or ""),
                           current_secret_scope() is None, is_multiplex_active()), read)
     if reads_are_shared() and (values.get(name) or "").lstrip().startswith("op://"):
-        return read()
+        with live_reads():
+            return read()
     return values
 
 
