@@ -1098,3 +1098,73 @@ def test_another_workspaces_unnamed_route_does_not_follow_a_slack_claim(open_sto
     store.flush()
     assert _rows(store) == _routes(open_store()) == {
         "agent:main:slack:dm:T1:D1": "mine", "agent:main:slack:dm:T2:D1": "theirs"}
+
+
+@pytest.mark.parametrize("rounds", [1, 2])
+@pytest.mark.parametrize("first, second", [("T1", "T2"), ("T2", "T1")])
+@pytest.mark.parametrize("scoped, then", [(False, None), (True, None), (False, "restart"), (False, "idle prune")])
+def test_a_blind_slack_claim_is_undone_after_a_compression(
+        open_store, unread, monkeypatch, scoped, then, first, second, rounds):
+    """T1 claimed T2's session blind and compressed it before the index could be read: T1's route names the child, the
+    index still names the parent. The child continues T2's conversation, so T2 gets it and T1 is off it for good."""
+    session = _slack_dm_of_t2(open_store, scoped=scoped)
+    store = open_store()
+    recover = unread(store)
+
+    def unreadable(_session_id):
+        raise OSError("state.db cannot be read")
+
+    with monkeypatch.context() as blind:
+        blind.setattr(store._persistence_for_key(MOVES["slack workspace"][0]).sessions, "get", unreadable)
+        store._adopt_legacy_slack_entry(_slack("T1"), MOVES["slack workspace"][3])
+    claimed = store.get_or_create_session(_slack("T1"))
+    assert claimed.session_id == session
+    sessions, lineage = store.persistence.sessions, [session]
+    for number in range(rounds):
+        child = f"child{number}"
+        sessions.end(lineage[-1], "compression")
+        sessions.create(NewSession(session_id=child, source="slack", parent_session_id=lineage[-1]))
+        assert store.adopt_compression_child(claimed.session_key, lineage[-1], child)
+        store._record_gateway_session_peer(child, claimed.session_key, _slack("T1"))
+        lineage.append(child)
+    recover()
+    _routes(store)
+    store.flush()
+    if then == "restart":
+        store.close_all_db_handles()
+        store = open_store()
+    elif then == "idle prune":  # only the session rows are left to say whose the conversation is
+        _expire(store, MOVES["slack workspace"][0])
+    got = {team: store.get_or_create_session(_slack(team)).session_id for team in (first, second)}
+    assert got["T2"] == lineage[-1]
+    assert got["T1"] not in lineage
+
+
+@pytest.mark.parametrize("first, second", [("T1", "T2"), ("T2", "T1")])
+@pytest.mark.parametrize("reset", [False, True])
+def test_both_slack_workspaces_recovered_in_one_outage_keep_their_settings(open_store, unread, first, second, reset):
+    """No file: each finds its session by its row under the one old key. state.db's route under that key is T2's, also
+    when T1 came first. A /new of T2 in the outage starts without them, and leaves no route on the old session."""
+    old, now = MOVES["slack workspace"][0], datetime.now()
+    keys = {team: f"agent:main:slack:dm:{team}:D1" for team in ("T1", "T2")}
+    store = open_store()
+    _slack_sessions(store, mine=(old, "T1"), theirs=(old, "T2"))
+    _seed_rows(store, {}, {
+        keys["T1"]: _row(keys["T1"], _slack("T1"), "mine", now, yolo=True, reasoning_override={"effort": "low"}),
+        old: _row(old, _slack("T2"), "theirs", now, yolo=False, reasoning_override={"effort": "high"})})
+    _file(store).unlink()
+    store = open_store()
+    recover = unread(store)
+    got = {team: store.get_or_create_session(_slack(team)).session_id for team in (first, second)}
+    assert got == {"T1": "mine", "T2": "theirs"}
+    want = {"T1": ("mine", True, {"effort": "low"}), "T2": ("theirs", False, {"effort": "high"})}
+    if reset:
+        want["T2"] = (store.reset_session(keys["T2"]).session_id, None, None)
+    recover()
+    for _ in ("after the outage", "after a restart"):
+        _routes(store)
+        assert {key: (entry.session_id, entry.yolo, entry.reasoning_override) for key, entry in store._entries.items()} == {
+            keys[team]: settings for team, settings in want.items()}
+        store.flush()
+        store.close_all_db_handles()
+        store = open_store()

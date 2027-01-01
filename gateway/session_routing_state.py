@@ -216,9 +216,22 @@ class RoutingIndexState:
                 was = live  # nothing but its key changed: a finished file's route still goes
             self.routing_fallback_baseline[key] = was
         for old in stay.keys() - self.outage_moves.keys():
-            followed[old] = stay[old]
+            if (owner := self._workspace_route_of(old, stay[old][2])) is not None and owner not in followed:
+                # The second workspace to find its session under this old key: only the first one's move was noted.
+                row = _json_object(stay[old][2]) or {}
+                followed[owner] = self._row_under_new_key(owner, row, current[owner], {}, parse)
+                self.db_retirements |= {old} - current.keys()
+            else:
+                followed[old] = stay[old]
             self.routing_fallback_baseline.pop(old, None)  # the route loaded under that name is the one that moved
         return list(followed.values())
+
+    def _workspace_route_of(self, old: str, raw: str) -> Optional[str]:
+        """The key of the live route that the workspace named by state.db's row *raw*, under the *old* Slack key of a
+        chat, has for that chat."""
+        scope, parts = _scope(_json_object(raw) or {}), old.split(":")
+        key = ":".join([*parts[:4], scope, *parts[4:]]) if scope and parts[2] == "slack" else None
+        return key if key in self.entries else None
 
     @staticmethod
     def _is_another_workspaces(key: str, live: dict[str, Any], parsed: list[tuple[str, Any, str]]) -> bool:
