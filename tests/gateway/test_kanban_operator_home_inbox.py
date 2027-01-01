@@ -56,7 +56,8 @@ class Inbox:
 '''
 
 STATUS = {"blocked": "blocked", "review_requested": "review", "changes_requested": "ready", "crashed": "ready",
-          "completed": "done"}
+          "completed": "done", "gave_up": "blocked", "timed_out": "ready", "stalled": "ready",
+          "block_loop_detected": "triage", "schedule_elapsed": "todo"}
 
 
 @pytest.fixture
@@ -90,6 +91,11 @@ def _happens(tid, kind, payload=None):
     ("review_requested", {"summary": "PR hermes-home#22028 still open", "reviewer": "human:apollo"}, "#22028"),
     ("changes_requested", {"reason": "red at head"}, "red at head"),
     ("crashed", {"pid": 1, "exit_kind": "nonzero_exit", "exit_code": 78}, "nonzero_exit 78"),   # the reaper's payload
+    ("gave_up", {"failures": 2, "error": "capped: run stopped at its iteration cap"}, "iteration cap"),
+    ("timed_out", {"failures": 1, "error": "capped: run stopped at its iteration cap"}, "iteration cap"),
+    ("stalled", {"log_age_seconds": 1137, "signals": ["no_cpu"]}, "stalled"),
+    ("block_loop_detected", {"kind": "needs_input", "reason": "Need: A or B", "recurrences": 3}, "Need: A or B"),
+    ("schedule_elapsed", {"woken_at": 1, "idle_todo": True}, "quiet for 24 hours"),     # t_69afcfa0
 ])
 def test_an_event_nobody_is_subscribed_to_is_one_inbox_item(env, inbox, kind, payload, says):  # health: allow F811 -- a pytest fixture
     tid = _card()
@@ -99,6 +105,18 @@ def test_an_event_nobody_is_subscribed_to_is_one_inbox_item(env, inbox, kind, pa
     [item] = _items(inbox)
     assert item["sends"] == 1 and tid in item["text"] and kind in item["text"] and says in item["text"]
     assert ow.runner_state(env["runner"]).pending == {}
+
+
+def test_a_timer_end_says_what_the_card_was_parked_for(env, inbox):  # health: allow F811 -- a pytest fixture
+    tid = _card()
+    _event(tid, "scheduled", {"reason": "an older park"})
+    _event(tid, "scheduled", {"reason": "wait for the vendor's reply"})
+    _happens(tid, "schedule_elapsed", {"wake_at": 1, "woken_at": 2})
+    _event(tid, "scheduled", {"reason": "a later park"})
+    _tick(env)
+    _tick(env)
+    [item] = _items(inbox)
+    assert item["sends"] == 1 and item["text"].splitlines()[1] == "wait for the vendor's reply"
 
 
 def test_two_events_of_one_card_are_two_items(env, inbox):  # health: allow F811 -- a pytest fixture
