@@ -66,8 +66,8 @@ TEXT_AFTER_S = 15 * 60
 CALL_AFTER_TEXT_S = 15 * 60
 TICK_S = 15
 BEAT_STALE_S = 120  # also the slack for gateway_state.json, which is re-stamped every 60 s
-RETRY_S = 60  # another session texted him inside the door's 10-minute gap
-HOLD_S = 15 * 60  # how long past its due time such a text, or a send held by a ``_NotYet``, may wait before it is dropped
+RETRY_S = 60  # another session texted him inside the door's 10-minute gap, or Echo was on another call
+HOLD_S = 15 * 60  # how long past its due time such a text, a call Echo was busy for, or a send held by a ``_NotYet`` may wait
 TEXTS_A_DAY = 8  # calls have no cap of their own: each needs its own delivered text
 MAX_CHARS = {"text": 400, "call": 300}  # get_attention.py's own limits
 DOOR_TIMEOUT_S = {"text": 1000, "call": 1200}  # above get_attention.py's own bounds
@@ -75,6 +75,7 @@ DOOR_TIMEOUT_S = {"text": 1000, "call": 1200}  # above get_attention.py's own bo
 _QUIET_SOCKETS = frozenset({"/api/ws", "/api/pub", "/api/events", "/api/audio/speak-stream"})
 _REFUSED = frozenset({2, 3})  # get_attention.py exit codes: nothing was sent
 _NOT_NOW = 3  # another session texted him just now, or is texting him
+_ECHO_BUSY = 8  # a call only: Echo was on another call, so nothing rang
 _APPROVE_REFUSED = frozenset({1, 2, 13})  # approve.py exit codes: nothing was sent
 INBOX_READ_CAP_S = 2.0
 CHAT_LINK_CAP_S = 10.0
@@ -568,10 +569,13 @@ class OwnerReach:
             by_approve = bool(q.ask_id) and kind == "text"
             result = next((line for line in reversed(out.splitlines())
                            if line.startswith("approve:" if by_approve else "RESULT:")), "")
-            refused = rc in (_APPROVE_REFUSED if by_approve else _REFUSED)
+            echo_busy = kind == "call" and rc == _ECHO_BUSY
+            refused = echo_busy or rc in (_APPROVE_REFUSED if by_approve else _REFUSED)
             await asyncio.to_thread(  # not ``_log``: without this row the question goes no further
                 self._append, f"{kind}_refused" if refused else f"{kind}ed", q.key, rc=rc, result=result)
-            if kind == "call":
+            if echo_busy:
+                await self._after_busy(asks or [q])
+            elif kind == "call":
                 self.questions.pop(q.key, None)
                 if not refused:
                     await self._called_about(asks)
@@ -601,6 +605,17 @@ class OwnerReach:
             q.due = self.clock() + RETRY_S
         else:
             await self._drop(q, "the text was not proven delivered")
+
+    async def _after_busy(self, asks: list[_Question]) -> None:
+        """Nothing rang: each of *asks* that waited for this call is due again, or dropped once its hold is over."""
+        retry = self.clock() + RETRY_S
+        for q in asks:
+            if not q.texted or q.due >= retry:
+                continue
+            if retry + 2 * TICK_S <= q.hold_until:  # the ticks it takes to know that he was silent up to ``retry``
+                q.due = retry
+            else:
+                await self._drop(q, "Echo was busy until the hold ended")
 
     async def _door(self, kind: str, q: _Question, text: str, send: str) -> tuple[int, str]:
         from terminal_backends.local import build_subprocess_env

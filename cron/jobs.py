@@ -37,6 +37,7 @@ from pathlib import Path
 from agent.deadline import poll_until
 from agent.lane_facts import lane_family
 from hermes_constants import get_hermes_home
+from utils.gc_hold import automatic_collection_held
 from cron.constants import (
     CLAIM_TTL_INACTIVITY_HEADROOM, FIRE_CLAIM_SKEW_SECONDS, FIRE_CLAIM_TTL_SECONDS, is_recurring)
 from agent.secret_scope import override_scope_read
@@ -51,7 +52,7 @@ from cron import jobs_time
 from cron.script_findings import failure_key, persisted_error, script_exit
 from cron import runtime_state as _rs
 from cron.scheduler_ownership import _claim_owner_is_dead
-from cron import extra_fire, jobs_error_text, occurrence_store, run_outcome, script_outcome_records, skew_cuts, store_health
+from cron import extra_fire, jobs_error_text, jobs_lock_holder, occurrence_store, run_outcome, script_outcome_records, skew_cuts, store_health
 from typing import Optional, Dict, List, Any, Callable, Set, Tuple, Union, Collection
 
 logger = logging.getLogger(__name__)
@@ -396,6 +397,7 @@ def _acquire_flock(lock_fd, timeout: float) -> Optional[bool]:
                 fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 return True
             except OSError:
+                jobs_lock_holder.note_busy(lock_fd.fileno())
                 return False
 
         return poll_until(_try_flock, timeout, 0.1)
@@ -455,14 +457,13 @@ def _jobs_lock():
                 ensure_dirs()
                 lock_fd = open(_jobs_lock_file(), "a+", encoding="utf-8")
                 lock_fd.seek(0)
+                jobs_lock_holder.begin_wait()
                 acquired = _acquire_flock(lock_fd, _JOBS_LOCK_TIMEOUT_SECONDS)
                 if acquired is False:
                     logger.error(
-                        "Timed out after %.0fs waiting for the cron "
-                        "jobs lock (%s) — another process is holding "
-                        "it. Proceeding with in-process locking only "
-                        "so the scheduler stays alive (#60703).",
-                        _JOBS_LOCK_TIMEOUT_SECONDS, _jobs_lock_file())
+                        "Timed out after %.0fs waiting for the cron jobs lock (%s) — another process is holding "
+                        "it. %s Proceeding with in-process locking only so the scheduler stays alive (#60703).",
+                        _JOBS_LOCK_TIMEOUT_SECONDS, _jobs_lock_file(), jobs_lock_holder.describe_wait())
                     with contextlib.suppress(OSError):
                         lock_fd.close()
                     lock_fd = None
@@ -471,28 +472,36 @@ def _jobs_lock():
                 logger.warning("jobs.json cross-process lock unavailable (%s); "
                                "proceeding with in-process lock only (reads only: writes in this "
                                "section refuse, ruling R4)", e)
-            # Degraded = no cross-process exclusion this section (timeout, open/lock failure, or
-            # no flock backend); irreversible operator steps read it (``_jobs_lock_degraded``).
-            _jobs_lock_state.degraded = not acquired
-            # R4 distinguishes "the lock exists and we could not take it" (timeout, EMFILE: a
-            # sibling may be writing; refuse) from "this platform has no flock backend" (nothing
-            # to take; the #80624 shrink-merge is the only cross-process guard and stays in force).
-            _jobs_lock_state.no_backend = acquired is None
-            # §5.2 wait probe (cron script runner S1): how long this section waited for both
-            # locks, labelled by the function that entered it. Never raises.
-            with contextlib.suppress(Exception):
-                from cron.lanes import caller_section_label, record_lock_wait
+            # A full collection stops every thread: started in here it kept the lock for all of a 28-44 s
+            # pause of the gateway, and the script runner's writes were refused (t_0bc4cc90).
+            with automatic_collection_held():
+                # Degraded = no cross-process exclusion this section (timeout, open/lock failure, or
+                # no flock backend); irreversible operator steps read it (``_jobs_lock_degraded``).
+                _jobs_lock_state.degraded = not acquired
+                # R4 distinguishes "the lock exists and we could not take it" (timeout, EMFILE: a
+                # sibling may be writing; refuse) from "this platform has no flock backend" (nothing
+                # to take; the #80624 shrink-merge is the only cross-process guard and stays in force).
+                _jobs_lock_state.no_backend = acquired is None
+                recorded = False
+                if acquired and lock_fd is not None and fcntl is not None:
+                    recorded = jobs_lock_holder.write_record(lock_fd.fileno(), _jobs_lock_file(), sys._getframe(1))
+                # §5.2 wait probe (cron script runner S1): how long this section waited for both
+                # locks, labelled by the function that entered it. Never raises.
+                with contextlib.suppress(Exception):
+                    from cron.lanes import caller_section_label, record_lock_wait
 
-                record_lock_wait(caller_section_label(sys._getframe(1)),
-                                 time.monotonic() - _lock_wait_started)
-            try:
-                # Fresh, and only now that both locks are held: a setting read before the wait
-                # (the flush's due check) may be one a sibling has changed since.
-                with override_scope_read(fresh=True), _rs.one_connection():
-                    yield
-            finally:
-                if lock_fd is not None:
-                    _release_flock(lock_fd)
+                    record_lock_wait(caller_section_label(sys._getframe(1)),
+                                     time.monotonic() - _lock_wait_started)
+                try:
+                    # Fresh, and only now that both locks are held: a setting read before the wait
+                    # (the flush's due check) may be one a sibling has changed since.
+                    with override_scope_read(fresh=True), _rs.one_connection():
+                        yield
+                finally:
+                    if lock_fd is not None:
+                        if recorded:  # also: never empty a file the lock path links to
+                            jobs_lock_holder.clear_record(lock_fd.fileno())
+                        _release_flock(lock_fd)
         finally:
             _jobs_lock_state.depth = 0
             _jobs_lock_state.load_stamp = None
@@ -2562,8 +2571,7 @@ def clear_retired_job(job_id: str, *, by: str, why: str) -> list[str]:
             raise ValueError(f"job_local {job_id!r} does not match its definition id; nothing written")
         listed = [j for j in disk if isinstance(j, dict) and str(j.get("id")) == job_id]
         if kept is None and not listed:  # cleared, it would be a job nothing defines: every load would refuse
-            raise RuntimeError(f"nothing to restore: no definition of job {job_id} is left here, it is only in git. "
-                               "Put it back in jobs.json first; the retirement stands and nothing was written")
+            raise RuntimeError(_rs.no_definition_message(job_id, _current_cron_store().jobs_file))
         if kept is not None and any(_rs.strip_runtime(j) != kept for j in listed):
             if not _write_shown_file(
                     [kept if isinstance(j, dict) and str(j.get("id")) == job_id else j for j in disk], stamp):
@@ -2920,9 +2928,12 @@ def _mirror_stamp(jobs_file: Path) -> Optional[tuple[float, float, float]]:
     """``(inode, size, mtime_ns)`` of jobs.json: an equal-length in-place rewrite keeps inode and
     size, only the mtime moves (Prism a131d31922ac)."""
     try:
-        st = jobs_file.stat()
+        return _mirror_stamp_of(jobs_file.stat())
     except OSError:
         return None
+
+
+def _mirror_stamp_of(st: os.stat_result) -> tuple[float, float, float]:
     return float(st.st_ino), float(st.st_size), float(st.st_mtime_ns)
 
 
@@ -3521,9 +3532,11 @@ def _cached_definition(job_id: Any) -> tuple[bool, Optional[dict[str, Any]], boo
     """``(usable, definition_copy, file_has_runtime)``. ``usable`` is False when the fast path
     must not be used (file missing/unreadable/non-canonical, duplicate ids, pending generation):
     the caller then takes the full load_jobs() path, which repairs/recovers. A job whose
-    ``file_has_runtime`` is True and that has NO row also needs that path (adoption)."""
-    if _record_mode() != "0":  # file cache cannot represent records
-        return False, None, False
+    ``file_has_runtime`` is True and that has NO row also needs that path (adoption).
+
+    The cache holds what jobs.json says. With records on, this job's own are read on every call and
+    applied to the copy (``_recorded_definition``), so a pause from another process counts at once."""
+    mode, job_id = _record_mode(), str(job_id)
     jobs_file = _current_cron_store().jobs_file
     stamp = _jobs_file_stamp(jobs_file)
     if stamp is None:
@@ -3531,10 +3544,16 @@ def _cached_definition(job_id: Any) -> tuple[bool, Optional[dict[str, Any]], boo
     # Prism f92e5396970e: a generation published (R2 marker) by a save that crashed before its
     # rename leaves jobs.json's stamp unchanged; key the cache on the newest published pending
     # rowid too, so the reparse below sees the pending generation and the full path recovers it.
-    with _rs.connect(_current_cron_store().cron_dir, create=False) as conn:
+    records = _rs.Records()
+    with _look() as conn:
         token = _rs.published_token(conn) if conn is not None else None
-        if conn is not None and _rs.unsettled(conn, str(job_id)):  # left over from another mode
-            return False, None, False
+        if mode == "0":
+            if conn is not None and _rs.unsettled(conn, job_id):  # left over from another mode
+                return False, None, False
+        elif conn is not None:
+            conn.execute("BEGIN")  # its override and its local definition from one snapshot
+            records = _rs.read_records(conn, isolate=True, job_id=job_id)
+            conn.execute("COMMIT")
     stamp = (stamp, token)
     key = str(jobs_file)
     with _defs_cache_lock:
@@ -3567,10 +3586,25 @@ def _cached_definition(job_id: Any) -> tuple[bool, Optional[dict[str, Any]], boo
                     _defs_cache[key] = cached
     if not cached[2]:
         return False, None, False
-    found = cached[1].get(str(job_id))
+    found = cached[1].get(job_id)
+    if mode != "0":
+        return _recorded_definition(job_id, None if found is None else found[0], records)
     if found is None:
         return True, None, False
     return True, copy.deepcopy(found[0]), found[1]
+
+
+def _recorded_definition(job_id: str, in_file: Optional[dict[str, Any]],
+                         records: _rs.Records) -> tuple[bool, Optional[dict[str, Any]], bool]:
+    """``_cached_definition`` with records on: what ``_rs.effective_jobs`` shows for this one job. Only a full
+    load can answer for a job that is retired, has an unreadable record or is defined nowhere (it may be lost:
+    ``_refuse_lossy_repair``), and only that adopts the runtime of one with no row, so ``file_has_runtime`` is
+    True for every job here."""
+    definition = records.local.get(job_id) if in_file is None else in_file
+    if (definition is None or job_id in records.retired or job_id in records.unreadable
+            or any(e["id"] == job_id for e in _new_retirements(records))):
+        return False, None, False
+    return True, _rs._apply_overrides(copy.deepcopy(definition), records.overrides.get(job_id, {}))[0], True
 
 
 def _read_one_row(job_id: Any) -> Optional[dict[str, Any]]:
@@ -3599,6 +3633,7 @@ class _SingleJobScope:
         self.jobs = jobs
         self.saved = False
         self.removed: Optional[Collection[str]] = None
+        self.finished = False
         self.after_save: list[Callable[[], None]] = []
 
 
@@ -3661,7 +3696,7 @@ def _with_job_runtime(job_id: Any, fn: Callable, missing: Any) -> Any:
     if scope.removed or len(jobs) != 1 or str(jobs[0].get("id")) != str(job_id):
         with _shallow_baseline():
             full = [j for j in load_jobs() if str(j.get("id")) != str(job_id)] + list(jobs)
-            save_jobs(full, removed_ids=scope.removed)
+            save_jobs(full, removed_ids=scope.removed, finished=scope.finished)
         _flush_after_save(scope)
         return result
     new_def, new_runtime = _rs.split_job(jobs[0])
@@ -4952,8 +4987,13 @@ def _publish_jobs_json(tmp_path: str, jobs_file: Path, *, own_gen: Optional[str]
             _rs.mark_published(conn, own_gen)
     # Prism 82966426a22c: remember the identity of the file WE publish (inode, size and mtime
     # survive the rename) so certification can bind to it, never to a later occupant of the path.
+    # A copy (EBUSY on a bind-mounted file, EXDEV) or in-place rewrite keeps jobs.json's own inode,
+    # so there the identity is the written file's (Prism 7109b0eba010).
     _jobs_lock_state.published_stamp = _mirror_stamp(Path(tmp_path))
-    landed = Path(atomic_replace(tmp_path, jobs_file))
+
+    def rewritten(written: os.stat_result) -> None:
+        _jobs_lock_state.published_stamp = _mirror_stamp_of(written)
+    landed = Path(atomic_replace(tmp_path, jobs_file, on_rewrite=rewritten))
     if not _rs.definitions_only():
         # t_3c8fa4d6: jobs.json carries the merged view again (switch off / json mode / export):
         # drop the untracked mirror so an out-of-process reader falls back to jobs.json (I5)
@@ -5160,6 +5200,7 @@ def save_jobs(
         scope.saved = True
         if removed_ids:
             scope.removed = set(scope.removed or ()) | {str(i) for i in removed_ids}
+            scope.finished = finished
         return
     with _jobs_lock():
         mode = _record_mode()
@@ -7709,7 +7750,7 @@ def _check_cron_schedule(d: _DueJob, stamped: Optional[str]) -> bool:
     expr = d.schedule.get("expr")
     if not expr or stamped == expr:
         return False
-    from cron.quota_hold import is_recovery_fire
+    from cron.quota_hold import edited_hold, is_recovery_fire, preserve_on_edit
     from cron.unreachable_retry import is_retry_fire
 
     def adopt() -> bool:
@@ -7726,11 +7767,16 @@ def _check_cron_schedule(d: _DueJob, stamped: Optional[str]) -> bool:
         return True
     if is_recovery_fire(d.job, d.next_run) or is_retry_fire(d.job, d.next_run):
         return adopt()
-    on_lattice = _classify_stale_cron_next_run(
-        d.schedule, d.raw_next_run_dt, d.next_run_dt) != STALE_CRON_EXPR_EDIT
-    if on_lattice and (stamped is None or not _instant_after(d.next_run_dt, d.scan.now)):
-        return adopt()
-    new_next = d.recompute_next()
+    if held := edited_hold(d.job, d.next_run):
+        until, new_next = held
+        if _instant_after(until, d.scan.now):
+            return True
+    else:
+        on_lattice = _classify_stale_cron_next_run(
+            d.schedule, d.raw_next_run_dt, d.next_run_dt) != STALE_CRON_EXPR_EDIT
+        if on_lattice and (stamped is None or not _instant_after(d.next_run_dt, d.scan.now)):
+            return adopt()
+        new_next = d.recompute_next()
     if not new_next:
         return False
     if new_next == d.next_run:
@@ -7739,10 +7785,10 @@ def _check_cron_schedule(d: _DueJob, stamped: Optional[str]) -> bool:
         "Job '%s' cron expression changed (%r -> %r); next_run_at %s belongs to the old "
         "schedule; re-anchoring to %s without firing.",
         d.label, stamped, expr, d.next_run, new_next)
-    from cron.quota_hold import preserve_on_edit
-
     replacement = dict(d.job, next_run_at=new_next)
-    if preserve_on_edit(d.job, replacement):
+    if held:
+        d.scan.persist(d.job["id"], quota_hold_until=None, quota_hold_cron_expr=None)
+    elif preserve_on_edit(d.job, replacement):
         new_next = replacement["next_run_at"]
         d.scan.persist(d.job["id"], quota_hold_until=new_next, quota_hold_cron_expr=None)
     d.job.update({"next_run_at": new_next, NEXT_RUN_EXPR_KEY: expr})

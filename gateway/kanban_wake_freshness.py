@@ -18,9 +18,13 @@ import json
 import logging
 import re
 import sqlite3
+import threading
 import time
 import uuid
+from pathlib import Path
 from typing import Any, Iterable, Optional
+
+from utils.files import atomic_json_write, read_json_or_empty
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +34,8 @@ STILL_NEWS_KINDS = frozenset({"completed", "archived"})
 # MessageEvent.metadata key: [{board, task_id, kinds, event_ts, text}, ...].
 META_KEY = "kanban_wake_cards"
 GONE = "gone"
+#: The handback action of an event that went to the chat with no helper (``kanban_wake_route``, t_bde160ae).
+STRAIGHT = "straight_to_chat"
 OBLIGATION_META_KEY = "kanban_wake_obligations"
 _OBLIGATION_HEADER = re.compile(
     r"\[obligations\] card (t_[0-9a-f]+) has (\d+) open decision\(s\); claim one to hold it:")
@@ -138,13 +144,14 @@ def filter_obligations(event: Any, *, now: Optional[float] = None) -> bool:
 
 
 def closed_card_news(kind: Any, payload: Any) -> bool:
-    """t_28b3f37c: main-train's owner notice (hermes-home main_train.Kanban._boomerang through
-    card_mechanical_wake.emit) tells the session behind a merged PR that the PR turned main red. The
-    card it names is usually closed already, so a done/archived status does not make it stale."""
+    """A mechanical wake its sender meant for a closed card too, so a done/archived status does not make it stale.
+    hermes-home wake_request writes the sender's ``closed_ok`` into the event (t_90bd3c58). main-train's owner notice
+    (main_train.Kanban._boomerang, t_28b3f37c) calls card_mechanical_wake.emit itself and is known by its episode."""
     p = payload if isinstance(payload, dict) else {}
     return (kind == "mechanical_wake" and p.get("by") == "card-mechanical-wake"
-            and p.get("source") == "main-train"
-            and str(p.get("episode") or "").startswith("main-train-owner:"))
+            and (p.get("closed_ok") is True
+                 or (p.get("source") == "main-train"
+                     and str(p.get("episode") or "").startswith("main-train-owner:"))))
 
 
 def is_stale(status: Optional[str], kind: str, payload: Any = None) -> bool:
@@ -228,18 +235,50 @@ def log_dropped(task_id: str, kind: str, event_ts: Any, stage: str, status: Opti
     )
 
 
+def log_stale(board: Optional[str], task_id: str, kind: str, event: int, stage: str, status: Optional[str],
+              now: Optional[float] = None) -> None:
+    """The row of an event whose wake :func:`log_dropped` says was never sent."""
+    cls = STALE_TERMINAL if status in FINAL_STATUSES or status == GONE else STALE_NOTICE
+    log_unsent(board, task_id, kind, event, cls=cls, stage=stage, status=status, now=now)
+
+
+async def live_kinds(board: Optional[str], task_id: str, events: list, waking: dict) -> set:
+    """t_07ffc6cb: the notifier re-reads the card at SEND time. The kinds of *waking* (event id -> kind) that are still
+    news; the others are dropped, and their rows wait in :data:`PARKED` for the owner side's pass."""
+    if not waking:
+        return set()
+    try:
+        status = await asyncio.to_thread(read_status, board, task_id)
+    except Exception as exc:  # health: allow BLE001 -- an unreadable status keeps the wake: a duplicate is the safe failure
+        logger.debug("kanban notifier: status re-read for %s failed: %s", task_id, exc)
+        status = None
+    gone = [ev for ev in events if ev.id in waking and is_stale_notice(status, ev.kind)]
+    if gone:
+        await asyncio.to_thread(load_parked)
+        for ev in gone:
+            log_dropped(task_id, ev.kind, ev.created_at, "notifier", status)
+            PARKED[(board or "default", task_id, ev.id)] = (ev.kind, status, time.time())
+        await asyncio.to_thread(save_parked)
+    return {kind for kind in waking.values() if not is_stale_notice(status, kind)}
+
+
 def card_entry(board: Optional[str], task_id: str, kinds: Iterable[str], event_ts: Any,
                text: str, closed_news: bool = False, *, delegation_id: Optional[str] = None,
-               status: Optional[str] = None, action: Optional[str] = None, fork_died: bool = False) -> dict:
+               status: Optional[str] = None, action: Optional[str] = None, fork_died: bool = False,
+               events: Iterable[Optional[int]] = (), claim_key: Optional[str] = None) -> dict:
     # t_a5b60f4b: wake_id / enqueued_at / status_at_enqueue / delegation feed the release log and the
     # release-time checks (a card entry is built right before the wake is handed to the adapter).
     entry = {"board": board or "", "task_id": task_id, "kinds": sorted(set(kinds)),
              "event_ts": event_ts, "text": text, "wake_id": uuid.uuid4().hex[:12],
              "enqueued_at": time.time(), "status_at_enqueue": status}
+    if ids := sorted({i for i in events if i is not None}):   # the board events it is about: one release row each
+        entry["events"] = ids
     if delegation_id:
         entry["delegation_id"] = str(delegation_id)
         if action is not None:   # the boomerang handback's action (Prism 914ed5501793)
             entry["handback_action"] = str(action)
+            if action == STRAIGHT:   # a drop at release writes its reason there
+                entry["claim_key"] = claim_key
         if fork_died:   # a dead fork's original wake: the owner-comment rule does not apply (t_525de3f0)
             entry["fork_died"] = True
     if closed_news:   # t_28b3f37c: the wake carries an owner notice, news on a done/archived card
@@ -248,12 +287,17 @@ def card_entry(board: Optional[str], task_id: str, kinds: Iterable[str], event_t
 
 
 # --- t_a5b60f4b: release log + release-time classes ---------------------------------------------
-#: One JSONL row per card of every kanban wake released to a session as a turn (or dropped at release),
+#: One JSONL row per card and event (``event``; one row for a wake that names none) of every kanban wake: ``delivered``
+#: to a session as a turn, ``dropped``, or ``replaced`` in a chat's queue by the wake ``replaced_by`` names.
+#: ``chat``: where it was delivered; ``message`` / ``message_cards``: the combined message it was in, none if alone;
 #: in ``<HERMES_HOME>/logs/kanban-wake-releases/<YYYY-MM-DD>.jsonl`` (local date of the release). A dropped
 #: boomerang row carries the turn's full text (``dropped_text``): ``grep <delegation id>`` that folder for it.
 RELEASE_LOG_DIR = "kanban-wake-releases"
 LIVE, STALE_TERMINAL, STALE_NOTICE = "live", "stale-terminal", "stale-notice"
 STALE_SUPERSEDED, REDUNDANT = "stale-superseded", "redundant"
+REPLACED, REPEATED, EXPIRED = "replaced", "repeats-queued", "expired"
+#: Event metadata: the id of a ``[wake digest]``; its cards' entries are under :data:`META_KEY`.
+DIGEST_ID_KEY = "kanban_wake_digest_id"
 STALE_REPARKED = "stale-reparked"   # t_cf95bcf6: a timer turn on a card its own session re-timed since
 BUSY_META_KEY = "kanban_wake_busy_at_enqueue"
 #: The note busy-queue coalescing appends to a folded card wake (run_busy._coalesce_card_wake).
@@ -262,6 +306,15 @@ _FOLD_NOTE = re.compile(r"\n\n\[\d+ earlier notices? for this card(?: folded int
 # (board, card, delegation) -> wake_id of the boomerang wake released as a turn; wake ids already logged.
 _RELEASED: dict = {}
 _LOGGED: dict = {}
+# (card, event) of every wake a chat, its wake window or a helper took: that wake writes the event's row.
+_HANDED: dict = {}
+#: (board, card, event) -> (kind, status, time) of the notifier's drops. The owner side may still send a turn for the
+#: event, so ``kanban_owner_wake_rows.settle_parked`` decides on the row (t_a4cb9b28). Kept in a file as well: a
+#: gateway that stops before that pass leaves the row to the next one.
+PARKED: dict = {}
+PARKED_FILENAME = "kanban_parked_rows.json"
+_parked_path: Optional[Path] = None   # of the gateway's own home: a wake is handed on in its chat's profile
+_PARKED_LOCK = threading.Lock()
 _MEMO_MAX = 4096
 
 
@@ -287,6 +340,129 @@ def _log_release(row: dict) -> bool:
                 row.get("card"), row.get("class"), row.get("action"), row.get("stage"),
                 row.get("wake_id"), row.get("delegation"))
     return written
+
+
+def _chat_name(platform: Any, chat_id: Any, thread_id: Any) -> Optional[str]:
+    """``platform:chat[:thread]``; a Discord thread is its own chat and is named once."""
+    where = (getattr(platform, "value", platform), chat_id, thread_id if str(thread_id) != str(chat_id) else None)
+    return ":".join(str(part) for part in where if part) or None
+
+
+def _log_card(card: dict, metadata: dict, *, action: str, cls: str, stage: str, now: float,
+              status: Optional[str] = None, **more: Any) -> None:
+    """The rows of one card of a wake: one per event, once per wake and outcome. A second check of the same wake writes
+    only the rows whose append failed, except that a wake logged delivered and dropped by a later check gets its drop
+    row; the last row per wake_id and event is the final outcome (Prism a385ed83c073)."""
+    wake_id = card.get("wake_id")
+    for event in card.get("events") or (None,):
+        prior = _LOGGED.get((wake_id, event)) if wake_id else None
+        if prior == "dropped" or prior == action:
+            continue
+        if _log_release({
+            "wake_id": wake_id, "card": card.get("task_id"), "board": card.get("board") or "default",
+            "kinds": card.get("kinds"), "delegation": card.get("delegation_id"),
+            "enqueued_at": card.get("enqueued_at"), "released_at": now,
+            "status_at_enqueue": card.get("status_at_enqueue"), "status_at_release": status,
+            "session_busy_at_enqueue": metadata.get(BUSY_META_KEY),
+            "session_id": str(metadata.get("gateway_session_id") or "") or None,
+            "class": cls, "action": action, "stage": stage,
+            **({"handback_action": card["handback_action"]} if card.get("handback_action") else {}),
+            **({"fork_died": True} if card.get("fork_died") else {}),
+            **({"revises": prior} if prior else {}),
+            **({"event": event} if event is not None else {}), **more}) and wake_id:
+            _remember(_LOGGED, (wake_id, event), action)
+
+
+def load_parked() -> None:
+    """Blocking, in the gateway's own home: take over what the gateway before this one left. Once per home."""
+    global _parked_path
+    from hermes_constants import get_hermes_home
+
+    path = get_hermes_home() / "gateway" / PARKED_FILENAME
+    with _PARKED_LOCK:
+        if path == _parked_path:
+            return
+        PARKED.clear()
+        try:
+            PARKED.update({(board, task_id, event): (kind, status, float(at)) for board, task_id, event, kind, status, at
+                           in read_json_or_empty(path).get("rows") or ()})
+        except (TypeError, ValueError) as exc:   # another version's file: its rows are lost, the wakes are not
+            logger.warning("kanban wake rows: cannot read %s: %s", path, exc)
+        _parked_path = path
+
+
+def save_parked() -> None:
+    """Blocking. A failed write costs a row only if the gateway stops before the owner side's pass."""
+    with _PARKED_LOCK:
+        if _parked_path is None:
+            return
+        try:
+            atomic_json_write(_parked_path, {"rows": [[*key, *row] for key, row in list(PARKED.items())]}, indent=None)
+        except OSError as exc:
+            logger.warning("kanban wake rows: cannot save %s: %s", _parked_path, exc)
+
+
+def note_handed(task_id: Any, events: Iterable[Any]) -> None:
+    """On the event loop. The save is not awaited: a handed wake never waits for its record."""
+    events = set(events)
+    for event in events:
+        _remember(_HANDED, (task_id, event), True)
+    parked = [key for key in list(PARKED) if key[1] == task_id and key[2] in events]
+    for key in parked:
+        PARKED.pop(key, None)
+    if parked:
+        asyncio.get_running_loop().run_in_executor(None, save_parked)
+
+
+def note_accepted(event: Any) -> None:
+    """A chat, or its wake window, took the wake *event*."""
+    for card in (getattr(event, "metadata", None) or {}).get(META_KEY) or ():
+        note_handed(card.get("task_id"), card.get("events") or ())
+
+
+def log_unsent(board: Optional[str], task_id: str, kind: str, event: int, *, cls: str, stage: str,
+               status: Optional[str] = None, now: Optional[float] = None) -> None:
+    """The row of an event dropped before a wake was sent for it, once per event. None when another wake of the event
+    was handed on: that one has the row."""
+    if (task_id, event) in _HANDED:
+        return
+    now = time.time() if now is None else now
+    _log_card({"wake_id": f"{board or 'default'}|{event}", "board": board, "task_id": task_id, "kinds": [kind],
+               "events": [event], "enqueued_at": now}, {}, action="dropped", cls=cls, stage=stage, now=now, status=status)
+
+
+def log_line(card: dict, item: dict, sub: dict, thread_id: Any) -> None:
+    """The row of an event the chat of *sub* got as a plain line in *thread_id*, with no wake.
+    ``profile``: the one whose bot sent it, when the subscription names one."""
+    now = time.time()
+    where = {"chat": _chat_name(sub.get("platform"), sub.get("chat_id"), thread_id)}
+    if sub.get("notifier_profile"):
+        where["profile"] = sub["notifier_profile"]
+    _log_card({"wake_id": f"{card.get('board') or 'default'}|{item['event_id']}", "board": card.get("board"),
+               "task_id": card["task_id"], "kinds": [item["kind"]], "events": [item["event_id"]], "enqueued_at": now},
+              {}, action="delivered", cls=LIVE, stage="line", now=now, **where)
+
+
+def log_replaced(gone: Any, by: Any, cls: str = REPLACED) -> None:
+    """The rows of a wake that takes no turn of its own: *by* has its card's slot in the chat's queue."""
+    kept = getattr(by, "metadata", None) or {}
+    ids = {c.get("task_id"): c.get("wake_id") for c in kept.get(META_KEY) or ()}
+    other = kept.get("wake_name") or kept.get("wake_sub") or getattr(by, "wake_kind", None)   # a wake without an id
+    meta = getattr(gone, "metadata", None) or {}
+    for card in meta.get(META_KEY) or ():
+        _log_card(card, meta, action="replaced", cls=cls, stage="queue", now=time.time(),
+                  replaced_by=ids.get(card.get("task_id")) or other)
+
+
+def carry_cards(digest: Any, event: Any) -> dict:
+    """*digest* takes over the card entries of *event*, for their rows when it is delivered. Not their text: the
+    digest has what it shows of it. An event that went straight to the chat keeps it, one line: :func:`_drop_digest_lines`
+    compares it. Returns the digest's state."""
+    cards = (getattr(event, "metadata", None) or {}).get(META_KEY) or ()
+    if cards:
+        digest.metadata[META_KEY] = [*(digest.metadata.get(META_KEY) or ()), *(
+            c if c.get("handback_action") == STRAIGHT else {**c, "text": ""} for c in cards)]
+    return digest._wake_digest
 
 
 #: Off switch, read per release (no restart): while this file exists under the fleet root, the three
@@ -365,6 +541,8 @@ def _classify(card: dict, status: Optional[str], session_id: str) -> str:
         if prior is not None and prior != card.get("wake_id"):
             return REDUNDANT
     since = card.get("enqueued_at")
+    if card.get("handback_action") == STRAIGHT:   # its card is the event itself, which is older than its line
+        since = card.get("event_ts") or since
     if session_id and since is not None:
         try:
             if kinds == ["schedule_elapsed"] and _session_acted(
@@ -381,7 +559,7 @@ def _drops(card: dict, cls: str, drops_off: bool = False) -> bool:
     """Terminal and notice classes drop every wake (t_07ffc6cb, t_05badfca). Superseded and redundant
     drop a BOOMERANG wake (it carries a delegation; its read is already on the card); for every other
     wake, and for every wake while the :data:`DROPS_OFF` switch is set, they are logged only."""
-    if card.get("delegation_id") and card.get("handback_action") not in (None, "surface"):
+    if card.get("delegation_id") and card.get("handback_action") not in (None, "surface", STRAIGHT):
         # Prism 914ed5501793: the same exemption as the send-time guard (_deliver_one): only a surface
         # (or a legacy row with no action) goes stale. A superseded_read, a lost-wake resurface or a write
         # receipt is delivered on a moved card on purpose, and it is the only copy of the child's read.
@@ -397,14 +575,53 @@ def _drops(card: dict, cls: str, drops_off: bool = False) -> bool:
     return cls in (STALE_SUPERSEDED, REDUNDANT) and bool(card.get("delegation_id")) and not drops_off
 
 
+def _close_dropped(card: dict, cls: str, status: Optional[str]) -> None:
+    """t_bde160ae: the reason of a drop at release, on the ledger row of an event that went straight to the chat."""
+    from gateway import kanban_boomerang_wake as ah
+    from gateway.kanban_watchers_common import _run_in_fresh_context
+
+    why = (f"the card is {status}" if cls in (STALE_TERMINAL, STALE_NOTICE)
+           else f"the chat acted on the card after this event ({cls})")
+    try:   # an empty context: the claim is in the gateway's own state, not in that of the profile that runs the turn
+        _run_in_fresh_context(lambda: ah.BoomerangWakeState().update_claim(
+            card["claim_key"], outcome="dropped", reason=why))
+    except Exception as exc:  # health: allow BLE001 -- the release log has the drop too
+        logger.warning("kanban wake freshness: drop of %s not in the ledger: %s", card.get("claim_key"), exc)
+
+
+def _drop_digest_lines(event: Any, judged: list) -> set:
+    """t_bde160ae: a combined message that waited behind the chat's turn loses the line of each card whose wakes all went
+    straight to the chat and are all overtaken. *judged*: ``(card, overtaken)``. Every other line stays whole, also one
+    that holds a text with no entry, and so does a message that is no longer the digest's own text. Returns the cards whose
+    line is gone."""
+    from gateway.run_busy import _render_wake_digest
+
+    state = getattr(event, "_wake_digest", None)
+    if not state or event.text != _render_wake_digest(state):
+        return set()
+    gone = set()
+    for task_id, line in state["cards"].items():
+        wakes = [old and card.get("handback_action") == STRAIGHT for card, old in judged if card.get("task_id") == task_id]
+        # A text kept from the card's queue slot, a helper's read or an older event, has no entry (Prism a862afbae078).
+        judged_texts = [card.get("text") for card, _old in judged if card.get("task_id") == task_id]
+        own = all(read in judged_texts for read in line.get("full") or ())
+        if own and all(wakes) and len(wakes) == len(line["kinds"]):   # a wake in the line that left no entry keeps it
+            gone.add(task_id)
+    if gone:
+        state["cards"] = {task_id: line for task_id, line in state["cards"].items() if task_id not in gone}
+        event.text = _render_wake_digest(state)
+    return gone
+
+
 def filter_event(event: Any, *, now: Optional[float] = None, stage: str = "dequeue") -> bool:
     """Re-check a wake event's cards at release. Returns True to DROP the event.
 
     Narrows ``event.text`` to the cards that are still live when only some went
-    stale. Leaves the event alone when it carries no card metadata or when its
-    text no longer equals the rendered cards (a human message merged into it);
+    stale (:func:`_drop_digest_lines` for a combined message). Leaves the event
+    alone when it carries no card metadata or when its text no longer equals the rendered cards (a human message merged into it);
     a busy-queue fold note at the end does not count as a merge. Every card of a
-    wake is logged once to the release log with its class (t_a5b60f4b).
+    wake is logged once to the release log with its class (t_a5b60f4b). ``stage="window"``: the wake goes on to
+    the chat's queue, so only a drop is its outcome.
     """
     if filter_obligations(event, now=now):
         return True
@@ -417,7 +634,7 @@ def filter_event(event: Any, *, now: Optional[float] = None, stage: str = "deque
     session_id = str(metadata.get("gateway_session_id") or "")
     released_at = time.time() if now is None else now
     drops_off = release_drops_off()
-    live, rows = [], []
+    live, rows, read = [], [], []
     for card in cards:
         try:
             status = read_status(card.get("board"), str(card.get("task_id") or ""))
@@ -425,51 +642,48 @@ def filter_event(event: Any, *, now: Optional[float] = None, stage: str = "deque
             logger.debug("kanban wake freshness: cannot read %s (%s); keeping it",
                          card.get("task_id"), exc)
             status = None
-        cls = _classify(card, status, session_id)
-        drop = not merged and _drops(card, cls, drops_off)
+        read.append((card, status, _classify(card, status, session_id)))
+    gone = _drop_digest_lines(event, [(c, _drops(c, cls, drops_off)) for c, _status, cls in read]) if merged else set()
+    for card, status, cls in read:
+        drop = card.get("task_id") in gone if merged else _drops(card, cls, drops_off)
         if drop and cls in (STALE_TERMINAL, STALE_NOTICE):
             for k in card.get("kinds") or []:
                 log_dropped(str(card.get("task_id")), k, card.get("event_ts"), stage, status, now)
+        if drop and card.get("claim_key"):
+            _close_dropped(card, cls, status)
         if not drop:
             live.append(card)
         rows.append((card, cls, status, drop))
-    if not merged and len(live) != len(cards):
-        if live:
+    # A combined message can still hold a wake that has no entry here (Prism 5bb39e42500c).
+    left = bool(live or (merged and (event._wake_digest["cards"] or event._wake_digest["other"])))
+    if left and len(live) != len(cards):
+        if not merged:
             event.text = "\n\n".join(str(c.get("text") or "") for c in live)
-            event.metadata[META_KEY] = live
+        event.metadata[META_KEY] = live
+    digest = metadata.get(DIGEST_ID_KEY)
+    source = getattr(event, "source", None)
+    message = {"chat": _chat_name(*(getattr(source, k, None) for k in ("platform", "chat_id", "thread_id")))}
+    if digest or len(live) > 1:
+        message.update(message=digest or live[0].get("wake_id"), message_cards=len({c.get("task_id") for c in live}))
     for card, cls, status, drop in rows:
         wake_id = card.get("wake_id")
-        action = "dropped" if drop else "delivered"
-        prior = _LOGGED.get(wake_id) if wake_id else None
-        # One row per wake and outcome: a second check of the same wake writes nothing more, except that a
-        # wake logged delivered and dropped by a later check gets its drop row; the last row per wake_id is
-        # the final outcome (Prism a385ed83c073).
-        if prior == "dropped" or prior == action:
-            continue
-        if wake_id:
-            _remember(_LOGGED, wake_id, action)
         memo_key = (card.get("board") or "", card.get("task_id"), card.get("delegation_id"))
-        if card.get("delegation_id"):
+        if card.get("delegation_id") and not digest:
             if not drop:
                 _remember(_RELEASED, memo_key, wake_id)
             elif _RELEASED.get(memo_key) == wake_id:
                 _RELEASED.pop(memo_key, None)   # never released after all: a later wake is not redundant
-        _log_release({
-            "wake_id": wake_id, "card": card.get("task_id"), "board": card.get("board") or "default",
-            "kinds": card.get("kinds"), "delegation": card.get("delegation_id"),
-            "enqueued_at": card.get("enqueued_at"), "released_at": released_at,
-            "status_at_enqueue": card.get("status_at_enqueue"), "status_at_release": status,
-            "session_busy_at_enqueue": metadata.get(BUSY_META_KEY), "session_id": session_id or None,
-            "class": cls, "action": action, "stage": stage,
-            **({"handback_action": card["handback_action"]} if card.get("handback_action") else {}),
-            **({"fork_died": True} if card.get("fork_died") else {}),
-            **({"revises": prior} if prior else {}),
+        if stage == "window" and not drop:
+            continue
+        _log_card(
+            card, metadata, action="dropped" if drop else "delivered", cls=cls, stage="digest" if digest else stage,
+            now=released_at, status=status, **({} if drop else message),
             **({"drops_off": True} if drops_off and cls in (STALE_SUPERSEDED, REDUNDANT, STALE_REPARKED) else {}),
             # Prism b2bc0ac2d618: a dropped boomerang turn is the only full copy of the child's read (the card
             # comments carry the capped summary). Kept here, not on the card (child text stays out of comments).
             **({"dropped_text": card.get("text")} if drop and card.get("delegation_id") else {}),
-            **({"merged": True} if merged else {})})
-    return not merged and not live
+            **({"merged": True} if merged and not digest else {}))
+    return not left
 
 
 async def drop_stale(event: Any) -> bool:

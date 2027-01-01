@@ -463,6 +463,10 @@ class SessionMaintenance(Protocol):
         """Note every archive the messages of these deleted sessions point at as a ``retired_candidates("spillover")`` now, before ``drop_deleted_rows`` takes the first message, which would note it as it goes. An id that a session has again, or whose messages are gone, notes nothing. Whether one of them has messages left."""
         ...
 
+    def index_archives(self, *, budget_s: float) -> bool:
+        """Get the store ready to answer ``messages.archives_named`` and ``admissions.history_mentions`` at once -> whether it is. A store from before one of them has all its messages read for that, once: in short reads, for about ``budget_s`` seconds, and the next call, of any process, carries on."""
+        ...
+
     def drop_deleted_rows(self, *, budget_s: float) -> Optional[bool]:
         """Take out of the store the messages of deleted sessions that the delete, of any process, left behind: a delete removes the session at once, and no read finds its messages from then on, but the rows of a large one go after it in short writes. It works for about ``budget_s`` seconds, off the write lock for as long as it was on it, and the next call carries on. True when it took out the last one, False when some are left, None when there was none. A session whose messages cannot be deleted holds up no other: what stopped it is raised once the others are done."""
         ...

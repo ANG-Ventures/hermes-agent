@@ -12,7 +12,7 @@ import sqlite3
 import sys
 import threading
 import time
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -554,7 +554,7 @@ def add_notify_sub(
     insert_chat_type = chat_type or "dm"
     now = int(time.time())
     outcome = "added"
-    with _kbc.write_txn(conn):
+    with _kbc.write_txn(conn, allow_nested=True):
         if not also:
             decision, others = _notify_sub_admission(
                 conn, task_id=task_id, platform=platform, chat_id=chat_id,
@@ -756,6 +756,41 @@ def add_notify_sub(
             )
     record_home(conn, task_id)
     return outcome
+
+
+def resubscribe_home(conn: sqlite3.Connection, task_id: str, *, seen: Optional[int] = None) -> None:
+    """In the transaction that takes a card out of ``done``/``archived``: subscribe its home chat again, as a create
+    from that chat does. The gateway removed the row after it delivered the close (``NOTIFY_SUB_FINAL_STATUSES``).
+    Resolved from the card's home and not from a copy of the old row, so a card closed under any version gets it.
+    ``seen``: the newest event the chat is not owed; None: the card's newest. A home that is no chat gets no row, and
+    a failure costs the reopen nothing but the row."""
+    try:
+        # A row still here may be one the gateway is about to remove: it names the row by the ``made`` it read.
+        if conn.execute("UPDATE kanban_notify_subs SET made = lower(hex(randomblob(8))) WHERE task_id = ?",
+                        (task_id,)).rowcount:
+            return
+        from agent.runtime_scope import bind_profile_scope
+        from tools.kanban_tools import _redirect_excluded_chat, routable_home_target
+        from hermes_cli.profiles import get_profile_dir, profile_matches_home
+
+        session_id, boomerang = conn.execute("SELECT session_id, boomerang_wake FROM tasks WHERE id = ?",
+                                             (task_id,)).fetchone()
+        target = routable_home_target(session_id, wake=True if boomerang else None)
+        if target is None:
+            return
+        # The excluded chats are those of the home's profile, whichever profile reopens the card. Bound only for another
+        # profile: the first bind of a process takes 0.5 s, and the board is locked here.
+        owner = target["notifier_profile"]
+        with (nullcontext() if profile_matches_home(owner)
+              else bind_profile_scope(get_profile_dir(owner), hydrate_secrets=False)):
+            target = _redirect_excluded_chat(task_id, target)
+        if target is None:
+            return
+        add_notify_sub(conn, task_id=task_id, **target)
+        if seen is not None:
+            conn.execute("UPDATE kanban_notify_subs SET last_event_id = ? WHERE task_id = ?", (seen, task_id))
+    except Exception as exc:  # health: allow BLE001 -- a subscription never fails the reopen; logged
+        _kb._log.warning("kanban: %s reopened, its home chat not subscribed (%s: %s)", task_id, type(exc).__name__, exc)
 
 
 def subscribe_chat(task_id: str, board: Optional[str], fields: Mapping[str, Any]) -> bool:
@@ -1109,6 +1144,16 @@ def read_wake_card(task_id: str, event_id: int, *, board: Optional[str] = None) 
                         comments=_kb.list_comments(conn, task_id))
 
 
+def write_helper_answer(task_id: str, event_id: int, kind: str, record: dict, *, board: Optional[str] = None) -> bool:
+    """Append the one ``kind`` event that answers the wake on ``event_id``. False when it has one: the first stands."""
+    with _kbc.connect_closing(board=board) as conn, _kb.write_txn(conn):
+        for row in conn.execute("SELECT payload FROM task_events WHERE task_id = ? AND kind = ?", (task_id, kind)):
+            if json.loads(row["payload"] or "{}").get("claim_event_id") == event_id:
+                return False
+        _kb._append_event(conn, task_id, kind, record)
+    return True
+
+
 def board_events_after(cursor: Optional[int], *, board: Optional[str] = None,
                        conn: Optional[sqlite3.Connection] = None) -> list:
     """``[new cursor, events]`` of a board's ``task_events`` with ``id > cursor``, at most 200, payloads decoded
@@ -1285,6 +1330,7 @@ def notifier_wakes(conn, *, task_id, platform, chat_id, thread_id, action, refs=
         if action == "claim":
             held = {}
             waiting = False
+            wakes.reopen_unstarted(conn, task_id=task_id, recipient=recipient, event_ids=event_ids)
             for row in wakes.open_for(conn, recipient=recipient, task_id=task_id):
                 if row.cause_event_id not in event_ids or row.state == "deferred":
                     continue

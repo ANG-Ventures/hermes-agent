@@ -51,6 +51,82 @@ def test_lost_resurface_failed_send_is_queued_and_delivered_once_by_reconcile(en
     assert len(env["dispatched"]) == 1
 
 
+@pytest.mark.parametrize("refused", [False, True])
+def test_a_wake_of_a_busy_session_never_says_failed_and_its_line_is_logged(env, caplog, refused):
+    """t_afe3da49: a handover refused once is tried again, so "boomerang-wake failed" was false; and a line that was
+    posted left no trace in the log (12-31: which of the two went out could not be told from it)."""
+    tid = boom._card(env)
+    boom._worker_close(tid)
+    entry = boom._claimed_entry(env, tid)
+    env["adapter"].fail_turns = int(refused)
+
+    async def busy(*_args, **_kw):
+        raise ah.ParentStillBusy(300.0)
+
+    env["monkeypatch"].setattr(ah, "parent_resolver", busy)
+    with caplog.at_level("INFO", logger="gateway.kanban_boomerang_wake"):
+        asyncio.run(boom._REAL_RUN_ENTRY(env["runner"], entry, ah.BoomerangWakeState()))
+    line = (f"boomerang-wake {tid}: no helper ran (this session was busy for 300 s); "
+            + ("the wake is not handed over yet" if refused else f"{wq.HANDED_OVER} here instead; whether a turn ran "
+                                                                 "on it is not known"))
+    assert env["adapter"].sent == [line]
+    assert (f"kanban boomerang-wake: line for {tid} posted: 'boomerang-wake', wake handed over: "
+            + ("not said" if refused else "yes")) in caplog.messages
+    asyncio.run(ah.reconcile(env["runner"]))
+    assert [t.text for t in env["adapter"].handled] == [f"Task {tid} wake"]   # the wake carried on either way
+
+
+@pytest.mark.parametrize("reason, cause", [
+    ("child failed: dispatch failed: no usable lane", "no usable lane"),
+    ("child failed: rate_limit", "rate_limit"),
+    ("child timeout: 900 s", "child timeout: 900 s"),
+    ("child failed: ", "no reason given"),
+])
+@pytest.mark.parametrize("turn", ["accepted", "accepted, line for another chat", "still owed", "given up on"])
+def test_a_helper_that_failed_is_a_failed_wake_only_once_the_wake_was_given_up_on(env, reason, cause, turn):
+    """t_24fbef58: the chat got "boomerang-wake failed" and then the original wake, so the work carried on."""
+    tid = boom._card(env)
+    boom._worker_close(tid)
+    entry = boom._claimed_entry(env, tid, state=ah.STATE_RUNNING)
+    env["adapter"].fail_turns = int(turn == "still owed")
+    if turn == "given up on":
+        async def refuse(*_args):
+            ah._SEND_FAILURE.get({}).update(error="no", permanent=True)
+            return False
+        env["monkeypatch"].setattr(ah, "resurface", refuse)
+    if turn == "accepted, line for another chat":
+        env["monkeypatch"].setattr(wq, "_route_is_home", lambda *_a: False)
+    asyncio.run(ah._fail(env["runner"], entry, reason, ah.BoomerangWakeState(), fork_died=True))
+    why, unknown = f"boomerang-wake {tid}: no helper handled it ({cause}); ", "; whether a turn ran on it is not known"
+    assert env["adapter"].sent == [{
+        "accepted": why + "the wake was handed over here instead" + unknown,
+        "accepted, line for another chat": why + "the wake was handed over to the card's owner session, not to this chat"
+                                           + unknown,
+        "still owed": why + "the wake is not handed over yet",
+        "given up on": f"⚠️ boomerang-wake failed {tid}: {reason}"}[turn]]
+    asyncio.run(ah.reconcile(env["runner"]))
+    assert [t.text for t in env["adapter"].handled] == ([] if turn == "given up on" else [f"Task {tid} wake"])
+    assert len(env["adapter"].sent) == 1
+
+
+@pytest.mark.parametrize("why", ["ended", "permanent", "busy"])
+def test_a_busy_sessions_line_says_failed_once_the_wake_can_no_longer_be_handed_over(env, why):
+    """The line goes out in the same pass that learns the turn has nowhere to land."""
+    tid = boom._card(env)
+    row = {"task_id": tid, "board": None, "route": {"platform": "discord", "chat_id": "c1"}, "parts": ["turn", "line"],
+           "home_sid": "gone", "turn": "wake", "action": "land", "created_at": time.time(),
+           "line": f"⚠️ boomerang-wake failed {tid}: busy", **wq.no_helper_lines(tid, "busy", 300.0)}
+
+    async def refuse(*_args):
+        ah._SEND_FAILURE.get({}).update(error="no", permanent=why == "permanent")
+        return False
+
+    env["monkeypatch"].setattr(ah, "resurface", refuse)
+    env["monkeypatch"].setattr(ah, "_ended_home", lambda *_a: {"end_reason": "closed"} if why == "ended" else None)
+    asyncio.run(ah._deliver_one(env["runner"], ah.BoomerangWakeState(), "del-1", row, backoff=True))
+    assert env["adapter"].sent == [row["owed_line"] if why == "busy" else row["line"]]
+
+
 @pytest.mark.parametrize("reason, delivered, line", [
     ("gateway restart, retry spent", True,
      "boomerang-wake {tid}: helper cut by a gateway restart (retry spent); " + boom.HANDED_OVER),
@@ -195,6 +271,8 @@ ROWS = {
     "stored before t_b43bcc62": {**wq.lost_lines("t_1", "gateway restart, retry spent"),
                                  "delivered_line": OLD + "this session",
                                  "delivered_away_line": OLD + "the card's owner session, not to this chat"},
+    "busy": wq.no_helper_lines("t_1", "child failed: dispatch failed: busy", 300.0),
+    "not handled": wq.no_helper_lines("t_1", "child failed: rate_limit"),
     "busy, stored before t_b43bcc62": {
         "line": "⚠️ boomerang-wake failed t_1: busy",
         "delivered_line": "boomerang-wake t_1: no helper ran (this session was busy for 300 s); the wake was delivered "
@@ -217,7 +295,7 @@ def test_no_line_of_an_accepted_wake_says_delivered(monkeypatch, row, home, late
     post = AsyncMock(return_value=True)
     monkeypatch.setattr(ah, "post_line", post)
     handback = {"task_id": "t_1", "delegation_id": "d", **ROWS[row]}
-    assert asyncio.run(wq.send_part(None, None, handback, ah.PART_LINE, {}, handled=False, arrived=True, turn_failed=False))
+    assert asyncio.run(wq.send_part(None, None, handback, ah.PART_LINE, {}, handled=False, arrived=True, turn_failure=None))
     text = post.await_args.args[2]
     assert "delivered" not in text.lower()
     assert "the wake was handed over" in text and "; whether a turn ran on it is not known" in text
@@ -264,7 +342,7 @@ def test_a_read_that_never_returns_keeps_one_thread_and_no_later_line_waits_for_
         for _ in range(5):
             began = time.monotonic()
             await wq.send_part(None, None, {"task_id": "t_1", "delegation_id": "d", **ROWS["cut"]}, ah.PART_LINE, {},
-                               handled=False, arrived=True, turn_failed=False)
+                               handled=False, arrived=True, turn_failure=None)
             waits.append(time.monotonic() - began)
 
     monkeypatch.setattr(wq, "_route_is_home", hangs)
@@ -286,3 +364,80 @@ def test_a_read_that_never_returns_keeps_one_thread_and_no_later_line_waits_for_
     monkeypatch.setattr(wq, "_later_wake", lambda *_a: "")
     asyncio.run(lines())   # it ended: the next line reads again
     assert post.await_args.args[2].endswith(boom.HANDED_OVER)
+
+
+def test_twenty_lines_at_once_share_one_read_that_never_returns(monkeypatch):
+    release, started = threading.Event(), []
+
+    def hangs(*_args):
+        started.append(threading.current_thread())
+        release.wait(30)
+
+    async def lines():
+        began = time.monotonic()
+        await asyncio.gather(*(wq.send_part(
+            None, None, {"task_id": f"t_{n}", "delegation_id": "d", **wq.lost_lines(f"t_{n}", "timeout")}, ah.PART_LINE, {},
+            handled=False, arrived=True, turn_failure=None) for n in range(20)))
+        return time.monotonic() - began
+
+    monkeypatch.setattr(wq, "_route_is_home", hangs)
+    monkeypatch.setattr(wq, "_later_wake", hangs)
+    monkeypatch.setattr(wq, "WORDING_WAIT_S", 1.0)
+    post = AsyncMock(return_value=True)
+    monkeypatch.setattr(ah, "post_line", post)
+    try:
+        took = asyncio.run(lines())
+        assert sorted(c.args[2] for c in post.await_args_list) == sorted(
+            f"boomerang-wake t_{n}: no helper result (timeout); the wake was handed over; whether a turn ran on it is not known"
+            for n in range(20))
+        assert len(started) == 1
+        assert len([t for t in threading.enumerate() if t.name.startswith("wake-line-read")]) == 1
+        assert took < 10.0   # they wait side by side, not one after another
+    finally:
+        release.set()
+    wq._unanswered.result(5)
+
+
+@pytest.mark.parametrize("call", ["reconcile", "dispatch"])
+def test_a_slow_board_read_that_holds_the_state_lock_does_not_stop_the_loop(env, call):
+    """t_5d874120: both built their state object on the loop, and building it takes ``_LOCK``."""
+    tid = boom._card(env)
+    boom._worker_close(tid)
+    boom._kill(env, boom._claimed_entry(env, tid, state=ah.STATE_RUNNING))
+    with kb.connect_closing() as conn, kb.write_txn(conn):
+        kb._append_event(conn, tid, "completed", {})
+        event = kb.list_events(conn, tid)[-1]
+    held, release = threading.Event(), threading.Event()
+
+    def slow_read():
+        with ah._LOCK:
+            held.set()
+            release.wait(5)   # a loop that is stopped cannot set it
+
+    async def go():
+        ah._INFLIGHT.clear()
+        if call == "reconcile":
+            work = asyncio.ensure_future(ah.reconcile(env["runner"]))
+        else:
+            work = asyncio.ensure_future(ah.dispatch(
+                env["runner"], board=None, task={"id": tid, "title": "card"}, event_id=event.id, kind="completed",
+                event_ts=event.created_at, disposition=boom.Disposition("auto", "fork", 4, "completed"), wake_text="wake",
+                home_sid=env["group"].session_id, route={"platform": "discord", "chat_id": boom.CHAT}, path="test"))
+        for _ in range(20):
+            await asyncio.sleep(0.01)
+        ticked_while_held = ah._LOCK.locked() and not release.is_set() and not work.done()
+        release.set()
+        result = await work
+        await asyncio.gather(*ah._INFLIGHT.values())
+        return ticked_while_held, result
+
+    holder = threading.Thread(target=slow_read)
+    holder.start()
+    assert held.wait(5)
+    try:
+        ticked_while_held, result = asyncio.run(go())
+    finally:
+        release.set()
+        holder.join(5)
+    assert ticked_while_held
+    assert result == 1   # and the work itself is done: the cut wake is taken up, the event is claimed

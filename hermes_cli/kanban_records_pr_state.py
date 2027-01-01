@@ -34,6 +34,9 @@ class Hold:
     held_head: Optional[str]
     board: str
     operator_heads: Optional[str] = None  # a board no writer has opened since the upgrade lacks the column
+    session: Optional[str] = None   # these three: None = unknown, '' = the setter gave none
+    until: Optional[str] = None
+    set_head: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -353,39 +356,41 @@ def _alter(c, db, source, target, changed, where, **new):
 _PARENT_AT = re.compile(r'(?:([\w.-]+/[\w.-]+))?#([1-9]\d*)@([0-9a-f]{7,40})\b.*', re.I)
 
 
-def _stack(c, target, sources, by, proof, *, head, late, local, replay, changed):
+def _stack(c, target, sources, by, proof, *, head, spent, local, replay, changed):
     """The links of a ``#N@sha`` line, for the card's PRs in the repo of ``target``, the parent: a branch is cut from its own. When
     the parent is the card's PR too, only the later ones wait for it, or a chain of PRs could wait for each other. Its
     row can come after the line was read: the link the line gave an older PR then ends. ``to_head`` marks such a link.
-    The PRs in ``late`` get no new one."""
+    One in ``spent`` gets no new one."""
     for child in sources:
         if child[0] != target[0] or child == target:
             continue
         if target in sources and child[1] < target[1]:
             _alter(c, 'main' if local else links_db(c), child, target, changed, 'to_head IS NOT NULL',
                    ended_at=int(time.time()))
-        elif child not in late:
+        elif child not in spent:
             yield _link(c, child, target, by, proof, local=local, replay=replay, head=head, changed=changed)
 
 
 class _Row(NamedTuple):
     """A PR the card implements or did. ``since`` is the earliest it can have had the PR: a hand-back is recorded at its
-    end, so its PR counts from the start of its run. ``pr-link`` gives the card the PR when it runs."""
+    end, so its PR counts from the start of its run. ``pr-link`` gives the card the PR when it runs. ``given`` is when it
+    got the PR: a rebuilt row has the start of the run as ``created_at``, and the hand-back was at the run's end."""
     pr: tuple
     given: int
     since: int
     ended: Optional[int]
-    replaced: bool
+    reason: Optional[str]
 
 
 def _history(c, tid, merged):
     """``merged``: when GitHub says a PR merged. Nothing ends the row of a recorded PR when it merges."""
     rows = [_Row((row[0], row[1]), *row[2:]) for row in c.execute(
-        """SELECT p.repo,p.number,p.created_at,min(p.created_at,coalesce(r.started_at,p.created_at)),p.ended_at,
-                  p.end_reason IS 'superseded'
+        """SELECT p.repo,p.number,CASE WHEN p.created_at<=r.started_at THEN coalesce(r.ended_at,p.created_at)
+                  ELSE p.created_at END,min(p.created_at,coalesce(r.started_at,p.created_at)),p.ended_at,
+                  p.end_reason
            FROM card_prs p LEFT JOIN task_runs r ON r.id=p.run_id AND r.task_id=p.task_id AND p.source!='verb'
            WHERE p.task_id=? AND p.role='implements' ORDER BY p.id""", (tid,))]
-    return [row._replace(ended=merged.get(row.pr)) if row.ended is None else row for row in rows]
+    return [row._replace(ended=merged[row.pr], reason='merged') if row.ended is None and row.pr in merged else row for row in rows]
 
 
 def _parks(c, tid):
@@ -413,26 +418,45 @@ def _had(rows, at):
 
 
 def _child(every, repo, at, sources, parks):
-    """The one PR of ``sources`` that a line without its child is about: the card's only one of then, or the one that
-    replaced it: the successor its last park names, or without a park (events are pruned) the only one the card had
-    when it was superseded. Once the PR has merged, no later one takes up its wait. ``repo``: the line is about a PR
-    of that one, but a park can name a successor in another."""
+    """The one PR of ``sources`` that a line without its child is about: the card's only one of then, or when that left
+    the card, the one after it: the successor its last park names, or without a park (it was reassigned, or the event is
+    pruned) the only one the card had then or got next. Once the PR has merged, no later one takes up its wait.
+    ``repo``: the line is about a PR of that one, but a park can name a successor in another."""
     rows = [row for row in every if repo in (None, row.pr[0])]
     prs = {row.pr for row in _had(rows, at)}
     while len(prs) == 1:
         pr, = prs
         if pr in sources:
             return pr
-        last = next((row for row in reversed(every) if row.pr == pr), None)
-        if last is None or not last.replaced:
+        gone = sorted((row for row in every if row.pr == pr), key=lambda row: row.ended)
+        if not gone or any(row.reason == 'merged' for row in gone):
             return None
         named = max((i for i, (closed, _) in enumerate(parks) if closed == pr), default=None)
-        if named is not None:
+        if gone[-1].reason == 'superseded' and named is not None:
             prs, parks = {parks[named][1]}, parks[named + 1:]   # only later parks: two PRs can replace each other
         else:
             rows = [row for row in rows if row.pr != pr]
-            prs = {row.pr for row in _had(rows, last.ended)}
+            prs = {row.pr for row in _had(rows, gone[-1].ended)}
     return None
+
+
+def _spent(rows, at, target):
+    """The PRs that the card got after each PR a ``stacked-on:`` line of ``at`` is about had merged. Only a merge spends
+    the line: when a PR left the card without one, the line is about the next PR the card got."""
+    rows = [row for row in rows if row.ended is None or row.ended >= at]
+    others = [row for row in rows if row.pr != target and row.pr[0] == target[0]]
+    merged = {row.pr: row.ended for row in rows if row.reason == 'merged'}
+    about = _had(others, at)
+    for row in about:   # grows
+        if row.pr not in merged:
+            later = [r for r in others if r != row and row.ended is not None and r.given >= row.ended]
+            if not later:
+                return set()
+            following = min(later, key=lambda r: r.given)
+            if following not in about:   # two PRs that left can have the same next one
+                about.append(following)
+    last = max((merged[row.pr] for row in about if row.pr in merged), default=None)
+    return set() if last is None else {row.pr for row in rows} - {row.pr for row in rows if row.since <= last}
 
 
 def _comment_links(c, tid, body, by, proof, *, local=False, said_at=None, changed=None, merged=None):
@@ -454,16 +478,11 @@ def _comment_links(c, tid, body, by, proof, *, local=False, said_at=None, change
             continue
         repo = next(iter(repos)) if value.startswith('#') else None
         if parent:
-            # Read again, the line also counts for a PR opened since: it is often posted before the PR. Not for one the
-            # card got after the last PR it was about had merged.
+            # Read again, the line also counts for a PR opened since: it is often posted before the PR. Not for one
+            # opened after each PR it was about had merged.
             target = _key(repo or parent[1], int(parent[2]))
-            then = _had([row for row in history if row.pr != target and row.pr[0] == target[0]], said_at)
-            late = ()
-            if then and all(row.ended is not None and not row.replaced for row in then):
-                last = max(row.ended for row in then)
-                late = set(sources) - {row.pr for row in history if row.since <= last and (row.ended is None or row.ended >= said_at)}
-            made += _stack(c, target, sources, by, _written_as(proof), head=parent[3].lower(), late=late,
-                           local=local, replay=replay, changed=changed)
+            made += _stack(c, target, sources, by, _written_as(proof), head=parent[3].lower(),
+                           spent=_spent(history, said_at, target), local=local, replay=replay, changed=changed)
             continue
         try:
             if len(parts) == 2:
@@ -661,7 +680,61 @@ def _text(value):
     return value.strip()
 
 
-def _set(c, key, row, proof, *, importing=False):
+_SAID = ('session', 'until', 'set_head')
+
+
+def _said(row):
+    """What the setter said beside the reason, per :data:`_SAID`: None when the caller does not know it, '' for none."""
+    values = [row.get(name) for name in _SAID]
+    if not all(v is None or isinstance(v, str) for v in values):
+        raise ValueError('expected text in session, until and set_head')
+    session, until, head = (v.strip() if v else v for v in values)
+    return session, until, _sha(head) if head else head
+
+
+def _agree(had, said):
+    """No value that both know differs."""
+    return not any(None not in pair and pair[0] != pair[1] for pair in zip(had, said))
+
+
+_LIFT = ('lifted_at', 'lifted_head', 'lifted_by', 'lift_reason')
+
+
+def _replayed(c, hold, proof, named):
+    """The rows a replayed hold changed (0 or 1), or None when no row is that hold. A value the row does not know is no
+    mismatch, but it is no match either: such a row is this hold when both are open or have the same lift, or when
+    each hold of the batch that can be meant (`named`: what the setters of those with the same fields said) has a row,
+    and this is the only one or no row would take the lift. Only an operator's import may
+    fill in what a row does not know, since a session or an event decides who lifts the hold, or bring it a lift it
+    missed: a later one, or one for every head. A row lifted for every head stays so."""
+    fields, said, lift = hold
+    found = []
+    for row_id, at, head, *had in c.execute(f'''SELECT id, lifted_at, lifted_head, {', '.join(_SAID)} FROM pr_holds
+            WHERE repo=? AND number=? AND task_id IS NULL AND cause=? AND reason=? AND set_by=? AND set_at=? AND reads IS ? ORDER BY id''', fields):
+        if _agree(had, said):
+            sure = None not in said and tuple(had) == said
+            missed = lift[0] is not None and (at is None or bool(head) and (lift[0] > at or not lift[1]))
+            found.append((not sure, (at, head) != lift[:2], sum(v is None for v in had), row_id, missed, had))
+    if not found:
+        return None
+    unsure, other_state, _, row_id, missed, had = min(found)
+    if unsure and other_state:
+        meant = sum(any(_agree(row[-1], other) for row in found) for other in named)
+        if meant > len(found) or len(found) > 1 and any(row[4] for row in found):
+            return None
+        if len(found) > 1:   # whichever row it is, its lift stands
+            return 0
+    new = {name: say for name, old, say in zip(_SAID, had, said) if old is None and say is not None}
+    if missed:
+        new.update(zip(_LIFT, lift))
+    if proof != 'operator' or not new:
+        return 0
+    return c.execute(f"UPDATE pr_holds SET {', '.join(name + '=?' for name in new)} WHERE id=?",
+                     (*new.values(), row_id)).rowcount
+
+
+def _hold(key, row):
+    """A given hold -> (what names it, what its setter said beside the reason, its lift)."""
     cause = row.get('cause', 'operator')
     reads = row.get('reads')
     if cause not in _CAUSES or (reads is not None and (not isinstance(reads, list) or
@@ -672,25 +745,29 @@ def _set(c, key, row, proof, *, importing=False):
         raise ValueError('expected integer set_at and optional lifted_at')
     head, by = row.get('lifted_head'), row.get('lifted_by')
     if lifted is not None:
-        head, by = _sha(head), _text(by)
+        head = None if 'lifted_head' in row and head is None else _sha(head)   # a given null: for every head
+        by = _text(by)
     elif head is not None or by is not None:
         raise ValueError('a batch lift needs lifted_at, lifted_head, lifted_by')
     fields = (*key, cause, _text(row.get('reason')), _text(row.get('set_by')), at,
               json.dumps(reads) if reads is not None else None)
-    if importing and c.execute('''SELECT 1 FROM pr_holds WHERE repo=? AND number=? AND task_id IS NULL
-                                  AND cause=? AND reason=? AND set_by=? AND set_at=? AND reads IS ?''', fields).fetchone():
-        return 0   # replay must not reopen a hold lifted since the import
+    return fields, _said(row), (lifted, head, by, row.get('lift_reason'))
+
+
+def _set(c, hold, proof):
+    fields, said, lift = hold
     return c.execute("""INSERT INTO pr_holds(repo,number,cause,reason,set_by,set_at,reads,blocks,set_proof,
-                        lifted_at,lifted_by,lifted_head,lift_reason) VALUES (?,?,?,?,?,?,?,'all',?,?,?,?,?)""",
-                     (*fields, proof, lifted, by, head, row.get('lift_reason'))).rowcount
+                        lifted_at,lifted_head,lifted_by,lift_reason,session,until,set_head)
+                        VALUES (?,?,?,?,?,?,?,'all',?,?,?,?,?,?,?,?)""",
+                     (*fields, proof, *lift, *said)).rowcount
 
 
 def _set_many(c, args, who, proof):
     if args.batch is None:
         if not args.pr or not args.reason:
             raise ValueError('hold set requires PR and --reason, or --batch FILE')
-        return _set(c, _pr_key(args.pr), dict(reason=args.reason, set_by=args.set_by or who,
-                    set_at=int(time.time()), cause=args.cause, reads=args.reads), proof)
+        return _set(c, _hold(_pr_key(args.pr), dict(reason=args.reason, set_by=args.set_by or who,
+                    set_at=int(time.time()), cause=args.cause, reads=args.reads)), proof)
     if args.pr:
         raise ValueError('hold set --batch takes no PR argument')
     rows = json.loads(Path(args.batch).read_text(encoding='utf-8-sig'))
@@ -699,12 +776,19 @@ def _set_many(c, args, who, proof):
     # Anyone may set a hold: hermes-home mirrors its ledger here from cron jobs, which have no operator token.
     if proof != 'operator' and any(isinstance(row, dict) and row.get('lifted_at') is not None for row in rows):
         raise ValueError('only an operator may import a lifted hold')
-    count = 0
+    holds = []
     for row in rows:
         if not isinstance(row, dict) or type(row.get('number')) is not int or row.get('task_id') is not None:
             raise ValueError('expected a PR-only batch row with an integer number')
         key = _pr_key(f"{row.get('repo')}#{row['number']}")
-        count += _set(c, key, row, proof, importing=True)
+        holds.append(_hold(key, row))
+    named = {}
+    for fields, said, _ in holds:   # the same hold given twice is one
+        named.setdefault(fields, set()).add(said)
+    count = 0
+    for hold in holds:
+        changed = _replayed(c, hold, proof, named[hold[0]])
+        count += _set(c, hold, proof) if changed is None else changed   # a replay never reopens a lifted hold
     return count
 
 

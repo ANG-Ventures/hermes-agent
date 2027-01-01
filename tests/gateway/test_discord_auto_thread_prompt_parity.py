@@ -16,7 +16,9 @@ import pytest
 import gateway.run as gateway_run
 import plugins.platforms.discord.adapter as discord_platform
 from gateway.config import GatewayConfig, Platform, PlatformConfig
+from gateway.inbound_record import turn_message
 from gateway.session import build_session_context
+from gateway.session_context import _SESSION_TURN_EVENT
 from plugins.platforms.discord.adapter import DiscordAdapter
 
 _BOT = SimpleNamespace(id=999)
@@ -61,9 +63,14 @@ async def test_auto_thread_first_turn_pins_the_threads_topic(monkeypatch: pytest
     adapter._auto_create_thread.assert_not_awaited()
     adapter.handle_message.assert_not_awaited()
     prompts = []
-    for channel, message_id, mention in ((parent, 100, True), (thread, 101, False)):
+    for channel, message_id, mention, stands_in in ((parent, 100, True, "700"), (thread, 101, False, "800")):
         assert await adapter._handle_message(_message(channel, message_id, mention=mention))
-        source = adapter.handle_message.await_args.args[0].source
+        event = adapter.handle_message.await_args.args[0]
+        source = event.source
+        token = _SESSION_TURN_EVENT.set(event)   # a memory of this turn names the channel its message stands in
+        assert turn_message(None, str(message_id)) == {
+            "platform": "discord", "chat_id": stands_in, "message_id": str(message_id)}
+        _SESSION_TURN_EVENT.reset(token)
         assert source.chat_id == "800"
         prompts.append(runner._pinned_session_context_prompt(build_session_context(source, config), False, "k"))
         if message_id == 100:

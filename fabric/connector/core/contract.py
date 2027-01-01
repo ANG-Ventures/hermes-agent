@@ -11,15 +11,17 @@ import os
 import re
 from typing import Any, Callable, Mapping
 
+from gateway.inbound_record import one_message
 from gateway.platforms.event import MessageEvent, clean_attachment_filename
+from gateway.relay.link_seal import SEAL_BYTES
 
 #: The version this connector speaks. A gateway that moves past it needs this package reviewed first.
 CONTRACT_VERSION = 1
 #: The commit of the contract file this was written against (contract section 9).
 CONTRACT_COMMIT = "1082f34cf4b603fd22a8a6f9dacbee88f4c2cd6e"
 
-#: The session host's websocket client closes the link (1009) on a larger message.
-MAX_FRAME_BYTES = 1024 * 1024
+#: The session host's websocket client closes the link (1009) on a message over 1 MiB, the link's seal included.
+MAX_FRAME_BYTES = 1024 * 1024 - SEAL_BYTES
 
 # The host adds this heading itself when it renders ``context``.
 _CONTEXT_HEADING = "[Recent channel messages]\n"
@@ -62,6 +64,8 @@ def event_to_wire(event: MessageEvent, share_file: Callable[[str], str]) -> dict
         "source": event.source.to_dict(),
         "message_id": event.message_id,
     }
+    if one_message(event):
+        wire["one_message"] = True
     if event.reply_to_message_id:
         wire["reply_to_message_id"] = event.reply_to_message_id
         quoted = {"text": event.reply_to_text, "author": event.reply_to_author_name,

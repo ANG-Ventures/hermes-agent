@@ -226,10 +226,12 @@ class SendOnce:
                                    ) -> Optional[dict]:
         """*result*, a holder's answer to an action the holder carries out once for its id. While it says
         the frame was written and no answer came, the action is made *again* each time the link is there,
-        for ``SEND_AGAIN_S``."""
+        for ``SEND_AGAIN_S``. A holder that answers that Discord did not say (``delivery_uncertain``) has answered:
+        it will say the same again."""
         until, may_be_posted = time.monotonic() + SEND_AGAIN_S, answer_unknown(result)
         # A later try that found no link says nothing of the first one.
-        while (may_be_posted and answer_missing(result) and time.monotonic() < until
+        while (may_be_posted and answer_missing(result) and not (result or {}).get("delivery_uncertain")
+               and time.monotonic() < until
                and await self._link_again(until - time.monotonic())):
             result = await again()
             if result is not None and not result.get("success"):
@@ -239,8 +241,10 @@ class SendOnce:
     async def _card_asked_once(self, chat_id: str, action: dict) -> Optional[dict]:
         """The answer to the prompt *action*. Behind a holder, a card whose answer was lost with the link is
         asked for again under the same prompt id, which the holder posts once: taken for "no buttons here", the
-        question was asked a second time as text, and the card Discord already showed had dead buttons. None
-        while the answer is still not known."""
+        question was asked a second time as text, and the card Discord already showed had dead buttons. While the
+        answer is still not known: None when no try was written, so no card can be there; else a success marked
+        ``ambiguous``. The card may be in the chat: taken down here, its buttons were dead and the turn went on
+        unanswered. If it is not there, the prompt ends by its own timeout."""
         behind_holder = discord_holder() is not None
 
         def ask() -> Awaitable[Optional[dict]]:
@@ -248,10 +252,27 @@ class SendOnce:
                 chat_id, action, surface_declines=True, surface_ambiguous=behind_holder)
         result = await ask()
         if behind_holder:
+            may_be_there = answer_unknown(result)
             result = await self._again_while_unknown(result, ask)
             if answer_missing(result):
-                return None
+                if not may_be_there:
+                    return None
+                logger.warning("relay: prompt %s to %s was not confirmed by the holder; it stays open",
+                               action.get("prompt_id"), chat_id)
+                return {**(result or {}), "success": True, "ambiguous": True}
         return result
+
+    async def _file_posted_once(self, action: dict, send: Callable[[], Awaitable[Optional[dict]]]) -> Optional[dict]:
+        """The answer to the ``send_media`` *action* of an uploaded file, which *send* makes. The holder posts it once
+        for its key, so it is asked again while its answer is lost. Still unknown: marked ``ambiguous``."""
+        action["send_key"] = secrets.token_hex(16)
+        result = await send()
+        if answer_unknown(result):
+            again = await self._again_while_unknown(result, send)
+            # Only a success says more than the lost answer did: a holder that restarted may not have the file
+            # any more, which does not say that the one before it did not post it.
+            return again if again is not None and again.get("success") else {**(result or {}), "ambiguous": True}
+        return None if answer_missing(result) else result  # None: there was no link, and nothing was written
 
     async def _attachment_unconfirmed(self, chat_id: str, action: Mapping[str, Any], answer: Mapping[str, Any],
                                       caption: Optional[str], reply_to: Optional[str],
@@ -311,6 +332,11 @@ def answer_unknown(result: Optional[Mapping[str, Any]]) -> bool:
 def answer_missing(result: Optional[Mapping[str, Any]]) -> bool:
     """No answer from the holder: ``answer_unknown``, or there was no link to write the frame to."""
     return answer_unknown(result) or (result is not None and _not_connected(result.get("error")))
+
+
+def may_ask_again(action: Mapping[str, Any], result: Mapping[str, Any]) -> bool:
+    """A card, or a file with a key, that got no answer: the holder carries each out once, so it is asked again."""
+    return (action.get("op") == "prompt" or "send_key" in action) and answer_missing(result)
 
 
 def part_posted(result: Mapping[str, Any]) -> dict[str, Any]:

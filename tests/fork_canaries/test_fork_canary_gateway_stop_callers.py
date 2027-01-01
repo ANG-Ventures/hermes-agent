@@ -120,6 +120,7 @@ NAMED = {
     },
     "never a gateway: its own child, worker, dashboard backend or sidecar": {
         "gateway/cgroup_cleanup.py": "reap_cgroup",
+        "gateway/kanban_wake_pool.py": "_answer",  # the card-event helper it started, past that helper's own time limit
         "gateway/run_inbound_hooks.py": "_stop_exec_tree",
         "gateway/session_detached_workers.py": "kill_recorded",
         "gateway/session_managed_worker.py": "ManagedWorker._signal_group",
@@ -131,6 +132,7 @@ NAMED = {
         "hermes_cli/goal_judge_chain.py": "_stop",
         "hermes_cli/kanban_db.py": "_reap_run_env_escapees _reap_worker_session",
         "hermes_cli/kanban_db_dispatch.py": "_stop_own_spawn",
+        "hermes_cli/kanban_helper_stub.py": "_run",  # the helper ends itself at its time limit
         "hermes_cli/kanban_linear_watch.py": "Sync.kill",  # the linear-sync child it started, at its time limit
         # a pool host's own run: the processes in its cgroup, that carry its name, or below its supervisor
         "hermes_cli/kanban_loop_attach.py": "_kill_descendants end_run reap supervise",

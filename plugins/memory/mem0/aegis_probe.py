@@ -76,14 +76,15 @@ def _provider(session, at):
     print(f"probe_session={session}", flush=True)
     at("start the provider")
     p.initialize(session)
-    _check(p._agent_id == "aegis", f"agent id is {p._agent_id}, set MEM0_AGENT_ID=aegis")
+    _check(p._agent_id == "aegis", f"agent id is {p._agent_id}: agent_id in this profile's mem0.json must be aegis, or absent with MEM0_AGENT_ID=aegis set")
     return p
 
 
-def _need_facts(provider, client, doc, snap, need):
+def _need_facts(provider, client, doc, snap, need, at):
     """A planted text of which the extractor kept too little is erased: there is nothing to reconcile."""
     if snap["queued"] or snap["facts"] >= need:
         return
+    at("erase the planted text, of which too few facts were kept")
     if snap["stored"]:
         _change(provider, client, doc, "erase", snap["facts"])
     _check(not _inspect(client, doc)["stored"], "cleanup incomplete")
@@ -123,7 +124,7 @@ def _run(at):
     at("read the turn's facts")
     ids = _live(client, doc)
     snap = _inspect(client, doc)
-    _need_facts(p, client, doc, snap, 2)
+    _need_facts(p, client, doc, snap, 2, at)
     _check(snap["stored"] and not snap["queued"] and 2 <= len(ids) == snap["live"] == snap["facts"] <= 25,
            "need a completed multi-fact capture")
     first, second = sorted(ids)[:2]
@@ -172,7 +173,8 @@ def _run_edit(at):
     at("save the first text")
     saved = client.add([{"role": "user", "content": text.format(BEFORE)}], **filters, infer=False, wait=True)["results"]
     _check(all(r["id"] == old for r in saved), "the save has another document id than the printed one")
-    _need_facts(p, client, old, _inspect(client, old), 1)
+    at("inspect the first text")
+    _need_facts(p, client, old, _inspect(client, old), 1, at)
     at("search the first text")
     _check(_found(p, label) == {BEFORE}, "the planted memory is not found")
     at("edit it")
@@ -206,7 +208,8 @@ def _run_edit(at):
     _check(not _found(p, label), "cleanup incomplete")
     at("read the history by an erased fact's id")
     past = client.history(fact)
-    _check([e["event"] for e in past["events"]] == ["EDIT", "UNDO", "DELETE", "DELETE"] and label not in json.dumps(past),
+    _check([e["event"] for e in past["events"]] == ["EDIT", "UNDO", "DELETE", "DELETE"] and label not in json.dumps(past)
+           and not any(m.get("text") for m in past["memories"].values()),
            "both texts are erased, but the history by an erased fact's id lacks a change or still has text")
     print("PASS edit=1 old_hidden=1 history=2 undo=1 cleanup=2 history_after_erase=1")
 

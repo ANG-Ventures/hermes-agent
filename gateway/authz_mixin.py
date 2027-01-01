@@ -367,6 +367,26 @@ class GatewayAuthorizationMixin:
         return (platform in SHARED_LISTENER_MIRROR_PLATFORMS
                 or self._restored_transport_trusted(source, identity))
 
+    def _held_reason(self, source: SessionSource, platform: str) -> str:
+        """Why a completion for *source* has no transport, naming what is actually missing: the receiving
+        bot is down, the saved bot is a guess no route backs (:meth:`_names_receiving_bot` is False), or the
+        route never saved one (a row older than the column). No reconnect fixes the last two."""
+        from gateway.session_identity import identity_of
+        identity = identity_of(source)
+        runtime = getattr(source, "profile", None) or "default"
+        if identity is not None and identity.multiplexed and not identity.transport_inferred:
+            bot = identity.transport_profile
+            if self._names_receiving_bot(source, identity):
+                return (f"the {platform} bot of profile {bot!r} that received this chat (runtime profile {runtime!r}) "
+                        "is not connected; the row stays pending until it reconnects")
+            return (f"the {platform} chat of profile {runtime!r} was saved with the bot of profile {bot!r}, but no "
+                    f"default-bot route sends that chat to {runtime!r}, so that bot may not answer it; the row stays "
+                    "pending until a route covers the chat or a new message in it records its bot")
+        if getattr(getattr(self, "config", None), "multiplex_profiles", False):
+            return (f"the {platform} route of profile {runtime!r} has no saved receiving bot and no shared bot "
+                    "covers it; the row stays pending until a new message in that chat records the bot")
+        return f"no live {platform} transport for profile {runtime!r}; the row stays pending until it connects"
+
     def _is_shared_bot_satellite(self, profile_name: str, platform: Optional[Platform] = None) -> bool:
         """A served profile that a ``profile_routes`` entry targets through the default profile's bot
         (gateway/AGENTS.md). With no *platform*, it must own no bot at all: such a profile drains

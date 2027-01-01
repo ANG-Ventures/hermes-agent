@@ -134,6 +134,13 @@ def test_rendered_footer_prefers_post_compaction_context_figure(footer_env):
     )
 
 
+def test_rendered_footer_names_the_model_duet_answered_with(footer_env):
+    result = _agent_result("claude-duet", "fable-t")
+    plain = _call_consumer(_runner(), result, _source())
+    line = _call_consumer(_runner(), {**result, "served_model": "claude-opus-5-6"}, _source())
+    assert line == plain.replace("claude-duet/fable-t", "claude-duet/fable-t → claude-opus-5-6") != plain
+
+
 # --- b + c. consumer call contract and kwarg parity (captured call, no source reading) ------
 
 @pytest.fixture

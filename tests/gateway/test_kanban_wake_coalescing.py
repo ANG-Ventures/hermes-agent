@@ -8,6 +8,7 @@ adapter admission (``deliver_wake`` -> ``handle_message`` -> runner busy handler
 import asyncio
 import json
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -115,8 +116,13 @@ def _fake_fleet_root(tmp_path: Path) -> Path:
         "import json\nfrom pathlib import Path\n"
         "def inbox_dir(root):\n    return Path(root) / 'state' / 'agent-inbox'\n"
         "def stamp_key(k):\n    return 'k-' + ''.join(c if c.isalnum() else '_' for c in k)\n"
+        "def family_key(m):\n    return m.split('fault=')[1].split()[0]\n"
+        "def item_id(producer, family):\n    return family\n"
         "class Inbox:\n"
         "    def __init__(self, d):\n        self.d = Path(d)\n"
+        "    def get(self, iid):\n"
+        "        p = self.d / 'item.json'\n"
+        "        return json.loads(p.read_text()).get(iid) if p.exists() else None\n"
         "    def record(self, producer, sev, message):\n"
         "        self.d.mkdir(parents=True, exist_ok=True)\n"
         "        with open(self.d / 'calls.jsonl', 'a') as f:\n"
@@ -197,6 +203,28 @@ async def test_a_slow_agent_inbox_does_not_hold_the_event_loop(tmp_path, monkeyp
     file_item()
     await asyncio.wait_for(asyncio.to_thread(loop_ran.wait), 10)
     assert len(_inbox_calls(home)) == 1
+
+
+@pytest.mark.parametrize("item,sends", [
+    ({"state": "open", "age": 60}, 0),
+    ({"state": "acked", "age": 23 * 3600}, 0),
+    ({"state": "acked", "age": 25 * 3600}, 1),    # still not reading a day later: said again
+    ({"state": "resolved", "age": 60}, 1),
+])
+def test_deadman_suppressions_of_one_session_share_its_open_item(tmp_path, monkeypatch, item, sends):
+    """t_181fc8cd: 12-31, one busy thread filed six items for six cards."""
+    home = _fake_fleet_root(tmp_path)
+    monkeypatch.setattr("hermes_constants.get_hermes_home", lambda: home)
+    record_deadman_suppression("agent:main:x", "t_00000001")
+    [first] = _inbox_calls(home)
+    key = first[2].split("fault=")[1].split()[0]
+    assert "t_00000001" in first[2] and "00000001" not in key
+    (home.parents[1] / "state" / "agent-inbox" / "item.json").write_text(json.dumps(
+        {key: {"state": item["state"], "counted_ts": time.time() - item["age"]}}))
+    record_deadman_suppression("agent:main:x", "t_00000002")
+    assert len(_inbox_calls(home)) == 1 + sends
+    record_deadman_suppression("agent:main:y", "t_00000003")   # another session has its own item
+    assert len(_inbox_calls(home)) == 2 + sends
 
 
 @pytest.mark.asyncio

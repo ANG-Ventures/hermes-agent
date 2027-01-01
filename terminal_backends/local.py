@@ -26,6 +26,7 @@ from agent.terminal_env_provider import HostLaunch
 from agent.turn_lineage import mark_turn_child_env
 from hermes_constants import get_hermes_home_override, get_process_hermes_home
 from hermes_constants_scratch import subtree_touched_since, written_since
+from terminal_backends.delegated_child_qos import spawn_prefix
 from terminal_backends.environment import BaseEnvironment, _SHELL_ENV_NAME_RE
 from terminal_backends.environment_output import _pipe_stdin
 from hermes_cli._subprocess_compat import windows_hide_flags
@@ -420,6 +421,8 @@ def _scrubbed_env(parts, plugin_strip: frozenset, fix_path) -> dict:
     for children of a systemd/cron-launched gateway), then apply the shared guards."""
     out: dict[str, str] = {}
     for items, unwrap_force in parts:
+        if not items:
+            continue  # each pass stats every plugin manifest (t_05ccf86e)
         _filter_secret_env(drop_bridge_markers(dict(items)), out, unwrap_force=unwrap_force,
                            plugin_strip=plugin_strip)
     # Declared names the bound profile scope holds but the process env never did (a routed
@@ -1736,9 +1739,8 @@ class LocalEnvironment(BaseEnvironment):
                 command_file, cmd_string = _stage_bash_command(cmd_string, self.get_temp_dir())
             spawn_cwd = self._spawn_cwd()
             launch = HostLaunch(spawn_cwd, "login" if login else "command", secret_fd >= 0)
-            from terminal_backends.delegated_child_qos import background_prefix
             # A delegated child's shell starts under darwin background QoS, inherited by its whole tree (t_ba9c58b0).
-            args = [*background_prefix(), *command_prefix(), *self._launch_prefix(launch), bash, *(["-l"] if login else []), "-c", cmd_string]
+            args = [*spawn_prefix(), *command_prefix(), *self._launch_prefix(launch), bash, *(["-l"] if login else []), "-c", cmd_string]
             # Not spawn_owned: an awaited command needs no spawn-ledger entry; own_process_groups below hands
             # its group to the owner-death supervisor and _wait_for_process releases it.
             # Foreground parity with the background scope: an OOM/limit breach inside the

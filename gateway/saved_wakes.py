@@ -12,6 +12,7 @@ import json
 from typing import Any, Optional
 
 from gateway import wake_digest
+from gateway.kanban_wake_freshness import DIGEST_ID_KEY, META_KEY
 from gateway.run_busy import (
     WAKE_FOLDED_KINDS,
     _add_to_wake_digest,
@@ -67,7 +68,11 @@ def without_pinned_wakes(payload: dict) -> tuple[Optional[dict], list[str]]:
     if not cards and not other:
         return None, dropped
     state = {**state, 'cards': cards, 'other': other}
-    return {**payload, 'wake_digest': state, 'text': _render_wake_digest(state)}, dropped
+    payload = {**payload, 'wake_digest': state, 'text': _render_wake_digest(state)}
+    if entries := payload.get('wake_freshness', {}).get(META_KEY):   # no row says a card that stays out was delivered
+        payload['wake_freshness'] = {**payload['wake_freshness'], META_KEY: [
+            c for c in entries if c['task_id'] in cards or (other and c['task_id'] not in dropped)]}
+    return payload, dropped
 
 
 def _merge_wake(event, payload, previous, *, digest, repeats):
@@ -80,6 +85,7 @@ def _merge_wake(event, payload, previous, *, digest, repeats):
         item = _new_wake_digest(event)
         if previous:
             item._wake_digest = previous['wake_digest']
+            item.metadata.update(previous.get('wake_freshness', {}))
             line = previous['wake_digest']['cards'].get(card)
             result = 'notification_category' not in payload['native_text_v1']['automation']
             _keep_envelope(payload, previous)  # the other cards' too: this wake may carry another binding
@@ -89,6 +95,8 @@ def _merge_wake(event, payload, previous, *, digest, repeats):
                 payload['native_text_v1']['automation'].pop('notification_category', None)
         _add_to_wake_digest(item, event)
         payload.update(text=item.text, wake_digest=item._wake_digest)
+        if META_KEY in item.metadata:   # its cards, without their text: their release-log rows are written at delivery
+            payload['wake_freshness'] = {k: item.metadata[k] for k in (META_KEY, DIGEST_ID_KEY)}
     else:
         kind = _wake_notice_kind(event)
         # A folded wake that a restart queued again brings its kinds and its reads: not part of its own text.

@@ -164,7 +164,12 @@ def test_away_owner_round_trip(rig, monkeypatch):
     monkeypatch.setattr(coordinator, "away", lambda: pointer)
     monkeypatch.setattr(coordinator, "at_home", rpc)
     assert scan(rig, home_said_on(rig.runner())) == 1
-    assert calls == ["notify-owner-scan", "pending", "card", "owner", "finish"]
+    # A home without the helpers' state file asks the board for their rows; the import among them comes once.
+    assert calls == ["notify-owner-scan", "pending", "card", "owner", "boom_read", "boom_write", "boom_read", "boom_read",
+                     "finish"]
+    calls.clear()
+    from gateway.kanban_wake_queue import claim_outcomes
+    assert claim_outcomes("default", rig.tid, [1]) == {} and set(calls) == {"boom_read"}
 
 
 def test_control_metadata(rig):
@@ -238,6 +243,85 @@ def test_alerts_home_that_refuses_costs_no_attempt(rig, monkeypatch):
         asyncio.run(alerts.wake_home(runner, rig.entry, "blocked", board=None, task_id=rig.tid, title="t",
                                      kinds={"blocked"}, event_ts=None, events=[(event_id, "blocked")]))
     assert rig.sql("SELECT state, attempts FROM owed_wakes") == [("owed", 0)]
+
+
+def test_alerts_home_names_only_the_events_it_claimed(rig):
+    """t_e50060b2: an event settled before is in no second release-log row."""
+    from gateway import kanban_alerts_home as alerts
+    from gateway import kanban_wake_freshness as fresh
+
+    block(rig)
+    runner = rig.runner()
+    runner._adapter_for_source = lambda source: rig.adapter
+    (first,), = rig.sql("SELECT id FROM task_events WHERE kind='blocked'")
+
+    def wake(*ids):
+        asyncio.run(alerts.wake_home(runner, rig.entry, "blocked", board=None, task_id=rig.tid, title="t",
+                                     kinds={"blocked"}, event_ts=None, events=[(i, "blocked") for i in ids]))
+        return rig.adapter.handled[-1].metadata[fresh.META_KEY][0]["events"]
+
+    assert wake(first) == [first]
+    assert wake(first, first + 1) == [first + 1]
+
+
+def _drop_after_restart(rig, monkeypatch, how):
+    """A gateway without the notifier's memory scans the blocked event and drops it: its card was archived, or the
+    event was held too long. Returns the actions of the event's release-log rows."""
+    import json
+
+    runner, state = rig.runner(), owner.WakeState(owner.state_path())
+    assert not getattr(runner, "_kanban_red_carried", None)
+    times = [10000]
+    if how == "stale":
+        rig.sql("UPDATE tasks SET status='archived'")
+    else:
+        monkeypatch.setattr(rig.store, "lookup_by_session_key", lambda key: None)
+        times.append(10001 + owner.PENDING_MAX_AGE_SECONDS)
+    for now in times:
+        asyncio.run(owner.tick(runner, state=state, now=now, use_default_pr_health=False))
+    assert not state.pending
+    (event,), = rig.sql("SELECT id FROM task_events WHERE kind='blocked'")
+    rows = [json.loads(line) for path in (rig.home / "logs" / "kanban-wake-releases").glob("*.jsonl")
+            for line in path.read_text(encoding="utf-8").splitlines()]
+    return [row["action"] for row in rows if row["event"] == event]
+
+
+@pytest.mark.parametrize("how", ["stale", "held too long"])
+@pytest.mark.parametrize("delivered", [True, False])
+def test_no_drop_row_for_an_event_with_a_delivered_receipt(rig, monkeypatch, how, delivered):
+    """t_59c188f2: the receipt is on the board; the gateway's own set is empty."""
+    from gateway import kanban_wake_freshness as fresh
+
+    fresh._LOGGED.clear()
+    block(rig)
+    if delivered:
+        with monkeypatch.context() as m:
+            m.setattr(owner, "resolve_settings", lambda: (False, ()))
+            rig.tick()
+        (wake,) = rig.adapter.handled
+        assert rig.states() == [("delivered",)]
+        fresh.filter_event(wake)
+    assert _drop_after_restart(rig, monkeypatch, how) == (["delivered"] if delivered else ["dropped"])
+
+
+@pytest.mark.parametrize("how", ["stale", "held too long"])
+def test_receipts_that_cannot_be_read_write_no_drop_row(rig, monkeypatch, caplog, how):
+    import sqlite3
+    from gateway import kanban_wake_freshness as fresh
+    from hermes_cli import kanban_wakes
+
+    fresh._LOGGED.clear()
+    block(rig)
+    real = kanban_wakes.gateway_op
+
+    def unreadable(action, board=None, **args):
+        if action == "delivered":
+            raise sqlite3.OperationalError("disk I/O error")
+        return real(action, board, **args)
+
+    monkeypatch.setattr(kanban_wakes, "gateway_op", unreadable)
+    assert _drop_after_restart(rig, monkeypatch, how) == []
+    assert len([r for r in caplog.records if "disk I/O error" in r.getMessage()]) == 1
 
 
 def test_legacy_commit_failure_and_replay(rig):

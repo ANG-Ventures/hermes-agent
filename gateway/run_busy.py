@@ -18,9 +18,10 @@ import json
 import os
 import threading
 import time
+import uuid
 from agent.i18n import t
 from agent.session_activity import format_iteration_progress
-from gateway import inbound_record, inbox_log, owner_inbox_note, owner_inbox_steer, wake_digest, written
+from gateway import inbound_record, inbox_log, kanban_wake_freshness, owner_inbox_note, owner_inbox_steer, wake_digest, written
 from approval.slash_confirm import approval_input_words  # catalog plugins import it from here (scripts/ci/catalog_core_imports)
 from gateway.config import Platform
 from gateway.drain_notice import carry_silently, drain_notice, queues_in_drain, replay_busy_mode, replied
@@ -29,14 +30,16 @@ from gateway.run_compression_hold import CompressionLockRead, compression_active
 from gateway.platforms.base import EphemeralReply
 from gateway.platforms.base_asks import reply_reached_turn
 from gateway.platforms.event import MessageEvent, MessageType
-from gateway.platforms.helpers import note_inbound_settled
+from gateway.platforms.helpers import note_inbound_settled, note_joined
 from gateway.queue_mgmt import _refusal_log_reset, _refusal_log_suffix
 from gateway.session import SessionSource
 from gateway.session_authorities import all_authorities
-from gateway.wake_kind import DEADMAN_WAKE_NAME
+from gateway.wake_kind import CARD_ID_KEY, DEADMAN_WAKE_NAME, DIGEST
 from gateway.session_identity import receiving_bridge_home
 from gateway.turn_setup_io import ExecutorShutdownError, run_compression_probe_io
 from gateway.whatsapp_identity import canonical_whatsapp_identifier
+from gateway.wake_queue_fold import foldable_wakes, join_fold
+from hermes_cli.goals import is_goal_synthetic_event
 from types import SimpleNamespace
 from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 
@@ -112,11 +115,10 @@ def _is_pinned(event: Any) -> bool:
 
 def _new_wake_digest(event: Any) -> MessageEvent:
     """An empty ``[wake digest]`` item under *event*'s source and destination binding."""
-    from gateway.wake_kind import DIGEST
     meta = getattr(event, "metadata", None) or {}
     digest = MessageEvent(text="", message_type=MessageType.TEXT, source=event.source, internal=True,
                           allow_gateway_control=False, wake_kind=DIGEST,
-                          metadata={"notification_category": "result",
+                          metadata={"notification_category": "result", kanban_wake_freshness.DIGEST_ID_KEY: uuid.uuid4().hex[:12],
                                     **{k: meta[k] for k in _BINDING_META_KEYS if k in meta}})
     digest._wake_digest = {"cards": {}, "other": [], "binding": _wake_binding(event), "pinned": _is_pinned(event)}
     return digest
@@ -125,16 +127,16 @@ def _new_wake_digest(event: Any) -> MessageEvent:
 def _add_to_wake_digest(digest: MessageEvent, event: Any, *, released: bool = False) -> Optional[str]:
     """Fold *event* into *digest* (one line per card, deduped; a no-card wake keeps its whole text);
     returns the card id, if any. *released*: both waited, *event* behind what the digest holds; it does not arrive."""
-    from gateway.wake_kind import CARD_ID_KEY
-    state = digest._wake_digest
+    state = kanban_wake_freshness.carry_cards(digest, event)
     card = (getattr(event, "metadata", None) or {}).get(CARD_ID_KEY)
     if card:
         line = state["cards"].setdefault(card, {"text": "", "kinds": []})
         line["kinds"].append(_wake_notice_kind(event))
-        if not line["text"] or not _is_deadman_wake(event):
+        # A page that repeats a card adds no text, except out of the wake window: no other turn carries it.
+        if not line["text"] or not _is_deadman_wake(event) or (released and state.get("waited")):
             # Of this card: a saved digest can hold other bindings' cards. Newer text never unpins the line.
             line["pinned"] = line.get("pinned", False) or _is_pinned(event)
-            line["text"] = wake_digest.line_text(event)
+            wake_digest.set_line(line, event, keep_older=state.get("waited"))
         line["full"] = wake_digest.line_reads(line.get("full"), event, released=released)
     else:
         state["other"].append(getattr(event, "text", None) or "")
@@ -145,16 +147,9 @@ def _add_to_wake_digest(digest: MessageEvent, event: Any, *, released: bool = Fa
 def digest_released_wakes(events: list[Any]) -> list[Any]:
     """Operator 2026-12-07 19:53 (t_fae510f4): a /stop release of 32 system items ran as 32 turns after
     the owner's one. System items released together become ONE ``[wake digest]`` per destination
-    binding, at the position of the first one folded; a lone wake, a plugin injection, a non-internal
-    item (a goal continuation) and a wake that absorbed a person's input keep their own turn."""
-    foldable = [e for e in events if getattr(e, "internal", False) and not _is_plugin_wake(e)
-                and not getattr(e, "_absorbed_person_input", False)
-                and not getattr(e, "media_urls", None)]   # Prism d78990f79b5a: a digest carries text only
-    # Prism d78990f79b5a: only a destination with 2+ wakes saves a turn; a lone wake keeps its full text.
-    per_binding: dict[tuple, int] = {}
-    for e in foldable:
-        per_binding[_wake_binding(e)] = per_binding.get(_wake_binding(e), 0) + 1
-    foldable = [e for e in foldable if per_binding[_wake_binding(e)] >= 2]
+    binding, at the position of the first one folded; a lone wake, a plugin injection, a goal
+    continuation and a wake that absorbed a person's input keep their own turn."""
+    foldable = foldable_wakes(events)
     if not foldable:
         return list(events)
     out: list[Any] = []
@@ -173,9 +168,11 @@ def digest_released_wakes(events: list[Any]) -> list[Any]:
             digest = digests[binding] = _new_wake_digest(e)
             out.append(digest)
         if getattr(e, "_wake_digest", None) is not None:   # a second digest: fold its lines in
+            if e._wake_digest.get("waited"):   # its lines are the only full text: a later wake replaces none
+                digest._wake_digest["waited"] = True
             for card, line in e._wake_digest["cards"].items():
                 wake_digest.merge_card_line(digest._wake_digest["cards"], card, line)
-            digest._wake_digest["other"].extend(e._wake_digest["other"])
+            kanban_wake_freshness.carry_cards(digest, e)["other"].extend(e._wake_digest["other"])
             digest.text = _render_wake_digest(digest._wake_digest)
         else:
             _add_to_wake_digest(digest, e, released=True)
@@ -199,10 +196,10 @@ def _render_wake_digest(state: dict) -> str:
     head = f"[wake digest] {n} more card{'s' if n != 1 else ''} need you: {', '.join(cards) or '-'}"
     if other:
         head += f" (+{len(other)} other wake{'s' if len(other) != 1 else ''} below)"
-    lines = [head, "These wakes arrived past the session's wake budget; each card is named once. Read a card "
+    lines = [head, f"{wake_digest.why_combined(state)}; each card is named once. Read a card "
                    "with `hermes kanban show <id>` before acting on it."]
     for card, line in cards.items():
-        lines.append(f"- {card} ({', '.join(line['kinds'])}): {line['text']}")
+        lines.append(f"- {card} ({', '.join(line['kinds'])}): {'; also: '.join([line['text'], *line.get('also', ())])}")
     for card, line in cards.items():   # the child's read, kept whole (Prism c4c851944a6d)
         if line.get("full"):
             lines.append(wake_digest.reads_block(card, line["full"]))
@@ -977,8 +974,8 @@ class GatewayBusySessionMixin:
             depth += 1
         return depth
 
-    def _has_queued_human_followup(self, session_key: str, adapter: Any) -> bool:
-        """True when the pending slot or the overflow queue holds a message from a person.
+    def _has_queued_human_followup(self, session_key: str, adapter: Any, source=None) -> bool:
+        """True when the active in-process or saved queue contains a message from a person.
 
         A busy steer or redirect must not overtake such a message: it would reach the running turn
         before the earlier queued one (t_086da8be: a voice note steered in ahead of a queued
@@ -986,7 +983,16 @@ class GatewayBusySessionMixin:
         """
         head = (getattr(adapter, "_pending_messages", None) or {}).get(session_key)
         queued = [head, *(self._overflow_queue(session_key) or ())]
-        return any(item is not None and not getattr(item, "internal", False) for item in queued)
+        if any(item is not None and not getattr(item, "internal", False) for item in queued):
+            return True
+        from gateway import queue_mgmt
+        authority = queue_mgmt.chat_authority(self, source)
+        if authority is None:
+            return False
+        ref, rows = queue_mgmt._chat_rows(self, authority, session_key)
+        live = authority.sessions.get(ref.session_id)
+        return any(row.principal_id.startswith('messaging:') and row.author_kind in (None, 'person')
+                   and not (live and row.request_id in live.held_requests) for row in rows)
 
     def _session_has_queued_event(self, session_key: str, adapter: Any) -> bool:
         """True when anything (a person's message or an internal wake) is queued for the session."""
@@ -1043,7 +1049,6 @@ class GatewayBusySessionMixin:
     def _is_goal_continuation_event(event_or_text: Any) -> bool:
         """True for synthetic /goal turns, continuations and idle check-ins (so pause/clear can spare
         real /queue items and drop a check-in queued behind the command, Prism eb13daf988ed)."""
-        from hermes_cli.goals import is_goal_synthetic_event
         return is_goal_synthetic_event(event_or_text)
 
     def _clear_goal_pending_continuations(self, session_key: str, adapter: Any) -> int:
@@ -1533,7 +1538,6 @@ class GatewayBusySessionMixin:
         Other earlier text is dropped, not merged: the slot runs under the newest wake's own security
         context, and with a read under the read's session pin. A slot that absorbed a person's input,
         and plugin injections, are never touched. User messages are never coalesced."""
-        from gateway.wake_kind import CARD_ID_KEY
         meta = getattr(event, "metadata", None) or {}
         card = meta.get(CARD_ID_KEY)
         if not (getattr(event, "internal", False) and card) or _is_plugin_wake(event):
@@ -1568,6 +1572,7 @@ class GatewayBusySessionMixin:
             event.text = wake_digest.with_reads(_with_folded_note(base, kinds), card, reads)
             store[idx] = event
             event._gateway_accepted = True
+            kanban_wake_freshness.log_replaced(old, event)
             logger.info("Coalesced %s wake for %s into its queued slot in session %s (%d folded: %s)",
                         _wake_notice_kind(event), card, session_key, len(kinds), ", ".join(kinds))
             return True
@@ -1589,6 +1594,7 @@ class GatewayBusySessionMixin:
         queued.text = wake_digest.with_reads(
             _with_folded_note(base, kinds), card, qmeta.get(wake_digest.KEPT_READS_KEY) or [])
         page._gateway_accepted = True
+        kanban_wake_freshness.log_replaced(page, queued, kanban_wake_freshness.REPEATED)
         inbox_log.log_disposition("merged-into-head", session_key, page, path="deadman_suppressed")
 
     @staticmethod
@@ -1639,6 +1645,7 @@ class GatewayBusySessionMixin:
             return False
         if _is_deadman_wake(event):   # Prism b618f0186631: same once-per-episode escalation as a card with its own slot
             self._record_deadman_episode(session_key, card, digest._wake_digest["cards"][card], event, "wake digest")
+        join_fold(digest, event)
         _add_to_wake_digest(digest, event)
         event._gateway_accepted = True
         logger.info("Folded %s wake for %s into its wake digest line in session %s",
@@ -1650,7 +1657,11 @@ class GatewayBusySessionMixin:
         refused (refusals made senders retry: 90 in 50 min on 2026-12-07). A card wake becomes one
         line (deduped by card: its newest first line and the kinds folded into it); a wake that names
         no card keeps its whole text below the card lines, so nothing is dropped (queue ruling 1).
-        The digest is one turn when it runs. A plugin injection is never folded (False: refused as before)."""
+        The digest is one turn when it runs. A plugin injection is never folded (False: refused as before),
+        nor a goal continuation: at most one waits, so it takes its own slot past the budget."""
+        if is_goal_synthetic_event(event):
+            self._enqueue_fifo(session_key, event, adapter)
+            return True
         if _is_plugin_wake(event) or getattr(event, "media_urls", None):   # a digest carries text only
             return False
         digest = self._wake_digest(session_key, adapter, event)
@@ -1865,7 +1876,7 @@ class GatewayBusySessionMixin:
             # pre-#569 behaviour (STT then steer, no re-check).
             awaited = lock.locked()
             async with lock:
-                if self._has_queued_human_followup(session_key, self._delivery_adapter_for(event.source)):
+                if self._has_queued_human_followup(session_key, self._delivery_adapter_for(event.source), event.source):
                     # Checked first: a held voice note or image is prepared when its own turn runs.
                     self._log_busy_followup_held(session_key, "steer")
                     inbox_log.log_disposition("held", session_key, event, path="steer_behind_queued")
@@ -2307,7 +2318,7 @@ class GatewayBusySessionMixin:
             and hasattr(running_agent, "redirect")
         ):
             await owner_inbox_note.stage(self, event)  # a turn that ends meanwhile refuses the redirect
-            if self._has_queued_human_followup(session_key, self._delivery_adapter_for(event.source)):
+            if self._has_queued_human_followup(session_key, self._delivery_adapter_for(event.source), event.source):
                 # Not redirected: the caller queues this event behind the earlier one and interrupts.
                 self._log_busy_followup_held(session_key, "redirect")
                 inbox_log.log_disposition("held", session_key, event, path="redirect_behind_queued")
@@ -2546,7 +2557,8 @@ class GatewayBusySessionMixin:
                                or (event.metadata or {}).get("hermes_gateway_wake")):
             adapter = self._delivery_adapter_for(event.source)
             answer = owner_inbox_steer.is_answer(event)
-            if adapter and (answer or session_key in getattr(adapter, "_pending_messages", {})):
+            if adapter and (answer or session_key in getattr(adapter, "_pending_messages", {})
+                            or self._overflow_queue(session_key)):   # the depth-cap hand-back empties the slot alone
                 self._queue_or_replace_pending_event(session_key, event)
                 if answer:
                     await owner_inbox_steer.hand_over(self, event, session_key)
@@ -2602,6 +2614,7 @@ class GatewayBusySessionMixin:
         ):
             return False
 
+        await note_joined(adapter, event)  # a steer's row names one message id
         _busy_state = self._peek_session_state(session_key)
         running_agent = _busy_state.turn.agent if _busy_state else None
         _steer_asked = effective_mode == "steer"
@@ -2849,7 +2862,7 @@ class GatewayBusySessionMixin:
         logger.info("STOP for session %s — agent interrupted, session lock released", quick_key)
         suffix = ""
         try:  # never let the queue reminder break /stop
-            suffix = queue_mgmt.stop_reply_suffix(self, quick_key, self._delivery_adapter_for(source))
+            suffix = queue_mgmt.stop_reply_suffix(self, quick_key, self._delivery_adapter_for(source), source)
         except Exception:
             logger.warning("queue suffix skipped on /stop for %s", quick_key, exc_info=True)
         return EphemeralReply(t("gateway.stop.stopped") + suffix)
@@ -2930,6 +2943,7 @@ class GatewayBusySessionMixin:
                     logger.warning('Queue write failed for %s', quick_key, exc_info=True)
                     return ALREADY_ADMITTED_REPLY
                 return None
+            event._prompt_waits = True  # in memory: a kill loses it, so the command stays unfinished until its turn
             await self._queue_command_turn(quick_key, event, _queued_event, adapter, t("gateway.queue.queued"))
             queue_mgmt.log_items(self, "add", quick_key, [_queued_event])
         depth = self._queue_depth(quick_key, adapter=adapter)
@@ -3005,7 +3019,7 @@ class GatewayBusySessionMixin:
             auto_skill=event.auto_skill, channel_prompt=event.channel_prompt, channel_context=event.channel_context,
             internal=event.internal, timestamp=event.timestamp, edit_revision=event.edit_revision,  # an edited /queue is its own input (admission id)
             wake_kind=getattr(event, "wake_kind", None), metadata=inbound_record.display_metadata(event),
-            inbound_merged=bool(getattr(event, "inbound_merged", False)), _said=event._said, _said_apart=event._said_apart, _senders=event._senders, _written=written.of_command(event, text),
+            inbound_merged=bool(getattr(event, "inbound_merged", False)), _said=event._said, _said_apart=event._said_apart, _senders=event._senders, _one_message=event._one_message, _written=written.of_command(event, text),
         )
 
     async def _busy_moa_command(self, event: MessageEvent, quick_key: str, source):
@@ -3048,7 +3062,7 @@ class GatewayBusySessionMixin:
                 # object such as a Discord interaction is no chat message, so the turn gets none.
                 raw_message=event.raw_message if isinstance(event.raw_message, dict) else None,
                 message_id=event.message_id, channel_prompt=event.channel_prompt, channel_context=event.channel_context,
-                metadata=inbound_record.display_metadata(event), edit_revision=event.edit_revision, inbound_merged=event.inbound_merged, native_reply=event.native_reply, _written=written.of_command(event, steer_text),
+                metadata=inbound_record.display_metadata(event), edit_revision=event.edit_revision, inbound_merged=event.inbound_merged, native_reply=event.native_reply, _one_message=event._one_message, _written=written.of_command(event, steer_text),
                 reply_to_message_id=event.reply_to_message_id, reply_to_text=event.reply_to_text,
                 reply_to_author_id=event.reply_to_author_id, reply_to_author_name=event.reply_to_author_name,
                 reply_to_is_own_message=event.reply_to_is_own_message), adapter, reply):

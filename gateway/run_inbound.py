@@ -27,7 +27,8 @@ from gateway.inbound_reply_context import with_reply_pointer
 from gateway.platforms.base import EphemeralReply
 from gateway.platforms.base_delivery_ledger import reply_is_private
 from gateway.platforms.event import MessageEvent, MessageType, clean_attachment_filename
-from gateway.platforms.helpers import note_inbound_settled
+from gateway.platforms.helpers import note_command_starts, note_inbound_settled
+from gateway.queue_mgmt import waits_as_prompt
 from session_rules.fork_markers import defuse_steer_origin
 from gateway.drain_notice import (
     carry_silently, chat_cleared, drain_notice, park_during_start, question_stays_open, queues_in_drain, replay_busy_mode, replied)
@@ -692,7 +693,12 @@ class GatewayInboundMixin(
         from hermes_cli.commands import resolve_command as _resolve_cmd_inner, retired_command_notice
         _evt_cmd = event.get_command()
         _cmd_def_inner = _resolve_cmd_inner(_evt_cmd) if _evt_cmd else None
-        if _cmd_def_inner is None and (retired := retired_command_notice(_evt_cmd)):
+        retired = retired_command_notice(_evt_cmd) if _cmd_def_inner is None else None
+        waits = _cmd_def_inner is not None and waits_as_prompt(_cmd_def_inner.name, event)
+        if (retired or _cmd_def_inner) and not waits:  # a kept setting too: its reply says a restart loses it
+            if not await note_command_starts(self._delivery_adapter_for(source), event):  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+                return True, None
+        if retired:
             return True, retired  # renamed: answered mid-run, never queued as the next turn
         if _cmd_def_inner:
             # /status and /context are intentionally pre-gate so users always see session state.
@@ -704,6 +710,8 @@ class GatewayInboundMixin(
             # just because an agent is busy. /help and /whoami are the always-allowed floor.
             _denied = await self._slash_access_reply(source, _cmd_def_inner.name, event.get_command_args() or "")
             if _denied is not None:
+                if waits:
+                    note_inbound_settled(self._delivery_adapter_for(source), event)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
                 return True, _denied
             if _cmd_def_inner.name == "stop":
                 self._revoke_slash_confirm_for_stop(event, _quick_key)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
@@ -713,7 +721,10 @@ class GatewayInboundMixin(
                                                cause='user_reset' if _cmd_def_inner.name == "new" else 'user_stop')
             # Any recognized slash command dispatches per its declared busy_policy (dispatch /
             # interrupt_then_dispatch / reject). Unrecognized commands and plain text fall through.
-            return True, await self._dispatch_busy_slash_command(event, _cmd_def_inner, _quick_key, source)
+            reply = await self._dispatch_busy_slash_command(event, _cmd_def_inner, _quick_key, source)
+            if waits and not getattr(event, "_prompt_waits", False):  # refused, or a row in the durable queue
+                note_inbound_settled(self._delivery_adapter_for(source), event)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+            return True, reply
         _handled, _result = await self._hm_busy_plugin_command(event, source, _evt_cmd)
         if _handled:  # a plugin command registered to run mid-turn (register_command busy_policy)
             return True, _result
@@ -736,8 +747,8 @@ class GatewayInboundMixin(
 
     async def _hm_stop_owner_turn(self, _quick_key: str, *, arrival: Optional[int] = None, cause: str = 'user_stop') -> bool:
         """Messaging /stop and /new (busy, idle or confirmed) act on the authority's turn, as main
-        cancelled the adapter task that ran it and dropped its pending slot. First cancels the still-queued
-        ``messaging:*`` rows and their goal reminders (other automation, LOCAL/API input and ``unknown`` rows are
+        cancelled the adapter task that ran it. Stop holds this chat's queued people on the saved path;
+        New cancels them. Both cancel stale messaging rows and goal reminders (other automation, LOCAL/API input and ``unknown`` rows are
         untouched; settled silently, no pause notice), then interrupts the claimed generation (one still building
         its agent latches the Stop for adopt_agent), last cancels the sender of a reply on its way out (True: there was one)."""
         from gateway.session_authorities import active_authority
@@ -771,6 +782,28 @@ class GatewayInboundMixin(
             async with ordered:
                 rows = await asyncio.to_thread(store.admissions.list, session_id=sid)
         from gateway.session_automation import goal_wake_round
+        from gateway.run_busy import chat_queue_in_process
+        from gateway.session_queue_hold import store_hold
+        live = authority.sessions[sid]
+        if not paused and cause == 'user_stop' and not chat_queue_in_process(self, live.source):
+            # Fence the drain before interrupt can release the current generation. Saved
+            # notifications have their own hold in hold_saved_wakes; never hold API input.
+            held = {row.admission_id: row.request_id for row in rows
+                    if row.status == 'queued' and row.principal_id.startswith('messaging:')
+                    and row.author_kind in (None, 'person')
+                    and (row.payload.get('native_text_v1') or {}).get('route') == _quick_key
+                    and not (arrival is not None and authority.queued_after_relay_command(row.admission_id, arrival))}
+            if held:
+                live.held_requests.update(held.values())
+                live.hold_stops += 1
+                authority._publish_pending(ref)
+                # No sender should wait for a future /queue run. The drain delivers
+                # the held reply itself, exactly as it does after a restart.
+                for admission_id in held:
+                    authority.native_waiters.discard(admission_id)
+                    await authority._resolve_settled_waiter(admission_id, None)
+                await store_hold(authority, ref, held)
+                rows = [row for row in rows if row.admission_id not in held]
         for row in [] if paused else rows:
             if row.status == 'queued' and (row.principal_id.startswith('messaging:') or (
                     row.principal_id == 'automation:' + _quick_key and goal_wake_round(row.request_id)[0])):
@@ -855,7 +888,7 @@ class GatewayInboundMixin(
             # The turn ended during the lookup: nothing is left to redirect or interrupt.
             self._queue_or_replace_pending_event(_quick_key, event)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
             return
-        if _redirectable and self._has_queued_human_followup(_quick_key, self._delivery_adapter_for(source)):
+        if _redirectable and self._has_queued_human_followup(_quick_key, self._delivery_adapter_for(source), source):
             # t_086da8be: a redirect would overtake the earlier queued message. Queue this one
             # behind it, then interrupt: with a pending event the turn runner drains the queue
             # and ignores the bare interrupt text, so queueing is what keeps the text.
@@ -1488,6 +1521,9 @@ class GatewayInboundMixin(
         A command rewritten into a turn keeps the /stop and /new epoch it arrived under, read before
         the (slow, off-loop) rewrite, so a reset during it drops the command, as on the busy path."""
         stop_epoch = self._route_stop_epoch(_quick_key)
+        if self._hm_command_acts(event, event.get_command()):
+            if not await note_command_starts(self._delivery_adapter_for(source), event):  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+                return True, None
         _handled, _result, command, canonical = await self._hm_resolve_command(event, source, _quick_key)
         if not _handled and self._is_deferred_setting(canonical, event) and (   # settings pending:
                 (_state := self._peek_session_state(_quick_key)) and _state.conversation.deferred_settings):
@@ -1507,6 +1543,18 @@ class GatewayInboundMixin(
         if not _handled and command:  # rewritten into a turn: the authority's FIFO, like text
             _handled, _result = await self._admit_command_turn(event, source, _quick_key, stop_epoch)
         return _handled, _result
+
+    def _hm_command_acts(self, event: MessageEvent, command: Optional[str]) -> bool:
+        """Whether a typed command acts by itself. A skill, a bundle or a queued prompt does not: it becomes a
+        turn, and the turn's row says that it ran."""
+        from hermes_cli.commands import resolve_command, retired_command
+        from hermes_cli.plugins import registered_plugin_command
+        if builtin := resolve_command(command) if command else None:
+            return not waits_as_prompt(builtin.name, event)
+        return bool(command) and bool(
+            retired_command(command)
+            or self._hm_quick_command(command)[1] is not None  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+            or registered_plugin_command(command))
 
     def _hm_rescue_orphaned_fifo(
         self, event: MessageEvent, source: SessionSource, is_internal: bool, _quick_key: str
@@ -1625,18 +1673,16 @@ class GatewayInboundMixin(
             replied(self, event)  # refused for good: a stored message is not handed over again
             return None
         event, source, is_internal = _admitted
+        await inbound_record.mask_command(event, self)
         self._hm_model_effort_typo(event)
         if not is_internal:
             from hermes_cli.observability.shared_metrics_events import record_gateway_slash_command
             record_gateway_slash_command(event)
-        # TERMINAL-DECLINE LATCH TEARDOWN. Deliberately placed AFTER admission,
-        # not on the adapter's raw inbound: profile routing, the ignored-channel
-        # guard, plugin hooks and user authorization all reject events above,
-        # and a rejected event must not be able to clear a refusal belonging to
-        # an active turn. This is also the single entry point every lane shares
-        # — Discord interaction passthrough builds its own MessageEvent and
-        # calls handle_message directly, so a teardown on the relay's inbound
-        # handler left those turns muted.
+        # TERMINAL-DECLINE LATCH TEARDOWN. Deliberately placed AFTER admission, not on the adapter's raw inbound: profile
+        # routing, the ignored-channel guard, plugin hooks and user authorization all reject events above, and a rejected
+        # event must not be able to clear a refusal belonging to an active turn. This is also the single entry point every
+        # lane shares — Discord interaction passthrough builds its own MessageEvent and calls handle_message directly, so
+        # a teardown on the relay's inbound handler left those turns muted.
 
         _paused_notice = self._hm_estop_gate(event, source, is_internal)
         if _paused_notice is not None:

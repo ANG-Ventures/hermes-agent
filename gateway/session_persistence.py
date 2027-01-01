@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import contextlib
 import functools
-import hashlib
 import logging
 import json
 import threading
@@ -15,10 +14,10 @@ from collections import deque
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, Mapping, Optional
-from utils import atomic_json_write, file_signature
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping, Optional
+from utils import file_signature
 
-from gateway.session_routing_state import SessionStoreHost
+from gateway.session_routing_state import SessionStoreHost, file_version, write_routing_file
 from hermes_cli import conversations, record_switch
 from hermes_cli.conversations import Installed, Moved, Renamed, Route, Transition
 from hermes_constants import profile_name_for_home
@@ -54,10 +53,6 @@ _SESSIONS_JSON_README = (
 _PRIMARY_MIRROR_WAIT_S = 5.0  # a save without state.db, for the mirror write in progress
 
 
-def _digest(raw: bytes) -> str:
-    return hashlib.sha256(raw).hexdigest()
-
-
 def routing_file_key(sessions_dir: Path) -> str:
     """The ``state_meta`` key of the sessions.json version that state.db has replaced."""
     return f"gateway.sessions_json_finished.v1.{Path(sessions_dir).resolve()}"
@@ -65,7 +60,7 @@ def routing_file_key(sessions_dir: Path) -> str:
 
 def routing_file_finished(store, path: Path) -> bool:
     """Whether *store* has replaced *path* (a sessions.json) as it is now, so its routes are no news."""
-    return path.exists() and store.state_meta.get(routing_file_key(path.parent)) == _digest(path.read_bytes())
+    return path.exists() and store.state_meta.get(routing_file_key(path.parent)) == file_version(path.read_bytes())
 
 
 @dataclass(eq=False)
@@ -578,6 +573,8 @@ class SessionPersistenceMixin(SessionStoreHost):
             self._conversations.saved()
 
     def _conversation_moved(self, new_key: str, routes: Iterable[tuple[str, SessionEntry]]) -> None:
+        routes = sorted(routes, key=lambda item: item[1].updated_at.timestamp(), reverse=True)  # the newest survives
+        self._state.route_moved_locked(new_key, [key for key, _ in routes])
         if self._conversations is not None:
             self._conversations.moved(new_key, routes)
 
@@ -644,10 +641,9 @@ class SessionPersistenceMixin(SessionStoreHost):
                         or not store.routing.route_retired(key, json.dumps({"session_id": sid}))):
                     kept[key] = entry
             if len(kept) < len(data):
-                atomic_json_write(sessions_file, kept, mode=0o600)
                 file = self._routing_file
-                was_finished = file.finished == _digest(raw)
-                file.on_disk = _digest(sessions_file.read_bytes())
+                was_finished = file.finished == file_version(raw)
+                file.on_disk = write_routing_file(sessions_file, kept)
                 if was_finished:  # fewer routes, still none that state.db lacks
                     self._finish_routing_file()
 
@@ -1076,6 +1072,7 @@ class SessionPersistenceMixin(SessionStoreHost):
         retired_ids = state.retired_during_load
         current = self._routing_data_locked()
         held = state.unparsed_routes
+        parsed = state.follow_moves_locked(parsed, current, self._routing_entry_from_json)
         for key, durable_entry, entry_json in parsed:
             if key in held and (changes := self._held_changes(held[key], baseline.get(key))):
                 row = json.loads(entry_json)
@@ -1101,15 +1098,13 @@ class SessionPersistenceMixin(SessionStoreHost):
             elif key not in baseline or key in held:
                 self._entries[key] = durable_entry
                 held.pop(key, None)
-        if finished_file:
-            dropped = baseline.keys() - {key for key, _, _ in parsed}
-            state.drop_routes_locked([key for key in dropped if current.get(key) == baseline[key]
-                                      and not getattr(self._entries.get(key), "touched", None)])
+        state.drop_file_routes_locked({key for key, _, _ in parsed}, current, finished_file=finished_file)
         for entry in self._entries.values():
             entry.stop_tracking()
         retired_ids.clear()
         state.routing_db_loaded = True
         state.routing_fallback_baseline = None
+        state.forget_moves_locked()
         # Snapshots numbered up to here were taken before these rows were merged in.
         state.db_replace_floor = state.routing_generation
         return True
@@ -1123,6 +1118,8 @@ class SessionPersistenceMixin(SessionStoreHost):
         if self._state.routing_fallback_baseline is not None:
             for entry in entries.values():
                 entry.track_changes()
+        else:
+            self._state.forget_moves_locked()
 
     def _track_outage_route_locked(self, entry: SessionEntry, replaced: Optional[SessionEntry]) -> None:
         """Routing is about to publish *entry* for want of a route, or for *replaced*, which had ended. While
@@ -1336,19 +1333,19 @@ class SessionPersistenceMixin(SessionStoreHost):
     ) -> int:
         """Legacy import: sessions.json fills only keys *entries*/*held* lack. Returns how many
         mirror entries it skipped as retired routes. A finished file (``_finish_routing_file``) is
-        not imported again, unless state.db could not be read (*db_loaded* false). A ``/yolo`` ON then reads
-        as OFF: the file may be older than the OFF that revoked it."""
+        not imported again, unless state.db could not be read (*db_loaded* false). A ``/yolo`` ON in the file
+        always reads as OFF, and so does no choice (a ``--yolo`` launch is ON then) when state.db could not be read:
+        the file may be older than the OFF that revoked it, and a state.db that cannot be read, or was deleted and
+        made new, cannot say so. ``write_sessions_json`` proves nothing: it may have been off until this start."""
         from gateway.session import SessionEntry
         sessions_file = self.sessions_dir / "sessions.json"
         retired = 0
-        may_be_stale = (not db_loaded and not getattr(self, "_write_sessions_json", False)
-                        and not self._routing_file_is_only_copy)
         if not sessions_file.exists():
             return retired
         try:
             raw = sessions_file.read_bytes()
             file = self._routing_file
-            file.loaded = file.on_disk = _digest(raw)
+            file.loaded = file.on_disk = file_version(raw)
             if db_loaded and self._loaded_a_finished_file():
                 return retired
             data = json.loads(raw.decode("utf-8-sig"))
@@ -1363,7 +1360,7 @@ class SessionPersistenceMixin(SessionStoreHost):
                         "Skipping invalid session entry %r: expected dict, got %s", key,
                         type(entry_data).__name__)
                     continue
-                if may_be_stale and entry_data.get("yolo"):
+                if not (db_loaded or self._routing_file_is_only_copy) or entry_data.get("yolo_toggle") or entry_data.get("yolo"):
                     entry_data = {**entry_data, "yolo": False, "yolo_toggle": False}
                 try:
                     store = self._routing_persistence
@@ -1371,7 +1368,10 @@ class SessionPersistenceMixin(SessionStoreHost):
                             {'session_id': entry_data['session_id']})):
                         retired += 1
                         continue
-                    entries[key] = SessionEntry.from_dict(entry_data)
+                    entry = SessionEntry.from_dict(entry_data)
+                    if self._disputed_file_route(key, entry) and db_loaded:
+                        continue
+                    entries[key] = entry
                     imported += 1
                 except (ValueError, KeyError, TypeError) as e:
                     logger.warning("Skipping invalid session entry %r: %s", key, e)
@@ -1614,6 +1614,7 @@ class SessionPersistenceMixin(SessionStoreHost):
             state = self._state
             if generation <= state.persisted_routing_generation:
                 return True  # a newer save landed: its outcome owns the retry flag
+            retired_keys = state.db_retirements.union(retired_keys)
             # Fold in fast upserts and externally committed routes numbered above this snapshot:
             # they were serialized after us and a delayed full rewrite must not regress them.
             fast_persisted = state.fast_persisted_entries
@@ -1636,6 +1637,7 @@ class SessionPersistenceMixin(SessionStoreHost):
                         kwargs["retired_keys"] = retired_keys
                     retired = replacer({k: json.dumps(v) for k, v in data.items()}, **kwargs)
                     db_saved = True
+                    state.db_retirements.difference_update(retired_keys)
                     # A retired route the save skipped stays out of the mirror too: its fence may
                     # age out (a prune's), and the next start's legacy import would restore it.
                     if retired:
@@ -1768,17 +1770,14 @@ class SessionPersistenceMixin(SessionStoreHost):
 
     def _write_routing_file(self, data: dict[str, Any], retired_keys) -> None:
         """``_save_sessions_json``, noting the version it leaves on disk. ``mirror_write_lock`` held."""
-        file = self._routing_file
-        file.on_disk = None
-        self._save_sessions_json(data, **({"retired_keys": tuple(retired_keys)} if retired_keys else {}))
-        if not getattr(self, "_write_sessions_json", False):
-            with contextlib.suppress(OSError):
-                file.on_disk = _digest((self.sessions_dir / "sessions.json").read_bytes())
+        self._routing_file.on_disk = None
+        self._routing_file.on_disk = self._save_sessions_json(
+            data, **({"retired_keys": tuple(retired_keys)} if retired_keys else {}))
 
-    def _save_sessions_json(self, data: dict[str, Any], *, retired_keys=()) -> None:
+    def _save_sessions_json(self, data: dict[str, Any], *, retired_keys=()) -> str:
         """Write the legacy sessions.json mirror of the routing index (atomic + fsync), guarded
         by a cross-process lock and the routing-identity uniqueness check before replace. *retired_keys*
-        stay excused until a write lands: after a failed one the file still names them."""
+        stay excused until a write lands: after a failed one the file still names them. Returns the version written."""
         from gateway.status import _try_acquire_file_lock, _release_file_lock
         from gateway.routing_identity import assert_unique_routing_entries
 
@@ -1792,8 +1791,9 @@ class SessionPersistenceMixin(SessionStoreHost):
                 path = self.sessions_dir / "sessions.json"
                 existing = json.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else {}
                 assert_unique_routing_entries(data, existing, retired_keys=owed)
-                atomic_json_write(path, {"_README": _SESSIONS_JSON_README, **data}, mode=0o600)
+                version = write_routing_file(path, {"_README": _SESSIONS_JSON_README, **data})
                 owed.clear()
+                return version
             finally:
                 _release_file_lock(lock)
 

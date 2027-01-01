@@ -104,7 +104,7 @@ class TestForumDeliversEveryChunk:
         adapter = _make_adapter()
         thread_sends = []
 
-        async def fake_thread_send(*, content):
+        async def fake_thread_send(*, content, reference=None):
             thread_sends.append(content)
             return SimpleNamespace(id=8000 + len(thread_sends))
 

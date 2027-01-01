@@ -18,9 +18,15 @@ import logging
 import os
 import sqlite3
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Collection, Iterable, Mapping, Optional
+from typing import Any, BinaryIO, Collection, Iterable, Iterator, Mapping, Optional
+
+try:
+    import fcntl
+except ImportError:  # not POSIX: two holders at once are kept apart by their port alone
+    fcntl = None  # type: ignore[assignment]
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +38,9 @@ MAX_ENTRIES = 10_000
 KEEP_S = 7 * 24 * 3600.0
 #: sqlite's own wait for a locked file, which every write but a bounded ``add`` has.
 _BUSY_MS = 5000
+#: The file for the notes a locked file or a full disk refuses is written in advance, this long, and then overwritten in
+#: place: a new file cannot be written on a full disk. Room for about 3,000 message ids.
+_ASIDE_BYTES = 64 * 1024
 #: The wait of a file's note, which is made on the event loop before its event is written.
 _NOTE_BUSY_MS = 200
 
@@ -81,8 +90,6 @@ class Buffer:
             if "tries" not in [column[1] for column in self._db.execute("PRAGMA table_info(entry)")]:
                 self._db.execute("ALTER TABLE entry ADD COLUMN tries TEXT")  # a file from before the column
             self._db.execute("CREATE TABLE IF NOT EXISTS taken (message_id TEXT PRIMARY KEY, at REAL NOT NULL)")
-            aside = self._aside.read_text(encoding="utf-8").split() if self._aside and self._aside.exists() else []
-            self._db.executemany("INSERT OR IGNORE INTO taken VALUES (?, ?)", [(one, time.time()) for one in aside])
             self._db.execute("CREATE TABLE IF NOT EXISTS file (media_id TEXT PRIMARY KEY, path TEXT NOT NULL, "
                              "at REAL NOT NULL)")
             # The chats (and threads) a message was taken from: the only ones, beside what the config names, the
@@ -99,9 +106,12 @@ class Buffer:
             if "grant_shown" not in [column[1] for column in self._db.execute("PRAGMA table_info(held)")]:
                 self._db.execute("ALTER TABLE held ADD COLUMN grant_shown TEXT")  # a file from before the column
             self._db.execute("INSERT OR IGNORE INTO born VALUES (1, ?)", (time.time(),))
-            self._forget_old()
-        if self._aside is not None:
-            self._aside.unlink(missing_ok=True)  # what it held is in the file now
+        try:
+            with self._db:
+                self._forget_old()
+        except sqlite3.OperationalError as refused:  # a full disk takes no delete either; the next ``add`` does it
+            logger.warning("connector: what is past its time stays in %s: %s", path, refused)
+        self._take_aside()
         #: In memory, and not asked of the file: this is asked before every action, and a file another process has
         #: locked gave no answer to it (a long reply was then cut to one plain-text message).
         self._known_chats = {chat_id for (chat_id,) in self._db.execute("SELECT chat_id FROM chat")}
@@ -165,13 +175,42 @@ class Buffer:
         if self._aside is None:
             return
         try:
-            with os.fdopen(os.open(self._aside, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600), "w") as out:
-                out.write("".join(f"{one}\n" for one in ids))
-                out.flush()
-                os.fsync(out.fileno())
+            with self._notes_aside() as notes:
+                notes.seek(len(notes.read().rstrip(b" ")))
+                notes.write("".join(f"{one}\n" for one in ids).encode())
         except OSError:
             logger.error("connector: not written that messages %s are settled: a restart of this holder may run them",
                          ids, exc_info=True)
+
+    @contextmanager
+    def _notes_aside(self) -> Iterator[BinaryIO]:
+        """The notes file, for one reader or writer at a time: a holder that starts while another still runs has the
+        same file, and each would write over the other's notes."""
+        with os.fdopen(os.open(str(self._aside), os.O_CREAT | os.O_RDWR, 0o600), "r+b") as notes:
+            if fcntl is not None:
+                fcntl.flock(notes, fcntl.LOCK_EX)  # until it is closed
+            yield notes
+            notes.flush()
+            os.fsync(notes.fileno())
+
+    def _take_aside(self) -> None:
+        """Put the notes an earlier holder wrote aside in the file, and blank theirs in place, to its full length. A
+        disk that is still full refuses the first: they then stay where they are, and the holder starts all the same."""
+        if self._aside is None:
+            return
+        try:
+            with self._notes_aside() as notes:
+                noted = notes.read()
+                ids = noted.decode().split()
+                self._taken_aside.update(ids)
+                with self._db:
+                    self._db.executemany("INSERT OR IGNORE INTO taken VALUES (?, ?)",
+                                         [(one, time.time()) for one in ids])
+                notes.seek(0)
+                notes.write(b" " * max(len(noted), _ASIDE_BYTES))
+        except (OSError, sqlite3.OperationalError) as refused:
+            logger.warning("connector: the notes of settled messages in %s are not taken over, or no room is reserved "
+                           "for the next ones: %s", self._aside, refused)
 
     @property
     def _aside(self) -> Optional[Path]:

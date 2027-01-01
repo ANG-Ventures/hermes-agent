@@ -36,7 +36,7 @@ from gateway.platforms._shared import (
 from gateway.config import Platform, PlatformConfig
 from hermes_constants import hermes_home_key
 from gateway.platforms.base import BasePlatformAdapter, SendResult, cache_image_from_url, describe_proxy_error, env_proxy_for_redaction
-from gateway.platforms.helpers import cancel_task
+from gateway.platforms.helpers import cancel_task, loggable_text
 from gateway.platforms.event import MessageEvent, MessageType, shared_sender_suffix
 
 logger = logging.getLogger(__name__)
@@ -631,7 +631,8 @@ class SimplexAdapter(BasePlatformAdapter):
             source=source, text=text or "", message_type=msg_type, media_urls=media_urls,
             delivery_id=str(item_id) if item_id else None,
             media_types=media_types, media_filenames=media_filenames, timestamp=timestamp, raw_message=chat_item)
-        logger.debug("SimpleX: message from %s in %s: %s", _redact_id(sender_id), chat_id[:20], (text or "")[:50])
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug("SimpleX: message from %s in %s: %s", _redact_id(sender_id), chat_id[:20], loggable_text(self, msg_event, 50))
         if msg_type == MessageType.TEXT and text:  # batch rapid-fire text into one combined message
             self._enqueue_text_event(msg_event)
         else:

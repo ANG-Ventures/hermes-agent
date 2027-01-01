@@ -89,6 +89,11 @@ def is_person_item(runner: Any, event: Any) -> bool:
     return not is_system_event(runner, event) or bool(getattr(event, "_absorbed_person_input", False))
 
 
+def is_fold_digest(event: Any) -> bool:
+    """A ``[wake digest]`` that ``wake_queue_fold`` made of waiting wakes."""
+    return getattr(event, "_fold_digest", False) is True
+
+
 def select_person_first(runner: Any, key: str, adapter: Any) -> bool:
     """Move the FIRST person item, by position, to the front of the active queue; every other item
     keeps its position. This is a selection, not a sort: among a person's items position decides
@@ -175,7 +180,8 @@ def clear_steer_place(runner: Any, key: Optional[str], adapter: Any, generation:
 
 
 def preview(event: Any) -> str:
-    text = " ".join(str(inbound_record.row_content(getattr(event, "text", "") or "")).split())   # before the cut
+    text = " ".join(str(inbound_record.row_content(getattr(event, "text", "") or "")).split())
+    text = inbound_record.row_content(text)   # as it is shown, and before the cut
     tag = ""
     if getattr(event, "media_urls", None):
         tag = " [image]" if not text else " [+attachment]"
@@ -460,7 +466,8 @@ def _unpark(runner: Any, key: str, event: Any) -> bool:
 
 def mark_inflight(runner: Any, key: str, event: Any, *, generation: Any = None) -> bool:
     """The ONE record of a popped, unclaimed user follow-up (Apollo ruling on PR 573): a user event
-    sets it, None or a system event clears it. Nothing is written on the event. With *generation* (the
+    sets it, None or a system event clears it. A fold digest sets it too, while it is checked
+    (``wake_queue_fold.dequeue_next``). Nothing is written on the event. With *generation* (the
     writer's run generation) a stale writer writes nothing, so it cannot clear a successor's record
     (PR-B). A person item already marked when another is written is held first (at the front, or at
     its leftover place) and logged at ERROR. True on a write. Never raises."""
@@ -468,7 +475,7 @@ def mark_inflight(runner: Any, key: str, event: Any, *, generation: Any = None) 
         if generation is not None and not runner._is_session_run_current(key, generation):
             return False
         state = runner._session_state(key).conversation
-        new = event if event is not None and not is_system_event(runner, event) else None
+        new = event if event is not None and (is_fold_digest(event) or not is_system_event(runner, event)) else None
         old = getattr(state, "inflight_followup", None)
         if new is not None and old is not None and old is not new and is_person_item(runner, old):
             logger.error("queue_mgmt op=invariant_violation session=%s: the in-flight mark held another "
@@ -499,7 +506,8 @@ def claim_inflight(runner: Any, key: str, event: Any) -> bool:
 
 def reclaim_inflight(runner: Any, key: str, *, only: Any = None) -> int:
     """Clear the mark and put that event back at the FRONT of held (a merged release goes back as
-    the one merged item it is), unless held already has it; ``only`` limits it to that event.
+    the one merged item it is), unless held already has it; ``only`` limits it to that event. A fold digest
+    goes back to the queue's front, as every wake of a superseded turn does; /stop then holds it with the rest.
     Returns 1 or 0. Never raises."""
     try:
         state = runner._peek_session_state(key)
@@ -507,6 +515,9 @@ def reclaim_inflight(runner: Any, key: str, *, only: Any = None) -> int:
         if event is None or (only is not None and event is not only):
             return 0
         state.conversation.inflight_followup = None
+        if is_fold_digest(event):
+            runner._requeue_event_at_front(key, event, runner._delivery_adapter_for(event.source))
+            return 1
         held = state.conversation.held_queue
         if any(h is event for h in held):
             return 0
@@ -579,7 +590,12 @@ def _manage_chat(runner, authority, op, key, by, adapter):
     items = local + [_chat_item(row, by.source) for row in rows]
     rows = [None] * len(local) + rows
     if op.kind == 'list' or (op.kind == 'rm' and op.index is None):
-        listing = _format_items(runner, key, None, 'active', items) + held_note(runner, key)
+        live = authority.sessions.get(ref.session_id)
+        stopped = bool(rows and live and all((which == 'held' if row is None else row.request_id in live.held_requests)
+                                             for row in rows))
+        listing = _format_items(runner, key, None, 'held' if stopped else 'active', items)
+        if not stopped:
+            listing += held_note(runner, key)
         return listing + ('\n' + t('gateway.queue.rm_pick') if items and op.kind == 'rm' else '')
     if not rows and op.kind == 'clear':
         return t('gateway.queue.empty')
@@ -592,14 +608,15 @@ def _manage_chat(runner, authority, op, key, by, adapter):
     if op.kind in ('clear', 'rm'):
         if op.kind == 'rm' and items[idx - 1].internal:
             return t('gateway.queue.refused_system', index=idx)
-        targets = [row for i, (row, item) in enumerate(zip(rows, items), 1)
+        targets = [(row, item) for i, (row, item) in enumerate(zip(rows, items), 1)
                    if row is not None and not item.internal and (op.kind == 'clear' or i == idx)]
-        for row in targets:
+        for row, item in targets:
             saved = store.admissions.cancel(epoch=authority.epoch, admission_id=row.admission_id)
             if saved.outcome != 'cancelled':
                 return t('gateway.queue.unavailable')
             authority._settle_cancelled(ref, row.admission_id)
             track_mutation(authority, asyncio.to_thread(release_admission_media, store, row.admission_id))
+            drop_items(runner, op.kind, key, [item])
         if op.kind == 'rm':
             return t('gateway.queue.removed', index=idx, preview=preview(items[idx - 1]))
         kept = [e for e in local if is_system_event(runner, e)]
@@ -969,13 +986,16 @@ async def release(runner: Any, key: str, source: Any, adapter: Any, *, busy: boo
     return t("gateway.queue.released_interrupting" if busy else "gateway.queue.released", count=count)
 
 
-def stop_reply_suffix(runner: Any, key: str, adapter: Any) -> str:
+def stop_reply_suffix(runner: Any, key: str, adapter: Any, source=None) -> str:
     """Appended to every /stop reply: the held-count reminder (D12), or, with
     ``display.stop_releases_queue`` on (D17), restage so /stop's own tail drain releases them.
     Part of the /stop reply: never raises (an empty suffix beats a failed /stop)."""
     try:
         held = held_list(runner, key) or []
         if runner._session_state(key).conversation.automatic_turns_paused is True:
+            if (authority := chat_authority(runner, source)) is not None:
+                ref, rows = _chat_rows(runner, authority, key)
+                held = held + [r for r in rows if r.request_id in authority.sessions[ref.session_id].held_requests]
             return "\nAutomatic work is paused. Send a message or /queue run to resume." + (
                 "\n" + t("gateway.stop.queue_held", count=len(held)) if held else "")
         if not held:
@@ -1089,6 +1109,15 @@ def before_scope_clear(runner: Any, key: str, reason: str) -> Optional[list[Any]
         logger.warning("queue_mgmt before_scope_clear failed for %s (%s); clearing without carry",
                        key, reason, exc_info=True)
     return None
+
+
+def waits_as_prompt(name: str, event: Any) -> bool:
+    """Whether the command ``name`` only hands in a prompt that may wait for its turn: ``/queue <text>`` and
+    ``/boomerang``. Until then it has not run."""
+    if name != "queue":
+        return name == "boomerang"
+    op = classify(event)
+    return not op.is_management and op.kind != "run"
 
 
 def classify(event: Any) -> QueueOp:

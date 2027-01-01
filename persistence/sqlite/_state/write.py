@@ -1,12 +1,14 @@
 """SessionDB write phases: local mutex patience and post-commit maintenance."""
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import logging
 import sqlite3
 import sys
 import threading
 import time
+from typing import Optional
 
-from persistence.sqlite._state.gc_hold import automatic_collection_held
+from utils.gc_hold import automatic_collection_held
+from hermes_cli.kanban_lock_priority import Lift
 
 logger = logging.getLogger("hermes_state")
 
@@ -87,6 +89,73 @@ def describe_site(site) -> str:
     return " -> ".join(parts) or "?"
 
 
+class WriterConnection(sqlite3.Connection):
+    """A writer connection whose statements check the CPU limit of the open :class:`Lift`, if there is one. A signal
+    the lift kept during a statement is raised after it, and at the latest before COMMIT."""
+
+    lock_lift: Optional[Lift] = None
+
+    def _step(self, run, *args):
+        lift = self.lock_lift
+        if lift is None:
+            return run(*args)
+        lift.raise_caught()
+        try:
+            return run(*args)
+        finally:
+            lift.check()
+            lift.raise_caught()
+
+    def execute(self, *args):
+        return self._step(super().execute, *args)
+
+    def executemany(self, *args):
+        return self._step(super().executemany, *args)
+
+    def commit(self):
+        if self.lock_lift is not None:
+            self.lock_lift.raise_caught()
+        super().commit()
+
+
+def restore_setting(conn, pragma):
+    """Undo a connection setting a write changed. A signal the lift kept is raised after it, not instead of it: the
+    connection serves every later write."""
+    lift = getattr(conn, "lock_lift", None)
+    if lift is None:
+        conn.execute(pragma)
+        return
+    try:
+        sqlite3.Connection.execute(conn, pragma)
+    finally:
+        lift.raise_caught()
+
+
+@contextmanager
+def _released_at_full_speed(lock, conn):
+    """Release ``lock``, which the caller holds, at the end of the block. Until then a thread of a macOS process in the
+    Utility tier runs at normal speed (``kanban_lock_priority``): a background delegation unit paused here keeps every
+    other writer of the store waiting (t_45dbc53f)."""
+    writer = conn if isinstance(conn, WriterConnection) else None
+    lift = Lift(writer)
+    try:
+        try:
+            lift.start()
+            if writer is not None and lift.applied:
+                writer.lock_lift = lift
+            yield
+        finally:
+            try:
+                if writer is not None and lift.applied:
+                    writer.lock_lift = None
+                with suppress(sqlite3.ProgrammingError):  # closed inside the block
+                    lift.detach()  # before the release: the next writer sets its own handler
+            finally:
+                lock.release()
+    finally:
+        lift.end()
+
+
 @contextmanager
 def writer_mutex_until(lock, deadline, *, db=None, site=None):
     """Do not let an observation or lease renewal queue forever behind another writer.
@@ -101,15 +170,15 @@ def writer_mutex_until(lock, deadline, *, db=None, site=None):
         raise WriterMutexTimeout(
             "database is locked (in-process state.db writer mutex exceeded write patience)", holder
         )
-    if db is not None:
-        db._writer_owner = (threading.current_thread().name, site, time.monotonic())
-    try:
-        with automatic_collection_held():
-            yield
-    finally:
+    with _released_at_full_speed(lock, getattr(db, "_conn", None)):
         if db is not None:
-            db._writer_owner = None
-        lock.release()
+            db._writer_owner = (threading.current_thread().name, site, time.monotonic())
+        try:
+            with automatic_collection_held():
+                yield
+        finally:
+            if db is not None:
+                db._writer_owner = None
 
 
 def _describe_writer_owner(db) -> str:

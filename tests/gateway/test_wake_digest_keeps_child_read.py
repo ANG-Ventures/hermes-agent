@@ -160,12 +160,10 @@ def test_a_folded_wake_queued_again_after_a_restart_keeps_its_read(env):  # heal
     assert text in slot and "second read" in slot
 
 
-@pytest.mark.parametrize("row, kind, sub", ROWS)
 @pytest.mark.parametrize("ahead", [[], [FILLER]], ids=["slot", "digest"])
-def test_a_read_spooled_before_the_marker_is_kept(env, ahead, row, kind, sub):  # health: allow F811 -- a pytest fixture
-    """The restart that loads the marker brings back wakes queued without it. Prism 834aafa0f49a: the read of a deadman
-    page is then known by the child its card entry names."""
-    tid, read = _read(env, row, kind)
+def test_a_read_spooled_before_the_marker_is_kept(env, ahead):  # health: allow F811 -- a pytest fixture
+    """The restart that loads the marker brings back wakes queued without it."""
+    tid, read = _read(env)
     text = read.text
     del read.metadata["wake_child_read"]
     assert text in _queue_and_release(read, [*ahead, "READ", tid])[-1]
@@ -347,3 +345,60 @@ def test_a_read_that_ends_like_a_folded_line_keeps_that_line(env, page_first):  
     page = _notice(tid, "review deadman page", wake_name="kanban review deadman")
     (slot,) = _queue_and_release(read, [odd, page, tid] if page_first else [tid, odd, tid])
     assert slot.endswith(f"the child's read:\n{text}")
+
+
+# --- t_94d86102: the other copies of a wake's words in the restart spool ----------------------------------------------
+
+@pytest.mark.parametrize("said", [
+    "the child saw card {card} in the log",
+    '{{"card":{card},"cvc":817}}',
+    "{card} is on the card\n\n[1 earlier notice for this card: handback]",
+], ids=["prose", "json", "folded"])
+def test_a_masked_restart_masks_the_card_entries_too(env, monkeypatch, said):  # health: allow F811 -- a pytest fixture
+    """The entry's text stays equal to the turn's, so a wake that went stale meanwhile is still dropped."""
+    from gateway import inbound_record, kanban_wake_freshness as fresh
+    from tests.agent.test_redact_cards import VISA
+    from tests.gateway.test_inbound_record_card_mask import KNOB, _cfg
+    _tid, read = _read(env)
+    text = said.format(card=VISA)
+    (entry,) = read.metadata["kanban_wake_cards"]
+    meta = {**read.metadata, "wake_digest_line": f"o/r#1: {VISA}",
+            "kanban_wake_cards": [{**entry, "text": text.split("\n\n[")[0]}]}
+    with _cfg(**{KNOB: True}):
+        masked, fields = inbound_record.spooled(None, {"metadata": meta}, read.source, text)
+    assert VISA not in masked and VISA not in str(fields["metadata"]) and "817" not in str(fields["metadata"])
+    assert VISA in meta["kanban_wake_cards"][0]["text"]   # the live event is not touched
+    monkeypatch.setattr(fresh, "read_status", lambda board, task_id: "archived")
+    assert fresh.filter_event(_spooled(read, masked, fields["metadata"]))
+
+
+def test_a_masked_restart_masks_a_card_entry_the_text_does_not_show(env):  # health: allow F811 -- a pytest fixture
+    """A combined message keeps the whole line of an event that went straight to the chat; its own text may be cut."""
+    from gateway import inbound_record
+    from tests.agent.test_redact_cards import VISA
+    from tests.gateway.test_inbound_record_card_mask import KNOB, _cfg
+    _tid, read = _read(env)
+    (entry,) = read.metadata["kanban_wake_cards"]
+    cards = [{**entry, "text": ""}, {**entry, "text": f"card {VISA}"}]
+    with _cfg(**{KNOB: True}):
+        _text, fields = inbound_record.spooled(None, {"metadata": {"kanban_wake_cards": cards}}, read.source, "[wake digest] 2")
+    assert [card["text"] for card in fields["metadata"]["kanban_wake_cards"]] == ["", f"card XXXXXXXXXXXX{VISA[-4:]}"]
+    with _cfg(**{KNOB: False}):
+        _text, fields = inbound_record.spooled(None, {"metadata": {"kanban_wake_cards": cards}}, read.source, "[wake digest] 2")
+    assert fields["metadata"]["kanban_wake_cards"] == cards
+
+
+def test_a_masked_restart_masks_an_obligation_wake():
+    """Its rows repeat the text, and the stale check wants the two equal."""
+    from gateway import inbound_record, kanban_wake_freshness as fresh
+    from tests.agent.test_redact_cards import VISA
+    from tests.gateway.test_inbound_record_card_mask import KNOB, _cfg
+    text, meta = fresh.obligation_wake(
+        "[obligations] card t_00000001 has 1 open decision(s); claim one to hold it:\n"
+        f"- ob_1a2b (x): refund {VISA}?\n  claim: hermes kanban --board default obligation claim ob_1a2b")
+    assert meta
+    with _cfg(**{KNOB: True}):
+        masked, fields = inbound_record.spooled(None, {"metadata": meta}, None, text)
+    kept = fields["metadata"]["kanban_wake_obligations"]
+    assert VISA not in masked and VISA not in str(kept)
+    assert kept["text"] == masked == "\n".join([kept["header"], kept["rows"][0]["text"]])

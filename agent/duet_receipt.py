@@ -24,6 +24,9 @@ Every call on that provider is read here, under any model id (duet, opus-t, fabl
 token counts are never priced. A receipt that is
 missing, malformed, zero, negative, a replay, or not bound to the response body is refused with a reason:
 the call stays UNKNOWN, never $0.
+
+When Duet answered with a model of another family than the one asked for, the completion names it in ``served_model``
+beside ``model`` (streamed: on the closing chunk, the one with the finish_reason). Absent otherwise (served_model).
 """
 from __future__ import annotations
 
@@ -50,6 +53,8 @@ NATIVE_RATIO = "0.77"
 _CHAN_RE = re.compile(r"chan_[A-Za-z0-9]+")
 _MSG_RE = re.compile(r"cmsg_[A-Za-z0-9]+|[0-9a-f]{8}(-?)[0-9a-f]{4}\1[0-9a-f]{4}\1[0-9a-f]{4}\1[0-9a-f]{12}")
 _SEAT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+SERVED_MODEL = "served_model"
+_MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,127}")   # it is printed in the chat: an id, never prose
 
 
 _shim_url: Optional[str] = None
@@ -130,6 +135,19 @@ def from_chunk(chunk: Any, head: Optional[dict[str, str]], pool: dict[str, str])
     return {name: str(late[name]) for name in HEADER_NAMES if late.get(name) is not None}
 
 
+def served_model(response: Any) -> Optional[str]:
+    """The model the shim says answered, off a whole completion, a chunk or an assembled stream; None when it is the
+    one asked for (the shim sends no field then) or not a model id."""
+    raw = getattr(response, SERVED_MODEL, None) or (getattr(response, "duet_headers", None) or {}).get(SERVED_MODEL)
+    return raw if isinstance(raw, str) and _MODEL_RE.fullmatch(raw) else None
+
+
+def note_chunk(chunk: Any, headers: Optional[dict[str, str]]) -> None:
+    """Keep a chunk's ``served_model`` with its attempt's receipt headers (None on every other provider)."""
+    if headers is not None and (served := served_model(chunk)):
+        headers[SERVED_MODEL] = served
+
+
 def stamp(message: Any, headers: dict[str, str]) -> Any:
     """Keep one call's receipt headers on that call's response object."""
     if message is not None:
@@ -205,8 +223,11 @@ def receipt_for_response(response: Any, provider: Any, model: Any) -> Optional[d
     if not is_duet_route(provider):
         return None
     rec = parse(getattr(response, "duet_headers", None), getattr(response, "id", None))
-    counts = session_counts(getattr(response, "usage", None))
-    return {**rec, "session": counts} if counts else rec
+    if counts := session_counts(getattr(response, "usage", None)):
+        rec["session"] = counts
+    if served := served_model(response):
+        rec[SERVED_MODEL] = served
+    return rec
 
 
 def session_counts(usage: Any) -> Optional[dict[str, int]]:

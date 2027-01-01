@@ -44,6 +44,17 @@ def _notice(group):
     return AUTOMATION_INTERRUPTED_NOTICE if all(map(is_unattended, group)) else LOST_CHAT_TURN_NOTICE
 
 
+def _chat_text(group, notice):
+    """*notice* as the chat reads it: one line for a turn that had several messages says how many."""
+    from agent.turn_failure_copy import LOST_CHAT_TURN_NOTICE, lost_chat_turn_text
+    return lost_chat_turn_text(sum(map(_messages_in, group))) if notice == LOST_CHAT_TURN_NOTICE else notice
+
+
+def _messages_in(row) -> int:
+    count = (row.get('payload') or {}).get(_MESSAGES)
+    return count if type(count) is int and count > 0 else 1
+
+
 def _self_settling_unknown(records):
     """One group per lost execution that settles itself."""
     from gateway.session_authority import admission_row
@@ -216,6 +227,10 @@ async def unknown_admission_current(authority, ref) -> bool:
 _RECOVERY = 'gateway:boot-resume'
 # On a recovery's payload: the transcript already holds the question, so the turn continues it.
 _STORED_QUESTION = 'resume_stored_question_v1'
+# How many times the configured attempts a holder's message gets while the model was never asked it (``_handoff``).
+_UNASKED_TIMES = 4
+# On a recovery's payload: how many messages the cut turn had taken in, when it was more than one.
+_MESSAGES = 'resume_messages_v1'
 
 
 def continues_stored_question(row) -> bool:
@@ -226,7 +241,7 @@ async def close_refused_recovery(authority, ref, row):
     """The store refused this recovery's parent (gone, or stopped since the handoff), so it can never run:
     close it, never as a fresh turn, and tell the person's chat the lost turn stays lost."""
     if await authority._refuse_head(ref, row['admission_id'], 'invalid_params') and not is_unattended(row):
-        _dispatch_notice(authority, ref, row, _notice([row]))
+        _dispatch_notice(authority, ref, row, _chat_text([row], _notice([row])))
 
 
 def recovery_parent(store, row):
@@ -240,11 +255,12 @@ def recovery_parent(store, row):
 
 
 def _execution(store, row, epoch):
-    from gateway.session_results import turn_facts_mode
+    from gateway.session_results import came_through_holder, turn_facts_mode
     native = row['payload'].get('native_text_v1')
     if (not native or not is_chat_message(row) or row['owner_epoch'] >= epoch
             or 'webhook_delivery' in native or row['principal_id'].startswith('msgraph:')
-            or row['principal_id'] == CRON_PRINCIPAL_ID or turn_facts_mode(store) != 'on'):
+            or row['principal_id'] == CRON_PRINCIPAL_ID
+            or turn_facts_mode(store) != 'on' and not came_through_holder(row)):
         return None
     found = store.turn_facts.execution(session_id=row['target_session_id'], generation=row['generation'],
                                        head_admission_id=row['admission_id'])
@@ -304,6 +320,8 @@ def _recovery_payload(row, group, history):
     payload = compile_claim(row, group)['payload'] if len(group) > 1 else row['payload']
     native = payload['native_text_v1']
     payload = {**payload, 'native_text_v1': {**native, 'event': {**native['event'], 'platform_update_id': None}}}
+    if (messages := sum(map(_messages_in, group))) > 1:
+        payload[_MESSAGES] = messages
     if any(map(_asked, history)):
         payload[_STORED_QUESTION] = True  # a later attempt copies it from this row
     return payload
@@ -315,6 +333,7 @@ def _handoff(authority, store, ref, row, group):
     from gateway.delivery_ledger import compute_obligation_id, ledger_enabled, record_crash_left_reply
     from gateway.fork_ext.restart_policy import _auto_resume_max_attempts
     from gateway.session_envelope import restore_native_source
+    from gateway.session_results import came_through_holder
     from persistence.authority.admissions import AdmissionFacts
     from persistence.core.errors import AuthorityRefusal
 
@@ -352,13 +371,20 @@ def _handoff(authority, store, ref, row, group):
                                     platform=source.platform.value, chat_id=source.chat_id, thread_id=source.thread_id,
                                     content=text, since=turn.started_at, adapter_profile=runner._adapter_profile_for_source(source),
                                     routing_metadata=adapter and adapter._final_delivery_metadata(source, {}))
-        return 'reply'
-    cap = _auto_resume_max_attempts()
+        # As live settlement judges it: an answer the model did not finish is sent, but it completed nothing.
+        last = next((m for m in reversed(history) if m['role'] == 'assistant'), {})
+        return 'reply' if last.get('finish_reason') == 'stop' else 'partial reply'
+    # The cap stops a turn that is replayed at every boot and gets nowhere. One killed before it stored its question
+    # asked no model and did nothing, and a holder has no other copy of it: it is tried longer, not for ever.
+    # A newer message that interrupted it finds its question in the transcript, but only once it is stored.
+    only_copy = came_through_holder(row) and not any(map(_asked, history))
+    times = _UNASKED_TIMES if only_copy else 1
+    cap = _auto_resume_max_attempts() * times
     # A continued turn opens with an empty user row, which the assessment reads as a resume of rows before it.
     work = [m for m in history if m['role'] != 'user' or m['content'] != '']
-    if (turn.reply_row is not None or turn.stop_cause not in (None, 'crash', 'restart')
+    if (turn.reply_row is not None or turn.stop_cause not in (None, 'crash', 'restart', *(('superseded',) if only_copy else ()))
             or (cap and turn.attempt > cap)
-            or turn.attempt > turn_resume_limit('always')
+            or turn.attempt > turn_resume_limit('always') * times
             or not assess_interrupted_turn(work, before_first_call=True).auto_eligible):
         return 'legacy'
     # Redirect is the store's priority, non-batching lane. The old unknown still fences claims. The digest key
@@ -393,16 +419,20 @@ async def settle_unattended_unknown(authority, ref) -> bool:
             action = await tracked_write(authority, partial(_handoff, authority, store, ref, row, members))
             if action != 'legacy':
                 await authority.resolve_unknown_as_owner(ref, row['admission_id'], row['generation'], owner_settle=True)
-                if action == 'reply':
+                if action in ('reply', 'partial reply'):
                     # Native recovery runs after the normal startup ledger sweep.
                     await authority.runner._redeliver_pending_obligations()
+                if action == 'reply':
+                    # It was answered before the cut: a hold it was to release ends here, as no turn continues it.
+                    from gateway.session_settlement_recovery import release_hold_of
+                    await release_hold_of(authority, authority.sessions[ref.session_id], ref, row['admission_id'], 0)
                 settled = True
                 continue
             # The single notice is scheduled from the shielded commit callback, with the committed
             # record, so cancelling this caller can never leave a settled turn with no notice.
             await authority.resolve_unknown_as_owner(
                 ref, row['admission_id'], row['generation'], notice=notice, owner_settle=chat,
-                on_commit=partial(_notify_committed, authority, ref, row, notice) if chat else None)
+                on_commit=partial(_notify_committed, authority, ref, row, _chat_text(members, notice)) if chat else None)
         except AuthorityRefusal as exc:
             if exc.reason == 'stale_generation':
                 settled = True  # another caller won this exact transition and owns its notice

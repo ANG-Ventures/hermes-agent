@@ -243,12 +243,12 @@ def test_a_delete_in_another_profile_never_uses_this_process_s_database_override
         assert not (staff / "lcm.db").exists()
 
 
-def test_a_delete_in_the_process_s_own_profile_follows_the_database_override(chats, monkeypatch, tmp_path):
+def test_a_delete_in_the_process_s_own_profile_leaves_the_file_of_the_database_override(chats, monkeypatch, tmp_path):
     moved = LCMEngine(config=LCMConfig(database_path=str(tmp_path / "moved.db")), hermes_home=str(get_hermes_home()))
     moved._store.append("s", {"role": "user", "content": "the dunlin note"}, source="cli")
     monkeypatch.setenv("LCM_DATABASE_PATH", str(tmp_path / "moved.db"))
     session_retention.emit_session_deleted(chats.store.scope.profile_dir, ["s"], reason="delete")
-    assert Chats(None, moved).found("dunlin") == []
+    assert Chats(None, moved).found("dunlin") == ["s"]
     moved.shutdown()
 
 

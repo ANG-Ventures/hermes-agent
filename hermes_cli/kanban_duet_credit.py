@@ -107,7 +107,8 @@ def _read_profile() -> _Profile:
         return _Profile(None, None)
     provider, served = model.get("provider"), model.get("default")
     started = resolve_startup_model_route(served, current_provider=provider or "", alias_config=cfg,
-                                          user_providers=cfg.get("providers"), custom_providers=cfg.get("custom_providers"))
+                                          user_providers=cfg.get("providers"), custom_providers=cfg.get("custom_providers"),
+                                          saved=True)
     if started is not None:
         provider, served = started.provider or provider, started.model
     twin = twin_of(served)
@@ -135,14 +136,17 @@ def _is_image(attachment: Any) -> bool:
 
 
 def _may_move(conn: sqlite3.Connection, task: Any) -> bool:
-    """A plain card that never ran and names no route. A card whose Duet run failed has run, so its retry is normal."""
+    """A plain card that never ran and names no route. A card whose Duet run failed has run, so its retry is normal; a
+    start held at the door (``door_held``, no worker pid) ran nowhere and does not count (t_934ff55f)."""
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_delegations_board import work_policy
     if task.model_override or task.provider_override or task.pin_sub_reason or task.brain:
         return False
     if work_policy(task).unit_runner or _OPT_OUT.search(task.body or ""):
         return False
-    return not kb.list_runs(conn, task.id) and not any(map(_is_image, kb.list_attachments(conn, task.id)))
+    if any(run.outcome != "door_held" or run.worker_pid for run in kb.list_runs(conn, task.id)):
+        return False
+    return not any(map(_is_image, kb.list_attachments(conn, task.id)))
 
 
 def selection(conn: sqlite3.Connection, task_id: str, assignee: str, host: Any, *, lane: Any, cache: dict,

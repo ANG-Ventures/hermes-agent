@@ -132,6 +132,8 @@ _DISCORD_COMMAND_DRIFT_CHECK_INTERVAL_SECONDS = 3600.0
 # can't spin forever re-POSTing every ~1s and leave a permanent "is typing…"
 # bubble after the response was already sent. A healthy POST resets the counter.
 _DISCORD_TYPING_MAX_CONSECUTIVE_FAILURES = 5
+# The forum posts a holder's keyed sends opened, newest kept: the next try of a key goes on in its post.
+_FORUM_POSTS_KEPT = 64
 # Discord expires typing after 10s. Leave headroom for HTTP/event-loop latency;
 # rate-limit backoff still takes precedence over this healthy refresh cadence.
 _DISCORD_TYPING_REFRESH_INTERVAL_SECONDS = 5.0
@@ -1283,6 +1285,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
     # A reply needing more messages goes out as one .md file (#152012; the #86581 flood was 31 messages).
     # If that upload fails the reply is still sent in full, paced by discord.py's rate-limit buckets.
     MAX_SPLIT_MESSAGES = 8
+
+    _ask_cards = ask_buttons  # clarify(wait=false): one message per question, with buttons that never expire
 
     # Voice auto-disconnect after N idle seconds (discord.voice_channel_inactivity_timeout_seconds; 0 off).
     VOICE_TIMEOUT = 300
@@ -3569,7 +3573,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                     return SendResult(success=False, error=f"Channel {chat_id} not found")
             # Forum channels reject channel.send() — create a thread post instead.
             if self._is_forum_parent(channel):
-                result = await self._send_to_forum(channel, content)
+                result = await self._send_to_forum(channel, content, metadata)
                 return await self._record_response_async(reply_to, result, content, final_delivery, metadata)
             formatted = self.format_message(content)
             chunks = self.truncate_message(formatted, self.MAX_MESSAGE_LENGTH)
@@ -3590,33 +3594,37 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         message_id = str(getattr(starter_msg, "id", thread_id)) if starter_msg else thread_id
         return thread_channel, thread_id, starter_msg, message_id
 
-    async def _send_to_forum(self, forum_channel: Any, content: str) -> SendResult:
+    async def _send_to_forum(self, forum_channel: Any, content: str,
+                             metadata: Optional[dict[str, Any]] = None) -> SendResult:
         """Create a forum thread post with the message as starter (forum channels reject direct
-        sends; name from the first line). Chunk failures land in ``raw_response['warnings']``."""
+        sends; name from the first line). ``raw_response['thread_id']`` is the post, also when a part failed. A
+        holder's next try of the same ``send_key`` goes on in the post the first one opened: a post has no nonce."""
         formatted = self.format_message(content)
         chunks = self.truncate_message(formatted, self.MAX_MESSAGE_LENGTH)
         thread_name = _derive_forum_thread_name(content)
         starter_content = chunks[0] if chunks else thread_name
+        opened, send_key = self.__dict__.setdefault("_forum_posts", {}), (metadata or {}).get("send_key")
         try:
-            thread = await forum_channel.create_thread(name=thread_name, content=starter_content)
+            thread = opened.get(send_key) or await forum_channel.create_thread(name=thread_name, content=starter_content)
         except Exception as e:
             logger.error("[%s] Failed to create forum thread in %s: %s", self.name, forum_channel.id, e)
+            if isinstance(e, TimeoutError) and not request_never_left(e):
+                # It may be there with the first part. Counted as partly posted: sent again, in this form or as plain
+                # text, it opened a second post.
+                return SendResult(success=False, error="Discord did not say whether it opened the forum post",
+                                  raw_response={"partial_overflow": True, "post_unconfirmed": True})
             return SendResult(success=False, error=f"Forum thread creation failed: {e}")
+        if send_key:
+            opened[send_key] = thread
+            while len(opened) > _FORUM_POSTS_KEPT:
+                del opened[next(iter(opened))]
         thread_channel, thread_id, _starter_msg, message_id = self._forum_thread_parts(thread)
-        message_ids = [message_id]
-        warnings: list[str] = []
-        for chunk in chunks[1:]:
-            try:
-                msg = await thread_channel.send(content=chunk)
-                message_ids.append(str(msg.id))
-            except Exception as e:
-                warning = f"Failed to send follow-up chunk to forum thread {thread_id}: {e}"
-                logger.warning("[%s] %s", self.name, warning)
-                warnings.append(warning)
-        raw_response: dict[str, Any] = {"message_ids": message_ids, "thread_id": thread_id}
-        if warnings:
-            raw_response["warnings"] = warnings
-        return SendResult(success=True, message_id=message_ids[0], raw_response=raw_response)
+        # The rest of the text under ``send()``'s own contract: a refused part fails the send and is named, so it is
+        # posted again in the thread or its loss is said. It used to count as delivered, with a warning nobody read.
+        result = await self._send_chunks(
+            thread_channel, thread_id, chunks[1:], [message_id], reply_to=None, metadata=metadata, content=content)
+        result.raw_response = {**(result.raw_response or {}), "thread_id": thread_id}
+        return result
 
     async def _forum_post_file(
         self, forum_channel: Any, *, thread_name: Optional[str] = None, content: str = "",
@@ -3645,7 +3653,9 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 "[%s] Failed to create forum thread with file in %s: %s", self.name,
                 getattr(forum_channel, "id", "?"), e,
             )
-            return SendResult(success=False, error=f"Forum thread creation failed: {'timed out' if isinstance(e, TimeoutError) and not request_never_left(e) else e}")
+            unknown = isinstance(e, TimeoutError) and not request_never_left(e)
+            return SendResult(success=False, error=f"Forum thread creation failed: {'timed out' if unknown else e}",
+                              raw_response={"delivery_uncertain": True} if unknown else None)
         _thread_channel, thread_id, starter_msg, message_id = self._forum_thread_parts(thread)
         if file is not None or files:
             attachments = getattr(starter_msg, "attachments", None) or []
@@ -5400,12 +5410,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         """Record a live message for the restart sweep, before any gate. True when it is held as unfinished from
         here on: the caller settles it when a gate refuses it. Never raises into the inbound path."""
         try:
-            if not self._typed_command(message):
-                return self._restart_recovery.note_message(message)
-            # No transcript will say a command ran: on disk now, not with the batched write up to 10 s later, or a
-            # kill in between has the next start run it again.
-            self._restart_recovery.note_message(message, hold=False)
-            asyncio.get_running_loop().run_in_executor(None, self._restart_recovery.flush)
+            return self._restart_recovery.note_message(message)
         except Exception:
             logger.debug("[%s] could not record a heard message", self.name, exc_info=True)
         return False
@@ -5427,16 +5432,19 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         """The gateway is done with ``event`` and no transcript row will say so: intake consumed it (a typed answer
         to a question, a typed approval). On disk at once, so no later start runs it again."""
         try:
-            ids = [getattr(event, "message_id", None), *(getattr(event, "_constituent_message_ids", None) or ()),
-                   *getattr(event, "merged_message_ids", ())]
-            if self._restart_recovery.settled(ids):
+            if self._restart_recovery.settled(restart_backfill_sweep.event_ids(self._restart_recovery, event)):
                 asyncio.get_running_loop().run_in_executor(None, self._restart_recovery.flush)
         except Exception:
             logger.debug("[%s] could not record a settled message", self.name, exc_info=True)
 
-    async def _note_joined(self, event: Any) -> None:
-        """A turn begins for ``event``: when it stands for several messages, which ones is on disk before its row
-        can be, or a kill during the turn has the next start run the others again (6 of 170 in a kill run)."""
+    async def note_command_starts(self, event: Any) -> bool:
+        """A typed command is about to act: ``restart_backfill_sweep.command_starts``. False: it must not run."""
+        return await restart_backfill_sweep.command_starts(self, event)
+
+    async def note_joined(self, event: Any) -> None:
+        """``event`` begins a turn, is steered into one or is stored over a restart: when it stands for several
+        messages, which ones is on disk before its row can be, or a kill during the turn has the next start run the
+        others again (6 of 170 in a kill run)."""
         try:
             ids = [*(getattr(event, "_constituent_message_ids", None) or ()), *getattr(event, "merged_message_ids", ())]
             if len(ids) > 1 and self._restart_recovery.joined(getattr(event, "message_id", None), ids):
@@ -6818,42 +6826,9 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         if view := self._clarify_views.get(clarify_id):
             await view.retire(notice)
 
-    async def send_ask(
-        self, chat_id: str, questions: list[dict], *, source, session_key: str,
-        metadata: Optional[dict[str, Any]] = None,
-    ) -> SendResult:
-        """``clarify(wait=false)``: one message per question, with buttons that never expire
-        (``ask_buttons.py``). Questions whose buttons cannot be used share one typed message.
-        Returns the first failure, else the first message, whose ``raw_response["questions"]`` are the questions it holds."""
-        typed, results = [], []
-        for question in questions:
-            sent = await ask_buttons.send(
-                self, chat_id, question, source=source, session_key=session_key, metadata=metadata)
-            if sent is None:
-                typed.append(question)
-            else:
-                results.append((sent, [question]))
-        if typed:
-            results.append((await super().send_ask(
-                chat_id, typed, source=source, session_key=session_key, metadata=metadata), typed))
-        result, held = next((r for r in results if not r[0].success), results[0])
-        raw = result.raw_response if isinstance(result.raw_response, dict) else {}
-        result.raw_response = {**raw, "questions": held}
-        return result
-
     async def chat_link(self, chat_id: str) -> str:
         channel = await self._resolve_channel(chat_id)
         return f"https://discord.com/channels/{channel.guild.id}/{channel.id}" if getattr(channel, "guild", None) else ""
-
-    @property
-    def asks_have_buttons(self) -> bool:
-        return ask_buttons.enabled(self)
-
-    def close_replied_ask(self, event: MessageEvent) -> None:
-        ask_buttons.close_replied(self, event)
-
-    async def redraw_asks(self, records: list[dict]) -> None:
-        await ask_buttons.redraw(self, records)
 
     async def send_update_prompt(
         self, chat_id: str, prompt: str, default: str = "", session_key: str = "",

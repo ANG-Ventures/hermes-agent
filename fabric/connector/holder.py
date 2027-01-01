@@ -135,7 +135,7 @@ class DiscordHolder:
         adapter.heartbeat_race_rules = True  # no reply waits on this process's reconnect; its restart costs a link
         self._failed: asyncio.Future[str] = asyncio.get_running_loop().create_future()
         self.server = ConnectorServer(lambda gateway_id: [secret] if gateway_id == holder.gateway_id else [],
-                                      public_url=holder.url)
+                                      public_url=holder.url, forwarded=holder.forwarded)
         self.server.media = KeptShelf(buffer)
         self.server.front(holder.bot_id, discord_descriptor(adapter.MAX_MESSAGE_LENGTH, DISCORD_OPS))
         out = DiscordOutbound(adapter, self.server, chats=buffer)

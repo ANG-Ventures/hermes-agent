@@ -480,11 +480,16 @@ def _check_state_db(should_fix: bool, f: Finding) -> None:
     """state.db session count, FTS write health, schema repair, stats snapshot, WAL size."""
     from hermes_cli.doctor import HERMES_HOME, _DHH
     from persistence.core.admin import AdminUnsupported
+    from persistence.core.errors import PersistenceError
     from persistence_assembly import profile_scope, store_location
-    state_db_path = store_location(profile_scope(home=HERMES_HOME))
-    # Nothing to check on a backend without a store file or the physical admin capability.
-    if state_db_path is None or isinstance(open_store_admin(state_db_path), AdminUnsupported):
-        return
+    try:
+        state_db_path = store_location(profile_scope(home=HERMES_HOME))
+        # Nothing to check on a backend without a store file or the physical admin capability.
+        if state_db_path is None or isinstance(open_store_admin(state_db_path), AdminUnsupported):
+            return
+    except (PersistenceError, ValueError) as exc:  # the configured provider is refused or unknown: so is every command
+        return _fail_and_issue(f"{_DHH}/state.db cannot be opened", f"({exc})",
+                               f"state.db cannot be opened: {exc}", f.issues)
     # A read-only connect on the new generation is itself another opener, so nothing below may run.
     if _retired_wal_holders(f, state_db_path, _DHH):
         return
