@@ -683,9 +683,11 @@ class GatewayTurnPersistenceMixin:
         from gateway.response_filters import persisted_user_metadata_for_event
         words = inbound_record.said_words(prepared.message_text, _user_entry["content"])
         _event_meta = persisted_user_metadata_for_event(event, runner, words)
-        if prepared.persistence_owner or _event_meta:
+        # A message a pool computer was sent waits for a row with the mark its event names (fabric_turn).
+        _owner = getattr(event, "placed_input_owner", None) or prepared.persistence_owner
+        if _owner or _event_meta:
             _user_entry["display_metadata"] = {
-                **({"gateway_input_owner": prepared.persistence_owner} if prepared.persistence_owner else {}),
+                **({"gateway_input_owner": _owner} if _owner else {}),
                 **inbound_record.display_metadata(event, runner, words), **_event_meta}
         from agent.session_persistence import record_origin_parts
         from gateway import written

@@ -314,10 +314,12 @@ def unsent_on_leaving(home: Any, session_id: Optional[str]) -> str:
     if not session_id:
         return ""
     try:
-        left = [entry for entry in waiting(Path(home), session_id) if not entry.get("sent")]
-        if not left:
-            return ""
-        release(Path(home), session_id, {entry["owner"] for entry in left})
+        with _waiting_lock:     # read and removed as one: a message whose send returns in between is kept
+            held = waiting(Path(home), session_id)
+            left = [entry for entry in held if not entry.get("sent")]
+            if not left:
+                return ""
+            _rewrite(Path(home), session_id, [entry for entry in held if entry.get("sent")])
     except OSError:     # the file cannot be read or removed: the reset is not held for its line
         logger.warning("fabric: the unsent messages of session %s could not be read at its reset", session_id,
                        exc_info=True)
@@ -473,7 +475,7 @@ def _verdict(result: Any) -> dict[str, Any]:
                                             "context_overflow") if result.get(name) is not None}
 
 
-def _placed_result(runner: Any, result: Any, reply: str, message: Any, session_id: str, recorded: dict) -> dict[str, Any]:
+def _placed_result(runner: Any, result: Any, reply: str, row: dict, session_id: str, recorded: dict) -> dict[str, Any]:
     """The gateway's result of a turn a pool computer ran; *reply*: its reply with any owed line before it."""
     if result.get("already_ran"):
         # Sent before (by a gateway that was killed before it wrote so, or delivered twice): not run twice.
@@ -503,8 +505,7 @@ def _placed_result(runner: Any, result: Any, reply: str, message: Any, session_i
     # the far agent said of the turn (failed, not completed) stays with it: a failure's text is not a normal answer,
     # and a turn the provider refused is taken out of what the model is sent again (the writer reads
     # ``input_owners``). The first of the two was written when the turn was sent (``sent``), so only the reply is new.
-    return {"final_response": reply, "messages": [{"role": "user", "content": message},
-                                                  {"role": "assistant", "content": reply}],
+    return {"final_response": reply, "messages": [row, {"role": "assistant", "content": reply}],
             "api_calls": result.get("api_calls") or 0, "tools": [], "agent_persisted": False, **recorded,
             "history_offset": int(recorded["user_row_written"]),
             "session_id": session_id, "response_previewed": False, "interrupted": bool(result.get("interrupted")),
@@ -546,18 +547,6 @@ def _write_late(store: Any, home: Path, session_id: str) -> int:
     except Exception:   # health: allow BLE001 -- they wait on, and no turn is refused or unanswered for it
         logger.exception("fabric session %s: its sent messages are not in the gateway's record yet", session_id)
         return 0
-
-
-def _end_writes_row(store: Any, home: Path, session_id: str, own: Optional[dict], recorded: dict) -> None:
-    """The turn has ended. Where the row of its message *own* could not be given to the store when it was sent, the
-    turn's end writes it, so the message waits no more; a row the store has in its retry queue is the store's to
-    write, here and now if it can. Blocking."""
-    if own is not None and not recorded["user_row_written"]:
-        try:
-            release(home, session_id, {own["owner"]})
-        except OSError:     # the turn is answered: the file's fault is its own
-            logger.exception("fabric session %s: its sent message still waits in %s", session_id, WAITING_DIR)
-    _write_late(store, home, session_id)
 
 
 def _not_sent_yet(store: Any, home: Any, session_id: str, held: list, own: Optional[str]) -> list:
@@ -627,15 +616,25 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
         without it once it runs here again. On the thread that sent it: a stop of the turn does not end it."""
         if not held:
             return
+        if own is not None:     # before the write: also where it fails, a later writer of this row marks it
+            _stamp_event(own["owner"])
         try:
             _write_held(store, home, session_id, held, True)
         except Exception:   # health: allow BLE001 -- the turn is out; its end writes the row, as before
-            # It waits on: a stop may have ended the turn, and then no end of it writes the row.
+            # It waits on until a row with its mark is seen: a stop may have ended the turn, and then no end of it
+            # writes the row, and this process can end before the turn's end has written it.
             logger.exception("fabric session %s: its message is not in the gateway's record yet", session_id)
             return
         recorded.update(user_row_written=True, input_owners=[entry["owner"] for entry in held],
                         input_session_id=session_id)
         _stamp_event(held[-1]["owner"])
+
+    def end_of_rows() -> None:
+        """The turn has ended: a row that could not be given to the store at the send is given to it now, and one
+        in the store's retry queue is written if it can be."""
+        if not recorded["user_row_written"]:
+            sent()
+        _write_late(store, home, session_id)
 
     async def refused_own(runs_here: bool = False) -> None:
         """This turn's message was not sent and the chat is told so: it waits no more. *runs_here*: nor does one
@@ -695,7 +694,7 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
                     history[:] = await asyncio.to_thread(store.load_transcript, session_id)
             await _say_owed(runner, source, home, session_id, still_current)
             return None
-        await asyncio.to_thread(_end_writes_row, store, home, session_id, own, recorded)
+        await asyncio.to_thread(end_of_rows)
         if result.get("left_out") and recorded.get("input_owners"):
             # A message the computer left out was run by an earlier turn: this turn's verdict (a refusal
             # takes its input out of the record) is not of it.
@@ -721,7 +720,9 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
         line = await _say_owed(runner, source, home, session_id, still_current, host=result["host"], with_reply=True)
         if line:
             reply = f"{line}\n\n{reply}"
-    return _placed_result(runner, result, reply, message, session_id, recorded)
+    # A row the store has not taken is the turn's end to write: the same row, so its mark is found by what waits.
+    row = {"role": "user", "content": message} if own is None or recorded["user_row_written"] else own["row"]
+    return _placed_result(runner, result, reply, row, session_id, recorded)
 
 
 def _spoken(history: Any) -> int:

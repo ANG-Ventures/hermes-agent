@@ -139,20 +139,17 @@ def test_a_late_row_that_cannot_be_written_leaves_the_waiting_copy(tmp_path, mon
     chat(tmp_path, monkeypatch, steps)
 
 
-@pytest.mark.parametrize("still_waits", [False, True])
-def test_a_turn_goes_on_when_what_follows_its_send_fails(tmp_path, monkeypatch, still_waits):
-    """The row's write runs with the send: an OSError of it is not "the connection ended, nothing ran". Nor does the
-    waiting file's own fault cost the chat the reply."""
+def test_a_turn_goes_on_when_what_follows_its_send_fails(tmp_path, monkeypatch):
+    """The row's write runs with the send: an OSError of it is not "the connection ended, nothing ran". Its message
+    waits on until a row of it is seen."""
     def fails(*_args):
         raise OSError("the disk is full")
 
     async def steps(rig, _store, _key, session_id, turn):
         monkeypatch.setattr(fabric_turn, "_write_held", fails)
-        if still_waits:
-            monkeypatch.setattr(fabric_turn, "release", fails)
         result = await answered(rig, turn("hello", []))
         assert result["final_response"] == "host-b answers" and result["user_row_written"] is False
-        assert bool(fabric_turn.waiting(tmp_path, session_id)) is still_waits
+        assert [entry["message"] for entry in fabric_turn.waiting(tmp_path, session_id)] == ["hello"]
     chat(tmp_path, monkeypatch, steps)
 
 
@@ -697,3 +694,63 @@ def test_append_to_transcript_says_whether_the_row_is_in_the_store(tmp_path, mon
     unlock()
     assert store.append_to_transcript(session_id, {"role": "user", "content": "two"}) is True
     assert users(store.load_transcript(session_id, repair_alternation=False)) == ["one", "two"]
+
+
+def refuses_rows(monkeypatch, times):
+    """The store raises for the next *times* inputs it is given: it has them nowhere, not in its retry queue."""
+    give, left = SessionStore.append_input_once, [None] * times
+
+    def append(self, session_id, row):
+        if left:
+            left.pop()
+            raise RuntimeError("the store is gone")
+        return give(self, session_id, row)
+    monkeypatch.setattr(SessionStore, "append_input_once", append)
+    return left.clear
+
+
+@pytest.mark.parametrize("ends", ["before the turn is written", "after it", "in an error"])
+@pytest.mark.parametrize("times", [1, 99], ids=["once", "past the turn"])
+def test_a_sent_message_the_store_did_not_take_waits_until_its_row_is_there(tmp_path, monkeypatch, times, ends):
+    """Prism 04232d978bbb. The turn's end let the copy on disk go before anything had written the row: a gateway
+    that ended between the two lost the message. Whoever writes the row writes it under the message's mark, so the
+    copy that waits on is not a second row."""
+    async def steps(rig, store, key, session_id, turn):
+        works, want = refuses_rows(monkeypatch, times), [("user", "buy one ticket")]
+        if ends == "in an error":
+            await error_after(rig, store, key, turn)
+            want = stored(store, session_id)
+            assert [text for role, text in want if role == "user"] == ["buy one ticket"]
+        else:
+            result = await answered(rig, turn("buy one ticket", []), reply="bought")
+            if ends == "after it":
+                await persisted(store, key, session_id, result)
+                want.append(("assistant", "bought"))
+                assert stored(store, session_id) == want
+        works()
+        store = restarted(rig, tmp_path)
+        again = turn("one more", store.load_transcript(session_id), message_id="m2")
+        assert (await sent_to(rig, again, count=2))["message"] == "one more"
+        await async_wait_until(lambda: fabric_turn.waiting(tmp_path, session_id) == [], what="the next row")
+        assert stored(store, session_id) == [*want, ("user", "one more")]
+        again.cancel()
+    chat(tmp_path, monkeypatch, steps)
+
+
+def test_new_keeps_a_message_that_is_sent_while_it_looks(tmp_path, monkeypatch):
+    """Prism 0b08c53dd61b. `/new` read the message as unsent, its send returned and its row was not written, and
+    `/new` then removed the only copy."""
+    entry, read, sends = fabric_turn._entry("s1", "pay the invoice once", "m1", None), fabric_turn.waiting, []
+    fabric_turn.hold(tmp_path, "s1", entry)
+
+    def looks(home, session_id):
+        found = read(home, session_id)
+        if not sends:
+            sends.append(threading.Thread(target=fabric_turn._keep_sent, args=(home, session_id, [entry])))
+            sends[0].start()
+            sends[0].join(0.5)      # done by now, unless `/new` holds the lock until it has removed what it read
+        return found
+    monkeypatch.setattr(fabric_turn, "waiting", looks)
+    fabric_turn.unsent_on_leaving(tmp_path, "s1")
+    sends[0].join(30)
+    assert read(tmp_path, "s1") == [{**entry, "sent": True}]
