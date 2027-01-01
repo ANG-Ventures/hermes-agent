@@ -535,7 +535,7 @@ def route_effort(
     base_url: Optional[str] = None,
 ) -> Optional[str]:
     """The level the (provider, model) route is sent for a requested one; None when the native xAI wire gets no dial."""
-    if effort and effort != "none" and (api_mode or "codex_responses") == "codex_responses":
+    if effort and effort != "none" and (api_mode or "auto") in {"auto", "codex_responses"}:
         from agent.codex_responses_adapter import classify_responses_route
 
         if classify_responses_route(SimpleNamespace(provider=provider, base_url=base_url)).is_xai_responses:

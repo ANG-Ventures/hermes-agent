@@ -125,6 +125,7 @@ def test_auxiliary_none_reaches_only_the_built_in_grok_that_accepts_it(registry,
 ])
 @pytest.mark.parametrize("route", [
     ("xai-oauth", "codex_responses", "https://cli-chat-proxy.grok.com/v1"), ("xai", None, None),
+    ("xai-oauth", "auto", None),  # the CLI before its first turn: no agent, the configured runtime
     ("custom", "codex_responses", "https://api.x.ai/v1"),
 ])
 def test_reported_wire_level_is_the_one_sent(registry, model, asked, route):
