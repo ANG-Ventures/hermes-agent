@@ -972,28 +972,46 @@ def reservation_for_run(conn, task_id: str, run_id: Optional[int]) -> Optional[s
 
 
 def report_started(conn, task_id: str, run_id: Optional[int], door: Optional[Mapping] = None) -> None:
-    """Tell allocd the run's worker has a pid (D6-18): its row then reads ``started`` with ``<task>:<run>``. Call it
-    outside the board's write transaction. The request runs on its own thread, so a dead allocator never holds the
-    tick; that thread is not a daemon, so a one-shot ``kanban`` command still sends it (the client's 1 s limit bounds
-    the exit). ``door`` = the run's door receipt, if it has one: that row belongs to kanban@<host>, and
-    :func:`run_reservation` leaves it to the door. Never raises: a failure is one debug line, the worker runs."""
+    """Tell the ledger that booked the run that its worker has a pid (D6-18): the row then reads ``started`` with
+    ``<task>:<run>``. The route is the one renew and release follow: a row booked in-process (a local start, a pin, a
+    pool start with routing off) is marked in this dispatcher's own file, which allocd never sees when it runs on
+    another host; an allocator's or a door's row is reported to allocd. ``door`` = the run's door receipt, if it has
+    one: that row belongs to kanban@<host>, and :func:`run_reservation` leaves it to the door.
+
+    What ``started`` proves (D6-19 counts a row's settle time from it, placement.STARTS_REPORTED): the LAUNCHER has a
+    pid. For a pool start that is the process on this host, not proof that the worker runs on the pool host. A launcher
+    that dies ends the run, which releases the row, so a false ``started`` lasts no longer than the launcher.
+
+    Call it outside the board's write transaction. The report runs on its own thread, so neither a dead allocator nor a
+    held ledger lock holds the tick; that thread is not a daemon, so a one-shot ``kanban`` command still sends it.
+    Saying it twice changes nothing. Never raises: a failure is one debug line, the worker runs."""
     from hermes_cli.fleet_placement import alloc_client
     ref = f"{task_id}:{run_id}"
     try:
         if door is not None:
-            rid, owner = door["reservation_id"], door["consumer"]
+            rid, via, owner = door["reservation_id"], VIA_ALLOC_CLIENT, door["consumer"]
         else:
-            rid, owner = run_reservation(conn, task_id, run_id)[0], CONSUMER
+            (rid, via), owner = run_reservation(conn, task_id, run_id), CONSUMER
         if rid is None:
             return
+        own = None if via == VIA_ALLOC_CLIENT else ledger_root() / placement.RESERVATIONS_REL
 
         def tell() -> None:
-            if not alloc_client.started(rid, ref, consumer=owner):
-                _log.debug("kanban: allocd did not record %s as started (reservation %s)", ref, rid)
+            why = "no answer, or no live row"
+            try:
+                if own is None:
+                    told = alloc_client.started(rid, ref, consumer=owner)
+                else:
+                    told = placement.started(rid, ref, owner=owner, path=own) is not None
+            except (placement.PlacementError, OSError) as exc:
+                told, why = False, str(exc)
+            if not told:
+                _log.debug("kanban: %s did not record %s as started (reservation %s): %s",
+                           own or "allocd", ref, rid, why)
 
         threading.Thread(target=contextvars.copy_context().run, args=(tell,), name=f"alloc-started-{ref}").start()
     except Exception:  # health: allow BLE001 -- a report must never fail the start it reports
-        _log.debug("kanban: start of %s not reported to allocd", ref, exc_info=True)
+        _log.debug("kanban: start of %s not reported", ref, exc_info=True)
 
 
 def release_run_reservation(conn, task_id: str, run_id: int, rid: str, via: Optional[str],

@@ -3792,7 +3792,7 @@ def adopt_worker_pid(conn: sqlite3.Connection, task_id: str, run_id: int, pid: i
             and _placed()):
         return True  # nothing to fill in: no write transaction
     started_at = _process_fingerprint(int(pid)) or UNVERIFIED_WORKER_FINGERPRINT
-    lost = False
+    lost, registered, receipt = False, False, None
     try:
         with _kb.write_txn(conn):
             row = conn.execute(sel, (task_id,)).fetchone()
@@ -3808,6 +3808,7 @@ def adopt_worker_pid(conn: sqlite3.Connection, task_id: str, run_id: int, pid: i
                              recorded_by="worker")
                 _kb._append_event(conn, task_id, "worker_registered", {"pid": int(pid), "started_at": started_at},
                                   run_id=int(run_id))
+                registered, receipt = True, _kb._latest_event(conn, task_id, "door_authorized", int(run_id))
             # A worker is running this run; if its launcher died before the placement write, record it now.
             if not _placed():
                 _kb._append_event(conn, task_id, PLACEMENT_EVENT,
@@ -3821,6 +3822,9 @@ def adopt_worker_pid(conn: sqlite3.Connection, task_id: str, run_id: int, pid: i
         _kb._log.warning("kanban: worker %s lost run %s of %s; its registration record was not written",
                          pid, run_id, task_id, exc_info=True)
         return False
+    if registered:      # the launcher may be dead: nobody else would report this start
+        from hermes_cli.kanban_headroom import report_started
+        report_started(conn, task_id, int(run_id), json.loads(receipt["payload"]) if receipt is not None else None)
     return True
 
 
