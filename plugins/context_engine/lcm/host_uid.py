@@ -24,6 +24,9 @@ from dataclasses import dataclass, field, replace
 from itertools import accumulate, islice, pairwise
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, TypeGuard, Unpack, cast
 
+from agent.replay_cleanup import _INTERRUPTED_NOTICES
+from session_rules.recovery import DANGLING_NOTICES
+
 from .config import REPLAY_IDENTITY_MODES as MODES
 from .ingest_protection import protect_message_for_ingest
 from .message_content import normalize_content_value
@@ -49,7 +52,9 @@ _BIND_ROWS = 20_000  # a session with more rows no summary has replaced is not b
 _BIND_BUSY_MS = 250  # how long the binding of a resume waits for another process's write. The first message waits with it,
 #                      and a binding that gave up costs nothing: the next resume tries again
 
-_NOTE = "[Orphan recovery: "  # the host's resume shows this under the id of a tool result whose call was interrupted
+# The host's resume shows one of these under the id of a tool result whose call was interrupted. Compared whole: a tool
+# can print text that begins the same way.
+_NOTES = frozenset((*_INTERRUPTED_NOTICES, *DANGLING_NOTICES))
 
 _reported: set[tuple[str, ...]] = set()
 _reported_lock = threading.Lock()
@@ -646,8 +651,8 @@ class HostUidMixin:
         for idx, hit in hits.items():
             old, new = stored.get(hit.store_id) if hit else None, messages[idx]
             if (not hit or not old or not old["role"] == new.get("role") == "tool"
-                    or not str(old["content"]).startswith(_NOTE)
-                    or (normalize_content_value(new.get("content")) or _NOTE).startswith(_NOTE)):
+                    or old["content"] not in _NOTES
+                    or (normalize_content_value(new.get("content")) or "") in {"", *_NOTES}):
                 continue
             kept = protect_message_for_ingest(new, config=self._config, hermes_home=self._hermes_home,
                                               session_id=str(old["session_id"]))

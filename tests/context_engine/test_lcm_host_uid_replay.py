@@ -458,6 +458,17 @@ def test_the_result_takes_the_place_of_the_note_that_stood_in_for_it(rig, note):
     assert r.rows()[2] == ("t1", "42 files copied") and len(r.rows()) == 4
 
 
+@pytest.mark.parametrize("before", [(), (DANGLING_NOTICES[0],)], ids=["stored first", "after a note"])
+def test_a_result_that_only_begins_like_a_note_is_kept(rig, before):
+    """A tool can print the note's first words; the host's shorter text must not replace that result."""
+    printed, short = "[Orphan recovery: log heading]\nCopied 42 files", "[Old tool output cleared to save context space]"
+    call = row("a1", "", "assistant", tool_calls=[{"id": "c1", "function": {"name": "terminal"}}])
+    r = rig().start()
+    for text in (*before, printed, short):
+        r.send([row("u1", "go"), call, row("t1", text, "tool", tool_call_id="c1"), row("u2", "and now?")]).start()
+    assert r.rows()[2] == ("t1", printed) and len(r.rows()) == 4
+
+
 def test_two_rows_with_one_id_in_one_batch(rig):
     r = rig().start().send([row("u1", "first"), row("u1", "second"), row("u2", "x", "assistant")])
     assert r.rows() == [("u1", "first"), ("u2", "x")]
