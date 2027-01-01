@@ -207,6 +207,48 @@ def test_n_batches_start_one_warm_dispatcher(manager, monkeypatch, hook_dir: Pat
     assert spawns == [shell_hooks_batch.DISPATCHER], spawns
 
 
+def test_sessions_share_one_dispatcher_and_each_hook_sees_its_own_session(manager, monkeypatch, tmp_path: Path) -> None:
+    """t_05ccf86e: the session's names were in the dispatcher's key, so a gateway started one for nearly every
+    call. Calls of different sessions reuse one, and a hook never sees another call's values."""
+    from gateway.session_context import reset_session_vars, restore_session_vars, set_session_vars
+    (tmp_path / "who.py").write_text(
+        'import json, os, subprocess, sys\nsys.stdin.read()\nnames = ("HERMES_SESSION_ID", "HERMES_SESSION_SCRATCH", '
+        '"HERMES_CRON_SESSION")\nseen = [os.environ.get(n) for n in names]\n'
+        'sub = subprocess.run(["/bin/sh", "-c", "echo $HERMES_SESSION_ID"], capture_output=True, text=True).stdout\n'
+        'print(json.dumps({"action": "block", "message": json.dumps([*seen, sub.strip()])}))\n', encoding="utf-8")
+    monkeypatch.setattr("agent.secret_scope.is_multiplex_active", lambda: True)  # as in the gateway
+    spawns = _count_spawns(monkeypatch)
+    _register(tmp_path, ["who"], batch=True)
+
+    def seen() -> list:
+        (verdict,) = _fire(manager)
+        return json.loads(verdict["message"])
+
+    for sid, cron in (("s-one", "1"), ("s-two", "")):
+        tokens = set_session_vars(session_id=sid, cron_session=cron)
+        try:
+            session_id, scratch, cron_seen, in_grandchild = seen()
+        finally:
+            restore_session_vars(tokens)
+        assert (session_id, cron_seen, in_grandchild) == (sid, cron, sid)
+        assert sid in scratch
+    tokens = reset_session_vars()
+    try:
+        assert seen() == [None, None, None, ""]
+    finally:
+        restore_session_vars(tokens)
+    assert spawns == [shell_hooks_batch.DISPATCHER], spawns
+
+
+def test_another_profiles_env_still_gets_its_own_dispatcher(manager, monkeypatch, hook_dir: Path) -> None:
+    spawns = _count_spawns(monkeypatch)
+    _register(hook_dir, ["block_json"], batch=True)
+    for value in ("a", "b"):
+        monkeypatch.setenv("ROUTED_PROFILE_VALUE", value)
+        assert _fire(manager) == [{"action": "block", "message": "no é"}]
+    assert spawns == [shell_hooks_batch.DISPATCHER] * 2, spawns
+
+
 def test_dead_warm_dispatcher_is_replaced(manager, monkeypatch, hook_dir: Path) -> None:
     spawns = _count_spawns(monkeypatch)
     _register(hook_dir, ["block_json"], batch=True)

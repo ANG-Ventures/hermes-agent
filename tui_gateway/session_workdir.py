@@ -891,8 +891,10 @@ def _submitted_origin(session: dict, text: Any, display_kind: str | None) -> str
 
 def _forwarded_host_prompt(session: dict, text: Any, params: dict) -> dict | None:
     """What the owner is told of the writer of a *text* forwarded to it; None when a person typed it."""
+    from gateway.written import COMMAND_ORIGINS
     origin = None if params.get("_turn_author") else _submitted_origin(session, text, params.get("display_kind"))
-    return None if origin == "human" else {"origin": origin}
+    # An origin the owner refuses would come back as a resend without the field, which it stores as a person's.
+    return None if origin == "human" else {"origin": origin if origin in COMMAND_ORIGINS else None}
 
 
 def _write_submit_user_row(session: dict, text: Any, display_kind: str | None,

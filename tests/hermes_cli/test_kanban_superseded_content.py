@@ -694,3 +694,105 @@ def test_e2e_card_whose_file_still_exists_is_refused(board, monkeypatch):
             kb.complete_task(conn, tid, expected_run_id=run, superseded_by=OLD, summary="x")
         assert conn.execute("SELECT status FROM tasks WHERE id=?", (tid,)).fetchone()[0] == "running"
         assert "pr_acceptance" not in [e.kind for e in kb.list_events(conn, tid)]
+
+
+# --- t_bd08b3a3 (Prism b125a7a3783d): a sha is checked only against the closed PR its token is bound to ----------
+A5, B6 = "ANG-Ventures/a#5", "ANG-Ventures/b#6"
+NAMED = f"{A5} SUPERSEDED-BY {SHA}"
+
+
+def _two_pr_card(conn, monkeypatch, *, lacks=()):
+    """Own PRs a#5 and b#6, both closed unmerged. SHA carries a#5 but for ``lacks``; repo b does not have it."""
+    def check(repo, number, sha):
+        if repo.endswith("/a"):
+            return {"sha": SHA, "default": "main", "differs": list(lacks)}
+        return {"sha": None, "requested": sha, "default": "main", "differs": [], "off_default": True}
+    _gate_stubs(monkeypatch, check)
+    monkeypatch.setattr(op, "sha_on_default", lambda repo, sha: repo.endswith("/a"))
+    monkeypatch.setattr(op, "_default_terminal_record", lambda: lambda repo, n: n == 6)
+    tid = kb.create_task(conn, title="two PRs", assignee="worker")
+    kb.claim_task(conn, tid)
+    run = conn.execute("SELECT current_run_id FROM tasks WHERE id=?", (tid,)).fetchone()[0]
+    kb.merge_run_metadata(conn, run, {"pr_urls": [f"https://github.com/ANG-Ventures/{r}/pull/{n}"
+                                                  for r, n in (("a", 5), ("b", 6))]})
+    return tid, run
+
+
+def _say(conn, tid, run, where, text):
+    if where == "comment":
+        kb.add_comment(conn, tid, "apollo", text)
+    else:
+        conn.execute("UPDATE task_runs SET summary=? WHERE id=?", (text, run))
+        conn.commit()
+
+
+@pytest.mark.parametrize("where", ["comment", "summary"])
+def test_archive_checks_a_sha_only_against_the_pr_it_is_named_for(board, monkeypatch, where):
+    with kb.connect() as conn:
+        tid, run = _two_pr_card(conn, monkeypatch)
+        _say(conn, tid, run, where, NAMED)
+        kb.add_comment(conn, tid, "apollo", f"{B6} CLOSED: REJECTED -- the other way won")
+        assert kb.archive_task(conn, tid) is True
+
+
+@pytest.mark.parametrize("where", ["comment", "summary"])
+def test_archive_still_refuses_a_sha_that_lacks_the_pr_it_is_named_for(board, monkeypatch, where):
+    with kb.connect() as conn:
+        tid, run = _two_pr_card(conn, monkeypatch, lacks=["a.py"])
+        _say(conn, tid, run, where, NAMED)
+        kb.add_comment(conn, tid, "apollo", f"{B6} CLOSED: REJECTED")
+        with pytest.raises(sc.SupersededContentError) as err:
+            kb.archive_task(conn, tid)
+        assert err.value.differs == {A5: ["a.py"]} and not err.value.off_default
+
+
+def test_archive_checks_a_sha_against_each_pr_its_clause_names(board, monkeypatch):
+    with kb.connect() as conn:
+        tid, _ = _two_pr_card(conn, monkeypatch)
+        kb.add_comment(conn, tid, "apollo", f"{A5} and {B6} SUPERSEDED-BY {SHA}")
+        with pytest.raises(sc.SupersededContentError) as err:
+            kb.archive_task(conn, tid)
+        assert err.value.off_default == [SHA]
+
+
+@pytest.mark.parametrize("flag", [True, False])
+@pytest.mark.parametrize("lacks", [(), ("a.py",)])
+def test_complete_checks_a_sha_only_against_the_pr_it_is_named_for(board, monkeypatch, flag, lacks):
+    with kb.connect() as conn:
+        tid, run = _two_pr_card(conn, monkeypatch, lacks=lacks)
+        args = {"superseded_by": NAMED} if flag else {"summary": NAMED}
+        args |= {"expected_run_id": run, "abandon_routed_pr": "b#6 was rejected"}
+        if lacks:
+            with pytest.raises(sc.SupersededContentError, match="a.py"):
+                kb.complete_task(conn, tid, **args)
+            return
+        assert kb.complete_task(conn, tid, **args) is True
+        assert [s["pr"] for s in kb.list_runs(conn, tid)[-1].metadata["superseded_content"]] == [A5]
+
+
+def test_a_sha_bound_to_no_closed_pr_leaves_them_uncovered(board, monkeypatch):
+    """Two closed PRs and a token that names neither: nothing to compare, and the gate itself refuses."""
+    with kb.connect() as conn:
+        tid, run = _two_pr_card(conn, monkeypatch)
+        with pytest.raises(op.ClosedUnmergedPrError):
+            kb.complete_task(conn, tid, expected_run_id=run, superseded_by=SHA, summary="x")
+
+
+def test_a_pr_github_could_not_report_on_is_checked_as_if_closed():
+    """The gate asks again and may then read it closed, so it must not slip by on ancestry alone."""
+    refs = op.extract_pr_refs(A5, B6)
+
+    def query(repo, n):
+        return None if n == 5 else {"state": "CLOSED"}
+    assert sc.bound_shas(refs, NAMED, query_fn=query, closed_only=True) == {A5: [SHA]}
+    assert sc.bound_shas(refs, f"SUPERSEDED-BY {SHA}", query_fn=query, closed_only=True) == {A5: [SHA], B6: [SHA]}
+
+
+def test_with_nothing_closed_complete_keeps_its_evidence_and_archive_checks_nothing():
+    refs = op.extract_pr_refs(A5, B6)
+
+    def merged(repo, n):
+        return {"state": "MERGED"}
+    assert sc.bound_shas(refs, superseded_by=SHA, query_fn=merged) == {A5: [SHA], B6: [SHA]}
+    assert sc.bound_shas(refs, NAMED, query_fn=merged) == {A5: [SHA]}
+    assert sc.bound_shas(refs, NAMED, query_fn=merged, closed_only=True) == {}

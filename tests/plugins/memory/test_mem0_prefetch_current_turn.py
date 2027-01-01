@@ -1038,10 +1038,13 @@ class _LateStore:
         return {"results": [{"memory": m, "score": 1.0} for m in rows], **({"late": late} if late else {})}
 
 
-def _late_turn(monkeypatch, tmp_path, client, *, ended=None, asks="", waits=(0.0, 0.01), **cfg):
+def _late_turn(monkeypatch, tmp_path, client, *, before=lambda p: None, ended=None, asks="", waited=True, waits=(0.0, 0.01),
+               **cfg):
     """One host turn with its late offer. Returns (block, what was handed over); waits for the late search.
-    ``ended``: the turn's end; ``asks``: the text the turn asks with when it is not the one it began with."""
+    ``before`` sets the provider's state just before the turn; ``ended``: the turn's end; ``asks``: the text the turn asks
+    with when it is not the one it began with (``waited``: once the first search is in)."""
     p = _provider(monkeypatch, tmp_path, **cfg)
+    before(p)
     monkeypatch.setattr(p, "_get_client", lambda: client)
     monkeypatch.setattr(turn_search, "_LATE_JOIN_WAITS_S", waits)
     threads, real = [], mem0_mod.spawn_context_thread
@@ -1055,7 +1058,7 @@ def _late_turn(monkeypatch, tmp_path, client, *, ended=None, asks="", waits=(0.0
     manager.add_provider(p)
     q = "where is the backup schedule for the nas"
     handles = manager.on_turn_start(1, q, session_id="s")
-    if asks:
+    if asks and waited:
         assert handles[id(p)].done.wait(10)   # its keyword answer is in
     block = manager.prefetch_all(asks or q, session_id="s", turn_handles=handles)
     notes = SimpleNamespace(put=lambda text: got.append(text) or True, ended=ended or threading.Event())
@@ -1153,3 +1156,52 @@ def test_a_search_the_turn_did_not_take_is_not_followed(monkeypatch, tmp_path):
     c = _LateStore((["by words"], "keywords"), ["never asked"])
     _, block, finish = _late_turn(monkeypatch, tmp_path, c, asks="which printer is in the garage", prefetch_late_join=True)
     assert block == "" and finish() == [] and len(c.calls) == 1
+
+
+def _breaker_open(p):
+    p._consecutive_failures, p._breaker_open_until = mem0_mod._BREAKER_THRESHOLD, time.monotonic() + 60
+
+
+def _all_busy(p):
+    p._turn_inflight = mem0_mod._TURN_SEARCH_MAX_INFLIGHT
+
+
+@pytest.mark.parametrize("refuse", [_breaker_open, _all_busy])
+def test_a_turn_whose_search_was_never_sent_gets_its_memory_late(monkeypatch, tmp_path, refuse):
+    down = urllib.error.HTTPError("http://mem0.test", 502, "Bad Gateway", {}, None)
+    c = _LateStore(down, ["the row"])
+    state = []
+
+    def before(p):
+        refuse(p)
+        state.append((p._consecutive_failures, p._breaker_open_until, p._turn_inflight))
+    p, block, finish = _late_turn(monkeypatch, tmp_path, c, before=before, prefetch_late_join=True)
+    assert block == "" and "- the row\n" in finish()[0]
+    # neither the late failure nor the late answer moved the breaker or took a slot
+    assert (p._consecutive_failures, p._breaker_open_until, p._turn_inflight) == state[0]
+
+
+@pytest.mark.parametrize("refuse", [_breaker_open, _all_busy])
+def test_a_refused_search_stays_unsent_when_the_late_join_is_off(monkeypatch, tmp_path, refuse):
+    c = _LateStore(["never asked"])
+    _, block, finish = _late_turn(monkeypatch, tmp_path, c, before=refuse)
+    assert block == "" and finish() == [] and c.calls == []
+
+
+def test_the_turn_whose_own_failure_opens_the_breaker_still_gets_its_memory(monkeypatch, tmp_path):
+    down = urllib.error.HTTPError("http://mem0.test", 502, "Bad Gateway", {}, None)
+    c = _LateStore(down, ["the row"])
+
+    def one_short(p):
+        p._consecutive_failures = mem0_mod._BREAKER_THRESHOLD - 1
+    p, block, finish = _late_turn(monkeypatch, tmp_path, c, before=one_short, prefetch_late_join=True)
+    assert block == "" and "- the row\n" in finish()[0]
+    assert p._is_breaker_open()   # the turn's failure opened it; the late answer did not close it
+
+
+@pytest.mark.parametrize("refuse", [_breaker_open, _all_busy])
+def test_a_refused_search_the_turn_did_not_take_is_not_followed(monkeypatch, tmp_path, refuse):
+    c = _LateStore(["never asked"])
+    _, block, finish = _late_turn(monkeypatch, tmp_path, c, before=refuse, asks="which printer is in the garage",
+                                  waited=False, prefetch_late_join=True)
+    assert block == "" and finish() == [] and c.calls == []

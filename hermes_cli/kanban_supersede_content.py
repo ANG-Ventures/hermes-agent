@@ -424,9 +424,32 @@ def _is_sha(token: str) -> bool:
     return all(c in "0123456789abcdef" for c in token) and any(c in "abcdef" for c in token)
 
 
+def bound_shas(prs, *texts: Optional[str], superseded_by: Optional[str] = None, query_fn=None,
+               closed_only: bool = False) -> dict:
+    """``{owner/repo#N: [shas]}``: which of the card's fleet PRs each superseder sha must carry (t_bd08b3a3).
+
+    The closed-unmerged gate's own binding: a token is about the closed PR its clause names, and one that names
+    none about the sole closed PR. A PR GitHub cannot report on may read closed when the gate asks again, so it
+    counts as closed here and an unattributed sha is then checked against every candidate. With nothing closed
+    the gate binds nothing: ``closed_only`` (archive) checks nothing, and ``complete`` checks the PRs as they
+    are, for the survivor evidence it records."""
+    from hermes_cli import kanban_open_pr as _open_pr
+    unread: list = []
+    closed = _open_pr.closed_unmerged_refs(prs, query_fn=query_fn, unverified=unread)
+    sole = bool(unread) or len(closed) <= 1
+    candidates = [r for r in prs if r in closed or f"{r.repo}#{r.number}" in unread]
+    if not candidates and not closed_only:
+        candidates = prs
+    targets = [(t, subj) for t, subj in _open_pr.superseder_targets(*texts, superseded_by=superseded_by) if _is_sha(t)]
+    bound = {f"{r.repo}#{r.number}": list(dict.fromkeys(t for t, subj in targets if _open_pr._binds(r, subj, sole=sole)))
+             for r in candidates}
+    return {pr: shas for pr, shas in bound.items() if shas}
+
+
 def verify(task_id: str, prs, shas, *, check: Optional[ContentCheckFn] = None) -> list:
     """Survivor refs proving each fleet PR in ``prs`` is carried by one of ``shas`` or the default branch.
 
+    ``shas`` is one list for every PR, or :func:`bound_shas`'s mapping: a PR it does not hold is not checked.
     ``[]`` when there is nothing to verify (no SHA, no own PR, or no oracle under pytest). Raises
     :class:`SupersededContentError` naming every PR whose files differ, or that could not be read.
     """
@@ -437,7 +460,10 @@ def verify(task_id: str, prs, shas, *, check: Optional[ContentCheckFn] = None) -
     differs, unverified, off_default, survivors = {}, [], [], []
     for ref in prs:
         key = f"{ref.repo}#{ref.number}"
-        results = [check(ref.repo, ref.number, sha) for sha in shas]
+        mine = shas.get(key) if isinstance(shas, dict) else shas
+        if not mine:
+            continue
+        results = [check(ref.repo, ref.number, sha) for sha in mine]
         off = [r for r in results if r is not None and r.get("off_default")]
         if off:
             off_default.extend(r["requested"] for r in off if r["requested"] not in off_default)
