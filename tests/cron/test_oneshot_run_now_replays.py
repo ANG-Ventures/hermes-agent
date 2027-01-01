@@ -227,6 +227,7 @@ def test_a_slot_moved_behind_a_lost_run_now_still_runs(home, clock, at, monkeypa
         at("08:50:20")
         jobs.trigger_job(jid, ASKED)
     if stop == "drained":
+        at("08:50:30")
         assert shutdown_replay.mark_replay_pending(jid, fire_owner=run["fire_claim"]["by"], run_id=run["execution_id"])
         executions.finish_execution(run["execution_id"], success=True)
     at("08:53:00")
