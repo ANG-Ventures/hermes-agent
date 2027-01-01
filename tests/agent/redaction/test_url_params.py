@@ -62,6 +62,7 @@ def test_every_listed_name_in_any_scheme(name, scheme):
     json.dumps,
     lambda o: json.dumps(json.dumps(o)),
     lambda o: json.dumps(o).replace("/", "\\/"),       # PHP
+    lambda o: json.dumps(json.dumps(o).replace("/", "\\/")),  # PHP's JSON in an MCP text block
     lambda o: json.dumps(o).replace("&", "\\u0026"),   # Go
 ])
 def test_a_json_blob_still_parses(surface, mask, encode):
@@ -388,6 +389,20 @@ def test_an_mcp_or_browser_result_shows_the_model_no_non_public_credential(monke
         assert FAKE not in shown and "ws://10.0.0.5/warm?token=*** or http://hub.ace/cb#sig=***" in shown
 
 
+@pytest.mark.parametrize("value", [FAKE, "fake/" + FAKE])
+@pytest.mark.parametrize("layers", [1, 2, 3])
+def test_an_mcp_text_block_that_holds_slash_escaped_json_shows_no_credential(monkeypatch, layers, value):
+    from agent.tool_dispatch_helpers import mask_cards_for_tool
+    monkeypatch.setattr("agent.redact._REDACT_ENABLED", True)
+
+    def block(secret):
+        text = json.dumps({"url": f"ws://10.0.0.5/warm?token={secret}", "link": f"https://a.example/x?sig={FAKE}"}).replace("/", "\\/")
+        for _ in range(layers):
+            text = json.dumps({"result": text})
+        return text
+    assert mask_cards_for_tool("mcp_hub_status", block(value)) == block("***")
+
+
 @pytest.mark.parametrize("name", REMOTE_TOOLS)
 @pytest.mark.parametrize("text", PUBLIC_LINKS)
 def test_an_mcp_or_browser_result_keeps_a_public_link(monkeypatch, name, text):
@@ -435,7 +450,8 @@ def test_a_process_view_cut_inside_a_url_shows_no_credential(monkeypatch, view, 
 
 
 @pytest.mark.parametrize("unit", ["://", "://a?token=", ":\\/\\/", "x?token=1&", "://a?" + "&token=" * 3, "://a?token=)",
-                                  "https://a.example?token=1&", "https://a.example/", ",", ",ws", "\\n", ",ws://h?token="])
+                                  "https://a.example?token=1&", "https://a.example/", ",", ",ws", "\\n", ",ws://h?token=",
+                                  "\\", ":\\", "://a?token=\\"])
 def test_repeated_url_parts_are_read_in_linear_time(unit):
     from agent.redaction.url_params import mask_url_param_secrets
 

@@ -15,25 +15,26 @@ from collections.abc import Iterator
 
 from agent.redact_db_url import _is_template_value, _is_userinfo_placeholder
 
-# From ``://`` (``:\/\/`` in PHP's JSON) to the end of the URL; a NUL separates /proc/<pid>/environ entries. A
-# separator (``\n`` is JSON's newline) ends it only before the next ``scheme://``: each URL of a list is judged
-# alone, and a separator inside a credential leaves no tail of it behind.
+# From ``://`` (``:\/\/`` in PHP's JSON, with more backslashes when that JSON is quoted in a string, as in an MCP
+# result) to the end of the URL; a NUL separates /proc/<pid>/environ entries. A separator (``\n`` is JSON's newline)
+# ends it only before the next ``scheme://``: each URL of a list is judged alone, and a separator inside a credential
+# leaves no tail of it behind.
 _URL_REST_RE = re.compile(
-    r":(?:\\?/){2}[^\s\"<>\x00,;|'`\[\]\\]*+"
-    r"(?:(?!(?:[,;|'`\[\]]|\\[nrt])[\w+.-]++:(?:\\?/){2})[,;|'`\[\]\\][^\s\"<>\x00,;|'`\[\]\\]*+)*+")
+    r":(?:\\*+/){2}[^\s\"<>\x00,;|'`\[\]\\]*+"
+    r"(?:(?!(?:[,;|'`\[\]]|\\[nrt])[\w+.-]++:(?:\\*+/){2})[,;|'`\[\]\\][^\s\"<>\x00,;|'`\[\]\\]*+)*+")
 _SEPARATORS = ",;|'`[]\\"  # what can stand where such a URL ends
 _NAME = (r"(?:[?&;#]|\\u0026)(?:token|key|secret|password|auth|api[_-]?key|access[_-]?token|refresh[_-]?token"
          r"|client[_-]?secret|sig|signature)=")
 _PARAMS_RE = re.compile(r"[?#]")  # where a URL's parameters begin
 # ``\u0026`` is ``&`` in Go's JSON. A backslash ends the value (an escaped quote follows) unless it escapes a
 # slash; an apostrophe ends it unless a token character follows, as in agent.redact._STRICT_URL_PARAM_RE.
-_SECRET_PARAM_RE = re.compile(_NAME + r"((?:[^&#\\']|\\/|'(?=[A-Za-z0-9_~+%-]))*+)", re.IGNORECASE)
+_SECRET_PARAM_RE = re.compile(_NAME + r"((?:[^&#\\']|\\++/|'(?=[A-Za-z0-9_~+%-]))*+)", re.IGNORECASE)
 _CUT_PARAM_RE = re.compile(_NAME + r"([^&#]*+)", re.IGNORECASE)  # what follows the cut is unknown, so to its end
 _TRAILING_PUNCTUATION = ")]}`,.:;"  # Markdown and prose around the URL
 _MIN_VALUE_CHARS = 8  # ``token=true`` is a flag
 # ``$hub_token``, ``%(token)s``, ``$(cmd)`` in source; the last alternative is an earlier pass's mask.
 _REFERENCE_RE = re.compile(r"\$[a-z]+(?:_[a-z]+)*|%\(.*|\$\(.*|«redacted.*")
-_AUTHORITY_RE = re.compile(r":(?:\\?/){2}(?=([^\s\"<>\x00/?#\\]*+))")  # the next URL may start inside
+_AUTHORITY_RE = re.compile(r":(?:\\*+/){2}(?=([^\s\"<>\x00/?#\\]*+))")  # the next URL may start inside
 _NON_PUBLIC_SUFFIXES = (".ace", ".local", ".lan", ".internal", ".ts.net", ".localhost")
 _CGNAT = ipaddress.ip_network("100.64.0.0/10")  # Tailscale; ``is_private`` leaves it out
 
@@ -99,7 +100,7 @@ def _masked(text: str, mask: str, cut: int = 0) -> str:
 
 def mask_url_param_secrets(text: str, mask: str) -> str:
     """Replace each credential-named query value of a non-public URL with ``mask``; the rest stays."""
-    return _masked(text, mask) if "://" in text or ":\\/" in text else text
+    return _masked(text, mask) if "://" in text or ":\\" in text else text
 
 
 def _enabled() -> bool:
