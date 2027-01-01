@@ -12,7 +12,7 @@ import openai
 import pytest
 
 from agent import fallback_policy, fallback_wiring
-from agent.fallback_notice import announce_fallback_switch, fallback_notice_hidden
+from agent.fallback_notice import announce_fallback_switch, fallback_notice_hidden, lane_name
 from gateway import route_episode
 from gateway.config import GatewayConfig, Platform
 from gateway.run import TurnRunner
@@ -194,6 +194,7 @@ def test_the_same_model_on_another_custom_endpoint_is_another_route(monkeypatch,
     assert not route_episode._same_route(a, b)
     assert route_episode._same_route(a, {**a, "base_url": "https://a.example/v1/"})
     assert route_episode._same_route(a, {"provider": "lane-a", "model": "m"})
+    assert [lane_name(r) for r in (a, b, {"provider": "custom:lane-a"})] == ["lane-a", "lane-b", "lane-a"]
     assert route_episode._same_route(a, bare)  # a pin saved without its endpoint
 
 
@@ -203,7 +204,7 @@ def test_a_turn_that_names_its_own_route_is_told_when_another_one_answers(monkey
     chat.store.set_session_metadata(KEY, route_episode.METADATA_KEY, session_episode)
     monkeypatch.setattr("gateway.session_cli_turn.turn_selects_route", lambda turn: True)
     assert chat.turn() == []
-    chat.down["primary/model"] = drained()
+    chat.down["primary/model"] = weekly_limit()
     [left] = chat.turn()
     assert left.startswith(f"⚠️ replying on {B}, not {A} — "), left
     assert chat.turn() == []
