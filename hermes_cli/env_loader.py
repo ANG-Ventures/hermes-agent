@@ -1472,6 +1472,7 @@ def load_hermes_dotenv(
         for name, value in _SECRET_SOURCE_RESTORE_BY_HOME.get(hermes_home_key(home_path), {}).items():
             if os.environ.get(name) != value:
                 os.environ[name] = value
+    again = again.hold()
 
     # The config backend is selected here — after the .env files, before the first config.yaml read
     # (``_apply_external_secret_sources`` reads ``secrets:``) — so an unavailable backend stops the

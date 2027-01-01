@@ -1178,14 +1178,14 @@ async def test_a_message_sent_after_new_goes_to_the_new_conversation(tmp_path, m
         gate.set()
         await async_wait_until(lambda: 'after' in executed, timeout=10, what='the message after it')
         admissions = authority_persistence(authority).admissions
-        assert not [row for row in admissions.list(session_id=old) if row.request_id == '1700000000.000980']
+        assert not [row for row in admissions.list(session_id=old, pending_only=False) if row.request_id == '1700000000.000980']
 
 
 @pytest.mark.asyncio
 async def test_a_message_sent_after_resume_goes_to_the_resumed_conversation(tmp_path, monkeypatch):
     """As after /new: admitted while an idle chat's /resume still looked for its target, it went to the old one."""
     from gateway.session_persistence import authority_persistence
-    async with _gateway(tmp_path, 'relay-after-resume') as (runner, authority, send, outgoing, _adapter):
+    async with _gateway(tmp_path, 'relay-after-resume') as (runner, authority, send, outgoing, adapter):
         executed, gate, switching = _stub_model(runner, monkeypatch), asyncio.Event(), asyncio.Event()
         thread = {'thread_id': '1700000000.001010'}
         monkeypatch.setattr(runner, '_read_user_config', lambda: {'approvals': {'destructive_slash_confirm': False}})
@@ -1203,6 +1203,9 @@ async def test_a_message_sent_after_resume_goes_to_the_resumed_conversation(tmp_
             await gate.wait()
             return await asyncio.to_thread(switch, *args, **kwargs)
         monkeypatch.setattr(runner.async_session_store, 'switch_session', held, raising=False)
+        # a turn is acknowledged when it starts, and a busy chat refuses /resume
+        await async_wait_until(lambda: not adapter._active_sessions and not any(
+            s.task and not s.task.done() for s in authority.sessions.values()), timeout=10, what='the turn of second to end')
         await send('1700000000.001040', 'D5', '/resume ' + first, **thread)
         await asyncio.wait_for(switching.wait(), 10)
         await send('1700000000.001050', 'D5', 'after', **thread)
@@ -1211,7 +1214,7 @@ async def test_a_message_sent_after_resume_goes_to_the_resumed_conversation(tmp_
         gate.set()
         await async_wait_until(lambda: 'after' in executed, timeout=10, what='the message after it')
         admissions = authority_persistence(authority).admissions
-        assert [sid for sid in (first, second) for row in admissions.list(session_id=sid)
+        assert [sid for sid in (first, second) for row in admissions.list(session_id=sid, pending_only=False)
                 if row.request_id == '1700000000.001050'] == [first]
 
 

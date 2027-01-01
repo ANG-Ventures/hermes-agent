@@ -64,7 +64,12 @@ class Rig:
                 return ()
 
         self.monkeypatch.setattr(registry, "_ordered_enabled_sources", lambda _cfg, **_kw: [Fake()])
-        self.monkeypatch.setattr(registry, "_fetch_with_timeout", lambda *_a: FetchResult(secrets={NAME: "vault"}))
+        self.answers(secrets={NAME: "vault"})
+
+    def answers(self, **result):
+        """What the source says from now on, and have the next load ask it again."""
+        self.monkeypatch.setattr(registry, "_fetch_with_timeout", lambda *_a: FetchResult(**result))
+        env_loader.reset_secret_source_cache(self.home)
 
     def start(self, values, *loads, shell=None, **launch):
         for state in STATE:
@@ -411,6 +416,56 @@ def test_a_root_value_equal_to_the_overriding_sources_leaves_it_in_place(tmp_pat
     for step in (rig.load, rig.load, reload_env, rig.load):
         step()
         assert rig.now() == ["vault", None]
+
+
+outage = pytest.mark.parametrize("root, shell, line", list(itertools.product(
+    (None, "root", "vault"), (None, "shell"),
+    ({}, {".env": "own"}, {".env": f"${{{NAME}}}"}, {".op.env": "op"}, {"project": f"${{{NAME}:-none}}"}))))
+
+
+@outage
+def test_an_overriding_source_that_is_down_keeps_its_value(tmp_path, monkeypatch, root, shell, line):
+    """Through loads, a ``/reload`` and an edit, as while it was up; it is asked twice and then recovers."""
+    rig = Rig(tmp_path, monkeypatch, source="override")
+    rig.start({"root": root, **line}, True, shell=shell)
+    for _ in range(2):
+        rig.answers(error="down")
+        for step in (rig.load, rig.load, reload_env, rig.load):
+            step()
+            assert rig.now() == ["vault", None]
+        rig.set("root", "vault")
+        assert rig.reloaded() == ["vault", None]
+    rig.answers(secrets={NAME: "rotated"})
+    rig.load()
+    assert rig.now() == rig.reloaded() == ["rotated", None]
+
+
+@outage
+@pytest.mark.parametrize("down_first", [False, True])
+def test_a_source_that_answers_without_the_name_gives_it_back(tmp_path, monkeypatch, root, shell, line, down_first):
+    """Only a source that is down keeps its value: one that no longer supplies the name leaves what the files give."""
+    rig, values = Rig(tmp_path, monkeypatch, source="override"), {"root": root, **line}
+    rig.start(values, True, shell=shell)
+    if down_first:
+        rig.answers(error="down")
+        rig.load()
+    rig.answers(secrets={})
+    rig.load()
+    if "project" in line and (root, shell) == ("vault", None):  # an older difference: this one takes a second load
+        rig.load()
+    got = rig.now()
+    rig.start(values, True, shell=shell)
+    assert got == rig.now()
+
+
+def test_a_source_that_no_longer_overrides_yields_to_the_own_line(tmp_path, monkeypatch):
+    rig = Rig(tmp_path, monkeypatch, source="override")
+    rig.start({".env": "own"}, True)
+    assert rig.now() == ["vault", None]
+    rig._source(override=False)
+    for step in (rig.load, rig.load, reload_env):
+        step()
+        assert rig.now() == ["own", None]
 
 
 @pytest.mark.platforms("posix")

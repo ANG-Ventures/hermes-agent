@@ -10,6 +10,7 @@ import pytest
 
 import hermes_cli.gateway_setup_service as service_setup
 from hermes_cli.backup import _write_full_zip_backup, run_backup, run_import
+from hermes_cli.backup_leave_out import print_left_out, refuse_incomplete
 
 
 def _db(path: Path) -> None:
@@ -82,3 +83,16 @@ def test_nothing_left_out_means_no_notice(home, tmp_path, capsys):
     assert "Not in this backup" not in capsys.readouterr().out
     with zipfile.ZipFile(out) as zf:
         assert zf.comment == b""
+
+
+@pytest.mark.parametrize("line,count", [(b"7 file(s) could not be added\x1b[2J\x1b]0;owned\x07", "7"),
+                                        (b"\x1b[2Jall is well", "some")])
+def test_the_incomplete_warning_repeats_nothing_of_the_zip_comment_but_the_count(capsys, line, count):
+    """Anyone can write an archive's comment, and it is printed to a terminal (Prism 038d3323f772)."""
+    comment = b"Incomplete backup: " + line
+    print_left_out(comment)
+    with pytest.raises(SystemExit):
+        refuse_incomplete(Namespace(keep_host=True), comment)
+    out = capsys.readouterr().out
+    assert out.count(f"Incomplete backup: {count} file(s) could not be added when it was made") == 2
+    assert "\x1b" not in out and "owned" not in out and "all is well" not in out
