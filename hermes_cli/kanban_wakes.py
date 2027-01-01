@@ -292,6 +292,8 @@ def _save_pending(conn, *, row, profile, refs):
     for wid, gen, _ in refs:
         if not defer(conn, wid, expected_gen=gen, not_before=int(row["first_seen"]), reason=reason):
             raise RuntimeError("wake generation changed before defer")
+    for wid, gen, _ in row.get("replaced_refs", ()):    # a later event of the card took this wake's place
+        settle(conn, wid, expected_gen=gen, state="dropped", outcome="replaced")
     for wid, gen, _ in row["wake_refs"]:    # beside the claim of a helper that never started: no second one starts
         conn.execute("UPDATE owed_wakes SET detail=json_set(COALESCE(detail, '{}'), '$.gateway_profile', ?, '$.pending', "
                      "json(?)) WHERE id=? AND gen=? AND state='deferred'", (profile, _json(row), wid, gen))

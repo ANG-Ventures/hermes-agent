@@ -181,3 +181,45 @@ def test_a_waiting_wake_whose_card_moved_on_says_so(busy):
     assert busy.go(1.0) == 0
     assert [(r["action"], r["reason"]) for r in rows(event)] == [
         ("deferred", "host load 184"), ("dropped", "card is archived")]
+
+
+@MODES
+def test_a_block_the_owner_side_leaves_alone_still_gets_its_turn(busy, mode):
+    """An ordinary block asks nobody, so the owner side sends nothing for it (Prism 88d4ad3ed495)."""
+    rec.switch(busy.home, owed_wakes=mode)
+    busy.sql("UPDATE tasks SET status='blocked'")
+    write(busy, "blocked", reason="the fixture is broken")
+    assert busy.go(184.0) == 0
+    assert busy.go(1.0) == 1 and busy.go(1.0) == 1
+
+
+@MODES
+def test_a_foreign_subscriber_gets_its_turn_beside_the_home(busy, mode):
+    rec.switch(busy.home, owed_wakes=mode)
+    entry, other = chat(busy, "chat-2")
+    busy.sql(f"UPDATE tasks SET status='blocked', session_id='{entry.session_key}', home_conversation_id='{other}'")
+    write(busy, "blocked", reason="which key?", kind="needs_input")
+    busy.go(184.0)
+    busy.go(1.0)
+    assert sorted(turns(busy)) == ["chat-1", "chat-2"]
+
+
+def test_a_comment_of_another_person_does_not_end_a_workers_card_wake(busy):
+    """The card names no person, so a person's name on a comment does not say that this chat acted (099b1241b3cd)."""
+    complete(busy)
+    assert busy.go(184.0) == 0
+    write(busy, "commented", author="human:other", len=3)
+    assert busy.go(1.0) == 1
+
+
+def test_the_receipt_of_a_replaced_event_sends_no_second_turn(busy):
+    """The owner side sent the block at once; the send-back it replaced has no turn of its own (bc2985cae937)."""
+    busy.sql("UPDATE tasks SET status='ready'")
+    first = write(busy, "changes_requested", reason="tests are red")
+    assert busy.go(184.0) == 0
+    busy.sql("UPDATE tasks SET status='blocked'")
+    write(busy, "blocked", reason="which key?", kind="needs_input")
+    assert busy.go(184.0) == 1
+    assert busy.go(1.0) == 1
+    assert [r["action"] for r in rows(first)] == ["deferred", "replaced"]
+    assert not busy.sql("SELECT id FROM owed_wakes WHERE state IN ('owed', 'deferred', 'claimed')")

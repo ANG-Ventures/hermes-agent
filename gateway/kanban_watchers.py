@@ -3173,7 +3173,6 @@ class GatewayKanbanWatchersMixin:
                                     self, d, _kb, task=task, sub_profile=sub_profile or None, text=_synth,
                                     waking={i: k for i, k in _wake_evs.items() if k in _wake_kinds},
                                     reason=str(wake_downgrade), owner=_defer_owner, for_human=_defer_pending,
-                                    owner_side=() if recorded or _defer_pending else _red_ids,
                                     session_key=_session_key,
                                 )
                             except OSError as _persist_exc:

@@ -1605,6 +1605,27 @@ def _carried_key(board: Any, task_id: Any, event_id: Any, platform: Any, chat_id
     return f"{board}|{task_id}|{int(event_id)}|{plat}|{chat}|{thread}"
 
 
+def mark_sent(runner: Any, card: dict, origin: Any) -> None:
+    """The other way round: this side's DELIVERED turn carried these events, so the notifier's wake that waits for a
+    busy host (``kanban_wake_defer``) does not say them again. In-memory as above."""
+    now = time.time()
+    seen = getattr(runner, "_kanban_owner_sent", None) or {}
+    runner._kanban_owner_sent = seen = {k: v for k, v in seen.items() if now - v[0] <= PENDING_MAX_AGE_SECONDS}
+    ids = frozenset(str(getattr(origin, k, None) or "").strip() for k in ("user_id", "user_id_alt")) - {""}
+    for item in card.get("items") or ():
+        seen[_carried_key(card["board"], card["task_id"], item["event_id"], getattr(origin, "platform", ""),
+                          getattr(origin, "chat_id", ""), getattr(origin, "thread_id", ""))] = (now, ids)
+
+
+def is_sent(runner: Any, row: dict, event_id: Any) -> bool:
+    """Whether :func:`mark_sent` has the event for the chat of the deferred wake *row*. A subscription that names a
+    participant is that participant's: another one's turn in the chat is not its."""
+    hit = (getattr(runner, "_kanban_owner_sent", None) or {}).get(_carried_key(
+        row.get("board") or "default", row["task_id"], event_id, row["platform"], row["chat_id"], row["thread_id"]))
+    who = {str((row.get("sub") or {}).get(k) or "").strip() for k in ("user_id", "user_id_alt")} - {""}
+    return bool(hit) and (not who or bool(who & hit[1]))
+
+
 def is_carried(runner: Any, board: str, task_id: str, event_id: Any, origin: Any,
                profile: Any = "") -> bool:
     """Carried into the OWNER's session: same chat, a participant id shared with
@@ -2014,6 +2035,7 @@ async def _deliver_sessions(runner, by_session, state, now, finish):
                 await finish(card["board"], card["wake_refs"], "delivered")
             state.pending.pop(key, None)
             state.last_wake[key] = now
+            mark_sent(runner, card, entry.origin)
             for i in card.get("items") or []:
                 _ns.note_red_seen(state.red_seen, i.get("red_keys") or (), now)
                 if i.get("trigger") == TRIGGER_HOME_MOVED:

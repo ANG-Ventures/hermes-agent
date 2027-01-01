@@ -281,6 +281,8 @@ class PendingWakes:
             if "_wake_key" in sub:
                 row["sub"]["_wake_key"] = session_key
             row["wake_refs"] = (existing or {}).get("wake_refs", []) + wake_refs
+            if owner_may_claim:     # an older receipt would send this text again after the owner side sent it
+                row["replaced_refs"], row["wake_refs"] = (existing or {}).get("wake_refs", []), wake_refs
         if existing and "_wake_key" in row["sub"]:
             # The key of the part that did not go by the stored chat, for when that chat or its record is gone. A
             # receipt says nothing about it: *shadow* and an import give that part one too.
@@ -423,7 +425,7 @@ def owner_acted(conn: sqlite3.Connection, row: dict,
     (Prism 1a09cf36846b), nor is the card's home session unless it passes the
     same check (Prism dfc7f883625d).
     """
-    owner = str(row.get("owner") or HUMAN_REVIEWER_SENTINEL)
+    owner = str(row.get("owner") or "")     # empty: the card names no person, only the chat's own session counts
     home_sid = str(row.get("home_sid") or "") or None
     task_id = row["task_id"]
     try:
@@ -446,7 +448,7 @@ def owner_acted(conn: sqlite3.Connection, row: dict,
                 author = payload.get("author") if isinstance(payload, dict) else None
                 if str(author or "").rstrip().endswith(SUBAGENT_AUTHOR_MARKER.strip()):
                     continue  # a delegate child's comment is never the owner (cb8149c5fbc5)
-                if _is_human(author) and (
+                if owner and _is_human(author) and (
                     not _owner_label(owner) or _ns.same_operator(author, owner)
                 ):
                     # A ``human:<name>`` author needs the operator token; for a
@@ -455,7 +457,7 @@ def owner_acted(conn: sqlite3.Connection, row: dict,
                 if author:
                     profiles.append(author)
             if any(_session_is_owner(conn, sid, p, owner, home_sid, human) for p in profiles):
-                return f"owner {owner} wrote {r['kind']} (event {r['id']})"
+                return f"owner {owner or 'session'} wrote {r['kind']} (event {r['id']})"
     except sqlite3.Error as exc:
         logger.debug("kanban wake deferred: event read for %s failed: %s", task_id, exc)
     return None
@@ -660,31 +662,33 @@ async def record(runner: Any, **fields: Any) -> dict:
 
 
 async def park(runner: Any, d: dict, kb: Any, *, task: Any, sub_profile: Optional[str], text: str, waking: dict,
-               reason: str, owner: Optional[str], for_human: bool, owner_side: Iterable[int], session_key: str) -> None:
+               reason: str, owner: Optional[str], for_human: bool, session_key: str) -> None:
     """Defer the wake of the events *waking* (id -> kind) of the notifier's batch *d*, and write their release rows.
 
     ``for_human``: the handback of a human-owned card, which is this wake's alone. Any other may also go out from the
-    owner side, which no host load holds back; the board's receipt says who came first. *owner_side*: events that the
-    owner side sends and no receipt would show it here (``records.owed_wakes`` not *on*): its wake is the one.
-    Raises as :func:`record`."""
+    owner side, which no host load holds back: the board's receipt says who came first, or with ``records.owed_wakes``
+    not *on*, ``kanban_owner_wake.is_sent``. Raises as :func:`record`."""
     import asyncio
 
     board, sub, held = d.get("board"), d["sub"], d.get("held") or {}
     events = [[i, k] for i, k in waking.items() if i not in (d.get("suppressed") or ())]
-    mine = [e for e in events if e[0] not in owner_side]
-    if mine:
-        home = getattr(task, "session_id", None) if task else None
-        await record(
-            runner, board=board, sub=sub, sub_profile=sub_profile, cursor=int(d["cursor"]), text=text, reason=reason,
-            kinds={k for _, k in mine}, events=mine, owner=str(owner or ""), owner_may_claim=not for_human,
-            wake_refs=[held[i] for i, _ in mine if i in held],
-            # Only a session verified to be the human owner's; the creator may be the agent.
-            home_sid=await asyncio.to_thread(read_verified_home_sid, kb, board, str(owner or HUMAN_REVIEWER_SENTINEL),
-                                             home),
-            red_keys=sorted({k for i, _ in mine for k in (d.get("red_keys") or {}).get(i) or () if k}),
-            session_key=session_key, event_ts=max((ev.created_at for ev in d["events"]), default=None))
-        for i, _ in mine:    # record committed the generations
-            held.pop(i, None)
+    if not events:
+        return
+    if owner:   # only a session verified to be the human owner's; the creator may be the agent
+        home_sid = await asyncio.to_thread(read_verified_home_sid, kb, board, owner,
+                                           getattr(task, "session_id", None) if task else None)
+    else:       # the session this wake goes to; owner_acted checks that a person drives it
+        from gateway.kanban_owner_wake import subscription_entry
+
+        home_sid = getattr(await off_loop(runner, subscription_entry, runner, sub), "session_id", None)
+    await record(
+        runner, board=board, sub=sub, sub_profile=sub_profile, cursor=int(d["cursor"]), text=text, reason=reason,
+        kinds={k for _, k in events}, events=events, owner=str(owner or ""), owner_may_claim=not for_human,
+        wake_refs=[held[i] for i, _ in events if i in held], home_sid=home_sid,
+        red_keys=sorted({k for i, _ in events for k in (d.get("red_keys") or {}).get(i) or () if k}),
+        session_key=session_key, event_ts=max((ev.created_at for ev in d["events"]), default=None))
+    for i, _ in events:    # record committed the generations
+        held.pop(i, None)
     await asyncio.to_thread(_fresh.log_deferred, {"board": board, "task_id": sub["task_id"], "events": events},
                             reason=reason)
 
@@ -954,6 +958,15 @@ async def _fire_due(runner: Any, now: Optional[float], downgrade: Optional[Calla
         except Exception as exc:
             logger.exception("kanban wake deferred: cannot re-read %s (%s); retrying", key, exc)
             continue
+        if not drop and not on and row.get("owner_may_claim"):
+            from gateway.kanban_owner_wake import is_sent
+
+            row = {**row, "events": [e for e in row["events"] if not is_sent(runner, row, e[0])]}
+            if not row["events"]:       # that turn has their release rows
+                await finish_pending(row, "handled")
+                state.rows.pop(key, None)
+                dirty = True
+                continue
         if drop:
             logger.info("kanban wake deferred dropped for %s on %s/%s: %s", task_id, platform_str, chat_id, drop)
             await finish_pending(row, "dropped")
