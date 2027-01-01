@@ -7920,7 +7920,10 @@ def _retire_expired_oneshot(d: _DueJob, manual_run: bool = False) -> bool:
         d.job[LATE_FIRE_KEY] = int(overdue_s)
         return False
     catchup_s = _oneshot_catchup_seconds()
-    if (unclaimed and not manual_run and overdue_s <= catchup_s and not d.job.get("last_run_at")
+    # A run before this slot (a run-now, ``extra_fire.settle``) is not a run of it.
+    last_run = _parse_aware(d.job.get("last_run_at"))
+    ran = last_run is not None and _instant_after(last_run, d.next_run_dt)
+    if (unclaimed and not manual_run and overdue_s <= catchup_s and not ran
             and d.job.get("catch_up") is not False):
         d.job[LATE_FIRE_KEY] = int(overdue_s)
         logger.warning(
@@ -7939,6 +7942,12 @@ def _retire_expired_oneshot(d: _DueJob, manual_run: bool = False) -> bool:
         logger.info("Job '%s' missed its one-shot time %s; firing it once now (catch_up on).",
                     d.label, d.next_run)
         return False
+    if unclaimed and (raw := d.scan.find(d.job["id"])) and extra_fire.drop_expired(raw):
+        logger.warning("Job '%s': the run-now asked for at %s was not started within its grace; dropped. The job is "
+                       "still due at %s", d.label, d.next_run, raw["next_run_at"])
+        _note_occurrence(d.job["id"], ended="missed")
+        d.scan.needs_save = True
+        return True
     if unclaimed:
         from cron.jobs_oneshot_diagnostics import write_missed
 

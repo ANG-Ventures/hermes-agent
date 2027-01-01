@@ -181,6 +181,36 @@ def keep_slot(job: dict[str, Any], attempt: dict[str, Any]) -> None:
         repeat["completed"] = min(int(repeat.get("completed") or 0), times - 1)
 
 
+def slot_used_or_release(job_id: str, attempt: dict[str, Any]) -> bool:
+    """True, and nothing written: the lost run took the job's slot. Else the pending slot of a one-shot is not the one
+    it was for: like a hand run's, its ledger row stays and the job only loses the dead claims, as a ``last_run_at``
+    would say the job ran. Also False without the fire fence, when ``mark_job_run`` writes nothing either."""
+    from cron.jobs import _under_fire_fence, _with_job, save_jobs
+
+    def apply(jobs, _i, job):
+        if not slot_unused(job, attempt):
+            return True
+        for claim in ("fire_claim", "run_claim"):
+            if job.get(claim) is not None:
+                job[claim] = None
+        keep_slot(job, attempt)
+        save_jobs(jobs)
+        return False
+
+    return _under_fire_fence(job_id, lambda: _with_job(job_id, apply, True))
+
+
+def drop_expired(job: dict[str, Any]) -> bool:
+    """A queued run-now nobody started within its grace is dropped, and only it: the slot it was ahead of is due again.
+    False when *job* (the stored record) has no such slot."""
+    if not queued(job) or job[RESTORE_KEY] is None:
+        return False
+    job["next_run_at"] = job[RESTORE_KEY]
+    for key in _MARKERS:
+        job.pop(key, None)
+    return True
+
+
 _MARKERS = ("manual_run_at", RESTORE_KEY, "manual_run_prompt")
 
 

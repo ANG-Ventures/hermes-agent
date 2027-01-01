@@ -6,7 +6,6 @@ execution + delivery stay in cron.scheduler.run_job / _deliver_result; never rei
 from __future__ import annotations
 
 import contextlib
-import copy
 import inspect
 import logging
 import threading
@@ -286,6 +285,7 @@ class CronScheduler(ABC):
         clobbered, and neither is a job that has since run again.
         """
         from cron.executions import is_hand_run, list_executions
+        from cron.extra_fire import slot_used_or_release
         from cron.jobs import deciding_rows, load_jobs, mark_job_run
 
         seen: set = set()
@@ -315,7 +315,7 @@ class CronScheduler(ABC):
                             and slot.execution_id == row["id"] and slot.due_at == row.get("scheduled_instant")
                             for slot in deciding_rows(job_id))):
                 continue
-            if not _slot_used_or_release(job_id, row):
+            if not slot_used_or_release(job_id, row):
                 continue
             mark_job_run(
                 job_id, False,
@@ -1066,28 +1066,6 @@ def _shutdown_replay_pass(phase: str) -> None:
             shutdown_replay.consume_replay_markers()
     except Exception:
         logger.warning("cron shutdown-replay %s-recovery pass failed", phase, exc_info=True)
-
-
-def _slot_used_or_release(job_id: str, attempt: dict[str, Any]) -> bool:
-    """True, and nothing written: the lost run took the job's slot. Else the pending slot of a one-shot is not the one
-    it was for: like a hand run's, its ledger row stays and the job only loses the dead claims, as a ``last_run_at``
-    would end the late catch-up of the slot. Also False without the fire fence, when ``mark_job_run`` writes nothing
-    either."""
-    from cron import extra_fire, jobs as J
-
-    def apply(jobs, _i, job):
-        if not extra_fire.slot_unused(job, attempt):
-            return True
-        before = copy.deepcopy(job)
-        for claim in ("fire_claim", "run_claim"):
-            if job.get(claim) is not None:
-                job[claim] = None
-        extra_fire.keep_slot(job, attempt)
-        if job != before:
-            J.save_jobs(jobs)
-        return False
-
-    return J._under_fire_fence(job_id, lambda: J._with_job(job_id, apply, True))
 
 
 def _stamp_not_before(last_run: str, claimed_at: str) -> bool:
