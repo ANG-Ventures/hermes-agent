@@ -166,7 +166,8 @@ class GatewayGoalManager(_Remote):
         s = self._state
         if resuming:  # also refresh the mirrored round before a local queue entry runs
             return self._rpc("is_waiting", resuming=True) is not False
-        if s is None or (s.waiting_on_pid is None and s.waiting_on_session is None and not s.waiting_until):
+        if s is None or (s.waiting_on_pid is None and s.waiting_on_session is None and not s.waiting_until
+                         and s.waiting_on_owner is None):
             return False
         return bool(self._rpc("is_waiting"))
 
