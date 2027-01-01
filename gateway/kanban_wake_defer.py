@@ -826,12 +826,18 @@ def _report_kept(runner, row, exc) -> None:
                    row["task_id"], row["platform"], row["chat_id"], exc, exc_info=exc)
 
 
-def _note_red_seen(runner, row) -> None:
-    """The delivered turn said that the PR cannot land: the owner side does not say it again."""
-    if row.get("red_keys"):
-        from gateway.kanban_owner_wake import runner_state
+def _mark_delivered(runner, row, on) -> None:
+    """The chat had its turn for these events, and for the PR they said cannot land: the owner side does not say them
+    again. In *on* the board's receipt says so for the events."""
+    from gateway import kanban_owner_wake as owner
 
-        _ns.note_red_seen(runner_state(runner).red_seen, row["red_keys"], time.time())
+    if row.get("events") and not on:
+        sub = row.get("sub") or {}
+        owner.mark_carried(runner, row.get("board") or "default", row["task_id"], [i for i, _ in row["events"]],
+                           row["platform"], row["chat_id"], row["thread_id"],
+                           who=(sub.get("user_id"), sub.get("user_id_alt")), profile=sub.get("notifier_profile"))
+    if row.get("red_keys"):
+        _ns.note_red_seen(owner.runner_state(runner).red_seen, row["red_keys"], time.time())
 
 
 def _ended_in_rows(state, key, row, on) -> bool:
@@ -988,7 +994,7 @@ async def _fire_due(runner: Any, now: Optional[float], downgrade: Optional[Calla
             _report_kept(runner, row, exc)
             continue
         await finish_pending(row, "delivered")
-        _note_red_seen(runner, row)
+        _mark_delivered(runner, row, on)
         fired += 1
         logger.info("kanban wake deferred-fire for %s on %s/%s after %dm: %s",
                     task_id, platform_str, chat_id, int(age // 60), why)
