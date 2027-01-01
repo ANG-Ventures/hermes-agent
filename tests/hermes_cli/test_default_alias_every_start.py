@@ -315,15 +315,17 @@ def test_new_returns_the_classic_cli_to_the_aliass_provider(monkeypatch):
     assert asked == [("deepseek-chat", "deepseek")]
 
 
+LISTED = [{"name": name, "base_url": OTHER_URL, "api_key": "${T6FDE_OTHER}"} for name in ("listed", "Local MLX")]
+
+
 @STARTS
-@pytest.mark.parametrize("provider", ["custom", "box", "listed"])
+@pytest.mark.parametrize("provider", ["custom", "box", "listed", "Local MLX", "local-mlx"])
 @pytest.mark.parametrize("tag", ["nemotron:70b", "solar:10.7b", "qwen:7b"])
 def test_a_saved_local_tag_starts_on_its_own_server(monkeypatch, start, provider, tag):
     """``/model nemotron:70b --global`` on the user's own server saves that id; its first word also names a provider."""
     block = {"provider": "custom", "base_url": OTHER_URL, "api_key": "${T6FDE_OTHER}"} if provider == "custom" else {
         "provider": provider}
-    _write({"default": tag, **block}, providers=BOX,
-           custom_providers=[{"name": "listed", "base_url": OTHER_URL, "api_key": "${T6FDE_OTHER}"}])
+    _write({"default": tag, **block}, providers=BOX, custom_providers=LISTED)
     assert _route(start, monkeypatch) == (tag, OTHER_URL, "sk-other")
 
 
@@ -333,3 +335,65 @@ def test_only_a_saved_local_tag_is_read_as_a_plain_model_id(monkeypatch):
     assert _cli(monkeypatch, model="nemotron:70b")[0] == "70b"  # typed with -m: still provider:model
     _write({"default": "deepseek:deepseek-chat", "provider": "anthropic"})
     assert _route(_cli, monkeypatch) == DS  # the saved provider is not the user's own server
+
+
+def _card(pair):
+    from hermes_cli.kanban_db import _resolve_stored_model_pair
+    return _resolve_stored_model_pair(*pair)
+
+
+def _cron_job(pair):
+    from cron.jobs import _resolve_stored_model_pair
+    return _resolve_stored_model_pair(*pair)
+
+
+@pytest.mark.parametrize("store", [_card, _cron_job])
+@pytest.mark.parametrize("provider", ["lmstudio", "box", "listed", "Local MLX", "local-mlx"])
+def test_a_tag_pinned_to_the_users_own_server_is_stored_and_run_as_written(monkeypatch, store, provider):
+    """A worker starts with ``-m <model> --provider <provider>``, a cron job with the stored pair."""
+    monkeypatch.setenv("LM_BASE_URL", OTHER_URL)
+    _write({"default": "claude-opus-4", "provider": "anthropic"}, providers=BOX, custom_providers=LISTED)
+    for tag in ("solar:10.7b", "nemotron:70b", "mistral:7b", "qwen:7b"):
+        assert store((tag, provider)) == (tag, provider)
+        assert _cli(monkeypatch, tag, provider)[:2] == (tag, OTHER_URL)
+        assert _job(model=tag, provider=provider)[:2] == (tag, OTHER_URL)
+
+
+@pytest.mark.parametrize("model, provider, stored", [
+    ("lmstudio:qwen3", "lmstudio", ("qwen3", "lmstudio")),  # the server's own name is not a model's first word
+    ("upstage:solar-pro3", "upstage", ("solar-pro3", "upstage")),
+    ("solar:10.7b", None, ("10.7b", "upstage")),  # no provider named: still provider:model
+    ("solar:10.7b", "deepseek", ("10.7b", "deepseek"))])  # not the user's own server
+def test_a_provider_prefix_on_a_pin_is_still_removed(model, provider, stored):
+    _write(providers=BOX)
+    assert _card((model, provider)) == stored
+
+
+@pytest.mark.parametrize("provider", ["box", "lmstudio"])
+def test_an_own_servers_name_typed_before_the_model_is_still_removed(monkeypatch, provider):
+    monkeypatch.setenv("LM_BASE_URL", OTHER_URL)
+    _write(providers=BOX)
+    assert _cli(monkeypatch, "box:qwen3", provider)[:2] == ("qwen3", OTHER_URL)
+
+
+@pytest.mark.parametrize("providers", [{}, {"google": {"base_url": ALIAS_URL, "api_key": "${T6FDE_KEY}"}},
+                                       {"google": {"timeout": 30}}])
+@pytest.mark.parametrize("start", [*EVERY_START, lambda mp: _cli(mp, "google/gemma-3-12b", "lmstudio"),
+                                   lambda _mp: _job(model="google/gemma-3-12b", provider="lmstudio")])
+def test_a_publishers_name_on_lm_studio_is_not_a_provider(monkeypatch, start, providers):
+    for name, value in {"LM_BASE_URL": OTHER_URL, "GOOGLE_API_KEY": "sk-cloud", "GEMINI_API_KEY": "sk-cloud"}.items():
+        monkeypatch.setenv(name, value)
+    _write({"default": "google/gemma-3-12b", "provider": "lmstudio"}, providers=providers)
+    assert _card(("google/gemma-3-12b", "lmstudio")) == ("google/gemma-3-12b", "lmstudio")
+    assert _route(start, monkeypatch)[:2] == ("google/gemma-3-12b", OTHER_URL)
+
+
+def test_a_block_that_only_tunes_a_cloud_provider_is_not_an_own_server(monkeypatch):
+    _write({"default": "deepseek:deepseek-chat", "provider": "anthropic"}, providers={"anthropic": {"timeout": 30}})
+    assert _route(_cli, monkeypatch) == DS
+
+
+@pytest.mark.parametrize("provider", ["box", "custom:box"])
+def test_an_own_servers_name_before_a_saved_model_is_still_removed(monkeypatch, provider):
+    _write({"default": "box/qwen3", "provider": provider}, providers=BOX)
+    assert _route(_cli, monkeypatch) == ("qwen3", OTHER_URL, "sk-other")
