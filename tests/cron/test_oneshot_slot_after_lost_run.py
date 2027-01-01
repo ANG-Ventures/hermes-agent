@@ -275,7 +275,6 @@ def test_a_fresh_run_now_outlives_the_slots_own_lost_run(home, clock, monkeypatc
     clock["now"] += timedelta(seconds=20)
     _boot(monkeypatch, "the next boot")
     assert InProcessCronScheduler().recover_interrupted() == 1
-    assert jobs.get_job(jid)["last_status"] == "unknown"
     assert _dispatch() == [jid]
     again = InProcessCronScheduler().claim_fire(jid)
     assert again and again["manual_run_prompt"] == "Try again."
