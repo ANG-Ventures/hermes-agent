@@ -69,6 +69,12 @@ def only_in_memory(event) -> bool:
     return _replay_key(event) in _kept
 
 
+def given_again(event):
+    """The holder gave *event* again on a new link while this process still has it: that frame is the one to ACK."""
+    if (kept := _kept.get(_replay_key(event))) is not None and kept.event is not event:
+        kept.event._relay_ack = event._relay_ack
+
+
 async def kept_elsewhere(event) -> bool:
     """Whether *event*'s frame may be acknowledged: the transcript holds it, or nothing here will run it any more. A
     /stop keeps an unread steer in the held queue, for as long as the person likes."""

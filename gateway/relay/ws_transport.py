@@ -1425,8 +1425,10 @@ class WebSocketRelayTransport:
         ACK, and a gateway killed then lost the message. The chat's later frames do not wait for this. Once its
         *link* has ended a holder is sent no ACK: it gives the frame again on the next link, which ACKs it, and a holder
         with a new file may use this id for another message."""
-        from gateway.session_ingress_live_turn import kept_elsewhere
+        from gateway.session_ingress_live_turn import given_again, kept_elsewhere
 
+        if event is not None:
+            given_again(event)
         while event is not None and not await kept_elsewhere(event):
             if self._closing:
                 return  # the holder gives it to the next process, which asks the transcript first

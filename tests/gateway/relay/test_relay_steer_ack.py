@@ -112,6 +112,43 @@ async def test_a_steered_message_given_again_is_steered_once_and_acknowledged_on
 
 
 @pytest.mark.asyncio
+async def test_a_steer_that_a_stop_holds_is_acknowledged_when_it_leaves_the_held_queue(tmp_path, monkeypatch):
+    """/stop keeps an unread steer in the held queue, which is memory too: acknowledged at the turn's end, a kill
+    lost the message /stop is there to keep."""
+    from gateway import queue_mgmt
+    monkeypatch.setattr('gateway.relay.holder_switch.process_has_holder', lambda: True)
+    agent, started, end = _Agent(), asyncio.Event(), asyncio.Event()
+    async with _gateway(tmp_path, 'relay-steer-held') as (runner, _authority, send, outgoing, _adapter):
+        monkeypatch.setattr(runner, '_busy_input_mode', 'steer', raising=False)
+        sources = []
+
+        async def runs(event):
+            sources.append(event.source)
+            runner._session_state(runner._session_key_for_source(event.source)).turn.agent = agent
+            started.set()
+            await end.wait()
+            execution_result.get()['result'] = {'final_response': 'first done', 'messages': []}
+            return 'first done'
+        _stub_model(runner, monkeypatch, {'first': runs})
+        second = '1700000000.000511'
+
+        def acks():
+            return [f['bufferId'] for f in outgoing if f.get('type') == 'inbound_ack'].count('buf-' + second)
+        await send(FIRST, ROOT, 'first')
+        await asyncio.wait_for(started.wait(), 20)
+        await send(second, ROOT, 'and this', thread_id=FIRST)
+        await async_wait_until(lambda: agent.steered, timeout=20, what='the message steered in')
+        key = runner._session_key_for_source(sources[0])
+        queue_mgmt.hold_leftover_steer(runner, key, runner._leftover_steer_event(agent.steered[0], {}, sources[0], None))
+        end.set()
+        runner._session_state(key).turn.agent = None
+        with pytest.raises((AssertionError, TimeoutError)):
+            await async_wait_until(acks, timeout=2, what='an early ACK')
+        runner._session_state(key).conversation.held_queue.clear()
+        await async_wait_until(acks, timeout=20, what='the steer acknowledged')
+
+
+@pytest.mark.asyncio
 async def test_without_a_holder_a_frame_whose_link_ended_is_still_acknowledged(monkeypatch):
     """Any other connector keeps its buffer over links: with no ACK it gives the message again on each one."""
     from gateway.relay.ws_transport import WebSocketRelayTransport
