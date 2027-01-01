@@ -93,16 +93,45 @@ def test_a_refresh_does_not_bring_back_a_tool_the_search_bridge_deferred(parent)
 
 @pytest.mark.parametrize("cap", [["file"], ["file_read"], ["file", "web", "delegation"], ["web"], ["delegation"]])
 def test_a_lean_helper_never_gets_a_tool_its_route_does_not_allow(parent, cap):
-    """The cap comes first and lean narrows what it leaves; a cap without one lean tool is built as if not lean."""
+    """The cap comes first and lean narrows what it leaves; a cap without one lean tool keeps its
+    tools. No cap makes a lean helper one that can start subagents."""
     plain, _ = _request(parent, lean=False, cap=cap, config={"max_spawn_depth": 2})
     child, _ = _request(parent, lean=True, cap=cap, config={"max_spawn_depth": 2})
     try:
         allowed = _names(plain)
         assert allowed and "terminal" not in allowed
-        assert _names(child) == (allowed & card_event.LEAN_TOOLS or allowed)
-        assert ("delegate_task" in _names(child)) is (cap == ["delegation"]) and "mcp-someserver" not in child.enabled_toolsets
+        assert _names(child) == (allowed & card_event.LEAN_TOOLS or allowed - {"delegate_task"})
+        assert child._delegate_role == "leaf" and "mcp-someserver" not in child.enabled_toolsets
     finally:
         plain.close()
+        child.close()
+
+
+def test_a_route_that_allows_only_delegation_is_refused_for_a_lean_helper(parent):
+    """It would start with no tool at all, which every other cap is refused for."""
+    from agent.subagents.toolsets import route_cap_error
+
+    tokens = [(v, v.set(x)) for v, x in ((CARD_EVENT_HELPER, True), (DETACHED_FROM_PARENT_TURN, parent))]
+    try:
+        with patch("agent.subagents.config._load_config", return_value={"max_spawn_depth": 2}):
+            assert route_cap_error(parent, ["delegation"]) is None
+            tokens.append((card_event.LEAN, card_event.LEAN.set(True)))
+            assert "none of this route's toolsets (delegation)" in (route_cap_error(parent, ["delegation"]) or "")
+            assert route_cap_error(parent, ["delegation", "file"]) is None
+    finally:
+        for var, token in tokens:
+            var.reset(token)
+
+
+def test_a_lean_helper_that_keeps_its_routes_tools_still_gets_the_short_skills_index(parent, monkeypatch):
+    from tools.toolsets import TOOLSETS
+
+    monkeypatch.setitem(TOOLSETS, "skills_listing", {"description": "", "tools": ["skills_list"], "includes": []})
+    child, prompt = _request(parent, lean=True, cap=["skills_listing"])
+    try:
+        assert _names(child) == {"skills_list"}   # no lean tool in the cap
+        assert set(index_entries(prompt)) == {"worker-test-gate", "prism-review-ops"}
+    finally:
         child.close()
 
 

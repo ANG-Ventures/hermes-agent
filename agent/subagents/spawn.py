@@ -2171,8 +2171,8 @@ def _build_child_agent(
                 child_depth, max_spawn,
             )
         else:
-            effective_role = child_role(explicit_tools, orchestrator_enabled=True, child_depth=child_depth,
-                                        max_spawn=max_spawn)
+            effective_role = child_role(explicit_tools, orchestrator_enabled=not card_event.is_lean(parent_agent),
+                                        child_depth=child_depth, max_spawn=max_spawn)
 
     # One subagent_id shared by the progress callback, spawn_requested event and
     # the live registry; parent_id is set when THIS parent is itself a subagent.

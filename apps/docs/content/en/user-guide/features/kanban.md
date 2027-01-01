@@ -1401,7 +1401,8 @@ With `delegation.boomerang.wake_child.lean: true` (default `false`) a separate h
   skill for that
 - it has ten tools (`terminal`, `process_manage`, `read_file`, `write_file`, `patch`, `search_files`,
   `execute_code`, `skill_view`, `skill_search`, `lcm_status`), less any the chat or a toolset cap on
-  its route leaves out, and no MCP tools. A cap that holds none of the ten is kept as it is
+  its route leaves out, and no MCP tools. A cap that holds none of the ten is kept,
+  without the tool that starts subagents
 - its skills index lists the skills such helpers load; it can still find and load every other one with
   `skill_search` and `skill_view`
 
