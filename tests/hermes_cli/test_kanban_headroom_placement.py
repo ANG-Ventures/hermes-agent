@@ -939,6 +939,44 @@ def test_a_held_ledger_lock_does_not_hold_the_tick(home, allocd_started, monkeyp
     assert [(r["phase"], r["start_ref"]) for r in _ledger_rows(home)] == [("started", ref)]
 
 
+@pytest.mark.parametrize("freed", [False, True], ids=["lock-stays-held", "lock-freed-in-time"])
+def test_a_one_shot_command_exits_whoever_holds_the_ledger(home, allocd_started, monkeypatch, freed):
+    """Prism b474c0c00479, 3db9359b2436: the process that reported the start ends; only a report it could not send in
+    time is lost, and then the row is as the booking left it."""
+    import fcntl
+    import subprocess
+    import sys
+    with kb.connect_closing() as conn, monkeypatch.context() as m:
+        m.setattr(kh, "report_started", lambda *a: None)
+        (ref,) = _start(conn, home, pool=False)
+    (booked,) = _ledger_rows(home)
+    (receipt,) = home.parent.glob(".placement-root-receipt-*")      # conftest hands it over in this process only
+    monkeypatch.setenv("PLACEMENT_ROOT_RECEIPT", str(receipt))
+    tid, run_id = ref.split(":")
+    one_shot = ("import sys; from hermes_cli import kanban_db as kb, kanban_headroom as kh\n"
+                "kh.START_REPORT_EXIT_WAIT_S = float(sys.argv[3])\n"
+                "with kb.connect_closing() as conn: kh.report_started(conn, sys.argv[1], int(sys.argv[2]))\n"
+                "print('reported', flush=True)\n")
+    rows = home / placement.RESERVATIONS_REL
+    with rows.with_name(rows.name + ".lock").open("a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        proc = subprocess.Popen([sys.executable, "-c", one_shot, tid, run_id, "60" if freed else "0.2"],
+                                stdout=subprocess.PIPE, text=True)
+        try:
+            assert proc.stdout.readline() == "reported\n"
+            if freed:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+            assert proc.wait(30) == 0
+        finally:
+            proc.kill()
+            proc.communicate()
+    (row,) = _ledger_rows(home)
+    if freed:
+        assert (row["phase"], row["start_ref"]) == ("started", ref)
+    else:
+        assert row == booked and row["phase"] == "booked"
+
+
 def test_the_replacement_reservation_is_the_one_reported(home, allocd_started):
     with kb.connect_closing() as conn:
         (ref,) = _start(conn, home, pool=True)
