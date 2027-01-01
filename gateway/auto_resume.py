@@ -1276,7 +1276,9 @@ class AutoResumeAttemptStore:
     def credit_progress(
         self, session_key: str, checkpoint: int, apply_breaker_credit: Callable[[int], int],
     ) -> bool:
-        """Spend a transcript checkpoint once across boots, before either loop gate runs."""
+        """Spend a transcript checkpoint once across boots, before either loop gate runs.
+
+        False only when the store cannot account for it; True also when there is nothing left to credit."""
         state = self._load_state()
         if state is None or self._credits_lost:
             return False
@@ -1285,14 +1287,14 @@ class AutoResumeAttemptStore:
         if counter is None:
             from gateway.fork_ext.restart_policy import _auto_resume_max_attempts
             if _auto_resume_max_attempts() > 0:
-                return False
+                return True
             # Disabled attempt accounting still needs a durable breaker watermark.
             counter = counters[session_key] = {}
         if checkpoint <= counter.get("progress_rowid", 0):
-            return False
+            return True
         if any(item["session_key"] == session_key and item["assistant_rowid"] >= checkpoint
                for item in attempts):
-            return False
+            return True
         # The breaker records its reset atomically with its own watermark.
         # On retry it can skip an applied reset while we finish this write.
         # After a partial write, subtract only the attempts covered by that reset.

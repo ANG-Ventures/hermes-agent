@@ -1028,6 +1028,34 @@ async def test_an_unread_chat_gets_no_replay_mark_in_a_stop(tmp_path, monkeypatc
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["degraded", "credits_lost", "write_fails", "already_reset", "none"])
+async def test_a_credit_the_attempt_store_cannot_take_is_not_a_finished_one(tmp_path, monkeypatch, caplog, fault):
+    """New progress the store cannot account for gets no replay mark; old progress still counts as a loop."""
+    runner, db, [key] = _resumed_chats(tmp_path, monkeypatch, 1)
+    store = runner._get_auto_resume_attempt_store()
+    if fault == "already_reset":  # the breaker already spent this step in an earlier stop, and the chat is stuck since
+        with runner._restart_failure_counts_rmw() as counts:
+            counts[key]["progress_rowid"] = max(row["id"] for row in db.get_messages(runner.session_store._entries[key].session_id))
+    if fault in ("degraded", "already_reset"):
+        store._degraded = True
+    elif fault == "credits_lost":
+        store._credits_lost = True
+    elif fault == "write_fails":
+        def full(*_args):
+            raise OSError("no space left")
+        monkeypatch.setattr(store, "_write", full)
+    await runner._mark_running_sessions_resume_pending("mark_resume_pending", interrupted=True)
+    entry = runner.session_store._entries[key]
+    assert entry.suspended is (fault == "already_reset")
+    warnings = [m for m in caplog.messages if "no progress credit" in m]
+    if fault in ("none", "already_reset"):
+        assert not warnings
+    else:
+        assert entry.resume_pending and f"not written: {key}" in warnings[0]
+    db.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("tail", ["open", "finished", "voice_note", "stopped", "after_stop"])
 async def test_boot_checks_read_the_last_turn_and_decide_as_the_whole_transcript(tmp_path, monkeypatch, tail):
     from gateway.auto_resume import UNANSWERED_VOICE_NOTE_KEY, assess_interrupted_turn, has_resumable_work
