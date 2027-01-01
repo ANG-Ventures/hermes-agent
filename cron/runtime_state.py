@@ -645,9 +645,9 @@ def _open_traceless(path: Path) -> Optional[sqlite3.Connection]:
         try:
             return _in_memory(_open_uri(path, "mode=ro&readonly_shm=1"))
         except sqlite3.OperationalError as exc:
-            if getattr(exc, "sqlite_errorcode", 0) & 0xFF == sqlite3.SQLITE_BUSY:
-                raise
-            return _open_copy(path)  # a log SQLite must first recover (a damaged header)
+            if getattr(exc, "sqlite_errorcode", 0) & 0xFF != sqlite3.SQLITE_PROTOCOL:
+                raise  # a copy could open without the rows this error is about: a log cut short under its writer
+            return _open_copy(path)  # a damaged header in a log nobody has open: empty to any reader
     try:  # fails before it creates anything: a WAL database cannot be read without locks, nor one to recover
         _open_uri(path, "mode=ro&nolock=1").close()
     except sqlite3.OperationalError:

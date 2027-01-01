@@ -2,6 +2,7 @@
 
 Every combination of a jobs.json, a jobs.runtime.json and a database below is one store on disk; each is loaded in all
 three record modes."""
+import contextlib
 import functools
 import json
 import shutil
@@ -225,9 +226,7 @@ def test_a_writer_that_comes_during_the_first_look_is_waited_for(tmp_path, recor
     assert {j["id"] for j in cj.load_jobs()} == AB
 
 
-def test_reading_beside_a_process_that_writes(tmp_path):
-    """The reader sees what is committed, and neither that process nor a later writer here is made read-only."""
-    child = """
+WRITER = """
 import sqlite3, sys
 c = sqlite3.connect(sys.argv[1], isolation_level=None)
 c.execute("PRAGMA journal_mode=WAL"); c.executescript(sys.argv[2])
@@ -235,7 +234,11 @@ for jid in ("one", "two"):
     c.execute("INSERT INTO job_runtime VALUES (?, '{}', NULL, NULL, 1)", (jid,))
     print(jid, flush=True); sys.stdin.readline()
 """
-    with subprocess.Popen([sys.executable, "-c", child, str(rs.db_path(tmp_path)), rs._SCHEMA], text=True,
+
+
+def test_reading_beside_a_process_that_writes(tmp_path):
+    """The reader sees what is committed, and neither that process nor a later writer here is made read-only."""
+    with subprocess.Popen([sys.executable, "-c", WRITER, str(rs.db_path(tmp_path)), rs._SCHEMA], text=True,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
         for seen in ({"one"}, {"one", "two"}):
             assert proc.stdout.readline()
@@ -249,21 +252,46 @@ for jid in ("one", "two"):
     assert set(rs.read_all(tmp_path)) == {"one", "two", "three"}
 
 
-def test_a_log_that_cannot_be_read_in_place_is_read_from_a_copy(tmp_path, monkeypatch):
-    """b0e953e95f04: SQLite recovers what a killed process left without a write, except a log with a damaged header."""
-    left = _database(tmp_path / "made", CONTENTS["known-row"][0], "wal-log-and-index-left")
+@pytest.mark.parametrize("header_damaged", [False, True])
+def test_a_log_that_cannot_be_read_in_place_is_read_from_a_copy(tmp_path, monkeypatch, header_damaged):
+    """b0e953e95f04: SQLite recovers what a killed process left without a write, except a log with a damaged header. To
+    every reader that log is empty, so job-a, committed only to it, is unknown; the log stays for a repair."""
+    def log_only(conn):
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        _row(conn, "job-a")
+    left = _database(tmp_path / "made", log_only, "wal-log-and-index-left")
+    if header_damaged:
+        left["-wal"] = b"XXXX" + left["-wal"][4:]
     _write(tmp_path, {rs.DB_NAME + end: data for end, data in left.items()})
+    _write(tmp_path / "plain", {rs.DB_NAME + end: data for end, data in left.items()})
     before = _everything(tmp_path / "cron")
     open_uri = rs._open_uri
 
     def refuses_in_place(path, query):
         if "readonly_shm" in query:  # it takes SQLite 10 s to say so
-            raise sqlite3.OperationalError("locking protocol")
+            exc = sqlite3.OperationalError("locking protocol")
+            exc.sqlite_errorcode = sqlite3.SQLITE_PROTOCOL
+            raise exc
         return open_uri(path, query)
     monkeypatch.setattr(rs, "_open_uri", refuses_in_place)
     with rs.reading(tmp_path / "cron") as conn:
-        assert set(rs._rows_of(conn)) == {"job-a"}
+        assert set(rs._rows_of(conn)) == (set() if header_damaged else {"job-a"})
+        with contextlib.closing(sqlite3.connect(tmp_path / "plain" / "cron" / rs.DB_NAME)) as plain:
+            assert rs._rows_of(plain) == rs._rows_of(conn)
     assert _everything(tmp_path / "cron") == before
+
+
+def test_a_log_cut_short_while_its_writer_lives_is_an_error(tmp_path):
+    """b0e953e95f04: SQLite cannot read it, and a copy would open without the rows committed only to the log."""
+    (tmp_path / "cron").mkdir()
+    path = rs.db_path(tmp_path / "cron")
+    with subprocess.Popen([sys.executable, "-c", WRITER, str(path), rs._SCHEMA], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as writer:
+        assert writer.stdout.readline()
+        Path(f"{path}-wal").write_bytes(b"")
+        with pytest.raises(sqlite3.OperationalError), rs.reading(tmp_path / "cron"):
+            pass
+        writer.stdin.close()
 
 
 @pytest.mark.parametrize("mode,definitions_only", MODES)
