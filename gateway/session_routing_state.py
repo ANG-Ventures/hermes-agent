@@ -185,19 +185,20 @@ class RoutingIndexState:
     def staged_here(self, route: str) -> None:
         """This process is about to create the local session of *route*: state.db had no such session. ``set.add`` is
         atomic, so the event loop does not wait for ``lock``."""
-        if not self.routing_db_loaded:
+        if not self.routing_db_loaded or self.lost_routes_unread:
             self.staged_routes.add(route)
 
     def assume_yolo_off_locked(self, entry: SessionEntry, *, in_file: bool) -> None:
         """*entry* comes from a creation receipt alone, which never has a later ``/yolo``. It reads as off if its route
-        is lost (only *in_file*, sessions.json, or in a row that cannot be parsed), and while state.db's index is unread,
-        unless this process created it: it may have been switched off. state.db's value, once read, replaces that."""
+        is lost (only *in_file*, sessions.json, or in a row that cannot be parsed), and while state.db's index is unread
+        or its record of the lost routes could not be, unless this process created it: it may have been switched off.
+        The value of state.db's index, once read, replaces that."""
         key, waits = entry.session_key, self.awaits_db_reconcile
         lost = in_file or key in self.broken_rows
-        if lost or (waits and key not in self.staged_routes):
+        if lost or ((waits or self.lost_routes_unread) and key not in self.staged_routes):
             entry.yolo = False
             entry.yolo_unconfirmed = waits
-            if not lost:
+            if waits and not lost:
                 self.receipt_entries.append(entry)
 
     def route_keys_for_sessions_locked(self, session_ids: Collection[str]) -> list[str]:
@@ -282,8 +283,8 @@ class RoutingIndexState:
         assumed, which is no choice after a restart either, and when, so that it is no version state.db ever finished."""
         if not self.awaits_db_reconcile:
             return {}
-        assumed = [key for key, entry in list(self.entries.items()) if entry.yolo is False and entry.touched is not None
-                   and "yolo" not in entry.touched and key not in self.file_yolo_offs]
+        assumed = [key for key, entry in list(self.entries.items())
+                   if entry.yolo is False and entry.yolo_unconfirmed and key not in self.file_yolo_offs]
         return {OUTAGE_NOTE: {"saved_at": datetime.now().isoformat(), "yolo_assumed": assumed}}
 
     def forget_moves_locked(self) -> None:
