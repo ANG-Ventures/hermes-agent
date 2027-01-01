@@ -44,7 +44,7 @@ from agent.secret_scope import override_scope_read
 from cron.env_settings import cron_env_setting
 from cron.jobs_invariants import _validate_job_mode_invariants, validate_pause_options, validate_schedule_knobs
 from cron.jobs_tristate import normalize_catch_up as _normalize_catch_up, normalize_wrap_response
-from cron.jobs_model_pin import _apply_pin_update, _main_model_pin, resolve_model_update
+from cron.jobs_model_pin import _apply_pin_update, _main_model_pin, resolve_model_update, route_lists_read_first
 from cron.jobs_normalize import (
     _jobs_from_id_map, _normalize_base_url, _normalize_context_from, _normalize_failure_deliver, _normalize_job_optional_text,
 )
@@ -6273,7 +6273,8 @@ def update_job(job_id: str, updates: dict[str, Any]) -> Optional[dict[str, Any]]
             logger.info("flagship override: cron update id=%s model=%s reason=%s", job_id, updated.get("model"), updates["allow_flagship_reason"])
         return _normalize_job_record(updated)
 
-    return _with_job(job_id, apply)
+    with route_lists_read_first(job_id, updates):
+        return _with_job(job_id, apply)
 
 
 def pause_job(job_id: str, reason: Optional[str] = None, *,
