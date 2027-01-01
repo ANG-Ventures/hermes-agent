@@ -15,6 +15,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
+from bots.desktop import host_watch
 from browser import named
 from browser.supervisor import SUPERVISOR_REGISTRY
 from hermes_cli._subprocess_compat import windows_hide_flags
@@ -783,7 +784,7 @@ def _sandbox_wrap(cmd_parts: List[str], browser_env: Dict[str, str], task_socket
     ``screenless`` (a lease CDP session, t_ba46cfe3): no screen is required or exported, but the CLI must exist."""
     if not _browser_in_sandbox():
         return cmd_parts, browser_env
-    from bots.desktop import host_watch, runtime as _bd_runtime, sandbox_host
+    from bots.desktop import runtime as _bd_runtime, sandbox_host
     from terminal_backends import streams
     env = _bd_runtime._sandbox_env(create=True)
     if env is None:
