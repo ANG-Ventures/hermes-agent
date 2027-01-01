@@ -26,6 +26,14 @@ def test_the_lean_brief_says_what_each_allowed_action_means_and_sends_nobody_to_
     assert "disposition table" not in goal and "\u00a7" not in goal and "spec" not in goal.split("quoted from")[0]
 
 
+def test_the_rules_every_row_gets_do_not_take_back_what_one_row_is_told():
+    """One row's helper has to post comments; only a blocked card's retry needs a measured prerequisite."""
+    answered = ah.lean_goal(_entry("own_repo_review_all_keys_answered"))
+    assert "Post the prism-verdict lines" in answered and "Post the ones the steps below ask for" in answered
+    crash, blocked = (ah.lean_goal(_entry(row)) for row in ("crash_first_occurrence", "blocked_assess"))
+    assert "prerequisite" not in crash.split("quoted from")[0] and "proves the prerequisite is now satisfied" in blocked
+
+
 @pytest.mark.parametrize("row", sorted(ah.ALLOWED))
 def test_the_lean_brief_keeps_every_line_of_the_plain_one_but_the_opening(row):
     plain, lean = ah.build_goal(_entry(row)), ah.lean_goal(_entry(row))

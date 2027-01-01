@@ -147,13 +147,14 @@ def rules_text(row: str) -> str:
 
 ACTION_MEANINGS = {
     "complete": "the work is done and you verified it. A card in review is closed with your summary; a card that is "
-                "already done only gets the receipt of your check.",
+                "already done keeps its state and gets the receipt of your check.",
     "request_changes": "the handback has a gap you can name. The card goes from review back to its worker with your "
                        "`findings`, at least one, each a thing to fix. Refused on a card that is not in review.",
     "redispatch": "the card's own worker should go on with it. The card is sent back or queued again with your summary; "
                   "you do not pick the worker.",
-    "retry": "the same worker runs again. Only when you measured that what stopped it is gone.",
-    "handled": "nothing is left to do for this event. Only a receipt is written; the card stays in review.",
+    "retry": "the card is unblocked or queued again, so that its own worker runs again.",
+    "handled": "nothing is left to do for this event. A receipt and your summary as one comment are written; the card "
+               "stays in review.",
     "comment_why_waits": "the card waits on something outside the operator. One comment with your three `why_waits` "
                          "fields is written; the card stays in review.",
     "acknowledge": "nothing in the event needs the card's owner. A receipt and your summary as one comment are written; "
@@ -175,8 +176,8 @@ def verdict_rules(allowed: Iterable[str], quotes: str) -> str:
         "- Verify before you decide. Each `evidence` item is one check you ran in this run: the command and its result. "
         "Say what you did not check; never report a check you did not run.\n"
         "- Any other action is refused. Never land, merge or enqueue a PR, arm a lander, edit config or touch another "
-        "card. You may post a comment (it is marked as a subagent's) but need not: the gateway writes your summary, and a "
-        "comment of yours can read as `state moved`.\n"
+        "card. The only board write you have is a comment, marked as a subagent's. Post the ones the steps below ask for; "
+        "any other is rarely needed, because the gateway writes your summary, and it can read as `state moved`.\n"
         "- When in doubt, `surface`. You cannot ask a question or start a fork: if you need guidance, `surface` and say "
         "what you need.\n"
         "- Read the card's status and its PR's head again right before the verdict. If the card was sent back, got a new "
