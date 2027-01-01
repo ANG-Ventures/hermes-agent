@@ -31,7 +31,7 @@ from session_rules.turns import (
 )
 from session_rules.voice_transcripts import VOICE_TRANSCRIPT_METADATA_KEY
 from agent.lsp.deferred import forward_to_agent as forward_lsp_verdicts
-from agent.plugin_live_notes import pop_plugin_notices
+from agent.plugin_live_notes import begin_turn_notes, pop_plugin_notices
 from agent.skills_index_delta import stage_skills_index_note
 from agent.stream_diag import turn_trace_mark
 from agent.prompt_refresh import refresh_warm_prompt
@@ -1501,17 +1501,17 @@ def _memory_turn_start(
 def _memory_prefetch(agent: Any, _query: str, turn_handles: Optional[dict[Any, Any]] = None) -> str:
     """Prefetch external memory once before the tool loop (skipped on trivial prompts with no
     semantic signal). ``turn_handles`` are THIS turn's, from _memory_turn_start(): a provider that
-    searched at turn start serves only the search its handle names. Returns the prefetch text
-    (``""`` when nothing was injected)."""
+    searched at turn start serves only the search its handle names. Returns the prefetch text (``""`` = nothing)."""
     if not agent._memory_manager:
         return ""
+    late = begin_turn_notes(agent)
     ext_prefetch_cache = ""
     with suppress(Exception):
         if not is_trivial_prompt(_query):
             ext_prefetch_cache = agent._memory_manager.prefetch_all(
                 _query, session_id=agent.session_id, turn_handles=turn_handles) or ""
-    # Deterministic recall indicator via _emit_status so the model can't silently
-    # drop injected memory.
+            agent._memory_manager.follow_late_recall(turn_handles or {}, late, session_id=agent.session_id)
+    # Deterministic recall indicator via _emit_status so the model can't silently drop injected memory.
     if ext_prefetch_cache:
         with suppress(Exception):
             _recall_indicator = agent._memory_manager.describe_recall()
@@ -1814,11 +1814,10 @@ def build_turn_context(
     persist_user_message = relabel_route_note_content(persist_user_message)
     # t_90c8b36c: card numbers in inbound user text, only when security.mask_card_numbers_user_messages
     # is on (default off: it changes what the owner typed). After the raw capture, like the relabel.
-    from agent.redact_cards import mask_user_message_content
-    user_message = mask_user_message_content(user_message)
-    persist_user_message = mask_user_message_content(persist_user_message)
-    if isinstance(title_user_message, str):
-        title_user_message = mask_user_message_content(title_user_message)
+    from agent.redact_cards import mask_user_message_content, said_words
+    said = said_words(user_message, persist_user_message, title_user_message)   # each copy hides what any of them shows
+    user_message, persist_user_message, title_user_message = (
+        mask_user_message_content(copy, said) for copy in (user_message, persist_user_message, title_user_message))
 
     # Bound BEFORE the primary restore: its recovery / restore_refused ledger rows belong to THIS turn (C7 k73).
     effective_task_id, turn_id = _bind_turn_identity(
@@ -2213,7 +2212,7 @@ def build_api_messages(
     # A provider that keeps its own transcript (a bridge over a resident CLI session) is told each row's ids and
     # not sent the harness-authored interrupt-close row (t_f40dc54a): it never produced that reply, and answers it
     # with a full-history re-mint. Looked up once per request; an error reads as no (row sent, no ids).
-    _owns_transcript = provider_owns_transcript(getattr(agent, "provider", None))
+    _owns_transcript = provider_owns_transcript(agent.provider, getattr(agent, "model", None))
     _tool_call_names: dict[Any, Any] = {}  # call id -> tool name, for result rows that carry no name
     # Only the Responses converter needs the root boundary. Mark its wire copy, not durable
     # history or unrelated transports: later user-role nudges must not renew a task deadline.

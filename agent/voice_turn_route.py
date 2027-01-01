@@ -286,11 +286,14 @@ def _lowest_effort(agent: Any) -> Optional[str]:
         from agent.codex_responses_adapter import classify_responses_route
         from agent.transports.codex import _resolve_reasoning
         route = classify_responses_route(agent)
+        if route.is_xai_responses:  # no OFF on this wire: the row's weakest level, None without a dial
+            from agent.reasoning_effort import xai_wire_effort
+            return xai_wire_effort("minimal", agent.model)
         # An enabled "none" clamps to "none" where the route has it, else to its weakest level
         # (None: the route takes no reasoning field at all).
         effort, _ = _resolve_reasoning(agent.model, {
             "provider": agent.provider, "base_url": agent.base_url, "is_codex_backend": route.is_codex_backend,
-            "is_xai_responses": route.is_xai_responses, "reasoning_config": {"enabled": True, "effort": "none"}})
+            "reasoning_config": {"enabled": True, "effort": "none"}})
         return None if effort in (None, "none") else effort
     if agent.api_mode == "anthropic_messages":
         from agent.anthropic_adapter import _MANDATORY_THINKING_CLAUDE_SUBSTRINGS, _model_matches
@@ -353,7 +356,9 @@ def begin_voice_turn_route(agent: Any, messages: list[dict[str, Any]], system_pr
         # Nothing to bind or undo; the finalizer still records what this route accepted.
         agent._voice_turn_unrouted = True
         return system_prompt
-    state: dict[str, Any] = {"reasoning_config": copy.deepcopy(getattr(agent, "reasoning_config", None))}
+    before = {"reasoning_config": copy.deepcopy(getattr(agent, "reasoning_config", None)),
+              "on_fallback": getattr(agent, "_fallback_activated", False)}  # both read by route_identity.compute_now
+    state: dict[str, Any] = dict(before)
     agent._voice_route_state = state
     if target is not None:
         state.update(_capture(agent))
@@ -369,7 +374,7 @@ def begin_voice_turn_route(agent: Any, messages: list[dict[str, Any]], system_pr
         if reason:
             _reinstall(agent, state)
             _warn_once(agent, target, reason)
-            agent._voice_route_state = {"reasoning_config": state["reasoning_config"]}
+            agent._voice_route_state = before
             return agent._cached_system_prompt or system_prompt
         if (choice := getattr(agent, "_route_pool_choice", None)) is not None:
             choice.commit()  # the voice model takes the turn: its pool key is now in use
@@ -380,6 +385,7 @@ def begin_voice_turn_route(agent: Any, messages: list[dict[str, Any]], system_pr
     # Binding another model resolves its profile effort; an unset voice effort must
     # still follow the session's live choice, not a newly resolved config default.
     agent.reasoning_config = _voice_reasoning(agent, effort) if effort is not None else state["reasoning_config"]
+    state["voice_reasoning"] = agent.reasoning_config  # route_identity: tells this drop from a failover rung's own
     return agent._cached_system_prompt or system_prompt
 
 

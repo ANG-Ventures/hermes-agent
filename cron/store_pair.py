@@ -25,6 +25,12 @@ copy/move/rename/open-for-write of either half outside this module and the store
                              jobs.json, then drop every ``runtime_state.db*`` (binary,
                              unscrubbable, or a foreign image); refuses when a fold cannot place
                              every row (a db-only store).
+
+The occurrences (``cron/occurrence_store.py``) of a folded store travel in its jobs.json as a versioned copy
+(``SNAPSHOT_KEY``). Every way back in puts them into a new database of the STAGED store (``_unpack_occurrences``)
+before that store is published, so no scan ever sees the jobs without them, and a copy that is damaged or
+ambiguous is refused while the live store is untouched. Beside a database the copy is ignored: the store ran from its
+database.
 """
 
 from __future__ import annotations
@@ -41,6 +47,7 @@ import tempfile
 from pathlib import Path
 from typing import IO, Callable, Dict, Iterator, List, Optional, Tuple
 
+from cron import occurrence_store
 from cron import runtime_state as _rs
 from cron.jobs_normalize import _jobs_from_id_map
 
@@ -53,6 +60,7 @@ CRON_DIR = "cron"
 JOBS_REL = f"{CRON_DIR}/{JOBS_NAME}"
 DB_REL = f"{CRON_DIR}/{DB_NAME}"
 PAIR_NAMES = (JOBS_NAME, DB_NAME)
+IMPORT_NAMES = (*PAIR_NAMES, _rs.RUNTIME_MIRROR_NAME)
 _DB_SIDECARS = ("-wal", "-shm", "-journal")
 # Keys of a jobs.json payload that describe a specific database (pending generation id, mirror
 # seq/epoch). A json-only restore drops them: the database they describe is not restored with it.
@@ -82,6 +90,11 @@ def pair_home(parts: Tuple[str, ...]) -> Optional[Tuple[str, ...]]:
     if home == () or (len(home) == 2 and home[0] == "profiles"):
         return home
     return None
+
+
+def import_home(parts: Tuple[str, ...]) -> Optional[Tuple[str, ...]]:
+    """``pair_home``, for an archive member ``restore_members`` takes: the runtime mirror of a store too."""
+    return pair_home((*parts[:-1], JOBS_NAME) if parts[-1:] == (_rs.RUNTIME_MIRROR_NAME,) else parts)
 
 
 @contextlib.contextmanager
@@ -170,6 +183,14 @@ def _parse_payload(raw: bytes, origin: str) -> object:
     if not isinstance(jobs, list):
         raise PairRefused(f"{origin} has no jobs list; nothing restored")
     return data
+
+
+def _without(data, raw: bytes, keys: Tuple[str, ...]):
+    """``(data, raw)`` of a jobs.json without the top-level *keys*; both as they are when it has none."""
+    if not isinstance(data, dict) or not any(k in data for k in keys):
+        return data, raw
+    data = {k: v for k, v in data.items() if k not in keys}
+    return data, json.dumps(data, indent=2, ensure_ascii=False).encode("utf-8")
 
 
 # --- capture -------------------------------------------------------------------------------
@@ -527,10 +548,16 @@ def restore(src: Path, home: Path, *, db_failed: bool = False,
     raw = jobs_src.read_bytes()
     data = _parse_payload(raw, str(jobs_src))
     has_db = _sound_source_db(db_src)
-    if not has_db:
-        if isinstance(data, dict) and any(k in data for k in _DB_BOUND_KEYS):
-            data = {k: v for k, v in data.items() if k not in _DB_BOUND_KEYS}
-            raw = json.dumps(data, indent=2, ensure_ascii=False).encode("utf-8")
+    if isinstance(data, dict) and occurrence_store.SNAPSHOT_KEY in data:
+        if not has_db and not db_failed:
+            with tempfile.TemporaryDirectory(prefix="hermes-cron-import-") as tmp:
+                staged = Path(tmp) / CRON_DIR
+                staged.mkdir(mode=0o700)
+                _private_write(staged / JOBS_NAME, raw)
+                _unpack_occurrences(staged)
+                return restore(staged, home)
+    # Occurrences still in the file: the rows kept or restored beside it decide.
+    data, raw = _without(data, raw, (occurrence_store.SNAPSHOT_KEY, *(() if has_db else _DB_BOUND_KEYS)))
     live = home / CRON_DIR
     with lock(home), cj.use_cron_store(home):
         _refuse_linked_live_store(home)  # again under the lock: nothing swapped in meanwhile
@@ -603,6 +630,40 @@ def restore(src: Path, home: Path, *, db_failed: bool = False,
     return [JOBS_NAME, DB_NAME] if has_db else [JOBS_NAME]
 
 
+def _unpack_occurrences(staged: Path) -> None:
+    """Turn the staged ``cron/`` dir *staged* whose jobs.json carries a copy of the occurrences back into a pair.
+    ``PairRefused``, with *staged* as it was, when the copy cannot be taken as it is."""
+    jobs_file, db_file = staged / JOBS_NAME, staged / DB_NAME
+    if db_file.exists() or not jobs_file.is_file():
+        return
+    raw = jobs_file.read_bytes()
+    try:
+        data = _parse_payload(raw, str(jobs_file))
+    except PairRefused:
+        if occurrence_store.SNAPSHOT_KEY.encode() in raw:
+            raise
+        return  # a damaged file without occurrences is the next load's to repair
+    if not isinstance(data, dict) or occurrence_store.SNAPSHOT_KEY not in data:
+        return
+    _regular_member(jobs_file, "import")
+    try:
+        rows, deciding = occurrence_store.read_snapshot(data.pop(occurrence_store.SNAPSHOT_KEY), data["jobs"])
+    except occurrence_store.SnapshotRefused as exc:
+        raise PairRefused(f"{jobs_file}: {exc}; nothing imported") from exc
+    try:
+        with _rs.transaction(staged) as conn:
+            occurrence_store.put_snapshot(conn, rows, deciding)
+        _rs.release_anchor(staged)
+        _private_write(jobs_file, json.dumps(data, indent=2, ensure_ascii=False).encode("utf-8"))
+    except BaseException as exc:
+        _unlink_created_db(db_file)
+        if not jobs_file.exists():
+            _private_write(jobs_file, raw)
+        if isinstance(exc, sqlite3.Error):
+            raise PairRefused(f"could not put the cron occurrences of {jobs_file} into a database: {exc}") from exc
+        raise
+
+
 def _publish_jobs(cj, jobs_file: Path, raw: bytes, settled: bool = False) -> None:
     stat_before = None
     with contextlib.suppress(OSError):
@@ -618,7 +679,7 @@ def _publish_jobs(cj, jobs_file: Path, raw: bytes, settled: bool = False) -> Non
         raise
     cj.fsync_directory((landed or jobs_file).parent)
     cj._secure_file(jobs_file)
-    cj._preserve_file_ownership(jobs_file, stat_before)
+    cj._preserve_file_ownership(landed or jobs_file, stat_before)
     cj._record_load_stamp(None)
 
 
@@ -640,24 +701,47 @@ def _live_retirements(home: Path) -> Dict[str, List[tuple]]:
         raise PairRefused(f"could not read the cron store in {live}: {exc}; nothing restored") from exc
 
 
+def _adopt_staged_mirror(stage: Path) -> None:
+    """Move what only the runtime mirror of the staged home *stage* has into its database, and drop the mirror."""
+    from cron import jobs as cj
+
+    staged = stage / CRON_DIR
+    _sound_source_db(staged / DB_NAME)  # before a write makes an empty file a valid store
+    try:
+        with lock(stage, read_only=True):
+            _save_missing_history(cj, staged)
+    except sqlite3.Error as exc:
+        raise PairRefused(f"could not read the {DB_NAME} to restore: {exc}; live store unchanged") from exc
+    finally:
+        _rs.release_anchor(staged)
+    (staged / _rs.RUNTIME_MIRROR_NAME).unlink()
+
+
 def restore_members(members: Dict[str, Callable[[], IO[bytes]]], home: Path, *,
                     prepare: Optional[Callable[[Path], None]] = None) -> List[str]:
-    """``hermes import``: restore a pair given as archive members. *members* maps ``jobs.json`` /
-    ``runtime_state.db`` to a callable returning a readable binary stream. Sidecars are never
-    passed (an archived -wal describes another image). Staged privately, then ``restore``.
+    """``hermes import``: restore a pair given as archive members. *members* maps ``IMPORT_NAMES``
+    to a callable returning a readable binary stream. Sidecars are never passed (an archived -wal describes
+    another image). Staged privately, then ``restore``.
     *prepare*, when given, edits the staged store first (its argument is the staged HOME, the pair
     is under ``cron/``): ``hermes import --routines-paused`` pauses the jobs there. It sees the
-    retirements and clears *home* has, which ``restore`` keeps: they decide which jobs can run here."""
+    retirements and clears *home* has, which ``restore`` keeps: they decide which jobs can run here.
+    The runtime mirror only gives the archived jobs without a row theirs, as a load of the source would; it is not
+    installed: it names the source's other jobs, and with records on a load here would refuse those."""
+    if set(members) == {_rs.RUNTIME_MIRROR_NAME}:
+        return []
     with tempfile.TemporaryDirectory(prefix="hermes-cron-import-") as tmp:
         staged = Path(tmp) / CRON_DIR
         staged.mkdir(mode=0o700)
-        for name in (JOBS_NAME, DB_NAME):
+        for name in IMPORT_NAMES:
             opener = members.get(name)
             if opener is None:
                 continue
             fd = os.open(str(staged / name), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with opener() as src, os.fdopen(fd, "wb") as out:
                 shutil.copyfileobj(src, out, 1 << 20)
+        _unpack_occurrences(staged)  # first: *prepare* loads and saves this store
+        if _rs.RUNTIME_MIRROR_NAME in members:
+            _adopt_staged_mirror(Path(tmp))
         if prepare is not None and _regular_member(staged / JOBS_NAME, "restore"):
             if _sound_source_db(staged / DB_NAME):  # *prepare* opens it, which makes an empty file a valid store
                 kept = _live_retirements(home)
@@ -749,7 +833,8 @@ def _refuse_unsettled_retired_file(cron_dir: Path, *, dropped: bool) -> None:
 def scrub(staged_root: Path, *, what: str = "export") -> None:
     """Export rule (the secret scrubber skips binaries): every staged ``cron/`` dir with a
     ``runtime_state.db`` is folded into its jobs.json (``PairRefused`` when it cannot be folded in
-    full), then every ``runtime_state.db*`` left anywhere in the tree is removed. An export also
+    full), then every ``runtime_state.db*`` left anywhere in the tree is removed. An import then puts the
+    occurrences its jobs.json carries into a new database, before the tree is published. An export also
     drops each store's ``retired.json``: a retirement does not follow a job. Symlinks are
     never followed (a link is removed, not its target). Only call on a STAGED copy."""
     staged_root = Path(staged_root)
@@ -765,7 +850,7 @@ def scrub(staged_root: Path, *, what: str = "export") -> None:
         if here.name == CRON_DIR and DB_NAME in filenames and not (here / DB_NAME).is_symlink():
             try:
                 folded = _rs.fold_staged_copy(here)
-            except _rs.OpenOccurrencesNotPortable as exc:
+            except occurrence_store.SnapshotRefused as exc:
                 raise PairRefused(f"refusing {what}: {where}: {exc}") from exc
             except _rs.RetiredJobsNotPortable as exc:
                 raise PairRefused(f"refusing {what}: {where}: {exc}; {_KEPT_HINT}") from exc
@@ -784,6 +869,11 @@ def scrub(staged_root: Path, *, what: str = "export") -> None:
                     os.unlink(here / name)
                 logger.info("%s: dropped %s (a cron runtime db copy never ships)", what,
                             (here / name).relative_to(staged_root))
+        if what == "import" and pair_home((*where.parts, JOBS_NAME)) is not None:
+            try:
+                _unpack_occurrences(here)
+            except PairRefused as exc:
+                raise PairRefused(f"refusing import: {exc}") from exc
 
 
 # --- other legs ---------------------------------------------------------------------------

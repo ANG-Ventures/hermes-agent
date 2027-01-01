@@ -130,7 +130,7 @@ CardAdapter.send(chat_id: str, content: str, reply_to: str | None = None, metada
 
 ### CardAdapter.send_ask [#card-adapter-send-ask]
 
-Post `questions`: each has `question`, `choices`, `irreversible` and `prefix` (`"2. "` when there are several). The answer is the user's next ordinary message. Default: numbered text, each question's choices under it; adapters with lasting buttons override.
+Post `questions`: each has `question`, `choices`, `irreversible` and `prefix` (`"2. "` when there are several). The answer is the user's next ordinary message. With `_ask_cards`: one message per question, with buttons that never expire; questions whose buttons cannot be used share one typed message. Returns the first failure, else the first message, whose `raw_response["questions"]` are the questions it holds.
 
 ```python
 CardAdapter.send_ask(chat_id: str, questions: list[dict], *, source: SessionSource, session_key: str, metadata: Optional[dict[str, Any]] = None) -> SendResult
@@ -500,7 +500,7 @@ PluginAdapter.note_intake_gap(why: str) -> None
 
 ### PluginAdapter.send_ask [#plugin-adapter-send-ask]
 
-Post `questions`: each has `question`, `choices`, `irreversible` and `prefix` (`"2. "` when there are several). The answer is the user's next ordinary message. Default: numbered text, each question's choices under it; adapters with lasting buttons override.
+Post `questions`: each has `question`, `choices`, `irreversible` and `prefix` (`"2. "` when there are several). The answer is the user's next ordinary message. With `_ask_cards`: one message per question, with buttons that never expire; questions whose buttons cannot be used share one typed message. Returns the first failure, else the first message, whose `raw_response["questions"]` are the questions it holds.
 
 ```python
 PluginAdapter.send_ask(chat_id: str, questions: list[dict], *, source: SessionSource, session_key: str, metadata: Optional[dict[str, Any]] = None) -> SendResult

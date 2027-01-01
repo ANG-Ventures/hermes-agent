@@ -113,9 +113,9 @@ _cls("claim_liveness", "hermes_cli.kanban_db_dispatch.", "heartbeat_worker", "ad
 _cls("claim_liveness", "tools.kanban_tools.", "<dynamic:fn>")
 
 _cls("local_only", _KB,
-     "apply_batch_route_writes", "arm_review_stale_alerts", "backfill_notify_sub_user_ids",
-     "backfill_unhomed", "card_home_fields", "card_records", "clear_all_lane_model_overrides", "clear_lane_model_override",
-     "clear_pin_flagship_reason", "created_skills_auto_added", "find_homeless_open_tasks",
+     "apply_batch_route_writes", "arm_review_stale_alerts",
+     "card_home_fields", "card_records", "clear_all_lane_model_overrides", "clear_lane_model_override",
+     "clear_pin_flagship_reason", "created_skills_auto_added",
      "find_stranded_by_triage", "get_lane_model_override", "list_lane_model_overrides", "own_cards",
      "pin_flagship_reason", "reset_stranded_workspace", "review_awaiting_human",
      "review_claim_run_for_session", "set_lane_model_override", "set_needs_input_page", "set_no_worker",
@@ -211,6 +211,8 @@ _cls("admin", "hermes_cli.kanban_linear_checkpoint.", "prepare", "publish", "boo
 # changing receipts are dropped before their provider write, each read-back-confirmed record gets a new receipt
 _cls("admin", "hermes_cli.kanban_linear_out.", "board_sync_lock")
 _cls("admin", "hermes_cli.kanban_linear_checkpoint.", "invalidate", "forget", "confirm")
+# and first, read only: does Linear hold a comment without its label that is in the archive, not on the board (t_938f87d7)?
+_cls("admin", "hermes_cli.kanban_comment_archive.", "require_attributed")
 # linear-secrets / linear-release-secret (t_a8b33652): the texts the secret redactor refuses, listed on a scratch copy,
 # and the operator's release of one of them (its own table, no card record written)
 _cls("admin", "hermes_cli.kanban_linear_secret_release.", "release")

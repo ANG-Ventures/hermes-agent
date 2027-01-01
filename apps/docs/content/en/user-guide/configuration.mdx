@@ -216,7 +216,7 @@ The kanban board can store facts about a card as rows instead of working them ou
 
 ```yaml
 records:
-  actors: "off"          # record who wrote each comment and how the kernel verified it; no change to permissions
+  actors: "off"          # use the verified author of each comment, not only its name; comments are stamped in every mode
   attrs: "off"           # record card body declarations
   card_homes: "off"      # the chat a card belongs to, who created it, and the chat of each subscription
   changes: "off"         # the change identified at each PR head
@@ -241,11 +241,19 @@ records:
 | `"shadow"` | Rows are written. A row that fails is logged and the board write still succeeds. Readers use the old source and log `record_mismatch` when a row differs from it |
 | `"on"` | Rows are written, and readers use them. A row that fails also fails the board write |
 
-Keep the quotes: YAML reads a bare `on` as `true`, which counts as `off`. A change takes effect without a restart. With `records.prs` in `shadow` or `on`, `hermes kanban records pr-link <card> <owner/repo#N> --role implements` corrects which card has a pull request.
+`records.prs`, `records.reviews` and `records.decisions` are different: their rows are written on every board whatever the value is, in the transaction of the board write, and a row that fails fails the board write. For them the value only chooses what the readers use. A board that is older than these rows needs its history first: `hermes kanban --board <board> records rebuild --apply` writes it, and `hermes kanban --board <board> records rebuild --check` prints what is still missing and exits with 0 when nothing is. Set one of the three to `"on"` only when the check is 0 on every board.
+
+If such a row cannot be written and board writes fail because of it, set `records.mandatory_writes: "shadow"`. The rows of all three are then written after the board write, and a failure is only logged. It takes effect without a restart. Remove the key to make the rows mandatory again (the default, also while `config.yaml` is missing or cannot be read), and run `records rebuild --check` on each board: it finds the rows that are missing since, and `--apply` writes them.
+
+Keep the quotes: YAML reads a bare `on` as `true`, which counts as `off`. A change takes effect without a restart. `hermes kanban records pr-link <card> <owner/repo#N> --role implements` corrects which card has a pull request.
 
 To take `records.landing` back, set it to `"off"` and then run `hermes kanban records landing-undo --apply`. A child card whose after-merge dependency was already satisfied waits again until you do. The command copies each board to `kanban.db.before-landing-undo-<time>-<random>` next to it, gives satisfied dependencies the form they have with the switch off, and clears the stored close reasons. It covers every board; `--board` limits it to one, and without `--apply` it only counts.
 
+After you change `records.reviews`, restart every process that writes the board: each gateway, the dispatcher, the dashboard and any open CLI chat. A process decides when it opens the board whether to watch for cards that are moved into or out of review by a plain status write. One that opened it with `"off"` does not see these moves after the switch: the end of such a review is recorded by the next command on the card that records review turns, but a card moved into review has no review turn until it is assigned or handed over.
+
 Before you set `records.attrs` to `"on"`, set it to `"shadow"`, run `python -m hermes_cli.kanban_attr_backfill --apply` once per board (`--db <file>` for another than the default), and then run `hermes kanban records scope-check`. Run the backfill in the home that owns the board: it refuses a home whose fleet files name no host. Then make sure every gateway and CLI that writes the board is up to date, because an older one leaves cards without rows, and run the backfill with `--check` right before the switch: it must print `different=0`. With `"on"`, a worker's handback is limited only by the rows, so an open card that declares a file scope but has no row would be unrestricted. The check reads every board, names those cards and exits with 1 until there are none. A card that only mentions paths in its text never gets a row: `--list-prose` names these cards too.
+
+Every new comment is stamped with its author and how the kernel verified that author, also with `records.actors` in `"off"` or while `config.yaml` cannot be read; the switch only decides whether the stamps are used. One check is left out in `"off"` because it opens every board: a comment under a name that cannot rule, written without a run id, is stamped `none` even when a worker wrote it. With `"on"`, a comment counts as a ruling only when the kernel verified its author. Comments from before the board had stamps keep counting by name. A ruling written without proof while the switch was `"off"` stops counting when you set `"on"`: write it again then.
 
 `records.workspaces` starts empty. After you set it to `shadow`, run `python -m hermes_cli.kanban_workspaces backfill --apply` once to write the rows of the open cards, and again after any time in `off`. `python -m hermes_cli.kanban_workspaces compare` lists the cards for which the rows and the old source disagree.
 
@@ -1536,6 +1544,22 @@ gateway:
 ```
 
 Only the root agent's `config.yaml` sets it. A change takes effect at once, without a restart.
+
+## Notes From Scripts
+
+A script on the gateway's computer can leave one line, at most 400 characters, in a chat's record without starting a
+turn. The agent reads it at the chat's next turn. The line goes in once the chat has no running and no queued turn; until
+then the gateway keeps it on disk, also across a restart.
+
+```yaml
+gateway:
+  control_note: false   # default; true lets local scripts use it
+```
+
+Only the root agent's `config.yaml` sets it. A change takes effect at once, without a restart. Scripts send it with the
+internal verb `note` of the [local control socket](../developer-guide/gateway-internals.md#local-control-socket-public-client-contract),
+which takes the same address as `wake`. The reply is `{"written": true}`, or `{"written": false, "error": "<reason>"}`
+when nothing was kept: the switch is off, the gateway has no session for the chat, or the chat runs on another computer.
 
 ## Gateway Restart Drain
 
@@ -2983,7 +3007,7 @@ Supported fields:
 | `served_model` | The model that actually answered, when it differs from the one you configured: the deployment a routing proxy reported in its `x-litellm-model-id` (or `x-litellm-model-api-base`) response header, or the fallback model Hermes switched to for the turn | `hermes-router → gpt-4o-2024-11-20` |
 | `cwd` | Home-relative working directory | `~` |
 
-The default field set is `["model", "context_pct", "cwd"]`. `latency` and `served_model` are opt-in — add them to `fields` to use them. `served_model` renders nothing when the served model is the configured one (or when the proxy sends no such header), so behind a routing proxy or an active fallback it is the field that makes the switch visible. Fields whose data is unavailable are skipped silently rather than rendering an empty slot.
+The default field set is `["model", "context_pct", "cwd"]`. `latency` and `served_model` are opt-in — add them to `fields` to use them. `served_model` renders nothing when the served model is the configured one (or when the proxy sends no such header), so behind a routing proxy or an active fallback it is the field that makes the switch visible. One case needs no field: when Claude Duet answers with another model than the one asked for, the footer always names it next to the model (`fable-t → claude-opus-5-6`). Fields whose data is unavailable are skipped silently rather than rendering an empty slot.
 
 The `/footer` slash command toggles this at runtime in any session.
 
@@ -3640,6 +3664,7 @@ security:
 ```
 
 - `redact_secrets` — when `true`, automatically detects and redacts patterns that look like API keys, tokens, and passwords in tool output before it enters the conversation context and logs. **On by default**. Set to `false` explicitly only when you need raw credential-like strings for debugging or redactor development. Reading a secret-bearing file (`.env`-style files, shell rc/profile files, credential stores such as `~/.aws/credentials`, `~/.aws/config`, `.netrc` (`_netrc`), `.pgpass`, `.npmrc`, `.pypirc` and `.git-credentials`, the Hermes `config.yaml` under `HERMES_HOME` and its `backups/config/` copies) with `read_file`, `search_files` or a terminal `cat`/`grep` also masks credential-shaped assignments (`SOME_API_TOKEN: …`) and the password field of those credential stores with a non-reusable `«redacted-secret»` marker, whatever the value looks like; ordinary source and project config files keep only the vendor-prefix patterns so fixtures such as `MAX_TOKENS: 100` are never mangled.
+  - **Credentials in URLs.** Terminal, `execute_code`, `read_file` and `search_files` output masks the value of a query parameter named `token`, `key`, `secret`, `password`, `auth`, `apikey`, `api_key`, `access_token` or `signature` in a URL that is not a public web link, whatever variable holds it (`HUB_URL=ws://host/path?token=***`). That is every scheme except `http` and `https`, and `http(s)` when the host is a private, loopback, link-local or CGNAT (`100.64.0.0/10`) address, a name without a dot such as `localhost`, or a name ending in `.ace`, `.local`, `.lan`, `.internal`, `.ts.net` or `.localhost`. `http(s)` links to public hosts stay as they are, so sign-in links and pre-signed downloads still work. Values under 8 characters stay. Replies, cron delivery and browser results keep all these links.
   - **Masked test counters.** A bare `PASS` key is also a common password variable, so `PASS=<n>` is normally masked. Only one shape passes through: an unquoted all-digit `PASS=<n>` with a numeric `FAIL=`/`FAILED=`/`FAILURES=`/`ERRORS=` counter on the same line (for example `test-x.sh: PASS=174 FAIL=0`). A lone `PASS=174`, or a counter split across lines, still egresses as `PASS=***`. That means the value was hidden, not that the result was faked. To report a count without disabling redaction, print both counters on one line or use a non-secret key (`passed=174 failed=0`, `174 passed, 0 failed`). Never set `redact_secrets: false` just to read a counter.
 - `redact_phone_numbers` — when `true` (default), phone numbers in E.164 form (`+15551234567`) are masked (`+155****4567`) in the agent's replies and in everything the gateway sends to a chat platform, even with `redact_secrets: false`. Set it to `false` on a trusted single-operator setup whose assistant must show exact phone numbers (a contact list, a call log). Only E.164 numbers are affected: API keys, bot tokens, bearer tokens, passwords and every other secret pattern stay masked in chat, and logs and tool output keep masking phone numbers. Any value other than `true` or `false` keeps them masked and logs a warning.
 
@@ -3772,6 +3797,9 @@ delegation:
       max_concurrent: 10                    # Board-wake children (the forks that assess a card event before it reaches the chat) running at once in this gateway; the rest wait in arrival order. 0 = no cap. Read at every wake. See Kanban → Board-wake children.
       # model: opus                         # Model these children run on: a slot, a model id or provider/model. Unset = the chat's own model.
       # fallback: [cpa/sol]                 # Routes tried in order when a model or effort override fails, same values as model. When set, such a child never runs on a flagship chat's model. Unset = one rerun on the chat's model. See Kanban → Board-wake children.
+      brief_facts: false                    # true = the gateway reads the card, its PR, checks, changed files and diff right before a board-wake child starts and puts them in the child's brief, with the rules for that kind of event. Read at every wake. See Kanban → Board-wake children.
+      brief_diff_lines: 400                 # With brief_facts: a PR with more changed lines than this gets its file list and the command to read the diff, not the diff itself.
+      lean: false                           # true = a board-wake child that is no copy of the chat starts with the verdict rules in its brief, ten tools and a short skills index, instead of the chat's tools and every skill name. Read at each start. See Kanban → Copy of the chat, or a separate helper.
   oneshot_max_children: 2                   # Total subagents a one-shot run (hermes chat -q / --oneshot) may spawn; 0 = unlimited. Interactive and gateway sessions are never capped by this.
   resumable_ttl_hours: 48                   # A child stopped by a restart, crash or provider failure stays continuable (delegate_task action=continue) this long, and its worktree is kept from the startup sweep.
   max_resumable: 32                         # Per profile, how many such children keep their worktree pinned; the oldest beyond it loses its pin (the record stays).

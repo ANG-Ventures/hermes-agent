@@ -25,11 +25,12 @@ Off as well while ``gateway.owner_reach.owner_ids`` in the root config is empty 
 With ``gateway.owner_inbox.reach`` the default profile's gateway also times the blocking asks filed in the approvals
 ledger (``<root>/scripts/approvals/approve.py``), each from its filing or, when it was filed before
 this process listened, from the moment it did: after a restart an open ask gets a new silent window. Whatever he did, and
-any text or call by hand, since the filing still cancels it. One that was texted
+any text or call by hand about it (``_names``), since the filing still cancels it. One that was texted
 or that something other than an "unknown" ended (his event, a hand call) stays ended. One that a call
 read out before its text still gets the text, but no call of its own. The ledger is read on every tick
 and says which are open; ``approve.py text`` words and sends the text, and one call reads out every open blocking ask
-that is still timed.
+that is still timed. When he answers that call, ``scripts/wake-agent`` wakes the asking session of each ask it named with
+his words and the ``approve.py close`` command (``gateway.owner_inbox.call_wake``). Nothing here closes an ask.
 """
 
 from __future__ import annotations
@@ -44,6 +45,7 @@ import os
 import re
 import sqlite3
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -64,8 +66,8 @@ TEXT_AFTER_S = 15 * 60
 CALL_AFTER_TEXT_S = 15 * 60
 TICK_S = 15
 BEAT_STALE_S = 120  # also the slack for gateway_state.json, which is re-stamped every 60 s
-RETRY_S = 60  # another session texted him inside the door's 10-minute gap
-HOLD_S = 15 * 60  # how long past its due time such a text, or a send held by a ``_NotYet``, may wait before it is dropped
+RETRY_S = 60  # another session texted him inside the door's 10-minute gap, or Echo was on another call
+HOLD_S = 15 * 60  # how long past its due time such a text, a call Echo was busy for, or a send held by a ``_NotYet`` may wait
 TEXTS_A_DAY = 8  # calls have no cap of their own: each needs its own delivered text
 MAX_CHARS = {"text": 400, "call": 300}  # get_attention.py's own limits
 DOOR_TIMEOUT_S = {"text": 1000, "call": 1200}  # above get_attention.py's own bounds
@@ -73,9 +75,13 @@ DOOR_TIMEOUT_S = {"text": 1000, "call": 1200}  # above get_attention.py's own bo
 _QUIET_SOCKETS = frozenset({"/api/ws", "/api/pub", "/api/events", "/api/audio/speak-stream"})
 _REFUSED = frozenset({2, 3})  # get_attention.py exit codes: nothing was sent
 _NOT_NOW = 3  # another session texted him just now, or is texting him
+_ECHO_BUSY = 8  # a call only: Echo was on another call, so nothing rang
 _APPROVE_REFUSED = frozenset({1, 2, 13})  # approve.py exit codes: nothing was sent
 INBOX_READ_CAP_S = 2.0
 CHAT_LINK_CAP_S = 10.0
+WAKE_CAP_S = 120.0  # ``wake-agent`` only queues a job, which then retries for 20 minutes
+_HE_SAID = "HE SAID: "
+_ANSWERED = re.compile(r"RESULT: ANSWERED Echo call (\w+)")
 _NAMED_ASK = re.compile(r"\b(A\d+): ")  # as ``approve.py blocking-brief`` names each ask it reads out
 
 
@@ -96,6 +102,7 @@ class _Question:
     texted: bool = False
     busy: bool = False
     ask_id: str = ""  # an ask filed in the approvals ledger, not a ``clarify`` question
+    ask: dict = field(default_factory=dict)  # that ask as ``approve.py show`` printed it
     called: bool = False  # a call that read out the open asks was placed before this one's text
     unread_lines: list[str] = field(default_factory=list)  # text lines that were not read at the last survey
     heard_from: float = 0.0  # every gateway must have listened from here on: ``since``, or later after a restart
@@ -254,7 +261,7 @@ class OwnerReach:
             return ""
 
     def withdraw(self, key: str) -> None:
-        """The question is no longer open (answered, cancelled or timed out). Runs on the agent thread."""
+        """The question is no longer open: see ``Asked.closed``. Runs on the agent thread."""
         if self.questions.pop(key, None) is not None:
             self._note("cancelled", key, why="the question was closed")
 
@@ -363,13 +370,24 @@ class OwnerReach:
         return float(beat["heard_until"])
 
     def _hand_contact(self, q: _Question) -> str:
-        """Somebody texted or called him by hand since the question: never add to that."""
+        """Somebody texted or called him by hand about this question since it was asked: never add to that."""
         contacts = [r for r in _rows(self.root / "state" / "ace-attention" / "ledger.jsonl") if r["ts"] >= q.since]
         ours = {row["send"] for row in _rows(self.ledger) if "send" in row}
         for row in contacts:
-            if row.get("send_id") not in ours:
+            if row.get("send_id") not in ours and self._names(row, q):
                 return f"hand {row.get('kind')} since the question"
         return ""
+
+    @staticmethod
+    def _names(row: dict, q: _Question) -> bool:
+        """This row of the door's ledger is about ``q``: it holds its ask id, its link or its words. A row with no
+        question and no link (an old one) is about none."""
+        said, link, limit = row.get("question") or "", row.get("link") or "", MAX_CHARS.get(row.get("kind"), MAX_CHARS["text"])
+        if q.ask_id and re.search(rf"(?<![\w-]){re.escape(q.ask_id)}(?!\w)", said):  # "MS-A2" is not ask A2
+            return True
+        if link and q.link and (link == q.link or q.ask_id and link.startswith(f"{q.link}/")):  # an ask has its own forum post
+            return True
+        return bool(said) and _one_line(said, limit) == _one_line(q.text, limit)  # one of several in a message: not the others
 
     def _reserve(self, kind: str, q: _Question, text: str, send: str, asks: Sequence[_Question] = ()) -> str:
         """Write the send down first, under today's text cap across gateways. Returns why not, or ``""``."""
@@ -441,7 +459,7 @@ class OwnerReach:
         key, link = f"inbox-{ask['id']}", (ask["surfaces"].get("forum") or {}).get("url") or ""
         # The session key is one of its own: ``close`` is for a chat's questions.
         q = _Question(key, ask["problem"], "the owner's inbox", link, since, heard_from + TEXT_AFTER_S,
-                      session_key=key, ask_id=ask["id"], called=called, heard_from=heard_from)
+                      session_key=key, ask_id=ask["id"], ask=ask, called=called, heard_from=heard_from)
         self.questions[key] = q
         await self._log("asked", key, where=q.where, link=link)
 
@@ -492,6 +510,43 @@ class OwnerReach:
             else:
                 q.called = True
 
+    async def _wake_askers(self, asks: list[_Question], sid: str, out: str) -> None:
+        """He answered call *sid*: wake the asking session of each of *asks* with his words. One that fails does not
+        stop the next."""
+        if not await asyncio.to_thread(call_wake_enabled, self.root):
+            return
+        said = await asyncio.to_thread(_call_words_masked, out, [q.ask.get("profile") for q in asks])
+        for q in asks:
+            try:
+                await self._wake_agent(q.ask, sid, _call_wake_text(q.ask, sid, said))
+            except Exception as exc:  # health: allow BLE001 -- see above; the traceback is logged
+                logger.exception("owner reach: the session that asked %s was not woken with his answer on the call", q.ask_id)
+                await self._log("call_wake_failed", q.key, sid=sid, why=type(exc).__name__)
+            else:
+                await self._log("call_wake", q.key, sid=sid)
+
+    async def _wake_agent(self, ask: dict, sid: str, body: str) -> None:
+        """Queue the wake as ``approve.py`` does for an answer it recorded: same wake name, one per ask and call."""
+        from terminal_backends.local import hermes_subprocess_env
+        title = f"{ask['id']}: the owner answered the phone call, read it"
+        with tempfile.NamedTemporaryFile("w", suffix=".md", encoding="utf-8") as fh:  # wake-agent copies it into its job
+            fh.write(body)
+            fh.flush()
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable, str(self.root / "scripts" / "wake-agent"),
+                "--origin", f"{ask['origin']['platform']}:{ask['origin']['chat_id']}", "--title", title, "--summary", title,
+                "--body-file", fh.name, "--idempotency-key", f"owner-inbox-{ask['id']}-call-{sid}",
+                "--wake-name", "owner-inbox", "--human-owner", "--home", str(self.root), "--transport", "socket",
+                "--profile", ask.get("profile") or "default", stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL, env=hermes_subprocess_env())
+            try:
+                rc = await asyncio.wait_for(proc.wait(), timeout=WAKE_CAP_S)
+            finally:
+                if proc.returncode is None:
+                    proc.kill()
+        if rc:
+            raise RuntimeError(f"wake-agent: exit {rc}")
+
     # ── acting ──────────────────────────────────────────────────────────────────────────────────
 
     async def _reach(self, q: _Question, kind: str) -> None:
@@ -525,13 +580,19 @@ class OwnerReach:
             by_approve = bool(q.ask_id) and kind == "text"
             result = next((line for line in reversed(out.splitlines())
                            if line.startswith("approve:" if by_approve else "RESULT:")), "")
-            refused = rc in (_APPROVE_REFUSED if by_approve else _REFUSED)
+            echo_busy = kind == "call" and rc == _ECHO_BUSY
+            refused = echo_busy or rc in (_APPROVE_REFUSED if by_approve else _REFUSED)
             await asyncio.to_thread(  # not ``_log``: without this row the question goes no further
                 self._append, f"{kind}_refused" if refused else f"{kind}ed", q.key, rc=rc, result=result)
-            if kind == "call":
+            if echo_busy:
+                await self._after_busy(asks or [q])
+            elif kind == "call":
                 self.questions.pop(q.key, None)
                 if not refused:
                     await self._called_about(asks)
+                if about_asks and rc == 0 and (answered := _ANSWERED.match(result)):
+                    named = set(_NAMED_ASK.findall(text))
+                    self._spawn(self._wake_askers([ask for ask in asks if ask.ask_id in named], answered[1], out))
             elif self._open(q):
                 await self._after_text(q, rc, result)
         except Exception:
@@ -555,6 +616,17 @@ class OwnerReach:
             q.due = self.clock() + RETRY_S
         else:
             await self._drop(q, "the text was not proven delivered")
+
+    async def _after_busy(self, asks: list[_Question]) -> None:
+        """Nothing rang: each of *asks* that waited for this call is due again, or dropped once its hold is over."""
+        retry = self.clock() + RETRY_S
+        for q in asks:
+            if not q.texted or q.due >= retry:
+                continue
+            if retry + 2 * TICK_S <= q.hold_until:  # the ticks it takes to know that he was silent up to ``retry``
+                q.due = retry
+            else:
+                await self._drop(q, "Echo was busy until the hold ended")
 
     async def _door(self, kind: str, q: _Question, text: str, send: str) -> tuple[int, str]:
         from terminal_backends.local import build_subprocess_env
@@ -828,7 +900,8 @@ class Asked:
 
     @_hook
     def closed(self) -> None:
-        """The question is no longer open: answered, cancelled or timed out."""
+        """The question is answered, cancelled or undelivered. One whose wait timed out is not closed: he has not seen
+        it, so its text and call still come."""
         self.questions = []
         if _active is not None:
             _active.withdraw(self.key)
@@ -849,6 +922,45 @@ def inbox_reach_enabled() -> bool:
     from hermes_cli.config import read_host_root_config
     from utils import is_truthy_value
     return is_truthy_value(((read_host_root_config().get("gateway") or {}).get("owner_inbox") or {}).get("reach"))
+
+
+def call_wake_enabled(root: Path) -> bool:
+    """``gateway.owner_inbox.call_wake`` in the root config, read at each answered call."""
+    from hermes_cli.config import read_host_root_config
+    from utils import is_truthy_value
+    inbox = (read_host_root_config(root).get("gateway") or {}).get("owner_inbox") or {}
+    return is_truthy_value(inbox.get("call_wake"), default=True)
+
+
+def _call_words_masked(out: str, profiles: list) -> str:
+    """The lines of his words in *out*, masked as this gateway's profile or any of the asking *profiles* masks them: all
+    get the same words. As parts of one text, since a number read aloud may stop in one line and go on in the next."""
+    from gateway.inbound_record import row_content
+    from gateway.shutdown_flush import owner_named
+    parts: Any = [{"type": "text", "text": line.removeprefix(_HE_SAID)} for line in out.splitlines() if line.startswith(_HE_SAID)]
+    parts = row_content(parts)
+    for name in dict.fromkeys(profiles):
+        parts = row_content(parts, owner_named(name))
+    return "\n".join(_HE_SAID + part["text"] for part in parts)
+
+
+def _call_wake_text(ask: dict, sid: str, said: str) -> str:
+    """What the asking session reads: first what to run, then his words, then the ask."""
+    ask_id, options = ask["id"], ask.get("options") or []
+    if ask["class"] == "decision":
+        keys = "|".join(option["key"] for option in options)
+        act = (f"Read his words below. If they answer {ask_id}, run:\napprove.py close --id {ask_id} --via call "
+               f"--source-msg {sid} --reading <{keys}>")
+    else:
+        act = (f"{ask_id} is an approval, and an answer on a call never approves: approve.py close refuses it. Do not act "
+               "on his words below; ask him to answer in writing.")
+    return "\n\n".join([
+        f"The owner answered the phone call that the gateway placed about {ask_id} (call sid {sid}). No agent has read his "
+        f"answer yet, and nothing is recorded.",
+        f"{act}\nThe call may have read out other asks too: if his words do not answer {ask_id}, leave it open. If it is "
+        "closed already, there is nothing to do.",
+        f"What he said, as transcribed on the call:\n{said}",
+        "\n".join([f"The ask: {ask['problem']}", *(f"{option['key']}: {option['text']}" for option in options)])])
 
 
 def _intake(runner: Any, ids: dict[str, frozenset[str]], secondaries: Sequence[dict] = ()) -> tuple[str, Optional[float]]:

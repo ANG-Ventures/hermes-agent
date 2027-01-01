@@ -15,6 +15,7 @@ import json
 import os
 import re
 import sqlite3
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -39,7 +40,8 @@ from hermes_cli.web_routers._common import (
 )
 from persistence.conversation.messages import TranscriptCursor, TranscriptRead, TranscriptView
 from persistence.conversation.sessions import SessionCountQuery, SessionOrder, SessionQuery, SessionWindow
-from persistence.core.errors import AuthorityRefusal, CorruptStoreError, PersistenceError, SearchIndexCorrupt, StoreReplaced
+from persistence.core.errors import (
+    AuthorityRefusal, CorruptStoreError, PersistenceError, SearchIndexCorrupt, SessionFileRefused, StoreReplaced)
 from persistence.core.health import StorageState
 from persistence.housekeeping.maintenance import PruneCriteria
 from persistence_assembly import profile_scope, storage_health, store_location
@@ -1385,9 +1387,14 @@ async def export_session_endpoint(session_id: str, profile: Optional[str] = None
     def _prepare_export(store):
         sid = _resolve_session_id(store, session_id)
         record = store.sessions.get(sid) if sid else None
+        if record is not None:  # one in a file of its own is refused: the rows below lack its last turns
+            store.maintenance.assert_export_safe(sid, sys.maxsize - 1)
         return (sid, None if record is None else record.as_session_row()) if sid else None
 
-    prepared = await asyncio.to_thread(_with_db, profile, _prepare_export, read_only=True)
+    try:
+        prepared = await asyncio.to_thread(_with_db, profile, _prepare_export, read_only=True)
+    except SessionFileRefused as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     if prepared is None or prepared[1] is None:
         raise HTTPException(status_code=404, detail=_NOT_FOUND)
 

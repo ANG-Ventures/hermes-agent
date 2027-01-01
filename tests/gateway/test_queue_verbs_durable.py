@@ -72,10 +72,180 @@ async def test_busy_stop(monkeypatch, in_process):
         rows = authority.persistence.admissions.list(session_id=owner, pending_only=False)
         result = [(row.request_id, row.status.value, row.outcome) for row in rows]
         print('stop', in_process, str(reply), result)
-        assert result == [('B', 'terminal', 'cancelled')]
+        if in_process:  # A stale durable row is not the adapter's FIFO.
+            assert result == [('B', 'terminal', 'cancelled')]
+        else:
+            assert result == [('B', 'queued', None)]
+            assert authority.persistence.admissions.queue_hold(session_id=owner) == {'B'}
         from agent.i18n import t
         assert str(reply) == (t('gateway.stop.stopped') +
-                              '\nAutomatic work is paused. Send a message or /queue run to resume.')
+                              '\nAutomatic work is paused. Send a message or /queue run to resume.' +
+                              ('' if in_process else '\n' + t('gateway.stop.queue_held', count=1)))
+        if not in_process:
+            assert (await send('/queue list')).startswith(t('gateway.queue.held_header', count=1))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('end', ['completed', 'failed', 'interrupted', 'partial', 'stop', 'mixed'])
+async def test_fresh_turn_precedes_stopped_person(monkeypatch, end):
+    from gateway.platforms.event import MessageEvent
+    from gateway.session_contract import SessionRef
+    from gateway.session_ingress_context import native_callback
+    from hermes_constants import get_hermes_home
+
+    async with chat(monkeypatch, False) as (runner, _, authority, owner, _, send):
+        live = authority.sessions[owner]
+        if end == 'mixed':
+            await wake(send, 'saved', 't_00000001')
+        await send('/stop')
+        held = authority.persistence.admissions.queue_hold(session_id=owner)
+        assert 'B' in held and len(held) == (2 if end == 'mixed' else 1)
+        event = MessageEvent(text='hello', source=live.source, message_id='hello')
+        with native_callback(runner, event, get_hermes_home()):
+            await authority.admit_native(event)
+        ref = SessionRef(authority.profile_id, owner)
+        row, _ = await authority._claim_next(ref, live)
+        assert row['payload']['text'] == 'hello'
+        store = authority.persistence.admissions
+        assert store.queue_hold(session_id=owner) == held
+
+        async def answer(event):
+            from gateway.session_results import execution_result
+            if end == 'stop':
+                await send('/stop')  # even a late successful answer cannot undo this Stop
+            execution_result.get()['result'] = {'completed': True, end: True, 'messages': [], 'final_response': ''}
+
+        monkeypatch.setattr(runner, '_handle_message', answer)
+        await authority._run_claimed(ref, live, row)
+        success = end in ('completed', 'mixed')
+        assert store.queue_hold(session_id=owner) == (set() if success else held)
+        following, _ = await authority._claim_next(ref, live)
+        if success:
+            assert following['request_id'] == 'B'
+        else:
+            assert following == 'held'
+
+
+async def _stopped(send, authority, owner):
+    await send('/stop')
+    store = authority.persistence.admissions
+    assert store.queue_hold(session_id=owner) == {'B'}
+    return store
+
+
+async def _arrives(runner, authority, text, source):
+    from gateway.platforms.event import MessageEvent
+    from gateway.session_ingress_context import native_callback
+    from hermes_constants import get_hermes_home
+    event = MessageEvent(text=text, source=source, message_id=text)
+    with native_callback(runner, event, get_hermes_home()):
+        await authority.admit_native(event)
+
+
+@pytest.mark.asyncio
+async def test_a_refused_fresh_message_leaves_the_held_one_alone(monkeypatch):
+    from gateway import session_envelope
+    from gateway.session_contract import SessionRef
+    from persistence.core.errors import AuthorityRefusal
+    async with chat(monkeypatch, False) as (runner, _, authority, owner, _, send):
+        live = authority.sessions[owner]
+        store = await _stopped(send, authority, owner)
+        await _arrives(runner, authority, 'hello', live.source)
+
+        async def moved(*args):
+            raise AuthorityRefusal('admission_conflict')
+        monkeypatch.setattr(session_envelope, 'check_native_route', moved)
+        assert await asyncio.wait_for(
+            authority._claim_with_retry(SessionRef(authority.profile_id, owner), live), 10) is None
+        rows = store.list(session_id=owner, pending_only=False)
+        assert [(r.request_id, r.status.value, r.outcome) for r in rows] == [
+            ('B', 'queued', None), ('hello', 'terminal', 'cancelled')]
+        assert store.queue_hold(session_id=owner) == {'B'}
+
+
+@pytest.mark.asyncio
+async def test_a_message_stored_while_the_drain_reads_the_held_queue_runs(monkeypatch):
+    from gateway import session_queue_hold
+    from gateway.session_contract import SessionRef
+    async with chat(monkeypatch, False) as (runner, _, authority, owner, _, send):
+        live = authority.sessions[owner]
+        await _stopped(send, authority, owner)
+        real = session_queue_hold.drain_holds_head
+
+        async def arrives_meanwhile(*args):
+            monkeypatch.setattr(session_queue_hold, 'drain_holds_head', real)
+            held = await real(*args)
+            await _arrives(runner, authority, 'hello', live.source)
+            live.rescan = True  # what ``_schedule`` (off in this fixture) leaves a drain still running
+            return held
+        monkeypatch.setattr(session_queue_hold, 'drain_holds_head', arrives_meanwhile)
+        live.rescan = True
+        ref = SessionRef(authority.profile_id, owner)
+        row, _ = await asyncio.wait_for(authority._claim_with_retry(ref, live), 10)
+        assert row['request_id'] == 'hello'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('between', ['bot', 'old wake'])
+async def test_an_unheld_row_in_between_waits_behind_the_held_one(monkeypatch, between):
+    from gateway.session_contract import SessionRef
+    from gateway.session_results import execution_result
+    async with chat(monkeypatch, False) as (runner, adapter, authority, owner, key, send):
+        live = authority.sessions[owner]
+        store = await _stopped(send, authority, owner)
+        if between == 'bot':
+            await _arrives(runner, authority, 'between', adapter.build_source(
+                chat_id='42', chat_type='dm', user_id='42', is_bot=True))
+        else:  # admitted by a build that stored no facts, so it sorts with the people
+            store.admit(epoch=authority.epoch, principal_id='automation:' + key, session_id=owner,
+                        request_id='between', payload={'text': 'between'})
+        await _arrives(runner, authority, 'hello', live.source)
+        assert store.queue_hold(session_id=owner) == {'B'}
+        ref = SessionRef(authority.profile_id, owner)
+        row, _ = await authority._claim_next(ref, live)
+        assert row and row != 'held' and row['request_id'] == 'hello'
+
+        async def answer(event):
+            execution_result.get()['result'] = {'completed': True, 'messages': [], 'final_response': ''}
+        monkeypatch.setattr(runner, '_handle_message', answer)
+        await authority._run_claimed(ref, live, row)
+        assert not store.queue_hold(session_id=owner)
+        from gateway.session_queue_hold import in_claim_order
+        assert [r.request_id for r in in_claim_order(store.list(session_id=owner))] == ['B', 'between']
+
+
+@pytest.mark.asyncio
+async def test_stop_then_new(monkeypatch):
+    async with chat(monkeypatch, False) as (runner, _, authority, owner, _, send):
+        monkeypatch.setattr(runner, '_read_user_config', lambda: {'approvals': {'destructive_slash_confirm': False}})
+        store = authority.persistence.admissions
+        await send('/stop')
+        assert store.queue_hold(session_id=owner) == {'B'}
+        await send('/new')
+        assert [(r.request_id, r.outcome) for r in store.list(session_id=owner, pending_only=False)] == [('B', 'cancelled')]
+        assert not store.list(session_id=owner)  # Hold ids outlive cancelled rows; none is runnable.
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('memory', [True, False])
+async def test_stop_mixed_wake(monkeypatch, memory):
+    from gateway import queue_mgmt
+    async with chat(monkeypatch, memory) as (runner, adapter, authority, owner, key, send):
+        if not memory:
+            await wake(send, 'notice', 't_00000001')
+        else:
+            from gateway.platforms.event import MessageEvent
+            runner._enqueue_fifo(key, MessageEvent(text='notice', source=authority.sessions[owner].source,
+                                 internal=True, wake_kind='kanban', metadata={'hermes_gateway_wake': True}), adapter)
+            assert [e.text for e in queue_mgmt.active_items(runner, key, adapter)] == ['notice']
+        await send('/stop')
+        if memory:
+            assert [e.text for e in queue_mgmt.held_list(runner, key)] == ['notice']
+        else:
+            store = authority.persistence.admissions
+            rows = store.list(session_id=owner)
+            assert [r.author_kind for r in rows] == ['person', 'wake']
+            assert store.queue_hold(session_id=owner) == {r.request_id for r in rows}
 
 
 @pytest.mark.asyncio
@@ -187,6 +357,7 @@ async def test_run_adapter_wake(monkeypatch):
     from gateway import queue_mgmt
     from agent.i18n import t
     async with chat(monkeypatch, False) as (runner, adapter, authority, owner, key, send):
+        await send('/queue rm 1')  # No pending person in this adapter-only case.
         await send('/stop')
         await wake(send, 'parked', 't_00000001')
         assert not authority.persistence.admissions.list(session_id=owner)
@@ -200,6 +371,7 @@ async def test_stop_saved_wake(monkeypatch):
     from gateway.session_contract import SessionRef
     async with chat(monkeypatch, False) as (_, _, authority, owner, key, send):
         await wake(send, 'saved', 't_00000001')
+        await send('/queue rm 1')  # Isolate the saved wake; mixed holds are tested separately.
         await send('/stop')
         store = authority.persistence.admissions
         ref = SessionRef(authority.profile_id, owner)
@@ -262,6 +434,46 @@ async def test_claim_rechecks_freshness(monkeypatch, obligation):
 
 
 @pytest.mark.asyncio
+async def test_each_timer_end_in_a_saved_digest_leaves_its_row_when_it_is_delivered(monkeypatch):
+    """Prism 882941c8ca70: the stored digest kept no event ids, so its timer ends had no receipt."""
+    import json
+
+    from gateway import kanban_wake_freshness as freshness
+    from gateway.queue_mgmt import gate_stopped_event
+    from gateway.session_contract import SessionRef
+    from gateway.session_ingress import execute_admission
+    from hermes_constants import get_hermes_home
+
+    async with chat(monkeypatch, False) as (runner, _, authority, owner, key, send):
+        for n in range(8):
+            await wake(send, f'first {n}', f't_{n:08x}')
+        for n in (8, 9):
+            card = f't_{n:08x}'
+            await wake(send, f'timer {n}', card, **{freshness.META_KEY: [
+                freshness.card_entry('', card, ['schedule_elapsed'], 1, f'timer {n}', events=[100 + n])]})
+        await send('/queue clear')
+        runner._session_state(key).turn.agent = None
+        monkeypatch.setattr(freshness, 'read_status', lambda *_: 'review')
+        turns = []
+
+        async def dequeue(event):
+            assert not await gate_stopped_event(runner, key, event, runner._adapter_for_source(event.source))
+            assert await freshness.drop_stale(event) is False
+            turns.append(event.text)
+        monkeypatch.setattr(runner, '_handle_message', dequeue)
+        for row in saved_wakes(authority, owner)[:8]:
+            authority.persistence.admissions.cancel(epoch=authority.epoch, admission_id=row.admission_id)
+        ref = SessionRef(authority.profile_id, owner)
+        row, _ = await authority._claim_next(ref, authority.sessions[owner])
+        await execute_admission(authority, ref, row)
+        assert turns[0].startswith('[wake digest] 2 more cards')
+        rows = [json.loads(line) for log in (get_hermes_home() / 'logs' / freshness.RELEASE_LOG_DIR).glob('*.jsonl')
+                for line in log.read_text().splitlines()]
+        assert [(r['card'], r['event'], r['action'], r['stage'], r['message_cards'], r['chat']) for r in rows] == [
+            (f't_{n:08x}', 100 + n, 'delivered', 'digest', 2, 'discord:42') for n in (8, 9)]
+
+
+@pytest.mark.asyncio
 async def test_new_native_message_resumes_saved_wake(monkeypatch):
     from gateway.platforms.event import MessageEvent
     from gateway.session_contract import SessionRef
@@ -274,6 +486,7 @@ async def test_new_native_message_resumes_saved_wake(monkeypatch):
         await wake(send, 'saved', 't_00000001')
         await send('/stop')
         store = authority.persistence.admissions
+        await send('/queue rm 1')  # Keep the cancelled-redelivery case independent of Stop.
         for text in ('B', 'hello'):  # Redelivery of the cancelled message must not resume work.
             event = MessageEvent(text=text, source=live.source, message_id=text)
             with native_callback(runner, event, get_hermes_home()):
@@ -496,6 +709,61 @@ async def test_commands_reach_what_stop_holds(monkeypatch):
         assert await send('/queue list') == t('gateway.queue.empty')
 
 
+@pytest.mark.asyncio
+async def test_an_edited_row_names_no_message(monkeypatch):
+    """The message did not say the new text, so a memory of the turn must not cite it."""
+    from gateway.inbound_record import one_message
+    from gateway.session_envelope import restore_native
+
+    async with chat(monkeypatch, False) as (_, _, authority, owner, _, send):
+        def queued():
+            [row] = authority.persistence.admissions.list(session_id=owner)
+            return row
+        before = queued()
+        assert one_message(restore_native(before.payload))
+        await send('/queue edit 1 B2')
+        after = queued()
+        assert after.payload['text'] == 'B2' and not one_message(restore_native(after.payload))
+        assert (after.admission_id, after.request_id) == (before.admission_id, before.request_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('verb', ['clear', 'rm 1'])
+async def test_a_saved_message_dropped_by_a_queue_verb_is_settled(monkeypatch, verb):
+    """No turn runs it and no transcript row will say so: the start after a restart ran the dropped message."""
+    async with chat(monkeypatch, False) as (_, adapter, authority, owner, _, send):
+        settled = []
+        monkeypatch.setattr(adapter, 'note_inbound_settled', lambda event: settled.append(event.message_id))
+        await send('/queue ' + verb)
+        assert not authority.persistence.admissions.list(session_id=owner)
+        assert settled == ['B']
+
+
+@pytest.mark.asyncio
+async def test_every_message_of_a_saved_burst_is_settled_when_its_row_is_dropped(monkeypatch):
+    """The row names the burst's first message only; the start after a restart ran the others."""
+    from types import SimpleNamespace
+
+    from gateway.platforms.base import merge_pending_message_event
+    from gateway.platforms.event import MessageEvent
+    from gateway.session_ingress_burst import _Burst, _commit
+
+    async with chat(monkeypatch, False) as (_, adapter, authority, owner, key, send):
+        state, source = adapter._restart_recovery, authority.sessions[owner].source
+        head, second = (MessageEvent(text=mid, source=source, message_id=mid) for mid in ('700', '701'))
+        for event in (head, second):
+            state.note_seen(42, event.message_id, hold=True)
+        merge_pending_message_event({key: head}, key, second, merge_text=True)
+
+        async def saved(*args, **kwargs):
+            pass
+        monkeypatch.setattr('gateway.session_ingress.dispatch_shared_busy', saved)
+        await _commit(adapter, key, _Burst(head, asyncio.get_running_loop().create_future(), 0, 0), None)
+
+        adapter.note_inbound_settled(SimpleNamespace(message_id='700'))  # what the dropped row still names
+        assert state.unfinished_of(['700', '701']) == []
+
+
 PAGE = {'wake_name': 'kanban review deadman'}
 FAILSAFE = {**PAGE, 'wake_sub': 'deadman-failsafe'}
 
@@ -536,6 +804,7 @@ async def test_page_that_adds_a_card_to_a_digest_is_not_muted(monkeypatch, waiti
 async def test_new_leaves_pinned_wakes_out_of_the_fresh_conversation(monkeypatch, digest):
     """Prism c5550c0396fb: an owner wake follows a compression, never a /new. A notice for the chat moves on."""
     from gateway import turn_error_pager
+    from gateway.kanban_wake_freshness import META_KEY, card_entry
 
     paged = []
     monkeypatch.setattr(turn_error_pager, 'page_dropped_wake',
@@ -543,10 +812,11 @@ async def test_new_leaves_pinned_wakes_out_of_the_fresh_conversation(monkeypatch
     async with chat(monkeypatch, False) as (runner, adapter, authority, owner, key, send):
         for n in range(8 if digest else 0):
             await wake(send, f'first {n}', f't_{n:08x}')
-        await wake(send, 'for the chat', 't_00000008')
+        entry = {n: {META_KEY: [card_entry('', f't_{n:08x}', ['blocked'], 1, 'x', events=[n])]} for n in (8, 9)}
+        await wake(send, 'for the chat', 't_00000008', **entry[8])
         if digest:
             await wake(send, 'older', 't_00000009')
-        await wake(send, 'for the session', 't_00000009', gateway_session_key=key, gateway_session_id=owner)
+        await wake(send, 'for the session', 't_00000009', gateway_session_key=key, gateway_session_id=owner, **entry[9])
         await wake(send, 'page', 't_00000009', **PAGE)
         await send('/new')
         fresh = runner.session_store.peek_session_id(key)
@@ -554,6 +824,8 @@ async def test_new_leaves_pinned_wakes_out_of_the_fresh_conversation(monkeypatch
         moved = [r.payload['text'] for r in saved_wakes(authority, fresh)]
         assert any('for the chat' in text for text in moved)
         assert not any('for the session' in text or 't_00000009' in text for text in moved)
+        assert [c['task_id'] for r in saved_wakes(authority, fresh)
+                for c in r.payload.get('wake_freshness', {}).get(META_KEY, ())] == ['t_00000008']
         assert not saved_wakes(authority, owner)
         assert paged == ['t_00000009']
 
@@ -597,7 +869,8 @@ async def test_a_notice_keeps_the_childs_read_that_waits(monkeypatch, digest, su
         row = saved_wakes(authority, owner)[-1]
         assert category(row) == 'result'
         assert row.payload['text'].count(READ) == 1 and 'newest' in row.payload['text']
-        assert 'kanban_wake_cards' not in row.payload.get('wake_freshness', {})
+        entries = row.payload.get('wake_freshness', {}).get('kanban_wake_cards', [])
+        assert [c['text'] for c in entries] == ([''] if digest else []), "no text of its own: never dropped as stale"
         await wake(send, 'line 1 of', 't_00000009', **child)   # 91febcf433c4: quoted by the first, still its own read
         await wake(send, 'last', 't_00000009')
         text = saved_wakes(authority, owner)[-1].payload['text']
@@ -688,6 +961,19 @@ async def test_a_folded_wake_the_other_queue_spooled_is_known_by_its_bare_text(m
         text = saved_wakes(authority, owner)[-1].payload['text']
         assert text.endswith("--- t_00000009, the child's read:\nfirst read\n\nsecond read"), text
         assert digest or '[4 earlier notices for this card: boomerang, handback, boomerang, boomerang]' in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('digest', [False, True])
+async def test_a_saved_notice_that_says_the_same_as_a_read_does_not_replace_it(monkeypatch, digest):
+    """Prism 37bdb50a70e8, in a saved row."""
+    async with chat(monkeypatch, False) as (_, _, authority, owner, _, send):
+        for n in range(8 if digest else 0):
+            await wake(send, f'first {n}', f't_{n:08x}')
+        await wake(send, READ, 't_00000009', wake_sub='boomerang', wake_child_read=True)
+        await wake(send, READ, 't_00000009')
+        await wake(send, 'newest', 't_00000009')
+        assert saved_wakes(authority, owner)[-1].payload['text'].count(READ) == 1
 
 
 @pytest.mark.asyncio

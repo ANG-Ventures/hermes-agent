@@ -21,6 +21,7 @@ import sysconfig
 import textwrap
 import threading
 import time
+import types
 from pathlib import Path
 
 import pytest
@@ -72,6 +73,8 @@ sys.path.insert(0, @REPO@)
 os.environ["HOME"] = sys.argv[2]
 from hermes_cli import kanban_loop_attach as a
 a.loop_argv = lambda at: [sys.executable, sys.argv[1], str(at)]
+# Only a cgroup a test made: in a pool host's worker the tests' own holds that worker too, and the end of a run kills it.
+a._SCOPE = a.re.compile(a._SCOPE.pattern.replace("session-", "session-test", 1))
 @PATCH@
 a.main()
 """
@@ -1150,6 +1153,28 @@ def test_the_per_run_home_knows_a_flagship_by_its_tier(card, home, tmp_path, mon
     assert stub_mod.main() == 0
     monkeypatch.setenv("HERMES_HOME", str(loop_remote.make_home(json.loads(json.dumps(sent[0])), tmp_path / "runs")))
     assert flagship_model_match("gpt-9-nova", {}) == "tier: flagship"
+
+
+def test_the_per_run_home_has_the_views_the_lane_plugins_read(card, home, tmp_path, monkeypatch):
+    """Without them every Claude lane of a pool run offered its hand list only (t_f2bee8f4)."""
+    from hermes_cli import kanban_helper_stub
+    views = {"claude-models.json": {"models": {"claude-opus-9-9": {"context": 5, "serves": ["a"]}}},
+             "cpa-slot-aliases.json": {"oauth-model-alias": {"x": [{"name": "new-9", "alias": "newslot"}]}}}
+    (home / "config").mkdir(exist_ok=True)
+    sent = []
+    monkeypatch.setattr(stub_mod, "ssh_argv", lambda *a: ["true"])
+    monkeypatch.setattr(stub_mod, "serve", lambda connect, start, stub, tied: sent.append(start) or 0)
+    assert stub_mod.main() == 0
+    for name, view in views.items():
+        (home / "config" / name).write_text(json.dumps(view), encoding="utf-8")
+    assert stub_mod.main() == 0
+    sent.append(kanban_helper_stub._start({"task_id": card, "profile": "alpha", "goal": "g"}, types.SimpleNamespace(
+        commit=COMMIT, host="pool-1"), [{"model": "m", "provider": "p", "hosts": []}], home / "profiles" / "alpha"))
+    without, config, helper = (loop_remote.make_home(json.loads(json.dumps(start)), tmp_path / "runs").parents[1]
+                               / "config" for start in sent)
+    assert {name: json.loads((config / name).read_text(encoding="utf-8")) for name in views} == views
+    assert {name: json.loads((helper / name).read_text(encoding="utf-8")) for name in views} == views
+    assert not [name for name in views if (without / name).exists()]      # the plugins then use their hand lists
 
 
 # The fleet's lane plugins are not in this repo. As theirs does, this one offers ``claude-alr`` only where a readable

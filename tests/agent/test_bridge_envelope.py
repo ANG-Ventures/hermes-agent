@@ -174,6 +174,23 @@ def test_a_system_prompt_needs_no_row_and_a_prefill_costs_the_envelope(lanes, pr
     assert _skips_since(before) == {"no_uid": 1}
 
 
+def test_a_proxy_names_the_models_whose_lane_owns_the_transcript(lanes, provider):
+    """One provider, several upstreams: only a request for the bridge's model is handled as a bridge request."""
+    lanes[PLAIN].owns_transcript_for = lambda model: model == "on-a-bridge"
+    closed = {"role": "assistant", "content": "Operation interrupted.", "finish_reason": "interrupt_close",
+              "message_uid": uid(2)}
+    for model, owned in (("on-a-bridge", True), ("elsewhere", False)):
+        agent = _agent(PLAIN)
+        agent.model = model
+        kwargs = _request(agent, [_user(1, "one"), closed, _user(3, "two")])
+        context = lanes[PLAIN].seen[-1]
+        assert (ENVELOPE_KEY in context) is owned
+        if owned:
+            _accepts(context[ENVELOPE_KEY], kwargs["messages"])
+        assert ("assistant" in [m["role"] for m in kwargs["messages"]]) is not owned  # the interrupt-close row
+        assert (relay_headers.stamp_call_id(agent, kwargs) is not None) is owned
+
+
 def _compacted_history() -> list[dict]:
     calls = [{"id": "call_x", "type": "function", "function": {"name": "web_search", "arguments": a}}
              for a in ('{"q": 1}', '{"q": 2}')]

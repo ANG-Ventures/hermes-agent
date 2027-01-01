@@ -17,6 +17,7 @@ from importlib.abc import MetaPathFinder
 from importlib.machinery import ModuleSpec, PathFinder, SourceFileLoader
 from importlib.util import decode_source, spec_from_file_location
 from pathlib import Path
+from typing import Iterable
 
 
 def _git(root: Path, *args: str) -> bytes:
@@ -25,9 +26,16 @@ def _git(root: Path, *args: str) -> bytes:
 
 
 class _PinnedLoader(SourceFileLoader):
-    def __init__(self, name: str, path: str, root: Path, blob: str):
+    def __init__(self, name: str, path: str, root: Path, blob: str, files: Iterable[str]):
         super().__init__(name, path)
-        self._root, self._blob = root, blob
+        self._root, self._blob, self._files = root, blob, files
+
+    def package_files(self) -> list[Path]:
+        """The ``.py`` files the commit has under this package, relative to it. A package that imports whatever its
+        directory holds (``persistence.sqlite``) asks this: the directory holds the next deploy's files too, and a module
+        the commit does not have is found by no one here but the path finder, which loads it from the new tree."""
+        inside = Path(self.path).parent.relative_to(self._root)
+        return [Path(rel).relative_to(inside) for rel in self._files if Path(rel).is_relative_to(inside)]
 
     def _file_is_pinned(self) -> bool:
         try:
@@ -67,7 +75,8 @@ class PinnedImports(MetaPathFinder):
             if name in self._blobs:
                 file = str(self._root / name)
                 return spec_from_file_location(fullname, file, submodule_search_locations=places,
-                                               loader=_PinnedLoader(fullname, file, self._root, self._blobs[name]))
+                                               loader=_PinnedLoader(fullname, file, self._root, self._blobs[name],
+                                                                    self._blobs))
         if path is not None and rel in self._dirs:      # a package without ``__init__.py``
             spec = ModuleSpec(fullname, None, is_package=True)
             spec.submodule_search_locations = [str(self._root / rel)]

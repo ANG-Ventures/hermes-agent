@@ -645,6 +645,17 @@ def request_never_left(exc: BaseException) -> bool:
     return False
 
 
+# The request was under way when the wait or the connection ended. By class name too; aiohttp's refused connection is a
+# ``ClientOSError``, so ``answer_lost`` also asks ``request_never_left``.
+_LOST_ANSWER_ERRORS = frozenset({"TimeoutError", "ConnectionResetError", "BrokenPipeError",
+                                 "ServerDisconnectedError", "ClientOSError", "ClientPayloadError"})  # the last 3: aiohttp
+
+
+def answer_lost(exc: BaseException) -> bool:
+    """True when the request of ``exc`` may have been carried out and only its answer is missing."""
+    return any(cls.__name__ in _LOST_ANSWER_ERRORS for cls in type(exc).__mro__) and not request_never_left(exc)
+
+
 class WarnedInstead(str):
     """The text of a warning the chat got in place of a file: the file did not arrive, and another try would warn again."""
 

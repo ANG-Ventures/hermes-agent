@@ -339,7 +339,7 @@ def test_503_forever_falls_back_after_the_attempt_budget_with_the_pool_reason(ca
     assert "budget exhausted after 10s / 3 attempt(s) (limits attempts=3 max_wait=90s" in caplog.text
     trace = " || ".join(m for _k, m in statuses)
     # The failover announce names the pool reason, not "connection issue".
-    assert "🔄 Model fallback (claude-test capped pool-wide" in trace
+    assert "🔄 Model fallback (claude-test is out of quota on every account" in trace
 
 
 def test_retry_after_longer_than_the_budget_leaves_immediately():

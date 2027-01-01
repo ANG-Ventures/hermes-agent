@@ -19,6 +19,7 @@ from gateway.config import Platform, PlatformConfig
 from gateway.owner_reach import CALL_AFTER_TEXT_S, TEXT_AFTER_S, TICK_S
 from tests.gateway.test_clarify_delivery_fallback import _CardAdapter, _runner as clarify_runner
 from tests.gateway.test_owner_reach import IDS, OWNER, SOURCE, Fleet, _peer_state
+from tests.waiting import async_wait_until
 
 HIM = "@owner:x"
 ALL_IDS = {**IDS, "matrix": frozenset({HIM})}
@@ -388,6 +389,49 @@ def test_a_full_disk_does_not_cost_the_agent_his_answer(fleet, loop, monkeypatch
     thread.join()
     assert armed and reply == {"answers": {"q0": "yes, ship"}, "outcome": "submitted"}
     assert reach.questions == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("end,outcome,sent", [
+    ("timeout", "timed_out", ["text", "call"]), ("timeout, then he writes", "timed_out", []),
+    ("answer", "submitted", []), ("withdrawn", "cancelled", [])])
+async def test_a_question_whose_wait_times_out_is_still_texted_and_called(fleet, monkeypatch, end, outcome, sent):
+    """The turn's real wait of 10 minutes on the fleet's clock; an answer or a withdrawal comes at 9."""
+    from approval import clarify_gateway
+    from gateway.platforms.base import SendResult
+    reach = fleet.start()
+    monkeypatch.setattr(owner_reach, "_active", reach)
+    monkeypatch.setattr(owner_reach.time, "time", fleet.clock)
+    _fake_time(monkeypatch, clarify_gateway, fleet.clock)
+    await fleet.run(60)
+
+    async def card():
+        return SendResult(success=True, message_id="55")
+
+    runner = clarify_runner(_CardAdapter(card), asyncio.get_running_loop(), monkeypatch, timeout=600)
+    runner._ctx.source, runner._approval_owner = SOURCE, None
+    turn = asyncio.create_task(asyncio.to_thread(runner._clarify_callback_sync, [
+        {"qid": "q0", "question": "Ship?", "choices": ["yes", "no"], "multi_select": False, "blocking": True}]))
+
+    def waiting():
+        entry = clarify_gateway.get_pending_for_session("sk-fallback", include_choice_prompts=True)
+        return entry if entry and entry.wait_window and reach.questions else None
+
+    await async_wait_until(waiting, timeout=30)
+    await fleet.run(9 * 60)
+    if end == "answer":
+        clarify_gateway.resolve_gateway_clarify(waiting().clarify_id, "yes")
+    elif end == "withdrawn":
+        clarify_gateway.clear_session("sk-fallback")
+    else:
+        assert not turn.done()
+        await fleet.run(60)
+    assert (await asyncio.wait_for(turn, 30))["outcome"] == outcome
+    assert fleet.sent == []
+    if end == "timeout, then he writes":
+        reach.saw("discord", "message")
+    await fleet.run(TEXT_AFTER_S + CALL_AFTER_TEXT_S)
+    assert fleet.sent == [(kind, "Ship?", "https://discord.com/channels/9/7/55") for kind in sent]
 
 
 @pytest.mark.asyncio

@@ -516,6 +516,12 @@ class SQLiteRoutingRepository:
                 "SELECT session_key, entry_json FROM gateway_routing WHERE scope = ?", (routing_scope,))
         return {r["session_key"]: r["entry_json"] for r in rows}
 
+    def routes_of_key(self, session_key: str) -> dict[str, str]:
+        with translated():
+            holder = self._store.holder()
+            rows = holder._read_all("SELECT scope, entry_json FROM gateway_routing WHERE session_key = ?", (session_key,))
+        return {r["scope"]: r["entry_json"] for r in rows}
+
     def routing_entry_for_session(self, session_id: str) -> Mapping[str, JsonValue] | None:
         with translated():
             holder = self._store.holder()
@@ -537,13 +543,14 @@ class SQLiteRoutingRepository:
     def latest_session_for_peer(
         self, *, source: str, user_id: str | None = None, session_key: str | None = None,
         chat_id: str | None = None, chat_type: str | None = None, thread_id: str | None = None,
+        scope_id: str | None = None,
     ) -> RecoveredPeerSession | None:
         if not session_key:
             return None
         with translated():
             holder = self._store.holder()
             with holder._read_ctx() as conn:
-                row = conn.execute(_PEER_BY_KEY_SQL, (session_key, source)).fetchone()
+                row = conn.execute(_PEER_BY_KEY_SQL, (session_key, source, *[scope_id] * 5)).fetchone()
                 if row is not None:
                     return self._recovered(row)
                 if chat_id is None or chat_type is None:

@@ -1,4 +1,4 @@
-"""``hermes sessions prepare | heat | fold | release | status | purge``: a session's own SQLite file,
+"""``hermes sessions prepare | heat | fold | release | restore-file | status | purge``: a session's own SQLite file,
 by hand (``sqlite-sessions``).
 
 No turn makes or uses a session file yet. These commands are the only way one comes to be and goes away
@@ -26,9 +26,9 @@ if TYPE_CHECKING:
 PROVIDER = "sqlite-sessions"
 #: The ways back to state.db run under any provider: a profile needs them most after its provider was set back by
 #: hand with a session still in its file.
-_ANY_PROVIDER = frozenset({"fold", "release", "status", "purge"})
+_ANY_PROVIDER = frozenset({"fold", "release", "restore-file", "status", "purge"})
 #: These hold the home's maintenance reservation while they run (``purge --dry-run`` does not).
-_RESERVED = frozenset({"heat", "fold", "purge"})
+_RESERVED = frozenset({"heat", "fold", "restore-file", "purge"})
 
 
 def _line(session_id: str, rows: object, seconds: float, result: str) -> None:
@@ -109,6 +109,28 @@ def _release(admin, args) -> int:
     return 0
 
 
+def _restore_file(admin, args) -> int:
+    """``restore-file``: with no argument the carried files whose session state.db lacks; else bring one back."""
+    if args.which is None:
+        found = admin.carried_session_files()
+        for path, session_id in found:
+            print(f"{session_id}\t{path}")
+        print(f"{len(found)} carried session file(s) whose session state.db does not hold."
+              + (" `hermes sessions restore-file <session id or path>` restores one." if found else ""))
+        return 0
+    done = admin.restore_session_file(args.which)
+    when = ("" if done.first is None or done.last is None else
+            f", from {time.strftime('%Y-%m-%d %H:%M', time.localtime(done.first))} "
+            f"to {time.strftime('%Y-%m-%d %H:%M', time.localtime(done.last))}")
+    print(f"✓ restored session {done.session_id} ({done.title or 'no title'}): {done.messages} message(s){when}, "
+          f"{done.attempts} tool attempt(s), {done.usage} usage row(s)")
+    print(f"  from {done.path}")
+    print("  The messages kept their ids." if done.kept_ids else
+          "  Another session has some of the message ids, so the messages got new ones. `hermes sessions purge` compares "
+          "by id and will keep the file.")
+    return 0
+
+
 def _status(admin, args) -> int:
     from persistence.core.admin import SESSION_FILES_LAB_ONLY
     from hermes_cli.sizefmt import format_bytes
@@ -139,7 +161,7 @@ def _purge(admin, args) -> int:
     return 0
 
 
-_ACTIONS = {"prepare": _prepare, "heat": _heat, "fold": _fold, "release": _release, "status": _status,
+_ACTIONS = {"prepare": _prepare, "heat": _heat, "fold": _fold, "release": _release, "restore-file": _restore_file, "status": _status,
             "purge": _purge}
 
 

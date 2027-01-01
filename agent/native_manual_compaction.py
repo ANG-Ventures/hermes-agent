@@ -17,6 +17,7 @@ import threading
 from typing import Any, Callable, Optional
 
 from agent.native_compaction import native_compaction_context_management
+from agent.stream_diag import note_model_call_started
 from session_rules.checkpoints import is_compaction_item, is_usable_checkpoint
 
 logger = logging.getLogger(__name__)
@@ -220,6 +221,7 @@ def try_native_manual_compaction(
         watcher.start()
         guard.start()
         stream_kwargs = bypass_sdk_request_transform({**resp_kwargs, "stream": True})
+        note_model_call_started(agent)
         event_stream = agent.client.responses.create(**stream_kwargs)
         guard.adopt_stream(event_stream)
         if guard.cancel_requested():

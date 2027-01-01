@@ -12,6 +12,7 @@ from typing import Callable
 from agent.conversation_compression_scaffolding import HOOK_WAKE_PREFIX
 
 from agent.error_classifier_missing_model import names_missing_model
+from agent.redaction.url_params import url_masked_tail
 from agent.subagents import config as delegate_tool_config
 from agent.subagents import results_folder
 from agent.subagents.receipts import receipt_lines
@@ -349,7 +350,7 @@ def _format_batch_delegation(evt: dict, deleg_id: str, completed_at: float) -> s
                   + (", TRUNCATED: hit max_iterations — work may be incomplete" if r_truncated else "")
                   + (f", schema_valid={str(r['schema_valid']).lower()}" if "schema_valid" in r else ""))
         lines += ["", header + ") ---"]
-        lines += _schema_lines(r)
+        lines += _fallback_lines(r) + _schema_lines(r)
         if r_status in _DONE and r_summary:
             if r_truncated:
                 lines.append(_TRUNCATED_SUMMARY_NOTE)
@@ -377,6 +378,15 @@ def _clip(text: str) -> str:
         return text
     half = _SCHEMA_ERROR_MAX_CHARS // 2
     return f"{text[:half]}… [{len(text) - 2 * half} chars omitted] …{text[-half:]}"
+
+
+def _fallback_lines(r: dict) -> list:
+    """Which model the child ran on instead of its own, and why (``child_run._route_report``)."""
+    route = r.get("route")
+    if not isinstance(route, dict) or not route.get("fallback_activated"):
+        return []
+    ran_on = "/".join(str(route[key]) for key in ("provider", "model") if route.get(key))
+    return [f"Ran on a fallback model, {ran_on or 'unknown'}: {route.get('fallback_reason') or 'reason not recorded'}."]
 
 
 def _schema_lines(r: dict) -> list:
@@ -442,7 +452,7 @@ def _format_async_delegation(evt: dict) -> str:
         + f"   Duration: {evt.get('duration_seconds', '?')}s"
         + (" [TRUNCATED: hit max_iterations — work may be incomplete]" if truncated else ""),
         "--- RESULT ---"]
-    lines += _schema_lines(evt)  # recovery-built single-goal events take this branch too
+    lines += _fallback_lines(evt) + _schema_lines(evt)  # recovery-built single-goal events take this branch too
     if status in _DONE and summary:
         if truncated:
             lines.append(_TRUNCATED_SUMMARY_NOTE)
@@ -602,7 +612,7 @@ def heartbeat_output_tail(output: str, omitted: int = 0) -> tuple[str, int]:
     read back as a cut marker."""
     if len(output) > HEARTBEAT_OUTPUT_CHARS:
         omitted += len(output) - HEARTBEAT_OUTPUT_CHARS
-        output = output[-HEARTBEAT_OUTPUT_CHARS:]
+        output = url_masked_tail(output, HEARTBEAT_OUTPUT_CHARS)
     return output, omitted
 
 

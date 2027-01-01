@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import filecmp
 import inspect
 import json
 import mimetypes
@@ -406,7 +407,7 @@ def _expand_path_reference(ref: ContextReference, cwd: Path, *, allowed_root: Pa
                            max_inline_tokens: int | None = None, own_home: str | Path | None = None) -> Expansion:
     """``@file:`` / ``@folder:``: resolve, allow-check, then inline text / binary stub / listing."""
     is_folder = ref.kind == "folder"
-    path = _resolve_path(cwd, ref.target, allowed_root=allowed_root)
+    path = _resolve_path(cwd, ref.target, allowed_root=allowed_root, own_home=own_home)
     _ensure_reference_path_allowed(path)
     if own_home is not None:
         _ensure_own_profile_path(path, Path(own_home))
@@ -641,19 +642,52 @@ def _agent_staged_path(path: Path) -> bool:
         return False
 
 
-def _resolve_path(cwd: Path, target: str, *, allowed_root: Path | None = None) -> Path:
+def _resolve_path(cwd: Path, target: str, *, allowed_root: Path | None = None,
+                  own_home: str | Path | None = None) -> Path:
     from agent.file_safety import is_nt_namespace_path
     if is_nt_namespace_path(target):  # raw-string check: resolving such a path is the NTLM-leak trigger
         raise ValueError("path uses a Windows NT/device namespace prefix and cannot be attached")
-    resolved = (cwd / Path(os.path.expanduser(target))).resolve()  # `/` keeps an absolute target as-is
-    if (
-        allowed_root is not None
-        and not is_within(resolved, allowed_root)
-        and not any(is_within(resolved, root) for root in _composer_paste_roots())
-        and not _agent_staged_path(resolved)
-    ):
+    named = cwd / Path(os.path.expanduser(target))  # `/` keeps an absolute target as-is
+    resolved = named.resolve()
+    from agent.redact_cards import all_behind_card_mask, behind_card_mask, card_knob
+
+    def inside(path: Path) -> bool:
+        return (allowed_root is None or is_within(path, allowed_root)
+                or any(is_within(path, root) for root in _composer_paste_roots()) or _agent_staged_path(path))
+
+    names = list(dict.fromkeys([*_link_names(named), resolved]))
+    if any("XXXX" in one.name for one in names) and card_knob("mask_card_numbers_user_messages"):
+        # A queued message is stored masked (t_b2d9e239). A masked copy has the name as written, and the bytes of its first.
+        if not resolved.exists():
+            resolved = behind_card_mask(named).resolve()   # only what was typed can be a masked name
+        elif inside(resolved) and not all(inside(one) and _same_bytes(one, resolved, own_home)
+                                          for name in names for one in map(Path.resolve, all_behind_card_mask(name))):
+            raise ValueError("another file has the same name once the card number in it is hidden; rename one of them")
+    if not inside(resolved):
         raise ValueError("path is outside the allowed workspace")
     return resolved
+
+
+def _link_names(path: Path) -> list[Path]:
+    """*path*, and each path the links it names lead through, to the file itself."""
+    names = [path]
+    while names[-1].is_symlink() and len(names) <= 40:   # limit-reason: Linux follows 40 links; a loop has no end
+        names.append(names[-1].parent / os.readlink(names[-1]))
+    return names
+
+
+def _same_bytes(one: Path, other: Path, own_home: str | Path | None) -> bool:
+    """Whether two files a reference may read hold the same. One it may not read is not opened, and is not the same."""
+    try:
+        for path in (one, other):
+            _ensure_reference_path_allowed(path)
+            if own_home is not None:
+                _ensure_own_profile_path(path, Path(own_home))
+        with offline_file_access(one, what="compare context reference"), \
+                offline_file_access(other, what="compare context reference"):
+            return one.is_file() and other.is_file() and filecmp.cmp(one, other, shallow=False)
+    except (OSError, ValueError, LiveConnectionError):
+        return False
 
 
 def _ensure_reference_path_allowed(path: Path) -> None:

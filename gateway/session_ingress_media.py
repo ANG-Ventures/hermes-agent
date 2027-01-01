@@ -182,13 +182,16 @@ def _admissible_mime(mime):
     return mime in _ATTACHMENT_MIMES or (isinstance(mime, str) and mime.startswith(('audio/', 'video/')))
 
 
-def admit_attachments(attachments, *, admitted=None):
+def admit_attachments(attachments, *, admitted=None, kept_name=None):
     """Wire ``attachments: [{path, mime}]`` -> committed payload fields (``{}`` when absent).
 
     ``admitted()`` returns the durable admission already holding this request's identity (or
-    ``None``): a lost-ACK retry whose disposable staging file is gone reconciles against it."""
+    ``None``): a lost-ACK retry whose disposable staging file is gone reconciles against it.
+    ``kept_name(name)`` is what the retained copy of a file is called (default: masked by the profile in scope)."""
     if attachments is None:
         return {}
+    from gateway.inbound_record import row_content
+    kept_name = kept_name or row_content
     if (not isinstance(attachments, list) or not attachments or len(attachments) > _ATTACHMENT_LIMIT
             or any(not isinstance(item, dict) or set(item) != {'path', 'mime'}
                    or not isinstance(item['path'], str) or not _admissible_mime(item['mime'])
@@ -207,7 +210,7 @@ def admit_attachments(attachments, *, admitted=None):
     except (OSError, ValueError) as exc:
         raise AuthorityRefusal('invalid_params') from exc
     if None in hashes:
-        if (committed is None or [Path(r['path']).name for r in committed['media']] != [p.name for p in paths]
+        if (committed is None or [Path(r['path']).name for r in committed['media']] != [kept_name(p.name) for p in paths]
                 or committed['media_types'] != mimes):
             raise AuthorityRefusal('invalid_params')
         if any(digest is not None and digest != reference['sha256']
@@ -224,7 +227,7 @@ def admit_attachments(attachments, *, admitted=None):
         if row['status'] != 'terminal':
             restore_native_media(committed['media'])
         return {'attachments_v1': committed}
-    return {'attachments_v1': {'media': capture_native_media(paths), 'media_types': mimes}}
+    return {'attachments_v1': {'media': capture_native_media(paths, [kept_name(p.name) for p in paths]), 'media_types': mimes}}
 
 
 def ingress_fingerprint(payload, raw=None):
@@ -236,6 +239,8 @@ def ingress_fingerprint(payload, raw=None):
     envelope = {**payload['native_text_v1']}
     envelope.pop('ingress_sha256', None)
     envelope.pop('written', None)  # an earlier build's fingerprint has no such field
+    envelope.pop('one_message', None)  # nor this one
+    envelope.pop('delivery_id', None)  # nor this one
     if 'media' in envelope:
         envelope['media'] = [[media['sha256'], media['size']] for media in envelope['media']]
     received = {**payload, 'native_text_v1': envelope}
@@ -750,13 +755,13 @@ def _collectable(references, root):
             and Path(reference['path']).parent.name == reference['sha256'] and Path(reference['path']).exists()]
 
 
-def _unlink_unheld(references, held, identities, touched):
+def _unlink_unheld(references, held, identities, touched, named):
     """Unlink each reference outside *held* that no capture lease, *touched* path or held file
-    identity keeps; the count."""
+    identity keeps and *named*, asked right before, denies; the count."""
     released = 0
     for reference in references:
         path = Path(reference['path'])
-        if reference['path'] in held:
+        if reference['path'] in held or named(reference):
             continue
         try:
             with _lease_lock:
@@ -778,8 +783,10 @@ def _unlink_unheld(references, held, identities, touched):
 def release_unheld_media(store, references, *, retain_history=True):
     """Delete unowned references, preserving accepted admission and retained transcript owners.
 
-    The history owner check is one read-snapshot pass over messages, outside the write lock; under
-    the lock only rows inserted after that snapshot (an indexed id range) are re-checked. A new
+    The history owner check is an index lookup, outside the write lock; while the store cannot tell,
+    every file stays, and ``session_retention`` comes back to those of deleted chats. Under
+    the lock only rows inserted after it (an indexed id range) are re-checked, and each file is
+    looked up once more right before it goes. A new
     transcript mention of a retained image comes from an admission holding it (re-checked under the
     lock) or from a copied row (branch/compress insert, caught by the range). *store* is a storage
     interface handle: the held set is computed under its writer and the unlinks follow its commit,
@@ -789,20 +796,26 @@ def release_unheld_media(store, references, *, retain_history=True):
     references = _collectable(references or (), root)
     if not references:
         return 0
+
+    def named(reference):
+        now = store.admissions.history_mentions([reference]) if retain_history else (0, ())
+        return now is None or reference['path'] in now[1]
     touched = set()
     with _lease_lock:
         _releases[id(touched)] = touched
     try:
         last_id = 0
         if retain_history:
-            last_id, seen = store.admissions.history_mentions(references)
+            if (mentions := store.admissions.history_mentions(references)) is None:
+                return 0
+            last_id, seen = mentions
             references = [reference for reference in references if reference['path'] not in seen]
             if not references:
                 return 0
         found = store.admissions.unheld_media(references, after_id=last_id, retain_history=retain_history,
                                               media_root=str(root))
         identities = _held_file_identities(found.held, root)
-        return 0 if identities is None else _unlink_unheld(found.candidates, found.held, identities, touched)
+        return 0 if identities is None else _unlink_unheld(found.candidates, found.held, identities, touched, named)
     finally:
         with _lease_lock:
             del _releases[id(touched)]

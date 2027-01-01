@@ -21,6 +21,9 @@ execution_result: ContextVar[dict | None] = ContextVar("execution_result", defau
 #: ``[turn id]`` of the executing admission until its agent takes it (``run_claimed_turn``).
 claimed_turn: ContextVar[list | None] = ContextVar("claimed_turn", default=None)
 
+#: True while the executing admission continues a cut turn whose question the transcript already holds.
+stored_question: ContextVar[bool] = ContextVar("stored_question", default=False)
+
 # An automation identity's first part -> wake kind, where the producer stamped none on the event.
 _IDENTITY_WAKES = {**wakes.ROUTE_PRODUCER_KINDS, 'async_delegation': wakes.DELEGATION, 'completion': wakes.PROCESS,
                    'watch_match': wakes.PROCESS, 'watch_disabled': wakes.PROCESS, 'heartbeat': wakes.HEARTBEAT,
@@ -65,6 +68,18 @@ def turn_facts_mode(store):
     return profile_mode('turn_facts', store.scope.profile_dir)
 
 
+def came_through_holder(row) -> bool:
+    """A person's Discord message a holder handed this gateway. The holder forgets it once its row is stored and no
+    history is read again, so the row is the only copy: its turn is recorded and recovered whatever
+    ``records.turn_facts`` says. Only that: the queue's order stays the switch's."""
+    native = row['payload'].get('native_text_v1') or {}
+    if ('relay' not in (native.get('provenance') or {}) or 'automation' in native
+            or (native.get('source') or {}).get('platform') != 'discord'):
+        return False
+    from gateway.relay.holder_switch import process_has_holder
+    return process_has_holder()
+
+
 def admission_facts(store, payload, **who) -> AdmissionFacts | None:
     """``admit``'s ``facts``: only ``on`` stores them, since they decide the queue's order."""
     return input_facts(payload, **who) if turn_facts_mode(store) == 'on' else None
@@ -73,7 +88,7 @@ def admission_facts(store, payload, **who) -> AdmissionFacts | None:
 def turn_cause(store, rows) -> str | None:
     """``claim``'s ``turn_cause`` for the execution of *rows* (its head first), None while the switch is off. One
     that took a person's message in is a person's."""
-    if not rows or turn_facts_mode(store) == 'off':
+    if not rows or (turn_facts_mode(store) == 'off' and not any(map(came_through_holder, rows))):
         return None
     authors = [row.get('author_kind') or input_facts(
         row['payload'], principal_id=row['principal_id'], request_id=row['request_id']).author_kind for row in rows]

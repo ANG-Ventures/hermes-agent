@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any, AsyncIterator, Awaitable, Callable
 
+from gateway.kanban_home_link import held_unread
 from gateway.kanban_watchers_common import _to_thread_process_service, logger
 from gateway.kanban_watchers_notifier import MAX_SEND_FAILURES, finish_wakes, rewind_together, unwritten_settles
 from gateway.wake import WakeRefused
@@ -106,9 +107,10 @@ async def put_back(runner: Any, d: dict) -> None:
         await write_put_backs(runner)
 
 
-async def refund_wake(d: dict, refused: Exception) -> None:
+async def refund_wake(runner: Any, d: dict, refused: Exception) -> None:
     """The chat is alive and did not take the wake: give its recorded claims back, no attempt counted."""
-    logger.info("kanban notifier: wake for %s not taken, kept: %s", d["sub"]["task_id"], refused)
+    if not held_unread(runner, refused):
+        logger.info("kanban notifier: wake for %s not taken, kept: %s", d["sub"]["task_id"], refused)
     held = d.get("held")
     if held:
         from hermes_cli import kanban_wakes
@@ -123,7 +125,7 @@ async def wake_beside_line(runner: Any, d: dict, push: Callable[[], Awaitable[No
     try:
         await push()
     except WakeRefused as refused:
-        await refund_wake(d, refused)
+        await refund_wake(runner, d, refused)
         if not recorded:   # no record owes the wake: only the batch can bring it back
             await put_back(runner, d)
             return False

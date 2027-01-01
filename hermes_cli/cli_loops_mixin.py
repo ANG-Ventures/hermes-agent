@@ -10,6 +10,7 @@ import threading
 import time
 
 from agent.i18n import t
+from agent.redact_cards import mask_title
 from hermes_cli.gateway_client import GatewayClientError
 from rich.markup import escape as _escape
 from session_rules.automation import DEFAULT_MAX_TURNS
@@ -251,7 +252,7 @@ class CLILoopsMixin:
         # "empty after cleanup" error (SC-05).
         try:
             from persistence.conversation.sessions import sanitize_title
-            new_title = sanitize_title(raw_title)
+            new_title = sanitize_title(mask_title(raw_title))
         except ValueError as e:
             _cprint(f"  {e}")
             return True
@@ -959,8 +960,8 @@ class CLILoopsMixin:
                 pass
             _cprint(f"  {_DIM}{t('cli.loop.paused_interrupted')}{_RST}")
             return
-        decision = mgr.complete_tick("" if getattr(self, "_last_turn_failed", False)
-                                     else self._last_assistant_response_text())
+        decision = (mgr.complete_tick("", no_evidence=True) if getattr(self, "_last_turn_failed", False)
+                    else mgr.complete_tick(self._last_assistant_response_text()))
         # With the live-work dock up its loop row carries the countdown; the one-shot line would go stale.
         if (not _print_decision_message(decision) and decision.get("status") == "active"
                 and mgr.state is not None and getattr(self, "_subagent_monitor", None) is None):

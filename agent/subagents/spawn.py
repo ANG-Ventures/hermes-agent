@@ -29,7 +29,7 @@ logger = logging.getLogger(__name__)
 # ``agent.subagents.config``. Mutable flag globals live only in their owning module.
 from agent.subagents import child_run as _child_run  # a run's knobs are read, and patched, there
 from agent.subagents import config as delegate_tool_config
-from agent.subagents import auth_lock_retry, results_folder
+from agent.subagents import auth_lock_retry, card_event, results_folder
 from agent.subagents import live_log  # called through its owner so a rebinding of live_log.create_live_transcripts applies
 from agent.subagents.auto_resume import refuse_waiting_duplicates
 from agent.subagents.dispatch_receipts import admit
@@ -52,6 +52,7 @@ from agent.subagents import batch as _batch_mod
 from agent.subagents.batch import _Batch, _announce_batch, _capture_origin, _resolve_async_wake_sid, _run_batch, _settle_refused_transcripts
 from agent.subagents.child_starter import ChildStarter
 from agent.subagents.dispatch_state import FailureNotices, dispatch_note, drop_queued_child
+from agent.subagents.hang import ChildHung, NoFirstCall, calls_made, first_call_seconds, last_step, started_no_call, time_first_call
 from agent.subagents.progress import (
     DelegateEvent, SUBAGENT_FAILURE_STATUSES, _batch_prefix, _build_child_progress_callback,
     _build_child_system_prompt, _clean_error_text, _emit_parent_console, _quiet, _resolve_workspace_hint,
@@ -1315,14 +1316,6 @@ class _LateTurnStalled(Exception):
         self.reason = reason  # "hung" | "wall"
 
 
-class _ChildHung(TimeoutError):
-    """The child made no progress event for delegation.hung_child_seconds."""
-
-    def __init__(self, seconds: float) -> None:
-        super().__init__(f"no progress for {seconds:g}s")
-        self.seconds = seconds
-
-
 def _wait_child_turn(
     future: Any,
     child: Any,
@@ -1335,20 +1328,24 @@ def _wait_child_turn(
     ``FuturesTimeoutError`` exactly like ``future.result(timeout=...)``.
     ``hung_seconds`` is the liveness bound, independent of the budget: no
     progress event anywhere in the subtree for that long raises
-    ``_ChildHung``.
+    ``ChildHung``. ``delegation.first_call_seconds`` bounds the time before
+    the child's first model call; it raises ``NoFirstCall``.
     """
-    if not hung_seconds:
+    first_call = first_call_seconds()
+    if not hung_seconds and not first_call:
         return future.result(timeout=child_timeout)
     budget_deadline = (
         time.monotonic() + float(child_timeout) if child_timeout else None
     )
     outcome, raw = _supervise_child_future(
-        future, child, float(hung_seconds), budget_deadline, from_now=True
+        future, child, float(hung_seconds or "inf"), budget_deadline, from_now=True, first_call=first_call
     )
     if outcome == "done":
         return raw
+    if outcome == "no_first_call":
+        raise NoFirstCall(float(first_call or 0.0))
     if outcome == "hung":
-        raise _ChildHung(float(hung_seconds))
+        raise ChildHung(float(hung_seconds or 0.0))
     raise FuturesTimeoutError()
 
 
@@ -1359,6 +1356,7 @@ def _supervise_child_future(
     wall_deadline: Optional[float],
     *,
     from_now: bool = False,
+    first_call: Optional[float] = None,
 ) -> tuple[str, Any]:
     """Wait for a child turn's future under progress + absolute-wall bounds.
 
@@ -1371,10 +1369,14 @@ def _supervise_child_future(
     *from_now* starts the hang clock at the call instead of back-dating it by
     the subtree's existing idle time (a just-submitted turn whose agent was
     built long ago, e.g. queued behind max_concurrent_children).
+
+    *first_call* is the limit on the time before the child's first model call:
+    ``("no_first_call", None)``. No progress event restarts it: before the send
+    those are only wait tickers and retries (t_63cca41b).
     """
     poll = max(0.05, min(5.0, ceiling / 4.0))
-    last_sig = _progress_signature(child)
-    last_progress = time.monotonic() - (
+    last_sig, started = _progress_signature(child), time.monotonic()
+    last_progress = started - (
         0.0 if from_now else min(_subtree_idle_seconds(child), ceiling)
     )
     while True:
@@ -1394,6 +1396,8 @@ def _supervise_child_future(
                 # spun forever on a raised TimeoutError).
                 return "done", future.result()
         now = time.monotonic()
+        if first_call and now - started >= first_call and started_no_call(child):
+            return "no_first_call", None
         sig = _progress_signature(child)
         if sig != last_sig:
             last_sig, last_progress = sig, now
@@ -2150,7 +2154,7 @@ def _build_child_agent(
     # A route's toolset cap that names the delegation toolset is that opt-in, written by the route's author; a
     # continued child's saved toolsets carry it exactly when the child was an orchestrator. Either list without it
     # keeps the child a leaf (route_cap_error judges a cap with the same rule, agent/subagents/toolsets.py::child_role).
-    explicit_tools = toolsets or route_toolsets
+    explicit_tools = card_event.toolset_cap(parent_agent, toolsets or route_toolsets)
     if explicit_tools and (route_toolsets or session_id) and "delegation" in explicit_tools:
         requested_role = "orchestrator"
     effective_role = "leaf"
@@ -2183,9 +2187,9 @@ def _build_child_agent(
     # global. Only fallback policy follows the owner of a per-call route such
     # as auxiliary.review.
     delegation_cfg = delegate_tool_config._load_config()
-    # A route's cap applies to a fresh spawn; a continued child keeps its own resolved toolsets. An empty cap was
-    # already refused per task in resolve_task_routes (route_cap_error).
+    # A cap applies to a fresh spawn; a continued child keeps its resolved toolsets. route_cap_error refused an empty one.
     child_toolsets, child_disabled_toolsets = _resolve_child_toolsets(parent_agent, explicit_tools, effective_role)
+    child_toolsets = card_event.without_parent_mcp(parent_agent, child_toolsets, explicit_tools)
     child_prompt = _build_child_system_prompt(
         workspace_path=_resolve_workspace_hint(parent_agent), role=effective_role,
         max_spawn_depth=max_spawn, child_depth=child_depth, max_iterations=max_iterations,
@@ -2257,6 +2261,8 @@ def _build_child_agent(
             rt = _fork_rt
         if reasoning_override is not None:
             rt = {**rt, "reasoning_config": copy.deepcopy(reasoning_override)}
+        if card_event.is_helper_of(parent_agent):
+            rt = {**rt, "fallback_model": card_event.without_flagships(rt.get("fallback_model"))}
         # Default path (no fork) is byte-identical: keep the historical boot-attr forward (INV-5).
         child_prefill_messages: Any = getattr(parent_agent, "prefill_messages", None)
         # Which inheritance construction ACTUALLY delivered (None = none): a sign grant needs it (Prism 8283ee6dbefe).
@@ -2313,6 +2319,8 @@ def _build_child_agent(
             rt["provider"], None if profile_home is not None else parent_agent, rt["base_url"],
             effective_requested_provider=rt.get("requested_provider"),
         )
+    if card_event.is_helper_of(parent_agent):
+        card_event.limit(child)
     child._print_fn = getattr(parent_agent, "_print_fn", None)
     # An inherited launch key stays the child's credential too (#142362); a different key never matches it.
     child._launch_api_key = getattr(parent_agent, "_launch_api_key", None)
@@ -3082,12 +3090,8 @@ def _run_single_child(
                 _release_child_thread(child)
 
         _child_context = contextvars.copy_context()
-        _child_future = _submit_turn(
-            _timeout_executor,
-            child,
-            _child_context.run,
-            _run_with_thread_capture,
-        )
+        time_first_call(child)
+        _child_future = _submit_turn(_timeout_executor, child, _child_context.run, _run_with_thread_capture)
         try:
             result = _wait_child_turn(
                 _child_future, child, child_timeout, hung_seconds
@@ -3114,7 +3118,8 @@ def _run_single_child(
             # has live descendants) keeps running; report TIMED_OUT_RUNNING
             # with live handles so the caller waits/steers instead of
             # relaunching the same brief as a second concurrent tree.
-            _hung = isinstance(_timeout_exc, _ChildHung)
+            _hung = _timeout_exc if isinstance(_timeout_exc, ChildHung) else None
+            _step = last_step(child, _worker_thread_holder["t"]) if isinstance(_hung, NoFirstCall) else ""  # before the stop moves it
             if isinstance(
                 _timeout_exc, (FuturesTimeoutError, TimeoutError)
             ) and not _hung and not _child_future.done():
@@ -3183,12 +3188,7 @@ def _run_single_child(
             # diagnostic to help users (and us) see what the child was doing.
             # See #14726 — without this, 0-API-call hangs are black boxes.
             diagnostic_path: Optional[str] = None
-            child_api_calls = 0
-            try:
-                _summary = child.get_activity_summary()
-                child_api_calls = int(_summary.get("api_call_count", 0) or 0)
-            except Exception:
-                pass
+            child_api_calls = calls_made(child, _hung)
             if is_timeout and child_api_calls == 0:
                 diagnostic_path = _dump_subagent_timeout_diagnostic(
                     child=child,
@@ -3196,7 +3196,7 @@ def _run_single_child(
                     # is_timeout implies a cap was configured (result(timeout=None)
                     # never raises FuturesTimeoutError); guard for the type checker.
                     timeout_seconds=float(
-                        (hung_seconds if _hung else child_timeout) or 0.0
+                        (_hung.seconds if _hung else child_timeout) or 0.0
                     ),
                     duration_seconds=float(duration),
                     worker_thread=_worker_thread_holder.get("t"),
@@ -3209,16 +3209,17 @@ def _run_single_child(
                         diagnostic_path,
                     )
 
+            _status = _hung.status if _hung else "timeout" if is_timeout else "error"
             if child_progress_cb:
                 try:
                     child_progress_cb(
                         "subagent.complete",
-                        preview=(
-                            f"Timed out after {duration}s"
-                            if is_timeout
-                            else redact_child_text(str(_timeout_exc), force=False)
+                        preview=redact_child_text(
+                            _hung.notice(duration, _step) if _hung
+                            else f"Timed out after {duration}s" if is_timeout else str(_timeout_exc),
+                            force=False,
                         ),
-                        status="timeout" if is_timeout else "error",
+                        status=_status,
                         duration_seconds=duration,
                         summary="",
                         **({"handed_to_parent": True} if _handed_to_parent else {}),
@@ -3227,13 +3228,7 @@ def _run_single_child(
                     pass
 
             if _hung:
-                _err = (
-                    f"Subagent made no progress for {hung_seconds:g}s "
-                    f"(delegation.hung_child_seconds) with {child_api_calls} "
-                    f"API call(s) completed — blocked inside one API call or "
-                    f"one tool call (liveness heartbeats are not progress). "
-                    f"It was stopped."
-                )
+                _err = _hung.describe(child_api_calls, _step)
                 if diagnostic_path:
                     _err += f" Diagnostic: {diagnostic_path}"
             elif is_timeout:
@@ -3260,18 +3255,18 @@ def _run_single_child(
 
             _error_entry = {
                 "task_index": task_index,
-                "status": "timeout" if is_timeout else "error",
+                "status": _status,
                 "summary": None,
                 "error": _err,
-                "exit_reason": "timeout" if is_timeout else "error",
+                "exit_reason": _status,
                 "api_calls": child_api_calls,
                 "duration_seconds": duration,
                 "timeout_seconds": (
-                    hung_seconds if _hung else child_timeout if is_timeout else None
+                    _hung.seconds if _hung else child_timeout if is_timeout else None
                 ),
                 "timed_out_after_seconds": duration if is_timeout else None,
                 "timeout_phase": (
-                    "no_progress" if _hung
+                    _hung.phase if _hung
                     else "before_first_llm_call" if is_timeout and child_api_calls == 0
                     else "after_llm_calls" if is_timeout
                     else None
@@ -3518,8 +3513,6 @@ def _run_single_child(
             }
         )[:40]
 
-        _output_tail = _extract_output_tail(result, max_entries=8, max_chars=600)
-
         # Parent copy + live progress: scrub before anything is shortened (a cut can hide a secret's marker).
         summary = redact_summary(summary, isinstance(_output_schema, dict), False)
         entry = redact_child_result(entry, _output_schema, force=False)
@@ -3543,7 +3536,9 @@ def _run_single_child(
             "api_calls": int(api_calls) if isinstance(api_calls, (int, float)) else 0,
             "files_read": _files_read,
             "files_written": _files_written,
-            "output_tail": _output_tail,
+            "output_tail": _extract_output_tail(result, max_entries=8, max_chars=600),
+            # Without it the notice falls back to the child's own copy, which names its seat (t_afe3da49).
+            **({"failure_reason": entry["failure_reason"]} if entry.get("failure_reason") else {}),
         }
         if _cost_usd is not None:
             try:
@@ -4330,7 +4325,7 @@ def _build_children(
             child = _build_child_preserving_parent_tools(
                 task_index=i, goal=t["goal"], context=_child_context, max_iterations=max_iterations,
                 task_count=len(task_list), parent_agent=parent_agent, role=_normalize_role(t.get("role") or top_role),
-                **_route_overrides(route),
+                **_route_overrides(route), fallback_reason=route.creds.get("fallback_reason"),
                 # A spawn inherits the parent's toolsets (narrowed by a route cap); a continued child keeps its own.
                 **{"toolsets": None, "model": route.creds["model"], **(rebuild[i] if rebuild else {})},
                 delegation_id=live_deleg_id,
@@ -4569,7 +4564,7 @@ def _delegate_task_impl(
                     if not str(_dcfg.get("base_url") or "").strip():
                         from hermes_cli.model_registry import unpinned_lane_refusal
 
-                        _lane = str(_dcfg.get("provider") or "").strip() or getattr(parent_agent, "provider", None)
+                        _lane = delegate_tool_config._unpinned_child_lane(_dcfg, parent_agent, model)
                         _refusal = unpinned_lane_refusal(model, _lane)
                 except Exception as exc:
                     logger.warning("delegate_task: unpinned-lane check failed, proceeding: %s", exc)
@@ -5030,7 +5025,7 @@ def _delegate_task_impl(
                 max_iterations=effective_max_iter,
                 task_count=n_tasks,
                 parent_agent=_route_parent,
-                **_route_overrides(route),
+                **_route_overrides(route), fallback_reason=route.creds.get("fallback_reason"),
                 role=effective_role,
                 inherit_context=bool(
                     t.get("inherit_context")

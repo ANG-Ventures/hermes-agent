@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import hashlib
 import re
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Optional
 
-from gateway.kanban_wake_freshness import _FOLD_NOTE
+from agent.i18n import t
+from agent.redact_cards import _card_spans, cut_like
+from gateway.kanban_wake_freshness import _FOLD_NOTE, META_KEY, OBLIGATION_META_KEY
 
 #: Event metadata: the line a digest shows for this wake instead of the first line of its text.
 DIGEST_LINE_KEY = "wake_digest_line"
@@ -38,7 +40,13 @@ _SENTENCE_END = re.compile(r"[.!?](?=\s+[A-Z`\"(])")
 
 
 def _clip(text: str, limit: int) -> str:
-    return text if len(text) <= limit else text[:limit - 1] + "…"
+    """*text* cut to *limit*, before a card number the cut would go through: no mask knows a part of one, and another copy
+    of these words, masked, shows the four digits it lacks (Prism e430f3a0a9f7)."""
+    if len(text) <= limit:
+        return text
+    cut = limit - 1
+    numbers = ((groups[0][0], groups[-1][1]) for groups in _card_spans(text, strict=True, said=True))
+    return text[:min((start for start, end in numbers if start < cut < end), default=cut)] + "…"
 
 
 def _first_line(text: Any) -> str:
@@ -93,6 +101,34 @@ def line_text(event: Any) -> str:
     return meta.get(DIGEST_LINE_KEY) or _clip(_first_line(event.text), _LINE_MAX)
 
 
+def whole_line(event: Any) -> dict:
+    """Metadata: all that *event* says, as one line. Its handoff, review reason, red PR and unblocked children stand
+    below its first line, and a combined message is the only turn that carries them (Prism 2af0fa818d3f). A line its
+    producer built (PR first) leads. A child's read stands whole below the card lines: its first line is enough."""
+    if is_child_read(event.metadata):
+        return {DIGEST_LINE_KEY: _clip(_first_line(event.text), _ACTION_LINE_MAX)}
+    text = event.text or ""
+    # The paragraph the notifier ends every wake with; a deferred wake has a line below it. A quote of it stays.
+    before, guidance, after = text.rpartition("\n\n" + t("gateway.kanban.wake.guidance"))
+    if guidance and after[:1] in ("", "\n"):
+        text = before + after
+    said = " · ".join(ln.strip() for ln in text.splitlines() if ln.strip())
+    built = event.metadata.get(DIGEST_LINE_KEY)
+    return {DIGEST_LINE_KEY: f"{built} · {said}" if built else said}
+
+
+def set_line(line: dict, event: Any, *, keep_older: Any) -> None:
+    """*event* becomes the card's *line*. *keep_older*: the one it replaces is listed after it, newest first."""
+    if keep_older and line["text"]:
+        line["also"] = [line["text"], *line.get("also", ())]
+    line["text"] = line_text(event)
+
+
+def why_combined(state: dict) -> str:
+    return ("These wakes waited a short time to reach you as one message" if state.get("waited")
+            else "These wakes arrived past the session's wake budget")
+
+
 def as_reads(stored: Any) -> list:
     """Stored reads as a list. A saved row or digest line from before t_649f0706 holds them as one text: one read."""
     return [stored] if stored and isinstance(stored, str) else list(stored or [])
@@ -102,14 +138,15 @@ def _read_id(read: str) -> str:
     return hashlib.sha256(read.encode("utf-8", "surrogatepass")).hexdigest()[:12]
 
 
-def join_reads(kept: Any, more: Any, *, head: str = "", head_is_read: bool = False) -> list:
+def join_reads(kept: Any, more: Any, *, head: Optional[str] = None) -> list:
     """The children's reads a waiting wake carries, with *more*: each whole and once, by its last arrival (Prism
-    5d3b7d45f25e), the newest ``MAX_READS``, after the ids of those dropped, if any. *head*: the text shown above
-    them, one of the eight if it is a read. A read is its bare text (``base_text``), never a rendered slot."""
+    5d3b7d45f25e), the newest ``MAX_READS``, after the ids of those dropped, if any. *head*: the read shown above
+    them, one of the eight; None when the text there is a notice, also one that says the same as a read (Prism
+    37bdb50a70e8). A read is its bare text (``base_text``), never a rendered slot."""
     both = [*as_reads(kept), *as_reads(more)]
     reads = list(dict.fromkeys(read for read in reversed(both) if isinstance(read, str) and read != head))[::-1]
-    over = max(0, len(reads) - (MAX_READS - head_is_read))
-    shown = {_read_id(read) for read in (head, *reads[over:])}
+    over = max(0, len(reads) - (MAX_READS - (head is not None)))
+    shown = {_read_id(read) for read in (head, *reads[over:]) if read is not None}
     ids = [i for part in both if isinstance(part, list) for i in part] + [_read_id(read) for read in reads[:over]]
     dropped = [i for i in dict.fromkeys(ids) if i not in shown]
     return [dropped, *reads[over:]] if dropped else reads
@@ -130,7 +167,9 @@ def child_read_meta(items: Iterable[dict]) -> dict:
 def is_child_read(meta: dict) -> bool:
     """THE test for a child's read, in every store: the producer's marker; without one, the sub-kind ``boomerang``.
     That is an owner wake queued before the marker existed, or a control-socket wake that names itself so."""
-    return bool(meta.get(CHILD_READ_KEY, meta.get("wake_sub") == "boomerang"))
+    if CHILD_READ_KEY in meta:
+        return bool(meta[CHILD_READ_KEY])
+    return meta.get("wake_sub") == "boomerang"
 
 
 def base_text(event: Any) -> str:
@@ -145,11 +184,23 @@ def base_text(event: Any) -> str:
     return _FOLD_NOTE.sub("", text) if meta.get("wake_folded") else text
 
 
+def _own_read(event: Any) -> list:
+    return [base_text(event)] if is_child_read(getattr(event, "metadata", None) or {}) else []
+
+
 def child_reads(event: Any) -> list:
     """Every child's read *event* carries: those its slot kept, then its own text if it is one."""
-    meta = getattr(event, "metadata", None) or {}
-    own = [base_text(event)] if is_child_read(meta) else []
-    return join_reads(meta.get(KEPT_READS_KEY), own)
+    return join_reads((getattr(event, "metadata", None) or {}).get(KEPT_READS_KEY), _own_read(event))
+
+
+def line_reads(waiting: Any, event: Any, *, released: bool) -> list:
+    """The reads of a card's digest line, *waiting* there, with those of *event*. An event that arrives brings kept
+    reads only from before a restart, so they are older than the line's (Prism abfe63e01daa); its own text is the
+    newest. *released*: it waited behind the line, and all it carries is newer."""
+    if released:
+        return join_reads(waiting, child_reads(event))
+    kept = (getattr(event, "metadata", None) or {}).get(KEPT_READS_KEY)
+    return join_reads(kept, [*as_reads(waiting), *_own_read(event)])
 
 
 def reads_block(card: Any, reads: Any) -> str:
@@ -163,28 +214,63 @@ def with_reads(text: str, card: Any, reads: list) -> str:
     return f"{text}\n\n{reads_block(card, reads)}" if reads else text
 
 
+def repeats(meta: dict) -> dict:
+    """What *meta* repeats of a wake's words, beside the reads it keeps: of a card entry its text, not its ids."""
+    found = {key: meta[key] for key in (OBLIGATION_META_KEY, DIGEST_LINE_KEY) if meta.get(key)}
+    if cards := meta.get(META_KEY):
+        found[META_KEY] = [card.get("text") for card in cards]
+    return found
+
+
+def masked_cards(meta: dict, text: str, masked: str, hide: Callable[[str], str]) -> dict:
+    """Metadata: the card entries with their texts as *masked* shows them, *text* masked at the same length. So the
+    replay still finds the two equal and drops a wake that went stale (``kanban_wake_freshness.filter_event``). Where
+    *text* does not start with them (a combined message), each goes through *hide*."""
+    cards = meta.get(META_KEY)
+    if not cards:
+        return {}
+    texts = [card.get("text") or "" for card in cards]
+    shown = cut_like(masked, texts) if text.startswith("\n\n".join(texts)) else [hide(one) for one in texts]
+    return {META_KEY: [{**card, "text": one} for card, one in zip(cards, shown, strict=True)]}
+
+
+def masked_reads(meta: dict, text: str, masked: str, hide: Callable[[str], str]) -> list:
+    """The reads *meta* keeps, as *masked* shows them: *text*, which ends with them, masked at the same length. So the
+    replay still finds its block (``base_text``). In a text that does not end with them, each goes through *hide*."""
+    reads = as_reads(meta.get(KEPT_READS_KEY))
+    if not text.endswith(reads_block(meta.get("card_id"), reads)):
+        return [hide(read) if isinstance(read, str) else read for read in reads]
+    out, end = [], len(masked)
+    for read in reversed(reads):   # the ids of dropped reads, if any, come first
+        out.append(masked[end - len(read):end] if isinstance(read, str) else read)
+        end -= len(read) + len("\n\n")
+    return out[::-1]
+
+
 def keep_reads(meta: dict, old: Any, text: str) -> list:
     """*meta*, of the wake with *text* that takes the slot of *old*, takes over the reads waiting there; returns all
     it carries. The turn then reports a result, so a chat that hides warnings must not mute it (Prism c698d7787586), and it stays
     with the conversation the read is for: a /new ends it with the dropped-wake page, as in the saved queue."""
     own = as_reads(meta.get(KEPT_READS_KEY))   # a folded wake that a restart queued again
     waiting = child_reads(old)
-    if any(isinstance(read, str) and read != text and read not in own for read in waiting):
+    head = text if is_child_read(meta) else None
+    if any(isinstance(read, str) and read != head and read not in own for read in waiting):
         meta.pop("notification_category", None)
         if not meta.get("gateway_session_id"):
             meta.update({k: v for k, v in old.metadata.items() if k in _PIN_KEYS})
-    reads = join_reads(own, waiting, head=text, head_is_read=is_child_read(meta))
+    reads = join_reads(own, waiting, head=head)
     if reads:
         meta[KEPT_READS_KEY] = reads
     return reads
 
 
 def merge_card_line(cards: dict, card: str, line: dict) -> None:
-    """Fold another digest's *line* for *card* into *cards*. ``full`` holds the children's reads, the only full
-    copies: the merge never replaces one (Prism 4fbb1ac36284)."""
-    mine = cards.setdefault(card, {"text": line["text"], "kinds": []})
+    """Fold another digest's *line* for *card* into *cards*: what the earlier digest says, then what the later one
+    adds, since a line can be the only turn that says it (Prism dce53bd1a16a). ``full`` holds the children's reads,
+    the only full copies: the merge never replaces one (Prism 4fbb1ac36284)."""
+    mine = cards.setdefault(card, {"text": "", "kinds": []})
     mine["kinds"].extend(line["kinds"])
+    said = [*dict.fromkeys(text for one in (mine, line) for text in (one["text"], *one.get("also", ())))]
+    mine["text"], *mine["also"] = [text for text in said if text] or [""]
     if line.get("full"):
-        if not mine.get("full"):
-            mine["text"] = line["text"]
         mine["full"] = join_reads(mine.get("full"), line["full"])

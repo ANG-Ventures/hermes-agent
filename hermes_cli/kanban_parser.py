@@ -814,24 +814,32 @@ _SPECS = [
             _arg("--also", action="append", metavar="<ssh destination>",
                  help="Another computer whose `hermes kanban` calls must follow the board; repeatable"),
         ], help="Planned move of every board database, the attachments and the dispatcher to another computer"),
+        _cmd("recover", [
+            _arg("--ssh", default="", help="How this computer reaches the new home, for a move that planned no route"),
+            _arg("--remote-cmd", default="", help="The hermes command there (default: the move's own)"),
+        ], help="End a move that stopped half way (its process died, or a computer did not answer): asks the new "
+                "home whether it took the board and points the old home there, or back. `status` says when to run it"),
         _cmd("pack", [_arg("--final", action="store_true"), _arg("--release-running", action="store_true"),
-                      _arg("--to-home", default=""), _arg("--token", default="")], help=argparse.SUPPRESS),
-        _cmd("fit", help=argparse.SUPPRESS),
+                      _arg("--to-home", default=""), _arg("--to-root", default=""), _arg("--token", default=""),
+                      _arg("--reach", default=""),
+                      _arg("--remote-cmd", default=""), _arg("--mover", default="")], help=argparse.SUPPRESS),
+        _cmd("fit", [_arg("--token", default="")], help=argparse.SUPPRESS),
         _cmd("files-out", help=argparse.SUPPRESS),
-        _cmd("files-in", help=argparse.SUPPRESS),
+        _cmd("files-in", [_arg("--token", required=True)], help=argparse.SUPPRESS),
         _cmd("reaches", [_arg("--ssh", required=True), _arg("--remote-cmd", required=True),
                          _arg("--home", required=True)], help=argparse.SUPPRESS),
         _cmd("unpack", [_arg("--token", default="")], help=argparse.SUPPRESS),
         _cmd("settle", [_arg("--token", required=True)], help=argparse.SUPPRESS),
+        _cmd("asking", [_arg("--token", required=True)], help=argparse.SUPPRESS),
         _cmd("point", [_arg("--state", required=True, choices=("here", "away")), _arg("--home", default=""),
                        _arg("--ssh", default=""), _arg("--remote-cmd", default=""),
                        _arg("--epoch", type=int, default=0), _arg("--token", default=""),
-                       _arg("--origin", default="")], help=argparse.SUPPRESS),
+                       _arg("--origin", default=""), _arg("--not-moved", action="store_true")], help=argparse.SUPPRESS),
         _cmd("serve", help=argparse.SUPPRESS),
         _cmd("serve-piped", help=argparse.SUPPRESS),
         _cmd("serve-tool", help=argparse.SUPPRESS),
         _cmd("serve-reader", help=argparse.SUPPRESS),
-    ]), help="The computer the board and its dispatcher live on: `status`, and the planned `move`"),
+    ]), help="The computer the board and its dispatcher live on: `status`, the planned `move`, and `recover`"),
     # rehome (t_808bc8e6)
     _cmd("rehome", [
         _arg("task_id"),
@@ -896,6 +904,10 @@ _SPECS = [
         _arg("--force", action="store_true",
              help="Override the live-claim guard: complete a running, claimed task "
                   "even without owning its run (closes the worker's run)."),
+        _arg("--dry-run", action="store_true",
+             help="Run the close checks (follow-ups, receipt, PR, survivor, ...) and print each refusal, or OK, "
+                  "without closing the card or writing to the board or GitHub. Pass the flags of the real close: "
+                  "they are checked too. Exit 1 when the close would be refused."),
         _arg("--superseded-by", metavar="CARD|PR|SHA",
              help="Evidence pointer for a card whose premise was already satisfied elsewhere. "
                   "Closes it done with outcome 'superseded'; no --result/--summary required, "
@@ -922,6 +934,8 @@ _SPECS = [
                   "marks them ready so CI and Prism run, and routes the card to review, not done; "
                   "keep_draft (a stacked/pinned PR that must stay draft) closes it done only in the operator form; "
                   "a worker's own draft goes to review with the draft named."),
+        _arg("--expect-status", metavar="STATUS",
+             help="Compare-and-swap: complete only if the card still has this status when the close is written"),
         _arg("--abandon-routed-pr", metavar="REASON",
              help="Audited override: the card was routed to review on its own PR, that PR is still "
                   "OPEN, and the --survivor-pr/--survivor-ref claim names something else. Without "
@@ -1299,8 +1313,8 @@ _SPECS = [
             "voids it). A text holding a value a secret store knows is refused. Needs KANBAN_OPERATOR_TOKEN"),
     _cmd("records", setup=_records_setup, help="Typed card records: link a PR to its card (config records.<name>)"),
     _cmd("comment-archive", setup=_comment_archive_setup,
-         help="Linear backend: move the comments of old closed cards that Linear does not hold to kanban-archive.db, or "
-              "restore them"),
+         help="Linear backend: move the comments of old closed cards to kanban-archive.db (those Linear holds only on a "
+              "checkpoint_as_of board), or restore them"),
     _cmd("session-closeout", [
         _arg("session_ids", nargs="+", metavar="SESSION_ID",
              help="Session id(s) whose cards (tasks.session_id) are closed out; pass every id of the chat lineage"),
@@ -1368,27 +1382,17 @@ _SPECS = [
          help="Show the wake gate: wake or notify (host load / lane headroom)"),
     _cmd("notify-unsubscribe", [_TASK_ID, *_NOTIFY_TARGET], help="Remove a gateway subscription from a task"),
     _cmd("notify-repair", [
-        _arg("--dry-run", action="store_true", help="Report what would change without writing"),
+        _arg("--dry-run", action="store_true",
+             help="No effect: --dedupe only reports unless --apply is given"),
         _arg("--all-boards", action="store_true",
              help="Sweep every board DB (default + boards/*/kanban.db), not just the active board"),
         _arg("--dedupe", action="store_true",
-             help="Instead of the identity backfill: list cards with more than one "
-                  "subscription per platform, keep the card's home-session chat "
-                  "(else the oldest), drop the rest. Dry-run unless --apply."),
+             help="Required. List cards with more than one subscription per platform, keep the "
+                  "card's home-session chat (else the oldest), drop the rest. Dry-run unless --apply."),
         _arg("--apply", action="store_true",
              help="With --dedupe: delete the extra subscriptions."),
         _json_flag(),
-    ], help="Backfill missing key identity on legacy notify subscriptions", description=(
-        "Repairs legacy notify-sub rows missing user_id, user_id_alt, or scope_id. Without the "
-        "same identity fields as the creator, the wake injector can rebuild a SECOND session key "
-        "for the same chat — one no human can send to, which therefore never receives the "
-        "/reasoning or /model overrides the user set. The complete creator identity is read from "
-        "the gateway routing index: a row is repaired only when exactly ONE routing identity "
-        "exists for that chat, so the participant and workspace scope are unambiguous. A chat "
-        "with no per-user session (cron / CLI / home-channel origins, which are legitimately "
-        "user-less) is left alone — an identity is never invented. Idempotent and fill-a-hole "
-        "only: existing identity fields are never re-pointed."
-    )),
+    ], help="Drop duplicate notify subscriptions (--dedupe): one subscriber chat per card and platform"),
     _cmd("log", [_TASK_ID, _arg("--tail", type=int, help="Only print the last N bytes")],
          help="Print the worker log for a task (from <kanban-root>/kanban/logs/)"),
     _cmd("runs", [_TASK_ID, _json_flag(), *_run_state_args("filter runs by task_runs column")],
@@ -1471,12 +1475,12 @@ _SPECS = [
          help="Durable work obligations: open/claim/progress/resolve decision rows on a card",
          description="See docs/kanban-obligations.md for verbs, JSON shapes and exit codes."),
     _cmd("home-lint", [
-        _arg("--backfill", action="store_true", help="Stamp each homeless open card 'unhomed' + comment"),
-        _arg("--dry-run", action="store_true", help="With --backfill: list what would be stamped"),
+        _arg("--backfill", action="store_true", help=argparse.SUPPRESS),   # removed: parsed to say what replaced it
+        _arg("--dry-run", action="store_true", help=argparse.SUPPRESS),
         _json_flag(),
         _arg("--open-prs", action="store_true",
-             help="List done cards (last 7 days) whose result names a still-OPEN GitHub PR (exit 1 when any)"),
-    ], help="Report open cards with no home session (exit 1); --backfill stamps them 'unhomed'"),
+             help="Required. List done cards (last 7 days) whose result names a still-OPEN GitHub PR (exit 1 when any)"),
+    ], help="Report done cards whose PR is still open (--open-prs)"),
     _cmd("repair", [
         _json_flag(help="Emit the repair report as JSON"),
         _arg("--reclassify-quota-crashes", action="store_true",

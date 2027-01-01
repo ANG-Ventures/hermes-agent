@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import sqlite3
@@ -103,30 +104,75 @@ def test_a_second_claimant_works_on_the_pr_and_the_conflict_is_an_event_once(con
     assert _conflicts(conn, first) == []
 
 
-def test_off_writes_nothing(home, conn, capsys):
+def test_an_older_build_with_the_switch_off_writes_nothing(home, conn, capsys):
     rec.switch(home, prs="off")
-    tid = _card(conn)
-    kb.add_comment(conn, tid, "worker", _approve(MENTION))
-    _handback(conn, tid)
-    assert _cli("records", "pr-opened", REPO, "11", "--head-ref", f"w/{tid}-x") == 0
-    assert _cli("records", "pr-link", tid, OWN, "--role", "implements") == 1
+    with rec.older_writers():
+        tid = _card(conn)
+        kb.add_comment(conn, tid, "worker", _approve(MENTION))
+        _handback(conn, tid)
+        assert _cli("records", "pr-opened", REPO, "11", "--head-ref", f"w/{tid}-x") == 0
+        assert _cli("records", "pr-link", tid, OWN, "--role", "implements") == 1
     assert _rows(conn) == [] and "records.prs is off" in capsys.readouterr().err
 
 
-def test_a_failing_writer_keeps_the_board_write_in_shadow_and_fails_it_in_on(home, conn, monkeypatch, caplog):
+@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
+def test_a_failing_writer_fails_the_board_write_whatever_the_switch_says(home, conn, monkeypatch, mode):
     def half_then_fail(conn, task_id, ref, **kw):
         conn.execute("INSERT INTO card_prs (task_id, repo, number, role, source, created_at) "
                      "VALUES (?, 'x/y', 1, 'r', 's', 1)", (task_id,))
         raise sqlite3.OperationalError("boom")
+    rec.switch(home, prs=mode)
+    tid = _card(conn)
     monkeypatch.setattr(krp, "_link", half_then_fail)
-    a, b = _card(conn, "a"), _card(conn, "b")
-    _handback(conn, a)
-    assert kb.get_task(conn, a).status == "done" and _rows(conn) == []
-    assert [r.message for r in caplog.records if "failed in shadow" in r.message]
-    rec.switch(home, prs="on")
     with pytest.raises(sqlite3.OperationalError):
-        _handback(conn, b)
-    assert kb.get_task(conn, b).status == "running" and _rows(conn) == []
+        _handback(conn, tid)
+    assert kb.get_task(conn, tid).status == "running" and _rows(conn) == []
+    with rec.older_writers(), contextlib.nullcontext() if mode != "on" else pytest.raises(sqlite3.OperationalError):
+        _handback(conn, tid)
+    assert kb.get_task(conn, tid).status == ("running" if mode == "on" else "done") and _rows(conn) == []
+
+
+def _late(monkeypatch, act):
+    """``act`` runs after the commit of the next board write and before its shadow rows, which a
+    board only has while the break-glass is set."""
+    rec.switch(kb.kanban_home(), prs="shadow", mandatory_writes="shadow")
+    real = kr._own_transaction
+
+    def late(*args):
+        monkeypatch.setattr(kr, "_own_transaction", real)
+        act()
+        real(*args)
+    monkeypatch.setattr(kr, "_own_transaction", late)
+
+
+def test_a_shadow_row_that_fails_leaves_the_committed_board_write_and_one_warning(conn, monkeypatch, caplog):
+    """The table refuses the row, after the caller's commit: another connection already sees the hand-back."""
+    tid, seen = _card(conn), []
+    conn.execute("CREATE TRIGGER no BEFORE INSERT ON card_prs BEGIN SELECT RAISE(ABORT, 'no'); END")
+
+    def look():
+        with kb.connect_closing() as other:
+            seen.append((kb.get_task(other, tid).status, conn.in_transaction))
+    _late(monkeypatch, look)
+    _handback(conn, tid)
+    assert seen == [("done", False)] and kb.get_task(conn, tid).status == "done" and _rows(conn) == []
+    assert caplog.text.count("prs failed in shadow") == 1
+
+
+def test_a_shadow_row_tells_the_handback_it_was_made_for(conn, monkeypatch):
+    """Another process hands the card back again, with another PR, before the first row is written."""
+    tid = _card(conn)
+
+    def other_process():
+        with kb.connect_closing() as other:
+            other.execute("UPDATE task_runs SET metadata = ? WHERE task_id = ?", (json.dumps({"pr_url": MENTION}), tid))
+            assert kb.claim_review_task(other, tid)
+            _handback(other, tid, "request_review", pr=MENTION)
+    run = kb.get_task(conn, tid).current_run_id
+    _late(monkeypatch, other_process)
+    _handback(conn, tid, "request_review")
+    assert sorted(r[2:4] for r in _rows(conn)) == [(11, "implements"), (12, "implements")]
+    assert conn.execute("SELECT run_id FROM card_prs WHERE number = 11").fetchone()[0] == run
 
 
 def _send_back(conn, tid, **extra):
@@ -213,6 +259,60 @@ def test_a_park_on_a_successor_ends_the_closed_pr_s_row(conn):
     assert so.park(conn, tid, [{"closed": OWN, "successor": MENTION, "token": "CLOSED: SUPERSEDED-BY #12"}],
                    force=True, own_prs=[OWN])
     assert _rows(conn) == [_row(tid, 11, end="superseded"), _row(tid, 12)]
+
+
+@pytest.mark.parametrize("door", ["complete", "request_review"])
+@pytest.mark.parametrize("had", [None, "stamp", "no run"])
+def test_a_handback_between_a_commit_and_its_shadow_row_does_not_take_the_pr(conn, monkeypatch, door, had):
+    """The card that handed the PR back first implements it, as with the switch on, whoever writes its row first."""
+    first, second = _card(conn, "a"), _card(conn, "b")
+    if had == "no run":
+        second = kb.create_task(conn, title="b", assignee="worker")
+    elif had:
+        kb.add_comment(conn, first, "worker", _approve(OWN))
+
+    def other_process():
+        with kb.connect_closing() as other:
+            _handback(other, second, door)
+    _late(monkeypatch, other_process)
+    _handback(conn, first, door)
+    assert sorted(r[0:4:3] for r in _rows(conn)) == sorted([(first, "implements"), (second, "works_on")])
+    assert [(p["pr"], p["held_by"]) for p in _conflicts(conn, second)] == [(OWN.lower(), first)]
+    assert _conflicts(conn, first) == []
+
+
+@pytest.mark.parametrize("seconds, holder", [(1, "first"), (0, "second")])
+def test_a_branch_row_written_in_between_yields_only_when_it_is_surely_later(conn, monkeypatch, seconds, holder):
+    first, second = _card(conn, "a"), _card(conn, "b")
+
+    def opened():
+        assert _cli("records", "pr-opened", REPO, "11", "--head-ref", f"w/{second}-x") == 0
+        conn.execute("UPDATE card_prs SET created_at = created_at + ?", (seconds,))
+    monkeypatch.setattr(krp.time, "time", lambda: 1_700_000_000.5)
+    _late(monkeypatch, opened)
+    _handback(conn, first)
+    assert [r[0] for r in _rows(conn) if r[3] == "implements"] == [{"first": first, "second": second}[holder]]
+
+
+def test_a_correction_made_in_between_stands(conn, monkeypatch):
+    first, second = _card(conn, "a"), _card(conn, "b")
+    _operator(monkeypatch)
+    _late(monkeypatch, lambda: _cli("records", "pr-link", second, OWN, "--role", "implements"))
+    _handback(conn, first)
+    assert sorted(r[0:5:3] for r in _rows(conn)) == sorted([(first, "works_on"), (second, "implements")])
+
+
+def test_a_card_corrected_to_works_on_takes_the_pr_from_nobody(conn, monkeypatch):
+    first, second = _card(conn, "a"), _card(conn, "b")
+    _operator(monkeypatch)
+    assert _cli("records", "pr-link", first, OWN, "--role", "works_on") == 0
+
+    def other_process():
+        with kb.connect_closing() as other:
+            _handback(other, second)
+    _late(monkeypatch, other_process)
+    _handback(conn, first)
+    assert _rows(conn) == [_row(first, 11, "works_on", "verb"), _row(second, 11)]
 
 
 # --- comments -------------------------------------------------------------------------------------
@@ -312,8 +412,9 @@ def test_pr_opened_does_not_bring_back_a_superseded_pr_that_never_had_a_row(home
     from hermes_cli import kanban_superseded_open as so
 
     rec.switch(home, prs="off")
-    tid = _card(conn)
-    _handback(conn, tid, "request_review")
+    with rec.older_writers():
+        tid = _card(conn)
+        _handback(conn, tid, "request_review")
     rec.switch(home, prs="shadow")
     opened = ("records", "pr-opened", REPO, "11", "--head-ref", f"w/{tid}-x")
     assert so.park(conn, tid, [{"closed": OWN, "successor": MENTION, "token": "CLOSED: SUPERSEDED-BY #12"}],

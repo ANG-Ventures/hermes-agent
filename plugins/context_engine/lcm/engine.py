@@ -141,6 +141,7 @@ from .compaction import CompactionMixin
 from .reset_state import ResetStateMixin
 from .bypass import BypassMixin
 from .lifecycle_state import LifecycleStateStore
+from .own_store import is_own_store
 from .message_content import (
     normalize_content_value,
     stored_text_content_for_pattern_matching,
@@ -2390,6 +2391,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 current_tokens=current_tokens,
                 focus_topic=focus_topic,
             )
+        finally:
+            # Serves the map calls of one compaction; kept longer it holds the whole chat (frontier 0 after in-place).
+            self._stored_row_identity_cache = {}
         self._mark_compression_not_degraded()
         self._last_compression_made_progress = self._last_compression_status == "compacted"
         return strip_unbound_thinking(messages, compressed, self.provider, self.base_url)
@@ -3141,6 +3145,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 self._config.empty_lifecycle_gc_interval_hours,
             )
             and self._lifecycle.row_count() > self._config.empty_lifecycle_gc_threshold
+            and is_own_store(self._dag.opened_path, self._hermes_home)
         ):
             protected = {str(self._session_id)} if self._session_id else None
             max_age = self._config.empty_lifecycle_gc_max_age_hours
@@ -4909,18 +4914,11 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         #    0  → delete everything
         #    N  → keep nodes at depth >= N (e.g. 2 keeps d2+)
         retain = self._config.new_session_retain_depth
-        if self._session_id and retain != -1:
+        if self._session_id and retain != -1 and is_own_store(self._dag.opened_path, self._hermes_home):
             if retain == 0:
-                self._dag.delete_session_nodes(
-                    self._session_id,
-                    on_deleted_batch=self._purge_embeddings_for_nodes,
-                )
+                self._dag.delete_session_nodes(self._session_id, on_deleted_batch=self._purge_embeddings_for_nodes)
             else:
-                self._dag.delete_below_depth(
-                    self._session_id,
-                    retain,
-                    on_deleted_batch=self._purge_embeddings_for_nodes,
-                )
+                self._dag.delete_below_depth(self._session_id, retain, on_deleted_batch=self._purge_embeddings_for_nodes)
 
     def _purge_embeddings_for_nodes(
         self,
@@ -5017,6 +5015,10 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 new_session_id,
             )
             return 0
+        retain = self._config.new_session_retain_depth
+        if retain != -1 and not is_own_store(self._dag.opened_path, self._hermes_home):
+            # The reset dropped nothing here: what it would have dropped stays with the old session.
+            return self._dag.reassign_session_nodes(old_session_id, new_session_id, min_depth=retain) if retain else 0
         return self._dag.reassign_session_nodes(old_session_id, new_session_id)
 
     def rollover_session(

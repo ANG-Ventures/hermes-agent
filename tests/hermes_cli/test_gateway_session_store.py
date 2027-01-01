@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 
 import pytest
 
-from hermes_cli.gateway_client import GatewayClientError, GatewayRPCError
+from hermes_cli.gateway_client import BRANCH_RPC_TIMEOUT, GatewayClientError, GatewayRPCError
 from hermes_cli.gateway_connection import GatewayConnection
 from hermes_cli.gateway_session_store import GatewaySessionStore
 
@@ -88,6 +88,30 @@ def test_a_finite_run_creates_mains_oneshot_session_so_bare_c_finds_it(store, mo
         monkeypatch.delenv(name)
     GatewaySessionStore(db.connection).open_session(cli(), {})
     assert client.calls[-1][1]["source"] == "cli"
+
+
+@pytest.mark.parametrize(("finite", "answered"), [(True, True), (False, False)])
+def test_only_a_finite_run_outwaits_an_owner_slower_than_the_ordinary_budget(store, monkeypatch, finite, answered):
+    """`hermes chat -q` has nobody to try again, so its create waits longer than an interactive one."""
+    from hermes_cli import gateway_client, gateway_connection
+    for name in ("HERMES_SESSION_SOURCE", "HERMES_SESSION_SOURCE_EXPLICIT", "HERMES_SINGLE_QUERY_SESSION"):
+        monkeypatch.delenv(name, raising=False)
+    if finite:
+        monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "1")
+    db, client = store
+    owner = client.rpc
+
+    async def rpc(method, *, _timeout=None, **params):
+        if method == "session.create" and _timeout < gateway_client.FINITE_CREATE_RPC_TIMEOUT:
+            raise TimeoutError  # this owner answers a create only after the ordinary budget has run out
+        return await owner(method, _timeout=_timeout, **params)
+    client.rpc = rpc
+    if answered:
+        assert db.open_session(cli(), {}) == "local-new"
+    else:
+        with pytest.raises(GatewayClientError) as raised:
+            db.open_session(cli(), {})
+        assert str(raised.value) == gateway_connection.NO_ANSWER
 
 
 def _serving_sources(client):
@@ -546,6 +570,7 @@ def test_branch_session_id_is_the_gateway_branch_child(store):
 
     async def rpc(method, *, _timeout=None, **params):
         if method == "session.mutate" and params["operation"] == "branch":
+            assert _timeout == BRANCH_RPC_TIMEOUT  # the copy of a long chat outlives the default budget
             client.calls.append((method, params))
             client.known.add("local-child")
             return {"branched_session_id": "local-child", "copied_messages": 2}

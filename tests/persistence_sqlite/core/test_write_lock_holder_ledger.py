@@ -131,6 +131,7 @@ def test_ledger_names_the_public_method_that_held_the_lock(db, monkeypatch):
     db._execute_write(lambda conn: conn.execute("UPDATE sessions SET started_at=1, ended_at=2, end_reason='done'"))
     store = SimpleNamespace(holder=lambda: db)
     SQLiteSessionMaintenance(store).prune_sessions(older_than_days=90, media_root=str(db.db_path.parent / "media"))
+    lockowners._publish_deferred()  # the watchdog's tick
     rec = json.loads((_ledger(db.db_path) / f"{os.getpid()}.json").read_text(encoding="utf-8-sig"))
     assert rec["op"] == "prune_sessions", rec
 
@@ -308,6 +309,7 @@ def test_symlinked_ledger_is_skipped_and_its_target_never_pruned(db, tmp_path, m
     os.utime(victim, (old, old))
     _ledger(db.db_path).symlink_to(target, target_is_directory=True)
     create_session(db, "s1", "cli")
+    lockowners._publish_deferred()  # the watchdog's tick
     assert victim.exists()
     assert sorted(p.name for p in target.iterdir()) == ["123.json"]  # nothing written through the link
     assert lockowners.recent_ledger_holders(db.db_path, 60.0) == []
@@ -320,6 +322,7 @@ def test_group_writable_ledger_dir_is_skipped(db, monkeypatch):
     ledger.mkdir(mode=0o700)
     os.chmod(ledger, 0o777)
     create_session(db, "s1", "cli")
+    lockowners._publish_deferred()  # the watchdog's tick
     assert list(ledger.iterdir()) == []
 
 
@@ -332,6 +335,7 @@ def test_prune_removes_only_old_ledger_records(db, monkeypatch):
         (ledger / name).write_text("{}", encoding="utf-8")
         os.utime(ledger / name, (old, old))
     create_session(db, "s1", "cli")
+    lockowners._publish_deferred()  # the watchdog's tick
     names = sorted(p.name for p in ledger.iterdir())
     assert "99999.json" not in names and "notes.txt" in names and f"{os.getpid()}.json" in names, names
 
@@ -395,6 +399,7 @@ def test_long_hold_names_the_commit_phase_and_the_patch_body_is_short(db, monkey
     finally:
         db._conn = real
     assert live and "_write_model_config_patch" in live[0], live
+    lockowners._publish_deferred()  # the watchdog's tick
     rec = json.loads((_ledger(db.db_path) / f"{os.getpid()}.json").read_text(encoding="utf-8-sig"))
     assert rec["state"] == "released" and rec["op"] == "_write_model_config_patch", rec
     assert rec["commit_s"] >= 1.9, rec
@@ -416,6 +421,8 @@ def test_hold_marked_before_commit_republishes_the_commit_phase(db, monkeypatch)
     path = _ledger(db.db_path) / f"{os.getpid()}.json"
     assert "commit_since" not in json.loads(path.read_text(encoding="utf-8-sig"))
     lockowners.hold_committing(token)
+    for hold in lockowners._select_due_holds():  # the next tick, not the writer (t_45dbc53f)
+        lockowners._publish_holding(hold)
     rec = json.loads(path.read_text(encoding="utf-8-sig"))
     assert rec["state"] == "holding" and "commit_since" in rec, rec
     lockowners.hold_ended(token)

@@ -1017,7 +1017,11 @@ export function useMainApp(gw: GatewayClient) {
   const onEvent = useMemo(
     () =>
       createGatewayEventHandler({
-        composer: { setInput: composerActions.setInput, enqueue: composerActions.enqueue },
+        composer: {
+          enqueue: composerActions.enqueue,
+          markInserted: composerActions.markInserted,
+          setInput: composerActions.setInput
+        },
         gateway,
         session: {
           STARTUP_RESUME_ID,
@@ -1043,6 +1047,7 @@ export function useMainApp(gw: GatewayClient) {
       bellOnComplete,
       bellOnPrompt,
       composerActions.enqueue,
+      composerActions.markInserted,
       composerActions.setInput,
       gateway,
       panel,
@@ -1519,15 +1524,10 @@ export function useMainApp(gw: GatewayClient) {
    * reconciled against the tokens still in the text — deleting an
    * `[[ Image N ]]` is how the user unattaches it.
    */
-  const updateInput = useCallback<StateSetter<string>>(
-    next => {
-      composerActions.setInput(prev => {
-        const value = typeof next === 'function' ? next(prev) : next
-
-        composerActions.syncTokens(value)
-
-        return value
-      })
+  const updateInput = useCallback(
+    (value: string, undone = false) => {
+      composerActions.syncTokens(value, undone)
+      composerActions.setInput(value)
     },
     [composerActions]
   )
@@ -1541,6 +1541,7 @@ export function useMainApp(gw: GatewayClient) {
       handleTextPaste: composerActions.handleTextPaste,
       input: composerState.input,
       inputBuf: composerState.inputBuf,
+      lineUndoReset: composerActions.lineUndoReset,
       liveInputRef,
       pagerPageSize,
       pasteHint: composerState.pasteExpanded

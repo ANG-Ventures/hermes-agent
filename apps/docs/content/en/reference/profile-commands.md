@@ -278,9 +278,16 @@ database rejects the rewrite (a routing collision, a lock, or one of the two dat
 while the other succeeds), naming the database and error.
 
 With [`records.conversations`](../user-guide/configuration.mdx) in `shadow` or `on`, a rename that is on
-record as finished is not migrated again, so a later profile named `<old>` keeps its routes. The
+record as finished is not migrated again while a profile named `<old>` exists, so that later profile keeps
+its routes. Without such a profile the command moves what has come back under the old name. It leaves
+the conversation ids of a later `<old>` that was deleted as they are: only a conversation with a session
+in the renamed profile's own store, or with a route that is still under the old name, moves. The
 command also exits non-zero, and moves nothing, when the record of the rename is damaged, or when a
-profile named `<old>` exists again and no record says that this rename was finished.
+profile named `<old>` exists again and no record says that this rename was finished. A record does not
+count when the renamed profile went back to `<old>` after it: `profile.yaml` lists `<new>` as a former
+name that no record explains, or the profile's own sessions still have the name `<old>`. When the
+profile went back and forth on record before, and no session of that time is left, nothing can tell the
+two apart, and the command refuses too.
 
 **Example:**
 

@@ -271,6 +271,10 @@ class ProviderProfile:
     # Opt-in; it only lifts the aux-backend rule, ``supports_vision`` must still resolve True.
     native_images_over_aux_vision: bool = field(default=False, kw_only=True)
 
+    # True when the endpoint is a door every worker host runs itself and it reads no key: the plugin sets a placeholder in
+    # each process that loads it, so a kanban loop on a pool host needs no login sent (hermes_cli/kanban_loop_stub.py).
+    keyless_door: bool = field(default=False, kw_only=True)
+
     # Request SHAPES this lane cannot serve at all, independent of the model
     # (``"tools"``: a non-empty tools[]; ``"images"``: a native image part). A
     # relay face that answers such a request 400 declares it here (the claude-bpx
@@ -602,6 +606,14 @@ class ProviderProfile:
     def get_usage_cost(self, model: str, usage: Any) -> Any | None:
         """Optional CostResult from canonical usage; distinguish estimates from invoices."""
         return None
+
+    def owns_transcript_for(self, model: str | None) -> bool:
+        """Whether *model* on this provider is served by a lane that owns its transcript.
+
+        Default: ``self.owns_transcript``. Override it on a proxy that fronts several upstreams of
+        which only some are such a lane (cpa: Claude goes to a bridge, Codex, Grok and Kimi do not).
+        """
+        return self.owns_transcript
 
     def get_max_tokens(self, model: str | None) -> int | None:
         """Return the default max_tokens cap for *model*.

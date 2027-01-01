@@ -114,7 +114,6 @@ async def test_yolo_survives_gateway_restart_and_dies_at_session_boundary(tmp_pa
     def _runner():
         runner = _make_runner()
         runner.session_store = SessionStore(sessions_dir=tmp_path, config=GatewayConfig())
-        runner.session_store._db = None  # JSON routing index: the restart reads it back from disk
         return runner
 
     event = _make_event("chat-a")

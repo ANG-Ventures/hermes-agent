@@ -10,6 +10,14 @@ shadow   yes                  the old path, and compare
 on       yes                  the rows
 ======== ==================== =============================================
 
+``actors`` differs: every comment is stamped, in every mode and while no switch can be read (``kanban_actors``); its
+switch only tells the readers whether to use the stamps.
+``prs``, ``reviews`` and ``decisions`` (:data:`MANDATORY`) are written on every board, whatever their switch says, in the
+transaction of the board write: for them the switch chooses only what the readers use (:func:`write_mode`).
+``records.mandatory_writes: 'shadow'`` is the break-glass for a row that cannot be written: until it is taken out, the
+rows of all three are written after the commit and a failure is only logged. Any other value, no key and a config that
+cannot be read mean mandatory.
+
 Read from the board owner's ``config.yaml`` (``kanban_home()``) only, as written: a board is shared by every profile,
 so two profiles must never write one board under different modes. A record in ``PROFILE_NAMES`` is not on a board: it
 belongs to one profile and follows that profile's own ``config.yaml`` (:func:`profile_mode`).
@@ -45,10 +53,11 @@ PROFILE_NAMES = ("delegation_units",   # D3, tools/delegation_store/units.py
                  "cron_occurrences")   # A1, cron/jobs.py: the profile that owns the cron store
 
 _BOARD_NAMES = frozenset(NAMES)
+MANDATORY = frozenset({"prs", "reviews", "decisions"})   # their writers have no switch of their own
+BREAK_GLASS = "mandatory_writes"
 
 _log = logging.getLogger(__name__)
-_OFF: Mapping[str, Mode] = {name: "off" for name in NAMES + PROFILE_NAMES}
-_UNREAD: Mapping[str, Mode] = dict(_OFF)   # the same answers when no switch could be read: no config file, a broken one, or a bad ``records``
+_OFF: Mapping[str, Mode] = {**{name: "off" for name in NAMES + PROFILE_NAMES}, BREAK_GLASS: "on"}
 # One ``stat`` of a config answers every read of it for this long. A stat is 2 to 5 us, so 0.1 s keeps it under 0.01 %
 # of a caller's time, and under 1 % where the file system takes 1 ms for one.
 RECHECK_S = 0.1
@@ -88,12 +97,14 @@ def _parse(section: Any) -> Mapping[str, Mode]:
         return _OFF
     if not isinstance(section, dict):
         _log.warning("records is not a mapping; every record switch reads off")
-        return _UNREAD
+        return _OFF
     out = dict(_OFF)
     for name, value in section.items():
         if value is False:   # a bare off
             value = "off"
-        if name in out and value in MODES:
+        if name == BREAK_GLASS and value not in ("on", "shadow"):
+            _log.warning("records.%s: %r is neither 'on' nor 'shadow'; ignored (the rows stay mandatory)", name, value)
+        elif name in out and value in MODES:
             out[name] = value
         elif name in out and value is True:
             _log.warning("records.%s: a YAML boolean is not a mode; write 'on' in quotes (reads off)", name)
@@ -115,10 +126,10 @@ def _read(path: str, read_config: Callable[[Path], Any], *, fresh: bool = False)
     try:
         sig = file_signature(os.stat(path))
     except FileNotFoundError:
-        _CACHE[path] = (now, None, _UNREAD)
-        return _UNREAD
+        _CACHE[path] = (now, None, _OFF)
+        return _OFF
     except OSError:
-        return _UNREAD
+        return _OFF
     if cached is not None and cached[1] == sig:
         _CACHE[path] = (now, sig, cached[2])
         return cached[2]
@@ -130,7 +141,7 @@ def _read(path: str, read_config: Callable[[Path], Any], *, fresh: bool = False)
         if _WARNED.get(path) != sig:
             _WARNED[path] = sig
             _log.warning("records unreadable in %s (%s); every record switch reads off", path, type(exc).__name__)
-        return _UNREAD
+        return _OFF
     _CACHE[path] = (now, sig, out)
     return out
 
@@ -150,11 +161,9 @@ def mode(name: str, *, home: Path | None = None, fresh: bool = False) -> Mode:
     return _read(path, _board_owner_config, fresh=fresh)[name]
 
 
-def mode_if_read(name: str) -> Mode | None:
-    """:func:`mode` of a board record, or None where that is off only because no switch could be read. One read answers
-    both: a second one could find the config back."""
-    found = _read(_board_config(), _board_owner_config)
-    return None if found is _UNREAD else found[name]
+def write_mode(name: str) -> Mode:
+    """What the writer of a board record does. :func:`mode` is for its readers."""
+    return _read(_board_config(), _board_owner_config)[BREAK_GLASS] if name in MANDATORY else mode(name)
 
 
 def profile_mode(name: str, home: Path) -> Mode:

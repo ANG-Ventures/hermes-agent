@@ -9,7 +9,8 @@ Refusals:    ``--why`` prints what would refuse this call and the command that c
              example (:func:`schema_text`), never one field.
 Coverage:    ``request-changes --finding TEXT`` (repeatable) + ``--lens NAME=STATE`` BUILD the
              review_coverage JSON (findings = count, items, review_minutes from the review run's
-             clock, head_sha and pr (owner/repo#N) from the card's routed PR, batch_id).
+             clock, pr (owner/repo#N): the card's own PR the reason names, else its routed one, and
+             that PR's head_sha, batch_id).
              hermes-home's review_of_record.other_pr reads pr to scope send-backs to their PR.
              The JSON is an output; explicit --json keys override computed defaults.
 """
@@ -19,6 +20,7 @@ from __future__ import annotations
 import contextvars
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -270,8 +272,10 @@ def _read_text(args, verb: str) -> tuple[Optional[str], Optional[str]]:
             text = read_input(args.body_file)
         except OSError as exc:
             return None, f"--body-file: {exc}"
-    prose = inline_prose_refusal(verb, source, text)
-    return (None, prose) if prose else (text.strip(), None)
+    if prose := inline_prose_refusal(verb, source, text):
+        return None, prose
+    # A comment's records read the first line's indent: an indented marker is an example (t_dfc0d893).
+    return (re.sub(r"\A(?:[^\S\n]*\n)+", "", text).rstrip() if verb == "comment" else text.strip()), None
 
 
 def resolve_json(value: Optional[str], flag: str = "--json") -> tuple[Optional[dict], Optional[str]]:
@@ -382,9 +386,9 @@ def _lens_states(specs: list) -> tuple[dict, list]:
     return lenses, errors
 
 
-def _routed_pr_head(conn, task_id: str) -> tuple[Optional[str], Optional[str]]:
-    """``(head_sha, pr)`` of the card's routed/declared PR; ``(None, None)`` when it has none,
-    ``(None, pr)`` when it has one whose head could not be read."""
+def _routed_pr_head(conn, task_id: str, named: Any = None) -> tuple[Optional[str], Optional[str]]:
+    """``(head_sha, pr)`` of ``named``, else of the card's routed/declared PR; ``(None, None)`` when it has none,
+    ``(None, pr)`` when there is one whose head could not be read."""
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_records_prs as prs
     from hermes_cli.kanban_open_pr import extract_pr_refs, implementing_refs, read_prs, recorded_pr_refs, split_fleet
@@ -414,7 +418,7 @@ def _routed_pr_head(conn, task_id: str) -> tuple[Optional[str], Optional[str]]:
             return active
         return latest({(ref.repo, ref.number): ref for ref in active}) or active
 
-    refs = read_prs(task_id, "routed", latest, routed)
+    refs = [named] if named else read_prs(task_id, "routed", latest, routed)
     if not refs:
         return None, None
     ref = refs[0]
@@ -441,8 +445,20 @@ def _review_minutes(conn, task_id: str) -> int:
     return max(0, min(kb._REVIEW_MINUTES_MAX, int((time.time() - run.started_at) // 60)))
 
 
+def _judged_pr(conn, task_id: str, overrides: dict, reason: str, items: list) -> Any:
+    """The PR a send-back is about: the one its ``--json`` names, else the card's own one its reason opens with
+    (:func:`pr_of_reason`), else None."""
+    from hermes_cli.kanban_open_pr import extract_pr_refs
+    from hermes_cli.kanban_records_reviews import pr_of_reason
+
+    if "pr" not in overrides:
+        return pr_of_reason(conn, task_id, reason, "\n".join(items))
+    refs = extract_pr_refs(str(overrides["pr"] or ""))
+    return refs[0] if len(refs) == 1 else None
+
+
 def build_coverage(conn, task_id: str, *, findings: list, lens_specs: list,
-                   overrides: Optional[dict]) -> tuple[Optional[str], Optional[str]]:
+                   overrides: Optional[dict], reason: str = "") -> tuple[Optional[str], Optional[str]]:
     """``(coverage_json, error)``: the flat form, computed defaults, ``--json`` keys win."""
     lenses, errors = _lens_states(lens_specs)
     overrides = dict(overrides or {})
@@ -453,7 +469,7 @@ def build_coverage(conn, task_id: str, *, findings: list, lens_specs: list,
     if items:
         record["findings"], record["items"] = len(items), items
     if "head_sha" not in overrides or "pr" not in overrides:
-        head, pr = _routed_pr_head(conn, task_id)
+        head, pr = _routed_pr_head(conn, task_id, _judged_pr(conn, task_id, overrides, reason, items))
         if pr is not None and "pr" not in overrides:
             record["pr"] = pr
         if "head_sha" not in overrides:

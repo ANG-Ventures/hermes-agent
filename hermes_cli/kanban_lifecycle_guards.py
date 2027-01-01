@@ -42,11 +42,9 @@ def install(conn: sqlite3.Connection) -> None:
 
 
 def install_session(conn: sqlite3.Connection) -> None:
-    """Per connection, unless ``records.reviews`` is off as it opens: the raw moves of a card into and out of review
-    reach its review cycle (ontology D1 A2). In: the hand-off that ``tasks_review_handoff*`` made up, with no
-    implementer. TEMP triggers, because in the file they would break every writer without the function. They name no
-    record table, and no exception leaves the function in ``shadow``, so a cycle that cannot be written does not fail
-    the status write."""
+    """Per connection: the raw moves of a card into and out of review reach its review cycle (ontology D1 A2). In: the
+    hand-off that ``tasks_review_handoff*`` made up, with no implementer. TEMP triggers, because in the file they would
+    break every writer without the function. A cycle that cannot be written fails the status write."""
     from hermes_cli import record_switch
 
     # The persistent guard must work for raw SQLite writers too. Refresh its
@@ -54,9 +52,9 @@ def install_session(conn: sqlite3.Connection) -> None:
     guard = conn.execute("SELECT sql FROM sqlite_master WHERE name='tasks_scheduled_wake_update'").fetchone()
     if guard and ('task_waits' in guard[0]) != (record_switch.mode('waits') == 'on'):
         install(conn)
-    if record_switch.mode("reviews") == "off":
+    if record_switch.write_mode("reviews") == "off":
         return
-    from hermes_cli.kanban_records import failed, left_review
+    from hermes_cli.kanban_records import failed, left_review, refused_in_trigger
     from hermes_cli.kanban_records_reviews import record_entry, record_exit
 
     own = weakref.ref(conn)   # the connection owns the function: no cycle that keeps it open
@@ -64,7 +62,7 @@ def install_session(conn: sqlite3.Connection) -> None:
     def moved(task_id: str, event_id: Optional[int], reviewer: Optional[str], at: Optional[int]) -> None:
         mode = "shadow"
         try:
-            mode, caller = record_switch.mode("reviews"), own()
+            mode, caller = record_switch.write_mode("reviews"), own()
             if mode == "off" or caller is None:
                 return
             if event_id is None or at is None:
@@ -74,6 +72,7 @@ def install_session(conn: sqlite3.Connection) -> None:
                 record_entry(caller, task_id, event_id, reviewer, at)
         except BaseException as exc:   # SQLite would fail the board's statement for any of them
             if mode == "on":
+                refused_in_trigger(exc)
                 raise
             failed("reviews", exc)
 
@@ -129,7 +128,9 @@ def _trigger_definitions() -> dict[str, str]:
                 SELECT RAISE(ABORT, 'scheduled needs a wake time');
             END
         """.strip()
-    definitions["tasks_review_handoff_insert"] = """
+    review_exits = """(SELECT COALESCE(max(id), 0) FROM task_status_audit
+                    WHERE task_id=NEW.id AND old_status='review' AND new_status!='review'{})"""
+    definitions["tasks_review_handoff_insert"] = f"""
         CREATE TRIGGER tasks_review_handoff_insert
         AFTER INSERT ON tasks
         WHEN NEW.status = 'review'
@@ -138,8 +139,7 @@ def _trigger_definitions() -> dict[str, str]:
             VALUES(NEW.id, 'review_requested', json_object(
                 'implementer', COALESCE(NEW.assignee, 'human:operator'),
                 'reviewer', NEW.assignee, 'source', 'lifecycle_entry_repair',
-                'review_exit_id', (SELECT COALESCE(max(id), 0) FROM task_status_audit
-                    WHERE task_id=NEW.id AND old_status='review' AND new_status!='review')),
+                'review_exit_id', {review_exits.format('')}),
                 CAST(strftime('%s','now') AS INTEGER));
         END
     """.strip()
@@ -148,10 +148,17 @@ def _trigger_definitions() -> dict[str, str]:
     # implementer, so no repair handoff is written for it (t_c2a562c9; regression from #177). The run's role says so
     # too: with ``records.reviews`` on, a run whose ``claimed`` event is gone still retries as a review. With the
     # hand-off event gone as well, the name comes from the runs that were no review (t_4dbe4616). A hand-off that
-    # names nobody still is the review's own: the retry must not make a name up.
+    # names nobody still is the review's own: the retry must not make a name up. Only a hand-off of this round counts
+    # (t_2b287fad): it was written after the last exit from review before somebody could last build the card, in ready or
+    # in a run that was no review. A review that waited and goes on is the same round.
     review_claims = """SELECT c.run_id FROM task_events c WHERE c.task_id=NEW.id AND c.run_id IS NOT NULL
                          AND c.kind='claimed' AND json_valid(c.payload)
                          AND json_extract(c.payload, '$.source_status')='review'"""
+    review_run = f"""({{0}} IN ({review_claims}) OR EXISTS (
+                         SELECT 1 FROM task_runs r WHERE r.id={{0}} AND r.task_id=NEW.id AND r.role='review'))"""
+    before_the_round = f"""AND id < (SELECT max(a.id) FROM task_status_audit a
+                     WHERE a.task_id=NEW.id AND a.old_status IN ('ready','running') AND a.new_status!=a.old_status
+                     AND {review_run.format('a.old_run_id')} IS NOT 1)"""
     definitions["tasks_review_handoff"] = f"""
         CREATE TRIGGER tasks_review_handoff
         AFTER UPDATE OF status ON tasks
@@ -162,11 +169,10 @@ def _trigger_definitions() -> dict[str, str]:
             AND json_valid(payload)
             AND (length(json_extract(payload, '$.implementer')) > 0
                  AND COALESCE(json_extract(payload, '$.review_exit_id'), 0) =
-                (SELECT COALESCE(max(id), 0) FROM task_status_audit
-                 WHERE task_id=NEW.id AND old_status='review' AND new_status!='review')
-              OR OLD.current_run_id IN ({review_claims})
-              OR EXISTS (SELECT 1 FROM task_runs r WHERE r.id=OLD.current_run_id
-                         AND r.task_id=NEW.id AND r.role='review'))
+                {review_exits.format('')}
+              OR {review_run.format('OLD.current_run_id')}
+                 AND COALESCE(json_extract(payload, '$.review_exit_id'), 0) >=
+                {review_exits.format(' ' + before_the_round)})
           )
         BEGIN
             INSERT INTO task_events(task_id, kind, payload, created_at)
@@ -181,8 +187,7 @@ def _trigger_definitions() -> dict[str, str]:
                           AND OLD.assignee != 'human' AND OLD.assignee NOT LIKE 'human:%'
                          THEN OLD.assignee END, 'human:operator'),
                 'reviewer', NEW.assignee, 'source', 'lifecycle_entry_repair',
-                'review_exit_id', (SELECT COALESCE(max(id), 0) FROM task_status_audit
-                    WHERE task_id=NEW.id AND old_status='review' AND new_status!='review')),
+                'review_exit_id', {review_exits.format('')}),
                 CAST(strftime('%s','now') AS INTEGER));
         END
     """.strip()

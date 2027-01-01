@@ -323,16 +323,27 @@ def test_alerts_override_is_not_subscriber_delivery(rig, monkeypatch):
 
 
 def test_away_gateway_resolves_before_home_claim(rig, monkeypatch):
-    from hermes_cli import kanban_coordinator as co
+    from hermes_cli import kanban_coordinator as co, kanban_wakes
     import json
     def at_home(op, pointer, **kwargs):
         with monkeypatch.context() as m:
             m.setattr(co, "away", lambda: None)
             m.setattr(conversations, "get", lambda cid: None)
             fn = {"notify-pending": notifier.home_pending, "notify-claim": notifier.home_claim,
-                  "notify-facts": notifier.home_facts}[op]
+                  "notify-facts": notifier.home_facts, "gateway-wakes": kanban_wakes.gateway_op}[op]
             return json.loads(json.dumps(fn(**json.loads(json.dumps(kwargs)))))
     monkeypatch.setattr(co, "away", lambda: co.Pointer(co.AWAY, "remote"))
     monkeypatch.setattr(co, "at_home", at_home)
     batch, = notifier._notifier_collect(rig.runner(), kb, notifier_profile="default", gc_due=False, gc_retention_days=0)
     assert batch["wake"]["recipient"] == rig.cid and rig.states() == [("owed",)]
+
+
+def test_a_tick_asks_for_a_chat_once_however_many_cards_it_follows(rig, monkeypatch):
+    rig.tick()
+    for _ in range(4):
+        tid = _human_review_task()
+        rig.sql(f"UPDATE kanban_notify_subs SET conversation_id='{rig.cid}', user_id=NULL WHERE task_id='{tid}'")
+    asked, get = [], conversations.get
+    monkeypatch.setattr(conversations, "get", lambda cid: asked.append(cid) or get(cid))
+    found = notifier._notifier_collect(rig.runner(), kb, notifier_profile="default", gc_due=False, gc_retention_days=0)
+    assert [d["wake"]["recipient"] for d in found] == [rig.cid] * 4 and asked == [rig.cid]

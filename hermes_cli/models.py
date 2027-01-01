@@ -31,6 +31,8 @@ if TYPE_CHECKING:
 
 from agent.proxy_bypass import is_loopback_host
 from agent.bedrock_service_tiers import BEDROCK_ULTRAFAST_ROUTES, bedrock_fast_mode_overrides
+from hermes_cli.models_fast_regions import is_openai_fast_model
+from hermes_cli.provider_ids import id_of_catalog_key
 from hermes_cli.route_identity import normalize_route_base_url
 from hermes_cli.version_info import hermes_user_agent
 from hermes_cli.models_catalog_static import (
@@ -46,7 +48,6 @@ from hermes_cli.models_catalog_static import (
     _BORROWED_MODEL_PROVIDERS,
     _LIVE_FIRST_PICKER_PROVIDERS,
     _MODELS_DEV_PREFERRED,
-    _OPENAI_FAST_MODE_PREFIXES,
     _PROVIDER_ALIASES,
     _PROVIDER_LABELS,
     _PROVIDER_MODELS,
@@ -1480,7 +1481,8 @@ def normalize_provider(provider: Optional[str]) -> str:
     """Normalize provider aliases to canonical ids. ``"auto"`` passes through — use
     ``hermes_cli.auth.resolve_provider()`` to resolve it from credentials."""
     normalized = (provider or "openrouter").strip().lower()
-    return _PROVIDER_ALIASES.get(normalized, normalized)
+    # A saved id may be a catalogue key the alias view leaves out because it is also a model name.
+    return _PROVIDER_ALIASES.get(normalized) or id_of_catalog_key(normalized)
 
 
 def provider_label(provider: Optional[str]) -> str:
@@ -1491,13 +1493,6 @@ def provider_label(provider: Optional[str]) -> str:
         return "Auto"
     normalized = normalize_provider(normalized)
     return _PROVIDER_LABELS.get(normalized, original or "OpenRouter")
-
-
-def _is_openai_fast_model(model_id: Optional[str]) -> bool:
-    """OpenAI flagship eligible for Priority Processing. Codex-series excluded — the Codex Responses
-    API doesn't accept ``service_tier``."""
-    base = _strip_vendor_prefix(str(model_id or "")).split(":")[0]
-    return bool(base) and "codex" not in base and base.startswith(tuple(_OPENAI_FAST_MODE_PREFIXES))
 
 
 def _strip_vendor_prefix(model_id: str) -> str:
@@ -1844,7 +1839,7 @@ def model_supports_fast_mode(model_id: Optional[str], *, provider: Optional[str]
         return normalize_provider(provider) == "bedrock" and bedrock_fast_mode_overrides(model_id, base_url, "ultrafast") is not None
     return (
         _is_anthropic_fast_model(model_id)
-        or _is_openai_fast_model(model_id)
+        or is_openai_fast_model(model_id)
         or is_grok_46_family(str(model_id or "")))
 
 
@@ -2104,12 +2099,10 @@ def _nous_catalog(normalized: str, force_refresh: bool) -> Optional[list[str]]:
 
 
 def _api_key_credentials(normalized: str) -> tuple[str, str]:
-    """``(api_key, base_url)`` from ``resolve_api_key_provider_credentials``; empty strings on any miss."""
+    """``(api_key, base_url)`` a catalog probe uses together; empty strings on any miss."""
     try:
-        from hermes_cli.auth import resolve_api_key_provider_credentials
-
-        creds = resolve_api_key_provider_credentials(normalized)
-        return str(creds.get("api_key") or "").strip(), str(creds.get("base_url") or "").strip()
+        from hermes_cli.runtime_provider import listing_credentials
+        return listing_credentials(normalized, _get_model_config_dict())
     except Exception:
         return "", ""
 
@@ -2248,7 +2241,8 @@ _PROVIDER_CATALOG_FETCHERS: dict[str, Any] = {
     # DeepInfra's generic /models mixes chat, image, video, speech and embedding models; the tagged
     # catalog helper is the only safe source for the chat picker, including its empty/failure result.
     "deepinfra": lambda normalized, force_refresh: _fetch_deepinfra_models(force_refresh=force_refresh) or [],
-    "ollama-cloud": lambda normalized, force_refresh: fetch_ollama_cloud_models(force_refresh=force_refresh) or None,
+    "ollama-cloud": lambda normalized, force_refresh: fetch_ollama_cloud_models(
+        *_api_key_credentials(normalized), force_refresh=force_refresh) or None,
     "openai": _openai_catalog,
     "openai-api": _openai_catalog,
     "custom": _custom_catalog,
@@ -2386,6 +2380,7 @@ def _configured_relay_base_url(provider: str, *, respect_opt_in: bool = True) ->
     # canonical URLs, and OAuth providers (Codex) need native discovery.
     try:
         from hermes_cli.auth import PROVIDER_REGISTRY
+        from hermes_cli.runtime_provider import config_url_takes_key
         from providers import get_provider_profile
 
         profile = get_provider_profile(normalized)
@@ -2397,9 +2392,10 @@ def _configured_relay_base_url(provider: str, *, respect_opt_in: bool = True) ->
         profile_url = getattr(profile, "base_url", "")
         registry_url = getattr(PROVIDER_REGISTRY.get(normalized), "inference_base_url", "")
         canonical = {normalize_route_base_url(u) for u in (profile_url, registry_url) if u}
+        relayed = normalize_route_base_url(base_url) not in canonical and config_url_takes_key(normalized, model_cfg, base_url)
     except Exception:
         return base_url  # lookup failed: stay a relay, never widening where credentials go
-    return "" if normalize_route_base_url(base_url) in canonical else base_url
+    return base_url if relayed else ""
 
 
 def _relay_model_catalog(normalized: str, relay: str) -> Optional[list[str]]:
@@ -2603,10 +2599,10 @@ def _credential_fingerprint(provider: str) -> str:
 
     # Azure Foundry deployments are per-resource and the wizard writes only model.base_url, so a
     # resource switch under the same key must not serve the previous resource's catalog (#27989).
-    if provider == "azure-foundry":
+    if provider in ("azure-foundry", "gmi", "stepfun"):  # the last two list model.base_url in their own fetchers
         try:
             from hermes_cli.runtime_provider import _config_base_url_for_provider
-            parts.append(f"effective_base={_config_base_url_for_provider(_get_model_config_dict(), 'azure-foundry')}")
+            parts.append(f"effective_base={_config_base_url_for_provider(_get_model_config_dict(), provider)}")
         except Exception:
             pass
 

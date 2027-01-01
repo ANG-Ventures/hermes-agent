@@ -211,6 +211,10 @@ class InMemoryRoutingRepository:
     def load_routing_entries(self, *, routing_scope: str = "") -> dict[str, str]:
         return {key: _entry_text(key, route) for key, route in self._index().get(routing_scope, {}).items()}
 
+    def routes_of_key(self, session_key: str) -> dict[str, str]:
+        return {routing_scope: _entry_text(session_key, entries[session_key])
+                for routing_scope, entries in self._index().items() if session_key in entries}
+
     def routing_entry_for_session(self, session_id: str) -> Mapping[str, JsonValue] | None:
         for entries in self._index().values():
             for key, route in entries.items():
@@ -343,6 +347,11 @@ class InMemoryRoutingRepository:
             for boundary in boundaries
         )
 
+    @staticmethod
+    def _scope(record: SessionRecord) -> Optional[str]:
+        origin = record.origin or {}
+        return origin.get("scope_id") or origin.get("guild_id") or None
+
     def latest_session_for_peer(
         self,
         *,
@@ -352,6 +361,7 @@ class InMemoryRoutingRepository:
         chat_id: str | None = None,
         chat_type: str | None = None,
         thread_id: str | None = None,
+        scope_id: str | None = None,
     ) -> RecoveredPeerSession | None:
         if not session_key:
             return None
@@ -359,12 +369,15 @@ class InMemoryRoutingRepository:
         records = [record for record, _row in rows.values()]
         keyed = [record for record in records if record.session_key == session_key and record.source == source]
         exact = [
-            (self._has_messages(record, rows[record.session_id][1]), self._recency(record), record)
+            (scope_id and self._scope(record), self._has_messages(record, rows[record.session_id][1]), self._recency(record), record)
             for record in keyed
-            if self._recoverable(record) and not self._fenced(record, keyed)
+            if self._recoverable(record) and not self._fenced(record, [
+                row for row in keyed
+                if not scope_id or None in (self._scope(row), self._scope(record)) or self._scope(row) == self._scope(record)])
+            and (not scope_id or self._scope(record) in (None, scope_id))
         ]
         if exact:
-            has_messages, _recency, winner = max(exact, key=lambda item: (item[0], item[1]))
+            _own, has_messages, _recency, winner = max(exact, key=lambda item: (bool(item[0]), item[1], item[2]))
             return RecoveredPeerSession(session=winner, has_messages=has_messages)
         if chat_id is None or chat_type is None:
             return None

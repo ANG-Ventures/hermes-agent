@@ -189,15 +189,16 @@ def _published_values(home: str) -> list[str]:
     return values
 
 
-def redact_secret_source_values(text: str) -> str:
-    """Exact-substring scrub of the current profile's applied secret-source values and its credential files'. While
+def redact_secret_source_values(text: str, home: str | None = None) -> str:
+    """Exact-substring scrub of a profile's applied secret-source values and its credential files'. *home*: its
+    ``hermes_home_key``; the current profile's by default. While
     ``agent.redact.egress_rules`` judges a text the files are left out: its answer must not depend on the profile."""
     if not isinstance(text, str) or not text:
         return text
     from agent.redact_vault_values import _JUDGING
     from hermes_constants import hermes_home_key
 
-    home, judging = hermes_home_key(), _JUDGING.get()
+    home, judging = home or hermes_home_key(), _JUDGING.get()
     for value in _published_values(home) if judging else secret_source_values(home):
         if value in text:
             text = text.replace(value, REDACTED_SECRET_SOURCE_VALUE)

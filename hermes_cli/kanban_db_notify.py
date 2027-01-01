@@ -12,8 +12,8 @@ import sqlite3
 import sys
 import threading
 import time
-from contextlib import closing
-from dataclasses import dataclass
+from contextlib import closing, nullcontext
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 from typing import Callable
@@ -29,6 +29,7 @@ if TYPE_CHECKING:
 
 # The three plain modes are the only STORED modes.
 from hermes_cli.kanban_constants import BOOMERANG_REQUEST_MODES, NOTIFY_DELIVERY_MODES as _NOTIFY_DELIVERY_MODES
+from hermes_cli.kanban_records_schema import _CLOSED
 # Modes that start an agent turn in the subscriber's session.
 NOTIFY_WAKE_MODES = ("notify+wake", "wake")
 
@@ -554,7 +555,7 @@ def add_notify_sub(
     insert_chat_type = chat_type or "dm"
     now = int(time.time())
     outcome = "added"
-    with _kbc.write_txn(conn):
+    with _kbc.write_txn(conn, allow_nested=True):
         if not also:
             decision, others = _notify_sub_admission(
                 conn, task_id=task_id, platform=platform, chat_id=chat_id,
@@ -756,6 +757,41 @@ def add_notify_sub(
             )
     record_home(conn, task_id)
     return outcome
+
+
+def resubscribe_home(conn: sqlite3.Connection, task_id: str, *, seen: Optional[int] = None) -> None:
+    """In the transaction that takes a card out of ``done``/``archived``: subscribe its home chat again, as a create
+    from that chat does. The gateway removed the row after it delivered the close (``NOTIFY_SUB_FINAL_STATUSES``).
+    Resolved from the card's home and not from a copy of the old row, so a card closed under any version gets it.
+    ``seen``: the newest event the chat is not owed; None: the card's newest. A home that is no chat gets no row, and
+    a failure costs the reopen nothing but the row."""
+    try:
+        # A row still here may be one the gateway is about to remove: it names the row by the ``made`` it read.
+        if conn.execute("UPDATE kanban_notify_subs SET made = lower(hex(randomblob(8))) WHERE task_id = ?",
+                        (task_id,)).rowcount:
+            return
+        from agent.runtime_scope import bind_profile_scope
+        from tools.kanban_tools import _redirect_excluded_chat, routable_home_target
+        from hermes_cli.profiles import get_profile_dir, profile_matches_home
+
+        session_id, boomerang = conn.execute("SELECT session_id, boomerang_wake FROM tasks WHERE id = ?",
+                                             (task_id,)).fetchone()
+        target = routable_home_target(session_id, wake=True if boomerang else None)
+        if target is None:
+            return
+        # The excluded chats are those of the home's profile, whichever profile reopens the card. Bound only for another
+        # profile: the first bind of a process takes 0.5 s, and the board is locked here.
+        owner = target["notifier_profile"]
+        with (nullcontext() if profile_matches_home(owner)
+              else bind_profile_scope(get_profile_dir(owner), hydrate_secrets=False)):
+            target = _redirect_excluded_chat(task_id, target)
+        if target is None:
+            return
+        add_notify_sub(conn, task_id=task_id, **target)
+        if seen is not None:
+            conn.execute("UPDATE kanban_notify_subs SET last_event_id = ? WHERE task_id = ?", (seen, task_id))
+    except Exception as exc:  # health: allow BLE001 -- a subscription never fails the reopen; logged
+        _kb._log.warning("kanban: %s reopened, its home chat not subscribed (%s: %s)", task_id, type(exc).__name__, exc)
 
 
 def subscribe_chat(task_id: str, board: Optional[str], fields: Mapping[str, Any]) -> bool:
@@ -1094,10 +1130,13 @@ class WakeCard:
     subs: list[dict]
     waker: Optional[dict]
     comments: list[Comment]
+    hold_open: bool           # its operator merge-hold row (``card_held``)
 
 
 def read_wake_card(task_id: str, event_id: int, *, board: Optional[str] = None) -> WakeCard:
     """The card of the wake on ``event_id``, on a read-only open of ``board``. Raises when it cannot be read."""
+    from hermes_cli.kanban_records_pr_state import card_held
+
     with closing(_kb.connect_readonly(board=board)) as conn:
         conn.row_factory = sqlite3.Row
         # Events first: whatever changes after this read has a newer event than all of these.
@@ -1106,7 +1145,54 @@ def read_wake_card(task_id: str, event_id: int, *, board: Optional[str] = None) 
         return WakeCard(task=_kb.get_task(conn, task_id), events=events,
                         run=_kb.get_run(conn, run_id) if run_id is not None else None,
                         subs=list_notify_subs(conn, task_id), waker=card_waker(conn, task_id),
-                        comments=_kb.list_comments(conn, task_id))
+                        comments=_kb.list_comments(conn, task_id), hold_open=card_held(conn, task_id))
+
+
+@dataclass(frozen=True)
+class Sendback:
+    """A send-back event, its card, and the newest run a worker started on the card since (:func:`read_sendback`)."""
+
+    kind: str
+    payload: dict
+    status: Optional[str]           # None: the card is gone
+    run_id: Optional[int] = None    # None: no worker run since
+    run_open: bool = False
+    run_outcome: Optional[str] = None
+
+
+def read_sendback(task_id: str, event_id: int, *, board: Optional[str] = None) -> Sendback:
+    """The send-back ``event_id`` as the board has it now, on a read-only open. Raises when it cannot be read.
+
+    "Since" is the order of the board's events, not a clock: the run's ``claimed`` event comes after the event that
+    returned the card, which for a reviewer's notice is the ``sendback`` event right before it. A claim out of
+    ``review`` is a reviewer's run."""
+    with closing(_kb.connect_readonly(board=board)) as conn:
+        event = conn.execute("SELECT kind, payload FROM task_events WHERE id = ? AND task_id = ?",
+                             (event_id, task_id)).fetchone()
+        if event is None:
+            raise LookupError(f"{task_id} has no event {event_id}")
+        card = conn.execute("SELECT status, current_run_id FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        returned = conn.execute("SELECT MAX(id) FROM task_events WHERE task_id = ? AND id <= ? "
+                                "AND kind IN ('changes_requested', 'sendback')", (task_id, event_id)).fetchone()[0]
+        runs = conn.execute("SELECT r.id, r.ended_at, r.outcome, e.payload FROM task_events e "
+                            "JOIN task_runs r ON r.id = e.run_id WHERE e.task_id = ? AND e.kind = 'claimed' AND e.id > ? "
+                            "ORDER BY e.id DESC", (task_id, returned or event_id)).fetchall()
+    found = Sendback(event[0], json.loads(event[1] or "{}"), card[0] if card else None)
+    for run_id, ended_at, outcome, claim in runs:
+        if json.loads(claim or "{}").get("source_status") != "review":
+            is_open = ended_at is None and card is not None and tuple(card) == ("running", run_id)
+            return replace(found, run_id=run_id, run_open=is_open, run_outcome=outcome)
+    return found
+
+
+def write_helper_answer(task_id: str, event_id: int, kind: str, record: dict, *, board: Optional[str] = None) -> bool:
+    """Append the one ``kind`` event that answers the wake on ``event_id``. False when it has one: the first stands."""
+    with _kbc.connect_closing(board=board) as conn, _kb.write_txn(conn):
+        for row in conn.execute("SELECT payload FROM task_events WHERE task_id = ? AND kind = ?", (task_id, kind)):
+            if json.loads(row["payload"] or "{}").get("claim_event_id") == event_id:
+                return False
+        _kb._append_event(conn, task_id, kind, record)
+    return True
 
 
 def board_events_after(cursor: Optional[int], *, board: Optional[str] = None,
@@ -1285,6 +1371,7 @@ def notifier_wakes(conn, *, task_id, platform, chat_id, thread_id, action, refs=
         if action == "claim":
             held = {}
             waiting = False
+            wakes.reopen_unstarted(conn, task_id=task_id, recipient=recipient, event_ids=event_ids)
             for row in wakes.open_for(conn, recipient=recipient, task_id=task_id):
                 if row.cause_event_id not in event_ids or row.state == "deferred":
                     continue
@@ -1789,7 +1876,7 @@ def backfill_homes(conn: sqlite3.Connection, *, apply: bool) -> tuple[dict[str, 
                             "creators", "subs", "subs_without", "wakes_without"), 0)
     lines: list[str] = []
     for task_id, session_id in conn.execute(
-            "SELECT id, session_id FROM tasks WHERE status NOT IN ('done', 'archived') ORDER BY id").fetchall():
+            f"SELECT id, session_id FROM tasks WHERE status NOT IN {_CLOSED} ORDER BY id").fetchall():
         counts["cards"] += 1
         counts["creators"] += _fill_creator(conn, task_id, apply=apply)
         try:

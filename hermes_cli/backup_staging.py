@@ -38,6 +38,7 @@ _PAYLOADS = frozenset(
 # (``StoreAdmin.make_whole``): gone when the fold ends, left by a kill during it.
 _FOLD_FOLDERS = frozenset({"sessions", "cache"})
 _SHARD = re.compile(r"[0-9a-f]{2}\Z")
+_SCHEMA_CACHE = re.compile(r"schema_columns\.json|\.schema_columns\.[a-z0-9_]{8}")  # or as it is being written
 _FOLDED_FILE = re.compile(r".+\.db(?:-wal|-shm|-journal)?\Z", re.DOTALL)
 # Stages this process is writing right now. A run that could not lock its stage
 # leaves it unmarked, and its own walk must not report that as residue.
@@ -126,7 +127,7 @@ def _fold_residue(folder: Path) -> list[Path] | None:
     """What a kill left in ``folder`` (``sessions`` or ``cache`` of a stage) while the session files a ``state.db``
     names were being folded into ``snapshot.db``, each file and folder before the folder it lies in; None when
     anything there is not what that fold puts there: ``sessions/<2 hex>/<name>.db`` with SQLite's sidecars, and
-    ``cache/schema_columns.json``. No link is followed."""
+    ``cache/schema_columns.json``, or the name it is written under first. No link is followed."""
     if not _plain_path(folder, directory=True):
         return None
     found: list[Path] = []
@@ -136,7 +137,7 @@ def _fold_residue(folder: Path) -> list[Path] | None:
             if not all(_FOLDED_FILE.fullmatch(p.name) and _plain_path(p) for p in files):
                 return None
             found += [*files, entry]
-        elif folder.name == "cache" and entry.name == "schema_columns.json" and _plain_path(entry):
+        elif folder.name == "cache" and _SCHEMA_CACHE.fullmatch(entry.name) and _plain_path(entry):
             found.append(entry)
         else:
             return None

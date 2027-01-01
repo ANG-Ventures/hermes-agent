@@ -443,10 +443,6 @@ def parse_pr_refs(
             return
         if number <= 0:
             return
-        key = (repo.lower(), number)
-        if key in seen:
-            return
-        seen.add(key)
         found.append((position, PrRef(repo=repo, number=number)))
 
     # The reason's own qualified refs override the caller's context for the
@@ -477,7 +473,12 @@ def parse_pr_refs(
         for match in _BARE_RE.finditer(remaining):
             add(match.start(), default_repo, match.group(1))
 
-    refs = [ref for _, ref in sorted(found, key=lambda pair: pair[0])]
+    # Deduplicate only now: a later URL of a PR must not take the place of its earlier shorthand.
+    for _, ref in sorted(found, key=lambda pair: pair[0]):
+        key = (ref.repo.lower(), ref.number)
+        if key not in seen:
+            seen.add(key)
+            refs.append(ref)
     return refs
 
 

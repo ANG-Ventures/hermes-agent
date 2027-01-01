@@ -296,6 +296,7 @@ def event_kwargs(fields: Dict[str, Any]) -> Dict[str, Any]:
     import dataclasses
     from datetime import datetime
 
+    from gateway.inbound_record import spooled_file
     from gateway.platforms.base import MessageEvent, MessageType
 
     # init=False fields (e.g. upstream's ``_gateway_accepted`` intake flag) are process-local
@@ -312,6 +313,8 @@ def event_kwargs(fields: Dict[str, Any]) -> Dict[str, Any]:
             value = MessageType(value)
         elif name == "timestamp" and isinstance(value, str):
             value = datetime.fromisoformat(value)
+        elif name == "media_urls" and isinstance(value, list):
+            value = [spooled_file(path) for path in value]
         kwargs[name] = value
     return kwargs
 

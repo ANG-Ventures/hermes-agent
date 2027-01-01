@@ -222,8 +222,13 @@ class ResponseStore:
         ``session_id``. False when one of them was deleted: nothing is stored. ``state.db`` is asked inside this
         write, so a delete that commits later finds the body here, waiting on this store's write lock. *more*: the
         same request writes again, and that write asks; ``get`` asks for itself."""
+        from gateway.inbound_record import client_request
         scrub_if_due(self._conn, "response_store.db")
         data = _without_live_turn_keys(data)
+        if data.get("conversation_history") or data.get("instructions"):   # what the client's user said
+            _, history, instructions = client_request("", data.get("conversation_history"), data.get("instructions"))
+            data = {**data, **({"conversation_history": history} if history else {}),
+                    **({"instructions": instructions} if instructions else {})}
         insert = 'INSERT OR IGNORE' if response_id.startswith('idem:') else 'INSERT OR REPLACE'
         self._conn.execute(
             insert + " INTO responses (response_id, data, accessed_at) VALUES (?, ?, ?)",

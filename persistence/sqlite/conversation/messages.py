@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from contextlib import contextmanager, nullcontext
 from functools import wraps
-from typing import Any, Callable, ContextManager, Generator, Iterator, Literal, Mapping, Optional, Sequence, TypeVar, cast
+from typing import Any, Callable, Collection, ContextManager, Generator, Iterator, Literal, Mapping, Optional, Sequence, TypeVar, cast
 
 from persistence.sqlite._state.errors import classify_persistence_error
 from persistence import (
@@ -27,8 +27,9 @@ from session_rules.turns import (
 
 from .._backend import SQLiteStore, register_repository
 from .._holder import StoreHolder
-from .._schema_ddl import DELETED_ROWS_PREFIX, NOT_DELETED_ROW_SQL
+from .._schema_ddl import DELETED_ROWS_PREFIX
 from ._store.after_turn import append_outside_turn
+from ._store.archive_names import archives_named
 from ._store.api_content import set_latest_user_api_content, set_message_api_content
 from ._store.compression import (
     clear_compression_failure_cooldown, get_compression_failure_cooldown_row, record_compression_failure_cooldown,
@@ -51,12 +52,13 @@ from ._store.messages import (
 )
 from ._store.mutation_transcript import deactivate_message
 from ._store.reply_delivery import pending_reply_holds, settle_reply_visibility
+from ._store.media import FILES_TAKEN_OUT
 from ._store.prune_rewrite import rewrite_pruned_rows, rewritten_held_row_ids
 from ._store.retirement import RETIRED_PREFIX, clear_messages
 from ._store.rewind import plan_user_turn_rewind, retain_refused_turn_for_display, rewind_user_turn
-from ._store.rules import DB_ROW_SNAPSHOT, RESTORED_FROM_STORE, SPILLOVER_SQL_FILTER, TOOL_WRITE_RETRY
+from ._store.rules import DB_ROW_SNAPSHOT, RESTORED_FROM_STORE, TOOL_WRITE_RETRY
 from ._store.search import SUPERSEDED_ORIGINAL_SQL, get_anchored_view
-from ._store.stepped_create import parent_rows_kept
+from ._store.stepped_create import parent_files_kept
 from ._store.todo import get_latest_todo_result
 from ._store.tool_preview import get_display_message
 from ._store.transcript_paging import get_messages_page
@@ -321,6 +323,8 @@ def _row_outcomes(rows: Sequence[Mapping[str, Any]], count: int) -> tuple[RowOut
     outcomes = []
     for row in rows:
         row_id, canonical = int(row["_row_id"]), row.get("_canonical_row")
+        if canonical is None and row.get(FILES_TAKEN_OUT):
+            canonical = {"content": row["content"], "api_content": row.get("api_content"), "_content_only": True}
         if row_id in fresh:
             disposition = RowDisposition.APPENDED
         elif canonical is not None and not canonical.get("_metadata_only"):
@@ -380,8 +384,12 @@ class SQLiteMessageRepository:
         shared_index = {} if len(chunks) > 1 else None
         needs_seed = _needs_tail_seed(dicts) if len(chunks) > 1 else None
         try:
-            with _refusals(holder, session_id), parent_rows_kept(holder, session_id) if len(chunks) > 1 else nullcontext():
+            # Only a copy of another chat asks for chunks.
+            with _refusals(holder, session_id), (parent_files_kept(holder, session_id, self._store.scope.profile_dir)
+                                                 if chunk_rows is not None else nullcontext()) as before_chunk:
                 for idx_c, chunk in enumerate(chunks):  # one write transaction each
+                    if before_chunk is not None:
+                        before_chunk(chunk)
                     inserted = _append_chunk(holder,
                         session_id, chunk,
                         turn_lease_holder=turn_lease_holder, turn_lease_ttl_seconds=turn_lease_ttl_seconds,
@@ -914,10 +922,10 @@ class SQLiteMessageRepository:
             return has_steered_platform_message_id(holder, session_id, platform_message_id)
 
     @_none_when_deleted
-    def has_gateway_input_owner(self, session_id: SessionId, owner: str) -> bool:
+    def has_gateway_input_owner(self, session_id: SessionId, owner: str, *, taken_back: bool = False) -> bool:
         holder = self._store.holder()
         with _refusals(holder, session_id):
-            return has_gateway_input_owner(holder, session_id, owner)
+            return has_gateway_input_owner(holder, session_id, owner, taken_back)
 
     @_none_when_deleted
     def gateway_input_owner_row(self, session_id: SessionId, owner: str) -> Optional[MessageId]:
@@ -978,14 +986,10 @@ class SQLiteMessageRepository:
                     return False
                 return conn.execute("SELECT 1 FROM messages LIMIT 1").fetchone() is not None
 
-    def spillover_reference_rows(self) -> Iterator[tuple[Optional[str], Optional[str]]]:
-        # No row cap: a capped read answered "unknown" past it and the sweep then kept every file for good.
+    def archives_named(self, names: Collection[str]) -> Optional[frozenset[str]]:
         holder = self._store.holder()
         with _refusals(holder):
-            with holder._read_ctx() as conn:
-                cur = conn.execute(f"SELECT content, api_content FROM messages WHERE {NOT_DELETED_ROW_SQL} AND {SPILLOVER_SQL_FILTER}")
-                while rows := cur.fetchmany(2000):
-                    yield from ((content, api_content) for content, api_content in rows)
+            return archives_named(holder, names)
 
     def read_snapshot(self) -> ContextManager[ReadCheck]:
         return self._store.holder().transcript_read_snapshot()

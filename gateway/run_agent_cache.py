@@ -731,7 +731,13 @@ class GatewayAgentCacheMixin:
             from gateway.queue_mgmt import AUTO_RESET_REASONS
             # An automatic reset keeps mid-turn settings (no reply target); a person's reset drops them.
             _carry_settings = state.conversation.deferred_settings if reason in AUTO_RESET_REASONS else []
+            # A wake's producer never retries (#114456): one behind the head outlives the boundary as the head does.
+            from hermes_cli.goals import is_goal_synthetic_event
+            _queued = state.conversation.queued_events
+            _carry_wakes = [e for e in (_queued if isinstance(_queued, list) else ())
+                            if getattr(e, "internal", False) and not is_goal_synthetic_event(e)]
             state.conversation.clear()
+            state.conversation.queued_events.extend(_carry_wakes)
             state.conversation.deferred_settings.extend(_carry_settings)
             if _carry_held:
                 state.conversation.held_queue.extend(_carry_held)
@@ -1076,7 +1082,7 @@ class GatewayAgentCacheMixin:
                                                             getattr(_turn_ctx, "channel_prompt", None))
                         if _take_reason == "new_command":   # /new and /reset drop it and count it
                             queue_mgmt.note_reset_drop(self, session_key, 1)
-                            queue_mgmt.log_items(self, "reset_drop", session_key, [_event])
+                            queue_mgmt.drop_items(self, "reset_drop", session_key, [_event])
                         else:
                             queue_mgmt.hold_leftover_steer(self, session_key, _event, generation=_gen_before)
                 except Exception:
@@ -1201,7 +1207,7 @@ class GatewayAgentCacheMixin:
                     try:
                         from gateway import queue_mgmt as _qm
                         _qm.note_reset_drop(self, session_key, 1)
-                        _qm.log_items(self, "reset_drop", session_key, [parked])
+                        _qm.drop_items(self, "reset_drop", session_key, [parked])
                     except Exception:
                         logger.warning("reset-drop count skipped for %s", session_key, exc_info=True)
                 wake = parked if getattr(parked, "internal", False) else None

@@ -57,12 +57,12 @@ from hermes_cli.kanban_parser import (
 )
 from hermes_cli.kanban_pr_freshness import DraftPrError
 from hermes_cli.kanban_branch_base import StaleBaseError
-from hermes_cli import kanban_close_receipts
+from hermes_cli import kanban_close_dry_run as _dry, kanban_close_receipts
 from hermes_cli.kanban_open_pr import ClosedUnmergedPrError, RoutedPrOpenError
 from hermes_cli.kanban_supersede_content import SupersededContentError
 from hermes_cli.kanban_receipt import EXIT_NO_RECEIPT, ReceiptRequiredError
 from hermes_cli.kanban_handback_head import StaleHandbackHeadError
-from hermes_cli.kanban_identity import ask_once, is_operator_label, safe_comment_provenance
+from hermes_cli.kanban_identity import ask_once, needs_operator_proof, safe_comment_provenance
 from hermes_constants import get_default_hermes_root
 
 
@@ -329,6 +329,16 @@ def _boards_sub(args: argparse.Namespace) -> str:
     return getattr(args, "boards_action", None) or "list"
 
 
+_BACKFILL_HOMES = "`python -m hermes_cli.kanban_db_notify backfill-homes --board <slug>` (--apply to write)"
+# Verbs of which one flag is left: verb -> (that flag's dest, what replaced the rest).
+_REMOVED_WITHOUT = {
+    "notify-repair": ("dedupe", "a subscription records its conversation when it is written; for a board from before "
+                                f"that: {_BACKFILL_HOMES}. Still here: `notify-repair --dedupe`"),
+    "home-lint": ("open_prs", "a card records its home when it is created; for a board from before that: "
+                              f"{_BACKFILL_HOMES}. Still here: `home-lint --open-prs`"),
+}
+
+
 def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
     """Entry point from ``hermes kanban …``; returns a shell-style exit code. ``stage_reader`` (in-process
     callers only, never a flag/env/config) serves ``show`` from a Linear stage: ``kanban_linear_show``."""
@@ -341,6 +351,10 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
             print("usage: hermes kanban <action> [options]\n"
                   "Run 'hermes kanban --help' for the full list of actions.", file=sys.stderr)
         return 0
+
+    flag, replaced_by = _REMOVED_WITHOUT.get(action, (None, ""))
+    if flag and not getattr(args, flag, False):   # before the board is resolved: no board makes it work
+        return _err(f"kanban: `{action}` without --{flag.replace('_', '-')} was removed: {replaced_by}", 2)
 
     # `--board` may come before or after the verb; both positions must agree (never let one lose).
     verb_board = getattr(args, "verb_board", None)
@@ -488,7 +502,7 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
             or action in kb.OPERATOR_ONLY_GATED_ACTIONS
         ):
             try:
-                with kbc.connect_closing() as gate_conn:
+                with _dry.scope(args), kbc.connect_closing() as gate_conn:
                     kb.enforce_operator_flag_gate(
                         gate_conn, _lifecycle_target_ids(args), action,
                         flags=gated_flags,
@@ -548,7 +562,7 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
             # the same gate inside every write transaction the handler opens,
             # so a run claimed in between is never closed by a tokenless
             # override (t_920c6b4a).
-            with kb.operator_flag_gate_scope(
+            with _dry.scope(args), kb.operator_flag_gate_scope(
                 _lifecycle_target_ids(args), action, flags=gated_flags,
             ), actor_scope, event_actor_scope:
                 rc = _dispatch_verb(action, args)
@@ -598,7 +612,8 @@ def _run_linear_verb(action: str, args: argparse.Namespace, handler) -> int:
     """Run the verb; when a linear board is configured, flush what it wrote (kanban_linear_out.after_verb) and add the
     receipt: a ``linear`` field in the --json object, or one ``linear: <status> (<reason>)`` line. Exit code unchanged.
     With no linear board configured this is the handler alone (``linear_backend_configured`` is the only cost)."""
-    if not kb.linear_backend_configured() or (action == "linear-sync" and getattr(args, "dry_run", False)):
+    if not kb.linear_backend_configured() or (
+            action in ("linear-sync", "complete") and getattr(args, "dry_run", False)):
         return int(handler(args) or 0)   # a dry run opens no board writable and flushes nothing
     from hermes_cli.kanban_linear_out import DEFERRED, PENDING, after_verb, verb_marks
     try:   # the board file the verb targets: marked even when unconfigured (an enrolled copy reports repair)
@@ -1101,9 +1116,6 @@ def _cmd_create(args: argparse.Namespace) -> int:
         problems = [] if (args.title or "").strip() else ["title: missing or empty"]
         if not getattr(args, "assignee", None):
             problems.append("assignee: none (the card sits in ready until assigned)")
-        from hermes_cli import kanban_operator_read as _kor
-        if (operator_read := _kor.refusal(args.body, getattr(args, "assignee", None), args.created_by)):
-            problems.append(f"body: {operator_read}")
         # The body the write checks: create_task may first mint a worktree as scratch with a `Repo:` line.
         _scratch = kb.mint_scratch_rewrite(ws_kind, ws_path, branch_name, args.body,
                                            project_id=getattr(args, "project", None),
@@ -1152,9 +1164,6 @@ def _cmd_create(args: argparse.Namespace) -> int:
     retired = _krr.refusal(args.body)
     if retired and not retired_ok:
         return _err(f"kanban create: {retired}", 2)
-    from hermes_cli import kanban_operator_read as _kor
-    if (operator_read := _kor.refusal(args.body, getattr(args, "assignee", None), args.created_by)):
-        return _err(f"kanban create: {operator_read}", 2)
     max_retries = getattr(args, "max_retries", None)
     if max_retries is not None and max_retries < 1:
         print(
@@ -1643,43 +1652,22 @@ def _home_cards_on_other_boards(
 
 
 def _cmd_home_lint(args: argparse.Namespace) -> int:
-    """Silent + exit 0 when every open card has a home; else list ids, exit 1.
+    """``home-lint --open-prs``: done cards that still name an open PR; exit 1 when there is one.
 
-    Designed for a no_agent cron (empty stdout = nothing delivered). With
-    ``--backfill`` stamps the stragglers ``unhomed`` and exits 0.
+    An operator runs it by hand; no scheduled job does.
     """
-    if getattr(args, "open_prs", False):
-        from hermes_cli import kanban_open_pr
-        with kb.connect_closing() as conn:
-            hits = kanban_open_pr.find_done_with_open_pr(conn)
-        if args.json:
-            print(json.dumps({"done_with_open_pr": hits}))
-        else:
-            for hit in hits:
-                print(
-                    f"kanban home-lint: {hit['id']} is DONE but names OPEN PR(s) "
-                    f"{', '.join(hit['open_prs'])} -- {hit['title']}"
-                )
-        return 1 if hits else 0
+    from hermes_cli import kanban_open_pr
     with kb.connect_closing() as conn:
-        if getattr(args, "backfill", False):
-            ids = kb.backfill_unhomed(conn, dry_run=bool(args.dry_run))
-            verb = "would stamp" if args.dry_run else "stamped"
-            if args.json:
-                print(json.dumps({"action": verb, "ids": ids}))
-            elif ids:
-                print(f"home-lint: {verb} {len(ids)} card(s) unhomed: {', '.join(ids)}")
-            return 0
-        ids = kb.find_homeless_open_tasks(conn)
+        hits = kanban_open_pr.find_done_with_open_pr(conn)
     if args.json:
-        print(json.dumps({"homeless_open": ids}))
-    elif ids:
-        print(
-            f"kanban home-lint: {len(ids)} open card(s) have NO home session "
-            f"(a create path is not stamping): {', '.join(ids)} -- "
-            "fix the path; `hermes kanban home-lint --backfill` stamps them unhomed"
-        )
-    return 1 if ids else 0
+        print(json.dumps({"done_with_open_pr": hits}))
+    else:
+        for hit in hits:
+            print(
+                f"kanban home-lint: {hit['id']} is DONE but names OPEN PR(s) "
+                f"{', '.join(hit['open_prs'])} -- {hit['title']}"
+            )
+    return 1 if hits else 0
 
 
 def _format_session_grouped(tasks, own: frozenset[str], homes, refusals=None, held=None) -> str:
@@ -3542,7 +3530,7 @@ def _cmd_comment(args: argparse.Namespace) -> int:
     if grant_id is not None:
         return _granted_comment(args, body, grant_id)
     author, claimed = _comment_author(args.author)
-    if claimed is not None and is_operator_label(claimed):
+    if claimed is not None and needs_operator_proof(claimed):
         # A silent downgrade exited 0 while every operator-trust reader
         # ignored the row (182 in 24 h, t_6572add1): refuse, write nothing.
         token_file = str(kb.operator_token_path()).replace(str(Path.home()), "~", 1)
@@ -3612,8 +3600,8 @@ def _comment_author(requested: Optional[str]) -> tuple[str, Optional[str]]:
     wrote an operator-labelled comment from any worker shell (Prism gate spec
     §8b). ``--author`` may never raise a caller above its own identity:
 
-    * an OPERATOR label (``is_operator_label``: ruling authors, operator
-      profiles, ``human:*``) other than the caller's own name needs the
+    * an OPERATOR label (``needs_operator_proof``: ruling authors, operator
+      profiles, ``human:*``, ``apollo/operator``) other than the caller's own name needs the
       operator token from EVERY caller. The caller's profile is env-derived and
       its worker ancestry cannot be proven in every topology (a reparented,
       setsid'd helper), so missing ancestry never grants it (Prism
@@ -3632,14 +3620,14 @@ def _comment_author(requested: Optional[str]) -> tuple[str, Optional[str]]:
     Otherwise the caller writes as itself; the requested label survives only
     as ``claimed_author`` on the ``commented`` event, for forensics.
     """
-    from hermes_cli.kanban_identity import is_operator_label, worker_ancestor_profile
+    from hermes_cli.kanban_identity import worker_ancestor_profile
     from hermes_cli.kanban_worker_policy import RULING_AUTHORS
 
     caller = _profile_author()
     want = (requested or "").strip()
     if not want or want == caller or kb._operator_token_state() == "ok":
         return want or caller, None
-    if (caller.strip().lower() in RULING_AUTHORS and not is_operator_label(want)
+    if (caller.strip().lower() in RULING_AUTHORS and not needs_operator_proof(want)
             and worker_ancestor_profile() is None):
         return want, None
     return caller, want
@@ -3940,7 +3928,7 @@ def _cmd_complete(args: argparse.Namespace) -> int:
                     conn, tid, (summary or args.result or "").strip(), "completion",
                     "Re-scope with kanban edit, or record the block with kanban block instead of completing.",
                     "Provide evidence matching the task's acceptance criteria."))
-            if gate_err:
+            if not _dry.begin(tid, gate_err) and gate_err:
                 print(gate_err, file=sys.stderr)
                 failed.append(tid)
                 continue
@@ -3965,8 +3953,12 @@ def _cmd_complete(args: argparse.Namespace) -> int:
                     external=external,
                     watcher=watcher,
                     abandon_routed_pr=abandon_routed_pr,
-                    scheduled_ok=True,
+                    scheduled_ok=True, expect_status=getattr(args, "expect_status", None),
                 )
+            except _dry.Ended as end:
+                print(end)
+                failed += [tid] * end.refused
+                continue
             except kb.LiveClaimError:
                 failed.append(tid)
                 print(f"cannot complete {tid}: a live worker is running it. Wait for the "
@@ -4798,7 +4790,7 @@ def _resolve_change_coverage(args, tid: str, reason: str, text_error: Optional[s
             with kbc.connect_closing() as conn:
                 built, build_error = kvi.build_coverage(
                     conn, tid, findings=findings, lens_specs=lens_specs,
-                    overrides=json_cov if json_cov is not None else legacy)
+                    overrides=json_cov if json_cov is not None else legacy, reason=reason)
             if build_error:
                 problems.append(build_error)
     candidate = built if built is not None else args.coverage
@@ -5438,291 +5430,6 @@ def _cmd_notify_unsubscribe(args: argparse.Namespace) -> int:
     return _ok_or_err(ok, "(no such subscription)", f"Unsubscribed from {args.task_id}")
 
 
-_RoutingIdentity = tuple[str, str, str]
-"""``(user_id, user_id_alt, scope_id)`` from one durable routing entry."""
-_RoutingEvidence = tuple[str, str, str, str, str]
-"""Complete identity plus the creator's session key AND session id.
-
-``tasks.session_id`` holds the creating turn's session KEY for
-gateway-created tasks but a raw session ID for worker/CLI-created ones, so
-evidence must carry both representations to bind either kind of creator
-(the 2026-08-12 phantom regression: key-only equality returned empty
-evidence for every worker card)."""
-_RoutingLane = tuple[str, str, str, str]
-"""``(platform, chat_id, chat_type, thread_id)`` evidence boundary."""
-
-
-def _routing_participant_index(
-) -> dict[_RoutingLane, set[_RoutingEvidence]] | None:
-    """Map one exact routing lane to complete identities seen in that lane.
-
-    Built from the gateway routing index (``state.db``'s ``gateway_routing``
-    table), which is the durable record of every session key the gateway has
-    resolved. Each entry carries its ``origin`` — including the three fields a
-    notify-sub row needs to reproduce its creator's key. The participant
-    segment is ``user_id_alt or user_id``; retaining both raw fields lets the
-    repair write the row faithfully rather than putting an alt id into the
-    lower-priority ``user_id`` slot. ``scope_id`` carries Slack's workspace key.
-
-    Chat type and thread id are part of the evidence boundary. A per-user thread
-    entry cannot identify an adjacent group subscription merely because both
-    share the same platform/chat id.
-
-    Returns a SET per lane, deliberately: the caller repairs only after existing
-    row fields narrow that set to exactly one identity. ``None`` means the
-    durable index could not be read completely; acting on partial evidence could
-    hide a second candidate, so callers must fail closed.
-    """
-    index: dict[_RoutingLane, set[_RoutingEvidence]] = {}
-    try:
-        # The storage interface: ``hermes_state.SessionDB`` no longer reads the routing index.
-        from persistence_assembly import open_persistence, profile_scope
-        from gateway.routing_identity import (
-            effective_routing_lane,
-            routing_key_carries_identity,
-        )
-    except Exception:
-        return None
-    try:
-        store = open_persistence(profile_scope())
-    except Exception:
-        return None
-    try:
-        scopes = {""}
-        try:
-            from hermes_constants import get_hermes_home
-
-            scopes.add(str((get_hermes_home() / "sessions").resolve()))
-        except Exception:
-            pass
-        seen: dict[str, str] = {}
-        for scope in scopes:
-            try:
-                entries = store.routing.load_routing_entries(routing_scope=scope)
-            except Exception:
-                return None
-            if isinstance(entries, dict):
-                seen.update({str(k): str(v) for k, v in entries.items()})
-        for session_key, entry_json in seen.items():
-            try:
-                entry = json.loads(entry_json)
-            except Exception:
-                return None
-            if not isinstance(entry, dict):
-                return None
-            origin = entry.get("origin")
-            if not isinstance(origin, dict):
-                return None
-            platform = str(origin.get("platform") or "").strip().lower()
-            chat_id = str(origin.get("chat_id") or "").strip()
-            chat_type = str(origin.get("chat_type") or "").strip().lower()
-            thread_id = str(origin.get("thread_id") or "").strip()
-            prospective_thread_id = str(
-                origin.get("prospective_thread_id") or ""
-            ).strip()
-            user_id = str(origin.get("user_id") or "").strip()
-            user_id_alt = str(origin.get("user_id_alt") or "").strip()
-            scope_id = str(
-                origin.get("scope_id") or origin.get("guild_id") or ""
-            ).strip()
-            if not platform or not chat_id or not (user_id_alt or user_id):
-                continue
-            if not routing_key_carries_identity(
-                session_key,
-                platform=platform,
-                chat_id=chat_id,
-                chat_type=chat_type,
-                thread_id=thread_id,
-                prospective_thread_id=prospective_thread_id,
-                user_id=user_id,
-                user_id_alt=user_id_alt,
-                scope_id=scope_id,
-            ):
-                continue
-            lane = effective_routing_lane(
-                platform=platform,
-                chat_id=chat_id,
-                chat_type=chat_type,
-                thread_id=thread_id,
-                prospective_thread_id=prospective_thread_id,
-            )
-            index.setdefault(lane, set()).add((
-                user_id, user_id_alt, scope_id, session_key,
-                str(entry.get("session_id") or "").strip(),
-            ))
-    finally:
-        try:
-            store.close()
-        except Exception:
-            pass
-    return index
-
-
-def _cmd_notify_repair(args: argparse.Namespace) -> int:
-    """Backfill missing key identity on legacy notify subscriptions.
-
-    See the subparser description for why a partial identity splits a chat into
-    two sessions. Evidence comes from the gateway routing index; a chat with no
-    unambiguous identity is reported and left untouched.
-    """
-    if getattr(args, "dedupe", False):
-        return _cmd_notify_repair_dedupe(args)
-    index = _routing_participant_index()
-    evidence_unavailable = index is None
-    try:
-        from gateway.routing_identity import (
-            creator_stamp_is_session_key as _stamp_is_key,
-            effective_routing_lane as _effective_lane,
-        )
-    except Exception:  # pragma: no cover - same guard as the index import
-        def _stamp_is_key(stamp):
-            return ":" in str(stamp or "")
-
-        def _effective_lane(**_kwargs):
-            # Fail CLOSED, never fall back to a raw tuple. A hand-built lane
-            # is the 2026-09-12 bug itself: it cannot match the canonicalized
-            # index and would silently report "no evidence" for every row.
-            # ``_routing_participant_index`` shares this import, so if it is
-            # unavailable the index is already ``None`` and the caller treats
-            # evidence as unavailable rather than as absent.
-            return None
-
-    def _resolve(row: dict) -> dict[str, str | None] | None:
-        platform = str(row.get("platform") or "").strip().lower()
-        chat_id = str(row.get("chat_id") or "").strip()
-        chat_type = str(row.get("chat_type") or "").strip().lower()
-        thread_id = str(row.get("thread_id") or "").strip()
-        creator_session_id = str(row.get("creator_session_id") or "").strip()
-        if not creator_session_id:
-            # No creator provenance at all: repair is a PERMANENT write, so
-            # never adopt on lane evidence alone (negative-control contract —
-            # cron/CLI/home-channel origins are legitimately user-less).
-            return None
-        lane = _effective_lane(
-            platform=platform,
-            chat_id=chat_id,
-            chat_type=chat_type,
-            thread_id=thread_id,
-        )
-        if lane is None:
-            # Canonicalizer unavailable => no trustworthy lane => no repair.
-            return None
-        evidence = set((index or {}).get(lane, set()))
-        # ``tasks.session_id`` holds the creating turn's session KEY for
-        # gateway-created tasks (always contains ':') but a RAW session id
-        # for worker/CLI-created ones (never does). #568 compared it against
-        # index keys unconditionally, so worker cards always yielded empty
-        # evidence (the 2026-08-12 phantom regression). Discriminate:
-        # key-shaped -> strict creator binding (the #568 intent); raw-id or
-        # unstamped -> bind when the index knows the creator, else fall back
-        # to the lane-wide evidence; the exactly-one rule below still
-        # refuses on 0 or >1 candidates either way.
-        if _stamp_is_key(creator_session_id):
-            bound = {
-                item for item in evidence if item[3] == creator_session_id
-            }
-        else:
-            creator_bound = {
-                item for item in evidence
-                if creator_session_id and item[4] == creator_session_id
-            }
-            bound = creator_bound or evidence
-        candidates = {item[:3] for item in bound}
-        for position, field in enumerate(("user_id", "user_id_alt", "scope_id")):
-            existing = str(row.get(field) or "").strip()
-            if existing:
-                candidates = {
-                    identity for identity in candidates
-                    if identity[position] == existing
-                }
-        if len(candidates) != 1:
-            # 0 => a genuinely user-less origin (cron / CLI / home channel).
-            # >1 => a shared chat; picking one would hijack another user's lane.
-            return None
-        user_id, user_id_alt, scope_id = next(iter(candidates))
-        return {
-            "user_id": user_id or None,
-            "user_id_alt": user_id_alt or None,
-            "scope_id": scope_id or None,
-        }
-
-    if getattr(args, "all_boards", False):
-        results = []
-        # --all-boards sweeps every board on disk: enumeration, not addressing.
-        # The extent spans the body so the `connect_closing(board=slug)` below
-        # is covered too.
-        for meta in kb.enumerating_each(kb.list_boards(include_archived=False)):
-            slug = str(meta.get("slug") or "").strip()
-            if not slug:
-                continue
-            try:
-                with kb.connect_closing(board=slug) as conn:
-                    board_rows = kb.backfill_notify_sub_user_ids(
-                        conn, _resolve,
-                        dry_run=bool(getattr(args, "dry_run", False)),
-                        evidence_unavailable=evidence_unavailable,
-                    )
-            except Exception as exc:
-                print(f"  (board {slug!r}: skipped — {exc})", file=sys.stderr)
-                continue
-            for r in board_rows:
-                r["board"] = slug
-            results.extend(board_rows)
-    else:
-        with kb.connect_closing() as conn:
-            results = kb.backfill_notify_sub_user_ids(
-                conn, _resolve, dry_run=bool(getattr(args, "dry_run", False)),
-                evidence_unavailable=evidence_unavailable,
-            )
-
-    repaired = [r for r in results if r["action"] == "backfilled"]
-    skipped = [r for r in results if r["action"] != "backfilled"]
-
-    if getattr(args, "json", False):
-        action_counts = {
-            action: sum(r["action"] == action for r in results)
-            for action in (
-                "skipped_no_evidence", "skipped_evidence_unavailable",
-                "skipped_raced",
-            )
-        }
-        print(json.dumps({
-            "dry_run": bool(getattr(args, "dry_run", False)),
-            "considered": len(results),
-            "backfilled": len(repaired),
-            **action_counts,
-            "rows": results,
-        }, indent=2, ensure_ascii=False))
-        return 0
-
-    if not results:
-        print("No incomplete notify-subscription identities — nothing to repair.")
-        return 0
-
-    verb = "Would backfill" if getattr(args, "dry_run", False) else "Backfilled"
-    print(f"{verb} {len(repaired)} of {len(results)} incomplete subscription(s).")
-    for row in repaired:
-        thr = f":{row['thread_id']}" if row.get("thread_id") else ""
-        print(f"  {row['task_id']:12s} {row['platform']}:{row['chat_id']}{thr}"
-              f"  -> user_id={row['user_id']}"
-              f" user_id_alt={row['user_id_alt']} scope_id={row['scope_id']}"
-              f" ({', '.join(row['backfilled_fields'])})")
-    if skipped:
-        print(f"\nLeft untouched ({len(skipped)}).")
-        if any(r["action"] == "skipped_evidence_unavailable" for r in skipped):
-            print("  Routing evidence was unavailable; repair failed closed.")
-        if any(r["action"] == "skipped_raced" for r in skipped):
-            print("  A row changed during repair; no partial identity was written.")
-        if any(r["action"] == "skipped_no_evidence" for r in skipped):
-            print("  No unambiguous creator identity. User-less origins and shared")
-            print("  chats remain on their legitimate shared per-chat session.")
-        for row in skipped:
-            thr = f":{row['thread_id']}" if row.get("thread_id") else ""
-            print(f"  {row['task_id']:12s} {row['platform']}:{row['chat_id']}{thr}"
-                  f"  [{row['action']}]")
-    return 0
-
-
 def _cmd_notify_repair_dedupe(args: argparse.Namespace) -> int:
     """``notify-repair --dedupe [--apply] [--all-boards] [--json]`` (t_484a3c72).
 
@@ -5732,11 +5439,9 @@ def _cmd_notify_repair_dedupe(args: argparse.Namespace) -> int:
     """
     apply = bool(getattr(args, "apply", False))
     if getattr(args, "all_boards", False):
-        slugs = [
-            str(m.get("slug") or "").strip()
-            for m in kb.enumerating_each(kb.list_boards(include_archived=False))
-        ]
-        slugs = [s for s in slugs if s]
+        # By plain name, not by handle: under a pin the other boards must fail here, not report the pinned board's
+        # cards (and drop its rows) under their names.
+        slugs = [str(m["slug"]) for m in kb.list_boards(include_archived=False)]
     else:
         slugs = [None]
     rows: list[dict] = []
@@ -6013,9 +5718,8 @@ def _linear_attribution_upgrade(conn, board: str, enr: dict, capture, tr, checkp
     receipt agrees. rc 0: every eligible comment is attributed; rc 3: something was refused or uncertain (re-run:
     idempotent). Prints codes and counts, never a label."""
     import sqlite3
-    from hermes_cli import kanban_linear_checkpoint as checkpoint, kanban_linear_out as lo
-    from hermes_cli import kanban_linear_rebuild as klr, kanban_linear_transport as klt, linear_client as lc
-    from hermes_cli import kanban_linear_say as say
+    from hermes_cli import kanban_comment_archive as ca, kanban_linear_checkpoint as checkpoint, kanban_linear_out as lo
+    from hermes_cli import kanban_linear_rebuild as klr, kanban_linear_say as say, kanban_linear_transport as klt, linear_client as lc
 
     counts = {"upgraded": 0, "already": 0, "refused": 0, "uncertain": 0}
     confirmed = {}
@@ -6031,8 +5735,9 @@ def _linear_attribution_upgrade(conn, board: str, enr: dict, capture, tr, checkp
         confirmed.update(conn.execute("SELECT key, generation FROM kanban_linear_out_confirmed WHERE kind='comment'"))
         if checkpoint_on:
             try:
+                ca.require_attributed(conn)
                 polled = checkpoint.invalidate(conn)
-            except (checkpoint.CheckpointError, OSError) as exc:
+            except (checkpoint.CheckpointError, OSError, ca.CommentsNotMoved) as exc:
                 print(f"attribution: refused: checkpoint: {exc}")
                 return 3
         for card, keys in tr.attribution_cards():
@@ -6102,7 +5807,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     try:
         lo.enroll(conn, enr["namespace"], board=board, large=tr.large,   # idempotent for the same namespace and board
                   compact=tr.compact_index, attribution=tr.attribution,   # t_eb9d3edf: format + label preflight
-                  split=tr.split_index, continues=bool(enr.get(kbs.REENROL_KEY) or lsw.continues(board)))
+                  split=tr.split_index, continues=lsw.continues(board, enr))
         person.keep_proof(conn, tr)
         capture = lsw.still_enrolled(conn, board, dry_run)
     except lo.LinearOutRefused as exc:
@@ -6150,7 +5855,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
               f"comments={len(rep.comments)} rejected={len(rep.rejected)} out_of_scope={len(rep.out_of_scope)}")
     except QuotaPaced as exc:
         paced, polled, rep = exc, None, li.PollReport()
-    except (klt.LinearError, lc.TokenRefused, lc.TokenPaced, OSError, li.LinearInError) as exc:
+    except (klt.LinearError, lc.TokenRefused, lc.TokenPaced, OSError, li.LinearInError, li.CommentsNotMoved) as exc:
         held, polled = held + 1, None
         print(f"poll: failed: {type(exc).__name__}: {exc}")
         rep = li.PollReport()
@@ -6283,7 +5988,7 @@ def _cmd_linear_unenrol(args: argparse.Namespace) -> int:
             archived = klr.unenrol(conn, named=args.name or (), poll=poll)
         except klr.SyncError as exc:
             return _err(f"kanban: {exc}", 2)
-        except (klt.LinearError, lc.TokenRefused, lc.TokenPaced, OSError, li.LinearInError) as exc:
+        except (klt.LinearError, lc.TokenRefused, lc.TokenPaced, OSError, li.LinearInError, li.CommentsNotMoved) as exc:
             print(f"poll: failed: {type(exc).__name__}: {exc}; nothing unenrolled")
             return 3
     for name in archived:
@@ -6328,12 +6033,12 @@ def _cmd_linear_secrets(args: argparse.Namespace) -> int:
     if refusal:
         return _err(refusal)
     from hermes_cli import kanban_backend_setting as kbs, kanban_linear_mask as km, kanban_linear_out as lo
-    from hermes_cli import kanban_linear_secret_release as sr
+    from hermes_cli import kanban_linear_secret_release as sr, kanban_linear_switch as lsw
     if not kb.kanban_db_path().exists():
         return _err("kanban: linear-secrets: no board database to read", 2)
     try:
         with kbc.connect_closing(readonly=True) as conn, kbc.linear_dry_run_copy(conn) as copy:
-            texts = sr.triage(copy, keep_sent=bool((kbs.linear_enrollment(kb.get_current_board()) or {}).get(kbs.REENROL_KEY)))
+            texts = sr.triage(copy, keep_sent=lsw.continues(b := kb.get_current_board(), kbs.linear_enrollment(b)))
     except lo.LinearOutRefused as exc:
         return _err(f"kanban: linear-secrets: {exc.code}: {exc}", 2)
     counts = {s: sum(t["state"] == s for t in texts) for s in (sr.RELEASED, sr.REFUSED, km.MASKED)}
@@ -6392,7 +6097,7 @@ _HANDLERS = {
     "assignees": _cmd_assignees, "notify-subscribe": _cmd_notify_subscribe,
     "notify-list": _cmd_notify_list, "notify-status": _cmd_notify_status,
     "notify-unsubscribe": _cmd_notify_unsubscribe,
-    "notify-repair": _cmd_notify_repair,
+    "notify-repair": _cmd_notify_repair_dedupe,
     "context": _cmd_context, "specify": _cmd_specify, "decompose": _cmd_decompose,
     "gc": _cmd_gc, "home-lint": _cmd_home_lint, "obligation": _cmd_obligation,
     "reclaim-workspaces": _cmd_reclaim_workspaces, "linear-sync": _cmd_linear_sync,

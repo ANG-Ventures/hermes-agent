@@ -12,7 +12,7 @@ import stat
 import tempfile
 import threading
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import suppress
 from copy import deepcopy
 from io import StringIO
@@ -122,13 +122,32 @@ def _restore_file_metadata(path: Path, owner: tuple[int, int] | None, mode: int 
     ``os.replace`` swaps in the temp file's owner, so privileged callers chown it back. ``mkstemp``
     creates 0o600 files; without re-applying *mode* the target would inherit that and break
     volume mounts relying on broader permissions.
+
+    Neither follows a link: who can write the directory can swap the published file for one, and root
+    would give its target away or open it up. A caller that wrote through a link passes the real file.
     """
     if owner is not None and hasattr(os, "chown"):
         with suppress(OSError):
-            os.chown(path, owner[0], owner[1])
+            os.chown(path, owner[0], owner[1], follow_symlinks=False)
     if mode is not None:
         with suppress(OSError):
-            os.chmod(path, mode)
+            _chmod_no_follow(path, mode)
+
+
+def _chmod_no_follow(path: Path, mode: int) -> None:
+    """``os.chmod`` that leaves a link's target alone. Linux has no such call, so there it goes through
+    an ``O_PATH`` handle: unlike a readable one it needs no read permission, and closing it does not
+    drop this process's locks on the file (SQLite's)."""
+    if os.chmod in os.supports_follow_symlinks:
+        os.chmod(path, mode, follow_symlinks=False)
+    elif hasattr(os, "O_PATH"):
+        fd = os.open(path, os.O_PATH | os.O_NOFOLLOW)
+        try:
+            os.chmod(f"/proc/self/fd/{fd}", mode)
+        finally:
+            os.close(fd)
+    else:
+        os.chmod(path, mode)
 
 
 def default_new_file_mode() -> int | None:
@@ -193,8 +212,9 @@ def _replace_retry_delay(attempt: int) -> float:
     return delay + random.SystemRandom().uniform(0, 0.5 * delay)
 
 
-def _rewrite_in_place(tmp_str: str, real_path: str) -> None:
+def _rewrite_in_place(tmp_str: str, real_path: str) -> os.stat_result:
     """Overwrite *real_path* through the existing file — last resort for a still-held target.
+    Returns the stat of the file written.
 
     Not atomic (a smaller window than a copy, not none), so it runs only after the rename has
     genuinely failed. Writing through the target also preserves its ACL, which ``os.replace``
@@ -210,22 +230,29 @@ def _rewrite_in_place(tmp_str: str, real_path: str) -> None:
         os.ftruncate(fd, len(data))
         with suppress(OSError):
             os.fsync(fd)
+        written_stat = os.fstat(fd)
     finally:
         os.close(fd)
     os.unlink(tmp_str)
+    return written_stat
 
 
-def _copy_fallback(tmp_str: str, real_path: str) -> None:
-    """Copy/fsync/unlink fallback for cross-device and bind-mount renames."""
-    shutil.copyfile(tmp_str, real_path)
-    with suppress(OSError):
-        shutil.copystat(tmp_str, real_path)
-    with suppress(OSError), open(real_path, "rb") as f:
-        os.fsync(f.fileno())
+def _copy_fallback(tmp_str: str, real_path: str) -> os.stat_result:
+    """Copy/fsync/unlink fallback for cross-device and bind-mount renames. Returns the stat of the file
+    written, from a handle opened before the copy: a file that takes the path meanwhile is never reported."""
+    with open(real_path, "ab") as f:
+        shutil.copyfile(tmp_str, real_path)
+        with suppress(OSError):
+            shutil.copystat(tmp_str, real_path)
+        with suppress(OSError):
+            os.fsync(f.fileno())
+        written_stat = os.fstat(f.fileno())
     os.unlink(tmp_str)
+    return written_stat
 
 
-def atomic_replace(tmp_path: str | Path, target: str | Path) -> str:
+def atomic_replace(tmp_path: str | Path, target: str | Path, *,
+                   on_rewrite: Callable[[os.stat_result], None] | None = None) -> str:
     """Atomically move *tmp_path* onto *target*, preserving symlinks.
 
     Resolves a symlink first so ``os.replace`` writes the real file in place and the symlink
@@ -233,6 +260,10 @@ def atomic_replace(tmp_path: str | Path, target: str | Path) -> str:
     (cross-device, bind-mount, busy file: copy/fsync/unlink immediately — these never clear on
     retry) or a Windows rename contended by another open handle (winerror 5/32/33: bounded retry,
     then in-place rewrite).
+
+    A rename keeps the staged file's inode and mtime; a copy or rewrite keeps the target's inode.
+    *on_rewrite* is called with the written file's stat in the second case, for a caller that must
+    recognise what it published.
     """
     target_str = str(target)
     real_path = _publish_path(target_str)
@@ -261,7 +292,9 @@ def atomic_replace(tmp_path: str | Path, target: str | Path) -> str:
                      getattr(exc, "winerror", None) or errno.errorcode.get(exc.errno or 0, exc.errno),
                      "in-place rewrite" if contended else "copy")
         # The rewrite re-raises its own error, so an ACL denial is reported as such, not as contention.
-        (_rewrite_in_place if contended else _copy_fallback)(tmp_str, real_path)
+        written_stat = (_rewrite_in_place if contended else _copy_fallback)(tmp_str, real_path)
+        if on_rewrite is not None:
+            on_rewrite(written_stat)
     return real_path
 
 

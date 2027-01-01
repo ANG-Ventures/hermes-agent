@@ -12,8 +12,9 @@ from contextvars import ContextVar
 import json
 
 from persistence.core.errors import AuthorityRefusal
+from session_rules.origin import known_origin
 
-_SUBMIT_FIELDS = ('turn_author', 'api_text', 'goal_resume', 'model_override', 'clarify_batch', 'observe_computer')
+_SUBMIT_FIELDS = ('turn_author', 'api_text', 'goal_resume', 'host_prompt', 'model_override', 'clarify_batch', 'observe_computer')
 _API_TEXT_LIMIT = 1_000_000
 _cli_turn: ContextVar[tuple | None] = ContextVar('cli_turn', default=None)
 
@@ -36,6 +37,11 @@ def admit_cli_turn(params):
         if not isinstance(resume, str) or not 0 < len(resume) <= 128:
             raise AuthorityRefusal('invalid_params')
         committed['goal_resume'] = resume
+    if (sent := params.get('host_prompt')) is not None:  # ``AuthorityConnection.submission`` checked who may send it
+        origin = sent.get('origin') if isinstance(sent, dict) else sent
+        if not isinstance(sent, dict) or set(sent) - {'origin'} or (origin is not None and not isinstance(origin, str)):
+            raise AuthorityRefusal('invalid_params')
+        committed['host_prompt'] = {'origin': known_origin(origin)}
     api_text = params.get('api_text')
     if api_text is not None:
         if not isinstance(api_text, str) or len(api_text) > _API_TEXT_LIMIT:

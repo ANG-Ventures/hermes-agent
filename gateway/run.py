@@ -1988,6 +1988,7 @@ from gateway.run_shutdown import GatewayShutdownMixin, _resolve_gateway_exit_ver
 from gateway.run_busy import GatewayBusySessionMixin, _WATCH_NOTIFICATION_TYPES
 from gateway.run_config_loaders import GatewayConfigLoadersMixin
 from gateway.run_startup import GatewayStartupMixin, _own_policy_envs
+from gateway.stuck_loop_counts import held_within, record_stop_replay_mark
 from gateway.run_watchers import GatewaySessionWatchersMixin
 from gateway.run_notifications import GatewayNotificationsMixin
 from gateway.run_inbound import GatewayInboundMixin
@@ -2344,7 +2345,7 @@ def _resolve_runtime_agent_kwargs(target_model: Optional[str] = None, channel: O
 
     if fallback_entry is not None:
         # The entry's model is what this agent sends (#112600); the caller pops the notice (#74349).
-        from agent.primary_auth_fallback import RUNTIME_KEY  # and the primary's failed login (#147212)
+        from agent.primary_auth_fallback import AWAY_KEY, RUNTIME_KEY  # and the primary's failed login (#147212)
         # The rung's own tier (``service_tier: priority`` on the entry) rides construction, gated for
         # the rung's route; normal or omitted sends none. The session's tier is the primary's and
         # never applies here (t_73729dda): the turn path drops it for a pre-agent rung.
@@ -2355,7 +2356,7 @@ def _resolve_runtime_agent_kwargs(target_model: Optional[str] = None, channel: O
                 "_fallback_notice": pre_agent_fallback_notice(
                     _primary_provider, _primary_model,
                     runtime.get("provider") or fallback_entry.get("provider") or "unknown",
-                    fallback_entry.get("model") or "default")}
+                    fallback_entry.get("model") or "default", runtime[AWAY_KEY])}
 
     capabilities = runtime.get("capabilities")
     capabilities = (
@@ -5774,8 +5775,8 @@ class GatewayRunner(
 
     async def _stored_message_rows(self, session_id: str, *, session_key: str | None = None, **page: Any) -> list[dict[str, Any]]:
         """A session's active stored rows as wire dicts, read off the loop. Damaged ``tool_calls`` text reads
-        ``{"unparseable": True}`` so the resume gates can fail closed; *page* is ``TranscriptRead`` paging."""
-        from persistence.conversation.messages import TranscriptRead
+        ``{"unparseable": True}`` so the resume gates can fail closed; *page* goes to ``read_wire_rows``."""
+        from gateway.auto_resume import read_wire_rows
         # Recovery runs outside the turn's profile scope. Never fall back to a
         # launch-profile transcript with the same id if the owner is unavailable.
         if session_key and getattr(self.config, "multiplex_profiles", False):
@@ -5784,29 +5785,22 @@ class GatewayRunner(
             db = self._session_db
         if db is None:
             raise RuntimeError("session transcript store unavailable")
-        rows = await db.aio.messages.read_transcript(
-            session_id, TranscriptRead(preserve_unparseable_tool_calls=True, **page))
-        return [row.as_wire_row() for row in rows]
+        return await read_wire_rows(db, session_id, **page)
 
     async def _prepare_boot_resume_work_check(self, platform=None) -> int:
         """Record which resume-pending sessions still have UNFINISHED work.
 
-        ``resume_pending`` is marked as a pre-drain HEDGE for every running
-        session (``_mark_resume_pending_for_shutdown``) and re-marked for
-        everything recently active after an unclean exit
-        (``suspend_recently_active``). Both are correct as hedges. But the
-        clear-the-hedge pass only runs when ``stop()`` gets to complete: a
-        SIGKILL mid-drain, an OOM, or a VM death leaves the marker on sessions
-        whose turn had ALREADY delivered its answer. The next boot then spends
-        a real LLM turn "recovering" a finished conversation, and demotes that
-        channel's ``busy_input_mode`` behind a banner claiming the user's work
-        was interrupted.
+        ``resume_pending`` is marked as a pre-drain HEDGE for every running session
+        (``_mark_resume_pending_for_shutdown``) and re-marked for everything recently active after an
+        unclean exit (``suspend_recently_active``). Both are correct as hedges. But the clear-the-hedge pass
+        only runs when ``stop()`` gets to complete: a SIGKILL mid-drain, an OOM, or a VM death leaves the
+        marker on sessions whose turn had ALREADY delivered its answer. The next boot then spends a real LLM
+        turn "recovering" a finished conversation, and demotes that channel's ``busy_input_mode`` behind a
+        banner claiming the user's work was interrupted.
 
-        The persisted transcript is the ground truth the marker lacks, so read
-        it here — async, off the gateway loop, in the same prepare phase that
-        already classifies tails — and let the synchronous scheduler consult
-        the result. Runs in BOTH prompt and auto mode: the wasted turn is paid
-        regardless of which continuation wording it would have used.
+        The persisted transcript is the ground truth the marker lacks, so read its last turn here (async, off
+        the gateway loop, in the same prepare phase that already classifies tails) and let the synchronous
+        scheduler consult the result. Runs in BOTH prompt and auto mode: the wasted turn is paid either way.
 
         Fails OPEN in every direction (unreadable DB, missing transcript,
         exception): a session absent from this map is scheduled exactly as
@@ -5827,6 +5821,7 @@ class GatewayRunner(
         from gateway.auto_resume import (
             RESUME_KIND_SELF,
             has_resumable_work,
+            is_unanswered_voice_note,
             user_stop_blocks_resume,
         )
 
@@ -5851,9 +5846,10 @@ class GatewayRunner(
             if _has_stop_marker:
                 _stop_rows: list[dict[str, Any]] = []
                 _stop_session_id = getattr(entry, "session_id", None)
-                if _stop_session_id:
+                if _stop_session_id and _stopped_at_id is not None:  # only a later row can lift the stop
                     try:
-                        _stop_rows = await self._stored_message_rows(_stop_session_id, session_key=entry.session_key)
+                        _stop_rows = await self._stored_message_rows(
+                            _stop_session_id, session_key=entry.session_key, after_id=_stopped_at_id)
                     except Exception as exc:
                         logger.warning(
                             "user_stopped supersession check failed for %s; "
@@ -5884,7 +5880,9 @@ class GatewayRunner(
             if not session_id:
                 continue
             try:
-                messages = await self._stored_message_rows(session_id, session_key=entry.session_key)
+                messages = await self._stored_message_rows(session_id, session_key=entry.session_key, last_turn=True)
+                if any(map(is_unanswered_voice_note, messages)):  # not a turn: the one before it decides
+                    messages = await self._stored_message_rows(session_id, session_key=entry.session_key)
                 decisions[entry.session_key] = has_resumable_work(messages)
             except Exception as exc:
                 logger.warning(
@@ -5922,6 +5920,9 @@ class GatewayRunner(
         eventless ``pending``: ``source`` names only the turn's opener.
         """
         from gateway.fork_ext import restart_followups
+        from gateway.platforms.helpers import note_joined
+        if (origin := getattr(pending_event, "source", None)) is not None:
+            await note_joined(self._delivery_adapter_for(origin), pending_event)
         call = self._followup_to_spool(session_key, pending_event, pending, source, reason=reason, writers=writers)
         path = None
         if call is not None:
@@ -6522,7 +6523,8 @@ class GatewayRunner(
                 )
             else:
                 try:
-                    messages = await self._stored_message_rows(entry.session_id, session_key=entry.session_key)
+                    messages = await self._stored_message_rows(
+                        entry.session_id, session_key=entry.session_key, last_turn=True)
                     assessment = assess_interrupted_turn(messages)
                 except Exception as exc:
                     logger.warning(
@@ -6750,6 +6752,7 @@ class GatewayRunner(
         *,
         now: Optional[float] = None,
         request_id: Optional[str] = None,
+        lock_wait_s: float = -1,
     ) -> bool:
         """Record an auto-resumed session being drain-marked again.
 
@@ -6763,7 +6766,7 @@ class GatewayRunner(
         threshold = _restart_loop_threshold()
         cutoff = timestamp - window
         alert = False
-        with self._restart_failure_counts_rmw() as counts:
+        with self._restart_failure_counts_rmw(lock_wait_s) as counts:
             entry = counts.get(session_key, {"count": 0, "replay_marks": [], "armed": False})
             request_ids = [
                 str(value) for value in entry.get("replay_request_ids", []) if value
@@ -7853,8 +7856,8 @@ class GatewayRunner(
             ids = list(getattr(event, "_constituent_message_ids", None) or [])
         except Exception:
             return
-        if len(ids) < 2:
-            return  # single-message turn — the turn row already carries its id
+        if len(ids) < 2 or getattr(getattr(event, "source", None), "platform", None) == Platform.DISCORD:
+            return  # one message: the turn row carries its id. Discord: its adapter records a batch itself (a row here, before the turn ran, lost the batch to a kill)
         first = str(getattr(event, "message_id", "")) if getattr(event, "message_id", None) is not None else None
         session_id = getattr(session_entry, "session_id", None)
         if session_id is None:
@@ -8021,7 +8024,7 @@ class GatewayRunner(
             and session_key in getattr(self, "_resumed_this_boot", set())
             and session_key not in marked_this_stop
         ):
-            alert = self._record_restart_replay_mark(session_key)
+            alert = record_stop_replay_mark(self, session_key)
             try:
                 marked_this_stop.add(session_key)
             except Exception:
@@ -8204,7 +8207,7 @@ class GatewayRunner(
         )
 
     @_contextmanager
-    def _restart_failure_counts_rmw(self):
+    def _restart_failure_counts_rmw(self, wait_s: float = -1):
         """Serialize one load/mutate/save cycle on the restart-counts file.
 
         ``atomic_json_write`` makes each WRITE atomic; it does not make the
@@ -8230,9 +8233,7 @@ class GatewayRunner(
         already-recorded paths do not rewrite the file.  On an exception nothing
         is written, so a half-applied mutation is never persisted.
         """
-        path = self._restart_failure_counts_path()
-        lock = _restart_failure_counts_lock(path)
-        with lock:
+        with held_within(_restart_failure_counts_lock(self._restart_failure_counts_path()), wait_s):
             import copy
 
             counts = self._load_restart_failure_counts()
@@ -9105,7 +9106,7 @@ class GatewayRunner(
         store = getattr(self, "_auto_resume_attempt_store", None)
         if store is None:
             from gateway.auto_resume import AutoResumeAttemptStore
-            store = AutoResumeAttemptStore(_state_home() / "state" / "auto_resume_attempts.json")
+            store = AutoResumeAttemptStore(get_process_hermes_home() / "state" / "auto_resume_attempts.json")  # the home its boot reads
             self._auto_resume_attempt_store = store
         return store
 
@@ -9115,7 +9116,7 @@ class GatewayRunner(
         if coordinator is None or coordinator.boot_id != current_boot_id:
             from gateway.deferred_restart import DeferredRestartCoordinator
 
-            coordinator = DeferredRestartCoordinator(_state_home(), boot_id=current_boot_id)
+            coordinator = DeferredRestartCoordinator(_hermes_home, boot_id=current_boot_id)  # the home its boot reads
             self._deferred_restart_coordinator = coordinator
         return coordinator
 
@@ -9221,7 +9222,7 @@ class GatewayRunner(
         return encode_restart_failure_entry(entry)
 
     def _restart_failure_counts_path(self) -> Path:
-        return _state_home() / self._STUCK_LOOP_FILE
+        return get_process_hermes_home() / self._STUCK_LOOP_FILE  # the home its boot reads
 
     def _restart_initiated_dir(self) -> Path:
         return _state_home() / _RESTART_INITIATED_DIRNAME

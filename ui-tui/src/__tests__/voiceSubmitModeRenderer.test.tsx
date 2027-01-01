@@ -22,6 +22,7 @@ describe('voice.submit_mode live composer rendering', () => {
           createGatewayEventHandler({
             composer: {
               dequeue: () => undefined,
+              markInserted: vi.fn(),
               queueEditRef: ref<null | number>(null),
               sendQueued: vi.fn(),
               setInput

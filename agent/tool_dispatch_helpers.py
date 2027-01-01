@@ -701,6 +701,12 @@ def _redact_secret_source_content(content: Any) -> Any:
     return content
 
 
+def mask_tool_row_content(name: str, content: Any) -> Any:
+    """Every value mask of a *name* tool's row, in order: vault fills, values served this session, the whole vault, card
+    numbers, applied secret sources. Text that joins a finished row (late memory) goes through this itself."""
+    return _redact_secret_source_content(mask_cards_for_tool(name, content))
+
+
 def _normalize_tool_call_id(tool_call_id: Any) -> Any:
     """Normalize a composite bridge id to its canonical call-id half."""
     if isinstance(tool_call_id, str) and "|" in tool_call_id:
@@ -739,9 +745,9 @@ def make_tool_result_message(
     # transcript, the session stores or the next request (security.mask_card_numbers_tool_results).
     # read_file/search_files are exempt: their text must match the disk, or an edit built from it writes
     # the X's back over a payment test fixture.
-    content = _redact_secret_source_content(mask_cards_for_tool(name, content))
+    content = mask_tool_row_content(name, content)
     if isinstance(multimodal_text_summary, str):
-        multimodal_text_summary = _redact_secret_source_content(mask_cards_for_tool(name, multimodal_text_summary))
+        multimodal_text_summary = mask_tool_row_content(name, multimodal_text_summary)
     # E11: remote tool output never carries the harness's route-note marker. Local output
     # (read_file, terminal, ...) stays byte-identical so the model edits what is on disk.
     if untrusted or tool_output_relabels_route_notes(source):
@@ -1017,5 +1023,6 @@ __all__ = [
     "_trajectory_normalize_msg",
     "_worker_abandoned",
     "make_tool_result_message",
+    "mask_tool_row_content",
     "untrusted_bridge_entry",
 ]

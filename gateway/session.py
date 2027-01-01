@@ -26,12 +26,12 @@ from agent.persistent_reasoning import is_persistent_config
 from gateway.session_detached import detached_route_of
 from gateway.session_identity import (
     BROADCAST_DM_PLATFORMS, counted_alone, receiving_bridge_home, refresh_shared, replace_source, transport_profile_of)
-from gateway.session_persistence import ConversationWriter, RoutingFile, SessionPersistenceMixin, RESUME_RESET, _DB_UNPINNED, _SESSIONS_JSON_README
+from gateway.session_persistence import ConversationWriter, RoutingFile, SessionPersistenceMixin, _DB_UNPINNED, _SESSIONS_JSON_README
 from gateway.session_prompt_pin import SessionPromptPinMixin, sanitize_prompt_pin
 from gateway.session_recovery import SessionRecoveryMixin
 from gateway.session_room_shape import SessionRoomShapeMixin, _matrix_ids
 from hermes_cli.conversations import ConversationStoreUnavailable
-from gateway.session_routing_state import RoutingIndexState
+from gateway.session_routing_state import RoutingIndexState, moved_route
 from gateway.session_lifecycle import SessionLifecycleMixin, _iso, _new_session_id, _now, _parse_iso, _reset_resume, stamp_cut_turn
 from gateway.session_transcript import SessionTranscriptMixin
 # Inverse of _session_key_namespace, defined in the neutral session_keys module (storage must not import gateway).
@@ -710,6 +710,9 @@ class SessionEntry:
     # intended/serving RouteIdentity, observed_tier, pending_correction). Written only after the
     # note it reflects reached the transcript; survives restarts so a re-init does not re-announce.
     route_known: Optional[dict[str, Any]] = None
+    # ``yolo`` came with a route read while state.db could not be, so state.db's value replaces it (``reconciled_route``).
+    # Goes with the value to an entry made from this one; setting ``yolo`` clears it. Never saved.
+    yolo_unconfirmed: bool = field(default=False, repr=False, compare=False)
 
     # Fields (de)serialized verbatim, in wire order (``from_dict`` reads them with
     # ``data.get(name, <dataclass default>)``), split around the three ISO-datetime/token keys.
@@ -728,46 +731,22 @@ class SessionEntry:
 
     def __setattr__(self, name: str, value: Any) -> None:
         object.__setattr__(self, name, value)
+        if name == "yolo":
+            self.yolo_unconfirmed = False
         if self.touched is not None:
             self.touched.add(name)
 
     def track_changes(self, *touched: str) -> None:
         """Note every field set from here on: this route was read or made while state.db could not be read, and
-        only those fields go over the row it has (``reconciled``)."""
+        only those fields go over the row it has (``reconciled_route``)."""
         # Its own copy: ``to_dict`` hands out the live dict, and the loaded row must not change with it.
         object.__setattr__(self, "metadata", dict(self.metadata))
         object.__setattr__(self, "touched", set(touched))
+        object.__setattr__(self, "yolo_unconfirmed", "yolo" not in touched)
 
     def stop_tracking(self) -> None:
+        object.__setattr__(self, "yolo_unconfirmed", False)
         object.__setattr__(self, "touched", None)
-
-    def reconciled(self, durable: "SessionEntry", loaded: dict[str, Any]) -> "SessionEntry":
-        """This key's route after an outage start, now that state.db answers with *durable*. *loaded*: the row
-        that start took from sessions.json (empty: it had none)."""
-        touched = self.touched
-        if touched is None:
-            return self  # a /new, /resume or the like made here: the user's newest word on this chat
-        same_start = durable.session_id == loaded.get("session_id")
-        moved_on = "session_id" in touched and same_start  # compressed here: still that conversation
-        if self.session_id != durable.session_id and not moved_on:
-            if same_start:
-                return self  # the session both name had ended, and routing replaced it here
-            # The start knew no route, or an older one, only because it could not read state.db.
-            if "updated_at" in touched:
-                durable.updated_at = self.updated_at
-            if "yolo" in touched and durable.yolo and not self.yolo:
-                durable.yolo = self.yolo  # an OFF holds for the chat; an ON was given to the other session
-            if "user_stopped_at" in touched and self.user_stopped_at is not None:
-                for name in ("user_stopped_at", "user_stopped_boot_id", "user_stopped_message_id", *RESUME_RESET):
-                    setattr(durable, name, getattr(self, name))
-            return durable
-        known = loaded.get("metadata") or {}
-        mine = {name: value for name, value in self.metadata.items() if name not in known or known[name] != value}
-        for item in fields(self):
-            if item.name not in touched:
-                setattr(self, item.name, getattr(durable, item.name))  # in place: a running turn holds this entry
-        self.metadata = {**durable.metadata, **mine}  # written key by key, so *touched* does not name them
-        return self
 
     def to_dict(self) -> dict[str, Any]:
         result = {
@@ -1885,7 +1864,6 @@ class SessionStore(
 
     def rekey_profile_routing(self, old_name: str, new_name: str) -> int:
         """Rekey the live routing index and reject target collisions before mutation."""
-        from dataclasses import replace as _dc_replace
         old, new = (old_name or "").strip(), (new_name or "").strip()
         if not old or not new or old == new:
             return 0
@@ -1906,14 +1884,15 @@ class SessionStore(
             for key in moving:
                 new_key = new_ns + key[len(old_ns):]
                 entry = self._entries.pop(key)
-                origin = entry.origin
-                if origin is not None and getattr(origin, "profile", None) == old:
-                    origin = _dc_replace(origin, profile=new)
-                self._entries[new_key] = _dc_replace(entry, session_key=new_key, origin=origin)
+                if (origin := entry.origin) is not None and getattr(origin, "profile", None) == old:
+                    origin = replace(origin, profile=new)
+                self._entries[new_key] = moved_route(entry, new_key, origin)
+                self._state.route_moved_locked(new_key, [key])
             for key in moving_held:  # a held row (platform not registered yet) moves with its profile too
                 new_key = new_ns + key[len(old_ns):]
                 data = held.pop(key)
                 origin = data["origin"]
+                self._state.route_moved_locked(new_key, [key])
                 held[new_key] = {**data, "session_key": new_key,
                                  "origin": {**origin, "profile": new} if origin.get("profile") == old else origin}
             self._state.drop_routes_locked([*moving, *moving_held])
@@ -2073,7 +2052,7 @@ class SessionStore(
                 new_entry, save = self._replace_route_locked(
                     session_key, old_entry, target_session_id, _now(),
                     display_name=old_entry.display_name,
-                    yolo=old_entry.yolo,
+                    yolo=old_entry.yolo, yolo_unconfirmed=old_entry.yolo_unconfirmed,
                     prompt_pin=(
                         dict(old_entry.prompt_pin)
                         if preserve_prompt_pin and old_entry.prompt_pin is not None else None
@@ -2561,24 +2540,24 @@ class SessionStore(
             if len(aliases) == 1 and aliases[0][0] == canonical:
                 continue
             aliases.sort(key=lambda item: item[1].updated_at.timestamp(), reverse=True)
-            primary = replace(aliases[0][1], session_key=canonical)
+            newest = aliases[0][1]
+            origin = newest.origin and replace(newest.origin, chat_type=canonical.split(":")[3])
+            if origin and origin.chat_type == "thread" and not origin.prospective_thread_id:
+                origin.thread_id = origin.chat_id
+            elif origin and origin.chat_type == "dm":
+                origin.thread_id = origin.prospective_thread_id = None
+            primary = moved_route(newest, canonical, origin)
             # Preserve the most recently updated pinned entry when the
             # newer, accidentally-created session has no preference.
             for _, entry in aliases:
                 if entry.model_override_identity or entry._model_override_identity_invalid:
-                    primary.model_override_identity = entry.model_override_identity
-                    primary._model_override_identity_invalid = entry._model_override_identity_invalid
+                    if entry is not newest:
+                        primary.model_override_identity = entry.model_override_identity
+                        primary._model_override_identity_invalid = entry._model_override_identity_invalid
                     break
             for key, _ in aliases:
                 entries.pop(key)
                 retired_keys.add(key)
-            primary.session_key = canonical
-            if primary.origin:
-                primary.origin = replace(primary.origin, chat_type=canonical.split(":")[3])
-                if primary.origin.chat_type == "thread" and not primary.origin.prospective_thread_id:
-                    primary.origin.thread_id = primary.origin.chat_id
-                elif primary.origin.chat_type == "dm":
-                    primary.origin.thread_id = primary.origin.prospective_thread_id = None
             entries[canonical] = primary
             merged += 1
         return merged, retired_keys

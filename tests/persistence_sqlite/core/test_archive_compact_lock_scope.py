@@ -99,9 +99,9 @@ def test_write_lock_hold_excludes_the_history_hash_work(db, monkeypatch):
     holds = []
     real_started, real_ended = _holder.hold_started, _holder.hold_ended
 
-    def started(db_path, op):
+    def started(db_path, op, **kw):
         window["open"] = True
-        return real_started(db_path, op)
+        return real_started(db_path, op, **kw)
 
     def ended(token):
         window["open"] = False

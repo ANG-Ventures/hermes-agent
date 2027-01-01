@@ -10,7 +10,7 @@ import time
 from typing import Optional
 
 from hermes_cli.kanban_studio_capability import placement_requirements
-from hermes_cli.kanban_records import RecordsUnreadable
+from hermes_cli.kanban_records import RecordsUnreadable, one_card
 from hermes_cli import kanban_workspaces as _kws
 
 STUDIO = "studio"
@@ -30,36 +30,6 @@ def resolves_unplanned(config: dict, home) -> bool:
     starts none on itself) and are routed on the next tick that has a plan."""
     from hermes_cli import kanban_home_files
     return mode(config) == "enforce" and not kanban_home_files.fault(home)
-
-
-def backfill_origin_hosts(conn) -> int:
-    """One-shot migration; never resurrect an explicitly dropped origin.
-
-    Local legacy runs have no placement event and remain unknown. Remote
-    events populate their run even when the card is terminal.
-    """
-    from hermes_cli import kanban_placement_reasons as _pr
-    latest = {}
-    for row in conn.execute(
-        "SELECT task_id, run_id, payload FROM task_events "
-        f"WHERE kind IN ({_pr.kind_marks('worker_placed')}) ORDER BY id", _pr.kind_names("worker_placed")
-    ):
-        try:
-            host = json.loads(row[2] or "{}").get("host")
-        except (ValueError, AttributeError, TypeError):
-            continue
-        if not isinstance(host, str) or not host:
-            continue
-        latest[row[0]] = host
-        if row[1] is not None:
-            conn.execute("UPDATE task_runs SET host=? WHERE id=? AND host IS NULL", (host, row[1]))
-    count = 0
-    for task, host in latest.items():
-        count += conn.execute(
-            "UPDATE tasks SET origin_host=? WHERE id=? AND origin_host IS NULL "
-            "AND status NOT IN ('done','archived')", (host, task)
-        ).rowcount
-    return count
 
 
 def record_placement(conn, task_id: str, run_id: int, host: Optional[str]) -> bool:
@@ -224,8 +194,9 @@ def origin_route(conn, row, pool, *, config: dict, states: dict, caps=None,
     if reason:
         message = f"{reason}; requeue --drop-origin starts fresh (files stay behind); workspace migrate is not yet available"
         if not dry_run:
-            if kb.block_task(conn, tid, kind="needs_input", reason=message):
-                kb.add_comment(conn, tid, "dispatcher", message)
+            with one_card(conn, tid, "lost origin host"):
+                if kb.block_task(conn, tid, kind="needs_input", reason=message):
+                    kb.add_comment(conn, tid, "dispatcher", message)
         return "wait", message
     return "origin", host
 
@@ -387,10 +358,10 @@ def interrupt_lost_hosts(conn, states: dict, *, hosts=None, now=None) -> list:
         )
         if not termination.get('terminated'):
             continue
-        with kb.write_txn(conn):
+        with one_card(conn, row['id'], "lost pool host"), kb.write_txn(conn):
             retry = kb._retry_status_for_run(conn, row['id'])
             changed = conn.execute(
-                "UPDATE tasks SET status=?,worker_pid=NULL,worker_started_at=NULL,claim_lock=NULL,claim_expires=NULL "
+                "UPDATE tasks SET status=? "
                 "WHERE id=? AND status='running' AND current_run_id=? AND claim_lock IS ?",
                 (retry, row['id'], row['current_run_id'], row['claim_lock']),
             ).rowcount

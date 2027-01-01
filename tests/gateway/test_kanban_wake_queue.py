@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
 import threading
 import time
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -24,10 +26,10 @@ from hermes_cli import kanban_db_notify as kbn
 from hermes_constants import get_hermes_home, reset_hermes_home_override, set_hermes_home_override
 from tests.waiting import async_wait_until
 from tests.gateway.test_kanban_boomerang_wake_dispatch import (  # noqa: F401
-    _REAL_ALIVE, _REAL_RUN_ENTRY, HUMAN, _card, _claimed_entry, _claims, _config, _green, _human_handback, _kill,
-    _mechanical_card, _reconcile, _resolved, _sub, _tick, _verdict, _worker_close, ah, env as wake_env,
+    _REAL_ALIVE, _REAL_RUN_ENTRY, HANDED_OVER, HUMAN, _card, _claimed_entry, _claims, _config, _green, _human_handback,
+    _kill, _mechanical_card, _reconcile, _resolved, _sub, _tick, _verdict, _worker_close, ah, env as wake_env,
 )
-from tests.gateway.test_kanban_boomerang_merge_hold import _comment
+from tests.gateway.test_kanban_boomerang_merge_hold import _comment, _post, _with_hold_rows
 
 
 @pytest.fixture
@@ -127,6 +129,31 @@ def test_cap_zero_starts_every_wake_at_once(children):
         assert _ids(children) == tids
         for tid in tids:
             await children["finish"](tid)
+
+    asyncio.run(go())
+
+
+def test_a_finished_wake_leaves_nothing_of_itself_in_memory(children, monkeypatch):
+    """t_be1b2f25: a gateway kept every finished wake's task, its context and so its parsed claim archive: 36 GB in 8 h."""
+    from gateway.kanban_wake_child_route import CURRENT_ROUTE
+
+    states = []
+
+    async def child(_runner, entry, state):
+        states.append(weakref.ref(state))
+        CURRENT_ROUTE.set({"fall_back": ah._FallBackGate(_runner, state, entry["key"], None, "fork")})
+        state.update_claim(entry["key"], state=ah.STATE_TERMINAL, outcome="surfaced")
+
+    monkeypatch.setattr(ah, "run_entry", child)
+    tids = [_card(children, title=f"c{i}") for i in range(3)]
+
+    async def go():
+        for n, tid in enumerate(tids):
+            await _wake(children, tid, 100 + n)
+        await asyncio.sleep(0)   # the last task's done callbacks
+        gc.collect()
+        assert len(states) == 3 and [ref() for ref in states] == [None] * 3
+        assert ah._INFLIGHT == {}
 
     asyncio.run(go())
 
@@ -405,7 +432,7 @@ def test_retry_child_cut_again_is_lost_once_with_per_wake_budget(request):
     assert _reconcile(env) == 0
     assert env["dispatched"][-1] is redo and len(env["dispatched"]) == 2
     assert [s for s in env["adapter"].sent if "boomerang-wake" in s] == [
-        f"boomerang-wake {tid}: helper cut by a gateway restart (retry spent); the wake was delivered to this session"]
+        f"boomerang-wake {tid}: helper cut by a gateway restart (retry spent); {HANDED_OVER}"]
     assert [t.text for t in env["adapter"].handled] == [f"Task {tid} wake"]
     state = ah.BoomerangWakeState()
     assert state.get_claim(redo["key"])["outcome"] == "lost"
@@ -525,7 +552,7 @@ def test_a_wake_that_waited_acts_on_the_card_as_it_is_now(executor, change, ran,
         await _wake(executor, card, event_id, row="crash_first_occurrence", kind="crashed", text="card crashed")
         await asyncio.to_thread(change, card)
         await executor["finish"](executor["busy"])
-        await ah._INFLIGHT[key]
+        await asyncio.gather(*ah._INFLIGHT.values())
 
     asyncio.run(go())
     assert executor["children_run"] == ran
@@ -558,6 +585,29 @@ def test_a_merge_hold_posted_while_the_review_wake_waited_starts_no_child(execut
     assert executor["children_run"] == ran
     if not ran:
         assert len(executor["adapter"].handled) == 1
+
+
+@pytest.mark.parametrize("release, ran", [("    merge-hold: release", []),
+                                          ("merge-hold: release", ["own_repo_review_human"])])
+def test_an_indented_release_posted_while_the_review_wake_waited_starts_no_child(executor, release, ran):
+    """t_dfc0d893: the second classification asks the hold row too."""
+    _with_hold_rows(executor)
+    _green(executor, 3232)
+    card = _card(executor, title="card")
+    _human_handback(card, 3232)
+    with kb.connect_closing() as conn:
+        event_id = [e.id for e in kb.list_events(conn, card) if e.kind == "review_requested"][-1]
+    executor["action"] = "surface"
+
+    async def go():
+        await _wake(executor, executor["busy"], 100)
+        await _wake(executor, card, event_id, row="own_repo_review_human", kind="review_requested", text="handback")
+        for body in ("merge-hold: I read it first", release):
+            await asyncio.to_thread(_post, card, "apollo", body)
+        await _drain(executor)
+
+    asyncio.run(go())
+    assert executor["children_run"] == ran
 
 
 def _reports(env, *tids):
@@ -1225,7 +1275,7 @@ def test_an_event_that_arrived_in_the_queue_does_not_refuse_the_verdict(executor
         with kb.connect_closing() as conn:
             kb.add_comment(conn, card, "apollo", "a note while the wake waits")
         await executor["finish"](executor["busy"])
-        await ah._INFLIGHT[key]
+        await asyncio.gather(*ah._INFLIGHT.values())
 
     asyncio.run(go())
     assert _claims()[key]["outcome"] == "complete"

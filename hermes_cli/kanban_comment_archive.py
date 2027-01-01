@@ -1,11 +1,17 @@
-"""Move the comments of old closed cards that Linear does not hold off an enrolled board, to ``kanban-archive.db``.
+"""Move the comments of old closed cards off an enrolled board, to ``kanban-archive.db``.
 
 ``hermes kanban comment-archive`` (t_9e527912). A board under the Linear recovery checkpoint refuses a raw writer's change
 to a comment, so the fleet retention job (hermes-home ``scripts/kanban-events-retention.py``, rule R8) cannot move them
 there. It calls this instead. A board that is not under the checkpoint is refused: there the job moves them itself.
 
-Which cards (:func:`eligible`): closed before the cutoff, no open child, in ``kanban_linear_out_excluded`` and outside the
-live cohort, and no id in Linear for the card or any comment of it. Every other card keeps every comment.
+Which cards (:func:`eligible`): closed before the cutoff, no open child, and one of two kinds. Every other card keeps every
+comment.
+
+* Linear holds nothing of it: in ``kanban_linear_out_excluded``, outside the live cohort, no id in Linear for the card or
+  any comment of it.
+* Linear holds all of it (t_938f87d7, :func:`_in_linear`), on a ``checkpoint_as_of`` board only: the witness of any other is
+  compared with the text on the board. The Linear ids and the read-back receipts stay on the board, so the checkpoint counts
+  the same comments as before; it, a cold rebuild and the poll never ask for the text.
 
 A batch is first copied: its rows are committed to the archive and read back equal, while the board stays free. Then ONE
 write transaction of the board chooses the cards again, reads their rows and the archive's again, and deletes only what is
@@ -16,11 +22,13 @@ board's write lock: a busy file ends the attempt within ``TRY_S``, and the batch
 deletes run on a runtime connection, so the checkpoint's own triggers judge each of them. A ``checkpoint_as_of`` witness
 speaks only of cards in scope and stays clean; any other goes pending and the next ``linear-sync`` certifies the board
 again. Capture keeps a deleted comment in ``kanban_capture_retained`` and its queue entry for the sender. This card is
-never sent, so both go too: the text would otherwise stay in the file, and the entry would read as an unsent deletion.
+never sent, or nothing of it is unsent, so both go too: the text would otherwise stay in the file, and the entry would read
+as an unsent deletion.
 
 :data:`TABLE` on the board names, per card, the moved ids and one digest over their rows. What enters Linear's scope must
 be whole, so the runtime writes the comments back (:func:`bring_back`) in the transaction that reopens the card or links an
-open one below it, and refuses that by name when the archive does not hold them.
+open one below it, and refuses that by name when the archive does not hold them. A comment that comes back as Linear was
+last read to hold it is not queued to be sent again.
 
 The archive never loses a row: nothing in it is replaced, and what is read back is checked against the digest. A copy of a
 board is whole or it failed: :func:`make_whole` writes the moved comments into every backup, snapshot and export. So no
@@ -42,12 +50,12 @@ from hermes_cli.sqlite_util import is_busy_error
 
 _log = logging.getLogger(__name__)
 BOARD_NAME = "kanban.db"
-MIN_DAYS = 14
+MIN_DAYS = 7             # THE age, for both kinds of card: the retention job's own on every other board (Ace, Discord 1572486016990838885)
 BATCH = 25               # cards in one write transaction
 ARCHIVE_WAIT_S = 5       # to read moved comments back; the board's write lock is held meanwhile
 TRY_S = 0.5              # one attempt of a move at the archive. While its commit waits, no new reader gets in
 PAUSE_S = 0.25           # with no lock held, after each batch and attempt: a waiting writer looks every 0.1 s
-GIVE_UP_S = 300          # for one batch
+GIVE_UP_S = 300          # for one batch, and for the drop before them
 BUSY = "comment_archive_busy"
 
 
@@ -176,19 +184,31 @@ def bring_back(conn: sqlite3.Connection, cards: Optional[Iterable[str]], *, arch
     if lost := _lost(held, marks):
         raise CommentsNotMoved(f"the comments of {_names(lost)} were moved to {path}, which no longer holds them as they "
                                "were: put the right file back from a backup, then try again")
-    rows = [r for mine in held.values() for r in mine]   # those that were checked, not a second read
+    _write_back(conn, [r for mine in held.values() for r in mine])   # those that were checked, not a second read
+    conn.executemany(f"DELETE FROM {TABLE} WHERE task_id = ?", [(card,) for card in marks])
+    return sorted(marks)
+
+
+def _write_back(conn: sqlite3.Connection, rows: list[dict]) -> None:
+    """Insert ``rows`` of the archive. Capture queues each for Linear; one that Linear holds as it is leaves the queue."""
+    from hermes_cli import kanban_linear_checkpoint as cp
+
     here = dict(conn.execute("SELECT id, task_id FROM task_comments WHERE id IN (SELECT value FROM json_each(?))",
                              (json.dumps([r["id"] for r in rows]),)).fetchall())
     if used := sorted({r["task_id"] for r in rows if here.get(r["id"], r["task_id"]) != r["task_id"]}):
         raise CommentsNotMoved(f"a moved comment of {_names(used)} has the id of another card's comment on this board")
+    rows = [r for r in rows if r["id"] not in here]   # one that is on the board already is the newer
+    settled = cp.proven_comments(conn, rows)   # a dry run's copy has the receipts too
+    if settled:   # what was queued before this, by a send or a check of its own, stays queued
+        settled -= {int(key) for key, in conn.execute("SELECT key FROM kanban_capture_dirty WHERE kind = 'comment' AND key IN "
+                                                      "(SELECT CAST(value AS TEXT) FROM json_each(?))", (json.dumps(sorted(settled)),))}
     columns = [r[1] for r in conn.execute("PRAGMA main.table_info(task_comments)")]
     for row in rows:
-        if row["id"] not in here:   # one that is on the board already is the newer
-            cells = {k: v for k, v in known(row).items() if k in columns}
-            conn.execute(f"INSERT INTO task_comments ({', '.join(cells)}) VALUES ({', '.join('?' * len(cells))})",
-                         tuple(cells.values()))
-    conn.executemany(f"DELETE FROM {TABLE} WHERE task_id = ?", [(card,) for card in marks])
-    return sorted(marks)
+        cells = {k: v for k, v in known(row).items() if k in columns}
+        conn.execute(f"INSERT INTO task_comments ({', '.join(cells)}) VALUES ({', '.join('?' * len(cells))})",
+                     tuple(cells.values()))
+    if settled:
+        conn.executemany("DELETE FROM kanban_capture_dirty WHERE kind = 'comment' AND key = ?", [(str(cid),) for cid in settled])
 
 
 def make_whole(copy: Path, archive: Path) -> None:
@@ -284,10 +304,63 @@ def eligible(conn: sqlite3.Connection, before: int, cards: Optional[list[str]] =
            + "".join(f" AND NOT EXISTS ({one})" for one in held))
     if cards is None:
         out = cap.linear_excluded_cards(conn)
-        return [r[0] for r in conn.execute(sql + " ORDER BY t.id", (before,)) if r[0] in out]
-    found = [r[0] for r in conn.execute(sql + " AND t.id IN (SELECT value FROM json_each(?)) ORDER BY t.id",
-                                        (before, json.dumps(cards)))]
-    return [card for card in found if not cap.linear_card_included(conn, card)]
+        return sorted([r[0] for r in conn.execute(sql, (before,)) if r[0] in out] + _in_linear(conn, before, None))
+    found = [r[0] for r in conn.execute(sql + " AND t.id IN (SELECT value FROM json_each(?))", (before, json.dumps(cards)))]
+    return sorted([card for card in found if not cap.linear_card_included(conn, card)] + _in_linear(conn, before, cards))
+
+
+def _in_linear(conn: sqlite3.Connection, before: int, cards: Optional[list[str]]) -> list[str]:
+    """Those of which Linear holds every comment on the board, by a read-back that equals its text now. A whole card or
+    nothing of it: none with anything unsent or in conflict, the deletion of a comment or a link its issue carries too, with
+    a comment in a further part of its issue
+    (:mod:`hermes_cli.kanban_linear_parts`), one that a person wrote in Linear, or one sent masked."""
+    from hermes_cli import kanban_db_capture as cap, kanban_linear_checkpoint as cp, kanban_linear_out as lo
+    from hermes_cli.kanban_linear_parts import PLACED
+
+    try:
+        found = lo.linear_settings(conn)
+    except lo.LinearOutRefused:   # its Linear state needs repair: what Linear holds is not known
+        return []
+    if found is None or not found[1].get(cp.AS_OF):
+        return []
+    closed = ", ".join(repr(s) for s in cap._LINEAR_INACTIVE)
+    never = ["SELECT 1 FROM task_links l JOIN tasks o ON o.id = l.child_id WHERE l.parent_id = t.id "
+             f"AND o.status NOT IN ({closed})",
+             "SELECT 1 FROM kanban_capture_dirty d WHERE d.kind = 'card' AND d.key = t.id",
+             "SELECT 1 FROM kanban_linear_out_conflict x WHERE x.kind = 'card' AND x.key = t.id",
+             "SELECT 1 FROM task_comments c LEFT JOIN kanban_linear_out_confirmed f ON f.kind = 'comment' "
+             f"AND f.key = CAST(c.id AS TEXT) LEFT JOIN {cp.PROOF} p ON p.kind = 'comment' AND p.key = f.key "
+             "AND p.generation = f.generation WHERE c.task_id = t.id AND (p.key IS NULL "
+             "OR EXISTS (SELECT 1 FROM kanban_capture_dirty d WHERE d.kind = 'comment' AND d.key = p.key) "
+             "OR EXISTS (SELECT 1 FROM kanban_linear_out_conflict x WHERE x.kind = 'comment' AND x.key = p.key))",
+             "SELECT 1 FROM kanban_capture_retained r WHERE r.task_id = t.id AND ("
+             "EXISTS (SELECT 1 FROM kanban_capture_dirty d WHERE d.kind = 'comment' AND d.key = CAST(r.comment_id AS TEXT)) "
+             "OR EXISTS (SELECT 1 FROM kanban_linear_out_conflict x WHERE x.kind = 'comment' AND x.key = CAST(r.comment_id AS TEXT)))"]
+    never += [f"SELECT 1 FROM {table} o WHERE o.{column} = t.id{more}" for table, column, more in (
+        (PLACED, "card", ""), ("linear_in_comments", "task_id", ""), ("kanban_linear_out_drift", "card", " AND o.stops"))
+        if _has(conn, table)]
+    only, params = ("", ()) if cards is None else (" AND t.id IN (SELECT value FROM json_each(?))", (json.dumps(cards),))
+    out = cap.linear_excluded_cards(conn) if cards is None else {c for c in cards if not cap.linear_card_included(conn, c)}
+    todo = [r[0] for r in conn.execute(
+        "SELECT t.id FROM tasks t JOIN kanban_linear_out_confirmed k ON k.kind = 'card' AND k.key = t.id "
+        f"WHERE t.status IN ({closed}) AND typeof(t.completed_at) = 'integer' AND t.completed_at < ? "
+        "AND EXISTS (SELECT 1 FROM task_comments c WHERE c.task_id = t.id)"
+        + "".join(f" AND NOT EXISTS ({one})" for one in never) + only, (before, *params)) if r[0] not in out]
+    # A link goes to its child's issue, by the sender's own rule: one with an end out of scope waits there for good.
+    unsent = {key.partition(">")[2] for key, in conn.execute(
+        "SELECT d.key FROM kanban_capture_dirty d LEFT JOIN kanban_linear_out_confirmed c USING (kind, key) "
+        "WHERE d.kind = 'link' AND (c.generation IS NULL OR c.generation < d.generation) "
+        "AND substr(d.key, instr(d.key, '>') + 1) IN (SELECT value FROM json_each(?))", (json.dumps(todo),)).fetchall()
+        if lo.link_scope(conn, key, excluded=out if cards is None else None, allow_removed=True) != lo.LINK_WITHHELD}
+    todo = [card for card in todo if card not in unsent]
+    good = []
+    for i in range(0, len(todo), BATCH):
+        rows = [dict(zip(("id", "task_id", "author", "body", "created_at"), tuple(r))) for r in conn.execute(
+            "SELECT id, task_id, author, body, created_at FROM task_comments WHERE task_id IN (SELECT value FROM json_each(?))",
+            (json.dumps(todo[i:i + BATCH]),))]
+        proven = cp.proven_comments(conn, rows)
+        good += set(todo[i:i + BATCH]) - {r["task_id"] for r in rows if r["id"] not in proven}
+    return good
 
 
 # --- the move ----------------------------------------------------------------------------------------------------------
@@ -347,7 +420,7 @@ def _move_batch(conn: sqlite3.Connection, arch: sqlite3.Connection, cards: list[
             "bytes": sum(len(str(r["body"]).encode()) for r in rows)}
 
 
-def _patiently(attempt: Callable[[], dict], so_far: dict) -> dict:
+def _patiently(attempt: Callable[[], Any], so_far: dict) -> Any:
     """``attempt()``, again after a pause while a file is locked; refused by name after ``GIVE_UP_S``. A failed attempt
     has rolled back, so no lock is held in the pause."""
     until = time.monotonic() + GIVE_UP_S
@@ -365,13 +438,21 @@ def _patiently(attempt: Callable[[], dict], so_far: dict) -> dict:
 
 
 def move(conn: sqlite3.Connection, before: int, *, batch: int = BATCH, now: Optional[int] = None) -> dict[str, Any]:
-    """Move the comments of every eligible card closed before ``before``, ``batch`` cards in one write transaction."""
-    from hermes_cli import kanban_db as kb
+    """Move the comments of every eligible card closed before ``before``, ``batch`` cards in one write transaction. First
+    drop the tables of earlier enrollments that nothing reads any more (:func:`kanban_linear_checkpoint.drop_spent`)."""
+    from hermes_cli import kanban_db as kb, kanban_linear_checkpoint as cp
 
     now = int(time.time()) if now is None else now
     _checked(conn, before, now)
+    out: dict[str, Any] = {"eligible": 0, "cards": 0, "comments": 0, "bytes": 0, "skipped": {}, "dropped": []}
+
+    def drop() -> list[str]:
+        with kb.write_txn(conn):
+            return cp.drop_spent(conn)
+
+    out["dropped"] = _patiently(drop, out)
     todo = eligible(conn, before)
-    out: dict[str, Any] = {"eligible": len(todo), "cards": 0, "comments": 0, "bytes": 0, "skipped": {}}
+    out["eligible"] = len(todo)
     if todo:
         with _archive(_path(conn).with_name(ARCHIVE_NAME), write=True) as arch:
             for i in range(0, len(todo), batch):
@@ -393,12 +474,9 @@ def move(conn: sqlite3.Connection, before: int, *, batch: int = BATCH, now: Opti
 ENROL_MISSING = "linear_enrol_comment_missing"
 
 
-def enrol_refusal(conn: sqlite3.Connection, board: Optional[str]) -> str:
-    """t_48f28107: why ``board`` may not go on with what an earlier enrolment put in Linear, a line per card; '' when it
-    may. Its id map names comments the board has no text of any more: nothing keeps them on a board that is rolled back,
-    and the retention job moves them to the archive then. No sync could read such a comment back, so no checkpoint would
-    ever confirm. Its id is not dropped instead: Linear still has the comment, and a rebuild refuses a checkpoint without
-    it. ``conn`` may be a dry run's copy; the archive is the one beside the board."""
+def _enrol_plan(conn: sqlite3.Connection, board: Optional[str]) -> tuple[list[str], list[dict], dict[int, str], str]:
+    """What an earlier enrolment gave a Linear id and the board has no text of: ``(cards to bring back, other rows of the
+    archive to write back, {comment that is lost: its card}, why the archive cannot be read)``."""
     from hermes_cli import kanban_db as kb, kanban_linear_checkpoint as cp
 
     # Whose each is: deleted while enrolled (the checkpoint takes those over), or still in the table. Either is of use
@@ -408,37 +486,93 @@ def enrol_refusal(conn: sqlite3.Connection, board: Optional[str]) -> str:
         "SELECT c.id, c.task_id FROM kanban_linear_out_sent s JOIN task_comments c ON c.id = CAST(s.key AS INTEGER) "
         "WHERE s.kind = 'comment'"))
     here = {card for card, in conn.execute("SELECT id FROM tasks")}
-    gone = sorted(int(key) for key, in conn.execute("SELECT key FROM kanban_linear_out_sent WHERE kind = 'comment'")
-                  if card_of.get(int(key)) not in here)
+    gone = {int(key) for key, in conn.execute("SELECT key FROM kanban_linear_out_sent WHERE kind = 'comment'")
+            if card_of.get(int(key)) not in here}
     if not gone:
-        return ""
-    held: dict[int, dict] = {}
+        return [], [], {}, ""
+    marks = {card: mark for card, mark in moved(conn).items() if not gone.isdisjoint(mark[0])}
     try:
         with _archive(kb.kanban_db_path(board).resolve().with_name(ARCHIVE_NAME)) as arch:
-            held = archived_comments(arch, gone)
-        found = f"{ARCHIVE_NAME} has {len(held)} of them"
+            bad, held, why = set(_lost(_held(arch, marks), marks)), archived_comments(arch, sorted(gone)), ""
     except (CommentsNotMoved, sqlite3.Error) as exc:
-        found = f"{ARCHIVE_NAME} cannot be read ({exc})"
+        bad, held, why = set(marks), {}, f"{ARCHIVE_NAME} cannot be read ({exc})"
+    mark_of = {cid: card for card, (ids, _) in marks.items() for cid in ids}
+    # The retention job's own move names no card, and the archive may be another board's: only a receipt here says whose it is.
+    others = [held[cid] for cid in sorted(gone - mark_of.keys()) if cid in held and held[cid]["task_id"] in here
+              and not any(isinstance(v, bytes) for v in held[cid].values())]
+    proven = cp.proven_before(conn, others)
+    others = [r for r in others if r["id"] in proven]
+    lost = gone - {cid for cid, card in mark_of.items() if card not in bad} - {r["id"] for r in others}
+    return sorted(marks.keys() - bad), others, {cid: mark_of.get(cid) or card_of.get(cid) or (
+        str(held[cid]["task_id"]) if cid in held else "unknown") for cid in sorted(lost)}, why
+
+
+def enrol_refusal(conn: sqlite3.Connection, board: Optional[str]) -> str:
+    """t_48f28107: why ``board`` may not go on with what an earlier enrolment put in Linear, a line per card; '' when it
+    may. Its id map names comments whose text neither the board nor the archive beside it has. No sync could read such a
+    comment back, so no checkpoint would ever confirm. Its id is not dropped instead: Linear still has the comment, and a
+    rebuild refuses a checkpoint without it. ``conn`` may be a dry run's copy; the archive is the one beside the board."""
+    _, _, lost, why = _enrol_plan(conn, board)
+    return _names_lost(conn, lost, why) if lost else ""
+
+
+def _names_lost(conn: sqlite3.Connection, lost: dict[int, str], why: str) -> str:
+    here = {card for card, in conn.execute("SELECT id FROM tasks")}
     cards: dict[str, list[int]] = {}
-    for cid in gone:
-        cards.setdefault(card_of.get(cid) or (str(held[cid]["task_id"]) if cid in held else "unknown"), []).append(cid)
+    for cid, card in lost.items():
+        cards.setdefault(card, []).append(cid)
     lines = [f"{ENROL_MISSING}:{card}/{ids[0]}" + (f" and {len(ids) - 1} more" if len(ids) > 1 else "")
              for card, ids in sorted(cards.items())]
     deleted = [key for key, in conn.execute("SELECT key FROM kanban_linear_out_sent WHERE kind = 'card'") if key not in here]
     return "\n".join([
-        f"refused ({ENROL_MISSING}): {len(gone)} comment(s) an earlier enrolment gave a Linear id are not on this board, or "
-        f"their card is not, so no checkpoint could confirm; nothing enrolled, nothing sent. {found}: write them back to the "
-        "board with their card (the retention job's restore, or a backup), then try again", *lines[:20],
+        f"refused ({ENROL_MISSING}): {len(lost)} comment(s) an earlier enrolment gave a Linear id are not on this board, or "
+        f"their card is not, so no checkpoint could confirm; nothing enrolled, nothing sent. "
+        f"{why or f'{ARCHIVE_NAME} does not hold them for a card of this board'}: write them back to the board with their "
+        "card, or put the right archive beside it (from a backup), then try again", *lines[:20],
         *([f"and {len(lines) - 20} more card(s)"] if len(lines) > 20 else []),
         *([f"cards deleted from the board since: {_names(deleted)}"] if deleted else [])])
+
+
+def enrol_restore(conn: sqlite3.Connection, board: Optional[str]) -> None:
+    """Inside the transaction that enrols ``board`` again, before its snapshot: the comments Linear holds are on the board.
+    Refused as :func:`enrol_refusal` says."""
+    from hermes_cli import kanban_db as kb, kanban_linear_out as lo
+
+    cards, others, lost, why = _enrol_plan(conn, board)
+    if lost:
+        raise lo.LinearOutRefused(ENROL_MISSING, _names_lost(conn, lost, why))
+    if cards:
+        bring_back(conn, cards, required=False, archive=kb.kanban_db_path(board).resolve().with_name(ARCHIVE_NAME))
+    _write_back(conn, others)
+
+
+def require_attributed(conn: sqlite3.Connection) -> None:
+    """Refuse ``linear-sync --attribution-upgrade``, which reads comments off the board, while Linear holds a moved one
+    without author and time."""
+    from hermes_cli import kanban_linear_checkpoint as cp, kanban_linear_out as lo
+
+    sent = {int(key) for key, in conn.execute("SELECT key FROM kanban_linear_out_sent WHERE kind = 'comment'")}
+    marks = {card: mark for card, mark in moved(conn).items() if not sent.isdisjoint(mark[0]) and lo.included(conn, card)}
+    if not marks:
+        return
+    try:
+        with _archive(_path(conn).with_name(ARCHIVE_NAME)) as arch:
+            held = _held(arch, marks)
+    except (CommentsNotMoved, sqlite3.Error) as exc:
+        raise CommentsNotMoved(f"the comments of {_names(marks)} are in {ARCHIVE_NAME}, which cannot be read ({exc})") from exc
+    rows = [r for mine in held.values() for r in mine]
+    proven = cp.proven_comments(conn, rows, attributed=True)
+    if cards := {*_lost(held, marks), *(r["task_id"] for r in rows if r["id"] not in proven)}:
+        raise CommentsNotMoved(f"the comments of {_names(cards)} are in {ARCHIVE_NAME}, and Linear holds them without author "
+                               "and time: run `hermes kanban comment-archive restore --all`, then again")
 
 
 # --- the verb ----------------------------------------------------------------------------------------------------------
 def setup_parser(p) -> None:
     sub = p.add_subparsers(dest="ca_action", required=True)
     run = sub.add_parser("run", help="Move them, and print the counts as JSON")
-    run.add_argument("--closed-before", type=int, required=True, metavar="EPOCH",
-                     help=f"Only cards closed before this time, at least {MIN_DAYS} days ago")
+    run.add_argument("--closed-before", type=int, metavar="EPOCH",
+                     help=f"Only cards closed before this time, at least {MIN_DAYS} days ago (default: {MIN_DAYS} days ago)")
     run.add_argument("--dry-run", action="store_true", help="Only count them")
     back = sub.add_parser("restore", help="Write moved comments back to the board, exactly as they were")
     back.add_argument("task_ids", nargs="*", metavar="CARD")
@@ -470,6 +604,9 @@ def verb(args) -> int:
         path = kb.kanban_db_path().resolve()   # asked before anything opens it: that can create or migrate it
         if args.db and Path(args.db).resolve() != path:
             raise CommentsNotMoved(f"the board here is {path}, not {args.db}")
+        before = getattr(args, "closed_before", None)
+        if before is None:
+            before = int(time.time()) - MIN_DAYS * 86400
         with kbc.connect_closing(readonly=getattr(args, "dry_run", False)) as conn:
             if args.ca_action == "restore":
                 if bool(args.task_ids) == args.all:
@@ -477,13 +614,13 @@ def verb(args) -> int:
                 with kb.write_txn(conn):
                     got: Any = {"restored": bring_back(conn, args.task_ids or None, required=False)}
             elif args.dry_run:
-                _checked(conn, args.closed_before, int(time.time()))
-                cards = eligible(conn, args.closed_before)
+                _checked(conn, before, int(time.time()))
+                cards = eligible(conn, before)
                 got = {"eligible": len(cards), "comments": conn.execute(
                     "SELECT COUNT(*) FROM task_comments WHERE task_id IN (SELECT value FROM json_each(?))",
                     (json.dumps(cards),)).fetchone()[0]}
             else:
-                got = move(conn, args.closed_before)
+                got = move(conn, before)
     except (CommentsNotMoved, OSError, sqlite3.Error) as exc:
         return kc._err(f"kanban: comment-archive: {exc}", 2)
     print(json.dumps({"db": str(path), **got}))

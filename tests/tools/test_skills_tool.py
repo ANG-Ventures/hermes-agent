@@ -578,6 +578,56 @@ class TestSkillMatchesPlatform:
         assert skill_matches_platform({"platforms": ["plan9"]}) is False
 
 
+class TestOtherOsSkillRead:
+    """A skill for another OS is refused, except to a worker loop on a pool host."""
+
+    PLATFORMS = "platforms: [plan9]\n"
+
+    def _view(self, tmp_path, **kwargs):
+        with patch("tools.skills_tool._skills_dir", return_value=tmp_path):
+            return json.loads(skill_view("other-os", **kwargs))
+
+    def test_refused_outside_a_pool_worker(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("HERMES_KANBAN_LOOP_FENCE", raising=False)
+        _make_skill(tmp_path, "other-os", frontmatter_extra=self.PLATFORMS)
+        result = self._view(tmp_path)
+        assert result["success"] is False
+        assert result["readiness_status"] == "unsupported"
+
+    def test_pool_worker_reads_it_with_the_host_named_on_top(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_KANBAN_LOOP_FENCE", str(tmp_path / "loops" / "run"))
+        skill_dir = _make_skill(tmp_path, "other-os", frontmatter_extra=self.PLATFORMS)
+        (skill_dir / "references").mkdir()
+        (skill_dir / "references" / "a.md").write_text("the reference")
+        result = self._view(tmp_path)
+        assert result["success"] is True
+        frontmatter, body = _parse_frontmatter(result["content"])
+        assert frontmatter["platforms"] == ["plan9"]
+        first_line = body.strip().splitlines()[0]
+        assert "plan9 host" in first_line and "not on this host" in first_line
+        assert "Step 1: Do the thing." in body
+        assert self._view(tmp_path, file_path="references/a.md")["content"] == "the reference"
+
+    def test_plugin_skill_follows_the_same_rule(self, tmp_path, monkeypatch):
+        skill_md = _make_skill(tmp_path, "other-os", frontmatter_extra=self.PLATFORMS) / "SKILL.md"
+        monkeypatch.delenv("HERMES_KANBAN_LOOP_FENCE", raising=False)
+        assert json.loads(skills_tool_module._serve_plugin_skill(skill_md, "p", "other-os"))["success"] is False
+        monkeypatch.setenv("HERMES_KANBAN_LOOP_FENCE", str(tmp_path / "loops" / "run"))
+        served = json.loads(skills_tool_module._serve_plugin_skill(skill_md, "p", "other-os"))
+        assert served["success"] is True and "not on this host" in served["content"]
+
+    @pytest.mark.platforms("linux")
+    def test_preload_of_a_macos_skill_names_the_studio(self, tmp_path, monkeypatch):
+        from agent.skill_commands import build_preloaded_skills_prompt
+
+        monkeypatch.setenv("HERMES_KANBAN_LOOP_FENCE", str(tmp_path / "loops" / "run"))
+        _make_skill(tmp_path, "other-os", frontmatter_extra="platforms: [macos]\n")
+        with patch("tools.skills_tool._skills_dir", return_value=tmp_path):
+            prompt, loaded, missing = build_preloaded_skills_prompt(["other-os"])
+        assert (loaded, missing) == (["other-os"], [])
+        assert "ssh -n studio" in prompt and "Step 1: Do the thing." in prompt
+
+
 # ---------------------------------------------------------------------------
 # find_all_skills — platform filtering integration
 # ---------------------------------------------------------------------------

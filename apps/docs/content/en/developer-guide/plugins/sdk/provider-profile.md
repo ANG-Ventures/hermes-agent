@@ -55,6 +55,7 @@ ProviderProfile(
     *,
     supports_streaming: bool | None = None,
     native_images_over_aux_vision: bool = False,
+    keyless_door: bool = False,
     unsupported_request_shapes: frozenset = frozenset(),
     owns_transcript: bool = False,
     codex_subscription_backend: bool = False,
@@ -225,6 +226,14 @@ Optional CostResult from canonical usage; distinguish estimates from invoices.
 
 ```python
 ProviderProfile.get_usage_cost(model: str, usage: Any) -> Any | None
+```
+
+### ProviderProfile.owns_transcript_for [#provider-profile-owns-transcript-for]
+
+Whether *model* on this provider is served by a lane that owns its transcript.
+
+```python
+ProviderProfile.owns_transcript_for(model: str | None) -> bool
 ```
 
 ### ProviderProfile.get_max_tokens [#provider-profile-get-max-tokens]

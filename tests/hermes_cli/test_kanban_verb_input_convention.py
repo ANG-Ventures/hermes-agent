@@ -326,7 +326,7 @@ def _raw_coverage(head_sha: str) -> str:
 
 @pytest.mark.parametrize("routed", [True, False])
 def test_raw_coverage_sendback_writes_routed_head_on_event(board, monkeypatch, routed):
-    """No --finding/--lens/--json: build_coverage is skipped, the event still carries head_sha."""
+    """No --finding/--lens/--json: build_coverage is skipped, the event still carries the head the record names in short."""
     from hermes_cli import kanban_handback_head as hh
 
     monkeypatch.setattr(hh, "_default_reader", lambda: lambda repo, number: {"head": HEAD})
@@ -338,7 +338,7 @@ def test_raw_coverage_sendback_writes_routed_head_on_event(board, monkeypatch, r
                          (json.dumps({"pr_url": "https://github.com/ANG-Ventures/hermes-agent/pull/41"}),
                           run.id))
             conn.commit()
-    cov = _raw_coverage("n/a: reviewer wrote none")
+    cov = _raw_coverage(HEAD[:12])
     assert "Claimed" in cli.run_slash(f"claim {board} --review")
     out = cli.run_slash(f"request-changes {board} --body fix --coverage {shlex.quote(cov)}")
     assert "Requested changes" in out, out
@@ -360,7 +360,7 @@ def test_sendback_head_read_failure_writes_nothing_and_does_not_refuse(board, mo
         conn.execute("UPDATE task_runs SET metadata = ? WHERE id = ?",
                      (json.dumps({"pr_url": "https://github.com/ANG-Ventures/hermes-agent/pull/41"}), run.id))
         conn.commit()
-    cov = _raw_coverage("n/a: reviewer wrote none")
+    cov = _raw_coverage(HEAD[:12])
     assert "Claimed" in cli.run_slash(f"claim {board} --review")
     out = cli.run_slash(f"request-changes {board} --body fix --coverage {shlex.quote(cov)}")
     assert "Requested changes" in out, out

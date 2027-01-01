@@ -8,6 +8,7 @@ built-in price and window.
 :func:`model_identity` is the one place that decides. Every reader of a registry row goes through it:
 
 - ``builtin`` -> the built-in tables only; ``row`` is None, so the row is never read.
+  The one exception is :func:`registry_row`, for a fact that has no built-in table (the xAI effort dial).
 - not ``builtin`` -> ``row`` is the id's registry row (or None), read once, so every fact in one call
   comes from the same snapshot of the view.
 
@@ -23,7 +24,7 @@ import re
 from dataclasses import dataclass
 from typing import Mapping, Optional
 
-__all__ = ["ModelIdentity", "builtin_model_ids", "model_identity"]
+__all__ = ["ModelIdentity", "builtin_model_ids", "model_identity", "registry_row"]
 
 
 @dataclass(frozen=True)
@@ -123,6 +124,25 @@ def _spellings(bare: str) -> list[str]:
     return out
 
 
+def _view_row(resolved: str) -> Optional[Mapping]:
+    from hermes_cli.model_registry import _split_prefixed, model_meta_view
+
+    view = model_meta_view()
+    row = view.get(resolved.lower()) or view.get(_split_prefixed(resolved)[1].lower())
+    return row if isinstance(row, Mapping) else None
+
+
+def registry_row(model: Optional[str]) -> Optional[Mapping]:
+    """The registry row of ``model`` (a slot resolves first), built-in id or not; None on any error. Only for a
+    fact no built-in table carries: every other reader takes :func:`model_identity`'s ``row``."""
+    try:
+        from hermes_cli.model_registry import slot_resolve
+
+        return _view_row((slot_resolve(model)[0] or "").strip())
+    except Exception:
+        return None
+
+
 def model_identity(model: Optional[str]) -> ModelIdentity:
     """Classify ``model`` once: canonical id, built-in or not, and its registry row when not built-in.
 
@@ -133,7 +153,7 @@ def model_identity(model: Optional[str]) -> ModelIdentity:
     try:
         if not raw:
             return ModelIdentity(canonical="", builtin=False, row=None)
-        from hermes_cli.model_registry import _split_prefixed, model_meta_view, slot_resolve
+        from hermes_cli.model_registry import slot_resolve
 
         resolved = slot_resolve(raw)[0] or ""
         bare = resolved.strip().lower().rsplit("/", 1)[-1]
@@ -141,8 +161,6 @@ def model_identity(model: Optional[str]) -> ModelIdentity:
         for spelling in _spellings(bare):
             if spelling in known:
                 return ModelIdentity(canonical=spelling, builtin=True, row=None)
-        view = model_meta_view()
-        row = view.get(resolved.lower()) or view.get(_split_prefixed(resolved)[1].lower())
-        return ModelIdentity(canonical=bare, builtin=False, row=row if isinstance(row, Mapping) else None)
+        return ModelIdentity(canonical=bare, builtin=False, row=_view_row(resolved))
     except Exception:
         return ModelIdentity(canonical=raw.lower(), builtin=True, row=None)

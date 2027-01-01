@@ -41,6 +41,7 @@ decide. A dry run never consults allocd.
 
 from __future__ import annotations
 
+import atexit
 import contextvars
 import dataclasses
 import json
@@ -323,6 +324,7 @@ def admit(plan, names, job: Optional[placement.Job], job_id: Optional[str]):
     e35e13b216d4 / 62f48e3043e0). Every earlier take of this tick, pinned ones
     included, is already a ledger row. Returns ``(Decision, reservation id or
     None)``; a failed claim or spawn refunds through ``SpilloverPlan.release``."""
+    refuse_own_ledger(plan)
     sig = plan.signal
     table, samples, kw = _inputs(plan, names)
     rpath = Path(sig.placement_reservations)
@@ -348,8 +350,9 @@ def book_pin(plan, name: str, job_id: Optional[str], job: Optional[placement.Job
     admitted on, not the declared footprint (Prism 8e0e895ec5d4), as admit() does."""
     sig = plan.signal
     table = sig.placement_table
+    refuse_own_ledger(plan)
     if plan_allocd_mode(plan) == ALLOCD_ON and _moved_off_the_allocator(table):
-        return _book_pin_allocd(plan, name, job_id, job)
+        return _book_pin_allocd(plan, name, job_id, job, check=check)
     rpath = Path(sig.placement_reservations)
     fp = table.footprint(CONSUMER, job.footprint if job is not None else None,
                          profile=job.profile if job is not None else None)
@@ -380,20 +383,35 @@ def _moved_off_the_allocator(table) -> bool:
     return bool(guest_home()) and not alloc_client.ledger_is_local(table)
 
 
-def _book_pin_allocd(plan, name: str, job_id: Optional[str], job: Optional[placement.Job]) -> str:
+def refuse_own_ledger(plan) -> None:
+    """PlacementError when a take of ``plan`` would be booked in this computer's own ledger file and nobody else
+    reads that file: a home the board moved to, off the allocator's computer, whose dispatcher runs with
+    ``kanban.placement.allocd`` not on. The tick line judges the board home's config; a gateway started under a
+    named profile takes by that profile's (Prism cb940110b94f)."""
+    if plan_allocd_mode(plan) != ALLOCD_ON and _moved_off_the_allocator(plan.signal.placement_table):
+        raise placement.PlacementError(
+            f"kanban.placement.allocd is {plan_allocd_mode(plan)} for this dispatcher on a home the board moved to: "
+            "the take would be booked in a ledger file nobody else reads")
+
+
+def _book_pin_allocd(plan, name: str, job_id: Optional[str], job: Optional[placement.Job], *, check: bool) -> str:
     """A pinned take on a home the board moved to that is not the allocator's computer (t_91a5a276): the ledger file under this root is read by nobody, so the pin is booked by allocd with the pin as
     its one candidate. The row is then the allocator's like any unpinned take's, renewed and released through it.
-    A pin keeps its place in the queue; it is admitted by the allocator's rule, as ``check`` admits it by the same
-    rule on the allocator's own computer. Refusal = ClassRefusal; no answer = PlacementError (both fail closed)."""
+    With ``check`` it is admitted by the allocator's rule, as on the allocator's own computer; without it
+    (``kanban admit --host``, Prism 2a978c0bd86d) the allocator books the declared footprint and judges nothing.
+    Refusal = ClassRefusal; no answer = PlacementError (both fail closed)."""
+    hid = plan.signal.placement_table.resolve(name) or name
+    unjudged = {} if check else {"book": {"host": hid, "check": False, "declared": True}}
     try:
-        r = allocd_admit(plan, [name], job, job_id)
+        r = allocd_admit(plan, [name], job, job_id, **unjudged)
     except Exception as exc:        # alloc_client.Refused / Unreachable
         raise placement.PlacementError(f"allocd {type(exc).__name__}: {exc}") from exc
     rid = getattr(r, "reservation_id", None)
     if not getattr(r, "host", None) or not rid:
         raise ClassRefusal(f"allocd: {getattr(r, 'reason', None) or 'no host'}")
-    why = confirm_class(plan, name, job, rid, via_alloc=True, decision=r) \
-        if pool_key(plan.signal.placement_table, [name], r.host) else f"allocd picked {r.host}, not the pin"
+    why = f"allocd picked {r.host}, not the pin"
+    if pool_key(plan.signal.placement_table, [name], r.host):
+        why = confirm_class(plan, name, job, rid, via_alloc=True, decision=r) if check else None
     if why:
         release_alloc(rid)
         raise ClassRefusal(why)
@@ -701,15 +719,16 @@ def allocd_request(plan, names, job: Optional[placement.Job]) -> Dict[str, Any]:
             "previous": table.resolve(plan.last_pick) if plan.last_pick else None}
 
 
-def allocd_admit(plan, names, job: Optional[placement.Job], job_id: Optional[str]):
+def allocd_admit(plan, names, job: Optional[placement.Job], job_id: Optional[str], *,
+                 book: Optional[Dict[str, Any]] = None):
     """``alloc_client.admit`` for an unpinned take (mode on). Returns AdmitResult;
-    raises alloc_client.Refused on a terminal answer (never bypassed)."""
+    raises alloc_client.Refused on a terminal answer (never bypassed). ``book``: book that host, no scorer."""
     from hermes_cli.fleet_placement import alloc_client
-    unified = unified_active(plan)
+    unified = book is None and unified_active(plan)
     key = _deferred_key(job_id) or admission_key(job_id)
     r = alloc_client.admit(CONSUMER, job_id=key, ttl_s=RESERVE_TTL_S,
                            unified=unified, stale_after_s=float(plan.signal.policy.stale_after_s) if unified else None,
-                           **allocd_request(plan, names, job))
+                           **allocd_request(plan, names, job), **({"book": book} if book else {}))
     unanswered = getattr(r, "source", None) == "deferred" or getattr(r, "reason", None) == "allocd_unreachable_remote"
     if job_id is not None and unanswered and getattr(r, "job_id", None):
         _DEFERRED[job_id] = (r.job_id, time.time())
@@ -953,29 +972,80 @@ def reservation_for_run(conn, task_id: str, run_id: Optional[int]) -> Optional[s
     return run_reservation(conn, task_id, run_id)[0]
 
 
+#: How long a process that ends waits, in all, for the start reports it has not sent yet.
+START_REPORT_EXIT_WAIT_S = 5.0
+_START_REPORT_THREAD = "alloc-started-"
+_EXIT_WAIT_LOCK = threading.Lock()
+
+
+def _finish_start_reports() -> None:
+    deadline = time.monotonic() + START_REPORT_EXIT_WAIT_S
+    for thread in threading.enumerate():
+        if thread.name.startswith(_START_REPORT_THREAD):
+            thread.join(max(0.0, deadline - time.monotonic()))
+
+
 def report_started(conn, task_id: str, run_id: Optional[int], door: Optional[Mapping] = None) -> None:
-    """Tell allocd the run's worker has a pid (D6-18): its row then reads ``started`` with ``<task>:<run>``. Call it
-    outside the board's write transaction. The request runs on its own thread, so a dead allocator never holds the
-    tick; that thread is not a daemon, so a one-shot ``kanban`` command still sends it (the client's 1 s limit bounds
-    the exit). ``door`` = the run's door receipt, if it has one: that row belongs to kanban@<host>, and
-    :func:`run_reservation` leaves it to the door. Never raises: a failure is one debug line, the worker runs."""
+    """Tell the ledger that booked the run that its worker has a pid (D6-18): the row then reads ``started`` with
+    ``<task>:<run>``. The route is the one renew and release follow: a row booked in-process (a local start, a pin, a
+    pool start with routing off) is marked in this dispatcher's own file, which allocd never sees when it runs on
+    another host; an allocator's or a door's row is reported to allocd. ``door`` = the run's door receipt, if it has
+    one: that row belongs to kanban@<host>, and :func:`run_reservation` leaves it to the door.
+
+    What ``started`` proves (D6-19 counts a row's settle time from it, placement.STARTS_REPORTED): the LAUNCHER has a
+    pid. For a pool start that is the process on this host, not proof that the worker runs on the pool host. A launcher
+    that dies ends the run, which releases the row, so a false ``started`` lasts no longer than the launcher.
+
+    Call it outside the board's write transaction. The report runs on its own thread, so neither a dead allocator nor a
+    held ledger lock holds the tick. ``placement.started`` waits for that lock without a limit, so the thread is a
+    daemon and the exit of a one-shot ``kanban`` command waits :data:`START_REPORT_EXIT_WAIT_S` for it: a report lost
+    then leaves the row ``booked`` (the ledger is replaced whole or not at all).
+    Saying it twice changes nothing. Never raises: a failure is one debug line, the worker runs."""
     from hermes_cli.fleet_placement import alloc_client
     ref = f"{task_id}:{run_id}"
     try:
         if door is not None:
-            rid, owner = door["reservation_id"], door["consumer"]
+            rid, via, owner = door["reservation_id"], VIA_ALLOC_CLIENT, door["consumer"]
         else:
-            rid, owner = run_reservation(conn, task_id, run_id)[0], CONSUMER
+            (rid, via), owner = run_reservation(conn, task_id, run_id), CONSUMER
         if rid is None:
             return
+        own = None if via == VIA_ALLOC_CLIENT else ledger_root()
 
         def tell() -> None:
-            if not alloc_client.started(rid, ref, consumer=owner):
-                _log.debug("kanban: allocd did not record %s as started (reservation %s)", ref, rid)
+            why = "no answer, or no live row"
+            try:
+                if own is None:
+                    told = alloc_client.started(rid, ref, consumer=owner)
+                else:
+                    told = placement.started(rid, ref, owner=owner, root=own) is not None
+            except Exception as exc:  # health: allow BLE001 -- as release_reservation: the worker runs, the TTL bounds it
+                told, why = False, str(exc)
+            if not told:
+                _log.debug("kanban: the ledger of %s did not record %s as started (reservation %s): %s",
+                           own or "allocd", ref, rid, why)
 
-        threading.Thread(target=contextvars.copy_context().run, args=(tell,), name=f"alloc-started-{ref}").start()
+        with _EXIT_WAIT_LOCK:       # registered once, however many starts this process reports, also at the same time
+            atexit.unregister(_finish_start_reports)
+            atexit.register(_finish_start_reports)
+        threading.Thread(target=contextvars.copy_context().run, args=(tell,), name=f"{_START_REPORT_THREAD}{ref}",
+                         daemon=True).start()
     except Exception:  # health: allow BLE001 -- a report must never fail the start it reports
-        _log.debug("kanban: start of %s not reported to allocd", ref, exc_info=True)
+        _log.debug("kanban: start of %s not reported", ref, exc_info=True)
+
+
+def report_self_registered(conn, task_id: str, run_id: int) -> None:
+    """:func:`report_started` from the worker's side (``adopt_worker_pid``): its launcher may have died before it wrote
+    the pid, and then nobody else reports the start. A launcher that was only slow says the same again."""
+    from hermes_cli import kanban_db as _kb
+    from hermes_cli.kanban_priority_door import EVENT
+    try:
+        receipt = _kb._latest_event(conn, task_id, EVENT, run_id)
+        door = None if receipt is None else json.loads(receipt["payload"])
+    except (sqlite3.Error, ValueError):     # the worker is registered and runs, reported or not
+        _log.debug("kanban: start of %s:%s not reported", task_id, run_id, exc_info=True)
+        return
+    report_started(conn, task_id, run_id, door)
 
 
 def release_run_reservation(conn, task_id: str, run_id: int, rid: str, via: Optional[str],

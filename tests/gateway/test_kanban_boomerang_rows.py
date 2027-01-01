@@ -3,14 +3,17 @@
 import asyncio
 import json
 import sqlite3
+import subprocess
 import time
+from types import SimpleNamespace
 
 import pytest
 
-from gateway import kanban_boomerang_wake as bw, session_ask
+from gateway import kanban_boomerang_wake as bw, kanban_wake_rows, session_ask
 from gateway.kanban_watchers_notifier import claimant_id
-from hermes_cli import kanban_wakes as wakes
+from hermes_cli import kanban_coordinator as co, kanban_wakes as wakes
 from tests.gateway.test_kanban_notifier_conversation import rig  # noqa: F401
+from tests.hermes_cli import kanban_records_board as rec
 
 
 def entry(rig, eid=1, state='running'):
@@ -475,3 +478,200 @@ def test_a_renamed_board_is_imported_once_under_both_its_names(rig):  # health: 
     for did in reports:
         state.drop_handback(did)
     assert not bw.BoomerangWakeState().handbacks()
+
+
+def test_a_lost_line_names_a_later_open_wake(request):
+    # t_14c4efd2, on the board rows
+    r = request.getfixturevalue('rig')
+    state = bw.BoomerangWakeState()
+    mine, later = entry(r, 1), entry(r, 2)
+    assert state.claim(mine['key'], mine) and state.claim(later['key'], later)
+    state.update_claim(mine['key'], state='terminal', outcome='lost')
+    assert bw.wake_queue._later_wake(state, {'claim_key': mine['key']}) == '; a later wake for this card has started'
+    state.update_claim(later['key'], state='terminal', outcome='dropped')
+    assert bw.wake_queue._later_wake(state, {'claim_key': mine['key']}) == ''
+
+
+def slow_home(monkeypatch, cost):
+    """The board is on another computer, each call takes ``cost[0]`` s: ``(clock, the time limit of each call)``."""
+    clock, limits = [1000.0], []
+
+    def home(_pointer, _verb, payload, *, capture, timeout):
+        limits.append(timeout)
+        clock[0] += min(cost[0], timeout)
+        if cost[0] > timeout:
+            raise subprocess.TimeoutExpired('ssh', timeout)
+        with monkeypatch.context() as m:
+            m.setattr(co, 'away', lambda: None)
+            answer = wakes.gateway_op(**json.loads(json.dumps(payload['kwargs'])))
+        return subprocess.CompletedProcess([], 0, json.dumps(answer), '')
+
+    fake = SimpleNamespace(monotonic=lambda: clock[0], time=time.time)
+    monkeypatch.setattr(co, 'time', fake)
+    monkeypatch.setattr(kanban_wake_rows, 'time', fake)
+    monkeypatch.setattr(co, 'away', lambda: co.Pointer(state=co.AWAY, home='b-host', ssh='b'))
+    monkeypatch.setattr(co, '_send', home)
+    return clock, limits
+
+
+@pytest.mark.parametrize('mode', ['shadow', 'on'])
+def test_the_board_calls_of_one_hold_share_one_deadline(rig, monkeypatch, mode):
+    """t_5d874120: a home that answers each call slowly held the state lock for 600 s times the number of calls."""
+    e = entry(rig)
+    rec.switch(rig.home, owed_wakes='off')
+    assert bw.BoomerangWakeState().claim(e['key'], e)
+    rec.switch(rig.home, owed_wakes=mode)
+    cost = [250.0]
+    clock, limits = slow_home(monkeypatch, cost)
+    state = bw.BoomerangWakeState()
+    if mode == 'on':
+        with pytest.raises(co.KanbanBoardAway):
+            state.update_claim(e['key'], reason='slow')
+    else:   # the files are the queue: the write lands, only its comparison is cut
+        assert state.update_claim(e['key'], reason='slow')['reason'] == 'slow'
+    assert limits == [600.0, 350.0, 100.0]
+    assert clock[0] == 1000.0 + co.CALL_S
+
+    cost[0], limits[:] = 1.0, []
+    assert state.update_claim(e['key'], reason='fast')['reason'] == 'fast'
+    assert limits[0] == co.CALL_S   # the next hold has its own
+
+
+def test_many_leftovers_in_the_file_fit_one_hold_of_a_slow_home(rig, monkeypatch):
+    """t_0eb69fa6: a call for each of 70 closed claims at 10 s never fitted the 600 s, and each retry began again."""
+    here = entry(rig)
+    state = bw.BoomerangWakeState()
+    assert state.claim(here['key'], here)
+    closed = [dict(entry(rig, n, 'terminal'), outcome='approve') for n in range(100, 170)]
+    lost = entry(rig, 200, 'terminal')
+    files(here, *closed, lost, rows=True, handbacks=report_of(lost))   # a crash left them; no row has them
+    _, limits = slow_home(monkeypatch, [10.0])
+    assert set(state.claims()) == {here['key']}
+    assert len(limits) == 2     # the open rows, and one call for all the leftovers of the board
+    assert set(state.dead_letters()) == {'del-1'}
+    archived = {json.loads(line)['key'] for line in state.archive_path.read_text().splitlines()}
+    assert archived == {c['key'] for c in (*closed, lost)}
+    assert set(json.loads(state.path.read_text())['claims']) == {here['key']}
+
+
+def test_closed_claims_are_asked_for_in_one_call(rig, monkeypatch):
+    state = bw.BoomerangWakeState()
+    keys = [entry(rig, n)['key'] for n in range(1, 5)]
+    for n, key in enumerate(keys[:3], 1):
+        assert state.claim(key, entry(rig, n))
+        state.update_claim(key, state='terminal', outcome=f'end-{n}')
+    _, limits = slow_home(monkeypatch, [10.0])
+    assert {k: c['outcome'] for k, c in state.claims_of(keys).items()} == {k: f'end-{n}' for n, k in enumerate(keys[:3], 1)}
+    assert len(limits) == 2
+
+
+def told(caplog):
+    """The claims a mismatch was logged for; the line of a comparison that failed names the profile."""
+    return [r.args[0] for r in caplog.records if r.msg == 'record_mismatch name=owed_wakes key=%s boomerang']
+
+
+@pytest.mark.parametrize('cut', ['write', 'first record', 'second board'])
+def test_a_cut_comparison_is_no_mismatch_later(rig, monkeypatch, caplog, cut):
+    """t_0eb69fa6: in shadow the row a cut call did not write was reported as a mismatch by the next read."""
+    from hermes_cli import kanban_db as kb
+    kb.create_board('second')
+    first, other = entry(rig), entry(rig, 2)
+    away = dict(entry(rig, 3), board='second', key=f'second|{rig.tid}|3')
+    rec.switch(rig.home, owed_wakes='shadow')
+    monkeypatch.setattr(kanban_wake_rows, '_COMPARED', set())
+    cost = [1.0]
+    _, limits = slow_home(monkeypatch, cost)
+    state = bw.BoomerangWakeState()
+    if cut == 'write':
+        assert state.claim(first['key'], first) and state.claim(other['key'], other)
+        state.claims()
+        cost[0] = 400.0     # the read is answered, the record of the write is not
+        assert state.update_claim(first['key'], reason='slow')['reason'] == 'slow'
+    else:
+        files(first, other, *([away] if cut == 'second board' else []))
+        cost[0] = 400.0     # cut: the record of what the read found, or the read of the next board before it
+        state.claims()
+    assert limits[-2:] == [600.0, 200.0]
+    cost[0] = 1.0
+    for _ in range(2):
+        state.claims()
+    assert told(caplog) == []
+
+    rig.sql("UPDATE boomerang_shadow SET detail=json_set(detail,'$.claim.status','wrong')")     # these are real
+    for _ in range(2):
+        state.claims()
+    assert sorted(told(caplog)) == [first['key'], other['key']]
+
+
+def test_a_cut_write_hides_no_mismatch_of_another_card(rig, monkeypatch, caplog):
+    first, other = entry(rig), entry(rig, 2)
+    rec.switch(rig.home, owed_wakes='shadow')
+    cost = [1.0]
+    slow_home(monkeypatch, cost)
+    state = bw.BoomerangWakeState()
+    assert state.claim(first['key'], first) and state.claim(other['key'], other)
+    state.claims()
+    cost[0] = 400.0
+    state.update_claim(first['key'], reason='slow')
+    cost[0] = 1.0
+    rig.sql("UPDATE boomerang_shadow SET detail=json_set(detail,'$.claim.status','wrong') WHERE event=2")
+    state.claims()
+    assert told(caplog) == [other['key']]
+
+
+@pytest.mark.parametrize('end', ['closed', 'removed', 'board gone'])
+def test_a_cut_write_of_a_claim_that_left_the_file_is_recorded_later(rig, monkeypatch, caplog, end):
+    """Prism 251a49bc0e50: no read compares a closed claim, so its row stayed open and its mark for good."""
+    from hermes_cli import kanban_db as kb
+    kb.create_board('second')
+    e, other = dict(entry(rig), board='second', key=f'second|{rig.tid}|1'), entry(rig, 2)
+    rec.switch(rig.home, owed_wakes='shadow')
+    monkeypatch.setattr(kanban_wake_rows, '_CUT', set())
+    cost = [1.0]
+    slow_home(monkeypatch, cost)
+    state = bw.BoomerangWakeState()
+    assert state.claim(e['key'], e) and state.claim(other['key'], other)
+    state.claims()
+    cost[0] = 250.0     # two boards are read, the record of the write is cut
+    state.update_claim(e['key'], state='terminal', outcome='approve')
+    assert {key for _, key in kanban_wake_rows._CUT} == {e['key']}
+    if end == 'removed':
+        state.archive_path.unlink()
+    elif end == 'board gone':
+        kb.remove_board('second')
+    cost[0] = 1.0
+    caplog.clear()
+    state.claims()
+    assert not kanban_wake_rows._CUT
+    assert not [r for r in caplog.records if 'record_mismatch' in r.msg]
+    if end != 'board gone':
+        row, = wakes.gateway_op('boom_read', 'second', profile=state.profile, events=[[rig.tid, 1]])
+        assert (row.get('claim') or {}).get('outcome') == ('approve' if end == 'closed' else None)
+        assert (row.get('claim') or {}).get('state') != 'running'
+
+
+def test_a_cut_on_one_board_hides_no_mismatch_of_a_board_that_answered(rig, monkeypatch, caplog):
+    """Prism 64db84284df4: the rows of the first board were written; only those of the second are owed."""
+    from hermes_cli import kanban_db as kb
+    kb.create_board('second')
+    first, away = entry(rig), dict(entry(rig, 3), board='second', key=f'second|{rig.tid}|3')
+    rec.switch(rig.home, owed_wakes='shadow')
+    monkeypatch.setattr(kanban_wake_rows, '_COMPARED', set())
+    monkeypatch.setattr(kanban_wake_rows, '_CUT', set())
+    files(first, away)
+    cost = [200.0]      # two reads and the record of the first board; the second board's is cut
+    slow_home(monkeypatch, cost)
+    state = bw.BoomerangWakeState()
+    state.claims()
+    assert {key for _, key in kanban_wake_rows._CUT} == {away['key']}
+    rig.sql("UPDATE boomerang_shadow SET detail=json_set(detail,'$.claim.status','wrong')")
+    cost[0] = 1.0
+    state.claims()
+    assert told(caplog) == [first['key']]
+
+
+def test_no_call_is_sent_once_the_time_is_used_up(monkeypatch):
+    monkeypatch.setattr(co, '_send', lambda *_a, **_k: pytest.fail('sent'))
+    away = co.Pointer(state=co.AWAY, home='b-host', ssh='b')
+    with co.answer_by(time.monotonic() - 1), pytest.raises(co.KanbanBoardAway, match='was not sent'):
+        co.at_home('gateway-wakes', away, action='boom_read')

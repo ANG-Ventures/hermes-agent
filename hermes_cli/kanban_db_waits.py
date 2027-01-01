@@ -111,9 +111,26 @@ def question_event(conn, task_id):
 
 
 def carried(conn, task_id):
-    """The declared waits that a new wake date keeps. Repaired first: after an undo only the park's own event names them."""
-    reconcile(conn, [task_id])
-    return [w for w in park(conn, task_id) if w.source == 'declared' and w.kind != 'time']
+    """``(waits, ids)``: the declared waits that a new wake date keeps, and the rows that hold them. In every mode: once
+    the switch is on again, only the date's own event says what the card waits on. Repaired first: after an undo only
+    the park's own event names them. ``off`` leaves the rows as they were, and only ``on`` can refuse the date."""
+    switch = mode()
+    keep, waits = switch != 'off', []
+    conn.execute('SAVEPOINT carried_waits')
+    try:
+        reconcile(conn, [task_id])
+        waits = [w for w in park(conn, task_id) if w.source == 'declared' and w.kind != 'time']
+    except Exception as exc:  # health: allow BLE001 -- while the rows decide nothing they cannot refuse a new date
+        keep = False
+        if switch == 'on':
+            raise
+        records.failed('waits', exc, switch)
+    finally:
+        if not keep:
+            conn.execute('ROLLBACK TO carried_waits')
+        conn.execute('RELEASE carried_waits')
+    held = {wid for wid, in conn.execute('SELECT id FROM task_waits WHERE task_id=?', (task_id,))} if waits else ()
+    return [(w.kind, w.target) for w in waits], [w.id for w in waits if w.id in held]
 
 
 def pruned_resume(conn, task_id):
@@ -296,6 +313,7 @@ OPENERS = (*PARKED, 'gave_up', 'schedule_wake_set', 'block_loop_detected')
 _EXITS = {'unblocked', 'promoted', 'promoted_manual', 'requeued', 'claimed', 'archived', 'completed',
           'dependency_wait', 'review_requested', 'reopened', 'demoted', 'changes_requested'}
 _UNKNOWN = [('unknown', None, None)]
+START_HOLD = ('start_hold', None, None)
 _OPERATOR = {'start_hold', 'breaker', 'unknown', 'ruling', 'person_step', 'external', 'capability'}
 
 
@@ -368,7 +386,7 @@ def _specs(kind, data, body, at):
         event = body_event(body) if kind == 'scheduled' and read and type(data.get('until')) is not int else None
         return [('event', event, None), *(spec for spec in given if spec not in read)] if event else given
     if kind == 'blocked' and creation_hold(data):
-        return [('start_hold', None, None)]
+        return [START_HOLD]
     if kind == 'gave_up':
         specs = [('breaker', data.get('trigger_outcome') or 'gave_up', None)]
         if data.get('block_kind') == 'needs_input':
@@ -405,7 +423,26 @@ MARKER_RE = re.compile(
 )
 _PREDICATE_RE = re.compile(r"[A-Za-z_]+:\S+")
 _LINE_LEAD = " \t`*>-"
-_CODE_SPAN = re.compile(r"(?<!`)(`+)(?!`).+?(?<!`)\1(?!`)")   # closed by a run of the same length
+# A span closes on a run of the same length. An escaped backtick opens none, and neither does a run that never closes.
+_CODE_SPAN = re.compile(r"\\[\\`]|(`+)(?!`).+?(?<!`)\1(?!`)|`+", re.DOTALL)
+
+
+def _joined(above: str, below: str) -> bool:
+    """Whether two lines are of one paragraph. A code span can run on from one to the other, never past that."""
+    if any(not line.strip() or _FENCE.match(line) or _OWN_BLOCK.fullmatch(line.rstrip()) for line in (above, below)):
+        return False
+    return not _ITEM.match(below) and above.lstrip().startswith(">") == below.lstrip().startswith(">")
+
+
+def _in_code_span(text: str, at: int) -> bool:
+    lines = text.split("\n")
+    first = last = text.count("\n", 0, at)
+    while first and _joined(lines[first - 1], lines[first]):
+        first -= 1
+    while last + 1 < len(lines) and _joined(lines[last], lines[last + 1]):
+        last += 1
+    at -= sum(len(line) + 1 for line in lines[:first])
+    return any(span[1] and span.start() < at < span.end() for span in _CODE_SPAN.finditer("\n".join(lines[first:last + 1])))
 
 
 def declares(m: re.Match) -> bool:
@@ -416,7 +453,7 @@ def declares(m: re.Match) -> bool:
         return True
     if m[1] or tail.strip(" \t\r*_"):
         return False
-    return not any(span.start() < len(head) < span.end() for span in _CODE_SPAN.finditer(head + m[0]))
+    return not _in_code_span(m.string, m.start())
 
 
 # One marker anywhere in the text, as the PR gate and the unblock_when sweep (hermes-home scripts/lib/unblock_when.py)
@@ -441,7 +478,10 @@ def _markers(text):
     """``(predicate, rest of its line, starts the line)`` of each marker outside quotes and code blocks, and None for a
     line of other words, which ends a list."""
     fence, item, opens = None, 0, True   # item: where the text of the open list item starts; opens: code may start here
-    for line in textwrap.dedent((text or '').expandtabs(4)).splitlines():
+    lines = textwrap.dedent((text or '').expandtabs(4)).splitlines()
+    text, end = '\n'.join(lines), -1
+    for line in lines:
+        start, end = end + 1, end + 1 + len(line)   # where the line stands in ``text``
         mark = _FENCE.match(line)
         if fence:
             if mark and mark[1].startswith(fence) and not line.strip().strip(fence[0]):
@@ -467,12 +507,12 @@ def _markers(text):
         if inner.lstrip().startswith('>'):
             continue
         found = False
-        for m in MARKER_RE.finditer(line):
+        for m in MARKER_RE.finditer(text, start, end):
             if declares(m):
                 found = True
-                before = line[bullet.end() if bullet else 0:m.start(1)]
-                yield (_unwrap(m[1], before), _unwrap(line[m.start(1):].strip(), before),
-                       not line[:m.start()].strip(_LINE_LEAD))
+                before = text[start + (bullet.end() if bullet else 0):m.start(1)]
+                yield (_unwrap(m[1], before), _unwrap(text[m.start(1):end].strip(), before),
+                       not text[start:m.start()].strip(_LINE_LEAD))
         if not found:
             yield None
 
@@ -678,13 +718,14 @@ def _declared_turn(current, spec, reroute):
 def _was_reviewed(conn, task_id, since):
     """Whether the review a wait was declared for has ended: the card left review for work or for good. A park keeps it."""
     # A changes request leaves from the reviewer's run: only its event says that the review ended. A send-back also
-    # reaches a card that no review has let go: one in flight, or one still waiting for its first review.
-    return conn.execute("WITH said AS (SELECT kind,json_extract(payload,'$.delivery') AS delivery FROM task_events "
+    # reaches a card that no review has let go: one in flight, or one still waiting for its first review. It ends only
+    # a review that the card had left by then.
+    return conn.execute("WITH said AS (SELECT kind,created_at,json_extract(payload,'$.delivery') AS delivery FROM task_events "
                         "WHERE task_id=?1 AND kind IN ('changes_requested','sendback') AND created_at>?2) "
                         "SELECT 1 FROM said WHERE kind='changes_requested' UNION ALL "
                         "SELECT 1 FROM task_status_audit WHERE task_id=?1 AND old_status='review' AND changed_at>=?2 "
                         "AND (new_status NOT IN ('review','running','blocked','scheduled','todo','triage') "
-                        "OR EXISTS (SELECT 1 FROM said WHERE kind='sendback' AND delivery='requeued')) LIMIT 1",
+                        "OR EXISTS (SELECT 1 FROM said WHERE kind='sendback' AND delivery='requeued' AND created_at>=changed_at)) LIMIT 1",
                         (task_id, since)).fetchone() is not None
 
 
@@ -929,6 +970,9 @@ def _event(conn, task_id, kind, data, event_id, run_id, landing):
             _, kind, data, _, _ = _current(conn, task_id, None)
         data = _parked_with(conn, task_id, event_id, kind, data)
         specs = _specs(kind, data, row[1], at)
+        kept = set(_kept_holds(conn, task_id)) if status in PARKED else set()
+        if kept:
+            specs = [spec for spec in specs if spec != START_HOLD]
         if kind == 'scheduled' and data.get('waits') and len(specs) == 1 and specs[0][0] == 'event':
             wid = open_wait(conn, task_id, scope='park', kind='event', target=specs[0][1])
             conn.execute("UPDATE task_waits SET opened_event_id=?, opened_run_id=?, opened_at=?, "
@@ -936,17 +980,30 @@ def _event(conn, task_id, kind, data, event_id, run_id, landing):
                          (event_id, run_id, at, data.get('source_status'), data.get('reason'),
                           _source(specs[0], data, 'event'), wid))
             close_waits(conn, task_id, scope='park', state='withdrawn',
-                        ids=[wait.id for wait in park(conn, task_id) if wait.id != wid])
+                        ids=[wait.id for wait in park(conn, task_id) if wait.id != wid and wait.id not in kept])
             return
         carried = set(data.get('carried_wait_ids', ())) if kind == 'schedule_wake_set' else set()
         if carried:
             parked = open_waits(conn, task_id, scope='park')
             retained = {(w.kind, w.target, w.due_at) for w in parked if w.id in carried}
             specs = [spec for spec in specs if spec not in retained]
-            close_waits(conn, task_id, state='withdrawn', ids=[w.id for w in parked if w.id not in carried])
+            close_waits(conn, task_id, state='withdrawn', ids=[w.id for w in parked if w.id not in carried | kept])
         else:
-            close_waits(conn, task_id, scope='park', state='withdrawn')
+            close_waits(conn, task_id, state='withdrawn', ids=[w.id for w in park(conn, task_id) if w.id not in kept])
         _open(conn, task_id, specs, data, event_id, run_id, 'event')
+
+
+def _payload(text):
+    try:
+        data = json.loads(text or '{}')
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _exits(kind, data, parked):
+    status = data.get('status_after')
+    return status not in parked if status else kind in _EXITS
 
 
 def _current(conn, task_id, audit):
@@ -955,20 +1012,14 @@ def _current(conn, task_id, audit):
     for eid, kind, payload, at, run in conn.execute(
             "SELECT id,kind,payload,created_at,run_id FROM task_events "
             "WHERE task_id=? AND kind != 'heartbeat' ORDER BY id DESC", (task_id,)):
-        try:
-            data = json.loads(payload or '{}')
-        except ValueError:
-            data = {}
-        if not isinstance(data, dict):
-            data = {}
+        data = _payload(payload)
         if sticky:
             # A typed trip emits gave_up then an automatic sticky blocked marker.
             # Keep the marker's provenance but recover the actual trigger outcome.
             if kind == 'gave_up' and data.get('block_kind') == sticky[2].get('kind'):
                 return sticky[0], kind, data, sticky[3], sticky[4]
             return sticky
-        status = data.get('status_after')
-        if (status not in (*PARKED, 'triage') if status else kind in _EXITS):
+        if _exits(kind, data, (*PARKED, 'triage')):
             break
         if kind in OPENERS:
             if audit and (at < audit[0] or (at == audit[0] and audit[1] == 'unknown')):
@@ -978,6 +1029,50 @@ def _current(conn, task_id, audit):
                 continue
             return eid, kind, data, at, run
     return sticky or (None, None, {}, None, None)
+
+
+def _left(conn, task_id, origin, opened):
+    """Whether the card left its parks after the event ``origin`` (or, without one, the second ``opened``)."""
+    for kind, payload in conn.execute(
+            "SELECT kind,payload FROM task_events WHERE task_id=?1 AND kind!='heartbeat' "
+            "AND CASE WHEN ?2 IS NULL THEN created_at>?3 ELSE id>?2 END", (task_id, origin, opened)):
+        if _exits(kind, _payload(payload), PARKED):
+            return True
+    # A raw write leaves no event. Without an origin, a move in the same second counts as the one before the wait.
+    return conn.execute("SELECT 1 FROM task_status_audit WHERE task_id=? AND new_status IS NOT old_status "
+                        "AND new_status NOT IN ('blocked','scheduled') AND changed_at>=? LIMIT 1",
+                        (task_id, opened + (origin is None))).fetchone() is not None
+
+
+def _creation_park(conn, task_id):
+    """``(event id, payload, run)`` of the creation hold while no release followed it. A new reason or a date parks the
+    card again and leaves the hold on: it waits for its operator (t_b4c6350f)."""
+    for eid, payload, at, run in conn.execute(
+            "SELECT id,payload,created_at,run_id FROM task_events WHERE task_id=? AND +kind='blocked' ORDER BY id DESC",
+            (task_id,)):
+        if creation_hold(data := _payload(payload)):
+            return None if _left(conn, task_id, eid, at) else (eid, data, run)
+    return None
+
+
+def _kept_holds(conn, task_id):
+    return [w.id for w in park(conn, task_id)
+            if w.kind == 'start_hold' and not _left(conn, task_id, w.opened_event_id, w.opened_at)]
+
+
+def _with_hold(conn, task_id, specs, eid, waits):
+    """``(specs, the hold's own park, ids of its rows)`` for a parked card, with the start hold that is still on.
+    Done parents release it, so beside another wait it is dropped. Alone it stays: recompute_ready promotes the card."""
+    from hermes_cli import kanban_db as kb
+
+    rows = [w[0] for w in waits if w[1] == 'start_hold' and not _left(conn, task_id, w[2], w[3])]
+    hold = _creation_park(conn, task_id)
+    if (hold or any(w[0] in rows and w[4] == 'open' for w in waits)) and START_HOLD not in specs:
+        others = [w[4] for w in waits if w[1] != 'start_hold' and w[2] == eid]
+        if eid and (not others or 'open' in others) and kb._parents_release_hold(conn, task_id):
+            return specs, None, ()
+        specs = [*(specs if eid else ()), START_HOLD]
+    return specs, hold, rows
 
 
 def _repair(conn, task_id, status, body, waits, *, apply):
@@ -1000,6 +1095,9 @@ def _repair(conn, task_id, status, body, waits, *, apply):
         specs = _triage_specs(kind, data, at) if eid else []
     else:
         specs = _specs(kind, data, body, at) if eid else _UNKNOWN
+    hold, holds = None, ()
+    if status in PARKED:
+        specs, hold, holds = _with_hold(conn, task_id, specs, eid, waits)
     known = any(name != 'unknown' for name, _, _ in specs)
     replace = []
     missing = set(specs)
@@ -1007,11 +1105,13 @@ def _repair(conn, task_id, status, body, waits, *, apply):
         stale = origin != eid if origin is not None else audit and opened < audit[0]
         # A reschedule changes the deadline, not the origin of retained predicates.
         carried = kind == 'schedule_wake_set' and wid in data.get('carried_wait_ids', ())
-        if carried:
+        if carried or wid in holds:
             stale = False
         if state != 'open':
             # A deliberate close is not a hole. Never resurrect a predicate from this park.
-            if closer != 'wait_reconcile' and not stale and (carried or origin is not None or (eid is None and audit)):
+            # A hold that a later park withdrew (no closer, before t_b4c6350f) was not released.
+            superseded = closer == 'wait_reconcile' or (wid in holds and state == 'withdrawn' and closer is None)
+            if not superseded and not stale and (carried or origin is not None or (eid is None and audit)):
                 missing.discard((name, target, due))
         elif (name == 'breaker' and writer in ('event', 'backfill') and kind == 'gave_up'
               and (_counter_only(data) or (not data.get('block_kind') and release_by != 'auto'))):
@@ -1028,13 +1128,17 @@ def _repair(conn, task_id, status, body, waits, *, apply):
             missing.clear()
         else:
             missing.discard((name, target, due))
+    changed = bool(missing or replace)
     if apply:
         if replace:
             # An edited body can later restore the same predicate. This isn't a manual close.
             close_waits(conn, task_id, state='withdrawn', ids=replace, closed_by='wait_reconcile')
         if missing:
+            if hold and START_HOLD in missing:
+                missing.discard(START_HOLD)
+                _open(conn, task_id, [START_HOLD], hold[1], hold[0], hold[2], 'backfill')
             _open(conn, task_id, [spec for spec in specs if spec in missing], data, eid, run, 'backfill')
-    return bool(missing or replace)
+    return changed
 
 
 def reconcile(conn, candidates=None, *, apply=True):
@@ -1108,6 +1212,24 @@ def recheck(conn, task_ids):
         conn.execute('RELEASE recheck_waits')
 
 
+# The block that puts a card back under its start hold. "waiting for" makes it a wake (kanban_owner_wake).
+# ``asks``: it is a question to the operator, so it reaches the subscriber of an operator-homed card too.
+PAST_DATE = {'reason': 'its date has passed; waiting for the operator to release the start hold',
+             'source': 'initial_status', 'asks': 'release'}
+
+
+def held_past_date(conn, task_id):
+    """What keeps a card from starting on its date, in ``on``: ``start_hold``, ``wait`` or None. next_eligible_at is the
+    timer. What the board read from text is an early exit, never an extra gate. The date does not lift a start hold."""
+    # The rows can be gone (undone while the switch was off): repair them before they answer.
+    if not recheck(conn, [task_id]):
+        return 'wait'
+    parked = park(conn, task_id)
+    if any(w.source == 'declared' and w.kind not in ('time', 'start_hold') for w in parked):
+        return 'wait'
+    return 'start_hold' if any(w.kind == 'start_hold' for w in parked) else None
+
+
 def on_tick(conn, candidates):
     _project(conn, reconcile, candidates)
 
@@ -1143,12 +1265,10 @@ def pr_cards(conn, contexts=None):
             snapshot = tuple(rows)
             if contexts is None or contexts.get(tid) == (snapshot, None):
                 cards[tid] = snapshot, refs
-        # Edits while projection was off leave even corrected writers stale.
-        # Preview only projected candidates; explicit waits are authoritative.
-        projected = [tid for tid, (rows, refs) in cards.items()
-                     if any(r.id in refs and r.source in ('event', 'backfill') for r in rows)]
-        if projected:
-            for tid in reconcile(conn, projected, apply=False):
+        # Edits while projection was off leave even corrected writers stale. Beside an explicit wait, a start hold from
+        # that time can have no row yet. The tick repairs both after this gate.
+        if cards:
+            for tid in reconcile(conn, list(cards), apply=False):
                 cards.pop(tid, None)
         return cards
     except (records.RecordsUnreadable, sqlite3.Error, ValueError, AttributeError) as exc:

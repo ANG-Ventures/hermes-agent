@@ -43,7 +43,7 @@ def _native_key(live, row):
     from types import SimpleNamespace
     from gateway.platforms.base import _reply_anchor_for_event
     anchor = _reply_anchor_for_event(SimpleNamespace(source=live.source, **native['event']))
-    context = {k: v for k, v in native.items() if k not in ('timestamp', 'event', 'written')}
+    context = {k: v for k, v in native.items() if k not in ('timestamp', 'event', 'written', 'one_message', 'delivery_id')}
     event = {k: v for k, v in native['event'].items() if k not in ('message_id', 'platform_update_id')}
     return row['principal_id'], anchor, context, event
 
@@ -148,6 +148,7 @@ def compile_claim(claim, batch):
     if prompts:
         if any('api_text' in r['payload'].get('cli_turn_v1', {}) for r in prompts):
             payload.setdefault('cli_turn_v1', {})['api_text'] = _join(batch, api=True)
+        payload.get('native_text_v1', {}).pop('one_message', None)  # the turn holds every row's message
         attachments = [r['payload']['attachments_v1'] for r in prompts if 'attachments_v1' in r['payload']]
         if attachments:
             payload['attachments_v1'] = {key: [part for item in attachments for part in item[key]]
@@ -225,6 +226,11 @@ async def claim_ready(authority, store, ref, live, prepared, batch):
     from gateway.session_authority import admission_row
     from gateway.session_results import turn_cause
     from gateway.session_runtime_workers import tracked_write
+    from gateway.session_unattended_unknown import close_lost_head, lost_private_lane
+    for row in batch or ([prepared] if prepared else []):
+        if lost_private_lane(authority, row):
+            await close_lost_head(authority, ref, row)
+            return False
     resumes = prepared and any(r['payload'].get('cli_turn_v1', {}).get('goal_resume') for r in batch or [prepared])
     if resumes:
         prepared = await asyncio.to_thread(_refresh_resumes, authority, store, ref, deepcopy(batch or [prepared]))
@@ -255,6 +261,10 @@ async def claim_ready(authority, store, ref, live, prepared, batch):
         row = admission_row(claimed) if claimed else claimed
         if row:
             authority.claimed[claimed.admission_id] = claimed
+            if prepared is not None and 'past_hold' in prepared:
+                row['past_hold'] = prepared['past_hold']
+            elif continued:
+                row['past_hold'] = 0  # the cut turn's Stop was an earlier process's: any Stop here is newer
         if row and resumes and not batch:
             row.update(payload=prepared['payload'], resumed_writer=prepared.get('resumed_writer'))
         if row and batch:
@@ -264,13 +274,24 @@ async def claim_ready(authority, store, ref, live, prepared, batch):
                        submission_ids=prepared['submission_ids'])
         return authority._stamp_claim(ref, live, row)
     followers = (prepared or {}).get('batch_ids', ())
+    continued = []  # this claim continues a cut turn that was to release the hold
 
     def claim():
         from gateway.session_unattended_unknown import recovery_parent
         parent = recovery_parent(store, prepared)
         cause = 'resume' if parent else turn_cause(store, batch or ([prepared] if prepared else []))
-        return store.admissions.claim(
+        claimed = store.admissions.claim(
             epoch=authority.epoch, session_id=ref.session_id, gate=authority.gate_refusal(), head=head,
+            **({'past_hold': True} if prepared and 'past_hold' in prepared else {}),
             **({'resume_of': parent} if parent else {}),
             **({'batch': followers} if followers else {}), **({'turn_cause': cause} if cause else {}))
-    return await tracked_write(authority, claim, then=stamp, runner=store.aio.call)
+        if claimed and parent and store.admissions.hold_releaser(session_id=ref.session_id) == claimed.admission_id:
+            continued.append(claimed.admission_id)
+        return claimed
+    try:
+        return await tracked_write(authority, claim, then=stamp, runner=store.aio.call)
+    except AuthorityRefusal as exc:
+        if exc.field != 'resume_of':
+            raise
+        await close_lost_head(authority, ref, prepared)
+        return False

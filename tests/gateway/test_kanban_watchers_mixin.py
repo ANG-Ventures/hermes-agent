@@ -714,7 +714,7 @@ def test_active_pr_page_names_the_wanted_verb():
     timed_out = _active_pr_detail("default", {**base, "last_outcome": "timed_out"})
     assert f"Wanted: **REQUEUE** (worker resumes on its PR): `{requeue}`" in timed_out
     stamp = ("operator_approve.py --card t_x --head '<head sha>' --pr 'ANG-Ventures/hermes-home#1838' "
-             "--by apollo/operator")
+             "--by apollo/operator --caught '<nothing|what your read caught>'")
     assert stamp in timed_out  # the alternative
     for interrupted in ("stale", "stalled", "changes_requested", "cohort_death", None, "future_kind"):
         page = _active_pr_detail("default", {**base, "last_outcome": interrupted})
@@ -732,7 +732,8 @@ def test_land_verb_rejects_shell_metacharacters_and_quotes_args():
     from gateway.kanban_watchers import _land_verb
     verb = _land_verb("https://github.com/ANG-Ventures/hermes-home/pull/1838", "t_x")
     assert shlex.split(verb)[2:] == ["--card", "t_x", "--head", "<head sha>",
-                                     "--pr", "ANG-Ventures/hermes-home#1838", "--by", "apollo/operator"]
+                                     "--pr", "ANG-Ventures/hermes-home#1838", "--by", "apollo/operator",
+                                     "--caught", "<nothing|what your read caught>"]
     for bad in ("https://github.com/$(id)/repo/pull/9", "https://github.com/o/r;rm -rf ~/pull/9",
                 "https://github.com/o/`x`/pull/9", "https://github.com/o/../pull/9",
                 "http://github.com/o/r/pull/9x", "https://evil.example/github.com/o/r/pull/9"):
@@ -811,7 +812,8 @@ def test_active_pr_mergeable_hold_pages_the_stamp_verb_never_enqueues(tmp_path, 
     text = _page_text(calls[0])
     assert ("Wanted: **LAND** the PR if CI is green, then complete the card: `python3 "
             "~/.hermes/scripts/lib/operator_approve.py --card t_0000abcd --head '<head sha>' "
-            "--pr 'ANG-Ventures/prism-router#281' --by apollo/operator`") in text
+            "--pr 'ANG-Ventures/prism-router#281' --by apollo/operator "
+            "--caught '<nothing|what your read caught>'`") in text
     assert "fleet-merge" not in text
     head_rule = "Read the diff at a full 40-character head first and paste only that head.\n"
     assert head_rule + "Wanted: **LAND**" in text

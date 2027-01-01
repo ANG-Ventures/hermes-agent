@@ -125,9 +125,11 @@ def version() -> tuple:
     return _signature(kill_path()), _signature(record_path())
 
 
-def continues(board: str) -> bool:
-    """``linear-on`` put ``board`` back: its next enrolment goes on with what the earlier one left in Linear."""
-    return board in (_record() or _EMPTY)["continue"]
+def continues(board: str, settings: Optional[dict] = None) -> bool:
+    """The next enrolment of ``board`` goes on with what the earlier one left in Linear: ``linear-on`` put it back, or its
+    ``settings`` say ``reenrol_continues``."""
+    from hermes_cli.kanban_backend_setting import REENROL_KEY
+    return bool((settings or {}).get(REENROL_KEY)) or board in (_record() or _EMPTY)["continue"]
 
 
 def claim(conn: sqlite3.Connection, task_id: str, claim_: Callable, **kw: Any) -> Any:

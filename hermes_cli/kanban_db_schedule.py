@@ -169,6 +169,7 @@ def wake_due_scheduled(conn: sqlite3.Connection, *, now: Optional[int] = None) -
     after a quiet day without changing status. Returns only ids that left scheduled.
     """
     from hermes_cli import kanban_db as _kb
+    from hermes_cli.kanban_records import one_card
 
     now = int(time.time()) if now is None else int(now)
     due = conn.execute(
@@ -179,7 +180,10 @@ def wake_due_scheduled(conn: sqlite3.Connection, *, now: Optional[int] = None) -
     ).fetchall()
     woken: list[str] = []
     for row in due:
-        if not _kb.unblock_task(conn, row["id"], scheduled_due=now):
+        unblocked = False
+        with one_card(conn, row["id"], "timed wake"):
+            unblocked = _kb.unblock_task(conn, row["id"], scheduled_due=now)
+        if not unblocked:
             continue
         with _kb.write_txn(conn):
             _kb._append_event(
@@ -317,9 +321,6 @@ def schedule_task(
         sql = """
             UPDATE tasks
                SET status       = 'scheduled',
-                   claim_lock   = NULL,
-                   claim_expires= NULL,
-                   worker_pid   = NULL,
                    next_eligible_at = ?
              WHERE id = ?
                AND status IN ('todo', 'ready', 'running', 'blocked', 'review')

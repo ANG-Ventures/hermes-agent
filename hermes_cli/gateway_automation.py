@@ -228,8 +228,8 @@ class GatewayLoopManager(_Remote):
     def abandon_tick(self):
         self._rpc("abandon_tick")
 
-    def complete_tick(self, last_response):
-        decision = self._rpc("complete_tick", last_response or "")
+    def complete_tick(self, last_response, *, no_evidence=False):
+        decision = self._rpc("complete_tick", last_response or "", **({"no_evidence": True} if no_evidence else {}))
         return decision if isinstance(decision, dict) else {"status": None, "stopped": False,
                                                              "reason": "gateway unavailable", "message": ""}
 

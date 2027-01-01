@@ -124,7 +124,8 @@ class Rig:
 
         def discord(url):
             return merge(self.drv.gateway_config(), {"platforms": {"discord": {
-                "connection": "holder", "holder": {"url": url, "bot_id": BOT_ID, "gateway_id": "apollo"}}}})
+                "connection": "holder", "holder": {"url": url, "bot_id": BOT_ID, "gateway_id": "apollo",
+                                                   "forwarded": forward}}}})
         dialed = f"http://127.0.0.1:{self.forward.port}" if self.forward else self.url
         env = {"HERMES_ALLOW_SHADOW_CWD": "1", "GATEWAY_RELAY_SECRET": SECRET, **self.drv.gateway_env()}
         self.gw = GatewayUnderTest(root / "gateway", llm_base_url=self.llm.base_url, env=env, config=merge(

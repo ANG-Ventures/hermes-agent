@@ -654,9 +654,8 @@ def _live_run_rows(chain: list[int]) -> tuple[list[tuple[int, str, Any, Any, str
     board list or any board was unreadable (absence is then not proven). An archived board, or a
     database with no ``task_runs`` table, has no runs to miss and does not count as unreadable."""
     try:
-        with kb.enumerating_boards():
-            paths = {str(kb._board_db_path_ignoring_pin(b["slug"]))
-                     for b in kb.list_boards(include_archived=False) if b.get("slug")}
+        paths = {str(kb._board_db_path_ignoring_pin(b["slug"]))
+                 for b in kb.list_boards(include_archived=False) if b.get("slug")}
         paths.add(str(kb.kanban_db_path()))
     except Exception:
         return [], False

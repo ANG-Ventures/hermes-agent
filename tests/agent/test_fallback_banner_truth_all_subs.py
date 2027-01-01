@@ -68,7 +68,7 @@ def test_all_subs_quota_banner_claims_no_unknown_hop():
     text = _announce(dict(ALL_SUBS_ROW), FailoverReason.pool_stalled,
                      ("claude-dtlr", "claude-fable-5-2"), ("claude-alr", "claude-opus-5-5"))
     label, detail = _label_detail(text)
-    assert label == "model quota", text
+    assert label == "model out of quota", text
     assert detail.startswith("model quota exhausted on all subs, "), text
     _audit_clean(text)
 
@@ -195,7 +195,7 @@ def test_stale_giveup_text_reads_the_runtime_class(_home, monkeypatch):
 
 def test_statusless_decode_error_detail_carries_confirmed_class(_home, monkeypatch):
     # t_ee4cff33: the exception type confirms a decode error, so the detail
-    # says "corrupt response" like the label, not the unclassified floor; a
+    # says "the provider sent an unreadable reply" like the label, not the unclassified floor; a
     # classified row writes no unclassified_cause dead letter.
     import httpx
 
@@ -207,7 +207,7 @@ def test_statusless_decode_error_detail_carries_confirmed_class(_home, monkeypat
     row = _rows(_home)[0]
     assert row["err_hash"] and row["trigger_class"] == "unclassified" and row["http_status"] is None
     label, detail = _label_detail(row["notice_text"])
-    assert label == "corrupt response" and detail.startswith("corrupt response"), row["notice_text"]
+    assert label == "the provider sent an unreadable reply" and detail.startswith(label), row["notice_text"]
     assert fp.UNCLASSIFIED_CAUSE not in row["notice_text"], row["notice_text"]
     assert all(fp.FLOOR_CAUSE not in d["floors"] for d in _dead(_home)), _dead(_home)
 

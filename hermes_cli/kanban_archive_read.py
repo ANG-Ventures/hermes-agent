@@ -1,7 +1,7 @@
 """Read-only view of a card's rows moved off the board into ``kanban-archive.db``.
 
 The fleet retention job (hermes-home ``scripts/kanban-events-retention.py`` rule R8, t_d1b5fc83)
-moves the comments and runs of done/archived cards completed more than 14 days ago from
+moves the comments and runs of done/archived cards completed more than 7 days ago from
 ``kanban.db`` into ``kanban-archive.db`` beside it. It keeps the ``tasks`` row. The archive
 tables use the live table names and columns, plus ``moved_at``. ``kanban show`` (CLI and the
 ``kanban_show`` tool) lists them labelled archived; the worker context (prior attempts, parent
@@ -25,6 +25,12 @@ ARCHIVE_NAME = "kanban-archive.db"
 MOVED_TABLE = "kanban_comments_moved"   # on the board: what kanban_comment_archive moved here, per card
 _COMMENT_COLS = ("id", "author", "body", "created_at", "run_id")
 _RUN_COLS = ("id", "profile", "status", "outcome", "summary", "error", "started_at", "ended_at")
+
+
+def link_beside(board: str, copy: Path) -> None:
+    """Give a scratch ``copy`` of the file ``board`` its archive, to read moved comments from; never written."""
+    with contextlib.suppress(OSError):
+        copy.with_name(ARCHIVE_NAME).symlink_to(Path(board).resolve(strict=True).with_name(ARCHIVE_NAME))
 
 
 # --- exact rows -------------------------------------------------------------------------------------------------------

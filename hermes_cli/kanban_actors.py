@@ -19,7 +19,7 @@ from functools import lru_cache
 from typing import NamedTuple, Optional
 
 from hermes_constants import named_profile_is_live
-from hermes_cli import kanban_records as records, record_switch
+from hermes_cli import kanban_records as records, kanban_records_schema as schema, record_switch
 
 _log = logging.getLogger(__name__)
 
@@ -224,30 +224,38 @@ def _under_gateway(author):
                  lambda yes: _KEEP_S if yes else 0.0)
 
 
+def _asks_worker(author, actor=None):
+    """Whether the stamp needs the look for a worker above this process, which opens every board. With the switch off
+    only for a label that can rule: of any other, no reader takes a 'run' without a run id for more than a 'none'."""
+    from hermes_cli import kanban_identity as ident
+
+    return (record_switch.mode("actors") != "off" or ident.is_operator_label(author)
+            or (actor or resolve(author)).operator)
+
+
 class Ahead(NamedTuple):
     """What :func:`look_ahead` found out before the write lock."""
     worker: Optional[str]
     gateway: bool   # False also when a good token made the question needless: a token gone since then proves nothing
+    author: str     # whom ``gateway`` was asked about
 
 
-def look_ahead(conn, task_id, author, *, run_id=None, session_ref=None, journaled=False) -> Optional[Ahead]:
+def look_ahead(conn, task_id, author, *, run_id=None, session_ref=None) -> Optional[Ahead]:
     """Ask who this process runs under BEFORE the write lock, for the comment about to be written. Always a fresh look.
-    None when the stamp will not ask, or when the caller already holds the lock. ``journaled``: the journal's line
-    keeps an operator's proof, also with the switch off."""
+    None when the stamp will not ask, or when the caller already holds the lock."""
     from hermes_cli import kanban_db as kb, kanban_identity as ident
 
     label = author.strip().lower()
     operator_label = ident.is_operator_label(label)
-    if conn.in_transaction or label.endswith(_SUBAGENT) or (
-            record_switch.mode("actors") == "off" and not (journaled and operator_label)):
+    if conn.in_transaction or label.endswith(_SUBAGENT):
         return None
     try:
         if (run_id is not None and kb.review_claim_run_for_session(conn, task_id, session_ref) != run_id
-                or _typed_in_chat()):
+                or _typed_in_chat() or not _asks_worker(author)):
             return None
         worker = ident.worker_ancestor_profile()
         asks_gateway = operator_label and not worker and kb._operator_token_state() != "ok"
-        return Ahead(worker, asks_gateway and ident._runs_under_operator_gateway(author.strip()))
+        return Ahead(worker, asks_gateway and ident._runs_under_operator_gateway(author.strip()), author.strip())
     except Exception as exc:  # health: allow BLE001 -- the stamp asks again, and decides there what a failure costs
         records.failed("actors", exc)
         return None
@@ -281,7 +289,7 @@ def _proof(author, actor, run_id, grant_id, cron_job, ahead=None):
         return "grant"
     if author.lower().endswith(_SUBAGENT):
         return "run" if run_id else "none"
-    if run_id is not None or (ahead.worker if ahead else _worker_ancestor()):
+    if run_id is not None or (ahead.worker if ahead else _asks_worker(author, actor) and _worker_ancestor()):
         return "run"
     if author.lower().startswith(_UNVERIFIED) or _GRANT.match(author.lower()):
         return "none"
@@ -332,18 +340,16 @@ def _send_back_proof(conn, task_id, author, actor, run_id, held_run, session_ref
 
 def stamp_comment(conn, comment_id, *, author, run_id=None, grant_id=None, cron_job=None, proof=None,
                   task_id=None, session_ref=None, send_back=False, held_run=None, ahead=None):
-    """Stamp this INSERT, including savepoint probes. Replay passes an explicit 'none'.
-
-    An explicit 'none' is written also while the switch cannot be read: with no stamp the comment would later count as
-    one from before the switch.
+    """Stamp this INSERT, including savepoint probes, whatever ``records.actors`` says and also while it cannot be
+    read: the switch is for the readers. So no stamp means a comment from before this rule, and one written during a
+    rollback or a config outage carries what was proven then (:func:`_asks_worker`: what costs a look at every board is
+    asked there only of a label that can rule). Replay passes an explicit 'none'.
 
     These are fields of the inserted row itself, not a side table: deferring a shadow
     write past commit would expose unstamped comments and outlive a rolled-back probe.
     """
-    mode = record_switch.mode_if_read("actors")
-    if mode == "off" or (mode is None and proof != "none"):
-        return
     try:
+        schema.note_stamping(conn, comment_id)
         actor = resolve(author)
         # The CLI also associates human comments with a claimed review run.
         # Keep that link on the row without mistaking it for a worker.
@@ -358,7 +364,7 @@ def stamp_comment(conn, comment_id, *, author, run_id=None, grant_id=None, cron_
         fields = _fields(author, actor, proof or _proof(author, actor, run_id, grant_id, cron_job, ahead))
         conn.execute(_UPDATE, (*fields, comment_id))
     except Exception as exc:
-        if mode == "on" or not conn.in_transaction:
+        if record_switch.mode("actors") == "on" or not conn.in_transaction:
             raise
         records.failed("actors", exc)
 
@@ -399,6 +405,8 @@ def backfill(conn, *, apply=False):
         for table in ("tasks", "task_comments", "task_events", "task_runs", "board_identity"):
             if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
                 raise records.RecordsAbsent(table)
+        if apply:
+            schema.note_stamping(conn)
         events = {}
         # Import copies the entire archive before appending markers in one
         # transaction. The boundary is board-wide, including for later cards.

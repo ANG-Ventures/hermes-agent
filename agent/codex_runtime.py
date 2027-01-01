@@ -24,7 +24,9 @@ from agent.refused_routes import note_other_failure
 from agent.stream_single_writer import claim_stream_writer, stream_writer_is_current
 from agent.transports.hermes_tools_mcp_server import HERMES_TOOLS_MCP_SERVER_NAME
 from agent.sdk_transform_bypass import bypass_sdk_request_transform
-from agent.stream_diag import api_timed_open, api_timing_mark, buffer_connect_exhausted_notice, note_first_output
+from agent.stream_diag import (
+    api_timed_open, api_timing_mark, buffer_connect_exhausted_notice, note_first_output, note_model_call_started,
+)
 from agent.usage_anchor import set_usage_anchor
 from persistence.workers.vocabulary import CODEX_THREAD_ID_MODEL_CONFIG_KEY
 
@@ -979,6 +981,7 @@ def run_codex_app_server_turn(agent, *, user_message: str, original_user_message
             wire_model = _codex_wire_model(agent, getattr(agent, "_codex_session_model_provider", None))
             turn_kwargs.update(model=wire_model, reasoning_effort=_codex_turn_effort(agent, wire_model),
                                service_tier=_codex_turn_service_tier(agent))
+        note_model_call_started(agent)  # what is left before turn/start is RPCs with 10-15 s timeouts
         turn = agent._codex_session.run_turn(user_input=user_message, **turn_kwargs)
     except Exception as exc:
         if persistent:
@@ -1072,6 +1075,18 @@ def _codex_event_has_content(event: Any) -> bool:
         return "function_call" in str(_event_field(item, "type") or "") and any(
             bool(_event_field(item, field)) for field in ("id", "call_id", "name", "arguments"))
     return False
+
+
+_CODEX_LIVENESS_TYPES = frozenset({"keepalive", "response.created", "response.queued", "response.in_progress"})
+
+
+def _codex_event_is_progress(event: Any) -> bool:
+    """Whether a frame resets the delegate hung-child clock (docs/dev/delegate-child-lifecycle.md). Wider than
+    ``_codex_event_has_content``: item, hosted-tool and terminal frames count, and so does a type not known here."""
+    event_type = str(_event_field(event, "type") or "")
+    if event_type.endswith(".delta"):
+        return bool(_event_field(event, "delta"))
+    return bool(event_type) and event_type not in _CODEX_LIVENESS_TYPES
 
 
 def _codex_wire_output_kind(event: Any) -> str | None:
@@ -1517,7 +1532,7 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
         if first_progress:
             logger.info("Codex stream first substantive progress at %.3f (attempt=%s/%s, model=%s)",
                 now, attempt + 1, max_stream_retries + 1, model)
-        agent._touch_activity("receiving stream response")
+        agent._touch_activity("receiving stream response", heartbeat=not _codex_event_is_progress(event))
 
     def _interrupt_or_superseded() -> bool:
         # A retired request must NOT break out of the consume loop (that returns a partial ``final`` with

@@ -19,6 +19,8 @@ import sqlite3
 import subprocess
 from typing import Callable, Optional
 
+from hermes_cli import kanban_close_dry_run as _dry
+
 QUERY_TIMEOUT_SECONDS = 15
 FOLLOW = ("SUPERSEDED-BY", "RE-CARRIED-AS")
 _CLOSED_LINE = re.compile(r"^\W{0,6}CLOSED:\s*([A-Z][A-Z0-9_-]+)\b[ \t]*([^\n]*)", re.M)
@@ -218,6 +220,20 @@ def sha_close_covers(pr_key: str, shas, *, thread_fn: Optional[ThreadFn] = None,
     return None
 
 
+def close_record_survivors(err, bound: dict) -> list:
+    """t_87e32ff7: an equivalent fix worded differently. Survivor refs for the PRs whose files differ in ``err`` (a
+    ``SupersededContentError``) when EVERY one's own trusted close record names the sha and that commit touched every
+    file of the PR (:func:`sha_close_covers`); ``[]`` otherwise, also when any PR of the card failed another way."""
+    if err.unverified or err.off_default:
+        return []
+    covered = {pr: sha_close_covers(pr, bound[pr]) for pr in err.differs}
+    if not all(covered.values()):
+        return []
+    return [{"remote": f"https://github.com/{pr.rpartition('#')[0]}", "branch": "main", "sha": sha,
+             "pr": pr, "external": True, "corroborated_by": "close-record+file-coverage"}
+            for pr, sha in covered.items()]
+
+
 _PR_KEYS = ("pr_url", "pr_urls", "pr")
 
 
@@ -338,9 +354,11 @@ def park(conn: sqlite3.Connection, task_id: str, targets: list, *, expected_run_
     event + the route comment."""
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_open_pr as _open_pr
+    from hermes_cli import kanban_ran_on
     from hermes_cli import kanban_records as _krec
     from hermes_cli import kanban_records_prs as _krp
     from hermes_cli import kanban_records_reviews as _krv
+    _dry.stop(f"would wait in review, not done, for {', '.join(t['successor'] for t in targets)}")
     closed = {t["closed"].lower() for t in targets}
     keep = [p for p in own_prs if str(p).lower() not in closed]
     own = list(dict.fromkeys(keep + [t["successor"] for t in targets]))
@@ -362,7 +380,7 @@ def park(conn: sqlite3.Connection, task_id: str, targets: list, *, expected_run_
         reviewer, err = kb.resolve_reviewer(None, implementer)
         if err is not None:
             raise ValueError(f"{task_id}: superseded park refused: {err}")
-        sql = ("UPDATE tasks SET status = 'review', claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, "
+        sql = ("UPDATE tasks SET status = 'review', "
                "block_kind = NULL" + (", assignee = ?" if reviewer is not None else "") +
                " WHERE id = ? AND status IN ('running', 'ready', 'blocked', 'review')")
         args: tuple = ((reviewer,) if reviewer is not None else ()) + (task_id,)
@@ -378,11 +396,13 @@ def park(conn: sqlite3.Connection, task_id: str, targets: list, *, expected_run_
                                      + ([str(a) for a in mine] if isinstance(mine, list) else [])))
         if carried:
             meta["routed_artifacts"] = carried
+        text, ran_on = kanban_ran_on.add_to_handback(conn, trow["current_run_id"], text)
         run_id = kb._end_or_synthesize_run(conn, task_id, outcome="review_requested", status="review",
                                            summary=text, metadata=meta, synthesize=True, profile=implementer)
         _krp.record_handback(conn, task_id, meta, run_id=run_id, superseded=closed)
         kb._append_event(conn, task_id, "review_requested",
-                         {"summary": note[:400], "implementer": implementer, "reviewer": reviewer}, run_id=run_id)
+                         {"summary": note[:400], **ran_on, "implementer": implementer, "reviewer": reviewer},
+                         run_id=run_id)
         _krv.record_review(conn, task_id, implementer, reviewer, status=trow["status"], run_id=trow["current_run_id"])
         kb._append_event(conn, task_id, "routed_pr_superseded", {"targets": targets, "own_prs": own})
     kb.add_comment(conn, task_id, "kanban", _open_pr.route_comment(refs))

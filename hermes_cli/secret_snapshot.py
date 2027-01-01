@@ -217,7 +217,7 @@ def _inputs(home: Path, process_home: Optional[bool], launch_env: Optional[Mappi
             source_record=(_source_record(home), _retained_source_writes(home)),
             process_env=process_env,
             # As its layer takes it, in a copy: what this process inherited from the root file is taken back out.
-            launch_env=None if launch_env is None else without_inherited(launch_env, frozen=True),
+            launch_env=None if launch_env is None else without_inherited(launch_env, frozen_for=home),
         )
     except (Exception, ConfigBackendUnavailable):  # health: allow BLE001 -- the build meets it where it is handled
         return None
@@ -315,6 +315,27 @@ def current_profile_secret_snapshot() -> ProfileSecretSnapshot:
     return _walk(home, layers, process_home=owned, template_env=None)
 
 
+def reader_values(name: str) -> Mapping[str, str]:
+    """The current profile's values for ``config.get_env_value_prefer_dotenv``, read once per picker listing
+    (``shared_reads``). An ``op://`` reference is always read live: the reader records what it resolved to as this
+    ``.env``'s value, and that is right only while the line is there."""
+    from agent.secret_scope import current_secret_scope, current_secret_scope_home, is_multiplex_active
+    from hermes_cli.shared_reads import live_reads, reads_are_shared, shared_read
+    from hermes_constants import get_hermes_home
+
+    def read() -> Mapping[str, str]:
+        from hermes_cli.config import load_env
+        load_env()  # notes the profile's redaction policy (``_note_policy``) and the .env values (``dotenv_revoked``)
+        return current_profile_secret_snapshot().values
+
+    values = shared_read(("profile_secrets", str(get_hermes_home()), str(current_secret_scope_home() or ""),
+                          current_secret_scope() is None, is_multiplex_active()), read)
+    if reads_are_shared() and (values.get(name) or "").lstrip().startswith("op://"):
+        with live_reads():
+            return read()
+    return values
+
+
 def prefer_profile_value(name: str, values: Mapping[str, str],
                          fallback: Callable[[str], Optional[str]]) -> Optional[str]:
     """*name* from a profile's snapshot *values*, cleaned as the load leaves ``os.environ`` (a credential's
@@ -362,7 +383,7 @@ def _layers(home: Path, *, process_home: Optional[bool], launch_env: Optional[Ma
     owned_grant = bridged is not None and _owns(home, process_home)
     return {
         # What the launch process itself inherited is the next layer's to supply, from the root file as it is now.
-        Layer.LAUNCH_ENV: without_inherited(launch_env or {}, frozen=True),
+        Layer.LAUNCH_ENV: without_inherited(launch_env or {}, frozen_for=home),
         Layer.ALLOW_ALL_BRIDGE: {"GATEWAY_ALLOW_ALL_USERS": bridged} if owned_grant else {},
         Layer.INHERITED_DOTENV: inherited_env(home),
         Layer.SOURCE_FILL: {k: v for k, v in sources.items() if k not in overrides},

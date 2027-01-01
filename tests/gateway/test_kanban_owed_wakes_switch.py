@@ -489,3 +489,69 @@ def test_comment_on_an_away_board_wakes_its_owner(rig, monkeypatch, mode, where)
         asyncio.run(owner.tick(runner, use_default_pr_health=False))
     assert turns(rig) == ["chat-1"]
     assert "take B" in rig.adapter.handled[0].text and "mine" not in rig.adapter.handled[0].text
+
+
+# --- a helper that never started (t_b42db21a) --------------------------------
+
+
+@pytest.mark.parametrize("mode,state_file", [("off", "kept"), ("shadow", "kept"), ("on", "kept"), ("on", "gone")])
+@pytest.mark.parametrize("path", ["owner", "notifier", "both"])
+def test_a_helper_that_cannot_start_leaves_the_plain_wake(rig, monkeypatch, helpers, mode, state_file, path):
+    """The helper took the row of the owner's own conversation, and no helper ran: the owner gets one plain wake,
+    from whichever path comes next, and no second helper starts."""
+    rec.switch(rig.home, owed_wakes=mode)
+    block(rig)
+    rig.sql("UPDATE tasks SET boomerang_wake=1")
+    if path != "owner":
+        rig.sql("UPDATE tasks SET status='ready'")
+        rig.sql("UPDATE task_events SET kind='crashed', payload='{\"error\": \"pid gone\"}' WHERE kind='blocked'")
+        rig.sql("UPDATE kanban_notify_subs SET user_id='member'")   # by it the owner's scan knows what was carried
+    if path == "notifier":
+        monkeypatch.setattr(owner, "resolve_settings", lambda: (False, ()))
+    runner, tried = gateway(rig), []
+
+    def no_task(_runner, entry, _state, _run):
+        tried.append(entry["task_id"])
+        raise RuntimeError("no helper task")
+
+    def one_tick():
+        if path != "owner":
+            return tick(rig, monkeypatch, runner)
+        try:
+            asyncio.run(owner.tick(runner, use_default_pr_health=False))
+        except RuntimeError as exc:   # on: the failed hand-off ends the tick
+            assert mode == "on" and "no helper task" in str(exc)
+
+    monkeypatch.setattr(bw.wake_queue, "run_queued", no_task)
+    one_tick()
+    assert tried == [rig.tid]
+    if mode == "on" and path != "both":   # there the owner's scan came next in the same tick
+        assert rig.sql("SELECT recipient, state, holder, outcome FROM owed_wakes") == [
+            (rig.cid, "handled", "boomerang", "dispatch_failed")]
+    if state_file == "gone":
+        bw.state_path().unlink()
+    for _ in range(3):
+        one_tick()
+    assert turns(rig) == ["chat-1"] and tried == [rig.tid] and not helpers
+    if mode == "on":
+        assert rig.states() == [("delivered",)]
+
+
+def test_a_plain_wake_that_is_deferred_still_starts_no_second_helper(rig, monkeypatch, helpers):
+    """A busy host defers the wake that the owner gets in place of the helper that never started."""
+    block(rig)
+    rig.sql("UPDATE tasks SET boomerang_wake=1, assignee='human:apollo'")   # only a person's wake is deferred
+    event, = rig.sql("SELECT id FROM task_events WHERE kind='blocked'")[0]
+    monkeypatch.setattr(owner, "resolve_settings", lambda: (False, ()))
+
+    def no_task(*_args):
+        raise RuntimeError("no helper task")
+
+    with monkeypatch.context() as m:
+        m.setattr(bw.wake_queue, "run_queued", no_task)
+        tick(rig, m, gateway(rig))
+    rig.tick(paused=True)
+    assert rig.states() == [("deferred",)] and not turns(rig)
+    assert queue.claim_outcomes("default", rig.tid, [event]) == {event: "dispatch_failed"}
+    assert asyncio.run(defer.tick(rig.runner())) == 1
+    assert turns(rig) == ["chat-1"] and not helpers and rig.states() == [("delivered",)]

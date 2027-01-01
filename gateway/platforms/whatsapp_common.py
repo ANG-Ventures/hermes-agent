@@ -11,6 +11,8 @@ method: ``config`` (PlatformConfig), ``name``, ``_dm_policy`` / ``_group_policy`
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -366,6 +368,43 @@ def apply_web_version_env(env: dict, value: Any) -> dict:
     return env
 
 
+def _file_content_hash(path: Path) -> str:
+    """First 16 hex chars of SHA-256 of *path* ("" if unreadable)."""
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()[:16]
+    except OSError:
+        return ""
+
+
+def _bridge_deps_hash(bridge_dir: Path) -> str:
+    """16 hex chars over package.json + package-lock.json ("" without a package.json): what node_modules is installed from.
+    The lock is in the hash because a transitive security bump changes only the lock."""
+    manifest, lock = (_file_content_hash(bridge_dir / name) for name in ("package.json", "package-lock.json"))
+    return hashlib.sha256(f"{manifest}\0{lock}".encode()).hexdigest()[:16] if manifest else ""
+
+
+def _bridge_deps_stamp(bridge_dir: Path) -> Path:
+    return bridge_dir / "node_modules" / ".hermes-pkg-hash"
+
+
+def bridge_deps_current(bridge_dir: Path) -> bool:
+    """Whether node_modules was installed from the present package.json + lock. The gateway adapter and both pairing
+    surfaces (``hermes whatsapp``, dashboard) share this stamp, so an install by one counts for the others."""
+    deps_hash = _bridge_deps_hash(bridge_dir)
+    try:
+        return bool(deps_hash) and _bridge_deps_stamp(bridge_dir).read_text(encoding="utf-8-sig").strip() == deps_hash
+    except OSError:
+        return False
+
+
+def write_bridge_deps_stamp(bridge_dir: Path, deps_hash: str) -> None:
+    """Record a successful install. *deps_hash* is ``_bridge_deps_hash`` from before npm ran: files that changed
+    during the install must not count as installed. Best-effort: without a stamp the next check reinstalls."""
+    if deps_hash:
+        with contextlib.suppress(OSError):
+            _bridge_deps_stamp(bridge_dir).write_text(deps_hash, encoding="utf-8")
+
+
 class WhatsAppBridgeUnavailable(RuntimeError):
     """A sealed desktop bundle's bridge could not be mirrored out of the bundle."""
 
@@ -393,7 +432,7 @@ def resolve_whatsapp_bridge_dir() -> Path:
     if hermes_home_bridge.exists():
         # Refresh the source on every resolve: a mirror frozen at its first copy would keep spawning a pre-update
         # bridge (one without /auth-proof can never pass the adapter's token proof). node_modules is the mirror's
-        # own install (re-run by the adapter when package.json changes), so it is left alone.
+        # own install (re-run by the adapter and by pairing when package.json or the lock changes), so it is left alone.
         try:
             shutil.copytree(install_bridge, hermes_home_bridge, dirs_exist_ok=True,
                             ignore=shutil.ignore_patterns("node_modules"))

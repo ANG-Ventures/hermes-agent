@@ -295,11 +295,11 @@ def _open_bridge_log(path: Path, *, private: bool):
 
 
 def _bridge_config_fingerprint(bridge_env: dict, package_hash: str = "") -> str:
-    """16-hex digest over the bridge-consumed keys of a spawn env plus the package.json hash its
+    """16-hex digest over the bridge-consumed keys of a spawn env plus the ``_bridge_deps_hash`` its
     node_modules were installed from: identifies everything a bridge bakes in at startup."""
     import hashlib
     digest = hashlib.sha256()
-    # _ensure_bridge_deps() reinstalls on package.json drift, but a running bridge keeps the modules it loaded.
+    # _ensure_bridge_deps() reinstalls on package.json or lock drift, but a running bridge keeps the modules it loaded.
     digest.update(b"package.json\x00" + package_hash.encode("utf-8") + b"\x00")
     for key in _BRIDGE_CONSUMED_ENV:
         digest.update(key.encode("utf-8"))
@@ -368,13 +368,15 @@ def _terminate_bridge_process(proc, *, force: bool = False) -> None:
 
 
 from gateway.config import Platform, PlatformConfig
-from gateway.platforms.whatsapp_common import WhatsAppBehaviorMixin, apply_web_version_env
+from gateway.platforms.whatsapp_common import (
+    WhatsAppBehaviorMixin, _bridge_deps_hash, apply_web_version_env, bridge_deps_current, write_bridge_deps_stamp,
+)
 from gateway.whatsapp_identity import normalize_whatsapp_mention_jid, to_whatsapp_jid
 from gateway.platforms.base import (
     BasePlatformAdapter, SendResult, SUPPORTED_DOCUMENT_TYPES, cache_image_from_url, cache_audio_from_url,
 )
 from gateway.platforms.helpers import cancel_task, chat_ordered_work, spoken_mention_clips, voice_mention_gate_enabled
-from gateway.platforms.helpers import bypasses_chat_order
+from gateway.platforms.helpers import bypasses_chat_order, cached_file_path
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.platforms.helpers import caption_is_command
 from utils import env_int
@@ -401,15 +403,6 @@ def _is_allowed_bridge_path(url: str) -> bool:
 
 # bridge.js exits with this when WhatsApp demands passkey pairing and no signer is available (PASSKEY_REQUIRED_EXIT there).
 PASSKEY_REQUIRED_EXIT = 78
-
-
-def _file_content_hash(path: Path) -> str:
-    """First 16 hex chars of SHA-256 of *path* ("" if unreadable); bridge.js reports its own as ``/health`` ``scriptHash``."""
-    import hashlib
-    try:
-        return hashlib.sha256(path.read_bytes()).hexdigest()[:16]
-    except OSError:
-        return ""
 
 
 def _bridge_source_hash(bridge_path: Path) -> str:
@@ -730,10 +723,9 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
                 session, f"http://127.0.0.1:{self._bridge_port}", self._bridge_token, aiohttp.ClientTimeout(total=2))
 
     def _ensure_bridge_deps(self, bridge_dir: Path) -> bool:
-        """npm install when node_modules is missing OR package.json hash != stamp file. False = fatal error set."""
+        """npm install when node_modules is missing OR _bridge_deps_hash != stamp file. False = fatal error set."""
         # A cancelled connect leaves its worker running. Profiles share the bridge directory,
         # not plugin globals, so keep the file lock through npm exit and stamp publication.
-        _dep_stamp = bridge_dir / "node_modules" / ".hermes-pkg-hash"
         with ExitStack() as stack:
             open_error = None
             try:
@@ -748,10 +740,9 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
                                           f"Cannot lock WhatsApp bridge dependencies in {bridge_dir}: {exc}",
                                           retryable=True)
                     return False
-            _pkg_hash = _file_content_hash(bridge_dir / "package.json")
-            with suppress(OSError):
-                if _pkg_hash and _dep_stamp.read_text(encoding="utf-8-sig").strip() == _pkg_hash:
-                    return True
+            _pkg_hash = _bridge_deps_hash(bridge_dir)
+            if bridge_deps_current(bridge_dir):
+                return True
             if open_error is not None:
                 self._set_fatal_error("whatsapp_npm_install_failed",
                                       f"Cannot open WhatsApp bridge install lock: {open_error}", retryable=False)
@@ -767,9 +758,7 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
                                                 env=env, **_RUN_TEXT, check=False)
                 if install_result.returncode == 0:
                     print(f"[{self.name}] Dependencies installed")
-                    with suppress(OSError):  # Stamp is an optimization; install still succeeded
-                        if _pkg_hash:
-                            _dep_stamp.write_text(_pkg_hash, encoding="utf-8")
+                    write_bridge_deps_stamp(bridge_dir, _pkg_hash)
                     return True
                 print(f"[{self.name}] npm install failed: {install_result.stderr}")
                 detail = f" ({install_result.stderr.strip()[-500:]})" if install_result.stderr else ""
@@ -792,7 +781,7 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
         self._poll_task = asyncio.create_task(self._poll_messages())
 
     def _bridge_package_hash(self) -> str:
-        return _file_content_hash(Path(self._bridge_script).parent / "package.json")
+        return _bridge_deps_hash(Path(self._bridge_script).parent)
 
     def _adopted_config_matches(self) -> bool:
         """Adopt only a bridge spawned with the env this adapter would use now.
@@ -1598,13 +1587,16 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
     async def _build_message_event(self, data: dict[str, Any]) -> Optional[MessageEvent]:
         """Build a MessageEvent from bridge message data, downloading images to cache."""
         try:
+            source = self.build_source(chat_id=data.get("chatId", ""), chat_name=data.get("chatName"), chat_type="group" if data.get("isGroup", False) else "dm",
+                                       user_id=data.get("senderId"), user_name=data.get("senderName"),
+                                       message_id=data.get("messageId"))
+            for urls in ("mediaUrls", "quotedMediaUrls"):   # the bridge names a document as its sender did
+                if data.get(urls):
+                    data[urls] = [cached_file_path(self, source, url) for url in data[urls]]
             clips: list[str] = []
             if not self._should_process_message(data) and not (clips := await self._spoken_mention_clips(data)):
                 return None
             msg_type = self._classify_bridge_message(data)
-            source = self.build_source(chat_id=data.get("chatId", ""), chat_name=data.get("chatName"), chat_type="group" if data.get("isGroup", False) else "dm",
-                                       user_id=data.get("senderId"), user_name=data.get("senderName"),
-                                       message_id=data.get("messageId"))
             cached_urls, media_types = (clips, [data.get("mime") or "audio/ogg"] * len(clips)) if clips else (
                 await self._collect_bridge_media(data, msg_type))
             body = data.get("body", "")

@@ -1,7 +1,7 @@
 """Dead-letter sentinel for unclassified fallback riders (t_a716610d).
 
 An announce rendered from a floor branch (``unclassified error``,
-``(hop unknown, sub unknown)``, the generic ``connection issue`` head) appends
+``(hop unknown, sub unknown)``, the generic ``unexplained provider failure`` head) appends
 ONE JSON line with the raw evidence to ``<home>/state/fallback-unclassified.jsonl``.
 A classified announce writes nothing. The rendered text never changes, and a
 sentinel failure never breaks the failover.
@@ -81,7 +81,7 @@ def test_generic_head_floor_is_filed_and_text_unchanged(_home, monkeypatch):
     a = _fail_over(monkeypatch, err, reason=FailoverReason.unknown)
     dead = _dead(_home)
     assert len(dead) == 1 and dead[0]["floors"] == [fp.FLOOR_HEAD]
-    assert "(connection issue)" in dead[0]["rendered"]
+    assert "(unexplained provider failure)" in dead[0]["rendered"]
     assert dead[0]["rendered"] == _rows(_home)[0]["notice_text"]
 
 

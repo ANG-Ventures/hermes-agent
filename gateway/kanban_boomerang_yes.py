@@ -5,10 +5,11 @@ verdict table gave them no verb for the common positive outcome; 41% were a pass
 handback.
 
 ``approve`` on ``own_repo_review_human`` (:func:`approve_refusal` + :func:`stamp`): the PR the claim names is open,
-not draft, and its live head equals the verdict's 40-hex ``head``; then ONE operator APPROVE stamp through
-hermes-home ``scripts/lib/operator_approve.py --by boomerang/operator --release --batch-id <delegation>``, the
-hand-stamp writer: its own refusals (open Prism P0/P1, a standing send-back, the read gate, a moved head) are the only
-extra gates, and the lander's own rules (a sensitive PR still needs an independent reader) stand after it.
+not draft, its live head equals the verdict's 40-hex ``head``, and the verdict says what the read ``caught``; then
+ONE operator APPROVE stamp through hermes-home ``scripts/lib/operator_approve.py --by boomerang/operator --release
+--batch-id <delegation> --caught=<what>``, the hand-stamp writer: its own refusals (open Prism P0/P1, a standing
+send-back, the read gate, a moved head) are the only extra gates, and the lander's own rules (a sensitive PR
+still needs an independent reader) stand after it.
 
 Any failed check, writer refusal or exception -> the verdict becomes ``surface`` naming it. Kill switch, read every
 verdict: ``state/boomerang-wake-approve.disabled`` (unreadable = disabled).
@@ -18,6 +19,7 @@ verdict: ``state/boomerang-wake-approve.disabled`` (unreadable = disabled).
 """
 from __future__ import annotations
 
+import functools
 import logging
 import os
 import re
@@ -34,6 +36,18 @@ SHA40 = re.compile(r"^[0-9a-f]{40}$")
 LATE_PREFIX = "REFUSED-LATE"
 #: :func:`approve_refusal`'s reason for a held card; the surface it becomes is owed to the owner (t_6586667c)
 MERGE_HOLD_REFUSAL = "the card has an operator merge-hold comment, or its comments cannot be read"
+
+#: the two fields an approve verdict adds (the child's brief prints this)
+APPROVE_HINT = (
+    'approve: add "head": "<full 40-hex PR head you read>" and "caught": "nothing", or "caught": "<one short line: the '
+    'fault your read found that neither Prism nor CI had reported>". An approve without "caught" is not stamped.\n')
+CAUGHT_MISSING = "the verdict carries no `caught` field (nothing, or what the read found)"
+
+
+def caught_of(verdict: dict) -> str:
+    """The verdict's ``caught`` as one line, "" = the child did not say. Never filled in for it (t_787a0c6c)."""
+    caught = verdict.get("caught")
+    return " ".join(caught.split())[:300] if isinstance(caught, str) else ""
 
 
 def _stop(name: str) -> bool:
@@ -74,7 +88,7 @@ def _default_pr_read(repo: str, number: int) -> Optional[dict]:
 pr_read_fn = _default_pr_read
 
 
-def _default_stamp(card: str, head: str, pr: str, items: list, batch_id: str) -> tuple:
+def _default_stamp(card: str, head: str, pr: str, items: list, batch_id: str, caught: str) -> tuple:
     """``(posted, detail)``: ONE operator APPROVE stamp through hermes-home's writer, release decision included.
     ``posted`` is True (stamp on the card), False (nothing posted) or ``"late"`` (posted, then the writer's
     post-write send-back re-read refused it: the stamp is on the card and the operator must look)."""
@@ -84,7 +98,7 @@ def _default_stamp(card: str, head: str, pr: str, items: list, batch_id: str) ->
     if not script.is_file():
         return False, f"stamp writer missing ({script})"
     argv = ["python3", str(script), "--card", card, "--head", head, "--pr", pr, "--by", APPROVE_BY, "--release",
-            "--batch-id", batch_id]
+            "--batch-id", batch_id, f"--caught={caught}"]   # one argv item: the child's text may begin with a dash
     for item in items:
         argv += ["--item", item]
     env = {k: v for k, v in os.environ.items() if k not in ("HERMES_DELEGATED_CHILD_CONTEXT", "HERMES_KANBAN_TASK")}
@@ -106,7 +120,7 @@ def _default_stamp(card: str, head: str, pr: str, items: list, batch_id: str) ->
     return False, (why if isinstance(why, str) else why[0])[:300]
 
 
-#: ``(card, head, "owner/repo#n", items, batch_id) -> (posted, detail)``
+#: ``(card, head, "owner/repo#n", items, batch_id, caught) -> (posted, detail)``
 stamp_fn = _default_stamp
 
 
@@ -123,10 +137,13 @@ def approve_refusal(entry: dict, verdict: dict) -> tuple:
         return f"approve disabled (state/{APPROVE_STOP_FILE} present or unreadable)", pr, head
     # The claim can be older than the hold: a restart starts it again without classifying the wake again (t_4759f1ab).
     tid, event_id = str(entry["task_id"]), int(entry["event_id"])
-    if merge_hold(tid, lambda: read_wake_card(tid, event_id, board=entry.get("board")).comments):
+    card = functools.cache(lambda: read_wake_card(tid, event_id, board=entry.get("board")))
+    if merge_hold(tid, lambda: card().comments, lambda: card().hold_open):
         return MERGE_HOLD_REFUSAL, pr, head
     if not SHA40.match(head):
         return "the verdict carries no 40-hex head", pr, head
+    if not caught_of(verdict):
+        return CAUGHT_MISSING, pr, head
     m = re.fullmatch(r"([\w.-]+/[\w.-]+)#(\d+)", pr)
     if not m:
         return "the claim names no PR", pr, head
@@ -147,7 +164,8 @@ def stamp(entry: dict, verdict: dict, pr: str, head: str) -> tuple:
     the stamp was posted and then refused late (the operator must check the card)."""
     items = [str(e).strip()[:300] for e in verdict.get("evidence") or [] if str(e).strip()][:5]
     try:
-        posted, detail = stamp_fn(entry["task_id"], head, pr, items, str(entry["delegation_id"]))
+        posted, detail = stamp_fn(entry["task_id"], head, pr, items, str(entry["delegation_id"]),
+                                  caught_of(verdict))
     except Exception as exc:   # noqa: BLE001 -- an unexpected failure is never a stamp
         return f"stamp failed: {type(exc).__name__}: {exc}", None
     logger.info("kanban boomerang-wake: %s approve stamp %s: %s", entry["task_id"],

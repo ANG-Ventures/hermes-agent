@@ -1,9 +1,8 @@
 """A chat turn on the session's pinned pool host (card t_8ce58cd5): the lease fence in the session process, and the
 gateway as the chat's holder. The real lease client, the real holder check, an injected clock; no ssh."""
 import asyncio
-import io
 import json
-import urllib.error
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -18,6 +17,7 @@ from gateway import fabric_turn, host_pin
 from gateway.config import GatewayConfig, Platform
 from gateway.relay.holder_link import HolderLink, framed
 from gateway.session import SessionSource, SessionStore
+from tests.fabric.coordinator_fake import Coordinator
 from tests.waiting import async_wait_until
 
 KEY = b"k" * 32
@@ -310,6 +310,36 @@ def test_the_model_views_are_written_where_the_resolver_of_this_home_reads(tmp_p
     # The root outlives a start: an empty table ends the ban of the one before it (Prism 9d1d2f2b5e86).
     session_host.install_views({"slots": {}, "registry": "", "meta": {}})
     assert json.loads(next(tmp_path.rglob("model-meta.json")).read_text(encoding="utf-8")) == {"models": {}}
+
+
+def test_a_session_process_gets_the_gateways_views_for_the_lane_plugins_and_keeps_no_old_one(tmp_path, monkeypatch):
+    """t_f2bee8f4: both halves, the gateway's start message and the files the plugins read on the pool computer."""
+    from fabric.session.stub import _Process
+    gateway, home = tmp_path / "gateway", tmp_path / "fabric" / "homes" / "p1"
+    (gateway / "config").mkdir(parents=True)
+    home.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_USAGE_REGISTRY", str(tmp_path / "no-registry.json"))
+    sent = []
+    monkeypatch.setattr(_Process, "send", lambda _self, message: sent.append(json.loads(json.dumps(message))))
+
+    async def start():
+        hosts = SessionHosts(asyncio.get_running_loop(), ssh_argv=lambda *_: [sys.executable, "-c", "import sys; sys.stdin.read()"])
+        hosts._start(gateway, "alpha", "host-a", {"fabric": {"coordinator": {"url": "http://127.0.0.1:9"}}}, "").close()
+
+    def installed():
+        monkeypatch.setenv("HERMES_HOME", str(gateway))
+        asyncio.run(start())
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        session_host.install_views(sent[-1])
+        return {name: json.loads((home / "config" / name).read_text(encoding="utf-8"))
+                for name in ("claude-models.json", "cpa-slot-aliases.json") if (home / "config" / name).exists()}
+
+    views = {"claude-models.json": {"models": {"claude-opus-9-9": {"serves": ["a"]}}}, "cpa-slot-aliases.json": {"x": 1}}
+    for name, view in views.items():
+        (gateway / "config" / name).write_text(json.dumps(view), encoding="utf-8")
+    assert installed() == views
+    (gateway / "config" / "claude-models.json").unlink()
+    assert installed() == {"cpa-slot-aliases.json": {"x": 1}}       # the root outlives a start
 
 
 def test_a_session_root_inside_the_computers_own_home_replaces_none_of_its_files(tmp_path, monkeypatch):
@@ -1162,6 +1192,7 @@ def test_a_turn_the_lease_stopped_is_said_and_a_turn_the_user_stopped_records_no
     _key, result = off_host(tmp_path, monkeypatch, Placed({"final_response": "", "interrupted": True, "stopped": "lease"}))
     assert result["failed"] is True and "was stopped" in result["final_response"] and result["messages"] == []
     assert "Tools may already have run" in result["final_response"]
+    assert "again" not in result["final_response"].replace("before you ask for it again", "")   # Prism 083f81e1cc62
     _key, result = off_host(tmp_path, monkeypatch, Placed({"final_response": "", "interrupted": True}))
     assert result["interrupted"] is True and result["messages"] == [] and result["final_response"] == ""
     _key, result = off_host(tmp_path, monkeypatch, Placed({"final_response": "", "error": "the connection to host-a ended"}))
@@ -1569,28 +1600,6 @@ def test_a_refused_turn_whose_row_was_never_written_takes_no_earlier_turn_out(tm
 # ---- the operator's send-back of hermes-agent#1772 at b8a9ceca7031, and the reader's probes (card t_f608c341)
 
 
-class Coordinator:
-    """The grant rule of hermes-home ``scripts/allocd.py`` ``SessionLeases.grant`` and ``release``, on the test's
-    clock: another computer gets the session when its holder released it, or 75 s after the holder's last renewal
-    with ``holder_quiet_s`` >= 45 in the ask. A refusal names the holder, as the coordinator's 409 does."""
-
-    def __init__(self, now):
-        self.now, self.row, self.asked = now, None, []
-
-    def post(self, _path, body):
-        self.asked.append(dict(body))
-        row, at, host, quiet = self.row, self.now[0], body["host"], body.get("holder_quiet_s")
-        if row is None:
-            row = {"host": host, "epoch": 1}
-        elif row["host"] != host:
-            if not row.get("released") and (at - row["at"] < 75 or quiet is None or quiet < 45):
-                said = json.dumps({"refused": True, "holder": row["host"], "epoch": row["epoch"]}).encode()
-                raise urllib.error.HTTPError("u", 409, "refused", {}, io.BytesIO(said))
-            row = {"host": host, "epoch": row["epoch"] + 1}
-        self.row = {"host": row["host"], "epoch": row["epoch"], "at": at}
-        return {"grant": grant(host, row["epoch"])}
-
-
 class Rig:
     """A gateway's ``SessionHosts`` with a coordinator, a clock the test moves, and a connection per computer that
     was given one. A computer without one does not start."""
@@ -1600,7 +1609,8 @@ class Rig:
         self.tmp, self.now, self.conns, self.answers = tmp_path, [1000.0], {}, False
         self.hosts = hosts or holder(tmp_path)
         self.restarted(self.hosts)
-        self.coord = Coordinator(self.now)
+        self.now[0] += 60       # the gateway has run for a minute: its word on a chat it never placed counts
+        self.coord = Coordinator(self.now, grant)
         monkeypatch.setattr(stub, "http_post", lambda *_a: self.coord.post)
         self.store = SessionStore(config=GatewayConfig(), sessions_dir=tmp_path)
         self.store._db = None
@@ -1948,6 +1958,7 @@ def test_a_placed_file_that_cannot_be_read_is_moved_aside_and_breaks_no_turn(tmp
         assert host_pin.placed_once(tmp_path) and "cannot be read" not in rig.command("")
         assert (await rig.turn("host-a"))["final_response"] == "ok"     # it goes on where it is
         rig.config["placement"]["sessions"] = "local"               # also off
+        rig.restarted(rig.hosts)                                    # the gateway started just now
         unknown = lambda: rig.hosts.run(rig.config, rig.store, rig.key, home=tmp_path, profile="default",
                                         session_id="a-chat-it-does-not-remember", message="hello", chat=CHAT)
         with pytest.raises(stub.HostUnavailable, match="again in 45 s"):

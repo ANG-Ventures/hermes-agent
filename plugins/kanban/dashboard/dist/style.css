@@ -281,6 +281,19 @@
   transform: scale(0.995);
 }
 
+/* A card away from the screen: its id and title only (index.js, TaskCard). */
+.hermes-kanban-card--undrawn {
+  flex-shrink: 0;
+  min-height: 5.25rem;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 5.25rem;
+  padding: 0.5rem 0.6rem;
+  border: 1px solid var(--color-border);
+  color: var(--color-muted-foreground);
+  font-size: 0.8rem;
+  white-space: pre-line;
+}
+
 .hermes-kanban-card-content {
   padding: 0.5rem 0.6rem !important;
   display: flex;
@@ -1674,4 +1687,33 @@
 @media (max-width: 767px) {
   .hermes-kanban-needs-row { grid-template-columns: 1.5rem minmax(0, 1fr); }
   .hermes-kanban-needs-picture { grid-column: 2; }
+}
+
+/* ---- Saved copy / failed refresh -------------------------------------- */
+
+/* Over the page, not in it: in the flow, the whole board jumped 48 px when the note went (measured live, 2026-12-31). */
+.hermes-kanban-old-note {
+  position: fixed;
+  bottom: 1rem;
+  left: 50%;
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: calc(100vw - 2rem);
+  z-index: 40;
+  box-shadow: 0 2px 12px rgb(0 0 0 / 0.35);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  padding: 0.4rem 0.6rem;
+  border: 1px solid var(--color-border);
+  border-left: 3px solid var(--color-ring);
+  background: var(--color-card);
+  font-size: 0.8rem;
+}
+.hermes-kanban-old-note--failed {
+  border-left-color: var(--color-destructive);
+  color: var(--color-destructive);
+}
+.hermes-kanban--old .hermes-kanban-columns {
+  opacity: 0.65;
 }

@@ -25,6 +25,7 @@ from persistence_assembly import open_persistence_reader
 from hermes_cli import kanban_db
 from hermes_cli.config import cfg_get
 from hermes_cli.config_effective import load_root_config
+from hermes_cli.kanban_board_ref import BoardRef, swept
 from hermes_cli.kanban_db_graph import lane_cards
 from hermes_constants import get_default_hermes_root
 
@@ -108,9 +109,9 @@ def _questions(homes: list[Path], unread: list[str]) -> tuple[list[dict], list[s
     return rows, [f"{n} {why}" for n, why in reasons if n]
 
 
-def _board_cards(slug: str, lane: str) -> list[dict]:
-    rows = []
-    for card in lane_cards(slug, lane):
+def _board_cards(ref: BoardRef, lane: str) -> list[dict]:
+    rows, slug = [], ref.slug
+    for card in lane_cards(ref, lane):
         links = [link for url in _URL.findall(card["body"] or "") if (link := _link(url.rstrip(".,;:")))
                  and urlsplit(link["url"]).hostname not in _CHAT_HOSTS]
         rows.append({
@@ -125,14 +126,13 @@ def _board_cards(slug: str, lane: str) -> list[dict]:
 
 def _cards(lane: str, unread: list[str]) -> list[dict]:
     rows = []
-    for board in kanban_db.enumerating_each(kanban_db.list_boards(include_archived=False)):
-        slug = board["slug"]
+    for ref in swept(kanban_db.list_boards(include_archived=False)):
         try:
-            if kanban_db.kanban_db_path(board=slug).exists():
-                rows += _board_cards(slug, lane)
+            if ref.db_path.exists():
+                rows += _board_cards(ref, lane)
         except (sqlite3.Error, OSError):
-            logger.warning("needs-you: board %s cannot be read", slug, exc_info=True)
-            unread.append(f"board {slug}")
+            logger.warning("needs-you: board %s cannot be read", ref.slug, exc_info=True)
+            unread.append(f"board {ref.slug}")
     return rows
 
 

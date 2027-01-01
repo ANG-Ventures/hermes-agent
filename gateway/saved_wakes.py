@@ -5,6 +5,7 @@ queue's (``gateway.run_busy``); what differs is that the waiting wake is a commi
 from __future__ import annotations
 
 import asyncio
+import copy
 import dataclasses
 import functools
 import hashlib
@@ -12,6 +13,7 @@ import json
 from typing import Any, Optional
 
 from gateway import wake_digest
+from gateway.kanban_wake_freshness import DIGEST_ID_KEY, META_KEY
 from gateway.run_busy import (
     WAKE_FOLDED_KINDS,
     _add_to_wake_digest,
@@ -24,6 +26,7 @@ from gateway.run_busy import (
     _wake_notice_kind,
     _with_folded_note,
 )
+from gateway.wake_queue_fold import show_whole
 
 
 def _keep_envelope(payload, previous):
@@ -67,7 +70,11 @@ def without_pinned_wakes(payload: dict) -> tuple[Optional[dict], list[str]]:
     if not cards and not other:
         return None, dropped
     state = {**state, 'cards': cards, 'other': other}
-    return {**payload, 'wake_digest': state, 'text': _render_wake_digest(state)}, dropped
+    payload = {**payload, 'wake_digest': state, 'text': _render_wake_digest(state)}
+    if entries := payload.get('wake_freshness', {}).get(META_KEY):   # no row says a card that stays out was delivered
+        payload['wake_freshness'] = {**payload['wake_freshness'], META_KEY: [
+            c for c in entries if c['task_id'] in cards or (other and c['task_id'] not in dropped)]}
+    return payload, dropped
 
 
 def _merge_wake(event, payload, previous, *, digest, repeats):
@@ -80,6 +87,7 @@ def _merge_wake(event, payload, previous, *, digest, repeats):
         item = _new_wake_digest(event)
         if previous:
             item._wake_digest = previous['wake_digest']
+            item.metadata.update(previous.get('wake_freshness', {}))
             line = previous['wake_digest']['cards'].get(card)
             result = 'notification_category' not in payload['native_text_v1']['automation']
             _keep_envelope(payload, previous)  # the other cards' too: this wake may carry another binding
@@ -87,8 +95,12 @@ def _merge_wake(event, payload, previous, *, digest, repeats):
                 repeats[:] = _mark_deadman_episode('wake digest', line, event)
             elif result:  # a diagnostic turn's reply may be muted whole: one result makes the digest a result
                 payload['native_text_v1']['automation'].pop('notification_category', None)
+        event = copy.copy(event)   # the store can call this again
+        show_whole(event, past_budget=True)
         _add_to_wake_digest(item, event)
         payload.update(text=item.text, wake_digest=item._wake_digest)
+        if META_KEY in item.metadata:   # its cards, without their text: their release-log rows are written at delivery
+            payload['wake_freshness'] = {k: item.metadata[k] for k in (META_KEY, DIGEST_ID_KEY)}
     else:
         kind = _wake_notice_kind(event)
         # A folded wake that a restart queued again brings its kinds and its reads: not part of its own text.
@@ -115,7 +127,7 @@ def _merge_wake(event, payload, previous, *, digest, repeats):
                 # Newer text in the slot: the wake stays with its conversation, and a child's read stays whole.
                 payload['wake_pinned'] = payload['wake_pinned'] or previous.get('wake_pinned', False)
                 reads = wake_digest.join_reads(own, wake_digest.join_reads(reads, [base] if child_read else []),
-                                               head=newest, head_is_read=payload['wake_child_read'])
+                                               head=newest if payload['wake_child_read'] else None)
             text = _with_folded_note(payload['wake_base_text'], kinds)
             if reads:
                 # As a digest: the notice going stale must not drop the read with it.
@@ -132,6 +144,7 @@ async def admit_busy_wake(authority, key, event, adapter) -> bool:
     can run as (``admit_route_wake``'s rule), nothing was written and the caller keeps the adapter queue."""
     from agent.redact_cards import mask_card_numbers_deep, mask_user_message_content
     from gateway import session_queue_hold
+    from gateway.inbound_record import submitted
     from gateway.session_automation import route_wake_identity, snapshot_automation, _settle_coalesced
     from gateway.session_authority import LiveSession, admission_row
     from gateway.session_contract import SessionRef
@@ -189,7 +202,7 @@ async def admit_busy_wake(authority, key, event, adapter) -> bool:
 
             row, _ = authority.persistence.admissions.admit_wake(
                 epoch=authority.epoch, principal_id='automation:' + key, session_id=ref.session_id,
-                request_id=identity, payload=payload, facts=facts, gate=authority.gate_refusal,
+                request_id=identity, payload=submitted(payload, runner, event.source), facts=facts, gate=authority.gate_refusal,
                 hold_result=decision, select=None if digest else select,
                 merge=lambda incoming, old: _merge_wake(
                     event, incoming, old, digest=digest, repeats=repeats))

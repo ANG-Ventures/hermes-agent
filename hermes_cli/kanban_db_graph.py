@@ -1,9 +1,12 @@
 """Task graph initialization and atomic decomposition persistence."""
 from __future__ import annotations
+from contextlib import closing
+from pathlib import Path
 import sqlite3
 import time
 from typing import Any, Optional
 from hermes_cli import kanban_db as _kb
+from hermes_cli.kanban_board_ref import BoardRef
 from hermes_cli.kanban_event_status import STATUS_CHANGING_KINDS
 from hermes_cli.kanban_loop_host import BOOKED, STOP_WAIT, question_block, stop_wait
 
@@ -292,7 +295,7 @@ def decompose_triage_task(
 _LANE_STATUSES = ("todo", "ready", "running", "review", "blocked")
 
 
-def lane_cards(board: str, assignee: str) -> list[dict[str, Any]]:
+def lane_cards(board: str | BoardRef, assignee: str) -> list[dict[str, Any]]:
     """``assignee``'s open cards on ``board`` that wait on no other card, each with ``waiting``: the titles of
     the open cards it holds back. Read-only."""
     from hermes_cli.kanban_db_connect import connect_closing
@@ -326,11 +329,26 @@ def unsettled_run_events(conn: sqlite3.Connection, kind: str, settled_by: str, s
         (kind, since, settled_by))]
 
 
+def running_rerouted(conn: sqlite3.Connection, reason: str) -> int:
+    """Runs of this board now that the dispatcher started on another route for ``reason``. Its event is written with the
+    claim, so a start still on its way counts."""
+    return conn.execute(
+        "SELECT COUNT(DISTINCT t.id) FROM tasks t JOIN task_events e ON e.run_id = t.current_run_id WHERE t.status = "
+        "'running' AND e.task_id = t.id AND e.kind = 'dispatch_provider_fallback' "
+        "AND json_extract(e.payload, '$.reason') = ?", (reason,)).fetchone()[0]
+
+
 def running_host_loops(conn: sqlite3.Connection) -> int:
     """Runs of this board whose loop is on a pool host now. ``loop_host_started`` counts a stub from before BOOKED."""
     return conn.execute(
         "SELECT COUNT(DISTINCT t.id) FROM tasks t JOIN task_events e ON e.run_id = t.current_run_id WHERE t.status = "
         "'running' AND e.task_id = t.id AND e.kind IN (?, 'loop_host_started')", (BOOKED,)).fetchone()[0]
+
+
+def run_events(conn: sqlite3.Connection, run_id: int, kind: str) -> "list[_kb.Event]":
+    """One run's events of one ``kind``, oldest first (``idx_events_run``: the card's other runs are not read)."""
+    return [_kb.Event.from_row(r) for r in conn.execute(
+        "SELECT * FROM task_events WHERE run_id = ? AND kind = ? ORDER BY id", (run_id, kind))]
 
 
 def run_has_event(conn: sqlite3.Connection, run_id: int, kind: str) -> bool:
@@ -420,3 +438,11 @@ def claim_by_hand(conn: sqlite3.Connection, task_id: str, **kw: Any) -> Optional
     if stop_wait(conn, task_id, int(time.time()), detail):
         raise HostRunLives(f"cannot claim {task_id}: {STOP_WAIT}, {detail.get('hold')}")
     return _kb.claim_task(conn, task_id, **kw)
+
+
+def scheduled_wakes(board_db: Path, task_ids: list[str], now: float) -> list[int]:
+    """The wake times still ahead of those of ``task_ids`` that are scheduled on the board at ``board_db``."""
+    with closing(_kb.connect_readonly(board_db)) as conn:
+        return [row[0] for row in conn.execute(
+            "SELECT next_eligible_at FROM tasks WHERE status='scheduled' AND next_eligible_at>? "
+            f"AND id IN ({','.join('?' * len(task_ids))})", (int(now), *task_ids))]

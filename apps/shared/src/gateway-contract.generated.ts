@@ -6026,6 +6026,7 @@ export interface CanonicalSubmitParams {
   turn_author?: CanonicalTurnAuthor | null
   api_text?: string | null
   goal_resume?: string | null
+  host_prompt?: CanonicalHostPrompt | null
   model_override?: CanonicalModelOverride | null
   clarify_batch?: boolean
   observe_computer?: boolean
@@ -6037,6 +6038,10 @@ export interface CanonicalTurnAuthor {
   id?: string | null
   name?: string | null
   is_bot?: boolean
+  origin?: string | null
+}
+/** Who wrote a text no person typed (``gateway.written.COMMAND_ORIGINS``); null: nobody can be named. */
+export interface CanonicalHostPrompt {
   origin?: string | null
 }
 export interface CanonicalModelOverride {

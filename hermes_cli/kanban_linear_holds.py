@@ -19,6 +19,7 @@ from hermes_cli import kanban_db as kb
 
 CLOSED = frozenset({"done", "archived", "cancelled"})   # nobody claims these: only their own unsent changes matter
 CLAIMABLE = frozenset({"ready", "review"})
+DISPATCHER = "kanban-dispatcher"   # the author of ``kanban_db._insert_dispatcher_comment``
 OVER_CAP, BODY_OVER_CAP = "linear_comment_over_cap", "linear_body_over_cap"
 # A refusal of the card's own title or body that only an edit or a release ends; unreadable secret stores pass by themselves.
 _TEXT_REFUSED = re.compile(r"card \S+: (egress:(?!secret_store_unreadable:)[a-z_]+:(?:title|body))")
@@ -129,6 +130,15 @@ def comment_withheld(conn: sqlite3.Connection, key: str, real_text: bool, masks:
         for field, text in (("comment", state.get("body")), ("author", state.get("author"))))
 
 
+def comment_holds_claim(conn: sqlite3.Connection, key: str, real_text: bool) -> bool:
+    """The unsent comment ``key`` holds a claim: not one the send filter withholds, and not the dispatcher's own note. A
+    dispatch pass writes its collision warning seconds before it claims the card, so that note refused the pass its own
+    card whenever the claim's flush ran out of time (t_01dae1d5). ``linear-sync`` sends it."""
+    from hermes_cli import kanban_db_capture as cap
+    author = (cap._state(conn, "comment", key) or {}).get("author")
+    return author != DISPATCHER and not comment_withheld(conn, key, real_text)
+
+
 # --- holds ----------------------------------------------------------------------------------------------------------
 
 _RELEASE = "the operator chooses which side stands with linear-release"
@@ -220,7 +230,7 @@ class _Reader:
                               "claim or the card's other changes.", what)
 
     def _held(self, card: str, status: str) -> Optional[Hold]:
-        from hermes_cli import kanban_linear_drift as drift, kanban_linear_out as lo
+        from hermes_cli import kanban_linear_drift as drift, kanban_linear_out as lo, kanban_linear_refusal as rf
         if (reason := self.conflicts.get(card)) is not None and reason.endswith(lo.LOST):
             from hermes_cli.kanban_linear_person import _command
             return Hold(lo.REFUSE_CONFLICT, "The card's record in Linear was lost, so nothing says which side moved the status, "
@@ -240,12 +250,14 @@ class _Reader:
         unsent = self.unsent(card)
         if unsent and (withheld := self._withheld(card, unsent)):
             return withheld
-        if unsent and lo._holds_claim(self.conn, card, self.real_text):
+        if unsent and rf.holds_claim(self.conn, card, self.real_text):
             return Hold(lo.REFUSE_PENDING, "The newest change to this card is not confirmed in Linear yet, and the card "
-                                           "cannot be claimed before linear-sync or the claim itself confirms it.")
-        if late := [p for p in parents if self.unsent(p) and lo._holds_claim(self.conn, p, self.real_text)]:
+                                           "cannot be claimed before linear-sync or the claim itself confirms it.",
+                        rf.last_claim(self.conn, card))
+        if late := [p for p in parents if self.unsent(p) and rf.holds_claim(self.conn, p, self.real_text)]:
             return Hold(lo.REFUSE_PARENT_PENDING, "A parent card's newest change is not confirmed in Linear yet, so this "
-                                                  "card cannot be claimed.", ", ".join(late))
+                                                  "card cannot be claimed.",
+                        "; ".join(filter(None, [", ".join(late), rf.last_claim(self.conn, card)])))
         return self._last_claim(card) if status in CLAIMABLE else None
 
     def _withheld(self, card: str, unsent: list) -> Optional[Hold]:
@@ -283,7 +295,8 @@ class _Reader:
         """What only Linear can answer is known from the last refused claim alone; a later claim ends it."""
         from hermes_cli.kanban_db_capture import linear_last_claim_refusal
         from hermes_cli.kanban_linear_say import utc
-        code, at = linear_last_claim_refusal(self.conn, card)
+        event, at = linear_last_claim_refusal(self.conn, card)
+        code = event.get("reason")
         return Hold(code, _CLAIM_TEXT[code], f"last claim {utc(at)}") if code in _CLAIM_TEXT else None
 
 

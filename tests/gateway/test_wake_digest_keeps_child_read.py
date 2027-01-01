@@ -282,3 +282,140 @@ def test_a_report_dropped_in_two_places_counts_once(env):  # health: allow F811 
     back = _queue_and_release(read, [FILLER, *nine(), _nth(read, 1)])[-1]
     assert _shown(back.split("the child's read:")[1]) == [3, 4, 5, 6, 7, 8, 9, 1]
     assert "[1 earlier report of this card was dropped" in back
+
+
+# --- t_34ddee61: what the read of #2619 left --------------------------------------------------------------------------
+
+def _spooled(event, text=None, metadata=None):
+    """The wake a restart brings back: text and metadata, none of the queue's private attributes."""
+    return MessageEvent(text=text or event.text, internal=True, wake_kind=KANBAN, metadata=dict(metadata or event.metadata))
+
+
+@pytest.mark.parametrize("said", [
+    ["the child saw card {card} in the log"],
+    ['{{"card":{card},"cvc":817}}', "the log says CVC: 817"],   # quoted by the live mask; a CVC only its neighbour marks
+], ids=["prose", "json-and-cvc"])
+def test_a_masked_restart_masks_the_kept_reads_too(env, said):  # health: allow F811 -- a pytest fixture
+    """Prism b29d902dd65f / a13acde3f0e3: the copy in the metadata reads as the text does, or the replay shows it."""
+    from gateway import inbound_record
+    from tests.agent.test_redact_cards import VISA
+    from tests.gateway.test_inbound_record_card_mask import KNOB, _cfg
+    tid, read = _read(env)
+    folded = _notice(tid)
+    reads = [text.format(card=VISA) for text in said]
+    _queue_and_release(read, [*(dataclasses.replace(read, text=text, metadata=dict(read.metadata)) for text in reads), folded])
+    assert folded.metadata["wake_kept_reads"] == reads
+    with _cfg(**{KNOB: True}):
+        text, fields = inbound_record.spooled(None, {"metadata": folded.metadata}, folded.source, folded.text)
+    for stored in (text, str(fields["metadata"])):
+        assert VISA not in stored and "817" not in stored
+    (slot,) = _queue_and_release(read, [_spooled(folded, text, fields["metadata"]), tid])
+    assert VISA not in slot and slot.count(f"XXXXXXXXXXXX{VISA[-4:]}") == 1
+    assert slot.count("the child's read:") == 1 and slot.count("earlier notices for this card") == 1
+
+
+def test_a_replayed_notice_brings_older_reads_than_the_digest_line_holds(env):  # health: allow F811 -- a pytest fixture
+    """Prism abfe63e01daa: at the limit the newest live read stays. A /stop's release keeps the order of the queue."""
+    tid, read = _read(env)
+    folded = _notice(tid)
+    _queue_and_release(read, [*(_nth(read, n) for n in range(1, 10)), folded])
+    digest = _queue_and_release(read, [FILLER, _nth(read, 10), _spooled(folded)])[-1]
+    assert digest.startswith("[wake digest]") and _shown(digest) == list(range(3, 11))
+    (digest,) = _queue_and_release(read, [_nth(read, 1), tid, "STOP", *(_nth(read, n) for n in range(2, 10)), tid, "RUN"])
+    assert digest.startswith("[wake digest]") and _shown(digest) == list(range(2, 10))
+
+
+def test_a_notice_that_says_the_same_as_a_read_does_not_replace_it(env):  # health: allow F811 -- a pytest fixture
+    """Prism 37bdb50a70e8: only a read stands for a read; the notice takes over its pin and category too."""
+    tid, read = _read(env)
+    text, same = read.text, _notice(tid, read.text, notification_category="diagnostic")
+    _queue_and_release(read, ["READ", same])
+    assert same.metadata["wake_kept_reads"] == [text] and "notification_category" not in same.metadata
+    assert same.metadata["gateway_session_id"] == read.metadata["gateway_session_id"]
+    (slot,) = _queue_and_release(read, [_spooled(same), tid])
+    assert slot.count(text) == 1
+
+
+@pytest.mark.parametrize("page_first", [False, True], ids=["replaces", "page"])
+def test_a_read_that_ends_like_a_folded_line_keeps_that_line(env, page_first):  # health: allow F811 -- a pytest fixture
+    """Prism 8ac0f149226e: only a wake that came folded has a folded-notices line to take off."""
+    tid, read = _read(env)
+    text = "Finding\n\n[1 earlier notice for this card: review]"
+    odd = dataclasses.replace(read, text=text, metadata=dict(read.metadata))
+    page = _notice(tid, "review deadman page", wake_name="kanban review deadman")
+    (slot,) = _queue_and_release(read, [odd, page, tid] if page_first else [tid, odd, tid])
+    assert slot.endswith(f"the child's read:\n{text}")
+
+
+# --- t_94d86102: the other copies of a wake's words in the restart spool ----------------------------------------------
+
+@pytest.mark.parametrize("said", [
+    "the child saw card {card} in the log",
+    '{{"card":{card},"cvc":817}}',
+    "{card} is on the card\n\n[1 earlier notice for this card: handback]",
+], ids=["prose", "json", "folded"])
+def test_a_masked_restart_masks_the_card_entries_too(env, monkeypatch, said):  # health: allow F811 -- a pytest fixture
+    """The entry's text stays equal to the turn's, so a wake that went stale meanwhile is still dropped."""
+    from gateway import inbound_record, kanban_wake_freshness as fresh
+    from tests.agent.test_redact_cards import VISA
+    from tests.gateway.test_inbound_record_card_mask import KNOB, _cfg
+    _tid, read = _read(env)
+    text = said.format(card=VISA)
+    (entry,) = read.metadata["kanban_wake_cards"]
+    meta = {**read.metadata, "wake_digest_line": f"o/r#1: {VISA}",
+            "kanban_wake_cards": [{**entry, "text": text.split("\n\n[")[0]}]}
+    with _cfg(**{KNOB: True}):
+        masked, fields = inbound_record.spooled(None, {"metadata": meta}, read.source, text)
+    assert VISA not in masked and VISA not in str(fields["metadata"])
+    assert '"cvc":817' not in str(fields["metadata"])   # not a bare 817: the metadata holds epoch times
+    assert VISA in meta["kanban_wake_cards"][0]["text"]   # the live event is not touched
+    monkeypatch.setattr(fresh, "read_status", lambda board, task_id: "archived")
+    assert fresh.filter_event(_spooled(read, masked, fields["metadata"]))
+
+
+def test_a_masked_restart_masks_a_card_entry_the_text_does_not_show(env):  # health: allow F811 -- a pytest fixture
+    """A combined message keeps the whole line of an event that went straight to the chat; its own text may be cut."""
+    from gateway import inbound_record
+    from tests.agent.test_redact_cards import VISA
+    from tests.gateway.test_inbound_record_card_mask import KNOB, _cfg
+    _tid, read = _read(env)
+    (entry,) = read.metadata["kanban_wake_cards"]
+    cards = [{**entry, "text": ""}, {**entry, "text": f"card {VISA}"}]
+    with _cfg(**{KNOB: True}):
+        _text, fields = inbound_record.spooled(None, {"metadata": {"kanban_wake_cards": cards}}, read.source, "[wake digest] 2")
+    assert [card["text"] for card in fields["metadata"]["kanban_wake_cards"]] == ["", f"card XXXXXXXXXXXX{VISA[-4:]}"]
+    with _cfg(**{KNOB: False}):
+        _text, fields = inbound_record.spooled(None, {"metadata": {"kanban_wake_cards": cards}}, read.source, "[wake digest] 2")
+    assert fields["metadata"]["kanban_wake_cards"] == cards
+
+
+def test_a_masked_restart_masks_an_obligation_wake():
+    """Its rows repeat the text, and the stale check wants the two equal."""
+    from gateway import inbound_record, kanban_wake_freshness as fresh
+    from tests.agent.test_redact_cards import VISA
+    from tests.gateway.test_inbound_record_card_mask import KNOB, _cfg
+    text, meta = fresh.obligation_wake(
+        "[obligations] card t_00000001 has 1 open decision(s); claim one to hold it:\n"
+        f"- ob_1a2b (x): refund {VISA}?\n  claim: hermes kanban --board default obligation claim ob_1a2b")
+    assert meta
+    with _cfg(**{KNOB: True}):
+        masked, fields = inbound_record.spooled(None, {"metadata": meta}, None, text)
+    kept = fields["metadata"]["kanban_wake_obligations"]
+    assert VISA not in masked and VISA not in str(kept)
+    assert kept["text"] == masked == "\n".join([kept["header"], kept["rows"][0]["text"]])
+
+
+@pytest.mark.parametrize("dot", ["", "."], ids=["unbroken", "dots"])
+def test_a_line_is_not_cut_inside_a_card_number(dot):
+    """Prism e430f3a0a9f7: the mask does not know a cut number, and the masked turn shows the four digits it lacks."""
+    from gateway import inbound_record, wake_digest
+    from tests.agent.test_redact_cards import VISA
+    from tests.gateway.test_inbound_record_card_mask import KNOB, _cfg
+    number = dot.join(VISA[i:i + 4] for i in range(0, 16, 4))
+    for shown in range(1, len(number) + 2):   # how much of the number stands before the cut
+        reason = "a" * (wake_digest._ACTION_LINE_MAX - 2 - shown) + f" {number} was declined at the shop"
+        meta = wake_digest.mechanical_line_meta([{"trigger": "mechanical_wake", "reason": reason}], str)
+        with _cfg(**{KNOB: True}):
+            text, fields = inbound_record.spooled(None, {"metadata": meta}, None, reason)
+        line = fields["metadata"]["wake_digest_line"]
+        assert VISA[-4:] in text and line.endswith("…") and VISA[:4] not in line

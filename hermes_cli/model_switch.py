@@ -10,15 +10,16 @@ import logging
 import os
 import re
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Collection, NamedTuple, Optional
 
 from hermes_cli.providers import (
-    LLAMACPP_ALIASES, bare_custom_provider_def, custom_provider_aliases, custom_provider_ids, determine_api_mode, get_label,
-    host_mandated_api_mode, is_aggregator, normalize_provider, overlay_profile_id, resolve_provider_full)
+    LLAMACPP_ALIASES, _inline_provider_matches_exact_id, bare_custom_provider_def, custom_provider_aliases, custom_provider_ids,
+    determine_api_mode, get_label, host_mandated_api_mode, is_aggregator, normalize_provider, overlay_profile_id, resolve_provider_full)
 from agent.fork_ext.relay_headers import LoopbackLaneRefused, require_loopback_lane
 from hermes_cli import provider_seam
-from hermes_cli.model_normalize import is_known_vendor_namespace, normalize_model_for_provider
+from hermes_cli.models_validate import is_pinned_tag, is_saved_publisher_id, maybe_local_tag
+from hermes_cli.model_normalize import is_known_vendor_namespace, normalize_model_for_provider, split_version_suffix
 from agent.models_dev import (
     ModelCapabilities, ModelInfo, get_model_capabilities, get_model_info, list_provider_models)
 from utils import base_url_host_matches, base_url_hostname, base_url_origin, is_unrouted_base_url, same_base_url_origin
@@ -381,7 +382,8 @@ def resolve_startup_model_route(
     raw_model: str, *, explicit_provider: str = "", current_provider: str = "",
     user_providers: Optional[dict] = None,
     custom_providers: Optional[list] = None, alias_config: Optional[dict] = None,
-    explicit_api_key: Optional[str] = None, explicit_base_url: Optional[str] = None) -> Optional[StartupModelRoute]:
+    explicit_api_key: Optional[str] = None, explicit_base_url: Optional[str] = None,
+    saved: bool = False) -> Optional[StartupModelRoute]:
     """Resolve aliases, ``provider:model`` and configured ``provider/model`` input at startup.
 
     ``HermesCLI`` is constructed before the interactive ``/model`` pipeline runs; resolving here keeps startup from
@@ -389,8 +391,9 @@ def resolve_startup_model_route(
     only for providers present in user config. When ``current_provider`` is a routing aggregator and the raw string is an
     aggregator-native slug (``anthropic/claude-opus-4.6`` on OpenRouter) the input stays on the aggregator — a
     ``providers:`` block for the same vendor must not steal the route. ``alias_config`` is a caller's config snapshot to
-    read aliases from instead of the global cache. ``explicit_api_key`` / ``explicit_base_url`` are the launch's own. An
-    empty ``provider`` in the answer keeps the configured one. Raises :class:`AliasKeyBlank` for an unset own key."""
+    read aliases from instead of the global cache. ``explicit_api_key`` / ``explicit_base_url`` are the launch's own.
+    ``saved``: *raw_model* is ``model.default``, not typed, so a tag or ``publisher/model`` saved with the user's own server stays its id.
+    An empty ``provider`` in the answer keeps the configured one. Raises :class:`AliasKeyBlank` for an unset own key."""
     raw = _clean(raw_model)
     if not raw:
         return None
@@ -421,12 +424,15 @@ def resolve_startup_model_route(
         prefix, _, model = raw.partition("/")
         if prefix.strip().lower() in custom_ids and model.strip():
             return None if is_aggregator(current_provider) else StartupModelRoute(model=model.strip(), provider=prefix.strip().lower())
+    config = {"providers": user_providers, "custom_providers": custom_providers}
+    if saved and qualified_provider.partition(":")[0] != "custom" and maybe_local_tag(raw, current_provider, config):
+        return None
     if qualified_provider:
         return StartupModelRoute(model=qualified_model, provider=qualified_provider)
     if "/" not in raw:
         return None
     prefix, model = (part.strip() for part in raw.split("/", 1))
-    if not prefix or not model:
+    if not prefix or not model or (saved and is_saved_publisher_id(raw, current_provider, config)):
         return None
 
     if current_provider:
@@ -496,32 +502,6 @@ def _user_provider_lists_model(raw_model: str, current_provider: str, user_provi
     return False
 
 
-def _inline_provider_matches_exact_id(raw_provider: str, provider_id: str) -> bool:
-    """Return True when ``raw_provider`` is an explicit provider id, not an alias.
-
-    ``resolve_provider_full('openai')`` intentionally maps to OpenRouter for
-    historical vendor-shorthand behavior. Inline provider syntax should not let
-    that alias steal aggregator slugs like ``openai/gpt-5.5``.  Require the
-    resolved provider id to match the raw left-hand side exactly.
-    """
-    left = (raw_provider or "").strip().lower()
-    pid = (provider_id or "").strip().lower()
-    if not (left and pid):
-        return False
-    if left == pid:
-        return True
-    # A registered provider-PROFILE alias (providers._ALIASES / the home layer, e.g. lane-name
-    # aliases like ``claude-api-proxy-f3`` -> ``claude-apx-3``) names that provider explicitly.
-    # Lossy vendor shorthands such as ``openai`` -> openrouter are not profile aliases, so they
-    # still cannot steal ``openai/gpt-5.5`` (t_91575e79).
-    try:
-        from providers import get_provider_profile
-        prof = get_provider_profile(left)
-    except Exception:
-        return False
-    return prof is not None and (prof.name or "").strip().lower() == pid
-
-
 def _parse_inline_provider_model(
     raw_input: str,
     current_provider: str,
@@ -579,6 +559,8 @@ def resolve_startup_model_arg(
     current_provider: str,
     user_providers: dict | None = None,
     custom_providers: list | None = None,
+    *,
+    provider_named: bool = False,
 ) -> tuple[Optional[str], Optional[str]]:
     """Resolve a non-interactive ``-m/--model`` value the way ``/model`` would.
 
@@ -600,6 +582,9 @@ def resolve_startup_model_arg(
     Only DIRECT aliases (exact mappings: config rows, plugin answers) are honored here —
     the catalog-search alias ladder needs network/credentials and belongs to
     the interactive ``/model`` path.
+
+    ``provider_named``: ``current_provider`` was given beside the model (``--provider``, a stored pin), it is not the
+    configured default. When it is the user's own server, a tag (``solar:10.7b``) stays (:func:`is_pinned_tag`).
     """
     if not isinstance(raw_model, str):
         return None, raw_model
@@ -620,6 +605,8 @@ def resolve_startup_model_arg(
         inline = _parse_inline_provider_model(
             raw, current_provider or "", user_providers, custom_providers
         )
+        if inline is not None and provider_named and is_pinned_tag(raw, current_provider, user_providers, custom_providers):
+            inline = None
         if inline is not None:
             provider, model = inline
             # A VENDOR namespace (`anthropic/…`, `openai/…`, `deepseek/…`) is a model-id prefix, not a provider switch
@@ -668,7 +655,7 @@ def resolve_model_pair_for_storage(
         return model, provider
     explicit_provider = (provider or "").strip() or None
     resolved_provider, resolved_model = resolve_startup_model_arg(
-        model, explicit_provider or ""
+        model, explicit_provider or "", provider_named=bool(explicit_provider)
     )
     if explicit_provider:
         # `--model X --provider Y`: the explicit flag wins, like /model.
@@ -966,7 +953,7 @@ def _model_sort_key(model_id: str, prefix: str) -> tuple:
     ``mimo-v2-omni`` -> (-2.0, 1, 'omni')."""
     # Strip the prefix (and optional "/" separator for aggregator slugs)
     rest = model_id[len(prefix):].removeprefix("/").lstrip("-").strip()
-    nums, suffix_buf = _split_version_suffix(rest)
+    nums, suffix_buf = split_version_suffix(rest)
     suffix = suffix_buf.lower().strip("-_.").strip()
 
     # YYYYMMDD date stamps (claude-opus-4-20250514) are snapshot markers, not version components,
@@ -983,43 +970,6 @@ def _model_sort_key(model_id: str, prefix: str) -> tuple:
     # the alphabetical tiebreak lands on astra, so `/model gpt` still resolves to the flagship.
     suffix_rank = 0 if suffix in ("pro", "max", "plus", "turbo", "sol", "astra") else 1
     return version_key + (suffix_rank, suffix) + date_key
-
-
-def _split_version_suffix(rest: str) -> tuple[list[float], str]:
-    """``"v2.5-pro"`` -> ``([2.5], "pro")``; ``"-omni"`` -> ``([], "omni")``.
-
-    Version tokens are ``v``-optional digit/dot runs separated by ``-``/``_``; a second dot inside
-    a run starts a new component; the first character that is neither starts the suffix."""
-    nums: list[float] = []
-    run, pos = "", 0
-
-    def _flush() -> None:
-        nonlocal run
-        try:
-            nums.append(float(run.rstrip(".")))
-        except ValueError:
-            pass
-        run = ""
-
-    while pos < len(rest):
-        ch = rest[pos]
-        if ch in "-_.":
-            pos += 1
-            continue
-        if not (ch in "vV" or ch.isdigit()):
-            break
-        if ch in "vV":
-            pos += 1
-        while pos < len(rest) and (rest[pos].isdigit() or rest[pos] == "."):
-            if rest[pos] == "." and "." in run:
-                _flush()
-            else:
-                run += rest[pos]
-            pos += 1
-        _flush()
-        if pos < len(rest) and rest[pos] not in "-_":
-            break
-    return nums, rest[pos:]
 
 
 class AmbiguousAliasError(Exception):
@@ -1526,6 +1476,11 @@ class _Switch:
     # most likely a mistyped/unconfigured provider. Remembered so the switch is refused after
     # validation (``_refuse_unknown_slash_prefix``) instead of persisting ``<current>/X/model``.
     unknown_slash_prefix: str = ""
+    typed_colon_id: str = ""  # step c's input (``qwen:7b``), restored when the server lists only that
+    probe_id: str = ""  # ``new_model`` as validated: a slot's current id
+    # A typed name that got a ``provider_seam.NO_ANSWER``, and which: see ``_refuse_unanswered_name``.
+    unanswered_name: str = ""
+    no_answer: str = ""
 
     def fail(self, message: str, **fields) -> ModelSwitchResult:
         return ModelSwitchResult(success=False, is_global=self.is_global, error_message=message, **fields)
@@ -1631,13 +1586,10 @@ def _convert_vendor_colon_slug(st: _Switch) -> None:
     cur_norm = str(st.current_provider).strip().lower()
     if colon_pos <= 0 or "/" in raw_input or cur_norm.startswith("custom") or cur_norm == "ollama":
         return
-    left = raw_input[:colon_pos].strip().lower()
-    right = raw_input[colon_pos + 1:].strip()
-    if not left or not right:
+    left, right = raw_input[:colon_pos].strip().lower(), raw_input[colon_pos + 1:].strip()
+    if not left or not right or not (is_aggregator(st.current_provider) or _names_known_provider(left, st)):
         return
-    if not is_aggregator(st.current_provider) and not _names_known_provider(left, st):
-        return
-    st.new_model = f"{left}/{right}"
+    st.new_model, st.typed_colon_id = f"{left}/{right}", raw_input.strip()
     logger.debug("Converted vendor:model '%s' to slug '%s'", raw_input, st.new_model)
 
 
@@ -1973,6 +1925,7 @@ def _validate_switch(st: _Switch) -> Optional[ModelSwitchResult]:
     """COMMON PATH part 2: normalize the model name for the target provider, validate it, and
     accept config-declared models the remote catalog lacks."""
     from hermes_cli.models_local import _get_ollama_request_headers
+    from hermes_cli.models_validate import verdict_or_typed
     from hermes_cli import models as _models_facade  # validate_requested_model is a patch seam there
     st.new_model = _resolve_named_custom_model_id(st.new_model, st.target_provider, st.custom_providers)
     # A slot (``sol``, e.g. from ``sol: cpa/sol``) is stored as the slot, unnormalized (the
@@ -1980,12 +1933,12 @@ def _validate_switch(st: _Switch) -> Optional[ModelSwitchResult]:
     from hermes_cli.model_registry import slot_resolve
     slot_id, slot = slot_resolve(st.new_model)
     if slot:
-        probe_id = normalize_model_for_provider(slot_id, st.target_provider)
+        st.probe_id = normalize_model_for_provider(slot_id, st.target_provider)
     else:
-        st.new_model = probe_id = normalize_model_for_provider(st.new_model, st.target_provider)
+        st.new_model = st.probe_id = normalize_model_for_provider(st.new_model, st.target_provider)
 
     from hermes_cli.chat_catalog import is_known_non_chat_model
-    if is_known_non_chat_model(probe_id):
+    if is_known_non_chat_model(st.probe_id):
         return st.fail(
             f"`{st.new_model}` is a generation model and cannot be used for chat. "
             "Pick a chat model, or use image generation for image models.",
@@ -2015,9 +1968,10 @@ def _validate_switch(st: _Switch) -> Optional[ModelSwitchResult]:
         if not st.probe_catalog:
             # Re-resolution of an already-accepted route: no live probe.
             raise _SkipCatalogProbe
-        validation = _models_facade._validate_requested_model_seam()(
-            probe_id, validate_as, api_key=st.api_key, base_url=st.base_url,
-            api_mode=st.api_mode or None, headers=headers)
+        validation, as_typed = verdict_or_typed(lambda model_id: _models_facade._validate_requested_model_seam()(
+            model_id, validate_as, api_key=st.api_key, base_url=st.base_url,
+            api_mode=st.api_mode or None, headers=headers), st.probe_id, "" if st.provider_changed else st.typed_colon_id)
+        st.new_model, st.probe_id = as_typed or st.new_model, as_typed or st.probe_id
     except _SkipCatalogProbe:
         validation = {"accepted": True, "persist": True, "recognized": False, "message": None}
     except Exception as e:
@@ -2065,6 +2019,29 @@ def _refuse_unknown_slash_prefix(st: _Switch) -> Optional[ModelSwitchResult]:
         f"Unknown provider '{prefix}' in '{st.new_model}'. No model switch was made. Use "
         f"<provider>/<model> with a configured provider id (see 'hermes model'), or force the "
         f"full id on the current provider with --provider {st.current_provider}.")
+
+
+def _refuse_unanswered_name(st: _Switch) -> Optional[ModelSwitchResult]:
+    """COMMON PATH part 2c (t_ad106364): no plugin answered for the name in time, so its refusal may be missing. Refuse
+    a name that became a model id on the current provider unless an alias, a catalog or the config lists that id."""
+    if not st.unanswered_name or st.explicit_provider or st.resolved_alias or st.target_provider != st.current_provider:
+        return None
+    from hermes_cli.models_detect import static_catalog_lists
+    name = st.unanswered_name
+    # OpenCode ids lose any ``prefix/``: what vouches for the rest says nothing about a prefix nobody knows.
+    unknown_prefix_dropped = (
+        name != st.raw_input.strip() and not re.match(rf"{re.escape(name)}([:/]|$)", st.probe_id, re.I)
+        and not is_known_vendor_namespace(name)
+        and resolve_provider_full(name, st.user_providers, st.custom_providers) is None)
+    if not unknown_prefix_dropped and (
+            st.validation.get("recognized")
+            or static_catalog_lists(st.probe_id, st.target_provider)
+            or any(_config_declares_model(model, st.target_provider, st.base_url, st.user_providers, st.custom_providers)
+                   for model in (st.new_model, st.probe_id))):
+        return None
+    return st.fail_on_target(
+        f"Could not check whether '{name}' is a provider: {st.no_answer}. No model switch was made. "
+        f"{provider_seam.NO_ANSWER[st.no_answer]}. If it is a model id, add --provider {st.current_provider}.")
 
 
 def _opencode_api_mode(provider: str, model: str, api_key: str) -> str:
@@ -2153,6 +2130,29 @@ def _build_switch_result(st: _Switch) -> ModelSwitchResult:
         model_info=model_info, is_global=st.is_global, alias_endpoint_applied=st.alias_endpoint_applied)
 
 
+def _listed_local_tag(st: _Switch) -> Optional[_Switch]:
+    """The switch that keeps an Ollama-style tag (``solar:10.7b``, ``mistral:7b``) on the user's own server when that
+    server lists it, although its first word also names a provider. None: it is ``provider:model``."""
+    from hermes_cli.models import fetch_api_models
+    if not st.probe_catalog or not maybe_local_tag(
+            st.new_model, st.current_provider, {"providers": st.user_providers, "custom_providers": st.custom_providers}):
+        return None
+    # A short first look (the probe makes up to four tries): a switch away from a server that hangs must not wait long.
+    try:
+        listed = fetch_api_models(st.current_api_key, st.current_base_url, timeout=1.5) or ()
+    except (AttributeError, TypeError):  # a 200 that is not a model list, e.g. ``{"data": null}``
+        return None
+    if st.new_model not in listed:
+        return None
+    local = replace(st)
+    try:
+        if _resolve_switch_credentials(local) is not None or not same_base_url_origin(local.base_url, st.current_base_url):
+            return None  # the provider's configured address is another server than the one that lists the tag
+        return local if _validate_switch(local) is None else None
+    except LoopbackLaneRefused:
+        return None
+
+
 def switch_model(
     raw_input: str, current_provider: str, current_model: str, current_base_url: str = "",
     current_api_key: str = "", is_global: bool = False, explicit_provider: str = "",
@@ -2185,7 +2185,9 @@ def switch_model(
     _typed = re.split(r"[:/]", st.new_model, maxsplit=1)
     _typed_name = explicit_provider or (_typed[0] if len(_typed) > 1 else (st.new_model or None))
     refusal = provider_seam.refresh("typed", _typed_name)
-    if refusal:
+    if refusal and refusal in provider_seam.NO_ANSWER:
+        st.unanswered_name, st.no_answer = _typed_name or "", refusal
+    elif refusal:
         # t_f1cd7951: a plugin recognised the typed name as a provider name it will not serve.
         # Refuse here; otherwise a bare token falls through to PATH B as a model id on the
         # current provider and the switch "succeeds" onto the wrong lane.
@@ -2199,6 +2201,8 @@ def switch_model(
     if not explicit_provider:
         inline_provider = _parse_inline_provider_model(raw_input, current_provider, user_providers, custom_providers)
         if inline_provider is not None:
+            if (local := _listed_local_tag(st)) is not None:
+                return _build_switch_result(local)
             st.explicit_provider, st.new_model = inline_provider
         else:
             _raw_slug = raw_input.strip()
@@ -2213,7 +2217,8 @@ def switch_model(
 
     route = _route_explicit_provider if st.explicit_provider else _route_from_model_input
     try:
-        for step in (route, _resolve_switch_credentials, _validate_switch, _refuse_unknown_slash_prefix):
+        for step in (route, _resolve_switch_credentials, _validate_switch, _refuse_unknown_slash_prefix,
+                     _refuse_unanswered_name):
             fail = step(st)
             if fail is not None:
                 return fail

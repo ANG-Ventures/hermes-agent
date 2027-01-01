@@ -39,6 +39,7 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
+from gateway.platforms.helpers import note_inbound_settled
 from hermes_constants import get_process_hermes_home
 from utils import atomic_json_write
 from utils.files import read_json_or_empty
@@ -107,13 +108,15 @@ def any_mutes() -> bool:
     return bool(_load_store())
 
 
-def event_muted(event: Any, key: str) -> bool:
-    """True when *event* is a person's ordinary message that arrived while *key* was muted."""
+def event_muted(event: Any, key: str, adapter: Any = None) -> bool:
+    """True when *event* is a person's ordinary message that arrived while *key* was muted. It is dropped with no
+    turn and no transcript row, so ``adapter`` (the one that answers its chat) is told it is settled."""
     if event.internal or event._mute_exempt or event.get_command():
         return False
     if not is_muted(key, at=event._received_at):
         return False
     logger.debug("Dropping message for muted chat %s", key)
+    note_inbound_settled(adapter, event)
     return True
 
 

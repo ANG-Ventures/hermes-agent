@@ -11,7 +11,7 @@ import sqlite3
 import time
 from typing import Any, Optional
 
-from hermes_cli import kanban_card_state, kanban_db, kanban_event_status
+from hermes_cli import kanban_card_state, kanban_db, kanban_db_notify, kanban_event_status
 from hermes_cli.kanban_comment_archive import bring_back
 
 _REVIEW_EXIT_STATUSES = frozenset({"done", "blocked", "archived"})
@@ -183,13 +183,9 @@ def _set_status_direct(conn: sqlite3.Connection, task_id: str, new_status: str) 
         if reopening_satisfied_parent:
             bring_back(conn, [task_id])
             kanban_card_state.record_close(conn, task_id, None)
+            kanban_db_notify.resubscribe_home(conn, task_id)
         cur = conn.execute(
-            "UPDATE tasks SET status = ?, "
-            "  claim_lock = CASE WHEN ? = 'running' THEN claim_lock ELSE NULL END, "
-            "  claim_expires = CASE WHEN ? = 'running' THEN claim_expires ELSE NULL END, "
-            "  worker_pid = CASE WHEN ? = 'running' THEN worker_pid ELSE NULL END "
-            "WHERE id = ?",
-            (effective_status,) * 4 + (task_id,))
+            "UPDATE tasks SET status = ? WHERE id = ?", (effective_status, task_id))
         if cur.rowcount != 1:
             return False
         if reopening_satisfied_parent:

@@ -604,6 +604,21 @@ CREATE INDEX IF NOT EXISTS idx_session_model_usage_session ON session_model_usag
 CREATE INDEX IF NOT EXISTS idx_session_model_usage_model ON session_model_usage(model);
 CREATE INDEX IF NOT EXISTS idx_async_delegations_delivery
     ON async_delegations(delivery_state, completed_at);
+
+-- Which message names which archived file (conversation._store.archive_names): what a delete asks before it removes one.
+CREATE TABLE IF NOT EXISTS message_archives (
+    name TEXT NOT NULL,
+    message_id INTEGER NOT NULL,
+    PRIMARY KEY (name, message_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_message_archives_message ON message_archives(message_id);
+-- The same for retained inputs, images and documents, by digest (conversation._store.input_names).
+CREATE TABLE IF NOT EXISTS message_inputs (
+    name TEXT NOT NULL,
+    message_id INTEGER NOT NULL,
+    PRIMARY KEY (name, message_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_message_inputs_message ON message_inputs(message_id);
 """
 
 # These state_meta indexes read ``value``; create_state_meta_value_indexes builds them after _reconcile_columns.
@@ -852,7 +867,64 @@ NOT_DELETED_ROW_SQL = (f"session_id NOT IN (SELECT substr(d.key, {len(DELETED_RO
 #: The messages of deleted sessions that are still there, which no count of the store's messages is to include.
 DELETED_ROWS_COUNT_SQL = (f"SELECT COUNT(*) FROM messages WHERE session_id IN (SELECT substr(key, {len(DELETED_ROWS_PREFIX) + 1}) "
                           f"FROM state_meta WHERE key >= '{DELETED_ROWS_PREFIX}' AND key < '{DELETED_ROWS_PREFIX[:-1]};')")
+
+
+def names_archive_sql(text: str) -> str:
+    """Whether the column *text* may point at an archive (``session_rules.media.ARCHIVE_POINTER_MARKERS``)."""
+    return f"(instr({text}, 'spillover') > 0 OR instr({text}, 'cache/pruned/') > 0)"
+
+
+#: The triggers that keep ``message_archives``. SQL cannot take the names out of a text, so they note the message under the
+#: empty name, whoever writes it, older builds included, and ``archive_names`` reads the names later. A session's own file
+#: has no such table and gets none of them.
+MESSAGE_ARCHIVE_TRIGGERS = ("messages_archives_insert", "messages_archives_update", "messages_archives_delete")
+#: The triggers that keep ``message_inputs``. A new message has an id above every one there ever was and is found by it
+#: (``input_names``); one that is put in below that (a removed id again, a reserved block) is noted. A ``messages`` from
+#: before ``AUTOINCREMENT`` gives its highest id out again once that is removed, and has no count to tell by (one that
+#: ``session_blocks`` put there stands still): there each message is noted.
+MESSAGE_INPUT_TRIGGERS = ("messages_inputs_insert", "messages_inputs_update", "messages_inputs_delete")
 DEFERRED_INDEX_SQL = f"""
+DROP TRIGGER IF EXISTS {MESSAGE_INPUT_TRIGGERS[0]};
+CREATE TRIGGER IF NOT EXISTS {MESSAGE_INPUT_TRIGGERS[0]}
+AFTER INSERT ON messages WHEN new.id < (SELECT MAX(id) FROM messages)
+    OR new.id <= (SELECT seq FROM sqlite_sequence WHERE name = 'messages')
+    OR NOT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages' AND sql LIKE '%AUTOINCREMENT%')
+BEGIN
+    INSERT OR IGNORE INTO message_inputs(name, message_id) VALUES ('', new.id);
+END;
+DROP TRIGGER IF EXISTS {MESSAGE_INPUT_TRIGGERS[1]};
+CREATE TRIGGER IF NOT EXISTS {MESSAGE_INPUT_TRIGGERS[1]}
+AFTER UPDATE OF content ON messages WHEN new.content IS NOT old.content
+BEGIN
+    DELETE FROM message_inputs WHERE message_id = old.id;
+    INSERT OR IGNORE INTO message_inputs(name, message_id) VALUES ('', new.id);
+END;
+DROP TRIGGER IF EXISTS {MESSAGE_INPUT_TRIGGERS[2]};
+CREATE TRIGGER IF NOT EXISTS {MESSAGE_INPUT_TRIGGERS[2]}
+AFTER DELETE ON messages
+BEGIN
+    DELETE FROM message_inputs WHERE message_id = old.id;
+END;
+DROP TRIGGER IF EXISTS {MESSAGE_ARCHIVE_TRIGGERS[0]};
+CREATE TRIGGER IF NOT EXISTS {MESSAGE_ARCHIVE_TRIGGERS[0]}
+AFTER INSERT ON messages WHEN {names_archive_sql("new.content")} OR {names_archive_sql("new.api_content")}
+BEGIN
+    INSERT OR IGNORE INTO message_archives(name, message_id) VALUES ('', new.id);
+END;
+DROP TRIGGER IF EXISTS {MESSAGE_ARCHIVE_TRIGGERS[1]};
+CREATE TRIGGER IF NOT EXISTS {MESSAGE_ARCHIVE_TRIGGERS[1]}
+AFTER UPDATE OF content, api_content ON messages
+BEGIN
+    DELETE FROM message_archives WHERE message_id = old.id;
+    INSERT OR IGNORE INTO message_archives(name, message_id)
+        SELECT '', new.id WHERE {names_archive_sql("new.content")} OR {names_archive_sql("new.api_content")};
+END;
+DROP TRIGGER IF EXISTS {MESSAGE_ARCHIVE_TRIGGERS[2]};
+CREATE TRIGGER IF NOT EXISTS {MESSAGE_ARCHIVE_TRIGGERS[2]}
+AFTER DELETE ON messages
+BEGIN
+    DELETE FROM message_archives WHERE message_id = old.id;
+END;
 CREATE TRIGGER IF NOT EXISTS sessions_deleted_rows_guard
 BEFORE INSERT ON sessions
 WHEN EXISTS (SELECT 1 FROM state_meta WHERE key = '{DELETED_ROWS_PREFIX}' || new.id)
@@ -1018,6 +1090,10 @@ CREATE INDEX IF NOT EXISTS idx_sessions_model_config_key_live
     ON sessions(started_at DESC)
     WHERE json_extract((CASE WHEN json_valid(model_config) THEN model_config ELSE json_object() END), '$.cron_inbox') IS NOT NULL
       AND COALESCE(end_reason, '') != 'compression';
+-- A delete looks for the chat's subagent rows inside its write; without this it reads the model_config of every session.
+CREATE INDEX IF NOT EXISTS idx_sessions_delegate_from
+    ON sessions({_sql_json_extract('model_config', '$._delegate_from')})
+    WHERE {_sql_json_extract('model_config', '$._delegate_from')} IS NOT NULL;
 """
 
 

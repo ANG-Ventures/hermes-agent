@@ -1656,6 +1656,7 @@ class _RuntimeFallbackResolution(NamedTuple):
     runtime: dict
     selected_model: str | None
     used_fallback: bool
+    away: dict | None = None  # why the primary was left (``resolution_away``)
 
 
 
@@ -2526,6 +2527,7 @@ def _turn_runtime_footer(agent, session: dict | None, turn_seconds: float | None
     decoration, never worth breaking a turn over.
     """
     try:
+        from agent.duet_receipt import is_duet_provider
         from gateway.runtime_footer import build_footer_line
 
         comp = getattr(agent, "context_compressor", None)
@@ -2545,6 +2547,7 @@ def _turn_runtime_footer(agent, session: dict | None, turn_seconds: float | None
             cwd=_display_session_cwd(session) if session else "",
             reasoning=reasoning,
             turn_seconds=turn_seconds,
+            served_model=getattr(agent, "last_served_model", None) if is_duet_provider(agent.provider) else None,
         )
     except Exception:
         return ""

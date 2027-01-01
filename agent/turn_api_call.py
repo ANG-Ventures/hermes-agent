@@ -19,7 +19,7 @@ from agent.interrupt_control import note_model_dispatch
 from agent.agent_runtime_helpers_placeholders import hidden_interrupt_placeholder_row
 from agent.message_metadata import append_message
 from agent.repetition_guard import REPETITION_LOOP_INTERRUPTED, is_runaway_repetition
-from agent.stream_diag import bind_turn_trace
+from agent.stream_diag import bind_turn_trace, note_model_call_started
 from agent.turn_failure_copy import site_copy, stamp_failure
 from agent.turn_interrupt_exit import save_unfinalized_turn, unfinalized_result
 from agent.turn_usage import flush_pending_moa_usage, record_response_usage
@@ -250,6 +250,7 @@ def perform_api_call(
             api_call_count=api_call_count, middleware_trace=list(_llm_middleware_trace),
         )
         note_model_dispatch(agent)  # a middleware's own reply (no dispatch above) answers the steer rows too
+        note_model_call_started(agent)  # ... and the child has its answer: it is not stuck before its first call
     finally:
         agent._inflight_request_route = None
         with _bracket:

@@ -144,7 +144,7 @@ def live_boards() -> List[Tuple[str, Path]]:
     from hermes_cli import kanban_db as _kb
 
     out = []
-    for meta in _kb.enumerating_each(_kb.list_boards(include_archived=False)):
+    for meta in _kb.list_boards(include_archived=False):
         slug = (meta.get("slug") if isinstance(meta, dict) else None) or _kb.DEFAULT_BOARD
         # Each slug's OWN db: a worker's HERMES_KANBAN_DB pin would map every
         # slug to one file and multiply every count by N boards.

@@ -28,6 +28,7 @@ from agent.redact_control_split import mask_control_split_tokens, mask_prefix_ma
 from agent.redact_db_url import _DSN_PW_PLACEHOLDER_RE, _is_userinfo_placeholder, redact_db_url_query_passwords
 from agent.redact_discord import _redact_discord_tokens
 from agent.redaction.field_dumps import _YAML_ASSIGN_RE, _YAML_CFG_NAMES, _YAML_FILE_ASSIGN_RE, redact_labelled_fields
+from agent.redaction.url_params import mask_url_param_secrets
 from agent.redact_credential_stores import (
     _LINE_NUMBER_GUTTER, _SECRET_CFG_NAMES, aws_credential_process_keys, outside_spans,
     outside_url_lines, may_have_assignment_key, redact_credential_store_lines,
@@ -339,54 +340,25 @@ _CFG_SECRET_WORD_RE = re.compile(_SECRET_CFG_NAMES, re.IGNORECASE)
 _ENV_LOOKUP_VALUE_RE = re.compile(
     r"^(?:os\.(?:getenv|environ)|process\.env|\$ENV\{)"
 )
-# Namespaced (dotted) key: the secret word may sit anywhere in a dotted path.
+# Namespaced (dotted) key: the secret word may sit anywhere in a dotted path, with a dot before it
+# (``a.token``) or after it (``token.a``). The language is
 #
-# PERFORMANCE (catastrophic backtracking, fixed): the original form of this
-# pattern was
+#     K+ . D* NAME D*  |  D* NAME D* . D+      then ``=VALUE``   (K = [A-Za-z0-9_-], D = K plus ``.``)
 #
-#     ((?:[A-Za-z0-9_\-]+\.)+[A-Za-z0-9_.\-]*NAME[A-Za-z0-9_.\-]*|...)=VALUE
-#
-# and took ~150 s on an 80 KB input made of one long dotted run. Two compounding
-# problems, both fixed below without changing what the pattern matches:
-#
-#   1. NESTED QUANTIFIER. ``(?:[A-Za-z0-9_\-]+\.)+`` is the classic (X+)+ shape:
-#      a run like ``aaa.bbb.ccc`` can be split into segments exponentially many
-#      ways, and every split is retried when the trailing NAME fails. Because the
-#      group is immediately followed by ``[A-Za-z0-9_.\-]*`` (a class that already
-#      contains ``.``), the repetition buys nothing — ``X+\.`` followed by the dot-
-#      inclusive class accepts exactly the same language. Collapsing it to a single
-#      ``[A-Za-z0-9_\-]+\.`` removes the exponential blowup entirely.
-#
-#   2. QUADRATIC RESTARTS. Even collapsed, ``re`` retries the whole (now merely
-#      expensive) match at every offset of a long dotted token, so an N-character
-#      run costs O(N^2). The two fixed-width lookbehinds anchor the key to a real
-#      boundary: a match may not begin immediately after a key character, nor
-#      immediately after ``<key-char>.`` (i.e. mid-dotted-path). Any start offset
-#      those reject could only ever have produced a match that a shorter, earlier
-#      start already produced — leftmost-match semantics make it redundant — so
-#      the accepted match set is unchanged while the scan becomes linear.
-#
-# Semantics are byte-for-byte preserved: differential fuzzing of old-vs-new over
-# 400k randomized config-like strings plus all 335,922 strings of length <= 7 over
-# the meaningful alphabet found ZERO differences in match spans or capture groups.
-# 80 KB input: ~151 s -> ~0.007 s.
-#
-# FORK-PARITY NOTE (2026-08-07 parity merge): upstream independently fixed the
-# same ReDoS with POSSESSIVE quantifiers (``[A-Za-z0-9_\-]++`` etc., py3.11+).
-# Measured head-to-head on this box (py3.11.15, adversarial dotted run that fails
-# at the end) the fork form is a better COMPLEXITY CLASS, not just a better
-# constant: fork is linear (2x per input doubling), upstream's possessive form is
-# quadratic (4x per doubling) because possessive quantifiers block backtracking but
-# do nothing about the per-offset RESTART cost the lookbehinds above eliminate.
-#   n=  500/1000/2000/4000 chars -> fork 0.00006/0.00012/0.00024/0.00047 s
-#                                -> upstream 0.01121/0.04455/0.17458/0.69633 s
-# (~1480x at 4 KB). Keeping the fork pattern; do NOT 'simplify' to the possessive
-# form on a future sync without re-running that scaling curve.
+# but written like that it is cubic on a run of repeated secret words: each NAME is retried against each
+# later dot, from each dot (8 KB of ``token.`` took 33 s). Linear because every step has ONE candidate:
+#   1. A key starts only at the start of a D run. A start further in could only match where this one does.
+#   2. ``(?=D++=)`` first proves that the run reaches ``=``, so nothing after it is retried for ``=``.
+#   3. The first NAME (after the first dot, or anywhere) decides; the atomic groups never try another.
+# ``api key`` is the one NAME with a space, so the run stops there and the second line spells it out.
+# ``\.*+``: a key may follow stray dots (``..a.token=``). They join the key group and are written back.
+# Do NOT 'simplify' to upstream's possessive form of the language above: it is quadratic.
+_K, _D = r"[A-Za-z0-9_\-]", r"[A-Za-z0-9_.\-]"
 _CFG_DOTTED_RE = re.compile(
-    rf"(?<![A-Za-z0-9_\-])(?<![A-Za-z0-9_\-]\.)"
-    rf"([A-Za-z0-9_\-]+\.[A-Za-z0-9_.\-]*{_SECRET_CFG_NAMES}[A-Za-z0-9_.\-]*"
-    rf"|[A-Za-z0-9_.\-]*{_SECRET_CFG_NAMES}[A-Za-z0-9_.\-]*\.[A-Za-z0-9_.\-]+)"
-    rf"={_CFG_VALUE}",
+    rf"(?<!{_D})("
+    rf"(?={_D}++=)(?>\.*+{_K}++\.(?>{_D}*?{_SECRET_CFG_NAMES}){_D}*+|(?>{_D}*?{_SECRET_CFG_NAMES}){_D}*?\.{_D}++)"
+    rf"|(?>\.*+{_K}++\.{_D}*+(?<=api) key{_D}*+|{_D}*+(?<=api) key{_D}*?\.{_D}++)"
+    rf")={_CFG_VALUE}",
     re.IGNORECASE,
 )
 # Line-anchored bare key: ``password=…`` / ``export api_key=…`` at start of line.
@@ -394,8 +366,12 @@ _CFG_DOTTED_RE = re.compile(
 # ``read_file`` emits ``5|      ADS_API_TOKEN: …``, ``grep -n`` emits ``6:      ADS_API_TOKEN: …``
 # and ``cat -n`` emits ``     7\tADS_API_TOKEN: …``. Anchored at ``^`` without it, none of those
 # matched, so the rendered read of a secret-bearing file leaked what the raw text masked.
+# The key is ``K* NAME K*``, linear for the reasons given at _CFG_DOTTED_RE: the run must reach ``=`` before
+# a NAME is looked for, and the first NAME decides. ``api.key`` / ``api key`` alone end the run, so they
+# are spelled out.
 _CFG_ANCHORED_RE = re.compile(
-    rf"(^[ \t]*{_LINE_NUMBER_GUTTER}(?:export[ \t]+)?[A-Za-z0-9_\-]*{_SECRET_CFG_NAMES}[A-Za-z0-9_\-]*)={_CFG_VALUE}",
+    rf"(^[ \t]*{_LINE_NUMBER_GUTTER}(?:export[ \t]+)?"
+    rf"(?:(?={_K}++=)(?>{_K}*?{_SECRET_CFG_NAMES}){_K}*+|{_K}*+(?<=api)[ .]key{_K}*+))={_CFG_VALUE}",
     re.IGNORECASE | re.MULTILINE,
 )
 
@@ -1778,15 +1754,10 @@ def _redact_assignments(text: str, *, mask_nonreusable: bool = False, secret_fil
         text = _ENV_ASSIGN_RE.sub(_redact_env, text)
         # The uppercase regex above never matches URL params; the lowercase one would (issue #77484).
         text = outside_url_lines(text, secret_file, lambda t: _ENV_ASSIGN_LOWER_RE.sub(_redact_env, t))
-        # The keyword pre-gate is exact and matters: _CFG_DOTTED_RE backtracks
-        # quadratically on long unbroken [A-Za-z0-9_.\-] runs.
         # Lowercase/dotted config keys (issue #16413). Skip URLs entirely — web-URL query params are
         # intentionally passed through (see note near the bottom of this function); _DB_CONNSTR_RE still
         # guards connection-string passwords. Extra gate: every _CFG_*_RE match requires a secret keyword in
-        # the key, so a text without any secret keyword cannot match — skipping is exact. This matters
-        # because _CFG_DOTTED_RE backtracks quadratically on long unbroken [A-Za-z0-9_.\-] runs (e.g.
-        # base64/hex blobs in compaction payloads); the linear keyword scan prevents that pathological path
-        # on secret-free text.
+        # the key, so a text without any secret keyword cannot match — skipping is exact.
         if _CFG_SECRET_WORD_RE.search(text):
             text = outside_url_lines(text, secret_file, lambda t: redact_spaced_cfg_assignments(
                 _CFG_ANCHORED_RE.sub(_redact_env, _CFG_DOTTED_RE.sub(_redact_env, t)), mask))
@@ -2049,14 +2020,14 @@ def _json_walk_redact(value, leaf, field_mask, ssn_on: bool, pair=None, key=None
         if pair is not None and key is not None:
             return pair(key, value)
         return leaf(value) if isinstance(value, str) else value
-    out = {}
+    out, suffixes = {}, {}
     for k, v in value.items():
         new_k = leaf(k)
         if new_k in out:  # two keys masked to the same text: suffix rather than drop one (as redact_sensitive_json)
-            n = 2
-            while f"{new_k}#{n}" in out or f"{new_k}#{n}" in value:
+            base, n = new_k, suffixes.get(new_k, 2)
+            while (new_k := f"{base}#{n}") in out or new_k in value:
                 n += 1
-            new_k = f"{new_k}#{n}"
+            suffixes[base] = n + 1  # do not count up from 2 for each key under one mask
         ssn_key = under_ssn or (ssn_on and _SSN_KEY_RE.search(k) is not None)
         if ssn_key and isinstance(v, str):
             # every nine-digit / 3-2-4 run inside the string, not only a full match (Prism 041192829ba4)
@@ -2338,9 +2309,9 @@ def redact_sensitive_text(text: str, *, force: bool = False, code_file: bool = F
     disables); ``force=True`` is for safety boundaries that must never return
     raw secrets regardless.
 
-    ``redact_url_credentials=True``: also redact credential-named query params
-    and the entire URL userinfo (``***:***@``) — off by default because OAuth-callback /
-    magic-link / pre-signed URLs must survive ordinary tool flows unchanged.
+    ``redact_url_credentials=True``: also redact credential-named query params and the entire URL
+    userinfo — off by default: OAuth-callback / magic-link / pre-signed URLs must survive replies and
+    browser flows. Terminal, code and file output mask some on non-public URLs (agent/redaction/url_params.py).
     ``code_file=True``: skip the ENV/JSON assignment passes for known source
     code (``MAX_TOKENS=***``, ``"apiKey": "test"`` fixtures). ``file_read=True``
     (implies code_file unless ``secret_file``): prefix-matched credentials become a
@@ -2385,7 +2356,7 @@ def redact_sensitive_text(text: str, *, force: bool = False, code_file: bool = F
               "redact_url_credentials": redact_url_credentials, "keep_phone_numbers": keep_phone_numbers}
     text = redact_credential_shapes(text, file_read=file_read, **kwargs)
     if file_read:  # file content keeps its bytes; a re-serialised document would be written back by an edit
-        return text
+        return mask_url_param_secrets(text, _mask_token_nonreusable(""))
     return _json_structural_guard(
         raw, text, lambda s: redact_sensitive_text(s, **kwargs),
         None if code_file and not secret_file else _json_key_field_mask)
@@ -2493,15 +2464,9 @@ def redact_credential_shapes(text: str, *, force: bool = False, code_file: bool 
         text = _WEBAPP_LINK_CREDENTIAL_RE.sub(lambda m: m.group(1) + "***", text)
 
     if redact_url_credentials:  # opt-in; known credential shapes in URLs are caught above
-        # NOTE: Web-URL redaction (query params + userinfo + HTTP access-log request targets) is
-        # intentionally OFF. Many legitimate workflows pass opaque tokens through query strings — magic-link
-        # checkouts, OAuth callbacks the agent is meant to follow, pre-signed share URLs — and
-        # blanket-redacting param values by name breaks those skills mid-flow. DB connection-string
-        # passwords are still caught by _DB_CONNSTR_RE. The ONE userinfo case still redacted is the
-        # colon-less bare-token form ``scheme://TOKEN@host`` (#6396, handled by _URL_BARE_TOKEN_RE in the
-        # ``://`` block above): a bare credential in userinfo is never a round-trip workflow token (those
-        # live in the query string), so masking it can't break a skill. The ``user:pass@`` form is left to
-        # pass through per #34029.
+        # Off by default: magic-link checkouts, OAuth callbacks the agent is meant to follow and pre-signed
+        # share URLs pass opaque tokens through query strings, and masking them by name breaks those skills
+        # mid-flow (#34029). Userinfo credentials never round-trip, so the ``://`` block above masks them.
         text = _redact_strict_url_credentials(text)
 
     if "&" in text and "=" in text:
@@ -2824,6 +2789,7 @@ def redact_terminal_output(output: str, command: str | None = None, *, force: bo
         redacted = _redact_python_diagnostic_repr_fields(redacted)
     if not (force or _redact_enabled()):
         return redacted
+    redacted = mask_url_param_secrets(redacted, "***")
     return _json_structural_guard(
         output, redacted, lambda s: redact_terminal_output(s, command, force=force),
         _tracker_field_mask if code_file else _json_key_field_mask)
@@ -2925,6 +2891,8 @@ def redact_code_output(output: str, *, force: bool = False) -> str:
     redacted = redact_sensitive_text(output, force=force, code_file=True)
     if not redacted or "=" not in redacted or not (force or _redact_enabled()):
         return redacted
+    if (masked := mask_url_param_secrets(redacted, "***")) != redacted:  # object keys can become equal
+        redacted = _json_structural_guard(output, masked, lambda s: redact_code_output(s, force=force), None)
     mask_env = _env_assignment_sub(_mask_token)
     return _ENV_DUMP_LINE_RE.sub(lambda m: _mask_env_dump_line(m, mask_env), redacted)
 

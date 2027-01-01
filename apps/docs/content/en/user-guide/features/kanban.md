@@ -413,9 +413,10 @@ Import creates a **new** board. If the slug is taken, use the suffixed slug prin
 hermes kanban coordinator move --to pool-host            # away from this computer
 hermes kanban coordinator move --to here --reach me@this  # back; --reach is how the other computer reaches this one
 hermes kanban coordinator status                         # where this computer thinks the board lives
+hermes kanban coordinator recover                        # end a move that stopped half way
 ```
 
-The move copies everything while the board is in use, then stops writers, copies what changed, rewrites each attachment row to the new home's directory and opens there a sample of the files that open on the old home. Only then does the new home take the board; if a sample does not open, the old home keeps it. A computer that has cards, archived history or named boards of its own is refused as a new home (and as an `--also`) before anything is copied. So is one that cannot run the board: its Python links a SQLite with the WAL-reset bug (fixed in 3.51.3, 3.50.7 and 3.44.6) or opens a new board outside WAL, it runs another Hermes commit, or the old home places cards on pool hosts and the new one lacks the pool files, a worker key, or a pool host that answers that key, or it is not the computer the board first lived on and has no worker pool besides itself (the dispatcher there starts cards on other pool hosts only, so it would start none). `--to here` needs `--reach`, or `--no-route` to leave the other computer without a way to the board (its board calls are then refused). If your `--stop-cmd` ran and the move is then refused, the message says the dispatcher is stopped. Also, and a second move is refused while one is under way. If the connection drops while the new home takes the board and it cannot be asked again, the old home stays closed to writes and the command prints what to run on each side. The databases the new home held from an earlier stay are kept in `kanban/coordinator-move/replaced` until the next move. A card's scratch workspace files are not copied. `dir` and `worktree` cards keep the old computer's path; the move lists the open ones whose directory is not on the new home (`cards_whose_directory_is_not_here`): move the directory or park the card before the dispatcher starts it in an empty one. Cards that are running stop the move unless you pass `--release-running`, which ends their runs and returns the cards to their queue. `--stop-cmd` and `--start-cmd` run your own dispatcher stop and start commands on the old and new home; a gateway's embedded dispatcher on the old home stops placing cards by itself on its next tick. `--also <ssh destination>` (repeatable) points further computers at the new home.
+The move copies everything while the board is in use, then stops writers, copies what changed, rewrites each attachment row to the new home's directory and opens there a sample of the files that open on the old home. Only then does the new home take the board; if a sample does not open, the old home keeps it. A computer that has cards, archived history or named boards of its own is refused as a new home (and as an `--also`) before anything is copied. So is one that cannot run the board: its Python links a SQLite with the WAL-reset bug (fixed in 3.51.3, 3.50.7 and 3.44.6) or opens a new board outside WAL, it runs another Hermes commit, or the old home places cards on pool hosts and the new one lacks the pool files, a worker key, or a pool host that answers that key, or it is not the computer the board first lived on and has no worker pool besides itself (the dispatcher there starts cards on other pool hosts only, so it would start none). `--to here` needs `--reach`, or `--no-route` to leave the other computer without a way to the board (its board calls are then refused). If your `--stop-cmd` ran and the move is then refused, the message says the dispatcher is stopped. Also, and a second move is refused while one is under way. If the connection drops while the new home takes the board and it cannot be asked again, or the move's own process dies, the old home stays closed to writes: `coordinator status` there (and on the computer the move was typed on) names the move and says whether its process still runs, and `coordinator recover` on either of those ends it. It asks the new home whether it took the board and points the old home there, or back to itself; the new home's "no" is final, so copies that arrive later are not taken. Never point a home by hand or remove files under `kanban/coordinator-move`: a home that gave its board away refuses to be the home again until the other computer has said that it did not take it. A move that is refused before the new home takes the board leaves that computer's own files as they were; what the move brought (the cards' attachments, the files the dispatcher reads, each worker profile's `.env`) waits in `kanban/coordinator-move/in-<move>` and is removed with the refusal. When the board leaves a home, that home gives back the worker profiles it was sent; a `.env` it could not remove is named in the command's output (`left`). The databases the new home held from an earlier stay are kept in `kanban/coordinator-move/replaced` until the next move. A card's scratch workspace files are not copied. `dir` and `worktree` cards keep the old computer's path; the move lists the open ones whose directory is not on the new home (`cards_whose_directory_is_not_here`): move the directory or park the card before the dispatcher starts it in an empty one. Cards that are running stop the move unless you pass `--release-running`, which ends their runs and returns the cards to their queue. `--stop-cmd` and `--start-cmd` run your own dispatcher stop and start commands on the old and new home; a gateway's embedded dispatcher on the old home stops placing cards by itself on its next tick. `--also <ssh destination>` (repeatable) points further computers at the new home.
 
 After the move, `<home>/kanban/coordinator.json` on the old computer names the new one. Board verbs typed there (`create`, `list`, `show`, `comment`, `attach`, `complete`, `block`, `unblock` and the like) and the kanban tools run on the new home over ssh; a `--body-file`, a `--json @file`, an `allocation --fleet --gate` file or an attached file is sent with the call, and `-` reads the stdin of the computer you type on. Writes from inside a card's own run are not forwarded, nor is any call with `HERMES_KANBAN_DB` set. A process that held the old database open across the move can still write to the old copy: the move and `coordinator status` on the old home list such databases under `late_writes`, up to the moment you ask. Verbs that work on the computer they run on (`daemon`, `dispatch`, `gc`, `boards export`, `watch`, ...) are refused there with the command to run on the new home, and a writable open of the old database files is refused. A `/kanban` typed in a chat on the old computer, the gateway's notifications and wakes, and the dashboard's board pages are answered by the new home as well (one ssh call each; notifications and the dashboard's live updates arrive within about 5 seconds more). The other computer needs `hermes` on its `PATH` (or pass `--remote-cmd`), `rsync`, and the same Hermes version. Both computers must be up: this is a planned move, not a takeover of a dead one.
 
@@ -1318,8 +1319,137 @@ order. A waiting wake is a persisted claim: a gateway restart puts it back in it
 place without spending the wake's one restart retry, before any new wake gets a
 slot, and its 45-minute limit starts when its child starts.
 
+With `delegation.boomerang.wake_child.brief_facts: true` (default `false`, read at every
+wake) the gateway makes a child's first reads itself, right before the child starts, and
+puts them in its brief: the card with its last five comments and last run, and the PR the
+event is about with its state, head, checks and changed files. The diff is included up to
+`brief_diff_lines` changed lines (default `400`). Each part says when it was read. All reads
+together get 10 seconds; one that fails or is late is left out with a line saying so. The
+rules for that kind of event are quoted too, so the child need not load a skill for them.
+
+On macOS a delegated child's shell commands start in the system's background tier,
+which uses only the efficiency cores. With
+`delegation.boomerang.wake_child.normal_priority: true` (default `false`) the commands
+of a board-wake child start at normal priority instead. Every other delegated child,
+including one that a board-wake child starts, stays in the background tier. The key is
+read at every command, so a change needs no restart. While `config.yaml` cannot be read,
+or the value is not a plain true, commands stay in the background tier. The child's
+`tool terminal completed` log lines end in `tier=background` or `tier=normal`, the tier
+the command started in; a command on another host (SSH) has no such suffix.
+
+#### Copy of the chat, or a separate helper
+
+The child (helper) that reads a card event for a chat is one of two kinds:
+
+- **A copy of the chat** (a fork) runs on the chat's model and has the chat's conversation.
+  This is the default while the chat is live in the gateway.
+- **A separate helper** is a fresh child, normally on a model of its own. It gets a written
+  brief. It has none of the chat's history, and no summary of it either.
+
+Which one runs is a setting with three levels. The first level that is set decides:
+
+| Level | Where | Value |
+|---|---|---|
+| 1. one card | the line `wake-model: <slot>` in the card's body | a slot name such as `opus`, or `inherit` |
+| 2. one chat | `delegation.boomerang.wake_child.sessions.<home session id>` | a slot name, a model id, `provider/model`, or `inherit` |
+| 3. every chat | `delegation.boomerang.wake_child.model` | the same as level 2 |
+
+`inherit` means the chat's own model, so a copy. With no level set the result is the same. A
+card line takes slot names only, because a worker can edit a card's body and must not be able
+to pick a provider that the operator never chose.
+
+One chat back to a copy:
+
+```bash
+hermes config set delegation.boomerang.wake_child.sessions.20261231_004328_33bff217 inherit
+```
+
+Every chat back to a copy, except where a card line or an entry for one chat says otherwise:
+
+```bash
+hermes config set delegation.boomerang.wake_child.model inherit
+```
+
+Neither command needs `--force`. `hermes config get delegation.boomerang.wake_child` prints every
+key of this block with its current value. `hermes kanban show <card>` prints the home
+session id as `session`. An entry belongs to that one session id, so a chat that gets a new id,
+for example after `/new`, needs a new entry. Every level is read again for each event, with no
+restart: the card line when the gateway takes the event, the two config keys when its helper
+is about to start.
+
+The brief of a separate helper holds:
+
+- the event's own text, quoted as data and not as an instruction
+- the type of the event and the actions allowed for that type
+- a checklist for that type, when the type has one (a blocked card, a first review read, a
+  job's report and some others do; a completed card does not)
+- a sentence that says it is a fresh helper without the chat's conversation, and that it must
+  read the card, its comments and the linked PR before it decides
+- the format of its answer: one verdict block at the end, with the action, the evidence and a
+  one-line summary
+- with `delegation.boomerang.wake_child.brief_facts: true`, the card, its PR and the rules for
+  that type, as described above; the helper is then told to read only what is still missing
+
+A copy gets the same brief without the fresh-helper sentence. Everything else a separate helper
+reads itself with its tools: the card, its comments, the PR with its checks and diff, files and
+logs. Neither kind can change the board. A write is refused, except a comment, which is marked
+as a subagent's. The helper returns a verdict, and the gateway checks it and carries it out.
+
+With `delegation.boomerang.wake_child.lean: true` (default `false`) a separate helper starts small:
+
+- its brief says what each allowed action means and which verdict the gateway accepts, so it loads no
+  skill for that
+- it has ten tools (`terminal`, `process_manage`, `read_file`, `write_file`, `patch`, `search_files`,
+  `execute_code`, `skill_view`, `skill_search`, `lcm_status`), less any the chat or a toolset cap on
+  its route leaves out, and no MCP tools. A cap that holds none of the ten is kept as it is
+- its skills index lists the skills such helpers load; it can still find and load every other one with
+  `skill_search` and `skill_view`
+
+The key is read each time a helper starts, so a change needs no restart and leaves running helpers
+alone. A copy is the same with the key on or off, and so is a helper that runs on a pool host.
+
+```bash
+hermes config set delegation.boomerang.wake_child.lean true
+```
+
+A separate helper cannot know what is only in the chat: a decision, an exception or a
+preference that was said there and written down nowhere else. Put decisions in a comment on
+the card, where every helper reads them.
+
+The trade, measured from 2026-12-30 to 2027-01-01 on one fleet (yours will differ):
+
+| | Copy of the chat | Separate helper |
+|---|---|---|
+| Median run | 109 s | 479 s |
+| Median model calls | 3 | 9 |
+| Uses the chat model's allowance | yes | no, as long as it stays on its own model |
+
+A copy is not always possible, also when the setting asks for one:
+
+- **The chat is in the middle of a turn.** The copy is cut at the last request the chat
+  completed. When there is nothing to cut yet, for example because the turn has only just
+  started, the event waits up to 300 seconds. After that no helper runs, and the event itself
+  goes to the chat with a line that says the session was busy.
+- **The chat's prompt cache cannot be reused**, for example because the chat has been idle too
+  long or its provider does not support copies. No helper runs, and the event itself goes to
+  the chat.
+- **The effort is overridden** (`wake-effort: <level>` on the card,
+  `delegation.boomerang.wake_child.effort_sessions.<home session id>` or
+  `delegation.boomerang.wake_child.effort`, in the same order). Another effort than the chat's
+  own changes the request, so a fresh helper runs on the chat's model with that effort.
+- **The chat is not live in the gateway**, for example right after a restart. A fresh helper
+  runs on the chat's model, or on the `opus` slot when the chat is on a flagship model.
+
 With `delegation.boomerang.wake_child.model` set, a child runs on that model instead
-of the chat's own. If it fails, the event is run once more on the chat's model. Set
+of the chat's own. It copies nothing of the chat, so it starts at once while the chat is in
+the middle of a turn. A slot name (`opus`) runs on
+`delegation.boomerang.wake_child.provider` when that is set, else on the chat's provider
+when it lists the model, else on the provider `model.aliases` names for the slot
+(an alias written without a provider names none).
+A chat pinned to one seat keeps that seat for its own model: a child on another model runs
+on the provider `model.aliases` names for it, else on the seat's pool.
+Write a provider name in `wake_child.provider`, not `auto`. A one-seat provider whose seat is
+reserved for Fable is passed over for any other model. If it fails, the event is run once more on the chat's model. Set
 `delegation.boomerang.wake_child.fallback` to give these children their own chain:
 
 ```yaml
@@ -1334,12 +1464,47 @@ Each entry is a slot name, a model id or `provider/model`. After the model's own
 fails, the entries are tried in order; an entry equal to the route that just failed is
 passed over. An entry that cannot be used (unknown name, a provider that does not list
 the model, provider routing filters configured) or that names a flagship model is
-skipped with one warning in the log. A `model` that cannot be used starts on the first
-usable entry. When every entry has failed, the event runs on the chat's model only if
-that is not a flagship; for a flagship chat no further child runs, and the original wake
-goes to the chat with a line naming the routes tried. `fallback: []` means no other
+skipped with one warning in the log. A child that failed posts no "Subagent failed" notice in
+the chat, because the event is run again or reported there. A `model` that cannot be used starts on the first
+usable entry. When every entry has failed, the event runs on the chat's model, then on
+the chat's own fallback list without its flagship entries, only if the chat's model is not a
+flagship; for a flagship chat no further child runs, and the original wake
+goes to the chat with a line naming the routes tried. A child that the provider's safety filter
+refuses is not run on any other route: the wake goes to the chat with a line naming the route.
+With a chain set, a route that is overloaded or down is left after one `agent.auto_recovery_cycles` cycle. `fallback: []` means no other
 route, and still none on a flagship. An operator stop ends the child with no fallback.
 The chain shares the wake's 45-minute limit.
+
+`delegation.boomerang.wake_child.placement` names, per event type, where the child runs.
+`studio` (every type unless said otherwise) is a thread of the gateway. `pool` starts one
+short program per event whose model loop runs on a pool host, with the host's worker login:
+
+```yaml
+delegation:
+  boomerang:
+    wake_child:
+      placement:
+        main_train: pool     # results of a main-branch train; the only type that can say pool
+      pool_profile: helper   # required for pool: the worker profile whose settings the host is sent, and the login of the child's model routes
+```
+
+Both settings are read from the gateway's own `config.yaml`, also for a chat of another profile.
+Nothing else of the profile's `.env` is sent, so a pool child has no memory store, and a web
+search backend that needs a key does not work in it. Its processes start with a fixed list of the
+host's environment variables.
+A pool child reads the card first, in code. Its only board tools are `kanban_show`,
+`kanban_attachments` and `kanban_attachment_read`, and its answer
+is one record on the card (`boomerang_helper_answer`) that names the newest card event it saw.
+The gateway applies the answer once, and only if nothing that matters has happened to the card
+since: a status change, a send-back, a new PR head, or a comment by a person or a worker. An
+answer that came too late goes to the chat as a reading, marked `card moved since` (or `PR head could not be read`). The child
+is ended 10 minutes after it got its host, does not count against `max_concurrent`, and
+survives a gateway restart. When there is no answer, the event goes to the chat as it is, under
+`no helper answer: <reason>`. `<HERMES_HOME>/logs/kanban-helpers.log` has one line at each
+start and end, with the host and the seconds per model call and per tool call. To go back, set
+the type to `studio`: children already running finish, and no new one starts on the pool.
+
+#### When a waiting wake's turn comes
 
 When a waiting wake's turn comes, the emergency stop
 (`<HERMES_HOME>/state/boomerang-wake.disabled`), the card and its home session are
@@ -1358,6 +1523,96 @@ card's home.
 
 A delivery to a chat that does not answer within 300 seconds gives up the wake's
 slot, stays owed and is retried.
+
+#### Events that skip the helper
+
+On a card at the `boomerang wake` level a background helper reads each event first. The
+types in `kanban.wake_window.straight_to_chat` start no helper: the event goes to the
+card's chat as one line, in the combined message when the window is on. The list is read
+at every event, with no restart. Empty (the default) means every event keeps its helper.
+
+The list is meant for events a helper seldom settles. In one measured week the helper
+settled 0% to 21% of each of the nine types below, and the chat then made the decision
+anyway, so the helper only added its run and its delay.
+
+| Name | Event | Why it goes straight to the chat |
+|---|---|---|
+| `blocked_assess` | a worker blocked; it does not wait in the window | the worker asks for a ruling, which only the chat gives |
+| `review-hold-landed` | a PR merged and its card is still open | the chat closes the card or says why it waits; the PR state is on the line |
+| `review-hold-held` | a card was handed back and sits in the review hold | the hold ends with the chat's own ruling |
+| `detached-run-ok` | a background job ended with exit code 0 | the chat started the job for a next step that it knows; exit code and last log line are on the line |
+| `detached-run-failed` | a background job ended with any other exit code | as above: the chat decides whether to run it again or to fix it |
+| `changes_requested` | a reviewer sent the work back | the worker starts again by itself; the chat only needs to know, and now and then rules on a finding |
+| `prism-sendback` | the notice of a reviewer's send-back | as above |
+| `closer-follow-ups` | follow-ups listed at close need a card or a drop | the chat decides, for each one, a card or a drop |
+| `obligation-reconciler` | an open obligation is due | the obligation is the chat's own open decision |
+
+Any other name is the event's `row` in the wake ledger, or for a `mechanical_wake` the
+`source` its producer gave.
+
+```yaml
+kanban:
+  wake_window:
+    straight_to_chat: [blocked_assess, detached-run-ok, detached-run-failed]
+```
+
+A line has the card's status and assignee, each PR with its state and head, for a job the
+exit code and the last log line, and then the event's own words. It is at most 400
+characters and ends with `more on the card` when it was cut. An event whose card is done
+or archived by the time it would leave is dropped, and so is one the chat has already
+acted on since the event (it closed the card, sent it back or approved it). That also
+holds for a combined message that waits behind the chat's running turn: a card's line
+leaves it when all its events are overtaken. The reason is in the wake ledger.
+
+#### Send-backs whose worker is already running again
+
+With `kanban.wake_window.sendback_line_only: true`, the line of a send-back
+(`changes_requested`, `prism-sendback`) starts no turn while the card's worker is on it
+again. The line waits in the window and leaves with the next card message the chat gets for
+any other reason; a person's message or a background job's result does not take it along.
+It fills the room the other cards leave under `max_cards`, so with `max_cards: 1` it leaves
+only with another wake of its own card. It needs the window (`min_wait` above `0`) and the
+event's type on `straight_to_chat`; otherwise, and with the key off (the default), nothing
+changes. The key is read at every event and while a line waits, with no restart.
+
+"On it again" is read from the board: a worker claimed the card after the send-back, and
+that run is open, or it ended by handing the work back (`review_requested` or `completed`).
+A run that began before the send-back, or a reviewer's run, does not count. The board is
+asked when the event arrives, every 10 seconds while the line waits, and right before a
+message leaves, so a worker that starts within `min_wait` counts too. A chat that gets the
+event at once under `quiet_first` gets it before its worker has started, and so as a turn.
+
+When the run ends any other way (crash, timeout, block, reclaim), the line is an ordinary
+wake again: its wait counts from the event, so it normally leaves within 10 seconds of the
+board recording the end. The same happens when the board cannot be read, and after a gateway
+restart the board is asked again. The `reason` in the wake ledger says which run was read and
+that the line starts no turn, or why it may start one again.
+
+#### The wake ledger
+
+Each wake that ends adds one line of JSON to
+`<HERMES_HOME>/gateway/kanban_boomerang_wake.terminal.jsonl`, once its delivery to the
+chat is done. A later line with the same `key` replaces the earlier one. Rows are kept
+for seven days. Times are Unix seconds. A field is null when that stage did not happen:
+
+| Field | Meaning |
+|---|---|
+| `row` | the kind of read the event asked for |
+| `outcome` | what happened, for example `surfaced`, `complete`, `dropped`, `merged`, `straight_to_chat` |
+| `reason` | why, never empty; `no reason recorded` is a bug and is also logged as a warning |
+| `event_ts` | when the board event was written |
+| `claimed_at` | when the gateway took the event |
+| `queued_at` | its place in line; a wake that took over an older one has the older one's place; null for a blocked card whose one assessment is spent, which goes straight to the owner, and for a `pool` child, which never waits in line |
+| `slot_at` | when its turn came; null if it never came, with `max_concurrent: 0`, or for a `pool` child |
+| `child_started_at` | when the first child that ran left the delegate queue and started; null when `child_ran` is `true` but its start is not known |
+| `finished_at` | when the claim closed |
+| `child_ran` | `true` when a child ran, else `false` |
+| `child_mode` | `fork` or `fresh`, for the last child that ran |
+| `child_route` | the `provider/model` that child ended on |
+| `fallback` | every route tried, in order, when there was more than one; also one whose child never started, and one tried again after another |
+
+To count tokens, join `delegation_id` to the turn ledger. Rows written before these
+fields existed do not have them.
 
 The waiting wakes are in `<HERMES_HOME>/gateway/kanban_boomerang_wake.json`. When that
 file is damaged, the gateway keeps it beside the original as
@@ -1382,6 +1637,9 @@ every wake, with no restart. Questions between sessions
 | Key | Default | Description |
 | --- | --- | --- |
 | `wake_defer_ceiling_s` | `1200` | A wake the contention gate (`wake_load_gate`) downgrades for a HUMAN-owned card (a `human:*` assignee or reviewer; kinds `review_requested`, `blocked`, `block_loop_detected`) is DEFERRED, never dropped: the passive line posts as usual and a pending-wake row (`<HERMES_HOME>/gateway/kanban_pending_wakes.json`, survives restart) is re-evaluated every notifier poll. The wake fires with its original handoff text plus `(deferred Nm under <reason>)` when the gate clears or after this many seconds, whichever comes first; a row whose owner acted on the card meanwhile, or whose card went done/archived, is dropped with a `kanban wake deferred dropped` log line. For a human-owned wake the HOST half of the gate is the dispatcher LoadGate's `proc_paused` state, not load1 alone; the lane-headroom probe still applies. |
+| `wake_window` | `{min_wait: 0, per_event: 0, max_wait: 0, quiet_first: 0, max_cards: 12, straight_to_chat: [], sendback_line_only: false}` | How long the card wakes for one chat wait, so that they leave as one combined message. Seconds, read at every release: `hermes config set kanban.wake_window.min_wait 120` needs no restart. `kanban.wake_window.min_wait`: the message leaves this long after the first waiting wake; `0` turns the window off. `kanban.wake_window.per_event`: and not before this long after the latest wake that joined. `kanban.wake_window.max_wait`: but never later than this after the first one; `0` means no later than `min_wait`. `kanban.wake_window.quiet_first`: a chat that got no card message for this long gets the next wake at once; `0` is off. `kanban.wake_window.max_cards`: most cards in one message, the rest follow right behind it. A blocked worker's wake never waits and takes everything that waits for its chat along. Each card has one line with all its wake says (handoff, review reason, red PR), the newest event first and its older ones after `also:`. Waiting wakes are kept in `kanban_pending_wakes.json` and survive a restart. Each release writes one `kanban_wake_window release` log line with the chat, the events, the cards, the oldest wait, the rule (`min`, `per_event`, `max`, `quiet_first`, `blocked`, or `retry` after the chat refused it) and the numbers it used. While `min_wait` is above `0`, the older hold of ten minutes per card is off. `kanban.wake_window.straight_to_chat`: the card events that start no helper, see [Events that skip the helper](#events-that-skip-the-helper). `kanban.wake_window.sendback_line_only`: a send-back whose worker is already running again starts no turn, see [Send-backs whose worker is already running again](#send-backs-whose-worker-is-already-running-again). |
+| `wake_queue` | `{fold_after: 0}` | `kanban.wake_queue.fold_after`: how old, in seconds, the oldest card wake waiting in a busy chat's queue may get. `0`, the default, turns the fold off. Read at every turn end, no restart: `hermes config set kanban.wake_queue.fold_after 1800` turns it on, `0` turns it off again. The queue gives one item per turn. At the first turn end past this age with no person's message waiting, all waiting wakes are folded into one `[wake digest]` per destination. It takes the place of its first wake, so it runs next, after anything older that cannot fold (a wake alone for its destination, a plugin message), and ahead of a goal continuation, which keeps its own turn. Once a digest had its turn ahead of a continuation, the continuation runs next, before any new fold. Each card has one line with all its wake says (a wake that already sat in a digest keeps the line it has there); a card that closed while its wake waited has no line, unless its wake is news for a closed card or the line holds a helper's read, and a digest with nothing left takes no turn. A turn that is running is never cut short. A turn that ends with a job result or steer it has not read yet does not fold; the next turn end does. Each fold writes one `queue_mgmt op=fold_wakes` log line. |
+| `kanban.boomerang_wake_rows.timer_end` | `true` | When a parked card's timer ends and the card returns to review, a helper starts for it beside the chat's own wake for that timer. `false`: no helper starts, and the chat's own wake, which says why the card was parked, is the only message. If that wake would not go to the subscribed chat (`wake_owner_session` off, `wake: off` on the card, another home), the return to review wakes the chat itself. A card that a person unparks keeps its helper. Read at every event, no restart. |
 | `notify_suppress` | `{enabled: true, kinds: [completed, archived], self_window_min: 30, closers: [...]}` | Redundant-notification filter on both the subscription notifier and the owner wake. An event whose kind is in `kinds` is withheld from the chat (no line, no wake) when the receiving side caused it itself: the event's `actor_session_id` is the card's home / subscriber session, its `actor_profile` is the home session's operator profile (`default`/`apollo` are one operator), or it was written by one of `closers` (the review-card merge pass) within `self_window_min` minutes after that operator's own `review_coverage` APPROVE on the card. A `notify_suppressed` task event (`event_id`, `kind`, `reason`, `actor`, `path`) records every withheld event, and with `lifecycle_channel` set the line still posts there tagged `[suppressed:<reason>]`. `review_requested`, `changes_requested`, `blocked`, `block_loop_detected`, `crashed`, `timed_out`, `gave_up`, `stalled`, `skipped_nonspawnable` and the last-blocker-done owner wake are never suppressed, whatever `kinds` says; an event with no resolvable actor or operator is delivered (fails open to noise). Subscriptions whose only delivery is the wake (`delivery_mode: wake`, `api_server`) are exempt. `actionable_only` (default `true`) also withholds the WAKE, never the line, when it carries no decision for the owner: a red handback whose every red is inherited from main, a red already woken at the same (card, PR, head, red-set), a handback whose card left `review` before the wake ran, the home session's own `changes_requested`/`review_requested`/`blocked`/`archived` echoed to the home chat, and a `changes_requested` a closer stamped (`actor_profile` exactly one of `closers`). Every withheld event is listed by `kanban show` under "Withheld notifications" (`withheld_notifications` in `--json`). `enabled: false` is the kill switch. |
 
 **Cards with no home (orphans).** `hermes kanban create` (and the `kanban_create` tool) refuses a card that resolves no home session (no session identity, no homed `--parent`, no homed worker lineage) when the caller is a dispatched worker, a cron script, or the gateway's in-process `/kanban`. Pass `--session <sid>`, `--home operator`, or `--unhomed` to mint it unhomed on purpose. A create typed by hand at a terminal is allowed and prints a warning. A gateway reply that is a bare number (`2`) to an orphan-card menu line re-homes that option's card. Re-homes are final.
@@ -1478,7 +1736,7 @@ A question is listed only when it was put to you on that platform, so set your u
 discord:
   ask_owner_id: "123456789012345678"   # also decides whose button tap counts
 telegram:
-  ask_owner_id: "987654321"            # any other platform works the same way; used by this list only
+  ask_owner_id: "987654321"            # the same on Telegram; on any other platform it is used by this list only
 ```
 
 While the list is on, agents are told to say what waits on each question, and to close a question they settled another way. Running conversations can still ask, and pick up the changed `clarify` tool in their next session. Set the key back to `""` to turn all of it off.
@@ -1576,7 +1834,8 @@ hermes kanban claim <id> [--ttl SECONDS]
 hermes kanban comment <id> "<text>" [--author NAME]
 
 # Bulk verbs — accept multiple ids:
-hermes kanban complete <id>... [--result "..."] [--force]
+hermes kanban complete <id>... [--result "..."] [--force] [--dry-run]
+                                    # --dry-run: print every refusal the close would meet, or OK; writes nothing
 hermes kanban block <id> "<reason>" [--ids <id>...] [--kind KIND] [--until <ISO|+6h>]
                                     # --kind deferred --until T: park until T, wake to ready, no page
 hermes kanban unblock <id>... [--start-beside RUN]
@@ -1679,6 +1938,24 @@ either lane, the dispatcher probes its configured URL with a one-second timeout
 leaves the card in its lane and emits `deferred` with `reason: provider_capped`
 and the probe's `reset_at`, if supplied. The next tick checks again. Missing,
 malformed, or unreachable probes do not prevent dispatch.
+
+Claude Duet promo credit lapses every week. With the switch on, the dispatcher starts
+new worker cards on the Duet model of the same slot (`opus-t`, `fable-t`, `sonnet-t`)
+while the duet lane reports enough credit about to lapse:
+
+```yaml
+kanban:
+  duet_credit:
+    enabled: false        # true turns it on; read on every start, no restart
+    min_lapse_usd: 100    # act while at least this much lapses within 24 h
+```
+
+One card at a time runs on Duet for each $100 of lapsing credit (at least one), and never
+more than half the usable seats. Only a card's first run moves. A card stays on its own model when it
+names a model or provider, has an image attached, says `no-duet` in its body, or is
+assigned to a foreign-lane profile. The move is recorded as a `dispatch_provider_fallback`
+event with `reason: duet_credit`. The rule stops by itself when the lane refuses work or
+the promotion has ended.
 
 To repair older quota failures that were counted as crashes:
 

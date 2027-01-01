@@ -17,8 +17,10 @@ Precedence, first set wins:
 
 Session and global values take a slot, a bare model id or ``provider/model``. ``inherit`` = the parent.
 A slot's target id stays whole. Its lane is ``wake_child.provider`` when set; else the parent's when that
-lane lists the id; else the one ``model.aliases`` names for the slot (:func:`_slot_verdict`, t_e9167996:
-a claude-duet home lists no Opus, so ``opus`` runs on the alias's claude-alr).
+lane lists the id and is not a one-seat pin made for another model (``lane_for_child``, t_afe3da49); else
+the one ``model.aliases`` names for the slot (:func:`_slot_verdict`, t_e9167996:
+a claude-duet home lists no Opus, so ``opus`` runs on the alias's claude-alr). A one-seat lane whose seat
+is reserved for Fable lists Opus but answers it 503 ``fable_reserved``: it is passed over (t_a88e2722).
 
 An override that cannot be used (unknown slot or model, a lane that does not list it, an unreadable
 value; any MODEL override while a provider routing filter is configured or unreadable) is NOT
@@ -30,6 +32,8 @@ the parent.
 chain (t_406e8f48): the dispatcher tries each entry in order after the override's route, and an override that
 cannot be used starts on the first entry. With the key set, a flagship parent (Fable, Mythos, Astra) never runs
 such a wake: once the chain is spent the home is told which routes were tried. Key absent = the two rules above.
+A child the provider's safety filter refuses ends the wake on that route. No child's own fallback list holds a
+flagship model (``agent.subagents.card_event``).
 
 Effort: ``wake-effort: <level>`` on the card, ``wake_child.effort_sessions.<home sid>`` and
 ``wake_child.effort``, same precedence; ``none`` or a ``hermes_constants.VALID_REASONING_EFFORTS``
@@ -41,7 +45,11 @@ from __future__ import annotations
 import contextvars
 import logging
 import re
+from types import SimpleNamespace
 from typing import Any, Iterable, Optional
+
+from agent.fable_seat_route import lane_for_child, on_another_endpoint, wake_lane
+from agent.subagents.progress import SUBAGENT_FAILURE_STATUSES, describe_subagent_failure
 
 logger = logging.getLogger(__name__)
 
@@ -175,14 +183,36 @@ def _refuse_if_filtered(parent: Any, live_routing: Any) -> None:
         raise Unusable("provider routing filters are configured")
 
 
+#: Stands in for ``model.provider`` while the alias table is read, to tell an inherited provider from a named one.
+_INHERITED = "<model.provider>"
+
+
+def _slot_alias(slot: str) -> Any:
+    """The operator's alias row for ``slot``, or None when there is none or it names no provider: the loader
+    fills that one in with the profile's ``model.provider``, a lane nobody named for the slot (Prism f75a7bc17581)."""
+    from hermes_cli.config import load_config
+    from hermes_cli.model_switch import _load_direct_aliases
+
+    cfg = load_config()
+    if isinstance(cfg.get("model"), dict):
+        cfg = {**cfg, "model": {**cfg["model"], "provider": _INHERITED}}
+    alias = _load_direct_aliases(cfg)[0].get(slot)
+    return None if alias is None or alias.provider == _INHERITED else alias
+
+
 def _alias_lane(slot: str) -> str:
     """The lane the operator's ``model.aliases`` names for ``slot``, else "". An alias with its own
     endpoint names no lane: a wake child is pinned by provider only."""
-    from hermes_cli.model_switch import _load_direct_aliases
-
-    alias = _load_direct_aliases()[0].get(slot)
+    alias = _slot_alias(slot)
     lane = str(alias.provider or "").strip().lower() if alias and not alias.base_url else ""
     return "" if lane in ("custom", "auto") else lane
+
+
+def _reserved(verdict: Any) -> bool:
+    """The lane lists the model, but its one seat is held for Fable and refuses it (t_a88e2722)."""
+    from hermes_cli.kanban_provider_health import seat_fable_reserved
+
+    return verdict.ok and seat_fable_reserved(verdict.provider, verdict.model)
 
 
 def _slot_verdict(slot: str, model_id: str, wc_lane: str, lane: str) -> tuple[Any, bool]:
@@ -191,18 +221,19 @@ def _slot_verdict(slot: str, model_id: str, wc_lane: str, lane: str) -> tuple[An
 
     A lane the config names for the slot is also used while its model list cannot be read
     (``unverifiable``): that says nothing about the model, and a child that fails there is rerun on
-    the parent with its own line. The parent's lane is not: it may serve another vendor."""
+    the parent with its own line. The parent's lane is not: it may serve another vendor. Nor is
+    ``wake_child.provider: auto``, which names no lane (Prism cfdbf7db2a60)."""
     from hermes_cli.model_registry import resolve
 
     verdict = resolve(lane or None, model_id, resolve_aliases=False)
-    if verdict.verified:
+    if verdict.verified and not _reserved(verdict):
         return verdict, True
-    configured = wc_lane or _alias_lane(slot)
+    configured = wc_lane.lower() or _alias_lane(slot)
     if configured and configured != verdict.provider:
         other = resolve(configured, model_id, resolve_aliases=False)
-        if other.ok:
-            return other, True
-    return verdict, bool(configured) and configured.lower() == verdict.provider and verdict.ok
+        if other.ok:   # held for Fable: still the verdict, so the refusal names the lane that is held
+            return other, not _reserved(other)
+    return verdict, configured not in ("", "auto") and configured == verdict.provider and verdict.ok
 
 
 def resolve_route(value: Any, parent_provider: Optional[str], *, source: str = "", task_id: str = "",
@@ -232,6 +263,9 @@ def resolve_route(value: Any, parent_provider: Optional[str], *, source: str = "
     else:
         model_id = spec
     try:
+        if not wc_lane and (spec in slots or "/" not in spec):   # the lane is the parent's, not one the operator named
+            home_model = getattr(parent, "_wake_home_model", None) or getattr(parent, "model", None)
+            lane = lane_for_child(lane, home_model, model_id)
         if spec in slots:
             verdict, usable = _slot_verdict(spec, model_id, wc_lane, lane)
         else:
@@ -239,8 +273,9 @@ def resolve_route(value: Any, parent_provider: Optional[str], *, source: str = "
             usable = verdict.verified   # only a model its lane lists
     except Exception as exc:
         raise Unusable(f"not resolvable: {exc}") from exc
-    if not usable:
-        raise Unusable(f"{verdict.reason}: {shown(verdict.model)} on {shown(verdict.provider) if verdict.provider else 'no lane'}")
+    reserved = _reserved(verdict)
+    if reserved or not usable:
+        raise Unusable(f"{'fable_reserved' if reserved else verdict.reason}: {shown(verdict.model)} on {shown(verdict.provider) if verdict.provider else 'no lane'}")
     # Prism 3d5c62bd0009 / card comment 443064: never drop the parent's routing or privacy filters.
     _refuse_if_filtered(parent, live_routing)
     return {"model": verdict.model, "provider": verdict.provider, "label": spec, "source": source}
@@ -309,6 +344,23 @@ def next_route(route: dict, parent: Any) -> tuple[Optional[dict], bool, str]:
     return None, False, f", ran on parent {ran_on(parent)}"
 
 
+def planned(line: str) -> str:
+    """``line`` as logged BEFORE the next route starts: its start can still be refused (t_5f9a53d4)."""
+    return re.sub(r", ran (on|at) ", r", to run \1 ", line)
+
+
+def no_helper_note(note: str, tried: bool, interrupted: bool = False) -> str:
+    """The home's note once the parent's fork was refused: the ``ran on parent`` / ``ran at the parent's
+    effort`` it was written with did not happen. ``tried``: another route's helper did run, so the line says where none did.
+    ``interrupted``: the parent's helper did run, and it was its one rerun that was refused (Prism ee7004fc3c16)."""
+    if interrupted:
+        return f"{note}; that helper was interrupted and not run again, the home chat took the wake"
+    parent = re.search(r", ran on parent ([^\s;]+)", note)
+    where = f" on parent {parent[1]}" if parent and tried else ""
+    said = re.sub(r", ran (?:on parent [^\s;]+|at the parent's effort)", "", note)
+    return f"{said}; no helper ran{where}, the home chat took the wake"
+
+
 def apply_chain(out: dict, bad: Optional[str], lane: Optional[str], *, parent: Any, live_routing: Any) -> list:
     """Put the configured chain on the wake's route ``out``. ``bad``: why its model override is not usable; the
     wake then starts on the next route. Returns the note for the home ([] when the override is usable). With no
@@ -339,53 +391,107 @@ class NoColdLane(RuntimeError):
     """A flagship session's cold wake has no usable Opus lane; it is never run on the flagship."""
 
 
+def session_of(model: Any, runtime: dict) -> SimpleNamespace:
+    """A home session with no live agent, as the lane rules of ``agent.fable_seat_route`` read one."""
+    return SimpleNamespace(**{"provider": None, "base_url": None, "api_mode": None, **runtime, "model": model})
+
+
 def cold_route(model: Any, runtime: dict, chain: Optional[list],
                live_routing: Any = None) -> tuple[Any, dict, Optional[list]]:
     """``(model, runtime, chain)`` of a cold wake, from the home session's (t_fdefac57).
 
-    Only a flagship session (Fable, Mythos, Astra) is re-routed; any other model is returned unchanged.
-    The re-routed model is the ``opus`` slot, on the session's own lane when that lane runs the same
-    vendor and does not refuse the id, else on the lane ``model.aliases`` names for ``opus`` (not while
-    provider routing filters are configured: the other lane would drop them). The chain is the gateway's,
+    Only a flagship session (Fable, Mythos, Astra) is re-routed; any other keeps its model and lane, and its chain
+    loses the flagship rungs (t_c5b7a0f1).
+    The re-routed model is the ``opus`` slot, on the session's own lane (a one-seat pin: the lane
+    :func:`lane_for_child` gives) when that lane runs the same vendor and does not refuse the id (nor holds its
+    one seat for Fable), else on the lane ``model.aliases`` names for ``opus``. It moves to no other lane while
+    provider routing filters are configured: that lane would drop them. The chain is the gateway's,
     re-aimed at the slot like any pinned child's, minus every flagship rung. With no usable Opus lane this
     raises :class:`NoColdLane`. A home with no ``opus`` slot is unchanged.
     """
+    from gateway.run import _resolve_runtime_agent_kwargs_for_provider
+    from agent.subagents.card_event import without_flagships
     from hermes_cli.fallback_config import remodel_chain_for_child
     from hermes_cli.model_normalize import detect_vendor
     from hermes_cli.model_policy import flagship_model_match
     from hermes_cli.model_registry import resolve, slot_resolve
 
     model_id, slot = slot_resolve(COLD_WAKE_SLOT)
-    if not slot or not flagship_model_match(model, {}):
+    if not flagship_model_match(model, {}):
+        return model, runtime, without_flagships(chain)
+    if not slot or not model_id:
         return model, runtime, chain
 
     def lane_of(rt: dict) -> str:
         return str(rt.get("requested_provider") or rt.get("provider") or "")
 
     same_vendor = detect_vendor(str(slot_resolve(model)[0] or "")) == detect_vendor(model_id)
-    if not (same_vendor and resolve(lane_of(runtime), model_id, resolve_aliases=False).ok):
+    home_lane = lane_of(runtime)
+    lane = lane_for_child(home_lane, model, model_id)
+    # A chat on its own endpoint is on no seat, whatever its lane is called: it stays there.
+    elsewhere = lane != home_lane and on_another_endpoint(session_of(model, runtime), home_lane)
+    if elsewhere:
+        lane = home_lane
+    # Another vendor's lane is never asked for its model list: that can be a network read. Nor is the seat asked
+    # for a chat on its own endpoint: its list says nothing of that endpoint.
+    own = resolve(lane, model_id, resolve_aliases=False) if same_vendor and not elsewhere else None
+    usable = (same_vendor and elsewhere) or (own is not None and own.ok and not _reserved(own))
+    if not usable or lane != home_lane:
         try:
             _refuse_if_filtered(None, live_routing)
-            runtime = _configured_slot_runtime(model_id)
+            runtime = (_resolve_runtime_agent_kwargs_for_provider(lane, target_model=model_id) if usable
+                       else _configured_slot_runtime(model_id))
         except Exception as exc:
             raise NoColdLane(f"cold wake: no usable lane for the {slot} slot ({exc}); "
                              f"not run on {shown(model)}") from exc
     if chain:
-        chain = [rung for rung in remodel_chain_for_child(
-            chain, child_provider=lane_of(runtime), child_model=slot, owner="cold wake") or []
-            if not flagship_model_match(rung["model"], {})] or None
+        chain = without_flagships(remodel_chain_for_child(
+            chain, child_provider=lane_of(runtime), child_model=slot, owner="cold wake")) or None
     return slot, runtime, chain
 
 
 def _configured_slot_runtime(model_id: str) -> dict:
     """Runtime kwargs of the lane ``model.aliases`` names for :data:`COLD_WAKE_SLOT`."""
     from gateway.run import _resolve_runtime_agent_kwargs_for_provider
-    from hermes_cli.model_switch import _load_direct_aliases
+    from hermes_cli.kanban_provider_health import seat_fable_reserved
 
-    alias = _load_direct_aliases()[0].get(COLD_WAKE_SLOT)
-    if alias is None or not alias.provider:
+    alias = _slot_alias(COLD_WAKE_SLOT)
+    if alias is None or str(alias.provider or "").strip().lower() in ("", "auto"):
         raise Unusable(f"model.aliases names no lane for {COLD_WAKE_SLOT}")
+    if seat_fable_reserved(alias.provider, model_id):
+        raise Unusable(f"fable_reserved: {shown(model_id)} on {shown(alias.provider)}")
     return _resolve_runtime_agent_kwargs_for_provider(alias.provider, target_model=model_id)
+
+
+def naming_moved(live: dict) -> dict:
+    """``live``, its note naming the route the parent's helper ended on when its own list moved it (t_c5b7a0f1)."""
+    from gateway.kanban_wake_queue import moved_to
+
+    note, to = live.get("wake_model_fallback"), moved_to()
+    if not note or not to:
+        return live
+    return {**live, "wake_model_fallback": re.sub(r", ran on parent [^\s;]+", lambda m: f"{m[0]} and then on {to}", note)}
+
+
+def refused_reason(entry: dict, status: str) -> str:
+    """The owner line for a child the provider's safety filter refused: what was lost, on which route, the card's
+    unchanged state (the deadman still covers it) and the command to read it by hand."""
+    from hermes_cli.kanban_db import render_operator_command
+
+    tid = str(entry.get("task_id") or "?")
+    cmd = render_operator_command(str(entry.get("board") or "default"), "show", tid)
+    where = f" on {entry['child_route']}" if entry.get("child_route") else ""
+    return (f"child refused by the model provider's safety filter{where}; the {entry.get('row') or 'wake'} on {tid} "
+            f"was not read and the card stays {status}. Read it yourself: {cmd}")
+
+
+def child_text(result: dict) -> str:
+    """What a finished child left for the home: its answer, or why it failed in the shared words (never the chat
+    copy it wrote about itself, which names its seat and says to pick another model; t_afe3da49)."""
+    text = result.get("summary") or result.get("error") or ""
+    if result.get("status") in SUBAGENT_FAILURE_STATUSES:
+        return describe_subagent_failure(result.get("failure_reason"), text)
+    return str(text)
 
 
 def delegate_kwargs(route: Optional[dict], mode: str) -> dict:

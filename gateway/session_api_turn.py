@@ -174,8 +174,12 @@ def admit_api_steps(adapter, **kwargs):
         if configured != route:
             raise AuthorityRefusal('permission_denied')
         settings['route'] = {k: v for k, v in route.items() if k != 'api_key'}
-    payload = json.loads(canonical_json({'text': kwargs['user_message'], 'api_turn_v1': {
-        'history': None if kwargs.get('history_from_session') else kwargs['conversation_history'], 'settings': settings}}))
+    from gateway import inbound_record
+    text, history = kwargs['user_message'], None if kwargs.get('history_from_session') else kwargs['conversation_history']
+    if inbound_record.masking_on():
+        text, history, settings['ephemeral_system_prompt'] = yield partial(
+            inbound_record.client_request, text, history, settings['ephemeral_system_prompt'])
+    payload = json.loads(canonical_json({'text': text, 'api_turn_v1': {'history': history, 'settings': settings}}))
     run_owner_scope = kwargs.get('run_owner_scope')
     if run_owner_scope is not None:
         if not _valid_owner_scope(run_owner_scope):
@@ -301,11 +305,10 @@ _STARTUP_SWEEPS_LOCK = threading.Lock()
 
 
 def _collect_unheld_api_images_off_loop(store, authority):
-    """Startup's retained-image sweep reads every transcript row (``_history_mentions``): on a large
-    store that is minutes of CPU, and run inline it blocked the event loop past the liveness
-    watchdog, so every restart was killed with exit 75 and retried until the page cache was warm.
-    Run it on a daemon thread instead, in the caller's owner scope (``copy_context`` carries the
-    profile's home override). Concurrent turns are safe: ``release_unheld_media`` re-checks holders
+    """Startup's retained-image sweep asks the store about every retained image. When that still read
+    every transcript row, it took minutes of CPU on a large store, and run inline it blocked the event
+    loop past the liveness watchdog, so every restart was killed with exit 75. Run it on a daemon
+    thread instead, in the caller's owner scope (``copy_context`` carries the profile's home override). Concurrent turns are safe: ``release_unheld_media`` re-checks holders
     under the write lock, as the post-delete sweep in ``api_server`` already relies on; a store
     failure is logged inside ``collect_unheld_api_images``. An adapter reconnect re-runs recovery:
     while this store's sweep is still running, it is not started again. The sweep is the profile's
