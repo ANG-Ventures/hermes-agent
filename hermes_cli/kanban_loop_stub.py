@@ -450,9 +450,11 @@ def _log(msg: str) -> None:
 
 def import_transcript(data: bytes) -> tuple[int, int, int]:
     """Import a per-run store into this profile's store: (sessions added, already present, in the sent store). A
-    session already here is left as it is; one that could not be exported counts only in the last number. The file is
+    session already here is left as it is; one that could not be exported counts only in the last number. An empty
+    session the gateway's ledger references is in none of them: it cannot move, and holds nothing to keep. The file is
     checked and read whole before the first write. This is the store-to-store move, not the session-file import, which
     refuses a session over 5 MiB and drops its usage rows."""
+    from persistence import SessionLedgered
     from persistence.conversation.sessions import SessionWindow
     from persistence_assembly import (
         AdminUnsupported, open_persistence_reader, open_profile_repair, open_store_admin, profile_scope)
@@ -471,9 +473,17 @@ def import_transcript(data: bytes) -> tuple[int, int, int]:
             raise ValueError(check["message"])
         with open_persistence_reader(path) as store:
             ids = [e.session.session_id for e in store.sessions.search_sessions(window=SessionWindow(limit=None))]
-        sent = _parents_first([p for p in map(source.export_session_for_move, ids) if p is not None])
+        payloads = []
+        for sid in ids:
+            try:
+                payloads.append(source.export_session_for_move(sid))
+            except SessionLedgered:
+                if source.count_messages_all(sid):
+                    raise
+                _log(f"transcript: {sid} is ledgered and empty, left out")
+        sent = _parents_first([p for p in payloads if p is not None])
     landed = [target.import_moved_session(p, profile_name=os.environ["HERMES_PROFILE"]) for p in sent]
-    return landed.count("imported"), landed.count("present"), len(ids)
+    return landed.count("imported"), landed.count("present"), len(payloads)
 
 
 class Stub:
