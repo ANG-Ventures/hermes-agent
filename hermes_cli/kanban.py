@@ -23,6 +23,7 @@ from typing import Any, Optional
 
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
+from hermes_cli.kanban_board_ref import swept
 from hermes_cli.kanban_constants import HOME_GUARDED_ACTIONS as _HOME_GUARDED_ACTIONS
 from hermes_cli.kanban_lazy import Module, handler as _lazy_handler
 kbd = Module("hermes_cli.kanban_db_dispatch")
@@ -5653,15 +5654,10 @@ def _cmd_notify_repair(args: argparse.Namespace) -> int:
 
     if getattr(args, "all_boards", False):
         results = []
-        # --all-boards sweeps every board on disk: enumeration, not addressing.
-        # The extent spans the body so the `connect_closing(board=slug)` below
-        # is covered too.
-        for meta in kb.enumerating_each(kb.list_boards(include_archived=False)):
-            slug = str(meta.get("slug") or "").strip()
-            if not slug:
-                continue
+        for ref in swept(kb.list_boards(include_archived=False)):
+            slug = ref.slug
             try:
-                with kb.connect_closing(board=slug) as conn:
+                with kb.connect_closing(board=ref) as conn:
                     board_rows = kb.backfill_notify_sub_user_ids(
                         conn, _resolve,
                         dry_run=bool(getattr(args, "dry_run", False)),
@@ -5737,21 +5733,18 @@ def _cmd_notify_repair_dedupe(args: argparse.Namespace) -> int:
     """
     apply = bool(getattr(args, "apply", False))
     if getattr(args, "all_boards", False):
-        slugs = [
-            str(m.get("slug") or "").strip()
-            for m in kb.enumerating_each(kb.list_boards(include_archived=False))
-        ]
-        slugs = [s for s in slugs if s]
+        refs = list(swept(kb.list_boards(include_archived=False)))
     else:
-        slugs = [None]
+        refs = [None]
     rows: list[dict] = []
     # A board that could not be scanned is a FAILURE, not an all-clear: never
     # print "every card has one subscriber" or exit 0 over it (Prism P1
     # cf49dc4f0623, t_030662ba). The remaining boards are still scanned.
     failed: list[dict] = []
-    for slug in slugs:
+    for ref in refs:
+        slug = ref.slug if ref is not None else None
         try:
-            ctx = (kb.connect_closing(board=slug) if slug is not None
+            ctx = (kb.connect_closing(board=ref) if ref is not None
                    else kb.connect_closing())
             with ctx as conn:
                 board_rows = kb.dedupe_notify_subs(conn, apply=apply)

@@ -9,7 +9,7 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterator
+from typing import Iterable, Iterator
 
 from hermes_cli import record_switch
 from hermes_cli.kanban_board_select import BoardNotFound
@@ -25,7 +25,7 @@ class BoardPinMismatch(ValueError):
 
 @dataclass(frozen=True)
 class BoardRef:
-    board_id: str
+    board_id: str | None    # None: from ``swept``, which does not read the file; it may not exist yet
     slug: str
     db_path: Path
     state_dir: Path
@@ -77,6 +77,18 @@ def each() -> Iterator[BoardRef]:
             yield _ref(slug, path)
         except RecordsUnreadable as exc:
             _log.warning('kanban: board sweep skips %s: %s', slug, exc)
+
+
+def swept(boards: Iterable[dict]) -> Iterator[BoardRef]:
+    """One handle per board of a listing (:func:`kanban_db.sweep_boards`, ``list_boards``), in its order: the caller's
+    selection stays its own. A board without a file is included; an open through its handle follows the rules of an
+    open by name (``default`` and a board with a ``board.json`` get their file)."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_boards import listed_db_path
+
+    for meta in boards:
+        slug = meta.get('slug') or kb.DEFAULT_BOARD
+        yield BoardRef(None, slug, listed_db_path(slug), kb.board_state_dir(slug))
 
 
 def for_launch(conn: sqlite3.Connection, board: str | None) -> BoardRef | str | None:

@@ -125,26 +125,27 @@ def _pending_rows(profile):
     """``rows``: the deferred payloads of *profile*. ``unread``: the boards that could not be asked; they cost the
     others nothing, and the caller asks again."""
     from hermes_cli import kanban_db as kb, kanban_db_connect as db
+    from hermes_cli.kanban_board_ref import swept
 
     rows, unread = [], []
-    for meta in kb.enumerating_each(kb.sweep_boards()):
+    for ref in swept(kb.sweep_boards()):
         try:
-            if not kb.kanban_db_path(meta["slug"]).exists():
+            if not ref.db_path.exists():
                 continue
-            with db.connect_closing(board=meta["slug"], readonly=True) as conn:
+            with db.connect_closing(board=ref, readonly=True) as conn:
                 if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='owed_wakes'").fetchone():
                     continue
                 details = conn.execute("SELECT id, detail FROM owed_wakes WHERE state IN ('deferred','claimed') "
                                        "AND detail IS NOT NULL").fetchall()
         except (OSError, sqlite3.Error, ValueError) as exc:
-            _log.warning("kanban wakes: deferred wakes of board %s not read: %s", meta["slug"], exc)
-            unread.append(str(meta["slug"]))
+            _log.warning("kanban wakes: deferred wakes of board %s not read: %s", ref.slug, exc)
+            unread.append(str(ref.slug))
             continue
         for wid, detail in details:
             try:
                 data = json.loads(detail)
             except ValueError as exc:
-                _log.warning("kanban wakes: payload of %s on board %s cannot be read: %s", wid, meta["slug"], exc)
+                _log.warning("kanban wakes: payload of %s on board %s cannot be read: %s", wid, ref.slug, exc)
                 continue
             if isinstance(data, dict) and data.get("gateway_profile") == profile and "pending" in data:
                 rows.append(data["pending"])

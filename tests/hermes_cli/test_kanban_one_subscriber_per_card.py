@@ -237,7 +237,7 @@ def test_dedupe_all_boards_one_bad_board_still_scans_the_rest(board, capsys, mon
     real_connect = kb.connect_closing
 
     def connect(*a, board=None, **k):
-        if board == "bad":
+        if getattr(board, "slug", board) == "bad":
             raise sqlite3.DatabaseError("file is not a database")
         return real_connect(*a, **k)
     monkeypatch.setattr(kb, "connect_closing", connect)

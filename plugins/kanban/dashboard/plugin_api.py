@@ -1665,9 +1665,8 @@ def list_boards(include_archived: bool = Query(False)):
     with _value_error_400():
         boards = kanban_db.list_boards(include_archived=include_archived)
     project_name = _project_names()
-    # Enumeration: this enrich loop asks every board on disk for its counts; the extent spans the
-    # body so a per-board call added here later is covered without anyone remembering.
-    for b in kanban_db.enumerating_each(boards):
+    # Each row reads the board's own file: no open here may go by name, which a pin on another board refuses.
+    for b in boards:
         b["counts"] = _board_counts(b["slug"])
         # Live cards only — archived tasks are hidden from every default board view,
         # so counting them in the switcher badge would visibly disagree.

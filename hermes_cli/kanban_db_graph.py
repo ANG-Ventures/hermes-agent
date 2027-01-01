@@ -4,6 +4,7 @@ import sqlite3
 import time
 from typing import Any, Optional
 from hermes_cli import kanban_db as _kb
+from hermes_cli.kanban_board_ref import BoardRef
 from hermes_cli.kanban_event_status import STATUS_CHANGING_KINDS
 from hermes_cli.kanban_loop_host import BOOKED, STOP_WAIT, question_block, stop_wait
 
@@ -292,7 +293,7 @@ def decompose_triage_task(
 _LANE_STATUSES = ("todo", "ready", "running", "review", "blocked")
 
 
-def lane_cards(board: str, assignee: str) -> list[dict[str, Any]]:
+def lane_cards(board: str | BoardRef, assignee: str) -> list[dict[str, Any]]:
     """``assignee``'s open cards on ``board`` that wait on no other card, each with ``waiting``: the titles of
     the open cards it holds back. Read-only."""
     from hermes_cli.kanban_db_connect import connect_closing

@@ -29,6 +29,7 @@ from gateway.kanban_home_link import unit_key
 from gateway.kanban_notify_failures import format_timed_out_notice, is_capped_error
 from gateway.kanban_watchers_common import _to_thread_process_service, logger
 from gateway.wake import session_owned_by_profile
+from hermes_cli.kanban_board_ref import BoardRef, swept
 from hermes_cli.kanban_db_busy_cap import busy_wait_capped
 
 
@@ -1075,16 +1076,14 @@ class _Collector:
             return self._collect_at_home(pointer)
         # Enumerate every board on disk, but poll each resolved DB path once. Multiple slugs can point at the same
         # DB when HERMES_KANBAN_DB pins the board path; without this guard one gateway could collect the same
-        # subscription/event more than once before advancing the cursor. The extent spans each loop BODY, not just
-        # the path resolve: the body's `count_notify_subs(board=slug)` and `connect(board=slug)` re-resolve
-        # internally and would otherwise land outside it.
+        # subscription/event more than once before advancing the cursor. Each board is opened through its handle;
+        # `_pin_first` is for what the body still resolves by name.
         kb = self.kb
         seen_db_paths: set[str] = set()
-        for board_meta in kb.enumerating_each(kb.sweep_boards()):
-            slug = board_meta.get("slug") or kb.DEFAULT_BOARD
-            db_path = board_meta.get("db_path")
+        for ref in swept(kb.sweep_boards()):
+            slug = ref.slug
             try:
-                resolved_db_path = str(Path(db_path).expanduser().resolve()) if db_path else str(kb.kanban_db_path(slug).resolve())
+                resolved_db_path = str(ref.db_path.resolve())
             except Exception:  # health: allow BLE001 -- a board whose path will not resolve is still polled, keyed by its slug
                 resolved_db_path = f"slug:{slug}"
             if resolved_db_path in seen_db_paths:
@@ -1092,7 +1091,8 @@ class _Collector:
                 continue
             seen_db_paths.add(resolved_db_path)
             try:
-                self.collect_board(slug)
+                with _pin_first():
+                    self.collect_board(ref)
             except Exception as exc:  # health: allow BLE001 -- the claims of the boards before it are still delivered
                 logger.warning("kanban notifier: board %s skipped this tick: %s", slug, exc)
         return self.deliveries
@@ -1208,21 +1208,21 @@ class _Collector:
 
     # -- the board on this computer --
 
-    def _board_has_subs(self, slug: str) -> bool:
+    def _board_has_subs(self, ref: BoardRef) -> bool:
         """Zero-subscription early exit: a cheap read-only probe BEFORE the writable `connect()`. A board with no
         subscriptions has nothing to notify, and the writable open (schema init/migration on first open, WAL/-shm
         sidecars, checkpoint traffic) is the per-tick cost this skip avoids. A probe failure falls back to the
         writable open."""
         try:
             count = _kbn().count_notify_subs(
-                board=slug, notifier_profiles=self.notifier_profiles, include_unowned=self.include_unowned)
+                ref.db_path, notifier_profiles=self.notifier_profiles, include_unowned=self.include_unowned)
         except Exception as exc:
             logger.debug("kanban notifier: read-only subscription probe failed "
-                         "for board %s (%s); falling back to writable open", slug, exc)
+                         "for board %s (%s); falling back to writable open", ref.slug, exc)
             return True
         if count == 0:
             logger.debug("kanban notifier: board %s has no subscriptions owned by %s; skipping open",
-                         slug, sorted(self.notifier_profiles))
+                         ref.slug, sorted(self.notifier_profiles))
         return count != 0
 
     def _gc_stale_subs(self, conn: Any, slug: str) -> None:
@@ -1440,13 +1440,14 @@ class _Collector:
         return self._delivery({"wake": wake, "sub": sub, "old_cursor": old_cursor, "cursor": cursor, "events": events,
                                "task": task, "board": slug}, extra, facts)
 
-    def collect_board(self, slug: str) -> None:
+    def collect_board(self, ref: BoardRef) -> None:
         """Claim events on one board, appending delivery dicts to ``deliveries``."""
         from hermes_cli.kanban_db_ioerr import note_board_ioerr
-        if not self._board_has_subs(slug):
+        slug = ref.slug
+        if not self._board_has_subs(ref):
             return
         try:
-            conn = self.kb.connect(board=slug)
+            conn = self.kb.connect(board=ref)
         except Exception as exc:
             logger.debug("kanban notifier: cannot open board %s: %s", slug, exc)
             note_board_ioerr(exc, where="notifier:connect", board=slug)
