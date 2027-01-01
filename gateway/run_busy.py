@@ -347,9 +347,8 @@ def steer_with_provenance(agent: Any, verb: Any, text: str, *, internal: bool, e
             _RECORDING.active = False
         if accepted and lock is not None:
             consent = _steer_consent(event, internal)   # bound to the turn it arrived in
-            row = getattr(agent, "_turn_user_row", None)
-            _record_steer_entry(agent, text, internal=internal, fresh=fresh, record=record,
-                                consent=(row, *consent) if consent else None,   # no row: for the leftover alone
+            row = getattr(agent, "_turn_user_row", None)   # none: the consent is for the leftover alone
+            _record_steer_entry(agent, text, internal=internal, fresh=fresh, record=record, consent=(row, *consent) if consent else None,
                                 made_of=inbound_record.sent(event) if event is not None and not internal else ())
     return accepted
 

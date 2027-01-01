@@ -209,6 +209,9 @@ def _take_media(runner: Any, session_key: str) -> list[dict]:
 
 def _put_back(runner: Any, session_key: str, media: list[dict]) -> None:
     """The turn runs here after all (its pin was taken off while it was prepared): its agent looks for them there."""
+    if not media:
+        return
+
     def of(kind: str) -> list[str]:
         return [item["path"] for item in media if item["kind"] == kind]
     state = runner._session_state(session_key).persistent
@@ -774,8 +777,7 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
                 if not {delivery["id"] for delivery in _deliveries(entry)} <= set(result["left_out"])]
         if result is None:      # it runs here: what the chat is owed goes out before its reply
             await refused_own()
-            if media and still_current():
-                _put_back(runner, session_key, media)
+            _put_back(runner, session_key, media if still_current() else [])
             # A message an earlier kill left unsent is a row of the record this chat now runs on.
             left = await asyncio.to_thread(waiting, home, session_id)
             if left and await asyncio.to_thread(_write_held, store, home, session_id, left):
