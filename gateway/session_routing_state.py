@@ -115,7 +115,7 @@ class RoutingIndexState:
     outage_moves: dict[str, list[str]] = field(default_factory=dict)
     outage_moved_keys: set[str] = field(default_factory=set)  # every key in those lists: each row has one owner
     shared_slack_moves: dict[str, str] = field(default_factory=dict)  # key -> the old key that a route had left before it
-    disputed_file_routes: set[str] = field(default_factory=set)  # the session's own row names another workspace
+    disputed_file_routes: dict[str, SessionEntry] = field(default_factory=dict)  # the session's row names another workspace
     # Sessions given back whose rows still name the claimer, each with its owner's route once that is known.
     undone_claims: dict[str, Optional[SessionEntry]] = field(default_factory=dict)
     reconcile_in_progress: bool = False
@@ -154,8 +154,9 @@ class RoutingIndexState:
         file vouches for: a *finished_file*'s if unchanged here, and one whose session is another workspace's."""
         baseline = self.routing_fallback_baseline or {}
         only_file = [key for key in baseline.keys() - durable if key in current]
+        # The route itself, not its session id: a compression moves that, a /new or /resume makes another route.
         disputed = [key for key in only_file if key in self.disputed_file_routes
-                    and current[key]["session_id"] == baseline[key]["session_id"]]
+                    and self.entries.get(key) is self.disputed_file_routes[key]]
         unchanged = [key for key in only_file if finished_file and current[key] == baseline[key]
                      and not getattr(self.entries.get(key), "touched", None)]
         self.drop_routes_locked(disputed + unchanged)
