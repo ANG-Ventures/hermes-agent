@@ -24,7 +24,7 @@ from contextlib import nullcontext, suppress
 from contextvars import Context, copy_context
 from agent.async_utils import consume_detached_task_result
 from session_rules.shared_turns import each_shared_row_marked
-from gateway import inbound_record, inbox_log, kanban_wake_carry, owner_inbox_note
+from gateway import inbound_record, inbox_log, kanban_wake_carry, kanban_wake_freshness, owner_inbox_note
 from gateway.bot_peer_notices import automatic_notices_allowed
 from gateway.config import Platform
 from gateway.fabric_turn import run_off_host
@@ -1768,7 +1768,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         leftover = MessageEvent(text=text, message_type=MessageType.TEXT, source=source, metadata=dict(meta or {}),
                                 message_id=inbound_record.leftover_message_id(meta), channel_prompt=channel_prompt,
                                 _said=inbound_record.leftover_said(meta, source) or (), **inbound_record.leftover_writers(meta, source))
-        leftover._leftover_steer = True
+        leftover._leftover_steer, leftover._steered_wakes = True, inbound_record.steered_wakes(meta)
         return leftover
 
     def _insert_leftover_steer(self, result: Any, adapter: Any, source: SessionSource, session_key: str,
@@ -2689,8 +2689,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                     _steer_meta = leftover_steer_display_metadata(_steer_agent, _stale_steer)
                     if (leftover_steer_is_internal(_steer_agent, _stale_steer)
                             or self._held_steer_is_a_command(_stale_steer)):
-                        logger.info("Discarding the leftover /steer of stale turn %s (internal or a command)",
-                                    session_key)
+                        logger.info("Discarding the leftover /steer of stale turn %s (internal or a command)", session_key)
+                        kanban_wake_freshness.log_steer_dropped(_steer_meta, "left unread by a turn that was stopped")
                     else:
                         queue_mgmt.hold_leftover_steer(self, session_key, self._leftover_steer_event(
                             _stale_steer, _steer_meta, source, turn_ctx.channel_prompt),
