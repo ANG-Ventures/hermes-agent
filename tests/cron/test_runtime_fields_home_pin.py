@@ -36,6 +36,7 @@ HOME_PIN = frozenset({
     "canonical_completions",
     "last_outcome",
     "quota_hold_deadline",
+    "manual_run_restore_at",
 })
 HOME_REPEAT_COMPLETED = "repeat.completed"
 
