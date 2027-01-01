@@ -23,6 +23,7 @@ import os
 import re
 import secrets
 import sqlite3
+import threading
 import time
 import zlib
 from dataclasses import asdict, dataclass, field, fields, replace
@@ -172,10 +173,81 @@ def _open_read_only(path: Path) -> Iterator[sqlite3.Connection]:
         yield conn
 
 
+class _IdleConnection:
+    """One connection that a process which reads the store again keeps open, so that no read is the last close of the
+    file: macOS writes the whole ``-shm`` to the drive at each of those (36 KB a read, 348 GB a day in the gateway).
+
+    It is never read from after its first statement, so it has no read transaction and a checkpoint can finish. A read
+    never depends on it: where it cannot be opened, the read says what is wrong.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._seen: Optional[tuple] = None  # the file of the last read
+        self._files: Optional[tuple] = None  # what _conn has open
+        self._conn: Optional[sqlite3.Connection] = None
+
+    @staticmethod
+    def _identity(path: Path) -> Optional[tuple]:
+        """The store and its ``-shm``: a copy made over the file in place keeps its inode, without the sidecars."""
+        try:
+            main = same_file(path)
+            return main and (path, main, same_file(path.with_name(path.name + "-shm")))
+        except OSError:
+            return None
+
+    def before_read(self, path: Path) -> None:
+        with self._lock:
+            now = self._identity(path)
+            if self._conn is not None:
+                if now == self._files:
+                    return
+                self._conn.close()  # the file was removed, replaced or restored
+                self._conn = None
+            again = now is not None and self._seen == now[:2]
+            self._seen = now and now[:2]
+            if again:
+                self._open(path)
+
+    def _open(self, path: Path) -> None:
+        try:
+            conn = connect_tracked(read_only_db_uri(path), uri=True, timeout=0, tracking_path=path,
+                                   check_same_thread=False)  # whichever thread reads next may close it
+        except sqlite3.Error:
+            return
+        try:
+            conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()  # opens the -shm
+        except sqlite3.Error:
+            conn.close()
+            return
+        files = self._identity(path)
+        if files is None or files[:2] != self._seen:  # replaced meanwhile
+            conn.close()
+            return
+        self._conn, self._files = conn, files
+
+
+_idle = _IdleConnection()
+_inherited: list[_IdleConnection] = []
+
+
+def _reset_after_fork() -> None:
+    """SQLite forbids a child to use or close its parent's connection, and the lock may be held by a thread that the
+    child does not have."""
+    global _idle
+    _inherited.append(_idle)
+    _idle = _IdleConnection()
+
+
+if hasattr(os, "register_at_fork"):  # POSIX only
+    os.register_at_fork(after_in_child=_reset_after_fork)
+
+
 @contextlib.contextmanager
 def _read() -> Iterator[sqlite3.Connection]:
     """Read-only, so a read never creates the file and an absent one is an error, not an empty store."""
     path = conversations_db_path()
+    _idle.before_read(path)
     with _available(path), _open_read_only(path) as conn:
         conn.row_factory = sqlite3.Row
         if (version := _version(conn)) < _USER_VERSION:

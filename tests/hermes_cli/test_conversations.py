@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import sqlite3
 import stat
 import subprocess
@@ -15,6 +16,7 @@ import pytest
 from gateway.config import Platform
 from gateway.session import SessionSource, build_session_key
 from hermes_cli import conversations as store
+from hermes_cli.sqlite_safe_read import has_live_connection, process_holds_open_fd
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -373,3 +375,74 @@ def test_two_processes_that_upsert_one_key_get_one_id():
             racer.wait()
     assert first == second
     assert len(set(first)) == 20
+
+
+# --- the idle connection: no read is the last close of the file (t_89934a89) ---------------------------------------
+
+
+def test_a_process_that_reads_again_keeps_the_file_open_and_blocks_no_checkpoint():
+    cid, path = _upsert(session="s1"), store.conversations_db_path()
+    store.get(cid)
+    assert not has_live_connection(path), "a process that reads once keeps nothing open"
+    readers = [threading.Thread(target=store.get, args=(cid,)) for _ in range(8)]
+    for reader in readers:
+        reader.start()
+    for reader in readers:
+        reader.join()
+    assert has_live_connection(path)
+    _upsert(session="s2")
+    assert store.get(cid).current_session_id == "s2"
+    assert _rows("PRAGMA wal_checkpoint(TRUNCATE)") == [(0, 0, 0)], "the idle connection holds a read transaction"
+    assert path.with_name(path.name + "-wal").stat().st_size == 0
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows cannot replace an open file")
+@pytest.mark.parametrize("how", ["replaced", "copied over in place", "removed"])
+def test_the_idle_connection_lets_go_of_a_file_that_is_not_the_store_any_more(tmp_path, how):
+    cid, path = _upsert(session="s1"), store.conversations_db_path()
+    _rows("PRAGMA wal_checkpoint(TRUNCATE)")
+    backup = shutil.copy(path, tmp_path / "backup.db")
+    _upsert(session="s2")
+    store.get(cid), store.get(cid)
+    shm = path.with_name(path.name + "-shm")
+    os.link(shm, tmp_path / "old-shm")
+    assert process_holds_open_fd(tmp_path / "old-shm")
+    for name in ("-wal", "-shm"):
+        path.with_name(path.name + name).unlink()
+    if how == "replaced":
+        os.replace(backup, path)
+    elif how == "removed":
+        path.unlink()
+    else:
+        path.write_bytes(Path(backup).read_bytes())
+    if how == "removed":
+        with pytest.raises(store.ConversationStoreUnavailable):
+            store.get(cid)
+        assert not path.exists()
+    else:
+        assert [store.get(cid).current_session_id for _ in range(3)] == ["s1"] * 3
+        assert has_live_connection(path)
+    assert not process_holds_open_fd(tmp_path / "old-shm")
+
+
+_FORK = """
+import os, sys, threading
+from hermes_cli import conversations as store
+cid = sys.argv[1]
+store.get(cid), store.get(cid)
+kept = store._idle._conn
+assert kept is not None
+store._idle._lock.acquire()  # as another thread of the parent may at the fork
+pid = os.fork()
+if pid == 0:
+    ok = store.get(cid) and store.get(cid) and store._idle._conn not in (None, kept)
+    os._exit(0 if ok else 1)
+store._idle._lock.release()
+assert os.waitpid(pid, 0)[1] == 0
+assert store.get(cid) and store._idle._conn is kept
+"""
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="POSIX fork only")
+def test_a_fork_child_reads_through_its_own_connection():
+    subprocess.run([sys.executable, "-c", _FORK, _upsert()], cwd=REPO, check=True, timeout=60)
