@@ -994,7 +994,7 @@ def report_started(conn, task_id: str, run_id: Optional[int], door: Optional[Map
             (rid, via), owner = run_reservation(conn, task_id, run_id), CONSUMER
         if rid is None:
             return
-        own = None if via == VIA_ALLOC_CLIENT else ledger_root() / placement.RESERVATIONS_REL
+        own = None if via == VIA_ALLOC_CLIENT else ledger_root()
 
         def tell() -> None:
             why = "no answer, or no live row"
@@ -1002,11 +1002,11 @@ def report_started(conn, task_id: str, run_id: Optional[int], door: Optional[Map
                 if own is None:
                     told = alloc_client.started(rid, ref, consumer=owner)
                 else:
-                    told = placement.started(rid, ref, owner=owner, path=own) is not None
-            except (placement.PlacementError, OSError) as exc:
+                    told = placement.started(rid, ref, owner=owner, root=own) is not None
+            except Exception as exc:  # health: allow BLE001 -- as release_reservation: the worker runs, the TTL bounds it
                 told, why = False, str(exc)
             if not told:
-                _log.debug("kanban: %s did not record %s as started (reservation %s): %s",
+                _log.debug("kanban: the ledger of %s did not record %s as started (reservation %s): %s",
                            own or "allocd", ref, rid, why)
 
         threading.Thread(target=contextvars.copy_context().run, args=(tell,), name=f"alloc-started-{ref}").start()
