@@ -1,4 +1,5 @@
 """An explicit /yolo OFF on a local session survives a cold owner restore of its creation receipt."""
+import asyncio
 import json
 from datetime import datetime, timedelta
 from types import SimpleNamespace
@@ -156,6 +157,7 @@ def start(tmp_path, monkeypatch):
         store._ensure_loaded()  # the index is loaded before the client comes back
         runner = SimpleNamespace(session_store=store, _session_db=store.persistence, adapters={}, _draining=False)
         authority = start.authority = await initialize_session_authority(runner, profile_id='fixture', instance_id=instance)
+        await asyncio.gather(*getattr(authority, '_mutation_tasks', None) or ())
         live = authority.sessions[create_local_session(authority, actor, params).session_id]
         routes.add(live.route)
         policy = local_adapter(authority).policies[live.source.chat_id]
@@ -168,11 +170,13 @@ def start(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('mirrored', [False, True])
 @pytest.mark.parametrize('shape', ['plain', 'compacted', 'never used'])
-async def test_a_new_state_db_does_not_bring_a_revoked_launch_yolo_back(tmp_path, start, shape):
+async def test_a_new_state_db_does_not_bring_a_revoked_launch_yolo_back(tmp_path, start, shape, mirrored):
     """sessions.json is older than the `/yolo off`; state.db, which had it, was moved away. The client creates its
     session again with ``--yolo``. *compacted*: the file names a compression child, which the new state.db does not
-    know. *never used*: the file's entry is over a day old and had no turn, so the load prunes it."""
+    know. *never used*: the file's entry is over a day old and had no turn, so the load prunes it. *mirrored*: that
+    prune also takes the route out of sessions.json."""
     from hermes_constants import get_hermes_home
 
     first, route, enabled = await start('first', write_sessions_json=True)
@@ -190,14 +194,21 @@ async def test_a_new_state_db_does_not_bring_a_revoked_launch_yolo_back(tmp_path
     for part in get_hermes_home().glob('state.db*'):
         part.rename(tmp_path / part.name)
 
-    second, again, enabled = await start('second')
+    second, again, enabled = await start('second', write_sessions_json=mirrored)
     assert again == route
     assert enabled is False, 'a new state.db revived a revoked --yolo'
-    second.close_all_db_handles()
+    target = second.lookup_by_session_key(route).session_id
+    second.close_all_db_handles()  # killed: no save of the whole index
+
+    third, _, enabled = await start('third', write_sessions_json=mirrored)
+    assert enabled is False, 'the next start revived a revoked --yolo'
+    assert third.lookup_by_session_key(route).session_id == target != 'child'
+    third.close_all_db_handles()
 
 
 @pytest.mark.asyncio
-async def test_a_lost_route_does_not_bring_a_revoked_launch_yolo_back(start):
+@pytest.mark.parametrize('mirrored', [False, True])
+async def test_a_lost_route_does_not_bring_a_revoked_launch_yolo_back(start, mirrored):
     """A repair of state.db kept the session, its receipt and the record that sessions.json is finished, and lost the
     route with its `/yolo off`. The finished file is not imported, but it still shows that there was a route."""
     first, route, enabled = await start('first', write_sessions_json=True)
@@ -211,13 +222,19 @@ async def test_a_lost_route_does_not_bring_a_revoked_launch_yolo_back(start):
     rows = second._routing_persistence.routing
     scope = second._routing_scope()
     kept = {key: row for key, row in rows.load_routing_entries(routing_scope=scope).items() if key != route}
+    long_ago = (datetime.now() - timedelta(days=2)).isoformat()
+    stub = {**second.lookup_by_session_key(route).to_dict(), 'session_key': 'agent:main:telegram:dm:1',
+            'session_id': 'never-saved', 'platform': 'telegram', 'origin': None,
+            'created_at': long_ago, 'updated_at': long_ago}
+    kept[stub['session_key']] = json.dumps(stub)  # the load prunes it, and that save rewrites a mirrored file
     rows.replace_routing_entries(kept, routing_scope=scope)
     second.close_all_db_handles()
 
-    third, again, enabled = await start('third')
-    assert again == route
-    assert enabled is False, 'a lost route revived a revoked --yolo'
-    third.close_all_db_handles()
+    for instance in ('third', 'fourth'):
+        store, again, enabled = await start(instance, write_sessions_json=mirrored)
+        assert again == route
+        assert enabled is False, f'a lost route revived a revoked --yolo at the {instance} start'
+        store.close_all_db_handles()
 
 
 def _edit_row(store, route, **changes):

@@ -366,7 +366,8 @@ def test_a_masked_restart_masks_the_card_entries_too(env, monkeypatch, said):  #
             "kanban_wake_cards": [{**entry, "text": text.split("\n\n[")[0]}]}
     with _cfg(**{KNOB: True}):
         masked, fields = inbound_record.spooled(None, {"metadata": meta}, read.source, text)
-    assert VISA not in masked and VISA not in str(fields["metadata"]) and "817" not in str(fields["metadata"])
+    assert VISA not in masked and VISA not in str(fields["metadata"])
+    assert '"cvc":817' not in str(fields["metadata"])   # not a bare 817: the metadata holds epoch times
     assert VISA in meta["kanban_wake_cards"][0]["text"]   # the live event is not touched
     monkeypatch.setattr(fresh, "read_status", lambda board, task_id: "archived")
     assert fresh.filter_event(_spooled(read, masked, fields["metadata"]))
