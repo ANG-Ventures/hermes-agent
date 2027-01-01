@@ -238,9 +238,10 @@ async def credit_interrupted_progress(runner: Any, *, draining: set[str] | None 
             if checkpoint:
                 unwritten.add(key)
                 async with writer:
-                    await asyncio.to_thread(_credit_progress, path, runner._get_auto_resume_attempt_store(),
-                                            key, checkpoint, draining is not None)
-                unwritten.discard(key)
+                    credited = await asyncio.to_thread(_credit_progress, path, runner._get_auto_resume_attempt_store(),
+                                                       key, checkpoint, draining is not None)
+                if credited:
+                    unwritten.discard(key)
         except Exception:
             logger.debug("Cannot verify interrupted progress for %s", key, exc_info=True)
 
@@ -258,18 +259,19 @@ async def credit_interrupted_progress(runner: Any, *, draining: set[str] | None 
                        " ".join(sorted(unread)) or "none", " ".join(sorted(unwritten)) or "none")
 
 
-def _credit_progress(path: Path, store: Any, key: str, checkpoint: int, draining: bool) -> None:
+def _credit_progress(path: Path, store: Any, key: str, checkpoint: int, draining: bool) -> bool:
+    """False when the attempt store could not take the credit: new progress then stays uncredited."""
     from gateway.run import _restart_failure_counts_lock
 
     with _COUNTS_LOCK, _restart_failure_counts_lock(path):
         entries = _load(path)
         entry = entries.get(key)
         if not entry or entry.get("armed"):
-            return
+            return True
 
         applied = entry.get("progress_rowid", 0)
         if checkpoint < applied or not (entry.get("strike") or entry.get("replay_marks") or applied == checkpoint):
-            return
+            return True
 
         def apply_breaker_credit(count: int) -> int:
             if applied == checkpoint:
@@ -286,7 +288,8 @@ def _credit_progress(path: Path, store: Any, key: str, checkpoint: int, draining
             _write_entries(path, entries, fsync_dir=True)
             return count
 
-        store.credit_progress(key, checkpoint, apply_breaker_credit)
+        # A checkpoint the breaker was already reset for is no new progress, whatever the store says.
+        return store.credit_progress(key, checkpoint, apply_breaker_credit) or applied == checkpoint
 
 
 def suspend_stuck_loop_sessions(path: Path, store: Any, threshold: int) -> int:
