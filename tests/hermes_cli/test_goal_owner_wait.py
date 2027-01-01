@@ -108,6 +108,12 @@ def test_the_date_wakes_also_with_check_ins_off(mgr):
     assert [round(at) for at, _ in wakes(mgr, 5)] == [2]
 
 
+def test_the_date_wakes_with_check_ins_off_for_the_whole_gateway(mgr):
+    mgr.wait_on_owner("", at := mgr.clock["t"] + 2 * H)
+    assert mgr.idle_wake_prompt(at - 1, checkin_minutes=0) is None
+    assert status_due.GOAL_OWNER_DATED_LINE in mgr.idle_wake_prompt(at, checkin_minutes=0)
+
+
 def test_a_silent_turn_at_the_date_does_not_start_the_wait_again(mgr):
     mgr.wait_on_owner("", mgr.clock["t"] + 2 * H)
     wakes(mgr, 2)
@@ -188,6 +194,14 @@ def test_the_switch_ends_a_long_wait_and_the_check_ins_come_back(mgr, dated, rea
     found = wakes(mgr, 2)
     assert found and not any(status_due.GOAL_OWNER_DATED_LINE in p for _, p in found)
     assert _again(mgr).state.waiting_on_owner is None
+
+
+def test_a_stale_reader_with_the_switch_on_disk_keeps_the_newer_goal(mgr):
+    mgr.wait_on_owner(ITEMS)
+    _again(mgr).set("review the budget")
+    mgr.switch.touch()
+    assert not mgr.is_waiting()
+    assert _again(mgr).state.goal == "review the budget"
 
 
 def test_the_switch_is_read_before_the_date(mgr):
