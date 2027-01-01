@@ -356,8 +356,8 @@ def _combined(events: list) -> Any:
     digest._wake_digest["waited"] = True
     cards = []
     for event in events:
-        if any(holds_read(card) for card in event.metadata.get(META_KEY) or ()):   # also one without the marker
-            event.metadata = {**event.metadata, CHILD_READ_KEY: True}
+        if any(holds_read(card) for card in event.metadata.get(META_KEY) or ()):
+            event.metadata.update({CHILD_READ_KEY: True})   # also one without its producer's marker
         event.metadata = {**event.metadata, **whole_line(event)}
         if any(card.get("handback_action") == STRAIGHT for card in event.metadata.get(META_KEY) or ()):
             event.metadata[CHILD_READ_KEY] = False   # its line says all of it: no copy below the card lines

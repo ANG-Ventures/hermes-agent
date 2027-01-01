@@ -88,7 +88,8 @@ async def test_only_the_open_card_keeps_its_line(chat):
 @pytest.mark.parametrize("kept", [
     {"closed_news": True}, {"kind": "completed"},
     {"text": READ, "sub": "boomerang", "delegation_id": "del-1", "action": "surface"},
-], ids=["owner-notice", "its-own-close", "helpers-read"])
+    {"text": "finding 1", "delegation_id": "del-1", "action": "surface"},
+], ids=["owner-notice", "its-own-close", "helpers-read", "a-read-without-the-marker"])
 async def test_a_closed_card_with_news_or_a_read_keeps_its_line(chat, kept):
     closed, other = _cards(2)
     await _all_in_one_digest(chat, ([closed], kept), ([other], {}))
