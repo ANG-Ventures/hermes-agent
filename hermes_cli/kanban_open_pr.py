@@ -674,6 +674,21 @@ def _binds(closed_ref, subject: set, *, sole: bool) -> bool:
     return (closed_ref.repo.lower(), closed_ref.number) in subject or (None, closed_ref.number) in subject
 
 
+def superseder_targets(*texts: Optional[str], superseded_by: Optional[str] = None) -> list:
+    """``(target, subject_keys)`` of every superseder token in ``texts`` and ``superseded_by``, bound by clause.
+    The closed-unmerged gate and the SHA content check both read the binding here."""
+    bound: list = []
+    for text in texts:
+        bound += [(m.group(1), subj) for m, subj in _bound_matches(text, _SUPERSEDE_RE)]
+    if isinstance(superseded_by, str):
+        tokens = _bound_matches(superseded_by, _SUPERSEDE_RE)
+        if tokens:
+            bound += [(m.group(1), subj) for m, subj in tokens]
+        else:  # --superseded-by IS the token: every ref/sha in it is an unattributed target
+            bound += [(t, set()) for t in _TARGET_RE.findall(superseded_by)]
+    return list(dict.fromkeys((t, frozenset(s)) for t, s in bound))
+
+
 def _unsuperseded(closed, *texts: Optional[str], superseded_by: Optional[str] = None,
                   query_fn: Optional[QueryFn] = None, sha_check: Optional[ShaCheckFn] = None) -> list:
     """The closed refs NOT covered by a SUPERSEDED-BY/RE-CARRIED-AS token naming merged work FOR THEM.
@@ -686,16 +701,7 @@ def _unsuperseded(closed, *texts: Optional[str], superseded_by: Optional[str] = 
     if sha_check is None and not os.environ.get("PYTEST_CURRENT_TEST"):
         sha_check = sha_on_default
     sole = len(closed) == 1
-    bound: list = []  # (target, subject)
-    for text in texts:
-        bound += [(m.group(1), subj) for m, subj in _bound_matches(text, _SUPERSEDE_RE)]
-    if isinstance(superseded_by, str):
-        tokens = _bound_matches(superseded_by, _SUPERSEDE_RE)
-        if tokens:
-            bound += [(m.group(1), subj) for m, subj in tokens]
-        else:  # --superseded-by IS the token: every ref/sha in it is an unattributed target
-            bound += [(t, set()) for t in _TARGET_RE.findall(superseded_by)]
-    bound = list(dict.fromkeys((t, frozenset(s)) for t, s in bound))[:MAX_LOOKUPS_PER_COMPLETION]
+    bound = superseder_targets(*texts, superseded_by=superseded_by)[:MAX_LOOKUPS_PER_COMPLETION]
     return [c for c in closed
             if not any(_binds(c, subj, sole=sole)
                        and supersedes(c, t, query_fn=query_fn, sha_check=sha_check) for t, subj in bound)]
