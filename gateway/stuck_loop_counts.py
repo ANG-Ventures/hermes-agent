@@ -22,6 +22,10 @@ logger = logging.getLogger(__name__)
 
 # Nothing re-acquires it while held, so a plain Lock suffices.
 _COUNTS_LOCK = threading.Lock()
+# A stop gives up crediting here: its watchdog exits the process at 50 s, and the resume marks come after this.
+STOP_CREDIT_LIMIT_S = 10.0
+# The store has 8 read connections. A read beyond them waits for the writer lock and fails after 5 s (t_d4b54307).
+_CREDIT_READERS = 4
 # One interrupted turn: (conversation stamp, turn token); token is None when no live marker was captured.
 Strike = tuple[str, Optional[str]]
 
@@ -174,10 +178,15 @@ async def credit_interrupted_progress(runner: Any, *, draining: set[str] | None 
             continue
         due.append(entry)
 
+    readers = asyncio.Semaphore(_CREDIT_READERS)
+    unread = {entry.session_key for entry in due}
+
     async def credit(entry: Any) -> None:
         key = entry.session_key
         try:
-            rows = await runner._stored_message_rows(entry.session_id, session_key=key, last_turn=True)
+            async with readers:
+                rows = await runner._stored_message_rows(entry.session_id, session_key=key, last_turn=True)
+            unread.discard(key)
             checkpoint = resume_progress_checkpoint(rows)
             if checkpoint:
                 await asyncio.to_thread(_credit_progress, path, runner._get_auto_resume_attempt_store(),
@@ -186,7 +195,13 @@ async def credit_interrupted_progress(runner: Any, *, draining: set[str] | None 
             logger.debug("Cannot verify interrupted progress for %s", key, exc_info=True)
 
     # Together: on a busy gateway each read mostly waits for the GIL, and a stop cannot pay that once per chat.
-    await asyncio.gather(*map(credit, due))
+    try:
+        async with asyncio.timeout(None if draining is None else STOP_CREDIT_LIMIT_S):
+            await asyncio.gather(*map(credit, due))
+    except TimeoutError:
+        # Skipped: the reset of these chats' restart-failure streak. They are still marked and resumed.
+        logger.warning("Stop: no progress credit for %d of %d resumed chat(s), not read within %.0fs: %s",
+                       len(unread), len(due), STOP_CREDIT_LIMIT_S, " ".join(sorted(unread)))
 
 
 def _credit_progress(path: Path, store: Any, key: str, checkpoint: int, draining: bool) -> None:
