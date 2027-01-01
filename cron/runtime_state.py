@@ -729,22 +729,31 @@ def _rows_of(conn: sqlite3.Connection) -> Dict[str, Dict[str, Any]]:
     return _rows_and_unreadable(conn)[0]
 
 
+def _stored_fields(conn: sqlite3.Connection, where: str = "", args: tuple = ()) -> List[tuple]:
+    """``[(job_id, fields)]`` of job_runtime; fields None: not a JSON object, or a text that is not UTF-8, which would
+    otherwise fail the read of every row."""
+    conn.text_factory = _text_or_bytes
+    try:
+        stored = conn.execute(f"SELECT job_id, fields FROM job_runtime {where}", args).fetchall()
+    finally:
+        conn.text_factory = str
+    out = []
+    for job_id, text in stored:
+        if isinstance(job_id, _NotUtf8):
+            raise sqlite3.OperationalError("Could not decode to UTF-8 column 'job_id' of job_runtime")
+        try:  # not the bytes: json.loads guesses their encoding
+            value = None if isinstance(text, _NotUtf8) else json.loads(text)
+        except (TypeError, ValueError):
+            value = None
+        out.append((str(job_id), value if isinstance(value, dict) else None))
+    return out
+
+
 def _rows_and_unreadable(conn: sqlite3.Connection) -> tuple:
     """``(rows, unreadable_ids)``: every row that parses to a JSON object, and the ids of the rows
     that do not (counted, never silently dropped by a caller that deletes afterwards)."""
-    out: Dict[str, Dict[str, Any]] = {}
-    bad: List[str] = []
-    # As bytes: one text that is not UTF-8 would otherwise fail the read of every row.
-    for job_id, fields in conn.execute("SELECT job_id, CAST(fields AS BLOB) FROM job_runtime").fetchall():
-        try:
-            value = json.loads(fields)
-        except (TypeError, ValueError):
-            value = None
-        if isinstance(value, dict):
-            out[str(job_id)] = value
-        else:
-            bad.append(str(job_id))
-    return out, sorted(bad)
+    stored = _stored_fields(conn)
+    return {jid: row for jid, row in stored if row is not None}, sorted(jid for jid, row in stored if row is None)
 
 
 def row_texts(conn: sqlite3.Connection) -> Dict[str, str]:
@@ -780,14 +789,7 @@ def published_token(conn: sqlite3.Connection) -> Optional[int]:
 
 
 def read_row(conn: sqlite3.Connection, job_id: str) -> Optional[Dict[str, Any]]:
-    row = conn.execute("SELECT CAST(fields AS BLOB) FROM job_runtime WHERE job_id=?", (str(job_id),)).fetchone()
-    if row is None:
-        return None
-    try:
-        value = json.loads(row[0])
-    except (TypeError, ValueError):
-        return None
-    return value if isinstance(value, dict) else None
+    return next((row for _, row in _stored_fields(conn, "WHERE job_id=?", (str(job_id),))), None)
 
 
 def read_all(cron_dir: Path) -> Dict[str, Dict[str, Any]]:

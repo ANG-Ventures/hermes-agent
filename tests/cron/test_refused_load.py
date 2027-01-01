@@ -309,14 +309,18 @@ def test_hidden_job_keeps_the_runtime_only_the_mirror_can_give(tmp_path, records
     assert cj.get_job("job-a").items() >= RAN.items()
 
 
-def test_a_row_that_is_not_utf8_costs_only_that_job_its_runtime(tmp_path, records_on):
-    """0aefd21f56e1: like any other damaged row; a save afterwards still works and repairs it."""
-    _write(tmp_path, {"jobs.json": _text({"jobs": [B, _job("job-c")]})})
+@pytest.mark.parametrize("text", ["FF", "FFFE7B007D00"])
+def test_a_row_that_is_not_utf8_is_a_damaged_row(tmp_path, records_on, text):
+    """0aefd21f56e1, ad1dd2f8ff04 (UTF-16 for ``{}``): the other jobs load, that one takes the mirror's runtime, and a
+    save afterwards still works."""
+    ran_b = {**B, **RAN}
+    _write(tmp_path, {"jobs.json": _text({"jobs": [B, _job("job-c")]}), rs.RUNTIME_MIRROR_NAME: _text({"jobs": [ran_b]})})
     records_on(tmp_path)
     with rs.transaction(tmp_path / "cron") as conn:
         _row(conn, "job-c")
-        conn.execute("INSERT INTO job_runtime VALUES ('job-b', CAST(X'FF' AS TEXT), NULL, NULL, 1)")
+        conn.execute(f"INSERT INTO job_runtime VALUES ('job-b', CAST(X'{text}' AS TEXT), NULL, NULL, 1)")
+        assert rs.read_row(conn, "job-b") is None
     jobs = {j["id"]: j for j in cj.load_jobs()}
-    assert jobs.keys() == {"job-b", "job-c"} and jobs["job-c"].items() >= RAN.items()
+    assert jobs.keys() == {"job-b", "job-c"} and all(j.items() >= RAN.items() for j in jobs.values())
     cj.mark_job_run("job-b", True)
-    assert cj.get_job("job-b")["last_run_at"]
+    assert cj.get_job("job-b")["last_run_at"] > RAN["last_run_at"]
