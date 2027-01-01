@@ -19,7 +19,7 @@ after a crash cannot know whether the work survived, so it never replays.
    process on this host is gone, and which has no marker, is released and paged once. It is
    never replayed (``release_orphaned_claims``, before execution recovery). A one-shot is retired
    in the same save: the page asks for its re-run by hand, so no later scan may run it too. One
-   whose pending slot is not the one that run was for (``extra_fire.slot_unused``) stays due there,
+   whose pending slot is not the one that run was for (``extra_fire.left_slot``) stays due there,
    and a run-now queued since still runs (``extra_fire.request_waits``).
 """
 
@@ -302,9 +302,8 @@ def release_orphaned_claims() -> List[str]:
             owner = claim.get("by")
             unstarted = _unstarted_slot(job, owner)
             # A run-now ahead of the slot, or a one-shot moved since its run: the slot is still to come.
-            extra = extra_fire.is_extra(job)
             attempt = _claimed_attempt(job_id, claim) if _is_once(job) else {}
-            kept = _is_once(job) and (extra or extra_fire.slot_unused(job, attempt))
+            kept = _is_once(job) and extra_fire.left_slot(job, attempt)
             asked = not kept and extra_fire.request_waits(job, attempt)
             job["fire_claim"] = None
             if job.get("run_claim") is not None:
@@ -328,8 +327,6 @@ def release_orphaned_claims() -> List[str]:
             # Nothing ends this page, so its key names the one stop; without a readable time, the boot that found it.
             key = _cutoff_key(f"orphaned-{job_id}", _parse(claim.get("at")) or J._hermes_now())
             if kept:
-                if not extra_fire.slot_unused(job, attempt):  # moved behind the run-now: due now, so the next pass sees it
-                    extra_fire.settle(job, J._hermes_now().isoformat())
                 extra_fire.keep_slot(job, attempt)
             elif asked:
                 extra_fire.keep_request(job)

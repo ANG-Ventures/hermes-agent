@@ -236,3 +236,24 @@ def test_a_slot_moved_behind_a_lost_run_now_still_runs(home, clock, at, monkeypa
         end_script()
         _settle_script_outcomes()
     assert _replay(clock, jid) == [("08:53", None)]
+
+
+@MODES
+@pytest.mark.parametrize("stop", ["killed", "drained", "script killed"])
+def test_a_slot_moved_behind_a_lost_run_now_outlives_a_fresh_request(home, clock, at, monkeypatch, mode, stop):  # health: allow F811 -- pytest fixtures
+    """The boot finds the second run-now in its grace, and the first scan comes after it."""
+    jid = _reminder(home, mode, "script" if "script" in stop else "agent")
+    at("08:50:00")
+    run = _start(jid, manual=True)
+    at("08:50:10")
+    jobs.update_job(jid, {"schedule": "2026-12-28T08:49:50+00:00"})
+    at("08:50:20")
+    jobs.trigger_job(jid, ASKED)
+    at("08:50:30")
+    if stop == "drained":
+        assert shutdown_replay.mark_replay_pending(jid, fire_owner=run["fire_claim"]["by"], run_id=run["execution_id"])
+        executions.finish_execution(run["execution_id"], success=True)
+    at("08:51:00")
+    _reboot(monkeypatch)
+    at("08:53:00")
+    assert _replay(clock, jid) == [("08:53", None)]

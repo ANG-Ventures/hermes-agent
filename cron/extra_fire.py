@@ -162,6 +162,19 @@ def slot_unused(job: dict[str, Any], attempt: dict[str, Any]) -> bool:
     return claimed is not None and _instant_before(claimed, slot)
 
 
+def left_slot(job: dict[str, Any], attempt: dict[str, Any]) -> bool:
+    """``slot_unused`` while the dead claim is still on *job*: its stamp proves an extra fire, also when the slot was
+    moved behind it since. Such a slot is due now, so that the passes after this one see it without the claim."""
+    from cron.jobs import _hermes_now
+
+    if slot_unused(job, attempt):
+        return True
+    if (job.get("schedule") or {}).get("kind") != "once" or not is_extra(job):
+        return False
+    settle(job, _hermes_now().isoformat())
+    return True
+
+
 def asked_since(job: dict[str, Any], attempt: dict[str, Any]) -> bool:
     """A run-now queued after *attempt* was claimed: another run, whatever became of that one."""
     from cron.jobs import _parse_aware
@@ -232,7 +245,7 @@ def slot_used_or_release(job_id: str, attempt: dict[str, Any]) -> bool:
     from cron.jobs import _under_fire_fence, _with_job, save_jobs
 
     def apply(jobs, _i, job):
-        if slot_unused(job, attempt):
+        if left_slot(job, attempt):
             keep_slot(job, attempt)
         elif request_waits(job, attempt):
             keep_request(job)
