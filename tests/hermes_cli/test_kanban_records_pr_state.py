@@ -1164,7 +1164,7 @@ def test_the_wait_stays_in_the_repo_of_a_named_successor_that_is_reassigned(home
                                             (REPO.lower(),))] == waits
 
 
-@pytest.mark.parametrize('line', ['lands-after: #7', f'lands-after: {REPO}#7'])
+@pytest.mark.parametrize('line', ['lands-after: #7', f'lands-after: {REPO}#7', f'stacked-on: #7@{SHA}'])
 @pytest.mark.parametrize('recorded, ended, waits', [
     (20, None, [(HOME, 13)]),
     (20, 30, [(REPO.lower(), 12)]),   # the history of the finding: #13 is reassigned
@@ -1174,6 +1174,8 @@ def test_the_wait_stays_in_the_repo_of_a_named_successor_that_is_reassigned(home
 def test_a_successor_recorded_on_the_declaring_run_keeps_the_wait(home, monkeypatch, line, recorded, ended, waits):
     """Prism 296b8c5694d5: the park ends the run that wrote the line, and its hand-back dated the successor from the
     run's start, so the card seemed to have two PRs when the line was written."""
+    if line.startswith('stacked-on'):   # a branch is cut from its own repo
+        waits = [pr for pr in waits if pr[0] == REPO.lower()]
     boards.switch(home, links='off', prs='on')
     with kb.connect_closing() as c:
         tid, run = _builder(home, monkeypatch, c)
