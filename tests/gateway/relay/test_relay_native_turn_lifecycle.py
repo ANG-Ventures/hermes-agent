@@ -1061,15 +1061,26 @@ async def test_a_command_that_waits_for_its_answers_result_does_not_stop_the_rea
 
 @pytest.mark.asyncio
 async def test_commands_and_messages_of_a_chat_keep_their_order_and_stop_goes_first(tmp_path, monkeypatch):
-    gates = {text: asyncio.Event() for text in ('/help', '/stop')}
+    """/stop waits neither for a message still being taken in (a slow plugin hook) nor for a command."""
+    from gateway.platforms import webhook_ingress
+    real, gates = webhook_ingress.admit_producer, {text: asyncio.Event() for text in ('before them', '/help')}
+
+    async def admit(to, event):
+        if event.text in gates:
+            await gates[event.text].wait()
+        return await real(to, event)
+    monkeypatch.setattr(webhook_ingress, 'admit_producer', admit)
     async with _gateway(tmp_path, 'relay-command-order') as (runner, _authority, send, outgoing, adapter):
         executed, handled = _stub_model(runner, monkeypatch), _answering_commands(adapter, monkeypatch, gates)
-        for n, text in enumerate(('/help', '/status', '/stop now', 'after them')):
+        for n, text in enumerate(('before them', '/help', '/stop now', '/status', 'after them')):
             await send(f'1700000000.0006{n}0', 'D5', text)
         await async_wait_until(lambda: handled == [('/stop now', True)], timeout=10, what='/stop, ahead of both')
         await async_wait_until(lambda: _acked(outgoing) == ['buf-1700000000.000620'], timeout=10, what='its ACK')
         await send('1700000000.000650', 'D6', 'another chat')
         await async_wait_until(lambda: executed == ['another chat'], timeout=10, what='the other chat')
+        gates['before them'].set()
+        await async_wait_until(lambda: 'before them' in executed, timeout=10, what='the message before the commands')
+        assert [text for text, _ in handled] == ['/stop now']
         gates['/help'].set()
         await async_wait_until(lambda: 'after them' in executed, timeout=10, what='the message behind the commands')
         assert [text for text, _ in handled] == ['/stop now', '/help', '/status']

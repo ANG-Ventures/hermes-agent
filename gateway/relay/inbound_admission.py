@@ -87,9 +87,9 @@ def start_relay_command(adapter, event, dedupe_key):
     after ``holder_link.SEND_AGAIN_S``).
 
     It has its turn in the chat's lane, after what came before it. ``/stop`` does not: it runs at once, and a
-    message it overtook is refused when its own turn comes (``stale_generation``). What comes after any command,
-    ``/stop`` too, waits for it, but for no longer than an admission may take: one that hangs must not hold the
-    chat for good."""
+    message it overtook is refused when its own turn comes (``stale_generation``), a command it overtook still runs.
+    What comes after any command, ``/stop`` too, waits for it, but for no longer than an admission may take: one
+    that hangs must not hold the chat for good."""
     lane = (event.source.platform.value, event.source.chat_id)
     previous, began = adapter._admission_lanes.get(lane), []
     command = resolve_command(event.get_command() or '')

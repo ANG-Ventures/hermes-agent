@@ -155,6 +155,7 @@ platforms:
       url: http://127.0.0.1:18840 # the gateway's end of an ssh forward to the same port on the holder's computer
       bot_id: "1234567890"        # the bot's Discord user id
       gateway_id: my-gateway      # any name; both sides must use the same one
+      forwarded: true             # an ssh forward or a TLS proxy carries the link (default: false)
 ```
 
 On the holder's computer, make a directory with a `config.yaml` that has the gateway's `discord:` and
@@ -171,6 +172,19 @@ HERMES_HOME=/path/to/that/directory python -m fabric.connector
 It listens on the port of `url`, on its own loopback only, and speaks plain HTTP: the ssh forward is what encrypts
 the link. An `https://` address works only with a TLS proxy of yours in front of it. `curl http://127.0.0.1:18840/fabric/holder` there says
 whether Discord and the gateway are connected and how many messages wait.
+
+On each connection the gateway and the holder prove to each other that they have `GATEWAY_RELAY_SECRET`, and every line
+after that carries a seal made with it. A program that takes the gateway's port has no secret: it cannot post, type a
+message, or confirm one. Both set their `.env` to mode 0600 at start. `forwarded` must be the same on both sides:
+
+- `false` (default): gateway and holder on one computer, with nothing between them. The proof names the two ends of the
+  connection, so a program that passes the login on to the holder is refused. The holder logs each refusal
+  (`made that proof for another connection`).
+- `true`: an ssh forward or a proxy carries the link. The holder cannot tell one from a program that passes the link
+  on, and the link is not encrypted for it: such a program can read the messages, though it can change or add none.
+  Use it only where no one else can take the gateway's port.
+
+Update the gateway and the holder together: an older version on one side gets no link.
 
 To switch over, start the holder, wait for `"discord_ready": true`, set `connection` and restart the gateway at once.
 No message is lost; one sent while both are connected is answered twice. To go back, first see
