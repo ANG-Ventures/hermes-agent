@@ -1,0 +1,188 @@
+"""A chat whose adapter is down at boot: no message a Stop held may start before the owed reply is out.
+
+One gateway stops a chat with five queued messages and is killed. The next answers a fresh ``hello``, settles that
+turn as completed and is killed as its send begins, so the ledger owes the reply. Both are real processes. The third
+gateway runs here with the real boot and reconnect steps; its chat adapters connect before or after boot.
+"""
+import sqlite3
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from agent.turn_failure_copy import LOST_REPLY_NOTICE
+from evals.gateway_queue_switch import replay
+from gateway.config import Platform
+from gateway.platforms.base import SendResult
+from gateway.session_results import execution_result
+from tests.gateway.test_chat_reply_order import HeldAdapter, _chat, _ledger_states
+from tests.waiting import async_wait_until
+
+TELEGRAM, DISCORD = Platform.TELEGRAM, Platform.DISCORD
+HELD = [f'item{i}x' for i in range(5)]
+TWO_GATEWAYS = 'two gateway processes, one after another, on a loaded host'
+
+
+def _home():
+    from hermes_constants import get_hermes_home
+    return Path(get_hermes_home()).resolve()
+
+
+def _owe_a_reply(platform=TELEGRAM):
+    """Chat 42 of *platform*: five held messages, and a finished turn whose reply a killed gateway owes."""
+    replay.child(_home(), 'stop', platform=platform.value)
+    replay.child(_home(), 'hello-send', platform=platform.value)
+    assert _ledger_states()[-1] == 'attempting', 'the killed gateway owes the reply'
+
+
+async def _boot(monkeypatch, *platforms, late=True):
+    """The third gateway, past ``_start_finish_wiring``. ``seen[platform]``: each turn start and each text sent there."""
+    chat = await _chat(monkeypatch, adapter=HeldAdapter(platform=platforms[0]))
+    runner = chat.runner
+    adapters = {chat.adapter.platform: chat.adapter}
+    for platform in platforms[1:]:
+        monkeypatch.setenv(f'{platform.name}_ALLOWED_USERS', 'fixture-user')
+        adapters[platform] = adapter = HeldAdapter(platform=platform)
+        adapter.gateway_runner = runner
+        runner._wire_adapter_handlers(adapter)
+    seen = {platform: [] for platform in platforms}
+    turn = runner._handle_message_with_agent
+
+    async def started(event, source, *args):
+        seen[source.platform].append(event.text)
+        reply = await turn(event, source, *args)
+        if (captured := execution_result.get()) is not None:
+            captured['result']['completed'] = True  # only a completed answer releases held messages
+        return reply
+
+    def recorded(platform, send):
+        async def sent(chat_id, content, *args, **kwargs):
+            result = await send(chat_id, content, *args, **kwargs)
+            if result.success:
+                seen[platform].append(content)
+            return result
+        return sent
+
+    async def no_hosted(_runner):
+        return None
+    monkeypatch.setattr(runner, '_handle_message_with_agent', started)
+    monkeypatch.setattr('gateway.session_hosted_service.ensure_hosted_service', no_hosted)
+    monkeypatch.setattr(runner, '_schedule_restart_notice_replay', lambda: None)
+    for platform, adapter in adapters.items():
+        monkeypatch.setattr(adapter, 'send', recorded(platform, adapter.send))
+        adapter._running = True
+    runner._running = True
+    runner.adapters = {} if late else dict(adapters)
+
+    from gateway.run_runtime import recover_gateway_native_sessions
+    await runner._await_startup_boot_sends(planned_restart_notification_pending=False)
+    await recover_gateway_native_sessions(runner)
+
+    async def connect(platform):
+        """As the reconnect watcher installs the adapter."""
+        runner._failed_platforms[platform] = {}
+        await runner._install_reconnected_adapter(platform, adapters[platform])
+
+    async def recover():
+        """What ``_install_reconnected_adapter`` runs by itself after a late Relay connection."""
+        from gateway.session_native_recovery_routes import recover_after_late_connection
+        await recover_after_late_connection(runner)
+    return SimpleNamespace(chat=chat, adapters=adapters, seen=seen, connect=connect, recover=recover)
+
+
+async def _before_held(seen):
+    """What the chat saw before its first held message started, once all five ran, in their order."""
+    try:
+        await async_wait_until(lambda: set(HELD) <= set(seen), timeout=30, what='the five held messages')
+    except AssertionError:
+        pytest.fail(f'the five held messages did not run: saw {seen}, ledger {_ledger_states()}')
+    assert [text for text in seen if text in HELD] == HELD
+    return seen[:seen.index(HELD[0])]
+
+
+def _owed_reply_is_out(before):
+    return sum(text.endswith('reply to hello') for text in before) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.platforms('posix')
+@pytest.mark.slow_test(280, reason=TWO_GATEWAYS)
+@pytest.mark.parametrize('late, next_message', [(False, True), (True, True), (True, False)],
+                         ids=['up-at-boot', 'late-then-next-message', 'late-then-recovery-pass'])
+async def test_no_held_message_starts_before_the_owed_reply_is_out(monkeypatch, durable_chat_queue, late, next_message):
+    _owe_a_reply()
+    third = await _boot(monkeypatch, TELEGRAM, late=late)
+    seen = third.seen[TELEGRAM]
+    if late:
+        assert not seen and _ledger_states() == ['attempting']
+        await third.connect(TELEGRAM)
+    await (third.chat.say('later', chat='42') if next_message else third.recover())
+    before = await _before_held(seen)
+    assert _owed_reply_is_out(before), f'the reply was still owed: {seen}, ledger {_ledger_states()}'
+
+
+@pytest.mark.asyncio
+@pytest.mark.platforms('posix')
+@pytest.mark.slow_test(280, reason='four gateway processes, one after another, on a loaded host')
+async def test_two_chats_connect_in_the_opposite_order_and_each_waits_for_its_own_reply(monkeypatch, durable_chat_queue):
+    for platform in (TELEGRAM, DISCORD):
+        _owe_a_reply(platform)
+    third = await _boot(monkeypatch, TELEGRAM, DISCORD)
+    for platform, other in ((DISCORD, TELEGRAM), (TELEGRAM, None)):
+        await third.connect(platform)
+        await third.recover()
+        before = await _before_held(third.seen[platform])
+        assert _owed_reply_is_out(before), third.seen
+        if other:
+            assert not third.seen[other] and sorted(_ledger_states()[:2]) == ['attempting', 'delivered']
+
+
+@pytest.mark.asyncio
+@pytest.mark.platforms('posix')
+@pytest.mark.slow_test(280, reason=TWO_GATEWAYS)
+@pytest.mark.parametrize('next_message', [False, True], ids=['recovery-pass', 'next-message-answered-first'])
+async def test_a_refused_owed_reply_still_goes_before_the_held_messages(monkeypatch, durable_chat_queue, next_message):
+    monkeypatch.setattr('gateway.delivery_ledger._RETRY_BACKOFF_SECONDS', (0.5, 0.5))
+    _owe_a_reply()
+    third = await _boot(monkeypatch, TELEGRAM)
+    adapter, send, refused = third.adapters[TELEGRAM], third.adapters[TELEGRAM].send, []
+
+    async def refuse_once(chat_id, content, *args, **kwargs):
+        if not refused:
+            refused.append(content)
+            return SendResult(success=False, error='HTTP 503')
+        return await send(chat_id, content, *args, **kwargs)
+    monkeypatch.setattr(adapter, 'send', refuse_once)
+    await third.connect(TELEGRAM)
+    await async_wait_until(lambda: refused, timeout=15, what='the refused resend')
+    await (third.chat.say('later', chat='42') if next_message else third.recover())
+    before = await _before_held(third.seen[TELEGRAM])
+    assert refused and _owed_reply_is_out(before), third.seen
+
+
+@pytest.mark.asyncio
+@pytest.mark.platforms('posix')
+@pytest.mark.slow_test(280, reason=TWO_GATEWAYS)
+async def test_a_given_up_reply_is_named_in_the_chat_before_the_held_messages(monkeypatch, durable_chat_queue):
+    _owe_a_reply()
+    for path in _home().rglob('state.db'):
+        with sqlite3.connect(path) as db:
+            db.execute('update delivery_obligations set attempts = 3')
+    third = await _boot(monkeypatch, TELEGRAM)
+    assert not third.seen[TELEGRAM] and _ledger_states() == ['abandoned']
+    await third.connect(TELEGRAM)
+    await third.recover()
+    assert await _before_held(third.seen[TELEGRAM]) == [f'⚠️ {LOST_REPLY_NOTICE}']
+
+
+@pytest.mark.asyncio
+@pytest.mark.platforms('posix')
+async def test_the_in_process_queue_sends_the_owed_reply_on_a_late_connect_too(monkeypatch):
+    from gateway.run import GatewayRunner
+    monkeypatch.setattr(GatewayRunner, '_load_chat_queue_in_process', staticmethod(lambda: True))
+    replay.child(_home(), 'send-cut', memory=True)
+    third = await _boot(monkeypatch, TELEGRAM)
+    assert not third.seen[TELEGRAM]
+    await third.connect(TELEGRAM)
+    await async_wait_until(lambda: third.seen[TELEGRAM], timeout=15, what='the owed reply')
+    assert [text.endswith('reply to one') for text in third.seen[TELEGRAM]] == [True]

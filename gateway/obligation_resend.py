@@ -111,6 +111,17 @@ class ChatResends:
         self._waiters: dict[Chat, list[float]] = {}  # when each new reply stops waiting for its chat's older ones
         self._going_first: dict[str, tuple[Chat, asyncio.TimerHandle]] = {}  # new replies being sent; older ones wait
         self._closed = False
+        self._moved = asyncio.Event()
+        # By session key: the wait for what a stopped chat was owed at boot (``session_settlement_recovery``).
+        self.stopped_chats: dict[str, asyncio.Task] = {}
+
+    def moved(self) -> asyncio.Event:
+        """Set when a pass ends, rows are queued or a row settles. Take it before reading the ledger."""
+        return self._moved
+
+    def _wake(self) -> None:
+        self._moved.set()
+        self._moved = asyncio.Event()
 
     async def run_pass(self, bot: Bot, claim: Callable[[], Awaitable[int]]) -> int:
         """Run one claiming pass of ``bot`` after the ones before it, so rows join their chats in claim order.
@@ -123,6 +134,8 @@ class ChatResends:
                 except TimeoutError:
                     logger.warning("a %s redelivery pass hung; its rows wait for the next one", bot[0])
                     return 0
+                finally:
+                    self._wake()
         task = asyncio.create_task(in_turn(), name="resend-pass:{}:{}".format(*bot))
         return await asyncio.shield(self.runner._track_task_in(self._pass_tasks, task))
 
@@ -132,11 +145,8 @@ class ChatResends:
             if _OWED not in row:
                 row[_OWED] = owed = Owed(row)
                 self.owed.setdefault(owed.key, []).append(owed)
+        self._wake()
         return [row[_OWED] for row in rows]
-
-    def unsettled(self, session_key: str) -> list[asyncio.Future]:
-        """The sends still owed to this conversation's chat."""
-        return [o.settled for rows in self.owed.values() for o in rows if o.row.get("session_key") == session_key]
 
     def fill(self, bot: Bot) -> None:
         """Start waiting chats of ``bot``, longest waiting first, up to the bound."""
@@ -230,6 +240,7 @@ class ChatResends:
                     break
                 rows.remove(owed)
                 owed.settle(delivered)
+                self._wake()
                 refused |= not delivered
                 if refused and not rows:
                     refused = False
@@ -267,6 +278,7 @@ class ChatResends:
         finally:
             for owed in parked:
                 owed.settle(False)
+            self._wake()
         if not self._closed:
             await self.runner._arm_flood_timers_quiet()
 
