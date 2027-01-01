@@ -132,3 +132,67 @@ def test_an_edit_is_refused_when_git_cannot_answer(tracked, monkeypatch):
     with pytest.raises(tracked_definitions.TrackedEditRefused, match="Cannot tell"):
         cj.update_job(FILE, {"name": "renamed"})
     assert cj.pause_job(FILE)
+
+
+DAILY = {"kind": "cron", "expr": "30 23 * * *", "display": "30 23 * * *"}
+WEEKLY = {"kind": "cron", "expr": "0 9 * * 1", "display": "Mondays"}
+AT = {"kind": "once", "run_at": "2099-01-01T09:00:00+00:00", "display": "once at 2099-01-01 09:00"}
+SAME_TIME = [
+    (DAILY, "30 23 * * *"), (DAILY, "30  23 * * *"), (DAILY, "every day at 11:30pm"),
+    (WEEKLY, "0 9 * * mon"), (WEEKLY, "every monday 9am"),
+    ({"kind": "interval", "minutes": 120, "display": "every 2h"}, "every 120m"), (AT, "2099-01-01T01:00:00-08:00")]
+OTHER_TIME = [(DAILY, "31 23 * * *"), (WEEKLY, "0 9 * * 2"), ({**WEEKLY, "expr": "0 9 15W * *"}, "0 9 15 * *"),
+              (AT, "2099-01-01T09:00:00-08:00"), (AT, "every 2h")]
+
+
+def _store(tracked, schedule, **over):
+    row = _definition(FILE, schedule=schedule, schedule_display=schedule["display"], **over)
+    tracked.write_text(json.dumps({"jobs": [row]}))
+    return row
+
+
+@pytest.mark.parametrize("schedule, sent", SAME_TIME)
+@pytest.mark.parametrize("has_display", [True, False])
+def test_a_save_that_sends_the_same_time_along_keeps_its_live_change(tracked, schedule, sent, has_display):
+    row = _store(tracked, schedule)
+    if not has_display:
+        del row["schedule_display"]
+        tracked.write_text(json.dumps({"jobs": [row]}))
+    before = tracked.read_bytes()
+    saved = cj.update_job(FILE, {"name": row["name"], "prompt": row["prompt"], "schedule": sent, "deliver": "origin"})
+    assert saved["deliver"] == cj.get_job(FILE)["deliver"] == "origin" and saved["next_run_at"]
+    assert tracked.read_bytes() == before
+    edits = (tracked.parent / "edits.jsonl").read_text()
+    assert '"deliver"' in edits and '"schedule' not in edits
+
+
+def test_the_cron_tool_takes_an_unchanged_schedule_with_a_new_delivery(tracked):
+    _store(tracked, DAILY)
+    before = tracked.read_bytes()
+    assert json.loads(cronjob("update", job_id=FILE, schedule="30 23 * * *", deliver="origin"))["success"]
+    assert cj.get_job(FILE)["deliver"] == "origin" and tracked.read_bytes() == before
+
+
+@pytest.mark.parametrize("schedule, sent", OTHER_TIME)
+def test_a_save_that_sends_another_time_along_is_refused_whole(tracked, schedule, sent):
+    _store(tracked, schedule)
+    before = tracked.read_bytes()
+    with pytest.raises(tracked_definitions.TrackedEditRefused, match="Not changed: schedule"):
+        cj.update_job(FILE, {"schedule": sent, "deliver": "origin"})
+    assert cj.get_job(FILE)["deliver"] == "local" and tracked.read_bytes() == before
+
+
+def test_the_same_time_is_no_edit_when_git_cannot_answer(tracked, monkeypatch):
+    _store(tracked, DAILY)
+    monkeypatch.setattr("hermes_cli._subprocess_compat.bounded_probe_run", lambda *_, **__: None)
+    assert cj.update_job(FILE, {"schedule": "30 23 * * *", "deliver": "origin"})["deliver"] == "origin"
+
+
+def test_an_untracked_store_still_takes_another_spelling(untracked):
+    _store(untracked, DAILY)
+    assert cj.update_job(FILE, {"schedule": "every day at 11:30pm"})["schedule_display"] == "every day at 11:30pm"
+
+
+def test_a_job_made_through_the_tool_still_takes_another_spelling(tracked):
+    assert cj.update_job(LOCAL, {"schedule": "30 23 * * *"})
+    assert cj.update_job(LOCAL, {"schedule": "every day at 11:30pm"})["schedule_display"] == "every day at 11:30pm"

@@ -52,7 +52,7 @@ from cron import jobs_time
 from cron.script_findings import failure_key, persisted_error, script_exit
 from cron import runtime_state as _rs
 from cron.scheduler_ownership import _claim_owner_is_dead
-from cron.tracked_definitions import refuse_tracked_edits
+from cron.tracked_definitions import keep_tracked_schedule, refuse_tracked_edits
 from cron import extra_fire, jobs_error_text, jobs_lock_holder, occurrence_store, quota_hold, run_outcome, script_outcome_records, skew_cuts, store_health
 from typing import Optional, Dict, List, Any, Callable, Set, Tuple, Union, Collection
 
@@ -6148,6 +6148,7 @@ def update_job(job_id: str, updates: dict[str, Any]) -> Optional[dict[str, Any]]
         raise ValueError(f"Cron job field(s) cannot be updated: {', '.join(sorted(bad_fields))}")
 
     def apply(jobs, i, job):
+        kept_schedule = keep_tracked_schedule(job, updates)
         _rederive_repeat_for_schedule_change(job, updates)
         _normalize_job_updates(job, updates)
         if updates.get("reasoning_effort") is not None and "fallback" not in updates:
@@ -6242,6 +6243,8 @@ def update_job(job_id: str, updates: dict[str, Any]) -> Optional[dict[str, Any]]
             jobs_time.prune_inherited_knobs(updated)
         if "schedule" in updates:
             _apply_schedule_update(updated, updates, job_id)
+            if kept_schedule and "schedule_display" not in job:
+                del updated["schedule_display"]
             # next_run_at now follows the new schedule; a stale quota_hold_until would only shield
             # the record from the stale-error re-arm while no longer describing where it is
             # parked. The next fire re-parks (with a fresh notice) if the window is still closed.

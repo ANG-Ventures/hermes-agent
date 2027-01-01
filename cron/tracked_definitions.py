@@ -9,6 +9,9 @@ import os
 from pathlib import Path
 from typing import Any, Collection, Optional
 
+from cron import jobs_time
+from cron import runtime_state as _rs
+
 TRACKED_FIELDS = ("prompt", "name", "schedule")
 _GIT_TIMEOUT_S = 10.0
 
@@ -36,6 +39,56 @@ def _tracked_as(jobs_file: Path) -> Optional[str]:
     why = "git did not answer in time" if found is None else found.stderr.strip()
     raise TrackedEditRefused(f"Cannot tell whether git tracks {path} ({why}), so its prompts, names and schedules "
                              "cannot be edited here. Nothing was changed; try again")
+
+
+def _cron_slots(expr: Any) -> Any:
+    """What decides the slots of a cron expression, the same for ``0 9 * * 1`` and ``0 9 * * mon``."""
+    from croniter import croniter
+
+    parsed = croniter(str(expr))
+    return parsed.expanded, parsed.nth_weekday_of_month, parsed.nearest_weekday
+
+
+def _same_time(old: Any, old_zone: Any, new: Any, new_zone: Any) -> bool:
+    """Whether two stored schedules run a job at the same times, however each is written."""
+    if not (isinstance(old, dict) and isinstance(new, dict)) or old.get("kind") != new.get("kind"):
+        return False
+    if old.get("kind") == "interval":
+        return old.get("minutes") is not None and old["minutes"] == new.get("minutes")
+    if old.get("kind") == "once":
+        before, after = (jobs_time.oneshot_instant(s.get("run_at"), jobs_time.zone_for_job(zone))
+                         for s, zone in ((old, old_zone), (new, new_zone)))
+        return before is not None and before == after
+    if old.get("kind") != "cron" or not old.get("expr"):
+        return False
+    try:
+        return old["expr"] == new.get("expr") or _cron_slots(old["expr"]) == _cron_slots(new.get("expr"))
+    except ValueError:  # a hand-written row croniter does not read
+        return False
+
+
+def keep_tracked_schedule(job: dict[str, Any], updates: dict[str, Any]) -> bool:
+    """An editor sends the schedule of *job* along with every save, in its own spelling. When the time is the one the
+    job has, put the tracked spelling back in *updates*: what else they change is then no edit of the schedule.
+    True when it did. The caller holds the jobs lock."""
+    from cron.jobs import _current_cron_store, _peek_jobs_unlocked, parse_schedule
+
+    if "schedule" not in updates or _rs.overrides_mode() != "only":
+        return False
+    zone = updates.get("timezone", job.get("timezone"))
+    if isinstance(updates["schedule"], str):
+        updates["schedule"] = parse_schedule(updates["schedule"], timezone=zone)
+    if not _same_time(job.get("schedule"), job.get("timezone"), updates["schedule"], zone):
+        return False
+    if not any(isinstance(j, dict) and j.get("id") == job.get("id") for j in _peek_jobs_unlocked() or []):
+        return False  # made through the tool: its definition is a record
+    try:
+        if _tracked_as(_current_cron_store().jobs_file) is None:
+            return False
+    except TrackedEditRefused:
+        pass  # git cannot say: the spelling on file is right either way
+    updates.update(schedule=job["schedule"], schedule_display=job.get("schedule_display"))
+    return True
 
 
 def _edited_fields(before: dict[str, Any], after: dict[str, Any], resumed: bool) -> list[str]:
