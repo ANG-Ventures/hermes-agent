@@ -171,8 +171,8 @@ def _undo(c, links):
             "WHERE n.tab='card_prs' ORDER BY p.ended_at IS NOT NULL,json_extract(n.was,'$.role')='implements'").fetchall():
         old, wrote = json.loads(was), json.loads(wrote)
         now = c.execute('SELECT * FROM card_prs WHERE id=?', (row_id,)).fetchone()
-        if now is None or now['source'] != wrote['source']:
-            continue   # a live correction has taken the row over
+        if now is None or any(now[k] != wrote[k] for k in ('source', 'role', 'run_id', 'created_at')):
+            continue   # a live correction or hand-back has taken the row over
         end = old
         if any(now[k] != wrote[k] for k in ('ended_at', 'end_reason')) or old['ended_at'] is None and c.execute(
                 "SELECT 1 FROM card_prs WHERE id!=? AND ended_at IS NULL AND repo=? AND number=? "
@@ -406,14 +406,16 @@ def _past(c, tid):
 
 
 def _name_builder(c, tid):
-    """A writer that did not know the review it went on with left its cycle without a builder; the hand-off names him."""
+    """A writer that did not know the review it went on with left its cycle without a builder; the hand-off names him. It
+    must be of the same review: nothing ended that one before the event the cycle has. With no event, nothing ties them."""
     from hermes_cli import kanban_db as kb
 
     last = kb._last_cycle(c, tid)
-    if last is None or last['implementer']:
+    if last is None or last['implementer'] or last['open_event'] is None:
         return
     for opening in _openings(c, tid):   # the newest first
-        if opening and opening[0] <= (last['open_event'] or opening[0]):
+        if (opening and opening[0] <= last['open_event'] and not reviews._ended_by_event(c, tid, opening[0], last['open_event'])
+                and not reviews._entered_again(c, tid, opening[0], last['open_event'] + 1)):
             c.execute('UPDATE review_cycles SET implementer=? WHERE id=?', (opening[1], last['id']))
             return
 
@@ -521,6 +523,10 @@ def _review(c, tid, status, assignee, created):
             _past(c, tid)
             _name_builder(c, tid)
             _stamp_ended(c, tid, status, had)
+            last = kb._last_cycle(c, tid)
+            if (last and last['closed_at'] is not None and not last['implementer'] and status in ('ready', 'todo')
+                    and assignee == last['reviewer'] and reviews.assignment_stamp(c, tid)):
+                return 'unnamed'   # a late send-back has nobody to go to
         # The records know the review, and go on with it once the switch is on. Only its stamp can be out of date.
         recorded = block in ('gone', 'lost') and kb._cycle_resume(c, tid) == 'review'
         if block != 'seed' and not recorded:
@@ -586,19 +592,28 @@ def _own(c, scope, args=()):
 
 def _first(c, tid, holder, key):
     """The card handed the PR back before the card ``holder`` that implements it: its writer recorded nothing then, and the
-    later card's did. A correction by hand stands."""
+    later card's did. A correction by hand stands, also one that confirmed the holder: then only its event tells."""
     source, created = c.execute('SELECT source,created_at FROM card_prs WHERE task_id=? AND repo=? AND number=? '
                                 'AND ended_at IS NULL', (holder, *key)).fetchone()
-    if source == 'verb':
+    said = c.execute("SELECT json_extract(payload,'$.role') FROM task_events WHERE task_id=? AND +kind='card_pr_linked' AND "
+                     "json_valid(payload) AND json_extract(payload,'$.pr')=? ORDER BY id DESC LIMIT 1",
+                     (holder, f'{key[0]}#{key[1]}')).fetchone()
+    if source == 'verb' or said and said[0] == prs.IMPLEMENTS:
         return False
 
     def handed(card):
         return [tuple(c.execute('SELECT coalesce(ended_at,started_at),id FROM task_runs WHERE id=?', (run,)).fetchone())
                 for _, run, _, pr in _own(c, 't.id=?', (card,)) if pr == key]
+
+    def surely(at, run):
+        # An edit of the finished run may be what named the PR. The holder gets the benefit of that doubt.
+        edit = c.execute("SELECT max(created_at) FROM task_events WHERE task_id=? AND run_id=? AND +kind='edited' AND "
+                         "json_valid(payload) AND instr(json_extract(payload,'$.fields'),'\"metadata\"')", (tid, run)).fetchone()[0]
+        return (at, run) if edit is None else (edit, sys.maxsize)
     theirs = handed(holder)
     if source == 'opened' or not theirs:   # its branch claimed the PR, or the run is gone
         theirs.append((created, 0))
-    mine = handed(tid)
+    mine = [surely(*at) for at in handed(tid)]
     return bool(mine) and min(mine) < min(theirs)
 
 
@@ -1037,20 +1052,38 @@ def _target(path, apply):
             yield c
 
 
+def _lost(c, said):
+    """No reader gets from the rows what the text of the ruling ``said`` gives it. It asks the readers themselves: another
+    row counts only for the home that posted it, the message it cites and where its marker stands."""
+    from hermes_cli import kanban_db as kb
+
+    tid = said.task_id
+    if said.subject == 'home':
+        home = c.execute('SELECT session_id FROM tasks WHERE id=?', (tid,)).fetchone()[0]
+        refs = {kb.derive_session_ref(sid) for sid in {home, *kb.home_ids(home)}} if home else set()
+
+        def cited(row):
+            ref = c.execute('SELECT session_ref FROM task_comments WHERE id=?', (row.comment_id,)).fetchone()
+            return int(row.source_msg) if ref and ref[0] in refs else 0
+        return cited(said) > max((cited(row) for row in kb._trusted_decisions(c, tid, 'ruling', 'home')), default=0)
+    if not decisions.opens_its_comment(c, said):
+        return False
+    if said.kind == 'model_route':
+        return not kb._recorded_route(c, tid, said.subject)
+    asked = reviews._newest(c, tid, 'blocked', 'block_loop_detected')   # only the answer to the card's newest block counts
+    return said.subject == str(asked) and not kb._recorded_answer(c, tid, asked)
+
+
 def _unusable(c):
     """The open cards with a proven ruling whose row is ``rebuilt``. Such a row permits nothing and answers nothing, while
     the text does: the card would lose its ruling. One said again since has a row that counts."""
-    cards = set()
-    for row in c.execute(
-            "SELECT d.task_id,d.kind,d.subject,m.* FROM decisions d JOIN task_comments m ON m.id=d.comment_id JOIN tasks t "
-            f"ON t.id=d.task_id WHERE {_OPEN} AND d.proof='rebuilt' AND d.kind IN ('ruling','model_route') AND NOT EXISTS "
-            "(SELECT 1 FROM decisions n WHERE n.task_id=d.task_id AND n.kind=d.kind AND n.subject=d.subject "
-            "AND n.proof='operator' AND n.comment_id>d.comment_id)").fetchall():
-        # Only the answer to the card's newest block counts.
-        asked = str(reviews._newest(c, row['task_id'], 'blocked', 'block_loop_detected'))
-        if _author(c, dict(row))[1] == 'operator' and (row['kind'] != 'ruling' or row['subject'] in ('home', asked)):
-            cards.add(row['task_id'])
-    return sorted(cards)
+    proven = {}
+    for row in c.execute("SELECT d.id AS decision,m.* FROM decisions d JOIN task_comments m ON m.id=d.comment_id JOIN tasks t ON "
+                         f"t.id=d.task_id WHERE {_OPEN} AND d.proof='rebuilt' AND d.kind IN ('ruling','model_route')").fetchall():
+        if _author(c, dict(row))[1] == 'operator':
+            proven.setdefault(row['task_id'], set()).add(row['decision'])
+    return sorted(tid for tid, ids in proven.items()
+                  if any(said.id in ids and _lost(c, said) for said in decisions.decisions(task_id=tid, conn=c)))
 
 
 def _check(c, board, scope, copy):
@@ -1069,7 +1102,8 @@ def _check(c, board, scope, copy):
     if owed['unnamed']:
         print(f"{_UNNAMED}: {len(owed['unnamed'])}", *owed['unnamed'])
     if unusable:
-        print('proven rulings with a rebuilt row, which no reader accepts; say each again in a new comment: '
+        print('proven rulings with a rebuilt row, which no reader accepts; say each again in a new comment, '
+              'a home ruling from the chat of the card and with its message id: '
               f'{len(unusable)}', *unusable)
     if any(missing.values()) or owed['lost']:
         print('REFUSED: records.prs, reviews and decisions may not go to on: run this command with --apply instead of --check')

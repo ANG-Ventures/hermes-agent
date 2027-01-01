@@ -136,7 +136,7 @@ def test_the_check_names_a_proven_ruling_that_the_rows_cannot_use(home, conn, mo
     again is what clears the gap."""
     ref = kb.derive_session_ref("home")
     with rec.older_writers():
-        tid = kb.create_task(conn, title="t", assignee="worker")
+        tid = kb.create_task(conn, title="t", assignee="worker", session_id="home")
         cid = kb.add_comment(conn, tid, "apollo", RULED, session_ref=ref)
     conn.execute("UPDATE task_comments SET actor_proof = 'token' WHERE id = ?", (cid,))
     said = kb.home_ruling_msg_id(conn, tid, "home")
@@ -209,6 +209,125 @@ def test_the_check_refuses_while_a_review_names_no_builder(home, conn, capsys):
     assert _rebuild("--check") == 1
     out = capsys.readouterr().out
     assert tid in out and "complete:" not in out
+
+
+# --- the first review of these fixes -------------------------------------------------------------
+
+def _later(conn, seconds):
+    """Everything on the board so far happened ``seconds`` earlier."""
+    conn.execute("UPDATE task_runs SET started_at = started_at - ?, ended_at = ended_at - ?", (seconds, seconds))
+    conn.execute("UPDATE task_events SET created_at = created_at - ?", (seconds,))
+    conn.execute("UPDATE card_prs SET created_at = created_at - ?", (seconds,))
+
+
+@pytest.mark.parametrize("known", [False, True])
+def test_a_review_does_not_get_the_builder_of_an_older_one(home, conn, capsys, known):
+    """27f2b45649a9. ``known``: the cycle has an event, and that event names nobody."""
+    with rec.older_writers():
+        tid = mandatory._card(conn, assignee="alice")
+        assert kb.request_sendback(conn, tid, payload=RED) == (True, "requeued")
+    entered = conn.execute("INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, 'commented', '{}', 1)",
+                           (tid,)).lastrowid
+    conn.execute("DROP TRIGGER tasks_review_handoff")   # so that nothing tells who built what is in review now
+    conn.execute("UPDATE tasks SET status = 'review', assignee = 'human:one' WHERE id = ?", (tid,))
+    conn.execute("DELETE FROM review_cycles")
+    conn.execute("INSERT INTO review_cycles (task_id, reviewer, opened_at, open_event) VALUES (?, 'human:one', 1, ?)",
+                 (tid, entered if known else None))
+    assert _rebuild("--apply") == 0
+    assert kb._last_cycle(conn, tid)["implementer"] is None
+    capsys.readouterr()
+    assert _rebuild("--check") == 1
+    assert tid in capsys.readouterr().out
+
+
+def test_the_check_refuses_while_a_reviewer_holds_a_card_nobody_is_known_to_have_built(home, conn, capsys):
+    """27f2b45649a9: the review has ended, so a late send-back is what finds no builder."""
+    with rec.older_writers():
+        tid = mandatory._card(conn)
+        assert kb.complete_task(conn, tid, summary="ok", force=True)
+        assert kb.reopen_task(conn, tid, to_status="todo", reason="again", actor="apollo")
+    assert _rebuild("--apply") == 0
+    conn.execute("UPDATE review_cycles SET implementer = NULL, open_event = NULL")
+    capsys.readouterr()
+    assert _rebuild("--check") == 1
+    assert tid in capsys.readouterr().out
+    assert kb.assign_task(conn, tid, "builder-b")
+    assert _rebuild("--check") == 0
+
+
+def test_undo_takes_the_builder_of_an_ended_review_back(home, conn):
+    """0b47dcdd1114."""
+    tid = mandatory._card(conn)
+    assert kb.complete_task(conn, tid, summary="ok", force=True)
+    conn.execute("UPDATE review_cycles SET implementer = NULL")
+    before = {t: _table(conn, t) for t in mandatory.TABLES}
+    assert _rebuild("--apply") == 0 and kb._last_cycle(conn, tid)["implementer"] == "worker"
+    assert _rebuild("--undo", "--apply") == 0
+    assert {t: _table(conn, t) for t in mandatory.TABLES} == before
+
+
+def test_a_pr_added_to_an_old_run_later_is_no_earlier_hand_back(home, conn):
+    """820f552985c8."""
+    edited = mandatory._done(conn, mandatory.OTHER)
+    _later(conn, 60)
+    holder = mandatory._done(conn, PR)
+    assert kb.edit_task(conn, edited, result="ok", metadata={"pr_url": PR})
+    roles = {holder: "implements", edited: "works_on"}
+    assert _roles(conn) == roles
+    assert _rebuild("--apply") == 0 and _rebuild("--check") == 0
+    assert _roles(conn) == roles
+
+
+@pytest.mark.parametrize("session, cited, rc", [
+    ("home", "1585592084897988670", 1), ("other", "1585592084897988680", 1), ("home", "1585592084897988690", 0)])
+def test_only_a_ruling_the_reader_can_use_clears_the_check(home, conn, session, cited, rc):
+    """0108f8162130. The reader takes the highest message that the card's home cited."""
+    with rec.older_writers():
+        tid = kb.create_task(conn, title="t", assignee="worker", session_id="home")
+        cid = kb.add_comment(conn, tid, "apollo", RULED, session_ref=kb.derive_session_ref("home"))
+    conn.execute("UPDATE task_comments SET actor_proof = 'token' WHERE id = ?", (cid,))
+    assert _rebuild("--apply") == 0
+    kb.add_comment(conn, tid, "apollo", f"APOLLO ACE RULED: msg {cited}", session_ref=kb.derive_session_ref(session))
+    said = kb.home_ruling_msg_id(conn, tid, "home")
+    assert _rebuild("--check") == rc
+    _on(home, "decisions")
+    assert (kb.home_ruling_msg_id(conn, tid, "home") == said) is (rc == 0)
+
+
+def _taken_by_an_older_card(conn):
+    """``(older, later)``: the rebuild gave the older card the PR that the later one had."""
+    with rec.older_writers():
+        older = mandatory._done(conn, PR)
+    _later(conn, 60)
+    later = mandatory._done(conn, PR)
+    assert _rebuild("--apply") == 0
+    assert _roles(conn) == {older: "implements", later: "works_on"}
+    return older, later
+
+
+def test_undo_leaves_a_hand_back_made_after_the_rebuild(home, conn):
+    """0619c17ed16c."""
+    older, later = _taken_by_an_older_card(conn)
+    with kb.write_txn(conn):
+        krp._correct(conn, older, op.extract_pr_refs(PR)[0], "works_on", "", "apollo", "operator", None)
+    assert kb.reopen_task(conn, later, to_status="ready", reason="again", actor="apollo")
+    assert kb.claim_task(conn, later)
+    assert kb.complete_task(conn, later, summary="ok", metadata={"pr_url": PR}, force=True)
+    now = [r for r in _table(conn, "card_prs") if r[1] == later]
+    assert now[0][4] == "implements"
+    assert _rebuild("--undo", "--apply") == 0
+    assert [r for r in _table(conn, "card_prs") if r[1] == later] == now
+
+
+def test_a_pr_link_that_confirms_the_owner_stands(home, conn):
+    """d295107499d8. The correction changes nothing in the row, only its event tells of it."""
+    with rec.older_writers():
+        older = mandatory._done(conn, PR)
+    _later(conn, 60)
+    later = mandatory._done(conn, PR)
+    assert _cli("records", "pr-link", later, PR, "--role", "implements") == 0
+    assert _rebuild("--apply") == 0 and _rebuild("--check") == 0
+    assert _roles(conn) == {later: "implements", older: "works_on"}
 
 
 # --- B: an old offline copy of a board -----------------------------------------------------------
