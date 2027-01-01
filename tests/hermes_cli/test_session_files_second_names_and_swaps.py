@@ -1,10 +1,12 @@
 """What the rerun on a Mac found last (card t_59e7ddf8): an import that reaches a live session file by a second name it
-has in the home, a ``prepare`` through a link, and a folder swapped for a link while a verb runs."""
+has in the home, a ``prepare`` through a link, a folder or a file swapped for a link while a verb runs, and an export
+from a store that cannot pin one read transaction while the session is folded."""
 from __future__ import annotations
 
 import os
 import shutil
 import sqlite3
+import threading
 import zipfile
 from contextlib import closing
 from pathlib import Path
@@ -13,8 +15,10 @@ import pytest
 
 import persistence_assembly
 from hermes_cli.backup import _write_full_zip_backup
+from persistence.core.errors import SessionFileRefused
 from persistence.sqlite.admin import session_file, session_move
 from persistence.sqlite.admin._base import AdminFile
+from persistence.sqlite.housekeeping import _portability
 from tests.hermes_cli import test_session_files_final_mac_read as mac
 from tests.hermes_cli import test_session_files_write_in as written_in
 from tests.hermes_cli import test_sessions_cmd_files as commands
@@ -242,3 +246,98 @@ def test_a_damaged_file_behind_a_link_is_still_given_up_by_the_fold(command_home
     code, out = commands._run(capsys, "fold", session_id="a")
     assert code == 1 and "damaged" in out[-1] and commands._states(home)["a"] is None
     assert [path.name.endswith(".damaged") for path in (tmp_path / "outside" / ".trash").iterdir()] == [True]
+
+
+@pytest.mark.parametrize("when", ["before the link", "as it is linked"])
+def test_a_heat_never_publishes_a_link_put_in_the_place_of_its_own_file(when, command_home, tmp_path, monkeypatch, capsys):
+    """The name a heat gives its file becomes a link to a database outside the home after the heat checked it."""
+    home, outside = command_home, tmp_path / "outside.db"
+    commands._run(capsys, "prepare")
+    with closing(sqlite3.connect(outside)) as conn:
+        conn.execute("CREATE TABLE notes (text)")
+        conn.commit()
+    place, real_publish, real_link, swapped = session_file.path_for(home, "a"), session_file.publish, os.link, []
+
+    def swap(made: Path) -> None:
+        made.rename(tmp_path / "parked")
+        made.symlink_to(outside)
+        swapped.append(made)
+
+    def publish(made, *args, **kwargs):
+        if when == "before the link" and not swapped:
+            swap(made)
+        return real_publish(made, *args, **kwargs)
+
+    def link(src, dst, **kwargs):
+        if when == "as it is linked" and not swapped:
+            swap(place.parent / src)
+        return real_link(src, dst, **kwargs)
+
+    monkeypatch.setattr(session_file, "publish", publish)
+    monkeypatch.setattr(os, "link", link)
+    code, out = commands._run(capsys, "heat", session_id="a")
+    assert swapped and outside.stat().st_nlink == 1  # no second name of it in the home
+    assert code == 1 and "heat the session again" in out[-1]
+    assert not os.path.lexists(place) and commands._states(home)["a"] is None
+    assert commands._run(capsys, "heat", session_id="a")[0] == 0
+
+
+# 4. an export from a store that cannot pin one read transaction
+
+
+@pytest.fixture(params=["a read-only store", "no free reader"])
+def unpinned(request, home, monkeypatch):
+    """A store of ``home``, whose session has a turn only in its file, where each read of an export stands alone."""
+    _heated(home, "in the file")
+    if request.param == "a read-only store":
+        persistence_assembly.close_all_stores()
+        with persistence_assembly.open_persistence_reader(home / "state.db") as store:
+            yield store
+    else:
+        store, _door = _opened(home)
+        monkeypatch.setattr(store.maintenance._store.holder(), "_checkout_read_conn", lambda: None)
+        yield store
+
+
+def _before_each_check(monkeypatch, then) -> None:
+    """Have ``then`` run, in a thread of its own, after an export's reads and before its look for session files."""
+    real = _portability.refuse_in_files
+
+    def checked(holder, session_ids):
+        (thread := threading.Thread(target=then)).start()
+        thread.join()
+        real(holder, session_ids)
+
+    monkeypatch.setattr(_portability, "refuse_in_files", checked)
+
+
+@pytest.mark.parametrize("verb", ["export_session", "export_session_lineage", "export_all"])
+def test_an_export_that_pins_nothing_reads_again_when_the_session_is_folded_meanwhile(verb, unpinned, home, monkeypatch):
+    folded = []
+
+    def fold() -> None:
+        if not folded:
+            scope = persistence_assembly.profile_scope(home=home)
+            folded.append(persistence_assembly.open_profile_repair(scope, read_only=False).fold_session("one").status)
+
+    _before_each_check(monkeypatch, fold)
+    exported = getattr(unpinned.maintenance, verb)(*(() if verb == "export_all" else ("one",)))
+    assert folded == ["folded"]
+    messages = exported[0].messages if verb == "export_all" else exported.messages
+    assert [message.content for message in messages] == mac.ALL
+
+
+def test_an_export_that_never_sees_one_generation_is_refused(unpinned, home, monkeypatch):
+    persistence_assembly.open_profile_repair(persistence_assembly.profile_scope(home=home), read_only=False).fold_session("one")
+    checks = []
+
+    def write() -> None:
+        checks.append(1)
+        with closing(sqlite3.connect(home / "state.db", timeout=10)) as conn:
+            conn.execute("INSERT INTO state_meta (key, value) VALUES (?, '')", (f"test.{len(checks)}",))
+            conn.commit()
+
+    _before_each_check(monkeypatch, write)
+    with pytest.raises(SessionFileRefused, match="export again") as refused:
+        unpinned.maintenance.export_session("one")
+    assert refused.value.reason == "changed" and 1 < len(checks) < 20

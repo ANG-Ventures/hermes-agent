@@ -437,21 +437,32 @@ def remove_aside(path: Path, was: Optional[os.stat_result], sides: Iterable[str]
     return True
 
 
-def publish(made: Path, path: Path) -> None:
+def publish(made: Path, path: Path, which: tuple[int, int]) -> None:
     """Give the finished file ``made``, which no connection writes, the session's name ``path``: one hard link,
-    which fails when the name is taken, so no file already there is ever replaced. The caller holds the home
-    file's write lock and unlinks ``made`` afterwards (``discard``). A WAL or shared-memory file at ``path`` that
-    belongs to no file (the file it was written for was moved without it) goes to the trash first: SQLite would
-    replay it into the file published here."""
+    which fails when the name is taken, so no file already there is ever replaced. What has the name then is the very
+    file the caller read (``which``: its device and inode), or nothing keeps it: no link is followed, and anything put
+    at ``made`` since is refused. The caller holds the home file's write lock and unlinks ``made``
+    afterwards (``discard``). A WAL or shared-memory file at ``path`` that belongs to no file (the file it was written
+    for was moved without it) goes to the trash first: SQLite would replay it into the file published here."""
     if any(look(Path(f"{path}{side}")) is not None for side in ("-wal", "-shm")) and look(path) is None:
         to_trash(path)
-    try:
-        with inside(path.parent) as shard:
-            os.link(made.name, path.name, src_dir_fd=shard, dst_dir_fd=shard)
-    except FileExistsError as exc:
-        if not os.path.samefile(made, path):  # not this publication, run again
-            raise SessionFileRefused("changed", f"{path} is there, put by another heat or a restore since this "
-                                                "heat began; nothing of it was changed: heat the session again") from exc
+    with inside(path.parent) as shard:
+        def published() -> bool:
+            found = os.stat(path.name, dir_fd=shard, follow_symlinks=False)
+            return stat.S_ISREG(found.st_mode) and (found.st_dev, found.st_ino) == which
+
+        try:
+            os.link(made.name, path.name, src_dir_fd=shard, dst_dir_fd=shard, follow_symlinks=False)
+        except FileExistsError as exc:
+            if not published():  # not this publication, run again
+                raise SessionFileRefused("changed", (
+                    f"{path} is there, put by another heat or a restore since this heat began; nothing of it was "
+                    "changed: heat the session again")) from exc
+        else:
+            if not published():
+                os.unlink(path.name, dir_fd=shard)  # the name this call made
+                raise SessionFileRefused("changed", f"{made} was replaced since this heat checked it; it was not "
+                                                    "registered: heat the session again")
     _fsync_dir(path.parent)
 
 

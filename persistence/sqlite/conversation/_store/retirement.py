@@ -6,7 +6,6 @@ import logging
 import time
 import uuid
 import weakref
-from contextlib import contextmanager, nullcontext
 from persistence.core.errors import AuthorityRefusal, SessionFileRefused
 from persistence.conversation.sessions import PROVIDER_OUTAGE_PREFIX, SESSION_TEXT_PREFIXES
 from persistence.sqlite._last_active import _recompute_effective_last_active_for_session
@@ -219,14 +218,26 @@ def _has_file_state(holder) -> bool:
     return holder._read_one("SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'file_state'") is not None
 
 
-@contextmanager
-def exported_together(holder):
-    """Around an export's reads and its ``refuse_in_files``: on a store prepared for session files they see ONE
-    generation, so a fold that commits between them cannot pass rows from before it. Any other store has nothing to
-    fold, and no long read transaction is held there. Queued usage is written before the transaction begins."""
+_EXPORT_TRIES = 5
+
+
+def exported_together(holder, read):
+    """``read()``, an export's reads and its ``refuse_in_files``: on a store prepared for session files they see ONE
+    generation, so a fold that commits between them cannot pass rows from before it. A store that can pin no read
+    transaction (a read-only one, which is what ``hermes sessions export`` opens, or no free reader) reads again after
+    any write landed meanwhile, and refuses (``changed``) when that never ends. Any other store has nothing to fold,
+    and no long read transaction is held there. Queued usage is written before the transaction begins."""
     holder.flush_for_read()
-    with holder.transcript_read_snapshot() if _has_file_state(holder) else nullcontext():
-        yield
+    if not _has_file_state(holder):
+        return read()
+    for _ in range(_EXPORT_TRIES):
+        with holder.transcript_read_snapshot() as consistent:
+            exported = read()
+            if consistent():
+                return exported
+    raise SessionFileRefused("changed", (
+        f"the export stopped: the session store was written during each of {_EXPORT_TRIES} reads, so what was read may "
+        "lack turns. When less is being written, export again, or export one session at a time"))
 
 
 def refuse_in_files(holder, session_ids):

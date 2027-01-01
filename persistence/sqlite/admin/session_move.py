@@ -906,7 +906,7 @@ def heat(admin: AdminFile, session_id: str, *, source: Optional[str] = None,
         # while a reader was open on the heat's own name would share ``<heat's name>-shm``, which ``discard``
         # then unlinks, and every other process would use ``<session's name>-shm``: two writers, each sure it
         # holds the write lock.
-        session_file.publish(made, path)
+        session_file.publish(made, path, position[:2])
         conn.execute(_PUT_POSITION, (session_id, *position))
 
     with admin._writer("heat_session") as holder:
