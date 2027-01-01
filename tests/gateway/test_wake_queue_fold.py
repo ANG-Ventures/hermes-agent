@@ -147,6 +147,50 @@ async def test_a_passed_goal_continuation_waits_for_one_digest_not_for_one_per_d
 
 
 @pytest.mark.asyncio
+async def test_an_old_lone_wake_is_not_passed_by_digests_of_newer_wakes():
+    """Prism 89f37ead6d58: alone for its destination it cannot fold, and every fold put a digest ahead of it."""
+    runner, adapter, source, key = _route()
+    release = await _busy(runner, adapter, source)
+    pinned, cards = {"gateway_session_id": "sess-1"}, itertools.count(1)
+
+    async def two_more():
+        for _ in range(2):
+            await _card_wake(adapter, source, f"t_{next(cards):08x}", "NEW", **pinned)
+
+    try:
+        await two_more()
+        await _card_wake(adapter, source, "t_0000000a", "LONE")
+        turns = []
+        for _ in range(3):
+            await two_more()
+            _waited(_queued(runner, adapter, key), 31)
+            turns.append((await _next(runner, adapter, source, key)).text.split(" ")[0])
+        assert turns == ["[wake", "LONE", "[wake"]
+    finally:
+        release.set()
+        await adapter.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_a_newer_wake_for_a_card_in_a_waiting_fold_keeps_its_handoff():
+    """Prism 23196fd1dd41: below the wake budget its own slot would have shown all of it."""
+    runner, adapter, source, key = _route()
+    release = await _busy(runner, adapter, source)
+    try:
+        for i in range(4):
+            await _card_wake(adapter, source, f"t_{i:08x}", f"W{i}", **({"gateway_session_id": "sess-1"} if i > 1 else {}))
+        _waited(_queued(runner, adapter, key), 31)
+        await _next(runner, adapter, source, key)
+        await _card_wake(adapter, source, "t_00000002", "Review requested\nHandoff: verify the rollback",
+                         gateway_session_id="sess-1")
+        [waiting] = await _turns(runner, adapter, source, key)
+        assert "): Review requested · Handoff: verify the rollback\n" in waiting.text
+    finally:
+        release.set()
+        await adapter.disconnect()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("fold_after, minutes", [(0, 600), (1800, 29)], ids=["off", "not-yet-old"])
 async def test_the_order_is_unchanged(fold_after, minutes):
     _fold_after(fold_after)
@@ -233,6 +277,34 @@ async def test_a_stop_during_the_check_leaves_the_queue_as_it_was(monkeypatch):
         monkeypatch.setattr(fresh, "read_status", lambda *_a: current.__setitem__(0, False))
         assert await runner._run_agent_drain_pending({"final_response": "ok"}, adapter, source, key, "sess") == (None, None)
         assert [e.text for e in _queued(runner, adapter, key)] == ["W0", "W1", "W2"]
+    finally:
+        release.set()
+        await adapter.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_turn_that_lost_the_queue_during_the_check_parks_nothing_in_it(monkeypatch):
+    """Prism eef7773768df: its unread internal steer replaced what the next owner had staged in the head slot."""
+    runner, adapter, source, key = _route()
+    release = await _busy(runner, adapter, source)
+    try:
+        for i in range(2):
+            await _card_wake(adapter, source, f"t_{i:08x}", f"W{i}")
+        _waited(_queued(runner, adapter, key), 31)
+        current, asked = [True], []
+        person = MessageEvent(text="person", message_type=MessageType.TEXT, source=source)
+
+        def read_status(_board, card):
+            asked.append(card)
+            current[0] = False
+            adapter._pending_messages[key] = person
+
+        monkeypatch.setattr(runner, "_run_still_current_fn", lambda *_a: lambda: current[0], raising=False)
+        monkeypatch.setattr(fresh, "read_status", read_status)
+        failed = {"compression_exhausted": True, "pending_steer": "completion", "_pending_steer_internal": True}
+        assert await runner._run_agent_drain_pending(failed, adapter, source, key, "sess") == (None, None)
+        assert adapter._pending_messages[key] is person
+        assert asked == ["t_00000000"]   # Prism 4576bd9de038: no more checks on a queue it lost
     finally:
         release.set()
         await adapter.disconnect()

@@ -1908,8 +1908,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 # Superseded during the await: the stale wake is dropped, nothing popped.
                 pending_event = await self._select_and_dequeue(session_key, adapter, session_id, owns_queue)
                 queue_mgmt.mark_inflight(self, session_key, pending_event, generation=run_generation)
-            if self._park_past_failed_settlement(result, adapter, source, session_key, pending_event,
-                                                 channel_prompt, steer_queued=steer_queued):
+            if (pending_event is None and not owns_queue()) or self._park_past_failed_settlement(   # lost: park nothing
+                    result, adapter, source, session_key, pending_event, channel_prompt, steer_queued=steer_queued):
                 return None, None
             if result.get("interrupted") and not pending_event and result.get("interrupt_message"):
                 interrupt_message = result.get("interrupt_message")

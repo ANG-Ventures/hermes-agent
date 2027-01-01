@@ -38,7 +38,7 @@ from gateway.wake_kind import CARD_ID_KEY, DEADMAN_WAKE_NAME, DIGEST
 from gateway.session_identity import receiving_bridge_home
 from gateway.turn_setup_io import ExecutorShutdownError, run_compression_probe_io
 from gateway.whatsapp_identity import canonical_whatsapp_identifier
-from gateway.wake_queue_fold import foldable_wakes
+from gateway.wake_queue_fold import foldable_wakes, join_fold
 from hermes_cli.goals import is_goal_synthetic_event
 from types import SimpleNamespace
 from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
@@ -1634,6 +1634,7 @@ class GatewayBusySessionMixin:
             return False
         if _is_deadman_wake(event):   # Prism b618f0186631: same once-per-episode escalation as a card with its own slot
             self._record_deadman_episode(session_key, card, digest._wake_digest["cards"][card], event, "wake digest")
+        join_fold(digest, event)
         _add_to_wake_digest(digest, event)
         event._gateway_accepted = True
         logger.info("Folded %s wake for %s into its wake digest line in session %s",
