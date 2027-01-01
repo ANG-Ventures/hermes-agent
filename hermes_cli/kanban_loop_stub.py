@@ -56,7 +56,7 @@ import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Collection, Optional
+from typing import Any, Collection, NamedTuple, Optional
 
 from hermes_cli._startup_fast import project_root_str
 
@@ -151,10 +151,17 @@ def opted_in(task: Any) -> bool:
 def login_url(task: Any) -> Optional[str]:
     """The address of :func:`lane_login`."""
     login = lane_login(task)
-    return login[0] if login else None
+    return login.url if login else None
 
 
-def lane_login(task: Any) -> Optional[tuple[str, dict[str, str]]]:
+class Login(NamedTuple):
+    """A model lane's address, what of the profile's ``.env`` logs in there, and the headers its config adds."""
+    url: str
+    env: dict[str, str]
+    headers: dict[str, str]
+
+
+def lane_login(task: Any, env: Optional[dict[str, str]] = None) -> Optional[Login]:
     """Base URL ``task``'s worker will call, when its loop can log in there with what it is sent: the profile's config
     and ``.env``. The worker's own resolver answers from those two (so ``model.base_url`` counts), and the key it finds
     has to be a value of that ``.env``. None for a provider with any login in ``auth.json``, which the worker could pick
@@ -162,9 +169,13 @@ def lane_login(task: Any) -> Optional[tuple[str, dict[str, str]]]:
     loop runs here. A ``keyless_door`` provider needs no login: its own address.
 
     With it, what of that ``.env`` the login takes: the key, under every name it has there, and the lane's address where
-    a variable gives it. Nothing else of the file."""
+    a variable gives it. Nothing else of the file.
+
+    ``env``: the same question for a loop that is sent only these variables, whatever the file and this process hold."""
     from agent.credential_pool import custom_provider_pool_key_candidates
     from agent.credential_pool.seeding import has_stored_login, without_pools
+    from agent.secret_scope import (
+        reset_multiplex_context, reset_secret_scope, set_multiplex_context, set_secret_scope)
     from hermes_cli.auth_plugin_providers import registry_lookup
     from hermes_cli.config import load_config
     from hermes_cli.config_backend import ConfigBackendUnavailable
@@ -182,11 +193,14 @@ def lane_login(task: Any) -> Optional[tuple[str, dict[str, str]]]:
         home = resolve_profile_env(normalize_profile_name(task.assignee))
         model = model_override(task)[0]
 
-        def resolve() -> Optional[tuple[str, dict[str, str]]]:
-            with _worker_profile_scope(home):
+        def resolve() -> Optional[Login]:
+            with _worker_profile_scope(home), contextlib.ExitStack() as scope:
+                if env is not None:     # multiplex: a name that is not in it is missing, not read from this process
+                    scope.callback(reset_multiplex_context, set_multiplex_context(True))
+                    scope.callback(reset_secret_scope, set_secret_scope(env, profile_home=str(home)))
                 door = get_provider_profile(provider)
                 if door is not None and door.keyless_door:
-                    return None if has_stored_login(provider) else (door.base_url, {})
+                    return None if has_stored_login(provider) else Login(door.base_url, {}, {})
                 entry = find_provider_entry(load_config().get("providers"), provider)[1] or {}
                 known = registry_lookup(provider)       # OpenRouter has no row there
                 by_key = known.auth_type == "api_key" if known else bool(entry) or provider == "openrouter"
@@ -196,13 +210,14 @@ def lane_login(task: Any) -> Optional[tuple[str, dict[str, str]]]:
                     runtime = resolve_runtime_provider(requested=provider, target_model=model)
                 key, url = runtime["api_key"], runtime["base_url"]
                 pools = {provider, *(str(k).strip().lower() for k in custom_provider_pool_key_candidates(url, provider) if k)}
-                sent = profile_env(Path(home))
+                sent = profile_env(Path(home)) if env is None else env
                 if not key or key not in sent.values() or any(map(has_stored_login, pools)):
                     return None
-            return url, {name: value for name, value in sent.items() if value == key
-                         or value.startswith(("http://", "https://")) and url.startswith(value.rstrip("/"))}
+            return Login(url, {name: value for name, value in sent.items() if value == key
+                               or value.startswith(("http://", "https://")) and url.startswith(value.rstrip("/"))},
+                         dict(runtime.get("extra_headers") or {}))
         # Asked for every card on every host: once per route and dispatcher tick (t_64d384ee). An error is not kept.
-        return route_memo("lane_login", home, resolve, provider, model)
+        return route_memo("lane_login", home, resolve, provider, model) if env is None else resolve()
     except (Exception, ConfigBackendUnavailable) as exc:  # health: allow BLE001 -- a provider plugin can raise anything; it must not end the tick
         logger.info("%s: no login for %s to send to a pool host: %s", task.id, provider, exc)
         return None
@@ -388,20 +403,42 @@ def _add_bytes(tar: tarfile.TarFile, name: str, data: bytes) -> None:
     tar.addfile(info, io.BytesIO(data))
 
 
-def _without_keys(value: Any, keep: Collection[str]) -> Any:
-    """``value`` without the credentials that are written out in it, but those in ``keep``. A ``${NAME}`` stays."""
+#: In a URL: a password or a lone name before the ``@``, or a query that gives a value.
+_URL_LOGIN = re.compile(r"://(?:[^/\s@]*:)?[^/\s@:]+@|://[^\s?]*\?\S*=[^&\s#]")
+
+
+def _written_out(value: Any, secret: bool, keep: Collection[str]) -> bool:
+    """Whether a config value is a credential itself: any text where ``secret``, else a URL with a login in it. A
+    ``${NAME}`` is none, alone, after ``Bearer`` or in a URL; nor is what ``keep`` holds."""
+    from hermes_cli.config_credential_values import _ENV_REF_RE, _mask_candidate
+    from hermes_cli.config_secret_display import _maskable_secret_text
+    text = _maskable_secret_text(value)
+    if text in keep or text.rstrip("/") in keep:
+        return False
+    return bool(_mask_candidate(text) if secret else _URL_LOGIN.search(_ENV_REF_RE.sub("", text)))
+
+
+def _without_keys(value: Any, keep: Collection[str], secret: bool = False) -> Any:
+    """``value`` without the credentials that are written out in it (:func:`_written_out`). Where a key names a
+    credential, a block of headers or one of variables, every text below it is one: their names say nothing sure."""
     from hermes_cli.config import _is_secret_config_key
     if isinstance(value, list):
-        return [_without_keys(v, keep) for v in value]
+        return [_without_keys(v, keep, secret) for v in value if not _written_out(v, secret, keep)]
     if not isinstance(value, dict):
         return value
-    return {k: _without_keys(v, keep) for k, v in value.items()
-            if not (isinstance(v, str) and _is_secret_config_key(str(k))) or v in keep or v.startswith("${")}
+    out = {}
+    for key, v in value.items():
+        name = str(key).lower()
+        held = (secret or _is_secret_config_key(name) or name.endswith("headers")
+                or isinstance(v, dict) and name.endswith(("env", "environment")))
+        if not _written_out(v, held, keep):
+            out[key] = _without_keys(v, keep, held)
+    return out
 
 
 def home_tar(home: Path, over: Optional[dict] = None, keys: Optional[Collection[str]] = None) -> bytes:
     """The per-run home: derived config (``over`` replaces whole top-level settings of it), soul, memory settings, and the provider and enabled plugins (the model lane is
-    one of them). ``keys``: the only credentials the config may hold written out; None leaves it as it is. The profile's
+    one of them). ``keys``: the only credentials, and addresses with one in them, the config may hold written out; None leaves it as it is. The profile's
     ``prompt-trim.off`` is not sent: the config that is sent says off instead."""
     import hermes_yaml as yaml
     from agent.prompt_trim import OFF_FILE

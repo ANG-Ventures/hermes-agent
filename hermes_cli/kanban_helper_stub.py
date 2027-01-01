@@ -163,8 +163,14 @@ def lanes(req: dict, commit: str) -> tuple[list[dict], list[Any]]:
         raise NoHelper(f"no active pool host has this gateway's code ({commit[:12]})")
     routes = []
     for route in req["routes"]:
-        url = loop.login_url(_task(req, route))
-        serves = klh._door_hosts(url) if url else frozenset()
+        login = loop.lane_login(_task(req, route))
+        if login:       # asked again with only what the helper is sent: the host has nothing else to make the address from
+            there = loop.lane_login(_task(req, route), login.env)
+            if there is None or (there.url, there.headers) != (login.url, login.headers):
+                line(Path(req["home"]), "route refused", event=req["event_id"], card=req["task_id"], provider=route["provider"],
+                     reason=json.dumps("a pool host cannot make its address or headers from what a helper is sent"))
+                continue
+        serves = klh._door_hosts(login.url) if login else frozenset()
         here = [h for h in hosts if serves is None or h.name in serves]
         if here:
             routes.append({**route, "hosts": [h.name for h in here]})
@@ -217,7 +223,8 @@ def _release(rid: str) -> None:
 def _start(req: dict, stub: HelperStub, routes: list[dict], home: Path) -> dict:
     """The start line's content: the worker loop's, with the helper's route and chain in place of the profile's, and of
     the profile's ``.env`` only what logs in to those: a helper reads text people outside the fleet wrote. Its config
-    holds no other credential either, and it has no memory store."""
+    holds no other credential either and no MCP server (its tools are the host's and three board reads), and it has no
+    memory store."""
     from agent.redact_home_files import masks_for_loop
     from hermes_cli.kanban_provider_health import _usage_registry_path
     from hermes_cli.model_registry import model_meta_view, plugin_views_to_send, slot_view
@@ -227,14 +234,15 @@ def _start(req: dict, stub: HelperStub, routes: list[dict], home: Path) -> dict:
     first, *rest = routes
     rest = [r for r in rest if stub.host in r["hosts"]]
     over = {"fallback_providers": [{"provider": r["provider"], "model": r["model"]} for r in rest], "fallback_model": None,
-            "memory": {"provider": "", "memory_enabled": False, "user_profile_enabled": False}}    # no key for its store is sent
-    secrets: dict[str, str] = {}
-    for route in (first, *rest):
-        secrets |= (loop.lane_login(_task(req, route)) or ("", {}))[1]
+            "memory": {"provider": "", "memory_enabled": False, "user_profile_enabled": False},    # no key for its store is sent
+            "mcp_servers": {}, "dashboard": {}}     # servers and a login page it does not run, with their credentials
+    logins = [login for route in (first, *rest) if (login := loop.lane_login(_task(req, route)))]
+    secrets = {name: value for login in logins for name, value in login.env.items()}
+    keys = {*secrets.values(), *(text for login in logins for text in (login.url.rstrip("/"), *login.headers.values()))}
     registry = _usage_registry_path()
     return {"commit": stub.commit, "task": req["task_id"], "env": secrets | own,
             "secret_names": sorted(secrets.keys() - own.keys()), "masks": masks_for_loop(hermes_home_key(home)),
-            "profile": req["profile"], "home": base64.b64encode(loop.home_tar(home, over, secrets.values())).decode(),
+            "profile": req["profile"], "home": base64.b64encode(loop.home_tar(home, over, keys)).decode(),
             "slots": slot_view(), "meta": model_meta_view(), "plugin_views": plugin_views_to_send(),
             "registry": registry.read_text(encoding="utf-8-sig") if registry.is_file() else "",
             "helper": {"goal": req["goal"], "model": first["model"], "provider": first["provider"],
