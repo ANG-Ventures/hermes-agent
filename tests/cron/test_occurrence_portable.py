@@ -414,6 +414,17 @@ def test_a_store_over_the_size_the_redactor_keeps_whole_is_masked_and_imports(ho
         assert b"abcdef12" not in (target / "cron" / name).read_bytes()
 
 
+def test_an_export_from_another_profile_masks_what_only_the_source_knows(home, clock, monkeypatch, tmp_path):
+    (home / ".env").write_text("DB_PASSWORD=River_mint_x9Quartz\n")
+    (tmp_path / "other").mkdir()
+    (tmp_path / "other" / ".env").write_text("DB_PASSWORD=Stone_fern_k4Basalt\n")
+    jobs.trigger_job(_job(), extra_prompt="log in with River_mint_x9Quartz, not Stone_fern_k4Basalt")
+    _enter(monkeypatch, tmp_path / "other")
+    target = _by_profile(monkeypatch, home, tmp_path)
+    prompt, = (row[12] for row in _table(target)[0] if row[12])
+    assert prompt.startswith("log in with ") and "x9Quartz" not in prompt and "k4Basalt" not in prompt
+
+
 def test_an_escaped_key_is_the_same_key(home, clock, monkeypatch, tmp_path):
     _overdue(clock, monkeypatch)
     for what in ("import", "restore"):

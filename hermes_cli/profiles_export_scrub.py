@@ -94,11 +94,20 @@ def _redacted_cron_jobs(text: str, redact: Callable[[str], str]) -> str | None:
     return json.dumps(doc, indent=2)
 
 
-def scrub_export_secrets(staged: Path) -> None:
+def scrub_export_secrets(staged: Path, home: Path) -> None:
     """Force-redact secret-shaped strings in a staged export tree (same pass as ``hermes
     sessions export --redact``). Runs on the staged copy only; symlinks to text files are
-    materialized when content changes so redaction never follows a link back into the source."""
+    materialized when content changes so redaction never follows a link back into the source.
+    Masked besides: the credentials of *home*, the exported profile, which need not be the running one."""
     from agent.redact import redact_sensitive_text
+    from agent.redact_secret_sources import redact_secret_source_values
+    from hermes_constants import hermes_home_key
+
+    source = hermes_home_key(home)
+
+    def redact(part: str) -> str:
+        return redact_sensitive_text(redact_secret_source_values(part, source), force=True)
+
     for path in staged.rglob("*"):
         try:
             is_link = path.is_symlink()
@@ -113,11 +122,11 @@ def scrub_export_secrets(staged: Path) -> None:
         except (UnicodeDecodeError, OSError):
             continue
         enveloped = _mask_secret_envelopes(text)
-        redacted = redact_sensitive_text(enveloped, force=True)
+        redacted = redact(enveloped)
         if redacted == text:
             continue
         if path.name == "jobs.json" and path.parent.name == "cron":
-            by_entry = _redacted_cron_jobs(enveloped, lambda part: redact_sensitive_text(part, force=True))
+            by_entry = _redacted_cron_jobs(enveloped, redact)
             redacted = redacted if by_entry is None else by_entry
         if is_link:
             path.unlink()
