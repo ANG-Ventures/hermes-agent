@@ -50,8 +50,8 @@ FOOTPRINT = {"ram_gb": 1.0, "threads": 1.0, "scratch_gb": 1.0, "gpu_mb": 0.0}
 JOB_CLASS = "kanban-helper"
 RECORD_TRIES = 8            # writes of the record, 2 to 16 s apart, while the board is busy or away
 LOG_NAME = "kanban-helpers.log"
-#: No helper runs at a commit without this one: a helper's credential limits (hermes-agent 3031, t_953f80fb).
-LIMITS_COMMIT = "4ab4e54a83ebd54df0604aafd7e9a4c0104e3166"
+#: No helper runs at a commit without this one: a helper's credential limits, its config's too (hermes-agent 3031 and 3054).
+LIMITS_COMMIT = "91bfb4d99202c43bfda52e78a6ecbf2a64742b5e"
 
 
 class NoHelper(Exception):

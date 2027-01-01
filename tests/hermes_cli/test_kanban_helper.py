@@ -252,6 +252,18 @@ def test_no_helper_runs_at_a_commit_without_the_credential_limits(two_builds, mo
         pool._commit()
 
 
+def test_a_host_whose_build_lacks_the_config_limits_gets_no_helper(req, two_builds, monkeypatch):
+    """The build before hermes-agent 3054 has the limits of 3031 and not those of a helper's config."""
+    from gateway import kanban_wake_pool as pool
+    only_3031 = {"4ab4e54a83ebd54df0604aafd7e9a4c0104e3166"}
+    has = {OLD: only_3031, NEW: only_3031 | {"91bfb4d99202c43bfda52e78a6ecbf2a64742b5e"}}
+    monkeypatch.setattr(two_builds, "_has_commit", lambda commit, floor: floor in has[commit])
+    assert [h.name for h in hs.lanes(req, NEW)[1]] == ["full"]
+    monkeypatch.setattr(two_builds, "commit_on", lambda _host: OLD)
+    with pytest.raises(pool.NoAnswer, match="no pool host is ready"):      # the event then goes to the chat as it is
+        pool._commit()
+
+
 _AGAIN = """
 import fcntl, json, os, sys
 sys.path.insert(0, @REPO@)
