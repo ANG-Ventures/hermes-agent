@@ -80,7 +80,7 @@ async def test_busy_stop(monkeypatch, in_process):
         from agent.i18n import t
         assert str(reply) == (t('gateway.stop.stopped') +
                               '\nAutomatic work is paused. Send a message or /queue run to resume.' +
-                              ('' if in_process else '\n' + t('gateway.stop.queue_held', count=1)))
+                              ('' if in_process else '\n' + t('gateway.stop.queue_held', count=1) + '\n1. B'))
         if not in_process:
             assert (await send('/queue list')).startswith(t('gateway.queue.held_header', count=1))
 
