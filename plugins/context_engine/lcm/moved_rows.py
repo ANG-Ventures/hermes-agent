@@ -16,11 +16,11 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable, Iterator
 
+from .own_store import ARCHIVE_NAME, STORE_NAME
 from .sqlite_util import GuardedConnection, _is_sqlite_locked_error, guard_connection
 
 logger = logging.getLogger(__name__)
 
-ARCHIVE_NAME = "lcm-archive.db"
 #: How long a delete waits for another writer of either file.
 LOCK_WAIT_S = 1.0
 #: The write lock is held for about this long at a time: one delete of a 100,000-message chat held it for 4.4 s.
@@ -132,19 +132,12 @@ def _delete_for_a_moment(conn: GuardedConnection, session_id: str,
     return deleted, time.monotonic() - began
 
 
-def is_linked_elsewhere(store_path: Path) -> bool:
-    """Whether the archive of this ``lcm.db`` is a link out of its own folder, also when ``lcm.db`` is one to the same
-    place. It may be another profile's, and nothing in it says whose a message is."""
-    path = store_path.with_name(ARCHIVE_NAME)
-    return path.resolve().parent != path.parent.resolve()
-
-
 @contextmanager
 def moved_rows(store_path: Path) -> Iterator[MovedRows]:
     """The moved messages of the ``lcm.db`` at *store_path*, which itself need not exist. A store of another name
     (``LCM_DATABASE_PATH``) has none: the archive in its folder is of the ``lcm.db`` there, maybe another profile's."""
     path = store_path.with_name(ARCHIVE_NAME)
-    if store_path.name != "lcm.db" or not path.is_file():
+    if store_path.name != STORE_NAME or not path.is_file():
         yield MovedRows()
         return
     conn, there, failure = None, None, None

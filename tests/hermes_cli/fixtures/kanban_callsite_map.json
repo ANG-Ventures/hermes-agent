@@ -4,6 +4,7 @@
   "admin": [
    "hermes_cli.kanban.<dynamic:unbound.bind>",
    "hermes_cli.kanban_archive_read.archived_rows",
+   "hermes_cli.kanban_comment_archive.require_attributed",
    "hermes_cli.kanban_create_placement.preview_line",
    "hermes_cli.kanban_db.write_txn",
    "hermes_cli.kanban_db_connect.linear_dry_run_copy",
@@ -241,6 +242,7 @@
   "hermes_cli.kanban.rehome_apply": "surface_helper",
   "hermes_cli.kanban_archive_read.archived_rows": "admin",
   "hermes_cli.kanban_boomerang_default.wake_route": "local_only",
+  "hermes_cli.kanban_comment_archive.require_attributed": "admin",
   "hermes_cli.kanban_create_placement.preview_line": "admin",
   "hermes_cli.kanban_db.SqliteRecordStore": "record_store",
   "hermes_cli.kanban_db._validate_comment_args": "local_policy",
@@ -2230,6 +2232,12 @@
     }
    ],
    "_linear_attribution_upgrade": [
+    {
+     "callee": "hermes_cli.kanban_comment_archive.require_attributed",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
     {
      "callee": "hermes_cli.kanban_db.write_txn",
      "count": 1,

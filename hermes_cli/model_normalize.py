@@ -280,3 +280,40 @@ def normalize_model_for_provider(model_input: str, target_provider: str) -> str:
 
     # Authoritative native providers, custom and all others: pass through as-is.
     return name
+
+
+def split_version_suffix(rest: str) -> tuple[list[float], str]:
+    """``"v2.5-pro"`` -> ``([2.5], "pro")``; ``"-omni"`` -> ``([], "omni")``.
+
+    Version tokens are ``v``-optional digit/dot runs separated by ``-``/``_``; a second dot inside
+    a run starts a new component; the first character that is neither starts the suffix."""
+    nums: list[float] = []
+    run, pos = "", 0
+
+    def _flush() -> None:
+        nonlocal run
+        try:
+            nums.append(float(run.rstrip(".")))
+        except ValueError:
+            pass
+        run = ""
+
+    while pos < len(rest):
+        ch = rest[pos]
+        if ch in "-_.":
+            pos += 1
+            continue
+        if not (ch in "vV" or ch.isdigit()):
+            break
+        if ch in "vV":
+            pos += 1
+        while pos < len(rest) and (rest[pos].isdigit() or rest[pos] == "."):
+            if rest[pos] == "." and "." in run:
+                _flush()
+            else:
+                run += rest[pos]
+            pos += 1
+        _flush()
+        if pos < len(rest) and rest[pos] not in "-_":
+            break
+    return nums, rest[pos:]

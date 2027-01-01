@@ -21,7 +21,9 @@ from typing import Optional, Tuple
 
 from agent.i18n import t
 from gateway.drain_notice import carry_silently, drain_notice
+from gateway.inbound_record import mask_command
 from gateway.platforms.event import MessageEvent
+from gateway.platforms.helpers import note_command_starts
 from gateway.run_compression_hold import hold_for_inflight_compression
 from gateway.session import SessionSource, build_session_context
 
@@ -140,6 +142,7 @@ class GatewayInboundHooksMixin:
         from gateway.session_ingress import executing_admission
         if executing_admission.get():
             return event
+        await mask_command(event, self)   # a rewrite is masked in ``_handle_message``
         try:
             from hermes_cli.lifecycle import ainvoke_hook as _ainvoke_hook
             _hook_results = await _ainvoke_hook(
@@ -252,6 +255,7 @@ class GatewayInboundHooksMixin:
                 new_command = str(hook_result.get("command_name", "")).strip().lstrip("/")
                 if new_command:
                     event.text = f"/{new_command} {str(hook_result.get('raw_args', '')).strip()}".strip()
+                    await mask_command(event, self)   # a hook may take the number from elsewhere
                     return False, None, event.get_command()
         return False, None, None
 
@@ -367,9 +371,12 @@ class GatewayInboundHooksMixin:
         from hermes_cli.plugins import plugin_command_runs_mid_turn, registered_plugin_command
         if not command or self._hm_quick_command(command)[1] is not None:
             return False, None
+        await mask_command(event, self)   # the adapter's busy path comes here without ``_handle_message``
         registered = registered_plugin_command(command)
         if not plugin_command_runs_mid_turn(registered):
             return False, None
+        if not await note_command_starts(self._delivery_adapter_for(source), event):  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+            return True, None
         handled, result, _command = await self._hm_dispatch_plugin_command(event, source, registered)
         return handled, result
 

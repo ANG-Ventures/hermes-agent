@@ -1043,13 +1043,13 @@ def _(rid, params: dict) -> dict:
         return _exec_out(rid, retired)  # renamed: runs nothing, not even a same-named quick command
     session = _sessions.get(params.get("session_id", ""))
 
-    # Stage order is load-bearing: quick > plugin > bundle > skill > built-in. One home binding
-    # around the whole loop: the routing guard (``_profile_skill_command``) and the stages
-    # must resolve against the SAME profile or a secondary-only skill is routed here and then
-    # not found (#110695).
+    # Stage order is load-bearing: quick > plugin > bundle > skill > built-in. One home binding around the whole loop: the
+    # routing guard (``_profile_skill_command``) and the stages must resolve against the SAME profile or a secondary-only
+    # skill is routed here and then not found (#110695).
     stages = (_dispatch_quick, _dispatch_plugin, _dispatch_bundle, _dispatch_skill, _dispatch_live,
               _SLASH_BUILTINS.get(name))
     with _session_home_scope(session, profile=_str_arg(params, "profile") or None):
+        arg = _tools_mod("agent.redact_cards").mask_user_message_content(arg)
         for stage in filter(None, stages):
             res = stage(rid, params, session, name, arg)
             if res is not None:
@@ -1137,6 +1137,8 @@ def _(rid, params: dict) -> dict:
     if not cmd:
         return _err(rid, 4004, "empty command")
     from hermes_constants import rewrite_model_effort_command
+    with _session_home_scope(session):
+        cmd = _tools_mod("agent.redact_cards").mask_user_message_content(cmd)  # before a command stores or sends its arguments
     cmd = rewrite_model_effort_command(cmd)  # `/m high` routes as `/reasoning high` (Ace 2026-12-07)
     # Skill/bundle and _PENDING_INPUT_COMMANDS must NOT reach the slash worker. Plugin
     # commands also bypass it but return normal slash.exec output (TUI keeps the pager path).
@@ -1162,16 +1164,14 @@ def _(rid, params: dict) -> dict:
         target = base if base in _PENDING_INPUT_COMMANDS else _bundle_key_for(base)
     if target is not None:
         return _methods["command.dispatch"](rid, {"name": target.lstrip("/"), "arg": arg, "session_id": sid})
-    # Recognized skills keep the 4018 gate so clients command.dispatch. A scan
-    # exception must not fail open into the worker: return the dispatch payload
-    # (or a hard error) here, or the loading banner swallows the prompt.
+    # Recognized skills keep the 4018 gate so clients command.dispatch. A scan exception must not fail open into the
+    # worker: return the dispatch payload (or a hard error) here, or the loading banner swallows the prompt.
     skill_hit = _profile_skill_command(session, base)
     if skill_hit is True:
         return _err(rid, 4018, f"skill command: use command.dispatch for /{base}")
     if skill_hit is None:
         dispatched = _skill_dispatch_or_refuse(rid, sid, base, arg)
-        # A built-in cannot collide with a skill slug, so the worker may still
-        # run it. Anything else might be the skill the scan failed to see.
+        # A built-in cannot collide with a skill slug: the worker may run it. Anything else might be the skill the scan missed.
         if (dispatched.get("result") or {}).get("type") or not _is_registry_command(base):
             return dispatched
     if base:

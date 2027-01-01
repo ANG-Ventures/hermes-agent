@@ -23,6 +23,7 @@ from typing import Any, Iterable, NamedTuple, Optional
 
 from hermes_cli import kanban_db as kb, kanban_db_capture as cap, kanban_linear_out as lo, kanban_linear_person as person
 from hermes_cli import kanban_status_move as status_move
+from hermes_cli.kanban_comment_archive import CommentsNotMoved
 from hermes_cli.kanban_workflow import ARCHIVED, DEFAULT_STATUSES, DEFAULT_WORKFLOW
 
 LOOKS = 5
@@ -214,8 +215,8 @@ def _apply(conn: sqlite3.Connection, card: str, state: str, actor: str) -> tuple
                 ran = kb.archive_task(conn, card)
             else:
                 ran = status_move._apply_status(conn, card, target, evidence, NOT_A_MOVE)
-        except sqlite3.Error:
-            raise   # the board itself failed: the hold stays and the next run decides again
+        except (sqlite3.Error, CommentsNotMoved):
+            raise   # the board itself failed, or the archive of its moved comments: the hold stays and the next run decides again
         except Exception as exc:  # health: allow BLE001 -- any refusal of a verb is an answer; the class is printed
             detail = f" ({type(exc).__name__})"
     task = kb.get_task(conn, card)

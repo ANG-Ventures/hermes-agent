@@ -88,7 +88,10 @@ def re_restart_done_line(card: str) -> re.Pattern:
 
 
 def re_failed_line(card: str) -> re.Pattern:
-    return re.compile(_WARN + r"boomerang-wake failed\s+(?:for\s+)?" + re.escape(card) + r":\s*(?P<reason>\S.*)")
+    """The line of a wake no helper handled: given up on (``failed``), or handed over or still owed (no warning)."""
+    c = re.escape(card)
+    return re.compile(_WARN + r"boomerang-wake failed\s+(?:for\s+)?" + c + r":\s*\S"
+                      r"|boomerang-wake " + c + r": no helper (?:handled it|ran) \(")
 
 
 def re_superseded_line(card: str) -> re.Pattern:

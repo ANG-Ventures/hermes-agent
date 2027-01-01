@@ -6,6 +6,7 @@ must be stable for the life of a session (username only — never a per-message 
 
 from typing import TYPE_CHECKING, Optional
 
+from gateway.platforms.base import resolve_channel_prompt
 from plugins.platforms.telegram.telegram_entities import addressing_text
 
 if TYPE_CHECKING:
@@ -92,11 +93,41 @@ def group_trigger_text(adapter: "TelegramAdapter", message: "Message", text: Opt
     return adapter._clean_bot_trigger_text(text)
 
 
-def group_identity_prompt(
-    adapter: "TelegramAdapter", message: "Message", channel_prompt: Optional[str],
-) -> Optional[str]:
+def channel_inputs(
+    adapter: "TelegramAdapter", chat_id: str, chat_type: str, thread_id: Optional[str],
+) -> tuple[Optional[str], Optional[str], Optional[str]]:
+    """``(topic name, bound skill, channel prompt)`` of the place a turn comes from.
+
+    A typed message and a tapped answer both take theirs here: a human turn's channel prompt becomes the
+    session's pinned one, so two ways to build it would re-render the cached prompt.
+    """
+    topic = _bound_topic(adapter, chat_id, chat_type, thread_id)
+    prompt = resolve_channel_prompt(adapter.config.extra, thread_id or chat_id, chat_id if thread_id else None)
+    return topic.get("name"), topic.get("skill"), _group_identity_prompt(adapter, chat_type, prompt)
+
+
+def _bound_topic(adapter: "TelegramAdapter", chat_id: str, chat_type: str, thread_id: Optional[str]) -> dict:
+    """The configured entry of a DM topic, or of a forum topic in ``config.extra['group_topics']``; else empty."""
+    if not thread_id:
+        return {}
+    if chat_type == "dm":
+        return adapter._get_dm_topic_info(chat_id, thread_id) or {}
+    if chat_type != "group":
+        return {}
+    # Both [{"chat_id": ..., "topics": [...]}] and legacy {"-100...": [{"thread_id": 12}]}.
+    config = adapter.config.extra.get("group_topics", [])
+    if isinstance(config, dict):
+        config = [{"chat_id": cfg_chat_id, "topics": topics} for cfg_chat_id, topics in config.items()]
+    entries = [e for e in config if isinstance(e, dict)] if isinstance(config, list) else []
+    topics = next((e.get("topics", []) for e in entries if str(e.get("chat_id", "")) == chat_id), [])
+    return next((topic for topic in (topics if isinstance(topics, list) else [])
+                 if isinstance(topic, dict) and topic.get("thread_id") is not None
+                 and str(topic["thread_id"]) == thread_id), {})
+
+
+def _group_identity_prompt(adapter: "TelegramAdapter", chat_type: str, channel_prompt: Optional[str]) -> Optional[str]:
     """Session-stable identity line so the model can read retained @mentions as itself or not."""
-    if not adapter._is_group_chat(message) or not getattr(adapter, "_bot", None):
+    if chat_type not in {"group", "channel"} or not getattr(adapter, "_bot", None):
         return channel_prompt
     username = adapter._current_bot_username()
     if not username:

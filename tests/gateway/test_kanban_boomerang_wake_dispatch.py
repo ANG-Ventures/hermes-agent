@@ -36,6 +36,8 @@ CHILD_SID = "20261019_000002_child"
 REPO = "ANG-Ventures/hermes-agent"
 # The fake adapter accepts a turn and runs none (t_b43bcc62).
 HANDED_OVER = "the wake was handed over to this session; whether a turn ran on it is not known"
+NOT_HANDLED = ("boomerang-wake {tid}: no helper handled it ({why}); the wake was handed over here instead; "
+               "whether a turn ran on it is not known")
 
 
 class Adapter:
@@ -1273,8 +1275,8 @@ def test_block_lost_child_reconciles_to_owner_once(env):
     assert not state.handbacks()
 
 
-def test_dispatch_raising_posts_warning_and_surfaces_the_wake(env):
-    """INV-6: a failed dispatch is one warning line + today's wake; the event is not lost."""
+def test_dispatch_raising_posts_a_line_and_surfaces_the_wake(env):
+    """INV-6: a failed dispatch is one line + today's wake; the event is not lost."""
     def boom(*_a, **_k):
         raise OSError("ledger disk full")
 
@@ -1284,7 +1286,8 @@ def test_dispatch_raising_posts_warning_and_surfaces_the_wake(env):
     _worker_close(tid)
     turns = _tick(env)
     assert len(turns) == 1 and tid in turns[0].text
-    assert any(s.startswith(f"⚠️ boomerang-wake failed {tid}") for s in env["adapter"].sent), env["adapter"].sent
+    assert (f"boomerang-wake {tid}: no helper ran (dispatch failed: OSError); the wake goes out without one"
+            in env["adapter"].sent), env["adapter"].sent
     assert [c["state"] for c in _claims().values()] == [ah.STATE_TERMINAL]
     with kb.connect_closing() as conn:
         sub = kbn.list_notify_subs(conn, notifier_profiles={"default"}, include_unowned=True)
@@ -1433,12 +1436,12 @@ def test_complete_turn_needs_a_live_non_operator_home(env):
     assert asyncio.run(ah._complete_wakes_home(env["runner"], {**entry, "home_sid": "operator:apollo"})) is False
 
 
-def test_child_crash_posts_warning_and_resurfaces_the_wake(env):
+def test_child_crash_hands_the_wake_over_and_says_so(env):
     tid = _card(env)
     _worker_close(tid)
     entry = _claimed_entry(env, tid)
     _run(env, entry, "failed", "rate_limit")
-    assert any(s.startswith(f"⚠️ boomerang-wake failed {tid}: child failed") for s in env["adapter"].sent)
+    assert env["adapter"].sent == [NOT_HANDLED.format(tid=tid, why="rate_limit")]
     assert [t.text for t in env["adapter"].handled] == [f"Task {tid} wake"]
     claim = ah.BoomerangWakeState().get_claim(entry["key"])
     assert claim["state"] == ah.STATE_TERMINAL and claim["outcome"] == "failed"
@@ -1607,7 +1610,7 @@ def test_child_stop_attribution_preserves_wake(env, stop):
     status, final = ah._run_child_delegate(object(), "goal", "fork")
     _run(env, entry, status, final)
     expected = (f"boomerang-wake stopped {tid}: stopped by /stop" if stop else
-                f"⚠️ boomerang-wake failed {tid}: child interrupted: provider watchdog")
+                NOT_HANDLED.format(tid=tid, why="child interrupted: provider watchdog"))
     assert env["adapter"].sent == [expected]
     assert [event.text for event in env["adapter"].handled] == [entry["wake_text"]]
     claim = ah.BoomerangWakeState().get_claim(entry["key"])
@@ -1634,7 +1637,7 @@ def test_safeguard_refused_child_tells_owner_what_was_lost_and_keeps_card_state(
     assert status == "refused"
     _run(env, entry, status, final)
     [line] = env["adapter"].sent
-    assert line.startswith(f"⚠️ boomerang-wake failed {tid}: child refused by the model provider's safety filter")
+    assert line.startswith(f"boomerang-wake {tid}: no helper handled it (child refused by the model provider's safety filter")
     assert f"on {tid} was not read and the card stays {before}." in line
     assert f"Read it yourself: hermes kanban --board default show {tid}" in line
     with kb.connect_closing() as conn:
@@ -1697,7 +1700,7 @@ def test_interrupt_outside_shutdown_still_fails_without_partial_output(env):
     env["monkeypatch"].setattr(delegate_tool, "delegate_task", lambda **_kw: json.dumps({"results": [result]}))
     status, final = ah._run_child_delegate(object(), "goal", "fork")
     _run(env, entry, status, final)
-    assert env["adapter"].sent == [f"⚠️ boomerang-wake failed {tid}: child interrupted: no interrupt reason recorded"]
+    assert env["adapter"].sent == [NOT_HANDLED.format(tid=tid, why="child interrupted: no interrupt reason recorded")]
     claim = ah.BoomerangWakeState().get_claim(entry["key"])
     assert claim["outcome"] == "failed" and "del-0002" not in claim["reason"]
 
@@ -1913,7 +1916,7 @@ def test_land_inherited_verdict_is_an_unknown_action(env):
         ah.parse_verdict(entry, _verdict(entry, "land_inherited"))
     assert "land_inherited" not in ah.build_goal(entry)
     _run(env, entry, "completed", _verdict(entry, "land_inherited"))
-    assert any(s.startswith(f"⚠️ boomerang-wake failed {tid}: unknown action (child said ") for s in env["adapter"].sent)
+    assert any(s.startswith(f"boomerang-wake {tid}: no helper handled it (unknown action (child said ") for s in env["adapter"].sent)
     with kb.connect_closing() as conn:
         assert kb.get_task(conn, tid).status == "review"
         assert [e.kind for e in kb.list_events(conn, tid) if e.kind == ah.RECEIPT_KIND] == []
@@ -1921,12 +1924,12 @@ def test_land_inherited_verdict_is_an_unknown_action(env):
 
 
 def test_lost_child_without_verdict_keeps_the_plain_warning_and_wake(env):
-    """INV-6 unchanged: no verdict → the ⚠️ reason line + the original wake text verbatim."""
+    """INV-6 unchanged: no verdict → the reason line + the original wake text verbatim."""
     tid = _card(env)
     _worker_close(tid)
     entry = _claimed_entry(env, tid)
     _run(env, entry, "completed", "Outcome: done, no verdict.")
-    assert any(s.startswith(f"⚠️ boomerang-wake failed {tid}: no verdict block (child said 26 chars)") for s in env["adapter"].sent)
+    assert NOT_HANDLED.format(tid=tid, why="no verdict block (child said 26 chars)") in env["adapter"].sent
     assert [t.text for t in env["adapter"].handled] == [f"Task {tid} wake"]
     with kb.connect_closing() as conn:
         assert not [c for c in kb.list_comments(conn, tid) if "surfaced:" in c.body]
@@ -1941,7 +1944,7 @@ def test_no_verdict_chat_line_names_the_check_and_what_the_child_said(env):
     msg = "Your request was not processed. Send it again with the full context so we can help."
     assert len(msg) == 83
     _run(env, entry, "completed", msg)
-    assert f"⚠️ boomerang-wake failed {tid}: no verdict block (child said 83 chars)" in env["adapter"].sent
+    assert NOT_HANDLED.format(tid=tid, why="no verdict block (child said 83 chars)") in env["adapter"].sent
     assert not any("processed" in s for s in env["adapter"].sent)
     assert ah.BoomerangWakeState().get_claim(entry["key"])["outcome"] == "failed"
 
@@ -2211,7 +2214,7 @@ def test_redispatched_child_that_fails_is_not_retried_again(env):
     _reconcile(env)
     new = env["dispatched"][-1]
     _run(env, ah.BoomerangWakeState().get_claim(new["key"]), "failed", "rate_limit")
-    assert any(s.startswith(f"⚠️ boomerang-wake failed {tid}: child failed") for s in env["adapter"].sent)
+    assert NOT_HANDLED.format(tid=tid, why="rate_limit") in env["adapter"].sent
     assert [t.text for t in env["adapter"].handled] == [f"Task {tid} wake"]
     # a second restart while the redispatched child was open: retry spent
     again = _card(env, title="again")
@@ -2529,7 +2532,7 @@ def test_capped_lane_still_stops_the_boomerang_wake_child(env, tmp_path):
 
 
 def test_failed_dispatch_under_host_load_stays_a_notify(env, tmp_path):
-    """INV-6 at load: a raised dispatch posts the warning; the wake it falls back to is still
+    """INV-6 at load: a raised dispatch posts its line; the wake it falls back to is still
     downgraded (a notify, no session turn), exactly as without boomerang wake."""
     def boom(*_a, **_k):
         raise OSError("ledger disk full")
@@ -2541,7 +2544,8 @@ def test_failed_dispatch_under_host_load_stays_a_notify(env, tmp_path):
     _worker_close(tid)
     turns = _tick(env)
     assert turns == []
-    assert any(s.startswith(f"⚠️ boomerang-wake failed {tid}") for s in env["adapter"].sent), env["adapter"].sent
+    assert (f"boomerang-wake {tid}: no helper ran (dispatch failed: OSError); the wake goes out without one"
+            in env["adapter"].sent), env["adapter"].sent
 
 
 def test_unflagged_card_under_host_load_is_unchanged(env, tmp_path):
@@ -3072,20 +3076,20 @@ def test_acknowledge_refuses_a_card_that_moved_since_the_claim(env):
         assert not [e for e in kb.list_events(conn, tid) if e.kind == ah.RECEIPT_KIND]
 
 
-
-def _owner_notice_card(env, *, source="main-train", episode="main-train-owner:o/r#5:mt-1", status="done") -> str:
+def _owner_notice_card(env, *, source="main-train", episode="main-train-owner:o/r#5:mt-1", status="done", **extra) -> str:
     """t_28b3f37c: main-train's owner notice names the merged PR's card, which is usually already closed."""
     tid = _card(env)
     with kb.connect_closing() as conn, kb.write_txn(conn):
         conn.execute("UPDATE tasks SET status = ? WHERE id = ?", (status, tid))
         kb._append_event(conn, tid, "mechanical_wake", {"by": "card-mechanical-wake", "source": source,
-                                                        "episode": episode, "text": "your PR turned main red"})
+                                                        "episode": episode, "text": "your PR turned main red", **extra})
     return tid
 
 
 @pytest.mark.parametrize("status", ["done", "archived"])
-def test_owner_notice_on_a_closed_card_is_one_child_and_acknowledge_comments_it(env, status):
-    tid = _owner_notice_card(env, status=status)
+@pytest.mark.parametrize("notice", [{}, *({"source": s, "closed_ok": True} for s in ("hold-ready-page", "prism-build-trial"))])
+def test_owner_notice_on_a_closed_card_is_one_child_and_acknowledge_comments_it(env, status, notice):
+    tid = _owner_notice_card(env, status=status, **notice)
     turns = _tick(env)
     assert turns == [], [t.text for t in turns]
     assert [(e["row"], e["task_id"]) for e in env["dispatched"]] == [("mechanical_wake", tid)]
