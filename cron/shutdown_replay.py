@@ -329,10 +329,10 @@ def release_orphaned_claims() -> List[str]:
             if kept:
                 extra_fire.keep_slot(job, attempt)
             elif _is_once(job):
-                _retire_unreplayed(
-                    J, job, J._hermes_now().isoformat(),
-                    f"Interrupted: {owner} died without a shutdown drain; not replayed, its outcome is unknown.",
-                    status="unknown")
+                lost = f"Interrupted: {owner} died without a shutdown drain; not replayed, its outcome is unknown."
+                kept = extra_fire.keep_run_now(job, attempt, lost)  # asked for since: a run of its own
+                if not kept:
+                    _retire_unreplayed(J, job, J._hermes_now().isoformat(), lost, status="unknown")
             rerun = _rerun_command(job, keep_slot=kept)
             pages.append((key, (
                 f"cron job '{name}' ({job_id}) was claimed by {owner}, which died without a "
@@ -425,9 +425,9 @@ def consume_replay_markers() -> Dict[str, List[str]]:
                     f"but it was not re-run: {why}. Re-run it by hand: {_rerun_command(job, keep_slot=bool(slot))}")))
                 continue
             if slot:
-                if not waiting and ((due := _parse(slot)) is None or due <= now):
+                if (due := _parse(slot)) is None or due <= now:
                     extra_fire.keep_slot(job, attempt)
-                    continue  # the slot came during the stop: that runs, not a replay over it
+                    continue  # the slot came during the stop: that runs, not a replay or an old run-now over it
                 job[extra_fire.RESTORE_KEY] = slot
             job["next_run_at"] = stamp
             job["manual_run_at"] = stamp

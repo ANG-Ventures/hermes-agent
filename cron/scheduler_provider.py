@@ -315,16 +315,14 @@ class CronScheduler(ABC):
                             and slot.execution_id == row["id"] and slot.due_at == row.get("scheduled_instant")
                             for slot in deciding_rows(job_id))):
                 continue
-            if not slot_used_or_release(job_id, row):
-                continue
-            mark_job_run(
-                job_id, False,
+            lost = (
                 "Interrupted: the scheduler process exited before this run's "
                 "outcome could be recorded. The script may have completed "
                 "(a no_agent script outlives the gateway) — check its own log "
-                "or output artifacts before assuming it failed.",
-                status="unknown",
-            )
+                "or output artifacts before assuming it failed.")
+            if not slot_used_or_release(job_id, row, lost):
+                continue
+            mark_job_run(job_id, False, lost, status="unknown")
             reconciled += 1
         if reconciled:
             import logging

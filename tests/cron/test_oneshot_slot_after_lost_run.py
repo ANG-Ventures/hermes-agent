@@ -264,3 +264,39 @@ def test_the_boot_judges_the_attempt_that_held_the_dead_claim(home, clock, monke
     assert jobs.claim_dispatch(jid) and jobs.mark_job_run(jid, True, expected_fire_owner=second["fire_claim"]["by"])
     executions.finish_execution(second["execution_id"], success=True)
     _runs_once_at(clock, jid, SLOT, late=False)
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
+@pytest.mark.parametrize("lane", ["agent", "script"])
+def test_a_fresh_run_now_outlives_the_slots_own_lost_run(home, clock, monkeypatch, pages, mode, lane):  # health: allow F811 -- pytest fixtures
+    """It runs once, with its own prompt, and the spent slot does not come back."""
+    jid = _lost_run(home, clock, monkeypatch, mode=mode, lane=lane, case="own slot", started=True)
+    jobs.trigger_job(jid, "Try again.")
+    clock["now"] += timedelta(seconds=20)
+    _boot(monkeypatch, "the next boot")
+    assert InProcessCronScheduler().recover_interrupted() == 1
+    assert jobs.get_job(jid)["last_status"] == "unknown"
+    assert _dispatch() == [jid]
+    again = InProcessCronScheduler().claim_fire(jid)
+    assert again and again["manual_run_prompt"] == "Try again."
+    assert jobs.claim_dispatch(jid) and jobs.mark_job_run(jid, True, expected_fire_owner=again["fire_claim"]["by"])
+    executions.finish_execution(again["execution_id"], success=True)
+    clock["now"] += timedelta(minutes=5)
+    assert _dispatch() == []
+    assert jobs.get_job(jid)["state"] == "completed"
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
+def test_an_old_queued_run_now_does_not_take_a_slot_that_came_during_the_stop(home, clock, monkeypatch, pages, mode):  # health: allow F811 -- pytest fixtures
+    jid = _lost_run(home, clock, monkeypatch, mode=mode, lane="agent", case="run-now", started=True)
+    clock["now"] = datetime.fromisoformat(SLOT) - timedelta(minutes=7)
+    jobs.trigger_job(jid, "The second one.")
+    run_id = executions.latest_execution(jid)["id"]
+    clock["now"] += timedelta(minutes=1)
+    assert shutdown_replay.mark_replay_pending(jid, fire_owner=jobs.get_job(jid)["fire_claim"]["by"], run_id=run_id)
+    executions.finish_execution(run_id, success=False, error=shutdown_replay.INTERRUPTED_ERROR)
+    clock["now"] = datetime.fromisoformat(SLOT) + timedelta(minutes=1)
+    _boot(monkeypatch, "the next boot")
+    InProcessCronScheduler().recover_interrupted()
+    assert _dispatch() == []  # the run-now is past its grace: dropped, and only it
+    _runs_once_at(clock, jid, SLOT, late=True)
