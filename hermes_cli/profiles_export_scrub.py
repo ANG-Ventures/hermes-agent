@@ -264,10 +264,11 @@ def _cron_entries(doc: Any) -> tuple[list[Any], list[Any]] | None:
 
 def _redacted_cron_jobs(text: str, whole: str, redact: Callable[[str], str]) -> str:
     """*whole*, the cron ``jobs.json`` *text* redacted in one pass, when it is still JSON with every job, every
-    occurrence and every field of them in it, and no private key is split over several of them. Else *text* with each of them redacted by itself: the redactor keeps the
-    syntax of a document only up to a size, which a store with its occurrences can pass, and the mask of a secret that
-    is split over several jobs takes those between its ends out of the file. Raises ValueError when that cannot be
-    done, and for a private key that is split over the texts of one job or occurrence."""
+    occurrence and every field of them in it, and no private key is split over several of them. Else *text* with each
+    of them redacted by itself: the redactor keeps the syntax of a document only up to a size, which a store with its
+    occurrences can pass, and the mask of a secret that is split over several jobs takes those between its ends out of
+    the file. Raises ValueError when that cannot be done, and for a private key that is split over the texts of one
+    job or occurrence."""
     from cron.occurrence_store import SNAPSHOT_KEY
 
     try:
