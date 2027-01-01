@@ -6,6 +6,7 @@ import json
 import os
 import signal
 import subprocess
+import sys
 import textwrap
 import threading
 from types import SimpleNamespace
@@ -193,6 +194,15 @@ def test_a_killed_one_is_ended_on_its_host_before_its_lease_goes(monkeypatch, al
     monkeypatch.setattr(klh, "_answer", lambda _p: ({"dead": True}, ""))
     hs.clean(side, "t_1")
     assert allocator.released == ["rid"]
+
+
+def test_its_connection_has_the_lease_and_the_login_of_this_process(monkeypatch):
+    monkeypatch.setenv("SSH_AUTH_SOCK", "/s")
+    said = "import json, os; print(json.dumps(dict(os.environ)))"
+    monkeypatch.setattr(hs.loop, "ssh_argv", lambda *_a: [sys.executable, "-c", said])
+    env = json.loads(hs.connection(COMMIT, "t_1", "rid").communicate(timeout=60)[0])
+    assert env["ALLOC_RESERVATION"] == "rid"
+    assert (env["SSH_AUTH_SOCK"], env["HOME"]) == ("/s", os.environ["HOME"])
 
 
 def _serve(req, tmp_path, script, stub):
