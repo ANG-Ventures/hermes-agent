@@ -715,6 +715,8 @@ def test_the_receiver_drops_its_own_identity(monkeypatch):
     assert "HERMES_KANBAN_TASK" not in os.environ and os.environ["PATH"] != "/not/taken"
 
 
+@pytest.mark.slow_test(180, reason="two whole moves and a dozen `hermes` calls, each a process of its own; 34 to 41 s "
+                                   "measured on ci-box at load 90 to 170")
 @needs_rsync
 def test_move_to_the_other_computer_work_the_card_there_and_move_back(hosts, monkeypatch):
     a = hosts("a")

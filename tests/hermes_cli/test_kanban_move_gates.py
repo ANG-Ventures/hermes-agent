@@ -24,6 +24,8 @@ from tests.hermes_cli.test_kanban_coordinator import FAKE_SSH, REMOTE_CMD, _card
 hosts = _moves.hosts
 pytestmark = pytest.mark.platforms("posix")
 TOKEN = "synthetic-operator-token"
+_MOVES = pytest.mark.slow_test(180, reason="whole moves, each step a `hermes` process of its own; 11 to 29 s measured on a "
+                                           "pool host at load 200")
 
 
 @pytest.fixture
@@ -53,6 +55,7 @@ def _writes(note: str) -> None:
         kb.add_comment(conn, task, "home", note)
 
 
+@_MOVES
 @_moves.needs_rsync
 def test_a_transfer_that_hangs_while_the_board_is_closed_opens_the_old_home_again(hosts, hang, steps, monkeypatch):
     a = hosts("a")
@@ -74,6 +77,7 @@ def test_a_transfer_that_hangs_while_the_board_is_closed_opens_the_old_home_agai
     assert kco.status(a)["pointer"]["state"] == kco.HERE
 
 
+@_MOVES
 @_moves.needs_rsync
 @pytest.mark.parametrize("ran, state", ((False, kco.HERE), (True, kco.AWAY)))
 def test_a_take_that_gives_no_answer_is_asked_over_a_fresh_connection(hosts, hang, steps, monkeypatch, ran, state):
@@ -140,6 +144,7 @@ def _board_on_b(hosts, token_file: bool = True) -> tuple[Path, Path]:
     return a, b
 
 
+@_MOVES
 @_moves.needs_rsync
 def test_a_computer_with_a_login_on_the_boards_home_does_not_make_itself_the_home(hosts, monkeypatch):
     a, b = _board_on_b(hosts)
@@ -172,6 +177,7 @@ def test_a_home_without_an_operator_token_agrees_to_a_move_typed_there_and_to_it
             guard.consent(a, over_ssh=over_ssh, to="the-studio")
 
 
+@_MOVES
 @_moves.needs_rsync
 def test_an_outsider_with_a_higher_epoch_does_not_take_over_the_first_home(hosts, monkeypatch):
     """Reader of #2620: a third computer with a board of its own pushed it to the first home, which then held that
