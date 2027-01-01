@@ -28,7 +28,8 @@ USD = 2.3625
 
 
 def _record_turn(monkeypatch, run_home, turn_id="run-b:task:1"):
-    """A Duet turn as the loop's own recorder leaves it in its run home: one answered call, its dollars on the turn."""
+    """A Duet turn as the loop's own recorder leaves it in its run home: one answered call, its dollars on the turn. The
+    loop is not told its host, so it records the board host's name for itself."""
     message = "%032x" % 7
     receipt = dr.parse({dr.SPENT: str(USD), dr.SEAT: "sub-vps-17", dr.CHANNEL: "chan_01isA4Ko", dr.MESSAGE: message},
                        "chatcmpl-" + message)
@@ -39,7 +40,7 @@ def _record_turn(monkeypatch, run_home, turn_id="run-b:task:1"):
                               sub_key="sub-vps-17", attribution="wire", http_status=200)
         assert store.insert_turn(TurnRecord(
             turn_id=turn_id, ts_start=now - 5, ts_end=now, profile="alpha", provider="claude-duet", model="fable-t",
-            api_calls=1, cost_usd=USD, cost_status="estimated", cost_receipts=[receipt], placement_host="pool-1"))
+            api_calls=1, cost_usd=USD, cost_status="estimated", cost_receipts=[receipt], placement_host="studio-local"))
 
 
 def _booked(home):
@@ -101,7 +102,7 @@ def test_turns_that_were_not_taken_leave_the_run_owing_them(card, tmp_path, monk
     run = _run_store(tmp_path / "run")
     _record_turn(monkeypatch, run.parent)
 
-    def locked(_data):
+    def locked(_data, _host):
         raise sqlite3.OperationalError("database is locked")
     monkeypatch.setattr(move, "take", locked)
     assert _finished(tmp_path, run) == 0        # the run's own exit stands
@@ -124,9 +125,9 @@ def test_a_row_the_store_has_is_left_as_it_is(tmp_path, monkeypatch):
     _record_turn(monkeypatch, tmp_path / "run")
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "here"))
     data = move.pack(tmp_path / "run")
-    assert move.take(data) == 2
+    assert move.take(data, "pool-1") == 2
     with store._connect() as conn:
         conn.execute("UPDATE turns SET cost_usd = 9")
-    assert move.take(data) == 0
+    assert move.take(data, "pool-1") == 0
     assert store.get_turn("run-b:task:1")["cost_usd"] == 9
     assert move.pack(tmp_path / "nothing") is None

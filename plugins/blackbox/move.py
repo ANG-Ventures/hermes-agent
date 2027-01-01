@@ -36,9 +36,10 @@ def pack(home: Path) -> bytes | None:
         return conn.serialize()
 
 
-def take(data: bytes) -> int:
+def take(data: bytes, host: str | None) -> int:
     """Add packed turns to this profile's store -> the rows added. A row that is there already is left as it is, so the
-    same run can be taken twice. All of it or nothing."""
+    same run can be taken twice. All of it or nothing. ``host``: the pool host the run was on. The run itself was not
+    told and recorded that it ran on its own machine (``studio-local``)."""
     with tempfile.TemporaryDirectory(prefix="run-turns-") as tmp:
         sent = Path(tmp) / "turns.db"
         sent.write_bytes(data)
@@ -47,6 +48,8 @@ def take(data: bytes) -> int:
             added = 0
             with conn:
                 conn.execute("BEGIN IMMEDIATE")
+                if host:
+                    conn.execute("UPDATE run.turns SET placement_host = ? WHERE placement_host IS NOT NULL", (host,))
                 for table in _TABLES:
                     here = _columns(conn, "main", table)
                     names = ", ".join(c for c in _columns(conn, "run", table) if c in here)

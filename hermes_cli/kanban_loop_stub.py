@@ -512,13 +512,13 @@ def import_transcript(data: bytes) -> tuple[int, int, int]:
     return landed.count("imported"), landed.count("present"), len(payloads)
 
 
-def import_turns(packed: Optional[str]) -> None:
-    """Add a run's recorded turns to this profile's Blackbox store, where cost reports and the usage ledger read them:
+def import_turns(packed: Optional[str], host: Optional[str]) -> None:
+    """Add the recorded turns of a run on ``host`` to this profile's Blackbox store, where cost reports and the usage ledger read them:
     a Claude Duet turn has its dollars nowhere else. None: the run recorded none. Raises when they were not added."""
     if packed is None:
         return
     from plugins.blackbox.move import take
-    _log(f"turns: {take(gzip.decompress(base64.b64decode(packed, validate=True)))} rows added")
+    _log(f"turns: {take(gzip.decompress(base64.b64decode(packed, validate=True)), host)} rows added")
 
 
 class Stub:
@@ -627,7 +627,7 @@ class Stub:
         run's exit."""
         try:
             added, present, total = import_transcript(gzip.decompress(base64.b64decode(msg["store"], validate=True)))
-            import_turns(msg.get("turns"))
+            import_turns(msg.get("turns"), self.host)
         except Exception as exc:
             _log(f"transcript refused, it stays on {self.host}: {type(exc).__name__}: {exc}")
             return False
