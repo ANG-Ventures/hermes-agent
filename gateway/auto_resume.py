@@ -41,6 +41,7 @@ from hermes_cli.config import cfg_get
 from session_rules.recovery import DANGLING_NOTICES, RENAMED_MEMORY_TOOLS, is_projected_orphan
 from session_rules.tool_outcomes import is_unfinished_tool_result
 from session_rules.turns import STEER_DISPLAY_KIND
+from utils.gil import short_switch_interval
 
 logger = logging.getLogger(__name__)
 
@@ -357,15 +358,16 @@ async def read_wire_rows(db: Any, session_id: str, *, last_turn: bool = False, *
             session_id, TranscriptRead(preserve_unparseable_tool_calls=True, **paging))
         return [row.as_wire_row() for row in rows]
 
-    # The store also counts a steer and a blank line as user text: step back over those, then read it all.
-    for offset in range(3 if last_turn else 0):
-        start = await db.aio.messages.latest_row_id(session_id, offset=offset)
-        if start is None:
-            break
-        rows = await read(after_id=start - 1)
-        if rows and rows[0].get("display_kind") != STEER_DISPLAY_KIND and _is_nonempty_human_message(rows[0]):
-            return rows
-    return await read(**page)
+    # The store also counts a steer and a blank line as user text: step back over those, one row each.
+    # With no opening message at all, the whole transcript is the last turn.
+    offset = 0
+    with short_switch_interval():
+        while last_turn and (start := await db.aio.messages.latest_row_id(session_id, offset=offset)) is not None:
+            first = await read(after_id=start - 1, limit=1)
+            if first and first[0].get("display_kind") != STEER_DISPLAY_KIND and _is_nonempty_human_message(first[0]):
+                return first + await read(after_id=first[0]["id"])
+            offset += 1
+        return await read(**page)
 
 
 def _real_resume_result(row: dict[str, Any]) -> bool:
