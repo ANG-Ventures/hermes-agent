@@ -189,16 +189,17 @@ class _IdleConnection:
 
     @staticmethod
     def _identity(path: Path) -> Optional[tuple]:
-        """The store and its ``-shm``: a copy made over the file in place keeps its inode, without the sidecars."""
+        """The store and its ``-shm``. A copy made over the file in place keeps both inodes, so the time of the last
+        change counts too: this connection's ``-shm`` and lock on the file would be those of the old content."""
         try:
             main = same_file(path)
-            return main and (path, main, same_file(path.with_name(path.name + "-shm")))
+            return main and (path, main, path.stat().st_mtime_ns, same_file(path.with_name(path.name + "-shm")))
         except OSError:
             return None
 
     def _kept(self, now: Optional[tuple]) -> bool:
         if self._conn is not None and now != self._files:
-            self._conn.close()  # the file was removed, replaced or restored
+            self._conn.close()  # the file was removed, replaced, restored or checkpointed
             self._conn = None
         return self._conn is not None
 
@@ -215,9 +216,9 @@ class _IdleConnection:
             again = now is not None and self._seen == now[:2]
             self._seen = now and now[:2]
             if again:
-                self._open(path)
+                self._open(path, now)
 
-    def _open(self, path: Path) -> None:
+    def _open(self, path: Path, now: tuple) -> None:
         try:
             conn = connect_tracked(read_only_db_uri(path), uri=True, timeout=0, tracking_path=path,
                                    check_same_thread=False)  # whichever thread reads next may close it
@@ -229,7 +230,7 @@ class _IdleConnection:
             conn.close()
             return
         files = self._identity(path)
-        if files is None or files[:2] != self._seen:  # replaced meanwhile
+        if files is None or files[:3] != now[:3]:  # replaced or written meanwhile
             conn.close()
             return
         self._conn, self._files = conn, files
@@ -277,9 +278,19 @@ def _write(*, create: bool = False) -> Iterator[sqlite3.Connection]:
             _version(conn)
         with contextlib.closing(
             open_db(path, db_label="conversations.db", busy_timeout_ms=int(_BUSY_TIMEOUT_S * 1000))
-        ) as conn, write_txn(conn):
-            _migrate(conn, create=create)
-            yield conn
+        ) as conn:
+            with write_txn(conn):
+                _migrate(conn, create=create)
+                yield conn
+            _empty_wal(conn)
+
+
+def _empty_wal(conn: sqlite3.Connection) -> None:
+    """What the last close of the file does, and a writer's is not the last while a process keeps its idle connection.
+    Rows left in the ``-wal`` would be replayed over a backup that is moved or copied over the store."""
+    with contextlib.suppress(sqlite3.Error):  # the rows are committed: the next write empties it
+        conn.execute("PRAGMA busy_timeout = 100")  # a lookup is over by then, and a long reader must not hold up a chat
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
 
 
 def ensure() -> None:
