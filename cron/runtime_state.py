@@ -62,7 +62,9 @@ from datetime import datetime, timezone
 from functools import lru_cache
 import os
 import shlex
+import shutil
 import sqlite3
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -422,6 +424,8 @@ def _owner(claim: Any) -> Optional[str]:
 # path -> (connection, owning pid, (st_dev, st_ino))
 _anchors: Dict[str, tuple] = {}
 _anchors_lock = threading.Lock()
+# path -> held while this process opens that database, see ``_open_unchanged``
+_opening: Dict[str, threading.Lock] = {}
 _MAX_ANCHORS = 16
 
 BUSY_TIMEOUT_S = 30.0  # how long a connection to the database waits for another one's lock
@@ -552,12 +556,13 @@ def connect(cron_dir: Path, *, create: bool = True,
     conn = _take_kept(path, busy_ms)
     fresh = conn is None
     if conn is None:
-        conn = open_db(path, db_label=f"cron/{DB_NAME}", busy_timeout_ms=busy_ms,
-                       synchronous_full=True, row_factory=None)
+        with _opening.setdefault(str(path), threading.Lock()):
+            conn = open_db(path, db_label=f"cron/{DB_NAME}", busy_timeout_ms=busy_ms,
+                           synchronous_full=True, row_factory=None)
+            _ensure_anchor(path)
     keep = False
     try:
         if fresh:
-            _ensure_anchor(path)
             conn.isolation_level = None  # explicit BEGIN/COMMIT only (see ``transaction``)
             _bring_up_schema(conn)
         ident = _file_identity(path)
@@ -591,15 +596,86 @@ def _schema_is_current(conn: sqlite3.Connection) -> bool:
     return wanted <= tables and {col for col, _ in _LATER_PENDING_COLUMNS} <= cols
 
 
-def _open_unchanged(path: Path) -> sqlite3.Connection:
-    """Read-only; ``rw`` only when SQLite must first recover the file (a hot journal), which ``ro`` cannot."""
-    for mode in ("ro", "rw"):
-        conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode={mode}", uri=True, timeout=30.0, isolation_level=None)
+def _open_uri(path: Path, query: str) -> sqlite3.Connection:
+    """A connection that has read once: SQLite opens the file, its journal and its shared memory only then."""
+    conn = sqlite3.connect(f"{path.resolve().as_uri()}?{query}", uri=True, timeout=30.0, isolation_level=None)
+    try:
+        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
+def _in_memory(source: sqlite3.Connection) -> sqlite3.Connection:
+    """*source* (closed here) as a private copy."""
+    copied = sqlite3.connect(":memory:", isolation_level=None)
+    try:
+        with contextlib.closing(source):
+            source.backup(copied)
+    except BaseException:
+        copied.close()
+        raise
+    return copied
+
+
+def _open_copy(path: Path) -> Optional[sqlite3.Connection]:
+    """The database at *path* from a copy of its files: SQLite recovers those instead.
+    None when somebody opened or changed it meanwhile."""
+    files = [path, *(Path(f"{path}{end}") for end in ("-wal", "-journal"))]
+
+    def seen() -> list:
+        stats = [f.stat() if f.exists() else None for f in files]
+        return [Path(f"{path}-shm").exists(), *(st and (st.st_ino, st.st_size, st.st_mtime_ns) for st in stats)]
+
+    before = seen()
+    with tempfile.TemporaryDirectory(prefix="cron-read-") as tmp:
+        for f in files:
+            if f.exists():
+                shutil.copyfile(f, Path(tmp) / f.name)
+        if seen() != before:
+            return None
+        return _in_memory(_open_uri(Path(tmp) / path.name, "mode=rw"))
+
+
+def _open_traceless(path: Path) -> Optional[sqlite3.Connection]:
+    """``_open_unchanged`` without a trace, or None when the files changed under it."""
+    wal, shm = Path(f"{path}-wal"), Path(f"{path}-shm")
+    if wal.exists() and shm.exists():  # open in another process, or left by a killed one
         try:
-            conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
-            return conn
+            return _in_memory(_open_uri(path, "mode=ro&readonly_shm=1"))
+        except sqlite3.OperationalError as exc:
+            if getattr(exc, "sqlite_errorcode", 0) & 0xFF != sqlite3.SQLITE_PROTOCOL:
+                raise  # a copy could open without the rows this error is about: a log cut short under its writer
+            return _open_copy(path)  # a damaged header in a log nobody has open: empty to any reader
+    try:  # fails before it creates anything: a WAL database cannot be read without locks, nor one to recover
+        _open_uri(path, "mode=ro&nolock=1").close()
+    except sqlite3.OperationalError:
+        return _open_copy(path)
+    return _open_uri(path, "mode=ro")
+
+
+def _open_unchanged(path: Path) -> sqlite3.Connection:
+    """Read-only, and no file beside *path* appears or changes: a plain read-only connection to a WAL database nobody
+    has open creates its -wal and -shm, and rebuilds the -shm a killed process left. Once this process has the
+    database open (``_anchors``), its shared memory is in use anyway and a plain connection is the cheap one.
+    ``_opening``: a writer that opens the file while this process has the shared memory read-only could not write."""
+    with _opening.setdefault(str(path), threading.Lock()):
+        with _anchors_lock:
+            entry = _anchors.get(str(path))
+        if entry is None or entry[1:] != (os.getpid(), _file_identity(path)):
+            for _ in range(3):
+                try:
+                    if (conn := _open_traceless(path)) is not None:
+                        return conn
+                except (OSError, sqlite3.OperationalError) as exc:
+                    if getattr(exc, "sqlite_errorcode", 0) & 0xFF == sqlite3.SQLITE_BUSY:
+                        raise  # it has waited its 30 s
+    # ``rw`` only when SQLite must first recover the file (a hot journal), which ``ro`` cannot.
+    for mode in ("ro", "rw"):
+        try:
+            return _open_uri(path, f"mode={mode}")
         except sqlite3.Error as exc:
-            conn.close()
             if mode == "rw" or not isinstance(exc, sqlite3.OperationalError):
                 raise
     raise AssertionError("unreachable")
@@ -653,21 +729,31 @@ def _rows_of(conn: sqlite3.Connection) -> Dict[str, Dict[str, Any]]:
     return _rows_and_unreadable(conn)[0]
 
 
+def _stored_fields(conn: sqlite3.Connection, where: str = "", args: tuple = ()) -> List[tuple]:
+    """``[(job_id, fields)]`` of job_runtime; fields None: not a JSON object, or a text that is not UTF-8, which would
+    otherwise fail the read of every row."""
+    conn.text_factory = _text_or_bytes
+    try:
+        stored = conn.execute(f"SELECT job_id, fields FROM job_runtime {where}", args).fetchall()
+    finally:
+        conn.text_factory = str
+    out = []
+    for job_id, text in stored:
+        if isinstance(job_id, _NotUtf8):
+            raise sqlite3.OperationalError("Could not decode to UTF-8 column 'job_id' of job_runtime")
+        try:  # not the bytes: json.loads guesses their encoding
+            value = None if isinstance(text, _NotUtf8) else json.loads(text)
+        except (TypeError, ValueError):
+            value = None
+        out.append((str(job_id), value if isinstance(value, dict) else None))
+    return out
+
+
 def _rows_and_unreadable(conn: sqlite3.Connection) -> tuple:
     """``(rows, unreadable_ids)``: every row that parses to a JSON object, and the ids of the rows
     that do not (counted, never silently dropped by a caller that deletes afterwards)."""
-    out: Dict[str, Dict[str, Any]] = {}
-    bad: List[str] = []
-    for job_id, fields in conn.execute("SELECT job_id, fields FROM job_runtime").fetchall():
-        try:
-            value = json.loads(fields)
-        except (TypeError, ValueError):
-            value = None
-        if isinstance(value, dict):
-            out[str(job_id)] = value
-        else:
-            bad.append(str(job_id))
-    return out, sorted(bad)
+    stored = _stored_fields(conn)
+    return {jid: row for jid, row in stored if row is not None}, sorted(jid for jid, row in stored if row is None)
 
 
 def row_texts(conn: sqlite3.Connection) -> Dict[str, str]:
@@ -703,14 +789,7 @@ def published_token(conn: sqlite3.Connection) -> Optional[int]:
 
 
 def read_row(conn: sqlite3.Connection, job_id: str) -> Optional[Dict[str, Any]]:
-    row = conn.execute("SELECT fields FROM job_runtime WHERE job_id=?", (str(job_id),)).fetchone()
-    if row is None:
-        return None
-    try:
-        value = json.loads(row[0])
-    except (TypeError, ValueError):
-        return None
-    return value if isinstance(value, dict) else None
+    return next((row for _, row in _stored_fields(conn, "WHERE job_id=?", (str(job_id),))), None)
 
 
 def read_all(cron_dir: Path) -> Dict[str, Dict[str, Any]]:
@@ -888,6 +967,10 @@ def pending_gens(conn: sqlite3.Connection) -> List[str]:
     return [r[0] for r in conn.execute("SELECT DISTINCT gen FROM pending_runtime").fetchall()]
 
 
+# What reading a damaged value raises.
+UNREADABLE = (sqlite3.Error, ValueError, TypeError, LookupError, AttributeError, OverflowError, RecursionError)
+
+
 class _NotUtf8(bytes):
     """A TEXT value SQLite cannot return as ``str``."""
 
@@ -922,7 +1005,7 @@ def _unreadable_pending(conn: sqlite3.Connection) -> List[tuple]:
                 put_unreadable_entries(scratch, [entry])
                 for gen in pending_gen_ages(scratch):
                     apply_pending(scratch, gen)
-            except (sqlite3.Error, ValueError, TypeError, LookupError, AttributeError, OverflowError, RecursionError):
+            except UNREADABLE:
                 bad.append((rowid, entry))
             scratch.execute("ROLLBACK")
     return bad
@@ -1610,6 +1693,21 @@ def known_job_ids(conn: sqlite3.Connection) -> tuple:
     records = read_records(conn, isolate=True)
     rows = {r[0] for r in conn.execute("SELECT job_id FROM job_runtime")}
     return (rows | set(records.overrides) | set(records.local)) - records.standing, records
+
+
+def every_job_id(cron_dir: Path) -> set:
+    """Each job id any table still gives, whatever became of the job (removed, or only in a save that never
+    finished): for an error that names what is there."""
+    found: set = set()
+    with contextlib.suppress(sqlite3.Error), reading(cron_dir) as conn:
+        if conn is None:
+            return found
+        for table in (*_RECORD_TABLES, "job_runtime", "pending_runtime"):
+            conn.text_factory = _text_or_bytes
+            with contextlib.suppress(sqlite3.Error):  # a damaged page: the ids before it count
+                for jid, in conn.execute(f"SELECT job_id FROM {table}"):
+                    found.add(jid)
+    return {str(jid) for jid in found if jid and not isinstance(jid, bytes)} - {_RECORDS_ENTRY}
 
 
 def retired_entry(entry: Dict[str, Any]) -> Dict[str, Any]:

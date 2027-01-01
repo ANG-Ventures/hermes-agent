@@ -2129,9 +2129,10 @@ def _execute_verdict(entry: dict, child_final_message: Any, *, state: Optional[B
     state = state or BoomerangWakeState()
     key = entry["key"]
     live = state.get_claim(key) or entry
-    if entry.get("wake_model_fallback_ran") and not live.get("wake_model_fallback_ran"):
-        # t_d3b04ec1: the gate's note write failed; the caller's copy carries why the override did not run it.
-        live = {**live, "wake_model_fallback_ran": True, "wake_model_fallback": entry.get("wake_model_fallback")}
+    if entry.get("wake_model_fallback"):
+        # The caller's note wins: the gate's write may have failed (t_d3b04ec1), and only the caller's copy names the
+        # route the helper's own list moved it to (t_c5b7a0f1).
+        live = {**live, **{k: entry.get(k) for k in ("wake_model_fallback", "wake_model_fallback_ran")}}
     if (live.get("state") in (STATE_TERMINAL, STATE_CANCELLED) or
             (_row_mode(state) and live.get('delegation_id') != entry.get('delegation_id'))):
         return {"ok": False, "action": None, "reason": "replay", "summary": "", "noop": True}
@@ -3632,6 +3633,8 @@ def _run_child_delegate(parent: Any, goal: str, mode: str) -> tuple:
             return status, final   # the restart's: the claim stays open for the next boot, no second child
         if status == "interrupted" and str(final or "").startswith(EXPLICIT_STOP_PREFIX):
             return status, final   # t_cc0f520a: an explicit stop of this child ends it; no fallback child
+        if status == "refused":
+            return status, final   # t_c5b7a0f1: the safety filter's; only the owner moves the job to another route
         if getattr(parent, "_cold_refusal", None) and route.get("chain") is None:
             return status, final   # t_fdefac57: no parent route to rerun on (a flagship with no Opus lane)
         why = _first_line(final, 160) if str(final or "").strip() else "empty final message"
@@ -3655,7 +3658,8 @@ def _run_child_delegate(parent: Any, goal: str, mode: str) -> tuple:
 
 
 def _run_child_once(parent: Any, goal: str, mode: str, route: Optional[dict]) -> tuple:
-    from gateway.kanban_wake_child_route import child_text, delegate_kwargs, ran_on, route_name
+    from gateway.kanban_wake_child_route import CURRENT_ROUTE, child_text, delegate_kwargs, ran_on, route_name
+    from agent.subagents.card_event import HAS_CHAIN
     from agent.subagents.spawn import delegate_task
     from agent.subagents.child_run import DETACHED_FROM_PARENT_TURN
 
@@ -3681,10 +3685,12 @@ def _run_child_once(parent: Any, goal: str, mode: str, route: Optional[dict]) ->
     token, refusal = DETACHED_FROM_PARENT_TURN.set(parent), []
     run = wake_queue.child_run(route_name(route) if route and route.get("model") else ran_on(parent), mode)
     refusal_token = FORK_REFUSAL.set(refusal)
+    chain_token = HAS_CHAIN.set((CURRENT_ROUTE.get() or {}).get("chain") is not None)
     try:
         raw = delegate_task(goal=goal, parent_agent=parent, **fresh, **delegate_kwargs(route, mode),
                             studio_reason="boomerang wake: works on the live board with this host's operator scripts")
     finally:
+        HAS_CHAIN.reset(chain_token)
         FORK_REFUSAL.reset(refusal_token)
         DETACHED_FROM_PARENT_TURN.reset(token)
     if refusal:   # t_8e5ac5a5 r1: the live parent's fork was refused and no child was built
@@ -3708,17 +3714,6 @@ def _run_child_once(parent: Any, goal: str, mode: str, route: Optional[dict]) ->
         # it or falls back on its own, and the owner line must say what was lost.
         return "refused", str(res.get("summary") or res.get("error") or "")
     return str(res.get("status") or "failed"), child_text(res)
-
-
-def _refused_reason(entry: dict, status: str) -> str:
-    """The owner line for a child the provider's safety filter refused: what was lost, the card's
-    unchanged state (the deadman still covers it) and the command to read it by hand."""
-    from hermes_cli.kanban_db import render_operator_command
-
-    tid = str(entry.get("task_id") or "?")
-    cmd = render_operator_command(str(entry.get("board") or "default"), "show", tid)
-    return (f"child refused by the model provider's safety filter; the {entry.get('row') or 'wake'} on {tid} "
-            f"was not read and the card stays {status}. Read it yourself: {cmd}")
 
 
 def _gateway_stopping(runner: Any) -> bool:
@@ -3928,7 +3923,7 @@ async def _citation_retry(runner: Any, live: dict, state: BoomerangWakeState, pa
         return None
     logger.info("kanban boomerang-wake: %s verdict comment refused by ruling-citation; retrying the child once "
                 "delegation=%s", live["task_id"], live.get("delegation_id"))
-    from gateway.kanban_wake_child_route import CURRENT_ROUTE
+    from gateway.kanban_wake_child_route import CURRENT_ROUTE, naming_moved
 
     # Prism 404f87be6e1b: the retry is ONE child, on the route whose child gave the refused verdict: the parent's
     # when the override already fell back, else the override with no fallback rerun on the parent.
@@ -3946,7 +3941,7 @@ async def _citation_retry(runner: Any, live: dict, state: BoomerangWakeState, pa
         status, final2 = "failed", f"retry dispatch failed: {type(exc).__name__}: {exc}"
     finally:
         CURRENT_ROUTE.reset(token)
-    live = await asyncio.to_thread(state.get_claim, key) or live
+    live = naming_moved(await asyncio.to_thread(state.get_claim, key) or live)
     if live.get("state") in (STATE_CANCELLED, STATE_TERMINAL):
         await deliver_handbacks(runner, state, delegation_id=live.get("delegation_id"))
         return None
@@ -4150,7 +4145,7 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
             await _fail(runner, live, "blocked assessment budget exhausted; owner assessment required", state)
         return
     route, extra, busy_s = None, {}, None
-    from gateway.kanban_wake_child_route import no_helper_note, same_effort, start_refusal
+    from gateway.kanban_wake_child_route import naming_moved, no_helper_note, refused_reason, same_effort, start_refusal
     from tools.delegate_tool_fork import LiveParentForkRefused
 
     try:
@@ -4213,6 +4208,7 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
         # The gate's note write failed (or no child ran at all): the home still hears why the override did not run it.
         live = {**live, "wake_model_fallback_ran": True, "wake_model_fallback": "; ".join(
             filter(None, (extra.get("wake_model_fallback"), route["fell_back"])))}
+    live = naming_moved(live)
     if live.get("state") in (STATE_CANCELLED, STATE_TERMINAL) or live.get("resurfaced"):
         logger.info("kanban boomerang-wake: %s %s late handoff dropped", LATE_TAG, live["task_id"])
         # A replay never noops past a pending handback: it retries the send (Prism d74bf844f9a4).
@@ -4232,7 +4228,7 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
         return
     if status != "completed":
         if status == "refused":
-            reason = _refused_reason(live, await asyncio.to_thread(_card_status, live))
+            reason = refused_reason(live, await asyncio.to_thread(_card_status, live))
         elif status == _NO_FORK:
             reason = f"no fork ({_first_line(final, 80)}); the original wake went to the parent"
             if live.get("wake_model_fallback"):   # t_5f9a53d4: it says "ran on parent", and nothing ran there

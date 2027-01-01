@@ -9645,6 +9645,7 @@ def _add_comment_txn(
         # discussion did not. Journaling the body is the single thing that
         # would have saved them, so it is recorded explicitly rather than
         # inferred from the event.
+        indent = body[:len(body) - len(body.lstrip())]   # the records above were read with it: it can make a line code
         _journal_append(
             conn,
             task_id,
@@ -9655,6 +9656,7 @@ def _add_comment_txn(
                 "session_ref": session_ref,
                 "created_at": now,
                 "comment_id": int(cur.lastrowid or 0),
+                **({"indent": indent} if indent else {}),
                 **({} if unproven_author or grant_id or receipt else
                    _journal_actor(conn, cur.lastrowid)),
                 **({"claimed_author": claimed_author} if claimed_author else {}),
@@ -17029,7 +17031,7 @@ def request_changes(
                   ahead=None if coverage_body is None and human_mirror is None else _actors.look_ahead(
                       conn, task_id, comment_author))
     opened: list[int] = []
-    posted: list[tuple[int, int, int, dict]] = []  # comment, run, time, journal proof
+    posted: list[tuple[int, int, int, dict]] = []  # comment, run, time, journal proof and kind
 
     def _in_txn() -> tuple[bool, Optional[str]]:
         task_row = conn.execute(
@@ -17129,7 +17131,9 @@ def request_changes(
                 {"author": comment_author, "len": len(coverage_body)},
                 run_id=int(current_run_id),
             )
-            proof_fields = _journal_actor(conn, comment_cur.lastrowid)
+            # A machine's send-back sets no close condition above, and a restore must not set one either.
+            proof_fields = {**_journal_actor(conn, comment_cur.lastrowid),
+                            **({"operator_kind": kind} if kind == "machine" else {})}
             posted.append((int(comment_cur.lastrowid or 0), int(current_run_id), now, proof_fields))
         reviewer = task_row["assignee"]
         if isinstance(reviewer, str) and reviewer.strip():

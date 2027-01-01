@@ -13,7 +13,7 @@ from typing import Any, Callable, Optional
 
 from agent.reasoning_effort import (
     CODEX_ASTRA_EFFORTS, CODEX_LEGACY_EFFORTS,
-    XAI_OVERRIDES, _slot_bare, clamp_effort, is_astra_model, is_gpt62_model,
+    _slot_bare, clamp_effort, is_astra_model, is_gpt62_model,
     is_gpt63_astra_model, is_no_disable_model, route_supports_persistent_reasoning,
     # Same declared vocabulary + shared clamp as the main Codex transport (agent.reasoning_effort):
     # per-model — "max" availability varies; "minimal"/"ultra" clamp to a listed level.
@@ -384,9 +384,10 @@ def _resolve_reasoning(model: str, params: dict[str, Any]) -> tuple[Any, bool]:
     # supported level, never escalate, never invert the ladder) replaces the per-backend hand maps that
     # repeatedly leaked internal levels like "ultra" to the wire (#89503 class) or clamped one rung below a
     # model's real ceiling (#87279).
-    overrides = None
     if params.get("is_xai_responses", False):
-        supported, overrides = xai_supported_efforts(model), XAI_OVERRIDES
+        if reasoning_enabled:
+            return xai_wire_effort(reasoning_effort, model), True
+        supported = xai_supported_efforts(model)
     else:
         base_url = params.get("base_url")
         is_codex_backend = params.get("is_codex_backend") is True
@@ -408,10 +409,10 @@ def _resolve_reasoning(model: str, params: dict[str, Any]) -> tuple[Any, bool]:
             logger.warning(
                 "reasoning_effort: none cannot be sent for %s — its route accepts only %s, so the model's "
                 "default effort stays on (an omitted reasoning field does not disable it).",
-                model, ", ".join(str(level) for level in supported),
+                model, ", ".join(str(level) for level in supported) or "no effort level",
             )
         return ("none" if has_none else None), False
-    return clamp_effort(reasoning_effort, supported, overrides), reasoning_enabled
+    return clamp_effort(reasoning_effort, supported), reasoning_enabled
 
 
 _EXTENDED_PROMPT_CACHE_MODELS = (
@@ -778,7 +779,7 @@ def _reasoning_fields(
 ) -> dict[str, Any]:
     """``reasoning`` / ``include`` request fields for the endpoint family.
 
-    xAI 400s on ``reasoning.effort`` outside its allowlist; a ``profile_reasoning`` endpoint
+    xAI gets ``reasoning`` only when ``xai_wire_effort`` resolved a level; a ``profile_reasoning`` endpoint
     (``ProviderProfile.responses_profile_reasoning``) takes the verbatim ``profile_reasoning``
     payload plus ``summary: "auto"`` and never ``include``. A disabled ask resolved to
     ``effort="none"`` is sent as ``{"effort": "none"}`` — the wire has no other way to switch
@@ -791,8 +792,8 @@ def _reasoning_fields(
     fields: dict[str, Any] = {}
     if enabled and is_xai_responses:
         fields["include"] = include
-        if wire_effort := xai_wire_effort(effort, model):
-            fields["reasoning"] = {"effort": wire_effort}
+        if effort:
+            fields["reasoning"] = {"effort": effort}
     elif enabled:
         if profile_reasoning:
             if params.get("profile_reasoning") is not None:

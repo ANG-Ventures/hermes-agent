@@ -1669,7 +1669,7 @@ def _responses_fields_from_extra_body(extra_body: Any, model: str, host: str, ro
         if (is_xai or supported) and reasoning_cfg.get("enabled") is not False:
             # Truthy-only: Codex 400s on e.g. {"effort": null}, so falsy → default.
             asked = reasoning_cfg.get("effort") or "medium"
-            effort = xai_wire_effort(asked, model, allow_none=True) if is_xai else clamp_effort(asked, supported)
+            effort = xai_wire_effort(asked, model) if is_xai else clamp_effort(asked, supported)
             fields.update({"reasoning": {"effort": effort, "summary": "auto"}} if effort else {}, include=["reasoning.encrypted_content"])
         elif "none" in supported:
             fields["reasoning"] = {"effort": "none"}
