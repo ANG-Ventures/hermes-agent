@@ -1027,6 +1027,8 @@ def test_slash_typed_in_a_chat_is_answered_by_the_boards_home(hosts):
     refused, none = kco.run_slash_created(f"create Draft --assignee alpha --parent 'Created {task}'", session_id="sess-a")
     assert none is None and f"Created {task}" in refused
     assert "is not sent there" in kco.run_slash("--board default gc")
+    member = kco.run_slash(f"--board default reassign {second} beta --reclaim", chat_admin=False, host_paths=False)
+    assert "reassign --reclaim is admin-only here" in member
     assert kco.run_slash("dispatch-pause --reason x", chat_admin=False) == kanban.chat_admin_refusal("dispatch-pause", "allow_admin_from")
     from hermes_cli import kanban_db_notify as kbn
     new_id = made.split()[1]

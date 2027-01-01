@@ -288,7 +288,9 @@ def card_entry(board: Optional[str], task_id: str, kinds: Iterable[str], event_t
 
 # --- t_a5b60f4b: release log + release-time classes ---------------------------------------------
 #: One JSONL row per card and event (``event``; one row for a wake that names none) of every kanban wake: ``delivered``
-#: to a session as a turn, ``dropped``, or ``replaced`` in a chat's queue by the wake ``replaced_by`` names.
+#: to a session as a turn or into its running turn (stage ``steer``; a later ``dropped`` row of class ``unread`` when
+#: the turn was stopped before it read the wake), ``dropped``, ``replaced`` in a chat's queue by the
+#: wake ``replaced_by`` names, or ``deferred``: sent as a plain line for now (``reason``), its wake comes later.
 #: ``chat``: where it was delivered; ``message`` / ``message_cards``: the combined message it was in, none if alone;
 #: in ``<HERMES_HOME>/logs/kanban-wake-releases/<YYYY-MM-DD>.jsonl`` (local date of the release). A dropped
 #: boomerang row carries the turn's full text (``dropped_text``): ``grep <delegation id>`` that folder for it.
@@ -296,6 +298,7 @@ RELEASE_LOG_DIR = "kanban-wake-releases"
 LIVE, STALE_TERMINAL, STALE_NOTICE = "live", "stale-terminal", "stale-notice"
 STALE_SUPERSEDED, REDUNDANT = "stale-superseded", "redundant"
 REPLACED, REPEATED, EXPIRED = "replaced", "repeats-queued", "expired"
+DOWNGRADED, UNDELIVERABLE, UNREAD = "downgraded", "undeliverable", "unread"
 #: Event metadata: the id of a ``[wake digest]``; its cards' entries are under :data:`META_KEY`.
 DIGEST_ID_KEY = "kanban_wake_digest_id"
 #: In a card entry: the digest shows its wake, about several cards or itself a digest, as text, not in a card's line.
@@ -443,6 +446,48 @@ def log_line(card: dict, item: dict, sub: dict, thread_id: Any) -> None:
     _log_card({"wake_id": f"{card.get('board') or 'default'}|{item['event_id']}", "board": card.get("board"),
                "task_id": card["task_id"], "kinds": [item["kind"]], "events": [item["event_id"]], "enqueued_at": now},
               {}, action="delivered", cls=LIVE, stage="line", now=now, **where)
+
+
+def log_steered(event: Any) -> None:
+    """The rows of a wake that went into the chat's running turn. No board is read: the turn has the text already."""
+    metadata = getattr(event, "metadata", None) or {}
+    cards = metadata.get(META_KEY) or ()
+    for card in cards:
+        _log_card(card, metadata, action="delivered", cls=LIVE, stage="steer", now=time.time(),
+                  **_message_of(event, cards))
+
+
+def log_steer_dropped(steer: Any, reason: str) -> None:
+    """The last rows of the wakes in *steer* (``inbound_record.steered_wakes``), thrown away before a model read it: they
+    correct the ``delivered`` rows of ``log_steered`` (t_379c0175)."""
+    from gateway.inbound_record import steered_wakes
+
+    for event in steered_wakes(steer):
+        metadata = getattr(event, "metadata", None) or {}
+        for card in metadata.get(META_KEY) or ():
+            _log_card(card, metadata, action="dropped", cls=UNREAD, stage="steer", now=time.time(), reason=reason)
+
+
+def log_deferred(row: dict, action: str = "deferred", cls: str = DOWNGRADED, *, reason: str, events: Any = None) -> None:
+    """The rows of a wake the contention gate held back, ``row`` of ``kanban_wake_defer``, and of its end when that is
+    no delivery. *events* (``[id, kind]``): these of them only."""
+    now = time.time()
+    for event, kind in row.get("events") or () if events is None else events:
+        _log_card({"wake_id": f"{row.get('board') or 'default'}|{event}|deferred", "board": row.get("board"),
+                   "task_id": row["task_id"], "kinds": [kind], "events": [event],
+                   "enqueued_at": row.get("first_seen") or now}, {}, action=action, cls=cls, stage="notifier", now=now,
+                  reason=reason)
+
+
+def log_refused(entry: dict, reason: str) -> None:
+    """The row of a helper's report that was not sent: the card moved on while it waited (t_3df05052)."""
+    now = time.time()
+    did = entry.get("delegation_id")
+    _log_card({"wake_id": f"{did}|refused", "board": entry.get("board"), "task_id": entry["task_id"],
+               "kinds": [entry.get("kind")], "delegation_id": did, "enqueued_at": entry.get("created_at") or now,
+               "events": [entry["event_id"]] if entry.get("event_id") is not None else None,
+               "handback_action": entry.get("action")},
+              {}, action="dropped", cls=STALE_SUPERSEDED, stage="handback", now=now, reason=reason)
 
 
 def log_replaced(gone: Any, by: Any, cls: str = REPLACED) -> None:
@@ -599,6 +644,15 @@ def holds_read(card: dict) -> bool:
     return bool(card.get("delegation_id")) and card.get("handback_action") != STRAIGHT
 
 
+def _message_of(event: Any, cards: Any) -> dict:
+    """Where *event* was delivered, and the combined message when it holds more than one of *cards*."""
+    source, digest = getattr(event, "source", None), event.metadata.get(DIGEST_ID_KEY)
+    where = {"chat": _chat_name(*(getattr(source, k, None) for k in ("platform", "chat_id", "thread_id")))}
+    if digest or len(cards) > 1:
+        where.update(message=digest or cards[0].get("wake_id"), message_cards=len({c.get("task_id") for c in cards}))
+    return where
+
+
 def _leaves_digest(card: dict, cls: str, drops_off: bool) -> bool:
     """A card's wake in a digest is over: its card closed with no news for a closed card (t_88c1c931), or it went
     straight to the chat and is overtaken (t_bde160ae). A helper's read never is."""
@@ -678,10 +732,7 @@ def filter_event(event: Any, *, now: Optional[float] = None, stage: str = "deque
             event.text = "\n\n".join(str(c.get("text") or "") for c in live)
         event.metadata[META_KEY] = live
     digest = metadata.get(DIGEST_ID_KEY)
-    source = getattr(event, "source", None)
-    message = {"chat": _chat_name(*(getattr(source, k, None) for k in ("platform", "chat_id", "thread_id")))}
-    if digest or len(live) > 1:
-        message.update(message=digest or live[0].get("wake_id"), message_cards=len({c.get("task_id") for c in live}))
+    message = _message_of(event, live)
     for card, cls, status, drop in rows:
         wake_id = card.get("wake_id")
         memo_key = (card.get("board") or "", card.get("task_id"), card.get("delegation_id"))

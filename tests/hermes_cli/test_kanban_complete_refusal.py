@@ -102,3 +102,16 @@ def test_cli_expect_status_reaches_the_write(kanban_home, capsys):
     assert complete(waiting) == 0
     with kb.connect() as conn:
         assert [kb.get_task(conn, t).status for t in (parked, waiting)] == ["scheduled", "done"]
+
+
+def test_cli_expect_status_mismatch_is_named_when_nothing_changed(kanban_home, capsys):
+    """t_7ccfade5: a closable card that simply is not in the expected status was called a concurrent change."""
+    from hermes_cli import kanban as kcli
+
+    with kb.connect() as conn:
+        t = kb.create_task(conn, title="x", assignee="daedalus")
+    parser = kcli.build_parser(argparse.ArgumentParser().add_subparsers(dest="_top"))
+    assert kcli.kanban_command(parser.parse_args(["complete", t, "--summary", "s", "--expect-status", "review"])) == 1
+    said = capsys.readouterr().err
+    assert "status is 'ready', not the expected 'review'" in said
+    assert "changed" not in said

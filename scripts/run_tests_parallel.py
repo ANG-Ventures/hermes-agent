@@ -441,10 +441,6 @@ def _plugin_dependent_tests(plugin_name: str, repo_root: Path) -> list[Path]:
 # Marks a packed list. No real path list starts with it: test paths are relative ``tests/...``.
 _PACKED_PATHSPEC = "zlib+b64,"
 
-# Test files whose slice needs the kanban slice-1 commits fetched first (tests.yml reads the row's
-# ``kanban_history`` key: an ``if:`` expression cannot look inside a packed list).
-_KANBAN_HISTORY_TEST = "tests/hermes_cli/test_kanban_integrated_unset_backend_gate.py"
-
 
 def _pack_pathspec(files: list[str]) -> str:
     """The colon-joined list, deflated: what a CI matrix row carries and ``_split_pathspec`` reads back.
@@ -459,8 +455,6 @@ def _pack_pathspec(files: list[str]) -> str:
 def _slice_row(index: int, name: str, files: list[str], runs_on: str) -> dict[str, object]:
     """One CI matrix row."""
     row: dict[str, object] = {"index": index, "name": name, "files": _pack_pathspec(files), "runs_on": runs_on}
-    if _KANBAN_HISTORY_TEST in files:
-        row["kanban_history"] = True
     return row
 
 

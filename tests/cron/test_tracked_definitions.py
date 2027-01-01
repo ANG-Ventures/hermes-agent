@@ -9,6 +9,7 @@ import pytest
 from cron import jobs as cj
 from cron import runtime_state as rs
 from cron import tracked_definitions
+from cron.extra_fire import RESTORE_KEY
 from tests.cron.test_override_records import _definition
 from tools.cronjob_tools import cronjob
 
@@ -89,6 +90,85 @@ def test_runtime_fields_stay_live(tracked):
     assert cj.trigger_job(FILE)
     job = cj.get_job(FILE)
     assert job["last_run_at"] and job["last_status"] == "error" and job["manual_run_at"]
+    assert tracked.read_bytes() == before
+
+
+SLOT = "2099-01-01T09:00:00+00:00"
+
+
+@pytest.fixture
+def waiting(tracked):
+    """A job with a run budget that waits for SLOT, and the committed bytes of its file."""
+    tracked.write_text(json.dumps({"jobs": [_definition(FILE, repeat={"times": 3})]}))
+    cj.update_job(FILE, {"next_run_at": SLOT})
+    return tracked, tracked.read_bytes()
+
+
+def _claim_and_finish():
+    claimed = cj.claim_job_for_fire(FILE, return_job=True)
+    after_claim = cj.get_job(FILE)
+    assert after_claim["next_run_at"] == SLOT and RESTORE_KEY not in after_claim
+    assert cj.claim_dispatch(FILE)
+    assert cj.mark_job_run(FILE, True, expected_fire_owner=claimed["fire_claim"]["by"])
+    done = cj.get_job(FILE)
+    assert (done["next_run_at"], done["repeat"]["times"], done["repeat"].get("completed") or 0) == (SLOT, 3, 0)
+
+
+@pytest.mark.parametrize("triggers", [1, 2])
+def test_a_run_now_keeps_the_slot_it_replaced_out_of_the_file(waiting, triggers):
+    path, before = waiting
+    for _ in range(triggers):
+        assert cj.trigger_job(FILE)
+        assert cj.get_job(FILE)[RESTORE_KEY] == SLOT
+        assert path.read_bytes() == before
+    cj.maybe_flush_runtime_mirror(force=True)
+    mirror = json.loads((path.parent / rs.RUNTIME_MIRROR_NAME).read_text())
+    assert next(j for j in mirror["jobs"] if j["id"] == FILE)[RESTORE_KEY] == SLOT
+    _claim_and_finish()
+    assert path.read_bytes() == before
+
+
+def test_a_run_now_survives_a_deploy_that_replaces_the_file(waiting):
+    path, committed = waiting
+    assert cj.trigger_job(FILE)
+    fresh = path.with_name("deployed.json")
+    fresh.write_bytes(committed)
+    fresh.replace(path)
+    _claim_and_finish()
+    assert path.read_bytes() == committed
+
+
+def test_a_restart_refire_with_no_slot_under_it_stays_out_of_the_file(tracked, monkeypatch):
+    (tracked.parent.parent / "config.yaml").write_text("records: {cron_occurrences: 'on'}\n")
+    monkeypatch.setattr(cj, "_occ_brought_up", set())
+    now = {"now": datetime(2026, 12, 28, 8, tzinfo=timezone.utc)}
+    monkeypatch.setattr(cj, "_hermes_now", lambda: now["now"])
+    _store(tracked, DAILY)
+    cj.update_job(FILE, {"next_run_at": "2026-12-28T23:30:00+00:00"})
+    before = tracked.read_bytes()
+    now["now"] = datetime(2026, 12, 28, 23, 30, tzinfo=timezone.utc)
+    assert FILE in [job["id"] for job in cj.get_due_jobs()]
+    cj.advance_next_runs([FILE])
+    owner = cj.claim_job_for_fire(FILE, return_job=True)["fire_claim"]["by"]
+    assert cj.mark_job_run(FILE, False, expected_fire_owner=owner)
+    assert cj.request_restart_requeue(FILE, "restart")
+    assert FILE in [job["id"] for job in cj.get_due_jobs()]
+    job = cj.get_job(FILE)
+    assert RESTORE_KEY in job and job[RESTORE_KEY] is None  # present: extra_fire.queued() reads the key, not its value
+    assert tracked.read_bytes() == before
+
+
+def test_a_replaced_slot_left_in_the_file_moves_to_the_runtime_row(tracked):
+    """A job with no runtime row yet. Beside an existing row the file's runtime keys count as cleared, as for every key."""
+    asked = datetime.now(timezone.utc).isoformat()
+    definition = _definition(FILE, repeat={"times": 3})
+    tracked.write_text(json.dumps({"jobs": [
+        {**definition, "next_run_at": asked, "manual_run_at": asked, RESTORE_KEY: SLOT}]}))
+    assert cj.get_job(FILE)[RESTORE_KEY] == SLOT
+    cj.maybe_flush_runtime_mirror(force=True)
+    assert json.loads(tracked.read_text())["jobs"] == [definition]
+    assert rs.read_all(tracked.parent)[FILE][RESTORE_KEY] == SLOT
+    _claim_and_finish()
 
 
 def test_a_finished_one_shot_still_resumes_at_a_new_time(tracked):

@@ -464,7 +464,9 @@ jobs:
             -m "platforms and integration" -v --tb=short -rA
         env:
           HERMES_E2E_STRICT_ACCEPTANCE: ${{ inputs.strict_acceptance }}
-          HERMES_TEST_WORKERS: '6'
+          # Two files at once on 4 vCPUs. Four made one chat turn take 18 to 33 s from runner to runner (two: 20 to
+          # 21 s), and on a slow runner two turns passed the 60 s limit (run 53200031008). Costs about 90 s.
+          HERMES_TEST_WORKERS: '2'
           HERMES_TEST_FILE_TIMEOUT: '900'
           HERMES_TEST_FILE_RETRIES: '0'
           OPENROUTER_API_KEY: ''
