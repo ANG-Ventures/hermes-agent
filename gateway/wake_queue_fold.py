@@ -121,21 +121,14 @@ async def dequeue_next(runner: Any, key: str, adapter: Any, session_id: Optional
             return False, None   # superseded during the await: the stale wake is dropped, nothing popped
         event = runner._select_and_dequeue(key, adapter, fold_after)
         queue_mgmt.mark_inflight(runner, key, event, generation=generation)
-    return _start_turn(runner, key, adapter, event), event
-
-
-def _start_turn(runner: Any, key: str, adapter: Any, event: Any) -> bool:
-    """*event* is checked and takes the next turn. False: a /stop or /new during the check put this digest back into
-    the queue. From here on a digest is handed back as any wake is (``_followup_superseded``)."""
-    if event is None:
-        return True
-    event._fold_passed = False
-    if not queue_mgmt.is_fold_digest(event):
-        return True
-    if runner._session_state(key).conversation.inflight_followup is not event:
-        return False
-    queue_mgmt.mark_inflight(runner, key, None)
-    for waiting in queue_mgmt.active_items(runner, key, adapter):
-        if is_goal_synthetic_event(waiting):
-            waiting._fold_passed = True
-    return True
+    if event is not None:
+        event._fold_passed = False
+    if queue_mgmt.is_fold_digest(event):
+        if not owns_queue() or runner._session_state(key).conversation.inflight_followup is not event:
+            queue_mgmt.reclaim_inflight(runner, key, only=event)   # a /stop or /new has done it, a newer turn has not
+            return False, None
+        queue_mgmt.mark_inflight(runner, key, None)   # from here it is handed back as any wake (_followup_superseded)
+        for waiting in queue_mgmt.active_items(runner, key, adapter):
+            if is_goal_synthetic_event(waiting):
+                waiting._fold_passed = True
+    return True, event

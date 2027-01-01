@@ -277,15 +277,18 @@ async def _interrupted_drain(runner, adapter, source, key, result, monkeypatch, 
         result, adapter, source, key, "sess", run_generation=generation))
     try:
         assert await asyncio.to_thread(entered.wait, 5)
-        await runner._interrupt_and_clear_session(
-            key, source, interrupt_reason="x", invalidation_reason=command, release_running_state=False)
+        if command == "newer_turn":
+            runner._begin_turn_run_generation(key)
+        else:
+            await runner._interrupt_and_clear_session(
+                key, source, interrupt_reason="x", invalidation_reason=command, release_running_state=False)
     finally:
         go.set()
     return await drain
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("command", ["stop_command", "new_command"])
+@pytest.mark.parametrize("command", ["stop_command", "new_command", "newer_turn"])
 async def test_a_stop_while_the_digest_is_checked_loses_no_wake(chat, monkeypatch, command):
     """Prism eef7773768df: the digest had left the queue and was in no store. /new keeps a wake in the queue."""
     runner, adapter, source, key = chat
@@ -295,7 +298,7 @@ async def test_a_stop_while_the_digest_is_checked_loses_no_wake(chat, monkeypatc
     _waited(_queued(runner, adapter, key), 31)
     assert await _interrupted_drain(runner, adapter, source, key, {"final_response": "ok"}, monkeypatch,
                                     fresh, "read_status", command) == (None, None)
-    held, active = qm.held_list(runner, key), _queued(runner, adapter, key)
+    held, active = qm.held_list(runner, key) or [], _queued(runner, adapter, key)
     digest, _goal_turn = held if command == "stop_command" else active
     assert "t_00000000, t_00000001" in digest.text and len(held) + len(active) == 2
 
