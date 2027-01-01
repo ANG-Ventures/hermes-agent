@@ -79,8 +79,6 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Deque, Dict, Iterator, List, Optional, Tuple
 
-from hermes_cli.kanban_db_connect import _boot_id
-
 logger = logging.getLogger(__name__)
 
 __all__ = [
@@ -219,6 +217,9 @@ class OpenJournal:
 
 def monotonic() -> list:
     """``mono`` of a line, as of now; empty when the boot has no id."""
+    # Not at module top: it loads kanban_db, and the CLI parser imports this module.
+    from hermes_cli.kanban_db_connect import _boot_id
+
     boot = _boot_id()
     return [boot, time.monotonic_ns()] if boot else []
 
