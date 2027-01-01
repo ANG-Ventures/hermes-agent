@@ -126,6 +126,16 @@ def plan(kb: Any, conn: Any, entry: dict, verdict: dict) -> Plan:
     return Plan()
 
 
+def prepare(kb: Any, conn: Any, entry: dict, verdict: dict, moved: Any) -> None:
+    """Plan a wide verdict right before its write. ``moved``: the executor's own check, asked again because the closer's
+    answer takes seconds."""
+    if verdict["action"] not in ACTIONS:
+        return
+    verdict["_plan"] = plan(kb, conn, entry, verdict)
+    if why := moved(entry, kb, conn, verdict["action"]):
+        raise RuntimeError(why)
+
+
 def _line(text: Any) -> str:
     return " ".join(text.split()) if isinstance(text, str) else ""
 
@@ -320,7 +330,15 @@ def _tied_to_card(tid: str, merged: list) -> str:
 # --- the write ----------------------------------------------------------------------------------------------------
 
 def write(kb: Any, conn: Any, entry: dict, verdict: dict, summary: str) -> None:
-    """The board write of a planned verdict, inside the executor's ``mutation_actor``. Raises when the board refuses."""
+    """The board write of a planned verdict, inside the executor's ``mutation_actor``. What the board says against it
+    is raised as :class:`Refused`."""
+    try:
+        _write(kb, conn, entry, verdict, summary)
+    except Exception as exc:
+        raise Refused(f"write refused: {exc}") from exc
+
+
+def _write(kb: Any, conn: Any, entry: dict, verdict: dict, summary: str) -> None:
     from gateway.kanban_boomerang_wake import MARKER
 
     action, tid, made = verdict["action"], entry["task_id"], verdict["_plan"]

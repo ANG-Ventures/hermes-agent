@@ -44,7 +44,7 @@ def _load(path: Path) -> dict:
     """``{chat: {line id: [text, turns it rode on]}}``. Only a missing file is empty: an unreadable one raises, because
     a write over it would lose every chat's lines."""
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        return json.loads(path.read_text(encoding="utf-8-sig"))
     except FileNotFoundError:
         return {}
 
@@ -114,8 +114,8 @@ async def peek(session_key: str | None, history: Any) -> Carry:
         return Carry()
 
 
-def rides(carry: Carry) -> None:
-    """A turn starts with the note: count it, off the event loop. Its lines stay until the transcript has them."""
+def rides(carry: Carry) -> str:
+    """The note, for the turn that starts now. Counted off the event loop; its lines stay until the transcript has them."""
     def count() -> None:
         try:
             _change(carry.key, lambda lines: {i: [t, n + (i in carry.ids)] for i, (t, n) in lines.items()})
@@ -124,3 +124,4 @@ def rides(carry: Carry) -> None:
 
     if carry.ids:
         asyncio.get_running_loop().run_in_executor(None, count)
+    return carry.note

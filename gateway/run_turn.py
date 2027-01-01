@@ -2271,15 +2271,13 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             if pending_event is not None and not queue_mgmt.claim_inflight(self, session_key, pending_event):
                 # A /stop or other invalidation put it back into held meanwhile: never run it twice.
                 return await _close_superseded_followup(_hook_adapter, _turn_event, result)
-            owner_inbox_note.add_to_turn(self, next_session_key, "\n\n".join(filter(None, (inbox_note, carried.note))))
-            kanban_wake_carry.rides(carried)
+            owner_inbox_note.add_to_turn(self, next_session_key, "\n\n".join(filter(None, (inbox_note, kanban_wake_carry.rides(carried)))))
             inbox_log.log_disposition("became-next-turn", next_session_key, pending_event, path="followup")
             reply_reached_turn(self, pending_event)
             _followup_started_at = time.time()
             # The follow-up is its own sender's turn: approvals it raises name that sender, not the opener.
             with self._follow_up_turn_scope(session_key, source, _turn_event, pending, private=_private):
-                # A late /steer shares the admission. The first reply can keep streaming after
-                # the steer is accepted, so close it only when the next turn actually starts.
+                # A late /steer shares the admission: the first reply can stream on until the next turn really starts.
                 if seal := getattr(turn_ctx, "seal_streamed_reply", None):
                     seal()
                 followup_result = await self._run_agent(

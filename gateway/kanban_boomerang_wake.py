@@ -39,6 +39,7 @@ from gateway import (
     kanban_wake_facts as wake_facts, kanban_wake_pool as wake_pool, kanban_wake_queue as wake_queue,
     kanban_wake_route as wake_route, kanban_wake_wide as wake_wide, wake_digest,
 )
+from gateway.kanban_wake_disposition import assessed_block
 from gateway.kanban_wake_live_parent import ParentStillBusy, ParentWaitStopped, _live_agent, route_view
 from utils.jsonl import read_keyed_jsonl
 from hermes_cli.sqlite_util import is_busy_error
@@ -1777,10 +1778,7 @@ def _write_action(kb: Any, conn: Any, entry: dict, verdict: dict) -> Optional[st
         if not ok:
             raise RuntimeError(f"request_changes refused: {detail}")
 
-    if action in wake_wide.ACTIONS:
-        verdict["_plan"] = wake_wide.plan(kb, conn, entry, verdict)
-        if why := _moved(entry, kb, conn, action):   # the closer's answer takes seconds
-            raise RuntimeError(why)
+    wake_wide.prepare(kb, conn, entry, verdict, _moved)
     with kb.mutation_actor(session_ids=[], profile="default", surface="gateway"):
         if action in wake_wide.ACTIONS:
             wake_wide.write(kb, conn, entry, verdict, summary)
@@ -1821,23 +1819,8 @@ def _write_action(kb: Any, conn: Any, entry: dict, verdict: dict) -> Optional[st
                 raise RuntimeError(f"redispatch left the card {getattr(after, 'status', None)} on "
                                    f"{getattr(after, 'assignee', None)}, no worker will spawn")
         elif status == "blocked" or entry.get("row") == "blocked_assess":
-            kwargs = {"expect_block_event": int(entry["event_id"])} if entry.get("row") == "blocked_assess" else {}
-            if entry.get("row") == "blocked_assess":
-                from gateway.kanban_wake_disposition import card_tags, SURFACE_TAGS
-
-                current = kb.get_task(conn, tid)
-                if card_tags(current) & SURFACE_TAGS:
-                    raise RuntimeError("restricted card requires owner assessment")
-                # Bind evidence to the dispatch snapshot, not freshly edited text.
-                # The DB checks it under its writer lock with the block-event CAS.
-                digest = entry.get("assessed_card_digest") or _card_digest(entry.get("assessed_card_text"))
-                if not isinstance(digest, str):
-                    raise RuntimeError("assessed card text unavailable")
-                kwargs["expect_card_digest"] = digest
-                last_comment = entry.get("assessed_last_comment")
-                if not isinstance(last_comment, int):
-                    raise RuntimeError("assessed comment revision unavailable")
-                kwargs["expect_last_comment"] = last_comment
+            kwargs = (assessed_block(entry, kb.get_task(conn, tid), _card_digest(entry.get("assessed_card_text")))
+                      if entry.get("row") == "blocked_assess" else {})
             if not kb.unblock_task(conn, tid, **kwargs):
                 raise RuntimeError("unblock refused")
         elif status in ("ready", "todo"):
@@ -2224,8 +2207,6 @@ def _execute_verdict(entry: dict, child_final_message: Any, *, state: Optional[B
             # (A failed receipt read escapes to execute_verdict's executor_error: outcome unknown.)
             if _receipt_in(kb.list_events(conn, live["task_id"]), live["delegation_id"]):
                 out["committed"] = True
-            elif action in wake_wide.ACTIONS and out["reason"] not in _SUPERSEDE_REASONS:   # the board's own words
-                return _yes_surface(live, action, f"write refused: {exc}", summary, finding)
             return out
     finally:
         conn.close()
