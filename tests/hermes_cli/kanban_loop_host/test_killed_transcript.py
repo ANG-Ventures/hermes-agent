@@ -139,7 +139,7 @@ def test_a_failed_fetch_says_why_and_a_host_without_the_store_ends_it(card):
     run_id = _ended_run(card)
     board = str(kb.kanban_db_path())
     for code in (7, transcript.NO_STORE):
-        subprocess.run([sys.executable, "-m", transcript.__name__, board, card, str(run_id), "/h/state.db",
+        subprocess.run([sys.executable, "-m", transcript.__name__, board, card, str(run_id), "pool-1", "/h/state.db",
                         "sh", "-c", f"echo no route >&2; exit {code}"], check=True, cwd=REPO)
     assert _events(card, transcript.TRIED) == [{"why": "OSError: the host ended with exit code 7: no route"}]
     assert _events(card, transcript.CAME) == [{"how": "no store"}]

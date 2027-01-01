@@ -8,7 +8,7 @@ actual finding further down, as a marker line plus items::
     browsers-pin-follow: FINDINGS                                        <- marker (block form)
       - studio install deferred by an open lease                         <- item
 
-or inline: ``host-lanes-drift: FINDINGS: ace-ai:K37, ace-media:K1``. Quoting line 1 as the cause
+or inline: ``host-lanes-drift: FINDINGS: host-a:K37, host-b:K1``. Quoting line 1 as the cause
 sent a reader after a healthy monitor, and keying "same error" on the whole output (or its first
 200 chars) either split one finding across runs whose status lines changed or merged different
 findings that shared a status line. Output without a marker is left to the callers' old rules.

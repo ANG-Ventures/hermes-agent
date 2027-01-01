@@ -19,7 +19,8 @@ command (``/queue``, ``/moa``, ``/goal``, a ``/steer`` too late for the turn) ma
 message as sent, command included (t_a93e8c07). With ``security.mask_card_numbers_user_messages`` on, a stored
 record that held a card number is masked, ``redacted`` and ``edited`` (``_stored``, t_aeb0267c).
 A Discord message that opens a turn carries one too (``event_record``, t_dd6ceb09); its ``text`` is without the bot's
-mention. One steered into a running turn does not (``steer_record``).
+mention, and its ``transcript`` is of every clip of his own, never of one on the message he replied to. One steered into a
+running turn does not (``steer_record``).
 """
 
 from __future__ import annotations
@@ -988,15 +989,23 @@ def attach_transcript(event: Any, audio_paths: Any, clips: Any) -> None:
     ``{"path", "transcript", "provider"}`` per clip the STT step finished. Only a message with exactly one clip and
     one non-empty transcript of it gets ``transcript``; anything else (several clips, a failed or empty STT, a
     record that is not voice/audio) writes ``transcript: None``, so a re-run cannot leave a stale one behind.
-    Rebinds a fresh ``metadata`` dict, as ``mark_merged`` does."""
+    Rebinds a fresh ``metadata`` dict, as ``mark_merged`` does.
+    On Discord a turn also gets the clips of the message its sender replied to, and a message can hold several files:
+    ``transcript`` is there what was heard in all clips of his own (``_said``), whatever its first file is."""
     meta = getattr(event, "metadata", None)
     rec = meta.get(KEY) if isinstance(meta, dict) else None
-    if not isinstance(rec, dict) or rec.get("kind") not in TRANSCRIBED_KINDS:
+    by_clip = isinstance(rec, dict) and rec.get("platform") == Platform.DISCORD.value and not rec.get("merged")
+    if not isinstance(rec, dict) or not (by_clip or rec.get("kind") in TRANSCRIBED_KINDS):
         return
     paths = list(dict.fromkeys(audio_paths or []))
     done = [c for c in clips or [] if isinstance(c, dict) and c.get("path") in paths]
     text, source = None, None
-    if len(paths) == 1 and len(done) == 1:
+    if by_clip:
+        own = {name for one in getattr(event, "_said", None) or () for name in one[1]}
+        his = [c for c in done if c.get("transcript") and os.path.basename(c["path"]) in own]
+        if his:
+            text, source = "\n".join(c["transcript"] for c in his), his[0].get("provider")
+    elif len(paths) == 1 and len(done) == 1:
         tx = done[0].get("transcript")
         if isinstance(tx, str) and tx.strip():
             text, source = tx, (str(done[0].get("provider")) if done[0].get("provider") else None)

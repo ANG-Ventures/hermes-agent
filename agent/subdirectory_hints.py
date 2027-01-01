@@ -30,7 +30,7 @@ _COMMAND_TOOLS = {"terminal"}
 _MAX_ANCESTOR_WALK = 5  # ancestor levels walked per path — bounds deep-path scans
 # Automounter roots: on macOS every lookup of /home/<name> (and /net/<host>) runs automountd ->
 # /usr/libexec/od_user_homes, and a miss is never cached. A terminal command that names a REMOTE
-# pool path (`ssh kanbanw@ci-box cat /home/kanbanw/...`) made resolve()/is_dir() here spawn ~34
+# pool path (`ssh worker@host cat /home/worker/...`) made resolve()/is_dir() here spawn ~34
 # execs per tool call (t_e16044ad: 34.8k execs/min storm on the Studio). Such a path can only
 # yield a hint when the working dir itself lives under that root, so check lexically first.
 # macOS only: on Linux /home is a plain directory (and may symlink into the working dir).

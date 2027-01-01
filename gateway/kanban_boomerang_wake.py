@@ -3444,7 +3444,7 @@ def _busy_fork_parent(live_parent: Any) -> Any:
     the live history frozen at ``fork_cut``, a prefix of a request the parent already cached. None when
     there is none now (the history moved, no answer named the seat yet: t_86917191); the caller then queues.
 
-    Probe 2026-12-08 (ace-media, claude-apr relay): a child cut this way while the parent sat in a
+    Probe 2026-12-08 (a pool host, claude-apr relay): a child cut this way while the parent sat in a
     40 s tool call read 16,022 of 16,166 prompt tokens on its first call, same seat as the parent."""
     from agent.route_snapshot import snapshot_parent
     from tools.delegate_tool_fork import _parent_history, cut_is_cached, fork_cut, fork_seat_unrecorded

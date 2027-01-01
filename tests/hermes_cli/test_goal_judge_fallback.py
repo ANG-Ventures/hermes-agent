@@ -514,7 +514,7 @@ def test_foreign_pending_cleanup_advances_chain_without_spawning(tmp_path, monke
 
 
 def test_child_relaunch_opt_out_and_stderr_tail(tmp_path, monkeypatch, caplog):
-    """ACE-AI 19:5x: outside the gateway unit the child was relaunched and read EMPTY stdin."""
+    """A pool host 19:5x: outside the gateway unit the child was relaunched and read EMPTY stdin."""
     import logging
     import subprocess, sys
     from hermes_cli import goal_judge_chain as chain

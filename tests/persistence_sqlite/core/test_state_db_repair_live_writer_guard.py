@@ -450,7 +450,7 @@ def _stop_uninspectable_hermes(proc):
 def test_holder_scan_suspects_only_this_tests_processes(tmp_path, mode, counted):
     """Unrelated uninspectable Hermes processes on a shared host do not hold a tmp state.db.
 
-    On ace-media other jobs' ``python -m hermes_cli`` children are uninspectable to this
+    On a pool host other jobs' ``python -m hermes_cli`` children are uninspectable to this
     uid; the fail-closed scan counted them as holders of every test's private state.db
     (0/3/6/6/8 failures across identical runs). The conftest scopes the scan's suspects to
     this pytest process's descendants; a descendant must still be counted (fail closed).

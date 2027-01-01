@@ -30,7 +30,7 @@ def is_pool_worker_home(value: str) -> bool:
 
     Pool-host workers run with HERMES_HOME set to that root (owner-worker-setup.sh) or to a
     per-run home inside it (``runs/<run>/profiles/<name>``), so pytest inherited it as a
-    "custom" home and wrote the worker's real gateway_state.json (ci-box, t_207f9afc). It is a
+    "custom" home and wrote the worker's real gateway_state.json (a CI host, t_207f9afc). It is a
     real home: sandbox it. It is still guarded as a pre-sandbox custom root in tests/conftest.py (kanban,
     state.db, file I/O).
     """

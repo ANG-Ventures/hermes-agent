@@ -1,7 +1,7 @@
 """The gateway unit's ExecStop hook runs its module from every launcher the unit may name (t_d9e5d1c2).
 
 The generated unit runs ``<checkout>/.hermes/bin/hermes --run-module gateway.systemd_stop_mark``.
-Hosts on the single-venv contract (ACE-AI) repoint every ``Exec*=`` at ``<checkout>/venv/bin/hermes``,
+Hosts on the single-venv contract (a pool host) repoint every ``Exec*=`` at ``<checkout>/venv/bin/hermes``,
 the plain ``hermes_cli.main:main`` console script, which did not know ``--run-module``: every stop
 logged "'gateway.systemd_stop_mark' is not a `hermes` command", exited 2, and wrote no planned-stop
 marker, so a planned ``systemctl restart`` ended "Failed with result 'exit-code'".
@@ -80,7 +80,7 @@ def _store_launcher(checkout: Path) -> Path:
 @pytest.mark.parametrize("launcher", ["as_generated", "single_venv_repoint"])
 def test_stop_hook_exits_0_and_marks_the_stop(unit_text, tmp_path, launcher):
     stop = _exec_line(unit_text, "ExecStop")
-    # as_generated: the store launcher the unit names. single_venv_repoint: ACE-AI's `sed` of every
+    # as_generated: the store launcher the unit names. single_venv_repoint: a pool host's `sed` of every
     # Exec*= onto <checkout>/venv/bin/hermes, same arguments.
     make = _store_launcher if launcher == "as_generated" else _venv_console_script
     argv = [str(make(tmp_path / "checkout")), *stop[1:]]

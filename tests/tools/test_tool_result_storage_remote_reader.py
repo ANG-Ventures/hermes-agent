@@ -1,7 +1,7 @@
 """A spill stub must name a path the RECEIVING agent can open (t_ad44f109).
 
 Measured on t_94e91559: a dispatcher-placed pool worker (agent on the Studio, tools over
-``TERMINAL_ENV=ssh`` on ACE-MEDIA, ``TERMINAL_SSH_SYNC_FILES=false``) read its card as its FIRST
+``TERMINAL_ENV=ssh`` on a pool host, ``TERMINAL_SSH_SYNC_FILES=false``) read its card as its FIRST
 tool call. No terminal env existed yet, so ``get_active_env`` returned None, the storage layer
 took the host-side branch and handed the worker a Studio ``$HERMES_HOME/cache/spillover`` path
 that its ssh-backed read_file could not open.

@@ -156,7 +156,7 @@ def test_reader_drops_a_host_row_that_is_not_an_object(tmp_path, bad):
 
 def test_reader_incident_shape_keeps_n_minus_one_hosts(tmp_path):
     """2026-11-07 11:54: review-worker cut from every row left studio-arm ``roles: {}``
-    and the whole file was refused (pool=0). An empty map serves no role (nas-fleet, 2026-12-25): no pool host, no warning."""
+    and the whole file was refused (pool=0). An empty map serves no role (a ZFS host, 2026-12-25): no pool host, no warning."""
     roles = {"schema": 1, "hosts": {
         "ace-ai": {"roles": {"kanban-worker": {}, "ci-runner": {}}, "state": "active"},
         "ace-media": {"roles": {"kanban-worker": {}}, "state": "active"},

@@ -1607,7 +1607,7 @@ def test_admit_whose_spawn_returns_no_pid_keeps_the_claim_and_says_starting(boar
 @pytest.mark.parametrize("booked, says", [
     (True, "its agent loop runs on ace-ai"), (False, "its agent loop runs on the Studio, only its commands run on ace-ai")])
 def test_admit_says_where_the_agent_loop_runs(board, monkeypatch, capsys, booked, says):
-    """t_46ec20a5: t_22df2f70 was admitted to gpu-box and its loop was a Studio process; the output did not say so."""
+    """t_46ec20a5: t_22df2f70 was admitted to a pool host and its loop was a Studio process; the output did not say so."""
     from hermes_cli.kanban_loop_host import BOOKED
 
     def spawn(task, *a, **kw):

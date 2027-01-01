@@ -1,6 +1,6 @@
 """t_123bafee (hermes-home#4108), ported t_422c5e8a: the cgroup clamp in tests/_fixtures/bounds.py counted ACTIVE clean page cache as used memory.
 
-Measured on ci-box runner containers (memory.max 4 GiB, kernel 7.0 with MGLRU): ~3 GiB of the
+Measured on CI host runner containers (memory.max 4 GiB, kernel 7.0 with MGLRU): ~3 GiB of the
 checkout/pip page cache sat in ``active_file`` with ``inactive_file`` 0 and anon ~150 MiB. The clamp
 (``max - used - 35 % headroom``) went negative and every test ran under the 16 MiB floor, so unrelated
 tests failed "grew 0.02 GiB of RSS (limit 0.02 GiB)" on PRs while main's run on other boxes passed.
@@ -28,7 +28,7 @@ def _budget(base: str) -> int:
 
 
 def test_active_clean_page_cache_is_not_working_set(tmp_path):
-    # ci-box-ang-ventures-org-53 at 03:4x PT: current 2722M, anon 111M, active_file 32M ... the
+    # runner 53 at 03:4x PT: current 2722M, anon 111M, active_file 32M ... the
     # worst sampled shape is the one below: active_file 3061M, inactive_file 0.
     base = _cgroup(tmp_path, current=3538 * MiB, anon=153 * MiB, file=3103 * MiB, shmem=42 * MiB,
                    active_file=3061 * MiB, inactive_file=0, file_dirty=0, file_writeback=0)
@@ -45,7 +45,7 @@ def test_shmem_and_dirty_pages_stay_counted(tmp_path):
 
 
 def test_a_real_anon_squeeze_still_clamps_to_the_floor(tmp_path):
-    # ci-box-ang-ventures-org-62: anon 3917M of a 4 GiB cgroup. Real pressure keeps the floor.
+    # runner 62: anon 3917M of a 4 GiB cgroup. Real pressure keeps the floor.
     base = _cgroup(tmp_path, current=4095 * MiB, anon=3917 * MiB, file=30 * MiB, shmem=11 * MiB,
                    active_file=2 * MiB, inactive_file=17 * MiB)
     assert _budget(base) == pytest_bounds._MIN_GROWTH

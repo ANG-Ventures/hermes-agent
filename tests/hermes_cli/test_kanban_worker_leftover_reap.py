@@ -99,7 +99,7 @@ _STARTED: list[int] = []
 def own_processes_only(monkeypatch):
     """The sweep scans every process on the host; scope it to the ones this test started.
 
-    A real init-parented process of the same uid (ACE-AI: one with its cwd under
+    A real init-parented process of the same uid (a pool host: one with its cwd under
     ``~/.hermes/var``) otherwise reaches ``realpath`` of a real-home path, and its
     outcome depends on the host instead of the test.
     """
