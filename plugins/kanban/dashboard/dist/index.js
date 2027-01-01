@@ -1828,7 +1828,7 @@
         onClick: function () { setNotDone(null); },
       }, "×")) : null;
     const drawer = selectedTaskId ? h(TaskDrawer, {
-      key: "drawer",
+      key: `drawer:${board}:${selectedTaskId}`,  // a panel per card: text typed for one is never saved to another
       taskId: selectedTaskId,
       boardSlug: board,
       onClose: function () { setSelectedTaskId(null); },
@@ -4393,7 +4393,11 @@
     // the drawer's action row — without it, the drawer's only error
     // surface (``err``) is hidden behind the loaded ``data`` and the
     // Ready/Block/Complete buttons feel like no-ops.  See #26744.
+    // Scoped to its board and card like ``lastSave``. A reload keeps it (any event on the card
+    // reloads the drawer); the next save, the × or another card takes it away.
     const [patchErr, setPatchErr] = useState(null);
+    const saveSeq = useRef(0);  // the newest save: an older one's refusal says nothing about it
+    const answeredSeq = useRef(0);  // the newest save whose answer the card shows
     // Receipt of the drawer's last write on a Linear board (pending / conflict), scoped to the
     // board and card it wrote (linearReceiptFor drops it once the drawer shows another card).
     const [lastSave, setLastSave] = useState(null);
@@ -4410,7 +4414,7 @@
 
     const load = useCallback(function () {
       return SDK.fetchJSON(withBoard(`${API}/tasks/${encodeURIComponent(props.taskId)}`, boardSlug))
-        .then(function (d) { setData(d); setErr(null); setPatchErr(null); })
+        .then(function (d) { setData(d); setErr(null); })
         .catch(function (e) { setErr(String(e.message || e)); })
         .finally(function () { setLoading(false); });
     }, [props.taskId, boardSlug]);
@@ -4511,6 +4515,9 @@
     //
     // The card can move behind either question, so after the last one the page
     // checks it against the status this drawer showed when the button was pressed.
+    //
+    // Resolves to true when the save worked, and to false when it was refused or not
+    // sent. It does not reject. An editor closes only on true.
     const doPatch = function (patch, opts) {
       if (opts && opts.confirm && props.requestDialog) {
         return props.requestDialog({
@@ -4520,18 +4527,18 @@
           confirmLabel: opts.confirmLabel || tx(t, "common.confirm", "Confirm"),
           destructive: !!opts.destructive,
         }).then(function (r) {
-          if (!r.confirmed) return null;
+          if (!r.confirmed) return false;
           return applyPatch(patch);
         });
       }
       if (opts && opts.confirm && !window.confirm(opts.confirm)) {
-        return Promise.resolve();
+        return Promise.resolve(false);
       }
       return applyPatch(patch);
 
       function applyPatch(patch) {
         const finalPatch = withCompletionSummary(patch);
-        if (!finalPatch) return Promise.resolve();
+        if (!finalPatch) return Promise.resolve(false);
         if (!(opts && opts.confirm) && finalPatch === patch) return send(finalPatch);
         return new Promise(function (resolve) {
           props.whenCurrent([props.taskId], { [props.taskId]: data.task.status },
@@ -4540,13 +4547,33 @@
       }
 
       function send(finalPatch) {
+        const seq = ++saveSeq.current;
         setPatchErr(null);
         return SDK.fetchJSON(withBoard(`${API}/tasks/${encodeURIComponent(props.taskId)}`, boardSlug), {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(finalPatch),
-        }).then(function (res) { setLastSave(linearSaveReceipt(boardSlug, props.taskId, res)); load(); props.onRefresh(); })
-          .catch(function (e) { setLastSave(null); setPatchErr(parseApiErrorMessage(e)); });
+        }).then(function (res) {
+          setLastSave(linearSaveReceipt(boardSlug, props.taskId, res));
+          // The card shows what was saved even when the reload fails: the next edit starts from it.
+          // This answer has no run summary (the server sends null), so the card keeps the one it has.
+          if (res && res.task && seq > answeredSeq.current) {
+            answeredSeq.current = seq;
+            setData(function (d) {
+              return d && Object.assign({}, d, { task: Object.assign({}, d.task, res.task, { latest_summary: d.task.latest_summary }) });
+            });
+          }
+          load();
+          props.onRefresh();
+          return true;
+        })
+          .catch(function (e) {
+            if (seq === saveSeq.current) {
+              setLastSave(null);
+              setPatchErr({ board: boardSlug || null, task: props.taskId, text: parseApiErrorMessage(e) });
+            }
+            return false;
+          });
       }
     };
 
@@ -4677,6 +4704,14 @@
         });
     };
 
+    const refused = linearReceiptFor(patchErr, { board: boardSlug || null, task: props.taskId });
+    const patchErrNote = refused ? h("div", { className: "text-xs text-destructive px-2 flex items-center gap-2", role: "alert", "data-kanban-refused": "" },
+      h("span", null, refused.text),
+      h("button", {
+        type: "button", className: "underline", "aria-label": tx(t, "dismiss", "Dismiss"),
+        onClick: function () { setPatchErr(null); },
+      }, "×")) : null;
+
     return h("div", { className: "hermes-kanban-drawer-shade", onClick: props.onClose },
       h("div", {
         className: "hermes-kanban-drawer",
@@ -4694,7 +4729,8 @@
         props.notDoneNote,
         loading ? h("div", { className: "p-4 text-sm text-muted-foreground" },
           tx(t, "loadingDetail", "Loading…")) :
-        err ? h("div", { className: "p-4 text-sm text-destructive" }, err) :
+        err ? h("div", { className: "p-4 text-sm text-destructive" }, err) : null,
+        // Stays when a reload fails: taking it away would take an open editor's text with it.
         data ? h(TaskDetail, {
           data, editing, setEditing,
           linearSave: linearReceiptFor(lastSave, { board: boardSlug || null, task: props.taskId }),
@@ -4704,6 +4740,7 @@
           assignees: props.assignees || [],
           boardSlug: boardSlug,
           onPatch: doPatch,
+          patchErrNote: patchErrNote,
           onSpecify: doSpecify,
           onDecompose: doDecompose,
           onAddParent: addLink,
@@ -4890,9 +4927,9 @@
           ? h(TitleEditor, {
               initial: t.title || "",
               onSave: function (newTitle) {
-                return props.onPatch({ title: newTitle }).then(function () { props.setEditing(false); });
+                return props.onPatch({ title: newTitle });
               },
-              onCancel: function () { props.setEditing(false); },
+              onClose: function () { props.setEditing(false); },
             })
           : h("span", {
               className: "hermes-kanban-drawer-title-text",
@@ -4944,6 +4981,7 @@
         onSpecify: props.onSpecify,
         onDecompose: props.onDecompose,
       }),
+      props.patchErrNote,
       h(DiagnosticsSection, {
         task: t,
         boardSlug: props.boardSlug,
@@ -5237,28 +5275,45 @@
     );
   }
 
+  // The text of an open editor. Until something is typed it is the card's own value, so a reload
+  // shows; what was typed stays until it is saved or cancelled. ``save`` takes doPatch's promise and
+  // closes the editor when that save worked, unless the text was changed or cancelled since.
+  function useDraft(fromCard, close) {
+    const [typed, setTyped] = useState(null);
+    const edits = useRef(0);
+    const set = function (v) { edits.current += 1; setTyped(v); };
+    const cancel = function () { set(null); close(); };
+    return {
+      v: typed === null ? fromCard : typed, set, cancel,
+      save: function (sent) {
+        const at = edits.current;
+        sent.then(function (saved) { if (saved && edits.current === at) cancel(); });
+      },
+    };
+  }
+
   function TitleEditor(props) {
     const { t } = useI18n();
-    const [v, setV] = useState(props.initial);
+    const draft = useDraft(props.initial, props.onClose);
     const save = function () {
-      const trimmed = v.trim();
+      const trimmed = draft.v.trim();
       if (!trimmed) return;
-      props.onSave(trimmed);
+      draft.save(props.onSave(trimmed));
     };
     return h("div", { className: "hermes-kanban-edit-row" },
       h(Input, {
-        value: v, autoFocus: true,
-        onChange: function (e) { setV(e.target.value); },
+        value: draft.v, autoFocus: true,
+        onChange: function (e) { draft.set(e.target.value); },
         onKeyDown: function (e) {
           if (e.key === "Enter") { e.preventDefault(); save(); }
-          if (e.key === "Escape") props.onCancel();
+          if (e.key === "Escape") draft.cancel();
         },
         className: "h-8 text-sm flex-1",
       }),
       h(Button, { onClick: save,
         size: "sm",
       }, tx(t, "save", "Save")),
-      h(Button, { onClick: props.onCancel,
+      h(Button, { onClick: draft.cancel,
         size: "sm",
       }, tx(t, "cancel", "Cancel")),
     );
@@ -5267,8 +5322,7 @@
   function AssigneeEditor(props) {
     const { t } = useI18n();
     const [editing, setEditing] = useState(false);
-    const [v, setV] = useState(props.task.assignee || "");
-    useEffect(function () { setV(props.task.assignee || ""); }, [props.task.assignee]);
+    const draft = useDraft(props.task.assignee || "", function () { setEditing(false); });
     if (!editing) {
       return h("div", { className: "hermes-kanban-meta-row" },
         h("span", { className: "hermes-kanban-meta-label" }, tx(t, "assignee", "Assignee")),
@@ -5280,16 +5334,16 @@
       );
     }
     const save = function () {
-      props.onPatch({ assignee: v.trim() || "" }).then(function () { setEditing(false); });
+      draft.save(props.onPatch({ assignee: draft.v.trim() || "" }));
     };
     return h("div", { className: "hermes-kanban-meta-row" },
       h("span", { className: "hermes-kanban-meta-label" }, tx(t, "assignee", "Assignee")),
       h(Input, {
-        value: v, autoFocus: true,
-        onChange: function (e) { setV(e.target.value); },
+        value: draft.v, autoFocus: true,
+        onChange: function (e) { draft.set(e.target.value); },
         onKeyDown: function (e) {
           if (e.key === "Enter") { e.preventDefault(); save(); }
-          if (e.key === "Escape") setEditing(false);
+          if (e.key === "Escape") draft.cancel();
         },
         placeholder: tx(t, "emptyAssignee", "(empty = unassign)"),
         className: "h-7 text-xs flex-1",
@@ -5304,8 +5358,7 @@
   function PriorityEditor(props) {
     const { t } = useI18n();
     const [editing, setEditing] = useState(false);
-    const [v, setV] = useState(String(props.task.priority || 0));
-    useEffect(function () { setV(String(props.task.priority || 0)); }, [props.task.priority]);
+    const draft = useDraft(String(props.task.priority || 0), function () { setEditing(false); });
     if (!editing) {
       return h("div", { className: "hermes-kanban-meta-row" },
         h("span", { className: "hermes-kanban-meta-label" }, tx(t, "priority", "Priority")),
@@ -5317,16 +5370,16 @@
       );
     }
     const save = function () {
-      props.onPatch({ priority: Number(v) || 0 }).then(function () { setEditing(false); });
+      draft.save(props.onPatch({ priority: Number(draft.v) || 0 }));
     };
     return h("div", { className: "hermes-kanban-meta-row" },
       h("span", { className: "hermes-kanban-meta-label" }, tx(t, "priority", "Priority")),
       h(Input, {
-        type: "number", value: v, autoFocus: true,
-        onChange: function (e) { setV(e.target.value); },
+        type: "number", value: draft.v, autoFocus: true,
+        onChange: function (e) { draft.set(e.target.value); },
         onKeyDown: function (e) {
           if (e.key === "Enter") { e.preventDefault(); save(); }
-          if (e.key === "Escape") setEditing(false);
+          if (e.key === "Escape") draft.cancel();
         },
         className: "h-7 text-xs w-20",
       }),
@@ -5396,11 +5449,10 @@
 
     const apply = function (patch) {
       setBusy(true);
-      props.onPatch(patch).then(function () {
-        setEditing(false);
-      }).catch(function () {
-        // onPatch surfaces its own toast; just re-enable the control.
-      }).then(function () { setBusy(false); });
+      props.onPatch(patch).then(function (saved) {
+        if (saved) setEditing(false);
+        setBusy(false);
+      });
     };
 
     const onPick = function (value) {
@@ -5503,10 +5555,9 @@
   function BodyEditor(props) {
     const { t } = useI18n();
     const [editing, setEditing] = useState(false);
-    const [v, setV] = useState(props.task.body || "");
-    useEffect(function () { setV(props.task.body || ""); }, [props.task.body]);
+    const draft = useDraft(props.task.body || "", function () { setEditing(false); });
     const save = function () {
-      props.onPatch({ body: v }).then(function () { setEditing(false); });
+      draft.save(props.onPatch({ body: draft.v }));
     };
     return h("div", { className: "hermes-kanban-section" },
       h("div", { className: "hermes-kanban-section-head-row" },
@@ -5516,7 +5567,7 @@
               h(Button, { onClick: save,
                 size: "sm",
               }, tx(t, "save", "Save")),
-              h(Button, { onClick: function () { setEditing(false); setV(props.task.body || ""); },
+              h(Button, { onClick: draft.cancel,
                 size: "sm",
               }, tx(t, "cancel", "Cancel")),
             )
@@ -5530,9 +5581,9 @@
       editing
         ? h("textarea", {
             className: "hermes-kanban-textarea",
-            value: v,
+            value: draft.v,
             rows: 8,
-            onChange: function (e) { setV(e.target.value); },
+            onChange: function (e) { draft.set(e.target.value); },
           })
         : props.task.body
           ? h(MarkdownBlock, { source: props.task.body, enabled: props.renderMarkdown })

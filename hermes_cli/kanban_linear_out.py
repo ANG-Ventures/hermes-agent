@@ -276,7 +276,8 @@ def left_behind_text(conn: sqlite3.Connection) -> str:
 
 
 def _size_refusal(conn: sqlite3.Connection, *, large: bool = False, compact: bool = False,
-                  attribution: bool = False, split: bool = False, continues: bool = False) -> Optional[str]:
+                  attribution: bool = False, split: bool = False, continues: bool = False,
+                  board: Optional[str] = None) -> Optional[str]:
     """Refuse a fresh enrollment over its profile's active-first count limits; what is written to count is rolled back. A card
     with more comments than Linear takes is no reason: what is past the cap stays local (:func:`comments_past_cap`)."""
     from hermes_cli import kanban_mirror_egress as eg
@@ -285,6 +286,8 @@ def _size_refusal(conn: sqlite3.Connection, *, large: bool = False, compact: boo
         for sql in (s for s in _SCHEMA if "kanban_linear_out_excluded" in s or "kanban_linear_out_confirmed" in s):
             conn.execute(sql)
         keep_sent = continues and bool(_unenrolled_boards(conn))
+        if keep_sent:   # the comments the enrolment will write back count too, with their labels
+            ca.enrol_restore(conn, board)
         cap.seed_linear_exclusions(conn, keep_sent=keep_sent, whole=compact and attribution)   # moved ones: for the labels
         cards, most = cap.linear_enrollment_size(conn)
         labels = 0
@@ -520,7 +523,7 @@ def enroll(conn: sqlite3.Connection, namespace: str, *, board: Optional[str] = N
                                    f"{stored} comment index, the configuration asks for {index_format(compact, split)}; "
                                    "the format of existing records never changes; nothing changed")
         if current is None and (too_large := _size_refusal(conn, large=large, compact=compact, attribution=attribution,
-                                                           split=split, continues=continues)):
+                                                           split=split, continues=continues, board=board)):
             raise LinearOutRefused(REFUSE_TOO_LARGE, too_large)
         with _txn(conn):   # one commit: linear_gate refuses a board whose tables are there without their owner row
             for sql in _SCHEMA:

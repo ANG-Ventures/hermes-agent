@@ -14,12 +14,14 @@ import logging
 import threading
 import time
 import urllib.error
+from types import SimpleNamespace
 
 import pytest
 
 import plugins.memory.mem0 as mem0_mod
+from agent.memory_context import build_memory_context_block
 from agent.memory_manager import MemoryManager
-from plugins.memory.mem0 import Mem0MemoryProvider, gbrain_recall
+from plugins.memory.mem0 import Mem0MemoryProvider, gbrain_recall, turn_search
 
 
 def _provider(monkeypatch, tmp_path, **cfg):
@@ -1018,3 +1020,136 @@ def test_overlapping_consumers_on_one_manager_each_get_their_own_result(monkeypa
     ta.join(5)
     assert out["b"] == f"## Fleet Memory\n- row for <{qb}>"
     assert out["a"] == f"## Fleet Memory\n- row for <{qa}>"
+
+
+# ---- late join (t_bd473853): the full answer reaches a turn that went on without it ------------------
+class _LateStore:
+    """Answers in order; an item is a list of rows, an exception, or (rows, "keywords")."""
+
+    def __init__(self, *answers):
+        self.answers, self.calls = list(answers), []
+
+    def search(self, **kw):
+        self.calls.append(kw)
+        a = self.answers.pop(0)
+        if isinstance(a, BaseException):
+            raise a
+        rows, late = a if isinstance(a, tuple) else (a, "")
+        return {"results": [{"memory": m, "score": 1.0} for m in rows], **({"late": late} if late else {})}
+
+
+def _late_turn(monkeypatch, tmp_path, client, *, ended=None, asks="", waits=(0.0, 0.01), **cfg):
+    """One host turn with its late offer. Returns (block, what was handed over); waits for the late search.
+    ``ended``: the turn's end; ``asks``: the text the turn asks with when it is not the one it began with."""
+    p = _provider(monkeypatch, tmp_path, **cfg)
+    monkeypatch.setattr(p, "_get_client", lambda: client)
+    monkeypatch.setattr(turn_search, "_LATE_JOIN_WAITS_S", waits)
+    threads, real = [], mem0_mod.spawn_context_thread
+
+    def spawn(*a, **kw):
+        threads.append(real(*a, **kw))
+        return threads[-1]
+    monkeypatch.setattr(mem0_mod, "spawn_context_thread", spawn)
+    monkeypatch.setattr(turn_search, "spawn_context_thread", spawn)
+    manager, got = MemoryManager(), []
+    manager.add_provider(p)
+    q = "where is the backup schedule for the nas"
+    handles = manager.on_turn_start(1, q, session_id="s")
+    if asks:
+        assert handles[id(p)].done.wait(10)   # its keyword answer is in
+    block = manager.prefetch_all(asks or q, session_id="s", turn_handles=handles)
+    notes = SimpleNamespace(put=lambda text: got.append(text) or True, ended=ended or threading.Event())
+    manager.follow_late_recall(handles, notes, session_id="s")
+
+    def finish():
+        for t in threads:
+            t.join(10)
+            assert not t.is_alive()
+        return got
+    return p, block, finish
+
+
+def test_a_keyword_answer_is_completed_by_the_full_one_without_repeating_a_line(monkeypatch, tmp_path):
+    c = _LateStore((["by words", "both"], "keywords"), ["both", "by meaning"])
+    p, block, finish = _late_turn(monkeypatch, tmp_path, c, prefetch_late_join=True)
+    assert block == "## Fleet Memory\n- by words\n- both"
+    (late,) = finish()
+    assert late == build_memory_context_block(f"## Fleet Memory\n{turn_search.LATE_JOIN_LABEL}\n- by meaning")
+
+
+def test_an_answer_from_keywords_does_not_end_the_search_for_the_full_one(monkeypatch, tmp_path):
+    c = _LateStore((["by words"], "keywords"), (["by words"], "keywords"), ["by words", "by meaning"])
+    _, _, finish = _late_turn(monkeypatch, tmp_path, c, prefetch_late_join=True)
+    (late,) = finish()
+    assert late == build_memory_context_block(f"## Fleet Memory\n{turn_search.LATE_JOIN_LABEL}\n- by meaning")
+
+
+def test_a_turn_without_memory_gets_the_keyword_answer_at_once_and_the_rest_later(monkeypatch, tmp_path, caplog):
+    down = urllib.error.HTTPError("http://mem0.test", 502, "Bad Gateway", {}, None)
+    c = _LateStore(down, (["by words"], "keywords"), ["by words", "by meaning"])
+    with caplog.at_level(logging.INFO, logger="plugins.memory.mem0"):
+        _, block, finish = _late_turn(monkeypatch, tmp_path, c, prefetch_late_join=True)
+        got = finish()
+    assert block == "" and len(got) == 2
+    assert "- by words\n" in got[0] and "- by meaning\n" in got[1] and "- by words" not in got[1]
+    assert [r.getMessage().split()[1] for r in caplog.records if "prefetch_late " in r.getMessage()] == ["outcome=handed_over"]
+
+
+def test_a_search_that_outlasts_the_wait_is_handed_over_and_not_asked_again(monkeypatch, tmp_path):
+    q, release = "where is the backup schedule for the nas", threading.Event()
+    c = _Client(hold={q: release})
+    p, block, finish = _late_turn(monkeypatch, tmp_path, c, prefetch_late_join=True, prefetch_wait_s=0.05)
+    assert block == ""
+    release.set()
+    (late,) = finish()
+    assert f"- row for <{q}>\n" in late and len(c.calls) == 1
+
+
+def test_a_turn_that_met_a_restarting_store_gets_its_memory_once_it_is_back(monkeypatch, tmp_path):
+    down = urllib.error.HTTPError("http://mem0.test", 502, "Bad Gateway", {}, None)
+    c = _LateStore(down, down, ["the row"])
+    p, block, finish = _late_turn(monkeypatch, tmp_path, c, prefetch_late_join=True)
+    assert block == "" and "- the row\n" in finish()[0]
+    assert p._consecutive_failures == 1   # the turn's own failure; the late searches count for nothing
+
+
+@pytest.mark.parametrize("cfg, first", [({}, (["by words"], "keywords")), ({"prefetch_late_join": True}, ["full"])],
+                         ids=["off-by-default", "nothing-was-missed"])
+def test_no_second_search_when_off_or_when_the_turn_had_the_full_answer(monkeypatch, tmp_path, cfg, first):
+    c = _LateStore(first, ["never asked"])
+    _, _, finish = _late_turn(monkeypatch, tmp_path, c, **cfg)
+    assert finish() == [] and len(c.calls) == 1
+
+
+def test_a_late_memory_of_many_lines_stays_whole(monkeypatch, tmp_path):
+    c = _LateStore((["staging backup\n  disabled", "both\n  lines"], "keywords"),
+                   ["production backup\n  stored offsite", "staging backup\n  runs at 02:00", "both\n  lines"])
+    _, _, finish = _late_turn(monkeypatch, tmp_path, c, prefetch_late_join=True)
+    (late,) = finish()
+    assert late == build_memory_context_block(
+        f"## Fleet Memory\n{turn_search.LATE_JOIN_LABEL}\n"
+        "- production backup\n  stored offsite\n- staging backup\n  runs at 02:00")
+
+
+def test_late_memories_that_share_a_line_each_keep_it(monkeypatch, tmp_path):
+    rows = ["staging backup\n- disabled", "production backup\n- disabled"]
+    down = urllib.error.HTTPError("http://mem0.test", 502, "Bad Gateway", {}, None)
+    _, _, finish = _late_turn(monkeypatch, tmp_path, _LateStore(down, rows), prefetch_late_join=True)
+    (late,) = finish()
+    assert "\n- staging backup\n- disabled\n- production backup\n- disabled\n</memory-context>" in late
+
+
+def test_the_end_of_the_turn_stops_the_late_search_and_frees_its_slot(monkeypatch, tmp_path):
+    down = urllib.error.HTTPError("http://mem0.test", 502, "Bad Gateway", {}, None)
+    c, ended = _LateStore(down, down, ["never asked"]), threading.Event()
+    monkeypatch.setattr(turn_search, "_LATE_JOINS", threading.BoundedSemaphore(1))
+    _, _, finish = _late_turn(monkeypatch, tmp_path, c, ended=ended, waits=(0.0, 60.0), prefetch_late_join=True)
+    ended.set()
+    assert finish() == [] and len(c.calls) <= 2
+    assert turn_search._LATE_JOINS.acquire(blocking=False)
+
+
+def test_a_search_the_turn_did_not_take_is_not_followed(monkeypatch, tmp_path):
+    c = _LateStore((["by words"], "keywords"), ["never asked"])
+    _, block, finish = _late_turn(monkeypatch, tmp_path, c, asks="which printer is in the garage", prefetch_late_join=True)
+    assert block == "" and finish() == [] and len(c.calls) == 1

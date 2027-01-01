@@ -609,7 +609,7 @@ async def record(runner: Any, **fields: Any) -> dict:
     """
     import asyncio
 
-    state = _state(runner)
+    state = await asyncio.to_thread(_state, runner)    # it may read the file, and move a damaged one
     if state.unread:
         raise OSError(f"{state.path} is not read yet: {state.unread}")
     key = row_key(fields.get("board"), fields["sub"])
@@ -831,7 +831,7 @@ async def tick(runner: Any, *, now: Optional[float] = None,
             store = runner.session_store
             held.ticked(store.routing_index_path(), await off_loop(runner, store.routes_unread))
         held = held_wakes(runner, CHATS)
-        for _ in _state(runner).unlisted:
+        for _ in (await asyncio.to_thread(_state, runner)).unlisted:
             held.hold()
         if held.silence is not None:
             path, unread = await asyncio.to_thread(_chats_unread)
@@ -858,7 +858,7 @@ async def _fire_due(runner: Any, now: Optional[float], downgrade: Optional[Calla
     except Exception as exc:
         logger.exception("kanban deferred import unavailable (%s); retrying", exc)
         return 0
-    state = _state(runner)
+    state = await asyncio.to_thread(_state, runner)
     if not state.rows and not state.unsaved:
         return 0
     on = mode == "on"

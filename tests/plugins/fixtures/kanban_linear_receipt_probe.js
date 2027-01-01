@@ -167,7 +167,7 @@ function drawer(boardSlug, taskId, routes) {
   const SDK = { fetchJSON: fakeFetch(routes) };
   const props = { taskId, onRefresh() {}, requestDialog: null };
   const env = {
-    SDK, API, boardSlug, props, t: i18n, window: { confirm: () => true },
+    SDK, API, boardSlug, props, t: i18n, window: { confirm: () => true }, saveSeq: { current: 0 }, answeredSeq: { current: 0 },
     setData: s.data.set, setErr: s.err.set, setPatchErr: s.patchErr.set, setLastSave: s.lastSave.set,
     setLoading: s.loading.set, setNewComment: s.newComment.set,
     withCompletionSummary: (p) => p,
@@ -239,7 +239,7 @@ async function drawerCases() {
   routes[1][1] = new Error("409 parent not done");
   await d.doPatch({ status: "done" }); await settle();
   assert.deepStrictEqual(d.rows(), ["state:confirmed:Confirmed by Linear"]);
-  assert.ok(/409/.test(d.s.patchErr.v));
+  assert.ok(/409/.test(d.s.patchErr.v.text));
 
   // Scope: a receipt for t_child is never shown on another card or board.
   d.s.lastSave.v = H.linearSaveReceipt("ops", "t_child", { linear: PARENT_CONFLICT });
