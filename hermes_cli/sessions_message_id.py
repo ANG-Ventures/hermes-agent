@@ -1,9 +1,10 @@
 """``hermes sessions message-id``: the platform id of one message the owner sent in this session, by words quoted from it.
 
 For a shell command that must name a message without its author typing the digits. It fails closed: an id is printed
-only when exactly one message of the owner's holds the words, and a message is his only by the sender id the gateway
-recorded for it (``_Chat.owners``), never by a name in its text. What the gateway put around the words (a reply's quote,
-channel context, a voice note's file line) is not his, nor is a blockquote.
+only when exactly one message of the owner's holds the words. The sender id the gateway recorded for a message decides
+whose it is (``_Chat.owners``); only where it recorded nothing at all does the ``[Name]`` it put in front (``_his_labels``).
+What the gateway put around the words (a reply's quote, channel context, a voice note's file line) is not his, nor is a
+blockquote.
 """
 
 from __future__ import annotations
@@ -15,7 +16,7 @@ import sqlite3
 import sys
 from dataclasses import dataclass, replace
 from datetime import datetime
-from typing import Any, Iterable, Mapping, Optional
+from typing import Any, Iterable, Literal, Mapping, Optional
 
 from session_rules.fork_markers import STEER_ORIGIN_HEADER, steer_origins
 from session_rules.origin import HUMAN, parts_of
@@ -44,6 +45,10 @@ _AUDIO = r"\[User sent audio: [^\n]*\]"
 # ``[Name] `` of a shared chat (``inbound_record.label_sender``); behind a voice note's transcript when it has both.
 _LABEL = re.compile(rf"(\A|{_AUDIO}\n\n)\[([^\]\n]+)\] ")
 _NOT_SAID = re.compile(rf"{_AUDIO}|\(The user sent a message with no text content\)|^[ \t]*(?:>>>.*\Z|>[^\n]*)", re.DOTALL | re.MULTILINE)
+# The id the gateway puts in a Slack label. Names lose their ``|``, so a batch's label (several ids) does not match.
+_SLACK_LABEL = re.compile(r"[^|]*\| Slack user <@([^>|]+)>")
+# Where a reply's quote and the channel context end. Twice in one: words of the message may be taken for the wrapper.
+_REPLY_END, _CONTEXT_END = '"]\n\n', "\n\n[New message]\n"
 # A user or message id as ``privacy.redact_pii`` leaves it in a steer's envelope (``gateway.session._hash_id``).
 _HASHED_USER, _HASHED_ID = re.compile(r"user_[0-9a-f]{12}"), re.compile(r"[0-9a-f]{12}")
 
@@ -55,6 +60,8 @@ class _Message:
     text: str  # the sender's words on one line
     owners: bool
     hashed: bool = False  # ``id`` is the hash of the platform's: never printed
+    label: Optional[str] = None  # the name in the ``[Name] `` the gateway put in front
+    known_by: Optional[Literal["id", "label"]] = None  # what says who sent it: a recorded id, or with no record the label
 
     def shown(self) -> dict[str, str]:
         return {"time": datetime.fromtimestamp(self.at).isoformat(sep=" ", timespec="milliseconds"), "text": self.text[:_SHOWN]}
@@ -63,12 +70,13 @@ class _Message:
 @dataclass(frozen=True)
 class _Chat:
     ids: frozenset[str]  # the owner's
+    opener: Optional[str]  # his name as the session was opened under it; None when someone else opened it
     his_alone: bool  # a direct chat of one person, which the owner opened
     labelled: bool  # the gateway puts ``[Name] `` in front of each message
 
     def owners(self, sender_id: Any) -> bool:
-        """The one rule for whose a message is: *sender_id* is what the gateway recorded for that very message, None
-        when it recorded nothing. Text is never asked."""
+        """Whose a message is by its record: *sender_id* is what the gateway recorded for that very message, None when it
+        recorded no id. Text is never asked."""
         return self.his_alone if sender_id is None else str(sender_id) in self.ids
 
 
@@ -76,6 +84,7 @@ def _chat(session: Any) -> _Chat:
     """The owner is ``gateway.owner_reach.owner_ids`` of the chat's platform, else the person the session belongs to. A
     chat whose type the store does not name counts as shared."""
     from gateway.owner_reach import configured_owner_ids
+    from gateway.platforms.helpers import tag_safe_display_name
 
     origin = session.origin or {}
     opener = str(origin.get("user_id") or session.user_id or "")
@@ -84,21 +93,37 @@ def _chat(session: Any) -> _Chat:
     direct = (session.chat_type or origin.get("chat_type")) == "dm" and not group_dm
     # A group session of one participant has his id in its key (``gateway.session.build_session_key``), and no labels.
     apart = any(person and f":{person}:" in f"{session.session_key}:" for person in (origin.get("user_id_alt"), opener))
-    return _Chat(ids, direct and opener in ids, group_dm or not (direct or apart))
+    name = tag_safe_display_name(origin["user_name"]) if opener in ids and origin.get("user_name") else None
+    return _Chat(ids, name, direct and opener in ids, group_dm or not (direct or apart))
 
 
-def _said(text: str, labelled: bool) -> str:
-    """*text* without what the gateway put around the sender's words."""
-    text = text.strip()
+def _his_labels(chat: _Chat, messages: Iterable[_Message]) -> frozenset[str]:
+    """The labels that stand for the owner on a message with no record of its sender: the name he opened the session
+    under, those on his recorded messages, and a Slack label with his id. One that a recorded message of someone else
+    carries stands for nobody."""
+    messages = list(messages)
+    known = [m for m in messages if m.known_by == "id"]
+    names = {chat.opener, *(m.label for m in known if m.owners)}
+    names |= {m.label for m in messages if (slack := _SLACK_LABEL.fullmatch(m.label or "")) and slack[1] in chat.ids}
+    return frozenset(names - {m.label for m in known if not m.owners} - {None})
+
+
+def _said(text: str, labelled: bool) -> tuple[str, Optional[str]]:
+    """``(words, label)``: *text* without what the gateway put around the sender's words, and the name it put there; None
+    too when the text can have put it there."""
+    text, unsure = text.strip(), False
     for lead in _LEADS:
         if match := lead.match(text):
-            text = text[match.end():]
+            text, unsure = text[match.end():], unsure or match[0].count(_REPLY_END) > 1
     if text.startswith(("[Replying to", "[System note: ")) or _FILE_TEXT in text:
-        return ""  # a quote with no end, or a file's text: his words cannot be told from it
-    text = _ATTACHED.sub("", _CHANNEL_CONTEXT.sub("", text, count=1)).lstrip()
-    if labelled:
-        text = _LABEL.sub(r"\1", text, count=1)
-    return " ".join(_NOT_SAID.sub(" ", text).split())
+        return "", None  # a quote with no end, or a file's text: his words cannot be told from it
+    if context := _CHANNEL_CONTEXT.search(text):
+        text, unsure = text[:context.start()] + text[context.end():], unsure or context[0].count(_CONTEXT_END) > 1
+    text = _ATTACHED.sub("", text).lstrip()
+    label = _LABEL.search(text) if labelled else None
+    if label:
+        text = text[:label.start()] + label[1] + text[label.end():]
+    return " ".join(_NOT_SAID.sub(" ", text).split()), label[2] if label and not unsure else None
 
 
 def _may_quote(record: Mapping[str, Any]) -> bool:
@@ -138,8 +163,9 @@ def _steered(origin: Mapping[str, Any], words: str, record: Mapping[str, Any], a
         message_id, sender, hashed = str(recorded_id), record["from_id"], False
     elif hashed:
         chat = replace(chat, ids=frozenset(map(_hash_sender_id, chat.ids)))
-    text = "" if own and _may_quote(record) else _said(words, chat.labelled)
-    return _Message(message_id, at, text, not origin.get("from_bot") and chat.owners(sender), hashed)
+    text, label = _said(words, chat.labelled)
+    return _Message(message_id, at, "" if own and _may_quote(record) else text, not origin.get("from_bot") and chat.owners(sender),
+                    hashed, label, None if sender is None else "id")
 
 
 def _messages_of(row: Mapping[str, Any], chat: _Chat) -> Iterable[_Message]:
@@ -147,7 +173,8 @@ def _messages_of(row: Mapping[str, Any], chat: _Chat) -> Iterable[_Message]:
     try:
         metadata = json.loads(row["display_metadata"] or "{}") or {}
     except ValueError:
-        metadata = {}
+        metadata = {"inbound_record": {}}  # it may have held one
+    recorded = "inbound_record" in metadata
     record, at = metadata.get("inbound_record") or {}, row["timestamp"]
     if joined := _joined(row):
         yield from (_steered(origin, words, record, at, chat) for origin, words in joined)
@@ -159,11 +186,16 @@ def _messages_of(row: Mapping[str, Any], chat: _Chat) -> Iterable[_Message]:
         # The text is several messages' and the row's id can be a later one's. The record is of one of them, whole.
         if record.get("message_id") is not None and record.get("from_id") is not None:
             words = "" if quotes else record.get("text") or record.get("transcript") or ""
-            yield _Message(str(record["message_id"]), at, _said(words, False), chat.owners(record["from_id"]))
-        yield _Message(row_id, at, _said(flatten_message_text(row["content"]), chat.labelled), False)
+            yield _Message(str(record["message_id"]), at, _said(words, False)[0], chat.owners(record["from_id"]))
+        yield _Message(row_id, at, _said(flatten_message_text(row["content"]), chat.labelled)[0], False)
         return
     text = _typed(row, metadata) if quotes else flatten_message_text(row["content"])
-    yield _Message(row_id, at, _said(text, chat.labelled), chat.owners(record.get("from_id")))
+    words, label = _said(text, chat.labelled)
+    if recorded:
+        sender = record.get("from_id")
+        yield _Message(row_id, at, words, sender is not None and chat.owners(sender), label=label, known_by=None if sender is None else "id")
+    else:
+        yield _Message(row_id, at, words, chat.owners(None), label=label, known_by="label")
 
 
 def _words(text: str) -> str:
@@ -181,10 +213,13 @@ def _read(path: Any, session_id: str) -> Optional[list[_Message]]:
             return None
         rows = store.fork.person_message_rows(session_id)
     chat = _chat(session)
+    found = [message for row in rows for message in _messages_of(row, chat)]
+    his = _his_labels(chat, found)
     messages: dict[str, _Message] = {}
-    for row in rows:
-        for message in _messages_of(row, chat):
-            messages.setdefault(message.id, message)  # a later row of the same id is compaction's copy, which can hold more
+    for message in found:
+        if message.known_by == "label" and message.label in his:
+            message = replace(message, owners=True)
+        messages.setdefault(message.id, message)  # a later row of the same id is compaction's copy, which can hold more
     return list(messages.values())
 
 
@@ -248,7 +283,9 @@ def add_message_id_parser(sessions_subparsers: Any) -> None:
                     "whole words, in order and next to each other; case, spacing and punctuation do not count, and one "
                     "word is enough when only one message has it. Text he quoted or replied to does not count. With no "
                     "match, or several, it prints no id and exits 1 (several: the time and first 60 characters of each, "
-                    "on stderr). In a chat of several people only a message whose sender's id was recorded counts. Read-only. Use it as: id=$(hermes sessions message-id \"words\") && command \"$id\"")
+                    "on stderr). In a chat of several people a message is yours by the sender id recorded for it; where the "
+                    "platform records none, by your name in front of it. Read-only. Use it as: "
+                    "id=$(hermes sessions message-id \"words\") && command \"$id\"")
     parser.add_argument("words", nargs="+", metavar="WORDS", help="Words quoted from the message")
     parser.add_argument("--since", metavar="TIME", help="Only messages at or after TIME: a duration ago like '2h' or "
                                                         "'30m', or an ISO timestamp such as a listed one")
