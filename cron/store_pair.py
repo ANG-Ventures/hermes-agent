@@ -678,7 +678,7 @@ def _publish_jobs(cj, jobs_file: Path, raw: bytes, settled: bool = False) -> Non
             tmp.unlink()
         raise
     cj.fsync_directory((landed or jobs_file).parent)
-    cj._secure_file(jobs_file)
+    cj._secure_file(landed or jobs_file)
     cj._preserve_file_ownership(landed or jobs_file, stat_before)
     cj._record_load_stamp(None)
 
