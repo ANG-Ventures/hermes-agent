@@ -716,7 +716,7 @@ async def test_a_row_that_is_still_being_written_keeps_the_question(fleet, name,
     """Each ledger gets its rows while a gateway reads it, so the last row can be there in part."""
     fleet.start()
     await fleet.run(60)
-    fleet.door_row("text", "before the question")
+    fleet.door_row("text", "Ship it?")
     fleet.clock.now += 1
     await fleet.ask()
     reach, path = fleet.gateways["default"], fleet.root / "state" / name / "ledger.jsonl"
