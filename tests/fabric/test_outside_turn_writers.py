@@ -345,7 +345,8 @@ def test_a_turn_whose_place_cannot_be_written_for_a_busy_lock_is_refused(tmp_pat
 
 @pytest.mark.platforms("posix")
 def test_new_does_not_wait_for_a_look_whose_lock_stays_busy(tmp_path, monkeypatch):
-    """Prism 9a947cd1c1e7, `/new`: what is in the ledger already is said, and the look stays due."""
+    """Prism 9a947cd1c1e7 and cdaa29b18760: `/new` is used once and no turn of the conversation follows, so its one
+    reply says the line of the look too. The look stays due, and `/resume` finds one line for it, not two."""
     from gateway.fabric_turn import owed_on_leaving
     monkeypatch.setattr(host_pin, "LOOK_WAIT_S", 0.2, raising=False)
     (tmp_path / host_pin.PLACED_FILE).write_text(json.dumps({"s1": HOST}), encoding="utf-8")
@@ -360,8 +361,20 @@ def test_new_does_not_wait_for_a_look_whose_lock_stays_busy(tmp_path, monkeypatc
         rescue.start()
         line = asyncio.run(new())
         rescue.cancel()
-    assert "1 message was delivered into the conversation that just ended" in line
-    assert "2 messages were delivered" in owed_on_leaving(tmp_path, "s1")
+    assert f"2 messages were delivered into the conversation that just ended while it ran on {HOST}" in line
+    assert len(_owed(tmp_path, "s1")) == 1 and len(list((tmp_path / host_pin.LOOKS_DIR).iterdir())) == 1
+    host_pin.look_late(tmp_path, "s1")
+    assert _owed(tmp_path, "s1") == [HOST, HOST]
+
+
+@pytest.mark.platforms("posix")
+def test_new_owes_no_line_for_a_look_of_a_chat_that_runs_in_the_gateway(tmp_path, monkeypatch):
+    from gateway.fabric_turn import owed_on_leaving
+    monkeypatch.setattr(host_pin, "LOOK_WAIT_S", 0.0)
+    (tmp_path / host_pin.PLACED_FILE).write_text(json.dumps({"s1": ""}), encoding="utf-8")
+    host_pin.note_look(tmp_path, "s1")
+    with _lock_held_elsewhere(tmp_path):
+        assert owed_on_leaving(tmp_path, "s1") == ""
 
 
 def test_new_says_what_is_owed_when_the_folder_of_looks_is_broken(tmp_path, caplog):

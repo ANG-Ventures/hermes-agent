@@ -302,22 +302,34 @@ def note_look(home: Path, session_id: str) -> bool:
     return True
 
 
+def _looks_due(home: Path, session_id: str) -> list[Path]:
+    try:
+        held = list((home / LOOKS_DIR).iterdir())
+    except FileNotFoundError:
+        return []
+    return [look for look in held if look.name.startswith(_unseen_file(home, session_id).name)]
+
+
+def unlooked(home: Path, session_id: str) -> list[str]:
+    """Per look that is due for *session_id*, the pool computer the chat is on, which lacks that message; none for a
+    chat that is the gateway's. For `/new` when ``look_late`` found the lock busy: no reply of the conversation
+    follows that could say the line, so it is said from what is on the disk. A read without the lock: nothing is
+    written, and the looks stay due. Raises ``OSError``."""
+    looks = _looks_due(home, session_id)
+    host = placed_on(home, session_id) if looks else None
+    return [] if host is None else [host] * len(looks)
+
+
 def look_late(home: Path, session_id: str, wait_s: Optional[float] = None) -> None:
     """Make every look that is due for *session_id* (``note_look``). Whoever comes first makes it: the thread of
     ``note_when_free``, or the chat's next turn or `/new`, also after a restart. The line is written before
     the look is removed: a gateway that dies between the two says it twice, not never. Blocking; takes
     ``mirror_lock`` only when a look is due, for which it waits *wait_s* at most. Raises ``OSError``, and what was
     not looked at stays due."""
-    def due() -> list[Path]:
-        try:
-            held = list((home / LOOKS_DIR).iterdir())
-        except FileNotFoundError:
-            return []
-        return [look for look in held if look.name.startswith(_unseen_file(home, session_id).name)]
-    if not due():
+    if not _looks_due(home, session_id):
         return
     with mirror_lock(home, wait_s):
-        for look in due():      # again: the other one may have made them while this one waited
+        for look in _looks_due(home, session_id):      # again: the other one may have made them while this one waited
             _note_outside(home, session_id, Outside())
             look.unlink()
 

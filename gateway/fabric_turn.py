@@ -316,16 +316,21 @@ def owed_on_leaving(home: Any, session_id: Optional[str]) -> str:
     """The line the conversation `/new` ends is still owed, for the reply of `/new`; "" for nothing, and for a
     profile that never placed a chat. No reply of that conversation follows to carry it. It stays owed, as it is
     not known here that the reply is delivered: `/resume` of the conversation says it again. Blocking."""
+    unlooked: list[str] = []
     try:
         if not session_id or not host_pin.placed_once(home):
             return ""
         from fabric.session import stub
         try:
-            host_pin.look_late(home, session_id, host_pin.LOOK_WAIT_S)  # no turn of the conversation follows that would
+            try:    # no turn of the conversation follows that would
+                host_pin.look_late(home, session_id, host_pin.LOOK_WAIT_S)
+            except BlockingIOError:     # read before the ledger: a look made in between is said twice, not never
+                unlooked = host_pin.unlooked(home, session_id)
         except OSError:     # they stay due; what the ledger holds already is said all the same
             logger.warning("fabric: what session %s is owed of an observed message was not noted at its reset",
                            session_id, exc_info=True)
-        return owed_text(stub.all_owed(home, session_id)).replace("this chat", "the conversation that just ended")
+        owed = [*stub.all_owed(home, session_id), *(stub.Owed("", stub.UNSEEN + host) for host in unlooked)]
+        return owed_text(owed).replace("this chat", "the conversation that just ended")
     except OSError:     # a file of the hand-over that cannot be opened: the reset is not held for its line
         logger.warning("fabric: what session %s is owed could not be read at its reset", session_id, exc_info=True)
         return ""
