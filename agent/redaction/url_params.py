@@ -12,7 +12,7 @@ import ipaddress
 import re
 from collections.abc import Iterator
 
-from agent.redact_db_url import _is_template_value
+from agent.redact_db_url import _is_template_value, _is_userinfo_placeholder
 
 # From ``://`` (``:\/\/`` in PHP's JSON) to the end of the URL; a NUL separates /proc/<pid>/environ entries. A
 # separator (``\n`` is JSON's newline) ends it only before the next ``scheme://``: each URL of a list is judged
@@ -20,6 +20,7 @@ from agent.redact_db_url import _is_template_value
 _URL_REST_RE = re.compile(
     r":(?:\\?/){2}[^\s\"<>\x00,;|'`\[\]\\]*+"
     r"(?:(?!(?:[,;|'`\[\]]|\\[nrt])[\w+.-]++:(?:\\?/){2})[,;|'`\[\]\\][^\s\"<>\x00,;|'`\[\]\\]*+)*+")
+_SEPARATORS = ",;|'`[]\\"  # what can stand where such a URL ends
 _NAME = r"(?:[?&;]|\\u0026)(?:token|key|secret|password|auth|api[_-]?key|access[_-]?token|signature)="
 # ``\u0026`` is ``&`` in Go's JSON. A backslash ends the value (an escaped quote follows) unless it escapes a
 # slash; an apostrophe ends it unless a token character follows, as in agent.redact._STRICT_URL_PARAM_RE.
@@ -58,12 +59,25 @@ def _secret_query(text: str, start: int, end: int) -> int:
     return -1
 
 
+def _secret_urls(text: str, start: int = 0) -> Iterator[tuple[int, int]]:
+    """Each URL whose credentials are masked, as ``(where its query begins, where it ends)``. In a list, a parameter
+    before any ``?`` of its own URL (``ws://h/p?u=a,https://b.example&token=…``) belongs to the URL before it."""
+    after_secret, last = False, -1
+    for url in _URL_REST_RE.finditer(text, start):
+        begin, end = url.span()
+        after_secret = after_secret and text[last] in _SEPARATORS
+        query = _secret_query(text, begin, end)
+        if after_secret and (m := _SECRET_PARAM_RE.search(text, begin, end)) and text.find("?", begin, m.start() + 1) < 0:
+            query = begin
+        if query >= 0:
+            yield query, end
+        after_secret, last = query >= 0 or (after_secret and text.find("?", begin, end) < 0), end
+
+
 def _secret_spans(text: str) -> Iterator[tuple[int, int]]:
     """Each credential-named query value of a non-public URL in ``text``, as ``(start, end)``."""
-    for url in _URL_REST_RE.finditer(text):
-        if (query := _secret_query(text, url.start(), url.end())) < 0:
-            continue
-        for m in _SECRET_PARAM_RE.finditer(text, query, url.end()):
+    for query, url_end in _secret_urls(text):
+        for m in _SECRET_PARAM_RE.finditer(text, query, url_end):
             value = m.group(1).rstrip(_TRAILING_PUNCTUATION)
             if not (len(m.group(1)) < _MIN_VALUE_CHARS or _is_template_value(m.group(1)) or _REFERENCE_RE.fullmatch(value)):
                 yield m.start(1), m.start(1) + len(value)
@@ -84,14 +98,44 @@ def mask_url_param_secrets(text: str, mask: str) -> str:
     return _masked(text, mask) if "://" in text or ":\\/" in text else text
 
 
+def _enabled() -> bool:
+    from agent.redact import _redact_enabled  # agent.redact imports this module
+    return _redact_enabled()
+
+
 _URL_END_RE = re.compile(r"[\s\"<>\x00]")
 
 
 def _cut_url_start(text: str, cut: int) -> int:
     """Where the unbroken run of text that ``cut`` lands in begins, or -1 when no URL can start before the cut."""
-    from agent.redact import _redact_enabled  # agent.redact imports this module
     start = max(text.rfind(end, 0, cut) for end in " \n\r\t\"<>\0") + 1
-    return start if _redact_enabled() and text.find(":", start, cut) >= 0 else -1
+    return start if text.find(":", start, cut) >= 0 else -1
+
+
+_SCHEME_AFTER_CUT_RE = re.compile(r"[\w+.-]*+:(?=//)")
+# Userinfo with nothing after it, so no ``@`` tells it from a host: what follows a colon, or a run that is no
+# dotted name. In a database URL a password can hold ``/``, ``?`` and ``#``.
+_OPEN_USERINFO_RE = re.compile(r"//(?:[^/\s?#@\":]*+:([^/\s?#@\"]*+)|([^/\s?#@\":.]{8,}+))\Z")
+_OPEN_DB_USERINFO_RE = re.compile(r"(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?|amqps?)://[^:\s\"<>]*+:([^@\s\"<>]*+)\Z", re.I)
+
+
+def _cut_userinfo(text: str, cut: int, *, open_ended: bool = False) -> tuple[int, int] | None:
+    """The password or bare token before the ``@`` of the URL that ``cut`` lands in, as the passes of agent.redact
+    find it. ``open_ended``: the text may stop inside it."""
+    from agent.redact import _DB_CONNSTR_RE, _URL_BARE_TOKEN_RE, _URL_USERINFO_PAIR_RE
+    scheme = _SCHEME_AFTER_CUT_RE.match(text, cut)
+    slashes = scheme.end() if scheme else text.rfind("://", 0, cut + 2) + 1
+    if slashes <= 0:
+        return None
+    starts = range(max(0, slashes - 12), slashes)  # the patterns name their schemes; the longest has 11 characters
+    for pattern in (_DB_CONNSTR_RE, _URL_BARE_TOKEN_RE, *((_OPEN_DB_USERINFO_RE,) if open_ended else ())):
+        if m := next(filter(None, (pattern.match(text, at) for at in starts)), None):
+            return m.span(min(2, pattern.groups))
+    if m := _URL_USERINFO_PAIR_RE.match(text, slashes):
+        user, colon, password = m.group(2).partition(":")
+        return (m.end(2) - len(password), m.end(2)) if colon and not _is_userinfo_placeholder(password) else None
+    m = _OPEN_USERINFO_RE.match(text, slashes) if open_ended else None
+    return m.span(m.lastindex) if m else None
 
 
 def url_masked_tail(text: str, limit: int) -> str:
@@ -100,6 +144,12 @@ def url_masked_tail(text: str, limit: int) -> str:
     cut = len(text) - limit
     if cut <= 0:
         return text
+    if not _enabled():
+        return text[cut:]
+    if (userinfo := _cut_userinfo(text, cut)) and cut < userinfo[1]:
+        begin, end = userinfo
+        text = text[:begin] + ("***"[:end - begin] if cut <= begin else "") + text[end:]
+        cut = min(cut, begin)
     if (start := _cut_url_start(text, cut)) < 0:
         return text[cut:]
     end = _URL_END_RE.search(text, cut)
@@ -111,10 +161,15 @@ def url_masked_head(text: str, limit: int) -> str:
     """The first ``limit`` characters of ``text``, for a caller that redacts after the cut. The start of a
     credential can be too short for the pass to mask, so one that the cut lands inside is dropped."""
     head = text[:limit]
-    if len(text) < limit or (start := _cut_url_start(head, len(head))) < 0:
+    if len(text) < limit or not _enabled():
         return head
-    for url in _URL_REST_RE.finditer(head, start):
-        if url.end() == len(head) and (query := _secret_query(head, url.start(), url.end())) >= 0:
+    # ``+ 1``: a bare token is masked only with a character after its ``@``
+    if (userinfo := _cut_userinfo(text, limit, open_ended=True)) and userinfo[0] < limit <= userinfo[1] + 1:
+        head = text[:userinfo[0]]
+    if (start := _cut_url_start(head, len(head))) < 0:
+        return head
+    for query, url_end in _secret_urls(head, start):
+        if url_end == len(head):
             for m in _CUT_PARAM_RE.finditer(head, query):
                 if m.end() == len(head):
                     return head[:m.start(1)]
