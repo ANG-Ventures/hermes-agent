@@ -3,7 +3,7 @@
 Hermes keeps ``<python> shell_hook_dispatcher.py --serve`` warm and sends it one request per tool
 call, instead of one ``<python> <hook>.py`` per configured hook. A request is one JSON object
 ``{"hooks": [{"script", "args", "timeout"}, ...], "env": {...}, "stdin": "<hook payload>"}`` (``env``,
-optional: this call's own variables, set in each hook's fork only): one per stdin line with
+optional: this call's own variables as surrogateescaped UTF-8, set in each hook's fork only): one per stdin line with
 ``--serve`` (each answered by its rows then ``{"end": true}``), or all of stdin without it.
 
 Each hook runs in a forked child that looks to the hook like a fresh ``<python> <script> <args...>``:
@@ -283,7 +283,9 @@ def _run_child(script, args, in_fd, out_fd, err_fd, code=None, env=None):
         sys.stderr = open(2, "w", encoding=orig_err.encoding, errors=orig_err.errors, closefd=False)
         sys.__stdin__, sys.__stdout__, sys.__stderr__ = sys.stdin, sys.stdout, sys.stderr
         os.getppid = lambda: _AGENT_PID
-        os.environ.update(env or {})
+        # Bytes, not text: this interpreter's own encoding may be ASCII (a C locale).
+        os.environb.update({k.encode("utf-8", "surrogateescape"): v.encode("utf-8", "surrogateescape")
+                            for k, v in (env or {}).items()})
         path = os.path.abspath(script)
         sys.argv = [script] + list(args)
         sys.path[0] = os.path.dirname(os.path.realpath(script))
