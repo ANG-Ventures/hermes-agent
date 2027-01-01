@@ -1363,7 +1363,7 @@ class SessionPersistenceMixin(SessionStoreHost):
                         "Skipping invalid session entry %r: expected dict, got %s", key,
                         type(entry_data).__name__)
                     continue
-                if not db_loaded or entry_data.get("yolo_toggle") or entry_data.get("yolo"):
+                if not (db_loaded or self._routing_file_is_only_copy) or entry_data.get("yolo_toggle") or entry_data.get("yolo"):
                     entry_data = {**entry_data, "yolo": False, "yolo_toggle": False}
                 try:
                     store = self._routing_persistence
