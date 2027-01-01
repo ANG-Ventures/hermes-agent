@@ -77,6 +77,8 @@ def _torn_pause(conn, jid):
 # name -> (what the database says, its ids, those of them that an accepted load does not return)
 CONTENTS = {
     "row": (lambda c: (_row(c, "job-a"), _row(c, "row-job")), {"job-a", "row-job"}, set()),
+    "row-not-utf8": (lambda c: (_row(c, "row-job"), c.execute(
+        "INSERT INTO job_runtime VALUES ('job-a', CAST(X'FF' AS TEXT), NULL, NULL, 1)")), {"job-a", "row-job"}, set()),
     "known-row": (lambda c: _row(c, "job-a"), {"job-a"}, set()),
     "local": (lambda c: _local(c, "local-job"), {"local-job"}, set()),
     "unreadable-pause": (lambda c: _torn_pause(c, "job-b"), {"job-b"}, {"job-b"}),
@@ -169,7 +171,7 @@ def _write(home: Path, files):
 @pytest.mark.parametrize("group", GROUPS)
 def test_refused_load_changes_nothing_and_names_every_job(tmp_path, records_on, monkeypatch, group, mode,
                                                           definitions_only):
-    """1,920 stores in each of the three modes, 5,760 loads. No exception for the lock file, the -wal or the -shm:
+    """2,160 stores in each of the three modes, 6,480 loads. No exception for the lock file, the -wal or the -shm:
     what was not there before is not there after. Only ids a parser can get count, so none from a truncated file."""
     monkeypatch.setattr(cj.logger, "disabled", True)
     touched, unnamed, lost, refused, loaded = [], [], [], 0, 0
@@ -202,7 +204,6 @@ LOST_A_JOB = {"jobs.json": _text({"jobs": [B]}), rs.RUNTIME_MIRROR_NAME: _text({
 def test_refused_load_of_a_store_that_has_a_lock_file(tmp_path, records_on):
     """The usual case: another process may be writing, so the load waits for the lock before it judges."""
     _write(tmp_path, {**LOST_A_JOB, ".jobs.lock": b""})
-    (tmp_path / "cron/output").mkdir()
     records_on(tmp_path)
     before = _everything(tmp_path)
     with pytest.raises(RuntimeError, match="job-a"):
@@ -285,22 +286,37 @@ def test_job_hidden_by_an_unreadable_pause_keeps_its_runtime(tmp_path, records_o
     assert cj.get_job("job-a").items() >= RAN.items()
 
 
-@pytest.mark.parametrize("definition,row", [("job_local", None), ("jobs.json", '{"last_run_at":"2026-02-')])
+@pytest.mark.parametrize("definition,row", [("job_local", None), ("job_local, no jobs.json", None),
+                                            ("jobs.json", '{"last_run_at":"2026-02-')])
 def test_hidden_job_keeps_the_runtime_only_the_mirror_can_give(tmp_path, records_on, definition, row):
-    """e876778054b0: a job only ``job_local`` defines. 47b6056b5e6b: a job whose row is damaged takes the mirror's
+    """e876778054b0, b925fc0d4f7b: a job only ``job_local`` defines. 47b6056b5e6b: a job whose row is damaged takes the mirror's
     values like a visible one; the next flush drops them there, and nothing reads the damaged row."""
     plain = {k: v for k, v in A.items() if k not in RAN}
-    _write(tmp_path, {"jobs.json": _text({"jobs": [B] if definition == "job_local" else [plain, B]}),
-                      rs.RUNTIME_MIRROR_NAME: _text({"jobs": [A, B]})})
+    listed = {"job_local": [B], "jobs.json": [plain, B]}.get(definition)
+    _write(tmp_path, {**({"jobs.json": _text({"jobs": listed})} if listed else {}),
+                      rs.RUNTIME_MIRROR_NAME: _text({"jobs": [A, B] if listed else [A]})})
     records_on(tmp_path)
     with rs.transaction(tmp_path / "cron") as conn:
         _torn_pause(conn, "job-a")
-        if definition == "job_local":
+        if definition != "jobs.json":
             _local(conn, "job-a")
         if row:
             conn.execute("INSERT INTO job_runtime VALUES ('job-a', ?, NULL, NULL, 1)", (row,))
-    assert [j["id"] for j in cj.load_jobs()] == ["job-b"]
+    assert [j["id"] for j in cj.load_jobs()] == (["job-b"] if listed else [])
     cj.maybe_flush_runtime_mirror(force=True)
     with rs.transaction(tmp_path / "cron") as conn:
         conn.execute("DELETE FROM job_override")
     assert cj.get_job("job-a").items() >= RAN.items()
+
+
+def test_a_row_that_is_not_utf8_costs_only_that_job_its_runtime(tmp_path, records_on):
+    """0aefd21f56e1: like any other damaged row; a save afterwards still works and repairs it."""
+    _write(tmp_path, {"jobs.json": _text({"jobs": [B, _job("job-c")]})})
+    records_on(tmp_path)
+    with rs.transaction(tmp_path / "cron") as conn:
+        _row(conn, "job-c")
+        conn.execute("INSERT INTO job_runtime VALUES ('job-b', CAST(X'FF' AS TEXT), NULL, NULL, 1)")
+    jobs = {j["id"]: j for j in cj.load_jobs()}
+    assert jobs.keys() == {"job-b", "job-c"} and jobs["job-c"].items() >= RAN.items()
+    cj.mark_job_run("job-b", True)
+    assert cj.get_job("job-b")["last_run_at"]

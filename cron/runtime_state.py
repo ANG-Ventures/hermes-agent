@@ -734,7 +734,8 @@ def _rows_and_unreadable(conn: sqlite3.Connection) -> tuple:
     that do not (counted, never silently dropped by a caller that deletes afterwards)."""
     out: Dict[str, Dict[str, Any]] = {}
     bad: List[str] = []
-    for job_id, fields in conn.execute("SELECT job_id, fields FROM job_runtime").fetchall():
+    # As bytes: one text that is not UTF-8 would otherwise fail the read of every row.
+    for job_id, fields in conn.execute("SELECT job_id, CAST(fields AS BLOB) FROM job_runtime").fetchall():
         try:
             value = json.loads(fields)
         except (TypeError, ValueError):
@@ -779,7 +780,7 @@ def published_token(conn: sqlite3.Connection) -> Optional[int]:
 
 
 def read_row(conn: sqlite3.Connection, job_id: str) -> Optional[Dict[str, Any]]:
-    row = conn.execute("SELECT fields FROM job_runtime WHERE job_id=?", (str(job_id),)).fetchone()
+    row = conn.execute("SELECT CAST(fields AS BLOB) FROM job_runtime WHERE job_id=?", (str(job_id),)).fetchone()
     if row is None:
         return None
     try:

@@ -454,7 +454,7 @@ def _jobs_lock():
         acquired = False
         try:
             try:
-                ensure_dirs()
+                ensure_dirs(output=False)  # a load in this section may refuse, and then creates nothing
                 lock_fd = open(_jobs_lock_file(), "a+", encoding="utf-8")
                 lock_fd.seek(0)
                 jobs_lock_holder.begin_wait()
@@ -950,17 +950,16 @@ def _ensure_cron_dir(cron_dir: Path) -> None:
     cron_dir.mkdir(parents=True, exist_ok=True)
 
 
-def ensure_dirs():
-    """Ensure cron directories exist with secure permissions."""
+def ensure_dirs(*, output: bool = True):
+    """Ensure cron directories exist with secure permissions; without *output* only the one the store is in."""
     store = _current_cron_store()
     from hermes_cli.config_home import refuse_release_root
     refusal = refuse_release_root(store.cron_dir.parent, "keep cron state (chmod, fire locks) in")
     if refusal:
         raise PermissionError(refusal)
-    _ensure_cron_dir(store.cron_dir)
-    _ensure_cron_dir(store.output_dir)
-    _secure_dir(store.cron_dir)
-    _secure_dir(store.output_dir)
+    for folder in (store.cron_dir, *([store.output_dir] if output else [])):
+        _ensure_cron_dir(folder)
+        _secure_dir(folder)
 
 
 # --- Schedule Parsing ---
@@ -1808,8 +1807,8 @@ def load_jobs(*, _reread: bool = False) -> list[dict[str, Any]]:
     # merge.
     pre_read_stamp = _jobs_file_stamp(jobs_file)
     missing = not jobs_file.exists()
-    if missing and not _effective_disk_jobs([]) and (
-            _record_mode() == "0" or not (_retired_entries() or _lost_job_ids({}, []))):  # else no new store
+    if missing and not _effective_disk_jobs([]) and (_record_mode() == "0" or not (
+            _retired_entries() or _hidden_jobs([], []) or _lost_job_ids({}, []))):  # else no new store
         ensure_dirs()
         _record_load_stamp(None)
         _record_load_baseline([])
@@ -1914,9 +1913,9 @@ def load_jobs(*, _reread: bool = False) -> list[dict[str, Any]]:
             with _jobs_lock():
                 return load_jobs()
         jobs, pre_read_stamp, repair, unshown = _effective_view(jobs, pre_read_stamp, repair, data)
-        if traceless:
-            ensure_dirs()
         relock = unshown is not None and not locked
+        if traceless and not relock:
+            ensure_dirs()
         rows = {} if relock else _read_runtime_rows(file_gen)  # that creates the database; the locked load may refuse
         # Records on, a job hidden by an unreadable override too: a repair strips the file and a flush
         # rewrites the mirror, and without a row either one drops the last copy of its runtime.
