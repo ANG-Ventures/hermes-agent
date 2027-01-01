@@ -259,13 +259,14 @@ class PendingWakes:
             "home_sid": home_sid or "",
             "session_key": session_key or "",
             "event_ts": event_ts,
-            "events": [list(e) for e in events],    # [id, kind]: a release row each
-            "owner_may_claim": owner_may_claim,     # kanban_wakes._save_pending
-            "red_keys": list(red_keys),
             # A re-downgrade of a later event on the same sub keeps the first
             # clock: the owner has been waiting since then.
             "first_seen": float(existing["first_seen"]) if existing else now,
         }
+        row.update({k: v for k, v in (
+            ("events", [list(e) for e in events]),      # [id, kind]: a release row each
+            ("owner_may_claim", owner_may_claim),       # kanban_wakes._save_pending
+            ("red_keys", list(red_keys))) if v})
         if existing and (existing.get("has_legacy_wake") or bool(existing.get("wake_refs")) != bool(wake_refs)):
             # A mixed batch owes a turn independently of the recorded generations.
             row["has_legacy_wake"] = True
@@ -625,7 +626,7 @@ async def record(runner: Any, **fields: Any) -> dict:
     if refs:
         fields["wake_refs"] = [[w, gen + 1, n] for w, gen, n in refs]
     row = state.add(**fields)
-    gone = [e for e in (previous or {}).get("events") or () if e not in row["events"]]
+    gone = [e for e in (previous or {}).get("events") or () if e not in row.get("events", ())]
     try:
         from hermes_cli import kanban_wakes
         from gateway.kanban_owner_wake import _active_profile
