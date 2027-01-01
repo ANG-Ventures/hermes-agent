@@ -6,6 +6,7 @@ execution + delivery stay in cron.scheduler.run_job / _deliver_result; never rei
 from __future__ import annotations
 
 import contextlib
+import copy
 import inspect
 import logging
 import threading
@@ -313,6 +314,8 @@ class CronScheduler(ABC):
                     and any(slot.state == "due" and slot.cause == "schedule"
                             and slot.execution_id == row["id"] and slot.due_at == row.get("scheduled_instant")
                             for slot in deciding_rows(job_id))):
+                continue
+            if _release_keeping_slot(job_id, row) != "used":
                 continue
             mark_job_run(
                 job_id, False,
@@ -1063,6 +1066,27 @@ def _shutdown_replay_pass(phase: str) -> None:
             shutdown_replay.consume_replay_markers()
     except Exception:
         logger.warning("cron shutdown-replay %s-recovery pass failed", phase, exc_info=True)
+
+
+def _release_keeping_slot(job_id: str, attempt: dict[str, Any]) -> str:
+    """``kept``: the pending slot of a one-shot is not the one the lost run was for. Like a hand run's, its ledger
+    row stays and the job only loses the dead claims: a ``last_run_at`` would end the late catch-up of the slot.
+    ``used``: nothing written, the run took the job's slot. ``busy``: the fire fence could not be taken."""
+    from cron import extra_fire, jobs as J
+
+    def apply(jobs, _i, job):
+        if not extra_fire.slot_unused(job, attempt):
+            return "used"
+        before = copy.deepcopy(job)
+        for claim in ("fire_claim", "run_claim"):
+            if job.get(claim) is not None:
+                job[claim] = None
+        extra_fire.free_dispatch(job)
+        if job != before:
+            J.save_jobs(jobs)
+        return "kept"
+
+    return J._under_fire_fence(job_id, lambda: J._with_job(job_id, apply, "used")) or "busy"
 
 
 def _stamp_not_before(last_run: str, claimed_at: str) -> bool:

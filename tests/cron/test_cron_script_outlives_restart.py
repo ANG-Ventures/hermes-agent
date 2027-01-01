@@ -157,6 +157,29 @@ def test_restart_recovery_settles_a_run_that_finished_while_the_gateway_was_down
     assert _records(env) == []
 
 
+def test_a_run_ahead_of_a_one_shots_slot_that_outlives_the_restart_leaves_the_slot(env):
+    """The orphan ends after the boot: its output is saved, and the one-shot is still to run at its own time."""
+    from datetime import timedelta
+
+    from cron.jobs import get_job, update_job
+    from hermes_time import now
+
+    job, started, release = _make_job(env, 0)
+    update_job(job["id"], {"schedule": (now() + timedelta(hours=1)).isoformat()})
+    slot = get_job(job["id"])["next_run_at"]
+    _gateway_dies_mid_run(env, job["id"], started)
+    assert _restarted_gateway_recovers() == 1
+    release.touch()
+    _wait(lambda: any(n.endswith(".rc") for n in _records(env)), what="exit status")
+    _reap_tick()
+
+    final = get_job(job["id"])
+    assert (final["state"], final["next_run_at"]) == ("scheduled", slot)
+    assert final["repeat"]["completed"] == 0
+    assert _records(env) == []
+    assert len(list((env / "cron" / "output" / job["id"]).glob("*.md"))) == 1
+
+
 def test_normal_run_leaves_no_record_and_keeps_output(env):
     import cron.scheduler as sched
     from cron.jobs import get_job

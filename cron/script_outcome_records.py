@@ -363,6 +363,7 @@ def _record_outcome(meta: Dict[str, Any], base: Path, rc: int) -> str:
     nothing (Prism e9387d975af3), and an attempt that finishes meanwhile cannot be overwritten.
     """
     from cron.executions import get_execution, is_hand_run, latest_execution
+    from cron.extra_fire import slot_unused
     from cron.jobs import _fire_job_lock, correct_counted_run_outcome, get_job, mark_job_run
 
     job_id = str(meta["job_id"])
@@ -390,7 +391,11 @@ def _record_outcome(meta: Dict[str, Any], base: Path, rc: int) -> str:
         finished_iso = finished_at.isoformat()
         latest = latest_execution(job_id)
         # A hand run never grades the job, so a newer attempt or outcome is no reason to drop its output.
-        hand = bool(meta.get("hand_run")) or is_hand_run(get_execution(execution_id))
+        # Nor does a run that left a one-shot's pending slot unused: the job is still to run there.
+        attempt = get_execution(execution_id)
+        job = get_job(job_id)
+        hand = (bool(meta.get("hand_run")) or is_hand_run(attempt)
+                or bool(job and attempt and slot_unused(job, attempt)))
         if not hand and _newer_attempt(latest, execution_id, meta):
             # A newer attempt exists (an interval job fired again, or someone ran it by hand):
             # its own result is the current one.
@@ -399,7 +404,6 @@ def _record_outcome(meta: Dict[str, Any], base: Path, rc: int) -> str:
                 "not applied", job_id, execution_id, latest.get("id"))
             discard(base)
             return SKIPPED
-        job = get_job(job_id)
         if job is None:
             discard(base)
             return SKIPPED
@@ -445,7 +449,8 @@ def _record_outcome(meta: Dict[str, Any], base: Path, rc: int) -> str:
         if not _store_settled(job_id, execution_id, base, doc, stem, outcome):
             return RETRY
         if hand:
-            logger.info("Job '%s': hand run %s outlived its CLI and exited %d; the job is left as it was",
+            logger.info("Job '%s': run %s (by hand, or not for the pending slot) outlived its owner and exited %d; "
+                        "the job is left as it was",
                         job_id, execution_id, rc)
             discard(base)
             return SKIPPED

@@ -18,7 +18,8 @@ after a crash cannot know whether the work survived, so it never replays.
 4. A hard kill (SIGKILL, OOM, power loss) has no drain and no marker. At boot a claim whose owner
    process on this host is gone, and which has no marker, is released and paged once. It is
    never replayed (``release_orphaned_claims``, before execution recovery). A one-shot is retired
-   in the same save: the page asks for its re-run by hand, so no later scan may run it too.
+   in the same save: the page asks for its re-run by hand, so no later scan may run it too. One
+   whose pending slot is not the one that run was for (``extra_fire.slot_unused``) stays due there.
 """
 
 from __future__ import annotations
@@ -225,6 +226,18 @@ def _execution_live(job_id: str) -> bool:
         return True
 
 
+def _claimed_attempt(job_id: str, claim: Dict[str, Any]) -> Dict[str, Any]:
+    """The attempt a dead claim stands for: the newest ledger row, else what the claim itself says."""
+    from cron.executions import latest_execution
+
+    try:
+        row = latest_execution(job_id)
+    except Exception:
+        logger.warning("cron.shutdown_replay: attempts of %s unreadable", job_id, exc_info=True)
+        row = None
+    return row or {"claimed_at": claim.get("at")}
+
+
 def _unstarted_attempts(job_id, instant):
     from cron.executions import _transaction
 
@@ -283,7 +296,9 @@ def release_orphaned_claims() -> List[str]:
             claim = job.get("fire_claim") or job.get("run_claim") or {}
             owner = claim.get("by")
             unstarted = _unstarted_slot(job, owner)
-            extra = extra_fire.is_extra(job)  # a run-now ahead of the slot: the slot is still to come
+            # A run-now ahead of the slot, or a one-shot moved since its run: the slot is still to come.
+            extra = extra_fire.is_extra(job)
+            moved = not extra and _is_once(job) and extra_fire.slot_unused(job, _claimed_attempt(job_id, claim))
             job["fire_claim"] = None
             if job.get("run_claim") is not None:
                 job["run_claim"] = None
@@ -305,16 +320,19 @@ def release_orphaned_claims() -> List[str]:
                 name, job_id, owner)
             # Nothing ends this page, so its key names the one stop; without a readable time, the boot that found it.
             key = _cutoff_key(f"orphaned-{job_id}", _parse(claim.get("at")) or J._hermes_now())
-            if _is_once(job) and not extra:
+            if moved:
+                extra_fire.free_dispatch(job)
+            elif _is_once(job) and not extra:
                 _retire_unreplayed(
                     J, job, J._hermes_now().isoformat(),
                     f"Interrupted: {owner} died without a shutdown drain; not replayed, its outcome is unknown.",
                     status="unknown")
+            # ``resume --run-now`` would replace the slot a one-shot still has; ``run`` leaves it.
+            rerun = f"hermes cron run {job_id}" if _is_once(job) and (extra or moved) else _rerun_command(job)
             pages.append((key, (
                 f"cron job '{name}' ({job_id}) was claimed by {owner}, which died without a "
                 f"shutdown drain (hard kill). Its claim was released; the run was NOT replayed "
-                f"because nothing can tell whether it finished. If it did not, re-run it: "
-                f"{_rerun_command(job)}")))
+                f"because nothing can tell whether it finished. If it did not, re-run it: {rerun}")))
         if released:
             J.save_jobs(jobs)
     for key, text in pages:

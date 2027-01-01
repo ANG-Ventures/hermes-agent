@@ -137,6 +137,29 @@ def is_extra(job: dict[str, Any]) -> bool:
     return isinstance(claim, dict) and bool(claim.get(_CLAIM_KEY))
 
 
+def slot_unused(job: dict[str, Any], attempt: dict[str, Any]) -> bool:
+    """Whether a one-shot's pending slot is not the one *attempt* (an executions row) ran for: a run-now ahead of
+    the slot, or a slot the job was moved to since. The attempt names its slot, except a run-now, which used none
+    that was still to come when it was claimed."""
+    from cron.jobs import _instant_before, _parse_aware
+
+    slot = _parse_aware(job.get("next_run_at"))
+    if slot is None or (job.get("schedule") or {}).get("kind") != "once":
+        return False
+    if (ran_for := _parse_aware(attempt.get("scheduled_instant"))) is not None:
+        return ran_for.timestamp() != slot.timestamp()
+    claimed = _parse_aware(attempt.get("claimed_at"))
+    return claimed is not None and _instant_before(claimed, slot)
+
+
+def free_dispatch(job: dict[str, Any]) -> None:
+    """Leave the pending slot of a one-shot one dispatch to run on: the run that died may have spent the last one."""
+    repeat = job.get("repeat")
+    times = repeat.get("times") if isinstance(repeat, dict) else None
+    if isinstance(times, int) and times > 0:
+        repeat["completed"] = min(int(repeat.get("completed") or 0), times - 1)
+
+
 _MARKERS = ("manual_run_at", RESTORE_KEY, "manual_run_prompt")
 
 
