@@ -48,6 +48,8 @@ def _drop_update_files(runner: Any, event: Any) -> None:
 SETTLE_POLL_S = 0.25
 # A message whose turn ended before the model saw it is handed over again this often by one process.
 MAX_AGAIN = 2
+# Why a stored message is in the spool: /stop holds it (it waits for /queue run), or /queue edit changed it.
+HELD, EDITED = "queue_held", "queue_edited"
 FOLLOWUPS_KEY = "restart_followups"  # display metadata of a user row: ids of the stored messages in it
 
 
@@ -69,6 +71,7 @@ class _Kept:
     """What one process keeps for ``gateway_restart_notification: false`` chats (``kept``)."""
 
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)  # one spool write or load at a time, in arrival order
+    queue_lock: asyncio.Lock = field(default_factory=asyncio.Lock)  # one ``queue_mgmt`` change at a time; before ``lock``
     owed: bool = False  # something was kept in a drain and no replay has been started for it
     queued: set[str] = field(default_factory=set)  # spool files this process has already queued
     since: dict[str, float] = field(default_factory=dict)  # route -> time of its first message kept in this drain
@@ -111,8 +114,10 @@ def restart_notices_off(runner: Any, source: Any) -> bool:
 
 def stays_until_answered(runner: Any, event: Any) -> bool:
     """The stored message keeps its file until it is answered. Otherwise the file goes when the adapter has the
-    message, and it is in memory only: not one that ``gateway.update_files`` had on disk before it was stored."""
-    return bool(getattr(event, "_spooled_updates", ())) or restart_notices_off(runner, event.source)
+    message, and it is in memory only: not one that ``gateway.update_files`` had on disk before it was stored, nor
+    one a person edited or held in the queue, which the platform would give again as first typed."""
+    return bool(getattr(event, "_spooled_updates", ()) or getattr(event, "_queue_saved", None)
+                or restart_notices_off(runner, event.source))
 
 
 def update_ids(event: Any) -> tuple[str, ...]:
@@ -361,8 +366,10 @@ async def load_kept(runner: Any, *, called_off: bool = False) -> tuple[list[dict
 
 def mark_loaded(event: Any, record: dict) -> None:
     event._hermes_restart_followup_path = record["_spool_path"]
-    if record.get("reason") != "queue_held":  # that one's file goes as soon as it is back in the held store
-        event._followup_files = (record["_spool_path"],)
+    event._followup_files = (record["_spool_path"],)
+    if record.get("reason") in (HELD, EDITED) and not record.get("_missed"):
+        # One in work was released: the next /stop must store it as held again.
+        event._queue_saved = (EDITED if record.get("_offered") else record["reason"], record["text"], record.get("ts"))
     event._spooled_updates = tuple(record.get("updates") or ())
     event._hermes_kept_ts = record.get("ts")
     if record.get("_offered"):
@@ -370,6 +377,32 @@ def mark_loaded(event: Any, record: dict) -> None:
     if record.get("_missed"):
         event._hermes_missed = True
         event.internal = True  # nobody waits for a turn on it: it must not hold back the chat's own resume
+
+
+def note_has(runner: Any, event: Any) -> None:
+    """The gateway has every message *event* stands for: no sweep gives one again, unless the replay is refused."""
+    from session_rules.fork_markers import steer_origin_ids
+    event.source._restart_followup_message_ids = (  # an unread steer has no id of its own
+        event.message_id, *getattr(event, "merged_message_ids", ()), *steer_origin_ids(event.text))
+    for mid in event.source._restart_followup_message_ids:
+        runner._note_held_platform_message(event.source, mid)
+
+
+async def restore_held(runner: Any, record: dict, event: Any) -> bool:
+    """A /queue item that /stop held when its process ended goes back into the held store, never replayed as a turn
+    (spec 2026-10-12 D22/I13). One the dead process had released (in work) is no longer held: it runs. A person's
+    keeps its file: the next kill may come before anything else stores it."""
+    from gateway import queue_mgmt
+    from gateway.fork_ext.restart_followups import acknowledge_followup
+    if record.get("reason") != HELD or record.get("_offered"):
+        return False
+    runner._session_state(record["session_key"]).conversation.held_queue.append(event)
+    queue_mgmt.log_items(runner, "restart_restore", record["session_key"], [event], with_preview=False)
+    note_has(runner, event)
+    if not queue_mgmt.is_person_item(runner, event):
+        event._followup_files = ()
+        await asyncio.to_thread(acknowledge_followup, record["_spool_path"])
+    return True
 
 
 async def drop_unwanted_notices(runner: Any, queue: list) -> None:
@@ -437,6 +470,14 @@ async def _put_in_work(runner: Any, adapter: Any, event: Any) -> None:
     event._followup_files = tuple(files)
     if files and (state.settling is None or state.settling.done()):
         state.settling = runner._retain_background_task(asyncio.create_task(_settle(runner)))
+
+
+async def waits_in_queue(runner: Any, route: str, event: Any) -> None:
+    """*event* waits in its chat's queue and is on disk: its file goes once it is answered."""
+    await _put_in_work(runner, runner._delivery_adapter_for(event.source), event)
+    for work in [w for w in kept(runner).in_work.values() if w.event is event]:
+        work.routes.add(route)
+        work.taken = True
 
 
 async def _forget(state: _Kept, path: str) -> None:
