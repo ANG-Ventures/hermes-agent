@@ -81,7 +81,7 @@ def worker(home: Path, mode: str, job_id: str, barrier, out) -> None:
     lock_file, flock = jobs._jobs_lock_file(), fcntl.flock
     assert lock_file.resolve() == (home / "cron/.jobs.lock").resolve() and jobs._rs.overrides_mode() == mode
     holds: list[float] = []
-    granted = 0.0
+    granted = float("-inf")
 
     def timed(fd, flags):
         nonlocal granted

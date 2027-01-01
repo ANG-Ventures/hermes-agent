@@ -103,3 +103,16 @@ async def test_a_steered_message_given_again_is_steered_once_and_acknowledged_on
         await async_wait_until(acks, timeout=20, what='the steered message acknowledged')
         with pytest.raises((AssertionError, TimeoutError)):
             await async_wait_until(lambda: acks() > 1, timeout=2, what='the ACK of the link that ended')
+
+
+@pytest.mark.asyncio
+async def test_without_a_holder_a_frame_whose_link_ended_is_still_acknowledged(monkeypatch):
+    """Any other connector keeps its buffer over links: with no ACK it gives the message again on each one."""
+    from gateway.relay.ws_transport import WebSocketRelayTransport
+    transport, sent = WebSocketRelayTransport('ws://127.0.0.1:1/relay', 'slack', 'fixture-bot'), []
+
+    async def send(frame):
+        sent.append(frame)
+    monkeypatch.setattr(transport, '_send', send)
+    await transport._ack_when_kept('buf-1', None, link=object())
+    assert sent == [{'type': 'inbound_ack', 'bufferId': 'buf-1'}]
