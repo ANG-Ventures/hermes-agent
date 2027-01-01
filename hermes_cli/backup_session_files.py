@@ -23,7 +23,8 @@ from hermes_cli.archive_safe import archive_parts_or_empty
 from hermes_cli.backup_atomic import _ZIP_MEMBER_READ_ERRORS
 from hermes_cli.backup_links import _entries
 from hermes_cli.backup_restore import (
-    _FOLDED, _file_door, _restore_snapshot_entry, folded_into_copy, restorable_store_copy, run_started_ns, session_file_place)
+    _FOLDED, _file_door, _restore_snapshot_entry, folded_into_copy, replaced_registry, restorable_store_copy, run_started_ns,
+    session_file_place)
 
 logger = logging.getLogger(__name__)
 
@@ -91,14 +92,28 @@ class HeldSessionFiles:
     def _by_identity(self) -> dict[tuple[int, int], Path]:
         found: dict[tuple[int, int], Path] = {}
         for home in (self.root, *_entries(self.root / "profiles")):
-            for folder in _entries(home / "sessions"):
-                if not re.fullmatch(r"[0-9a-f]{2}|\.trash", folder.name.casefold()):
-                    continue
-                for path in _entries(folder):
-                    parts = path.relative_to(self.root).parts
-                    if (session_file_place(parts) or _in_trash(parts)) and (which := _which(path)) is not None:
-                        found[which] = path
+            for path in self._files_of(home):
+                parts = path.relative_to(self.root).parts
+                which = _which(Path(os.path.realpath(path)))  # a place that is a link: the file it leads to
+                if (session_file_place(parts) or _in_trash(parts)) and which is not None:
+                    found[which] = path
         return found
+
+    @staticmethod
+    def _files_of(home: Path) -> Iterator[Path]:
+        """What lies in ``home``'s shards and ``.trash``. Those are gone through by their names too: a ``sessions/`` that
+        may not be listed can still be entered. When one of them may not be listed, each file ``state.db`` names."""
+        sessions, unlisted = home / "sessions", False
+        known = [sessions / name for name in (".trash", *(f"{byte:02x}" for byte in range(256)))]
+        for folder in dict.fromkeys((*known, *_entries(sessions))) if sessions.is_dir() else ():
+            try:
+                yield from [folder / name for name in os.listdir(folder)]
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except OSError:
+                unlisted = True
+        if unlisted:
+            yield from map(_file_door(home / "state.db").session_place, replaced_registry(home / "state.db"))
 
     def _second_name_of(self, target: Path) -> Optional[Path]:
         """The session's file that ``target`` is another name of: through a folder that is a link (then also a place

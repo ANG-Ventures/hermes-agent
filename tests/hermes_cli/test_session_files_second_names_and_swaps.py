@@ -78,6 +78,24 @@ def test_an_import_never_writes_over_a_live_session_file_by_another_name_it_has(
     assert (home / "zz-last.txt").exists()
 
 
+@pytest.mark.skipif(getattr(os, "geteuid", lambda: 1)() == 0, reason="root lists any folder")
+@pytest.mark.parametrize("unlisted", ["sessions", "the shard"])
+def test_a_live_file_in_a_folder_that_may_not_be_listed_is_known_by_its_other_name(unlisted, home, tmp_path):
+    _heated(home, "in the archive")
+    member = _member(home, tmp_path, "an older copy")
+    _written(home, "only in the file")
+    with zipfile.ZipFile(tmp_path / "a.zip", "w") as zf:
+        zf.writestr("config.yaml", CONFIG)
+        zf.write(member, _second_name(home, "a hard link"))
+    folder = home / "sessions" if unlisted == "sessions" else _place(home).parent
+    folder.chmod(0o311)
+    try:
+        assert _import(tmp_path / "a.zip") == 1
+    finally:
+        folder.chmod(0o700)
+    assert _texts(_place(home)) == ["before the heat", "in the archive", "only in the file"]
+
+
 def test_hermess_own_backup_of_a_hard_linked_session_file_loses_no_later_turn(home, tmp_path):
     _heated(home, "in the backup")
     _second_name(home, "a hard link")
