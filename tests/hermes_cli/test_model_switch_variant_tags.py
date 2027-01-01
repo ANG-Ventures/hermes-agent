@@ -8,7 +8,12 @@ The fix: Step c now skips colon→slash conversion when the model name already
 contains a forward slash (i.e. is already in ``vendor/model`` format), since
 the colon is a variant tag, not a vendor separator.
 """
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
+
+import pytest
 
 from hermes_cli.model_switch import switch_model
 
@@ -65,3 +70,41 @@ class TestColonFormOffAggregators:
     def test_non_provider_left_side_keeps_colon(self):
         with patch("hermes_cli.model_switch.resolve_provider_full", return_value=None):
             assert _run_switch("qwen3.5:4b", current_provider="alibaba") == "qwen3.5:4b"
+
+
+@pytest.fixture
+def local_server():
+    """A model server on loopback, listing ``server.listed`` the LM Studio way and the OpenAI way."""
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            body = {"/api/v1/models": {"models": [{"type": "llm", "key": m} for m in server.listed]},
+                    "/v1/models": {"data": [{"id": m} for m in server.listed]}}.get(self.path)
+            raw = json.dumps(body or {}).encode()
+            self.send_response(200 if body else 404)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield server
+    server.shutdown()
+    server.server_close()
+    thread.join()
+
+
+@pytest.mark.parametrize("provider", ["lmstudio", "vllm"])
+@pytest.mark.parametrize("listed, typed", [
+    ("qwen:7b", "qwen:7b"),  # an Ollama-style tag; ``qwen`` is also a name of the provider alibaba
+    ("qwen/qwen3-coder-30b", "qwen:qwen3-coder-30b"),  # vendor:model shorthand keeps working
+])
+def test_a_local_server_gets_the_id_it_lists(local_server, monkeypatch, provider, listed, typed):
+    local_server.listed = [listed]
+    url = f"http://127.0.0.1:{local_server.server_port}/v1"
+    monkeypatch.setenv("LM_BASE_URL", url)
+    result = switch_model(typed, provider, "other", current_base_url=url, current_api_key="test-value")
+    assert (result.success, result.target_provider, result.new_model) == (True, provider, listed), result.error_message
