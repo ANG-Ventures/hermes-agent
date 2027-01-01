@@ -214,12 +214,38 @@ def _in_files(conn, session_ids):
         (json.dumps(list(session_ids)),))]
 
 
+def _has_file_state(holder) -> bool:
+    return holder._read_one("SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'file_state'") is not None
+
+
+_EXPORT_TRIES = 5
+
+
+def exported_together(holder, read):
+    """``read()``, an export's reads and its ``refuse_in_files``: on a store prepared for session files they see ONE
+    generation, so a fold that commits between them cannot pass rows from before it. A store that can pin no read
+    transaction (a read-only one, which is what ``hermes sessions export`` opens, or no free reader) reads again after
+    any write landed meanwhile, and refuses (``changed``) when that never ends. Any other store has nothing to fold,
+    and no long read transaction is held there. Queued usage is written before the transaction begins."""
+    holder.flush_for_read()
+    if not _has_file_state(holder):
+        return read()
+    for _ in range(_EXPORT_TRIES):
+        with holder.transcript_read_snapshot() as consistent:
+            exported = read()
+            if consistent():
+                return exported
+    raise SessionFileRefused("changed", (
+        f"the export stopped: the session store was written during each of {_EXPORT_TRIES} reads, so what was read may "
+        "lack turns. When less is being written, export again, or export one session at a time"))
+
+
 def refuse_in_files(holder, session_ids):
     """Raise ``SessionFileRefused`` (``state``) when one of *session_ids* is in a file of its own: the store's rows of it
-    are those from before the heat, so an export of them leaves turns out. Asked AFTER they were read: a session that is
-    at home then was at home while it was read. Under any provider (one may be set back with a session still in its file);
+    are those from before the heat, so an export of them leaves turns out. Asked in the read transaction they were read
+    in (``exported_together``). Under any provider (one may be set back with a session still in its file);
     a store that was never prepared has no such column and costs one look."""
-    if holder._read_one("SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'file_state'") is None:
+    if not _has_file_state(holder):
         return
     found = holder._read_all("SELECT id FROM sessions WHERE file_state IS NOT NULL AND id IN (SELECT value FROM json_each(?)) "
                              "ORDER BY id", (json.dumps(list(session_ids)),))

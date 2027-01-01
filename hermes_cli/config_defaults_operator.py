@@ -64,6 +64,7 @@ BOOMERANG_DEFAULTS: dict[str, Any] = {"wake_child": {
     "max_concurrent": 10,  # children running at once per gateway, the rest wait; 0 = no cap. limit-reason: the value of DEFAULT_MAX_CONCURRENT (kanban_wake_queue.py)
     "brief_facts": False,  # true = the gateway reads the card, its PR, checks and diff into the child's brief
     "brief_diff_lines": 400,  # with brief_facts: a PR with more changed lines gets its file list, not its diff
+    "lean": False,  # true = a separate helper starts with the verdict rules in its brief, ten tools and a short skills index
     "normal_priority": False,  # macOS: true = the child's shell commands leave the background (efficiency-core) tier
     "placement": {},  # <event type>: "studio" (a gateway thread, every type not named) | "pool" (main_train only)
     "pool_profile": "",  # worker profile a pool child runs as; required for placement "pool"

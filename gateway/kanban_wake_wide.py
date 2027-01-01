@@ -123,8 +123,8 @@ def added(entry: dict) -> frozenset:
 def brief(more: frozenset) -> str:
     if not more:
         return ""
-    return ("For this chat you may also return the actions below. Where a line above says that you cannot close, park or "
-            "resolve, these lines win. You still write nothing yourself: the gateway checks the verdict and does it. "
+    return ("For this chat you may also return the actions below. Where a line above refuses every other action or says "
+            "that you cannot close, park or resolve, these lines win. You still write nothing yourself: the gateway checks the verdict and does it. "
             "Return `surface` for anything that needs a ruling, a landing, hands-on work or the owner.\n"
             + "".join(f"- {_BRIEF[action]}\n" for action in sorted(more)))
 

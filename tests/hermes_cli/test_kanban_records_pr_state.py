@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from hermes_cli import kanban_actors, kanban_db as kb, kanban_identity as ident, kanban_records as rec
-from hermes_cli import kanban_journal_replay, kanban_linear_in as lin, kanban_linear_out as lo, kanban_open_pr
+from hermes_cli import kanban_journal_replay, kanban_linear_in as lin, kanban_linear_out as lo, kanban_open_pr, kanban_superseded_open
 from tests.hermes_cli import kanban_records_board as boards, test_kanban_records_prs as prs
 
 REPO, PR = 'Ang-Ventures/hermes-agent', 'Ang-Ventures/hermes-agent#11'
@@ -1255,6 +1255,41 @@ def test_a_successor_in_the_same_repo_recorded_on_the_declaring_run_keeps_the_wa
         assert prs._cli('--board', 'default', 'records', 'rebuild', '--apply', '--rate', '60000') == 0
         assert [tuple(r) for r in c.execute('SELECT repo,number,to_repo,to_number FROM pr_links')] == [
             (REPO.lower(), 12, REPO.lower(), 7)]
+
+
+@pytest.mark.parametrize('line', ['lands-after: #7', f'lands-after: {REPO}#7'])
+@pytest.mark.parametrize('links, merged, live', [('off', False, []), ('off', True, []), ('shadow', False, [12, 13])])
+def test_a_successor_keeps_the_wait_when_the_closed_pr_has_no_row(home, monkeypatch, line, links, merged, live):
+    """ea0d35c0aa67: the delivery of #11 was missed, and the card got #13 after the line. The wait went to #13."""
+    clock = [1000]
+    monkeypatch.setattr(time, 'time', lambda: float(clock[0]))
+    states = {11: {'state': 'CLOSED'}, **({13: {'state': 'MERGED', 'merged_at': '1970-01-01T00:16:58Z'}} if merged else {})}
+    monkeypatch.setattr(kanban_open_pr, 'query_pr_state', lambda repo, n, **_: states.get(n, {'state': 'OPEN'}))
+    monkeypatch.setattr(kanban_open_pr, '_default_query', lambda: kanban_open_pr.query_pr_state)   # None under pytest
+    monkeypatch.setattr(kanban_superseded_open, '_default_thread', lambda: lambda repo, n: {
+        'body': f'for {tid}', 'comments': [{'body': f'CLOSED: SUPERSEDED-BY #12 [card {tid}]',
+                                           'login': 'ang-fleet-interactive[bot]', 'assoc': 'NONE'}] if n == 11 else []})
+    boards.switch(home, links=links, prs='on')
+
+    def waiting():
+        return [n for n, in c.execute('SELECT number FROM pr_links WHERE to_number=7 AND ended_at IS NULL ORDER BY number')]
+
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='x', assignee='builder')
+        assert kb.claim_task(c, tid)
+        run = _run_here(c, tid)
+        clock[0] = 1010
+        kb.add_comment(c, tid, 'builder', line, run_id=run)
+        clock[0] = 1015
+        assert cli('pr-opened', REPO, '13', '--head-ref', f'builder/{tid}-x') == 0
+        clock[0] = 1020
+        kb.complete_task(c, tid, summary='done', superseded_by=f'{REPO}#12', expected_run_id=run, metadata={
+            'pr_urls': [f'https://github.com/{REPO}/pull/{n}' for n in ((11, 13) if merged else (11,))]})
+        assert c.execute("SELECT count(*) FROM task_events WHERE kind='routed_pr_superseded'").fetchone()[0] == 1
+        assert waiting() == live
+        if links == 'off':
+            assert prs._cli('--board', 'default', 'records', 'rebuild', '--apply', '--rate', '60000') == 0
+            assert waiting() == [12]
 
 
 @pytest.mark.parametrize('first, successor, parked, line, waits', [

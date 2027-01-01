@@ -211,6 +211,15 @@ def test_the_brief_names_what_the_switch_adds(rig, row):
     assert {a for a in wide.ACTIONS if f"\n- {a}: " in goal} == wide.ADDED[row]
 
 
+@pytest.mark.parametrize("row", sorted(wide.ADDED))
+def test_a_lean_helper_reads_the_added_actions_after_the_rule_that_refuses_any_other(rig, row):
+    entry = {"row": row, "home_chat_sid": rig.sid, "task_id": "t_1", "delegation_id": "d", "verdict_nonce": "n"}
+    goal = ah.lean_goal(entry)
+    assert goal.index("Any other action is refused") < goal.index("these lines win") < goal.index("\n- drop_followup: ")
+    rig.switch(None)
+    assert "For this chat you may also" not in ah.lean_goal(entry)
+
+
 def test_an_action_of_another_row_stays_refused(rig):
     tid = _card(rig.env)
     _worker_close(tid)
