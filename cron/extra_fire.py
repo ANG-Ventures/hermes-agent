@@ -155,7 +155,9 @@ def slot_unused(job: dict[str, Any], attempt: dict[str, Any]) -> bool:
 def free_dispatch(job: dict[str, Any]) -> None:
     """Leave the pending slot of a one-shot one dispatch to run on: the run that died may have spent the last one."""
     repeat = job.get("repeat")
-    times = repeat.get("times") if isinstance(repeat, dict) else None
+    if not isinstance(repeat, dict):
+        return
+    times = repeat.get("times")
     if isinstance(times, int) and times > 0:
         repeat["completed"] = min(int(repeat.get("completed") or 0), times - 1)
 

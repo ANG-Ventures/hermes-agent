@@ -103,3 +103,32 @@ def test_the_page_names_a_re_run_that_leaves_a_pending_slot(home, clock, monkeyp
     _boot(monkeypatch, "the next boot")
     InProcessCronScheduler().recover_interrupted()
     assert len(texts) == 1 and texts[0].endswith("re-run it: " + command.format(jid))
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
+@pytest.mark.parametrize("case", ["run-now", "queued run-now", "moved"])
+@pytest.mark.parametrize("outcome", ["interrupted", "finished", "unprovable"])
+def test_a_drained_stop_leaves_the_slot_too(home, clock, monkeypatch, pages, mode, case, outcome):  # health: allow F811 -- pytest fixtures
+    """The stop marked the run for a replay at the next boot. A run-now replays ahead of the slot; a moved one-shot
+    waits for its new time."""
+    jid = _lost_run(home, clock, monkeypatch, mode=mode, lane="agent", started=True,
+                    case="own slot" if case == "moved" else case)
+    run_id = executions.latest_execution(jid)["id"]
+    assert shutdown_replay.mark_replay_pending(
+        jid, fire_owner=jobs.get_job(jid)["fire_claim"]["by"], run_id=run_id)
+    if outcome != "unprovable":
+        executions.finish_execution(run_id, success=outcome == "finished", error=(
+            shutdown_replay.INTERRUPTED_ERROR if outcome == "interrupted" else None))
+    if case == "moved":
+        jobs.update_job(jid, {"schedule": MOVED_TO})
+    _boot(monkeypatch, "the next boot")
+    InProcessCronScheduler().recover_interrupted()
+    assert len(pages) == (outcome == "unprovable" and case != "moved")
+    if case != "moved" and outcome == "interrupted":
+        clock["now"] += timedelta(minutes=1)
+        assert _dispatch() == [jid]
+        replay = InProcessCronScheduler().claim_fire(jid)
+        assert replay and jobs.claim_dispatch(jid)
+        assert jobs.mark_job_run(jid, True, expected_fire_owner=replay["fire_claim"]["by"])
+        executions.finish_execution(replay["execution_id"], success=True)
+    _runs_once_at(clock, jid, MOVED_TO if case == "moved" else SLOT, late=False)
