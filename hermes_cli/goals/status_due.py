@@ -67,8 +67,9 @@ _WAIT_FIELDS = ("waiting_on_pid", "waiting_on_session", "waiting_until", "waitin
 
 
 def wait_of(state: Any) -> dict[str, Any]:
-    """The wait barrier a wake is about to take off the goal, for ``wait_again``."""
-    return {name: getattr(state, name) for name in _WAIT_FIELDS}
+    """The wait barrier a wake is about to take off the goal, for ``wait_again``. ``scheduled``: it was the pre-turn
+    probe's park, whose next length comes from the quiet schedule instead."""
+    return {**{name: getattr(state, name) for name in _WAIT_FIELDS}, "scheduled": state.probe.parked}
 
 
 def wait_again(state: Any, wait: dict[str, Any], now: float) -> None:

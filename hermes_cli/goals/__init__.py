@@ -4,6 +4,8 @@
   ``GoalManager`` (the one object every surface drives, through ``hermes_cli.goal_command``).
 - ``kanban_loop``: the kanban worker goal loop (a goal-mode worker driven turn by turn until it
   finishes its card), judged by ``manager``'s judge.
+- ``prompts``: the continuation prompts of the turns the loop starts.
+- ``pre_turn_probe``: the script the gateway asks before it starts such a turn, and the quiet schedule.
 - ``status_due``: the goal status the owner is owed: the prompts that ask for it, how a sent one is seen.
 - ``rotation``: a judged goal or loop write that raced a rotating compression lands on the continuation.
 """

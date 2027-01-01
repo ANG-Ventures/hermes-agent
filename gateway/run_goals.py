@@ -107,6 +107,41 @@ class GatewayGoalsMixin:
         except Exception:
             return default
 
+    def _goal_probe(self, session_id: str) -> Any:
+        """``goals.pre_turn_probe`` for this session, read from the config at each use; None when it is off."""
+        from hermes_cli.goals.pre_turn_probe import PreTurnProbe
+        return PreTurnProbe.from_config(self._goals_config().get("pre_turn_probe"), session_id)
+
+    # Probes running at once: a boot finds every waiting goal due for one.
+    _GOAL_PROBE_CONCURRENCY = 3
+
+    def _ask_goal_probe(self, session_id: str, wanted: Any, then: Any = None) -> None:
+        """Run the probe a goal decision asked for (``GoalManager.probe_wanted``) in a task of its own, so neither
+        the idle scan nor the goal lock waits for it. ``then(answer)`` acts on it; without one it is only logged. Nothing wanted: a no-op."""
+        from hermes_cli.goals.pre_turn_probe import RECHECK
+        if wanted is None:
+            return
+        place, probe = wanted
+        tasks = self.__dict__.setdefault("_goal_probe_tasks", {})
+        asked = self.__dict__.setdefault("_goal_probe_asked", {})
+        now = time.monotonic()
+        if (session_id, place) in tasks or (place == RECHECK and now - asked.get(session_id, float("-inf")) < probe.recheck_s):
+            return
+        asked[session_id] = now
+        slots = self.__dict__.setdefault("_goal_probe_slots", asyncio.Semaphore(self._GOAL_PROBE_CONCURRENCY))
+
+        async def _ask() -> None:
+            try:
+                async with slots:
+                    answer = await self._run_in_executor_with_context(probe.ask, session_id, place)  # ty: ignore[unresolved-attribute]  # GatewayRunner mixin
+                if then is not None:
+                    await then(answer)
+            except Exception as exc:  # health: allow BLE001 -- best-effort like the scan: the next poll asks again
+                logger.warning("goal probe for %s failed: %s", session_id, exc)
+            finally:
+                tasks.pop((session_id, place), None)
+        tasks[session_id, place] = asyncio.create_task(_ask())
+
     async def _warm_goals_session_db(self, label: str) -> None:
         """Warm the goals SessionDB cache off-loop (best-effort): a cold cache runs the state.db
         init on the loop thread and freezes the loop. The executor hop keeps the profile home
@@ -562,6 +597,8 @@ class GatewayGoalsMixin:
         _rearm = _real_event or bool(getattr(event, "_goal_chain_real_event", False)
                                      or getattr(event, "_absorbed_person_input", False))
 
+        _probe = self._goal_probe(mgr.session_id)
+
         def judge():  # a goal replaced while the judge ran keeps its row: no stale save or continuation
             with mgr.unless_replaced():
                 result = mgr.evaluate_after_turn(
@@ -573,6 +610,7 @@ class GatewayGoalsMixin:
                     turn_completed=turn_completed, human_message=_user_spoke,
                     max_incomplete_turns=self._goal_int_setting("max_incomplete_turns", DEFAULT_MAX_INCOMPLETE_TURNS),
                     goal_self_turn=_self_turn, turn_started_at=getattr(event, "_goal_event_started_at", 0.0),
+                    probe=_probe,
                 )
                 if mgr.superseded:
                     return mgr.continue_after_edit(result) or result
@@ -584,6 +622,7 @@ class GatewayGoalsMixin:
         if mgr.superseded:
             logger.info("goal continuation for %s dropped: goal changed while the judge ran", _sid)
             return
+        self._ask_goal_probe(mgr.session_id, mgr.probe_wanted)  # shadow: the decision stands, the answer is only logged
         if decision.get("held"):
             logger.info(
                 "goal continuation held for %s%s: turn effect %s, user_spoke=%s (next nudge: %s)",
@@ -1381,7 +1420,8 @@ class GatewayGoalsMixin:
         except Exception:
             return False
 
-    async def _goal_idle_wake_one(self, entry: Any, checkin_minutes: int, max_checkins: int) -> None:
+    async def _goal_idle_wake_one(self, entry: Any, checkin_minutes: int, max_checkins: int, answer: Any = None) -> None:
+        """Wake one idle session's goal when it is due. ``answer``: what the pre-turn probe said for it."""
         quick_key, session_id = entry.session_key, entry.session_id
         source = self._restored_source(entry)
         if source is None:
@@ -1398,6 +1438,7 @@ class GatewayGoalsMixin:
         if getattr(entry, "user_stopped_at", None) is not None or self._stop_latched(quick_key):
             return  # /stop latched: only a human turn resumes automatic work
         max_turns = self._goal_max_turns_from_config()
+        probe = self._goal_probe(session_id)
 
         def _wake():
             from hermes_cli.goals import GoalManager
@@ -1407,7 +1448,8 @@ class GatewayGoalsMixin:
             # what we read, so the save below cannot undo it.
             mgr = GoalManager(session_id=session_id, default_max_turns=max_turns)
             before = mgr.idle_wake_snapshot()
-            prompt = mgr.idle_wake_prompt(checkin_minutes=checkin_minutes, max_checkins=max_checkins)
+            prompt = mgr.idle_wake_prompt(checkin_minutes=checkin_minutes, max_checkins=max_checkins,
+                                          probe=probe, answer=answer)
             after = mgr.idle_wake_snapshot()  # includes the exact row the wake saved
             return mgr, prompt, before, after
 
@@ -1451,6 +1493,8 @@ class GatewayGoalsMixin:
                         undo_idle_wake(session_id, _before, _after)
 
                 mgr, prompt, before, after = await self._claim_off_loop(_wake, _give_back)
+                self._ask_goal_probe(session_id, mgr.probe_wanted, then=None if prompt else functools.partial(
+                    self._goal_idle_wake_one, entry, checkin_minutes, max_checkins))
                 if not prompt:
                     return
                 event = None
