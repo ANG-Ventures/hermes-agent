@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import builtins
 from dataclasses import fields
-from typing import TYPE_CHECKING, Any, Callable, Iterable, Literal, Mapping, Sequence, overload
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Literal, Mapping, Optional, Sequence, overload
 
 from persistence.authority.admissions import (
     ANY_HEAD,
@@ -330,10 +330,10 @@ class SQLiteAdmissionRepository:
         with refused():
             return owner.api_compaction_candidates(self._store.holder())
 
-    def history_mentions(self, references: Sequence[Mapping[str, Any]]) -> tuple[int, frozenset[str]]:
+    def history_mentions(self, references: Sequence[Mapping[str, Any]]) -> Optional[tuple[int, frozenset[str]]]:
         with refused():
-            watermark, mentioned = media.history_mentions(self._store.holder(), list(references))
-        return watermark, frozenset(mentioned)
+            found = media.history_mentions(self._store.holder(), list(references))
+        return None if found is None else (found[0], frozenset(found[1]))
 
     def settled_media(self) -> builtins.list[Sequence[Mapping[str, Any]]]:
         with refused():

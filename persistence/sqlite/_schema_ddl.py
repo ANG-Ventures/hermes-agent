@@ -612,6 +612,13 @@ CREATE TABLE IF NOT EXISTS message_archives (
     PRIMARY KEY (name, message_id)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_message_archives_message ON message_archives(message_id);
+-- The same for retained inputs, images and documents, by digest (conversation._store.input_names).
+CREATE TABLE IF NOT EXISTS message_inputs (
+    name TEXT NOT NULL,
+    message_id INTEGER NOT NULL,
+    PRIMARY KEY (name, message_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_message_inputs_message ON message_inputs(message_id);
 """
 
 # These state_meta indexes read ``value``; create_state_meta_value_indexes builds them after _reconcile_columns.
@@ -871,7 +878,28 @@ def names_archive_sql(text: str) -> str:
 #: empty name, whoever writes it, older builds included, and ``archive_names`` reads the names later. A session's own file
 #: has no such table and gets none of them.
 MESSAGE_ARCHIVE_TRIGGERS = ("messages_archives_insert", "messages_archives_update", "messages_archives_delete")
+#: The triggers that keep ``message_inputs``. A new message has the highest id and is found by it (``input_names``).
+MESSAGE_INPUT_TRIGGERS = ("messages_inputs_insert", "messages_inputs_update", "messages_inputs_delete")
 DEFERRED_INDEX_SQL = f"""
+DROP TRIGGER IF EXISTS {MESSAGE_INPUT_TRIGGERS[0]};
+CREATE TRIGGER IF NOT EXISTS {MESSAGE_INPUT_TRIGGERS[0]}
+AFTER INSERT ON messages WHEN new.id < (SELECT MAX(id) FROM messages)
+BEGIN
+    INSERT OR IGNORE INTO message_inputs(name, message_id) VALUES ('', new.id);
+END;
+DROP TRIGGER IF EXISTS {MESSAGE_INPUT_TRIGGERS[1]};
+CREATE TRIGGER IF NOT EXISTS {MESSAGE_INPUT_TRIGGERS[1]}
+AFTER UPDATE OF content ON messages WHEN new.content IS NOT old.content
+BEGIN
+    DELETE FROM message_inputs WHERE message_id = old.id;
+    INSERT OR IGNORE INTO message_inputs(name, message_id) VALUES ('', new.id);
+END;
+DROP TRIGGER IF EXISTS {MESSAGE_INPUT_TRIGGERS[2]};
+CREATE TRIGGER IF NOT EXISTS {MESSAGE_INPUT_TRIGGERS[2]}
+AFTER DELETE ON messages
+BEGIN
+    DELETE FROM message_inputs WHERE message_id = old.id;
+END;
 DROP TRIGGER IF EXISTS {MESSAGE_ARCHIVE_TRIGGERS[0]};
 CREATE TRIGGER IF NOT EXISTS {MESSAGE_ARCHIVE_TRIGGERS[0]}
 AFTER INSERT ON messages WHEN {names_archive_sql("new.content")} OR {names_archive_sql("new.api_content")}
