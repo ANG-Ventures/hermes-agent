@@ -28,7 +28,7 @@ from typing import TYPE_CHECKING
 from agent.route_reasons import failover_phrase
 from hermes_cli import kanban_board_ref as _refs, kanban_db_attrs as _attrs, kanban_placement_shadow, record_switch
 from hermes_cli import kanban_host_affinity as _kha, kanban_host_limits as _khl, kanban_loop_host as _klh, kanban_orphan_scan
-from hermes_cli import kanban_records as _krec, kanban_run_workers as _krw, kanban_workspaces as _kws
+from hermes_cli import kanban_headroom as _khr, kanban_records as _krec, kanban_run_workers as _krw, kanban_workspaces as _kws
 from hermes_cli import kanban_studio_allowlist as _ksallow
 from hermes_cli._startup_fast import project_root_str
 from hermes_cli.kanban_launch_grace import launching
@@ -3710,8 +3710,7 @@ def _set_worker_pid(
         _krw.started(conn, task_id, run_id, spawn_payload, recorded_by="launcher")
         _kb._append_event(conn, task_id, "spawned", spawn_payload, run_id=run_id)
         _write_placement(conn, task_id, run_id, placement)
-    from hermes_cli.kanban_headroom import report_started
-    report_started(conn, task_id, run_id, json.loads(authorization[0]) if authorization is not None else None)
+    _khr.report_started(conn, task_id, run_id, json.loads(authorization[0]) if authorization is not None else None)
     return True
 
 
@@ -3792,7 +3791,7 @@ def adopt_worker_pid(conn: sqlite3.Connection, task_id: str, run_id: int, pid: i
             and _placed()):
         return True  # nothing to fill in: no write transaction
     started_at = _process_fingerprint(int(pid)) or UNVERIFIED_WORKER_FINGERPRINT
-    lost, registered, receipt = False, False, None
+    lost = False
     try:
         with _kb.write_txn(conn):
             row = conn.execute(sel, (task_id,)).fetchone()
@@ -3808,7 +3807,6 @@ def adopt_worker_pid(conn: sqlite3.Connection, task_id: str, run_id: int, pid: i
                              recorded_by="worker")
                 _kb._append_event(conn, task_id, "worker_registered", {"pid": int(pid), "started_at": started_at},
                                   run_id=int(run_id))
-                registered, receipt = True, _kb._latest_event(conn, task_id, "door_authorized", int(run_id))
             # A worker is running this run; if its launcher died before the placement write, record it now.
             if not _placed():
                 _kb._append_event(conn, task_id, PLACEMENT_EVENT,
@@ -3822,9 +3820,7 @@ def adopt_worker_pid(conn: sqlite3.Connection, task_id: str, run_id: int, pid: i
         _kb._log.warning("kanban: worker %s lost run %s of %s; its registration record was not written",
                          pid, run_id, task_id, exc_info=True)
         return False
-    if registered:      # the launcher may be dead: nobody else would report this start
-        from hermes_cli.kanban_headroom import report_started
-        report_started(conn, task_id, int(run_id), json.loads(receipt["payload"]) if receipt is not None else None)
+    _khr.report_self_registered(conn, task_id, int(run_id))
     return True
 
 

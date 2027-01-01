@@ -1014,6 +1014,20 @@ def report_started(conn, task_id: str, run_id: Optional[int], door: Optional[Map
         _log.debug("kanban: start of %s not reported", ref, exc_info=True)
 
 
+def report_self_registered(conn, task_id: str, run_id: int) -> None:
+    """:func:`report_started` from the worker's side (``adopt_worker_pid``): its launcher may have died before it wrote
+    the pid, and then nobody else reports the start. A launcher that was only slow says the same again."""
+    from hermes_cli import kanban_db as _kb
+    from hermes_cli.kanban_priority_door import EVENT
+    try:
+        receipt = _kb._latest_event(conn, task_id, EVENT, run_id)
+        door = None if receipt is None else json.loads(receipt["payload"])
+    except (sqlite3.Error, ValueError):     # the worker is registered and runs, reported or not
+        _log.debug("kanban: start of %s:%s not reported", task_id, run_id, exc_info=True)
+        return
+    report_started(conn, task_id, run_id, door)
+
+
 def release_run_reservation(conn, task_id: str, run_id: int, rid: str, via: Optional[str],
                             footprint: Optional[Mapping] = None) -> bool:
     """End a run's reservation through whoever booked it. ``footprint`` (:func:`run_footprint_target`, None for a
