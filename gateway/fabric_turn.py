@@ -420,6 +420,12 @@ def _verdict(result: Any) -> dict[str, Any]:
 
 def _placed_result(runner: Any, result: Any, reply: str, message: Any, session_id: str, recorded: dict) -> dict[str, Any]:
     """The gateway's result of a turn a pool computer ran; *reply*: its reply with any owed line before it."""
+    if result.get("already_ran"):
+        # Sent before (by a gateway that was killed before it wrote so, or delivered twice): not run twice.
+        return {**runner._proxy_error_result(
+            f"This message had reached {result['host']} before, and its turn began there: it was not run a second "
+            "time. Tools may already have run, and the turn may not have finished. Send a new message to go on."),
+            "failed": True, "completed": False, "error": "already ran", **recorded}
     if not reply and result.get("stopped"):
         # The lease ended the turn, not the user: said, and never recorded as an empty answer.
         return {**runner._proxy_error_result(
@@ -584,7 +590,10 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
             token=await asyncio.to_thread(coordinator_token, config) if pinned else "",     # only a placed turn asks
             cancelled=lambda: not still_current(), has_history=has_history,
             pin=pinned or "", grew=grew,    # the pin the checks above saw: one set since waits for the next turn
-            show=_shows(runner, source, still_current), on_sent=sent)
+            show=_shows(runner, source, still_current), on_sent=sent,
+            # By the mark each message waits under, which a restart reads back from disk: the computer runs a
+            # message once, whatever this gateway knows of an earlier send (it was killed before it wrote).
+            deliveries=[{"id": entry["owner"], "message": entry["message"]} for entry in held])
         if result is None:      # it runs here: what the chat is owed goes out before its reply
             await refused_own()
             # A message an earlier kill left unsent is a row of the record this chat now runs on.

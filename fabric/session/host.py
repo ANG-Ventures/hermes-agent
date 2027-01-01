@@ -45,6 +45,13 @@ gateway has messages of, and that neither the central copy nor this home holds, 
 
 The home the gateway sends carries one shell hook, the pool host's gate, failing closed (``kanban_loop_stub.
 derive_config``). ``register_gate`` registers it before the first turn; a process that could not runs none.
+
+**A message runs here once.** The gateway names each message of a turn (``deliveries``: an id it keeps on disk
+across its own restart, and the text). The ids whose turn began here are kept in the profile home (``RAN_DIR``),
+written before the agent is asked. A gateway that was killed after its send cannot tell whether the message
+arrived, and sends it again: a message whose id is kept is left out of the turn, and a turn with no other message
+runs nothing and answers ``already_ran``. A session process that was killed leaves the file: the next one here
+refuses the same id. An id is kept on the computer that began its turn, and does not move with the conversation.
 """
 from __future__ import annotations
 
@@ -81,6 +88,35 @@ logger = logging.getLogger(__name__)
 ROOT = "~/.hermes-worker/fabric"
 HOLD_EVERY_S = 5.0
 COPIED_WAIT_S = 60.0    # how long a leaving session waits for the sync loop to copy its last rows
+#: In the profile home: a file per session, a JSON list of the delivery ids whose turn began on this computer,
+#: oldest first. The newest ``RAN_KEPT`` are kept: the gateway sends again only what it still holds unsent.
+RAN_DIR = "fabric-ran"
+RAN_KEPT = 512
+
+
+def _ran_file(home: Path, session_id: str) -> Path:
+    return home / RAN_DIR / hashlib.sha256(session_id.encode()).hexdigest()
+
+
+def ran_before(home: Path, session_id: str) -> list[str]:
+    """The delivery ids of the session whose turn began on this computer."""
+    try:
+        return json.loads(_ran_file(home, session_id).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return []
+
+
+def note_ran(home: Path, session_id: str, ids: list[str]) -> None:
+    """The turn of *ids* begins: they are on disk before the agent is asked. Called under the session's turn
+    lock, so one writer; the file is replaced whole, so a kill leaves the old list or the new one."""
+    path = _ran_file(home, session_id)
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    fresh = path.with_name(path.name + ".new")
+    with open(fresh, "w", encoding="utf-8") as out:
+        json.dump([*ran_before(home, session_id), *ids][-RAN_KEPT:], out)
+        out.flush()
+        os.fsync(out.fileno())
+    os.replace(fresh, path)
 
 
 class SessionLink(Link):
@@ -454,18 +490,30 @@ class SessionHost:
             self.fence.stopped.pop(session_id, None)
             self.fence.agents[session_id] = agent
             try:
+                # The messages of the turn whose turn did not begin here before: a gateway that was killed after
+                # its send sends the message again, and it is not run a second time.
+                named = message.get("deliveries") or []
+                began = set(ran_before(self.home, session_id))
+                new = [delivery for delivery in named if delivery["id"] not in began]
                 if message["turn"] in self.stops:    # stopped while the conversation was pulled
                     ran = {"interrupted": True}
+                elif named and not new:
+                    logger.warning("fabric session %s: every message of the turn began here before; nothing ran",
+                                   session_id)
+                    ran = {"already_ran": True}
                 else:
-                    ran = agent.run_conversation(user_message=message["message"],
-                                                 conversation_history=self._history(session_id))
+                    if new:
+                        note_ran(self.home, session_id, [delivery["id"] for delivery in new])
+                    ran = agent.run_conversation(
+                        user_message="\n\n".join(delivery["message"] for delivery in new) if new else message["message"],
+                        conversation_history=self._history(session_id))
             finally:
                 self.fence.agents.pop(session_id, None)
             if ran.get("failure_reason") == "content_policy_blocked":
                 self._retain_refused(session_id, ran.get("refused_turn_boundary_row_id"))
             result = {name: ran.get(name) for name in ("api_calls", "completed", "interrupted", "failed", "error",
                                                        "failure_reason", "compression_exhausted",
-                                                       "context_overflow")}
+                                                       "context_overflow", "already_ran")}
             result.update(pulled=pulled, stopped=self.fence.stopped.pop(session_id, None))
             reply = ran.get("final_response") or ""
             if reply and not ran.get("interrupted") and self.lease.may_work(session_id):
