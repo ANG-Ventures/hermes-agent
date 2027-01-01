@@ -571,14 +571,17 @@ class TestContentFilterStallActivatesFallback:
         )
 
 
-    def test_a_card_event_helper_ends_on_a_refusal_after_partial_output(self, loop_agent, monkeypatch):
+    @pytest.mark.parametrize("ending", ["error", "content_filter"])
+    def test_a_card_event_helper_ends_on_a_refusal_after_partial_output(self, loop_agent, monkeypatch, ending):
         """t_c5b7a0f1: no continuation and no other route, whatever was already streamed: only the owner moves it."""
         def _filtered():
             yield _make_stream_chunk(content="Writing the file: ")
             yield _make_stream_chunk(tool_calls=[
                 _make_tool_call_delta(index=0, tc_id="call_1", name="write_file", arguments='{"path": '),
             ])
-            raise RuntimeError("output new_sensitive (1027) [MiniMax-M2.7]")
+            if ending == "error":
+                raise RuntimeError("output new_sensitive (1027) [MiniMax-M2.7]")
+            yield _make_stream_chunk(finish_reason=ending)
 
         monkeypatch.setenv("HERMES_STREAM_RETRIES", "0")
         client = MagicMock()
