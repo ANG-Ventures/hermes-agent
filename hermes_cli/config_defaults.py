@@ -196,6 +196,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # exempt); (2) continue-intent extension of empty-response recovery re-prompts once when the
         # model says it will continue but takes no action. False disables both.
         "stall_guards": True,
+        # claude-duet only: do not run an effect-capable tool call whose arguments hold the vendor's
+        # "[REDACTED-PAN]" mask; the model is told why instead. Read per call. False runs it as before.
+        "refuse_masked_arguments": True,
         # "Finish the job" prompt block for all models: don't stop at a stub, never fabricate output
         # when the real path is blocked. ~80 cached tokens. False disables.
         "task_completion_guidance": True,

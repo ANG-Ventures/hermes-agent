@@ -2785,6 +2785,15 @@ agent:
   stall_guards: false
 ```
 
+### Masked numbers on `claude-duet`
+
+On the `claude-duet` provider the vendor replaces some numbers in the model's output with the text `[REDACTED-PAN]`. A tool call whose arguments hold that text is not run: the model gets `masked_number_in_arguments` with the argument paths and is told to read the value from its source. Read-only tools (`read_file`, `web_search`, ...) still run, replies are not checked, and other providers are unaffected. A call that quotes the placeholder on purpose is refused too. To switch the check off, for example while working on such text (applies to the next call, no restart):
+
+```yaml
+agent:
+  refuse_masked_arguments: false
+```
+
 The same gate also enables **result-reference stubbing**: when a re-issued identical tool call returns a byte-identical fresh result, the duplicate payload enters context as a short reference stub pointing at the earlier result (tool name, `tool_call_id`, an args summary, and — if the first result was persisted to disk — its spillover path) instead of repeating the full output. The tool still executes every time, so polling semantics are preserved: a changed result always flows through whole. Results under 512 characters, error results, and multimodal results are never stubbed, and pollers *are* stubbed (an unchanged poll is exactly the case where the duplicate payload carries no information).
 
 ### Turn liveness watchdog

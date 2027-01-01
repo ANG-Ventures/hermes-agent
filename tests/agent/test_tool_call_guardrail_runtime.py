@@ -409,6 +409,77 @@ def test_read_only_tool_may_quote_current_context_prune_marker():
     dispatch.assert_called_once()
 
 
+_MASK = "[REDACTED-PAN]"
+
+
+def _run_masked_call(tool: str, args: dict, provider: str = "claude-duet", *, concurrent: bool = False):
+    """Run one call whose arguments hold the vendor's mask; returns ``(was it dispatched, its tool row)``."""
+    agent = _make_agent(tool)
+    agent.provider = provider
+    messages = []
+    msg = SimpleNamespace(content="", tool_calls=[_mock_tool_call(tool, json.dumps(args), "c-mask")])
+    run = agent._execute_tool_calls_concurrent if concurrent else agent._execute_tool_calls_sequential
+    with patch("tools.calls.handle_function_call", return_value='{"ok": true}') as dispatch:
+        run(msg, messages, "task-1")
+    return dispatch.called, messages[0]["content"]
+
+
+@pytest.mark.parametrize("concurrent", [False, True], ids=["sequential", "parallel"])
+@pytest.mark.parametrize("provider, refused", [("claude-duet", True), ("claude-alr", False)])
+def test_masked_argument_is_refused_on_duet_only(provider, refused, concurrent, caplog):
+    args = {"task_id": "t_1", "body": f"Owner, Discord {_MASK}: go"}
+    with caplog.at_level("INFO", logger="agent.tool_dispatch_helpers"):
+        dispatched, content = _run_masked_call("test_effectful_write", args, provider, concurrent=concurrent)
+
+    assert dispatched is not refused
+    logged = [r.getMessage() for r in caplog.records if r.name == "agent.tool_dispatch_helpers"]
+    if not refused:
+        assert "masked_number_in_arguments" not in content
+        assert logged == []
+        return
+    payload = json.loads(content)
+    assert payload["error"] == "masked_number_in_arguments"
+    assert payload["argument_paths"] == ["$.body"]
+    assert payload["message"] == (
+        "Not run: a number in these arguments was masked before it reached Hermes. Do not retry it or write the "
+        "number another way. In a shell command, $HERMES_SESSION_MESSAGE_ID is the message that opened this turn and "
+        "$HERMES_SESSION_CHAT_ID is this chat. For any other number, use a command that reads the value from its "
+        "source, or cite the message by sender, time and quoted words."
+    )
+    assert logged == ["refused test_effectful_write: masked number in 1 argument(s)"]
+
+
+def test_masked_argument_is_found_at_any_depth():
+    args = {
+        "calls": [{"name": "discord", "arguments": {"action": "fetch_messages", "message_id": _MASK}}],
+        "by_id": {f"msg {_MASK}": "go"},
+        "note": "a PAN was [REDACTED]",
+    }
+    dispatched, content = _run_masked_call("test_effectful_write", args)
+
+    assert not dispatched
+    assert json.loads(content)["argument_paths"] == [
+        "$.calls[0].arguments.message_id", f"$.by_id['msg {_MASK}']",
+    ]
+
+
+def test_read_only_tool_may_carry_a_masked_argument():
+    dispatched, _ = _run_masked_call("web_search", {"query": f"what writes {_MASK}"})
+    assert dispatched
+
+
+def test_masked_argument_refusal_is_switched_off_without_a_restart():
+    from hermes_constants import get_hermes_home
+
+    args = {"body": _MASK}
+    assert not _run_masked_call("test_effectful_write", args)[0]
+    config = get_hermes_home() / "config.yaml"
+    config.write_text("agent:\n  refuse_masked_arguments: false\n", encoding="utf-8")
+    assert _run_masked_call("test_effectful_write", args)[0]
+    config.write_text("agent:\n  refuse_masked_arguments: true\n", encoding="utf-8")
+    assert not _run_masked_call("test_effectful_write", args)[0]
+
+
 def test_default_run_conversation_warns_without_guardrail_halt():
     agent = _make_agent("web_search", max_iterations=10)
     same_args = {"query": "same"}
