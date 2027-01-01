@@ -5,10 +5,12 @@ which gave every one of them a model turn. Oracles: the spool on disk and what t
 """
 import asyncio
 import time
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
 
+from agent.runtime_scope import bind_profile_scope
 from gateway.fork_ext import restart_followups as rf
 from gateway.platforms.base import MessageEvent, MessageType
 from tests.gateway.restart_test_helpers import RestartTestAdapter, make_restart_runner, make_restart_source
@@ -91,9 +93,10 @@ def _wake(runner, text, sub, *, age=0.0):
     return event
 
 
-async def _next_start():
+async def _next_start(profile_home=None):
     """What the next process hands its adapter, in order."""
     runner, adapter, _entry = _gateway(draining=False)
+    runner._profile_scope_key_for_source = lambda _source: profile_home
     got = []
 
     async def _take(event):
@@ -125,16 +128,22 @@ async def test_the_next_start_replays_one_checkin_per_chat_and_everything_else_i
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status_age, replayed", [(60, ["check-in"]), (600, ["status 2"])])
-async def test_a_status_due_is_dropped_once_a_status_went_out_after_it_was_made(home, status_age, replayed):
-    """Made 5 min ago, stored now: a status sent between the two answers it."""
+@pytest.mark.parametrize("profile", [None, "served"])
+async def test_a_status_due_is_dropped_once_a_status_went_out_after_it_was_made(home, profile, status_age, replayed):
+    """Made 5 min ago, stored now: a status sent between the two answers it. A served profile has its own goals."""
+    profile_home = home / "profiles" / profile if profile else None
+    if profile_home:
+        profile_home.mkdir(parents=True)
+
     def _status_sent():
-        mgr = goals.GoalManager(SID)
-        mgr.set("ship it")
-        mgr.state.last_status_at = time.time() - status_age
-        mgr._save()
+        with bind_profile_scope(profile_home, hydrate_secrets=False) if profile_home else nullcontext():
+            mgr = goals.GoalManager(SID)
+            mgr.set("ship it")
+            mgr.state.last_status_at = time.time() - status_age
+            mgr._save()
 
     await asyncio.to_thread(_status_sent)
     runner, _adapter, entry = _gateway(draining=True)
     await _store(runner, entry.origin, _wake(runner, "status 1", "status due", age=320),
                  _wake(runner, "check-in", "check-in 1/3", age=310), _wake(runner, "status 2", "status due", age=300))
-    assert [text for _chat, text in await _next_start()] == replayed
+    assert [text for _chat, text in await _next_start(profile_home)] == replayed
