@@ -1291,8 +1291,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
                 if (note := _krr.override_note(audit.get("retired", args.body), retired_ok, actor=_profile_author())):
                     kb.SqliteRecordStore(conn).add_comment(task_id, _profile_author(), note)
             task = kb.SqliteRecordStore(conn).get_task(task_id)
-            from hermes_cli.kanban_db_attrs import studio_reason_added
-            studio_derived = studio_reason_added(conn, task_id)
+            studio_derived = kb.studio_reason_added(conn, task_id)
             # Notice only when THIS call created the card and auto-added the
             # skill: an idempotent hit returns an older card whose created
             # event predates the watermark taken before the call.

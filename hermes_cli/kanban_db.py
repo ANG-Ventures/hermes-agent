@@ -6732,9 +6732,16 @@ def ssh_root_problem(conn, task_id, text=None):
     return khc.ssh_root_refusal(new, _json_or(skills) or [], req, kanban_home() / 'fleet')
 
 
-def _refuse_ssh_root(conn, task_id):
-    if problem := ssh_root_problem(conn, task_id):
+def _refuse_ssh_root(conn, task_id, *, linear_issue=False):
+    """A new Linear issue is not refused, or it would be lost: its card starts held, and its text binds at dispatch."""
+    if not linear_issue and (problem := ssh_root_problem(conn, task_id)):
         raise ValueError(problem)
+
+
+def studio_reason_added(conn, task_id) -> bool:
+    """Whether the card's Studio pin got its reason from the work the text names, not from its author."""
+    return any(_attrs._generated(row) and row.value == "studio-state"
+               for row in _attrs.read_attrs(conn, task_id, "requires"))
 
 
 def apply_card_flags(conn, task_id, flags, *, remove=False, creator_task_id=None, creating=False, overrides=None):
@@ -7504,8 +7511,7 @@ def create_task(
                     _kri.attrs.set_attr(conn, task_id, 'requires', word, source=source, reason=reason)
                 if typed_attrs:
                     apply_card_flags(conn, task_id, typed_attrs, creator_task_id=creator_task_id, creating=True, overrides=flag_overrides)
-                if _fixed_id is None:   # a Linear issue stays a card: it is held, and its text still binds at dispatch
-                    _refuse_ssh_root(conn, task_id)
+                _refuse_ssh_root(conn, task_id, linear_issue=_fixed_id is not None)
                 _krc.created(conn, task_id, condition, now)
                 bring_back_parents(conn, parents, parents_kind)
                 for pid in parents:
