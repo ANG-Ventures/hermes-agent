@@ -294,7 +294,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 run_generation=run_generation, event_message_id=self._reply_anchor_for_event(event),
                 inbound_message_id=str(event.message_id) if event.message_id else None,
                 channel_prompt=_turn_channel_prompt,
-                title_user_message=prepared.title_user_message, sender_words=inbound_record.sender_words(event), typed_words=inbound_record.sender_typed(event), delivery_id=event.delivery_id,
+                title_user_message=prepared.title_user_message, sender_words=inbound_record.sender_words(event), typed_words=inbound_record.sender_typed(event), delivery_id=inbound_record.delivery_name(event),
                 persist_user_message=prepared.persist_user_message,
                 persist_user_timestamp=prepared.persist_user_timestamp,
                 persist_user_display_kind=prepared.persist_user_display_kind,
@@ -2287,7 +2287,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                     event_message_id=next_message_id, inbound_message_id=next_inbound_id,
                     channel_prompt=next_channel_prompt, message_type=next_message_type,
                     persist_user_message=next_persist_message, persist_user_timestamp=next_persist_timestamp,
-                    sender_words=inbound_record.followup_words(pending_event, _leftover_steer_meta(result, pending), source), typed_words=next_words, delivery_id=getattr(pending_event, "delivery_id", None),
+                    sender_words=inbound_record.followup_words(pending_event, _leftover_steer_meta(result, pending), source), typed_words=next_words, delivery_id=inbound_record.delivery_name(pending_event),
                     persist_user_display_kind=next_display_kind, reply_expected=next_reply_expected, persist_user_display_metadata={
                         **await inbound_record.turn_display(pending_event, next_message, None, display_metadata_for_event),
                         **reply_expected_metadata(next_reply_expected), **diagnostic_metadata(pending_event),

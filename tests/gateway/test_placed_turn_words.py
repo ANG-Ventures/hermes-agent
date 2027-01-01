@@ -13,7 +13,7 @@ import pytest
 
 from gateway import fabric_turn, inbound_record
 from gateway.config import GatewayConfig, Platform, PlatformConfig
-from gateway.platforms.event import MessageEvent
+from gateway.platforms.event import MessageEvent, MessageType
 from gateway.run import GatewayRunner
 from gateway.session import SessionEntry, SessionSource
 from gateway.session_authority import initialize_session_authority
@@ -116,7 +116,7 @@ def _name(turn, event=None):
                               fabric_turn._revision(turn["inbound_message_id"]))["owner"]
 
 
-async def _as_follow_up(monkeypatch, event):
+async def _as_follow_up(monkeypatch, event, prepare=None):
     """What ``run_off_host`` is asked for *event* when it waited behind a running turn."""
     from tests.gateway.test_internal_event_pin_wiring import KEY, _make_runner
     from tests.gateway.test_pending_steer_drain import Adapter
@@ -127,6 +127,8 @@ async def _as_follow_up(monkeypatch, event):
     runner._session_key_for_source = lambda _source: KEY
 
     async def prepared(*, event, **_more):
+        if prepare:
+            return await prepare(runner, event)
         event.text = f"{event.text}\n\nwhat the gateway read for the model"     # as a transcript or a file is put in
         return event.text
     runner._prepare_profile_scoped_inbound_message_text = prepared
@@ -184,6 +186,76 @@ async def test_a_message_with_no_message_id_has_the_same_name_when_it_is_deliver
     assert _name(anew) != _name(first)
     waited = await _as_follow_up(monkeypatch, await deliver(monkeypatch, 1700000000000))
     assert _name(waited) == _name(first)
+
+
+async def _simplex_file(tmp_path, *, late, caption="here you go"):
+    """The event a SimpleX adapter that was just started makes of a picture: whole, or its caption alone because the
+    file was *late*."""
+    from plugins.platforms.simplex.adapter import SimplexAdapter
+    adapter, events = SimplexAdapter(PlatformConfig(enabled=True, extra={"ws_url": "ws://127.0.0.1:1"})), []
+    adapter._enqueue_text_event = events.append
+    adapter.handle_message = AsyncMock(side_effect=events.append)
+    adapter._request_file = AsyncMock()
+    adapter._may_receive_file = lambda _item: True
+    adapter._file_wait_seconds = 0
+    picture = tmp_path / "snap.jpg"
+    picture.write_bytes(b"\xff\xd8\xff")
+    item = {"chatInfo": {"type": "direct", "contact": {"contactId": 4, "localDisplayName": "someone"}},
+            "chatItem": {"chatDir": {"type": "directRcv"}, "meta": {"itemTs": "2026-01-01T00:00:00Z", "itemSharedMsgId": "img-61"},
+                         "content": {"type": "rcvMsgContent", "msgContent": {"type": "image", "text": caption}},
+                         "file": {"fileId": 61, "fileName": "snap.jpg", "fileStatus": {"type": "rcvTransfer"}}}}
+    if late:
+        await adapter._on_new_chat_items({"chatItems": [item]})
+        await next(iter(adapter._pending_file_timeouts.values()))
+    else:
+        item["chatItem"]["file"].update(fileStatus={"type": "rcvComplete"}, fileSource={"filePath": str(picture)})
+        await adapter._on_rcv_file_complete({"chatItem": item})
+    assert [bool(event.media_urls) for event in events] == [not late]
+    return events[0]
+
+
+@pytest.mark.asyncio
+async def test_a_simplex_file_that_comes_after_its_caption_ran_is_not_skipped(tmp_path, monkeypatch):
+    """Prism 3b0eeb6a2db3: the caption of a late file runs alone. After a restart the adapter has forgotten that and
+    hands on the whole message, same id and same words: under the caption's name its file reached nobody."""
+    async def name(*, late, waited=False):
+        event = await _simplex_file(tmp_path, late=late)
+        return _name(await (_as_follow_up(monkeypatch, event) if waited else
+                            _handed_over(tmp_path, monkeypatch, event=event)))
+    caption, whole = await name(late=True), await name(late=False)
+    assert caption != whole
+    assert await name(late=True, waited=True) == caption
+    assert await name(late=False, waited=True) == whole
+    # A typed /approve is used up by the id, so the id itself stays the same.
+    assert (await _simplex_file(tmp_path, late=True)).delivery_id == (await _simplex_file(tmp_path, late=False)).delivery_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("noted", [True, False], ids=["the adapter noted the clip", "it noted nothing"])
+async def test_a_voice_note_that_waited_has_the_name_of_one_that_did_not(tmp_path, monkeypatch, noted):
+    """A note with no caption, transcribed while its turn is prepared: no name holds what was heard."""
+    def voice():
+        event = MessageEvent(text="", source=SessionSource(platform=Platform.DISCORD, chat_id="channel", user_id="user"),
+                             message_id="m1", media_urls=["/cache/voice.ogg"], media_types=["audio/ogg"],
+                             message_type=MessageType.VOICE)
+        if noted:
+            event.record_said("", ["/cache/voice.ogg"])
+        return event
+
+    def hears(words):
+        async def transcribe(_runner, event, *_args, **_kwargs):
+            inbound_record.heard(event, [{"path": "/cache/voice.ogg", "transcript": words}])
+            return words
+        return transcribe
+    names = []
+    for words, waited in (("buy one ticket", True), ("Buy one ticket.", True), ("buy 1 ticket", False)):
+        if waited:
+            names.append(_name(await _as_follow_up(monkeypatch, voice(), prepare=hears(words))))
+        else:
+            monkeypatch.setattr(GatewayRunner, "_prepare_inbound_message_text",
+                                lambda self, *, event, _hear=hears(words), **_more: _hear(self, event))
+            names.append(_name(await _handed_over(tmp_path, monkeypatch, event=voice())))
+    assert len(set(names)) == 1
 
 
 def test_a_queue_command_keeps_what_its_platform_names_it_by():
