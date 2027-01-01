@@ -1157,13 +1157,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Vi/vim keybindings in the CLI input composer (config-only, no slash command).
         # Off by default, preserving prompt_toolkit's standard emacs bindings.
         "vim_mode": False,
-        "user_message_preview": {  # CLI: submitted user-message lines echoed to scrollback
-            "first_lines": 2,
-            "last_lines": 2,
-        },
+        "user_message_preview": {"first_lines": 2, "last_lines": 2},  # CLI: submitted lines echoed to scrollback
         # Gateway: natural mid-turn assistant status messages. Desktop: keep mid-turn narration
         # between tool calls instead of collapsing to the final message.
         "interim_assistant_messages": True,
+        # Messaging: post the notes newer Claude models write between tool calls (they arrive as thinking,
+        # not text) as interim messages. Never reasoning. One chat: display.channels.<platform>.<chat_id>.
+        "progress_notes": False,
         # Engine warning/failure notifications stay visible unless an operator opts in.
         # Does not suppress task results, manual commands, or existing logs.
         "suppress_warning_notifications": False,

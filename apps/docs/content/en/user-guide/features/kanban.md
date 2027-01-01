@@ -1538,7 +1538,9 @@ is one record on the card (`boomerang_helper_answer`) that names the newest card
 The gateway applies the answer once, and only if nothing that matters has happened to the card
 since: a status change, a send-back, a new PR head, or a comment by a person or a worker. An
 answer that came too late goes to the chat as a reading, marked `card moved since` (or `PR head could not be read`). The child
-is ended 10 minutes after it got its host, does not count against `max_concurrent`, and
+may run on any ready pool host with either of the last two deployed versions, so a deploy that has
+not reached every host yet does not hold it up; when no host is free within a minute, the reason says
+how many hosts had which version. It is ended 10 minutes after it got its host, does not count against `max_concurrent`, and
 survives a gateway restart. When there is no answer, the event goes to the chat as it is, under
 `no helper answer: <reason>`. `<HERMES_HOME>/logs/kanban-helpers.log` has one line at each
 start and end, with the host and the seconds per model call and per tool call. To go back, set

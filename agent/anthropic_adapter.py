@@ -34,6 +34,7 @@ from agent.anthropic_message_convert import (
 )
 from agent.errors import EmptyStreamError, RedirectRefusedError
 from agent.preserved_thinking import BINDING_CONTROLS_BETA, PREFIX_MISMATCH_BEHAVIOR
+from agent.progress_notes import request_notes
 from agent.tool_history_as_text import tool_history_for_request
 
 from hermes_cli.version_info import get_version_info
@@ -1134,6 +1135,7 @@ def build_anthropic_kwargs(
     is_oauth: bool = False, preserve_dots: bool = False, context_length: Optional[int] = None,
     base_url: str | None = None, fast_mode: bool = False, drop_context_1m_beta: bool = False,
     preserve_thinking: bool = False, thinking_window: str = "latest", header_identity: tuple = (),
+    progress_notes: bool = False,
 ) -> dict[str, Any]:
     """Build kwargs for anthropic.messages.create(). ``max_tokens`` is the OUTPUT cap for one
     response; ``context_length`` is the TOTAL window (input + output). ``max_tokens=None`` uses the
@@ -1145,7 +1147,9 @@ def build_anthropic_kwargs(
     ``preserve_thinking`` (``providers.<name>.preserve_thinking``) keeps them and adds the
     ``drop_block`` binding controls + beta; ``fast_mode`` adds ``extra_body.speed="fast"`` plus the
     fast-mode beta on native Anthropic only. ``header_identity`` is the client's own
-    ``(provider, requested_provider, api_key)``, which names the entry whose betas are kept."""
+    ``(provider, requested_provider, api_key)``, which names the entry whose betas are kept.
+    ``progress_notes`` asks for the model's notes instead of its reasoning summary, on native Anthropic
+    and on a ``preserve_thinking`` relay only: an endpoint that ignored the field would send reasoning."""
     # tool_use/tool_result blocks without ``tools`` are a hard 400: a tools-free request sends that history as text.
     messages = tool_history_for_request(messages, tools, tool_choice)
     system, anthropic_messages = convert_messages_to_anthropic(
@@ -1217,6 +1221,8 @@ def build_anthropic_kwargs(
     if preserve_thinking and (kwargs.get("thinking") or {}).get("type") == "adaptive":
         kwargs["thinking"]["block_binding"] = {"prefix_mismatch_behavior": PREFIX_MISMATCH_BEHAVIOR}
         extra_betas.append(_BINDING_CONTROLS_BETA)
+    if progress_notes and (preserve_thinking or not _is_third_party_anthropic_endpoint(base_url)):
+        extra_betas += request_notes(kwargs.get("thinking"), model)
     if extra_betas:
         betas = _common_betas_for_base_url(base_url, drop_context_1m_beta=drop_context_1m_beta)
         betas = betas + (_OAUTH_ONLY_BETAS if is_oauth else []) + extra_betas

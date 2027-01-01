@@ -27,6 +27,7 @@ _GLOBAL_DEFAULTS: dict[str, Any] = {
     "streaming": None,  # None = follow top-level streaming config
     # Gateway-only assistant/status chatter; mobile platforms opt down to final-answer-first.
     "interim_assistant_messages": True,
+    "progress_notes": False,  # Claude's between-tool notes as interim messages (agent/progress_notes.py)
     "suppress_warning_notifications": False,
     "long_running_notifications": True,
     "busy_ack_detail": True,
@@ -195,6 +196,20 @@ def resolve_tool_progress(
     return resolve_display_setting(user_config, platform_key, "tool_progress", **scope), False
 
 
+def arm_progress_notes(agent: Any, runner: Any, ctx: Any, platform_key: str) -> None:
+    """Set ``agent.progress_notes`` for this turn: ask the model for its notes and post them
+    (``display.progress_notes``). Runs every turn, so a cached agent never keeps an earlier value.
+
+    Only on a messaging turn that posts interim messages. Asking for notes empties the reasoning
+    summary, so a surface that shows reasoning (that setting, Desktop/TUI, the API server) keeps it."""
+    agent.progress_notes = (
+        getattr(agent, "interim_assistant_callback", None) is not None
+        and getattr(ctx.source.platform, "value", None) not in {"local", "api_server"}
+        and bool(ctx.resolve_display_setting(ctx.user_config, platform_key, "progress_notes", False))
+        and not ctx._thinking_enabled and not runner._show_reasoning_for_source(ctx.source)
+    )
+
+
 # --- Normalisation of YAML quirks (bare ``off`` → False in YAML 1.1, etc.) ---
 
 _TRUTHY = {"true", "1", "yes", "on"}
@@ -257,6 +272,7 @@ _NORMALISERS: dict[str, Any] = {
     "show_reasoning": _norm_bool,
     "streaming": _norm_bool,
     "interim_assistant_messages": _norm_bool,
+    "progress_notes": _norm_bool,
     "suppress_warning_notifications": _norm_suppress_warning_notifications,
     "long_running_notifications": _norm_long_running,
     "busy_ack_detail": _norm_bool,
