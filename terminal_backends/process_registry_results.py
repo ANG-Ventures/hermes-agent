@@ -8,6 +8,7 @@ parents cannot overwrite each other's results in the running-PID checkpoint.
 import json
 import logging
 import math
+import os
 import re
 import time
 from hermes_dir_acl import make_user_dir
@@ -39,6 +40,16 @@ def output_tail(session, n: int) -> str:
     fills (``ProcessSession._append_locked``), so this cut cannot split a registered secret; a URL it
     lands in is masked first."""
     return strip_ansi(url_masked_tail(session.output_buffer, n))
+
+
+def log_tail(path: str, n: int) -> str:
+    """The last *n* bytes of a log as text; a URL the cut lands in is masked first."""
+    with open(path, "rb") as fh:
+        start = max(0, os.fstat(fh.fileno()).st_size - n)
+        before = min(start, 2048)  # so ``url_masked_tail`` sees the start of that URL
+        fh.seek(start - before)
+        data = fh.read()
+    return url_masked_tail(data.decode("utf-8", errors="replace"), len(data[before:].decode("utf-8", errors="replace")))
 
 
 def _completion_routes(db, owner: str, route: str):

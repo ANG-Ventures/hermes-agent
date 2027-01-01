@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import IO, Callable
 
 from agent.redaction.exact_stream import ExactValueStreamScrubber
-from agent.redaction.url_params import url_masked_tail
+from agent.redaction.url_params import url_masked_head, url_masked_tail
 from agent.terminal_env_provider import ProcessHandle
 from hermes_constants import get_hermes_home
 from terminal_backends.environment_session_env import _GIT_ENV_TAG
@@ -362,7 +362,7 @@ class _BoundedOutputCollector:
             rendered_tail = url_masked_tail(tail, tail_chars) if tail_chars else ""
             if final:
                 self._settle_seen(head_chars, self._total_chars - min(len(tail), tail_chars))
-            return head[:head_chars] + notice[:available] + rendered_tail + suffix
+            return url_masked_head(head, head_chars) + notice[:available] + rendered_tail + suffix
 
     def held_back(self) -> str:
         """The partial secret prefix a ``final=False`` render left out (raw; '' when none)."""

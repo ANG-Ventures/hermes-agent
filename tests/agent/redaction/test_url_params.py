@@ -170,6 +170,74 @@ def test_a_capture_limit_that_cuts_a_url_shows_no_credential(monkeypatch):
             assert not any(FAKE[i:i + 4] in _terminal(output) for i in range(len(FAKE) - 3)), (shown, output[:60])
 
 
+@pytest.mark.parametrize("value", ["Abc1234", "Abc1234xyz", FAKE, "Abc1,234;xy|z[9]'q"])
+def test_a_tail_cut_keeps_everything_but_the_credential(monkeypatch, value):
+    from agent.redaction.url_params import url_masked_tail
+    monkeypatch.setattr("agent.redact._REDACT_ENABLED", True)
+    before, after = "ws://h/p?token=", "&room=den\n"
+    text = before + value + after
+    for cut in range(len(before) + 1, len(before + value)):  # inside the value: all of it goes, nothing else
+        expected = text[cut:] if len(value) < 8 else after
+        assert url_masked_tail(text, len(text) - cut) == expected, cut
+
+
+def _head_cuts():
+    from agent.redaction.exact_stream import ExactValueStreamScrubber
+    from terminal_backends.environment_output import _BoundedOutputCollector
+    from terminal_backends.process_registry import ProcessRegistry, ProcessSession
+    from tools.results import truncate_head_tail
+
+    def capture(text, at):  # the render keeps 40% of what its notice leaves
+        collector = _BoundedOutputCollector(1000, scrubber=ExactValueStreamScrubber())
+        collector.append("x" * (1000 - at) + "\n" + text + "y" * 3000)
+        return collector.render()
+
+    def watch(text, at):
+        registry = ProcessRegistry()
+        registry._check_watch_patterns(
+            ProcessSession(id="p", command="cat notes.txt", watch_patterns=["ws://"]), "x" * (2000 - at) + " " + text + "y" * 3000)
+        return registry.completion_queue.get_nowait()["output"]
+
+    return {"capture": capture, "watch": watch,
+            "truncate": lambda text, at: truncate_head_tail("x" * (400 - at) + "\n" + text + "y" * 3000, 1000)}
+
+
+@pytest.mark.parametrize("surface", ["capture", "watch", "truncate"])
+def test_a_head_cut_anywhere_in_a_url_shows_no_part_of_the_credential(monkeypatch, surface):
+    monkeypatch.setattr("agent.redact._REDACT_ENABLED", True)
+    cut_url, seen = _head_cuts()[surface], set()
+    secret = "Qz7w,Kv9'mJ4x|Lp2s"
+    url = f"ws://h/p?v=1&token={secret}&room=den "
+    for at in range(1, 800 if surface == "capture" else len(url) + 2):  # one offset more each time
+        shown = _terminal(cut_url(url, at))
+        seen.add(shown.partition("ws://")[2].partition("\n")[0])
+        assert not any(secret[i:i + 2] in shown for i in range(len(secret) - 1)), (at, shown[-200:])
+    assert {"h/p?v=1&token=", "h/p?v=1&token=***&room=d"} <= seen  # cuts inside the value and after it
+
+
+def test_a_head_cut_in_a_public_link_and_the_opt_out_are_plain_slices(monkeypatch):
+    from agent.redaction.url_params import url_masked_head
+    monkeypatch.setattr("agent.redact._REDACT_ENABLED", True)
+    text = f"see https://a.example/verify?token={FAKE}"
+    assert url_masked_head(text, 45) == text[:45]
+    monkeypatch.setattr("agent.redact._REDACT_ENABLED", False)
+    text = f"see ws://h.example/p?token={FAKE}"
+    assert url_masked_head(text, 35) == text[:35]
+
+
+@pytest.mark.parametrize("wide", ["", "é" * 4000], ids=["ascii", "wide"])
+def test_a_recovered_log_cut_inside_a_url_shows_no_credential(monkeypatch, tmp_path, wide):
+    from terminal_backends.process_registry import ProcessRegistry, ProcessSession
+    monkeypatch.setattr("agent.redact._REDACT_ENABLED", True)
+    log = tmp_path / "out.log"
+    url = f"ws://h/p?token={FAKE}\n"
+    for shown in range(1, len(url) + 1):
+        log.write_text("line\n" + url + wide + "x" * (10_000 - len(wide.encode()) - shown), encoding="utf-8")
+        session = ProcessSession(id="p", command="cat notes.txt", max_output_chars=10_000, output_log=str(log))
+        ProcessRegistry._load_durable_output(session)
+        assert not any(FAKE[i:i + 4] in _terminal(session.output_buffer) for i in range(len(FAKE) - 3)), shown
+
+
 def test_masking_twice_changes_nothing():
     text = f"ws://h.example/p?token={FAKE}&v=1"
     for surface in (_terminal, _read):
@@ -227,6 +295,31 @@ def test_a_non_public_url_behind_a_public_one_is_masked(text):
     assert _terminal(text.replace("{}", FAKE)) == text.replace("{}", "***")
 
 
+PUBLIC, HUB = f"https://a.example/signin?token={FAKE}", "ws://h.example/warm?v=1&token={}"
+
+
+@pytest.mark.parametrize("surface, mask", SURFACES)
+@pytest.mark.parametrize("text", [
+    "https://a.example," + HUB,                    # a host and no path: the comma ends it
+    "https://a.example, " + HUB,
+    PUBLIC + "," + HUB, HUB + "," + PUBLIC, HUB + ", " + PUBLIC,
+    "ws://h.example/health," + PUBLIC,
+    PUBLIC + "," + HUB + "," + PUBLIC, HUB + "," + PUBLIC + "," + HUB,
+    "https://a.example,https://b.example," + HUB,
+    *(HUB + sep + PUBLIC + sep + HUB for sep in (";", "|", "'", "`", "][", "' '", "<", "\\n")),
+    "https://a.example(" + HUB,
+])
+def test_every_url_in_a_list_is_judged_alone(surface, mask, text):
+    assert surface(text.replace("{}", FAKE)) == text.replace("{}", mask)
+
+
+@pytest.mark.parametrize("surface, mask", SURFACES)
+@pytest.mark.parametrize("value", ["Zq7x,9LmP2kk", "Zq7,Lm9;Pk2|Vw4[Jx8]Rt6", "Zq7x9LmP;view=Kk4Vw8", "Zq7x'9LmP2kk"])
+def test_a_separator_inside_a_credential_leaves_no_tail_of_it(surface, mask, value):
+    for end in ("&v=1", " next", ""):
+        assert surface(f"ws://h.example/p?token={value}{end}") == f"ws://h.example/p?token={mask}{end}"
+
+
 def test_a_public_link_beside_a_non_public_one_stays():
     text = "https://a.example/x?token={} ws://h.example/warm?token={}"
     assert _terminal(text.replace("{}", FAKE)) == f"https://a.example/x?token={FAKE} ws://h.example/warm?token=***"
@@ -242,7 +335,7 @@ def test_replies_and_browser_results_keep_every_link(text):
 
 
 @pytest.mark.parametrize("unit", ["://", "://a?token=", ":\\/\\/", "x?token=1&", "://a?" + "&token=" * 3, "://a?token=)",
-                                  "https://a.example?token=1&", "https://a.example/"])
+                                  "https://a.example?token=1&", "https://a.example/", ",", ",ws", "\\n", ",ws://h?token="])
 def test_repeated_url_parts_are_read_in_linear_time(unit):
     from agent.redaction.url_params import mask_url_param_secrets
 
