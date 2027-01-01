@@ -15,6 +15,7 @@ import contextlib
 import json
 import logging
 import math
+import re
 import sqlite3
 import threading
 import time
@@ -24,7 +25,7 @@ from dataclasses import dataclass, field, replace
 from itertools import accumulate, islice, pairwise
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, TypeGuard, Unpack, cast
 
-from agent.context_compressor import _is_demotable_text
+from agent.context_compressor import _TOOL_RESULT_SUMMARIZERS, _is_demotable_text
 from agent.replay_cleanup import _INTERRUPTED_NOTICES
 from session_rules.recovery import DANGLING_NOTICES
 
@@ -56,6 +57,13 @@ _BIND_BUSY_MS = 250  # how long the binding of a resume waits for another proces
 # The host's resume shows one of these under the id of a tool result whose call was interrupted. Compared whole: a tool
 # can print text that begins the same way.
 _NOTES = frozenset((*_INTERRUPTED_NOTICES, *DANGLING_NOTICES))
+# How the host shows a result it saved to a file: a block with the path and the first lines. An untrusted tool's block
+# stands inside another one, and a hint can follow it. A tool that prints such a block returns it as JSON, on one line.
+_PREVIEW = re.compile(r"^<persisted-output>\nThis tool result was too large \(", re.MULTILINE)
+# What follows the name in the host's one line for a tool it has no format of its own for: a call that was refused, or the
+# arguments and the size of the result.
+_OTHER_TOOL_SUMMARY = re.compile(
+    r"(?: `(?s:.{1,200}?)`)? (?:BLOCKED|awaiting the user's approval), not run|.* \([\d,]+ chars result\)")
 
 _reported: set[tuple[str, ...]] = set()
 _reported_lock = threading.Lock()
@@ -131,6 +139,23 @@ def uids_of(msg: Mapping[str, Any]) -> tuple[str, ...]:
         return (own,)
     others = absorbed if isinstance(absorbed, list) else []
     return tuple(dict.fromkeys([own, *(uid for uid in others if isinstance(uid, str) and uid)]))
+
+
+def _is_preview(content: Any) -> bool:
+    parts = content if isinstance(content, list) else [{"text": content}]
+    return any(isinstance(part, dict) and _PREVIEW.search(str(part.get("text"))) for part in parts)
+
+
+def _is_summary_of_call(text: str, call_id: Any, messages: Iterable[Mapping[str, Any]]) -> bool:
+    """Whether ``text`` is the host's one line for a cleared result of this call. Each form starts with the tool's name in
+    brackets, or its first words (``[todo]`` for ``todo_list``). That is enough for a tool with its own format:
+    none of those heads a result so. Any other tool (a plugin's) can, so there the rest must fit too."""
+    label = re.match(r"\[([^\]\s]+)\](?= )", text)
+    names = {(call.get("function") or {}).get("name")
+             for msg in messages for call in msg.get("tool_calls") or () if call.get("id") == call_id}
+    return label is not None and any(
+        f"{name}_".startswith(f"{label[1]}_") if name in _TOOL_RESULT_SUMMARIZERS
+        else name == label[1] and _OTHER_TOOL_SUMMARY.match(text, label.end()) is not None for name in names)
 
 
 def same_ids(one: Mapping[str, Any], other: Mapping[str, Any]) -> bool:
@@ -647,7 +672,8 @@ class HostUidMixin:
     ) -> None:
         """``uid``: the first text of an id stays, unless it is the host's note that a result is missing and the host
         has the result now. By id the message is stored, so nothing else would ever save the result. What the host
-        leaves in place of a result it cleared is not one. ``stored`` gets the new text, so a second row with the id
+        leaves in place of a result it cleared is not one, and neither is the preview of one it saved to a file, unless
+        the file is read here: either would stay for good. ``stored`` gets the new text, so a second row with the id
         finds no note."""
         if self._config.replay_identity != "uid":
             return
@@ -656,20 +682,25 @@ class HostUidMixin:
             if (not hit or not old or not old["role"] == new.get("role") == "tool"
                     or old["content"] not in _NOTES
                     or (text := normalize_content_value(new.get("content")) or "") in _NOTES
-                    or not _is_demotable_text(text, 0) or self._is_ignored_row(messages[idx])):
+                    or not _is_demotable_text(text, 0) or _is_summary_of_call(text, new.get("tool_call_id"), messages)
+                    or self._is_ignored_row(messages[idx])):
                 continue
             # The file behind a marker is found by the marker as the host wrote it, before redaction; an insert does
             # the same.
             if _is_hermes_persisted_output_marker(sent := normalize_content_value(messages[idx].get("content"))):
-                new = {**new, "content": sent}
+                new = {**new, "content": sent}  # sidecar-exempt: a copy for the store, never replayed
+            elif _is_preview(messages[idx].get("content")):
+                continue
             kept = protect_message_for_ingest(new, config=self._config, hermes_home=self._hermes_home,
                                               session_id=str(old["session_id"]))
             result = normalize_content_value(kept.get("content")) or ""
+            if _is_preview(result):
+                continue
             if self._store.gc_externalized_tool_result(
                 hit.store_id, result,
                 before_commit=lambda conn, store_id: self._archive_chunks_for_messages([store_id], connection=conn),
             ):
-                stored[hit.store_id] = {**old, "content": result}
+                stored[hit.store_id] = {**old, "content": result}  # sidecar-exempt: LCM store row, it has no sidecar column
 
     def _payloads_from(self: LCMEngine, scan_start: int, count: int) -> int:
         """The first of ``count`` rows whose broken output an ingest saves to a file of its own."""
