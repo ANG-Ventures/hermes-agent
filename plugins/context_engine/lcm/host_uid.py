@@ -688,7 +688,7 @@ class HostUidMixin:
             # The file behind a marker is found by the marker as the host wrote it, before redaction; an insert does
             # the same.
             if _is_hermes_persisted_output_marker(sent := normalize_content_value(messages[idx].get("content"))):
-                new = {**new, "content": sent}
+                new = {**new, "content": sent}  # sidecar-exempt: a copy for the store, never replayed
             elif _is_preview(messages[idx].get("content")):
                 continue
             kept = protect_message_for_ingest(new, config=self._config, hermes_home=self._hermes_home,
@@ -700,7 +700,7 @@ class HostUidMixin:
                 hit.store_id, result,
                 before_commit=lambda conn, store_id: self._archive_chunks_for_messages([store_id], connection=conn),
             ):
-                stored[hit.store_id] = {**old, "content": result}
+                stored[hit.store_id] = {**old, "content": result}  # sidecar-exempt: LCM store row, it has no sidecar column
 
     def _payloads_from(self: LCMEngine, scan_start: int, count: int) -> int:
         """The first of ``count`` rows whose broken output an ingest saves to a file of its own."""
