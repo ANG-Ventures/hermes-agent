@@ -1342,7 +1342,7 @@ turned it off. After a start that could not read `state.db`, such a chat has
 send `/yolo` again. The same start also reads a session with no `/yolo` choice in the
 file as off, because you may have turned it off after the file was written: a local
 session started with `--yolo` asks for approval again until you send `/yolo` or the
-gateway restarts and can read `state.db`.
+gateway restarts and reads the session's route from `state.db`.
 
 This is **expected** and does **not** mean your CLI sessions are missing.
 `hermes sessions list`, `/resume`, and the dashboard all read `state.db`,
