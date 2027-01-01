@@ -696,7 +696,8 @@ class GatewayInboundMixin(
         retired = retired_command_notice(_evt_cmd) if _cmd_def_inner is None else None
         waits = _cmd_def_inner is not None and waits_as_prompt(_cmd_def_inner.name, event)
         if (retired or _cmd_def_inner) and not waits:  # a kept setting too: its reply says a restart loses it
-            await note_command_starts(self._delivery_adapter_for(source), event)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+            if not await note_command_starts(self._delivery_adapter_for(source), event):  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+                return True, None
         if retired:
             return True, retired  # renamed: answered mid-run, never queued as the next turn
         if _cmd_def_inner:
@@ -1499,7 +1500,8 @@ class GatewayInboundMixin(
         the (slow, off-loop) rewrite, so a reset during it drops the command, as on the busy path."""
         stop_epoch = self._route_stop_epoch(_quick_key)
         if self._hm_command_acts(event, event.get_command()):
-            await note_command_starts(self._delivery_adapter_for(source), event)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+            if not await note_command_starts(self._delivery_adapter_for(source), event):  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+                return True, None
         _handled, _result, command, canonical = await self._hm_resolve_command(event, source, _quick_key)
         if not _handled and self._is_deferred_setting(canonical, event) and (   # settings pending:
                 (_state := self._peek_session_state(_quick_key)) and _state.conversation.deferred_settings):

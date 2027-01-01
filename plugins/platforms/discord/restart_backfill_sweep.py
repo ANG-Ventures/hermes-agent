@@ -31,8 +31,8 @@ it heard or ran is not given again.
 
 A command, heard live or typed while away, is unfinished until it begins (``note_command_starts``): parked while the
 gateway starts or queued behind a turn when the process died, it is run by the next start. It is written down as
-finished before it acts, so it never runs twice; a kill between the two drops it. One typed while away is not run
-when the state cannot be written (the folder is not writable).
+finished before it acts, so it never runs twice; a kill between the two drops it. One a sweep gives is not run when
+the state cannot be written (the folder is not writable), neither here nor when it begins (``command_starts``).
 
 Cost at start, one request in flight at a time through discord.py's rate limiter: a guild chat costs a request
 (one per 100 messages to read) only when it has a message newer than the last one heard there, a span left
@@ -161,6 +161,27 @@ def event_ids(state: Any, event: Any) -> list[Any]:
     ids = [getattr(getattr(event, "raw_message", None), "id", None), getattr(event, "message_id", None),
            *(getattr(event, "_constituent_message_ids", None) or ()), *getattr(event, "merged_message_ids", ())]
     return ids + state.joined_into(ids)
+
+
+async def command_starts(adapter: Any, event: Any) -> bool:
+    """A typed command is about to act and no transcript will say it ran: on disk first, so no later start runs it.
+    Until here it is unfinished like any message, so one killed while it waited runs at the next start. False when a
+    sweep gave it and that write failed: the disk still says unfinished, so it would run now and again at the next
+    start. It stays unfinished and does not run. One typed live runs all the same: a full disk never blocks /stop."""
+    state, swept, written = adapter._restart_recovery, {}, False
+    try:
+        ids = event_ids(state, event)
+        swept = state.swept(ids)
+        written = not state.settled(ids) or await asyncio.to_thread(state.flush)
+    except Exception:
+        logger.debug("[%s] could not record a command", adapter.name, exc_info=True)
+    if written or not swept:
+        return True
+    for mid, cid in swept.items():
+        state.take(cid, mid)
+    logger.warning("[%s] backfill: the command in message %s was not run: the restart-recovery state could not be "
+                   "written", adapter.name, ", ".join(map(str, swept)))
+    return False
 
 
 async def settle_turn(adapter: Any, event: Any) -> None:

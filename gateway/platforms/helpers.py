@@ -362,12 +362,14 @@ def note_inbound_settled(adapter: Any, event: Any) -> None:
         note(event)
 
 
-async def note_command_starts(adapter: Any, event: Any) -> None:
+async def note_command_starts(adapter: Any, event: Any) -> bool:
     """A typed command is about to act; while it was parked or queued it had not. An adapter that reads its chats
-    again after a restart has that on disk when this returns, so a command runs at most once."""
+    again after a restart has that on disk when this returns, so a command runs at most once. False: the caller must
+    not run it (the adapter gave it again after a restart and could not write that down)."""
     note = getattr(adapter, "note_command_starts", None)
     if inspect.iscoroutinefunction(note) and event.get_command():
-        await note(event)
+        return await note(event) is not False
+    return True
 
 
 async def note_joined(adapter: Any, event: Any) -> None:

@@ -5429,14 +5429,9 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         except Exception:
             logger.debug("[%s] could not record a settled message", self.name, exc_info=True)
 
-    async def note_command_starts(self, event: Any) -> None:
-        """A typed command is about to act and no transcript will say it ran: on disk first, so no later start runs
-        it. Until here it is unfinished like any message, so one killed while it waited runs at the next start."""
-        try:
-            if self._restart_recovery.settled(restart_backfill_sweep.event_ids(self._restart_recovery, event)):
-                await asyncio.to_thread(self._restart_recovery.flush)
-        except Exception:
-            logger.debug("[%s] could not record a command", self.name, exc_info=True)
+    async def note_command_starts(self, event: Any) -> bool:
+        """A typed command is about to act: ``restart_backfill_sweep.command_starts``. False: it must not run."""
+        return await restart_backfill_sweep.command_starts(self, event)
 
     async def note_joined(self, event: Any) -> None:
         """``event`` begins a turn, is steered into one or is stored over a restart: when it stands for several

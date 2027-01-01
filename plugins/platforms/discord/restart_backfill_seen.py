@@ -104,7 +104,7 @@ class SeenChatsState:
         self._gap_gen = 0    # counts gap openings, so a sweep can tell that a session began while it ran
         self._known: set[str] = set()         # the chats with an entry when the newest gap opened
         self._held: dict[int, str] = {}       # message id -> chat: heard or run by this process, not finished
-        self._taken: OrderedDict[int, None] = OrderedDict()  # every id this process heard live or ran
+        self._taken: OrderedDict[int, bool] = OrderedDict()  # every id this process heard live or ran: a sweep gave it
         self._joined: dict[int, int] = {}     # an unfinished message id -> the id its turn's row carries
 
     def _load_seen(self, raw: Any, now: float) -> None:
@@ -213,9 +213,9 @@ class SeenChatsState:
         """``earlier`` belonged to the adapter instance this one replaces in the same process (the gateway builds
         a new one to reconnect): what that one heard, ran and still holds is not unfinished work of a dead process."""
         with earlier._lock:
-            taken, held = list(earlier._taken), dict(earlier._held)
+            taken, held = dict(earlier._taken), dict(earlier._held)
         with self._lock:
-            self._taken.update(dict.fromkeys(taken))
+            self._taken.update(taken)
             self._held.update(held)
             for rec in self._seen.values():
                 rec["o"] -= held.keys()
@@ -273,8 +273,8 @@ class SeenChatsState:
                 self._named_locked(rec, dm_user, None)
         self._writer.schedule()
 
-    def _take_locked(self, cid: str, mid: int, *, hold: bool) -> None:
-        self._taken[mid] = None
+    def _take_locked(self, cid: str, mid: int, *, hold: bool, swept: bool = False) -> None:
+        self._taken[mid] = swept or self._taken.get(mid, False)
         while len(self._taken) > self._MAX_TAKEN:
             self._taken.popitem(last=False)
         self._joined.pop(mid, None)  # it runs by itself now
@@ -316,8 +316,14 @@ class SeenChatsState:
     def take(self, channel_id: Any, message_id: Any) -> None:
         """A sweep is about to run this message: this process holds it from now on."""
         with self._lock:
-            self._take_locked(str(channel_id), _as_id(message_id), hold=True)
+            self._take_locked(str(channel_id), _as_id(message_id), hold=True, swept=True)
         self._writer.schedule()
+
+    def swept(self, message_ids: Iterable[Any]) -> dict[int, str]:
+        """Those of ``message_ids`` that a sweep of this process gave and that are not finished, each with its chat."""
+        with self._lock:
+            return {mid: self._held[mid] for mid in map(_as_id, message_ids)
+                    if mid in self._held and self._taken.get(mid)}
 
     def taken(self, message_id: Any) -> bool:
         """This process heard the message live or ran it: no sweep of this process gives it again."""

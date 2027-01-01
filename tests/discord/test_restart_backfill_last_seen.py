@@ -9,11 +9,14 @@ tests drive the real sweep on a real session store; the chat doubles answer ``hi
 import asyncio
 import time
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
 import tests.e2e.conftest  # noqa: F401  # its discord.py double has to be in place before the plugin is imported
 import discord
+from gateway.platforms.event import MessageEvent
+from gateway.run import GatewayRunner
 from plugins.platforms.discord import restart_backfill_sweep
 from plugins.platforms.discord.adapter import _DiscordRestartRecoveryState
 from tests.discord.test_restart_backfill import (
@@ -845,6 +848,64 @@ async def test_a_command_is_on_disk_as_finished_before_it_acts(home):
 
     after_a_kill = dict(_DiscordRestartRecoveryState(persist_interval_s=3600.0).open_chats()[2])[str(dm.id)]
     assert after_a_kill["c"] == command.id and command.id not in after_a_kill["o"]
+
+
+def _full_disk():
+    raise OSError("no space left on device")
+
+
+@pytest.mark.parametrize("lane", ["idle", "mid-turn", "plugin, mid-turn"])
+@pytest.mark.parametrize("failing", [lambda: False, _full_disk])
+@pytest.mark.asyncio
+async def test_a_recovered_command_does_not_run_when_its_start_cannot_be_written(home, monkeypatch, caplog, lane, failing):
+    """Run, it would run again at the next start: the disk still says unfinished. One typed live runs all the same."""
+    adapter, _store, _db = _build_adapter_with_store(home)
+    dm, ran = _Chat(987171, dm_with=PERSON), []
+    text = "/a-plugin" if lane.startswith("plugin") else "/restart"
+    _finished(adapter._restart_recovery, dm.say(_id(600), "seen"))
+    command = dm.say(_id(20), text)
+
+    async def acts(event, *_rest):
+        ran.append(event.message_id)
+        return True, "ok", None, None
+    monkeypatch.setattr("hermes_cli.plugins.registered_plugin_command", lambda name: name)
+    monkeypatch.setattr("hermes_cli.plugins.plugin_command_runs_mid_turn", lambda name: True)
+    runner = SimpleNamespace(
+        _delivery_adapter_for=lambda source: adapter, _route_stop_epoch=lambda key: 0, _hm_resolve_command=acts,
+        _is_deferred_setting=lambda *args: False, _hm_command_acts=lambda event, name: True,
+        _slash_access_reply=AsyncMock(return_value=None), _dispatch_busy_slash_command=acts,
+        _hm_quick_command=lambda name: (name, None))
+    runner._hm_dispatch_plugin_command = AsyncMock(side_effect=lambda event, *_rest: ran.append(event.message_id) or (True, "ok", None))
+    runner._hm_busy_plugin_command = GatewayRunner._hm_busy_plugin_command.__get__(runner)
+    step = GatewayRunner._hm_dispatch_idle_commands if lane == "idle" else GatewayRunner._hm_busy_slash_or_photo
+
+    async def begins(msg, *, breaks=True):
+        state = adapter._restart_recovery
+        with monkeypatch.context() as broken:
+            if breaks:
+                broken.setattr(state, "flush", failing)
+            event = MessageEvent(text=msg.content, message_id=str(msg.id), source=SimpleNamespace())
+            await step(runner, event, event.source, "key")
+        return True
+    adapter._dispatch_incoming_message = begins
+    _restarted(adapter)
+    _client(adapter, [], dms=[dm])
+
+    await adapter._backfill_missed_messages()
+
+    assert ran == []
+    assert [r.levelname for r in caplog.records if str(command.id) in r.getMessage()] == ["WARNING"]
+
+    live = dm.say(_id(1), text)
+    adapter._note_heard(live)
+    await begins(live)
+    assert ran == [str(live.id)]
+
+    adapter._dispatch_incoming_message = lambda msg: begins(msg, breaks=False)
+    for _start in range(2):  # the disk takes writes again
+        _restarted(adapter)
+        await adapter._backfill_missed_messages()
+    assert ran == [str(live.id), str(command.id)]
 
 
 @pytest.mark.parametrize("typed", ["heard live", "while away"])

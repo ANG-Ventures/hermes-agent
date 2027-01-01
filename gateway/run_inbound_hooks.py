@@ -371,7 +371,8 @@ class GatewayInboundHooksMixin:
         registered = registered_plugin_command(command)
         if not plugin_command_runs_mid_turn(registered):
             return False, None
-        await note_command_starts(self._delivery_adapter_for(source), event)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+        if not await note_command_starts(self._delivery_adapter_for(source), event):  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+            return True, None
         handled, result, _command = await self._hm_dispatch_plugin_command(event, source, registered)
         return handled, result
 
