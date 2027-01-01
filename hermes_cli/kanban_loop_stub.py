@@ -325,7 +325,8 @@ def derive_config(cfg: dict) -> dict:
     """The loop's config: the profile's without cron, gateway, platform and persistence blocks, on the local terminal,
     behind the host's gate. That gate judges every call but the board's, whatever the profile's own hooks match: the
     Studio's gate judges the board calls here. Without ``persistence`` a run home never puts sessions in files of their
-    own: ``send_transcript_home`` brings back only its ``state.db``, and the hosts' backups read run homes raw."""
+    own: ``send_transcript_home`` brings back only its ``state.db`` and its turns, and the hosts' backups read run homes
+    raw."""
     from gateway.config import Platform, platform_value
     platforms = {p.value for p in Platform} | Platform._bundled_plugin_platforms()[0]
     out = {k: v for k, v in cfg.items()
@@ -591,7 +592,7 @@ def _of_no_chat(payloads: list[dict]) -> None:
             session["parent_session_id"] = None
 
 
-def unpack(packed: str, limit: int) -> bytes:
+def unpacked_to(limit: int, packed: str) -> bytes:
     """A store as it was sent. One of more than ``limit`` bytes is refused, and not unpacked further than that."""
     stream = zlib.decompressobj(wbits=31)       # one gzip member, as ``pack_store`` makes it
     store = stream.decompress(base64.b64decode(packed, validate=True), limit + 1)
@@ -640,6 +641,22 @@ def import_transcript(data: bytes, of_a_chat: bool = True) -> tuple[int, int, in
         sent = _parents_first(whole)
     landed = [target.import_moved_session(p, profile_name=os.environ["HERMES_PROFILE"]) for p in sent]
     return landed.count("imported"), landed.count("present"), len(payloads)
+
+
+def _unpacked(packed: str) -> bytes:
+    return gzip.decompress(base64.b64decode(packed, validate=True))
+
+
+def import_turns(sent: dict, host: Optional[str], unpacked: Callable[[str], bytes] = _unpacked) -> None:
+    """Add the turns a run on ``host`` ``sent`` (``pack_turns``) to this profile's Blackbox store, where cost reports and
+    the usage ledger read them: a Claude Duet turn has its dollars nowhere else. Raises when they were not added, also
+    when the host could not read them: the run then still owes them."""
+    if sent.get("turns_unread"):
+        raise OSError(f"the run's turns could not be read: {sent['turns_unread']}")
+    if sent.get("turns") is None:       # the run recorded none
+        return
+    from plugins.blackbox.move import take
+    _log(f"turns: {take(unpacked(sent['turns']), host)} rows added")
 
 
 class Stub:
@@ -749,13 +766,18 @@ class Stub:
         from agent.turn_finalizer import _record_kanban_budget_exhausted
         _record_kanban_budget_exhausted(self.task, msg["used"], msg["max"], logging.getLogger(__name__))
 
-    def landed(self, packed: str) -> tuple[int, int, int]:
-        return import_transcript(gzip.decompress(base64.b64decode(packed, validate=True)))
+    def unpacked(self, packed: str) -> bytes:
+        return _unpacked(packed)
+
+    def landed(self, store: bytes) -> tuple[int, int, int]:
+        return import_transcript(store)
 
     def on_transcript(self, msg: dict) -> bool:
-        """Whether every session of the run's store is in the profile's store now. False never changes the run's exit."""
+        """Whether every session and every turn of the run is in the profile's stores now. False never changes the
+        run's exit."""
         try:
-            added, present, total = self.landed(msg["store"])
+            added, present, total = self.landed(self.unpacked(msg["store"]))
+            import_turns(msg, self.host, self.unpacked)
         except Exception as exc:
             _log(f"transcript refused, it stays on {self.host}: {type(exc).__name__}: {exc}")
             return False

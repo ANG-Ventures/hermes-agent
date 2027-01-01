@@ -193,6 +193,11 @@ def test_a_store_is_not_unpacked_past_its_limit(req, monkeypatch):
         stub = hs.HelperStub(COMMIT, req)
         stub.said = {}
         assert stub.answer({**_packed(bytes(size)), "grant": req["grant"]}) is taken
+        took = []
+        monkeypatch.setattr("plugins.blackbox.move.take", lambda data, _host: took.append(len(data)) or 1)
+        stub.filed = False          # its turns come in the same request, packed the same way
+        assert stub.answer({**_packed(b""), "turns": _packed(bytes(size))["store"], "grant": req["grant"]}) is taken
+        assert took == [size] * taken
     with pytest.raises(ValueError, match="9 sessions"):
         hs.loop._of_no_chat([{"session": {"id": str(n)}} for n in range(9)])
 

@@ -197,9 +197,12 @@ class HelperStub(loop.Stub):
         self.filed = True
         return super().on_transcript(msg)
 
-    def landed(self, packed: str) -> tuple[int, int, int]:
+    def unpacked(self, packed: str) -> bytes:
+        return loop.unpacked_to(kanban_helper_box.FILE_MAX, packed)
+
+    def landed(self, store: bytes) -> tuple[int, int, int]:
         """Its shell can write in that store, so what it brings is small, few sessions, and no chat's."""
-        return loop.import_transcript(loop.unpack(packed, kanban_helper_box.FILE_MAX), of_a_chat=False)
+        return loop.import_transcript(store, of_a_chat=False)
 
     def ended(self, rc: int, **_output: Any) -> int:
         if not self.started and 0 <= rc != 255:

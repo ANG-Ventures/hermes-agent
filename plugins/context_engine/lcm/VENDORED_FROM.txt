@@ -170,6 +170,10 @@ FORK SURFACE PRESERVED (do not "clean up" — each is deliberate):
     Its cost (t_378b8346, 2026-12-29): user rows are looked up by reconcile.py `_user_row_lookup_key` (the whole text, not
     the first paragraph), and a resume waits `_BIND_BUSY_MS` for the write lock, not the connection's 30 s.
     Notes (t_f623e02d, 2026-12-31): host_uid.py `_put_results_over_notes`, called from reconcile.py `_count_changed_texts`.
+    Made-up results (t_fd42e3ac, 2027-01-01): a tool row the host marks `_projected_orphan` is never stored. reconcile.py
+    `_is_left_out_of_the_store` and `_rows_to_store` ask `is_projected_orphan`; host_uid.py `_rows_to_compare` keeps such a
+    row from the text matcher and the overlap guards, unless the store has a copy from before. A refresh that drops it
+    stores the notice again and sends its session to text; canary tests/context_engine/test_lcm_projected_orphan.py fails.
     Origin (t_5204e295, 2026-12-28): compaction.py `CompactionMixin._emit_row` runs before reconcile.py's and puts the
     host's `origin` on a user row the engine writes: `summary`, or `context_note` for a kept objective or a note. A
     refresh that drops it leaves those rows without one; canary tests/agent/test_origin_producers.py fails.
