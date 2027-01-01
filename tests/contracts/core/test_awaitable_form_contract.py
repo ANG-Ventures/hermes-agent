@@ -29,7 +29,7 @@ _REPOSITORIES = (
 _CONTEXT_VERBS = {("messages", "read_snapshot")}
 # The verbs that stream rows lazily: awaited whole they would hold every row at once and could not stop early.
 _STREAMED_VERBS = {
-    ("messages", "terminal_tool_call_payloads"), ("messages", "blocked_tool_result_payloads"), ("messages", "spillover_reference_rows"),
+    ("messages", "terminal_tool_call_payloads"), ("messages", "blocked_tool_result_payloads"),
 }
 
 

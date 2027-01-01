@@ -9,7 +9,7 @@ from persistence.conversation.messages import NewMessage
 from persistence.conversation.sessions import NewSession
 from persistence.core.errors import TransientStoreError
 from persistence_assembly import open_persistence, profile_scope
-from tools.results import _sweep_archive_dir, referenced_archive_refs
+from tools.results import _sweep_archive_dir, referenced_spillover_names
 
 
 @pytest.fixture
@@ -36,23 +36,23 @@ def _old_archives(home):
 
 def test_sweep_removes_only_unreferenced_files_past_the_old_row_cap(busy_home):
     """Past 20,000 referencing rows the set is still read whole, so an orphan is swept and referenced files stay."""
-    assert referenced_archive_refs(busy_home) == {f"cache/pruned/{i}.json" for i in range(20_001)}
+    names = [f"{i}.json" for i in range(20_001)]
+    assert referenced_spillover_names(busy_home / "cache/pruned", [*names, "orphan.json"]) == set(names)
     archive_dir = _old_archives(busy_home)
     assert _sweep_archive_dir(archive_dir, time.time() - 3600) == 1
     assert {p.name for p in archive_dir.iterdir()} == {"0.json", "20000.json"}
 
 
 @pytest.mark.parametrize("error", [TransientStoreError, OSError])
-def test_mid_iteration_error_keeps_every_archive(busy_home, monkeypatch, error):
-    """A read that fails part-way answers "unknown": the sweep fails closed and keeps every file."""
+def test_a_failed_read_keeps_every_archive(busy_home, monkeypatch, error):
+    """A read that fails answers "unknown": the sweep fails closed and keeps every file."""
     from persistence.sqlite.conversation.messages import SQLiteMessageRepository
 
-    def failing_rows(self):
-        yield ("cache/pruned/0.json", None)
+    def failing(self, names):
         raise error("synthetic read failure")
 
-    monkeypatch.setattr(SQLiteMessageRepository, "spillover_reference_rows", failing_rows)
+    monkeypatch.setattr(SQLiteMessageRepository, "archives_named", failing)
     archive_dir = _old_archives(busy_home)
-    assert referenced_archive_refs(busy_home) is None
+    assert referenced_spillover_names(archive_dir, ["orphan.json"]) is None
     assert _sweep_archive_dir(archive_dir, time.time() - 3600) == 0
     assert {p.name for p in archive_dir.iterdir()} == {"0.json", "20000.json", "orphan.json"}
