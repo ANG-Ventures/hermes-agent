@@ -13036,15 +13036,15 @@ def complete_task(
     candidate = get_task(conn, task_id)
     # An external close also takes a ``triage`` card: the external-wait card
     # parked there by a block loop is exactly what the verb exists to end.
-    closable = ('running', 'ready', 'blocked', 'review') + (('triage',) if external else ())
+    closable = ('running', 'ready', 'blocked', 'review') + (('triage',) if external else ()) \
+        + (('todo',) if _operator_todo(candidate) else ())
     # An operator closes a ``scheduled`` card in one step (t_63ebf58b): no unblock first, so no
     # lifecycle-repair review_requested and no park-return wake for a card that is done seconds later.
     # t_83fe8bf2: and a ``triage`` card too: one routed to triage after its PR merged needed a hand archive.
     if scheduled_ok and expected_run_id is None:
         closable += ('scheduled', 'triage')
-    if candidate is None or expect_status not in (None, candidate.status) or (candidate.status not in closable and not _operator_todo(candidate)):
-        return False
-    if expected_run_id is not None and candidate.current_run_id != expected_run_id:
+    if candidate is None or expect_status not in (None, candidate.status) or candidate.status not in closable \
+            or (expected_run_id is not None and candidate.current_run_id != expected_run_id):
         return False
     # A card parked from review closes as the review approval the unblock+complete pair recorded.
     parked_review = (candidate.status == "scheduled"
@@ -13585,7 +13585,7 @@ def complete_task(
                                   + [pr for pr in routed_own if pr.lower() not in have])
     from hermes_cli import kanban_ran_on as _kro   # before the write lock
     acceptance = _dry.gate(prepare_acceptance, conn, task_id, expected_run_id, metadata, superseded=content_survivors,
-                           routed=routed_own, abandoned=bind_abandoned, query_fn=_closed_query)
+                           routed=routed_own, abandoned=bind_abandoned, query_fn=_closed_query, closable=closable)
     if acceptance is False:
         return False
     with _krec.journal_at_commit(conn, task_id), write_txn(conn):
@@ -24851,6 +24851,7 @@ def explain_complete_refusal(
     task_id: str,
     *,
     expected_run_id: Optional[int] = None,
+    expect_status: Optional[str] = None,
 ) -> str:
     """Why ``complete_task`` returned False, in one clause, read after the fact.
 
@@ -24880,6 +24881,8 @@ def explain_complete_refusal(
     if task.status not in closable and not _operator_todo(task):
         return (f"status is {task.status!r}; complete needs running/ready/blocked/review "
                 f"(scheduled or triage from an operator, or todo on a human-assigned operator card)")
+    if expect_status not in (None, task.status):
+        return f"status is {task.status!r}, not the expected {expect_status!r}"
     if expected_run_id is not None and task.current_run_id != expected_run_id:
         return (
             f"run {expected_run_id} is no longer the current run "
@@ -24887,22 +24890,15 @@ def explain_complete_refusal(
         )
     if not _parents_satisfied(conn, task_id):
         return "a parent task is not done"
-    # The PR acceptance gate refuses by recording a receipt as the card's newest event;
-    # name it instead of guessing at a race (t_b5b407c8).
-    last = conn.execute(
-        "SELECT kind, payload FROM task_events WHERE task_id = ? ORDER BY id DESC LIMIT 1",
-        (task_id,),
-    ).fetchone()
-    if last is not None and last["kind"] == "pr_acceptance":
-        try:
-            receipt = json.loads(last["payload"] or "{}")
-        except (TypeError, ValueError):
-            receipt = {}
-        if not receipt.get("ok"):
-            stage = f" at stage '{receipt['stage']}'" if receipt.get("stage") else ""
-            return (f"PR acceptance refused ({receipt.get('classification', 'unknown')}{stage}): "
-                    f"{receipt.get('detail') or ''} {receipt.get('recovery') or ''}").strip()
-    return f"refused while status is {task.status!r} (state changed concurrently?)"
+    from hermes_cli.kanban_pr_acceptance_store import recorded_refusal
+    recorded = recorded_refusal(conn.execute(
+        "SELECT kind, payload FROM task_events WHERE task_id = ? ORDER BY id DESC LIMIT 1", (task_id,)).fetchone())
+    if recorded:
+        return recorded
+    # Every refusal with a standing cause is named above; what is left is a status, run or contract that moved
+    # between the first check and the write.
+    return (f"the card changed while the close was being checked (now status is {task.status!r}); "
+            "nothing was written, run it again")
 
 
 def latest_summary(conn: sqlite3.Connection, task_id: str) -> Optional[str]:

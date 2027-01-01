@@ -326,6 +326,14 @@ class StreamDeliveryMixin:
         self._deliver_interim(visible, already_streamed=False, record=[visible])
         note_first_output(self, "commentary")
 
+    def _emit_progress_note(self, text: str) -> None:
+        """Deliver one Claude progress note (``agent/progress_notes.py``) as an interim message."""
+        visible = self._visible_commentary(text)
+        if not visible or self._interim_text_was_delivered(visible):
+            return
+        self._enqueue_stream_hook("on_interim_message", text=visible, already_streamed=False)
+        self._deliver_interim(visible, already_streamed=False, record=[visible])
+
     def _emit_interim_assistant_message(self, assistant_msg: dict[str, Any]) -> None:
         """Surface a real mid-turn assistant commentary message to the UI layer. Does NOT set
         ``_response_was_previewed`` ("the final response was shown") — the CLI would then suppress a

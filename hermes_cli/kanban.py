@@ -329,7 +329,7 @@ def _boards_sub(args: argparse.Namespace) -> str:
     return getattr(args, "boards_action", None) or "list"
 
 
-_BACKFILL_HOMES = "`python -m hermes_cli.kanban_db_notify backfill-homes --board <slug>` (--apply to write)"
+_BACKFILL_HOMES = "`python -m hermes_cli.kanban_db_notify backfill-homes --board <slug>` (open cards only; --apply to write)"
 # Verbs of which one flag is left: verb -> (that flag's dest, what replaced the rest).
 _REMOVED_WITHOUT = {
     "notify-repair": ("dedupe", "a subscription records its conversation when it is written; for a board from before "
@@ -4000,7 +4000,7 @@ def _cmd_complete(args: argparse.Namespace) -> int:
                     continue
                 print(
                     f"cannot complete {tid}: "
-                    f"{outcome or kb.SqliteRecordStore(conn).explain_complete_refusal(tid, expected_run_id=_worker_run_id_for(tid))}",
+                    f"{outcome or kb.SqliteRecordStore(conn).explain_complete_refusal(tid, expected_run_id=_worker_run_id_for(tid), expect_status=getattr(args, 'expect_status', None))}",
                     file=sys.stderr,
                 )
             else:
@@ -5487,7 +5487,7 @@ def _cmd_notify_repair_dedupe(args: argparse.Namespace) -> int:
         gone = ", ".join(f"{d['platform']}:{d['chat_id']}" for d in r["dropped"])
         print(f"  {board}{r['task_id']}  keep {r['kept']['platform']}:{r['kept']['chat_id']}"
               f" ({r['reason']})  {verb} {gone}")
-        return rc
+    return rc
 
 
 def _cmd_log(args: argparse.Namespace) -> int:

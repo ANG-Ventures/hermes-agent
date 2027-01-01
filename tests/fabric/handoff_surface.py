@@ -68,7 +68,8 @@ HOST_PIN = "gateway/host_pin.py"
 #: The modules that own the hand-over's files: a function of theirs that writes a file is a primitive.
 OWNERS = (STUB, HOST_PIN)
 #: The constants that name the hand-over's files, in ``OWNERS``. Their values are read from the code.
-HANDOVER_FILES = ("PLACED_FILE", "PLACED_DAMAGED", "SILENT_FILE", "UNSEEN_DIR", "MIRRORED_DIR", "MIRROR_LOCK")
+HANDOVER_FILES = ("PLACED_FILE", "PLACED_DAMAGED", "SILENT_FILE", "UNSEEN_DIR", "LOOKS_DIR", "MIRRORED_DIR",
+                  "MIRROR_LOCK")
 #: Reads the placed file and moves one it cannot read aside. Its callers are listed, and are not writers for it.
 MOVES_ASIDE = "was_placed"
 #: Where a module that touches the hand-over's files can be: the roots the tree is searched under.

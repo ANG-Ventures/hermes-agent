@@ -126,11 +126,11 @@ def resolve_wake_participant(
     """Pick the participant a kanban wake should be delivered as.
 
     This is the *prevention* half of the phantom-session fix. #555 made an
-    identity-less ``kanban_notify_subs`` row RECOVERABLE (``add_notify_sub``
-    backfills, ``notify-repair`` collapses existing rows); it did not stop the
-    wake itself from opening a user-less session key in the meantime. Every
+    identity-less ``kanban_notify_subs`` row RECOVERABLE (a later
+    ``add_notify_sub`` that carries the identity backfills it); it did not stop
+    the wake itself from opening a user-less session key in the meantime. Every
     identity-less row still mints the bare key on its FIRST wake, before any
-    repair can run.
+    backfill can run.
 
     So resolve at the point of harm instead: when the row names no participant
     but the gateway's own live routing index shows exactly ONE per-user session
@@ -149,7 +149,7 @@ def resolve_wake_participant(
       session. Never fabricate an identity.
     * two or more -> ``None``. A shared channel has no single right answer, and
       picking one would route a system notification into some human's private
-      per-user session. Same refusal ``notify-repair`` already makes.
+      per-user session.
 
     Pure and side-effect free so the decision is testable without a gateway;
     the caller owns the evidence (``_live_chat_participants``) and the write.
@@ -1662,9 +1662,8 @@ class GatewayKanbanWatchersMixin:
         """Complete identities the gateway has resolved for this chat.
 
         Evidence for :func:`resolve_wake_participant`. Read from the live
-        ``session_store`` routing index — the same structure ``notify-repair``
-        mines out of ``state.db``'s ``gateway_routing`` table, except in-process
-        and current, so a wake can use it BEFORE a repair pass ever runs.
+        ``session_store`` routing index, which is in-process and current, so a
+        wake can use it before its session key is built.
 
         Only entries whose key shape proves the required identity count.
         Deliberately narrow:
@@ -2361,8 +2360,8 @@ class GatewayKanbanWatchersMixin:
                     # notify. The subscription row is not changed.
                     wake_downgrade = None
                     # t_b7b31563: a human-owned card's wake weighs the lane
-                    # and the dispatcher's proc_paused state, not load1 alone,
-                    # and a downgrade of a handback kind is DEFERRED below.
+                    # and the dispatcher's proc_paused state, not load1 alone.
+                    # Every downgraded wake is DEFERRED below (t_3df05052).
                     _defer_owner = _defer.human_owner(task, d["events"])
                     _defer_pending = False
                     # api_server has no push channel: its wake self-post IS
@@ -2988,7 +2987,7 @@ class GatewayKanbanWatchersMixin:
                         # owner never wakes either. Withheld only once its receipt is
                         # persisted; a failed write (locked board) wakes as before.
                         _noise = dict(d.get("wake_noise") or {})
-                        if _noise and (wake_agent or _defer_pending):
+                        if _noise and (wake_agent or wake_downgrade):
                             for ev in d["events"]:
                                 if ev.id in _noise and ev.kind in _WAKE_KINDS and ev.id not in _self_ids \
                                         and not await _to_thread_process_service(
@@ -3003,17 +3002,11 @@ class GatewayKanbanWatchersMixin:
                             }
                             # t_b7b31563: a deferred wake builds its text here
                             # too; it is parked (not delivered) further down.
-                            if (wake_agent or _defer_pending)
-                            # load-exempt: only the auto events, for the child; the
-                            # rest still go nowhere (cleared below if no claim takes them).
-                            else ({ev.id: ev.kind for ev in d["events"] if ev.id in d["auto"]
-                                   and ev.kind in _WAKE_KINDS and ev.id not in _self_ids
-                                   and ev.id not in _suppressed_ids and ev.id not in _noise}
-                                  if _ah_load_exempt else {})
+                            if (wake_agent or wake_downgrade) else {}
                         )
                         from gateway import kanban_wake_freshness as _fresh
                         _wake_kinds = await _fresh.live_kinds(board_slug, sub["task_id"], d["events"], _wake_evs)
-                        await _defer.settle_filtered(d, _wake_evs, _wake_kinds, recorded, wake_downgrade, _defer_pending)
+                        await _defer.settle_filtered(d, _wake_evs, _wake_kinds)
                         if wake_agent and (_self_ids or _suppressed_ids) and not _wake_kinds:
                             logger.info(
                                 "kanban notifier: wake skipped for %s on %s/%s: %s",
@@ -3139,36 +3132,23 @@ class GatewayKanbanWatchersMixin:
                             _wake_kinds = await _ah.notifier_dispatch(
                                 self, d, sub, board_slug, task, _wake_kinds, _synth,
                             )
+                            if not _wake_kinds:     # a helper has all of it
+                                await _defer.retire(self, d)
                             if d.get("held"):
                                 await _settle.withhold_claimed(d)
                                 await finish_wakes(d, "handled", {i for i, kind in _wake_evs.items()
                                     if kind not in _wake_kinds or d["suppressed"].get(i) == "boomerang-claimed"})
-                        if _ah_load_exempt and not (wake_agent or _defer_pending):
-                            # whatever no claim took stays a notify, as today (INV-6 at load)
-                            _wake_kinds = set()
-
-                        if _defer_pending and _wake_kinds and not wake_agent:
-                            # t_b7b31563: park the downgraded human-owner
-                            # wake; kanban_wake_defer.tick fires it when the
-                            # gate clears or the ceiling passes. The passive
-                            # line above was delivered as usual.
+                        if wake_downgrade and _wake_kinds:
+                            # t_b7b31563, t_3df05052: park the downgraded wake;
+                            # kanban_wake_defer.tick fires it when the gate
+                            # clears or the ceiling passes. The passive line
+                            # above was delivered as usual.
                             try:
-                                await _defer.record(
-                                    self, board=board_slug, sub=sub,
-                                    wake_refs=list(d.get("held", {}).values()),
-                                    sub_profile=sub_profile or None,
-                                    cursor=int(d["cursor"]), kinds=_wake_kinds,
-                                    text=_synth, reason=str(wake_downgrade),
-                                    owner=str(_defer_owner),
-                                    # Only a session verified to be the human
-                                    # owner's; the creator may be the agent.
-                                    home_sid=await asyncio.to_thread(
-                                        _defer.read_verified_home_sid, _kb, board_slug,
-                                        str(_defer_owner),
-                                        getattr(task, "session_id", None) if task else None,
-                                    ),
+                                await _defer.park(
+                                    self, d, _kb, task=task, sub_profile=sub_profile or None, text=_synth,
+                                    waking={i: k for i, k in _wake_evs.items() if k in _wake_kinds},
+                                    reason=str(wake_downgrade), owner=_defer_owner, for_human=_defer_pending,
                                     session_key=_session_key,
-                                    event_ts=max((ev.created_at for ev in d["events"]), default=None),
                                 )
                             except OSError as _persist_exc:
                                 # The deferred wake is not durable: do not
@@ -3182,7 +3162,6 @@ class GatewayKanbanWatchersMixin:
                                 await finish_wakes(d, "retry")
                                 await _settle.put_back(self, d)
                                 continue
-                            d.get("held", {}).clear()  # record committed the generations
                             _wake_kinds = set()
 
                         async def _failed_wake(label, exc):
@@ -3218,6 +3197,7 @@ class GatewayKanbanWatchersMixin:
                                         wake_kind="kanban",
                                     )
                                 _owner.mark_red_carried(self, board_slug, sub, _red_ids, recorded, d)
+                                await _defer.retire(self, d)
                                 logger.info(
                                     "kanban notifier: woke agent for %s on %s/%s profile=%s events=%s",
                                     sub["task_id"], platform_str, sub["chat_id"], sub_profile or "default", _wake_kinds,
@@ -3258,6 +3238,7 @@ class GatewayKanbanWatchersMixin:
                                     _seen = _ow_home.runner_state(self).red_seen
                                     for _rid in _red_ids:
                                         _ns.note_red_seen(_seen, (d.get("red_keys") or {}).get(_rid) or (), time.time())
+                                await _defer.retire(self, d)
                                 return
 
                             _source, _wake_identity = await off_loop(
@@ -3309,6 +3290,7 @@ class GatewayKanbanWatchersMixin:
                                 ) else "result",
                             )
                             _owner.mark_red_carried(self, board_slug, sub, _red_ids, recorded, d)
+                            await _defer.retire(self, d)
                             logger.info(
                                 "kanban notifier: woke agent for %s on %s/%s profile=%s events=%s",
                                 sub["task_id"], platform_str, sub["chat_id"], sub_profile or "default", _wake_kinds,

@@ -6,12 +6,12 @@ DEFERRED, never dropped". Incident 05:38 PT the same day: the notifier logged
 ``review_requested`` handoff to ``human:apollo``. The passive line posted, no
 agent turn ran, and the chain sat 25 minutes until Ace spoke.
 
-Mechanism: when the contention gate downgrades a wake whose event kind is in
-:data:`DEFER_KINDS` and whose reviewer/owner is a human session
-(``human:<name>`` assignee or reviewer), the notifier writes a PENDING row
-here instead of forgetting the wake. Every notifier poll :func:`tick`
+Mechanism: when the contention gate downgrades a wake, the notifier writes a
+PENDING row here instead of forgetting it (:func:`park`; every kind and owner
+since t_3df05052, before that only the :data:`DEFER_KINDS` of a card whose
+reviewer/owner is a human session, ``human:<name>``). Every notifier poll :func:`tick`
 re-evaluates the rows and fires the wake when the gate clears (the same
-``WakeGate.downgrade_reason`` read, ``human_owner=True``) OR when the row is
+``WakeGate.downgrade_reason`` read as at the downgrade) OR when the row is
 older than ``kanban.wake_defer_ceiling_s`` (default 1200 s), whichever comes
 first. The fired wake carries the ORIGINAL synthetic handoff text (#70752
 contract) plus one line ``(deferred Nm under <reason>)``.
@@ -24,6 +24,11 @@ session's chat source in the owner profile's state.db (see
 board), a delegate child, a cron, or a session-less script is not the owner
 taking a turn (Prism 1a09cf36846b, 7d9c8fa1f2ee, cb8149c5fbc5). A
 delivery failure keeps the row for the next poll.
+
+With ``records.owed_wakes`` *on* the owner side may send the wake of a card no
+human owns first (``owner_may_claim``): it takes the receipt, and the row here
+ends. Each event gets a ``deferred`` row in the release log with the reason, and
+one for its end.
 
 State: ``<HERMES_HOME>/gateway/kanban_pending_wakes.json`` (the same durable
 gateway state dir as the owner-wake ledger; fsync + rename), so a restart
@@ -70,7 +75,6 @@ DEFAULT_CEILING_S = 1200
 # ``triage`` = block_loop_detected (the notifier's "routed to TRIAGE" line);
 # ``needs_input`` arrives as a ``blocked`` event with payload kind needs_input.
 DEFER_KINDS = frozenset({"review_requested", "blocked", "block_loop_detected"})
-DEFER_TEXT_KINDS = DEFER_KINDS
 _STATE_LOCK = threading.Lock()
 
 
@@ -229,7 +233,8 @@ class PendingWakes:
 
     def add(self, *, board: Optional[str], sub: dict, sub_profile: Optional[str], cursor: int,
             kinds: Iterable[str], text: str, reason: str, owner: str, home_sid: Optional[str],
-            session_key: str, event_ts: Any, now: Optional[float] = None, wake_refs=None) -> dict:
+            session_key: str, event_ts: Any, now: Optional[float] = None, wake_refs=None, events: Iterable = (),
+            owner_may_claim: bool = False, red_keys: Iterable[str] = ()) -> dict:
         from hermes_cli.kanban_coordinator import away
 
         now = time.time() if now is None else now
@@ -260,6 +265,10 @@ class PendingWakes:
             # clock: the owner has been waiting since then.
             "first_seen": float(existing["first_seen"]) if existing else now,
         }
+        row.update({k: v for k, v in (
+            ("events", [list(e) for e in events]),      # [id, kind]: a release row each
+            ("owner_may_claim", owner_may_claim),       # kanban_wakes._save_pending
+            ("red_keys", list(red_keys))) if v})
         # A board on another computer: this one's path means nothing to the home that reads the row.
         if (pin := claim_pin()) and away() is None:
             row["db_pin"] = pin
@@ -277,6 +286,10 @@ class PendingWakes:
             if "_wake_key" in sub:
                 row["sub"]["_wake_key"] = session_key
             row["wake_refs"] = (existing or {}).get("wake_refs", []) + wake_refs
+            if owner_may_claim:     # an older receipt would send this text again after the owner side sent it
+                ids = {ref[0] for ref in wake_refs}     # one of the same event, added again after a restart, is no older
+                row["replaced_refs"] = [ref for ref in (existing or {}).get("wake_refs", ()) if ref[0] not in ids]
+                row["wake_refs"] = wake_refs
         if existing and "_wake_key" in row["sub"]:
             # The key of the part that did not go by the stored chat, for when that chat or its record is gone. A
             # receipt says nothing about it: *shadow* and an import give that part one too.
@@ -419,7 +432,7 @@ def owner_acted(conn: sqlite3.Connection, row: dict,
     (Prism 1a09cf36846b), nor is the card's home session unless it passes the
     same check (Prism dfc7f883625d).
     """
-    owner = str(row.get("owner") or "")
+    owner = str(row.get("owner") or "")     # empty: the card names no person, only the chat's own session counts
     home_sid = str(row.get("home_sid") or "") or None
     task_id = row["task_id"]
     try:
@@ -442,7 +455,7 @@ def owner_acted(conn: sqlite3.Connection, row: dict,
                 author = payload.get("author") if isinstance(payload, dict) else None
                 if str(author or "").rstrip().endswith(SUBAGENT_AUTHOR_MARKER.strip()):
                     continue  # a delegate child's comment is never the owner (cb8149c5fbc5)
-                if _is_human(author) and (
+                if owner and _is_human(author) and (
                     not _owner_label(owner) or _ns.same_operator(author, owner)
                 ):
                     # A ``human:<name>`` author needs the operator token; for a
@@ -451,7 +464,7 @@ def owner_acted(conn: sqlite3.Connection, row: dict,
                 if author:
                     profiles.append(author)
             if any(_session_is_owner(conn, sid, p, owner, home_sid, human) for p in profiles):
-                return f"owner {owner} wrote {r['kind']} (event {r['id']})"
+                return f"owner {owner or 'session'} wrote {r['kind']} (event {r['id']})"
     except sqlite3.Error as exc:
         logger.debug("kanban wake deferred: event read for %s failed: %s", task_id, exc)
     return None
@@ -624,6 +637,7 @@ async def record(runner: Any, **fields: Any) -> dict:
     if refs:
         fields["wake_refs"] = [[w, gen + 1, n] for w, gen, n in refs]
     row = state.add(**fields)
+    gone = [e for e in (previous or {}).get("events") or () if e not in row.get("events", ())]
     try:
         from hermes_cli import kanban_wakes
         from gateway.kanban_owner_wake import _active_profile
@@ -644,6 +658,9 @@ async def record(runner: Any, **fields: Any) -> dict:
         else:
             state.rows[key] = previous
         raise
+    if gone:    # one text per card: this later wake takes the earlier one's place
+        await asyncio.to_thread(_fresh.log_deferred, row, "replaced", _fresh.REPLACED, reason="a later event of the card",
+                                events=gone)
     logger.info(
         "kanban wake deferred for %s on %s/%s: %s (cursor %d); fires when the gate clears "
         "or after %ds",
@@ -653,18 +670,72 @@ async def record(runner: Any, **fields: Any) -> dict:
     return row
 
 
-async def settle_filtered(d, events, kinds, recorded, wake_downgrade, defer_pending):
+async def park(runner: Any, d: dict, kb: Any, *, task: Any, sub_profile: Optional[str], text: str, waking: dict,
+               reason: str, owner: Optional[str], for_human: bool, session_key: str) -> None:
+    """Defer the wake of the events *waking* (id -> kind) of the notifier's batch *d*, and write their release rows.
+
+    ``for_human``: the handback of a human-owned card, which is this wake's alone. Any other may also go out from the
+    owner side, which no host load holds back: the board's receipt says who came first, or with ``records.owed_wakes``
+    not *on*, ``kanban_owner_wake.is_sent``. Raises as :func:`record`."""
+    import asyncio
+
+    board, sub, held = d.get("board"), d["sub"], d.get("held") or {}
+    events = [[i, k] for i, k in waking.items() if i not in (d.get("suppressed") or ())]
+    if not events:
+        return
+    if owner:   # only a session verified to be the human owner's; the creator may be the agent
+        home_sid = await asyncio.to_thread(read_verified_home_sid, kb, board, owner,
+                                           getattr(task, "session_id", None) if task else None)
+    else:       # the session this wake goes to; owner_acted checks that a person drives it
+        from gateway.kanban_owner_wake import subscription_entry
+
+        home_sid = getattr(await off_loop(runner, subscription_entry, runner, sub), "session_id", None)
+    await record(
+        runner, board=board, sub=sub, sub_profile=sub_profile, cursor=int(d["cursor"]), text=text, reason=reason,
+        kinds={k for _, k in events}, events=events, owner=str(owner or ""), owner_may_claim=not for_human,
+        wake_refs=[held[i] for i, _ in events if i in held], home_sid=home_sid,
+        red_keys=sorted({k for i, _ in events for k in (d.get("red_keys") or {}).get(i) or () if k}),
+        session_key=session_key, event_ts=max((ev.created_at for ev in d["events"]), default=None))
+    for i, _ in events:    # record committed the generations
+        held.pop(i, None)
+    await asyncio.to_thread(_fresh.log_deferred, {"board": board, "task_id": sub["task_id"], "events": events},
+                            reason=reason)
+
+
+async def retire(runner: Any, d: dict) -> None:
+    """A later event of the card than the one that waits here has had its turn for the subscription of *d*, or a helper
+    took it: the waiting one is older news and takes none, as when the later event is deferred too (:func:`record`).
+    Never raises: that turn is out, and what cannot be ended now is sent once more at most."""
+    import asyncio
+    from gateway.kanban_watchers_notifier import finish_pending
+
+    try:
+        state = await asyncio.to_thread(_state, runner)
+        key = row_key(d.get("board"), d["sub"])
+        row = state.rows.get(key)
+        if row is None:
+            return
+        # After a restart it can wait for an event of *d* itself, whose receipt this delivery settles.
+        now, mine = {ev.id for ev in d["events"]}, {ref[0] for ref in (d.get("held") or {}).values()}
+        row = {**row, "events": [e for e in row.get("events") or () if e[0] not in now],
+               "wake_refs": [ref for ref in row.get("wake_refs") or () if ref[0] not in mine]}
+        await finish_pending(row, "dropped")
+        state.rows.pop(key, None)
+        state.unimported.discard(key)
+        state.unlisted.discard(key)
+        await asyncio.to_thread(_fresh.log_deferred, row, "replaced", _fresh.REPLACED, reason="a later event of the card")
+        await asyncio.to_thread(state.write)    # a failed write is tried again by the tick
+    except Exception as exc:  # health: allow BLE001 -- see above
+        logger.warning("kanban wake deferred: the earlier wake of %s is not ended: %s", d["sub"]["task_id"], exc)
+
+
+async def settle_filtered(d, events, kinds):
     from gateway.kanban_watchers_notifier import finish_wakes
 
     if d.get("held"):
         handled = {i for i, why in d["suppressed"].items() if why == "boomerang-claimed"}
         await finish_wakes(d, "handled", handled)
-        live_ids = {i for i, kind in events.items() if kind in kinds}
-        if recorded and wake_downgrade and not defer_pending:
-            # A passive line is not a turn. Leave the owner's fallback claimable,
-            # without replaying the notifier's downgraded batch every poll.
-            await finish_wakes(d, "deferred", d["held"].keys() - live_ids, reason="owner-only")
-        await finish_wakes(d, "dropped", d["held"].keys() - live_ids)
+        await finish_wakes(d, "dropped", d["held"].keys() - {i for i, kind in events.items() if kind in kinds})
 
 
 async def _still_held(row) -> dict:
@@ -752,7 +823,7 @@ async def _send_wake(runner, adapter, plat, row, sub, profile, text, on):
         return
     sub, key, source = await _wake_route(runner, plat, adapter, row, sub, profile, on)
     card = _fresh.card_entry(row.get("board") or None, row["task_id"], row.get("kinds") or (), row.get("event_ts"), text,
-                             db_pin=row.get("db_pin"))
+                             events=[i for i, _ in row.get("events") or ()], db_pin=row.get("db_pin"))
     await deliver_wake(
         adapter, text=text, session_id=key, source=source, wake_kind=KANBAN,
         metadata={**wake_meta(sub=kanban_wake_sub(row.get("kinds") or ()), card_id=row["task_id"]),
@@ -773,6 +844,7 @@ async def _send_failed(runner, state, key, row, exc) -> bool:
     refs = row["wake_refs"]
     if isinstance(exc, StoredRouteGone) and min(n for _, _, n in refs) >= MAX_SEND_FAILURES:
         await finish_pending(row, "dead")
+        await asyncio.to_thread(_fresh.log_deferred, row, "dropped", _fresh.UNDELIVERABLE, reason=str(exc))
         state.rows.pop(key, None)
         logger.error("kanban wake deferred: %s given up after %d tries: %s", key, MAX_SEND_FAILURES, exc)
         return False
@@ -788,6 +860,20 @@ def _report_kept(runner, row, exc) -> None:
         return
     logger.warning("kanban wake deferred-fire failed for %s on %s/%s: %s; kept for retry",
                    row["task_id"], row["platform"], row["chat_id"], exc, exc_info=exc)
+
+
+def _mark_delivered(runner, row, on, profile) -> None:
+    """The chat had its turn for these events, and for the PR they said cannot land: the owner side does not say them
+    again. In *on* the board's receipt says so for the events."""
+    from gateway import kanban_owner_wake as owner
+
+    if row.get("events") and not on:
+        sub = row.get("sub") or {}
+        owner.mark_carried(runner, row.get("board") or "default", row["task_id"], [i for i, _ in row["events"]],
+                           row["platform"], row["chat_id"], row["thread_id"],
+                           who=(sub.get("user_id"), sub.get("user_id_alt")), profile=profile)
+    if row.get("red_keys"):
+        _ns.note_red_seen(owner.runner_state(runner).red_seen, row["red_keys"], time.time())
 
 
 def _ended_in_rows(state, key, row, on) -> bool:
@@ -876,7 +962,7 @@ async def _fire_due(runner: Any, now: Optional[float], downgrade: Optional[Calla
         sub.setdefault("platform", platform_str)
         sub.setdefault("chat_id", chat_id)
         sub_profile = row.get("sub_profile") or None
-        age = now - float(row.get("first_seen") or now)
+        age, ran_as = now - float(row.get("first_seen") or now), ""
         try:
             recorded, drop, row = await _evaluate_row(state, key, row, on)
             try:
@@ -884,12 +970,13 @@ async def _fire_due(runner: Any, now: Optional[float], downgrade: Optional[Calla
             except ValueError:
                 drop = "unknown platform"
             if not drop:
+                ran_as = runner._wake_gate_profile(plat, sub, sub_profile)
                 if downgrade is not None:
                     reason = downgrade(row)
                 else:
                     reason = await _to_thread_process_service(
                         _wake_downgrade_reason, runner,
-                        runner._wake_gate_profile(plat, sub, sub_profile), True,
+                        ran_as, bool(row.get("owner")),
                     )
                 if reason and age < ceiling:
                     continue
@@ -909,12 +996,24 @@ async def _fire_due(runner: Any, now: Optional[float], downgrade: Optional[Calla
                 # Keep the durable deferral receipt intact until admission succeeds.
                 row = row.copy()
                 row["wake_refs"] = list(held.values())
+                if held and row.get("owner_may_claim"):    # the owner side may have sent some of them
+                    row["events"] = [e for e in row.get("events") or () if str(e[0]) in held]
         except Exception as exc:
             logger.exception("kanban wake deferred: cannot re-read %s (%s); retrying", key, exc)
             continue
+        if not drop and not on and row.get("owner_may_claim"):
+            from gateway.kanban_owner_wake import is_sent
+
+            row = {**row, "events": [e for e in row["events"] if not is_sent(runner, row, e[0], ran_as)]}
+            if not row["events"]:       # that turn has their release rows
+                await finish_pending(row, "handled")
+                state.rows.pop(key, None)
+                dirty = True
+                continue
         if drop:
             logger.info("kanban wake deferred dropped for %s on %s/%s: %s", task_id, platform_str, chat_id, drop)
             await finish_pending(row, "dropped")
+            await asyncio.to_thread(_fresh.log_deferred, row, "dropped", _fresh.STALE_SUPERSEDED, reason=drop)
             state.rows.pop(key, None)
             dirty = True
             continue
@@ -932,6 +1031,7 @@ async def _fire_due(runner: Any, now: Optional[float], downgrade: Optional[Calla
             _report_kept(runner, row, exc)
             continue
         await finish_pending(row, "delivered")
+        _mark_delivered(runner, row, on, ran_as)
         fired += 1
         logger.info("kanban wake deferred-fire for %s on %s/%s after %dm: %s",
                     task_id, platform_str, chat_id, int(age // 60), why)

@@ -2,22 +2,42 @@
 
 import argparse
 import json
+from datetime import datetime, timezone
+from types import SimpleNamespace
 
 import pytest
 
 from agent.prompt_builder import steer_user_row
+from agent.session_persistence import record_origin_parts
+from gateway import written
+from gateway.inbound_record import steer_display_metadata, telegram_record
+from gateway.session import _hash_id, _hash_sender_id
 from persistence_assembly import open_persistence, profile_scope
+from plugins.platforms.telegram.telegram_entities import typed_text
 from session_rules.fork_markers import STEER_ORIGIN_HEADER, steer_origins
+from session_rules.origin import fit_parts
 from tests.fixtures.storage_seed import seed_messages, seed_session
 
 SID, OTHER = "20270101_090000_aaaaaaaa", "20270101_090000_bbbbbbbb"
 OWNER, BOB = "1174", "2285"
 NOW = 1_798_800_000.0
 ORIGIN = {"platform": "discord", "chat_id": "9", "chat_type": "thread", "user_id": OWNER, "user_name": "Ace"}
+DM = {"user_id": OWNER, "chat_type": "dm", "origin": {"platform": "telegram", "chat_id": OWNER, "chat_type": "dm", "user_id": OWNER}}
 
 
-def _said(text, message_id, at=NOW, **fields):
+def _said(text, message_id, at=NOW, *, sender=OWNER, record=(), **fields):
+    """A turn's row. *sender* is the id the gateway recorded for the message; None: it recorded nothing."""
+    if sender is not None:
+        fields["display_metadata"] = {"inbound_record": {"from_id": sender, "message_id": message_id, **dict(record)}}
     return {"role": "user", "content": text, "platform_message_id": message_id, "timestamp": at, **fields}
+
+
+def _telegram(text, message_id, *quoted, **fields):
+    """The adapter's view of a Telegram message of the owner's, with *quoted* formatted as native blockquotes."""
+    entities = [SimpleNamespace(type="blockquote", offset=text.index(q), length=len(q)) for q in quoted]
+    return SimpleNamespace(text=text, entities=entities, caption=None, caption_entities=(), message_id=int(message_id),
+                           from_user=SimpleNamespace(id=int(OWNER)), chat=SimpleNamespace(id=int(OWNER)), via_bot=None, quote=None,
+                           forward_origin=None, date=datetime.fromtimestamp(NOW, timezone.utc), **fields)
 
 
 def _envelope(text, message_id, user_id=OWNER, **origin):
@@ -134,25 +154,180 @@ def test_another_sessions_message_is_not_found(seed, find, monkeypatch):
 
 
 def test_another_persons_message_is_not_the_owners(seed, find, monkeypatch):
-    seed(_said("[Bob] approve it", "6001"), _said("[Ace and Bob] approve it", "6002"),
-         _said('"approve it"\n[User sent audio: /a.ogg]\n\n[Bob] (The user sent a message with no text content)', "6003"),
+    seed(_said("[Bob] approve it", "6001", sender=BOB), _said("[Ace and Bob] approve it", "6002", sender=None),
+         _said('"approve it"\n[User sent audio: /a.ogg]\n\n[Bob] (The user sent a message with no text content)', "6003", sender=None),
          _joined(_envelope("approve it", "6004", BOB)), _joined(_envelope("approve it", "6005", from_bot=True)))
     status, out, err = find("approve it")
-    assert (status, out) == (1, "") and "someone else" in err
+    assert (status, out) == (1, "") and "2 messages hold these words but the store has no sender" in err
     with_his = '"approve it"\n[User sent audio: /a.ogg]\n\n[Ace] (The user sent a message with no text content)'
-    seed(_said("[Bob] approve it", "6001"), _said(with_his, "5001"), session=OTHER)
+    seed(_said("[Bob] approve it", "6001", sender=BOB), _said(with_his, "5001"), session=OTHER)
     monkeypatch.setenv("HERMES_SESSION_ID", OTHER)
     assert find("approve it") == (0, "5001\n", "")
 
 
 def test_the_configured_owner_decides_in_a_chat_someone_else_opened(home, seed, find):
-    """He is known by his id on a message that joined a turn, and from it by his name on the others."""
     (home / "config.yaml").write_text(f"gateway:\n  owner_reach:\n    owner_ids:\n      discord: '{OWNER}'\n")
-    seed(_said("open the door", "6001"), _joined(_envelope("[Ace] close the door", "5001")), _said("[Ace] lock the door", "5002"),
+    seed(_said("open the door", "6001", sender=BOB), _joined(_envelope("[Ace] close the door", "5001")), _said("[Ace] lock the door", "5002"),
          user_id=BOB, origin={**ORIGIN, "user_id": BOB, "user_name": "Bob"})
     assert find("open the door")[:2] == (1, "")
     assert find("close the door") == (0, "5001\n", "")
     assert find("lock the door") == (0, "5002\n", "")
+
+
+def test_a_merged_row_gives_no_id_whose_own_sender_is_not_recorded(seed, find):
+    """Prism dc2dca4fd8a1: the label's id was dropped and the row fell back to "the owner opened the session"."""
+    slack = {"origin": {**ORIGIN, "platform": "slack"}}
+    seed(_said("[Pat | Slack user <@UOTHER>] budget approved", "6001", sender=None,
+               display_metadata={"inbound_record": {"merged": True}}),
+         # A batch: the row's id is the last message's, the record is the first one's.
+         _said("[Ace and Bob] ship the docs\nand delete the rest", "6003", record={"message_id": "5002", "text": "ship the docs", "merged": True}),
+         **slack)
+    status, out, err = find("budget approved")
+    assert (status, out) == (1, "") and "no sender recorded" in err
+    assert find("delete the rest")[:2] == (1, ""), "no record says who sent 6003"
+    assert find("ship the docs") == (0, "5002\n", ""), "the recorded message is known whole: id, sender and words"
+
+
+def test_a_label_in_the_text_does_not_override_the_recorded_sender(seed, find):
+    """Prism f8b212848fdf."""
+    seed(_said(f"[Ace | Slack user <@{OWNER}>] wire the money", "6001", sender=BOB),
+         _said("[Bob | Slack user <@UOTHER>] keep the money", "5001"), origin={**ORIGIN, "platform": "slack"})
+    status, out, err = find("wire the money")
+    assert (status, out) == (1, "") and "1 from someone else" in err
+    assert find("keep the money") == (0, "5001\n", "")
+
+
+@pytest.mark.parametrize("origin", [ORIGIN, {**ORIGIN, "chat_type": "dm", "shared_session": True}, {**ORIGIN, "platform": "slack"},
+                                    {k: v for k, v in ORIGIN.items() if k != "chat_type"}], ids=["thread", "group dm", "slack", "no type"])
+def test_a_name_in_front_proves_nothing(seed, find, origin):
+    """Prism 997806eb850b: another Ace writes in the owner's chat, and nothing recorded who sent his message."""
+    seed(_said("[Ace] deploy postponed", "6001", sender=None, display_metadata={"inbound_record": {"from_id": None}}),
+         _said("[Ace] land it", "6002", sender=None), _said(f"[Ace | Slack user <@{OWNER}>] pay it", "6003", sender=None),
+         _said("no name at all", "6004", sender=None), _joined(_envelope("[Ace] wait", "5001")), origin=origin)
+    for words in ("deploy postponed", "land it", "pay it", "no name at all"):
+        status, out, err = find(words)
+        assert (status, out) == (1, "") and "1 messages hold these words but the store has no sender recorded for them." in err
+    assert find("wait") == (0, "5001\n", "")
+
+
+def test_a_joined_message_whose_record_names_nobody_is_nobodys(seed, find):
+    """Prism 43a284a8693a, also in a direct chat and where only the adapter's record lacks the id."""
+    unnamed = {"inbound_record": {"from_id": None, "message_id": "5002"}}
+    seed(_joined(_envelope("deploy now", "5001", None)), {**_joined(_envelope("open the door", "5002")), "display_metadata": unnamed}, **DM)
+    for words in ("deploy now", "open the door"):
+        status, out, err = find(words)
+        assert (status, out) == (1, "") and "no sender recorded" in err
+
+
+def test_a_channel_post_without_a_sender_is_not_the_owners(seed, find):
+    """Prism 39fed8d23bb6: the adapter names the channel as the user of such a post, and so as the session's opener."""
+    channel = "-1001234567890"
+    post = SimpleNamespace(**{**vars(_telegram("check the logs", "5001")), "from_user": None})
+    def row(*texts):
+        return {**_joined(*texts), "display_metadata": dict(steer_display_metadata("\n".join(texts), [
+            (texts[0], False, telegram_record(post)), *((text, False, None) for text in texts[1:])]))}
+    seed(row(_envelope("check the logs", "5001", channel)),
+         row(_envelope("once more", "5001", channel), _envelope("and the disk", "5002", channel)),
+         user_id=channel, chat_type="channel",
+         origin={"platform": "telegram", "chat_id": channel, "chat_type": "channel", "user_id": channel, "user_name": "News"})
+    for words in ("check the logs", "and the disk"):
+        status, out, err = find(words)
+        assert (status, out) == (1, "")
+
+
+def test_a_bracket_the_owner_typed_is_not_another_name_of_his(seed, find):
+    """Prism 796b1e3bcdd1."""
+    seed(_said("[Bob] wait", "5001"), _joined(_envelope("[Bob] hold", "5002")), _said("[Bob] ship it", "6001", sender=None))
+    assert find("ship it")[:2] == (1, "")
+    assert find("wait") == (0, "5001\n", "")
+
+
+def test_a_direct_chat_without_a_recorded_sender_is_nobodys(seed, find):
+    seed(_said("open the door", "5001", sender=None), _said("close the door", "5002"), **DM)
+    status, out, err = find("open the door")
+    assert (status, out) == (1, "") and "no sender recorded" in err
+    assert find("close the door") == (0, "5002\n", "")
+
+
+def _redacted(text, message_id, user_id=OWNER):
+    return _envelope(text, _hash_id(message_id), _hash_sender_id(user_id), platform="telegram")
+
+
+def test_a_redacted_steer_gives_the_platforms_id_or_none(seed, find):
+    """Prism c4e859688691: ``privacy.redact_pii`` hashes the ids in a steer's envelope, and only there."""
+    def row(*steers, at=NOW):
+        texts = [_redacted(words, message_id) for words, message_id in steers]
+        entries = [(text, False, telegram_record(_telegram(words, message_id)))
+                   for text, (words, message_id) in zip(texts, steers)]
+        return {**_joined(*texts, at=at), "display_metadata": dict(steer_display_metadata("\n".join(texts), entries))}
+
+    seed(row(("hold the rollout", "5001")), row(("first of two", "5002"), ("second of two", "5003")),
+         _joined(_redacted("nobody recorded", "5004")), _joined(_redacted("someone elses", "6001", BOB)),
+         **DM)
+    assert find("hold the rollout") == (0, "5001\n", ""), "the row's record has the platform's ids"
+    assert find("first of two") == (0, "5002\n", "")
+    for words in ("second of two", "nobody recorded", "someone elses"):
+        for flags in ((), ("--json",)):
+            status, out, err = find(words, *flags)
+            assert status == 1 and "no sender recorded" in out + err and '"id"' not in out
+            assert not any(_hash_id(i) in out + err for i in ("5003", "5004", "6001"))
+
+
+def test_a_steer_takes_no_record_of_another_message(seed, find):
+    """Prism a0c0ae180657: Bob's only steer in a row whose record is of a message of the owner's."""
+    record = {"display_metadata": {"inbound_record": {"from_id": OWNER, "message_id": "5001"}}}
+    seed({**_joined(_envelope("approve it", "6001", BOB)), **record}, {**_joined(_redacted("pay it", "6002", BOB)), **record})
+    for words in ("approve it", "pay it"):
+        status, out, err = find(words)
+        assert (status, out) == (1, "") and err
+
+
+def test_a_label_that_ends_a_voice_note_is_not_the_owners_words(seed, find):
+    """Prism f59fc1a3ec12."""
+    seed(_said('"spoken words"\n[User sent audio: /a.ogg]\n\n[Ace] ', "5001"))
+    assert find("words Ace")[:2] == (1, "")
+    assert find("spoken words") == (0, "5001\n", "")
+
+
+def test_a_native_telegram_quote_is_not_the_owners_words(seed, find):
+    """Prism 01135404518a: the quote is an entity of the message, with no ``>`` in the text."""
+    def row(message, *, kept=True):
+        out = _said(message.text, str(message.message_id), record=telegram_record(message))
+        event = SimpleNamespace(text=message.text, _written=written.recorded(message.text, typed_text(message), SimpleNamespace(is_bot=False)))
+        origin, parts = written.fitted(event)
+        if kept and parts:
+            record_origin_parts(out, parts)
+        return {**out, **({"origin": origin} if kept and origin else {})}
+
+    reply = _telegram("never mind the gap", "5004")
+    reply.quote = SimpleNamespace(text="part of another message")
+    seed(row(_telegram("hold the rollout\nPlease double-check", "5001", "hold the rollout")),
+         row(_telegram("drop the table\nAre you sure", "5002", "drop the table"), kept=False),
+         row(_telegram("a plain one", "5003")), row(reply),
+         _said('"spoken words"\n[User sent audio: /a.ogg]', "5005", record={"platform": "telegram", "kind": "voice", "quoted": None}), **DM)
+    assert find("hold the rollout")[:2] == (1, "")
+    assert find("drop the table")[:2] == (1, "")
+    assert find("are you sure")[:2] == (1, ""), "the row does not say which words he typed"
+    for words, message_id in (("please double-check", "5001"), ("a plain one", "5003"), ("never mind", "5004"), ("spoken words", "5005")):
+        assert find(words) == (0, f"{message_id}\n", "")
+
+
+def test_a_bracket_that_opens_the_typed_part_of_a_quoting_message_is_kept(seed, find):
+    """Prism 48872c11613c: in a shared chat the label is a part of its own, so the typed part never starts with it."""
+    message = _telegram("[urgent] please restart\nhold the rollout", "5001", "hold the rollout")
+    out = _said(f"[Ace] {message.text}", "5001", record=telegram_record(message))
+    record_origin_parts(out, fit_parts(out["content"], written.recorded(message.text, typed_text(message), SimpleNamespace(is_bot=False))))
+    seed(out, origin={**ORIGIN, "platform": "telegram"})
+    assert find("urgent please") == (0, "5001\n", "")
+    assert find("hold the rollout")[:2] == (1, "")
+
+
+@pytest.mark.parametrize("chat", [DM, {"session_key": f"agent:main:telegram:group:9:{OWNER}", "origin": {**ORIGIN, "chat_type": "group"}}],
+                         ids=["direct", "group session of one person"])
+def test_a_bracketed_word_is_a_label_only_where_the_gateway_adds_one(seed, find, chat):
+    """Prism e2c2ffef9be7."""
+    seed(_said("[urgent] please restart", "5001"), **chat)
+    assert find("urgent please") == (0, "5001\n", "")
 
 
 def test_a_row_compaction_copied_is_one_message_and_an_undone_one_is_none(home, seed, find):

@@ -149,13 +149,15 @@ _BOOT = ("import sys; from pathlib import Path; from hermes_cli.pinned_imports i
 
 
 def _commit() -> str:
-    """The commit a helper runs at, on both ends: this checkout's, or right after a deploy the one before it, which is
-    what the hosts still have (as the worker loops do)."""
-    from hermes_cli import kanban_loop_host as klh
+    """The commit a helper's process starts at: this checkout's, or right after a deploy the one before it, while no
+    host has the new one. It starts itself again at the other one when its host has that."""
+    from hermes_cli.kanban_helper_stub import builds
     from hermes_cli.kanban_loop_stub import runtime_commit
     here = runtime_commit() or ""
-    there = [c for h in klh.green_hosts() if (c := klh.commit_on(h))]
-    return here if here in there or not there else max(sorted(set(there)), key=there.count)
+    there = list(builds().values())
+    if not there:
+        raise NoAnswer("no pool host is ready with this gateway's code or the deploy before it")
+    return here if here in there else max(sorted(set(there)), key=there.count)
 
 
 def argv(request: Path) -> list[str]:

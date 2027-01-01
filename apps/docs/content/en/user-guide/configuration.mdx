@@ -2869,6 +2869,7 @@ display:
   focus_view: false       # CLI focus view (/verbose focus) — reduced output, display-only
   platforms: {}           # Per-platform display overrides (see below)
   interim_assistant_messages: true  # Gateway: send natural mid-turn assistant updates as separate messages
+  progress_notes: false   # Messaging, newer Claude models: post the notes they write between tool calls (see below)
   suppress_warning_notifications: false  # Opt-in: hide automatic warning/diagnostic notices, incl. the silence-marker notice (see messaging guide)
   show_commentary: true   # Codex models: deliver commentary-channel progress narration as visible mid-turn updates
   skin: default           # Built-in or custom CLI skin (see user-guide/features/skins)
@@ -3051,6 +3052,16 @@ Platforms without an override fall back to the global `tool_progress` value. Val
 Signal is listed as a valid platform key because the setting can be saved per platform, but the current Signal adapter cannot edit sent messages and does not render tool-progress bubbles. Keep Signal `tool_progress` set to `off`; use the CLI or an editing-capable messaging platform if you need to watch each tool call live.
 
 `interim_assistant_messages` is gateway-only. When enabled, Hermes sends completed mid-turn assistant updates as separate chat messages. This is independent from `tool_progress` and does not require gateway streaming. When disabled, text the model writes in the same message as a `clarify` question is still sent just before the question. The question waits up to 15 seconds in total for that send; a send that is still running after that does not hold the question back, so on a very slow connection the choices can arrive before the end of their explanation.
+
+`progress_notes` (default `false`) is for newer Claude models (Fable 5 and later, Opus and Sonnet 5.5 and later), which return any note longer than a sentence or two as a thinking block instead of text, so a long turn looks silent. When enabled, Hermes asks the API for those notes (`thinking.display: updates`, a beta) and sends each one as an interim message. Reasoning text is never sent: the API leaves it empty on these requests. It needs `interim_assistant_messages`, and applies to messaging chats on the Anthropic API or a provider with `preserve_thinking`. A chat that shows reasoning (`show_reasoning` or `thinking_progress`) keeps its reasoning summary instead. To try it in one chat, set it under `display.channels`:
+
+```yaml
+display:
+  channels:
+    discord:
+      "1480000000000000002":
+        progress_notes: true
+```
 
 ### Per-channel display overrides
 
@@ -3673,7 +3684,7 @@ security:
 ```
 
 - `redact_secrets` — when `true`, automatically detects and redacts patterns that look like API keys, tokens, and passwords in tool output before it enters the conversation context and logs. **On by default**. Set to `false` explicitly only when you need raw credential-like strings for debugging or redactor development. Reading a secret-bearing file (`.env`-style files, shell rc/profile files, credential stores such as `~/.aws/credentials`, `~/.aws/config`, `.netrc` (`_netrc`), `.pgpass`, `.npmrc`, `.pypirc` and `.git-credentials`, the Hermes `config.yaml` under `HERMES_HOME` and its `backups/config/` copies) with `read_file`, `search_files` or a terminal `cat`/`grep` also masks credential-shaped assignments (`SOME_API_TOKEN: …`) and the password field of those credential stores with a non-reusable `«redacted-secret»` marker, whatever the value looks like; ordinary source and project config files keep only the vendor-prefix patterns so fixtures such as `MAX_TOKENS: 100` are never mangled.
-  - **Credentials in URLs.** Terminal, `execute_code`, `read_file` and `search_files` output masks the value of a query parameter named `token`, `key`, `secret`, `password`, `auth`, `apikey`, `api_key`, `access_token` or `signature` in a URL that is not a public web link, whatever variable holds it (`HUB_URL=ws://host/path?token=***`). That is every scheme except `http` and `https`, and `http(s)` when the host is a private, loopback, link-local or CGNAT (`100.64.0.0/10`) address, a name without a dot such as `localhost`, or a name ending in `.ace`, `.local`, `.lan`, `.internal`, `.ts.net` or `.localhost`. `http(s)` links to public hosts stay as they are, so sign-in links and pre-signed downloads still work. Values under 8 characters stay. Replies, cron delivery and browser results keep all these links.
+  - **Credentials in URLs.** Tool results (MCP and browser tools included) and the script output in a cron job's prompt mask the value of a query or fragment parameter named `token`, `key`, `secret`, `password`, `auth`, `apikey`, `api_key`, `access_token`, `refresh_token`, `client_secret`, `sig` or `signature` in a URL that is not a public web link, whatever variable holds it (`HUB_URL=ws://host/path?token=***`). That is every scheme except `http` and `https`, and `http(s)` when the host is a private, loopback, link-local or CGNAT (`100.64.0.0/10`) address, a name without a dot such as `localhost`, or a name ending in `.ace`, `.local`, `.lan`, `.internal`, `.ts.net` or `.localhost`. `http(s)` links to public hosts stay as they are, so sign-in links and pre-signed downloads still work. Values under 8 characters stay. Replies and cron delivery keep all these links.
   - **Masked test counters.** A bare `PASS` key is also a common password variable, so `PASS=<n>` is normally masked. Only one shape passes through: an unquoted all-digit `PASS=<n>` with a numeric `FAIL=`/`FAILED=`/`FAILURES=`/`ERRORS=` counter on the same line (for example `test-x.sh: PASS=174 FAIL=0`). A lone `PASS=174`, or a counter split across lines, still egresses as `PASS=***`. That means the value was hidden, not that the result was faked. To report a count without disabling redaction, print both counters on one line or use a non-secret key (`passed=174 failed=0`, `174 passed, 0 failed`). Never set `redact_secrets: false` just to read a counter.
 - `redact_phone_numbers` — when `true` (default), phone numbers in E.164 form (`+15551234567`) are masked (`+155****4567`) in the agent's replies and in everything the gateway sends to a chat platform, even with `redact_secrets: false`. Set it to `false` on a trusted single-operator setup whose assistant must show exact phone numbers (a contact list, a call log). Only E.164 numbers are affected: API keys, bot tokens, bearer tokens, passwords and every other secret pattern stay masked in chat, and logs and tool output keep masking phone numbers. Any value other than `true` or `false` keeps them masked and logs a warning.
 
