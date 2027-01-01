@@ -257,6 +257,34 @@ def _redacted_cron_jobs(text: str, whole: str, redact: Callable[[str], str]) -> 
     return json.dumps(doc, indent=2)
 
 
+def _refuse_unreadable_occurrences(text: str, redacted: str) -> None:
+    """ValueError when the import would refuse the occurrences in *redacted*, a store's ``jobs.json`` *text* with its
+    secrets masked. It names the jobs whose masks did that: one mask can make the ids of two jobs the same."""
+    from cron.occurrence_store import SNAPSHOT_KEY, SnapshotRefused, read_snapshot
+
+    try:
+        doc, left = json.loads(text), json.loads(redacted)
+    except ValueError:
+        return  # not JSON before the masks either
+    if _cron_entries(doc) is None or SNAPSHOT_KEY not in doc:
+        return
+    try:
+        rows, _ = read_snapshot(doc[SNAPSHOT_KEY], doc["jobs"])
+    except SnapshotRefused as exc:
+        raise ValueError(f"refusing export: cron/jobs.json could not be imported: {exc}") from exc
+    try:
+        read_snapshot(left[SNAPSHOT_KEY], left["jobs"])
+    except SnapshotRefused as exc:
+        names = [str(job["id"]) for job, masked in zip(doc["jobs"], left["jobs"])
+                 if isinstance(job, dict) and job.get("id") != masked.get("id")]
+        prompt = doc[SNAPSHOT_KEY]["columns"].index("prompt")  # any text will do there
+        names += [row.job_id for row, was, now in zip(rows, doc[SNAPSHOT_KEY]["rows"], left[SNAPSHOT_KEY]["rows"])
+                  if was[:prompt] + was[prompt + 1:] != now[:prompt] + now[prompt + 1:]]
+        raise ValueError(f"refusing export: with its secrets masked, cron/jobs.json could not be imported: {exc}; masked "
+                         f"were fields of job(s) {', '.join(dict.fromkeys(names)) or 'unknown'}; create them again "
+                         "(a new job gets a new id) and export again") from exc
+
+
 def scrub_export_secrets(staged: Path, home: Path) -> None:
     """Force-redact secret-shaped strings in a staged export tree (same pass as ``hermes
     sessions export --redact``). Runs on the staged copy only; symlinks to text files are
@@ -264,6 +292,7 @@ def scrub_export_secrets(staged: Path, home: Path) -> None:
     Masked besides: the credentials of *home*, the exported profile, which need not be the running one."""
     from agent.redact import redact_sensitive_text
     from agent.redact_secret_sources import redact_secret_source_values
+    from cron.store_pair import pair_home
     from hermes_constants import hermes_home_key
 
     source = hermes_home_key(home)
@@ -288,6 +317,8 @@ def scrub_export_secrets(staged: Path, home: Path) -> None:
         redacted = redact(enveloped)
         if path.name == "jobs.json" and path.parent.name == "cron":
             redacted = _redacted_cron_jobs(enveloped, redacted, redact)
+            if pair_home(path.relative_to(staged).parts) is not None:  # a store: the import reads it
+                _refuse_unreadable_occurrences(enveloped, redacted)
         if redacted == text:
             continue
         if is_link:

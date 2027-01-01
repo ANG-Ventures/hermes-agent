@@ -4,8 +4,10 @@ import json
 import shutil
 import sqlite3
 import tarfile
+import uuid
 from argparse import Namespace
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 
@@ -514,6 +516,43 @@ def test_a_large_store_with_a_secret_before_more_lines_exports(home, clock, monk
     target = _by_profile(monkeypatch, home, tmp_path)
     prompt, = (job["prompt"] for job in json.loads((target / "cron" / "jobs.json").read_text())["jobs"] if job["id"] == asked)
     assert "abcdef12" not in prompt and prompt.endswith("report")
+
+
+def _job_with_id(monkeypatch, jid):
+    """A job whose id is *jid*, with a slot its rows decide."""
+    real, first = uuid.uuid4, iter([SimpleNamespace(hex=jid)])
+    with monkeypatch.context() as patched:
+        patched.setattr(uuid, "uuid4", lambda: next(first, None) or real())
+        assert _job(name=f"n{jid[-1]}") == jid
+
+
+@pytest.mark.parametrize("limit", [None, 1500])
+def test_ids_that_one_mask_makes_the_same_refuse_the_export_and_are_named(home, clock, monkeypatch, tmp_path, limit):
+    """The import could not tell whose the rows are, so the export must not say it worked."""
+    from hermes_cli import profiles
+
+    ids = ["123-45-6781", "123-45-6782"]
+    for jid in ids:
+        _job_with_id(monkeypatch, jid)
+    jobs.trigger_job(other := _job(name="other"), extra_prompt="use DB_PASSWORD=abcdef12")  # masked and not to blame
+    jobs.get_due_jobs()
+    assert {k for k, in _table(home)[1]} == {f"occ:{jid}" for jid in (*ids, other)}
+    before = (home / "cron" / "jobs.json").read_bytes(), _table(home)
+    _limit(monkeypatch, limit)
+    with pytest.raises(ValueError, match=rf"refusing export: .* job\(s\) {', '.join(ids)};"):
+        profiles.export_profile("p", str(tmp_path / "out.tar.gz"))
+    assert not (tmp_path / "out.tar.gz").exists()
+    assert ((home / "cron" / "jobs.json").read_bytes(), _table(home)) == before
+
+
+@pytest.mark.parametrize("limit", [None, 1500])
+def test_one_masked_id_still_exports_and_imports(home, clock, monkeypatch, tmp_path, limit):
+    _job_with_id(monkeypatch, "123-45-6781")
+    other = _job(name="other")
+    assert not jobs.get_due_jobs()
+    _limit(monkeypatch, limit)
+    rows, deciding = _table(_by_profile(monkeypatch, home, tmp_path))
+    assert {row[1] for row in rows} == {"***-**-****", other} and len(deciding) == 2
 
 
 def test_an_export_from_another_profile_masks_what_only_the_source_knows(home, clock, monkeypatch, tmp_path):
