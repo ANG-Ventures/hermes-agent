@@ -4,13 +4,14 @@ Any computer with an ssh login on the board's home can type a move there or send
 from leaving, and a first home from being taken over, by such a call alone:
 
 - the board's home gives it away (:func:`consent`) only to a caller with the operator's token
-  (``<root>/kanban/operator-token``, the file ``kanban admit`` and the ``--operator`` flags are checked against). A
-  home without such a file agrees to a move typed on itself, and to its first home bringing the board back;
+  (``<root>/kanban/operator-token``, the file ``kanban admit`` and the ``--operator`` flags are checked against),
+  wherever the move is typed. A home without such a file gives it to nobody until it has one;
 - a computer that follows the board on one home (pointer ``away``) takes a board from, and is pointed elsewhere by, that
   home only (:func:`stranger`), whatever epoch another computer names. The operator's token, given to ``point``
   on that computer, overrides it there; a move sends the token to nobody but the home that gives the board.
 
-A step takes the token from its caller only (:func:`take_token_from`), never from the ``.env`` of the home it runs on.
+The token comes from the caller only (:func:`take_token_from`): a step gets it on stdin, ``move`` from the environment
+it was started with. Never from the ``.env`` of the home it runs on.
 
 Both stop a mistake or a program, not a person. A login that may run these verbs may also read the token file and write
 the pointer file, so the giver a step names is not proved here. Where that matters the key of that login is the boundary.
@@ -23,6 +24,7 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from hermes_cli import kanban_move_steps as steps
 from hermes_cli.kanban_move_steps import OPERATOR_TOKEN, MoveRefused
 
 if TYPE_CHECKING:
@@ -34,26 +36,20 @@ def _token_state() -> str:
     return kb._operator_token_state()
 
 
-def consent(root: Path, *, over_ssh: bool, to: str = "") -> dict:
-    """The board's home agrees to give the board to the computer ``to``, or MoveRefused. ``over_ssh``: asked by a
-    command of its own (a move typed on another computer), not by a move typed on this one."""
-    from hermes_cli.kanban_coordinator import _pointer_file, same_host
-    path, state = Path(root) / "kanban" / "operator-token", _token_state()
+def consent(root: Path, *, to: str = "") -> dict:
+    """The board's home agrees to give the board to the computer ``to``, or MoveRefused. A move typed on this computer
+    is no exception: an ssh login can type one here."""
+    path, state, here = Path(root) / "kanban" / "operator-token", _token_state(), socket.gethostname()
     if state == "ok":
         return {"agreed": "operator token"}
     try:
         held = bool(path.read_text(encoding="utf-8-sig").strip())
     except FileNotFoundError:
         held = False
-    if not held and not over_ssh:
-        return {"agreed": "typed here"}
-    origin = _pointer_file(root).origin
-    if not held and to and origin and same_host(to, origin, root):
-        return {"agreed": "its first home"}
-    here = socket.gethostname()
     raise MoveRefused(f"{here} has the board and does not give it to {to or 'another computer'} on this call; nothing was changed. " + (
-        f"Set {OPERATOR_TOKEN} to what {path} holds on {here} ({state.replace('_', ' ')})" if held else
-        f"{here} has no {path}, so run the move on {here}"))
+        f"Set {OPERATOR_TOKEN} to what {path} holds on {here} ({state.replace('_', ' ')}) where you type the move; a .env does not count"
+        if held else f"{here} has no operator token: write one to {path} (`openssl rand -hex 32`, mode 600), then set "
+                     f"{OPERATOR_TOKEN} to it where you type the move"))
 
 
 def stranger(root: Path, pointer: Pointer, giver: str, origin: str = "") -> str:
@@ -94,7 +90,7 @@ def reopen(root: Path, pointer: Pointer) -> Pointer:
         kco._write_record(root, {**record, "final": False})      # before the pointer, as `point` does
         kco.write_pointer(root, kco.Pointer(kco.HERE, socket.gethostname(), "", "", int(record.get("back") or 0),
                                             int(time.time()), origin=now.origin))
-        (root / "kanban" / kco.STAGING / kco.RECORD).unlink(missing_ok=True)
+        steps.drop_on_disk(root / "kanban" / kco.STAGING / kco.RECORD)
         kco._release(root, str(record.get("token") or ""))
         return kco._pointer_file(root)
 
@@ -107,6 +103,6 @@ def still_closed(root: Path, token: str) -> None:
 
 
 def take_token_from(sent: dict) -> None:
-    """The caller's operator token, sent on stdin, as this process's own (``kanban_db._operator_token_state``)."""
+    """The caller's operator token, as this process's own (``kanban_db._operator_token_state``)."""
     token = sent.get("operator_token")
     os.environ[OPERATOR_TOKEN] = token if isinstance(token, str) else ""

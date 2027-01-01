@@ -87,6 +87,44 @@ def _step(argv: list, what: str, limit: float, stdin: Optional[str] = None) -> s
         raise NoAnswer(f"{what} gave no answer within {wait:.0f} s") from None
 
 
+# What a home must still know after a power cut: where the board is, and what it told or answered the other home.
+
+def _to_disk(path: Path) -> None:
+    """``path``, a file or a directory, out of every cache. An error is raised: what is not on disk is not said."""
+    import fcntl
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+        if hasattr(fcntl, "F_FULLFSYNC"):       # macOS: fsync alone leaves it in the drive's own cache
+            with contextlib.suppress(OSError):      # a network drive has no such call
+                fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
+    finally:
+        os.close(fd)
+
+
+def write_on_disk(path: Path, text: str) -> None:
+    """``path`` replaced whole by ``text``."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    _to_disk(tmp)
+    os.replace(tmp, path)
+    _to_disk(path.parent)
+
+
+def add_on_disk(path: Path, line: str) -> None:
+    with open(path, "a", encoding="utf-8") as fh:  # windows-footgun: ok (appends)
+        fh.write(line + "\n")
+    _to_disk(path)
+    _to_disk(path.parent)
+
+
+def drop_on_disk(path: Path) -> None:
+    if path.exists():
+        path.unlink()
+        _to_disk(path.parent)
+
+
 class End:
     """One end of a move: this computer (``ssh`` empty) or one reached by ssh."""
 
@@ -162,11 +200,11 @@ def _tell(end: End, *pointer: str) -> dict:
         return end.call("point", *pointer)
 
 
-def _again(end: End, ask: Callable[[], dict], lost: tuple, once: float = ASK_ONCE_S) -> dict:
+def _again(ask: Callable[[], dict], lost: tuple, once: float = ASK_ONCE_S, *, far: bool = True) -> dict:
     """``ask()``, over a fresh connection until :data:`ASK_S` is over when it raises one of ``lost``: the connection that
     hung or broke says nothing about the next. Nothing waits past that, the last question included. Asked at least once,
-    and of this computer only once."""
-    until = time.monotonic() + (ASK_S if end.ssh else 0)
+    and only once when no connection is in it (not ``far``)."""
+    until = time.monotonic() + (ASK_S if far else 0)
     with within(max(ASK_S, once)):
         while True:
             try:
@@ -180,15 +218,16 @@ def _again(end: End, ask: Callable[[], dict], lost: tuple, once: float = ASK_ONC
 
 def _ask(dst: End, token: str) -> dict:
     """Whether the new home took the board of move ``token``."""
-    return _again(dst, lambda: dst.call("settle", "--token", token), LOST)
+    return _again(lambda: dst.call("settle", "--token", token), LOST, far=bool(dst.ssh))
 
 
 def _asking(src: End, token: str) -> dict:
     """Tell the old home that the new one is about to be asked (``kanban_coordinator.asking``). Told twice is told once,
     so an answer that was lost is asked for again; a refusal is not."""
-    return _again(src, lambda: src.call("asking", "--token", token), (NoAnswer,))
+    return _again(lambda: src.call("asking", "--token", token), (NoAnswer,), far=bool(src.ssh))
 
 
 def _reopen(src: End, *back: str) -> dict:
-    """Tell the old home that the move is over and it has the board."""
-    return _again(src, lambda: src.call("point", *back), LOST, TELL_S)
+    """Tell the old home that the move is over and it has the board. Over connections also when it is this computer: it
+    asks the new home itself before it opens (``kanban_coordinator.point``)."""
+    return _again(lambda: src.call("point", *back), LOST, TELL_S)

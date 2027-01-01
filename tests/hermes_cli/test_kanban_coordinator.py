@@ -58,9 +58,13 @@ def hosts(tmp_path, monkeypatch):
                 "HERMES_KANBAN_BOARD", "HERMES_KANBAN_TASK", "HERMES_DELEGATED_CHILD_CONTEXT"):
         monkeypatch.delenv(var, raising=False)
 
+    monkeypatch.setenv(kb.OPERATOR_TOKEN_ENV, "synthetic-token")        # a home gives its board to its operator only
+
     def use(name: str) -> Path:
         root = tmp_path / name
-        root.mkdir(exist_ok=True)
+        if not root.exists():
+            (root / "kanban").mkdir(parents=True)
+            (root / "kanban" / "operator-token").write_text("synthetic-token")
         (names / name).write_text(str(root))
         monkeypatch.setenv("HERMES_HOME", str(root))
         monkeypatch.setenv("HERMES_KANBAN_HOME", str(root))
@@ -487,8 +491,6 @@ def test_a_board_or_token_removed_on_the_new_home_does_not_come_back(hosts, monk
     task = _card_with_file()
     kb.create_board("temporary", name="Temporary")
     kbc.connect(board="temporary").close()
-    (a / "kanban" / "operator-token").write_text("synthetic-token")
-    monkeypatch.setenv(kb.OPERATOR_TOKEN_ENV, "synthetic-token")        # the home gives its board to its operator only
     kb.create_board("files", name="Files")          # an attachment may be named like a database
     with kbc.connect_closing(board="files") as conn:
         odd = kb.create_task(conn, title="odd", assignee="alpha")
@@ -500,8 +502,13 @@ def test_a_board_or_token_removed_on_the_new_home_does_not_come_back(hosts, monk
     (b / "kanban" / "operator-token").unlink()
     kb.remove_board("temporary", archive=False)
     hosts("a")
-    kco.move(kco.MovePlan(to="here", reach="a", remote_cmd=REMOTE_CMD))
-    assert not kb.board_exists("temporary") and not (a / "kanban" / "operator-token").exists()
+    back = kco.MovePlan(to="here", reach="a", remote_cmd=REMOTE_CMD)
+    with pytest.raises(kco.MoveRefused, match="has no operator token"):
+        kco.move(back)
+    (b / "kanban" / "operator-token").write_text("another-token")
+    monkeypatch.setenv(kb.OPERATOR_TOKEN_ENV, "another-token")
+    kco.move(back)
+    assert not kb.board_exists("temporary") and (a / "kanban" / "operator-token").read_text() == "another-token"
     assert _attachment(task)[1].id == task
 
 
