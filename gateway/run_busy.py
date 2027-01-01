@@ -1897,6 +1897,7 @@ class GatewayBusySessionMixin:
                 if steered:
                     self._fold_into_running_turn(running_agent, session_key, event)
                     inbox_log.log_disposition("steered", session_key, event, path="steer")
+                    kanban_wake_freshness.log_steered(event)
                     return "steered"
                 if self._busy_steer_image_paths(event):
                     logger.info(
@@ -2007,6 +2008,7 @@ class GatewayBusySessionMixin:
                 setattr(item, queue_mgmt._AHEAD_OF_STEER, False)
         self._fold_into_running_turn(running_agent, session_key, event)
         inbox_log.log_disposition("steered", session_key, event, path="steer_queued")
+        kanban_wake_freshness.log_steered(event)
         return True
 
     @staticmethod

@@ -40,6 +40,7 @@ from gateway import (
     kanban_wake_receipt as wake_receipt, kanban_wake_route as wake_route, kanban_wake_wide as wake_wide, wake_digest,
 )
 from gateway.kanban_wake_disposition import assessed_block
+from gateway.kanban_wake_freshness import log_refused
 from gateway.kanban_wake_live_parent import ParentStillBusy, ParentWaitStopped, _live_agent, route_view
 from utils.jsonl import read_keyed_jsonl
 from hermes_cli.sqlite_util import is_busy_error
@@ -107,6 +108,7 @@ TERMINAL_FIELDS = frozenset({
     "blocked_budget_exhausted", "restart_redispatch", "redispatched_as", "tried_action",
     "merged_into",        # t_af5e0309: the newer wake that took this one over while both were queued
     "interrupt_reason",   # t_cc0f520a: why the first child was interrupted before its one re-run
+    "not_sent",           # t_3df05052: why its turn was refused at delivery (``reason`` is why it ended)
     "surfaced_text",      # t_bd061fc5: all a mechanical wake's child said, at most SURFACED_TEXT_MAX characters
 }) | wake_queue.LEDGER_FIELDS
 #: Kill switch for the backoff, dead-letter and claim pruning (present = pre-t_827d5940 behaviour).
@@ -2517,6 +2519,10 @@ async def _deliver_one(runner: Any, state: BoomerangWakeState, delegation_id: st
                     except Exception as exc:
                         logger.warning("kanban boomerang-wake: stale-read comment on %s not written: %s",
                                        row.get("task_id"), exc)
+                if PART_TURN in left:   # the reason the report never reached the chat (t_3df05052)
+                    await asyncio.to_thread(log_refused, guard_entry, why)
+                    if row.get("claim_key"):
+                        await asyncio.to_thread(state.update_claim, row["claim_key"], not_sent=why)
                 await asyncio.to_thread(state.drop_handback, delegation_id)
                 return sent
         fail: dict = {}
