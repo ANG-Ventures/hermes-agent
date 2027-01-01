@@ -985,14 +985,22 @@ def test_an_old_files_slack_route_does_not_refuse_the_sessions_owner(open_store,
         recover = lambda: None
 
 
-@pytest.mark.parametrize("scoped", [False, True])
+def _drop_route_origins(store) -> None:
+    raw_holder(store._routing_persistence)._execute_write(lambda conn: conn.execute(
+        "UPDATE gateway_routing SET entry_json = json_remove(entry_json, '$.origin')"))
+
+
+@pytest.mark.parametrize("scoped", [False, True, "no origin"])
 @pytest.mark.parametrize("first, second", [("T1", "T2"), ("T2", "T1")])
 @pytest.mark.parametrize("restart", [None, "start", "outage start"])
 def test_a_slack_claim_made_blind_is_undone(open_store, unread, monkeypatch, scoped, first, second, restart):
     """Neither the index nor the session row can be read when T1 claims: once the index says the session is T2's, under
-    the old key or T2's own, T1 is off it for good, though its claim rewrote the row."""
-    session = _slack_dm_of_t2(open_store, scoped=scoped)
+    the old key or T2's own, T1 is off it for good, though its claim rewrote the row. A route under T2's own key says so
+    by that key alone, when it has no origin."""
+    session = _slack_dm_of_t2(open_store, scoped=bool(scoped))
     store = open_store()
+    if scoped == "no origin":
+        _drop_route_origins(store)
     recover = unread(store)
 
     def unreadable(_session_id):
@@ -1028,6 +1036,35 @@ def test_an_undone_slack_claim_holds_when_the_row_could_not_be_given_back(open_s
     assert store.persistence.sessions.get("s").origin["scope_id"] == "T2"
 
 
+@pytest.mark.parametrize("retried", [False, True])
+def test_a_failed_give_back_of_a_slack_session_is_tried_again(open_store, unread, monkeypatch, retried):
+    """T2's route is gone before T2 writes again, so only the session row can say whose the session is. T1 does not get
+    it while the row still names T1, and after the retry the row names T2 for good."""
+    old = MOVES["slack workspace"][0]
+    store, recover = _outage(open_store, unread, {old: (_slack(), "s", 0)}, {old: (_slack("T2"), "s", 1)})
+    assert store.get_or_create_session(_slack("T1")).session_id == "s"
+    recover()
+
+    def refuse(*_args, **_kwargs):
+        raise OSError("state.db refused the write")
+
+    with monkeypatch.context() as failing:
+        failing.setattr(store._persistence_for_key(old).routing, "record_session_peer", refuse)
+        assert _routes(store) == {old: "s"}
+    _expire(store, old)
+    assert store.persistence.sessions.get("s").origin["scope_id"] == "T1"
+    if retried:
+        store._state.routing_db_retry_at = 0.0  # the spacing between two tries is over
+        assert _routes(store) == {}
+        assert store.persistence.sessions.get("s").origin["scope_id"] == "T2"
+        store.flush()
+        store.close_all_db_handles()
+        store = open_store()
+    assert store.get_or_create_session(_slack("T1")).session_id != "s"
+    if retried:
+        assert store.get_or_create_session(_slack("T2")).session_id == "s"
+
+
 @pytest.mark.parametrize("route_origin", ["no workspace", "none"])
 @pytest.mark.parametrize("claimed", ["session row", "old file"])
 def test_another_workspaces_unnamed_route_does_not_follow_a_slack_claim(open_store, unread, claimed, route_origin):
@@ -1039,8 +1076,7 @@ def test_another_workspaces_unnamed_route_does_not_follow_a_slack_claim(open_sto
     file = {old: (_slack(), "mine", 0)} if claimed == "old file" else {}
     store, recover = _outage(open_store, unread, file, {old: (_slack(), "theirs", 1)})
     if route_origin == "none":
-        raw_holder(store._routing_persistence)._execute_write(lambda conn: conn.execute(
-            "UPDATE gateway_routing SET entry_json = json_remove(entry_json, '$.origin')"))
+        _drop_route_origins(store)
     for _ in ("in the outage", "after it"):
         assert store.get_or_create_session(_slack("T1")).session_id == "mine"
         recover()

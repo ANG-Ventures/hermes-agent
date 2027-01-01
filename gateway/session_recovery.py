@@ -14,7 +14,7 @@ from datetime import datetime
 from gateway.config import Platform
 from gateway.session_lifecycle import CHAT_ADOPTED_MARKER, is_delegate_child_row
 from gateway.session_persistence import OWNER_HAND_BACK_RESET
-from gateway.session_routing_state import SessionStoreHost
+from gateway.session_routing_state import ROUTING_DB_RETRY_INTERVAL_S, SessionStoreHost
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
 if TYPE_CHECKING:
@@ -419,13 +419,13 @@ class SessionRecoveryMixin(SessionStoreHost):
     def _record_gateway_session_peer(
         self, session_id: str, session_key: str, source: Optional[SessionSource],
         display_name: Optional[str] = None, include_compression_ancestors: bool = False,
-        transport_profile: Optional[str] = None) -> None:
-        """Persist the routing peer for an existing gateway session row. ``transport_profile`` is the
-        entry's persisted receiving-bot profile; when the caller has no entry it is read off the
+        transport_profile: Optional[str] = None) -> bool:
+        """Persist the routing peer for an existing gateway session row; whether it was written.
+        ``transport_profile`` is the entry's persisted receiving-bot profile; when the caller has no entry it is read off the
         source's pinned identity (None = unknown, the column keeps whatever an earlier writer set)."""
         store = self._persistence_for_key(session_key)
         if store is None or not source:
-            return
+            return False
         from gateway.session_api import api_storage_source
         from gateway.session_a2a import storage_source
         from gateway.session_identity import transport_profile_of
@@ -442,24 +442,33 @@ class SessionRecoveryMixin(SessionStoreHost):
                 transport_profile=transport_profile or transport_profile_of(source))
         except Exception as exc:
             logger.debug("Gateway session peer record failed for %s: %s", session_key, exc)
+            return False
+        return True
 
     def _routed_to_another_workspace(self, legacy_key: str, session_id: str, source: SessionSource) -> bool:
         """Whether a route has *session_id* for another workspace than *source*: a claim made while state.db's index was
         unread rewrote the session's row. An old file's route under *legacy_key* does not outrank that row until the
-        index can be read: nobody is on it, since a claim of it reads the row first."""
+        index can be read: nobody is on it, since a claim of it reads the row first. A session still to be given back
+        is its owner's, also when the owner's route is gone."""
         unproven = legacy_key if self._state.awaits_db_reconcile else None
-        return any(entry.session_id == session_id and key != unproven
-                   and getattr(entry.origin, "scope_id", None) not in (None, source.scope_id)
-                   for key, entry in list(self._entries.items()))
+        owners = [entry for key, entry in list(self._entries.items()) if entry.session_id == session_id and key != unproven]
+        if (owed := self._state.undone_claims.get(session_id)) is not None:
+            owners.append(owed)
+        return any(getattr(entry.origin, "scope_id", None) not in (None, source.scope_id) for entry in owners)
 
     def _give_back_claimed_sessions(self) -> None:
         """Name the owner in the row of each session whose Slack claim a reconcile undid: the claim had rewritten it,
-        and it outlives the owner's route. Best-effort: until the owner's next message writes it again, its route decides."""
+        and it outlives the owner's route. One whose write failed stays owed, with its owner, for ``_ensure_loaded`` to
+        try again."""
         undone = self._state.undone_claims
-        for key, entry in list(self._entries.items()) if undone else ():
-            if entry.session_id in undone:
-                self._record_gateway_session_peer(entry.session_id, key, entry.origin, display_name=entry.display_name)
-        undone.clear()
+        routed = {entry.session_id: entry for entry in list(self._entries.values())} if undone else {}
+        for session_id, owed in list(undone.items()):
+            owner = undone[session_id] = routed.get(session_id, owed)
+            if owner is None or owner.origin is None or self._record_gateway_session_peer(
+                    session_id, owner.session_key, owner.origin, display_name=owner.display_name):
+                undone.pop(session_id, None)
+        if undone:
+            self._state.routing_db_retry_at = time.monotonic() + ROUTING_DB_RETRY_INTERVAL_S
 
     def _names_another_workspace(self, session_key: str, session_id: str, source: SessionSource) -> bool:
         """Whether *session_id*'s own row is of another workspace than *source*. The route may not say so: after a
@@ -478,15 +487,27 @@ class SessionRecoveryMixin(SessionStoreHost):
         origin = (row.origin if row is not None else None) or {}
         return origin.get("scope_id") or origin.get("guild_id") or None
 
+    def _slack_source_of_key(self, source: SessionSource, key: str) -> Optional[SessionSource]:
+        """*source*, from the row of the session that *key* routes to, as the source of that Slack route: as it is under
+        the old key of its chat, with the key's workspace under another workspace's key. None for another chat's."""
+        if self._legacy_slack_session_key(source) == key:
+            return source
+        for workspace in key.split(":")[4:5]:
+            named = replace(source, scope_id=workspace, guild_id=None)
+            if self._generate_session_key(named) == key:
+                return named
+        return None
+
     def _parsed_durable_routes(self, durable: dict[str, str]) -> list[tuple[str, Any, str]]:
         """state.db's routes (*durable*: JSON by key) as (key, entry, JSON) for a reconcile. A Slack route that names no
-        workspace, or has no origin, gets what its session's row names: one old key may have routes of two workspaces."""
+        workspace, or has no origin, gets what its session's row names: one old key may have routes of two workspaces.
+        A key that names a workspace outranks the row, which a claim made blind may have rewritten."""
         parsed = []
         for key, raw in durable.items():
             entry = self._routing_entry_from_json(key, raw)
             origin = entry.origin if entry is not None else None
             if entry is not None and origin is None and key.split(":")[2:3] == ["slack"]:
-                if stored := self._stored_origin(entry, old_slack_key=True):
+                if stored := self._stored_origin(entry, slack_route=True):
                     entry.origin = stored
                     raw = json.dumps({**json.loads(raw), "origin": stored.to_dict()})
             elif origin is not None and origin.platform == Platform.SLACK and not origin.scope_id:

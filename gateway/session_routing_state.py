@@ -115,7 +115,8 @@ class RoutingIndexState:
     outage_moves: dict[str, list[str]] = field(default_factory=dict)
     outage_moved_keys: set[str] = field(default_factory=set)  # every key in those lists: each row has one owner
     disputed_file_routes: set[str] = field(default_factory=set)  # the session's own row names another workspace
-    undone_claims: set[str] = field(default_factory=set)  # sessions given back, their rows still name the claimer
+    # Sessions given back whose rows still name the claimer, each with its owner's route once that is known.
+    undone_claims: dict[str, Optional[SessionEntry]] = field(default_factory=dict)
     reconcile_in_progress: bool = False
     retired_during_load: set[str] = field(default_factory=set)
     rows_pending: set[str] = field(default_factory=set)  # routed ids whose state.db row is not live yet
@@ -197,7 +198,7 @@ class RoutingIndexState:
             if left:  # sessions.json has the move that is undone here: the next save rewrites it
                 self.db_retirements.add(key)
             if self._is_another_workspaces(key, live, parsed):
-                self.undone_claims.add(live["session_id"])
+                self.undone_claims.setdefault(live["session_id"], None)
                 if not found:
                     self.db_retirements.add(key)
                     self.drop_routes_locked([key])
@@ -299,7 +300,7 @@ class RoutingIndexState:
             logger.warning("gateway.session: recovered state.db routing load failed: %s", exc)
 
     def db_retry_due(self) -> bool:
-        return self.routing_db_sync_pending and time.monotonic() >= self.routing_db_retry_at
+        return bool(self.routing_db_sync_pending or self.undone_claims) and time.monotonic() >= self.routing_db_retry_at
 
     def in_memory(self) -> bool:
         """Whether ``_ensure_loaded`` has nothing to read or write, so the event loop may call it."""
@@ -388,6 +389,7 @@ class SessionStoreHost:
         def _save_entry(self, session_key: str, *, entry_data: Optional[dict[str, Any]] = None, lock_held: bool = False, revision: Optional[int] = None) -> bool: ...
         def _persist_entry_candidate(self, session_key: str, prepare_locked: Any, publish_locked: Any) -> bool: ...
         def _generate_session_key(self, source: SessionSource, key_source: Optional[SessionSource] = None) -> str: ...
+        def _slack_source_of_key(self, source: SessionSource, key: str) -> Optional[SessionSource]: ...
         def _give_back_claimed_sessions(self) -> None: ...
         def _parsed_durable_routes(self, durable: dict[str, str]) -> list[tuple[str, Any, str]]: ...
         def _disputed_file_route(self, key: str, entry: SessionEntry) -> bool: ...
