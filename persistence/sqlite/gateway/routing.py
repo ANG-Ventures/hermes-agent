@@ -550,7 +550,7 @@ class SQLiteRoutingRepository:
         with translated():
             holder = self._store.holder()
             with holder._read_ctx() as conn:
-                row = conn.execute(_PEER_BY_KEY_SQL, (session_key, source, *[scope_id] * 4)).fetchone()
+                row = conn.execute(_PEER_BY_KEY_SQL, (session_key, source, *[scope_id] * 5)).fetchone()
                 if row is not None:
                     return self._recovered(row)
                 if chat_id is None or chat_type is None:

@@ -227,8 +227,9 @@ _PEER_SELECT_HEAD = """
 # EXISTS below). ``pending``/``failed``/NULL handoffs are untouched.
 _HANDOFF_OWNED_ROW_SQL = "(s.handoff_state = 'completed')"
 # The workspace a row's origin names, NULL for none.
-_PEER_SCOPE_SQL = (f"COALESCE(NULLIF({_sql_json_extract('s.origin_json', '$.scope_id')}, ''),"
-                   f" NULLIF({_sql_json_extract('s.origin_json', '$.guild_id')}, ''))")
+_PEER_SCOPE_SQL, _BOUNDARY_SCOPE_SQL = (
+    f"COALESCE(NULLIF({_sql_json_extract(f'{row}.origin_json', '$.scope_id')}, ''),"
+    f" NULLIF({_sql_json_extract(f'{row}.origin_json', '$.guild_id')}, ''))" for row in ("s", "b"))
 _PEER_BY_KEY_SQL = f"""{_PEER_SELECT_HEAD}                  AND s.session_key = ?
                   AND s.source = ?
                   AND (? IS NULL OR COALESCE({_PEER_SCOPE_SQL}, ?) = ?)
@@ -243,6 +244,7 @@ _PEER_BY_KEY_SQL = f"""{_PEER_SELECT_HEAD}                  AND s.session_key = 
                         AND b.end_reason IN ({_RESET_END_REASONS_SQL})
                         AND b.ended_at
                             > COALESCE(s.last_activity_at, s.started_at)
+                        AND (? IS NULL OR COALESCE({_BOUNDARY_SCOPE_SQL} = {_PEER_SCOPE_SQL}, 1))
                   )
                 ORDER BY (? IS NOT NULL AND {_PEER_SCOPE_SQL} IS NOT NULL) DESC,
                          _has_messages DESC,

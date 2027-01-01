@@ -208,6 +208,20 @@ def test_latest_for_peer_of_a_workspace_skips_the_others_rows(backend, scope_a):
     assert found == {None: "gr-w-other", "T1": "gr-w-own", "T2": "gr-w-other", "T3": "gr-w-guild", "T4": "gr-w-none"}
 
 
+def test_latest_for_peer_of_a_workspace_is_not_fenced_by_the_others_reset(backend, scope_a):
+    store_a = backend.open(scope_a)
+    for name, origin in {"own": {"scope_id": "T1"}, "none": {}, "other": {"scope_id": "T2"}}.items():
+        _keyed(backend, scope_a, f"gr-wf-{name}", f"slack:wf-{name}")
+        _peer(store_a, f"gr-wf-{name}", f"slack:wf-{name}", origin=origin)
+        _keyed(backend, scope_a, f"gr-wf-{name}-reset", f"slack:wf-{name}")
+        _peer(store_a, f"gr-wf-{name}-reset", f"slack:wf-{name}", origin={"scope_id": "T2"})
+        store_a.sessions.end(SessionId(f"gr-wf-{name}-reset"), "session_reset")
+    found = {(name, scope): _latest(store_a, f"slack:wf-{name}", scope_id=scope) is not None
+             for name in ("own", "none", "other") for scope in (None, "T1", "T2")}
+    # Only a reset that names another workspace than the candidate does not count, and only for a workspace's look-up.
+    assert {case for case, hit in found.items() if hit} == {("own", "T1")}
+
+
 def test_latest_for_peer_admits_open_recoverable_and_handed_off_rows(backend, scope_a):
     store_a = backend.open(scope_a)
     _keyed(backend, scope_a, "gr-r-closed", "telegram:r")

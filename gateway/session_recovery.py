@@ -454,7 +454,7 @@ class SessionRecoveryMixin(SessionStoreHost):
 
     def _give_back_claimed_sessions(self) -> None:
         """Name the owner in the row of each session whose Slack claim a reconcile undid: the claim had rewritten it,
-        and it outlives the owner's route. Best-effort, as the claim's own write."""
+        and it outlives the owner's route. Best-effort: until the owner's next message writes it again, its route decides."""
         undone = self._state.undone_claims
         for key, entry in list(self._entries.items()) if undone else ():
             if entry.session_id in undone:
@@ -465,14 +465,33 @@ class SessionRecoveryMixin(SessionStoreHost):
         """Whether *session_id*'s own row is of another workspace than *source*. The route may not say so: after a
         start that could not read state.db's index it is an old file's. False when the row cannot be read or names
         none: the route then decides, and ``follow_moves_locked`` once the index can be read."""
+        return self._session_workspace(session_key, session_id) not in (None, source.scope_id)
+
+    def _session_workspace(self, session_key: str, session_id: str) -> Optional[str]:
+        """The workspace *session_id*'s own row names. None also when the row cannot be read."""
         store = self._persistence_for_key(session_key)
         try:
             row = store.sessions.get(session_id) if store is not None else None
         except Exception as exc:
             logger.debug("Slack workspace check of session %s failed: %s", session_id, exc, exc_info=True)
-            return False
+            return None
         origin = (row.origin if row is not None else None) or {}
-        return (origin.get("scope_id") or origin.get("guild_id")) not in (None, source.scope_id)
+        return origin.get("scope_id") or origin.get("guild_id") or None
+
+    def _parsed_durable_routes(self, durable: dict[str, str]) -> list[tuple[str, Any, str]]:
+        """state.db's routes (*durable*: JSON by key) as (key, entry, JSON) for a reconcile. A Slack route that names no
+        workspace gets the one its session's row names: one old key may have routes of two workspaces."""
+        parsed = []
+        for key, raw in durable.items():
+            entry = self._routing_entry_from_json(key, raw)
+            origin = entry.origin if entry is not None else None
+            if origin is not None and origin.platform == Platform.SLACK and not origin.scope_id:
+                if workspace := self._session_workspace(key, entry.session_id):
+                    data = json.loads(raw)
+                    raw = json.dumps({**data, "origin": {**data["origin"], "scope_id": workspace}})
+                    entry = self._routing_entry_from_json(key, raw)
+            parsed.append((key, entry, raw))
+        return parsed
 
     def _disputed_file_route(self, key: str, entry: SessionEntry) -> bool:
         """Whether sessions.json gives a Slack session to another workspace than the session's own row does. Noted for

@@ -1014,7 +1014,7 @@ def test_a_slack_claim_made_blind_is_undone(open_store, unread, monkeypatch, sco
 
 
 def test_an_undone_slack_claim_holds_when_the_row_could_not_be_given_back(open_store, unread, monkeypatch):
-    """The session row still names T1, which claimed it; the route of T2 decides."""
+    """The session row still names T1, which claimed it; the route of T2 decides, and T2's next message mends the row."""
     old = MOVES["slack workspace"][0]
     store, recover = _outage(open_store, unread, {old: (_slack(), "s", 0)}, {old: (_slack("T2"), "s", 1)})
     assert store.get_or_create_session(_slack("T1")).session_id == "s"
@@ -1024,3 +1024,23 @@ def test_an_undone_slack_claim_holds_when_the_row_could_not_be_given_back(open_s
         _routes(store)
     assert store.get_or_create_session(_slack("T1")).session_id != "s"
     assert store.get_or_create_session(_slack("T2")).session_id == "s"
+    assert store.persistence.sessions.get("s").origin["scope_id"] == "T2"
+
+
+@pytest.mark.parametrize("claimed", ["session row", "old file"])
+def test_another_workspaces_unnamed_route_does_not_follow_a_slack_claim(open_store, unread, claimed):
+    """state.db's route under the old key names no workspace, but the row of its session does: T2's. T1 is on a session
+    of its own, found in the outage by its row or by the old file."""
+    old, store = MOVES["slack workspace"][0], open_store()
+    _slack_sessions(store, mine=(old, "T1"), theirs=(old, "T2"))
+    store.close_all_db_handles()
+    file = {old: (_slack(), "mine", 0)} if claimed == "old file" else {}
+    store, recover = _outage(open_store, unread, file, {old: (_slack(), "theirs", 1)})
+    for _ in ("in the outage", "after it"):
+        assert store.get_or_create_session(_slack("T1")).session_id == "mine"
+        recover()
+        recover = lambda: None
+    assert store.get_or_create_session(_slack("T2")).session_id == "theirs"
+    store.flush()
+    assert _rows(store) == _routes(open_store()) == {
+        "agent:main:slack:dm:T1:D1": "mine", "agent:main:slack:dm:T2:D1": "theirs"}

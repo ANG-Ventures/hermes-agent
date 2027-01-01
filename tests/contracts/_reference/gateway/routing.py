@@ -371,7 +371,9 @@ class InMemoryRoutingRepository:
         exact = [
             (scope_id and self._scope(record), self._has_messages(record, rows[record.session_id][1]), self._recency(record), record)
             for record in keyed
-            if self._recoverable(record) and not self._fenced(record, keyed)
+            if self._recoverable(record) and not self._fenced(record, [
+                row for row in keyed
+                if not scope_id or None in (self._scope(row), self._scope(record)) or self._scope(row) == self._scope(record)])
             and (not scope_id or self._scope(record) in (None, scope_id))
         ]
         if exact:

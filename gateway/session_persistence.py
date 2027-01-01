@@ -1003,7 +1003,7 @@ class SessionPersistenceMixin(SessionStoreHost):
         except Exception as exc:  # health: allow BLE001 -- say_unread logs it; the cold load logged the traceback
             self._state.say_unread(exc)
             return
-        parsed = [(key, self._routing_entry_from_json(key, entry_json), entry_json) for key, entry_json in durable.items()]
+        parsed = self._parsed_durable_routes(durable)
         self._heal_missing_origins([entry for _, entry, _ in parsed if entry is not None])
         durable_rows = self._parsed_routing_rows(durable)
         finished_file = self._loaded_a_finished_file()
@@ -1554,7 +1554,7 @@ class SessionPersistenceMixin(SessionStoreHost):
         except Exception as exc:  # health: allow BLE001 -- say_unread logs it; the cold load logged the traceback
             self._state.say_unread(exc)
             return False
-        parsed = [(key, self._routing_entry_from_json(key, entry_json), entry_json) for key, entry_json in durable.items()]
+        parsed = self._parsed_durable_routes(durable)
         if not self._merge_recovered_routing_locked(parsed, finished_file=self._loaded_a_finished_file()):
             return False
         self._give_back_claimed_sessions()
