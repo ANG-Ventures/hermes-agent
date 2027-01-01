@@ -103,13 +103,17 @@ def test_a_finished_childs_host_is_asked_to_end_its_browser_leftovers(host, monk
     assert watched == [(str(ws), True)]
     sent = host / "sent"
     monkeypatch.setattr(kwp, "_ssh_argv", lambda _host, cmd: ["sh", "-c", f"cat > {sent}; exit 1", cmd])
-    lease = types.SimpleNamespace(pool_host=types.SimpleNamespace(target="ace@h"), host="h", workspace=str(ws), reservation_id="rid")
+    lease = types.SimpleNamespace(pool_host=types.SimpleNamespace(target="ace@h"), host="h", workspace=str(ws), reservation_id="rid",
+                                  values={"TERMINAL_SSH_CONTROL_SCOPE": "dlg-sa-0-web-1"})
     calls = []
     real_run = subprocess.run
     monkeypatch.setattr(dpp.subprocess, "run", lambda argv, **kw: calls.append(argv[-1]) or real_run(argv, **kw))
     _REAL_LEFTOVERS(lease)  # the host refused: logged, never raised
+    monkeypatch.setattr("bots.desktop.runtime.idle_stop_seconds", lambda: 0.0)  # idle_stop_minutes: 0
+    _REAL_LEFTOVERS(lease)
     # no-tmp: ok -- the pool host's path, never opened here
-    assert shlex.split(calls[0])[2:] == [host_watch.NAME, "/tmp/hermes-bot-desktop-ace", str(host)]
+    told = [host_watch.NAME, "/tmp/hermes-bot-desktop-ace", str(host), "dlg-sa-0-web-1"]
+    assert [shlex.split(c)[2:] for c in calls] == [told, [*told, "inf"]]
     assert sent.read_text() == host_watch.source()
 
 

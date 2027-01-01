@@ -5,14 +5,16 @@ own, and the gateway forgets the ssh environment (and with it how to reach the s
 idle stop never finds the screen again: desktops ran for days (t_f593fad7).
 
 Runs ON the host, standard library only: :func:`command` starts it with this file on stdin, and it detaches. It needs no
-word from the gateway, so a screen whose gateway died stops too. argv: ``NAME ROOT WORKSPACES [GRACE_S TICK_S]``.
+word from the gateway, so a screen whose gateway died stops too. argv: ``NAME ROOT WORKSPACES ENDED [GRACE_S TICK_S]``.
 
 * Desktops under ROOT: one is in use while any process outside it has its display or X cookie (the bot's browser,
   agent-browser, cua-driver), relays its RFB socket (a viewer), or is a browser opened from its dock. Unused for GRACE_S
   = stopped. A desktop that a systemd service runs is never touched. One watcher per ROOT (flock on the directory).
-* Helpers, only with WORKSPACES: an ``agent-browser`` daemon whose login scope is registered to finished delegations only
-  (``~/.hermes-run/scopes``, terminal_backends.ssh) is ended. One that a job still running in that scope may be using
-  is looked at again until HELPER_WAIT_S passes.
+  GRACE_S ``inf`` leaves the desktops alone.
+* Helpers, only with WORKSPACES: an ``agent-browser`` daemon of a finished delegation is ended. Its run is RUN_ENV in its
+  environment; one from before that was set belongs to the runs its login scope is registered to
+  (``~/.hermes-run/scopes``, terminal_backends.ssh). One that a job still running in its scope may be using is kept; the
+  watcher started for that run (ENDED) stays until the job is gone.
 """
 import glob
 import os
@@ -23,14 +25,15 @@ import time
 
 NAME = "hermes-desktop-watch"
 GRACE_S, TICK_S = 120.0, 5.0
-HELPER_WAIT_S = 1800.0
+HELPER_TICK_S = 30.0  # a watcher that waits only for a helper's job
 ABSENT_AGE_S = 86400.0
 KEEP_SUFFIX = ".keep.json"  # tools.delegate_pool_placement.KEEP_SUFFIX: its hand_back writes it once a child ended
+RUN_ENV = "HERMES_BROWSER_RUN"  # the run (ssh control scope) that started an agent-browser: tools.browser_tool_session
 
 
-def command(root, workspaces=""):
+def command(root, workspaces="", ended="", keep_desktops=False):
     """Shell command for the host; this file's text goes on its stdin."""
-    return shlex.join(["python3", "-", NAME, root, workspaces])
+    return shlex.join(["python3", "-", NAME, root, workspaces, ended] + ["inf"] * keep_desktops)
 
 
 def source():
@@ -152,6 +155,8 @@ class Desktops:
             elif time.monotonic() - seen[1] >= self.grace:
                 log(f"stop desktop {directory}: launcher {launcher.pid}, no user for {int(self.grace)} s")
                 end(own)
+                if _read(f"{directory}/launcher.pid").split() != [str(launcher.pid)]:
+                    continue  # started again meanwhile: these files are the new desktop's
                 for name in ("env", "launcher.pid", "rfb.sock"):
                     try:
                         os.unlink(f"{directory}/{name}")
@@ -160,17 +165,20 @@ class Desktops:
         return bool(live)
 
 
-def _finished(register, workspaces, connected):
+def _age_s(p):
+    return float(_read("/proc/uptime").split()[0]) - int(p.born) / os.sysconf("SC_CLK_TCK")
+
+
+def _finished(run, workspaces, abandoned):
     """A delegation (``dlg-<slug>``) whose child ended: its workspace is dated for deletion. One that is not there was
-    deleted later, or emptied and removed at the end, or belongs to a gateway with another workspace root: then only a
-    scope of more than a day whose ssh connection is gone counts."""
-    run = register.split("/")[-2]
+    deleted later, or emptied and removed at the end, or belongs to a gateway with another workspace root: then only an
+    ``abandoned`` helper counts, one of more than a day whose ssh connection is gone."""
     if not run.startswith("dlg-"):
         return False
     workspace = os.path.join(workspaces, "delegate-" + run[len("dlg-"):])
     if os.path.exists(workspace + KEEP_SUFFIX):
         return True
-    return not os.path.lexists(workspace) and not connected and time.time() - os.stat(register).st_mtime > ABSENT_AGE_S
+    return abandoned and not os.path.lexists(workspace)
 
 
 def _tree(root, procs):
@@ -181,8 +189,18 @@ def _tree(root, procs):
     return tree
 
 
-def end_helpers(workspaces, root):
-    """End the browser daemons of finished delegations; True while one was kept for a job in its scope."""
+def _runs(daemon, scope, boot):
+    """The runs a browser daemon belongs to."""
+    if daemon.env.get(RUN_ENV):
+        return {daemon.env[RUN_ENV]}
+    name = os.path.basename(scope)
+    registers = glob.glob(os.path.expanduser(f"~/.hermes-run/scopes/*/{boot}_{name}")) if name.endswith(".scope") else []
+    return {r.split("/")[-2] for r in registers}
+
+
+def end_helpers(workspaces, root, ended=""):
+    """End the browser daemons of finished delegations, ``ended`` among them whatever its workspace says; True while one
+    of ``ended`` is kept for a job in its scope. Other runs' kept ones are their own watchers' to wait for."""
     procs = own_processes()
     marked = {p.pid for p in procs.values() if p.env.get("AGENT_BROWSER_DAEMON") == "1"}
     daemons = [procs[pid] for pid in marked if procs[pid].ppid not in marked]  # not the browser it started
@@ -196,18 +214,17 @@ def end_helpers(workspaces, root):
     kept = False
     for p in daemons:
         scope = p.cgroup.removesuffix("/loop").removesuffix("/cmds")
-        name = os.path.basename(scope)
-        registers = glob.glob(os.path.expanduser(f"~/.hermes-run/scopes/*/{boot}_{name}")) if name.endswith(".scope") else []
+        runs = _runs(p, scope, boot)
         members = [q for q in procs.values() if (q.cgroup + "/").startswith(scope + "/")]
-        connected = any(q.comm.startswith("sshd") for q in members)
-        if not registers or not all(_finished(r, workspaces, connected) for r in registers):
+        abandoned = _age_s(p) > ABSENT_AGE_S and not any(q.comm.startswith("sshd") for q in members)
+        if not runs or not all(r == ended or _finished(r, workspaces, abandoned) for r in runs):
             continue
         busy = [q for q in members if q.pid not in idle
                 and not q.comm.startswith("sshd") and "hermes-mem" not in q.argv and NAME not in q.argv]
         if busy:
-            kept = True
+            kept = kept or ended in runs
             continue
-        log(f"end agent-browser {p.pid} ({p.env.get('AGENT_BROWSER_SESSION', '?')}) of finished {', '.join(sorted(r.split('/')[-2] for r in registers))}")
+        log(f"end agent-browser {p.pid} ({p.env.get('AGENT_BROWSER_SESSION', '?')}) of finished {', '.join(sorted(runs))}")
         end([procs[d] for d in _tree(p, procs)])
     return kept
 
@@ -228,10 +245,10 @@ def _lock(root):
     return None
 
 
-def watch(root, workspaces, grace=GRACE_S, tick=TICK_S):
-    started, screens, tries = time.monotonic(), None, 0
+def watch(root, workspaces, ended="", grace=GRACE_S, tick=TICK_S):
+    screens, tries = None, 4 if grace == float("inf") else 0
     while True:
-        helpers = bool(workspaces) and time.monotonic() - started < HELPER_WAIT_S and end_helpers(workspaces, root)
+        helpers = bool(workspaces) and end_helpers(workspaces, root, ended)
         if screens is None and tries < 4:
             tries += 1  # a watcher that holds the lock sees a new desktop at its next tick, or has just decided to go
             if _lock(root) is not None:
@@ -239,7 +256,7 @@ def watch(root, workspaces, grace=GRACE_S, tick=TICK_S):
         left = screens.tick() if screens else tries < 4 and os.path.isdir(root)
         if not left and not helpers:
             return
-        time.sleep(tick)
+        time.sleep(tick if left else HELPER_TICK_S)
 
 
 def main(argv):
@@ -252,7 +269,7 @@ def main(argv):
     null = os.open(os.devnull, os.O_RDWR)
     for fd in (0, 1, 2):
         os.dup2(null, fd)
-    watch(argv[0], argv[1], *map(float, argv[2:4]))
+    watch(*argv[:3], *map(float, argv[3:5]))
 
 
 if __name__ == "__main__" and sys.argv[1:2] == [NAME]:

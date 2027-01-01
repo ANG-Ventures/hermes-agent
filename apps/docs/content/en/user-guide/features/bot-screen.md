@@ -91,7 +91,7 @@ reverse proxy's access log may record an already-spent ticket.
   `bot_desktop.idle_stop_minutes` (default 30) and comes back on the next use, so
   an instance pays for a desktop only while something is on it. On an `ssh`
   terminal host a screen stops two minutes after its last browser, driver or
-  viewer is gone (`0` keeps it there too). A
+  viewer is gone (with `0` this install stops none there). A
   `computer_use` session unused for that same window also closes its
   cua-driver, which a terminal sandbox that pauses when idle (Sprites, Modal)
   needs: the driver's open connection would otherwise keep it awake until the

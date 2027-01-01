@@ -8,6 +8,7 @@ import os
 import shlex
 import signal
 import subprocess
+import sys
 import threading
 from pathlib import Path
 
@@ -17,6 +18,7 @@ from bots.desktop import host_watch, runtime, sandbox_host
 from terminal_backends import streams
 from tests.bots.desktop.test_bot_desktop_idle_self_stop import _STUBS
 from tests.waiting import wait_until
+from tools.delegate_pool_placement import _HAND_BACK_SCRIPT
 
 pytestmark = [pytest.mark.platforms("linux"), pytest.mark.live_system_guard_bypass]
 
@@ -116,27 +118,79 @@ def test_only_a_finished_delegations_browser_daemon_is_ended(host, monkeypatch, 
         path.mkdir()
     if workspace == "dated":
         Path(f"{path}{host_watch.KEEP_SUFFIX}").write_text("{}", encoding="utf-8")
+    if workspace == "absent for days":
+        monkeypatch.setattr(host_watch, "ABSENT_AGE_S", -1.0)
     boot = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
     for run in runs:
         register = Path.home() / ".hermes-run" / "scopes" / run
         register.mkdir(parents=True)
-        scope = register / f"{boot}_session-9.scope"
-        scope.touch()
-        if workspace == "absent for days":
-            os.utime(scope, (1, 1))
+        (register / f"{boot}_session-9.scope").touch()
     daemon = host.spawn(["sleep", "600"], AGENT_BROWSER_DAEMON="1")
-    in_scope = {daemon.pid, host.spawn(["sleep", "600"]).pid if job else None}
-    real = host_watch.own_processes
+    _in_scope(monkeypatch, daemon, *([host.spawn(["sleep", "600"])] if job else []))
+    assert host_watch.end_helpers(str(host.workspaces), str(host.root)) is False  # no run of this watcher's own
+    assert _running(daemon) is not ends
+
+
+def _in_scope(monkeypatch, daemon, *jobs):
+    """``daemon`` and ``jobs`` are in one login scope, everything else of this machine in another."""
+    real, pids = host_watch.own_processes, {p.pid for p in (daemon, *jobs)}
 
     def own_processes():
         procs = real()
         for p in procs.values():
-            p.cgroup = "/user.slice/session-9.scope" if p.pid in in_scope else "/other.scope"
+            p.cgroup = "/user.slice/session-9.scope" if p.pid in pids else "/other.scope"
         return procs
     monkeypatch.setattr(host_watch, "own_processes", own_processes)
     wait_until(lambda: daemon.pid in real() and real()[daemon.pid].comm == "sleep", timeout=10, what="the daemon to exec")
-    assert host_watch.end_helpers(str(host.workspaces), str(host.root)) is job
-    assert _running(daemon) is not ends
+
+
+def test_a_child_that_left_no_files_still_ends_its_browser_and_frees_the_desktop(host, monkeypatch):
+    """The real hand-back removes an empty workspace and its marker; the browser's scope was never registered, as when
+    it rode an ssh connection no shell command used. What counts is the run in its environment."""
+    d, desktop = host.desktop()
+    workspace = host.workspaces / "delegate-sa-0-a"
+    workspace.mkdir(parents=True)
+    shown = {"AGENT_BROWSER_DAEMON": "1", "XAUTHORITY": f"{d}/Xauthority"}
+    daemon = host.spawn(["sleep", "600"], **shown, **{host_watch.RUN_ENV: "dlg-sa-0-a"})
+    other = host.spawn(["sleep", "600"], **shown, **{host_watch.RUN_ENV: "dlg-sa-1-b"})  # a live child's
+    job = host.spawn(["sleep", "600"])
+    _in_scope(monkeypatch, daemon, job)
+    subprocess.run([sys.executable, "-c", _HAND_BACK_SCRIPT, str(workspace), "9"], check=True, capture_output=True, timeout=20)
+    assert list(host.workspaces.iterdir()) == []
+
+    def look():
+        return host_watch.end_helpers(str(host.workspaces), str(host.root), "dlg-sa-0-a")
+    assert look() is True and _running(daemon)  # kept for the job, and looked at again
+    os.killpg(job.pid, signal.SIGKILL)  # windows-footgun: ok — Linux-only test
+    wait_until(lambda: not _running(job), timeout=10, what="the job to end")
+    assert look() is False and not _running(daemon)
+    assert _running(other)
+    procs = host_watch.own_processes()
+    assert [p.pid for p in host_watch.split_users(str(d), procs[desktop.pid], procs)[1]] == [other.pid]
+
+
+def test_a_desktop_started_again_while_the_old_one_stops_keeps_its_files(host, monkeypatch):
+    d, desktop = host.desktop()
+    real = host_watch.end
+
+    def end(procs):
+        real(procs)
+        (d / "launcher.pid").write_text("999999999\n", encoding="utf-8")
+    monkeypatch.setattr(host_watch, "end", end)
+    screens = host_watch.Desktops(str(host.root), 0.0)
+    screens.tick()
+    screens.tick()
+    assert not _running(desktop) and (d / "launcher.pid").exists() and (d / "env").exists()
+
+
+def test_a_watcher_told_to_keep_the_desktops_ends_only_the_helper(host, monkeypatch):
+    _d, desktop = host.desktop()
+    daemon = host.spawn(["sleep", "600"], AGENT_BROWSER_DAEMON="1", **{host_watch.RUN_ENV: "dlg-sa-0-a"})
+    _in_scope(monkeypatch, daemon)
+    argv = shlex.split(host_watch.command(str(host.root), str(host.workspaces), "dlg-sa-0-a", keep_desktops=True))[3:]
+    monkeypatch.setattr(host_watch, "Desktops", None)  # used = TypeError
+    host_watch.watch(*argv[:3], float(argv[3]), 0.1)  # returns: nothing left to wait for
+    assert not _running(daemon) and _running(desktop)
 
 
 @pytest.mark.parametrize(("ssh", "idle_s", "watched"), [(True, 1800.0, True), (False, 1800.0, False), (True, 0.0, False)])
@@ -153,5 +207,5 @@ def test_a_desktop_started_or_adopted_over_ssh_gets_a_watcher(monkeypatch, tmp_p
     monkeypatch.setattr(sandbox_host, "_published", lambda env, rdir: {"DISPLAY": ":20"})
     env = type("Env", (), {"user": "ace", "get_temp_dir": lambda self: "/t"})()
     sandbox_host.start(env, "default", geometry="1x1")
-    root = ["python3", "-", host_watch.NAME, "/t/hermes-bot-desktop-ace", ""]
+    root = ["python3", "-", host_watch.NAME, "/t/hermes-bot-desktop-ace", "", ""]
     assert sent == ([(root, host_watch.source().encode())] if watched else [])

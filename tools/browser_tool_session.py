@@ -783,7 +783,7 @@ def _sandbox_wrap(cmd_parts: List[str], browser_env: Dict[str, str], task_socket
     ``screenless`` (a lease CDP session, t_ba46cfe3): no screen is required or exported, but the CLI must exist."""
     if not _browser_in_sandbox():
         return cmd_parts, browser_env
-    from bots.desktop import runtime as _bd_runtime, sandbox_host
+    from bots.desktop import host_watch, runtime as _bd_runtime, sandbox_host
     from terminal_backends import streams
     env = _bd_runtime._sandbox_env(create=True)
     if env is None:
@@ -811,6 +811,8 @@ def _sandbox_wrap(cmd_parts: List[str], browser_env: Dict[str, str], task_socket
     remote_env.pop("AGENT_BROWSER_EXECUTABLE_PATH", None)  # the sandbox image's Playwright Chromium, not a host path
     remote_env["AGENT_BROWSER_PROFILE"] = sandbox_host.browser_profile_dir(env)  # persists with the container, not its tmpfs
     remote_env["TMPDIR"] = env.get_temp_dir()
+    if run := getattr(env, "control_scope", ""):
+        remote_env[host_watch.RUN_ENV] = run  # the daemon keeps it: whose it is, on a host that outlives the run
     if not getattr(env, "_bd_browser_dirs_ready", False) or (screenless and sock not in _lease_socket_dirs):
         dirs = dict.fromkeys((_sandbox_socket_dir(env), sock, f"{sandbox_host.remote_root(env)}/shots"))
         priv = " ".join(shlex.quote(d) for d in dirs)
