@@ -263,6 +263,7 @@ class CLIInitMixin:
                     custom_providers=CLI_CONFIG.get("custom_providers"),
                     explicit_api_key=api_key or "",
                     explicit_base_url=base_url or "",
+                    saved=not model,
                 )
             except AliasKeyBlank:
                 if model or not resumed:

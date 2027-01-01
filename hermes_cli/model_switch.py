@@ -10,7 +10,7 @@ import logging
 import os
 import re
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Collection, NamedTuple, Optional
 
 from hermes_cli.providers import (
@@ -369,6 +369,14 @@ def _may_reuse_session_credential(session_base_url: str, alias_base_url: str) ->
     return scheme == "https" or hostname in _LOOPBACK_HOSTS
 
 
+def _maybe_local_tag(model: str, provider: str, user_providers: Optional[dict], custom_providers: Optional[list]) -> bool:
+    """Whether *model* is shaped like an Ollama tag (``solar:10.7b``) and *provider* is the user's own server."""
+    from hermes_cli.models_validate import _is_self_hosted_provider
+    return model.count(":") == 1 and "/" not in model and (
+        _is_self_hosted_provider(provider) or provider in (user_providers or {})
+        or f"custom:{provider.strip().lower()}" in custom_provider_ids(user_providers, custom_providers))
+
+
 class StartupModelRoute(NamedTuple):
     """Model/provider pair resolved before an agent is constructed."""
     model: str
@@ -381,7 +389,8 @@ def resolve_startup_model_route(
     raw_model: str, *, explicit_provider: str = "", current_provider: str = "",
     user_providers: Optional[dict] = None,
     custom_providers: Optional[list] = None, alias_config: Optional[dict] = None,
-    explicit_api_key: Optional[str] = None, explicit_base_url: Optional[str] = None) -> Optional[StartupModelRoute]:
+    explicit_api_key: Optional[str] = None, explicit_base_url: Optional[str] = None,
+    saved: bool = False) -> Optional[StartupModelRoute]:
     """Resolve aliases, ``provider:model`` and configured ``provider/model`` input at startup.
 
     ``HermesCLI`` is constructed before the interactive ``/model`` pipeline runs; resolving here keeps startup from
@@ -389,8 +398,9 @@ def resolve_startup_model_route(
     only for providers present in user config. When ``current_provider`` is a routing aggregator and the raw string is an
     aggregator-native slug (``anthropic/claude-opus-4.6`` on OpenRouter) the input stays on the aggregator — a
     ``providers:`` block for the same vendor must not steal the route. ``alias_config`` is a caller's config snapshot to
-    read aliases from instead of the global cache. ``explicit_api_key`` / ``explicit_base_url`` are the launch's own. An
-    empty ``provider`` in the answer keeps the configured one. Raises :class:`AliasKeyBlank` for an unset own key."""
+    read aliases from instead of the global cache. ``explicit_api_key`` / ``explicit_base_url`` are the launch's own.
+    ``saved``: *raw_model* is ``model.default``, not typed, so a tag saved with the user's own server stays its model id.
+    An empty ``provider`` in the answer keeps the configured one. Raises :class:`AliasKeyBlank` for an unset own key."""
     raw = _clean(raw_model)
     if not raw:
         return None
@@ -421,6 +431,9 @@ def resolve_startup_model_route(
         prefix, _, model = raw.partition("/")
         if prefix.strip().lower() in custom_ids and model.strip():
             return None if is_aggregator(current_provider) else StartupModelRoute(model=model.strip(), provider=prefix.strip().lower())
+    if (saved and qualified_provider.partition(":")[0] != "custom"
+            and _maybe_local_tag(raw, current_provider, user_providers, custom_providers)):
+        return None
     if qualified_provider:
         return StartupModelRoute(model=qualified_model, provider=qualified_provider)
     if "/" not in raw:
@@ -2117,6 +2130,29 @@ def _build_switch_result(st: _Switch) -> ModelSwitchResult:
         model_info=model_info, is_global=st.is_global, alias_endpoint_applied=st.alias_endpoint_applied)
 
 
+def _listed_local_tag(st: _Switch) -> Optional[_Switch]:
+    """The switch that keeps an Ollama-style tag (``solar:10.7b``, ``mistral:7b``) on the user's own server when that
+    server lists it, although its first word also names a provider. None: it is ``provider:model``."""
+    from hermes_cli.models import fetch_api_models
+    if not st.probe_catalog or not _maybe_local_tag(
+            st.new_model, st.current_provider, st.user_providers, st.custom_providers):
+        return None
+    # A short first look (the probe makes up to four tries): a switch away from a server that hangs must not wait long.
+    try:
+        listed = fetch_api_models(st.current_api_key, st.current_base_url, timeout=1.5) or ()
+    except (AttributeError, TypeError):  # a 200 that is not a model list, e.g. ``{"data": null}``
+        return None
+    if st.new_model not in listed:
+        return None
+    local = replace(st)
+    try:
+        if _resolve_switch_credentials(local) is not None or not same_base_url_origin(local.base_url, st.current_base_url):
+            return None  # the provider's configured address is another server than the one that lists the tag
+        return local if _validate_switch(local) is None else None
+    except LoopbackLaneRefused:
+        return None
+
+
 def switch_model(
     raw_input: str, current_provider: str, current_model: str, current_base_url: str = "",
     current_api_key: str = "", is_global: bool = False, explicit_provider: str = "",
@@ -2165,6 +2201,8 @@ def switch_model(
     if not explicit_provider:
         inline_provider = _parse_inline_provider_model(raw_input, current_provider, user_providers, custom_providers)
         if inline_provider is not None:
+            if (local := _listed_local_tag(st)) is not None:
+                return _build_switch_result(local)
             st.explicit_provider, st.new_model = inline_provider
         else:
             _raw_slug = raw_input.strip()
