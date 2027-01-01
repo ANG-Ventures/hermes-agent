@@ -42,6 +42,7 @@ from gateway import inbound_record, inbox_log
 from gateway.platforms.base_delivery_ledger import reply_still_sending
 from gateway.platforms.event import MessageType
 from gateway.platforms.helpers import note_inbound_settled
+from gateway.run_inbound_transcription import GatewayInboundTranscriptionMixin
 from session_rules.fork_markers import steer_origin_ids
 from hermes_cli.queue_verbs import QueueOp, parse_queue_payload
 from hermes_time import get_timezone
@@ -190,7 +191,8 @@ def preview(event: Any) -> str:
     tag = ""
     if getattr(event, "media_urls", None):
         tag = " [image]" if not text else " [+attachment]"
-    if not text and getattr(event, "message_type", None) == MessageType.VOICE:
+    if (getattr(event, "message_type", None) == MessageType.VOICE
+            and text in ("", GatewayInboundTranscriptionMixin._EMPTY_TEXT_PLACEHOLDER)):
         return _voice_label(event)
     if not text:
         return tag.strip() or "[empty]"

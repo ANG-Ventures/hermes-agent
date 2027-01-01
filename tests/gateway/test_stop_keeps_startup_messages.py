@@ -137,10 +137,11 @@ async def test_an_idle_stop_holds_only_behind_a_turn_whose_reply_was_on_its_way(
     assert chat.held == held
 
 
-def test_held_notice_names_a_voice_note_by_its_time_and_counts_wakes(chat, monkeypatch):
+@pytest.mark.parametrize("text", ["", "(The user sent a message with no text content)"], ids=["empty", "discord-placeholder"])
+def test_held_notice_names_a_voice_note_by_its_time_and_counts_wakes(chat, monkeypatch, text):
     monkeypatch.setattr(qm, "get_timezone", lambda: ZoneInfo("America/Los_Angeles"))
     wake = _msg("[a long wake text]")
     wake.internal = True
-    voice = _msg("", MessageType.VOICE)
+    voice = _msg(text, MessageType.VOICE)
     voice.media_urls = ["/tmp/v.ogg"]
     assert qm.held_notice(chat.runner, [wake, voice]).splitlines()[1:] == ["2. voice message 10:52", "[system] × 1"]
