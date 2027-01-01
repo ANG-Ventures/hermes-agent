@@ -564,7 +564,7 @@ def _sent(start) -> dict:
 def _boxed_profile(root):
     """A profile with made-up credentials where no filter knows them: in a prompt, a command and a URL's path."""
     _profile(root, env="RIG_KEY=fake-rig-key-0001-abcdef\nHASS_TOKEN=fake-hass-token-0002-abcdef\n", config={
-        "model": {"default": "y", "provider": "rig"}, "agent": {"max_turns": 7, "system_prompt": "log in with fake-text-0003"},
+        "model": {"default": "other", "provider": "rig"}, "agent": {"max_turns": 7, "system_prompt": "log in with fake-text-0003"},
         "command_allowlist": ["curl -H 'X: fake-command-0004'"], "approvals": {"mode": "off"}, "pin": {"password": 1234},
         "browser": {"cdp_url": "http://cdp.test/fake-path-0005/devtools"}, "mcp_servers": {"m": {"command": "fake-server-0006"}},
         "plugins": {"enabled": ["mine"]},
@@ -589,7 +589,7 @@ def test_a_boxed_helper_is_sent_only_what_is_named(req):
     assert re.findall(r"fake-[a-z-]+\d+", str(sent) + json.dumps({**start, "home": None, "env": None})) == []
     config = yaml.safe_load(sent["config.yaml"])
     assert config["agent"]["max_turns"] == 7 and config["approvals"]["mode"] == "off" and "pin" not in config
-    assert list(config["providers"]) == ["rig"] and config["fallback_providers"] == [] and config["hooks"]["pre_tool_call"]
+    assert config["model"] == {"provider": "rig", "default": "y"} and list(config["providers"]) == ["rig"] and config["fallback_providers"] == [] and config["hooks"]["pre_tool_call"]
     assert start["helper"]["lane"] == 18812 and start["helper"]["boxed"] is True
     unboxed = hs._start({**req, "boxed": False}, stub, routes, at)
     assert {"SOUL.md", "plugins/mine/x.py"} <= set(_sent(unboxed)) and unboxed["helper"]["lane"] == 0

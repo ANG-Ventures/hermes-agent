@@ -292,6 +292,8 @@ def _start(req: dict, stub: HelperStub, routes: list[dict], home: Path) -> dict:
     rest = [] if boxed else [r for r in rest if stub.host in r["hosts"]]
     over = {"fallback_providers": [{"provider": r["provider"], "model": r["model"]} for r in rest], "fallback_model": None,
             "memory": {"provider": "", "memory_enabled": False, "user_profile_enabled": False}}    # no key for its store is sent
+    if boxed:
+        over["model"] = {"provider": first["provider"], "default": first["model"]}
     secrets: dict[str, str] = {}
     for route in (first, *rest):
         secrets |= (loop.lane_login(_task(req, route)) or ("", {}))[1]
