@@ -33,16 +33,17 @@ def _count(conn, table):
     return conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
 
 
-def test_upgrade_adds_the_head_columns_to_existing_holds(home):
+def test_upgrade_adds_the_later_columns_to_existing_holds(home):
     db = kb.init_db()
     with kb.connect_closing() as c:
         _holds(c, kb.create_task(c, title="old"))
-        for name in {"held_head", "operator_heads"} & set(rec.columns(c, "pr_holds")):
+        later = ["held_head", "operator_heads", "session", "until", "set_head"]
+        for name in set(later) & set(rec.columns(c, "pr_holds")):
             c.execute(f"ALTER TABLE pr_holds DROP COLUMN {name}")
         c.execute("DROP TABLE IF EXISTS kanban_initialization")
     kb._INITIALIZED_PATHS.discard(str(db.resolve()))
     with kb.connect_closing() as c:
-        assert [tuple(r) for r in c.execute("SELECT held_head, operator_heads FROM pr_holds")] == [(None, None)] * 2
+        assert [tuple(r) for r in c.execute(f"SELECT {', '.join(later)} FROM pr_holds")] == [(None,) * 5] * 2
 
 
 def test_new_and_upgraded_board_have_the_pinned_tables(home):

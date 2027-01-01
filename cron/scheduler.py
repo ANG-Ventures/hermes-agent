@@ -982,7 +982,7 @@ from cron import job_args as _job_args, run_outcome, store_health
 from cron.runs_on import rows_for_this_host
 from cron.execution_identity import enter_cron_execution, exit_cron_execution
 from cron.executions import (
-    FIRER_FINISHED_STATES, _TERMINAL_STATES, HANDOFF_ADOPTION_GRACE_SECONDS, create_execution, finish_execution,
+    FIRER_FINISHED_STATES, _TERMINAL_STATES, HAND_RUN_SOURCE, HANDOFF_ADOPTION_GRACE_SECONDS, create_execution, finish_execution,
     get_execution, mark_execution_handoff_pending, mark_execution_running,
     recover_interrupted_executions, settle_unstarted_execution, terminalize_dead_owner)
 from cron.scheduler_liveness import (
@@ -991,8 +991,8 @@ from cron.scheduler_bookkeeping import (
     _BoundedCronSessionDB, _classify_delivery_outcome, end_and_release_cron_session,
     finish_interrupted_run as _finish_interrupted_run)
 from cron.fire_claim_loss import adopt_worker_fire_claim, record_discarded_result
-from cron.cancellation import (CancelRequest, _CancelEventLike, _CombinedCancelEvent, cancel_reason,
-                               clear_cancel, finish_lost_execution,
+from cron.cancellation import (CancelRequest, HandRunCancelled, _CancelEventLike, _CombinedCancelEvent, cancel_reason,
+                               clear_cancel, finish_lost_execution, run_hand_job,
                                run_job_unless_cancelled as _run_job_unless_cancelled)
 from cron.scheduler_turn_verdict import CRON_FAILURE_MARKER, _cron_failure_marker_error, refused_turn_error
 
@@ -4004,7 +4004,7 @@ def _process_one_job(
         if execution_id:
             mark_execution_running(execution_id)
 
-        success, output, final_response, error = run_job(job)
+        success, output, final_response, error = run_hand_job(run_job, job, str(execution_id or ""))
 
         output_file = save_job_output(job["id"], output)
         if verbose:
@@ -4069,7 +4069,10 @@ def _process_one_job(
             "output_file": output_file,
         }
 
+    except HandRunCancelled as e:  # an operator cancel stopped it; its ledger row is already booked
+        failure = str(e)
     except Exception as e:
+        failure = str(e)
         logger.error("Error processing job %s: %s", job['id'], e)
         from cron.scheduler_authority import CronExecutionUnknown
         if isinstance(e, CronExecutionUnknown) and execution_id:
@@ -4082,15 +4085,15 @@ def _process_one_job(
             mark_job_run(job["id"], False, str(e), **_defer_kw)
             if execution_id:
                 finish_execution(execution_id, success=False, error=str(e))
-        return {
-            "processed": False,
-            "success": False,
-            "job_id": job["id"],
-            "final_response": "",
-            "error": str(e),
-            "delivery_error": None,
-            "output_file": None,
-        }
+    return {
+        "processed": False,
+        "success": False,
+        "job_id": job["id"],
+        "final_response": "",
+        "error": failure,
+        "delivery_error": None,
+        "output_file": None,
+    }
 
 
 def run_job_now(job_id: str, *, verbose: bool = True, adapters=None, loop=None) -> dict:
@@ -4174,7 +4177,7 @@ def run_job_now(job_id: str, *, verbose: bool = True, adapters=None, loop=None) 
     # the next gateway tick's receipt recovery would find no firer, and save and deliver the
     # same result a second time. A script run needs the row too: without it an older failure stays
     # the job's ``latest_execution`` after a good hand run.
-    job = dict(job, execution_id=create_execution(job["id"], source="direct")["id"])
+    job = dict(job, execution_id=create_execution(job["id"], source=HAND_RUN_SOURCE)["id"])
     # Preserve scheduler-scoped ContextVar state, mirroring the tick passes.
     with run_outcome.scope(job["id"], job.get("execution_id")):
         return contextvars.copy_context().run(

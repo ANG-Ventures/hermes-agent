@@ -456,6 +456,7 @@ def test_contract_line_matchers_accept_both_spellings():
     assert not run.re_boomerang_wake_line(card).search(f"boomerang handled {card}9 (completed): x")
     assert run.re_failed_line(card).search(f"\u26a0\ufe0f boomerang-wake failed for {card}: boom")
     assert run.re_failed_line(card).search(f"warning boomerang-wake failed {card}: boom")
+    assert run.re_failed_line(card).search(f"boomerang-wake {card}: no helper handled it (boom); the wake was handed over")
     m = run.re_notifier_line(card).search(f"x kanban notifier: boomerang-wake {card} disposition=surface")
     assert m and m.group("disp") == "surface"
 

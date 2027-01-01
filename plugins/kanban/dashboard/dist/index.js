@@ -1275,6 +1275,12 @@
           return id in now ? now[id] !== seen[id] : seen[id] && seen[id] !== "done" && seen[id] !== "archived";
         });
         if (!moved.length) { act(); return; }
+        // An open card that is behind loads itself again, or its next try would be refused too.
+        setTaskEventTick(function (prev) {
+          const next = Object.assign({}, prev);
+          moved.forEach(function (id) { next[id] = (next[id] || 0) + 1; });
+          return next;
+        });
         setNotDone(tx(t, "savedCopy.moved",
           "Nothing was changed. No longer where this page showed it: {ids}. Look at the current board and try again.",
           { ids: moved.slice(0, 3).join(", ") + (moved.length > 3 ? ", …" : "") }));
@@ -1815,6 +1821,12 @@
       dialogProps: kanbanDialogs.dialogProps,
       dialogState: kanbanDialogs.dialogState,
     });
+    const notDoneNote = notDone ? h("div", { className: "text-xs text-destructive px-2 flex items-center gap-2", role: "alert", "data-kanban-not-done": "" },
+      h("span", null, notDone),
+      h("button", {
+        type: "button", className: "underline", "aria-label": tx(t, "dismiss", "Dismiss"),
+        onClick: function () { setNotDone(null); },
+      }, "×")) : null;
     const drawer = selectedTaskId ? h(TaskDrawer, {
       key: "drawer",
       taskId: selectedTaskId,
@@ -1832,6 +1844,8 @@
       // owns its own kanbanDialogs so the dialog portal mounts in
       // its tree; we expose requestDialog as the imperative API.
       requestDialog: function (req) { return kanbanDialogs.request(req); },
+      whenCurrent: whenCurrent,
+      notDoneNote: notDoneNote,  // the drawer can cover the page's own copy of it
     }) : null;
 
     const needsYou = props.onNeedsYou ? h("div", { key: "needs-you" },
@@ -1943,12 +1957,7 @@
          onDelete: deleteSelectedNow,
        }) : null,
         error ? h("div", { className: "text-xs text-destructive px-2" }, error) : null,
-        notDone ? h("div", { className: "text-xs text-destructive px-2 flex items-center gap-2", role: "alert", "data-kanban-not-done": "" },
-          h("span", null, notDone),
-          h("button", {
-            type: "button", className: "underline", "aria-label": tx(t, "dismiss", "Dismiss"),
-            onClick: function () { setNotDone(null); },
-          }, "×")) : null,
+        notDoneNote,
         linearReceiptFor(linearNotice, { board: board }) ? h("div", {
           className: "text-xs px-2 flex items-center gap-2 hermes-kanban-linear-notice hermes-kanban-linear-notice--" +
             linearNotice.status,
@@ -4384,6 +4393,8 @@
     // the drawer's action row — without it, the drawer's only error
     // surface (``err``) is hidden behind the loaded ``data`` and the
     // Ready/Block/Complete buttons feel like no-ops.  See #26744.
+    // Scoped to its board and card like ``lastSave``. A reload keeps it (any event on the card
+    // reloads the drawer); the next save, the × or another card takes it away.
     const [patchErr, setPatchErr] = useState(null);
     // Receipt of the drawer's last write on a Linear board (pending / conflict), scoped to the
     // board and card it wrote (linearReceiptFor drops it once the drawer shows another card).
@@ -4401,7 +4412,7 @@
 
     const load = useCallback(function () {
       return SDK.fetchJSON(withBoard(`${API}/tasks/${encodeURIComponent(props.taskId)}`, boardSlug))
-        .then(function (d) { setData(d); setErr(null); setPatchErr(null); })
+        .then(function (d) { setData(d); setErr(null); })
         .catch(function (e) { setErr(String(e.message || e)); })
         .finally(function () { setLoading(false); });
     }, [props.taskId, boardSlug]);
@@ -4499,6 +4510,9 @@
     //    prompt + alert as a documented carve-out for this single call
     //    site. The prompt body, validation copy, and requirement are
     //    unchanged from the pre-migration implementation.
+    //
+    // The card can move behind either question, so after the last one the page
+    // checks it against the status this drawer showed when the button was pressed.
     const doPatch = function (patch, opts) {
       if (opts && opts.confirm && props.requestDialog) {
         return props.requestDialog({
@@ -4520,13 +4534,24 @@
       function applyPatch(patch) {
         const finalPatch = withCompletionSummary(patch);
         if (!finalPatch) return Promise.resolve();
+        if (!(opts && opts.confirm) && finalPatch === patch) return send(finalPatch);
+        return new Promise(function (resolve) {
+          props.whenCurrent([props.taskId], { [props.taskId]: data.task.status },
+            function () { resolve(send(finalPatch)); }, true);
+        });
+      }
+
+      function send(finalPatch) {
         setPatchErr(null);
         return SDK.fetchJSON(withBoard(`${API}/tasks/${encodeURIComponent(props.taskId)}`, boardSlug), {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(finalPatch),
         }).then(function (res) { setLastSave(linearSaveReceipt(boardSlug, props.taskId, res)); load(); props.onRefresh(); })
-          .catch(function (e) { setLastSave(null); setPatchErr(parseApiErrorMessage(e)); });
+          .catch(function (e) {
+            setLastSave(null);
+            setPatchErr({ board: boardSlug || null, task: props.taskId, text: parseApiErrorMessage(e) });
+          });
       }
     };
 
@@ -4657,6 +4682,14 @@
         });
     };
 
+    const refused = linearReceiptFor(patchErr, { board: boardSlug || null, task: props.taskId });
+    const patchErrNote = refused ? h("div", { className: "text-xs text-destructive px-2 flex items-center gap-2", role: "alert", "data-kanban-refused": "" },
+      h("span", null, refused.text),
+      h("button", {
+        type: "button", className: "underline", "aria-label": tx(t, "dismiss", "Dismiss"),
+        onClick: function () { setPatchErr(null); },
+      }, "×")) : null;
+
     return h("div", { className: "hermes-kanban-drawer-shade", onClick: props.onClose },
       h("div", {
         className: "hermes-kanban-drawer",
@@ -4671,6 +4704,7 @@
             title: tx(t, "close", "Close (Esc)"),
           }, "×"),
         ),
+        props.notDoneNote,
         loading ? h("div", { className: "p-4 text-sm text-muted-foreground" },
           tx(t, "loadingDetail", "Loading…")) :
         err ? h("div", { className: "p-4 text-sm text-destructive" }, err) :
@@ -4683,6 +4717,7 @@
           assignees: props.assignees || [],
           boardSlug: boardSlug,
           onPatch: doPatch,
+          patchErrNote: patchErrNote,
           onSpecify: doSpecify,
           onDecompose: doDecompose,
           onAddParent: addLink,
@@ -4923,6 +4958,7 @@
         onSpecify: props.onSpecify,
         onDecompose: props.onDecompose,
       }),
+      props.patchErrNote,
       h(DiagnosticsSection, {
         task: t,
         boardSlug: props.boardSlug,

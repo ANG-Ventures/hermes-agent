@@ -598,6 +598,108 @@ def test_script_mirrors_a_ledger_hold_but_no_lift(home, monkeypatch):
         assert [tuple(r) for r in c.execute('SELECT number, lifted_at FROM pr_holds')] == [(11, None)]
 
 
+def test_a_ledger_hold_keeps_its_session_event_and_head(home, monkeypatch):
+    """None = the row does not know, '' = the setter gave none. A replay fills in only what a row does not know."""
+    path = home / 'batch.json'
+    old = dict(repo=REPO, number=11, reason='why', set_at=123, set_by='apollo')
+    row = dict(old, session='own', until='+6h', set_head=B.upper())
+
+    def replay(*rows):
+        path.write_text(json.dumps(rows))
+        assert cli('hold', 'set', '--batch', str(path)) == 0
+        return [(h.session, h.until, h.set_head) for h in held()]
+    assert replay(old) == [(None, None, None)]
+    monkeypatch.setattr(rec, 'caller_proof', lambda: ('default', 'unverified'))
+    assert replay(row) == [(None, None, None)]   # a script cannot make the operator's hold its own, or end it
+    monkeypatch.setattr(rec, 'caller_proof', lambda: ('apollo', 'operator'))
+    assert replay(dict(old, session='', until='+6h')) == [('', '+6h', None)]
+    assert replay(dict(old, session='', until='+6h', set_head='')) == [('', '+6h', '')]
+    assert replay(old) == [('', '+6h', '')]
+    assert replay(row, row) == [('', '+6h', ''), ('own', '+6h', B)]   # another hold of the same second
+    assert cli('hold', 'lift', PR, '--head', A) == 0
+    assert replay(row) == []   # held() asks at A: the replay did not reopen it
+    for bad in (dict(session=5), dict(set_head='abc')):
+        path.write_text(json.dumps([dict(old, number=12, **bad)]))
+        assert cli('hold', 'set', '--batch', str(path)) != 0
+
+
+def test_a_replay_brings_a_missed_lift_and_never_drops_an_open_hold(home):
+    path = home / 'batch.json'
+    base = dict(repo=REPO, number=11, reason='why', set_at=123, set_by='apollo')
+    old, new = (dict(base, session=name, until='', set_head='') for name in ('old', 'new'))
+
+    def lift(at, head):
+        return dict(lifted_at=at, lifted_head=head, lifted_by='apollo')
+
+    def replay(*rows):
+        path.write_text(json.dumps(rows))
+        assert cli('hold', 'set', '--batch', str(path)) == 0
+        return [[h.session for h in held(head)] for head in (A, B)]
+    assert replay(dict(base, **lift(124, A))) == [[], [None]]
+    assert replay(new, dict(old, **lift(124, A))) == [['new'], ['old', 'new']]   # the lifted row was not the open one's
+    assert replay(dict(new, **lift(130, A))) == [[], ['old', 'new']]
+    assert replay(new) == [[], ['old', 'new']]   # nor is it reopened
+    assert replay(dict(new, **lift(129, B))) == [[], ['old', 'new']]   # an older lift changes nothing
+    assert replay(dict(new, **lift(131, B))) == [['new'], ['old']]
+    assert replay(dict(new, **lift(124, None)), dict(old, **lift(124, None))) == [[], []]
+    assert replay(dict(new, **lift(140, A))) == [[], []]   # lifted for every head: stays so
+    path.write_text(json.dumps([dict(base, number=12, lifted_at=124, lifted_by='apollo')]))
+    assert cli('hold', 'set', '--batch', str(path)) != 0   # every head has to be said
+
+
+def test_a_replay_takes_a_row_that_knows_less_only_when_no_other_hold_can_be_meant(home):
+    from hermes_cli import kanban_records_pr_state as state
+    path = home / 'batch.json'
+    base = dict(repo=REPO, number=11, reason='why', set_at=123, set_by='apollo')
+    lifted = dict(base, lifted_at=124, lifted_head=A, lifted_by='apollo')
+
+    def replay(*rows, number=11):
+        path.write_text(json.dumps([dict(row, number=number) for row in rows]))
+        assert cli('hold', 'set', '--batch', str(path)) == 0
+        return [[h.session for h in state.active_holds(REPO, number, head, approval_kind='owner')] for head in (A, B)]
+    # the row that has this lift is meant, not the open one that knows more
+    assert replay(lifted) == [[], [None]] and replay(lifted, dict(base, session='new')) == [['new'], [None, 'new']]
+    for _ in range(2):
+        assert replay(lifted) == [['new'], [None, 'new']]
+    # a lift of the board, then the one hold there is, replayed with more said
+    assert replay(base, number=12) == [[None], [None]]
+    assert cli('hold', 'lift', f'{REPO}#12', '--every-head') == 0
+    assert replay(dict(base, session='own'), number=12) == [[], []]
+    # two open rows, a lift that names neither: both stay
+    assert replay(dict(base, session='a'), dict(base, session='b'), number=13) == [['a', 'b']] * 2
+    for _ in range(2):
+        assert replay(lifted, number=13)[0] == ['a', 'b']
+
+
+_OWN = dict(session='s1', until='', set_head='')
+
+
+@pytest.mark.parametrize('first, again, held_again', [
+    ([{}, {}], [{}, {}], 0),                              # Prism 342942510a86: two ledger rows alike
+    ([dict(session='a'), dict(session='b')], [{}], 0),    # its second shape: either row can be meant, both lifted
+    ([{}], [_OWN, _OWN], 0),                              # Prism 0a06361afd26: one hold, given twice
+    ([{}], [dict(session='a'), dict(session='b')], 2),    # two holds, one row: which one was lifted is not known
+])
+def test_a_lift_of_the_board_outlasts_every_replay(home, first, again, held_again):
+    from hermes_cli import kanban_records_pr_state as state
+    path = home / 'batch.json'
+    base = dict(repo=REPO, number=11, reason='why', set_at=123, set_by='apollo')
+
+    def replay(rows):
+        path.write_text(json.dumps([dict(base, **row) for row in rows]))
+        assert cli('hold', 'set', '--batch', str(path)) == 0
+        with kb.connect_closing() as c:
+            count = c.execute('SELECT count(*) FROM pr_holds').fetchone()[0]
+        return count, [len(state.active_holds(REPO, 11, head, approval_kind='owner')) for head in (A, B)]
+    replay(first)
+    assert cli('hold', 'lift', PR, '--every-head') == 0
+    count, active = replay(again)
+    assert active == [held_again] * 2
+    for _ in range(3):
+        assert cli('hold', 'lift', PR, '--every-head') == 0
+        assert replay(again) == (count, [0, 0])
+
+
 @pytest.mark.parametrize('lifted_before', [False, True])
 def test_lift_for_every_head(home, lifted_before):
     assert cli('hold', 'set', PR, '--reason', 'until x/y#1 merges') == 0

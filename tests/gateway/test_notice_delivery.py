@@ -50,3 +50,18 @@ async def test_deliver_platform_notice_uses_private_delivery_when_configured():
     adapter.send.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("private", [True, False])
+@pytest.mark.parametrize("confirmed", [True, False])
+async def test_a_sent_notice_leaves_one_log_line_without_its_text(caplog, private, confirmed):
+    """t_24fbef58: whether a "Subagent failed" line reached a chat could not be told from the log."""
+    runner, adapter = _make_runner(extra={"notice_delivery": "private"} if private else None)
+    if not confirmed:
+        adapter.send.return_value = adapter.send_private_notice.return_value = SendResult(success=False, error="no")
+    with caplog.at_level("INFO"):
+        await runner._deliver_platform_notice(_make_source(), "⚠️ Subagent failed: SECRET-GOAL", kind="subagent failed")
+    said = "posted" if confirmed else "not confirmed"
+    assert [m for m in caplog.messages if "platform notice" in m] == [
+        f"platform notice {said}: kind=subagent failed platform=slack chat=C123"]
+    assert "SECRET-GOAL" not in caplog.text
+    assert adapter.send.await_count == int(not (private and confirmed))

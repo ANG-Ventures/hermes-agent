@@ -159,6 +159,10 @@ CREATE TABLE IF NOT EXISTS pr_holds (
     lift_reason  TEXT,
     held_head    TEXT,              -- approval stamp; NULL = every head
     operator_heads TEXT,            -- heads an operator released, space separated: these outlive a grant's lift
+    -- What the setter said beside the reason. NULL = this row does not know (older writers); '' = he gave none.
+    session      TEXT,              -- fingerprint of the session that set it
+    until        TEXT,              -- the event that ends it, as given
+    set_head     TEXT,              -- the head he was reading; the hold is for every head all the same
     CHECK ((repo IS NOT NULL AND number IS NOT NULL) OR task_id IS NOT NULL)
 );
 CREATE INDEX IF NOT EXISTS idx_pr_holds_pr ON pr_holds(repo, number, id);
@@ -330,6 +334,9 @@ TABLES_SQL = D1_SQL + D2_SQL + D3_SQL
 COLUMNS = (
     ("pr_holds", "held_head", "held_head TEXT"),
     ("pr_holds", "operator_heads", "operator_heads TEXT"),
+    ("pr_holds", "session", "session TEXT"),
+    ("pr_holds", "until", "until TEXT"),
+    ("pr_holds", "set_head", "set_head TEXT"),
     ("close_conditions", "seq", "seq INTEGER"),
     ("task_events", "line_id", "line_id TEXT"),   # its journal line; NULL: from an older build, or not by _append_event
     ("tasks", "close_kind", "close_kind TEXT"),
