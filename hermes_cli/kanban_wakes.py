@@ -289,9 +289,9 @@ def _save_pending(conn, *, row, profile, refs):
     for wid, gen, _ in refs:
         if not defer(conn, wid, expected_gen=gen, not_before=int(row["first_seen"]), reason=row["reason"]):
             raise RuntimeError("wake generation changed before defer")
-    detail = _json({"gateway_profile": profile, "pending": row})
-    for wid, gen, _ in row["wake_refs"]:
-        conn.execute("UPDATE owed_wakes SET detail=? WHERE id=? AND gen=? AND state='deferred'", (detail, wid, gen))
+    for wid, gen, _ in row["wake_refs"]:    # beside the claim of a helper that never started: no second one starts
+        conn.execute("UPDATE owed_wakes SET detail=json_set(COALESCE(detail, '{}'), '$.gateway_profile', ?, '$.pending', "
+                     "json(?)) WHERE id=? AND gen=? AND state='deferred'", (profile, _json(row), wid, gen))
 
 
 def _import_identity(conn, row):
@@ -396,7 +396,7 @@ def _boom_read(conn, *, profile, closed=None, events=None):
 
     def rows(where, *args):
         return [[wid, gen, n, json.loads(detail)] for wid, gen, n, detail in conn.execute(
-            "SELECT id,gen,attempts,detail FROM owed_wakes WHERE " + where
+            "SELECT id,gen,attempts,json_remove(detail,'$.pending') FROM owed_wakes WHERE " + where
             + " AND json_extract(detail,'$.gateway_profile')=?", (*args, profile))]
 
     if closed is not None:   # the rows of each of these events

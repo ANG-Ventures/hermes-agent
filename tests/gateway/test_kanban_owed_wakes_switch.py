@@ -535,3 +535,23 @@ def test_a_helper_that_cannot_start_leaves_the_plain_wake(rig, monkeypatch, help
     assert turns(rig) == ["chat-1"] and tried == [rig.tid] and not helpers
     if mode == "on":
         assert rig.states() == [("delivered",)]
+
+
+def test_a_plain_wake_that_is_deferred_still_starts_no_second_helper(rig, monkeypatch, helpers):
+    """A busy host defers the wake that the owner gets in place of the helper that never started."""
+    block(rig)
+    rig.sql("UPDATE tasks SET boomerang_wake=1, assignee='human:apollo'")   # only a person's wake is deferred
+    event, = rig.sql("SELECT id FROM task_events WHERE kind='blocked'")[0]
+    monkeypatch.setattr(owner, "resolve_settings", lambda: (False, ()))
+
+    def no_task(*_args):
+        raise RuntimeError("no helper task")
+
+    with monkeypatch.context() as m:
+        m.setattr(bw.wake_queue, "run_queued", no_task)
+        tick(rig, m, gateway(rig))
+    rig.tick(paused=True)
+    assert rig.states() == [("deferred",)] and not turns(rig)
+    assert queue.claim_outcomes("default", rig.tid, [event]) == {event: "dispatch_failed"}
+    assert asyncio.run(defer.tick(rig.runner())) == 1
+    assert turns(rig) == ["chat-1"] and not helpers and rig.states() == [("delivered",)]
