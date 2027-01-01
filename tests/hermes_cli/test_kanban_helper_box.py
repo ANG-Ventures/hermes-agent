@@ -26,15 +26,16 @@ pytestmark = pytest.mark.platforms("linux")
 
 
 def _boxes() -> bool:
-    bwrap = shutil.which("bwrap")
-    return bool(bwrap) and subprocess.run([bwrap, "--unshare-pid", "--ro-bind", "/", "/", "true"],
-                                          capture_output=True, timeout=30).returncode == 0
+    if not shutil.which("bwrap") or not shutil.which("systemd-run"):
+        return False
+    return subprocess.run(["systemd-run", "--user", "--scope", "--quiet", "--collect", "bwrap", "--unshare-pid", "--ro-bind", "/", "/", "true"],
+                          env={**os.environ, "XDG_RUNTIME_DIR": f"/run/user/{os.getuid()}"}, capture_output=True, timeout=30).returncode == 0
 
 
-needs_bwrap = pytest.mark.skipif(not _boxes(), reason="this host cannot start bwrap")
+needs_bwrap = pytest.mark.skipif(not _boxes(), reason="this host cannot start bwrap in a scope of its account")
 
 LOOKS = """
-import socket, subprocess
+import ctypes, socket, subprocess
 from pathlib import Path
 link.request("hello", home="/h", transcript="/h/state.db")
 at, home = Path(sys.argv[1]), Path.home()
@@ -70,7 +71,36 @@ def asks(host, port):
             return s.makefile("rb").read().decode()
     except OSError as exc:
         return type(exc).__name__
+def opens(family):
+    for kind in (1, 2, 3, 5):
+        try:
+            socket.socket(family, kind).close()
+            return True
+        except OSError:
+            pass
+    return False
+def moves(path):
+    try:
+        path.rename(path.with_name("moved"))
+        return True
+    except OSError:
+        return False
+def grows(path):
+    try:
+        with open(path, "wb") as out:
+            for _ in range(65):
+                out.write(bytes(1 << 20))
+        return True
+    except OSError:
+        return False
+    finally:
+        path.unlink()
+libc = ctypes.CDLL(None, use_errno=True)
 saw = {
+    "families": [f for f in range(46) if opens(f)],
+    "ring": [libc.syscall(425, 1, 0), ctypes.get_errno()],
+    "planted": [moves(home / ".hermes-worker"), writes(home / ".hermes-worker" / "x")],
+    "grows": [grows(Path("/tmp/big")), grows(home / ".hermes-worker" / "runs" / "big")],
     "lane": [asks("127.0.0.1", start["helper"]["lane"]) for _ in range(40)],
     "others": [asks("127.0.0.1", start["other"]), asks("192.0.2.1", 443), asks("github.com", 443)],
     "started": {p: sorted({line.partition("=")[0] for line in lines if line}) for p, lines in started.items()},
@@ -146,7 +176,14 @@ def test_a_helpers_shell_finds_no_login_and_still_answers(req, tmp_path):  # hea
     gate = _gate(tmp_path)
     patch = f"a.kanban_helper_box.SYSTEM += tuple({[*seen, str(gate)]!r}); a.kanban_helper_box.GATE = {str(gate)!r}"
     held = []
-    lane, other = _door(lambda: held.append(_free(gate))), _door(lambda: held.append("another door was asked"))
+    limits = set()
+
+    def asked():
+        held.append(_free(gate))
+        for pid in set().union(*attach.carried().values()):
+            own = Path("/sys/fs/cgroup" + Path(f"/proc/{pid}/cgroup").read_text().strip().removeprefix("0::"))
+            limits.add(tuple((own / name).read_text().strip() for name in ("memory.max", "memory.swap.max", "pids.max")))
+    lane, other = _door(asked), _door(lambda: held.append("another door was asked"))
     env = {k: v for k, v in os.environ.items() if not k.startswith(("HERMES_KANBAN_", "KANBAN_"))}
     env |= {"SSH_AUTH_SOCK": "/s", "XDG_RUNTIME_DIR": "/run/user/1", "DBUS_SESSION_BUS_ADDRESS": "unix:path=/b",
             "OP_SERVICE_ACCOUNT_TOKEN": "fake-service-token"}
@@ -161,6 +198,10 @@ def test_a_helpers_shell_finds_no_login_and_still_answers(req, tmp_path):  # hea
     assert "1" in saw["started"] and saw["token"] == saw["token_files"] == []
     assert set().union(*saw["started"].values()) <= {*attach.HELPER_ENV, attach.FENCE_ENV, "PWD"}
     assert saw["lane"] == ["the door heard hello lane"] * 40 and set(saw["interfaces"]) == {"all", "default", "lo"}
+    # No socket of another kind: AF_VSOCK reached the host from a network of its own. Nor one made by a ring.
+    assert saw["families"] == [1, 2, 10] and saw["ring"] == [-1, 38]
+    assert saw["planted"] == [False, False] and saw["grows"] == [False, False]
+    assert (str(4 << 30), "0", "512") in limits
     assert saw["others"] == ["ConnectionRefusedError", "OSError", "gaierror"]
     assert set(held) == {False} and _free(gate)         # an installer may remove this gate's directory only after the run
     assert saw["root"] == [] and len(set(saw["gate"])) == 1
@@ -172,7 +213,7 @@ def test_a_helpers_shell_finds_no_login_and_still_answers(req, tmp_path):  # hea
 def test_a_host_without_bwrap_starts_nothing(tmp_path, monkeypatch):
     monkeypatch.setattr(box.shutil, "which", lambda *_a, **_kw: None)
     root = tmp_path / ".hermes-worker" / "loops"
-    with pytest.raises(SystemExit, match="no bwrap here"):
+    with pytest.raises(SystemExit, match="no bwrap and no systemd-run here"):
         attach.start(root, root / "f", {"start": {"helper": {"seconds": 1}}})
     assert not root.exists()
 

@@ -33,6 +33,7 @@ GRANT = "boomerang_helper_grant"
 TOOLS = READ_TOOLS - {"kanban_list"}
 COMMANDS = TOOLS | {"answer"}
 FINAL_MAX = 60_000          # characters of a final message kept, from its end: the verdict block is last
+REASON_MAX = 1_000          # and of the reason there is none
 #: Status-event kinds that say where or when a card runs, not what it is: the card stays in the status it had.
 _PLACEMENT = frozenset({"placement_reroute", "door_held", "door_fault", "workspace_refused", "assigned"})
 MATTERS = (STATUS_CHANGING_KINDS - _PLACEMENT) | {"commented"}
@@ -96,6 +97,8 @@ def home_op(op: str, board: Optional[str] = None, *, task_id: str, event_id: int
         value = {**redact_review_value(record or {}), "claim_event_id": int(event_id)}      # it stays on the card
         if isinstance(value.get("final"), str):
             value["final"] = value["final"][-FINAL_MAX:]
+        if isinstance(value.get("why"), str):
+            value["why"] = value["why"][:REASON_MAX]
         return write_helper_answer(task_id, int(event_id), GRANT, KIND, _digest(grant), value, board=board)
     if op == "read":
         return next((e.payload for e in _events(board, task_id)

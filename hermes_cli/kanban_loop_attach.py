@@ -12,11 +12,10 @@ directory per run. The fence is ``<board>-<card>-<run id>`` (:data:`FENCE`): not
   starts no tool call once it is :data:`HOLD_SECONDS` old, and ends itself at :data:`ORPHAN_SECONDS`;
 - ``live``: removed by the loop when its link closes. From then on it waits for no answer, and no request of the run
   is handed to the stub: one the loop was told was not answered is never applied later (:func:`_pieces`);
-- ``why``: the loop's own word on why it ended itself;
-- ``runs``: the per-run home of a card-event helper in a box (``kanban_helper_box``); for any other loop that is under
-  ``~/.hermes-worker/runs``. Of this directory such a helper can write only this, ``req`` and ``why``;
-- ``gate``, ``port`` and ``lane``, of such a helper only: the tool gate's proof, the port of its model lane on this host
-  (0: none) and the socket that leads there;
+- ``why``: the loop's own word on why it ended itself. Of this directory a card-event helper in a box
+  (``kanban_helper_box``) can write only this and ``req``;
+- ``gate``, ``filter``, ``port`` and ``lane``, of such a helper only: the tool gate's proof, its system call filter, the
+  port of its model lane on this host (0: none) and the socket that leads there;
 - ``sound``: removed by whichever writer could not write (removing needs no space); the run then ends, and the stub
   is told why;
 - ``cgroup``: the cgroup of the connection that started the run, where the login shell gave it one (:func:`own_scope`);
@@ -107,6 +106,7 @@ DRAIN_SECONDS = 20          # after the loop itself ended: for a child that stil
 LOG_HEAD = 32 << 20         # of the loop's output the first 32 MiB are kept as they come,
 LOG_TAIL = 8 << 20          # and of the rest the last 8 MiB, written when the output ends
 CHUNK = 1 << 16
+WHY_MAX = 2_000             # characters read of a loop's word on why it ended
 FENCE = re.compile(r"([0-9a-f]{12})-(t_[0-9a-z]{1,16})-([0-9]{1,12}|pid[0-9]{1,10})")     # board, card, run
 _BOOT = "import sys; sys.path.insert(0, sys.argv.pop()); from hermes_cli.kanban_loop_remote import main; main()"
 _SCOPE = re.compile(r"(/.*/fleetwork-session-[^/]+\.scope)(/loop)?")    # the connection's own cgroup, whole or split
@@ -551,7 +551,7 @@ def _watch_ends(at: Path) -> None:
         os.unlink(at / "live")
     _kill_descendants()
     with contextlib.suppress(OSError):
-        if not (at / "why").exists():
+        if not _read_why(at):       # a box has the file from its start
             (at / "why").write_text(f"its stub proved nothing for {ORPHAN_SECONDS // 60} minutes and it did not end "
                                     "itself, so its supervisor killed it", encoding="utf-8")
     with contextlib.suppress(OSError):          # the list of processes could not be read: again at the next look
@@ -627,7 +627,7 @@ def start(root: Path, at: Path, head: dict) -> Optional[subprocess.Popen]:
     (new / "cgroup").write_text(own_scope(), encoding="utf-8")
     if box:
         (new / "why").touch(0o600)
-        (new / "runs").mkdir(0o700)
+        (new / kanban_helper_box.FILTER).write_bytes(kanban_helper_box.socket_filter())
         (new / kanban_helper_box.PROOF).write_bytes(proof)
         (new / "port").write_text(str(int(helper.get("lane") or 0)), encoding="utf-8")
     os.utime(new / "heard", ns=(0, 0))      # nothing is proven yet: the loop's first tool call waits for a stamp
@@ -693,7 +693,8 @@ def _prove(root: Path, fence: str, out, grace: float = 0) -> Optional[str]:
 
 def _read_why(at: Path) -> str:
     with contextlib.suppress(OSError):
-        return (at / "why").read_text(encoding="utf-8-sig").strip()
+        with open(at / "why", encoding="utf-8-sig", errors="replace") as why:      # a box can write megabytes there
+            return why.read(WHY_MAX).strip()
     return ""
 
 

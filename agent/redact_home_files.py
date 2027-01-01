@@ -26,7 +26,7 @@ import re
 import stat
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -89,6 +89,36 @@ def home_file_values(home: str) -> HomeValues:
     return _VIEWS.get(home, _NONE)
 
 
+def whole_tokens(weak: Iterable[str]) -> re.Pattern[str] | None:
+    """Finds the weak values, each as a whole token; None when there are none."""
+    either = "|".join(map(re.escape, sorted(weak, key=len, reverse=True)))
+    return re.compile(f"{_BEFORE}(?:{either}){_AFTER}") if either else None
+
+
+def read_credentials(home: str) -> tuple[set[str], set[str], list[str]]:
+    """``(strong, weak, not read)``: the values the files of *home* and of its fleet root hold now, and each file that is
+    there and was not read, a trap among them. For a check that must know when it is blind, where the mask keeps what it
+    holds: read afresh, and whatever the mask's switch says."""
+    root, held, unread = str(_fleet_root(home)), _Held(), []
+    _note_names()
+    traps = _trap_paths(Path(root))
+    for directory in dict.fromkeys((home, root)):
+        for name in FILES:
+            path = os.path.join(directory, name)
+            try:
+                if _is_trap(path, traps) or not stat.S_ISREG(os.stat(path).st_mode):
+                    unread.append(path)
+                else:
+                    _hold(held, _credentials(name, Path(path)))
+            except FileNotFoundError:
+                continue
+            except ImportError:
+                raise
+            except Exception:  # health: allow BLE001 -- unreadable, half-written or malformed: the caller is told
+                unread.append(path)
+    return held.strong, held.weak, unread
+
+
 def masks_for_loop(home: str) -> dict | None:
     """What a loop on another host needs to mask the values of *home*: their digests, also of a value the loop gets as a
     variable, whose name there need not say it is a credential. None when the mask is off here (the switch file), and
@@ -141,9 +171,8 @@ def _refresh(home: str, root: str) -> None:
             del _GIVEN[home]
         sizes = (len(own.strong), len(own.weak), len(shared.strong))
         if _VIEWS.get(home, _NONE).sizes != sizes:
-            weak = "|".join(map(re.escape, sorted(own.weak, key=len, reverse=True)))
             _VIEWS[home] = HomeValues(tuple(sorted(own.strong | shared.strong, key=len, reverse=True)),
-                                      re.compile(f"{_BEFORE}(?:{weak}){_AFTER}") if weak else None, sizes)
+                                      whole_tokens(own.weak), sizes)
     except ImportError:  # a line logged while hermes_cli is still being imported: ask again soon
         wait = _RECHECK_S / 20
     except Exception as exc:  # health: allow BLE001 -- a masking call must not fail; what is held stays masked

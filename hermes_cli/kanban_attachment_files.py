@@ -92,3 +92,22 @@ def discard(paths: Iterable[Path]) -> None:
     for path in paths:
         with contextlib.suppress(OSError):
             Path(path).unlink(missing_ok=True)
+
+
+def discard_staged(copies: Iterable[Path], attachment_dir: Path) -> None:
+    """Remove staged attachment copies whose DB rows never committed; a leaked
+    copy would make the retry stage ``name_1.ext`` next to an orphan."""
+    discard(copies)
+    with contextlib.suppress(OSError):
+        attachment_dir.rmdir()
+
+
+def copy_capped(src: Path, out: BinaryIO, max_bytes: int, too_large: Exception) -> None:
+    """Chunked copy that raises ``too_large`` if the file grows past ``max_bytes`` mid-copy."""
+    with src.open("rb") as source_file:
+        copied = 0
+        while chunk := source_file.read(1024 * 1024):
+            copied += len(chunk)
+            if copied > max_bytes:
+                raise too_large
+            out.write(chunk)

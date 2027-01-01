@@ -5954,17 +5954,16 @@ class GatewayRunner(
                 )
                 return None
             text = str(getattr(pending_event, "text", "") or "")
-            # The post-turn drain may already have transcribed the voice
-            # follow-up (``pending`` = transcript). Keep that text, and drop
-            # the transcribed audio from the carried media so the replay does
-            # not transcribe it a second time. A media placeholder is NOT an
-            # override: the carried media rebuilds it on replay.
+            # The post-turn drain may already have transcribed the voice follow-up (``pending`` = transcript). Keep
+            # that text, and drop the transcribed audio from the carried media so the replay does not transcribe it a
+            # second time. A media placeholder is NOT an override: the carried media rebuilds it on replay.
             if (
                 isinstance(pending, str)
                 and pending.strip()
                 and pending != text
                 and pending != _build_media_placeholder(pending_event)
             ):
+                fields["_made_of"] = inbound_record.sent(pending_event)   # named by what came, not by what was heard
                 urls = list(fields.get("media_urls") or [])
                 types = list(fields.get("media_types") or [])
                 keep = [

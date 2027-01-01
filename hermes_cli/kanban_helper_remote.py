@@ -166,4 +166,4 @@ def run(link: Any, start: dict, home: Path) -> None:
     if said.get("exit_code", 0) or error:       # what a turn that failed printed is no answer
         error, reply = str(said.get("error") or "") or reply or error, ""
     link.request("answer", final=reply, error=" ".join(error.split())[:300], grant=grant, **clock.read())
-    send_transcript_home(link, home)
+    send_transcript_home(link, home, grant=grant)

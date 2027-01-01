@@ -442,6 +442,11 @@ def import_board(
                 "cannot determine a board name from the archive — pass one "
                 "explicitly with --as <slug>"
             )
+        # Bring the archive's schema up to this install's version, in staging,
+        # so its rows can be copied across column by column.
+        kb.init_db(db_path=staged_db)
+        kb.check_archive_task_ids(staged_db)   # before any board directory exists
+
         # The slug is RESERVED, not merely observed free: the mkdir inside
         # _reserve_slug is the atomic claim, so a second importer racing this
         # one takes the next candidate instead of moving onto this kanban.db
@@ -454,10 +459,6 @@ def import_board(
         target, board_root = _reserve_slug(requested)
 
         staged_meta = _read_board_metadata(extracted / "board.json")
-        # Bring the archive's schema up to this install's version, in staging,
-        # so its rows can be copied across column by column.
-        kb.init_db(db_path=staged_db)
-
         # noqa: gate-dominance -- target comes from _reserve_slug(), which
         # CREATED board_root with exist_ok=False, so it was just created empty
         # and cannot enclose any card's workspaces/ (measured: card t_63fb42f9

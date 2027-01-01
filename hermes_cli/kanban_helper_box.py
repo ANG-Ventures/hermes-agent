@@ -12,12 +12,20 @@ It has a network of its own with nothing on it. The one way out is the socket :d
 process outside the box (:func:`lane_argv`, a child of the run's supervisor) carries its connections to one port of this
 host's loopback, the relay door the home side named in the start. In the box :func:`open_lane` listens on the same port,
 so the model client's address is the one it has everywhere. Bytes are carried as they come: whatever that door answers
-without its key, it answers the box too.
+without its key, it answers the box too. A network of its own does not cover every kind of socket (``AF_VSOCK`` reaches
+the host from there), so a system call filter (:func:`socket_filter`) lets the box make those of :data:`FAMILIES` only.
 
 The run's directory is read by processes outside the box that follow what is in it, so the box can write two files of
-it, each mounted by itself: it cannot put a link in their place.
+it, each mounted by itself: it cannot put a link in their place. Neither can grow past :data:`FILE_MAX`, as no file of
+the box can. Everything else it writes is in memory, its run's home too, and goes with it. What it holds in memory and
+how many processes it has is limited by a cgroup of its own, which the account's systemd makes (:data:`LIMITS`): a host
+where that does not work starts no box.
 
-A host without ``bwrap`` (macOS) starts no helper that needs the box. In the box no file belongs to root, because its user
+``~/.hermes-worker`` is a mount of its own, read-only but for the run's home: its shell could otherwise rename it and put
+code in its place that the loop then imports. That home it can write, and the loop reads it: the tool gate inside the box
+is a help to an honest helper, and the box is what holds another one.
+
+A host without ``bwrap`` or systemd (macOS) starts no helper that needs the box. In the box no file belongs to root, because its user
 namespace knows one user, so the host's tool gate cannot see there that its own files are root's. It is asked outside,
 before the box starts (``--box-proof``), and its answer is mounted read-only beside it. The box's own root is read-only
 too: its shell could otherwise rename ``/opt`` and put a gate of its own in place. Without that answer nothing starts.
@@ -29,9 +37,10 @@ from __future__ import annotations
 
 import contextlib
 import os
-import re
+import platform
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -49,6 +58,15 @@ WORKER = ("hermes-cli", "uv", "bin", "tools", "share", "skills-shared", "git-hoo
 WRITES = ("req", "why")     # of the run's directory
 PROOF = "gate"              # of the run's directory: what the gate said of itself
 PROOF_SECONDS = 30
+FILTER = "filter"           # of the run's directory: what socket_filter() made
+FILE_MAX = 64 << 20         # bytes of one file the box writes, of a request and of its store among them
+LIMITS = (f"MemoryMax={4 << 30}", "MemorySwapMax=0", "TasksMax=512")      # its files in memory count
+FAMILIES = (1, 2, 10)      # AF_UNIX, AF_INET and AF_INET6 by their Linux numbers
+#: Machine -> its name in a filter, and the numbers of its calls ``socket`` and ``socketpair``.
+_CALLS = {"x86_64": (0xC000003E, 41, 53), "aarch64": (0xC00000B7, 198, 199)}
+_IO_URING_SETUP = 425       # a ring makes sockets too, and no filter sees what is asked of one
+#: In the box's own cgroup, with the filter as descriptor 9. ``ulimit`` counts blocks of 512 bytes; the two names are systemd's.
+_LAUNCH = f'unset XDG_RUNTIME_DIR INVOCATION_ID; ulimit -f {FILE_MAX // 512} && exec "$@" 9<"$0"'
 LANE = "lane"               # of the run's directory: the socket to the model lane
 LANE_CALLS = 32             # connections carried at once; more wait
 LANE_SECONDS = 10           # for the far side of one to be there
@@ -56,11 +74,33 @@ _LANE = "import sys; sys.path.insert(0, sys.argv.pop(1)); from hermes_cli.kanban
 
 
 def require() -> str:
-    """Path of ``bwrap``; SystemExit on a host that has none, before anything of the run exists."""
-    found = shutil.which("bwrap", path="/usr/bin:/bin") if sys.platform == "linux" else None
-    if not found:
-        raise SystemExit("loop host: no bwrap here, and a card-event helper runs only inside it; nothing was started")
-    return found
+    """Path of ``bwrap``; SystemExit on a host that cannot make a box, before anything of the run exists."""
+    found = {name: shutil.which(name, path="/usr/bin:/bin") if sys.platform == "linux" else None
+             for name in ("bwrap", "systemd-run")}
+    lacks = [name for name, path in found.items() if not path]
+    if platform.machine() not in _CALLS:
+        lacks.append(f"socket filter for {platform.machine()}")
+    if lacks:
+        raise SystemExit(f"loop host: no {' and no '.join(lacks)} here, and a card-event helper runs only in a box; nothing was started")
+    return str(found["bwrap"])
+
+
+def socket_filter() -> bytes:
+    """A seccomp program: a socket of no other family than :data:`FAMILIES`, no io_uring, and no call by another
+    machine's numbers (32-bit, x32), which would go past the two rules."""
+    arch, *calls = _CALLS[platform.machine()]
+    load, equal, above, end = 0x20, 0x15, 0x35, 0x06       # BPF_LD|W|ABS, JMP|JEQ|K, JMP|JGE|K, RET|K
+    allow, no_family, no_call = 0x7FFF0000, 0x00050000 | 97, 0x00050000 | 38     # EAFNOSUPPORT, ENOSYS on Linux
+    # (code, where to go when it holds, when not, operand); a place is a name, None the next line.
+    program = [(load, None, None, 4), (equal, None, "no_call", arch),                       # seccomp_data.arch
+               (load, None, None, 0), (above, "no_call", None, 0x40000000), (equal, "no_call", None, _IO_URING_SETUP),
+               *((equal, "family", None, call) for call in calls), (end, None, None, allow),
+               (load, None, None, 16),                                                      # the low half of args[0]
+               *((equal, "allow", None, family) for family in FAMILIES),
+               (end, None, None, no_family), (end, None, None, no_call), (end, None, None, allow)]
+    at = {"family": len(calls) + 6, "no_call": len(program) - 2, "allow": len(program) - 1}
+    return b"".join(struct.pack("=HBBI", code, *(at[place] - n - 1 if place else 0 for place in (yes, no)), operand)
+                    for n, (code, yes, no, operand) in enumerate(program))
 
 
 def hold_gate() -> tuple[int, bytes]:
@@ -75,7 +115,7 @@ def hold_gate() -> tuple[int, bytes]:
         said = subprocess.run(["/usr/bin/python3", "-I", f"{GATE}/hooks/gate_portable.py", "--box-proof"],
                               stdin=subprocess.DEVNULL, capture_output=True, timeout=PROOF_SECONDS, check=True).stdout
         held = os.fstat(gate)
-        if re.fullmatch(rb"\d+:\d+", said.strip()) and said.strip() == f"{held.st_dev}:{held.st_ino}".encode():
+        if said.strip() == f"{held.st_dev}:{held.st_ino}".encode():
             return gate, said
         why = "its proof does not name the installed directory"
     except (OSError, subprocess.SubprocessError) as exc:
@@ -89,16 +129,21 @@ def boxed(at: Path, command: list[str]) -> list[str]:
     """``command``, the loop of the run directory ``at``, in its box. ``at`` is the run's final path."""
     home = Path.home()
     worker = home / ".hermes-worker"
-    argv = [require(), "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-net", "--die-with-parent",
-            "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", str(home)]   # no-tmp: ok — the box's own empty one, in memory
+    argv = [require(), "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-net", "--die-with-parent", "--seccomp", "9",
+            "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", str(home), "--tmpfs", str(worker)]   # no-tmp: ok — the box's own empty one, in memory
     for path in (*SYSTEM, *(str(worker / name) for name in WORKER)):
         argv += ["--ro-bind-try", path, path]
-    argv += ["--ro-bind", str(at), str(at), "--bind", str(at / "runs"), str(worker / "runs")]
+    argv += ["--ro-bind", str(at), str(at), "--perms", "0700", "--tmpfs", str(worker / "runs")]
     for name in WRITES:
         argv += ["--bind", str(at / name), str(at / name)]
-    argv += ["--ro-bind", str(at / PROOF), f"{GATE}.proof", "--remount-ro", "/"]    # last: nothing is mounted after it
-    # no-tmp: ok — as above; the login shell's scratch directory is not in the box
-    return [*argv, "--setenv", "TMPDIR", "/tmp", "--chdir", str(home), "--", *command]
+    argv += ["--ro-bind", str(at / PROOF), f"{GATE}.proof",
+             "--remount-ro", str(worker), "--remount-ro", "/"]      # last: nothing is mounted after them
+    limits = [word for limit in LIMITS for word in ("-p", limit)]
+    # Each of these becomes the next one: the supervisor's child stays one process, and bwrap inherits no more than it.
+    return ["/usr/bin/env", f"XDG_RUNTIME_DIR=/run/user/{os.getuid()}", "/usr/bin/systemd-run", "--user", "--scope", "--quiet", "--collect", *limits,
+            "--", "/bin/sh", "-c", _LAUNCH, str(at / FILTER),
+            # no-tmp: ok — as above; the login shell's scratch directory is not in the box
+            *argv, "--setenv", "TMPDIR", "/tmp", "--chdir", str(home), "--", *command]
 
 
 # -- the model lane -----------------------------------------------------------------------------------------------
