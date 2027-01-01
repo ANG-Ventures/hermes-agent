@@ -395,8 +395,8 @@ class _Row(NamedTuple):
     end, so its PR counts from the start of its run. ``pr-link`` gives the card the PR when it runs. ``given`` is when it
     got the PR: a rebuilt row has the start of the run as ``created_at``, and the hand-back was at the run's end."""
     pr: tuple
-    given: int
-    since: int
+    given: float
+    since: float
     ended: Optional[int]
     reason: Optional[str]
 
@@ -426,6 +426,22 @@ def _parks(c, tid):
             except (KeyError, TypeError, ValueError):   # it names no PR
                 continue
     return parks
+
+
+def _from_parks(rows, parks):
+    """``rows`` with a park's successor in another repo counted from the park. Its hand-back is of the run that the park
+    ended, so :func:`_history` counts it from the start of that run, next to the PR it replaced or even before it
+    (296b8c5694d5). Half a second after: what the same hand-back gave, and a line of that second, come first."""
+    def dated(row):
+        # The park writes its event after the row: it can be of the next second.
+        first = min((when for old, new, when in parks
+                     if new == row.pr and old[0] != new[0] and row.since < when <= row.given + 1), default=None)
+        if first is None or row.since == row.given:   # the card's own record says when it got the PR
+            return row
+        at = min(first, row.given) + .5
+        return row._replace(since=at, given=at)
+
+    return [dated(row) for row in rows]
 
 
 def _had(rows, at):
@@ -495,7 +511,9 @@ def _comment_links(c, tid, body, by, proof, *, local=False, said_at=None, change
                                             'AND ended_at IS NULL', (tid,)) if tuple(r) not in merged]
     # What a line without a repo, or without its child, is about: the card can have been given other PRs since.
     history = [] if said_at is None else _history(c, tid, merged)
-    repos = {repo for repo, _ in (sources if said_at is None else [row.pr for row in _had(history, said_at)])}
+    parks = [] if said_at is None else _parks(c, tid)
+    dated = _from_parks(history, parks)   # not for _spent: the later date would end waits
+    repos = {repo for repo, _ in (sources if said_at is None else [row.pr for row in _had(dated, said_at)])}
     for value in _markers(body, 'lands-after', 'stacked-on'):
         parts, parent = value.split(), _PARENT_AT.fullmatch(value)
         if not sources and (parent or len(parts) == 1 or proof != 'operator'):
@@ -523,7 +541,7 @@ def _comment_links(c, tid, body, by, proof, *, local=False, said_at=None, change
                     children = [s for s in sources if s != target and repo in (None, s[0])]
                     source = children[0] if len(children) == 1 else None
                 else:
-                    source = _child([row for row in history if row.pr != target], repo, said_at, sources, _parks(c, tid))
+                    source = _child([row for row in dated if row.pr != target], repo, said_at, sources, parks)
                 if source is None:
                     continue
             else:
