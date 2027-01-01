@@ -217,7 +217,6 @@ def test_owner_checkpoint_only_on_default_claim(request, monkeypatch):
 
 
 def test_owner_wake_without_mirror_is_delivered(request):
-    from hermes_cli import kanban_wakes as wakes
     from tests.gateway.test_kanban_owed_wake_restart import block, scan
 
     board = request.getfixturevalue("rig")
@@ -227,9 +226,8 @@ def test_owner_wake_without_mirror_is_delivered(request):
     assert state.claim(claim["key"], claim)   # the board now answers reads by event
     state.update_claim(claim["key"], state="terminal", outcome="approve")
     state.path.unlink(missing_ok=True)
-    _, claims = wakes.gateway_op("owner", "default", task_id=board.tid, recipient="other", boot_id="boot",
-                                 events=[(98, "blocked"), (99, "blocked")], outcome_profile="default")
-    assert claims == {"99": "approve"}
+    assert queue.claim_outcomes("default", board.tid, [98, 99]) == {99: "approve"}
+    state.path.unlink(missing_ok=True)
     assert scan(board) == 1 and len(board.adapter.handled) == 1
     assert board.sql(f"SELECT state FROM owed_wakes WHERE recipient='{board.cid}' AND cause_event_id<98") == [("delivered",)]
 
@@ -434,3 +432,42 @@ def test_control_goes_by_the_mode_of_the_boards_home(request, monkeypatch):
     answer = asyncio.run(runner._deliver_control_wake(params))
     assert not answer["delivered"] and "no live conversation" in answer["error"], answer
     assert not board.adapter.handled
+
+
+def test_a_given_up_line_leaves_the_failed_helpers_wake_to_the_owner(request, monkeypatch):
+    """The chat takes no line any more. The wake of a helper that never started is still the owner's."""
+    import asyncio
+    import pytest
+    from gateway import kanban_owner_wake as owner
+    from gateway.kanban_watchers_notifier import MAX_SEND_FAILURES
+    from tests.gateway.test_kanban_owed_wake_restart import block
+    from tests.gateway.test_kanban_owed_wakes_switch import gateway, tick
+
+    board = request.getfixturevalue("rig")
+    block(board)
+    board.sql("UPDATE tasks SET boomerang_wake=1")
+    runner = gateway(board)
+    monkeypatch.setattr(bw, "post_logs", lambda text: None)
+    monkeypatch.setattr(bw, "_INFLIGHT", {})
+
+    def no_task(*_args):
+        raise RuntimeError("no helper task")
+
+    async def refused(*_args, **_kwargs):
+        raise RuntimeError("chat refuses the line")
+
+    row = "SELECT state, holder, outcome FROM owed_wakes"
+    with monkeypatch.context() as m:
+        m.setattr(queue, "run_queued", no_task)
+        with pytest.raises(RuntimeError, match="no helper task"):
+            asyncio.run(owner.tick(runner, use_default_pr_health=False))
+        m.setattr(owner, "resolve_settings", lambda: (False, ()))
+        assert board.sql(row) == [("handled", "boomerang", "dispatch_failed")]
+        m.setattr(board.adapter, "send", refused)
+        for _ in range(MAX_SEND_FAILURES):
+            assert board.sql("SELECT count(*) FROM kanban_notify_subs") == [(1,)]
+            tick(board, m, runner)
+        assert board.sql("SELECT count(*) FROM kanban_notify_subs") == [(0,)]   # given up
+    assert board.sql(row) == [("handled", "boomerang", "dispatch_failed")] and not board.adapter.handled
+    assert asyncio.run(owner.tick(runner, use_default_pr_health=False)) == 1
+    assert len(board.adapter.handled) == 1 and board.states() == [("delivered",)]

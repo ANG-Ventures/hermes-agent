@@ -2954,7 +2954,7 @@ class GatewayKanbanWatchersMixin:
                             # Put back so a later tick can retry. After too many failures,
                             # dropping the subscription is the terminal action.
                             if plan and (_target_gone or sub_fail_counts.get(sub_key, 0) + 1 >= MAX_SEND_FAILURES):
-                                await take_wakes(d)
+                                await take_wakes(d, giving_up=True)
                                 await finish_wakes(d, "dead", reason="passive send failed")
                             await _settle.delivery_failed(
                                 self, d, f"send failed for {sub['task_id']} on {platform_str}", exc,

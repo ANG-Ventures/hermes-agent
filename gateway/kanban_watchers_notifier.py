@@ -530,8 +530,9 @@ def _claim_batch(conn, sub, how, wake, inside=None):
     return (*result, wake)
 
 
-async def take_wakes(d):
-    """Claim only at delivery, never while a batch waits behind other sends."""
+async def take_wakes(d, *, giving_up=False):
+    """Claim only at delivery, never while a batch waits behind other sends. ``giving_up``: to end the wakes with the
+    batch. One whose helper never started is left alone then: the owner's scan still delivers it."""
     plan = d.get("wake")
     if not plan:
         return
@@ -541,7 +542,8 @@ async def take_wakes(d):
         return
     held, waiting = {}, False
     if plan.get("recipient"):
-        held, waiting = await asyncio.to_thread(sub_op, d["board"], "notifier_wakes", sub, action="claim",
+        keep = {"reopen": False} if giving_up else {}
+        held, waiting = await asyncio.to_thread(sub_op, d["board"], "notifier_wakes", sub, action="claim", **keep,
                                                 recipient=plan["recipient"], event_ids=ids, boot_id=claimant_id())
     d["held"] = {int(i): ref for i, ref in held.items()}
     if plan["mode"] == "shadow":

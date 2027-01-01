@@ -12,7 +12,7 @@ import secrets
 import sqlite3
 import time
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 _log = logging.getLogger(__name__)
 
@@ -95,6 +95,16 @@ def settle(conn: sqlite3.Connection, wake_id: str, *, expected_gen: int, state: 
     return _cas(conn, wake_id, expected_gen, "state = ?, outcome = ?, detail = COALESCE(?, detail), "
                 "claim_expires = NULL", (state, outcome, _json(detail)),
                 "state NOT IN ('handled','dropped','dead')")
+
+
+def reopen_unstarted(conn: sqlite3.Connection, *, task_id: str, recipient: Optional[str],
+                     event_ids: Iterable[int]) -> None:
+    """A helper took the recipient's own row and never started: the wake is owed still. Its claim stays in ``detail``,
+    so no second helper starts. Only for events that the caller is about to deliver."""
+    conn.executemany("UPDATE owed_wakes SET state='owed', gen=gen+1, holder=NULL, holder_boot_id=NULL, outcome=NULL, "
+                     "updated_at=? WHERE task_id=? AND cause_event_id=? AND recipient=? AND state='handled' "
+                     "AND holder='boomerang' AND outcome='dispatch_failed'",
+                     [(int(time.time()), task_id, event_id, recipient) for event_id in event_ids])
 
 
 def open_for(conn: sqlite3.Connection, *, recipient: Optional[str] = None,
@@ -234,14 +244,8 @@ def gateway_op(action, board=None, **args):
             for event_id, kind in args["events"]:
                 owe(conn, task_id=args["task_id"], cause_event_id=event_id,
                     recipient=args["recipient"], trigger=kind)
-            if profile := args.pop("outcome_profile", None):
-                claims = {}
-                for eid, _ in args["events"]:
-                    result = _boom_read(conn, profile=profile, closed=[[args["task_id"], eid]])
-                    for _, _, _, detail in result[0] if result else ():
-                        if claim_data := detail.get("claim"):
-                            claims[str(eid)] = claim_data.get("outcome")
-                return _take(conn, action, **args), claims
+            reopen_unstarted(conn, task_id=args["task_id"], recipient=args["recipient"],
+                             event_ids=[event_id for event_id, _ in args["events"]])
         if action in ("owner", "take"):
             return _take(conn, action, **args)
         if action == "release":
@@ -303,9 +307,9 @@ def _save_pending(conn, *, row, profile, refs):
     for wid, gen, _ in refs:
         if not defer(conn, wid, expected_gen=gen, not_before=int(row["first_seen"]), reason=row["reason"]):
             raise RuntimeError("wake generation changed before defer")
-    detail = _json({"gateway_profile": profile, "pending": row})
-    for wid, gen, _ in row["wake_refs"]:
-        conn.execute("UPDATE owed_wakes SET detail=? WHERE id=? AND gen=? AND state='deferred'", (detail, wid, gen))
+    for wid, gen, _ in row["wake_refs"]:    # beside the claim of a helper that never started: no second one starts
+        conn.execute("UPDATE owed_wakes SET detail=json_set(COALESCE(detail, '{}'), '$.gateway_profile', ?, '$.pending', "
+                     "json(?)) WHERE id=? AND gen=? AND state='deferred'", (profile, _json(row), wid, gen))
 
 
 def _import_identity(conn, row):
@@ -425,7 +429,7 @@ def _boom_read(conn, *, profile, closed=None, events=None):
 
     def rows(where, *args):
         return [[wid, gen, n, json.loads(detail)] for wid, gen, n, detail in conn.execute(
-            "SELECT id,gen,attempts,detail FROM owed_wakes WHERE " + where
+            "SELECT id,gen,attempts,json_remove(detail,'$.pending') FROM owed_wakes WHERE " + where
             + " AND json_extract(detail,'$.gateway_profile')=?", (*args, profile))]
 
     if closed is not None:   # the rows of each of these events

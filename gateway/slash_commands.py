@@ -820,7 +820,7 @@ class GatewaySlashCommandsMixin(
         def _queue_suffix(key: str = session_key) -> str:
             try:  # import here: a queue_mgmt failure must never stop /stop from stopping a hung agent
                 from gateway import queue_mgmt
-                return queue_mgmt.stop_reply_suffix(self, key, self._delivery_adapter_for(source))
+                return queue_mgmt.stop_reply_suffix(self, key, self._delivery_adapter_for(source), source)
             except Exception:
                 logger.warning("queue suffix skipped on /stop for %s", key, exc_info=True)
                 return ""

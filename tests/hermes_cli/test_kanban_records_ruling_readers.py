@@ -146,6 +146,39 @@ def test_forced_model_with_a_space(board, monkeypatch):
     assert not kb.model_force_comment_present(c, tid, "claude-alr", "edge")
 
 
+def test_hand_written_force_names_its_first_word(board):
+    """Only the kernel vouches for an id with a space; prose after a hand-written pair is not part of it."""
+    _, c, tid = board
+    kb.add_comment(c, tid, "apollo", "model force: Lane/ID is not on the lane list; reason=catalog lag")
+    assert kb.model_force_comment_present(c, tid, "Lane", "ID")
+    assert not kb.model_force_comment_present(c, tid, "Lane", "ID is")
+
+
+@pytest.mark.parametrize("marker, subject, reader", [
+    ("flagship override: approved there", "flagship", kb._card_flagship_authorized),
+    ("model force: Lane/ID reason", "Lane/ID", lambda c, tid: kb.model_force_comment_present(c, tid, "Lane", "ID")),
+    ("APOLLO RULED: yes", None, kb._ruled_since_block),
+])
+def test_row_an_older_build_wrote_from_a_quote(board, marker, subject, reader):
+    """That build recorded a marker on any line. Such a row proves nothing, and hides no real one below it."""
+    _, c, tid = board
+    kb._append_event(c, tid, "blocked")
+    block = str(c.execute("SELECT MAX(id) FROM task_events WHERE kind='blocked'").fetchone()[0])
+
+    def quote():
+        cid = kb.add_comment(c, tid, "apollo", "Example from another card:\n" + marker)
+        kind, value = ("model_route", "allowed") if subject else ("ruling", "answered")
+        c.execute("INSERT INTO decisions(task_id,kind,subject,value,reason,by_actor,proof,comment_id,created_at) "
+                  "VALUES(?,?,?,?,?,'apollo','operator',?,?)",
+                  (tid, kind, subject or block, value, marker, cid, int(time.time())))
+
+    quote()
+    assert not reader(c, tid)
+    kb.add_comment(c, tid, "apollo", marker)
+    quote()
+    assert reader(c, tid)
+
+
 def test_dashboard_name_is_not_operator_proof(board):
     _, c, tid = board
     kb.add_comment(c, tid, "apollo", "model force: Lane/ID reason", unproven_author=True)

@@ -352,7 +352,9 @@ def _handoff(authority, store, ref, row, group):
                                     platform=source.platform.value, chat_id=source.chat_id, thread_id=source.thread_id,
                                     content=text, since=turn.started_at, adapter_profile=runner._adapter_profile_for_source(source),
                                     routing_metadata=adapter and adapter._final_delivery_metadata(source, {}))
-        return 'reply'
+        # As live settlement judges it: an answer the model did not finish is sent, but it completed nothing.
+        last = next((m for m in reversed(history) if m['role'] == 'assistant'), {})
+        return 'reply' if last.get('finish_reason') == 'stop' else 'partial reply'
     cap = _auto_resume_max_attempts()
     # A continued turn opens with an empty user row, which the assessment reads as a resume of rows before it.
     work = [m for m in history if m['role'] != 'user' or m['content'] != '']
@@ -393,9 +395,13 @@ async def settle_unattended_unknown(authority, ref) -> bool:
             action = await tracked_write(authority, partial(_handoff, authority, store, ref, row, members))
             if action != 'legacy':
                 await authority.resolve_unknown_as_owner(ref, row['admission_id'], row['generation'], owner_settle=True)
-                if action == 'reply':
+                if action in ('reply', 'partial reply'):
                     # Native recovery runs after the normal startup ledger sweep.
                     await authority.runner._redeliver_pending_obligations()
+                if action == 'reply':
+                    # It was answered before the cut: a hold it was to release ends here, as no turn continues it.
+                    from gateway.session_settlement_recovery import release_hold_of
+                    await release_hold_of(authority, authority.sessions[ref.session_id], ref, row['admission_id'], 0)
                 settled = True
                 continue
             # The single notice is scheduled from the shielded commit callback, with the committed

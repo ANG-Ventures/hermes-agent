@@ -3727,6 +3727,7 @@ def _resolve_stored_model_pair(
 # ``--force-model`` audit comment: a pin the lane's model list did not know, admitted
 # on purpose (t_d564a8dd: an unknown id otherwise 404s on every dispatch for hours).
 MODEL_FORCE_COMMENT_PREFIX = "model force:"
+MODEL_FORCE_PAIR_PREFIX = "model force pair:"   # the kernel's last line when the id holds a space: where it ends
 
 
 def _require_known_model(
@@ -3765,7 +3766,9 @@ def _model_registry_valid_ids(provider: Optional[str]) -> tuple[str, ...]:
 
 
 def _model_force_comment(provider: Optional[str], model: Optional[str], reason: str) -> str:
-    return f"{MODEL_FORCE_COMMENT_PREFIX} {provider or '?'}/{model} not on the lane list; reason={reason.strip()}"
+    pair = f"{provider or '?'}/{model}"
+    body = f"{MODEL_FORCE_COMMENT_PREFIX} {pair} not on the lane list; reason={reason.strip()}"
+    return f"{body}\n{MODEL_FORCE_PAIR_PREFIX} {pair}" if " " in pair else body
 
 
 def _trusted_decisions(conn, task_id, kind, subject=None):
@@ -3777,7 +3780,8 @@ def _trusted_decisions(conn, task_id, kind, subject=None):
 
 
 def _recorded_route(conn, task_id, subject):
-    row = next(_trusted_decisions(conn, task_id, "model_route", subject), None)
+    row = next((row for row in _trusted_decisions(conn, task_id, "model_route", subject)
+                if _krd.opens_its_comment(conn, row)), None)
     return row is not None and row.value == "allowed"
 
 
@@ -5753,7 +5757,7 @@ def _recorded_answer(conn, task_id, block):
     stamped = actor_mode() == "on"
     for row in _trusted_decisions(conn, task_id, "ruling", str(block)):
         # An OPERATOR OVERRIDE / CUT RULING line is a ruling too, but not the answer to the card's question.
-        if row.value == "answered" and not _is_ruling_answer(row.reason or ""):
+        if row.value == "answered" and not _krd.opens_its_comment(conn, row):
             continue
         try:
             if not stamped or _ruling_is_proven(conn, row.comment_id):

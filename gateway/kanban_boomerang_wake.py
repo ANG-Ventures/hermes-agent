@@ -4528,12 +4528,11 @@ def _owner_all_answered(kb: Any, conn: Any, task: Any, item: dict, memo: dict) -
     return _all_keys_answered(_field(task, "id"), refs[0], _field(task, "result"), item.get("payload"), run, memo)
 
 
-async def owner_wake_filter(runner: Any, card: dict, items: list, entry: Any, *, dispatch_on: bool, claims=None) -> list:
+async def owner_wake_filter(runner: Any, card: dict, items: list, entry: Any, *, dispatch_on: bool) -> list:
     """Owner-wake: items minus those a claim owns (the notifier's, or one dispatched here when ``dispatch_on``)."""
     try:
-        if claims is None:
-            claims = await asyncio.to_thread(wake_queue.claim_outcomes, card["board"], card["task_id"],
-                                             [int(i["event_id"]) for i in items])
+        claims = await asyncio.to_thread(wake_queue.claim_outcomes, card["board"], card["task_id"],
+                                         [int(i["event_id"]) for i in items])
     except OSError as exc:   # ``read_state`` paged it; a wake too many, never none for every card
         logger.warning("kanban boomerang-wake: claims of %s not read, its owner is woken: %s", card["task_id"], exc)
         return items

@@ -1500,7 +1500,7 @@ class UnlistedOwner(RuntimeError):
     """No conversation for a legacy owner session key."""
 
 
-def take_owner(runner, entry, board, task_id, events, checkpoint=None, *, with_outcomes=False, **news):
+def take_owner(runner, entry, board, task_id, events, checkpoint=None, **news):
     """Use the actual destination, including deadman reroutes and #alerts redirects. ``news``: of
     ``kanban_notify_suppress.news_after_notifier``."""
     from gateway.kanban_watchers_notifier import claimant_id
@@ -1510,19 +1510,8 @@ def take_owner(runner, entry, board, task_id, events, checkpoint=None, *, with_o
     if not cid:
         raise UnlistedOwner("owner conversation not listed")
     options = {"checkpoint": checkpoint} if checkpoint else {}
-    if with_outcomes:
-        from gateway import kanban_boomerang_wake as bw
-        from hermes_constants import profile_name_for_home
-        # The board can be on while the local gateway still uses file state.
-        path = bw.state_path()
-        if not path.exists():
-            options["outcome_profile"] = profile_name_for_home(path.parent.parent) or "default"
-    result = kanban_wakes.gateway_op("owner", board, task_id=task_id, recipient=cid,
-                                     events=events, boot_id=claimant_id(), **news, **options)
-    if "outcome_profile" in options:
-        result, claims = result
-        return result, {int(k): v for k, v in claims.items()}
-    return (result, None) if with_outcomes else result
+    return kanban_wakes.gateway_op("owner", board, task_id=task_id, recipient=cid,
+                                   events=events, boot_id=claimant_id(), **news, **options)
 
 
 def resolve_owner(store: Any, home_sid: str, read_row: Callable[[str], Optional[dict]],
@@ -1879,16 +1868,13 @@ async def _claim_owner(runner, state, key, card, items, entry, mode, now, auto_o
     from gateway import kanban_boomerang_wake as _ah
 
     refs = []
-    outcomes = None
     if mode != "off":
         try:
             checkpoint = (state.checkpoint_profile, state.checkpoint()) if state.checkpoint_profile else None
             held = await asyncio.to_thread(take_owner, runner, entry, card["board"], card["task_id"],
                                            [(i["event_id"], i["kind"]) for i in items],
-                                           checkpoint=checkpoint, with_outcomes=mode == "on",
+                                           checkpoint=checkpoint,
                                            **_ns.news_after_notifier(items, state.red_seen))
-            if mode == "on":
-                held, outcomes = held
         except Exception as exc:
             logger.exception("kanban owner-wake: cannot claim %s (%s)", key, exc)
             if mode == "on":
@@ -1906,8 +1892,7 @@ async def _claim_owner(runner, state, key, card, items, entry, mode, now, auto_o
         refs = list((held or {}).values())
     if items:
         before = items
-        items = await _ah.owner_wake_filter(runner, card, items, entry, dispatch_on=auto_on,
-                                             claims=outcomes)
+        items = await _ah.owner_wake_filter(runner, card, items, entry, dispatch_on=auto_on)
         _log_needs_input_cut(key, before, items, "a boomerang-wake claim owns it")
         _fresh.note_handed(card["task_id"], [i["event_id"] for i in before if i not in items])
         if mode == "shadow" and any(str(i["event_id"]) not in (held or {}) for i in items):

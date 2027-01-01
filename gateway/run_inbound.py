@@ -747,8 +747,8 @@ class GatewayInboundMixin(
 
     async def _hm_stop_owner_turn(self, _quick_key: str, *, arrival: Optional[int] = None, cause: str = 'user_stop') -> bool:
         """Messaging /stop and /new (busy, idle or confirmed) act on the authority's turn, as main
-        cancelled the adapter task that ran it and dropped its pending slot. First cancels the still-queued
-        ``messaging:*`` rows and their goal reminders (other automation, LOCAL/API input and ``unknown`` rows are
+        cancelled the adapter task that ran it. Stop holds this chat's queued people on the saved path;
+        New cancels them. Both cancel stale messaging rows and goal reminders (other automation, LOCAL/API input and ``unknown`` rows are
         untouched; settled silently, no pause notice), then interrupts the claimed generation (one still building
         its agent latches the Stop for adopt_agent), last cancels the sender of a reply on its way out (True: there was one)."""
         from gateway.session_authorities import active_authority
@@ -782,6 +782,28 @@ class GatewayInboundMixin(
             async with ordered:
                 rows = await asyncio.to_thread(store.admissions.list, session_id=sid)
         from gateway.session_automation import goal_wake_round
+        from gateway.run_busy import chat_queue_in_process
+        from gateway.session_queue_hold import store_hold
+        live = authority.sessions[sid]
+        if not paused and cause == 'user_stop' and not chat_queue_in_process(self, live.source):
+            # Fence the drain before interrupt can release the current generation. Saved
+            # notifications have their own hold in hold_saved_wakes; never hold API input.
+            held = {row.admission_id: row.request_id for row in rows
+                    if row.status == 'queued' and row.principal_id.startswith('messaging:')
+                    and row.author_kind in (None, 'person')
+                    and (row.payload.get('native_text_v1') or {}).get('route') == _quick_key
+                    and not (arrival is not None and authority.queued_after_relay_command(row.admission_id, arrival))}
+            if held:
+                live.held_requests.update(held.values())
+                live.hold_stops += 1
+                authority._publish_pending(ref)
+                # No sender should wait for a future /queue run. The drain delivers
+                # the held reply itself, exactly as it does after a restart.
+                for admission_id in held:
+                    authority.native_waiters.discard(admission_id)
+                    await authority._resolve_settled_waiter(admission_id, None)
+                await store_hold(authority, ref, held)
+                rows = [row for row in rows if row.admission_id not in held]
         for row in [] if paused else rows:
             if row.status == 'queued' and (row.principal_id.startswith('messaging:') or (
                     row.principal_id == 'automation:' + _quick_key and goal_wake_round(row.request_id)[0])):
@@ -866,7 +888,7 @@ class GatewayInboundMixin(
             # The turn ended during the lookup: nothing is left to redirect or interrupt.
             self._queue_or_replace_pending_event(_quick_key, event)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
             return
-        if _redirectable and self._has_queued_human_followup(_quick_key, self._delivery_adapter_for(source)):
+        if _redirectable and self._has_queued_human_followup(_quick_key, self._delivery_adapter_for(source), source):
             # t_086da8be: a redirect would overtake the earlier queued message. Queue this one
             # behind it, then interrupt: with a pending event the turn runner drains the queue
             # and ignores the bare interrupt text, so queueing is what keeps the text.
