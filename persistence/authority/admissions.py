@@ -357,6 +357,11 @@ def claim_order(*, intent: str | None, author_kind: str | None, rank: float | No
     return intent != "redirect", author_kind not in (None, "person"), seq if rank is None else rank, seq
 
 
+def passes_hold(*, principal_id: str, author_kind: str | None) -> bool:
+    """Whether a queued row may start while a Stop holds older rows of its chat (``claim``'s ``past_hold``): only a person's chat message. Every other row that arrived after the Stop waits behind the held ones."""
+    return principal_id.startswith("messaging:") and author_kind in (None, "person")
+
+
 def moved_places(queue: Sequence[tuple[str, tuple[bool, bool, float, int]]], admission_id: str, before: str | None) -> dict[str, float] | None:
     """The new ``rank`` of each row a move changes, ``None`` when either id is not in ``queue`` (admission id and :func:`claim_order`, sorted by it).
 
@@ -571,7 +576,7 @@ class AdmissionRepository(Protocol):
 
         ``turn_cause`` (who caused the turn, one of ``AUTHOR_KINDS``, else ``invalid_params``) also begins the execution's one turn record (``TurnFactsRepository``) in this write, and the claimed head names it (``turn_id``). A record that cannot be written is logged and never refuses the claim: ``turn_id`` is then ``None``. ``None`` begins none.
 
-        ``past_hold`` checks a single messaging head against the first non-held row, without lifting the hold.
+        ``past_hold`` claims ``head`` alone (no ``batch``), wherever it stands in the queue, when :func:`passes_hold` allows it, else ``False``: the rows before it keep their places and the hold stays. The claim records it as the hold's releaser (:meth:`hold_releaser`), and a ``resume_of`` claim that continues the releaser takes that over.
         ``resume_of`` requires a resume claim and a prior epoch's interrupted execution on this session,
         resolved without a reply, result or personal stop. Otherwise refuse ``invalid_params``. The store
         derives the attempt from that turn, never from the caller.
@@ -599,11 +604,11 @@ class AdmissionRepository(Protocol):
         ...
 
     def hold_queue(self, *, epoch: int, session_id: str, request_ids: Iterable[str]) -> frozenset[str]:
-        """Add ``request_ids`` to the session's durable queue hold (a person's Stop): :meth:`claim` refuses ``queue_held`` for a head or sibling it names, across owner restarts, until :meth:`release_queue_hold` or an ``admit`` with ``resumes_hold``. Order: each id (``invalid_params``), epoch, session (``not_found``). Returns the whole hold."""
+        """Add ``request_ids`` to the session's durable queue hold (a person's Stop): :meth:`claim` refuses ``queue_held`` for a head or sibling it names, across owner restarts, until :meth:`release_queue_hold` or an ``admit`` with ``resumes_hold``. Forgets the hold's releaser. Order: each id (``invalid_params``), epoch, session (``not_found``). Returns the whole hold."""
         ...
 
-    def release_queue_hold(self, *, epoch: int, session_id: str) -> bool:
-        """Clear the session's queue hold (a person's Resume); epoch first. True when a hold was cleared."""
+    def release_queue_hold(self, *, epoch: int, session_id: str, turn: str | None = None) -> bool:
+        """Clear the session's queue hold (a person's Resume) and its releaser; epoch first. With ``turn`` (an admission id) only while that admission is the releaser. True when a hold was cleared."""
         ...
 
     def steer(self, *, epoch: int, admission_id: str, generation: int) -> tuple[AdmissionRecord, bool]:
@@ -690,6 +695,10 @@ class AdmissionRepository(Protocol):
 
     def queue_hold(self, *, session_id: str) -> frozenset[str]:
         """The request ids of the session's queue hold (:meth:`hold_queue`); empty when nothing is held."""
+        ...
+
+    def hold_releaser(self, *, session_id: str) -> str | None:
+        """The admission whose completed turn is to release the session's queue hold (``claim``'s ``past_hold``), across restarts; ``None`` after a later :meth:`hold_queue` or a release."""
         ...
 
     def steer_evidence(self, *, admission_id: str) -> SteerEvidence | None:

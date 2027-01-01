@@ -176,6 +176,35 @@ async def test_delayed_final_stream_edit_keeps_followers_behind_it(monkeypatch, 
 
 
 @pytest.mark.asyncio
+async def test_a_stop_holds_until_the_fresh_reply_is_out(monkeypatch, durable_chat_queue):
+    chat = await _chat(monkeypatch)
+    turn = chat.runner._handle_message_with_agent
+
+    async def completes(event, source, quick_key, run_generation):
+        from gateway.session_results import execution_result
+        reply = await turn(event, source, quick_key, run_generation)
+        execution_result.get()['result']['completed'] = True
+        return reply
+    monkeypatch.setattr(chat.runner, '_handle_message_with_agent', completes)
+    chat.turns['one'] = asyncio.Event()
+    chat.adapter.hold('reply to hello')
+    await chat.say('one')
+    await async_wait_until(lambda: chat.ran == ['one'], what='the first turn')
+    await chat.say('two')
+    await chat.say('/stop')
+    chat.turns['one'].set()
+    store = chat.authority.persistence.admissions
+    [sid] = [sid for sid in chat.authority.sessions if store.queue_hold(session_id=sid)]
+    await chat.say('hello')
+    await asyncio.wait_for(chat.adapter.entered['reply to hello'].wait(), 15)
+    await _another_chat_is_answered(chat)
+    assert store.queue_hold(session_id=sid) == {'chat-a-two'} and chat.ran[-1] != 'two'
+    chat.adapter.release('reply to hello')
+    await _answered(chat, 'hello', 'two')
+    assert not store.queue_hold(session_id=sid)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('mark', [True, False], ids=['crash-marker', 'no-crash-marker'])
 async def test_a_held_first_reply_is_not_overtaken(monkeypatch, queue, mark):
     chat = await _chat(monkeypatch, mark=mark)

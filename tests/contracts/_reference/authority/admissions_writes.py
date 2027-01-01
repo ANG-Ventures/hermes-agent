@@ -9,7 +9,7 @@ from typing import Any, Callable, Iterable, Literal, Mapping
 
 from persistence.authority.admissions import (
     ANY_HEAD, AdmissionFacts, AdmissionHold, AdmissionRecord, AdmissionWait, CapturedResult, AdmissionGate, ClaimedAdmission, SteerTransfers,
-    TurnBoundary, TurnRows, batch_after, check_batch, check_return_batch, check_turn_cause, has_facts, merged_wait, raise_gate, steer_replayed, stopped_result, wait_values, wait_view)
+    TurnBoundary, TurnRows, batch_after, check_batch, check_return_batch, check_turn_cause, has_facts, merged_wait, passes_hold, raise_gate, steer_replayed, stopped_result, wait_values, wait_view)
 from persistence.authority.vocabulary import STEERING
 from persistence.core.errors import AuthorityRefusal
 
@@ -59,10 +59,9 @@ class AdmissionWritesMixin:
                 return None
             queue = queued_rows(staged.scope, authority, session_id)
             if past_hold:
-                held = rows.held_requests(authority, session_id)
-                queue = [r for r in queue if r.request_id not in held]
+                queue = [r for r in queue if r.admission_id == head]
             first = authority["admissions"][queue[0].admission_id] if queue else None
-            if past_hold and (batch or head is ANY_HEAD or not first or not first["principal_id"].startswith("messaging:")):
+            if past_hold and (batch or not first or not passes_hold(principal_id=first["principal_id"], author_kind=queue[0].author_kind)):
                 return False
             if head is not ANY_HEAD and (first["admission_id"] if first is not None else None) != head:
                 return False
@@ -76,6 +75,10 @@ class AdmissionWritesMixin:
             entry = session_runtime(authority, rows._bound_id(session_id))
             if resume_of is not None:
                 _check_resume_parent(staged, session_id, epoch, turn_cause, resume_of)
+            release_key = rows.HOLD_RELEASE_PREFIX + str(rows._bound_id(session_id))
+            if past_hold or (resume_of is not None and authority["meta"].get(release_key) in (
+                    first["admission_id"], staged.scope["turn_facts"][resume_of].head_admission_id)):
+                authority["meta"][release_key] = first["admission_id"]
             queued_epochs = [row["owner_epoch"] for row in (first, *siblings)]
             entry["generation"] += 1
             state.failpoints.hit(CLAIM_FAILPOINT)
@@ -238,12 +241,15 @@ class AdmissionWritesMixin:
         with state.transaction() as staged:
             state.require_epoch(staged.authority, epoch)
             rows.require_session(staged.scope, session_id)
+            staged.authority["meta"].pop(rows.HOLD_RELEASE_PREFIX + str(rows._bound_id(session_id)), None)
             return rows.add_held(staged.authority, session_id, request_ids)
 
-    def release_queue_hold(self, *, epoch: int, session_id: str) -> bool:
+    def release_queue_hold(self, *, epoch: int, session_id: str, turn: str | None = None) -> bool:
         state = self._state()
         with state.transaction() as staged:
             state.require_epoch(staged.authority, epoch)
+            if turn is not None and staged.authority["meta"].get(rows.HOLD_RELEASE_PREFIX + str(rows._bound_id(session_id))) != turn:
+                return False
             return rows.release_hold(staged.authority, session_id)
 
     def steer(self, *, epoch: int, admission_id: str, generation: int) -> tuple[AdmissionRecord, bool]:

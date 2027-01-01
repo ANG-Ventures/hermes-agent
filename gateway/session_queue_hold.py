@@ -39,10 +39,12 @@ is enqueued: a Stop holds it through the row it replaces, and the Stop's write s
 committed; a replacement whose write runs after the Stop's inherits the stored hold in its own
 admission write. A refused replacement was never held: its id stays out of the view and the store.
 """
+from contextlib import contextmanager
 from dataclasses import asdict
 from functools import partial
 
-from persistence.authority.admissions import claim_order
+from persistence.authority.admissions import claim_order, passes_hold
+from persistence.core.errors import AuthorityRefusal
 
 
 def next_queued(pending):
@@ -123,7 +125,7 @@ async def store_hold(authority, ref, queued=None):
     restart releases it."""
     from gateway.session_persistence import authority_persistence
     from gateway.session_runtime_workers import tracked_write
-    from persistence.core.errors import STORE_FAILURES, AuthorityRefusal
+    from persistence.core.errors import STORE_FAILURES
     live = authority.sessions.get(ref.session_id)
     if live is None or not live.held_requests:
         return True
@@ -176,11 +178,16 @@ async def drain_holds_head(authority, ref, live, first):
     would refuse ``queue_held``."""
     if first is not None and not live.hold_version:
         await restore(authority, ref, live)
+        if live.held_requests:
+            from gateway.session_settlement_recovery import finish_release
+            await finish_release(authority, live, ref)
     return holds_head(live, first)
 
 
 def fresh_chat_input(authority, live, pending):
-    """Only a fresh human chat turn may pass a stopped chat. Never a desktop/API input or wake."""
+    """The fresh person's message that may pass a stopped chat. Never a desktop/API input or wake: a row that is
+    neither held nor such a message (a wake, a bot's message) keeps its place behind the held rows, and runs after
+    them once this turn released the hold. The store's claim checks the same row again (``passes_hold``)."""
     from gateway.run_busy import chat_queue_in_process
     from gateway.config import Platform
     if (live.source.platform in (Platform.LOCAL, Platform.API_SERVER, Platform.WEBHOOK, Platform.MSGRAPH_WEBHOOK)
@@ -190,11 +197,26 @@ def fresh_chat_input(authority, live, pending):
         if row['status'] != 'queued' or is_held(live, row['request_id']):
             continue
         native = row['payload'].get('native_text_v1') or {}
-        if (row['principal_id'].startswith('messaging:') and native.get('route') == live.route
-                and row.get('author_kind') in (None, 'person') and not native.get('source', {}).get('is_bot')):
+        if (passes_hold(principal_id=row['principal_id'], author_kind=row.get('author_kind'))
+                and native.get('route') == live.route and not native.get('source', {}).get('is_bot')):
             return dict(row, past_hold=live.hold_stops)
-        break
     return None
+
+
+@contextmanager
+def naming_refused(row):
+    """A refusal of *row*'s preflight names it: a fresh message past a hold is not the FIFO's head."""
+    try:
+        yield
+    except AuthorityRefusal as exc:
+        exc.admission_id = row['admission_id']
+        raise
+
+
+def refused_row(exc, pending):
+    """The admission id a preclaim refusal is about: the row it names, else the queue's head."""
+    first = next_queued(pending)
+    return getattr(exc, 'admission_id', None) or (first and first['admission_id'])
 
 
 def reserve(authority, ref, old_admission_id, new_request_id, principal_id, old_request_id=None):

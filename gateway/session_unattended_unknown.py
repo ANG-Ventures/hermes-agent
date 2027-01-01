@@ -396,6 +396,9 @@ async def settle_unattended_unknown(authority, ref) -> bool:
                 if action == 'reply':
                     # Native recovery runs after the normal startup ledger sweep.
                     await authority.runner._redeliver_pending_obligations()
+                    # It was answered before the cut: a hold it was to release ends here, as no turn continues it.
+                    from gateway.session_settlement_recovery import release_hold_of
+                    await release_hold_of(authority, authority.sessions[ref.session_id], ref, row['admission_id'], 0)
                 settled = True
                 continue
             # The single notice is scheduled from the shielded commit callback, with the committed

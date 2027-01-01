@@ -1598,6 +1598,7 @@ class SessionAuthority:
             store = authority_persistence(self)
             # Read in a worker (once per turn, on every drain): the claim below only takes the head this
             # read validated (``head=``), so input or a cancel committed meanwhile is re-read, not lost.
+            live.rescan = False  # a _schedule from here on may bring a row this read does not show
             pending = [admission_row(row) for row in await store.aio.admissions.list(session_id=ref.session_id)]
             if any(row['status'] == 'unknown' for row in pending):
                 raise AuthorityRefusal('unknown_execution')
@@ -1660,8 +1661,9 @@ class SessionAuthority:
                     await tracked_write(self, partial(reopen_local_session, self, ref), runner=store.aio.call)
             if first is not None and 'native_text_v1' in first['payload']:
                 from gateway.session_envelope import check_native_route
-                await check_native_route(self.runner, first['payload'], self.physical_target(ref), live.source,
-                                   self.runner._adapter_for_source(live.source))
+                with session_queue_hold.naming_refused(first):
+                    await check_native_route(self.runner, first['payload'], self.physical_target(ref), live.source,
+                                             self.runner._adapter_for_source(live.source))
                 # Cancellation may advance FIFO while the connector is awaited.
                 # Never let the successor inherit this row's fresh verdict.
                 current = await store.aio.admissions.get(admission_id=first['admission_id'])
@@ -1821,8 +1823,7 @@ class SessionAuthority:
                         # Refuse only after the same head conflicts twice: never a successor a
                         # cancellation advanced to, or an older row behind a redirect. A stale hosted
                         # head names an attempt nothing can run (#150885): pausing behind it strands it.
-                        first = session_queue_hold.next_queued(self._pending_rows(ref))
-                        head = first['admission_id'] if first else None
+                        head = session_queue_hold.refused_row(exc, self._pending_rows(ref))
                         if head is not None and head != conflicted:
                             conflicted = head
                             continue
@@ -1873,7 +1874,8 @@ class SessionAuthority:
             if row == 'held':
                 # Decided in the step the drain exits in: a Resume that landed while a held claim was
                 # being returned found this drain still running (``_schedule`` only set ``rescan``).
-                if session_queue_hold.holds_head(live, first):
+                # A message stored since that claim's read may be one that passes the hold: read again.
+                if session_queue_hold.holds_head(live, first) and not live.rescan:
                     return None
                 continue
             if row != 'classic_busy':

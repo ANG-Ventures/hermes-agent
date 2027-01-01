@@ -146,9 +146,9 @@ class SQLiteAdmissionRepository:
             return store.hold_session_queue(self._store.holder(), epoch=epoch, session_id=session_id,
                                             request_ids=request_ids)
 
-    def release_queue_hold(self, *, epoch: int, session_id: str) -> bool:
+    def release_queue_hold(self, *, epoch: int, session_id: str, turn: str | None = None) -> bool:
         with refused():
-            return store.release_session_queue_hold(self._store.holder(), epoch=epoch, session_id=session_id)
+            return store.release_session_queue_hold(self._store.holder(), epoch=epoch, session_id=session_id, turn=turn)
 
     def steer(self, *, epoch: int, admission_id: str, generation: int) -> tuple[AdmissionRecord, bool]:
         with refused():
@@ -256,6 +256,10 @@ class SQLiteAdmissionRepository:
     def queue_hold(self, *, session_id: str) -> frozenset[str]:
         with refused():
             return store.queue_hold(self._store.holder(), session_id=session_id)
+
+    def hold_releaser(self, *, session_id: str) -> str | None:
+        with refused():
+            return store.hold_releaser(self._store.holder(), session_id=session_id)
 
     def wait(self, *, admission_id: str) -> AdmissionWait | None:
         with refused():

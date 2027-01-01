@@ -13,8 +13,14 @@ import sys
 import tempfile
 
 
+# Where a kill meets the fresh message that follows a Stop: in its turn, with its answer stored and the send just
+# begun, and with the answer out but the stopped messages not released yet.
+HELLO_CUTS = ('hello-turn', 'hello-send', 'hello-release')
+
+
 def read_day(lines, day):
-    """Arrival schedule, not an expected queue. Follow-up starts are clock ticks, not new inputs."""
+    """Arrival schedule, not an expected queue. A line for a message already seen that starts its turn is a clock
+    tick at the time it was logged; only an arrival is dated back by ``entered_ago_s``."""
     records = []
     for line in lines:
         if not line.startswith(day + ' ') or 'inbox_disposition disposition=' not in line:
@@ -23,10 +29,10 @@ def read_day(lines, day):
         if fields['platform'] in ('local', 'webhook', 'api_server'):
             continue
         at = datetime.strptime(line[:23], '%Y-%m-%d %H:%M:%S,%f')
-        at -= timedelta(seconds=float(fields.get('entered_ago_s', 0)))
-        records.append((at, fields['session'], fields['msg_id'], fields['disposition'], fields['path']))
+        records.append((at, float(fields.get('entered_ago_s', 0)), fields['session'], fields['msg_id'],
+                        fields['disposition'], fields['path']))
     sessions, seen, day_events = {}, set(), []
-    for at, key, mid, disposition, path in sorted(records, key=lambda row: row[0]):
+    for at, ago, key, mid, disposition, path in sorted(records, key=lambda row: row[0]):
         chat = str(sessions.setdefault(key, len(sessions)))
         tick = disposition == 'became-next-turn'
         if mid != '-' and (chat, mid) in seen and not tick:
@@ -39,8 +45,10 @@ def read_day(lines, day):
         elif path in ('steer', 'steer_command', 'steer_behind_queued', 'steer_queued'):
             action = 'steer'
         seen.add((chat, mid))
+        if action != 'advance':
+            at -= timedelta(seconds=ago)
         day_events.append([at.isoformat(), chat, mid, action])
-    return day_events
+    return sorted(day_events, key=lambda row: datetime.fromisoformat(row[0]))
 
 
 def child(home, phase, events=(), memory=False):
@@ -53,7 +61,7 @@ def child(home, phase, events=(), memory=False):
            'PYTHONPATH': str(Path(__file__).resolve().parents[2])}
     run = subprocess.run([sys.executable, '-m', 'evals.gateway_queue_switch.replay', '--worker', phase],
                          env=env, cwd=home, stdin=subprocess.DEVNULL, stdout=None if phase == 'reconnect' else subprocess.DEVNULL, timeout=330)
-    assert run.returncode == (-signal.SIGKILL if phase in ('cut', 'stop', 'send-cut') else 0), (phase, run.returncode)
+    assert run.returncode == (-signal.SIGKILL if phase in ('cut', 'stop', 'send-cut', *HELLO_CUTS) else 0), (phase, run.returncode)
     print(phase, (home / 'pid').read_text(), 'exit', run.returncode, flush=True)
     if run.returncode == 0:
         return json.loads((home / 'result').read_text())
@@ -72,9 +80,12 @@ def differences(left, right):
             for mid in group:
                 values[mid, 'turns'].append((lane, positions[lane], group))
             positions[lane] += 1
-        for field in ('verbs', 'held', 'refused', 'steered'):
-            for mid, value in trace[field]:
-                values[mid, field].append(value)
+        for field in ('verbs', 'held', 'refused', 'steered', 'steers'):
+            # Each entry with its place in its chat and the turn it met there: the order is part of the result.
+            places = defaultdict(int)
+            for lane, turn, mid, value in trace[field]:
+                values[mid, field].append((lane, turn, places[lane], value))
+                places[lane] += 1
         return values
     a, b = index(left), index(right)
     diff = defaultdict(set)
@@ -163,16 +174,24 @@ async def worker(home, phase):
     db = owner.persistence
     events = json.loads((home / 'schedule').read_text())
     ids = {f'item{i}x': row[2] for i, row in enumerate(events)}
-    trace = dict(lanes=[], turns=[], verbs=[], held=[], refused=[], steered=[], runs=[], sent=[])
+    trace = dict(lanes=[], turns=[], verbs=[], held=[], refused=[], steered=[], steers=[], runs=[], sent=[])
     gates = {}
+
+    def note(field, lane, mid, value):
+        trace[field].append([lane, trace['lanes'].count(lane), mid, value])
 
     def disposition(kind, key, event, **kwargs):
         if event is not None and kind in ('held', 'refused', 'steered'):
-            trace[kind].append([event.message_id, kind])
+            note(kind, event.source.chat_id, event.message_id, kind)
     patch.setattr(inbox_log, 'log_disposition', disposition)
 
     class Agent:
+        def __init__(self, lane):
+            self.lane = lane
+
         def steer(self, text, **kwargs):
+            for token in re.findall(r'item\d+x', text):
+                note('steers', self.lane, ids.get(token, token), 'reached the turn')
             return True
 
         def interrupt(self, *args, **kwargs):
@@ -180,7 +199,7 @@ async def worker(home, phase):
 
     async def turn(event, source, quick_key, run_generation):
         await runner._mark_durable_active_turn(event, quick_key)
-        runner._session_state(quick_key).turn.agent = Agent()
+        runner._session_state(quick_key).turn.agent = Agent(source.chat_id)
         if phase == 'day':
             runner._session_state(quick_key).turn.started_ts = clock[0]
         trace['lanes'].append(source.chat_id)
@@ -188,6 +207,9 @@ async def worker(home, phase):
         if claimed_turn.get():
             fact = db.turn_facts.get(claimed_turn.get()[0])
             trace['runs'].append([event.text, fact.attempt, fact.turn_id, fact.resume_of])
+            if phase == 'hello-turn':
+                db.messages.append(fact.session_id, NewMessage(role='user', content=event.text))
+                os.kill(os.getpid(), signal.SIGKILL)
             if phase in ('cut', 'stop'):
                 db.messages.append(fact.session_id, NewMessage(role='user', content=event.text))
                 (home / 'original').write_text(json.dumps([fact.session_id, fact.turn_id]))
@@ -254,7 +276,7 @@ async def worker(home, phase):
                         listed = len(adapter.sent)
                         await say(key, 'list-' + str(i), '/queue list')
                         await async_wait_until(lambda: len(adapter.sent) > listed, timeout=10, what='queue list')
-                        trace['verbs'].append([mid, adapter.sent[before:]])
+                        note('verbs', key, mid, adapter.sent[before:])
             await settle(key)
     elif phase in ('cut', 'stop'):
         await say('42', 'first', 'first')
@@ -276,16 +298,27 @@ async def worker(home, phase):
         await async_wait_until(lambda: 'back' in adapter.replies, timeout=15)
     else:
         sid, original = json.loads((home / 'original').read_text())
+        await runner._redeliver_pending_obligations()  # as boot does
         await recover_profile_native_sessions(runner, owner)
         await asyncio.gather(*(s.task for s in owner.sessions.values() if s.task))
         trace['hold'] = sorted(db.admissions.queue_hold(session_id=sid))
         trace['pending'] = [r.request_id for r in db.admissions.list(session_id=sid)]
         trace['cause'] = db.turn_facts.get(original).stop_cause
+        if phase in HELLO_CUTS:
+            async def die(*args, **kwargs):
+                os.kill(os.getpid(), signal.SIGKILL)
+            if phase == 'hello-send':
+                patch.setattr(adapter, 'send', die)
+            elif phase == 'hello-release':
+                patch.setattr('gateway.session_settlement_recovery.release_hold_of', die)
+            await say('42', 'hello', 'hello')
+            await asyncio.sleep(60)
         if phase == 'release':
             await say('42', 'hello', 'hello')
             await async_wait_until(lambda: len(adapter.replies) >= 6, timeout=20, what='hello and five held replies')
             assert not db.admissions.list(session_id=sid) and not db.admissions.queue_hold(session_id=sid)
     trace['sent'] = adapter.replies
+    trace['resent'] = [text for text in adapter.sent if not text.startswith('reply to ')]
     (home / 'result').write_text(json.dumps(trace))
     runner.session_store.close_all_db_handles()
 
@@ -295,6 +328,20 @@ def check_recovery(result, original):
     assert result['sent'] == expected and not result['pending'], result
     assert [r[0] for r in result['runs']] == expected
     assert result['runs'][0][1::2] == [2, original]
+
+
+def hello_cut(root, phase):
+    """Five messages stopped, then a fresh one whose turn a kill cuts at *phase*: after one boot it is answered once
+    and the five follow it, with no further message."""
+    home = root / phase
+    home.mkdir()
+    child(home, 'stop')
+    child(home, phase)
+    result = child(home, 'recover')
+    five = [f'item{i}x' for i in range(5)]
+    assert result['sent'] == (['hello'] if phase == 'hello-turn' else []) + five, result
+    assert [text.endswith('reply to hello') for text in result['resent']] == [True] * (phase == 'hello-send'), result
+    assert not result['pending'] and not result['hold'], result
 
 
 def drill(root):
@@ -339,7 +386,9 @@ if __name__ == '__main__':
     elif args.drill:
         with tempfile.TemporaryDirectory() as tmp:
             drill(Path(tmp))
-        print('resume=1 queued=5 held=5 rollback=1')
+            for phase in HELLO_CUTS:
+                hello_cut(Path(tmp), phase)
+        print('resume=1 queued=5 held=5 rollback=1 released after a cut:', *HELLO_CUTS)
     else:
         if not args.day or not args.logs:
             parser.error('provide --day YYYY-MM-DD and gateway log files')

@@ -348,17 +348,37 @@ def publish_terminal(authority, ref, row, settled, response, captured, *, shown=
     authority._publish_pending(ref)
 
 
-async def release_after_chat(authority, live, ref, stops, result):
-    """D5: an incomplete answer or a later Stop leaves the old messages parked."""
+def _releases(result):
+    """D5: an incomplete answer leaves the old messages parked."""
+    return result.get('completed') is True and not (
+        result.get('partial') or result.get('failed') or result.get('interrupted'))
+
+
+async def finish_release(authority, live, ref):
+    """This owner's first read of a hold an earlier one left: the turn that was to release it may have been settled
+    with the process gone before its reply was out. The reply is the ledger's by now."""
+    from gateway.session_results import admission_result
+    store = authority_persistence(authority)
+
+    def settled():
+        turn = store.admissions.hold_releaser(session_id=ref.session_id)
+        row = turn and store.admissions.get(admission_id=turn)
+        if row and (row.status, row.outcome) == ('terminal', 'completed'):
+            return turn, (admission_result(store, turn) or {}).get('result') or {}
+    if (found := await store.aio.call(settled)) and _releases(found[1]):
+        await release_hold_of(authority, live, ref, found[0], 0)
+
+
+async def release_hold_of(authority, live, ref, turn, stops):
+    """Release the hold that *turn* was to release, unless a later Stop (*stops*, or the store's word) kept it."""
     from gateway import session_queue_hold
     from gateway.session_runtime_workers import tracked_write
-    if (result.get('completed') is not True or result.get('partial') or result.get('failed')
-            or result.get('interrupted') or live.hold_stops != stops or authority.runner._draining):
+    if live.hold_stops != stops:
         return
     try:
         await tracked_write(authority, lambda: authority_persistence(authority).admissions.release_queue_hold(
-            epoch=authority.epoch, session_id=ref.session_id),
-            lambda stored: session_queue_hold.release(authority, ref, stops=stops, stored=stored), ordered=True)
+            epoch=authority.epoch, session_id=ref.session_id, turn=turn),
+            lambda released: released and session_queue_hold.release(authority, ref, stops=stops, stored=True), ordered=True)
     except (AuthorityRefusal, *STORE_FAILURES):
         # The answer already committed. Do not strand its sender on a failed release.
         logger.warning('Could not release stopped chat %s', ref.session_id, exc_info=True)
@@ -461,8 +481,6 @@ async def settle_and_deliver(authority, live, ref, row, response, outcome):
             waiter_replies(authority).pop(admission_id, None)
             # Taken on every exit, so a turn that never settled leaves no reset for a later one.
             reset = authority.deferred_resets.pop(live.route, None)
-        if 'past_hold' in row and settled['outcome'] == 'completed':
-            await release_after_chat(authority, live, ref, row['past_hold'], (captured or {}).get('result') or {})
         await authority._run_deferred_reset(live.route, reset)
         from gateway.session_ingress import deliver_settled, fire_post_delivery
         await deliver_settled(authority, admission_id)
@@ -474,6 +492,11 @@ async def settle_and_deliver(authority, live, ref, row, response, outcome):
             drop_producer_turn(authority, sibling)
             await authority._resolve_settled_waiter(sibling, None)
         await authority._resolve_settled_waiter(admission_id, response)
+        from gateway.session_ingress import reply_waits_over
+        # Last, with the reply out. A stop that did not wait for it leaves this to the next owner (``finish_release``).
+        if ('past_hold' in row and settled['outcome'] == 'completed' and not reply_waits_over(authority)
+                and _releases((captured or {}).get('result') or {})):
+            await release_hold_of(authority, live, ref, admission_id, row['past_hold'])
         return True
     finally:
         # A resolution that raced this drain handed its collection here (``_resolved_unknown``):
@@ -522,6 +545,8 @@ async def run_claimed_admission(authority, ref, live, row, *, resume=None):
     from gateway.session_managed_worker import ManagedExecutionUnknown, ManagedWorkerHandedOff
     from gateway.session_runtime_workers import track_mutation
     admission_id = row['admission_id']
+    if resume is not None:
+        row.setdefault('past_hold', 0)  # its claim was an earlier process's; the store knows if it releases a hold
     try:
         with admission_turn_scope(authority, ref, live, row):
             response, outcome = await authority._execute_claimed(ref, live, row, resume=resume)

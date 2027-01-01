@@ -126,6 +126,94 @@ async def test_fresh_turn_precedes_stopped_person(monkeypatch, end):
             assert following == 'held'
 
 
+async def _stopped(send, authority, owner):
+    await send('/stop')
+    store = authority.persistence.admissions
+    assert store.queue_hold(session_id=owner) == {'B'}
+    return store
+
+
+async def _arrives(runner, authority, text, source):
+    from gateway.platforms.event import MessageEvent
+    from gateway.session_ingress_context import native_callback
+    from hermes_constants import get_hermes_home
+    event = MessageEvent(text=text, source=source, message_id=text)
+    with native_callback(runner, event, get_hermes_home()):
+        await authority.admit_native(event)
+
+
+@pytest.mark.asyncio
+async def test_a_refused_fresh_message_leaves_the_held_one_alone(monkeypatch):
+    from gateway import session_envelope
+    from gateway.session_contract import SessionRef
+    from persistence.core.errors import AuthorityRefusal
+    async with chat(monkeypatch, False) as (runner, _, authority, owner, _, send):
+        live = authority.sessions[owner]
+        store = await _stopped(send, authority, owner)
+        await _arrives(runner, authority, 'hello', live.source)
+
+        async def moved(*args):
+            raise AuthorityRefusal('admission_conflict')
+        monkeypatch.setattr(session_envelope, 'check_native_route', moved)
+        assert await asyncio.wait_for(
+            authority._claim_with_retry(SessionRef(authority.profile_id, owner), live), 10) is None
+        rows = store.list(session_id=owner, pending_only=False)
+        assert [(r.request_id, r.status.value, r.outcome) for r in rows] == [
+            ('B', 'queued', None), ('hello', 'terminal', 'cancelled')]
+        assert store.queue_hold(session_id=owner) == {'B'}
+
+
+@pytest.mark.asyncio
+async def test_a_message_stored_while_the_drain_reads_the_held_queue_runs(monkeypatch):
+    from gateway import session_queue_hold
+    from gateway.session_contract import SessionRef
+    async with chat(monkeypatch, False) as (runner, _, authority, owner, _, send):
+        live = authority.sessions[owner]
+        await _stopped(send, authority, owner)
+        real = session_queue_hold.drain_holds_head
+
+        async def arrives_meanwhile(*args):
+            monkeypatch.setattr(session_queue_hold, 'drain_holds_head', real)
+            held = await real(*args)
+            await _arrives(runner, authority, 'hello', live.source)
+            live.rescan = True  # what ``_schedule`` (off in this fixture) leaves a drain still running
+            return held
+        monkeypatch.setattr(session_queue_hold, 'drain_holds_head', arrives_meanwhile)
+        live.rescan = True
+        ref = SessionRef(authority.profile_id, owner)
+        row, _ = await asyncio.wait_for(authority._claim_with_retry(ref, live), 10)
+        assert row['request_id'] == 'hello'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('between', ['bot', 'old wake'])
+async def test_an_unheld_row_in_between_waits_behind_the_held_one(monkeypatch, between):
+    from gateway.session_contract import SessionRef
+    from gateway.session_results import execution_result
+    async with chat(monkeypatch, False) as (runner, adapter, authority, owner, key, send):
+        live = authority.sessions[owner]
+        store = await _stopped(send, authority, owner)
+        if between == 'bot':
+            await _arrives(runner, authority, 'between', adapter.build_source(
+                chat_id='42', chat_type='dm', user_id='42', is_bot=True))
+        else:  # admitted by a build that stored no facts, so it sorts with the people
+            store.admit(epoch=authority.epoch, principal_id='automation:' + key, session_id=owner,
+                        request_id='between', payload={'text': 'between'})
+        await _arrives(runner, authority, 'hello', live.source)
+        assert store.queue_hold(session_id=owner) == {'B'}
+        ref = SessionRef(authority.profile_id, owner)
+        row, _ = await authority._claim_next(ref, live)
+        assert row and row != 'held' and row['request_id'] == 'hello'
+
+        async def answer(event):
+            execution_result.get()['result'] = {'completed': True, 'messages': [], 'final_response': ''}
+        monkeypatch.setattr(runner, '_handle_message', answer)
+        await authority._run_claimed(ref, live, row)
+        assert not store.queue_hold(session_id=owner)
+        from gateway.session_queue_hold import in_claim_order
+        assert [r.request_id for r in in_claim_order(store.list(session_id=owner))] == ['B', 'between']
+
+
 @pytest.mark.asyncio
 async def test_stop_then_new(monkeypatch):
     async with chat(monkeypatch, False) as (runner, _, authority, owner, _, send):

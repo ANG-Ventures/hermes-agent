@@ -21,15 +21,45 @@ def test_day(capsys):
     assert 'secret-body' not in capsys.readouterr().out
 
 
+def test_a_late_turn_start_line_is_a_tick_when_it_was_logged():
+    def line(second, mid, path, disposition, ago=''):
+        return (f'2026-12-24 01:00:{second:02},000 INFO inbox_disposition disposition={disposition} '
+                f'session=private platform=telegram msg_id={mid} depth=- path={path}{ago}')
+
+    day = replay.read_day([line(3, 'A', 'turn_start', 'became-next-turn', ' entered_ago_s=2.0'),
+                           line(4, 'B', 'fifo', 'queued'), line(6, 'C', 'fifo', 'queued'),
+                           line(9, 'B', 'turn_start', 'became-next-turn', ' entered_ago_s=4.0')], '2026-12-24')
+    assert [(at[-2:], mid, action) for at, _, mid, action in day] == [
+        ('01', 'A', 'start'), ('04', 'B', 'busy'), ('06', 'C', 'busy'), ('09', 'B', 'advance')]
+
+
+def test_the_order_of_steers_is_compared():
+    day = [[f'2026-12-24T01:00:0{i}', '1', str(i), action]
+           for i, action in enumerate(('start', 'steer', 'steer'))]
+    left, right = replay.compare(day)
+    assert [row[2] for row in left['steers']] == [row[2] for row in right['steers']] == ['1', '2']
+    assert not replay.differences(left, right)
+    right['steers'].reverse()
+    assert replay.differences(left, right) == {'1': {'steers'}, '2': {'steers'}}
+
+
 def test_steer_waits_for_older_queue_entry():
     day = [[f'2026-12-24T01:00:0{i}', '1', str(i), action]
            for i, action in enumerate(('start', 'busy', 'steer'))]
     left, right = replay.compare(day)
-    assert left['held'] == right['held'] == [['2', 'held']]
+    assert left['held'] == right['held'] == [['1', 1, '2', 'held']]
     assert left['turns'] == right['turns'] == [['0'], ['1'], ['2']]
 
 
 @pytest.mark.platforms('posix')
+@pytest.mark.slow_test(280, reason='three gateway processes, one after another, on a loaded host')
+@pytest.mark.parametrize('phase', replay.HELLO_CUTS)
+def test_a_cut_fresh_turn_still_releases_the_stopped_messages(tmp_path, phase):
+    replay.hello_cut(tmp_path, phase)
+
+
+@pytest.mark.platforms('posix')
+@pytest.mark.slow_test(280, reason='six gateway processes, one after another, on a loaded host')
 def test_restart(tmp_path):
     result, original = replay.drill(tmp_path)
     runs = result['runs']

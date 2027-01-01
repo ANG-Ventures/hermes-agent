@@ -20,7 +20,7 @@ from persistence.authority.vocabulary import (
     unnamed_input)
 from persistence.authority.admissions import (
     ActiveReplace, QueuedRow, SteerEvidence, SteerTransfers, TurnRows, batch_after, before_admission, budget_depth, check_batch,
-    check_facts, check_return_batch, check_turn_cause, has_facts, merged_wait, raise_gate, stand_in, stopped_result, wait_values, wait_view)
+    check_facts, check_return_batch, check_turn_cause, has_facts, merged_wait, passes_hold, raise_gate, stand_in, stopped_result, wait_values, wait_view)
 from persistence.core.errors import AuthorityRefusal
 
 from .._schema import _delete_meta, _meta_row
@@ -28,7 +28,8 @@ from ..gateway.turn_facts import (
     begin, best_effort, discard, end_turn, hold_overtaking, note_admission, open_turn, queue_head, queued_rows,
     set_places, with_facts)
 from ._admission_owner import authorize_admission, close_discarded_turn
-from ._queue_hold import add_held, held_requests, inherit_hold, release_hold, resume_hold
+from ._queue_hold import (add_held, drop_releaser, held_requests, inherit_hold, release_hold, releaser, resume_hold,
+                          set_releaser)
 from ._runtime import (
     STOP_CAUSE_PREFIX,
     WAIT_PREFIX,
@@ -273,6 +274,13 @@ def _check_resume_parent(conn, session_id, epoch, cause, parent):
         raise AuthorityRefusal('invalid_params', field='resume_of')
 
 
+def _continues_releaser(conn, session_id, admission_id, parent):
+    """Whether *admission_id* continues the cut turn (*parent*) whose completion was to release the hold."""
+    named = releaser(conn, session_id)
+    return named is not None and (named == admission_id or conn.execute(
+        'SELECT 1 FROM turn_facts WHERE turn_id=? AND head_admission_id=?', (parent, named)).fetchone() is not None)
+
+
 def claim_session_input(holder, *, epoch: int, session_id: str, gate=None, head=_ANY_HEAD,
                         batch=(), turn_cause=None, resume_of=None, past_hold=False) -> dict[str, Any] | Literal[False] | None:
     """Claim the queue's head (``CLAIM_ORDER``). ``gate`` (the owner's ``GateRefusal``, or a callable answered here on every attempt)
@@ -299,10 +307,10 @@ def claim_session_input(holder, *, epoch: int, session_id: str, gate=None, head=
         if blocked or workers:
             return None
         if past_hold:
-            held = held_requests(conn, session_id)
-            fresh = next((r for r in queued_rows(conn, session_id) if r.request_id not in held), None)
+            # The caller picked it: the rows before it (held, or a wake that arrived since) keep their places.
+            fresh = next((r for r in queued_rows(conn, session_id) if r.admission_id == head), None)
             row = _admission(conn, fresh.admission_id) if fresh else None
-            if batch or head is _ANY_HEAD or not row or not row['principal_id'].startswith('messaging:'):
+            if batch or not row or not passes_hold(principal_id=row['principal_id'], author_kind=fresh.author_kind):
                 return False
         else:
             row = queue_head(conn, session_id)
@@ -318,6 +326,8 @@ def claim_session_input(holder, *, epoch: int, session_id: str, gate=None, head=
             raise AuthorityRefusal('queue_held')
         if resume_of is not None:
             _check_resume_parent(conn, session_id, epoch, turn_cause, resume_of)
+        if past_hold or (resume_of is not None and _continues_releaser(conn, session_id, row['admission_id'], resume_of)):
+            set_releaser(conn, session_id, row['admission_id'])
         generation = session['runtime_generation'] + 1
         conn.execute('UPDATE sessions SET runtime_generation=? WHERE id=?', (generation, session_id))
         # The transcript high-water mark at the claim (``messages.id`` is AUTOINCREMENT across every
@@ -354,13 +364,16 @@ def hold_session_queue(holder, *, epoch: int, session_id: str, request_ids) -> f
     def write(conn):
         _epoch(conn, epoch)
         _session(conn, session_id)
+        drop_releaser(conn, session_id)  # a Stop outranks the turn that was to release the hold
         return add_held(conn, session_id, request_ids)
     return holder._execute_write(write)
 
 
-def release_session_queue_hold(holder, *, epoch: int, session_id: str) -> bool:
+def release_session_queue_hold(holder, *, epoch: int, session_id: str, turn: str | None = None) -> bool:
     def write(conn):
         _epoch(conn, epoch)
+        if turn is not None and releaser(conn, session_id) != turn:
+            return False
         return release_hold(conn, session_id)
     return holder._execute_write(write)
 
@@ -368,6 +381,11 @@ def release_session_queue_hold(holder, *, epoch: int, session_id: str) -> bool:
 def queue_hold(holder, *, session_id: str) -> frozenset[str]:
     with holder._read_ctx() as conn:
         return held_requests(conn, session_id)
+
+
+def hold_releaser(holder, *, session_id: str) -> str | None:
+    with holder._read_ctx() as conn:
+        return releaser(conn, session_id)
 
 
 def return_session_claim(holder, *, epoch: int, admission_id: str, generation: int, queued_owner_epoch,
