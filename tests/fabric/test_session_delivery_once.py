@@ -66,21 +66,24 @@ def test_a_turn_that_failed_before_the_agent_was_asked_began_nothing(tmp_path, m
 
 async def killed_after_the_send(rig, monkeypatch, turn, text="buy one ticket"):
     """The gateway is killed between the send and the row of the sent message (here: the wait is cancelled while
-    the row's write has not begun, and never writes; the waiting file is as a kill leaves it). What was sent."""
-    write, writing = fabric_turn._write_held, threading.Event()
-    monkeypatch.setattr(fabric_turn, "_write_held", lambda *_a: writing.set() or [])
+    nothing of the send was noted, and never is; the waiting file is as a kill leaves it). What was sent."""
+    write, writing = fabric_turn._write_sent, threading.Event()
+    monkeypatch.setattr(fabric_turn, "_write_sent", lambda *_a: writing.set() or [])
+    rig.begins = False
     first = turn(text, [])
     sent = await sent_to(rig, first)
     await async_wait_until(writing.is_set, what="the write of the sent message's row to begin")
     first.cancel()
     await asyncio.gather(first, return_exceptions=True)
-    monkeypatch.setattr(fabric_turn, "_write_held", write)
+    monkeypatch.setattr(fabric_turn, "_write_sent", write)
     rig.conns["host-b"].sent.clear()
+    rig.begins = True
     return sent["deliveries"]
 
 
 async def killed_before_it_began(rig, store, session_id, turn, text="buy one ticket"):
     """The gateway is killed after it wrote the sent message's row, and the computer never began it. What was sent."""
+    rig.begins = False
     first = turn(text, [])
     sent = await sent_to(rig, first)
     await async_wait_until(lambda: users(store.load_transcript(session_id)) == [text], what="the message's row")
@@ -109,13 +112,27 @@ def test_a_message_that_never_began_is_sent_again_though_its_row_is_written(tmp_
     chat(tmp_path, monkeypatch, steps)
 
 
+def test_a_message_that_began_before_its_send_was_noted_gets_its_row_and_is_not_sent_again(tmp_path, monkeypatch):
+    """The computer's word comes on a thread of its own, and the gateway is killed before it notes the send."""
+    async def steps(rig, store, key, session_id, turn):
+        entry = fabric_turn._entry(session_id, "buy one ticket", "m1", None)
+        fabric_turn.hold(tmp_path, session_id, entry)
+        fabric_turn._settle(tmp_path, session_id, {entry["owner"]}, "began")
+        sent = await sent_to(rig, resumed := turn("and a coffee", [], message_id="m2"))
+        assert [d["message"] for d in sent["deliveries"]] == ["and a coffee"]
+        await answered(rig, resumed)
+        assert users(store.load_transcript(session_id, repair_alternation=False)) == ["buy one ticket", "and a coffee"]
+        assert fabric_turn.waiting(tmp_path, session_id) == []
+    chat(tmp_path, monkeypatch, steps)
+
+
 def test_a_message_that_was_sent_to_another_computer_is_not_sent_to_this_one(tmp_path, monkeypatch):
     """Only the computer it was sent to knows whether it ran."""
     async def steps(rig, store, key, session_id, turn):
         await killed_before_it_began(rig, store, session_id, turn)
         [waited] = fabric_turn.waiting(tmp_path, session_id)
-        assert fabric_turn._not_sent_elsewhere(store, tmp_path, session_id, [waited], None, "host-b") == [waited]
-        assert fabric_turn._not_sent_elsewhere(store, tmp_path, session_id, [waited], None, "host-c") == []
+        assert fabric_turn._to_send(tmp_path, session_id, [waited], None, "host-b") == [waited]
+        assert fabric_turn._to_send(tmp_path, session_id, [waited], None, "host-c") == []
         assert fabric_turn.waiting(tmp_path, session_id) == []
     chat(tmp_path, monkeypatch, steps)
 
@@ -129,6 +146,7 @@ def test_a_message_waits_no_more_once_its_row_is_written_and_it_began(tmp_path, 
     monkeypatch.setattr(fabric_turn, "_write_held", lambda *args: go.wait(30) and write(*args))
 
     async def steps(rig, store, key, session_id, turn):
+        rig.begins = False
         running = turn("buy one ticket", [])
         sent = await sent_to(rig, running)
 
@@ -278,14 +296,15 @@ def test_a_message_delivered_again_is_named_also_when_its_row_is_in_the_record_a
     computer runs an unnamed turn without looking at what it ran."""
     async def steps(rig, store, key, session_id, turn):
         await killed_after_the_send(rig, monkeypatch, turn)
-        release = fabric_turn.release
-        monkeypatch.setattr(fabric_turn, "release", lambda *_a: None)    # the kill: rows written, nothing released
+        settle, rig.begins = fabric_turn._settle, False
+        # the kill: rows written, nothing released
+        monkeypatch.setattr(fabric_turn, "_settle", lambda *args: None if args[-1] == "began" else settle(*args))
         batch = turn("and a coffee", [], message_id="m2")
         sent = (await sent_to(rig, batch))["deliveries"]
         await persisted(store, key, session_id, await answered(rig, batch, result={"left_out": [sent[0]["id"]]}))
         assert [entry["message"] for entry in fabric_turn.waiting(tmp_path, session_id)] == [
             "buy one ticket", "and a coffee"]
-        monkeypatch.setattr(fabric_turn, "release", release)
+        monkeypatch.setattr(fabric_turn, "_settle", settle)
 
         again = turn("and a coffee", store.load_transcript(session_id), message_id="m2")
         resent = await sent_to(rig, again, count=2)

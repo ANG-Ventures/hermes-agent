@@ -2585,10 +2585,10 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 bound_session_key, expected_session_key,
             )
 
-        result = await run_off_host(  # the conversation's pinned pool host, else the proxy; None: it runs here
-            self, message=message, context_prompt=context_prompt, history=history, source=source, session_id=session_id, session_key=session_key,
-            run_generation=run_generation, event_message_id=event_message_id, scheduled_heartbeat=scheduled_heartbeat, channel_prompt=channel_prompt, inbound_message_id=inbound_message_id,
-            persist={"message": persist_user_message, "timestamp": persist_user_timestamp, "display_kind": persist_user_display_kind, "display_metadata": persist_user_display_metadata, "sent": sent})
+        persist: dict = {"message": persist_user_message, "timestamp": persist_user_timestamp, "display_kind": persist_user_display_kind, "display_metadata": persist_user_display_metadata, "sent": sent}
+        result = await run_off_host(self, message=message, context_prompt=context_prompt, history=history, source=source, session_id=session_id,  # the conversation's pinned pool host, else the proxy; None: it runs here
+            session_key=session_key, run_generation=run_generation, event_message_id=event_message_id, scheduled_heartbeat=scheduled_heartbeat, channel_prompt=channel_prompt, inbound_message_id=inbound_message_id, persist=persist)
+        persist_user_display_metadata = persist["display_metadata"]     # with the mark a message that was sent before waits for
         if result is not None:
             # The remote turn is this admission's executed turn (``TurnRunner.run_sync`` records
             # the local one): without it a finite run would settle as a no-execution refusal.

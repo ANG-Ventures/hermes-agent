@@ -605,6 +605,29 @@ def spool_dropped_transcript_message(  # noqa: atomic-write-on-loop loop-conditi
         return None
 
 
+def transcript_spool_names(owner: str) -> bool:
+    """Whether a spooled transcript message is the accepted input *owner* (``gateway_input_owner``, unique). Only a
+    look: nothing is created, and a spool that cannot be read names nobody, as a row the database can take does
+    not wait for it."""
+    from hermes_constants import get_hermes_home
+    fence_spool_lane()
+    try:
+        files = list((get_hermes_home() / "pending_messages").glob("pending-*.json"))
+    except OSError as exc:
+        logger.warning("The transcript spool cannot be read: %s", exc)
+        return False
+    for path in files:
+        if path in _REPLAYED_UNREMOVABLE:
+            continue
+        try:
+            text = path.read_text(encoding="utf-8-sig")
+            if owner in text and json.loads(text).get("reason") == TRANSCRIPT_CAP_DROP_REASON:
+                return True
+        except (OSError, ValueError, AttributeError):   # gone since the listing, or no payload
+            continue
+    return False
+
+
 def drain_transcript_spool(session_id: str, replay, *, db_known_failing: bool = False) -> tuple[int, int]:
     """Replay cap-dropped transcript messages spooled for *session_id*; return ``(replayed,
     remaining)``. ``replay(message_dict)`` runs per message in drop order; a spool file is deleted

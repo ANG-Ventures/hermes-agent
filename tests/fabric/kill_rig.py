@@ -9,8 +9,8 @@ directory of its own:
    (the same message id), as it does for a message the gateway never answered. ``--then next``: the user sends B.
 
 ``--then batch`` (Prism 6bbdd43a4b42) is three gateway processes: the first is killed between the send of A and
-A's row, so A still waits; the second sends B with it (the batch [A, B]) and is killed after both rows are
-written, and B began, before they are released from the waiting file; to the third the platform delivers B again. The
+its note of it, so A still waits; the second sends B with it (the batch [A, B]) and is killed after both rows are
+written, and before the note that they began takes them out of the waiting file; to the third the platform delivers B again. The
 count is of B.
 
 ``--then voice`` (Prism 9a590d41b3f1) is ``redeliver`` for a voice note with no caption, by the gateway's two paths to
@@ -21,9 +21,9 @@ kept under differ between the two.
 ``--kill host`` kills the session process instead (the gateway lives, and answers that the turn gave no reply);
 the second step is then a new gateway process with the same message id.
 
-``--slow-record-ms N`` holds the first gateway's write of the sent message's row (``fabric_turn._write_held``) for
-N ms, as a transcript whose disk or lock is slow does: the kill then lands between the send and the row, the
-window in which the message still waits on disk and the restart sends it again with B.
+``--slow-record-ms N`` holds what the first gateway notes of a sent message (``fabric_turn._write_sent``: that it was sent,
+and its row) for N ms, as a slow disk does: the kill then lands between the send and the note, the window in which
+the message still waits on disk as unsent and the restart sends it again with B.
 
 ``--slow-begin-ms N`` holds the session process for N ms between the arrival of a turn and its begin, as a pull of a long
 conversation does: the kill then lands after the row and before the begin, and only the restart can have A run.
@@ -135,20 +135,20 @@ def gateway(root: Path, text: str, message_id: str, kill_after_ms: float, slow_r
             pid = os.getpid() if kill == "gateway" else int((root / "host.pid").read_text())
             threading.Timer(kill_after_ms / 1000, os.kill, (pid, signal.SIGKILL)).start()
     stub._Process.send = send
-    write = fabric_turn._write_held
+    write = fabric_turn._write_sent
 
     def slow(*args):
         time.sleep(slow_record_ms / 1000)   # health: allow HX013 -- the delay is the fault the rig injects
         return write(*args)
-    fabric_turn._write_held = slow
-    release = fabric_turn.release
+    fabric_turn._write_sent = slow
+    settle = fabric_turn._settle
 
     def killed_at_release(*args):
-        if kill == "release" and kill_after_ms >= 0:    # the rows are written; the waiting file still names them
+        if kill == "release" and kill_after_ms >= 0 and args[-1] == "began":    # the waiting file still names them
             time.sleep(kill_after_ms / 1000)    # health: allow HX013 -- the delay is the fault the rig injects
             os.kill(os.getpid(), signal.SIGKILL)
-        return release(*args)
-    fabric_turn.release = killed_at_release
+        return settle(*args)
+    fabric_turn._settle = killed_at_release
 
     async def run():
         turn = (await _voice_note(root, text) if message_id == "mV" else
@@ -214,10 +214,11 @@ def host(root: Path) -> None:
     far.turn = slow
 
     def run(user_message, conversation_history):
-        far.fence.before_model_call(session_id=next(iter(far.fence.agents)))    # the real agent's hook
         from session_rules.turns import repair_message_sequence
         request = [dict(row) for row in conversation_history] + [{"role": "user", "content": user_message}]
         repair_message_sequence(None, request)
+        # The real agent's hook, where it fires: the request is built and goes out next.
+        far.fence.before_model_call(session_id=next(iter(far.fence.agents)))
         held = os.open(root / "tools.jsonl", os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
         os.write(held, (json.dumps({"boot": start["boot"], "text": user_message, "asked": request[-1]["content"],
                                     "said": [row["content"] for row in request if row["role"] == "user"]})
@@ -268,7 +269,7 @@ def one(root: Path, then: str, max_delay_ms: float, seed: int, slow_record_ms: f
         second = first
     elif then == "voice":
         first, second = [(path, "mV") for path in (("waited", "idle") if seed % 2 else ("idle", "waited"))]
-    # batch: A must still wait when B is sent, so the first gateway dies between A's send and A's row
+    # batch: A must still wait when B is sent, so the first gateway dies between A's send and its note of it
     killed = _role(root, "gateway", str(root), *first, str(delay), str(500.0 if then == "batch" else slow_record_ms), kill)
     assert killed.returncode == (-signal.SIGKILL if kill == "gateway" else 0), (killed.returncode, killed.stdout)
     _far_process_gone(root)
