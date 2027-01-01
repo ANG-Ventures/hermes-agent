@@ -7,7 +7,7 @@ import logging
 from gateway.relay.holder_switch import discord_holder
 from gateway.relay.transport import RedeliveryNeeded
 from persistence.core.errors import AuthorityRefusal
-from hermes_cli.commands import is_interrupt_then_dispatch, resolve_command
+from hermes_cli.commands import resolve_command
 
 logger = logging.getLogger("gateway.relay.adapter")
 _REGISTERED_POLL_S = 0.05
@@ -26,6 +26,9 @@ REGISTERED_WAIT_CONNECTS = 20
 ADMIT_WAIT_S = 300.0
 GIVEN_UP_LINE = ("⚠️ A message here could not be taken in within 5 minutes and was not read. "
                  "Please send it again.")
+#: Commands that give the chat another conversation, or end what runs in it. One that an idle chat's session task
+#: runs is waited for to its end, never to the end of a model turn: none of these starts one.
+_WAITED_TO_THE_END = frozenset({"new", "resume", "branch", "stop"})
 
 
 class AdmissionLanes(dict):
@@ -94,10 +97,11 @@ def start_relay_command(adapter, event, dedupe_key):
     It has its turn in the chat's lane, after what came before it. ``/stop`` does not: it runs at once, and a
     message it overtook is refused when its own turn comes (``stale_generation``), a command it overtook still runs.
     What comes after any command, ``/stop`` too, waits for it, but for no longer than an admission may take: one
-    that hangs must not hold the chat for good. In an idle chat ``handle_message`` only starts the command; /new's
-    own work is waited for there too, or the message behind it would go to the conversation it ends."""
+    that hangs must not hold the chat for good. In an idle chat ``handle_message`` only starts the command; the work
+    of one in ``_WAITED_TO_THE_END`` is part of this task there too. Otherwise the message behind it would go to the
+    conversation it leaves, and the connector would forget a /new that a gateway stop then cut."""
     lane = (event.source.platform.value, event.source.chat_id)
-    previous, began, runs = adapter._admission_lanes.get(lane), [], []
+    previous, began = adapter._admission_lanes.get(lane), []
     command = resolve_command(event.get_command() or '')
     waits_for = None if command is not None and command.name == 'stop' else previous
 
@@ -108,9 +112,10 @@ def start_relay_command(adapter, event, dedupe_key):
         began.append(True)
         await adapter.handle_message(event)
         # Accepted, such a command was started in the session's task (busy, it has run by now, inline).
-        if getattr(event, '_gateway_accepted', False) and is_interrupt_then_dispatch(event.get_command()):
+        if getattr(event, '_gateway_accepted', False) and command is not None and command.name in _WAITED_TO_THE_END:
             run = adapter._session_tasks.get(adapter._event_session_key(event))
-            runs.extend([run] if run is not None else [])
+            if run is not None:
+                await asyncio.wait([run])  # a /stop may end it: it is over then too
 
     async def ended():
         if previous is not None:
@@ -118,8 +123,6 @@ def start_relay_command(adapter, event, dedupe_key):
         with contextlib.suppress(TimeoutError):
             async with asyncio.timeout(ADMIT_WAIT_S):
                 await asyncio.wait([task])
-                if runs:
-                    await asyncio.wait(runs)
 
     def settled(done):
         adapter._admission_lanes.commands.pop(dedupe_key, None)

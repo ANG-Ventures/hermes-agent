@@ -1182,6 +1182,67 @@ async def test_a_message_sent_after_new_goes_to_the_new_conversation(tmp_path, m
 
 
 @pytest.mark.asyncio
+async def test_a_message_sent_after_resume_goes_to_the_resumed_conversation(tmp_path, monkeypatch):
+    """As after /new: admitted while an idle chat's /resume still looked for its target, it went to the old one."""
+    from gateway.session_persistence import authority_persistence
+    async with _gateway(tmp_path, 'relay-after-resume') as (runner, authority, send, outgoing, _adapter):
+        executed, gate, switching = _stub_model(runner, monkeypatch), asyncio.Event(), asyncio.Event()
+        thread = {'thread_id': '1700000000.001010'}
+        monkeypatch.setattr(runner, '_read_user_config', lambda: {'approvals': {'destructive_slash_confirm': False}})
+        await send('1700000000.001010', 'D5', 'first', **thread)
+        await async_wait_until(lambda: executed == ['first'] and len(_acked(outgoing)) == 1, timeout=10, what='a turn')
+        first, = authority.sessions
+        await send('1700000000.001020', 'D5', '/new', **thread)
+        await send('1700000000.001030', 'D5', 'second', **thread)
+        await async_wait_until(lambda: 'second' in executed and len(_acked(outgoing)) == 3, timeout=10, what='/new')
+        second, = set(authority.sessions) - {first}
+        switch = runner.session_store.switch_session
+
+        async def held(*args, **kwargs):
+            switching.set()
+            await gate.wait()
+            return await asyncio.to_thread(switch, *args, **kwargs)
+        monkeypatch.setattr(runner.async_session_store, 'switch_session', held, raising=False)
+        await send('1700000000.001040', 'D5', '/resume ' + first, **thread)
+        await asyncio.wait_for(switching.wait(), 10)
+        await send('1700000000.001050', 'D5', 'after', **thread)
+        await send('1700000000.001060', 'D6', 'another chat')
+        await async_wait_until(lambda: 'another chat' in executed, timeout=10, what='the other chat')
+        gate.set()
+        await async_wait_until(lambda: 'after' in executed, timeout=10, what='the message after it')
+        admissions = authority_persistence(authority).admissions
+        assert [sid for sid in (first, second) for row in admissions.list(session_id=sid)
+                if row.request_id == '1700000000.001050'] == [first]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('stopped', [False, True], ids=['it ends', 'the gateway stops'])
+async def test_new_in_an_idle_chat_is_acknowledged_when_the_reset_is_done(tmp_path, monkeypatch, stopped):
+    """Acknowledged when it was only started, a /new that a gateway stop cut was lost: the connector had forgotten it."""
+    async with _gateway(tmp_path, 'relay-new-ack') as (runner, _authority, send, outgoing, adapter):
+        executed, gate, cleaning = _stub_model(runner, monkeypatch), asyncio.Event(), asyncio.Event()
+
+        async def cleanup(_session_key):
+            cleaning.set()
+            await gate.wait()
+        monkeypatch.setattr(runner, '_cleanup_old_agent_for_reset', cleanup)
+        monkeypatch.setattr(runner, '_read_user_config', lambda: {'approvals': {'destructive_slash_confirm': False}})
+        await send('1700000000.001110', 'D5', '/new')
+        await asyncio.wait_for(cleaning.wait(), 10)
+        await send('1700000000.001120', 'D6', 'another chat')
+        await async_wait_until(lambda: 'buf-1700000000.001120' in _acked(outgoing), timeout=10, what='the marker')
+        assert executed == ['another chat'] and _acked(outgoing) == ['buf-1700000000.001120']
+        if stopped:
+            await adapter.cancel_background_tasks()
+            await send('1700000000.001130', 'D7', 'a marker')
+            await async_wait_until(lambda: 'buf-1700000000.001130' in _acked(outgoing), timeout=10, what='the marker')
+            assert 'buf-1700000000.001110' not in _acked(outgoing)
+        else:
+            gate.set()
+            await async_wait_until(lambda: 'buf-1700000000.001110' in _acked(outgoing), timeout=10, what='its ACK')
+
+
+@pytest.mark.asyncio
 async def test_a_slash_command_keeps_its_single_adapter_lifecycle(tmp_path, monkeypatch):
     async with _gateway(tmp_path, 'relay-lifecycle-command') as (runner, _authority, send, outgoing, _adapter):
         _stub_model(runner, monkeypatch)
