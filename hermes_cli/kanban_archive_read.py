@@ -1,8 +1,8 @@
 """Read-only view of a card's rows moved off the board into ``kanban-archive.db``.
 
 The fleet retention job (hermes-home ``scripts/kanban-events-retention.py`` rule R8, t_d1b5fc83)
-moves the comments and runs of done/archived cards completed more than 7 days ago (2 on a board under
-the Linear checkpoint) from ``kanban.db`` into ``kanban-archive.db`` beside it. It keeps the ``tasks`` row. The archive
+moves the comments and runs of done/archived cards completed more than 2 days ago
+from ``kanban.db`` into ``kanban-archive.db`` beside it. It keeps the ``tasks`` row. The archive
 tables use the live table names and columns, plus ``moved_at``. ``kanban show`` (CLI and the
 ``kanban_show`` tool) lists them labelled archived; the worker context (prior attempts, parent
 handoffs, comment thread) and the PR -> card lookup (``kanban_pr_owner.pr_cards``) merge them in,

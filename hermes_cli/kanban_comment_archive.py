@@ -50,7 +50,7 @@ from hermes_cli.sqlite_util import is_busy_error
 
 _log = logging.getLogger(__name__)
 BOARD_NAME = "kanban.db"
-MIN_DAYS = 2             # THE age, for both kinds of card: LINEAR_MOVE_DAYS of the retention job (Ace, Discord 1588580707058319486)
+MIN_DAYS = 2             # THE age, for both kinds of card: ROWS_DAYS of the retention job (Ace, Discord 1588580707058319486)
 BATCH = 25               # cards in one write transaction
 ARCHIVE_WAIT_S = 5       # to read moved comments back; the board's write lock is held meanwhile
 TRY_S = 0.5              # one attempt of a move at the archive. While its commit waits, no new reader gets in

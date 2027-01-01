@@ -243,7 +243,7 @@ def test_card_whose_title_holds_the_pull_url_is_found(conn):
 
 
 def test_checks_of_a_card_closed_lately_read_its_moved_run(conn, tmp_path):
-    """On a Linear board a run leaves two days after the close; these three look back further (t_9265c862)."""
+    """A run leaves the board two days after the close; these three look back further (t_9265c862)."""
     from hermes_cli import kanban_open_pr, kanban_receipt, kanban_reclaim
     from hermes_cli import kanban_survivor as ks
 
