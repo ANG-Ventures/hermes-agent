@@ -415,7 +415,7 @@ if __name__ == '__main__':
             drill(Path(tmp))
             for phase in HELLO_CUTS:
                 hello_cut(Path(tmp), phase)
-        print('resume=1 queued=5 held=5 rollback=1 released after a cut:', *HELLO_CUTS)
+        print('resume=1 queued=5 held=5 rollback=1, as expected after each cut:', *HELLO_CUTS)
     else:
         if not args.day or not args.logs:
             parser.error('provide --day YYYY-MM-DD and gateway log files')
