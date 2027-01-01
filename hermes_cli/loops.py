@@ -8,7 +8,6 @@ A loop stops when the agent ends a wakeup reply with ``LOOP_COMPLETE`` on its ow
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import logging
 import re
@@ -407,22 +406,11 @@ def _is_silent(response: str) -> bool:
 
 def next_dated_card(session_id: str, now: float) -> Optional[float]:
     """When the first scheduled card of this session's home lineage wakes, or None (none, or not readable)."""
-    from hermes_cli import kanban_db, kanban_home_index
+    from hermes_cli import kanban_home_index
 
     try:
-        ids = kanban_home_index.known_home(session_id) or {session_id}
-        by_board: dict[str, list[str]] = {}
-        for card in kanban_home_index.open_cards(sorted({*ids, session_id})):
-            if card["status"] == "scheduled":
-                by_board.setdefault(card["board"], []).append(card["id"])
-        paths, due = dict(kanban_home_index.board_dbs()), []
-        for board, cards in by_board.items():
-            with contextlib.closing(kanban_db.connect_readonly(paths[board])) as conn:
-                due += [row[0] for row in conn.execute(
-                    f"SELECT next_eligible_at FROM tasks WHERE status='scheduled' AND next_eligible_at>? "
-                    f"AND id IN ({','.join('?' * len(cards))})", (int(now), *cards))]
-        return min(due, default=None)
-    except Exception as exc:
+        return kanban_home_index.next_scheduled_wake({*kanban_home_index.known_home(session_id), session_id}, now)
+    except kanban_home_index.IndexUnavailable as exc:
         logger.debug("LoopManager: dated cards of %s not read: %s", session_id, exc)
         return None
 
