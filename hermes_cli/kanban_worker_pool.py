@@ -416,11 +416,13 @@ def _read_json(path: Path):
 def derived_profiles(profiles_dir: Path, studio_only: Iterable[str]) -> Tuple[str, ...]:
     """Pool profiles under the deny-list (t_7b1eca07): every named profile with a
     ``config.yaml`` under ``profiles_dir``, minus ``studio_only``, sorted. A
-    native-command lane in the result is still refused by ``portable()``."""
+    native-command lane in the result is still refused by ``portable()``. On a home
+    the board moved to, one the first home no longer sends is left out."""
+    from hermes_cli.kanban_home_files import retired
     deny = {s.strip().lower() for s in studio_only or ()}
     try:
         names = sorted(p.name for p in Path(profiles_dir).iterdir()
-                       if not p.name.startswith(".") and config_exists(p / "config.yaml"))
+                       if not p.name.startswith(".") and config_exists(p / "config.yaml") and not retired(p))
     except OSError:
         return ()
     return tuple(n for n in names if n.lower() not in deny)
