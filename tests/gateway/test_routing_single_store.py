@@ -730,3 +730,16 @@ def test_a_scopeless_row_claimed_in_the_outage_names_its_workspace(open_store, u
     store.get_or_create_session(_slack("T1"))
     entry = _after(open_store, store, key, recover)
     assert (entry.session_id, entry.origin.scope_id) == ("s", "T1")
+
+
+def test_a_dm_session_of_another_slack_workspace_is_not_recovered(open_store):
+    """No outage needed: the old key finds T2's session row, which names T2. Two workspaces never share a transcript."""
+    old = open_store()
+    entry = old.get_or_create_session(_slack())
+    entry.origin = _slack("T2")
+    old._record_gateway_session_peer(entry.session_id, entry.session_key, entry.origin)
+    old.flush()
+    old.close_all_db_handles()
+    store = open_store()
+    assert store.get_or_create_session(_slack("T1")).session_id != entry.session_id
+    assert store.get_or_create_session(_slack("T2")).session_id == entry.session_id

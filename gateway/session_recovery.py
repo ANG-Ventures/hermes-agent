@@ -188,17 +188,16 @@ class SessionRecoveryMixin(SessionStoreHost):
         recovered: dict[str, Any], source: SessionSource
     ) -> bool:
         """Reject recovered rows whose origin belongs to another workspace: a workspace-scoped Slack
-        lookup adopts a row only if its origin_json names the same scope_id; rows without a
-        parseable origin are rejected (an unattributable transcript is exactly the ambiguity)."""
-        if source.platform != Platform.SLACK or source.chat_type == "dm" or not source.scope_id:
+        lookup adopts a row only if its origin_json names the same scope_id. A row that names none is
+        rejected too (an unattributable transcript is exactly the ambiguity), but for a DM."""
+        if source.platform != Platform.SLACK or not source.scope_id:
             return True
         try:
             origin = json.loads(recovered.get("origin_json") or "")
         except (TypeError, ValueError):
-            return False
-        if not isinstance(origin, dict):
-            return False
-        return origin.get("scope_id", origin.get("guild_id")) == source.scope_id
+            origin = None
+        scope = origin.get("scope_id", origin.get("guild_id")) if isinstance(origin, dict) else None
+        return scope == source.scope_id or (scope is None and source.chat_type == "dm")
 
     def _create_entry_from_recovered_row(
         self, *, row: dict[str, Any], session_key: str, source: SessionSource, now: datetime,
