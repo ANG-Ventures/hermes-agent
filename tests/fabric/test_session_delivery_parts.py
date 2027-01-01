@@ -1,0 +1,296 @@
+"""What is in a message a pool computer is sent, and what runs when a part of it comes again (card t_7891cf7e).
+
+A message is more than one text: it has files, and several can be joined into one turn. The gateway names each part
+(``gateway.fabric_turn._parts``) and sends the files; the session process runs what is new
+(``fabric.session.deliveries``). Both on the real ``SessionHost`` and the real turn path."""
+import asyncio
+import base64
+import json
+
+import pytest
+
+from agent.image_replay import native_image_handles
+from fabric.session.deliveries import left_to_run
+from gateway import fabric_turn, inbound_record
+from gateway.config import Platform, PlatformConfig
+from gateway.inbound_record import Sent
+from gateway.platforms.event import MessageEvent, MessageType
+from gateway.session import SessionSource
+from gateway.session_envelope import restore_native
+from gateway.session_queue_batch import compile_claim
+from tests.fabric.handoff_rig import Computer, Stack
+from tests.fabric.test_placed_turn_record import answered, chat, sent_to
+from tests.fabric.test_session_delivery_once import killed_after_the_send
+from tests.fabric.test_session_host import Runner
+from tests.fabric.test_session_placement_paths import persisted
+
+PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
+DM = SessionSource(platform=Platform.TELEGRAM, chat_id="1", chat_type="dm", user_id="1")
+
+
+def picture(folder, name="snap.png", more=b""):
+    folder.mkdir(exist_ok=True)
+    path = folder / name
+    path.write_bytes(PNG + more)    # a reader ignores what follows the picture
+    return str(path)
+
+
+def there(tmp_path, monkeypatch, steps):
+    """*steps*(say, asked): ``say(entry, ...)`` sends the entries' messages to the real session process, and
+    *asked* is what its agent was given for each turn that ran."""
+    async def run():
+        stack, asked = Stack(tmp_path, monkeypatch), []
+        try:
+            far = Computer(stack, "host-b").process(connect=True)
+            answer = far.run
+
+            def given(user_message, conversation_history):
+                asked.append(user_message)
+                text = user_message if isinstance(user_message, str) else user_message[0]["text"]
+                return answer(text, conversation_history)
+            far.run = given
+
+            async def say(*entries):
+                return await stack.say("host-b", "", has_history=bool(asked), deliveries=fabric_turn._loaded(entries))
+            await steps(say, asked)
+        finally:
+            stack.close()
+    asyncio.run(run())
+
+
+def entry(text, *sent, pictures=()):
+    return fabric_turn._entry("s", text, sent[0].message_id, {"sent": sent},
+                              [{"kind": "image", "path": path} for path in pictures])
+
+
+# ---- 1. a picture the model is given itself
+
+
+@pytest.mark.parametrize("caption", ["what is on this?", ""], ids=["with a caption", "alone"])
+def test_a_picture_in_native_mode_reaches_the_pool_computer(tmp_path, monkeypatch, caption):
+    """Prism d20b3374b724: the preparation keeps the picture for the model and leaves the text as it is. The turn for
+    the pool computer had the text only, and a picture alone was no message at all."""
+    path = picture(tmp_path / "cache")
+
+    async def steps(rig, store, key, session_id, turn):
+        waiting = turn(caption, [], persist={"sent": (Sent("m1", words=caption, files=(path,)),)}, pictures=[path])
+        [delivery] = (await sent_to(rig, waiting))["deliveries"]
+        assert delivery["message"] == caption
+        assert [(one["kind"], one["name"], base64.b64decode(one["data"])) for one in delivery["media"]] == [
+            ("image", "snap.png", PNG)]
+        history = await persisted(store, key, session_id, await answered(rig, waiting))
+        [row] = [row["content"] for row in history if row["role"] == "user"]
+        assert row.startswith(caption) and f"[Image attached at: {path}]" in row     # found once the chat runs here
+    chat(tmp_path, monkeypatch, steps)
+
+
+def test_the_agent_there_is_given_the_picture_and_a_path_it_can_open(tmp_path, monkeypatch):
+    async def steps(say, asked):
+        path = picture(tmp_path / "cache")
+        ran = await say(entry("what is on this?", Sent("m1", words="what is on this?", files=(path,)), pictures=[path]))
+        assert ran["final_response"]
+        [content] = asked
+        assert [part["type"] for part in content] == ["text", "image_url"]
+        assert content[1]["image_url"]["url"].endswith(base64.b64encode(PNG).decode())
+        [(_, _, kept)] = native_image_handles(content)
+        assert kept != path and str(tmp_path / "host-b") in kept and open(kept, "rb").read() == PNG
+    there(tmp_path, monkeypatch, steps)
+
+
+def test_a_picture_that_waited_through_a_kill_is_sent_with_the_next_message(tmp_path, monkeypatch):
+    path = picture(tmp_path / "cache")
+
+    async def steps(rig, store, key, session_id, turn):
+        before = await killed_after_the_send(rig, monkeypatch, lambda text, history: turn(
+            text, history, persist={"sent": (Sent("m1", words=text, files=(path,)),)}, pictures=[path]))
+        resumed = turn("and a coffee", [], message_id="m2")
+        assert (await sent_to(rig, resumed))["deliveries"][0] == before[0] and before[0]["media"]
+        await answered(rig, resumed)
+    chat(tmp_path, monkeypatch, steps)
+
+
+def test_a_picture_that_cannot_be_sent_is_said_in_the_text(tmp_path, monkeypatch):
+    one, two = picture(tmp_path / "cache"), picture(tmp_path / "cache", "big.png", b"x" * 100)
+    monkeypatch.setattr(fabric_turn, "MEDIA_MAX_BYTES", len(PNG) + 50)
+    gone = str(tmp_path / "gone.png")
+    [sent] = fabric_turn._loaded([entry("look", Sent("m1", words="look"), pictures=[one, two, gone])])
+    assert [item["name"] for item in sent["media"]] == ["snap.png"]
+    assert "big.png" in sent["message"] and "gone.png" in sent["message"] and sent["message"].endswith("look")
+
+
+def test_clips_kept_for_the_model_are_taken_with_the_pictures_and_once():
+    from gateway.run import GatewayRunner
+    runner = GatewayRunner.__new__(GatewayRunner)
+    state = runner._session_state("k").persistent
+    state.native_image_paths = ["/c/a.png"]
+    state.native_media = {"audio": ["/c/b.mp3"], "video": ["/c/c.mp4"], "video_audio": False}
+    assert [(item["kind"], item["path"]) for item in fabric_turn._take_media(runner, "k")] == [
+        ("image", "/c/a.png"), ("audio", "/c/b.mp3"), ("video", "/c/c.mp4")]
+    assert fabric_turn._take_media(runner, "k") == []
+
+
+def test_a_turn_that_runs_here_after_all_still_has_its_pictures(tmp_path, monkeypatch):
+    """The pin can be taken off between the look at it and the send: the turn's agent here is given the picture."""
+    from fabric.session.stub import SessionHosts
+    from gateway.run import GatewayRunner
+    path, holder = picture(tmp_path / "cache"), GatewayRunner.__new__(GatewayRunner)
+
+    async def steps(rig, store, key, session_id, turn):
+        async def unpinned(*_args, **_more):
+            return None
+        monkeypatch.setattr(SessionHosts, "run", unpinned)
+        monkeypatch.setattr(Runner, "_session_state", lambda _self, name: holder._session_state(name), raising=False)
+        assert await turn("what is on this?", [], pictures=[path]) is None
+        assert holder._consume_pending_native_image_paths(key) == [path]
+    chat(tmp_path, monkeypatch, steps)
+
+
+# ---- 2. a message that comes again with a file it lacked
+
+
+def test_a_file_that_ran_is_given_again_beside_the_new_one_and_the_model_is_told(tmp_path, monkeypatch):
+    """Prism bba7a53c4406: one of two photos was fetched and ran. With both, the message runs for the second one. The
+    first stays in it, as the new one can be about it, and the model is told not to do its part twice. With nothing
+    new, whatever the paths are, it does not run."""
+    async def steps(say, asked):
+        def message(folder, *names):
+            files = [picture(tmp_path / folder, f"{name}-{folder}.png", name.encode()) for name in names]
+            return entry("file these", Sent(None, delivery_id="d1", words="file these", files=tuple(files)), pictures=files)
+        await say(message("one", "a"))
+        await say(message("two", "a", "b"))
+        text = asked[1][0]["text"]
+        assert [part["type"] for part in asked[1]] == ["text", "image_url", "image_url"]
+        before, new = text.split("\n\n")[0].split("New is:")
+        assert 'the text "file these"' in before and "a-two.png" in before and "Do not do again" in before
+        assert "b-two.png" in new and "a-two.png" not in new
+        for names in (("a", "b"), ("b",), ("a",)):
+            assert (await say(message("three", *names)))["already_ran"] is True
+        assert len(asked) == 2
+    there(tmp_path, monkeypatch, steps)
+
+
+# ---- 4. messages that were joined into one turn
+
+
+def texts(*words):
+    return [MessageEvent(text=text, source=DM, message_id=f"m{number}") for number, text in enumerate(words, 1)]
+
+
+def adapter_batch(*events):
+    """As the adapter joins texts that come quickly one after the other (``_enqueue_text_event``)."""
+    from tests.gateway.test_pending_steer_drain import Adapter
+
+    async def run():
+        adapter = Adapter(PlatformConfig(enabled=True), Platform.TELEGRAM)
+        adapter._configure_text_batch_delays()
+        adapter._pending_text_batches, adapter._pending_text_batch_tasks = {}, {}
+        for event in events:
+            adapter._enqueue_text_event(event)
+        [joined] = adapter._pending_text_batches.values()
+        for task in adapter._pending_text_batch_tasks.values():
+            task.cancel()
+        return joined
+    return asyncio.run(run())
+
+
+def queue_batch(*events):
+    """As the durable queue joins rows that waited together (``session_queue_batch.compile_claim``)."""
+    rows = [{"admission_id": event.message_id, "request_id": event.message_id, "seq": seq, "payload": {
+        "text": event.text, "native_text_v1": {
+            "source": {**DM.to_dict(), "is_bot": False}, "timestamp": "2026-01-01T00:00:00+00:00",
+            "event": {"message_id": event.message_id}}}} for seq, event in enumerate(events)]
+    return restore_native(json.loads(json.dumps(compile_claim(rows[0], rows)["payload"])))
+
+
+def as_entry(event):
+    inbound_record.note_sent(event)
+    return fabric_turn._entry("s", event.text, event.message_id, {"sent": event._made_of})
+
+
+@pytest.mark.parametrize("join", [adapter_batch, queue_batch])
+def test_joined_messages_that_come_again_in_other_company_run_once_each(tmp_path, monkeypatch, join):
+    """The joined turn had the first message's id and all the words: one of its messages alone, or with another
+    beside it, was a message nobody knew, and ran again."""
+    first = as_entry(join(*texts("buy one ticket", "and a coffee")))
+    _, second, third = texts("buy one ticket", "and a coffee", "and a tea")
+    alone = [as_entry(event) for event in texts("buy one ticket", "and a coffee")]
+    regrouped = as_entry(join(second, third))
+
+    async def steps(say, asked):
+        await say(first)
+        for again in (*alone, first):
+            assert (await say(again))["already_ran"] is True
+        ran = await say(regrouped)
+        assert ran["left_out"] == [regrouped["deliveries"][0]["id"]]
+        assert [text.replace("\n\n", "\n") for text in asked] == ["buy one ticket\nand a coffee", "and a tea"]
+    there(tmp_path, monkeypatch, steps)
+
+
+@pytest.mark.parametrize("left_out, owners", [(1, 1), (2, 0)])
+def test_a_joined_message_is_left_out_of_the_turns_verdict_only_when_all_of_it_was(tmp_path, monkeypatch, left_out, owners):
+    """The refusal of a turn takes its messages out of the gateway's record (``input_owners``). A joined message of
+    which one half ran now is the turn's."""
+    joined = adapter_batch(*texts("buy one ticket", "and a coffee"))
+
+    async def steps(rig, store, key, session_id, turn):
+        waiting = turn(joined.text, [], persist={"sent": inbound_record.sent(joined)})
+        ids = [delivery["id"] for delivery in (await sent_to(rig, waiting))["deliveries"]]
+        assert len(ids) == 2
+        ran = await answered(rig, waiting, result={"left_out": ids[:left_out]})
+        assert len(ran["input_owners"]) == owners
+    chat(tmp_path, monkeypatch, steps)
+
+
+def test_a_text_that_cannot_be_cut_keeps_the_part_that_ran_and_says_so():
+    """What the gateway read for the model stands after the words, so no message's text can be told apart."""
+    one, two = Sent("m1", words="read @file:a"), Sent("m2", words="and this")
+    alone = entry("read @file:a", one)
+    both = entry("read @file:a\nand this\n\na: 1", one, two)
+    [delivery] = both["deliveries"]
+    [run], new = left_to_run([delivery], [alone["owner"]])
+    assert run["message"].startswith("[Sent again.") and run["message"].endswith(delivery["message"])
+    assert new == [delivery["parts"][1]["id"]]
+
+
+def test_a_join_keeps_each_messages_own_files_through_the_restart_spool_and_the_profiles_cache(tmp_path, monkeypatch):
+    """Telegram marks the join after it joined the files; a profile of its own moves them; a restart stores lists."""
+    from gateway.fork_ext.restart_followups import event_fields, event_kwargs
+    from gateway.run_inbound_media import rehome_inbound_media
+    launch, active = tmp_path / "launch", tmp_path / "active"
+    monkeypatch.setattr("gateway.run_inbound_media.get_routing_process_hermes_home", lambda: launch)
+    monkeypatch.setattr("gateway.run_inbound_media.get_hermes_home", lambda: active)
+    (launch / "cache").mkdir(parents=True)
+    one, two = (MessageEvent(text="", source=DM, message_id=name, message_type=MessageType.PHOTO, media_types=["image/png"],
+                             media_urls=[picture(launch / "cache" / "images", f"{name}.png", name.encode())])
+                for name in ("m1", "m2"))
+    alone = [{part["id"] for part in fabric_turn._parts("s", inbound_record.sent(event)[0])} for event in (one, two)]
+    one.extend_media(two)
+    inbound_record.mark_merged(one, two)
+    stored, refused = event_fields(one)
+    assert refused is None
+    again = MessageEvent(text="", source=DM, **{name: value for name, value in event_kwargs(
+        json.loads(json.dumps(stored))).items() if name not in ("text", "source")})
+    rehome_inbound_media(again)
+    assert all(str(active) in path for path in again.media_urls)
+    assert [{part["id"] for part in fabric_turn._parts("s", sent)} for sent in inbound_record.sent(again)] == alone
+
+
+def test_an_edit_in_the_queue_is_one_new_text():
+    event = adapter_batch(*texts("buy one ticket", "and a coffee"))
+    event.text = "buy two"
+    inbound_record.mark_edited(event)
+    assert [one.words for one in inbound_record.sent(event)] == ["buy two"]
+
+
+def test_old_files_of_turns_are_forgotten_there(tmp_path):
+    import os
+
+    from fabric.session.deliveries import user_message
+    item = {"kind": "image", "name": "../../snap.png", "data": base64.b64encode(PNG).decode()}
+    root = tmp_path / "cache" / "documents" / "native-inputs"
+    user_message(tmp_path, [{"id": "a", "message": "x", "media": [item]}])
+    [first] = root.iterdir()
+    assert [file.name for file in first.iterdir()] == ["snap.png"]
+    os.utime(first, (1, 1))
+    user_message(tmp_path, [{"id": "b", "message": "y", "media": [{**item, "data": base64.b64encode(PNG + b"2").decode()}]}])
+    assert first not in list(root.iterdir()) and len(list(root.iterdir())) == 1

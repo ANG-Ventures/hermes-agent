@@ -10,6 +10,7 @@ import shutil
 from pathlib import Path
 from typing import Any
 
+from gateway import inbound_record
 from gateway.platforms.event import MessageEvent
 from hermes_constants import get_hermes_dir, get_hermes_home, get_routing_process_hermes_home, hermes_home_key
 from terminal_backends.credential_files import to_agent_visible_cache_path
@@ -137,6 +138,9 @@ def rehome_inbound_media(event: MessageEvent) -> None:
             continue
         rewritten[i] = str(dest)
         _render_attachment(event, raw, str(dest))
+    moved = {raw: path for i, (raw, path) in enumerate(zip(event.media_urls, rewritten)) if i not in failed}
+    if getattr(event, "_made_of", None):
+        event._made_of = tuple(one._replace(files=tuple(moved[path] for path in one.files if path in moved)) for one in inbound_record.sent(event))
     event.media_urls = rewritten
     # Keep the parallel arrays aligned when a source cannot be used.
     if failed:

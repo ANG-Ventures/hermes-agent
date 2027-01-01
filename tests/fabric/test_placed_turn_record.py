@@ -40,7 +40,8 @@ def chat(tmp_path, monkeypatch, steps):
         runner = Runner(store, rig.hosts)
         rig.computer("host-b")
 
-        def turn(text, history, message_id="m1", persist=None):
+        def turn(text, history, message_id="m1", persist=None, pictures=()):
+            runner.pictures = pictures
             return asyncio.ensure_future(fabric_turn.run_off_host(
                 runner, history=history, event_message_id=None, scheduled_heartbeat=False, message=text, persist=persist,
                 inbound_message_id=message_id, source=ALICE, session_id=entry.session_id,

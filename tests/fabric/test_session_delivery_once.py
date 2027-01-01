@@ -11,6 +11,7 @@ import pytest
 
 from fabric.session import host as session_host
 from gateway import fabric_turn
+from gateway.inbound_record import Sent
 from tests.fabric.handoff_rig import Computer, Stack
 from tests.fabric.test_placed_turn_record import answered, chat, sent_to, spoken_rows, users
 from tests.fabric.test_session_host import SID
@@ -119,14 +120,9 @@ def test_an_edit_of_a_message_is_a_message_of_its_own_here_and_on_the_pool_compu
     """Prism 6bbdd43a4b42: an edit waited, was written and was cleaned up under the mark of the message it
     edits, so its refusal took the first message's exchange out of the record. Prism 14d978643d31: an edit back
     to an earlier text had that text's id, and the computer answered "already ran"."""
-    from gateway.platforms.event import MessageEvent
-    from gateway.session_context import _SESSION_TURN_EVENT
-    from tests.fabric.test_session_host import ALICE
-
     async def steps(rig, store, key, session_id, turn):
         def edited(text, revision):
-            _SESSION_TURN_EVENT.set(MessageEvent(text=text, source=ALICE, message_id="m1", edit_revision=revision))
-            return turn(text, store.load_transcript(session_id))
+            return turn(text, store.load_transcript(session_id), persist={"sent": (Sent("m1", revision, words=text),)})
 
         first = turn("Use draft A", [])
         draft_a = (await sent_to(rig, first))["deliveries"][0]["id"]
@@ -186,7 +182,7 @@ def test_a_message_delivered_again_has_the_id_of_its_first_send_whatever_the_mod
     words, so it is a message of its own: its own delivery, and its own row in the record."""
     async def steps(rig, store, key, session_id, turn):
         def delivered(words, rendered):
-            return turn(rendered, store.load_transcript(session_id), persist={"words": words})
+            return turn(rendered, store.load_transcript(session_id), persist={"sent": (Sent("m1", words=words),)})
 
         first = delivered("Process @file:order.txt", "[skill loaded]\n\nProcess @file:order.txt\n\norder.txt: red")
         red = (await sent_to(rig, first))["deliveries"][0]
@@ -216,7 +212,7 @@ def test_a_message_the_record_took_out_is_not_put_back_when_it_is_delivered_agai
     message, and its row is written."""
     async def steps(rig, store, key, session_id, turn):
         def turn_m2(text):
-            return turn(text, store.load_transcript(session_id), message_id="m2", persist={"words": text})
+            return turn(text, store.load_transcript(session_id), message_id="m2", persist={"sent": (Sent("m2", words=text),)})
         await persisted(store, key, session_id, await answered(rig, turn("hello", [])))
         refused = turn_m2("REFUSE this")
         named = (await sent_to(rig, refused, count=2))["deliveries"][0]["id"]
@@ -324,7 +320,7 @@ def test_a_message_with_no_message_id_delivered_again_after_a_kill_is_sent_under
     second message in the waiting file and on the pool computer, which ran both."""
     async def steps(rig, store, key, session_id, turn):
         def delivered(text, _history=None):
-            return turn(text, [], message_id=None, persist={"words": text, "delivery_id": "+15550001111:17"})
+            return turn(text, [], message_id=None, persist={"sent": (Sent(None, delivery_id="+15550001111:17", words=text),)})
         before = await killed_after_the_send(rig, monkeypatch, delivered)
         again = delivered("buy one ticket")
         assert (await sent_to(rig, again))["deliveries"] == before

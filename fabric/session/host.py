@@ -46,10 +46,10 @@ gateway has messages of, and that neither the central copy nor this home holds, 
 The home the gateway sends carries one shell hook, the pool host's gate, failing closed (``kanban_loop_stub.
 derive_config``). ``register_gate`` registers it before the first turn; a process that could not runs none.
 
-**A message runs here once.** The gateway names each message of a turn (``deliveries``: an id it keeps on disk
-across its own restart, and the text). The ids whose turn began here are kept in the profile home (``RAN_DIR``),
-written before the agent is asked. A gateway that was killed after its send cannot tell whether the message
-arrived, and sends it again: a message whose id is kept is left out of the turn, and a turn with no other message
+**A message runs here once.** The gateway names each message of a turn and what is in it (``fabric.session.
+deliveries``: ids it gives again after its own restart). The ids whose turn began here are kept in the profile home
+(``RAN_DIR``), written before the agent is asked. A gateway that was killed after its send cannot tell whether the message
+arrived, and sends it again: a message of which every id is kept is left out of the turn, and a turn with no other message
 runs nothing and answers ``already_ran``; every answer names the ids it left out (``left_out``). A session process that was killed leaves the file: the next one here
 refuses the same id. An id is kept on the computer that began its turn, and does not move with the conversation.
 """
@@ -72,6 +72,7 @@ from typing import Any, Optional
 
 from fabric.lease import LeaseClient, http_post
 from fabric.receiver.service import call
+from fabric.session.deliveries import left_to_run, user_message
 from fabric.sync import arrive, home_lock
 from fabric.sync.__main__ import _admin
 from fabric.sync.pull import _acked, _unpushed
@@ -88,7 +89,7 @@ logger = logging.getLogger(__name__)
 ROOT = "~/.hermes-worker/fabric"
 HOLD_EVERY_S = 5.0
 COPIED_WAIT_S = 60.0    # how long a leaving session waits for the sync loop to copy its last rows
-#: In the profile home: a file per session, a JSON list of the delivery ids whose turn began on this computer,
+#: In the profile home: a file per session, a JSON list of the ids (``deliveries._parts``) whose turn began on this computer,
 #: oldest first. The newest ``RAN_KEPT`` are kept: the gateway sends again only what it still holds unsent.
 RAN_DIR = "fabric-ran"
 RAN_KEPT = 512
@@ -99,7 +100,7 @@ def _ran_file(home: Path, session_id: str) -> Path:
 
 
 def ran_before(home: Path, session_id: str) -> list[str]:
-    """The delivery ids of the session whose turn began on this computer."""
+    """The ids of the session whose turn began on this computer."""
     try:
         return json.loads(_ran_file(home, session_id).read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -535,8 +536,7 @@ class SessionHost:
                 # The messages of the turn whose turn did not begin here before: a gateway that was killed after
                 # its send sends the message again, and it is not run a second time.
                 named = message.get("deliveries") or []
-                began = set(ran_before(self.home, session_id))
-                new = [delivery for delivery in named if delivery["id"] not in began]
+                new, names = left_to_run(named, ran_before(self.home, session_id))
                 if message["turn"] in self.stops:    # stopped while the conversation was pulled
                     ran = {"interrupted": True}
                 elif named and not new:
@@ -548,10 +548,11 @@ class SessionHost:
                     # After the rows as repaired, not as stored: a dropped call leaves the message before it last.
                     if new and history and history[-1].get("role") == "user":
                         history.append(self._close_unanswered(session_id, after_calls))
+                    asked = user_message(self.home, new)
                     if new:     # the last step before the agent: a turn that fails before it began nothing
-                        note_ran(self.home, session_id, [delivery["id"] for delivery in new])
+                        note_ran(self.home, session_id, names)
                     ran = agent.run_conversation(
-                        user_message="\n\n".join(delivery["message"] for delivery in new) if new else message["message"],
+                        user_message=asked if new else message["message"],
                         conversation_history=history)
             finally:
                 self.fence.agents.pop(session_id, None)
@@ -562,7 +563,8 @@ class SessionHost:
                                                        "context_overflow", "already_ran")}
             # ``left_out``: the turn's verdict is not of these messages (the gateway's cleanup after a refusal).
             result.update(pulled=pulled, stopped=self.fence.stopped.pop(session_id, None),
-                          left_out=[delivery["id"] for delivery in named if delivery not in new])
+                          left_out=[delivery["id"] for delivery in named
+                                    if delivery["id"] not in {kept["id"] for kept in new}])
             reply = ran.get("final_response") or ""
             if reply and not ran.get("interrupted") and self.lease.may_work(session_id):
                 action = {"op": "send", "session_id": session_id, "message_uid": message["turn"], "part": 0,

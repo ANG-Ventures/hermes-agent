@@ -389,6 +389,13 @@ class Runner:
     def _get_proxy_url(self):
         return ""
 
+    #: The pictures the turn's preparation kept for the model itself (``_enrich_inbound_images``).
+    pictures = ()
+
+    def _consume_pending_native_image_paths(self, _key):
+        taken, self.pictures = list(self.pictures), ()
+        return taken
+
     #: What the chat's adapter answers to a send (None: the chat has no adapter), and what it was sent.
     delivers = None
     #: Whether that adapter's send puts the text where a person reads it (``send_shows_text``).
