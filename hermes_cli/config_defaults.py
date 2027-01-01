@@ -191,11 +191,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # api_modes (fixes Gemini/Claude "stops after stating intent"); false = never; or a list of
         # model-name substrings.
         "intent_ack_continuation": "auto",
-        # Anti-stall guards: (1) identical-call loop breaker appends a notice when the same tool is
-        # called 3+ times with identical args AND results (never blocks; pollers like `process`
-        # exempt); (2) continue-intent extension of empty-response recovery re-prompts once when the
-        # model says it will continue but takes no action. False disables both.
+        # Anti-stall guards: (1) identical-call loop breaker appends a notice when the same tool is called 3+ times with
+        # identical args AND results (never blocks; pollers like `process` exempt); (2) continue-intent extension of
+        # empty-response recovery re-prompts once when the model says it will continue but takes no action. False = off.
         "stall_guards": True,
+        "refuse_masked_arguments": True,  # claude-duet: refuse a tool call whose arguments hold "[REDACTED-PAN]"
         # "Finish the job" prompt block for all models: don't stop at a stub, never fabricate output
         # when the real path is blocked. ~80 cached tokens. False disables.
         "task_completion_guidance": True,
@@ -1157,13 +1157,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Vi/vim keybindings in the CLI input composer (config-only, no slash command).
         # Off by default, preserving prompt_toolkit's standard emacs bindings.
         "vim_mode": False,
-        "user_message_preview": {  # CLI: submitted user-message lines echoed to scrollback
-            "first_lines": 2,
-            "last_lines": 2,
-        },
+        "user_message_preview": {"first_lines": 2, "last_lines": 2},  # CLI: submitted lines echoed to scrollback
         # Gateway: natural mid-turn assistant status messages. Desktop: keep mid-turn narration
         # between tool calls instead of collapsing to the final message.
         "interim_assistant_messages": True,
+        # Messaging: post the notes newer Claude models write between tool calls (they arrive as thinking,
+        # not text) as interim messages. Never reasoning. One chat: display.channels.<platform>.<chat_id>.
+        "progress_notes": False,
         # Engine warning/failure notifications stay visible unless an operator opts in.
         # Does not suppress task results, manual commands, or existing logs.
         "suppress_warning_notifications": False,

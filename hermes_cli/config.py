@@ -11,6 +11,7 @@ drop_stale_root_modules()
 
 import copy
 import difflib
+import errno
 import json
 import logging
 import os
@@ -45,6 +46,7 @@ from hermes_constants import (
 from hermes_constants import (
     LAUNCH_ONLY_ENV_KEYS, VALID_REASONING_EFFORTS, get_hermes_home, is_launch_only_env_key, get_process_hermes_home)
 from utils import atomic_replace, fast_safe_load, file_cache_version, file_signature, mkstemp_beside
+from utils.files import chmod_no_follow
 from hermes_cli.config_set_scalars import _SCALAR_WORDS, _coerce_float, _coerce_int, _legacy_boolean_word, _quoted_bool
 from hermes_cli.config_issues import ConfigIssue, _issue
 from hermes_cli.config_env_refs import (
@@ -485,14 +487,22 @@ def _secure_dir(path):
 
 def _secure_file(path):
     """chmod a file 0600. Skipped when managed (activation sets 0640 group-readable) or in a
-    container (mounts often need broader permissions)."""
+    container (mounts often need broader permissions). A link is refused and logged: whoever can write the
+    folder could point it at another user's file. A caller that wrote through a link passes the real file."""
     if file_mode_manager(Path(path)) or _container_or_chmod_skipped():
         return
     try:
-        if os.path.exists(str(path)):
-            os.chmod(path, 0o600)
-    except (OSError, NotImplementedError):
+        chmod_no_follow(path, 0o600)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            logger.warning("Not made owner-only (0600): %s is a link", path)
+    except NotImplementedError:
         pass
+
+
+def _secure_user_file(path: Path) -> None:
+    """``_secure_file`` for a config.yaml or .env, which the user may keep as a link into a dotfiles folder."""
+    _secure_file(os.path.realpath(path) if path.is_symlink() else path)
 
 
 def seed_config_file(config_path: Path, template: Optional[Path] = None) -> bool:
@@ -505,7 +515,7 @@ def seed_config_file(config_path: Path, template: Optional[Path] = None) -> bool
     config_path.parent.mkdir(parents=True, exist_ok=True)
     if template.exists():
         shutil.copy2(template, config_path)
-        _secure_file(config_path)
+        _secure_user_file(config_path)
         return True
     save_config(DEFAULT_CONFIG)
     return False
@@ -2184,7 +2194,7 @@ def save_config(
             normalized = EmptyConfigRead.carry(source_config, normalized)
             atomic_config_replace(config_path, normalized, extra_content_on_create=_commented_sections_for_save(normalized))
             _mark_empty_read_saved(source_config)
-            _secure_file(config_path)
+            _secure_user_file(config_path)
             _RAW_CONFIG_CACHE.pop(str(config_path), None)
             _LAST_EXPANDED_CONFIG_BY_PATH[str(config_path)] = copy.deepcopy(current_normalized)
     from hermes_cli.observability.shared_metrics_disabled import record_config_saved
@@ -2330,7 +2340,7 @@ def _write_env_lines(env_path: Path, lines: list, *, preserve_mode: bool, newlin
             f.writelines(lines)
             f.flush()
             os.fsync(f.fileno())
-        atomic_replace(tmp_path, env_path)
+        landed = atomic_replace(tmp_path, env_path)
     except BaseException:
         try:
             os.unlink(tmp_path)
@@ -2343,7 +2353,7 @@ def _write_env_lines(env_path: Path, lines: list, *, preserve_mode: bool, newlin
         except OSError:
             pass
     else:
-        _secure_file(env_path)
+        _secure_file(landed)
 
 
 def _quote_env_value(value: str) -> str:

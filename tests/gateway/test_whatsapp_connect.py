@@ -197,37 +197,45 @@ class TestBridgeTokenOffLoop:
         mock_proc = MagicMock()
         mock_proc.poll.return_value = 1
         mock_proc.returncode = 1
-        rotate_started = Event()
+        hang_deadline = 120  # a hang detector, not a delay: every wait below ends on its event
+        loop = asyncio.get_running_loop()
+        rotate_started = asyncio.Event()
         finish_rotate = Event()
         rotate_finished = Event()
 
         def mint(session_path, *, rotate=False):
             if rotate:
-                rotate_started.set()
+                loop.call_soon_threadsafe(rotate_started.set)
                 try:
-                    assert finish_rotate.wait(timeout=5), "blocked token rotation was never released"
+                    assert finish_rotate.wait(timeout=hang_deadline), "blocked token rotation was never released"
                 finally:
                     rotate_finished.set()
             return "t" * 43
 
         patches = _connect_patches(mock_proc, MagicMock())
         patches[6] = patch("plugins.platforms.whatsapp.adapter._load_or_create_bridge_token", side_effect=mint)
+        # The real port reap scans every socket on the host (lsof): seconds idle, 40 s on a loaded box.
         with patch.object(adapter, "_acquire_platform_lock", return_value=True), \
              patch.object(adapter, "_release_platform_lock") as release, \
+             patch("plugins.platforms.whatsapp.adapter._kill_port_process"), \
              patches[0], patches[1], patches[2], patches[3], patches[4], \
              patches[5], patches[6], patches[7], patches[8]:
-            task = asyncio.get_running_loop().create_task(adapter.connect())
+            task = loop.create_task(adapter.connect())
+            started = loop.create_task(rotate_started.wait())
             try:
-                assert await asyncio.to_thread(rotate_started.wait, 3), "token rotation never started"
+                # connect() ending first means rotation was never reached: fail now, not at the deadline.
+                await asyncio.wait({task, started}, timeout=hang_deadline, return_when=asyncio.FIRST_COMPLETED)
+                assert rotate_started.is_set(), "token rotation never started"
                 task.cancel()
                 await asyncio.wait({task}, timeout=0.1)
                 assert not release.called, "cancelled connect released session lock during token write"
             finally:
+                started.cancel()
                 finish_rotate.set()
                 if not task.done():
                     with pytest.raises(asyncio.CancelledError):
                         await task
-                assert await asyncio.to_thread(rotate_finished.wait, 3)
+            assert rotate_finished.is_set(), "cancelled connect returned before the token worker finished"
             release.assert_called_once()
 
 

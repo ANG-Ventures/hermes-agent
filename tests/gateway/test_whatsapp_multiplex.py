@@ -334,6 +334,7 @@ def test_concurrent_bridge_workers_install_once(tmp_path, monkeypatch):
 def test_lock_only_bump_reinstalls_bridge_dependencies(tmp_path, monkeypatch):
     """A transitive security bump changes only package-lock.json and must still reach an installed bridge."""
     import plugins.platforms.whatsapp.adapter as module
+    from gateway.platforms.whatsapp_common import _file_content_hash
 
     adapter = WhatsAppAdapter(PlatformConfig(extra={"bridge_script": str(tmp_path / "bridge.js")}))
     package, lock = tmp_path / "package.json", tmp_path / "package-lock.json"
@@ -341,7 +342,7 @@ def test_lock_only_bump_reinstalls_bridge_dependencies(tmp_path, monkeypatch):
     lock.write_text('{"ws": "8.23.4"}')
     (tmp_path / "node_modules").mkdir()
     # The stamp written before the lock was part of it: the package.json hash alone.
-    (tmp_path / "node_modules" / ".hermes-pkg-hash").write_text(module._file_content_hash(package))
+    (tmp_path / "node_modules" / ".hermes-pkg-hash").write_text(_file_content_hash(package))
     installs = []
     monkeypatch.setattr("pm.npm_command", lambda: ("npm", {}))
     monkeypatch.setattr(subprocess, "run",

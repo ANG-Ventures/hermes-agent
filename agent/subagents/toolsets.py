@@ -144,10 +144,11 @@ def route_cap_error(parent_agent, cap: list[str]) -> Optional[str]:
     """Why a route's toolset cap leaves a child of ``parent_agent`` no tool (None when it keeps one): the same
     narrowing and deny subtraction the child gets, so a cap naming only toolsets the parent lacks or disables
     is refused before any child is built."""
+    from agent.subagents.card_event import is_lean
     from agent.subagents.config import _get_max_spawn_depth, _get_orchestrator_enabled
     from tools.registry import registry
     from tools.toolsets import _select_tool_names
-    role = child_role(cap, orchestrator_enabled=_get_orchestrator_enabled(),
+    role = child_role(cap, orchestrator_enabled=_get_orchestrator_enabled() and not is_lean(parent_agent),
                       child_depth=getattr(parent_agent, "_delegate_depth", 0) + 1, max_spawn=_get_max_spawn_depth())
     enabled, disabled = _resolve_child_toolsets(parent_agent, cap, role)
     # Judge the cap's own toolsets: parent MCP toolsets appended by inherit_mcp_toolsets would otherwise let a cap

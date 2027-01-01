@@ -16,6 +16,49 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 
+def recheck_cache_blind_turns() -> int:
+    """Re-judge flagged turns with a cache-blind call (rows written before the lane
+    was named in ``store._CACHE_BLIND_LANES`` say miss). Returns how many were re-judged."""
+    from plugins.blackbox import store
+    with store._connect() as conn:
+        flagged = conn.execute(
+            "SELECT turn_id FROM turns WHERE first_call_cache_miss = 1 AND turn_id IN "
+            f"(SELECT turn_id FROM turn_api_calls WHERE lane_family IN ({store._CACHE_BLIND_LANES}))"
+        ).fetchall()
+        for (turn_id,) in flagged:
+            store._refresh_cache_monitoring(conn, turn_id)
+    return len(flagged)
+
+
+def backfill_cache_monitoring() -> None:
+    """Explicit historical fill; never infer cache tiers or compaction cost."""
+    from plugins.blackbox import store
+
+    with store._connect() as conn:
+        # One mapping: lane_family() per distinct provider, never a SQL copy.
+        for (prov,) in conn.execute(
+                "SELECT DISTINCT provider FROM turn_api_calls "
+                "WHERE lane_family IS NULL OR lane_family = 'other'").fetchall():
+            conn.execute("UPDATE turn_api_calls SET lane_family=? "
+                         "WHERE (lane_family IS NULL OR lane_family = 'other') "
+                         "AND provider IS ?",
+                         (store.lane_family(prov), prov))
+        conn.execute("""
+            UPDATE turns SET gap_prev_turn_s = ts_start - (
+                SELECT prev.ts_end FROM turns AS prev
+                WHERE prev.chat_id = turns.chat_id AND prev.chat_id != ''
+                  AND (prev.ts_start < turns.ts_start OR
+                       (prev.ts_start = turns.ts_start AND prev.turn_id < turns.turn_id))
+                ORDER BY prev.ts_start DESC, prev.turn_id DESC LIMIT 1)
+            WHERE gap_prev_turn_s IS NULL AND chat_id != ''
+        """)
+        for (turn_id,) in conn.execute(
+            "SELECT DISTINCT turn_id FROM turn_api_calls WHERE turn_id IN "
+            "(SELECT turn_id FROM turns WHERE first_call_cache_miss IS NULL)"
+        ).fetchall():
+            store._refresh_cache_monitoring(conn, turn_id)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--home", type=Path, required=True)
@@ -41,8 +84,8 @@ def main() -> None:
         conn.execute("VACUUM INTO ?", (str(backup),))
     print(f"backup={backup}")
     os.environ["HERMES_HOME"] = str(args.home)
-    from plugins.blackbox.store import backfill_cache_monitoring
     backfill_cache_monitoring()
+    print(f"re-judged cache-blind turns={recheck_cache_blind_turns()}")
     with sqlite3.connect(uri, uri=True, timeout=30) as conn:
         covered = conn.execute(
             "SELECT count(*) FROM turn_api_calls WHERE lane_family IS NOT NULL"

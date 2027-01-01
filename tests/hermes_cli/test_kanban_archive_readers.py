@@ -8,7 +8,9 @@ unreadable archive raises instead of rendering less history. Part of t_d6c66796 
 
 from __future__ import annotations
 
+import json
 import sqlite3
+import time
 from pathlib import Path
 
 import pytest
@@ -238,3 +240,29 @@ def test_a_same_named_index_of_another_shape_never_hides_a_card(conn, monkeypatc
 def test_card_whose_title_holds_the_pull_url_is_found(conn):
     tid = kb.create_task(conn, title="review " + PR_URL, assignee="daedalus")
     assert [c[0] for c in po.pr_cards(conn, TARGET)] == [tid]
+
+
+def test_checks_of_a_card_closed_lately_read_its_moved_run(conn, tmp_path):
+    """A run leaves the board two days after the close; these three look back further (t_9265c862)."""
+    from hermes_cli import kanban_open_pr, kanban_receipt, kanban_reclaim
+    from hermes_cli import kanban_survivor as ks
+
+    tid = _done_card(conn)
+    tree = tmp_path / "left"
+    tree.mkdir()
+    with kb.write_txn(conn):
+        conn.execute("UPDATE task_runs SET host = 'ci-box', metadata = ? WHERE task_id = ?",
+                     (json.dumps({"pr_url": "https://github.com/ANG-Ventures/hermes-agent/pull/7"}), tid))
+        conn.execute("UPDATE tasks SET completed_at = ?, workspace_kind = 'scratch', workspace_path = ? WHERE id = ?",
+                     (int(time.time()) - 3 * 86400, str(tree), tid))
+    ks._hold(conn, tid, "survivor_unavailable: reclaim held: busy")
+
+    def seen():
+        return (kanban_receipt.lint(conn),
+                [h["open_prs"] for h in kanban_open_pr.find_done_with_open_pr(conn, query_fn=lambda *_: {"state": "OPEN"})],
+                [c.host for c in kanban_reclaim.candidates(conn)])
+    before = seen()
+    assert before == ([], [["ANG-Ventures/hermes-agent#7"]], ["ci-box"])
+    _move_out(conn, tid)
+    assert not conn.execute("SELECT 1 FROM task_runs WHERE task_id = ?", (tid,)).fetchone()
+    assert seen() == before
