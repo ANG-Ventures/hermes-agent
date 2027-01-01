@@ -3897,14 +3897,6 @@ def _store_read_attachment(entry: dict, text: str) -> tuple:
         conn.close()
 
 
-def _naming_moved(live: dict) -> dict:
-    """``live`` with its note naming the route the last helper's own list moved it to (t_c5b7a0f1)."""
-    from gateway.kanban_wake_child_route import moved_note
-
-    note = live.get("wake_model_fallback")
-    return {**live, "wake_model_fallback": moved_note(note, wake_queue.moved_to())} if note else live
-
-
 async def _citation_retry(runner: Any, live: dict, state: BoomerangWakeState, parent: Any, mode: str,
                           final: Any, result: dict) -> Optional[tuple]:
     """t_d3089ea9: one retry of a child whose verdict comment the ruling-citation lint refused (nothing was
@@ -3922,7 +3914,7 @@ async def _citation_retry(runner: Any, live: dict, state: BoomerangWakeState, pa
         return None
     logger.info("kanban boomerang-wake: %s verdict comment refused by ruling-citation; retrying the child once "
                 "delegation=%s", live["task_id"], live.get("delegation_id"))
-    from gateway.kanban_wake_child_route import CURRENT_ROUTE
+    from gateway.kanban_wake_child_route import CURRENT_ROUTE, naming_moved
 
     # Prism 404f87be6e1b: the retry is ONE child, on the route whose child gave the refused verdict: the parent's
     # when the override already fell back, else the override with no fallback rerun on the parent.
@@ -3940,7 +3932,7 @@ async def _citation_retry(runner: Any, live: dict, state: BoomerangWakeState, pa
         status, final2 = "failed", f"retry dispatch failed: {type(exc).__name__}: {exc}"
     finally:
         CURRENT_ROUTE.reset(token)
-    live = _naming_moved(await asyncio.to_thread(state.get_claim, key) or live)
+    live = naming_moved(await asyncio.to_thread(state.get_claim, key) or live)
     if live.get("state") in (STATE_CANCELLED, STATE_TERMINAL):
         await deliver_handbacks(runner, state, delegation_id=live.get("delegation_id"))
         return None
@@ -4144,7 +4136,7 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
             await _fail(runner, live, "blocked assessment budget exhausted; owner assessment required", state)
         return
     route, extra, busy_s = None, {}, None
-    from gateway.kanban_wake_child_route import no_helper_note, refused_reason, same_effort, start_refusal
+    from gateway.kanban_wake_child_route import naming_moved, no_helper_note, refused_reason, same_effort, start_refusal
     from tools.delegate_tool_fork import LiveParentForkRefused
 
     try:
@@ -4207,7 +4199,7 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
         # The gate's note write failed (or no child ran at all): the home still hears why the override did not run it.
         live = {**live, "wake_model_fallback_ran": True, "wake_model_fallback": "; ".join(
             filter(None, (extra.get("wake_model_fallback"), route["fell_back"])))}
-    live = _naming_moved(live)
+    live = naming_moved(live)
     if live.get("state") in (STATE_CANCELLED, STATE_TERMINAL) or live.get("resurfaced"):
         logger.info("kanban boomerang-wake: %s %s late handoff dropped", LATE_TAG, live["task_id"])
         # A replay never noops past a pending handback: it retries the send (Prism d74bf844f9a4).

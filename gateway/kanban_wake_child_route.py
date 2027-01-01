@@ -463,9 +463,14 @@ def _configured_slot_runtime(model_id: str) -> dict:
     return _resolve_runtime_agent_kwargs_for_provider(alias.provider, target_model=model_id)
 
 
-def moved_note(note: str, moved_to: Optional[str]) -> str:
-    """``note`` naming the route the parent's helper ended on, when its own fallback list moved it (t_c5b7a0f1)."""
-    return re.sub(r", ran on parent [^\s;]+", lambda m: f"{m[0]} and then on {moved_to}", note) if moved_to else note
+def naming_moved(live: dict) -> dict:
+    """``live``, its note naming the route the parent's helper ended on when its own list moved it (t_c5b7a0f1)."""
+    from gateway.kanban_wake_queue import moved_to
+
+    note, to = live.get("wake_model_fallback"), moved_to()
+    if not note or not to:
+        return live
+    return {**live, "wake_model_fallback": re.sub(r", ran on parent [^\s;]+", lambda m: f"{m[0]} and then on {to}", note)}
 
 
 def refused_reason(entry: dict, status: str) -> str:
