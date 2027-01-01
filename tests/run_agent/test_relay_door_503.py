@@ -282,7 +282,8 @@ def test_door_503_for_30s_then_200_completes_on_the_primary_with_no_route_change
         "unavailable (ours, not Anthropic)"]
 
 
-def test_door_503_past_the_budget_fails_over_once_to_the_first_non_door_route():
+def test_door_503_past_the_budget_fails_over_once_to_the_first_non_door_route(monkeypatch):
+    monkeypatch.setattr("hermes_cli.config.read_raw_config", lambda: {"model": {"announce_route_change": True}})
     agent, clock = _make_agent(), _Clock()
     calls = []
 

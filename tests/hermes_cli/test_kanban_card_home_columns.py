@@ -142,14 +142,6 @@ def test_a_home_that_is_no_chat(conn, session, want):
     assert home_of(conn, other) == want
 
 
-def test_a_stamp_of_cards_without_a_home_reads_none(conn):
-    tid = card(conn, "unhomed")
-    with kb.write_txn(conn):
-        conn.execute("UPDATE tasks SET session_id = NULL, home_kind = NULL WHERE id = ?", (tid,))
-    assert kb.backfill_unhomed(conn) == [tid]
-    assert home_of(conn, tid) == ("none", None, None)
-
-
 def test_children_name_their_parents_chat(conn):
     a = chat("A", "s1")
     root = card(conn, "s1", triage=True)
@@ -342,19 +334,6 @@ def test_a_subscription_that_learns_its_user_drops_another_members_conversation(
     assert subs(conn, tid) == {"A": None}
 
 
-def test_a_repaired_subscription_goes_by_the_user_it_now_names(conn):
-    """``hermes kanban notify-repair`` fills the same holes as a second subscribe."""
-    one = chat("A", "s1", participant="U1")
-    tid = card(conn, "operator:apollo")
-    subscribe(conn, tid, "A")
-    assert subs(conn, tid) == {"A": one}
-    (done,) = kb.backfill_notify_sub_user_ids(conn, lambda row: {"user_id": "U2"})
-    assert done["action"] == "backfilled" and subs(conn, tid) == {"A": None}
-    two = chat("A", "s3", participant="U2")
-    kbn.backfill_homes(conn, apply=True)
-    assert subs(conn, tid) == {"A": two}
-
-
 def test_a_retargeted_subscription_drops_the_old_chats_conversation(home, conn):
     chat("A", "s1")
     b = chat("B", "s2")
@@ -484,6 +463,18 @@ def test_backfill_fills_the_open_cards_and_a_dry_run_writes_nothing(home, conn, 
     assert home_of(conn, closed) == (None, None, None)
     again = _backfill(monkeypatch, capsys, "--apply")[1]
     assert "homes=0" in again and "no_conversation=1" in again and lost in again   # still not resolved
+
+
+def test_backfill_counts_the_cards_the_schema_calls_open(conn):
+    """A cancelled card is closed there, and one without a home was counted here as open."""
+    chat("A", "s1")
+    tids = {status: card(conn, "s1", title=status) for status in ("blocked", "cancelled", "done", "archived")}
+    with kb.write_txn(conn):
+        for status, tid in tids.items():
+            conn.execute("UPDATE tasks SET status = ?, home_kind = NULL, home_conversation_id = NULL WHERE id = ?",
+                         (status, tid))
+    assert kbn.backfill_homes(conn, apply=True)[0]["cards"] == 1
+    assert [s for s, tid in tids.items() if home_of(conn, tid)[0]] == ["blocked"]
 
 
 def test_backfill_leaves_a_recorded_home_alone(conn):

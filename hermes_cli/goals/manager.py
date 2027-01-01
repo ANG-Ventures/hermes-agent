@@ -28,7 +28,7 @@ from typing import Any, Callable, Optional
 from hermes_cli.goals import rotation
 from hermes_cli.goals.freeze import freeze_digest
 from hermes_cli.goals.status_due import (GOAL_CHECKIN_PREFIX, GOAL_CHECKIN_PROMPT_TEMPLATE, GOAL_PARK_EXPIRED_LINE,
-    GOAL_REPORT_LINE, GOAL_REPORT_PROMPT_TEMPLATE, GOAL_STUCK_CHECKIN_PROMPT_TEMPLATE, note_status, wait_again, wait_of)
+    GOAL_REPORT_LINE, GOAL_REPORT_PROMPT_TEMPLATE, GOAL_STUCK_CHECKIN_PROMPT_TEMPLATE, note_status, park_key, wait_again, wait_of)
 from hermes_cli.goals.progress import PROGRESS_RULES, _truncate, numbered_report, objective_changed_only, progress_prompt, reconcile, report_excerpt
 from hermes_cli._subprocess_compat import noninteractive_git_env
 from hermes_time import safe_strftime
@@ -552,7 +552,7 @@ class GoalState:
     # Bumped by every save an evaluate_after_turn makes: a row another evaluation advanced is not the row
     # this one judged, so same_active_goal is false and the older evaluation never retries onto it.
     evaluation_writes: int = 0
-    # The park reason (``_park_key``) whose "⏳ Goal parked" chat line was sent: one line per park,
+    # The park reason (``status_due.park_key``) whose "⏳ Goal parked" chat line was sent: one line per park,
     # none for later turns, check-ins or a re-park on the same reason (owner ruling 2026-12-07).
     # Stored on the row, so a restart does not re-announce. Cleared when the goal continues.
     announced_park: Optional[str] = None
@@ -2238,7 +2238,7 @@ class GoalManager:
         state = self._require_active()
         self._set_barrier(state, reason, **barrier)
         if announced:  # the caller tells the chat itself: record it in the same write as the barrier
-            state.announced_park = self._park_key(state)
+            state.announced_park = park_key(state)
         return self._save()
 
     def wait_on(self, pid: int, reason: str = "", *, announced: bool = False) -> GoalState:
@@ -2301,11 +2301,10 @@ class GoalManager:
         return had_wait
 
     def is_waiting(self, *, resuming: bool = False) -> bool:
-        """True iff a barrier is set AND not yet satisfied. A satisfied barrier is cleared here
-        (lazy auto-clear) so the next evaluation resumes normal judging. A pid/session barrier
-        also expires after ``_MAX_BARRIER_WAIT_S``: a watcher or poller that never exits would
-        otherwise park the goal indefinitely (one run sat 3 h 22 min on a poller that outlived
-        the work it was polling)."""
+        """True iff a barrier is set AND not yet satisfied. A satisfied pid/session barrier is cleared here; it also
+        expires after ``_MAX_BARRIER_WAIT_S`` (one run sat 3 h 22 min on a poller that outlived the work it polled).
+        A timed park that is over stays stored, for ``idle_wake_prompt`` to claim with its expiry turn: a read (a
+        /loop check) must not use it up. ``resuming``: the caller starts the goal's turn itself, so it is spent."""
         s = self._state
         if s is None:
             return False
@@ -2328,14 +2327,18 @@ class GoalManager:
             logger.info("goal %s: wait barrier on %s exceeded %ds; resuming judging",
                         self.session_id, s.waiting_on_session or s.waiting_on_pid, _MAX_BARRIER_WAIT_S)
             still = False
-        # Observation (e.g. /loop arbitration) must not consume a pending retry wake.
-        # idle_wake_prompt clears it only when claiming the continuation.
-        if not still and not s.incomplete_retry_wait:
-            lifted = min(time.time(), s.waiting_until)
-            if lifted and not _within_idle_horizon(lifted, max(s.last_turn_at, s.last_idle_wake_at, s.created_at)):
-                s.last_idle_wake_at = lifted  # a park longer than the horizon: quiet counts from its end, not stale
-            self.stop_waiting()
+        if not still and (resuming or not s.waiting_until):
+            self._spend_wait(s)
         return still
+
+    def _spend_wait(self, s: GoalState) -> None:
+        """Clear a wait that is over, for the turn that goes on from it. A failed turn's retry wait stays for its own wake."""
+        if s.incomplete_retry_wait:
+            return
+        lifted = min(time.time(), s.waiting_until)
+        if lifted and not _within_idle_horizon(lifted, max(s.last_turn_at, s.last_idle_wake_at, s.created_at)):
+            s.last_idle_wake_at = lifted  # a park longer than the horizon: quiet counts from its end, not stale
+        self.stop_waiting()
 
     # --- the main entry point called after every turn -----------------
 
@@ -2350,18 +2353,9 @@ class GoalManager:
         return _decision("active", False, None, "waiting", reason,
                          self._announce_park(state, f"⏳ Goal parked — waiting on {tgt}: {reason}"))
 
-    @staticmethod
-    def _park_key(state: GoalState) -> str:
-        """The park's identity: the reason with digits folded (a re-park that only moved a duration or
-        a count is the same park; a different reason is a new park), plus the exact pid/session it
-        waits on, so a new process to wait on is a new park."""
-        what = state.waiting_reason or "timer"
-        target = state.waiting_on_session or (str(state.waiting_on_pid) if state.waiting_on_pid else "")
-        return " ".join(re.sub(r"\d+", "N", what).lower().split()) + (f" @{target}" if target else "")
-
     def _announce_park(self, state: GoalState, message: str, *, key: str = "") -> str:
         """``message`` the first time this park is seen, else "": one chat line per park."""
-        key = key or self._park_key(state)
+        key = key or park_key(state)
         if key == state.announced_park:
             return ""
         state.announced_park = key
@@ -2653,6 +2647,7 @@ class GoalManager:
         if turn_completed and not last_response.strip():
             return self._silent_decision(state, real_event)
         if not turn_completed:
+            self._spend_wait(state)
             # An executed failure spent model budget; unexecuted wakes never reach here (refunded).
             state.consecutive_incomplete_turns += 1
             state.turns_used += 1
@@ -2678,6 +2673,7 @@ class GoalManager:
         # Parked on a live process or an unexpired deadline: quiesce without burning a turn.
         if self.is_waiting():
             return self._waiting_decision(state)
+        self._spend_wait(state)  # over: this turn is judged in place of an expiry turn
         del background_processes  # never a /goal input (see docstring)
         live = max(int(active_delegations or 0), count_active_delegations(self.session_id))
         if live > 0:

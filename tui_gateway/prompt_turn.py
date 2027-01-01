@@ -997,6 +997,7 @@ def _invoke_agent(
     _usage_stop, _usage_thread = _start_usage_ticker(sid, agent)
     try:
         from agent.notification_presentation import notification_turn, event_presentation_muted
+        from gateway.route_episode import announce_in_process_route
         device_token = user_device_sidecar.bind(sid, str(session.get("session_key") or ""), session.get("transport"))
         try:
             with notification_turn(agent, muted=event_presentation_muted("message.delta", sid), session_id=sid):
@@ -1006,6 +1007,7 @@ def _invoke_agent(
                 # A held last line that never became a marker is part of the reply: deliver it.
                 if hold is not None and (rest := hold.finish()) and not getattr(agent, "_mute_notification_reply", False):
                     _emit_delta(rest)
+                announce_in_process_route(agent, st.result, display_kind)
         finally:
             user_device_sidecar.release(device_token)
     finally:

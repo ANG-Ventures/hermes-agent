@@ -30,18 +30,24 @@ def defuse_steer_origin(text: str) -> str:
     return text.replace(STEER_ORIGIN_HEADER, STEER_ORIGIN_HEADER.replace("(JSON", "(quoted JSON", 1))
 
 
+def steer_origins(text: Any) -> list[tuple[dict[str, Any], str]]:
+    """``(origin, words)`` of each steer joined into *text*: its origin JSON, and what follows it up to the next one."""
+    found = list(_STEER_ORIGIN_JSON.finditer(text)) if isinstance(text, str) else []
+    out = []
+    for i, match in enumerate(found):
+        try:
+            origin = json.loads(match[1])
+        except json.JSONDecodeError:
+            continue
+        if isinstance(origin, dict):
+            out.append((origin, text[match.end():found[i + 1].start() if i + 1 < len(found) else len(text)].strip("\n")))
+    return out
+
+
 def steer_origin_ids(text: Any) -> list[str]:
     """The ``message_id`` of every origin JSON in *text*, one per steer joined into it. The steer's own words and
     the reply it quotes do not count: they can hold any id."""
-    ids = []
-    for line in _STEER_ORIGIN_JSON.findall(text) if isinstance(text, str) else ():
-        try:
-            origin = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(origin, dict) and origin.get("message_id") is not None:
-            ids.append(str(origin["message_id"]))
-    return ids
+    return [str(origin["message_id"]) for origin, _words in steer_origins(text) if origin.get("message_id") is not None]
 
 
 def steer_origin_names(text: Any, platform_message_id: str) -> bool:

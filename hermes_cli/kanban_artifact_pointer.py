@@ -2,7 +2,7 @@
 
 The board records a card's output (report link, doc path, PR, ref) mostly in run summaries, run
 metadata, comments and events. The fleet retention job (hermes-home ``kanban-events-retention.py``
-R4-R8) stubs or moves those rows 10-14 days after the card closes; the ``tasks`` row stays. So on
+R4-R8) stubs or moves those rows 2-14 days after the card closes; the ``tasks`` row stays. So on
 close the kernel copies a compact list of pointers onto ``tasks.artifact_pointer`` (JSON list of
 strings), which no retention rule touches. ``[]`` = looked, found nothing; NULL = never stamped.
 

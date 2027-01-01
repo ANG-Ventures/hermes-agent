@@ -1,6 +1,6 @@
 """The ordinary daemon, not a fixture launcher, owns the real tool worker."""
 import asyncio
-from contextlib import closing
+from contextlib import closing, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -88,14 +88,23 @@ def _model_saw_tool(request, name):
     return any(name in json.dumps(t) for t in request.get('tools') or [])
 
 
+@pytest.fixture
+def managed_case(tmp_path, worker_action):
+    """The owner starts here, outside the test's own time: on a fresh checkout that start compiles the gateway."""
+    with managed_worker_launch_case(tmp_path, worker_action) as run:
+        yield run
+
+
 @pytest.mark.platforms("linux")
 @pytest.mark.live_system_guard_bypass
 @pytest.mark.parametrize('worker_action', ['detach', 'kill', 'controls', 'stop'])
-def test_ordinary_owner_launches_tool_worker_and_detach_does_not_cancel(tmp_path, worker_action):
-    run_managed_worker_launch_case(tmp_path, worker_action)
+def test_ordinary_owner_launches_tool_worker_and_detach_does_not_cancel(managed_case, worker_action):
+    managed_case()
 
 
-def run_managed_worker_launch_case(tmp_path, worker_action):
+@contextmanager
+def managed_worker_launch_case(tmp_path, worker_action):
+    """Yields the case to run against a started owner."""
     root = Path(__file__).resolve().parents[2]
     home, user = tmp_path / 'state', tmp_path / 'user'
     home.mkdir(mode=0o700)
@@ -289,7 +298,7 @@ def run_managed_worker_launch_case(tmp_path, worker_action):
 
     try:
         with daemon(root, home, env, barrier=False) as (owner, desc):
-            asyncio.run(exercise(desc, owner))
+            yield lambda: asyncio.run(exercise(desc, owner))
     finally:
         gate.touch()
         peer.release.set()

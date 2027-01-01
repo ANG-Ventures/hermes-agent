@@ -1,7 +1,7 @@
 """Background wake turns and the model fallback notice.
 
-Fork contract: every model switch is announced when it happens, on a wake turn too (no user message: a finished
-process, a plugin's scheduled check). Upstream hides it there (#137738); the fork's ``_emit_fallback_announce`` posts
+Fork contract: with ``model.announce_route_change`` every model switch is announced when it happens, on a wake turn
+too (no user message: a finished process, a plugin's scheduled check). Upstream hides it there (#137738); the fork's ``_emit_fallback_announce`` posts
 one line per hop and its growing cooldown keeps an outage from posting one per wake. Driven through real
 ``run_conversation`` turns against a loopback provider whose primary model answers 402.
 """
@@ -46,7 +46,8 @@ class _Provider(BaseHTTPRequestHandler):
 
 
 @pytest.fixture
-def agent_and_notices():
+def agent_and_notices(monkeypatch):
+    monkeypatch.setattr("hermes_cli.config.read_raw_config", lambda: {"model": {"announce_route_change": True}})  # off by default
     server = ThreadingHTTPServer(("127.0.0.1", 0), _Provider)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     url = f"http://127.0.0.1:{server.server_port}/v1"

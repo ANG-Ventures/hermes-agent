@@ -1400,8 +1400,10 @@ With `delegation.boomerang.wake_child.lean: true` (default `false`) a separate h
 - its brief says what each allowed action means and which verdict the gateway accepts, so it loads no
   skill for that
 - it has ten tools (`terminal`, `process_manage`, `read_file`, `write_file`, `patch`, `search_files`,
-  `execute_code`, `skill_view`, `skill_search`, `lcm_status`), less any the chat or a toolset cap on
-  its route leaves out, and no MCP tools. A cap that holds none of the ten is kept as it is
+  `execute_code`, `skill_view`, `skill_search`, `lcm_status`), less any the chat leaves out, and no
+  MCP tools. A `toolsets` cap on a [delegation route](delegation.md#delegation-strategies-delegationbackend)
+  does not limit it: a helper runs on the chat's own route or on one set under `wake_child`, and
+  neither carries a cap
 - its skills index lists the skills such helpers load; it can still find and load every other one with
   `skill_search` and `skill_view`
 
@@ -1415,6 +1417,38 @@ hermes config set delegation.boomerang.wake_child.lean true
 A separate helper cannot know what is only in the chat: a decision, an exception or a
 preference that was said there and written down nowhere else. Put decisions in a comment on
 the card, where every helper reads them.
+
+**More bookkeeping for one chat's helpers.** By default a helper settles few events itself and passes
+the rest to the chat. This key lets the helpers of one chat's cards do more:
+
+```bash
+hermes config set delegation.boomerang.wake_child.wide_actions.20261231_004328_33bff217 true
+```
+
+| Event | The helper may also |
+|---|---|
+| a worker finished (`completed`) | drop a follow-up with a reason, leave a note |
+| a report on a card (`mechanical_wake`) | close, park, resolve the finished job's obligation, drop a follow-up, leave a note |
+| a park that ran out (`review_park_return`) | close, park again, drop a follow-up |
+
+- **Off** is the default: no entry, or anything but `true`. The key is read at each event and again at
+  each verdict, with no restart. `hermes config unset` on the same key turns it off. The id is that of the
+  session the chat has now, also for a card made in an older session of it; after `/new` set the new one.
+- **Close** asks the installation's card closer first (`scripts/kanban-review-merge-pass.py` in the Hermes root, as
+  a dry run). When it says no, or is not installed, the event goes to the chat with the reason. A card
+  with an open PR, a `merge-hold:` comment, `operator-read: required`, another open obligation or a
+  card that waits for it is never closed. Nor is one whose merged PR the board cannot tie to the card, by
+  its branch for example.
+- **Park** takes only a card in review, and needs the time it comes back. It may also end early on
+  `pr_merged:<owner/repo#n>` or `card_done:<card id>`.
+- No verdict starts a worker.
+- **The chat** gets no turn for an event its helper finished. One line per event comes with the next
+  message the chat gets for any reason, and the full text is a comment on the card. A line stays until the
+  chat's transcript has it, for at most three messages.
+- A report type on `kanban.wake_window.straight_to_chat` keeps its helper in such a chat.
+- **Stop one action for every chat** with an empty file in `state/` of the Hermes root (in a profile's own
+  `state/` it stops that profile's chats): `boomerang-wake-close.disabled`,
+  `-park`, `-resolve-obligation`, `-drop-followup` or `-note` in the same form.
 
 The trade, measured from 2026-12-30 to 2027-01-01 on one fleet (yours will differ):
 
@@ -1485,17 +1519,22 @@ delegation:
     wake_child:
       placement:
         main_train: pool     # results of a main-branch train; the only type that can say pool
-      pool_profile: helper   # required for pool: the worker profile whose settings and logins the host is sent
+      pool_profile: helper   # required for pool: the worker profile whose settings the host is sent, and the login of the child's model routes
 ```
 
 Both settings are read from the gateway's own `config.yaml`, also for a chat of another profile.
+Nothing else of the profile's `.env` is sent, so a pool child has no memory store, and a web
+search backend that needs a key does not work in it. Its processes start with a fixed list of the
+host's environment variables.
 A pool child reads the card first, in code. Its only board tools are `kanban_show`,
 `kanban_attachments` and `kanban_attachment_read`, and its answer
 is one record on the card (`boomerang_helper_answer`) that names the newest card event it saw.
 The gateway applies the answer once, and only if nothing that matters has happened to the card
 since: a status change, a send-back, a new PR head, or a comment by a person or a worker. An
 answer that came too late goes to the chat as a reading, marked `card moved since` (or `PR head could not be read`). The child
-is ended 10 minutes after it got its host, does not count against `max_concurrent`, and
+may run on any ready pool host with either of the last two deployed versions, so a deploy that has
+not reached every host yet does not hold it up; when no host is free within a minute, the reason says
+how many hosts had which version. It is ended 10 minutes after it got its host, does not count against `max_concurrent`, and
 survives a gateway restart. When there is no answer, the event goes to the chat as it is, under
 `no helper answer: <reason>`. `<HERMES_HOME>/logs/kanban-helpers.log` has one line at each
 start and end, with the host and the seconds per model call and per tool call. To go back, set
@@ -2458,6 +2497,7 @@ Every transition appends a row to `task_events`. Each row carries an optional `r
 | `assigned` | `{assignee}` | Assignee changed (including unassignment). |
 | `edited` | `{fields}` | Title or body updated. |
 | `reprioritized` | `{priority}` | Priority changed. |
+| `attachment_read` | `{attachment_id, by, session}` | `kanban_attachment_read` returned an attachment's bytes (one event per call, so one per range). `by` is the reader's profile, `session` its session id or `null`. A refused read writes none, and neither does a download from the dashboard. |
 | `status` | `{status}` | Dashboard drag-drop wrote a status directly (e.g. `todo → ready`). Carries the `run_id` of the run that was reclaimed when dragging off `running`; otherwise `run_id` is NULL. |
 
 **Worker telemetry** (about the execution process, not the logical task):
