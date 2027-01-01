@@ -1,0 +1,268 @@
+"""With cron records on, a load that refuses leaves the store as it found it and names every job it could read.
+
+Every combination of a jobs.json, a jobs.runtime.json and a database below is one store on disk; each is loaded in all
+three record modes."""
+import functools
+import json
+import shutil
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from cron import jobs as cj
+from cron import runtime_state as rs
+
+RAN = {"next_run_at": "2099-01-01T00:00:00+00:00", "last_run_at": "2026-01-01T00:00:00+00:00"}
+MODES = [("only", "1"), ("both", "1"), ("both", "0")]
+
+
+def _job(jid, **over):
+    return {"id": jid, "name": jid, "prompt": "do it", "schedule": {"kind": "interval", "minutes": 5},
+            "repeat": {"times": None}, "enabled": True, "state": "scheduled", **over}
+
+
+A, B = _job("job-a", **RAN), _job("job-b")  # job-b never ran
+AB = {"job-a", "job-b"}
+
+
+def _text(value):
+    return json.dumps(value).encode()
+
+
+# name -> (bytes, the ids a reader of the file gets)
+JOBS_FILES = {
+    "intact": (_text({"jobs": [A, B]}), AB),
+    "never-run": (_text({"jobs": [B]}), {"job-b"}),
+    "names-a-save": (_text({"jobs": [A, B], "runtime_gen": "g"}), AB),
+    "truncated": (_text({"jobs": [A, B]})[:-40], set()),
+    "missing": (None, set()),
+    "empty-list": (_text({"jobs": []}), set()),
+    "bare-list": (_text([A, B]), AB),
+    "jobs-is-text": (_text({"jobs": "bad"}), set()),
+    "number": (b"5", set()),
+    "duplicate-ids": (_text({"jobs": [A, B, A]}), AB),
+    "map": (_text({"jobs": {"job-a": A, "job-b": B}}), AB),
+    "map-with-junk": (_text({"jobs": {"job-a": A, "job-b": "junk"}}), AB),
+}
+MIRRORS = {
+    "none": (None, set()),
+    "agrees": (_text({"jobs": [A, B]}), AB),
+    "other-job": (_text({"jobs": [A, _job("mirror-job", **RAN)]}), {"job-a", "mirror-job"}),
+    "truncated": (_text({"jobs": [A, B]})[:-40], set()),
+    "map": (_text({"jobs": {"mirror-job": _job("mirror-job")}}), {"mirror-job"}),
+}
+
+
+def _row(conn, jid):
+    conn.execute("INSERT INTO job_runtime VALUES (?, ?, NULL, NULL, 1)", (jid, json.dumps(RAN)))
+
+
+def _local(conn, jid):
+    conn.execute("INSERT INTO job_local(job_id, definition_json, at) VALUES (?, ?, '1')", (jid, json.dumps(_job(jid))))
+
+
+def _staged(conn, gen, jid, fields, published=None):
+    conn.execute("INSERT INTO pending_runtime(gen, job_id, fields, staged_at, published_at) VALUES (?, ?, ?, 1, ?)",
+                 (gen, jid, fields, published))
+
+
+def _torn_pause(conn, jid):
+    conn.execute('INSERT INTO job_override(job_id, "group", value_json, at, base_digest) '
+                 "VALUES (?, 'pause', 'torn', '1', 'old')", (jid,))
+
+
+# name -> (what the database says, its ids, those of them that an accepted load does not return)
+CONTENTS = {
+    "row": (lambda c: (_row(c, "job-a"), _row(c, "row-job")), {"job-a", "row-job"}, set()),
+    "known-row": (lambda c: _row(c, "job-a"), {"job-a"}, set()),
+    "local": (lambda c: _local(c, "local-job"), {"local-job"}, set()),
+    "unreadable-pause": (lambda c: _torn_pause(c, "job-b"), {"job-b"}, {"job-b"}),
+    "removed": (lambda c: (_local(c, "job-b"), c.execute("INSERT INTO job_retired(job_id, at) VALUES ('job-b', '1')")),
+                {"job-b"}, {"job-b"}),
+    "save-not-finished": (lambda c: _staged(c, "g", "staged-job", json.dumps(RAN)), {"staged-job"}, {"staged-job"}),
+    "save-unreadable": (lambda c: (_row(c, "job-a"), _staged(c, "h", "staged-job", "torn", 1)),
+                        {"job-a", "staged-job"}, {"staged-job"}),
+}
+LAYOUTS = ("rollback", "wal", "wal-log-left", "wal-log-and-index-left")
+OLD_SCHEMA = """CREATE TABLE job_runtime(job_id TEXT PRIMARY KEY, fields TEXT NOT NULL, fire_claim_owner TEXT,
+                run_claim_owner TEXT, updated_at REAL NOT NULL);
+                CREATE TABLE pending_runtime(gen TEXT, job_id TEXT, fields TEXT, PRIMARY KEY(gen, job_id));"""
+
+
+def _database(folder: Path, content, layout, schema=rs._SCHEMA):
+    """``{suffix: bytes}`` of a database no process has open; the ``-left`` layouts are what a killed one leaves."""
+    folder.mkdir()
+    path = folder / "db"
+    conn = sqlite3.connect(path, isolation_level=None)
+    if layout != "rollback":
+        conn.execute("PRAGMA journal_mode=WAL")
+    conn.executescript(schema)
+    content(conn)
+    if "left" not in layout:
+        conn.close()
+    files = {f.name[2:]: f.read_bytes() for f in folder.iterdir()}
+    conn.close()
+    if layout == "wal-log-left":
+        del files["-shm"]
+    return files
+
+
+GROUPS = (*CONTENTS, "other")
+
+
+def _databases(folder: Path, group):
+    """name -> (files, ids, those an accepted load does not return)"""
+    folder.mkdir()
+    if group != "other":
+        content, ids, unlisted = CONTENTS[group]
+        return {f"{group}/{layout}": (_database(folder / layout, content, layout), ids, unlisted) for layout in LAYOUTS}
+    row, ids, _ = CONTENTS["row"]
+    whole = _database(folder / "whole", row, "rollback")[""]
+    return {"none": ({}, set(), set()),
+            "old-schema": (_database(folder / "old", row, "wal", OLD_SCHEMA), ids, set()),
+            "garbage": ({"": b"not a database" * 30}, set(), set()),
+            "truncated": ({"": whole[:5000]}, set(), set())}
+
+
+def _stores(folder: Path, groups=GROUPS):
+    """``(name, files, ids that can be read, those of them an accepted load does not return)``"""
+    folder.mkdir()
+    for group in groups:
+        for db_name, (database, db_ids, unlisted) in _databases(folder / group, group).items():
+            for file_name, (jobs, file_ids) in JOBS_FILES.items():
+                for mirror_name, (mirror, mirror_ids) in MIRRORS.items():
+                    files = {rs.DB_NAME + end: data for end, data in database.items()}
+                    files |= {name: data for name, data in (("jobs.json", jobs), (rs.RUNTIME_MIRROR_NAME, mirror))
+                              if data is not None}
+                    yield (f"jobs.json {file_name}, mirror {mirror_name}, database {db_name}", files,
+                           file_ids | mirror_ids | db_ids, unlisted)
+
+
+def _everything(home: Path):
+    """Every path under *home*, with the bytes of the files."""
+    return {str(p.relative_to(home)): p.read_bytes() if p.is_file() else None for p in home.rglob("*")}
+
+
+@pytest.fixture
+def records_on(monkeypatch):
+    monkeypatch.setattr("cron.env_settings.launch_only_settings", lambda *_: [])
+    # Asked once per home, and this file has thousands: 15 ms each on a host with many mounts.
+    monkeypatch.setattr("hermes_platform.host.runtime._container_files_present", lambda: False)
+
+    def switch(home, mode="only", definitions_only="1"):
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        monkeypatch.setenv("HERMES_CRON_OVERRIDES", mode)
+        monkeypatch.setenv("HERMES_CRON_DEFINITIONS_ONLY", definitions_only)
+    return switch
+
+
+def _write(home: Path, files):
+    (home / "cron").mkdir(parents=True)
+    for name, data in files.items():
+        (home / "cron" / name).write_bytes(data)
+
+
+@pytest.mark.parametrize("mode,definitions_only", MODES)
+@pytest.mark.parametrize("group", GROUPS)
+def test_refused_load_changes_nothing_and_names_every_job(tmp_path, records_on, monkeypatch, group, mode,
+                                                          definitions_only):
+    """1,920 stores in each of the three modes, 5,760 loads. No exception for the lock file, the -wal or the -shm:
+    what was not there before is not there after. Only ids a parser can get count, so none from a truncated file."""
+    monkeypatch.setattr(cj.logger, "disabled", True)
+    touched, unnamed, lost, refused, loaded = [], [], [], 0, 0
+    for n, (name, files, ids, unlisted) in enumerate(_stores(tmp_path / "databases", [group])):
+        home = tmp_path / str(n)
+        _write(home, files)
+        records_on(home, mode, definitions_only)
+        before = _everything(home)
+        try:
+            jobs = cj.load_jobs()
+        except RuntimeError as exc:
+            refused += 1
+            after = _everything(home)
+            if after != before:
+                touched.append((name, [k for k in before.keys() | after.keys() if before.get(k, 0) != after.get(k, 0)]))
+            if missing := {jid for jid in ids if jid not in str(exc)}:
+                unnamed.append((name, missing, str(exc)))
+        else:
+            loaded += 1
+            if missing := ids - {j["id"] for j in jobs} - unlisted:
+                lost.append((name, missing))
+        shutil.rmtree(home)
+    assert refused + loaded == len(LAYOUTS) * len(JOBS_FILES) * len(MIRRORS) and refused
+    assert (len(touched), len(unnamed), len(lost)) == (0, 0, 0), (touched[:3], unnamed[:3], lost[:3])
+
+
+LOST_A_JOB = {"jobs.json": _text({"jobs": [B]}), rs.RUNTIME_MIRROR_NAME: _text({"jobs": [A, B]})}
+
+
+def test_refused_load_of_a_store_that_has_a_lock_file(tmp_path, records_on):
+    """The usual case: another process may be writing, so the load waits for the lock before it judges."""
+    _write(tmp_path, {**LOST_A_JOB, ".jobs.lock": b""})
+    (tmp_path / "cron/output").mkdir()
+    records_on(tmp_path)
+    before = _everything(tmp_path)
+    with pytest.raises(RuntimeError, match="job-a"):
+        cj.load_jobs()
+    assert _everything(tmp_path) == before
+
+
+def test_a_writer_that_comes_during_the_first_look_is_waited_for(tmp_path, records_on, monkeypatch):
+    _write(tmp_path, LOST_A_JOB)
+    records_on(tmp_path)
+    judge = cj._refuse_lossy_repair
+
+    def writer_finishes_first(data, jobs):
+        monkeypatch.setattr(cj, "_refuse_lossy_repair", judge)
+        (tmp_path / "cron/.jobs.lock").touch()
+        (tmp_path / "cron/jobs.json").write_bytes(_text({"jobs": [A, B]}))
+        judge(data, jobs)
+    monkeypatch.setattr(cj, "_refuse_lossy_repair", writer_finishes_first)
+    assert {j["id"] for j in cj.load_jobs()} == AB
+
+
+def test_reading_beside_a_process_that_writes(tmp_path):
+    """The reader sees what is committed, and neither that process nor a later writer here is made read-only."""
+    child = """
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1], isolation_level=None)
+c.execute("PRAGMA journal_mode=WAL"); c.executescript(sys.argv[2])
+for jid in ("one", "two"):
+    c.execute("INSERT INTO job_runtime VALUES (?, '{}', NULL, NULL, 1)", (jid,))
+    print(jid, flush=True); sys.stdin.readline()
+"""
+    with subprocess.Popen([sys.executable, "-c", child, str(rs.db_path(tmp_path)), rs._SCHEMA], text=True,
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+        for seen in ({"one"}, {"one", "two"}):
+            assert proc.stdout.readline()
+            with rs.reading(tmp_path) as conn:
+                assert set(rs._rows_of(conn)) == seen
+                if "two" in seen:
+                    rs.write_rows(tmp_path, {"three": RAN})
+            proc.stdin.write("\n")
+            proc.stdin.flush()
+        assert proc.wait(timeout=30) == 0
+    assert set(rs.read_all(tmp_path)) == {"one", "two", "three"}
+
+
+@pytest.mark.parametrize("mode,definitions_only", MODES)
+@pytest.mark.parametrize("source", ["jobs.json", rs.RUNTIME_MIRROR_NAME])
+@pytest.mark.parametrize("wrap", [lambda jobs: {"jobs": jobs}, lambda jobs: jobs, lambda jobs: {"jobs": [*jobs, jobs[1]]},
+                                  lambda jobs: {"jobs": {j["id"]: j for j in jobs}}])
+def test_job_hidden_by_an_unreadable_pause_keeps_its_runtime(tmp_path, records_on, mode, definitions_only, source, wrap):
+    """b829290edfc9, 50264f633e35: it has no row, so the file a repair strips or the mirror a flush rewrites has the
+    only copy."""
+    plain = {k: v for k, v in A.items() if k not in RAN}
+    _write(tmp_path, {"jobs.json": _text(wrap([A if source == "jobs.json" else plain, B])),
+                      **({source: _text({"jobs": [A, B]})} if source != "jobs.json" else {})})
+    records_on(tmp_path, mode, definitions_only)
+    with rs.transaction(tmp_path / "cron") as conn:
+        _torn_pause(conn, "job-a")
+    assert [j["id"] for j in cj.load_jobs()] == ["job-b"]
+    cj.maybe_flush_runtime_mirror(force=True)
+    with rs.transaction(tmp_path / "cron") as conn:
+        conn.execute("DELETE FROM job_override")
+    assert cj.get_job("job-a").items() >= RAN.items()
