@@ -1464,9 +1464,10 @@ class _Switch:
     # validation (``_refuse_unknown_slash_prefix``) instead of persisting ``<current>/X/model``.
     unknown_slash_prefix: str = ""
     typed_colon_id: str = ""  # step c's input (``qwen:7b``), restored when the server lists only that
-    # The typed name no provider plugin has answered for yet (``provider_seam.UNANSWERED``): it may be a
-    # provider name a plugin refuses. Judged after validation (``_refuse_unanswered_name``).
+    probe_id: str = ""  # ``new_model`` as validated: a slot's current id
+    # A typed name that got a ``provider_seam.NO_ANSWER``, and which: see ``_refuse_unanswered_name``.
     unanswered_name: str = ""
+    no_answer: str = ""
 
     def fail(self, message: str, **fields) -> ModelSwitchResult:
         return ModelSwitchResult(success=False, is_global=self.is_global, error_message=message, **fields)
@@ -1919,12 +1920,12 @@ def _validate_switch(st: _Switch) -> Optional[ModelSwitchResult]:
     from hermes_cli.model_registry import slot_resolve
     slot_id, slot = slot_resolve(st.new_model)
     if slot:
-        probe_id = normalize_model_for_provider(slot_id, st.target_provider)
+        st.probe_id = normalize_model_for_provider(slot_id, st.target_provider)
     else:
-        st.new_model = probe_id = normalize_model_for_provider(st.new_model, st.target_provider)
+        st.new_model = st.probe_id = normalize_model_for_provider(st.new_model, st.target_provider)
 
     from hermes_cli.chat_catalog import is_known_non_chat_model
-    if is_known_non_chat_model(probe_id):
+    if is_known_non_chat_model(st.probe_id):
         return st.fail(
             f"`{st.new_model}` is a generation model and cannot be used for chat. "
             "Pick a chat model, or use image generation for image models.",
@@ -1956,8 +1957,8 @@ def _validate_switch(st: _Switch) -> Optional[ModelSwitchResult]:
             raise _SkipCatalogProbe
         validation, as_typed = verdict_or_typed(lambda model_id: _models_facade._validate_requested_model_seam()(
             model_id, validate_as, api_key=st.api_key, base_url=st.base_url,
-            api_mode=st.api_mode or None, headers=headers), probe_id, "" if st.provider_changed else st.typed_colon_id)
-        st.new_model = as_typed or st.new_model
+            api_mode=st.api_mode or None, headers=headers), st.probe_id, "" if st.provider_changed else st.typed_colon_id)
+        st.new_model, st.probe_id = as_typed or st.new_model, as_typed or st.probe_id
     except _SkipCatalogProbe:
         validation = {"accepted": True, "persist": True, "recognized": False, "message": None}
     except Exception as e:
@@ -2008,27 +2009,26 @@ def _refuse_unknown_slash_prefix(st: _Switch) -> Optional[ModelSwitchResult]:
 
 
 def _refuse_unanswered_name(st: _Switch) -> Optional[ModelSwitchResult]:
-    """COMMON PATH part 2c (t_ad106364): the provider table was still being read when the name was looked
-    up, so a plugin's refusal may be missing. Refuse a name that fell through to a model id on the current
-    provider unless an alias, a catalog or the user's config vouches for that id."""
+    """COMMON PATH part 2c (t_ad106364): no plugin answered for the name in time, so its refusal may be missing. Refuse
+    a name that became a model id on the current provider unless an alias, a catalog or the config lists that id."""
     if not st.unanswered_name or st.explicit_provider or st.resolved_alias or st.target_provider != st.current_provider:
         return None
-    from hermes_cli.models import _model_in_provider_catalog, _provider_keys
+    from hermes_cli.models_detect import static_catalog_lists
     name = st.unanswered_name
     # OpenCode ids lose any ``prefix/``: what vouches for the rest says nothing about a prefix nobody knows.
     unknown_prefix_dropped = (
-        name != st.raw_input.strip() and not st.new_model.lower().startswith(name.lower())
+        name != st.raw_input.strip() and not re.match(rf"{re.escape(name)}([:/]|$)", st.probe_id, re.I)
         and not is_known_vendor_namespace(name)
         and resolve_provider_full(name, st.user_providers, st.custom_providers) is None)
     if not unknown_prefix_dropped and (
             st.validation.get("recognized")
-            or _model_in_provider_catalog(st.new_model.lower(), _provider_keys(st.target_provider))
-            or _config_declares_model(
-                st.new_model, st.target_provider, st.base_url, st.user_providers, st.custom_providers)):
+            or static_catalog_lists(st.probe_id, st.target_provider)
+            or any(_config_declares_model(model, st.target_provider, st.base_url, st.user_providers, st.custom_providers)
+                   for model in (st.new_model, st.probe_id))):
         return None
     return st.fail_on_target(
-        f"Could not check whether '{st.unanswered_name}' is a provider: {provider_seam.UNANSWERED}. No model "
-        f"switch was made. Try again, or name the provider with --provider {st.current_provider} if it is a model id.")
+        f"Could not check whether '{name}' is a provider: {st.no_answer}. No model switch was made. "
+        f"{provider_seam.NO_ANSWER[st.no_answer]}. If it is a model id, add --provider {st.current_provider}.")
 
 
 def _opencode_api_mode(provider: str, model: str, api_key: str) -> str:
@@ -2149,8 +2149,8 @@ def switch_model(
     _typed = re.split(r"[:/]", st.new_model, maxsplit=1)
     _typed_name = explicit_provider or (_typed[0] if len(_typed) > 1 else (st.new_model or None))
     refusal = provider_seam.refresh("typed", _typed_name)
-    if refusal is provider_seam.UNANSWERED:
-        st.unanswered_name = _typed_name or ""
+    if refusal and refusal in provider_seam.NO_ANSWER:
+        st.unanswered_name, st.no_answer = _typed_name or "", refusal
     elif refusal:
         # t_f1cd7951: a plugin recognised the typed name as a provider name it will not serve.
         # Refuse here; otherwise a bare token falls through to PATH B as a model id on the
