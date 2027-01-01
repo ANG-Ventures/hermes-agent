@@ -1777,6 +1777,10 @@ def _write_action(kb: Any, conn: Any, entry: dict, verdict: dict) -> Optional[st
         if not ok:
             raise RuntimeError(f"request_changes refused: {detail}")
 
+    if action in wake_wide.ACTIONS:
+        verdict["_plan"] = wake_wide.plan(kb, conn, entry, verdict)
+        if why := _moved(entry, kb, conn, action):   # the closer's answer takes seconds
+            raise RuntimeError(why)
     with kb.mutation_actor(session_ids=[], profile="default", surface="gateway"):
         if action in wake_wide.ACTIONS:
             wake_wide.write(kb, conn, entry, verdict, summary)
@@ -2188,16 +2192,6 @@ def _execute_verdict(entry: dict, child_final_message: Any, *, state: Optional[B
                 why = f"approve guard failed: {type(exc).__name__}: {exc}"
             if why:
                 return _yes_surface(live, action, why, summary, finding)
-        if action in wake_wide.ACTIONS:
-            try:
-                verdict["_plan"] = wake_wide.plan(kb, conn, live, verdict)
-            except wake_wide.Refused as exc:
-                return _yes_surface(live, action, str(exc), summary, finding)
-            except Exception as exc:  # health: allow BLE001 -- a check that failed is no permission
-                return _yes_surface(live, action, f"check failed: {type(exc).__name__}: {exc}", summary, finding)
-            why = _moved(live, kb, conn, action)   # the closer's answer takes seconds
-            if why:
-                return {"ok": False, "action": action, "reason": why, "summary": summary, **finding}
         if action in ("redispatch", "retry"):
             task = kb.get_task(conn, live["task_id"])
             if kb._operator_todo(task):  # noqa: SLF001
@@ -2218,7 +2212,7 @@ def _execute_verdict(entry: dict, child_final_message: Any, *, state: Optional[B
         state.update_claim(key, state=STATE_EXECUTING, action=action)               # RC-5 (1)
         try:
             why_waits = _write_action(kb, conn, live, verdict)                      # RC-5 (2)
-        except _YesRefused as exc:
+        except (_YesRefused, wake_wide.Refused) as exc:
             state.update_claim(key, state=STATE_RUNNING)
             return _yes_surface(live, action, str(exc), summary, finding)
         except Exception as exc:
@@ -2230,7 +2224,7 @@ def _execute_verdict(entry: dict, child_final_message: Any, *, state: Optional[B
             # (A failed receipt read escapes to execute_verdict's executor_error: outcome unknown.)
             if _receipt_in(kb.list_events(conn, live["task_id"]), live["delegation_id"]):
                 out["committed"] = True
-            elif action in wake_wide.ACTIONS:   # the board's own words go to the chat
+            elif action in wake_wide.ACTIONS and out["reason"] not in _SUPERSEDE_REASONS:   # the board's own words
                 return _yes_surface(live, action, f"write refused: {exc}", summary, finding)
             return out
     finally:

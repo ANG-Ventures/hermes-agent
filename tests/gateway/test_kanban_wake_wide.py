@@ -287,7 +287,7 @@ def test_a_card_that_moved_while_the_closer_answered_is_not_closed(rig):
 
     rig.mp.setattr(wide, "plan", slow)
     res = _do(entry, "close")
-    assert not res["ok"] and res["reason"] == "state moved" and _status(tid) == "review"
+    assert not res["ok"] and res["reason"] in ah._SUPERSEDE_REASONS and _status(tid) == "review"
 
 
 def test_a_board_that_refuses_passes_its_words_on(rig):

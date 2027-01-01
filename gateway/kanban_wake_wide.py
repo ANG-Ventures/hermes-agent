@@ -16,7 +16,6 @@ comes back to review.
 """
 from __future__ import annotations
 
-import json
 import logging
 import os
 import re
@@ -121,7 +120,7 @@ def plan(kb: Any, conn: Any, entry: dict, verdict: dict) -> Plan:
     if action == PARK:
         return _plan_park(kb, verdict, task)
     if action == RESOLVE:
-        return Plan(obligation=_job_obligation(conn, entry), reason=_line(verdict.get("summary")))
+        return Plan(obligation=_job_obligation(kb, conn, entry), reason=_line(verdict.get("summary")))
     if action == DROP:
         return Plan(lines=_drop_lines(kb, entry, verdict))
     return Plan()
@@ -136,18 +135,16 @@ def _not_stopped(action: str) -> None:
         raise Refused(f"{action} is stopped (state/{STOP_FILES[action]} present or unreadable)")
 
 
-def _event_payload(conn: Any, entry: dict) -> dict:
-    row = conn.execute("SELECT payload FROM task_events WHERE id = ? AND task_id = ?",
-                       (int(entry["event_id"]), entry["task_id"])).fetchone()
-    payload = json.loads(row[0] or "{}") if row else {}
-    return payload if isinstance(payload, dict) else {}
+def _event_payload(kb: Any, conn: Any, entry: dict) -> dict:
+    events = kb.list_events(conn, entry["task_id"])
+    return next((ev.payload for ev in events if ev.id == int(entry["event_id"])), None) or {}
 
 
-def _job_obligation(conn: Any, entry: dict) -> Any:
+def _job_obligation(kb: Any, conn: Any, entry: dict) -> Any:
     """The one open, unheld obligation that the finished job of this event left on this card."""
     from hermes_cli import kanban_work_obligations as obligations
 
-    payload = _event_payload(conn, entry)
+    payload = _event_payload(kb, conn, entry)
     found = None
     if payload.get("source") == "detached-run":
         found = obligations.get_by_source(conn, entry["task_id"], str(payload.get("episode") or ""))
@@ -258,7 +255,7 @@ def _plan_close(kb: Any, conn: Any, entry: dict, verdict: dict, task: Any) -> Pl
     own, why = None, _line(verdict.get(RESOLVE))
     if why:
         _not_stopped(RESOLVE)
-        own = _job_obligation(conn, entry)
+        own = _job_obligation(kb, conn, entry)
     left = [ob.id for ob in obligations.list_obligations(conn, task_id=tid, open_only=True) if not own or ob.id != own.id]
     if left:
         raise Refused(f"the card has an open obligation: {', '.join(left)}")
@@ -273,7 +270,7 @@ def _closer_agrees(kb: Any, conn: Any, entry: dict) -> str:
     """A merged PR of the card, once the card closer has said that it would close the card."""
     from hermes_cli.kanban_open_pr import extract_pr_refs, split_fleet
 
-    tid, event = entry["task_id"], _event_payload(conn, entry)
+    tid, event = entry["task_id"], _event_payload(kb, conn, entry)
     named = f"{event['repo']}#{event['pr']}" if event.get("repo") and event.get("pr") else ""
     recorded = kb._card_recorded_pr_refs(conn, tid)  # noqa: SLF001
     merged = []
