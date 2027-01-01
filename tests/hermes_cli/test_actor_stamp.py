@@ -453,8 +453,7 @@ def test_first_comment_looks_before_the_write_lock(home, board, looks, mode):
     c, tid = board
     rec.switch(home, actors=mode)
     kb.add_comment(c, tid, 'default', 'note')
-    # A coverage comment is also a verdict, whose row is written on every board: its author is proved as well.
-    assert looks == [('worker', False), ('gateway', False)] * (2 if verb == 'send back' else 1)
+    assert looks == [('worker', False), ('gateway', False)]
     assert last(c)[1] == 'gateway'
 
 
@@ -523,7 +522,8 @@ def test_a_verb_that_comments_looks_before_the_write_lock(board, looks, verb):
                                      session_ref=kb.derive_session_ref('s'), human_mirror=('fix', None))
         assert ok, why
         assert [r[3] for r in rows(c)] == ['gateway'] * 2
-    assert looks == [('worker', False), ('gateway', False)]
+    # A coverage comment is also a verdict, whose row is written on every board: its author is proved as well.
+    assert looks == [('worker', False), ('gateway', False)] * (2 if verb == 'send back' else 1)
     assert last(c)[1] == 'gateway'
 
 

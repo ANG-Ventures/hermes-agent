@@ -1048,7 +1048,7 @@ def test_no_line_of_a_record_function_can_fail_a_board_verb_in_shadow(home, conn
     rec.switch(home, reviews="off")
     tid = before(conn)
     want = result(tid, verb(conn, tid))
-    rec.switch(home, reviews="shadow")
+    rec.switch(home, reviews="shadow", mandatory_writes="shadow")
     codes, lines = set(), []
 
     def mine(frame, event, _arg):
@@ -1084,6 +1084,7 @@ def test_no_line_of_a_record_function_can_fail_a_board_verb_in_shadow(home, conn
     assert at > 3 and name in codes and f"{name}.<locals>.rows" in codes
 
 
+@pytest.mark.usefixtures("older_writers")
 @pytest.mark.parametrize("name", ["reviews", "prs"])
 def test_prepare_never_calls_its_function_with_the_switch_off(home, name):
     called = []
@@ -1093,6 +1094,7 @@ def test_prepare_never_calls_its_function_with_the_switch_off(home, name):
     assert kr.prepare(name, lambda: called.append(1) or "read") == "read" and called == [1]
 
 
+@pytest.mark.usefixtures("older_writers")
 def test_a_connection_older_than_the_switch_leaves_a_raw_move_to_the_next_verb(home):
     """``install_session`` decides as the connection opens. An end is found by any later verb; a raw entry is not a
     review of its own until a verb hands the card over, which is why the switch needs a restart of every writer."""
@@ -1118,7 +1120,7 @@ def test_a_connection_older_than_the_switch_leaves_a_raw_move_to_the_next_verb(h
 def test_a_cycle_closes_with_its_verdict_or_not_at_all(home, conn, caplog, mode, how, table, verb):
     tid = _in_review(conn)
     conn.execute(f"CREATE TRIGGER no BEFORE {verb} ON {table} BEGIN SELECT RAISE(ABORT, 'no'); END")
-    rec.switch(home, reviews=mode)
+    rec.switch(home, reviews=mode, mandatory_writes=mode)
 
     def leave():
         if how == "raw":
@@ -1140,8 +1142,9 @@ def test_a_cycle_closes_with_its_verdict_or_not_at_all(home, conn, caplog, mode,
         assert _verdicts(conn, "verdict", "cycle_id") == [("no_verdict", 1), ("approve", None)]
 
 
-def test_a_cycle_does_not_close_without_the_verdict_table(conn):
+def test_a_cycle_does_not_close_without_the_verdict_table(home, conn):
     tid = _in_review(conn)
+    rec.switch(home, mandatory_writes="shadow")
     conn.execute("DROP TABLE pr_verdicts")
     conn.execute("UPDATE tasks SET status = 'blocked' WHERE id = ?", (tid,))
     assert kb.get_task(conn, tid).status == "blocked" and _cycles(conn) == [("worker", "human:one", None)]
