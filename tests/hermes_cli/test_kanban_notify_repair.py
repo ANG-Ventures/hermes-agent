@@ -39,7 +39,7 @@ def test_a_removed_command_names_what_replaced_it(boards, capsys, argv, left):
     assert _cli(*argv) == 2
     out, err = capsys.readouterr()
     assert out == "" and len(err.splitlines()) == 1
-    assert "was removed" in err and "backfill-homes" in err and left in err
+    assert "was removed" in err and "backfill-homes" in err and "open cards only" in err and left in err
     with kb.connect_closing() as conn:
         assert list(conn.iterdump()) == before
 
@@ -59,3 +59,16 @@ def test_dedupe_report_of_every_board(boards, capsys):
         assert _cli("notify-repair", "--dedupe", "--apply", "--all-boards", "--json") == 0
         assert json.loads(capsys.readouterr().out) == {
             "apply": True, "cards": len(want), "dropped": len(want), "failed": [], "rows": want}
+
+
+def test_dedupe_text_report_lists_every_card(boards, capsys):
+    tids = []
+    with kb.connect_closing() as conn:
+        for title in ("first", "second"):
+            tids.append(kb.create_task(conn, title=title, assignee="worker"))
+            for chat in ("100", "101"):
+                kbn.add_notify_sub(conn, task_id=tids[-1], platform="discord", chat_id=chat, chat_type="group", also=True)
+    assert _cli("notify-repair", "--dedupe", "--board", "default") == 0
+    out = capsys.readouterr().out
+    assert "2 card(s)" in out
+    assert [tid for tid in tids if f"  {tid}  keep discord:100" not in out] == []
