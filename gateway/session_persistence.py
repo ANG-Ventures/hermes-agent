@@ -1347,10 +1347,9 @@ class SessionPersistenceMixin(SessionStoreHost):
             file.loaded = file.on_disk = file_version(raw)
             data = json.loads(raw.decode("utf-8-sig"))
             self._note_file_only_routes(data, in_db, db_read=db_loaded)
-            if db_loaded:
-                if self._loaded_a_finished_file():
-                    return retired
-                self._state.file_offs_over_loaded(entries, held)
+            if db_loaded and self._loaded_a_finished_file():
+                return retired
+            self._state.file_offs_over_loaded(entries, held)  # state.db's rows, none if it was not read
             imported = 0
             for key, entry_data in data.items():
                 # "_"-prefixed keys are sentinels (e.g. "_README"). A held unparsed DB row is the newer copy too.
