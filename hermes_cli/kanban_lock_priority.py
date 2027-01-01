@@ -1,4 +1,5 @@
-"""A macOS worker in the Utility tier runs at normal speed while it holds a board's write lock (t_6ed5ec48).
+"""A macOS worker in the Utility tier runs at normal speed while it holds a board's write lock (t_6ed5ec48), or the
+writer mutex of a session store (``persistence/sqlite/_state/write.py``, t_45dbc53f).
 
 ``taskpolicy -c utility`` (``kanban.worker_cpu_priority: background``) and launchd's default process type both put a
 ceiling on the whole process: priority 20 of 63. A busy Mac pauses such a thread for up to seconds, and when it holds
@@ -148,6 +149,10 @@ class Lift:
     def end(self) -> None:
         """Back to the tier the process was started in. Safe to call again."""
         self._restore()
+        self.detach()
+
+    def detach(self) -> None:
+        """Take the progress handler off the connection; the thread stays lifted until ``end``."""
         conn, self._conn = self._conn, None
         if conn is not None and self.applied:
             conn.set_progress_handler(None, 0)

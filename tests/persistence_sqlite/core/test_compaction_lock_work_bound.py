@@ -102,9 +102,9 @@ def _steps_under_lock(db: StoreHolder, monkeypatch, write) -> int:
         steps[0] += 1
         return 0
 
-    def on_start(db_path, op):
+    def on_start(db_path, op, **kw):
         db._conn.set_progress_handler(tick, 1)
-        return started(db_path, op)
+        return started(db_path, op, **kw)
 
     def on_end(token):
         db._conn.set_progress_handler(None, 0)
