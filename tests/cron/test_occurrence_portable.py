@@ -494,7 +494,7 @@ def test_a_short_key_line_in_a_longer_prompt_beside_an_end_refuses_and_names_the
 
 
 def test_many_key_lines_beside_other_text_refuse_in_linear_time(tmp_path):
-    # Each line of 64 characters could be cut in 188 ways: three lines and a word took 6 s, four take 20 minutes.
+    # Each line of 64 characters could be cut in 188 ways: three lines and a word took 6 s, and each more line 188 times as long.
     # A subprocess with a hard timeout, because an in-process regex cannot be interrupted.
     prompts = ["\n".join([KEY_PARTS[0], *[KEY_PARTS[1]] * 50, "and report"]), KEY_PARTS[2]]
     (tmp_path / "cron").mkdir()
