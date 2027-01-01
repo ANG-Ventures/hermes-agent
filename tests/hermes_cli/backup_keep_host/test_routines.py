@@ -492,11 +492,50 @@ def test_an_incomplete_backup_is_no_replacement_for_an_agent(homes, monkeypatch,
     assert "Incomplete backup: 1 file(s)" in _refused(monkeypatch, capsys, dst, archive)
 
 
+def _entry_by_the_printed_commands(message: str, home: Path, job_id: str) -> dict:
+    """The job's entry, found by running the git commands of *message* in *home*, in the order they are given."""
+    import re
+    import shlex
+    import subprocess
+
+    def jobs(command: str) -> list[dict]:
+        return json.loads(run(command))["jobs"]
+
+    def run(command: str) -> str:
+        return subprocess.run(shlex.split(command), cwd=home, check=True, capture_output=True, encoding="utf-8").stdout
+
+    head, find, show = re.findall(r"`(git [^`]+)`", message)
+    listed = [job for job in jobs(head) if job["id"] == job_id]
+    if not listed:
+        listed = [job for job in jobs(show.replace("<commit>", run(find).strip())) if job["id"] == job_id]
+    return listed[0]
+
+
+@pytest.mark.parametrize("home", ["", "dotfiles/.hermes"], ids=["home-is-the-repository", "home-inside-one"])
+@pytest.mark.parametrize("committed", [True, False], ids=["removal-committed", "removal-not-committed"])
+@pytest.mark.parametrize("job_id", ["a1b2c3", "ace's nightly; check"])
+def test_the_printed_git_commands_find_the_entry(tmp_path, home, committed, job_id):
+    import subprocess
+
+    from cron.runtime_state import no_definition_message
+
+    def commit() -> None:
+        for args in (["add", "-f", "."], ["commit", "-qm", "jobs"]):
+            subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args], cwd=tmp_path, check=True)
+
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    kept, gone = {"id": "kept"}, {"id": job_id, "prompt": "Check."}
+    for jobs, commits in (([kept], True), ([kept, gone], True), ([kept], committed)):
+        _write(tmp_path / home, "cron/jobs.json", json.dumps({"jobs": jobs}))
+        if commits:
+            commit()
+    message = no_definition_message(job_id, tmp_path / home / "cron/jobs.json")
+    assert _entry_by_the_printed_commands(message, tmp_path / home, job_id) == gone
+
+
 def test_an_import_job_whose_definition_is_only_in_git_says_how_to_get_it_back(homes, monkeypatch):
     """Prism 9ecacc46087e: a sender with records off has it in ``jobs.runtime.json`` alone, which no import
     brings. The commands the refusal names work as printed."""
-    import re
-    import shlex
     import subprocess
 
     from cron import jobs as cron_jobs
@@ -527,10 +566,7 @@ def test_an_import_job_whose_definition_is_only_in_git_says_how_to_get_it_back(h
     with pytest.raises(RuntimeError, match="nothing to restore") as refusal:
         cron_jobs.clear_retired_job(gone, by="ace", why="needed")
 
-    find, show = re.findall(r"`git ([^`]+)`", str(refusal.value))
-    commit = git(*shlex.split(find)).strip()
-    listed = json.loads(git(*show.replace("<commit>", commit).split()))["jobs"]
-    entry = next(job for job in listed if job["id"] == gone)
+    entry = _entry_by_the_printed_commands(str(refusal.value), src, gone)
     assert str(dst / "cron/jobs.json") in str(refusal.value)
     doc = json.loads((dst / "cron/jobs.json").read_text())
     doc["jobs"].append(entry)
