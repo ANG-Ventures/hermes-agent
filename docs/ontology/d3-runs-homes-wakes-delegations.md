@@ -201,7 +201,7 @@ One hole remains: a task variable with no owner stamp counts as authority. See d
 
 **Handle:** `BoardRef(board_id, slug, db_path, state_dir)`. Sweeps yield refs, and `connect()` accepts one. A ref already names its file, so there is no slug to resolve again and no pin to contradict. The dispatcher adds the board id to the worker's environment. On connect, a worker whose pinned file holds another id is refused.
 
-**Deleted (D3-23, three parts: PR 2143, PR 2936 and the one that removed it).** The sweep exemption in `kanban_db.py`: a marked slug type, a thread-local scope and a marking iterator. A sweep now opens each board by its handle (`kanban_board_ref.swept`). What still has only a board's name in a machine flow (the dispatcher's probes after its tick, a claimed delivery's wake) opens it under `pin_first_board_resolution()`.
+**Deleted (D3-23, three parts: PR 2143, PR 2936, PR 2980).** The sweep exemption in `kanban_db.py`: a marked slug type, a thread-local scope and a marking iterator. A sweep now opens each board by its handle (`kanban_board_ref.swept`). What still has only a board's name in a machine flow (the dispatcher's probes after its tick, a claimed delivery's wake) opens it under `pin_first_board_resolution()`.
 
 **Must stay.** The live-board write refusals, the sandbox variable, the pin's precedence, and `_refuse_if_pin_contradicts_board_arg` for callers that still pass a bare slug. The alias map is empty today; it stays as the lookup for old slugs. The layout of `default` is decision 6.
 
