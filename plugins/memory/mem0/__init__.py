@@ -47,7 +47,7 @@ from . import attribution, conclude_gate, config_schema, confirmation
 from .dedup_embed import dedup_embed
 from . import gbrain_recall, gbrain_tools
 from .turn_search import _TurnSearch
-from . import history_hint, learned_date, near_duplicate, owner_rule, save_text, tool_names
+from . import history_hint, learned_date, near_duplicate, owner_rule, save_text, source_message, tool_names
 from .rerank_guard import (
     RERANK_BUILTIN,
     RERANK_OFF,
@@ -2733,7 +2733,7 @@ class Mem0MemoryProvider(MemoryProvider):
     def sync_turn(self, user_content: str, assistant_content: str, *, session_id: str = "",
                   turn_user_at: Optional[float] = None, turn_author: Optional[Dict[str, Any]] = None,
                   turn_is_machinery: bool = False, turn_speakers: Optional[List[Dict[str, Any]]] = None,
-                  turn_shared: bool = False) -> None:
+                  turn_shared: bool = False, turn_message: Optional[Dict[str, Any]] = None) -> None:
         """Enqueue the completed turn for durable, salience-gated, server-side auto-capture.
 
         A-lite: the ONLY synchronous step is a tiny durable enqueue (INV-3, never blocks the turn);
@@ -2770,7 +2770,7 @@ class Mem0MemoryProvider(MemoryProvider):
             # a stable per-turn ordinal so the idempotency key is deterministic across retries
             self._capture_turn_ordinal = getattr(self, "_capture_turn_ordinal", 0) + 1
             try:
-                provenance = self._turn_provenance(session_id, turn_user_at)
+                provenance = source_message.added(self._turn_provenance(session_id, turn_user_at), turn_message if self._capture_provenance else None)
             except Exception as e:  # provenance never costs a capture: enqueue exactly as without it
                 logger.debug("mem0 capture provenance skipped: %s", e)
                 provenance = None
@@ -3035,7 +3035,7 @@ class Mem0MemoryProvider(MemoryProvider):
         shown = r.get("facts") or [{"id": self._mem_id(r), "memory": r.get("memory", "")}]
         best, *others = (owner_rule.noted(f, r.get("metadata"), self._config) for f in shown)
         return {**best, "score": r.get("score", 0), **({"document_id": self._mem_id(r)} if r.get("facts") else {}),
-                **learned_date.field(r, self._config, self._temporal_tz), **({"same_document": others} if others else {})}
+                **learned_date.field(r, self._config, self._temporal_tz), **source_message.field(r, self._config), **({"same_document": others} if others else {})}
 
     @staticmethod
     def _part_of(m: dict) -> dict:

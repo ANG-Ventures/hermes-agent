@@ -333,6 +333,8 @@ def _snapshot_native(runner, event, provenance, fresh_roles=False, encoded_sourc
             envelope['event']['media_filenames'] = list(event.media_filenames)
     if spans := written.envelope_spans(event):  # not part of the retry identity (``vocabulary.retry_input``)
         envelope['written'] = spans
+    if inbound_record.one_message(event):  # nor is this
+        envelope['one_message'] = True
     # Keep the private dispatch key so previously committed text-only rows recover
     # under the same authority; optional media/context fields extend that envelope.
     payload = {'text': event.text, 'native_text_v1': envelope}
@@ -347,6 +349,7 @@ def _snapshot_native(runner, event, provenance, fresh_roles=False, encoded_sourc
             legacy = deepcopy(payload)
             legacy['native_text_v1'].pop('provenance')
             legacy['native_text_v1'].pop('written', None)
+            legacy['native_text_v1'].pop('one_message', None)
             for row in authority_persistence(authority).admissions.list(session_id=entry.session_id, pending_only=False):
                 if row.request_id == event.message_id and row.payload == legacy:
                     return legacy
@@ -383,6 +386,7 @@ def restore_native(payload, runner=None):
                         **deepcopy(envelope['event']))
     if 'written' in envelope:
         event._written = written.from_spans(event.text, envelope['written'])
+    event._one_message = envelope.get('one_message') is True
     from gateway.session_moa_turn import restore_moa_turn
     restore_moa_turn(envelope, event)
     if 'webhook_delivery' in envelope:

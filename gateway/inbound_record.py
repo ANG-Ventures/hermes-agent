@@ -625,7 +625,9 @@ def words_mixed(event: Any) -> bool:
 
 def mark_edited(event: Any) -> None:
     """``/queue edit`` replaced the text of a queued *event*: its record keeps the original words, ``edited``, so they
-    approve nothing. Rebinds a fresh ``metadata`` dict, as ``mark_merged`` does."""
+    approve nothing, and no message said the new text (``one_message``). Rebinds a fresh ``metadata`` dict, as
+    ``mark_merged`` does."""
+    event._one_message = False
     meta = getattr(event, "metadata", None)
     if isinstance(meta, dict) and isinstance(rec := meta.get(KEY), dict):
         event.metadata = {**meta, KEY: {**rec, "edited": True}}
@@ -707,6 +709,28 @@ def _senders(event: Any) -> tuple:
     if name is None and sender_id is not None and sender_id == getattr(source, "user_id", None):
         name = getattr(source, "user_name", None) or None
     return (_sender(source, sender_id, name),)
+
+
+def one_message(event: Any) -> bool:
+    """Whether *event* is one platform message: not a batch, an edited queue item, nor a stored row or a connector's
+    frame that does not say so."""
+    return event._one_message and not event.inbound_merged
+
+
+def turn_message(api: Any, message_id: Any) -> dict[str, Any] | None:
+    """The chat message that opened the turn this context runs, ``{"platform", "chat_id", "message_id"}``, for memory
+    provenance only. None when no message of a chat did, or when it cannot be told which one: a batch, or an event that is
+    not this turn's (*message_id* is the turn's own). A leftover steer's event has no id; the turn's is its record's, which
+    names none for several messages (``leftover_message_id``)."""
+    from gateway.session_context import _SESSION_TURN_EVENT
+    event = _SESSION_TURN_EVENT.get()
+    if (api is not None or message_id is None or event is None or event.internal or not one_message(event)
+            or str(event.message_id or message_id) != str(message_id)):
+        return None
+    source, chat_id = event.source, event.source.chat_id
+    if source.auto_thread_created and str(source.message_id) == str(message_id):
+        chat_id = source.parent_chat_id   # Discord opened the thread for this message, which stands in the channel
+    return {"platform": getattr(source.platform, "value", source.platform), "chat_id": chat_id, "message_id": str(message_id)}
 
 
 def _sender(source: Any, sender_id: Any, name: Any) -> tuple:

@@ -11,6 +11,7 @@ import os
 import re
 from typing import Any, Callable, Mapping
 
+from gateway.inbound_record import one_message
 from gateway.platforms.event import MessageEvent, clean_attachment_filename
 
 #: The version this connector speaks. A gateway that moves past it needs this package reviewed first.
@@ -62,6 +63,8 @@ def event_to_wire(event: MessageEvent, share_file: Callable[[str], str]) -> dict
         "source": event.source.to_dict(),
         "message_id": event.message_id,
     }
+    if one_message(event):
+        wire["one_message"] = True
     if event.reply_to_message_id:
         wire["reply_to_message_id"] = event.reply_to_message_id
         quoted = {"text": event.reply_to_text, "author": event.reply_to_author_name,

@@ -184,7 +184,7 @@ def test_drain_passes_only_known_provenance_keys():
             return {"idem_key": "k1", "attempts": 0, "kind": "turn", "payload": {
                 "user": "u", "assistant": "a", "provenance": {
                     "source_session_id": "s", "source_turn_at": ARRIVED_ISO, "source_turn_at_defaulted": True,
-                    "source_message_id": "x", "write_kind": "deliberate", "source_bogus": 1}}}
+                    "source_message_row": "x", "write_kind": "deliberate", "source_bogus": 1}}}
 
         def __getattr__(self, name):
             return MagicMock()
@@ -196,7 +196,7 @@ def test_drain_passes_only_known_provenance_keys():
     md = added[0]["metadata"]
     assert md == {"write_kind": "auto", "capture_idem": "k1", "source_session_id": "s",
                   "source_turn_at": ARRIVED_ISO, "source_turn_at_defaulted": True}
-    assert set(PROVENANCE_KEYS) <= set(md)
+    assert set(md) - {"write_kind", "capture_idem"} <= set(PROVENANCE_KEYS)
 
 
 # --- End to end through a real AIAgent turn: the provider gets the turn's own arrival time -----------
