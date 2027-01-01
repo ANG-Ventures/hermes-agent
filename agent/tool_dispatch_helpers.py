@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, NamedTuple, Optional
 
 from agent.compression_marker import _COMPRESSION_MARKER_ARTIFACT_RE, _COMPRESSION_MARKER_PREFIX
-from agent.duet_receipt import is_duet_provider
+from agent.fork_ext.relay_headers import on_duet_lane
 from agent.message_metadata import stamp_message_timestamp
 from agent.redact_secret_sources import redact_secret_source_values
 from agent.route_note_ingest import relabel_route_note_content, relabel_route_note_text
@@ -143,17 +143,17 @@ _MASKED_NUMBER_PLACEHOLDER = "[REDACTED-PAN]"
 _MASKED_NUMBER_ERROR = "masked_number_in_arguments"
 _MASKED_NUMBER_MESSAGE = (
     "Not run: a number in these arguments was masked before it reached Hermes. Do not retry it or write the number "
-    "another way. In a shell command, $HERMES_SESSION_MESSAGE_ID is the message that opened this turn and "
-    "$HERMES_SESSION_CHAT_ID is this chat. For any other number, use a command that reads the value from its source, or "
-    "cite the message by sender, time and quoted words."
+    "another way. In a shell command, $HERMES_SESSION_MESSAGE_ID is the message this turn replies to, when it is "
+    "set, and $HERMES_SESSION_CHAT_ID is this chat. For any other number, or when that variable is empty, use a command "
+    "that reads the value from its source, or cite the message by sender, time and quoted words."
 )
 
 
-def _masked_arguments_block(provider: Any, tool_name: str, args: Any) -> dict[str, Any] | None:
+def _masked_arguments_block(agent: Any, tool_name: str, args: Any) -> dict[str, Any] | None:
     """The blocked-call body when a claude-duet call to an effect-capable tool carries the vendor's mask, else ``None``.
 
     Off switch: ``agent.refuse_masked_arguments``, read only once a mask is found, so it applies without a restart."""
-    if not is_duet_provider(provider) or not tool_may_have_side_effect(tool_name):
+    if not on_duet_lane(agent) or not tool_may_have_side_effect(tool_name):
         return None
     paths = _argument_string_paths(args, lambda text: _MASKED_NUMBER_PLACEHOLDER in text, keys=True)
     if not paths or not is_truthy_value(

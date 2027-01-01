@@ -412,10 +412,11 @@ def test_read_only_tool_may_quote_current_context_prune_marker():
 _MASK = "[REDACTED-PAN]"
 
 
-def _run_masked_call(tool: str, args: dict, provider: str = "claude-duet", *, concurrent: bool = False):
+def _run_masked_call(tool: str, args: dict, provider: str = "claude-duet", *, requested: str | None = None,
+                     concurrent: bool = False):
     """Run one call whose arguments hold the vendor's mask; returns ``(was it dispatched, its tool row)``."""
     agent = _make_agent(tool)
-    agent.provider = provider
+    agent.provider, agent.requested_provider = provider, requested or provider
     messages = []
     msg = SimpleNamespace(content="", tool_calls=[_mock_tool_call(tool, json.dumps(args), "c-mask")])
     run = agent._execute_tool_calls_concurrent if concurrent else agent._execute_tool_calls_sequential
@@ -442,11 +443,23 @@ def test_masked_argument_is_refused_on_duet_only(provider, refused, concurrent, 
     assert payload["argument_paths"] == ["$.body"]
     assert payload["message"] == (
         "Not run: a number in these arguments was masked before it reached Hermes. Do not retry it or write the "
-        "number another way. In a shell command, $HERMES_SESSION_MESSAGE_ID is the message that opened this turn and "
-        "$HERMES_SESSION_CHAT_ID is this chat. For any other number, use a command that reads the value from its "
-        "source, or cite the message by sender, time and quoted words."
+        "number another way. In a shell command, $HERMES_SESSION_MESSAGE_ID is the message this turn replies to, "
+        "when it is set, and $HERMES_SESSION_CHAT_ID is this chat. For any other number, or when that variable is "
+        "empty, use a command that reads the value from its source, or cite the message by sender, time and quoted "
+        "words."
     )
     assert logged == ["refused test_effectful_write: masked number in 1 argument(s)"]
+
+
+@pytest.mark.parametrize("provider, requested, refused", [
+    ("custom", "claude-duet", True), ("custom:claude-duet", None, True),
+    ("custom", "my-endpoint", False), ("custom", None, False),
+])
+def test_masked_argument_is_refused_on_a_duet_route_resolved_as_custom(provider, requested, refused):
+    """The guard names the lane as the request path does (relay_headers), not by ``agent.provider`` alone."""
+    dispatched, content = _run_masked_call("test_effectful_write", {"body": _MASK}, provider, requested=requested)
+    assert dispatched is not refused
+    assert ("masked_number_in_arguments" in content) is refused
 
 
 def test_masked_argument_is_found_at_any_depth():

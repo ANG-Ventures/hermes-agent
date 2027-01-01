@@ -846,7 +846,7 @@ def _dispatch_authorized_once(
     # Checked once, after plugin modify hooks (which may replace arguments) and
     # before guardrails or real dispatch: a copied compression marker, or claude-duet's
     # number mask, in an effect-capable argument must never reach the tool.
-    if block_body is None and (block_body := _pruned_arguments_block(ref.name, ref.args) or _masked_arguments_block(getattr(agent, "provider", None), ref.name, ref.args)) is not None:
+    if block_body is None and (block_body := _pruned_arguments_block(ref.name, ref.args) or _masked_arguments_block(agent, ref.name, ref.args)) is not None:
         block_error_type = block_body["error"]
 
     guardrail_decision = None
