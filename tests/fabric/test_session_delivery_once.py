@@ -68,7 +68,7 @@ async def killed_after_the_send(rig, monkeypatch, turn, text="buy one ticket"):
     """The gateway is killed between the send and the row of the sent message (here: the wait is cancelled while
     the row's write has not begun, and never writes; the waiting file is as a kill leaves it). What was sent."""
     write, writing = fabric_turn._write_held, threading.Event()
-    monkeypatch.setattr(fabric_turn, "_write_held", lambda *_a: writing.set())
+    monkeypatch.setattr(fabric_turn, "_write_held", lambda *_a: writing.set() or [])
     first = turn(text, [])
     sent = await sent_to(rig, first)
     await async_wait_until(writing.is_set, what="the write of the sent message's row to begin")

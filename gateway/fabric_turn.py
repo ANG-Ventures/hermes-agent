@@ -148,13 +148,14 @@ def hold(home: Path, session_id: str, entry: Optional[dict]) -> list[dict]:
     """*entry* is on disk before its turn waits for a computer; the answer is every message that waits, it last.
     None adds nothing: the turn a restart resumes brings no message of its own."""
     with _waiting_lock:
-        # An event that is delivered again while its first delivery still waits (same owner) is one message. It keeps
-        # its place, and its files are those of now: the first delivery's can be gone from the cache.
+        # An event that is delivered again while its first delivery still waits is one message, also when it has a file
+        # more now: nothing is in the first that is not in this one. It keeps its place, and its files are those of
+        # now: the first delivery's can be gone from the cache.
         before = waiting(home, session_id)
         path = _waiting_file(home, session_id)
-        if entry is not None and entry["owner"] in {kept["owner"] for kept in before}:
-            if any(delivery.get("media") for delivery in entry["deliveries"]):
-                _rewrite(path, [entry if kept["owner"] == entry["owner"] else kept for kept in before])
+        again = [kept for kept in before if entry is not None and _part_ids(kept) <= _part_ids(entry)]
+        if again:
+            _rewrite(path, [entry if kept is again[0] else kept for kept in before if kept is again[0] or kept not in again])
         elif entry is not None:
             path.parent.mkdir(mode=0o700, exist_ok=True)
             held = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
@@ -281,6 +282,10 @@ def _shown_media(text: str, media: list[dict]) -> str:
     return "\n\n".join(filter(None, [text, "\n".join(clips)]))
 
 
+#: In the ``display_metadata`` of a placed message's row: the names of its parts, where it has more than its ``owner``.
+ROW_PARTS = "gateway_input_parts"
+
+
 def _entry(session_id: str, message: Any, inbound_message_id: Optional[str], persist: Optional[dict],
            media: Any = ()) -> Optional[dict]:
     """What is kept of a turn's message while it waits: the row the gateway's record gets when it is sent (the row
@@ -316,6 +321,9 @@ def _entry(session_id: str, message: Any, inbound_message_id: Optional[str], per
     row = {"role": "user", "content": content,
            "timestamp": persist.get("timestamp") or time.time(),
            "display_metadata": {**(persist.get("display_metadata") or {}), "gateway_input_owner": owner}}
+    ids = sorted({part["id"] for its in parts for part in its})
+    if ids != [owner]:
+        row["display_metadata"][ROW_PARTS] = ids
     if persist.get("display_kind"):
         row["display_kind"] = persist["display_kind"]
     if inbound_message_id:
@@ -334,6 +342,10 @@ def _delivery(text: str, parts: list[dict], media: Any = ()) -> dict[str, Any]:
 def _deliveries(entry: dict) -> list[dict]:
     """*entry*'s ``deliveries`` as they wait on disk."""
     return entry.get("deliveries") or [{"id": entry["owner"], "message": entry["message"]}]
+
+
+def _part_ids(entry: dict) -> set[str]:
+    return {part["id"] for delivery in _deliveries(entry) for part in delivery.get("parts") or (delivery,)}
 
 
 def _loaded(held: list[dict]) -> list[dict]:
@@ -650,6 +662,27 @@ def _write_held(store: Any, home: Any, session_id: str, held: list) -> list:
     return new
 
 
+def _ran_now(store: Any, session_id: str, held: list, wrote: list, left_out: Any) -> list[str]:
+    """The owners of *held* the turn ran something of: its verdict (a refusal takes its input out of the record) is not
+    of a message the computer left out (*left_out*), which an earlier turn ran. Of those, one whose row this turn
+    *wrote* though other rows tell all of it (it was joined with others then) is taken out of the conversation again:
+    a chat that runs here later would read it as asked twice. Blocking."""
+    from gateway.session_transcript import TranscriptReadError
+    left = [entry for entry in held if {delivery["id"] for delivery in _deliveries(entry)} <= set(left_out)]
+    unsure = {entry["owner"]: _part_ids(entry) for entry in left if entry in wrote}
+    if unsure:
+        told: set[str] = set()
+        try:
+            for row in store.load_transcript(session_id, repair_alternation=False):
+                mark = row.get("display_metadata") or {}
+                if (owner := mark.get("gateway_input_owner")) and owner not in unsure:
+                    told.update(mark.get(ROW_PARTS) or [owner])
+            store.take_back_inputs(session_id, [owner for owner, ids in unsure.items() if ids <= told])
+        except TranscriptReadError:     # it stays twice
+            logger.exception("fabric session %s: a message that did not run again is in the record twice", session_id)
+    return [entry["owner"] for entry in held if entry not in left]
+
+
 def _not_sent_yet(store: Any, home: Any, session_id: str, held: list, own: Optional[str]) -> list:
     """*held* without the messages whose mark the gateway's record holds; those wait no more. The turn's own
     message (mark *own*) stays: it is delivered now, and the computer is told its id whatever this record
@@ -705,6 +738,7 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
     # A message with no text is the turn a restart resumes: its message is the transcript's last row already,
     # or it waits on disk (``held``) when the gateway was killed before it was sent.
     held: list[dict] = []
+    wrote: list[dict] = []      # those of *held* whose row this turn wrote
     own = None
     recorded: dict[str, Any] = {"user_row_written": not message}
 
@@ -716,7 +750,7 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
         if not held:
             return
         try:
-            await asyncio.to_thread(_write_held, store, home, session_id, held)
+            wrote[:] = await asyncio.to_thread(_write_held, store, home, session_id, held)
         except Exception:   # health: allow BLE001 -- the turn is out; its end writes the row, as before
             logger.exception("fabric session %s: its message is not in the gateway's record yet", session_id)
             await refused_own()     # this turn's own: its end writes the row, so it waits no more
@@ -771,11 +805,8 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
             # message once, whatever this gateway knows of an earlier send (it was killed before it wrote).
             deliveries=await asyncio.to_thread(_loaded, held))
         if result is not None and result.get("left_out") and recorded.get("input_owners"):
-            # A message the computer left out was run by an earlier turn: this turn's verdict (a refusal
-            # takes its input out of the record) is not of it.
-            recorded["input_owners"] = [
-                entry["owner"] for entry in held
-                if not {delivery["id"] for delivery in _deliveries(entry)} <= set(result["left_out"])]
+            recorded["input_owners"] = await asyncio.to_thread(
+                _ran_now, store, session_id, held, wrote, result["left_out"])
         if result is None:      # it runs here: what the chat is owed goes out before its reply
             await refused_own()
             _put_back(runner, session_key, media if still_current() else [])

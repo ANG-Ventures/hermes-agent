@@ -411,6 +411,52 @@ def test_a_message_that_waits_has_the_files_of_its_last_delivery(tmp_path):
     assert [item["name"] for item in look["media"]] == ["two.png"] and look["message"] == "look"
 
 
+@pytest.mark.parametrize("again", [["and a coffee"], ["buy one ticket", "and a coffee"]], ids=["one of them", "both, apart"])
+def test_a_joined_message_that_comes_again_alone_is_one_row_of_the_gateways_record(tmp_path, monkeypatch, again):
+    """Prism 54ff818fe9cc: the computer left it out, and the gateway's record had its text a second time, as a new
+    request to a chat that runs here again. A message of which no other row tells keeps its own."""
+    joined = adapter_batch(*texts("buy one ticket", "and a coffee"))
+    alone = {event.text: event for event in texts("buy one ticket", "and a coffee")}
+
+    async def steps(rig, store, key, session_id, turn):
+        def rows():
+            return [row["content"] for row in store.load_transcript(session_id, repair_alternation=False) if row["role"] == "user"]
+
+        async def left_out(event, count):
+            waiting = turn(event.text, store.load_transcript(session_id), message_id=event.message_id, persist={"sent": inbound_record.sent(event)})
+            ids = [one["id"] for one in (await sent_to(rig, waiting, count))["deliveries"]]
+            await persisted(store, key, session_id, await answered(
+                rig, waiting, reply="", result={"already_ran": True, "left_out": ids}, count=count))
+        await persisted(store, key, session_id, await answered(rig, turn(
+            joined.text, [], persist={"sent": inbound_record.sent(joined)})))
+        for count, text in enumerate(again, 2):
+            await left_out(alone[text], count)
+        assert rows() == [joined.text]
+        [other] = texts("a tea")
+        other.message_id = "m9"
+        await left_out(other, len(again) + 2)       # it ran there, and a kill left no row of it here
+        assert rows() == [joined.text, "a tea"]
+    chat(tmp_path, monkeypatch, steps)
+
+
+def test_a_message_that_waits_and_comes_again_with_one_more_file_is_sent_once(tmp_path, monkeypatch):
+    """Prism a0a64503d719: both deliveries were sent, the first file took the room of the turn twice, and the new one
+    was left out. An edit is another message, and keeps waiting beside it."""
+    one, two = picture(tmp_path / "cache", "a.png"), picture(tmp_path / "cache", "b.png", b"b")
+
+    def message(*files, words="look"):
+        return entry(words, Sent("m1", words=words, files=files), pictures=files)
+    fabric_turn.hold(tmp_path, "s", message(one))
+    fabric_turn.hold(tmp_path, "s", message(one, words="look again"))
+    fabric_turn.hold(tmp_path, "s", entry("and this", Sent("m2", words="and this")))
+    held = fabric_turn.hold(tmp_path, "s", message(one, two))
+    assert [kept["message"] for kept in held] == ["look", "look again", "and this"]
+    monkeypatch.setattr(fabric_turn, "MEDIA_MAX_BYTES", 3 * len(PNG) + 1)
+    first, edit, _ = fabric_turn._loaded(held)
+    assert [item["name"] for item in first["media"]] == ["a.png", "b.png"] and first["message"] == "look"
+    assert [item["name"] for item in edit["media"]] == ["a.png"]
+
+
 @pytest.mark.parametrize("kind", ["image", "audio", "video"])
 def test_a_files_name_shows_no_card_number(tmp_path, monkeypatch, kind):
     """Prism a2954926f577, ab6ce7e28462: the row, the line of a file that is not sent, and its name there."""
