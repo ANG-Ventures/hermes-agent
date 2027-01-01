@@ -310,6 +310,8 @@ def _event_from_wire(raw: dict[str, Any]) -> MessageEvent:
         # Structured interactive-prompt reply, verbatim off the wire; the adapter
         # consumes it to resolve pending approvals/confirms/clarifies.
         prompt_response=dict(prompt_response) if isinstance(prompt_response, dict) else None,
+        # A connector joins split texts and albums under one message id; only its word says that this is one message.
+        _one_message=raw.get("one_message") is True,
     )
 
 

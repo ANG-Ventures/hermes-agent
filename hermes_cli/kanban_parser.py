@@ -904,6 +904,10 @@ _SPECS = [
         _arg("--force", action="store_true",
              help="Override the live-claim guard: complete a running, claimed task "
                   "even without owning its run (closes the worker's run)."),
+        _arg("--dry-run", action="store_true",
+             help="Run the close checks (follow-ups, receipt, PR, survivor, ...) and print each refusal, or OK, "
+                  "without closing the card or writing to the board or GitHub. Pass the flags of the real close: "
+                  "they are checked too. Exit 1 when the close would be refused."),
         _arg("--superseded-by", metavar="CARD|PR|SHA",
              help="Evidence pointer for a card whose premise was already satisfied elsewhere. "
                   "Closes it done with outcome 'superseded'; no --result/--summary required, "
@@ -930,6 +934,8 @@ _SPECS = [
                   "marks them ready so CI and Prism run, and routes the card to review, not done; "
                   "keep_draft (a stacked/pinned PR that must stay draft) closes it done only in the operator form; "
                   "a worker's own draft goes to review with the draft named."),
+        _arg("--expect-status", metavar="STATUS",
+             help="Compare-and-swap: complete only if the card still has this status when the close is written"),
         _arg("--abandon-routed-pr", metavar="REASON",
              help="Audited override: the card was routed to review on its own PR, that PR is still "
                   "OPEN, and the --survivor-pr/--survivor-ref claim names something else. Without "

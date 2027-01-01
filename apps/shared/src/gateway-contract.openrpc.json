@@ -10311,7 +10311,7 @@
       },
       "CanonicalHostPrompt": {
         "additionalProperties": false,
-        "description": "Who wrote a text no person typed (``session_rules.origin.ORIGINS``); null: nobody can be named.",
+        "description": "Who wrote a text no person typed (``gateway.written.COMMAND_ORIGINS``); null: nobody can be named.",
         "properties": {
           "origin": {
             "anyOf": [

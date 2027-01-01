@@ -54,7 +54,7 @@ class _TurnSearch:
         self.late = ""   # what the store answered from when its full answer would have missed the wait
         self.consumed = False
         self.in_grace = False   # the result came after the deadline, inside the grace
-        self.asked = False   # its turn waited for it (a turn whose text differed does not)
+        self.asked = False   # its turn came for it with the same text
         self.missed = False   # the turn stopped waiting before this search ended
         self.docs: Optional[TurnDocs] = None   # text_chars > 0: this message's own documents
 
@@ -62,7 +62,6 @@ class _TurnSearch:
         """Wait until the deadline, then ``grace_ms`` more (mem0.json ``prefetch_grace_ms``; absent or not a number above
         0 = none); whether the search is done. The grace runs from when this thread is awake again, not from the
         deadline: in a busy process both threads are held up together, and the answer is read just after (t_1816c4cb)."""
-        self.asked = True
         if self.done.wait(timeout=max(0.0, self.deadline - time.monotonic())):
             return True
         try:
@@ -79,10 +78,11 @@ class _TurnSearch:
 
     def on_late(self, deliver: Callable[[str], bool], ended: threading.Event) -> None:
         """The host's offer after prefetch(): the full answer may still join this turn at its next tool result
-        (mem0.json ``prefetch_late_join``, off by default). Never blocks the turn and never moves the breaker.
-        A search the turn did not take (its text differed) is not followed."""
+        (mem0.json ``prefetch_late_join``, off by default), also when its search was never sent. Never blocks the turn
+        and never moves the breaker. A search the turn did not take (its text differed) is not followed."""
         p = self.provider
-        if not (self.asked and (self.missed or self.error is not None or self.late)
+        refused = self.status in ("busy", "breaker_open")
+        if not (self.asked and (refused or self.missed or self.error is not None or self.late)
                 and p._truthy((p._config or {}).get("prefetch_late_join", False))):
             return
         if not _LATE_JOINS.acquire(blocking=False):
@@ -96,7 +96,9 @@ class _TurnSearch:
 
     def _late_answers(self, ended: threading.Event) -> Iterator[list[str]]:
         """This search's own answer when only the wait was too short, then a new search, until the full answer is in or
-        the turn has ended. An answer from keywords is given on the way and does not end the search."""
+        the turn has ended. An answer from keywords is given on the way and does not end the search.
+        An open breaker does not stop it: its pause (120 s) outlasts all the waits here, so the turn would get nothing
+        even after a restart of 30 s. No turn waits on this, and _LATE_JOINS bounds what a dead store is asked."""
         give_up = time.monotonic() + _LATE_SEARCH_S
         while self.missed and not ended.is_set() and time.monotonic() < give_up:
             if self.done.wait(_LATE_POLL_S):
@@ -109,8 +111,6 @@ class _TurnSearch:
         for wait_s in _LATE_JOIN_WAITS_S:
             if ended.wait(wait_s):
                 return
-            if p._recall_side()._is_breaker_open():
-                continue
             marks: list[str] = []
             try:
                 rows = p._mem0_prefetch_leg(self.query, on_answer=marks.append, log_qtext=False,

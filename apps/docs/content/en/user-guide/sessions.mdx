@@ -1322,18 +1322,26 @@ holds across gateway crashes, restarts, and updates:
 | SQLite database | `~/.hermes/state.db` | All session metadata + messages with FTS5 |
 | Gateway messages    | `~/.hermes/state.db`   | SQLite — canonical store for all session messages |
 | Gateway routing index | `gateway_routing` table in `~/.hermes/state.db` | Maps session keys to active session IDs (origin metadata, expiry flags) |
-| Legacy routing mirror | `~/.hermes/sessions/sessions.json` | Backward-compat mirror of the routing index, written when `gateway.write_sessions_json: true` (the default). Refreshed on full-index saves; per-turn bookkeeping (activity time, active-turn markers, working directory, silence decisions, Slack thread watermarks) is normally saved as a single `state.db` row and reaches the mirror only with a later successful full save |
+| Legacy routing mirror | `~/.hermes/sessions/sessions.json` | Legacy copy of the routing index. By default it is written only when `state.db` refused a save, and once to retire old aliases. `gateway.write_sessions_json: true` refreshes it on every full-index save; per-turn bookkeeping (activity time, active-turn markers, working directory, silence decisions, Slack thread watermarks) is normally saved as a single `state.db` row and reaches the mirror only with a later successful full save |
 
 The SQLite database uses WAL mode for concurrent readers and a single writer, which suits the gateway's multi-platform architecture well.
 
 :::warning[`sessions.json` is not the session list]
 The gateway routing index lives in the `gateway_routing` table inside
 `state.db`; `~/.hermes/sessions/sessions.json` is a **legacy mirror** of it,
-kept for backward compatibility (disable with
-`gateway.write_sessions_json: false`). It maps messaging session keys
+no longer kept up to date unless you set
+`gateway.write_sessions_json: true`. It maps messaging session keys
 (`agent:main:<platform>:...`) to active session IDs.
 It only ever contains gateway/messaging entries, so if you run a messaging
 platform you'll see only those (e.g. `agent:main:whatsapp:dm:...`).
+
+A `/yolo` that is on in this file is never restored from it, whatever
+`gateway.write_sessions_json` says: the file may be older than the `/yolo` that
+turned it off. After a start that could not read `state.db`, such a chat has
+`/yolo` off at least until `state.db` answers; if `state.db` was deleted or moved,
+send `/yolo` again. If the file records no `/yolo` choice for a session, the way the
+session was launched decides: a local session started with `--yolo` has it on, even
+if you turned it off after the file was written. Send `/yolo` to turn it off again.
 
 This is **expected** and does **not** mean your CLI sessions are missing.
 `hermes sessions list`, `/resume`, and the dashboard all read `state.db`,

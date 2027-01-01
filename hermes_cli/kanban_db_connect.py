@@ -25,6 +25,7 @@ import socket
 from dataclasses import dataclass, field
 from agent.deadline import poll_until
 from hermes_cli.kanban_archive_read import link_beside
+from hermes_cli import kanban_close_dry_run as _dry
 from hermes_cli.kanban_board_ref import BoardRef, check_pin
 from hermes_cli.kanban_db_busy_cap import capped_ms, capped_seconds
 from hermes_cli.kanban_db_header import _validate_sqlite_header
@@ -1962,13 +1963,22 @@ def _settle_open_runs(conn: sqlite3.Connection) -> None:
         from hermes_cli import kanban_records_schema as _krs
         _krs.end_finished_runs(conn)
         # A restored board may have lost a run without losing its worker. Preserve
-        # ownership until the normal process checks prove it safe to reclaim.
-        conn.execute("""INSERT INTO task_runs (task_id, profile, status, started_at, max_runtime_seconds,
+        # ownership until the normal process checks prove it safe to reclaim. The worker
+        # goes on under the id it was started with: the run gets that id back, unless
+        # anything of another card has it. Those go in first, so that no new id takes one.
+        conn.execute("""INSERT INTO task_runs (id, task_id, profile, status, started_at, max_runtime_seconds,
                                               claim_lock, claim_expires, worker_pid, worker_started_at, last_heartbeat_at)
-                        SELECT id, assignee, status, COALESCE(started_at, ?), max_runtime_seconds,
+                        SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM task_runs WHERE id = tasks.current_run_id)
+                                    AND NOT EXISTS (SELECT 1 FROM tasks o WHERE o.current_run_id = tasks.current_run_id
+                                                    AND o.id <> tasks.id)
+                                    AND NOT EXISTS (SELECT 1 FROM task_events WHERE run_id = tasks.current_run_id
+                                                    AND task_id <> tasks.id)
+                                    THEN current_run_id END AS lost_id,
+                               id, assignee, status, COALESCE(started_at, ?), max_runtime_seconds,
                                claim_lock, claim_expires, worker_pid, worker_started_at, last_heartbeat_at
                         FROM tasks WHERE status = 'running' AND claim_lock IS NOT NULL
-                        AND NOT EXISTS (SELECT 1 FROM task_runs WHERE task_id = tasks.id AND ended_at IS NULL)""",
+                        AND NOT EXISTS (SELECT 1 FROM task_runs WHERE task_id = tasks.id AND ended_at IS NULL)
+                        ORDER BY lost_id IS NULL""",
                      (int(time.time()),))
         conn.execute("UPDATE tasks SET current_run_id = (SELECT MAX(id) FROM task_runs "
                      "WHERE task_id = tasks.id AND ended_at IS NULL) "
@@ -2289,6 +2299,7 @@ def write_txn(conn: sqlite3.Connection, *, allow_nested: bool = False, journals:
             yield conn
             if guarded_before is not None:
                 _kb._record_pending_foreign_action(conn, guarded_before)
+            _dry.discard()
         except BaseException as exc:    # a Ctrl-C too: the next write on this connection needs it closed
             # SQLite may already have auto-rolled-back (EIO, contention, corruption): that must not hide the real error.
             with contextlib.suppress(sqlite3.OperationalError):
@@ -2315,6 +2326,8 @@ def write_txn(conn: sqlite3.Connection, *, allow_nested: bool = False, journals:
             # Cross-board home index (t_11f2cf60): mirror the cards this board's commits touched, from the committed
             # rows. Every guarded mutator and execution-lane writer commits here. Best-effort, never raises.
             _kb._sync_home_index(conn)
+    except _dry.Discarded:
+        pass    # a dry run: rolled back above
     finally:
         clock.detach()      # a KeyboardInterrupt can come between the branches above
 

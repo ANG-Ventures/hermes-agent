@@ -1332,8 +1332,10 @@ which uses only the efficiency cores. With
 `delegation.boomerang.wake_child.normal_priority: true` (default `false`) the commands
 of a board-wake child start at normal priority instead. Every other delegated child,
 including one that a board-wake child starts, stays in the background tier. The key is
-read at every command, so a change needs no restart. The child's `tool terminal
-completed` log lines end in `tier=background` or `tier=normal`.
+read at every command, so a change needs no restart. While `config.yaml` cannot be read,
+or the value is not a plain true, commands stay in the background tier. The child's
+`tool terminal completed` log lines end in `tier=background` or `tier=normal`, the tier
+the command started in; a command on another host (SSH) has no such suffix.
 
 With `delegation.boomerang.wake_child.model` set, a child runs on that model instead
 of the chat's own. A slot name (`opus`) runs on `wake_child.provider` when that is set,
@@ -1628,7 +1630,8 @@ hermes kanban claim <id> [--ttl SECONDS]
 hermes kanban comment <id> "<text>" [--author NAME]
 
 # Bulk verbs — accept multiple ids:
-hermes kanban complete <id>... [--result "..."] [--force]
+hermes kanban complete <id>... [--result "..."] [--force] [--dry-run]
+                                    # --dry-run: print every refusal the close would meet, or OK; writes nothing
 hermes kanban block <id> "<reason>" [--ids <id>...] [--kind KIND] [--until <ISO|+6h>]
                                     # --kind deferred --until T: park until T, wake to ready, no page
 hermes kanban unblock <id>... [--start-beside RUN]

@@ -4432,11 +4432,19 @@
     // show stale data if we only loaded on mount).
     useEffect(function () { load(); }, [load, props.eventTick]);
     useEffect(function () { loadHomeChannels(); }, [loadHomeChannels]);
+    // Escape and a click beside the panel: not while an editor is open or a comment is half written,
+    // wherever the focus is, as closing throws the text away. The × closes anyway.
+    const closeUnlessEditing = useCallback(function () {
+      if (!document.querySelector(".hermes-kanban-drawer [data-kanban-editing]")) props.onClose();
+    }, [props.onClose]);
     useEffect(function () {
-      function onKey(e) { if (e.key === "Escape" && !editing) props.onClose(); }
+      // Not when an editor took the key (it is off the page by now), nor on the repeats of a held key.
+      function onKey(e) {
+        if (e.key === "Escape" && !e.defaultPrevented && !e.repeat) closeUnlessEditing();
+      }
       window.addEventListener("keydown", onKey);
       return function () { window.removeEventListener("keydown", onKey); };
-    }, [props.onClose, editing]);
+    }, [closeUnlessEditing]);
 
     const handleComment = function () {
       const body = newComment.trim();
@@ -4712,7 +4720,7 @@
         onClick: function () { setPatchErr(null); },
       }, "×")) : null;
 
-    return h("div", { className: "hermes-kanban-drawer-shade", onClick: props.onClose },
+    return h("div", { className: "hermes-kanban-drawer-shade", onClick: closeUnlessEditing },
       h("div", {
         className: "hermes-kanban-drawer",
         onClick: function (e) { e.stopPropagation(); },
@@ -4771,7 +4779,7 @@
             tx(t, "commentHint",
               "Comments reach the worker on its next run or kanban_show() — no need to block the task first."),
           ),
-          h("div", { className: "hermes-kanban-drawer-comment-row" },
+          h("div", { className: "hermes-kanban-drawer-comment-row", "data-kanban-editing": newComment ? "" : undefined },
             h(Input, {
               value: newComment,
               onChange: function (e) { setNewComment(e.target.value); },
@@ -5300,13 +5308,13 @@
       if (!trimmed) return;
       draft.save(props.onSave(trimmed));
     };
-    return h("div", { className: "hermes-kanban-edit-row" },
+    return h("div", { className: "hermes-kanban-edit-row", "data-kanban-editing": "" },
       h(Input, {
         value: draft.v, autoFocus: true,
         onChange: function (e) { draft.set(e.target.value); },
         onKeyDown: function (e) {
           if (e.key === "Enter") { e.preventDefault(); save(); }
-          if (e.key === "Escape") draft.cancel();
+          if (e.key === "Escape") { e.preventDefault(); draft.cancel(); }
         },
         className: "h-8 text-sm flex-1",
       }),
@@ -5336,14 +5344,14 @@
     const save = function () {
       draft.save(props.onPatch({ assignee: draft.v.trim() || "" }));
     };
-    return h("div", { className: "hermes-kanban-meta-row" },
+    return h("div", { className: "hermes-kanban-meta-row", "data-kanban-editing": "" },
       h("span", { className: "hermes-kanban-meta-label" }, tx(t, "assignee", "Assignee")),
       h(Input, {
         value: draft.v, autoFocus: true,
         onChange: function (e) { draft.set(e.target.value); },
         onKeyDown: function (e) {
           if (e.key === "Enter") { e.preventDefault(); save(); }
-          if (e.key === "Escape") draft.cancel();
+          if (e.key === "Escape") { e.preventDefault(); draft.cancel(); }
         },
         placeholder: tx(t, "emptyAssignee", "(empty = unassign)"),
         className: "h-7 text-xs flex-1",
@@ -5372,14 +5380,14 @@
     const save = function () {
       draft.save(props.onPatch({ priority: Number(draft.v) || 0 }));
     };
-    return h("div", { className: "hermes-kanban-meta-row" },
+    return h("div", { className: "hermes-kanban-meta-row", "data-kanban-editing": "" },
       h("span", { className: "hermes-kanban-meta-label" }, tx(t, "priority", "Priority")),
       h(Input, {
         type: "number", value: draft.v, autoFocus: true,
         onChange: function (e) { draft.set(e.target.value); },
         onKeyDown: function (e) {
           if (e.key === "Enter") { e.preventDefault(); save(); }
-          if (e.key === "Escape") draft.cancel();
+          if (e.key === "Escape") { e.preventDefault(); draft.cancel(); }
         },
         className: "h-7 text-xs w-20",
       }),
@@ -5487,7 +5495,7 @@
         if (!v) { apply({ clear_model_override: true }); return; }
         apply({ model_override: v });
       };
-      return h("div", { className: "hermes-kanban-meta-row" },
+      return h("div", { className: "hermes-kanban-meta-row", "data-kanban-editing": "" },
         h("span", { className: "hermes-kanban-meta-label" }, tx(t, "model", "Model")),
         h(Input, {
           value: freeText, autoFocus: true, disabled: busy,
@@ -5495,7 +5503,7 @@
           onChange: function (e) { setFreeText(e.target.value); },
           onKeyDown: function (e) {
             if (e.key === "Enter") { e.preventDefault(); saveFree(); }
-            if (e.key === "Escape") setEditing(false);
+            if (e.key === "Escape") { e.preventDefault(); setFreeText(""); setEditing(false); }
           },
           className: "h-7 text-xs flex-1",
           style: { textTransform: "none" },
@@ -5524,13 +5532,14 @@
         ? h("span", { className: "hermes-kanban-meta-value text-muted-foreground" },
             tx(t, "modelLoading", "loading models…"))
         : h("select", {
+            "data-kanban-editing": "",
             className: "hermes-kanban-recovery-select",
             value: currentValue,
             disabled: busy,
             autoFocus: true,
             onChange: function (e) { onPick(e.target.value); },
             onKeyDown: function (e) {
-              if (e.key === "Escape") setEditing(false);
+              if (e.key === "Escape") { e.preventDefault(); setEditing(false); }
             },
           },
             h("option", { value: "" },
@@ -5580,6 +5589,7 @@
       ),
       editing
         ? h("textarea", {
+            "data-kanban-editing": "",
             className: "hermes-kanban-textarea",
             value: draft.v,
             rows: 8,

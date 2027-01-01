@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -49,8 +51,8 @@ def hook_dir(tmp_path: Path) -> Path:
     return tmp_path
 
 
-def _dispatch(hooks: list, payload: str = PAYLOAD) -> dict:
-    request = json.dumps({"hooks": hooks, "stdin": payload})
+def _dispatch(hooks: list, payload: str = PAYLOAD, env: dict | None = None) -> dict:
+    request = json.dumps({"hooks": hooks, "stdin": payload, "env": env or {}})
     proc = subprocess.run([sys.executable, shell_hooks_batch.DISPATCHER], input=request.encode(),
                           capture_output=True, timeout=60)
     assert proc.returncode == 0, proc.stderr
@@ -130,7 +132,23 @@ def test_dispatcher_reports_an_absent_script_as_missing(hook_dir: Path) -> None:
     assert rows[0] == {"i": 0, "missing": True}
 
 
+def test_a_child_that_fails_before_its_hook_reports_the_exception(hook_dir: Path) -> None:
+    """A fail-closed refusal shows this stderr as its reason."""
+    rows = _dispatch([{"script": str(hook_dir / "allow.py"), "timeout": 30}], env={"BAD": "a\0b"})
+    assert (rows[0]["rc"], rows[0]["out"]) == (1, b"")
+    assert b"ValueError: embedded null byte" in rows[0]["err"]
+
+
 # --- through the real registration + invoke_hook path --------------------------------------------
+
+def _settle() -> None:
+    """Wait for every reader thread: it wakes the caller on its hook's row, and pools the dispatcher only
+    on the later ``end`` row, so a caller that goes on at once can find the pool empty."""
+    for t in threading.enumerate():
+        if t.name == "hermes-hook-dispatch":
+            t.join(30)
+            assert not t.is_alive(), "the dispatcher was never handed back"
+
 
 @pytest.fixture
 def manager(monkeypatch, tmp_path: Path):
@@ -145,8 +163,11 @@ def manager(monkeypatch, tmp_path: Path):
     monkeypatch.setattr(plugins, "_plugin_manager", mgr)
     monkeypatch.setattr(plugins, "get_plugin_manager", lambda: mgr)
     yield mgr
-    shell_hooks.reset_for_tests()
-    getattr(shell_hooks_batch, "close_dispatchers", lambda: None)()
+    try:
+        _settle()  # a dispatcher pooled after the close below would show up in the next test
+    finally:
+        shell_hooks.reset_for_tests()
+        getattr(shell_hooks_batch, "close_dispatchers", lambda: None)()
 
 
 def _count_spawns(monkeypatch) -> list:
@@ -202,15 +223,79 @@ def test_n_batches_start_one_warm_dispatcher(manager, monkeypatch, hook_dir: Pat
     _register(hook_dir, NAMES, batch=True)
     first = _fire(manager)
     for i in range(4):
+        _settle()
         assert manager.invoke_hook("pre_tool_call", tool_name="terminal", args={"command": "ls é"},
                                    session_id="s", tool_call_id=f"c{i + 2}", turn_id="t1") == first
     assert spawns == [shell_hooks_batch.DISPATCHER], spawns
+
+
+def test_sessions_share_one_dispatcher_and_each_hook_sees_its_own_session(manager, monkeypatch, tmp_path: Path) -> None:
+    """t_05ccf86e: the session's names were in the dispatcher's key, so a gateway started one for nearly every
+    call. Calls of different sessions reuse one, and a hook never sees another call's values."""
+    from gateway.session_context import reset_session_vars, restore_session_vars, set_session_vars
+    (tmp_path / "who.py").write_text(
+        'import json, os, subprocess, sys\nsys.stdin.read()\nnames = ("HERMES_SESSION_ID", "HERMES_SESSION_SCRATCH", '
+        '"HERMES_CRON_SESSION")\nseen = [os.environ.get(n) for n in names]\n'
+        'sub = subprocess.run(["/bin/sh", "-c", "echo $HERMES_SESSION_ID"], capture_output=True, text=True).stdout\n'
+        'print(json.dumps({"action": "block", "message": json.dumps([*seen, sub.strip()])}))\n', encoding="utf-8")
+    monkeypatch.setattr("agent.secret_scope.is_multiplex_active", lambda: True)  # as in the gateway
+    spawns = _count_spawns(monkeypatch)
+    _register(tmp_path, ["who"], batch=True)
+
+    def seen() -> list:
+        (verdict,) = _fire(manager)
+        _settle()
+        return json.loads(verdict["message"])
+
+    for sid, cron in (("s-one", "1"), ("s-two", "")):
+        tokens = set_session_vars(session_id=sid, cron_session=cron)
+        try:
+            session_id, scratch, cron_seen, in_grandchild = seen()
+        finally:
+            restore_session_vars(tokens)
+        assert (session_id, cron_seen, in_grandchild) == (sid, cron, sid)
+        assert sid in scratch
+    tokens = reset_session_vars()
+    try:
+        assert seen() == [None, None, None, ""]
+    finally:
+        restore_session_vars(tokens)
+    assert spawns == [shell_hooks_batch.DISPATCHER], spawns
+
+
+def test_a_non_ascii_session_value_reaches_a_hook_on_a_c_locale(manager, monkeypatch, tmp_path: Path) -> None:
+    """The fork set the call's values as text in the hook interpreter's own encoding: on a C locale a user
+    name such as José raised before the hook ran, and a fail-closed hook then refused an allowed call."""
+    from gateway.session_context import restore_session_vars, set_session_vars
+    for name, value in (("LC_ALL", "C"), ("PYTHONUTF8", "0"), ("PYTHONCOERCECLOCALE", "0")):
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr("agent.secret_scope.is_multiplex_active", lambda: True)  # as in the gateway
+    (tmp_path / "who.py").write_text(
+        'import json, os, sys\nsys.stdin.read()\n'
+        'print(json.dumps({"action": "block", "message": os.environb[b"HERMES_SESSION_USER_NAME"].hex()}))\n',
+        encoding="utf-8")
+    _register(tmp_path, ["who"], batch=True)
+    tokens = set_session_vars(session_id="s", user_name="José 山")
+    try:
+        assert _fire(manager) == [{"action": "block", "message": os.fsencode("José 山").hex()}]
+    finally:
+        restore_session_vars(tokens)
+
+
+def test_another_profiles_env_still_gets_its_own_dispatcher(manager, monkeypatch, hook_dir: Path) -> None:
+    spawns = _count_spawns(monkeypatch)
+    _register(hook_dir, ["block_json"], batch=True)
+    for value in ("a", "b"):
+        monkeypatch.setenv("ROUTED_PROFILE_VALUE", value)
+        assert _fire(manager) == [{"action": "block", "message": "no é"}]
+    assert spawns == [shell_hooks_batch.DISPATCHER] * 2, spawns
 
 
 def test_dead_warm_dispatcher_is_replaced(manager, monkeypatch, hook_dir: Path) -> None:
     spawns = _count_spawns(monkeypatch)
     _register(hook_dir, ["block_json"], batch=True)
     assert _fire(manager) == [{"action": "block", "message": "no é"}]
+    _settle()
     idle = shell_hooks_batch._idle_dispatchers()
     assert len(idle) == 1
     for d in idle:

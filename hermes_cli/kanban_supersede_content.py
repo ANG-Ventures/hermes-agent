@@ -379,11 +379,12 @@ def default_content_check() -> Optional[ContentCheckFn]:
 class SupersededContentError(ValueError):
     """``--superseded-by <sha>`` names a commit that does not carry the card's PR content."""
 
-    def __init__(self, task_id: str, differs: dict, unverified: list, off_default=()):
+    def __init__(self, task_id: str, differs: dict, unverified: list, off_default=(), survivors=()):
         self.task_id = task_id
         self.differs = {pr: list(paths) for pr, paths in differs.items()}
         self.unverified = list(unverified)
         self.off_default = list(off_default)
+        self.survivors = list(survivors)  # the PRs that did pass: still valid evidence
         parts = ["done refused: --superseded-by names a commit that does not carry this card's PR content."]
         if self.off_default:
             parts.append(f"{', '.join(self.off_default)} is not on the default branch; a superseder "
@@ -424,9 +425,59 @@ def _is_sha(token: str) -> bool:
     return all(c in "0123456789abcdef" for c in token) and any(c in "abcdef" for c in token)
 
 
+def bound_shas(prs, *texts: Optional[str], superseded_by: Optional[str] = None, query_fn=None,
+               closed_only: bool = False) -> dict:
+    """``{owner/repo#N: [shas]}``: which of the card's fleet PRs each superseder sha must carry (t_bd08b3a3).
+
+    The closed-unmerged gate's own binding: a token is about the closed PR its clause names, and one that names
+    none about the sole closed PR. A PR GitHub cannot report on may read closed when the gate asks again, so it
+    counts as closed here and an unattributed sha is then checked against every candidate. With nothing closed
+    the gate binds nothing: ``closed_only`` (archive) checks nothing, and ``complete`` checks the PRs as they
+    are, for the survivor evidence it records."""
+    from hermes_cli import kanban_open_pr as _open_pr
+    unread: list = []
+    closed = _open_pr.closed_unmerged_refs(prs, query_fn=query_fn, unverified=unread)
+    sole = bool(unread) or len(closed) <= 1
+    candidates = [r for r in prs if r in closed or f"{r.repo}#{r.number}" in unread]
+    if not candidates and not closed_only:
+        candidates = prs
+    targets = [(t, subj) for t, subj in _open_pr.superseder_targets(*texts, superseded_by=superseded_by) if _is_sha(t)]
+    bound = {f"{r.repo}#{r.number}": list(dict.fromkeys(t for t, subj in targets if _open_pr._binds(r, subj, sole=sole)))
+             for r in candidates}
+    return {pr: shas for pr, shas in bound.items() if shas}
+
+
+def refuse_unchecked(task_id: str, prs, bound: dict, *, superseded_by: Optional[str], verb: str) -> None:
+    """Raise :class:`kanban_open_pr.SupersederUncheckedError` when :func:`verify` would leave a sha unchecked (t_8af97ea0).
+
+    An explicit ``--superseded-by`` sha in no entry of ``bound`` is refused: another exemption (a PR's own close
+    record) could still pass the card, and the run would record that sha as its superseder. ``bound`` is also held
+    to the closed-unmerged gate's own lookup limit, counted in content checks (PRs x shas), before any is made."""
+    from hermes_cli import kanban_open_pr as _open_pr
+    keys = [f"{r.repo}#{r.number}" for r in prs]
+    checked = {sha for shas in bound.values() for sha in shas}
+    unbound = [t for t, _subj in _open_pr.superseder_targets(superseded_by=superseded_by)
+               if _is_sha(t) and t not in checked]
+    if keys and unbound:
+        raise _open_pr.SupersederUncheckedError(
+            task_id, keys, unbound, verb=verb,
+            why=f"--superseded-by {', '.join(unbound)} is not tied to any PR of this card that it could supersede "
+                f"({', '.join(keys)}), so its content was not checked; name the PR it supersedes, e.g. "
+                f"--superseded-by '{keys[0]} SUPERSEDED-BY {unbound[0]}'.")
+    total, limit = sum(map(len, bound.values())), _open_pr.MAX_LOOKUPS_PER_COMPLETION
+    if total > limit:
+        raise _open_pr.SupersederUncheckedError(
+            task_id, list(bound), sorted(checked), verb=verb,
+            why=f"the superseder shas named for {', '.join(bound)} need {total} content checks and the limit is "
+                f"{limit}, so none was made; name one landed sha per PR ('owner/repo#N SUPERSEDED-BY <sha>'). "
+                f"A sha that names no PR counts once for every PR GitHub could not report on, so retry if it was "
+                f"unreachable.")
+
+
 def verify(task_id: str, prs, shas, *, check: Optional[ContentCheckFn] = None) -> list:
     """Survivor refs proving each fleet PR in ``prs`` is carried by one of ``shas`` or the default branch.
 
+    ``shas`` is one list for every PR, or :func:`bound_shas`'s mapping: a PR it does not hold is not checked.
     ``[]`` when there is nothing to verify (no SHA, no own PR, or no oracle under pytest). Raises
     :class:`SupersededContentError` naming every PR whose files differ, or that could not be read.
     """
@@ -437,7 +488,10 @@ def verify(task_id: str, prs, shas, *, check: Optional[ContentCheckFn] = None) -
     differs, unverified, off_default, survivors = {}, [], [], []
     for ref in prs:
         key = f"{ref.repo}#{ref.number}"
-        results = [check(ref.repo, ref.number, sha) for sha in shas]
+        mine = shas.get(key) if isinstance(shas, dict) else shas
+        if not mine:
+            continue
+        results = [check(ref.repo, ref.number, sha) for sha in mine]
         off = [r for r in results if r is not None and r.get("off_default")]
         if off:
             off_default.extend(r["requested"] for r in off if r["requested"] not in off_default)
@@ -454,5 +508,5 @@ def verify(task_id: str, prs, shas, *, check: Optional[ContentCheckFn] = None) -
         else:
             differs[key] = seen["differs"]
     if differs or unverified or off_default:
-        raise SupersededContentError(task_id, differs, unverified, off_default)
+        raise SupersededContentError(task_id, differs, unverified, off_default, survivors)
     return survivors
