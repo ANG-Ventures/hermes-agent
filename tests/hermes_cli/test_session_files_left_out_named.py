@@ -10,7 +10,7 @@ from contextlib import closing
 import pytest
 
 import persistence_assembly
-from hermes_cli import backup
+from hermes_cli import backup_session_files
 from hermes_cli.backup import create_quick_snapshot, restore_quick_snapshot
 from persistence.sqlite._schema_ddl import DELETED_ROWS_PREFIX
 from persistence.sqlite.admin import session_file, session_move
@@ -57,8 +57,8 @@ def test_a_restore_whose_state_db_was_refused_while_writing_names_the_session_fi
     """``state.db`` passed the checks before any file changed and was then refused (another process holds it)."""
     _heated(home, "in the file")
     snapshot = _old_snapshot(home)
-    restore = backup._restore_snapshot_entry
-    monkeypatch.setattr(backup, "_restore_snapshot_entry",
+    restore = backup_session_files._restore_snapshot_entry
+    monkeypatch.setattr(backup_session_files, "_restore_snapshot_entry",
                         lambda rel, *rest: rel != "state.db" and restore(rel, *rest))
 
     assert restore_quick_snapshot(snapshot, hermes_home=home) is False
@@ -225,13 +225,22 @@ def test_an_import_run_again_while_state_db_is_locked_keeps_no_second_copy_and_d
     assert _replaced(home) == kept
 
 
+def _without_the_first_runs(home) -> int:
+    """Take away the files the first import set aside and say how many: with one of them there the same file is not put
+    beside it a second time, and the next import has to show that it keeps the file."""
+    first = _replaced(home)
+    for path in first:
+        path.unlink()
+    return len(first)
+
+
 def test_an_import_run_again_keeps_the_file_of_a_session_whose_delete_is_under_way(home, tmp_path, capsys):
     """Prism b7e1cf5e43eb: the home's rows of a deleted session match the archive's file until they are drained.
     They are leaving, so they do not make the file a second copy: it is kept, as ``purge`` keeps it."""
     _heated(home, "in the archive's file")
     archive = _archive(home, tmp_path)
     assert _import(archive) is None
-    kept = _replaced(home)
+    kept = _without_the_first_runs(home)
     capsys.readouterr()
     with closing(sqlite3.connect(home / "state.db", isolation_level=None)) as writer:
         writer.execute("INSERT INTO state_meta (key, value) VALUES (?, '1')", (DELETED_ROWS_PREFIX + _place(home).stem,))
@@ -239,7 +248,7 @@ def test_an_import_run_again_keeps_the_file_of_a_session_whose_delete_is_under_w
         assert _import(archive) == 1
         writer.execute("ROLLBACK")
     assert "was deleted" in capsys.readouterr().out
-    assert len(_replaced(home)) == len(kept) + 1
+    assert len(_replaced(home)) == kept == 1
 
 
 def test_an_import_that_cannot_read_the_homes_state_db_keeps_the_file_and_says_it_could_not_tell(
@@ -248,7 +257,7 @@ def test_an_import_that_cannot_read_the_homes_state_db_keeps_the_file_and_says_i
     _heated(home, "in the archive's file")
     archive = _archive(home, tmp_path)
     assert _import(archive) is None
-    kept = _replaced(home)
+    kept = _without_the_first_runs(home)
 
     def locked(*_args):
         raise sqlite3.OperationalError("database is locked")
@@ -260,7 +269,7 @@ def test_an_import_that_cannot_read_the_homes_state_db_keeps_the_file_and_says_i
         writer.execute("ROLLBACK")
     said = capsys.readouterr().out
     assert "could not be told (database is locked)" in said and "in no state.db" not in said
-    assert len(_replaced(home)) == len(kept) + 1
+    assert len(_replaced(home)) == kept == 1
 
 
 def test_an_import_that_cannot_ask_the_homes_state_db_waits_for_it_once_and_keeps_every_file(
@@ -272,7 +281,7 @@ def test_an_import_that_cannot_ask_the_homes_state_db_waits_for_it_once_and_keep
     _copy(home / rel_two, staged / rel_two)
     archive = _archive(home, tmp_path, extra={rel_two: (staged / rel_two).read_bytes()})
     assert _import(archive) is None
-    kept, asked = _replaced(home), []
+    kept, asked = _without_the_first_runs(home), []
 
     def locked(*_args):
         asked.append(1)
@@ -285,4 +294,4 @@ def test_an_import_that_cannot_ask_the_homes_state_db_waits_for_it_once_and_keep
         writer.execute("ROLLBACK")
     said = capsys.readouterr().out
     assert len(asked) == 1 and said.count("could not be told (database is locked)") == 2
-    assert len(_replaced(home)) == len(kept) + 2
+    assert len(_replaced(home)) == kept == 2

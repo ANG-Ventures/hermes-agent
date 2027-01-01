@@ -34,7 +34,8 @@ drop_stale_root_modules()
 
 from agent.redact_approval_display import sanitize_command_for_display
 from hermes_cli.archive_safe import normalize_archive_parts
-from hermes_cli.home_data_layout import IMPORT_STAGING_SUFFIX, external_lands_on_proxy_token, is_import_staging
+from hermes_cli.home_data_layout import (
+    IMPORT_STAGING_SUFFIX, external_lands_on_proxy_token, is_import_staging, maintenance_folders)
 from hermes_cli.import_record import protected_destination
 from hermes_cli.kanban_comment_archive import BOARD_NAME, restore_refusal
 from hermes_cli.sqlite_safe_read import is_database_file, is_database_sidecar, read_header_bytes_preopen
@@ -251,7 +252,7 @@ def _safe_restore_db(src: Path, dst: Path) -> bool:
         logger.error("Refusing SQLite restore of %s: %s", dst, why)
         return False
     try:
-        with exclusive_maintenance([dst.absolute().parent, dst.resolve().parent]):
+        with exclusive_maintenance(maintenance_folders(dst)):
             return _restore_db_pages(src, dst)
     except (OwnershipConflict, OSError, sqlite3.Error) as exc:
         logger.error("%s", exc)
@@ -680,8 +681,9 @@ def _session_door(home: Path):
 
 
 def is_session_file(rel: str) -> bool:
-    """Whether a home-relative path is where a session's own file lies (``sessions/<2 hex>/<name>.db``)."""
-    parts = Path(rel).parts
+    """Whether a home-relative path is where a session's own file lies (``sessions/<2 hex>/<name>.db``), in any case:
+    on a disk that ignores case (a Mac's) ``Sessions/76/one.DB`` is that file."""
+    parts = tuple(part.casefold() for part in Path(rel).parts)
     return (len(parts) == 3 and parts[0] == "sessions" and len(parts[1]) == 2
             and all(c in "0123456789abcdef" for c in parts[1]) and parts[2].endswith(".db"))
 
@@ -805,7 +807,7 @@ def session_file_place(parts: Iterable[str]) -> bool:
     parts = tuple(parts)
     home = parts[:-3]
     return (len(parts) >= 3 and is_session_file("/".join(parts[-3:]))
-            and (not home or (len(home) == 2 and home[0] == "profiles")))
+            and (not home or (len(home) == 2 and home[0].casefold() == "profiles")))
 
 
 def _file_door(path: Path, *, read_only: bool = True) -> StoreAdmin:
@@ -987,7 +989,8 @@ class SessionFileMembers:
             if not _own_word_session_file(taken):
                 # A file that could not be set aside is named by no registry and is still a session's file.
                 state = target.parents[2] / "state.db"  # the file it names is at ITS place, not in any shard
-                if target in map(_file_door(state).session_place, replaced_registry(state)):
+                if str(target).casefold() in (str(_file_door(state).session_place(named)).casefold()
+                                              for named in replaced_registry(state)):
                     return ("a session's file is at this place (the home's state.db names it); it was not written "
                             "over, and the file is as it was")
                 if os.path.lexists(target) and not _file_door(target).is_other_programs_database():
@@ -1061,6 +1064,7 @@ class _RestoredSnapshotState:
     def __init__(self, whole: bool, copy: Optional[Path], live: Optional[Path], replaced: list[str],
                  unnamed: Iterable[Path] = ()) -> None:
         self.whole, self._copy, self._live, self._replaced, self._unnamed = whole, copy, live, replaced, unnamed
+        self.listed: dict = {}  # backup_session_files.restore_beside
 
     def source(self, rel: str, src: Path) -> Path:
         return self._copy if rel == "state.db" and self._copy is not None else src
@@ -1805,7 +1809,7 @@ def _import_db_member(
             raise OSError(why)
         return None
     try:
-        with exclusive_maintenance([target.absolute().parent, target.resolve().parent]):
+        with exclusive_maintenance(maintenance_folders(target)):
             counted = _import_db_member_exclusive(zf, member, target, new_file_mode, count_staged, session_files)
         if session_files is not None and target.name == "state.db":
             session_files.imported(member)

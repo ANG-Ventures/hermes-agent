@@ -2042,12 +2042,12 @@ def _(rid, params: dict, session: dict) -> dict:
     if _session_uses_compute_host(session):
         return _save_via_compute_host(rid, params)
     from hermes_cli.session_export import load_save_snapshot, render_session_for_save
-    from persistence.core.errors import ExportTooLarge
+    from persistence.core.errors import ExportTooLarge, SessionFileRefused
     # As CLI/messaging /save json, under the SESSION's profile config + home (runs unscoped); a failed read falls back.
     try:
         with _session_profile_runtime_scope(session, hydrate_secrets=False), _session_db(session) as db, _persistence_for(db) as persistence:
             data = db and load_save_snapshot(db, _submit_row_target_key(session), "json", persistence=persistence)
-    except ExportTooLarge as e:
+    except (ExportTooLarge, SessionFileRefused) as e:
         return _err(rid, 4131, str(e))
     except Exception:
         logger.warning("session.save: stored-session read failed; saving the in-memory history", exc_info=True)
