@@ -46,6 +46,7 @@ from gateway.fork_ext.restart_followups import spool_followup
 from gateway.platforms.base_delivery_ledger import reply_still_sending
 from gateway.platforms.event import MessageType
 from gateway.platforms.helpers import note_inbound_settled, note_joined
+from gateway.run_inbound_transcription import GatewayInboundTranscriptionMixin
 from session_rules.fork_markers import steer_origin_ids
 from hermes_cli.queue_verbs import QueueOp, parse_queue_payload
 from hermes_time import get_timezone
@@ -194,7 +195,8 @@ def preview(event: Any) -> str:
     tag = ""
     if getattr(event, "media_urls", None):
         tag = " [image]" if not text else " [+attachment]"
-    if not text and getattr(event, "message_type", None) == MessageType.VOICE:
+    if (getattr(event, "message_type", None) == MessageType.VOICE
+            and text in ("", GatewayInboundTranscriptionMixin._EMPTY_TEXT_PLACEHOLDER)):
         return _voice_label(event)
     if not text:
         return tag.strip() or "[empty]"
@@ -740,7 +742,7 @@ def _manage_chat(runner, authority, op, key, by, adapter):
         live = authority.sessions.get(ref.session_id)
         stopped = bool(rows and live and all((which == 'held' if row is None else row.request_id in live.held_requests)
                                              for row in rows))
-        listing = _format_items(runner, key, None, 'held' if stopped else 'active', items)
+        listing = _format_items(runner, key, adapter, 'held' if stopped else 'active', items)
         if not stopped:
             listing += _wakes_beside_held(runner, key, adapter, which) + held_note(runner, key)
         return listing + ('\n' + t('gateway.queue.rm_pick') if items and op.kind == 'rm' else '')
@@ -823,7 +825,7 @@ def _format_items(runner, key, adapter, which, items):
         key_ = "gateway.queue.item_system" if is_system_event(runner, ev) else "gateway.queue.item"
         lines.append(t(key_, index=i, preview=preview(ev)))
     if which == "held":
-        later = [e for e in active_items(runner, key, adapter) if not is_system_event(runner, e)]
+        later = active_items(runner, key, adapter)
         if later:
             lines.append(t("gateway.queue.active_after_held", count=len(later)))
             lines.extend(f"  · {preview(e)}" for e in later)

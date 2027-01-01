@@ -22,6 +22,7 @@ placement:MessageStays
 placement:Mirror
 placement:MirrorPlaced
 placement:NewSession
+placement:ObservedPlaced
 placement:OldProcessDies
 placement:OtherChatStarts
 placement:OtherSession

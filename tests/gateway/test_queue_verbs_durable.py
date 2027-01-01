@@ -87,6 +87,23 @@ async def test_busy_stop(monkeypatch, in_process):
 
 
 @pytest.mark.asyncio
+async def test_a_stopped_list_shows_the_wakes_that_wait_beside_it(monkeypatch):
+    from agent.i18n import t
+    from gateway import queue_mgmt
+    from gateway.platforms.event import MessageEvent
+
+    async with chat(monkeypatch, False) as (runner, adapter, authority, owner, key, send):
+        await send('/stop')
+        source = authority.sessions[owner].source
+        assert queue_mgmt.hold_leftover_steer(runner, key, MessageEvent(text='steer', source=source))
+        for text in ('first', 'second'):   # the adapter's slot, then the overflow
+            runner._enqueue_fifo(key, MessageEvent(text=text, source=source, internal=True), adapter)
+        listing = await send('/queue list')
+        assert listing.startswith(t('gateway.queue.held_header', count=2) + '\n1. steer\n2. B\n')
+        assert t('gateway.queue.active_after_held', count=2) + '\n  · first\n  · second' in listing
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('end', ['completed', 'failed', 'interrupted', 'partial', 'stop', 'mixed'])
 async def test_fresh_turn_precedes_stopped_person(monkeypatch, end):
     from gateway.platforms.event import MessageEvent

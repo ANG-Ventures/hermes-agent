@@ -299,11 +299,21 @@ def _plan_close(kb: Any, conn: Any, entry: dict, verdict: dict, task: Any) -> Pl
     left = [ob.id for ob in obligations.list_obligations(conn, task_id=tid, open_only=True) if not own or ob.id != own.id]
     if left:
         raise Refused(f"the card has an open obligation: {', '.join(left)}")
-    waiting = [child for child, kind in kb.child_links(conn, tid) if (kind or kb.DEFAULT_LINK_KIND) in kb.GATING_LINK_KINDS
-               and kb.get_task(conn, child).status not in ("done", "archived")]
-    if waiting:
+    if waiting := _waiting_for(kb, conn, tid):
         raise Refused(f"closing it could start {', '.join(waiting)}, which waits for it")
     return Plan(pr=_closer_agrees(kb, conn, entry), obligation=own, reason=why)
+
+
+def _waiting_for(kb: Any, conn: Any, tid: str) -> list:
+    """The open cards that a close of this one could start: by a link, or by a park that ends when this card is done."""
+    from hermes_cli.kanban_db_board_registry import KanbanBoardUnreadable, parked_on_card
+
+    linked = [child for child, kind in kb.child_links(conn, tid) if (kind or kb.DEFAULT_LINK_KIND) in kb.GATING_LINK_KINDS
+              and kb.get_task(conn, child).status not in ("done", "archived")]
+    try:
+        return list(dict.fromkeys(linked + parked_on_card(tid)))
+    except KanbanBoardUnreadable as exc:
+        raise Refused(f"whether a parked card waits for it could not be read: {exc}") from exc
 
 
 def _closer_agrees(kb: Any, conn: Any, entry: dict) -> str:
