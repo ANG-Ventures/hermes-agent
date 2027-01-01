@@ -36,7 +36,7 @@ from hermes_cli.cli_commands_session_tools import (
     CLICommandsSessionToolsMixin, _TTYBuf, _accent, _accent_line, _command_arg, _cp, _dim,
     _dim_line, _gt, _lines, _pr, _probe, _rollback_kept, _save, _say_block, _shlex_args, _t, _tn)
 from hermes_cli.cli_session_switch import (
-    _end_current_session, _sync_agent_to_session)
+    _end_current_session, _flush_current_session, _sync_agent_to_session)
 from hermes_cli.browser_connect import (
     DEFAULT_BROWSER_CDP_URL, discover_local_cdp_url, find_free_debug_port, is_browser_debug_ready,
     launch_chrome_debug, local_port_in_use, manual_chrome_debug_command)
@@ -722,10 +722,10 @@ class CLICommandsMixin(CLICommandsSessionToolsMixin, CLIHandoffMixin):
             self._session_db.reopen_session(target_id)
         _sync_agent_to_session(self, target_id, parent_session_id=old_session_id, reason="resume")
         title_part = f" \"{session_meta['title']}\"" if session_meta.get("title") else ""
-        from agent.context_compressor import is_user_originated_turn
+        from session_rules.origin import user_indices
         # Count only user-originated turns: legacy compaction handoffs are durable role=user rows
         # without display_kind.
-        msg_count = len([m for m in self._resume_display_history if is_user_originated_turn(m)])
+        msg_count = len(user_indices(self._resume_display_history))
         if self.conversation_history:
             _cp("  " + _tn("resume.resumed", msg_count, session_id=target_id, title=title_part,
                            total=len(self.conversation_history)))
@@ -787,8 +787,8 @@ class CLICommandsMixin(CLICommandsSessionToolsMixin, CLIHandoffMixin):
         _, branch_name = parse_branch_args(_command_arg(cmd_original))
         now = datetime.now()
         from approval.yolo import transfer_session_yolo, with_session_yolo
-        # Create the child BEFORE ending the parent: a failed create_session or gateway branch (or its /yolo
-        # carry) must leave the session the user is still on open, not ended "branched" with no branch (#11030).
+        # Create the child, with its whole transcript, BEFORE ending the parent: a failed create or gateway branch (or
+        # its /yolo carry) must leave the session the user is still on open, not ended "branched" with no branch (#11030).
         # The stable ``_branched_from`` marker keeps the branch visible in /resume + /sessions even after the
         # parent is re-ended with a different end_reason; with_session_yolo keeps a live /yolo on the branch.
         # Persistent reasoning is an explicit per-session opt-in (t_470c9456): the branch starts on the config
@@ -811,23 +811,22 @@ class CLICommandsMixin(CLICommandsSessionToolsMixin, CLIHandoffMixin):
             if not isinstance(parent_prompt, str) or not parent_prompt:
                 with suppress(Exception):
                     parent_prompt = (self._session_db.get_session(parent_session_id) or {}).get("system_prompt")
-            self._session_db.create_session(
-                session_id=new_session_id, source=os.environ.get("HERMES_SESSION_SOURCE", "cli"),
+            _flush_current_session(self)  # first: it gives the rows the times and ids that their copies carry too
+            # The api_content sidecar lets the branch's first turn replay the parent's exact wire bytes (warm cache).
+            from session_rules.recovery import without_projected_orphans
+            transcript = [
+                {"role": msg.get("role", "user"), "tool_name": msg.get("tool_name") or msg.get("name"),
+                 "api_content": extract_api_content_sidecar(msg),
+                 **{k: msg.get(k) for k in _BRANCH_COPY_KEYS}, **message_identity(msg, with_tool_uids=True)}
+                for msg in without_projected_orphans(self.conversation_history)]
+            self._session_db.create_session_with_transcript(
+                transcript, live=without_projected_orphans(self.conversation_history), session_id=new_session_id, source=os.environ.get("HERMES_SESSION_SOURCE", "cli"),
                 model=self.model, parent_session_id=parent_session_id, system_prompt=parent_prompt or None,
                 model_config=with_session_yolo({"max_iterations": self.max_turns, "reasoning_config":
                                                 branch_reasoning, "_branched_from": parent_session_id}, parent_session_id))
         except Exception as e:
             return _cp(f"  {_gt('branch.create_failed', error=e)}")
-        _end_current_session(self, "branched")
-        # Best-effort chunked copy (a failed copy still yields a usable branch); the api_content
-        # sidecar lets the branch's first turn replay the parent's exact wire bytes (warm cache).
-        with suppress(Exception):
-            from session_rules.recovery import without_projected_orphans
-            self._session_db.append_messages_batch(new_session_id, [
-                {"role": msg.get("role", "user"), "tool_name": msg.get("tool_name") or msg.get("name"),
-                 "api_content": extract_api_content_sidecar(msg),
-                 **{k: msg.get(k) for k in _BRANCH_COPY_KEYS}, **message_identity(msg, with_tool_uids=True)}
-                for msg in without_projected_orphans(self.conversation_history)], chunk_rows=500)
+        _end_current_session(self, "branched", flushed=True)
         with suppress(Exception):
             self._session_db.set_session_title(new_session_id, branch_title)
         # Switch to the new session
@@ -845,8 +844,8 @@ class CLICommandsMixin(CLICommandsSessionToolsMixin, CLIHandoffMixin):
             _retire_agent(self)  # the next turn rebuilds off the persistent App Server route
             _cp(_dim_line("  Persistent reasoning stays with the original session; the branch uses the config "
                           "effort (`/reasoning persistent` to opt in here)."))
-        from session_rules.origin import human_answer
-        msg_count = sum(human_answer(m, "branch", m.get("role") == "user") for m in self.conversation_history)
+        from session_rules.origin import human_count
+        msg_count = human_count(self.conversation_history, "branch")
         _cp("  " + _tn("branch.branched", msg_count, title=branch_title),
             f"  {_t('branch.original_session', session_id=parent_session_id)}",
             f"  {_t('branch.branch_session', session_id=new_session_id)}")

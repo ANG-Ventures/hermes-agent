@@ -1,4 +1,5 @@
 """``records.cron_occurrences``: the scheduler writes occurrence rows beside the job's slot fields (ontology A1, C2)."""
+import contextlib
 import json
 import os
 import random
@@ -13,7 +14,7 @@ from datetime import datetime, timedelta
 import pytest
 
 from cron import jobs as cj
-from cron import quota_hold
+from cron import occurrence_store, quota_hold
 from cron import runtime_state as rs
 from cron import scheduler_tick, shutdown_replay, unreachable_retry
 from hermes_cli.config_defaults import DEFAULT_CONFIG
@@ -157,27 +158,61 @@ import os, sys, signal
 from datetime import datetime, timedelta
 from cron import jobs as cj
 mode, jid = sys.argv[1:]
-if mode == "between":   # the fields are committed, their rows are not
-    cj._write_occurrences = lambda *a, **k: os.kill(os.getpid(), signal.SIGKILL)
+def die(*a, **k):   # the fields are committed, their rows are not
+    os.kill(os.getpid(), signal.SIGKILL)
+if mode == "between":
+    cj._write_occurrences = die
     cj.trigger_job(jid)
 due = [j["id"] for j in cj.get_due_jobs()]
 cj.advance_next_runs(due)
 if mode == "dispatched":
     os.kill(os.getpid(), signal.SIGKILL)
-assert cj.claim_job_for_fire(jid)
+claimed = cj.claim_job_for_fire(jid, return_job=True)
+if mode.startswith("ended"):
+    cj._write_occurrences = die
+    cj.mark_job_run(jid, mode == "ended", expected_fire_owner=claimed["fire_claim"]["by"])
 os.kill(os.getpid(), signal.SIGKILL)
 """
+
+
+def _killed(home, mode, jid):
+    cj.update_job(jid, {"next_run_at": (cj._hermes_now() - timedelta(seconds=30)).isoformat()})
+    child = subprocess.run([sys.executable, "-c", CHILD, mode, jid], env={**os.environ, "PYTHONPATH": os.getcwd()},
+                           capture_output=True, text=True, timeout=120)
+    assert child.returncode == -signal.SIGKILL, child.stderr
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("ended", ["ended", "ended badly"])
+@pytest.mark.parametrize("schedule", ["every 5m", DAILY])
+def test_a_run_that_ended_before_its_scheduler_was_killed_is_done(home, caplog, schedule, ended):
+    jid = _job(schedule=schedule)
+    _killed(home, ended, jid)
+    (row,), = _sql(home, "SELECT id FROM occurrences WHERE state='claimed'")
+    assert shutdown_replay.release_orphaned_claims() == []
+    assert cj.get_due_jobs() == []
+    assert _sql(home, "SELECT state FROM occurrences WHERE id=?", row) == [("done",)]
+    _quiet(caplog)
+
+
+def test_a_claim_that_never_ran_is_not_done_because_the_run_before_it_was(home, clock, caplog):
+    jid = _job()
+    clock["now"] += timedelta(hours=1)
+    _dispatch()
+    assert cj.mark_job_run(jid, True, expected_fire_owner=_claim(jid))
+    clock["now"] += timedelta(hours=12)
+    claimed = cj.claim_job_for_fire(jid, manual=True, return_job=True)
+    assert cj.extra_fire.release_unstarted_manual_claim(claimed)
+    assert _rows(home) == [("schedule", "done", "28 09:00"), ("schedule", "due", "29 09:00"),
+                           ("manual", "cancelled", "28 21:00")]
+    _quiet(caplog)
 
 
 @pytest.mark.platforms("posix")
 @pytest.mark.parametrize("died", ["dispatched", "running", "between"])
 def test_a_killed_scheduler_leaves_rows_the_next_one_agrees_with(home, died, caplog):
     jid = _job(schedule="every 5m")
-    slot = (cj._hermes_now() - timedelta(seconds=30)).isoformat()
-    cj.update_job(jid, {"next_run_at": slot})
-    child = subprocess.run([sys.executable, "-c", CHILD, died, jid], env={**os.environ, "PYTHONPATH": os.getcwd()},
-                           capture_output=True, text=True, timeout=120)
-    assert child.returncode == -signal.SIGKILL, child.stderr
+    _killed(home, died, jid)
     states = Counter(state for _, state, _ in _rows(home))
     assert states["claimed"] == (died == "running") and states["due"] == {"dispatched": 2, "running": 1, "between": 1}[died]
     # The boot order of the gateway, then its first scan.
@@ -311,6 +346,21 @@ def test_an_unclaimed_run_now_does_not_finish_the_run_of_an_expired_claim(home, 
     clock["now"] += timedelta(seconds=cj.FIRE_CLAIM_TTL_SECONDS + 60)
     assert cj.mark_job_run(jid, True, defer_to_live_fire_claim=True)
     assert sorted(_rows(home, jid)) == rows
+    _quiet(caplog)
+
+
+def test_nor_when_its_scheduler_is_killed_before_the_rows_say_so(home, clock, caplog):
+    jid = _job()
+    clock["now"] += timedelta(hours=1)
+    _dispatch()
+    _claim(jid)  # and its scheduler is gone
+    clock["now"] += timedelta(seconds=cj.FIRE_CLAIM_TTL_SECONDS + 60)
+    with pytest.MonkeyPatch.context() as killed:
+        killed.setattr(cj, "_write_occurrences", lambda *a, **k: None)
+        assert cj.mark_job_run(jid, True, defer_to_live_fire_claim=True)
+    cj._occ_brought_up.clear()  # the next process
+    assert cj.get_due_jobs() == []
+    assert _rows(home) == [("schedule", "cancelled", "28 09:00"), ("schedule", "due", "29 09:00")]
     _quiet(caplog)
 
 
@@ -451,32 +501,152 @@ def test_the_same_fires_in_off_and_shadow_and_on_a_store_that_refuses_rows(tmp_p
         assert causes == {"schedule", "manual", "requeue", "retry"}
 
 
-def test_a_locked_database_holds_a_fire_up_for_a_moment_only(home, clock, caplog, monkeypatch):
+@pytest.mark.parametrize("journal, lock", [("wal", "IMMEDIATE"), ("delete", "IMMEDIATE"), ("delete", "EXCLUSIVE")])
+@pytest.mark.parametrize("opened", [False, True], ids=["opens", "kept"])
+def test_a_locked_database_holds_a_fire_up_for_a_moment_only(home, clock, caplog, monkeypatch, journal, lock, opened):
+    """Also while the row's write has to open the database first. In a rollback journal a writer that commits shuts
+    readers out too, so there the open itself meets the lock."""
+    with (home / "config.yaml").open("a", encoding="utf-8") as config:
+        config.write(f"database: {{journal_mode: {journal}}}\n")
     jid = _job()
     clock["now"] += timedelta(hours=1)
     _dispatch()
-    real, other = cj._write_occurrences, sqlite3.connect(home / "cron" / rs.DB_NAME, isolation_level=None)
+    monkeypatch.setattr(rs, "BUSY_TIMEOUT_S", 3.0)  # what the job's own writes wait, 30 s outside this test
+    real, held = cj._write_occurrences, []
+    with contextlib.closing(sqlite3.connect(home / "cron" / rs.DB_NAME, isolation_level=None)) as other:
+        def while_locked(*args, **kw):
+            if not opened:
+                rs.release_anchor(home / "cron")
+            other.execute(f"BEGIN {lock}")
+            began = time.monotonic()
+            real(*args, **kw)
+            held.append(time.monotonic() - began)
+            other.execute("ROLLBACK")
 
-    def while_locked(*args, **kw):
-        other.execute("BEGIN IMMEDIATE")
-        began = time.monotonic()
-        real(*args, **kw)
-        held.append(time.monotonic() - began)
-        other.execute("ROLLBACK")
-
-    held = []
-    monkeypatch.setattr(cj, "_write_occurrences", while_locked)
-    owner = _claim(jid)
-    other.close()
-    assert owner and held[0] < 5  # the job's own writes wait up to 30 s
+        monkeypatch.setattr(cj, "_write_occurrences", while_locked)
+        assert _claim(jid)
+    assert held[0] < 0.5
     assert "database is locked" in caplog.text
+
+
+def _old_closed_rows(home, jid):
+    _sql(home, "INSERT INTO occurrences (id, job_id, due_at, cause, state, schedule_key, created_at, updated_at)"
+               " WITH RECURSIVE n(i) AS (SELECT 1 UNION SELECT i+1 FROM n WHERE i<80)"
+               " SELECT 'old'||i, ?, '2025-01-01T00:00:'||i, 'manual', 'cancelled', '', '', '' FROM n", jid)
+
+
+def _json_mode(monkeypatch, on=True):
+    monkeypatch.setenv(rs.ENV_MODE, "json") if on else monkeypatch.delenv(rs.ENV_MODE)
+    return cj.load_jobs()
+
+
+def test_the_json_kill_switch_keeps_the_rows_of_runs_that_are_over(home, clock, caplog, monkeypatch):
+    jid = _job()
+    clock["now"] += timedelta(hours=1)
+    _dispatch()
+    assert cj.mark_job_run(jid, True, expected_fire_owner=_claim(jid))
+    before = cj.get_job(jid)
+    assert _json_mode(monkeypatch) == [before]
+    assert not cj._split_store()  # the switch is in effect
+    assert json.loads((home / "cron" / "jobs.json").read_text(encoding="utf-8"))["jobs"] == [before]
+    assert _rows(home) == [("schedule", "done", "28 09:00")] and _sql(home, "SELECT * FROM job_runtime") == []
+    clock["now"] += timedelta(days=1)  # a run in json mode has no row
+    assert _dispatch() == [jid]
+    assert cj.mark_job_run(jid, True, expected_fire_owner=_claim(jid))
+    assert _json_mode(monkeypatch)[0]["last_run_at"] == clock["now"].isoformat()
+    assert _rows(home) == [("schedule", "done", "28 09:00")]
+    _json_mode(monkeypatch, on=False)
+    assert _dispatch() == []
+    assert _rows(home) == [("schedule", "done", "28 09:00"), ("schedule", "due", "30 09:00")]
+    _quiet(caplog)
+
+
+def test_the_json_kill_switch_prunes_none_of_the_rows_it_kept(home, clock, monkeypatch):
+    jid = _job()
+    _old_closed_rows(home, jid)
+    jobs = _json_mode(monkeypatch)
+    cj.save_jobs(jobs)
+    cj.prune_occurrences()
+    assert len(_rows(home)) == 80
+    _json_mode(monkeypatch, on=False)
+    cj.prune_occurrences()
+    assert len(_rows(home)) == 10
+
+
+def test_a_locked_database_of_history_does_not_stop_json_mode(home, clock, monkeypatch):
+    jid = _job()
+    clock["now"] += timedelta(hours=1)
+    _dispatch()
+    assert cj.mark_job_run(jid, True, expected_fire_owner=_claim(jid))
+    cj.save_jobs(_json_mode(monkeypatch))  # a new jobs.json: the next load looks at the database again
+    clock["now"] += timedelta(days=1)
+    monkeypatch.setattr(rs, "BUSY_TIMEOUT_S", 0.2)
+    with contextlib.closing(sqlite3.connect(home / "cron" / rs.DB_NAME, isolation_level=None)) as other:
+        other.execute("BEGIN IMMEDIATE")
+        assert _dispatch() == [jid]
+        assert cj.mark_job_run(jid, True, expected_fire_owner=_claim(jid))
+        other.execute("ROLLBACK")
+    assert _rows(home) == [("schedule", "done", "28 09:00")]
+
+
+def test_a_replay_marker_read_in_json_mode_leaves_the_kept_rows_alone(home, clock, monkeypatch):
+    jid = _job(schedule="2026-12-28T09:00:00+00:00")
+    clock["now"] += timedelta(hours=1)
+    _dispatch()
+    assert cj.mark_job_run(jid, True, expected_fire_owner=_claim(jid))
+    before = _sql(home, "SELECT * FROM occurrences")
+    assert [row[4] for row in before] == ["done"]
+    jobs = _json_mode(monkeypatch)
+    jobs[0][shutdown_replay.REPLAY_PENDING_KEY] = {"run_id": "run-b", "marked_at": clock["now"].isoformat()}
+    cj.save_jobs(jobs)
+    assert sum(map(len, shutdown_replay.consume_replay_markers().values())) == 1
+    assert _sql(home, "SELECT * FROM occurrences") == before
+
+
+@pytest.mark.parametrize("schedule, recorded", [("2026-12-28T09:00:00+00:00", False), (DAILY, True), (DAILY, False)])
+def test_a_run_cut_off_in_json_mode_is_not_taken_for_an_older_run_that_ended(home, clock, monkeypatch, schedule,
+                                                                             recorded):
+    monkeypatch.setattr(occurrence_store, "_now", lambda: cj._occ_instant(clock["now"].isoformat()))
+    jid = _job(schedule=schedule)
+    cj.trigger_job(jid)
+    _dispatch()
+    assert cj.mark_job_run(jid, True, expected_fire_owner=_claim(jid))
+    ended = "SELECT * FROM occurrences WHERE due_at='2026-12-28T08:00:00+00:00'"
+    before = _sql(home, ended)
+    assert _rows(home)[1:] == [("manual", "done", "28 08:00")]
+    _json_mode(monkeypatch)
+    clock["now"] += timedelta(hours=1)
+    assert _dispatch() == [jid]
+    owner = _claim(jid)
+    if schedule == DAILY:
+        if recorded:  # the runner watchdog asks for the re-fire of a run whose end nobody wrote down
+            assert cj.mark_job_run(jid, False, "Script exited with code -15", expected_fire_owner=owner)
+        assert cj.request_restart_requeue(jid, "drain")
+    else:
+        assert shutdown_replay.mark_replay_pending(jid, fire_owner=owner, run_id="run-b")
+    _json_mode(monkeypatch, on=False)
+    shutdown_replay.consume_replay_markers()
+    cj.get_due_jobs()
+    assert _sql(home, ended) == before
+    assert ("manual", "done", "28 09:00") in _rows(home)  # the cut run has a row of its own
+
+
+def test_a_retiring_export_names_the_runs_it_would_lose_and_the_way_to_drop_them(home, clock):
+    jid = _job()
+    clock["now"] += timedelta(hours=1)
+    _dispatch()
+    assert cj.mark_job_run(jid, True, expected_fire_owner=_claim(jid))
+    before = (home / "cron" / "jobs.json").read_bytes()
+    with pytest.raises(cj.RuntimeRetireRefused, match=r"1 cron occurrence\(s\) that are over.*--drop-orphans"):
+        cj.export_runtime_to_json(retire=True)
+    assert (home / "cron" / "jobs.json").read_bytes() == before and len(_rows(home)) == 2
+    assert cj.export_runtime_to_json(retire=True, drop_orphans=True) == 1
+    assert not (home / "cron" / rs.DB_NAME).exists()
 
 
 def test_old_closed_rows_are_pruned_by_the_tick(home, clock, monkeypatch):
     jid = _job()
-    _sql(home, "INSERT INTO occurrences (id, job_id, due_at, cause, state, schedule_key, created_at, updated_at)"
-               " WITH RECURSIVE n(i) AS (SELECT 1 UNION SELECT i+1 FROM n WHERE i<80)"
-               " SELECT 'old'||i, ?, '2025-01-01T00:00:'||i, 'manual', 'cancelled', '', '', '' FROM n", jid)
+    _old_closed_rows(home, jid)
     monkeypatch.setattr(scheduler_tick, "_tick_admitted", lambda *a, **k: 7)
     assert scheduler_tick.tick() == 7
     assert len(_rows(home)) == 11  # 10 closed, and the slot that is due

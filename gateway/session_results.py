@@ -11,14 +11,18 @@ from contextvars import ContextVar
 from gateway import wake_kind as wakes
 from persistence.authority.admissions import AdmissionFacts, SteerTransfers, TurnRows
 from persistence.authority.vocabulary import CRON_PRINCIPAL_ID
+from persistence.core.errors import PersistenceError
 
 logger = logging.getLogger(__name__)
 
 execution_result: ContextVar[dict | None] = ContextVar("execution_result", default=None)
 
 
-#: ``[turn id]`` of the executing admission until its agent takes it (``run_as_claimed``).
+#: ``[turn id]`` of the executing admission until its agent takes it (``run_claimed_turn``).
 claimed_turn: ContextVar[list | None] = ContextVar("claimed_turn", default=None)
+
+#: True while the executing admission continues a cut turn whose question the transcript already holds.
+stored_question: ContextVar[bool] = ContextVar("stored_question", default=False)
 
 # An automation identity's first part -> wake kind, where the producer stamped none on the event.
 _IDENTITY_WAKES = {**wakes.ROUTE_PRODUCER_KINDS, 'async_delegation': wakes.DELEGATION, 'completion': wakes.PROCESS,
@@ -79,35 +83,15 @@ def turn_cause(store, rows) -> str | None:
     return 'person' if 'person' in authors else authors[0]
 
 
-def event_origin(event):
-    """Only a direct, single input has a known writer. Admission flattens batches and
-    only forwards the goal reply projection, not the authors of the original parts."""
-    if event is None:
-        return None
-    if (getattr(event, 'inbound_merged', False) or getattr(event, '_absorbed_person_input', False)
-            or getattr(event, '_goal_reply', None) is not None or getattr(event, '_goal_prompt', None)):
-        return None
-    if getattr(event, '_rewritten_from', None) is not None:
-        return event_origin(event._rewritten_from)
-    if getattr(event, 'internal', False) or getattr(event, '_heartbeat_session_id', None):
-        author = _WAKE_AUTHORS.get(getattr(event, 'wake_kind', None), 'wake')
-        return {'goal': 'continuation', 'resume': 'continuation', 'cron': 'cron'}.get(author, 'wake')
-    if getattr(event, '_leftover_steer', False):
-        return 'steer'
-    source = getattr(event, 'source', None)
-    if getattr(source, 'is_bot', False):
-        return 'wake'
-    return 'human'
-
-
 def run_as_claimed(agent, message, kwargs):
-    from agent.turn_context import input_origin
+    from agent.session_persistence import input_origin
+    from gateway import written
     from gateway.session_context import _SESSION_TURN_EVENT
-    with input_origin(agent, event_origin(_SESSION_TURN_EVENT.get())):
-        return _run_claimed_turn(agent, message, kwargs)
+    with input_origin(agent, *written.fitted(_SESSION_TURN_EVENT.get())):
+        return run_claimed_turn(agent, message, kwargs)
 
 
-def _run_claimed_turn(agent, message, kwargs):
+def run_claimed_turn(agent, message, kwargs):
     """The turn's ``run_conversation``, under the id its claim recorded. An id serves one run: a second run of the
     same admission gets its own, as today. An agent that could not reserve the id has not started, so the turn runs
     without it."""
@@ -119,7 +103,7 @@ def _run_claimed_turn(agent, message, kwargs):
     turn_id = held.pop()
     try:
         return agent.run_conversation(message, turn_id=turn_id, **kwargs)
-    except (DuplicateTurnIdError, OSError, sqlite3.Error):
+    except (DuplicateTurnIdError, OSError, sqlite3.Error, PersistenceError):
         if turn_id in (getattr(agent, '_relay_pending_turn_id', None), getattr(agent, '_current_turn_id', None)):
             raise
         logger.warning('Turn %s could not reserve its id; it runs under another one', turn_id, exc_info=True)

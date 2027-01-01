@@ -13,7 +13,8 @@ import json
 import logging
 import os
 
-from gateway import inbound_record
+from gateway import inbound_record, written
+from gateway.platforms.base_delivery_ledger import reply_is_private
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session import SessionSource
 from gateway.session_ingress_media import capture_native_media, restore_native_media
@@ -203,7 +204,9 @@ def _validate_native(runner, event, provenance=None, fresh_roles=False):
 def snapshot_native(runner, event):
     from gateway.session_ingress_context import capture_provenance
     provenance = capture_provenance(runner, event)
-    return _snapshot_native(runner, _adapter_event(event), provenance)
+    event = _adapter_event(event)
+    encoded_source = _validate_native(runner, event, provenance)
+    return _snapshot_native(runner, inbound_record.admitted(runner, event), provenance, encoded_source=encoded_source)
 
 
 def _prefetched_authorization_scopes(runner, source, provenance, *, fresh: bool = False):
@@ -244,6 +247,8 @@ async def prepare_native(runner, event):
     frozen = _adapter_event(event, source=copy(event.source))
     async with _role_checked_scopes(runner, frozen.source, provenance) as fresh_roles:
         encoded_source = _validate_native(runner, frozen, provenance, fresh_roles)
+    if inbound_record.may_hold_card(frozen):
+        frozen = await asyncio.to_thread(inbound_record.admitted, runner, frozen)
     # Copy + SHA-256 + fsyncs of up to max_inbound_media_bytes stay off the owner loop; the
     # copied context carries the admission's capture lease.
     media = None
@@ -251,7 +256,7 @@ async def prepare_native(runner, event):
         from gateway.session_ingress_media import _lease_scope, abandon_capture, release_abandoned_capture
         from gateway.session_runtime_workers import track_mutation
         scope = _lease_scope.get()
-        work = asyncio.to_thread(capture_native_media, frozen.media_urls)
+        work = asyncio.to_thread(capture_native_media, *_kept_media(frozen))
         capture = (track_mutation(scope.authority, work) if scope is not None and scope.authority is not None
                    else asyncio.create_task(work))
         try:
@@ -271,6 +276,12 @@ async def prepare_native(runner, event):
             await abandon_capture(scope)
             raise
     return _snapshot_native(runner, frozen, provenance, fresh_roles, encoded_source, media)
+
+
+def _kept_media(event):
+    """``capture_native_media``'s arguments: the files, and the names of their copies where the mask changed one."""
+    names = inbound_record.kept_names(event)
+    return (event.media_urls,) if names is None else (event.media_urls, names)
 
 
 def _snapshot_native(runner, event, provenance, fresh_roles=False, encoded_source=None, media=None):
@@ -295,6 +306,9 @@ def _snapshot_native(runner, event, provenance, fresh_roles=False, encoded_sourc
         envelope['reauthorize'] = 'roles'
     if provenance is not None:
         envelope['provenance'] = provenance
+    if reply_is_private(runner._adapter_for_source(event.source), event):
+        # Its reply lane dies with this process: boot recovery must not answer it in the channel.
+        envelope['reply_private'] = True
     # Omit new defaults so an identical retry of an older text admission retains
     # its fingerprint. Explicit context (including an empty skill list) is exact.
     envelope['event'].update({name: deepcopy(getattr(event, name)) for name in _CONTEXT_FIELDS
@@ -303,6 +317,8 @@ def _snapshot_native(runner, event, provenance, fresh_roles=False, encoded_sourc
         envelope['event']['inherit_channel_pin'] = True
         if event._goal_round:
             envelope['event']['_goal_round'] = event._goal_round
+        if event.wake_kind == 'goal':
+            envelope['event']['wake_kind'] = 'goal'
     envelope['event'].update({name: True for name in _VOICE_FIELDS if getattr(event, name) is True})
     if metadata := _native_metadata(event):
         envelope['event']['metadata'] = metadata
@@ -310,11 +326,13 @@ def _snapshot_native(runner, event, provenance, fresh_roles=False, encoded_sourc
     if event.message_type not in (MessageType.TEXT, MessageType.COMMAND):
         envelope['message_type'] = event.message_type.value
     if event.media_urls:
-        envelope['media'] = media if media is not None else capture_native_media(event.media_urls)
+        envelope['media'] = media if media is not None else capture_native_media(*_kept_media(event))
         envelope['event'].update(media_types=list(event.media_types),
                                  media_text_inlined=list(event.media_text_inlined))
         if any(event.media_filenames):  # absent when unnamed: older admissions keep their fingerprint
             envelope['event']['media_filenames'] = list(event.media_filenames)
+    if spans := written.envelope_spans(event):  # not part of the retry identity (``vocabulary.retry_input``)
+        envelope['written'] = spans
     # Keep the private dispatch key so previously committed text-only rows recover
     # under the same authority; optional media/context fields extend that envelope.
     payload = {'text': event.text, 'native_text_v1': envelope}
@@ -328,6 +346,7 @@ def _snapshot_native(runner, event, provenance, fresh_roles=False, encoded_sourc
         if entry is not None:
             legacy = deepcopy(payload)
             legacy['native_text_v1'].pop('provenance')
+            legacy['native_text_v1'].pop('written', None)
             for row in authority_persistence(authority).admissions.list(session_id=entry.session_id, pending_only=False):
                 if row.request_id == event.message_id and row.payload == legacy:
                     return legacy
@@ -362,6 +381,8 @@ def restore_native(payload, runner=None):
                         message_type=MessageType(envelope.get('message_type', 'text')),
                         media_urls=restore_native_media(envelope.get('media', [])),
                         **deepcopy(envelope['event']))
+    if 'written' in envelope:
+        event._written = written.from_spans(event.text, envelope['written'])
     from gateway.session_moa_turn import restore_moa_turn
     restore_moa_turn(envelope, event)
     if 'webhook_delivery' in envelope:

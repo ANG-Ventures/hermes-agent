@@ -1076,7 +1076,7 @@ class GatewayAgentCacheMixin:
                                                             getattr(_turn_ctx, "channel_prompt", None))
                         if _take_reason == "new_command":   # /new and /reset drop it and count it
                             queue_mgmt.note_reset_drop(self, session_key, 1)
-                            queue_mgmt.log_items(self, "reset_drop", session_key, [_event])
+                            queue_mgmt.drop_items(self, "reset_drop", session_key, [_event])
                         else:
                             queue_mgmt.hold_leftover_steer(self, session_key, _event, generation=_gen_before)
                 except Exception:
@@ -1201,7 +1201,7 @@ class GatewayAgentCacheMixin:
                     try:
                         from gateway import queue_mgmt as _qm
                         _qm.note_reset_drop(self, session_key, 1)
-                        _qm.log_items(self, "reset_drop", session_key, [parked])
+                        _qm.drop_items(self, "reset_drop", session_key, [parked])
                     except Exception:
                         logger.warning("reset-drop count skipped for %s", session_key, exc_info=True)
                 wake = parked if getattr(parked, "internal", False) else None

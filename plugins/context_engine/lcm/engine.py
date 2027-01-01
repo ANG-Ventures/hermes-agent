@@ -141,6 +141,7 @@ from .compaction import CompactionMixin
 from .reset_state import ResetStateMixin
 from .bypass import BypassMixin
 from .lifecycle_state import LifecycleStateStore
+from .own_store import is_own_store
 from .message_content import (
     normalize_content_value,
     stored_text_content_for_pattern_matching,
@@ -684,9 +685,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
     """
 
     def __init__(self, config: LCMConfig | None = None,
-                 hermes_home: str = ""):
+                 hermes_home: str = "", stores_messages: bool = True):
         self._config = config or LCMConfig.from_env()
-        self._hermes_home = hermes_home
+        self._hermes_home, self._stores_messages = hermes_home, stores_messages
         self._assertion_extraction_metrics_lock = threading.RLock()
         self._assertion_extraction_idle = threading.Event()
         self._assertion_extraction_idle.set()
@@ -1072,6 +1073,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             )
             # Fork: SummaryDAG needs ingest_protection_config for summary-node redaction.
             self._dag = SummaryDAG(db_path, ingest_protection_config=self._config)
+            self._dag.note_home(hermes_home if self._stores_messages else "")
             if self._config.temporal_rollups_enabled:
                 # Install the transaction-coupled summary mutation triggers before
                 # this engine can publish or delete a DAG node.
@@ -1202,13 +1204,12 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         db_path = self._resolve_db_path(hermes_home)
         current_db = Path(getattr(getattr(self, "_store", None), "db_path", ""))
         if self._config.database_path and current_db == db_path:
-            current_home = str(self._hermes_home or "")
             current_store_home = str(getattr(getattr(self, "_store", None), "_hermes_home", "") or "")
-            if current_home == str(hermes_home) and current_store_home == str(hermes_home):
+            if str(self._hermes_home or "") == current_store_home == str(hermes_home):
                 return False
+            self._dag.note_home(hermes_home)  # first: when the file is busy this raises, and the next start does it again
             self._hermes_home = hermes_home
-            store = getattr(self, "_store", None)
-            if store is not None:
+            if (store := getattr(self, "_store", None)) is not None:
                 store._hermes_home = hermes_home
             self._reset_profile_runtime_state()
             logger.info("LCM rebound Hermes home for configured database path %s", hermes_home)
@@ -3141,6 +3142,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 self._config.empty_lifecycle_gc_interval_hours,
             )
             and self._lifecycle.row_count() > self._config.empty_lifecycle_gc_threshold
+            and is_own_store(self._dag.opened_path, self._hermes_home)
         ):
             protected = {str(self._session_id)} if self._session_id else None
             max_age = self._config.empty_lifecycle_gc_max_age_hours
@@ -4909,18 +4911,11 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         #    0  → delete everything
         #    N  → keep nodes at depth >= N (e.g. 2 keeps d2+)
         retain = self._config.new_session_retain_depth
-        if self._session_id and retain != -1:
+        if self._session_id and retain != -1 and is_own_store(self._dag.opened_path, self._hermes_home):
             if retain == 0:
-                self._dag.delete_session_nodes(
-                    self._session_id,
-                    on_deleted_batch=self._purge_embeddings_for_nodes,
-                )
+                self._dag.delete_session_nodes(self._session_id, on_deleted_batch=self._purge_embeddings_for_nodes)
             else:
-                self._dag.delete_below_depth(
-                    self._session_id,
-                    retain,
-                    on_deleted_batch=self._purge_embeddings_for_nodes,
-                )
+                self._dag.delete_below_depth(self._session_id, retain, on_deleted_batch=self._purge_embeddings_for_nodes)
 
     def _purge_embeddings_for_nodes(
         self,
@@ -5017,6 +5012,10 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 new_session_id,
             )
             return 0
+        retain = self._config.new_session_retain_depth
+        if retain != -1 and not is_own_store(self._dag.opened_path, self._hermes_home):
+            # The reset dropped nothing here: what it would have dropped stays with the old session.
+            return self._dag.reassign_session_nodes(old_session_id, new_session_id, min_depth=retain) if retain else 0
         return self._dag.reassign_session_nodes(old_session_id, new_session_id)
 
     def rollover_session(

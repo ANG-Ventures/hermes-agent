@@ -110,6 +110,8 @@ class DiscordStandin(StandinServer):
         self.token = token
         self._seq = itertools.count(1)
         self._sockets: list[dict[str, Any]] = []
+        self.keep_sessions = False  # True: a RESUME is accepted, and the events after its ``seq`` are sent again
+        self._kept: dict[str, dict[str, Any]] = {}  # by session id
         self.users: dict[str, dict[str, Any]] = {BOT_ID: self._bot_user()}
         self.channels: dict[str, dict[str, Any]] = {}
         self.dm_of_user: dict[str, str] = {}
@@ -449,13 +451,18 @@ class DiscordStandin(StandinServer):
         return 200, msg
 
     def _r_history(self, p: dict[str, Any]) -> tuple[int, Any]:
-        rows = [m for m in self.messages.values() if m["channel_id"] == p["channel_id"]]
-        rows.sort(key=lambda m: int(m["id"]), reverse=True)
-        if p.get("after"):
-            rows = [m for m in rows if int(m["id"]) > int(p["after"])]
+        """Get Channel Messages: an array from newest to oldest. ``after`` gives the ``limit`` messages directly
+        AFTER that id (the oldest ones past it), which is what discord.py's forward paging relies on
+        (``Messageable.history``: the newest id of a page is the next ``after``); ``before`` and no cursor give
+        the newest ``limit``. A page holds at most 100."""
+        rows = sorted((m for m in self.messages.values() if m["channel_id"] == p["channel_id"]),
+                      key=lambda m: int(m["id"]))
+        limit = min(int(p.get("limit") or 50), 100)
         if p.get("before"):
             rows = [m for m in rows if int(m["id"]) < int(p["before"])]
-        return 200, rows[: int(p.get("limit") or 50)]
+        if p.get("after"):
+            rows = [m for m in rows if int(m["id"]) > int(p["after"])][:limit]
+        return 200, rows[-limit:][::-1]
 
     def _r_typing(self, p: dict[str, Any]) -> tuple[int, Any]:
         return (204, None) if p["channel_id"] in self.channels else self._unknown_channel()
@@ -601,7 +608,7 @@ class DiscordStandin(StandinServer):
     async def _gateway(self, request: web.Request) -> web.WebSocketResponse:
         ws = web.WebSocketResponse(autoping=True, max_msg_size=0)
         await ws.prepare(request)
-        sock: dict[str, Any] = {"ws": ws, "seq": 0, "ready": False, "session_id": None,
+        sock: dict[str, Any] = {"ws": ws, "seq": 0, "ready": False, "session_id": None, "sent": [],
                                 "query": dict(request.query)}
         self.record("gw_connect", dict(request.query), None)
         await ws.send_str(json.dumps({"op": 10, "d": {"heartbeat_interval": HEARTBEAT_MS}, "s": None, "t": None}))
@@ -638,16 +645,32 @@ class DiscordStandin(StandinServer):
                 "relationships": [], "presences": [], "user_settings": {}, "guild_join_requests": [],
                 "geo_ordered_rtc_regions": [], "auth": {}, "_trace": ["standin"]})
             await self._send_dispatch(sock, "GUILD_CREATE", self._guild_payload())
-            sock["ready"] = True
-            self._sockets.append(sock)
-        elif op == 6:  # RESUME: no event buffer is kept, so ask for a fresh IDENTIFY (resumable=false)
-            self.record("gw_resume", {"session_id": (d or {}).get("session_id"), "seq": (d or {}).get("seq")}, None)
-            await ws.send_str(json.dumps({"op": 9, "d": False, "s": None, "t": None}))
+            self._open(sock)
+        elif op == 6:  # RESUME: refused (INVALID_SESSION, so a fresh IDENTIFY) unless the test keeps sessions
+            self.record("gw_resume", {"session_id": d.get("session_id"), "seq": d.get("seq")}, None)
+            kept = self._kept.get(d.get("session_id")) if self.keep_sessions else None
+            if kept is None:
+                await ws.send_str(json.dumps({"op": 9, "d": False, "s": None, "t": None}))
+                return
+            sock.update({key: kept[key] for key in ("session_id", "intents", "seq", "sent")})
+            for frame in [frame for frame in sock["sent"] if frame["s"] > d["seq"]]:
+                self.record("gw_replay", {"t": frame["t"], "s": frame["s"]}, None)
+                await ws.send_str(json.dumps(frame))
+            await self._send_dispatch(sock, "RESUMED", {})
+            self._open(sock)
         # op 3 presence / op 4 voice state / op 8 request members: accepted silently
 
-    async def _send_dispatch(self, sock: dict[str, Any], event: str, data: dict[str, Any]) -> None:
+    def _open(self, sock: dict[str, Any]) -> None:
+        sock["ready"] = True
+        self._sockets.append(sock)
+        self._kept[sock["session_id"]] = sock
+
+    async def _send_dispatch(self, sock: dict[str, Any], event: str, data: dict[str, Any], *, lost: bool = False) -> None:
+        """``lost``: the event is the session's, and the link broke before the client read it."""
         sock["seq"] += 1
-        await sock["ws"].send_str(json.dumps({"op": 0, "t": event, "s": sock["seq"], "d": data}))
+        sock["sent"].append({"op": 0, "t": event, "s": sock["seq"], "d": data})
+        if not lost:
+            await sock["ws"].send_str(json.dumps(sock["sent"][-1]))
 
     async def _broadcast(self, event: str, data: dict[str, Any]) -> int:
         sent = 0
@@ -667,11 +690,14 @@ class DiscordStandin(StandinServer):
     def sessions(self) -> int:
         return sum(1 for s in self._sockets if s["ready"] and not s["ws"].closed)
 
-    def drop_sessions(self, code: int = 4000) -> None:
-        """Close every gateway socket (a Discord-side disconnect; the client reconnects/resumes)."""
+    def drop_sessions(self, code: int = 4000, *, lost: Optional[tuple[str, dict[str, Any]]] = None) -> None:
+        """Close every gateway socket (a Discord-side disconnect; the client reconnects/resumes). ``lost`` is an
+        ``(event, data)`` that goes down with it: a resumed session is sent it again (``keep_sessions``)."""
 
         async def _drop() -> None:
             for sock in list(self._sockets):
+                if lost is not None:
+                    await self._send_dispatch(sock, *lost, lost=True)
                 await sock["ws"].close(code=code)
 
         self.run_in_loop(_drop())

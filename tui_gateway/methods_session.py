@@ -335,7 +335,7 @@ def _create_session(rid, params: dict, *, copy_parent_history: bool = False) -> 
             "create_reasoning_override": create_reasoning_override,
             "create_service_tier_override": create_service_tier_override,
             "cache_scope": cache_scope,
-            "parent_session_id": parent_session_id, "pending_title": _str_param(params, "title") or None,
+            "parent_session_id": parent_session_id, "pending_title": _typed_title(_str_param(params, "title"), profile_home) or None,  # ty: ignore[unresolved-reference]
             "pending_hidden": _flag(params, "hidden"), "room_plumbing": _flag(params, "room_plumbing"),
             "follow_profile_config": _flag(params, "follow_profile_config"),
             "profile_home": str(profile_home) if profile_home is not None else None,
@@ -525,7 +525,7 @@ class _Resume:
     to close (handler ``finally``) until handed to the hydration worker or the agent."""
 
     inline_images = True  # class default so a ``__new__``-built ctx (tests) projects the full form
-    persistence = None  # the storage handle beside ``db``, released by the handler unless handed on
+    persistence = profile_home = None  # the storage handle beside ``db``, released by the handler unless handed on
 
     def __init__(self, rid, params: dict, target: str) -> None:
         self.rid, self.params, self.target = rid, params, target
@@ -584,7 +584,7 @@ class _Resume:
 
     def child_history(self, repair: bool) -> list:
         """The child's OWN conversation (no ancestors), row ids included."""
-        return _resume_child_history(self.persistence, self.target, repair=repair)
+        return _resume_child_history(self.persistence, self.target, repair=repair, home=self.profile_home)
 
     def messages(self, display: list) -> list:
         return [] if self.omit_messages else _history_to_messages(
@@ -602,7 +602,7 @@ class _Resume:
         necessary also discarded the busy-queue, so retire never-drained accept rows (#125577)
         here — with #128508 the reopen no longer runs on this path and the marked row would stay
         active and visible until the next send."""
-        return _resume_read_history(self.persistence, self.target, omit_messages=self.omit_messages)
+        return _resume_read_history(self.persistence, self.target, omit_messages=self.omit_messages, home=self.profile_home)
 
 
 def _find_live_unpersisted(needle: str, home) -> str:
@@ -1141,7 +1141,7 @@ def _(rid, params: dict, session: dict, persistence) -> dict:
     key = session["session_key"]
     if "title" not in params:
         result = {"title": _title_read(session, persistence, key), "session_key": key}
-    elif not (title := (params.get("title", "") or "").strip()):
+    elif not (title := _typed_title((params.get("title", "") or "").strip(), session.get("profile_home"))):  # ty: ignore[unresolved-reference]
         return _err(rid, 4021, "title required")
     else:
         try:

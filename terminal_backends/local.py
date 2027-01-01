@@ -420,6 +420,8 @@ def _scrubbed_env(parts, plugin_strip: frozenset, fix_path) -> dict:
     for children of a systemd/cron-launched gateway), then apply the shared guards."""
     out: dict[str, str] = {}
     for items, unwrap_force in parts:
+        if not items:
+            continue  # each pass stats every plugin manifest (t_05ccf86e)
         _filter_secret_env(drop_bridge_markers(dict(items)), out, unwrap_force=unwrap_force,
                            plugin_strip=plugin_strip)
     # Declared names the bound profile scope holds but the process env never did (a routed

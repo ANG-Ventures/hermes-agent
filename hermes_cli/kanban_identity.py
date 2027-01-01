@@ -15,6 +15,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import functools
+import inspect
 import logging
 import os
 import re
@@ -371,32 +372,100 @@ def worker_ancestor_profile() -> Optional[str]:
     return None
 
 
-_actor_read: contextvars.ContextVar[Optional[Callable[[], record_switch.Mode]]] = contextvars.ContextVar(
-    "actor_read", default=None,
-)
+class _ActorReads:
+    """What one :class:`actor_evaluation` has read: the switch once, the registry once, each label once."""
+
+    __slots__ = ("actors", "mode", "open", "registry")
+
+    def __init__(self) -> None:
+        self.open = True
+        self.mode: Optional[record_switch.Mode] = None
+        self.actors: dict[str, kanban_actors.Actor] = {}
+        self.registry: Optional[kanban_actors.Registry] = None
 
 
-@contextlib.contextmanager
-def actor_evaluation() -> Iterator[None]:
-    """Share one lazy switch read across a synchronous scan, never across ticks."""
-    if _actor_read.get() is not None:
-        yield
-        return
-    token = _actor_read.set(functools.cache(lambda: record_switch.mode("actors")))
-    try:
-        yield
-    finally:
-        _actor_read.reset(token)
+_actor_reads: contextvars.ContextVar[Optional[_ActorReads]] = contextvars.ContextVar("actor_reads", default=None)
+
+
+def _open_reads() -> Optional[_ActorReads]:
+    # A task or thread started inside an evaluation keeps the variable after it ended: those answers are old by then.
+    reads = _actor_reads.get()
+    return reads if reads is not None and reads.open else None
+
+
+class actor_evaluation:
+    """Share one lazy switch read, and one lookup per label, across a synchronous scan, never across ticks.
+
+    A context manager, or a decorator of a plain function: around a coroutine or generator function it would close
+    before the body ran."""
+
+    def __enter__(self) -> None:
+        self._token = None
+        if _open_reads() is None:
+            self._reads = _ActorReads()
+            self._token = _actor_reads.set(self._reads)
+
+    def __exit__(self, *exc) -> None:
+        if self._token is not None:
+            self._reads.open = False
+            _actor_reads.reset(self._token)
+
+    def __call__(self, fn: Callable) -> Callable:
+        if inspect.iscoroutinefunction(fn) or inspect.isgeneratorfunction(fn) or inspect.isasyncgenfunction(fn):
+            raise TypeError(f"actor_evaluation cannot wrap {fn!r}: its body runs after the call returned")
+
+        @functools.wraps(fn)
+        def inside(*args, **kwargs):
+            with actor_evaluation():
+                return fn(*args, **kwargs)
+        return inside
 
 
 def actor_mode() -> record_switch.Mode:
-    read = _actor_read.get()
-    return read() if read else record_switch.mode("actors")
+    reads = _open_reads()
+    if reads is None:
+        return record_switch.mode("actors")
+    if reads.mode is None:
+        reads.mode = record_switch.mode("actors")
+    return reads.mode
 
 
-def actor_answer(reader, label, legacy, candidate, mode):
-    if mode == "shadow" and legacy != candidate:
-        _log.warning("records.actors %s label=%r legacy=%r candidate=%r", reader, label, legacy, candidate)
+def resolve_actor(label: str) -> kanban_actors.Actor:
+    reads = _open_reads()
+    if reads is None:
+        return kanban_actors.resolve(label)
+    if label not in reads.actors:
+        reads.actors[label] = kanban_actors.resolve(label)
+    return reads.actors[label]
+
+
+def actor_registry() -> kanban_actors.Registry:
+    """:func:`kanban_actors.current_registry`; a failed read is not shared."""
+    reads = _open_reads()
+    if reads is None:
+        return kanban_actors.current_registry()
+    if reads.registry is None:
+        reads.registry = kanban_actors.current_registry()
+    return reads.registry
+
+
+_DIFFERED: set[tuple] = set()   # (reader, label, answers) this process has logged
+
+
+def actor_answer(reader: str, label: str, legacy: bool, look: Callable[[], bool], mode: record_switch.Mode,
+                 *, about: str = "") -> bool:
+    """The rows' answer when *on*, today's in *shadow* and whenever the lookup fails: a reader that raises would lose
+    the comment it was asked about. A difference is logged once per process, not once per event read."""
+    try:
+        candidate = look()
+    except Exception as exc:  # health: allow BLE001 -- any lookup fault keeps today's answer, and is logged
+        candidate, note = legacy, type(exc).__name__
+    else:
+        note = "" if candidate != legacy else None
+    if note is not None and (key := (reader, label, legacy, candidate, note)) not in _DIFFERED:
+        _DIFFERED.add(key)
+        _log.warning("records.actors %s label=%r legacy=%r candidate=%r%s%s (logged once)", reader, label, legacy,
+                     candidate, about and f" {about}", note and f" lookup failed: {note}")
     return candidate if mode == "on" else legacy
 
 
@@ -410,10 +479,18 @@ _MIDRUN_SKIP_AUTHORS = frozenset({
 })
 
 
+# A delegated child writes under its parent's label plus `` (subagent)``, whatever that label is, so the name in front is
+# not the machine's own word and no reader takes it as one. Except here: the red-CI note is routinely posted by a child
+# and moves no card, whoever posted it, so it does not make a verdict stale.
+MOVED_NOISE_CHILDREN = frozenset({"pr-only-ci-reds (subagent)"})
+
+
 def _machine_id(label: str) -> Optional[str]:
     from hermes_cli.kanban_close_on_guard import MACHINE_AUTHORS
 
-    actor = kanban_actors.resolve(label)
+    if not kanban_actors.is_label(label):
+        return None
+    actor = resolve_actor(label)
     # C2 returns unknown for machines when its operator-only fallback is in use.
     if actor.kind == "automation" or (
             actor.kind == "unknown" and (actor.id in MACHINE_AUTHORS or actor.id in _MIDRUN_SKIP_AUTHORS)):
@@ -421,7 +498,8 @@ def _machine_id(label: str) -> Optional[str]:
     return None
 
 
-def is_machine_author(label: str) -> bool:
+def is_machine_author(label: str, *, children: frozenset = frozenset()) -> bool:
+    """``children``: the ``(subagent)`` labels this reader also takes as the machine they name."""
     from hermes_cli.kanban_close_on_guard import MACHINE_AUTHORS
 
     label = label.strip().lower()
@@ -429,15 +507,16 @@ def is_machine_author(label: str) -> bool:
     mode = actor_mode()
     if mode == "off":
         return old
-    return actor_answer("machine", label, old, _machine_id(label) is not None, mode)
+    named = label.removesuffix(" (subagent)") if label in children else label
+    return actor_answer("machine", label, old, lambda: _machine_id(named) is not None, mode)
 
 
 def skip_midrun_note(label: str) -> bool:
     old = label in _MIDRUN_SKIP_AUTHORS
     mode = actor_mode()
-    if mode == "off" or label.startswith("unverified:"):
+    if mode == "off":
         return old
-    return actor_answer("midrun", label, old, _machine_id(label) in _MIDRUN_SKIP_AUTHORS, mode)
+    return actor_answer("midrun", label, old, lambda: _machine_id(label) in _MIDRUN_SKIP_AUTHORS, mode)
 
 
 def is_operator_label(name: Optional[str]) -> bool:
@@ -452,6 +531,19 @@ def is_operator_label(name: Optional[str]) -> bool:
     return v in RULING_AUTHORS or v in OPERATOR_PROFILES or v.startswith("human:")
 
 
+def needs_operator_proof(name: Optional[str]) -> bool:
+    """A name that is stored as an author only with proof: an operator label, bare ``human``, and every name with a
+    slash (``apollo/operator``) that the actor registry does not list as automation. No profile name has a slash, so
+    such a name was typed, and the landing gates in hermes-home count several of them as the operator (t_023b87f7).
+
+    For writers only. A reader that asked this instead of :func:`is_operator_label` would start to trust the old
+    ``apollo/operator`` rows, which nothing proved."""
+    if is_operator_label(name):
+        return True
+    v = (name or "").strip().lower()
+    return v == "human" or ("/" in v and kanban_actors.resolve(v).kind != "automation")
+
+
 # Prefix on an operator label the caller could not prove it holds (t_3b9dbdb1).
 # A PREFIX, so the result can never match an operator label: a suffix left
 # ``human:apollo-unverified`` inside the ``human:`` namespace (Prism
@@ -464,14 +556,16 @@ _ROOT_PROFILE_LABELS = frozenset({"default", "apollo"})
 
 
 def is_root_profile(label: str) -> bool:
+    """The two fixed names of the root profile. A registry that disagrees is logged, never obeyed: without them the
+    operator's gateway proof is gone. Other Apollo aliases (notably user) do not name a gateway home."""
     if label not in _ROOT_PROFILE_LABELS:
         return False
-    mode = actor_mode()
-    if mode == "off":
-        return True
-    # Other Apollo aliases (notably user) do not name a gateway home.
-    actor = kanban_actors.resolve(label)
-    return actor_answer("root", label, True, actor.operator and actor.id == "apollo", mode)
+    if actor_mode() != "off":
+        def agrees() -> bool:
+            actor = resolve_actor(label)
+            return actor.operator and actor.id == "apollo"
+        actor_answer("root", label, True, agrees, "shadow")
+    return True
 
 
 def _operator_gateway_pids(name: str) -> frozenset[int]:
@@ -489,9 +583,6 @@ def _operator_gateway_pids(name: str) -> frozenset[int]:
     root = Path(get_default_hermes_root())
     if is_root_profile(v):
         home = root
-    elif v in _ROOT_PROFILE_LABELS:
-        # A rejected root claim must not fall through to a named gateway.
-        return frozenset()
     else:
         from hermes_cli.kanban_db import OPERATOR_PROFILES
 
@@ -597,7 +688,7 @@ def operator_label_proven(name: str) -> bool:
 def verified_profile_author(name: str) -> str:
     """The author label to persist for env-derived profile identity ``name``.
 
-    Only operator labels (``is_operator_label``) are checked, so a worker's
+    Only names that :func:`needs_operator_proof` are checked, so a worker's
     ordinary identity costs nothing:
 
     * inside a dispatched worker: that worker's own profile (Prism 41fd439722e6);
@@ -606,7 +697,7 @@ def verified_profile_author(name: str) -> str:
       worker in its ancestry and could otherwise write ``apollo`` by setting
       ``HERMES_PROFILE`` (Prism e8be54683982 / 05c79d97284b, t_3b9dbdb1).
     """
-    if not is_operator_label(name):
+    if not needs_operator_proof(name):
         return name
     worker = worker_ancestor_profile()
     if worker:

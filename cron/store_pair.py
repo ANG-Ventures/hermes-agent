@@ -13,8 +13,7 @@ copy/move/rename/open-for-write of either half outside this module and the store
 
   capture(home, dest)        both halves of ``home``'s live store into ``dest``, one lock section,
                              the db through the SQLite backup API (WAL-safe, pending rows included).
-                             ``fold=True`` (exports) folds the rows into the copied jobs.json and
-                             ships no database; a capture that cannot fold refuses.
+                             An export passes the staged copy to ``scrub``, the one fold there is.
   restore(src, home)         ``src``'s pair onto ``home``'s live store, one lock section. A
                              json-only source (a pre-#2287 snapshot, a legacy archive) replaces the
                              db with an empty one: the restored file's runtime is adopted on the
@@ -54,6 +53,7 @@ CRON_DIR = "cron"
 JOBS_REL = f"{CRON_DIR}/{JOBS_NAME}"
 DB_REL = f"{CRON_DIR}/{DB_NAME}"
 PAIR_NAMES = (JOBS_NAME, DB_NAME)
+IMPORT_NAMES = (*PAIR_NAMES, _rs.RUNTIME_MIRROR_NAME)
 _DB_SIDECARS = ("-wal", "-shm", "-journal")
 # Keys of a jobs.json payload that describe a specific database (pending generation id, mirror
 # seq/epoch). A json-only restore drops them: the database they describe is not restored with it.
@@ -83,6 +83,11 @@ def pair_home(parts: Tuple[str, ...]) -> Optional[Tuple[str, ...]]:
     if home == () or (len(home) == 2 and home[0] == "profiles"):
         return home
     return None
+
+
+def import_home(parts: Tuple[str, ...]) -> Optional[Tuple[str, ...]]:
+    """``pair_home``, for an archive member ``restore_members`` takes: the runtime mirror of a store too."""
+    return pair_home((*parts[:-1], JOBS_NAME) if parts[-1:] == (_rs.RUNTIME_MIRROR_NAME,) else parts)
 
 
 @contextlib.contextmanager
@@ -184,17 +189,12 @@ def _dir_identity(path: Path) -> Optional[Tuple[int, int]]:
     return (st.st_dev, st.st_ino)
 
 
-def capture(home: Path, dest: Path, *, fold: bool = False,
-            identity: Optional[List[Tuple[int, int]]] = None) -> List[str]:
+def capture(home: Path, dest: Path, *, identity: Optional[List[Tuple[int, int]]] = None) -> List[str]:
     """Copy *home*'s live pair into directory *dest* (``dest/jobs.json``, ``dest/runtime_state.db``)
     inside ONE cron lock section: the db through the SQLite backup API, so the rows, the pending
     generations and the file that names them are from one moment. Returns the names written
     (``[]`` when *home* has no jobs.json; a db with no jobs.json is refused, the rows would be
     captured with no definitions to pair them with).
-
-    ``fold=True`` (every export): the copied rows are folded into ``dest/jobs.json`` and no
-    database is left in *dest*; a fold that cannot place every row refuses (``PairRefused``) and
-    removes what it wrote, so the caller never ships an unscrubbed db or a half pair.
 
     *identity*, when given, gets the ``(st_dev, st_ino)`` of the ``cron/`` directory the members
     were read from, sampled under the lock before the reads and checked after them (Prism
@@ -230,22 +230,6 @@ def capture(home: Path, dest: Path, *, fold: bool = False,
                               "nothing captured, the halves may belong to two stores")
     if identity is not None:
         identity.append(read_from)
-    if fold and DB_NAME in written:
-        try:
-            folded = _rs.fold_staged_copy(dest, source_home=home)
-        except _rs.OpenOccurrencesNotPortable as exc:
-            _discard(dest)
-            raise PairRefused(f"{db_src}: {exc}") from exc
-        except _rs.RetiredJobsNotPortable as exc:
-            _discard(dest)
-            raise PairRefused(f"{db_src}: {exc}; nothing captured: {_KEPT_HINT}") from exc
-        if not folded:
-            _discard(dest)
-            raise PairRefused(f"{db_src} cannot be folded in full into {jobs_src} (a row with "
-                              "no definition, or an unreadable row); the database would ship "
-                              "unscrubbed. Repair cron/jobs.json or run `hermes cron "
-                              "runtime-export --to-json --retire` first")
-        written = [JOBS_NAME]
     return written
 
 
@@ -644,32 +628,79 @@ def _publish_jobs(cj, jobs_file: Path, raw: bytes, settled: bool = False) -> Non
     cj._record_load_stamp(None)
 
 
+def _live_retirements(home: Path) -> Dict[str, List[tuple]]:
+    """``retirement_rows`` of *home*'s live store ({}: no database), read from a copy: of a damaged one, what a
+    restore would save."""
+    from cron import jobs as cj
+
+    live = Path(home) / CRON_DIR
+    _refuse_linked_live_store(home)
+    if not _regular_member(live / DB_NAME, "restore"):
+        return {}
+    try:
+        with tempfile.TemporaryDirectory(prefix="hermes-cron-pair-") as tmp, lock(home, read_only=True), \
+                cj.use_cron_store(home):
+            _set_aside(cj, live / DB_NAME, Path(tmp) / DB_NAME)
+            return _rs.retirement_rows(Path(tmp) / DB_NAME, cj._file_runtime_gen())
+    except sqlite3.Error as exc:
+        raise PairRefused(f"could not read the cron store in {live}: {exc}; nothing restored") from exc
+
+
+def _adopt_staged_mirror(stage: Path) -> None:
+    """Move what only the runtime mirror of the staged home *stage* has into its database, and drop the mirror."""
+    from cron import jobs as cj
+
+    staged = stage / CRON_DIR
+    _sound_source_db(staged / DB_NAME)  # before a write makes an empty file a valid store
+    try:
+        with lock(stage, read_only=True):
+            _save_missing_history(cj, staged)
+    except sqlite3.Error as exc:
+        raise PairRefused(f"could not read the {DB_NAME} to restore: {exc}; live store unchanged") from exc
+    finally:
+        _rs.release_anchor(staged)
+    (staged / _rs.RUNTIME_MIRROR_NAME).unlink()
+
+
 def restore_members(members: Dict[str, Callable[[], IO[bytes]]], home: Path, *,
                     prepare: Optional[Callable[[Path], None]] = None) -> List[str]:
-    """``hermes import``: restore a pair given as archive members. *members* maps ``jobs.json`` /
-    ``runtime_state.db`` to a callable returning a readable binary stream. Sidecars are never
-    passed (an archived -wal describes another image). Staged privately, then ``restore``.
+    """``hermes import``: restore a pair given as archive members. *members* maps ``IMPORT_NAMES``
+    to a callable returning a readable binary stream. Sidecars are never passed (an archived -wal describes
+    another image). Staged privately, then ``restore``.
     *prepare*, when given, edits the staged store first (its argument is the staged HOME, the pair
-    is under ``cron/``): ``hermes import --routines-paused`` pauses the jobs there."""
+    is under ``cron/``): ``hermes import --routines-paused`` pauses the jobs there. It sees the
+    retirements and clears *home* has, which ``restore`` keeps: they decide which jobs can run here.
+    The runtime mirror only gives the archived jobs without a row theirs, as a load of the source would; it is not
+    installed: it names the source's other jobs, and with records on a load here would refuse those."""
+    if set(members) == {_rs.RUNTIME_MIRROR_NAME}:
+        return []
     with tempfile.TemporaryDirectory(prefix="hermes-cron-import-") as tmp:
         staged = Path(tmp) / CRON_DIR
         staged.mkdir(mode=0o700)
-        for name in (JOBS_NAME, DB_NAME):
+        for name in IMPORT_NAMES:
             opener = members.get(name)
             if opener is None:
                 continue
             fd = os.open(str(staged / name), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with opener() as src, os.fdopen(fd, "wb") as out:
                 shutil.copyfileobj(src, out, 1 << 20)
+        if _rs.RUNTIME_MIRROR_NAME in members:
+            _adopt_staged_mirror(Path(tmp))
         if prepare is not None and _regular_member(staged / JOBS_NAME, "restore"):
             if _sound_source_db(staged / DB_NAME):  # *prepare* opens it, which makes an empty file a valid store
+                kept = _live_retirements(home)
                 try:
                     with _rs.transaction(staged) as conn:
                         _rs.warn_unreadable_pending(conn, staged / DB_NAME)
                         _rs.drop_unreadable_pending(conn)
+                        if any(kept.values()):
+                            _rs.put_retirement_rows(conn, kept)
                 finally:
                     _rs.release_anchor(staged)
-            prepare(Path(tmp))
+            try:
+                prepare(Path(tmp))
+            finally:
+                _rs.release_anchor(staged)
         return restore(staged, home)
 
 

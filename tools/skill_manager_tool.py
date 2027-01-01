@@ -1392,7 +1392,8 @@ def _record_success(action, name, result, *, file_path, absorbed_into, task_id,
             after_root=_skill_after(action, name, result, skill_dir), evidence=_evidence)
     with suppress(Exception):
         from agent.prompt_builder import clear_skills_system_prompt_cache
-        clear_skills_system_prompt_cache(clear_snapshot=True)
+        clear_skills_system_prompt_cache(
+            clear_snapshot=True, written=Path(result["skill_md"]).parent if action == "create" else skill_dir)
     # Curator telemetry: only the background review fork marks a skill agent-created
     # (foreground creates belong to the user). A recoverable curator archive keeps its
     # record as STATE_ARCHIVED (`hermes curator status`/`restore`); only a hard delete forgets.

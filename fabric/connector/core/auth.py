@@ -10,7 +10,7 @@ import hmac
 import time
 from typing import Callable, Iterable
 
-from gateway.relay.auth import sign
+from gateway.relay.auth import link_proof, sign
 
 #: Every secret now valid for a gateway id (several during a rotation); none for an unknown or revoked one.
 SecretsFor = Callable[[str], Iterable[str]]
@@ -42,3 +42,10 @@ def verify_token(authorization: str | None, secrets_for: SecretsFor, now: Callab
     if expires_at and expires_at < now():  # 0 = no expiry
         raise LinkRefused(EXPIRED)
     return gateway_id
+
+
+def proves_link(gateway_id: str, nonce: str, proof: object, secrets_for: SecretsFor) -> bool:
+    """Whether *proof* answers the challenge *nonce* with a secret of *gateway_id*."""
+    return isinstance(proof, str) and any(
+        secret and hmac.compare_digest(link_proof(nonce, secret).encode("ascii"), proof.encode("utf-8"))
+        for secret in secrets_for(gateway_id))

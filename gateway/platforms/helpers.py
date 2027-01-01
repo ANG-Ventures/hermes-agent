@@ -7,6 +7,7 @@ import contextlib
 import contextvars
 import hashlib
 import hmac
+import inspect
 import itertools
 import json
 import logging
@@ -88,6 +89,9 @@ def carry_inbound_dedup(predecessor: Any, adapter: Any) -> None:
         current = getattr(adapter, name, None)
         if isinstance(previous, MessageDeduplicator) and isinstance(current, MessageDeduplicator) and current is not previous:
             current.absorb(previous)
+    adopt = getattr(adapter, "adopt_inbound_memory", None)  # what the adapter itself keeps of inbound it took
+    if callable(adopt):
+        adopt(predecessor)
 
 
 def hand_over_held_inbound(source: Any, target: Any) -> None:
@@ -151,7 +155,7 @@ def display_width(text: str) -> int:
 
 
 def numbered_clarify_choices(choices, *, max_label_cols: int, escape=None,
-                             max_chars: Optional[int] = None, len_fn=len) -> Optional[str]:
+                             max_chars: Optional[int] = None, len_fn=len, option_name=lambda i: i + 1) -> Optional[str]:
     """``"1. <choice>\n2. <choice>"`` when any choice is wider than ``max_label_cols`` display
     columns, else ``None``. Button-capable adapters put this in the message body and switch to
     positional (``1``, ``2``, …) button labels: a clipped label with no tooltip is unanswerable
@@ -160,14 +164,14 @@ def numbered_clarify_choices(choices, *, max_label_cols: int, escape=None,
     middle (start and end kept, so options sharing a long opening still differ) before escaping,
     so a cut never splits an escape. An option whose first difference from its nearest sibling
     falls in that cut middle keeps a window around it too, so options sharing both a long
-    opening and a long ending still read differently."""
+    opening and a long ending still read differently. ``option_name(index)`` names an option other than by number."""
     texts = [str(c).strip() for c in choices]
     if all(display_width(t) <= max_label_cols for t in texts):
         return None
     esc = escape or (lambda s: s)
 
     def _render(items) -> str:
-        return "\n".join(f"{i}. {esc(t)}" for i, t in enumerate(items, start=1))
+        return "\n".join(f"{option_name(i)}. {esc(t)}" for i, t in enumerate(items))
     out, each = _render(texts), max(map(len, texts))
     prefix = [[len(os.path.commonprefix([a, b])) for b in texts] for a in texts]
     while max_chars is not None and len_fn(out) > max_chars and each > 1:
@@ -348,6 +352,32 @@ def sender_may_see_activity(adapter: Any, event: Any) -> bool:
         verdict = True
     event._activity_authorized = verdict
     return verdict
+
+
+def note_inbound_settled(adapter: Any, event: Any) -> None:
+    """The gateway acted on ``event`` and no transcript row will say so (a typed answer to a question, a typed
+    approval). An adapter that reads its chats again after a restart takes this to not run the message again."""
+    note = getattr(adapter, "note_inbound_settled", None)
+    if callable(note):
+        note(event)
+
+
+async def note_command_starts(adapter: Any, event: Any) -> bool:
+    """A typed command is about to act; while it was parked or queued it had not. An adapter that reads its chats
+    again after a restart has that on disk when this returns, so a command runs at most once. False: the caller must
+    not run it (the adapter gave it again after a restart and could not write that down)."""
+    note = getattr(adapter, "note_command_starts", None)
+    if inspect.iscoroutinefunction(note) and event.get_command():
+        return await note(event) is not False
+    return True
+
+
+async def note_joined(adapter: Any, event: Any) -> None:
+    """``event`` stands for several messages and is about to be steered or stored under the first one's id only. An
+    adapter that reads its chats again after a restart has the others on disk when this returns."""
+    note = getattr(adapter, "note_joined", None)
+    if inspect.iscoroutinefunction(note):
+        await note(event)
 
 
 def typing_pause_key(chat_id: Any, metadata: Optional[dict]) -> tuple:
@@ -1758,3 +1788,21 @@ def consume_detached_handler_exception(task: asyncio.Task) -> None:
 def append_text(existing: Optional[str], new: Optional[str]) -> str:
     """``existing\\nnew`` when both non-empty; the non-empty one otherwise."""
     return f"{existing}\n{new}" if existing else (new or "")
+
+
+def loggable_text(adapter: Any, event: Any, limit: int) -> str:
+    """The first *limit* characters of an arriving message for a DEBUG line, with no card number where the profile the
+    message is for masks them (``security.mask_card_numbers_user_messages``)."""
+    from gateway.inbound_record import row_content
+    adapter._canonicalize(event.source)   # which profile that is
+    words = (event.text or "")[:limit + 200]   # a number cut at the limit is still seen whole
+    return row_content(words, getattr(adapter, "gateway_runner", None), event.source)[:limit]
+
+
+def cached_file_path(adapter: Any, source: Any, path: Any) -> Any:
+    """*path* of a file something else than ``cache_*_from_bytes`` put in the platform cache, renamed when its name holds
+    a card number and the profile a message from *source* is for masks them. Also the way to a file whose old path was
+    kept."""
+    from gateway.inbound_record import without_card_in_name
+    adapter._canonicalize(source)   # which profile that is
+    return without_card_in_name(path, getattr(adapter, "gateway_runner", None), source)

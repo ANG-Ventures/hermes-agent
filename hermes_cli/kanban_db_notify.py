@@ -12,7 +12,7 @@ import sqlite3
 import sys
 import threading
 import time
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -554,7 +554,7 @@ def add_notify_sub(
     insert_chat_type = chat_type or "dm"
     now = int(time.time())
     outcome = "added"
-    with _kbc.write_txn(conn):
+    with _kbc.write_txn(conn, allow_nested=True):
         if not also:
             decision, others = _notify_sub_admission(
                 conn, task_id=task_id, platform=platform, chat_id=chat_id,
@@ -756,6 +756,41 @@ def add_notify_sub(
             )
     record_home(conn, task_id)
     return outcome
+
+
+def resubscribe_home(conn: sqlite3.Connection, task_id: str, *, seen: Optional[int] = None) -> None:
+    """In the transaction that takes a card out of ``done``/``archived``: subscribe its home chat again, as a create
+    from that chat does. The gateway removed the row after it delivered the close (``NOTIFY_SUB_FINAL_STATUSES``).
+    Resolved from the card's home and not from a copy of the old row, so a card closed under any version gets it.
+    ``seen``: the newest event the chat is not owed; None: the card's newest. A home that is no chat gets no row, and
+    a failure costs the reopen nothing but the row."""
+    try:
+        # A row still here may be one the gateway is about to remove: it names the row by the ``made`` it read.
+        if conn.execute("UPDATE kanban_notify_subs SET made = lower(hex(randomblob(8))) WHERE task_id = ?",
+                        (task_id,)).rowcount:
+            return
+        from agent.runtime_scope import bind_profile_scope
+        from tools.kanban_tools import _redirect_excluded_chat, routable_home_target
+        from hermes_cli.profiles import get_profile_dir, profile_matches_home
+
+        session_id, boomerang = conn.execute("SELECT session_id, boomerang_wake FROM tasks WHERE id = ?",
+                                             (task_id,)).fetchone()
+        target = routable_home_target(session_id, wake=True if boomerang else None)
+        if target is None:
+            return
+        # The excluded chats are those of the home's profile, whichever profile reopens the card. Bound only for another
+        # profile: the first bind of a process takes 0.5 s, and the board is locked here.
+        owner = target["notifier_profile"]
+        with (nullcontext() if profile_matches_home(owner)
+              else bind_profile_scope(get_profile_dir(owner), hydrate_secrets=False)):
+            target = _redirect_excluded_chat(task_id, target)
+        if target is None:
+            return
+        add_notify_sub(conn, task_id=task_id, **target)
+        if seen is not None:
+            conn.execute("UPDATE kanban_notify_subs SET last_event_id = ? WHERE task_id = ?", (seen, task_id))
+    except Exception as exc:  # health: allow BLE001 -- a subscription never fails the reopen; logged
+        _kb._log.warning("kanban: %s reopened, its home chat not subscribed (%s: %s)", task_id, type(exc).__name__, exc)
 
 
 def subscribe_chat(task_id: str, board: Optional[str], fields: Mapping[str, Any]) -> bool:
@@ -1297,14 +1332,15 @@ def notifier_wakes(conn, *, task_id, platform, chat_id, thread_id, action, refs=
         if action == "reconcile":
             # JSON was fsynced before the defer CAS. Complete that exact transition
             # after a crash; a newer generation belongs to a different delivery.
-            owned = False
-            for wid, gen, _ in refs:
+            # The answer is the references this payload still holds: only those may be settled with it.
+            owned = []
+            for ref in refs:
+                wid, gen, _ = ref
                 row = conn.execute("SELECT state, gen FROM owed_wakes WHERE task_id=? AND id=?",
                                    (task_id, wid)).fetchone()
-                if row and tuple(row) == ("claimed", gen - 1):
-                    owned |= wakes.defer(conn, wid, expected_gen=gen - 1, not_before=0, reason="pending")
-                elif row and tuple(row) == ("deferred", gen):
-                    owned = True
+                if row and (tuple(row) == ("deferred", gen) or tuple(row) == ("claimed", gen - 1) and wakes.defer(
+                        conn, wid, expected_gen=gen - 1, not_before=0, reason="pending")):
+                    owned.append(ref)
             return owned
         for wid, gen, _ in refs:
             if action == "deferred":
@@ -1551,25 +1587,23 @@ class SessionsUnreadable(RuntimeError):
 
 
 def _session_row(session_id: str) -> tuple[str, Optional[dict]]:
-    """``(profile, state.db row)`` of a session, from the first profile that has it. Raises ``SessionsUnreadable`` when
-    none has it and one could not be asked."""
-    from persistence_assembly import open_persistence_reader
+    """``(profile, its source and session_key)`` of a session, from the first profile that has it. Raises
+    ``SessionsUnreadable`` when none has it and one could not be asked."""
     from hermes_cli.profiles import get_profile_dir, list_profile_names
 
     broken: list[str] = []
     for name in list_profile_names():
-        home = Path(get_profile_dir(name))
-        if not (home / "state.db").is_file():
+        path = Path(get_profile_dir(name)) / "state.db"
+        if not path.is_file():
             continue
         try:
-            with open_persistence_reader(home, record_init_error=False) as store:
-                record = store.sessions.get(session_id)
-        except Exception as exc:  # health: allow BLE001 -- one profile's broken store must not hide the others; logged
+            row = _kb.peek_session(path, session_id, "source, session_key")
+        except (sqlite3.Error, OSError) as exc:   # one profile's broken store must not hide the others
             _kb._log.warning("kanban records: %s: the sessions of profile %s are unreadable (%s)", HOMES, name, exc)
             broken.append(name)
             continue
-        if record is not None:
-            return name, record.as_session_row()
+        if row is not None:
+            return name, {"source": row[0], "session_key": row[1]}
     if broken:
         raise SessionsUnreadable(f"session {session_id} may be in a profile that cannot be read: {', '.join(broken)}")
     return "", None
@@ -1581,8 +1615,6 @@ def _conversation_of(session_id: str, *, create: bool, calling: bool) -> Optiona
     here (``create``), unless ``records.conversations`` is off. *calling*: the session is the caller's own, so when two
     chats run it, it is the one that calls, not the one that resumed it last. Raises ``ConversationStoreUnavailable`` and
     ``SessionsUnreadable``."""
-    from gateway.config import Platform
-    from gateway.session import SessionSource
     from gateway.session_policy import SURFACES
     from session_keys import profile_from_session_key
     from hermes_cli import conversations, record_switch
@@ -1607,9 +1639,13 @@ def _conversation_of(session_id: str, *, create: bool, calling: bool) -> Optiona
         if found := conversations.of_key(key, profile=named if named and named != "default" else profile):
             return found
     if row and row["source"] in {*SURFACES, "local", "desktop"} and record_switch.mode("conversations") != "off":
+        if not create:
+            return _NEW_CONVERSATION
+        from gateway.config import Platform   # here: gateway.session loads the agent, 0.4 s of a `kanban create`
+        from gateway.session import SessionSource
+
         return conversations.upsert(SessionSource(platform=Platform.LOCAL, chat_id="cli", chat_type="dm"),
-                                    profile=profile, session_key=None, session_id=session_id
-                                    ) if create else _NEW_CONVERSATION
+                                    profile=profile, session_key=None, session_id=session_id)
     if lost is not None:
         raise lost
     return None
@@ -1813,6 +1849,7 @@ def backfill_homes(conn: sqlite3.Connection, *, apply: bool) -> tuple[dict[str, 
 
 
 def main(argv: Optional[list[str]] = None) -> int:
+    from hermes_cli import record_switch
     from hermes_cli.conversations import ConversationStoreUnavailable
 
     p = argparse.ArgumentParser(prog="python -m hermes_cli.kanban_db_notify")
@@ -1823,6 +1860,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     if args.apply and homes_mode() == "off":
         print(f"records.{HOMES} is off: set it to 'shadow' first, or what happens after the backfill is not recorded",
               file=sys.stderr)
+        return 2
+    if args.apply and record_switch.mode("conversations") == "off":
+        print("records.conversations is off: set it to 'shadow' first, or cards whose chat it does not hold are recorded "
+              "without one", file=sys.stderr)
         return 2
     try:
         with closing(_kbc.connect(board=args.board, readonly=not args.apply)) as conn:

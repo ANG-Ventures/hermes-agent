@@ -3,6 +3,7 @@ import { lookupSlashName, parseCommandDispatch, parseSlashCommand } from '@herme
 import { scoreSlashMenuItem } from '@hermes/shared/slash-score'
 
 import type { GatewayClient } from '../gatewayClient.js'
+import { typedInput } from '../hooks/useQueue.js'
 import { rpcErrorMessage } from '../lib/rpc.js'
 import { launchWidget } from '../sdk/host.js'
 import { getWidgetApp } from '../sdk/registry.js'
@@ -110,7 +111,24 @@ export function createSlashHandler(ctx: SlashHandlerContext): SlashHandler {
     const offers = (command: string) =>
       gw?.isCanonical ? tuiOffersSlashCommand(command, catalog, findSlashCommand) : !isRetiredSlashCommand(command, catalog)
 
-    const runCtx: SlashRunCtx = { ...ctx, flight, guarded, guardedErr, offers, sid, stale, ui }
+    // What the user typed keeps its chips on the queued row; without them the argument is data.
+    const enqueueArgument = (arg: string) => {
+      const typedArg = submission?.argument
+
+      if (typedArg) {
+        ctx.composer.enqueue(arg, typedArg.display.trim(), undefined, undefined, typedInput(typedArg.chips))
+      } else {
+        ctx.composer.enqueue(arg)
+      }
+    }
+
+    const draftArgument = (arg: string) => {
+      const own = submission?.argument
+
+      ctx.composer.restoreDraft?.(own?.display.trim() ?? arg, own?.chips ?? [], destination, !own) || ctx.composer.setInput(arg)
+    }
+
+    const runCtx: SlashRunCtx = { ...ctx, draftArgument, enqueueArgument, flight, guarded, guardedErr, offers, sid, stale, ui }
 
     const found = findSlashCommand(parsed.name)
 
@@ -208,11 +226,22 @@ export function createSlashHandler(ctx: SlashHandlerContext): SlashHandler {
       // projection and goes through unchanged. No client-side fallback here:
       // the TUI spawns its gateway from this same checkout, so the two can't
       // version-skew (unlike the desktop, which can meet an older backend).
-      const sendDispatch = (display: string | undefined, message: string) => {
+      const sendDispatch = (display: string | undefined, message: string, goalResume?: string) => {
         const shown = display?.trim()
 
-        if (submission) {
-          return send(message, true, shown || undefined, submission.expand, { attachments: submission.attachments })
+        if (submission || goalResume) {
+          try {
+            send(message, true, shown || undefined, submission?.expand, {
+              attachments: submission?.attachments,
+              ...(goalResume && { goalResume })
+            })
+          } catch (error) {
+            if (!submission?.unsaved) { throw error }
+
+            submission.unsaved(error as Error)
+          }
+
+          return
         }
 
         return shown ? send(message, true, shown) : send(message)
@@ -229,7 +258,9 @@ export function createSlashHandler(ctx: SlashHandlerContext): SlashHandler {
           sys(d.notice)
         }
 
-        return d.message?.trim() ? sendDispatch(d.display, d.message) : sys(`/${parsed.name}: empty message`)
+        return d.message?.trim()
+          ? sendDispatch(d.display, d.message, d.goalResume)
+          : sys(`/${parsed.name}: empty message`)
       }
 
       if (d.type === 'prefill') {
@@ -241,7 +272,8 @@ export function createSlashHandler(ctx: SlashHandlerContext): SlashHandler {
         }
 
         if (d.message) {
-          ctx.composer.setInput(d.message)
+          // An earlier prompt, pastes and command output included: never read for shell.
+          ctx.composer.restoreDraft?.(d.message, [], captureDestination(), true) || ctx.composer.setInput(d.message)
         }
       }
     }

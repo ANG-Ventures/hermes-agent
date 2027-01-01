@@ -18,6 +18,9 @@ GATEWAY_WS_TICKET_PREFIX = "hermes-gateway-ticket."
 # Per-request answer budget. Owner verbs are admissions/reads that answer promptly; the one that
 # legitimately runs long passes its own budget (``rpc(..., _timeout=...)``).
 DEFAULT_RPC_TIMEOUT = 30
+# A finite run has nobody to try again, and the owner's loop has stood still for up to 35 s (2026-12-31). One long
+# wait, not a retry: the socket answers in order, so a second request would only queue behind the first.
+FINITE_CREATE_RPC_TIMEOUT = 90
 # A typed ``--api-key`` on a resume that the owner does not bind (``rebind_launch_key``): every CLI says this.
 RESUME_KEY_MISMATCH = ("--api-key on resume must be the key this session was launched with "
                        "(a session launched without --api-key keeps its profile credentials). "
@@ -27,6 +30,9 @@ RESUME_KEY_MISMATCH = ("--api-key on resume must be the key this session was lau
 # request, ``compression.context_total_ceiling_seconds`` to 600 s). Same budget as Desktop's
 # ``SESSION_COMPRESS_TIMEOUT_MS`` so every surface gives up at the same point.
 COMPRESS_RPC_TIMEOUT = 660
+# A branch answers once the whole transcript is copied, in short writes that let other chats write in between: a
+# 4,000-message chat took 36 s on a loaded host. Same budget as Desktop's ``BRANCH_REQUEST_TIMEOUT_MS``.
+BRANCH_RPC_TIMEOUT = 660
 # A full event queue parks the socket reader; a consumer that takes no event for this long has
 # stalled and is failed. Same bound as the owner's own send deadline (``tui_gateway/ws.py``).
 EVENT_STALL_TIMEOUT = 30
@@ -439,6 +445,7 @@ async def connect_gateway(endpoint=None, subject=None, *, max_size=DEFAULT_MAX_F
         url, protocols = gateway_ws_target(endpoint, ticket)
     # Explicit URLs can be tunnel entrances even when their address is loopback.
     keepalive = {} if remote else gateway_owner_keepalive(url)
+    connected = False
     try:
         # The gateway is a loopback (or explicitly named) peer, never something to route through the
         # user's HTTP(S) proxy; websockets>=14 reads HTTP_PROXY/HTTPS_PROXY by default and a proxy that
@@ -449,8 +456,11 @@ async def connect_gateway(endpoint=None, subject=None, *, max_size=DEFAULT_MAX_F
             if protocols and ws.subprotocol != GATEWAY_WS_PROTOCOL:
                 raise GatewayClientError("Gateway protocol mismatch; update/restart required")
             async with GatewayClient(ws) as client:
+                connected = True
                 yield client
     except GatewayClientError:
         raise
     except (OSError, TimeoutError) as exc:
+        if connected and isinstance(exc, TimeoutError):  # the caller's request got no answer; the socket was up
+            raise GatewayClientError(NO_ANSWER) from exc
         raise GatewayClientError("Gateway connection failed; no local fallback") from exc

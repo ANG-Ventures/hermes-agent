@@ -259,7 +259,8 @@ On `backend: hindsight` (`hindsight_backend.py`):
   was found. In the order you named the roots, each chain finishes before the next starts. Each runs oldest
   first, including explicitly named predecessors. Shared IDs run once. A live inferred link stops the batch
   without an error: the result and ledger say `kept_live`. After any non-erasure the rest are `skipped`
-  (not attempted). Don't combine this with a filter. Neither selection needs `hindsight_curate`.
+  (not attempted). Don't combine this with a filter. Neither selection needs `hindsight_curate`. Proof on Aegis, with
+  made-up text that it erases again: `MEM0_AGENT_ID=aegis python -m plugins.memory.mem0.aegis_probe --apply-aegis --chain`.
 - **Confirm** either preview by repeating with its single-use `confirm_token` within 300 seconds. A new selection
   must match the operation, target, agent, roles and ordered ID/version pairs. You may repeat the same roots in
   any order: the token retains their original order, and only the preview order can run. A changed selection
@@ -489,9 +490,19 @@ every chat. `private_slug_prefixes` keeps the pages under a slug prefix out of b
 ```
 
 Each prefix maps to a list of chat or thread ids; an empty list hides the pages everywhere. A session with no chat id
-(CLI, cron, subagent) is on no list. The match ignores case. gbrain's own search tool is not filtered. A value of any
+(CLI, cron, subagent) is on no list. The match ignores case. A value of any
 other shape (`null` too) turns the whole document leg off and logs one error per session. Absent or `{}`: no filter.
 Read when the provider is built, so a change needs a gateway restart.
+
+The direct tools `gbrain_search` and `gbrain_think` (from the gbrain MCP server or the fleet-knowledge plugin) follow the
+same setting, whether or not the document leg is enabled; they read it on every call (`gbrain_tools.py`):
+
+- `gbrain_search`: hidden rows are dropped and `private_pages_hidden` says how many. The limit counts before the drop.
+- `gbrain_think`: the answer is refused when it names a hidden page, in its sources or its text. gbrain 0.60 cannot leave
+  a slug prefix out of one `think` call, so an answer that used a hidden page without citing it is not caught.
+- A malformed setting, an unreadable `mem0.json` or a result in an unknown format is an error, never unfiltered rows.
+
+Only processes that load this provider are covered. `rail.sh` run from a terminal is not filtered.
 
 ## Note text in recall (`mem0_gbrain.text_chars`, default 0 = names only)
 
@@ -638,7 +649,7 @@ Circuit breaker: 5 consecutive failures open it for 2 minutes. A prefetch that r
 (`prefetch_wait_s`, or `prefetch_join_timeout_s` with `prefetch_on_current_turn: false`) counts as
 a failure, so a store that accepts connections and
 never answers also trips it. While it is open, turns skip the prefetch join entirely (no
-per-turn wait). After the cooldown it is half-open: the next call is a probe, and one failure
+per-turn wait; `prefetch_late_join` still asks beside the turn). After the cooldown it is half-open: the next call is a probe, and one failure
 re-opens it for another 2 minutes. Only a success closes it.
 
 - **Platform mode**: Check API key and internet connectivity.
@@ -655,7 +666,11 @@ the turn starts (`on_turn_start`) and the turn waits for it at most
 `mem0.prefetch_wait outcome=timeout elapsed_ms=...` line; the late result
 is dropped. `prefetch_grace_ms` (default 0 = off, at most 1000) lets such a turn wait that much longer, counted from the moment it
 stops waiting; an answer that comes in that time is used and its line says `outcome=ok ... grace=1`. The store is still told
-`prefetch_wait_s`. `on_turn_start` returns a handle and the turn passes that same object to `prefetch`:
+`prefetch_wait_s`. `prefetch_late_join` (default false) looks for the full answer beside a turn that went on without it, after a
+timeout, an error, an answer from keywords (`late=keywords`) or a search that was never sent (`busy`, `breaker_open`): the turn's next tool result carries it, without the memories the turn
+already has; an answer from keywords is handed over too, and the search goes on; when the turn ends, the search for it stops. It costs no wait and at most four more searches per such turn, and writes
+one `mem0.prefetch_late outcome=handed_over|none|busy` line (handed over = given to the turn, not read by the model; busy = four
+others were already looking). `on_turn_start` returns a handle and the turn passes that same object to `prefetch`:
 the provider keeps no table of searches, so no other turn, session or caller can reach one, and a
 caller without a handle gets no block. A handle is used once; a result that is already done when
 its turn asks is used whatever its age. Every turn writes one `mem0.prefetch_wait` line with

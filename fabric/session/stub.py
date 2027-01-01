@@ -42,6 +42,10 @@ the chat had moved on and were filed beside the conversation (``LATE``, with how
 central copy at each turn of a chat that was placed, and ``LATE_FILE`` keeps what a line is owed of already).
 **A move that waits is said.** A turn that waits for the computer the chat leaves (its answer, then its lease)
 shows the chat one line after ``WAIT_LINE_AFTER_S``, with how long a computer that does not answer is waited for.
+**A coordinator that says no is said too, with its reason**, when it first refuses a turn that showed no such line,
+and a wait that ends on its refusal ends on that reason (``GrantRefused``), not on "is not answering".
+**A first lease.** A chat the coordinator has no row of is granted only with this holder's word on how long it has
+heard no computer on it; the ask carries it once the coordinator's refusal named no holder (``_asked``).
 **What is owed is a ledger, and an entry leaves it in two ways only.** Every owed line is an entry with an id of
 its own (``Owed``), in ``SILENT_FILE`` or the chat's ``host_pin.UNSEEN_DIR`` file. It is *acknowledged*: a message
 that carried it was delivered where a person reads it, and the entries that message held are taken out by their
@@ -159,6 +163,16 @@ MIRRORED_UNKNOWN = ("The record of messages delivered into this chat outside a t
 
 class HostUnavailable(RuntimeError):
     """The session process on the pinned computer did not start, or its connection ended. ``str()`` is the line."""
+
+
+class GrantRefused(host_pin.PinnedHostUnavailable):
+    """The wait for the pinned computer ended on the coordinator's refusal: the computer itself was never asked,
+    so the line names the coordinator and its reason, not a computer that "is not answering"."""
+
+    def __init__(self, host: str, reason: str):
+        RuntimeError.__init__(self, f"The coordinator did not give this chat to {host}: {reason}. {host} was not "
+                                    "asked to run it. Nothing ran. `/host clear` runs it on any host.")
+        self.host = host
 
 
 class Owed(NamedTuple):
@@ -340,6 +354,31 @@ def _holder_named(refusal: bytes) -> Optional[str]:
     except (ValueError, AttributeError):
         return None
     return holder if isinstance(holder, str) and holder else None
+
+
+def _reason(refusal: bytes) -> str:
+    """Why the coordinator refused a grant, in its own words ("" when its answer does not say)."""
+    try:
+        reason = json.loads(refusal).get("reason")
+    except (ValueError, AttributeError):
+        return ""
+    return reason[:300] if isinstance(reason, str) else ""
+
+
+async def _shown(show: Callable[[str], Awaitable[Any]], session_id: str, line: str) -> None:
+    try:
+        await show(line)
+    except Exception:
+        logger.warning("fabric session %s: the coordinator's refusal was not shown", session_id, exc_info=True)
+
+
+def _no_row(refusal: bytes) -> bool:
+    """A refused grant says that the coordinator has no lease row of the session: its 409 names no holder."""
+    try:
+        said = json.loads(refusal)
+        return said["refused"] is True and said["holder"] is None
+    except (ValueError, KeyError, TypeError):
+        return False
 
 
 def _owe(home: Path, session_id: str, host: str) -> None:
@@ -605,12 +644,13 @@ class SessionHosts:
             return LEFT if was_placed(home).get(session_id) == LEFT else None
         return found[1]
 
-    def quiet_s(self, session_id: str, host: str) -> float:
+    def quiet_s(self, session_id: str, host: Optional[str] = None) -> float:
         """How long this holder has not heard *host* for the session; one it never heard counts from this
-        gateway's start, or from the last turn it sent there: that turn may still be on its way."""
+        gateway's start, or from the last turn it sent there: that turn may still be on its way. With no *host*:
+        how long it has heard no computer at all for the session, and sent none a turn of it."""
         heard = self._clock() - self._started if self._ownership is None else self._ownership.quiet_s(session_id, host)
-        sent = self._sent_at.get((session_id, host))
-        return heard if sent is None else min(heard, self._clock() - sent)
+        sent = [at for (session, far), at in self._sent_at.items() if session == session_id and host in (None, far)]
+        return min(heard, self._clock() - max(sent)) if sent else heard
 
     def _place(self, home: Path, session_id: str) -> Optional[tuple[str, str]]:
         """(profile home, computer) the session is on: what this gateway remembers, else what the placed file says
@@ -817,7 +857,7 @@ class SessionHosts:
         from agent.redact_home_files import masks_for_loop
         from hermes_cli.kanban_loop_stub import home_tar, runtime_commit
         from hermes_cli.kanban_provider_health import _usage_registry_path
-        from hermes_cli.model_registry import slot_view
+        from hermes_cli.model_registry import model_meta_to_send, slot_view
         from hermes_constants import hermes_home_key
         import base64
         commit = runtime_commit() or ""
@@ -827,6 +867,7 @@ class SessionHosts:
         fabric = config.get("fabric") or {}
         start = {"commit": commit, "profile": profile, "env": env, "secret_names": secret_names, "masks": masks,
                  "home": base64.b64encode(home_tar(home)).decode(), "slots": slot_view(),
+                 "meta": model_meta_to_send(),
                  "registry": registry.read_text(encoding="utf-8-sig") if registry.is_file() else "",
                  "root": (fabric.get("session_host") or {}).get("root") or "",
                  "coordinator": {"url": fabric["coordinator"]["url"], "token": token}}
@@ -887,7 +928,7 @@ class SessionHosts:
             self._leaving.pop((process.host, session_id), None)
 
     async def _waits_for(self, home: Path, session_id: str, pin: str,
-                         show: Optional[Callable[[str], Awaitable[Any]]]) -> None:
+                         show: Optional[Callable[[str], Awaitable[Any]]], told: Optional[list[Any]] = None) -> None:
         """Beside a turn that asks the chat's computer to give it up: when the turn still waits for that computer
         after ``WAIT_LINE_AFTER_S``, *show* is given one line that says so, and how long a computer that does not
         answer is waited for. The wait is not shortened. Cancelled by the turn once it waits no more; a computer
@@ -898,6 +939,8 @@ class SessionHosts:
         try:
             place = await asyncio.to_thread(self._place, home, session_id)
             if place is not None and place[1].lower() != pin.lower():
+                if told is not None:    # the turn says no second line about the same wait
+                    told.append(place[1])
                 await show(f"(Waiting for {place[1]} to give this chat back. A computer that does not answer is "
                            f"waited for until its lease has run out: up to {SILENT_WAIT_S:.0f} s.)")
         except Exception:
@@ -1050,6 +1093,62 @@ class SessionHosts:
         if history:     # it has history and was never placed
             raise HostUnavailable(_ran_here_line("before it was pinned"))
 
+    def _asked(self, post: Callable[[str, dict[str, Any]], Any], body: dict[str, Any], pin: str, why: list[str],
+               told: list[Any], show: Optional[Callable[[str], Awaitable[Any]]], wait_s: float) -> dict[str, Any]:
+        """The grant the coordinator gave for *body*. Refused, the ask raises as ``host_pin.admit`` expects, with the
+        coordinator's reason in ``why[0]``, which *show* gives the chat unless the turn told it of its wait already
+        (*told*).
+
+        A coordinator that has no row of the chat names no holder whose quiet time it could be told, and it grants
+        only with this holder's word that it has heard NO computer on the chat: a coordinator new to the allocator
+        role cannot know of one that still runs it. So a refusal that names no holder is answered at once with
+        that word, in *body* from then on. Without it a chat never got its first lease. A gateway that started less
+        than 45 s ago is refused until it has run that long. An ask that carried a quiet time is not asked again."""
+        session_id = body["session_id"]
+        while True:
+            try:
+                return post(GRANT_PATH, body)["grant"]
+            except urllib.error.HTTPError as refused:
+                said = refused.read()[:2000]
+                if refused.code == 409 and "holder_quiet_s" not in body and _no_row(said):
+                    body["holder_quiet_s"] = round(self.quiet_s(session_id), 3)
+                    continue
+                named = _holder_named(said)
+                if named:   # a gateway that restarted learns the holder from the refusal; the next ask answers it
+                    self._granted[session_id] = named
+                logger.info("fabric session %s: no grant on %s yet: %s", session_id, pin,
+                            said[:300].decode(errors="replace"))
+                if refused.code in (401, 403):
+                    # Not "not yet": the coordinator does not know this gateway's token, and a wait of
+                    # ``PIN_WAIT_S`` with nothing said would end the same way.
+                    raise host_pin.PinAskRefused(
+                        f"The coordinator refused this gateway's request to run the chat on {pin} "
+                        f"(HTTP {refused.code}): the profile's FABRIC_COORDINATOR_TOKEN (or the file its "
+                        "`fabric.coordinator.token_file` names) is missing or is not the coordinator's "
+                        "`session-lease` token. Nothing ran. `/host clear` runs the chat here."
+                    ) from refused
+                why[0] = _reason(said)
+                if why[0] and show is not None and not told:
+                    # Within seconds, not after the whole wait: the chat reads that the coordinator said no, and
+                    # why. Once a turn; the asks go on.
+                    told.append(pin)
+                    asyncio.run_coroutine_threadsafe(_shown(show, session_id, (
+                        f"(The coordinator has not given this chat to {pin} yet: {why[0]}. It is asked again, "
+                        f"for up to {wait_s:.0f} s in all.)")), self._loop)
+                raise
+
+    async def _admitted(self, session_id: str, pin: str, ask: Callable[[Mapping[str, Any]], Any], wait_s: float,
+                        cancelled: Callable[[], bool], why: list[str]) -> dict[str, Any]:
+        """``host_pin.admit`` for the pinned turn, off the loop. A wait that ends while the coordinator still
+        refuses ends on the coordinator's reason (``GrantRefused``): the computer was never asked."""
+        try:
+            return await asyncio.to_thread(lambda: host_pin.admit(
+                {"session_id": session_id}, pin, ask, wait_s=wait_s, cancelled=cancelled))
+        except host_pin.PinnedHostUnavailable as unanswered:
+            if not why[0]:
+                raise
+            raise GrantRefused(pin, why[0]) from unanswered
+
     async def _send_turn(self, send: _Once, host: str, turn: Mapping[str, Any]) -> None:
         """Send *turn* to *host*, or raise with the place that was written for it put back: the connection
         ended (``HostUnavailable``), or the run stopped being current while the turn waited, for the lock its
@@ -1121,14 +1220,15 @@ class SessionHosts:
                 if self._granted.get(earlier) in (None, earlier_host):
                     await asyncio.to_thread(_owes_nothing, Path(earlier_home), earlier, earlier_host)
         self._in_chat[session_key] = session_id
-        waits = asyncio.ensure_future(self._waits_for(home, session_id, pin, show))
+        told: list[Any] = []    # the one line this turn showed the chat about its wait, once it did
+        waits = asyncio.ensure_future(self._waits_for(home, session_id, pin, show, told))
         try:
             was = await self._leaves_for(home, session_id, pin)
             post = http_post(config["fabric"]["coordinator"]["url"], token)
-            asked_at = [self._clock()]
+            asked_at, why = [self._clock()], [""]     # why: the coordinator's reason for its last "no"
 
             def ask(request: Mapping[str, Any]) -> Optional[dict[str, Any]]:
-                asked_at[0] = self._clock()
+                asked_at[0], why[0] = self._clock(), ""
                 body = {"session_id": session_id, "host": request["pin"], "chat": chat is not None}
                 # The coordinator moves a chat only with this holder's word on how long it has not heard the computer
                 # the COORDINATOR has as holder. That one is whom it last granted, which is not always where the
@@ -1137,30 +1237,12 @@ class SessionHosts:
                 holder = self._granted.get(session_id) or (was[1] if was is not None else None)
                 if holder and holder.lower() != pin.lower():
                     body["holder_quiet_s"] = round(self.quiet_s(session_id, holder), 3)
-                try:
-                    grant = post(GRANT_PATH, body)["grant"]
-                except urllib.error.HTTPError as refused:
-                    said = refused.read()[:2000]
-                    named = _holder_named(said)
-                    if named:   # a gateway that restarted learns the holder from the refusal; the next ask answers it
-                        self._granted[session_id] = named
-                    logger.info("fabric session %s: no grant on %s yet: %s", session_id, request["pin"],
-                                said[:300].decode(errors="replace"))
-                    if refused.code in (401, 403):
-                        # Not "not yet": the coordinator does not know this gateway's token, and a wait of
-                        # ``PIN_WAIT_S`` with nothing said would end the same way.
-                        raise host_pin.PinAskRefused(
-                            f"The coordinator refused this gateway's request to run the chat on {request['pin']} "
-                            f"(HTTP {refused.code}): the profile's FABRIC_COORDINATOR_TOKEN is missing or is not the "
-                            "coordinator's `session-lease` token. Nothing ran. `/host clear` runs the chat here."
-                        ) from refused
-                    raise
+                grant = self._asked(post, body, pin, why, told, show, wait_s)
                 self._granted[session_id] = grant["host"]
                 return {"host": grant["host"], "grant": grant}
 
             # By the pin the handoff above was decided for: one read again here could name another computer, or none.
-            placed = await asyncio.to_thread(lambda: host_pin.admit(
-                {"session_id": session_id}, pin, ask, wait_s=wait_s, cancelled=cancelled))
+            placed = await self._admitted(session_id, pin, ask, wait_s, cancelled, why)
         finally:
             waits.cancel()     # the grant is in, or the turn is refused: it waits for that computer no more
         host, grant = placed["host"], placed["grant"]

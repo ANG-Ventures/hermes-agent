@@ -15,7 +15,9 @@ import ctypes
 import hashlib
 import logging
 import os
+import re
 import sqlite3
+import stat
 import sys
 import tempfile
 import threading
@@ -174,6 +176,16 @@ def made(directory: Path) -> bool:
     except OSError as exc:
         raise SessionFileRefused("unknown", f"cannot tell whether {directory} is there ({exc}); nothing was changed") from exc
     return True
+
+
+def _itself(path: Path, kind: Callable[[int], bool]) -> bool:
+    """Whether what is at ``path`` is of ``kind`` (``stat.S_ISDIR``, ``stat.S_ISREG``) itself, not a link to one."""
+    try:
+        return kind(os.lstat(path).st_mode)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise SessionFileRefused("unknown", f"cannot tell whether {path} is there ({exc}); nothing was changed") from exc
 
 
 def refuse_unsupported_system() -> None:
@@ -405,6 +417,48 @@ def _fsync_dir(directory: Path) -> None:
         os.close(descriptor)
 
 
+def trash_name(trash: Path, name: str, suffix: str = "") -> Path:
+    """A name in ``trash`` for the file called ``name`` that nothing there has: the time in nanoseconds, counted on
+    while a clock that repeats gives one that is taken (a rename onto it would write over that file, which may hold
+    the only copy of its turns). The caller holds what keeps another process from setting a file aside meanwhile
+    (the home file's write lock, or the home's maintenance reservation)."""
+    stamp = time.time_ns()
+    while look(target := trash / f"{name}.{stamp}{suffix}") is not None:
+        stamp += 1
+    return target
+
+
+_ASIDE_NAME = re.compile(r"(?P<name>.+\.db|\..+\.db\.\d+\.heating)\.(?P<stamp>\d{15,})(?:\.[a-z]+)*", re.DOTALL)
+
+
+def aside_since(home: Path, since_ns: int) -> list[tuple[Path, Path]]:
+    """``(where it is, where it was)`` for each file moved into ``sessions/.trash`` from ``since_ns`` on, the last one
+    first, by the time in its name (``trash_name``). The second is the session's own place, or for a heat's staging file
+    its name in that shard. No link is followed: what lies behind one is not this home's. ``SessionFileRefused`` (``in_use``) when one is there and its WAL is still at the place: the
+    two are renamed one after the other (``to_trash``), so without it the file may lack its last turns."""
+    trash, found = home / "sessions" / ".trash", []
+    if not (_itself(trash.parent, stat.S_ISDIR) and _itself(trash, stat.S_ISDIR)):
+        return []
+    for path in trash.iterdir():
+        match = _ASIDE_NAME.fullmatch(path.name)
+        if match is None or int(match["stamp"]) < since_ns or not _itself(path, stat.S_ISREG):
+            continue
+        name = match["name"]
+        session_id = name[:-len(".db")] if name.endswith(".db") else name[1:].rpartition(".db.")[0]
+        try:
+            place = path_for(home, session_id).with_name(name)
+        except SessionFileRefused:
+            continue  # not a session's file by its name
+        deadline = time.monotonic() + 1.0
+        while look(place) is None and (wal := look(Path(f"{place}-wal"))) is not None and wal.st_size:
+            if time.monotonic() > deadline:
+                raise SessionFileRefused("in_use", f"{place}-wal is still there and its file is {path}: a move of the "
+                                                   "two did not end")
+            time.sleep(0.01)
+        found.append((int(match["stamp"]), path, place))
+    return [(path, place) for _stamp, path, place in sorted(found, reverse=True)]
+
+
 def to_trash(path: Path, *, suffix: str = "") -> Path:
     """Rename a file, with its WAL and shared memory, into ``sessions/.trash/``. The registry row was changed first,
     but for the file a release keeps (``session_move.release``).
@@ -414,7 +468,7 @@ def to_trash(path: Path, *, suffix: str = "") -> Path:
     trash = path.parent.parent / ".trash"
     if not made(trash):
         raise SessionFileRefused("unprepared", f"{trash} is not there, so {path} was not moved: run `hermes sessions prepare`")
-    target = trash / f"{path.name}.{time.time_ns()}{suffix}"
+    target = trash_name(trash, path.name, suffix)
     for side in ("", "-wal", "-shm"):
         with suppress(FileNotFoundError):
             os.rename(f"{path}{side}", f"{target}{side}")

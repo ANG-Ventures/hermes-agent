@@ -6278,7 +6278,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         event = MessageEvent(
             text=text,
             message_type=(MessageType.COMMAND if text.startswith("/") else MessageType.TEXT),
-            source=source, raw_message=command,
+            source=source, raw_message=command, delivery_id=command.get("trigger_id"),
             channel_prompt=self._channel_prompt_with_identity(channel_id, team_id),
             # Bound skills load only when a session starts; "/hermes <question>" can start one.
             auto_skill=resolve_channel_skills(self.config.extra, channel_id, None))
@@ -6292,7 +6292,9 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             cmd.busy_policy == "interrupt_then_dispatch" or cmd.name in ("approve", "deny", "pause"))
         lane = ahead = handed_off = None
         if not rejected and not controls_running_turn:
-            lane = self._event_session_key(event)  # slot taken before any lookup is awaited
+            if (lane := self._ingress_key(event, self._event_session_key)) is None:
+                return
+            # The slot is taken before any lookup is awaited.
             ahead, handed_off = self._slash_lanes.reserve(lane)
         # This invocation's replies go ephemeral. COMMAND events only: free-form
         # "/hermes <question>" replies must stay public.
@@ -6420,9 +6422,11 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         try:
             session_key = self._build_thread_session_key(
                 channel_id, thread_ts, user_id, team_id=team_id, chat_type=chat_type)
-            if not session_key:
-                return False
             session_store._ensure_loaded()
+            if not session_key:  # not known now, which is no reason to pass a reply over: any route of the thread
+                return any(e.origin is not None and not e.suspended
+                           and (e.origin.platform, e.origin.chat_id, e.origin.thread_id)
+                           == (Platform.SLACK, channel_id, thread_ts) for e in session_store.snapshot_entries())
             entry = session_store._entries.get(session_key)
             if entry is None:
                 return False

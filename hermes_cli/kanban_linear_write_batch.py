@@ -10,12 +10,13 @@ a person's only when it is not older than the write (t_c1caab00).
 """
 from __future__ import annotations
 
+import json
 import re
 from collections import deque
 from datetime import datetime
 from typing import Any, Optional
 
-from hermes_cli import kanban_linear_in as li, kanban_linear_out as lo, kanban_linear_quota as lq
+from hermes_cli import kanban_linear_in as li, kanban_linear_out as lo, kanban_linear_person as person, kanban_linear_quota as lq
 
 _FULL_ERROR, _RATE_ERROR = re.compile(r"maximum of \d+ comments"), re.compile(r"rate ?limit")   # Linear's own words
 
@@ -53,12 +54,76 @@ class WriteBatch:
     def _behind(self: Any, issue: dict, ack: Optional[tuple]) -> bool:
         """``issue`` was read from before our last accepted write of it, so it says nothing of what Linear holds now. Never
         one that shows the write: whatever its date, a card is not kept waiting for that. Nor one ``li.BEHIND_WITHIN``
-        after the write: the wait ends."""
-        at = issue.get("updatedAt")
-        if not ack or not at or self._issue_tuple(issue) == ack[:4]:
+        after the write: the wait ends. A board that is not large keeps no receipt, only the date of the write (t_e67f0ca8)."""
+        if self.large and (not ack or self._issue_tuple(issue) == ack[:4]):
             return False
-        written = li.written_at(self.conn, issue["id"])
-        return at < written and lq.now() - datetime.fromisoformat(written).timestamp() < li.BEHIND_WITHIN
+        return self._before_write(issue["id"], issue.get("updatedAt"))
+
+    def _before_write(self: Any, iid: str, at: Optional[str]) -> bool:
+        written = li.written_at(self.conn, iid)
+        return bool(at) and at < written and lq.now() - datetime.fromisoformat(written).timestamp() < li.BEHIND_WITHIN
+
+    def _date_written(self: Any, iid: Optional[str], node: Any) -> None:
+        if iid and not self.person_edits and isinstance(node, dict) and node.get("id") == iid:   # there ``person.judge`` decides
+            with lo._txn(self.conn):
+                li.mark_written(self.conn, iid, node.get("updatedAt"))
+
+    def read_late(self: Any, rev: lo.Revision, remote: Optional[dict]) -> bool:
+        """``remote``, a read of the card ``rev`` on a board without receipts, is from before our last write of its issue."""
+        return not self.large and rev.kind == "card" and self._before_write(
+            self._card_iid(rev.key), getattr(remote, "updated_at", ""))
+
+    def _record_digest(self: Any, meta: dict) -> str:
+        """What our record says of the card, without its comments and links."""
+        card = {"body" if k == "src" else k: v for k, v in (meta.get("card") or {}).items()}   # as sent: ``lt._WIRE_BODY``
+        return self._exact(json.dumps([card, meta.get("native_kept")], sort_keys=True))
+
+    def _put_card(self: Any, iid: str, card: str, meta: dict) -> None:
+        self.record_sent[iid] = self._record_digest(meta)
+        self._put_meta(iid, card, meta)
+        if self._collect is None:   # else :meth:`_write_batch` sends it
+            self._record_taken(iid, meta)
+
+    def _record_taken(self: Any, iid: str, meta: dict) -> None:
+        """t_2390def5: Linear accepted the record ``meta``. When it is the one just sent for the card, the card waits for it
+        from now on, so also when no read-back tells (:meth:`awaited`). Not when only a comment or link of the card is sent: its
+        record is then the one from before, or the first."""
+        if not self.large and not self.person_edits and self.record_sent.get(iid) == self._record_digest(meta) and (
+                "card", self._sent("card", key=meta["task_id"])) in self._expect:
+            with lo._txn(self.conn):
+                li.await_record(self.conn, iid, self.record_sent[iid], "unread")
+
+    def _record_behind(self: Any, iid: str, meta: dict) -> bool:
+        """The issue waits for a record of ours, and ``meta`` is another one: it says nothing of whose the state is. Not for the
+        read-back of the send itself (``record_sent``), which ``lo._own_write_unseen`` judges."""
+        record, waits, _ = li.awaited_record(self.conn, iid)
+        return waits and iid not in self.record_sent and record != self._record_digest(meta)
+
+    def awaited(self: Any, rev: lo.Revision, remote: Optional[dict], comments: Any) -> Optional[tuple[str, str]]:
+        """t_e67f0ca8: the decision on a card that waits for Linear to show our last write. Until it does nothing is sent: a
+        send would be judged against the record from before that write, and written over a person's undo or our own index.
+        None: it waits for nothing, or no longer."""
+        iid = self._card_iid(rev.key)
+        record, waits, unread = li.awaited_record(self.conn, iid) if iid else ("", False, False)
+        if not record:
+            return None
+        landed = getattr(remote, "record_seen", None) == (iid, record) and not self.read_late(rev, remote)
+        if waits and not landed:
+            return lo.PENDING, person.BEHIND
+        with lo._txn(self.conn):
+            li.end_wait(self.conn, iid)
+            if landed and not unread:   # so what we sent is the baseline: one from before it is a person's undo
+                self.conn.execute("UPDATE kanban_linear_out_text SET hash = sent_hash, sent_hash = NULL "
+                                  "WHERE card = ? AND sent_hash IS NOT NULL", (rev.key,))
+        if landed and unread:   # nothing says what the issue took: the card is judged as one that never waited
+            return None
+        if remote is None or remote.get("status_request") or lo._matches(remote, rev.payload, lo._loose(self.conn, rev)):
+            return None
+        held = person.edits(self.conn, rev, remote) if landed else []
+        if landed and not held:
+            return None
+        lo._hold(self.conn, rev, remote, why := lo._hold_reason(rev, remote, held), comments)
+        return lo.CONFLICT, why.partition(" ")[0]
 
     def _receipt_facts(self: Any, issue: dict, ack: tuple) -> dict:
         """``ack_changes``: the guarded fields a person changed since our write. Never the status: one off the receipt is
@@ -88,7 +153,7 @@ class WriteBatch:
         if not isinstance(live, str) or not live.strip():
             return "unknown"
         ack = self._issue_ack(issue["id"]) if self.large else None
-        if live == str(local).capitalize() or self._behind(issue, ack):
+        if live == str(local).capitalize() or self._behind(issue, ack) or self._record_behind(issue["id"], meta):
             return None
         if ack and live != ack[2]:
             return live   # moved since our write, also when it is back on what the older record has
@@ -149,6 +214,8 @@ class WriteBatch:
                     self._keep_stored(*queued[n], reply := (data or {}).get(alias))
                     if queued[n][0] == "IssueUpdate" and "priority" in queued[n][1]["input"] and (reply or {}).get("success") is True:
                         self.priority_taken.add(owners[n])
+                    if queued[n][0] == "AttachmentCreate" and (reply or {}).get("success") is True:
+                        self._record_taken(queued[n][1]["input"]["issueId"], queued[n][1]["input"]["metadata"])
                 if alias in paths:
                     self._name_failed(revs, failed, owners, queued, n)
                     if queued[n][0] == "CommentUpdate" and alias in self.refused:

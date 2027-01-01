@@ -25,7 +25,8 @@ from typing import Iterable
 from typing import Mapping
 from typing import Optional
 from typing import TYPE_CHECKING
-from hermes_cli import kanban_board_ref as _refs, kanban_db_attrs as _attrs, record_switch
+from agent.route_reasons import failover_phrase
+from hermes_cli import kanban_board_ref as _refs, kanban_db_attrs as _attrs, kanban_placement_shadow, record_switch
 from hermes_cli import kanban_host_affinity as _kha, kanban_host_limits as _khl, kanban_loop_host as _klh, kanban_orphan_scan
 from hermes_cli import kanban_records as _krec, kanban_run_workers as _krw, kanban_workspaces as _kws
 from hermes_cli import kanban_studio_allowlist as _ksallow
@@ -458,7 +459,7 @@ class DispatchResult:
     pinned to ``host`` and returned to the queue (:mod:`kanban_placement_block`)."""
     placement_unroutable: list[str] = field(default_factory=list)
     """Placement blocks this tick could not re-route; kanban-placement-watch pages them."""
-    unwoken_scheduled: list[tuple[str, int]] = field(default_factory=list)
+    unwoken_scheduled: list[tuple] = field(default_factory=list)
     """``(task_id, parked_seconds)`` for ``scheduled`` cards with NO timed wake
     parked past ``SCHEDULED_UNWOKEN_THRESHOLD_SECONDS`` — nothing will ever
     move them; see ``find_unwoken_scheduled``."""
@@ -1405,15 +1406,12 @@ def _defer_reclaim_for_live_worker(
     grace = _kb._reclaim_hold_expires(now, termination)
     with _kb.write_txn(conn):
         cur = conn.execute(
-            "UPDATE tasks SET claim_expires = ? "
-            "WHERE id = ? AND status = 'running' AND claim_lock IS ?",
+            _kb._RENEW_CLAIM + " AND claim_lock IS ?",
             (grace, task_id, claim_lock),
         )
         if cur.rowcount != 1:
             return
         run_id = _kb._current_run_id(conn, task_id)
-        if run_id is not None:
-            conn.execute("UPDATE task_runs SET claim_expires = ? WHERE id = ?", (grace, run_id))
         payload = {"reason": reason, "claim_lock": claim_lock, "claim_expires_now": grace}
         payload.update(termination)
         _kb._append_event(conn, task_id, "reclaim_deferred", payload, run_id=run_id)
@@ -1444,10 +1442,10 @@ def heartbeat_worker(
     from hermes_cli.kanban_lock_time import heartbeat_txn
     now = int(time.time())
     with (_kb.write_txn if note else heartbeat_txn)(conn, journals=True):  # a note is content: durable like a card write
-        sql = "UPDATE tasks SET last_heartbeat_at = ? WHERE id = ? AND status = 'running'"
+        sql = "UPDATE task_runs SET last_heartbeat_at = ? " + _kb._CURRENT_RUN
         params: tuple = (now, task_id)
         if expected_run_id is not None:
-            sql += " AND current_run_id = ?"
+            sql += " AND id = ?"
             params += (int(expected_run_id),)
         cur = conn.execute(sql, params)
         if cur.rowcount != 1:
@@ -1457,8 +1455,6 @@ def heartbeat_worker(
             if expected_run_id is not None
             else _kb._current_run_id(conn, task_id)
         )
-        if run_id is not None:
-            conn.execute("UPDATE task_runs SET last_heartbeat_at = ? WHERE id = ?", (now, run_id))
         payload: dict[str, Any] = {}
         if note:
             payload["note"] = note
@@ -1634,11 +1630,11 @@ def timed_out_handback_pr(conn: sqlite3.Connection, task_id: str, run_started_at
 
     def rows():
         links = prs.prs_for_card(task_id, open_only=False, conn=conn)
-        known, active = set(), set()
+        closed, active = set(), set()
         for link in links:
             same_repo = repo and prs._key(repo, link.number) == (link.repo, link.number)
-            if same_repo:
-                known.add(link.number)
+            if same_repo and (link.ended_at is not None or (link.role == prs.WORKS_ON and link.source == "verb")):
+                closed.add(link.number)
             if link.role != prs.IMPLEMENTS or link.ended_at is not None:
                 continue
             if same_repo:
@@ -1650,8 +1646,8 @@ def timed_out_handback_pr(conn: sqlite3.Connection, task_id: str, run_started_at
                     return answer
             except Exception as exc:
                 _kb._log.warning("handback probe for %s %s#%s failed: %s", task_id, base, link.number, exc)
-        # Discover missing links, never reverse a correction via the branch name.
-        return walk(known - active)
+        # Discover missing links, never reverse a correction via the branch name. An approval's works_on is no correction.
+        return walk(closed - active)
 
     return op.read_prs(task_id, "timeout", walk, rows)
 
@@ -1900,9 +1896,7 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None, handback_fn
                 continue
             retry_status = _kb._retry_status_for_run(conn, tid)
             cur = conn.execute(
-                "UPDATE tasks SET status = ?, claim_lock = NULL, "
-                "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
-                "last_heartbeat_at = NULL "
+                "UPDATE tasks SET status = ? "
                 "WHERE id = ? AND status = 'running' "
                 "  AND worker_pid = ? AND claim_lock IS ?",
                 (_kdb.work_policy(row).requeue_status(retry_status), tid, pid, row["claim_lock"]),
@@ -1942,11 +1936,8 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None, handback_fn
         # ``gave_up`` on top of the ``timed_out`` already emitted.
         if cur.rowcount == 1:
             _record_task_failure(
-                conn, tid,
-                error=error,
-                outcome="timed_out",
-                release_claim=False,
-                end_run=False,
+                conn, tid, error=error, outcome="timed_out",
+                release_claim=False, end_run=False, closed_run_id=run_id,
                 event_payload_extra={"pid": pid, "sigkill": killed, "retry_status": retry_status},
             )
     if read_error is not None:
@@ -2008,11 +1999,13 @@ def detect_stale_running(
         tid = row["id"]
         lock = row["claim_lock"] or ""
 
+        owner_window = _kb._worker_owner_window(conn, tid, pid, row["current_run_id"])
+        if _kb._claim_moved(conn, row):
+            continue    # a beat or a new run since the SELECT (each earlier kill waits up to 5 s): judged next tick
         # Terminate the worker if it's still host-local.
         termination = _kb._terminate_reclaimed_worker(
             pid, lock, signal_fn=signal_fn, conn=conn, task_id=tid,
-            run_id=row["current_run_id"],
-            owner_window=_kb._worker_owner_window(conn, tid, pid, row["current_run_id"]),
+            run_id=row["current_run_id"], owner_window=owner_window,
             started_at=_kb._row_get(row, "worker_started_at"),
         )
 
@@ -2033,9 +2026,7 @@ def detect_stale_running(
                 continue
             retry_status = _kb._retry_status_for_run(conn, tid)
             cur = conn.execute(
-                "UPDATE tasks SET status = ?, claim_lock = NULL, "
-                "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
-                "last_heartbeat_at = NULL "
+                "UPDATE tasks SET status = ? "
                 "WHERE id = ? AND status = 'running' "
                 "  AND claim_lock IS ? AND current_run_id IS ?",
                 (_kdb.work_policy(row).requeue_status(retry_status), tid, row["claim_lock"], row["current_run_id"]),
@@ -2143,9 +2134,7 @@ def reconcile_orphaned_running(conn: sqlite3.Connection) -> list[str]:
             if owner_reclaim_blocked(conn, tid):
                 continue
             cur = conn.execute(
-                "UPDATE tasks SET status = ?, claim_lock = NULL, "
-                "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
-                "last_heartbeat_at = NULL "
+                "UPDATE tasks SET status = ? "
                 "WHERE id = ? AND status = 'running' "
                 "  AND claim_lock IS ? AND claim_expires IS ?",
                 (_kdb.work_policy(row).requeue_status("ready"), tid, row["claim_lock"], row["claim_expires"]),
@@ -2455,8 +2444,7 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             retry_status = _kb._retry_status_for_run(conn, row["id"])
             dead.event_payload["retry_status"] = retry_status
             cur = conn.execute(
-                "UPDATE tasks SET status = ?, claim_lock = NULL, "
-                "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL "
+                "UPDATE tasks SET status = ? "
                 "WHERE id = ? AND status = 'running' "
                 "  AND worker_pid = ? AND claim_lock IS ?",
                 (_kdb.work_policy(row).requeue_status(retry_status), row["id"], pid, row["claim_lock"]),
@@ -2626,8 +2614,8 @@ def detect_crashed_workers(
     # clean-exit-but-still-running case, which is accounted against its
     # own bounded violation streak instead of the unified failure
     # counter (see the post-txn loop below).
-    crash_details: list[tuple[str, int, str, bool, str, Optional[str]]] = []
-    # (task_id, pid, claimer, protocol_violation, error_text, stderr_tail)
+    crash_details: list[tuple[str, int, str, bool, str, Optional[str], Optional[int]]] = []
+    # (task_id, pid, claimer, protocol_violation, error_text, stderr_tail, run_id)
     dead: list[tuple] = []  # (row, pid, exit_kind, exit_code) for every dead pid
     cohort_dead: list[str] = []
     system_interrupted: list[str] = []
@@ -2881,9 +2869,8 @@ def detect_crashed_workers(
                 _wall = {
                     "credential_cooldown": "credential cooldown",
                     "upstream_capacity": "provider capacity overload",
-                    "pool_exhausted": "sub pool capped",
                     "pinned_provider_unavailable": "pinned provider unavailable",
-                }.get(exit_class or "", "quota wall")
+                }.get(exit_class or "") or failover_phrase(exit_class) or "quota wall"
                 error_text = (
                     f"pid {pid} exited rate-limited ({_wall}) — "
                     f"requeued without counting a failure"
@@ -3012,8 +2999,7 @@ def detect_crashed_workers(
             retry_status = _kb._retry_status_for_run(conn, row["id"])
             event_payload["retry_status"] = retry_status
             cur = conn.execute(
-                "UPDATE tasks SET status = ?, claim_lock = NULL, "
-                "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL "
+                "UPDATE tasks SET status = ? "
                 "WHERE id = ? AND status = 'running' "
                 "  AND worker_pid = ? AND claim_lock IS ?",
                 (_kdb.work_policy(row).requeue_status(retry_status), row["id"], pid, row["claim_lock"]),
@@ -3101,7 +3087,7 @@ def detect_crashed_workers(
                     crash_details.append(
                         (row["id"], pid, row["claim_lock"],
                          protocol_violation, error_text,
-                         event_payload.get("stderr_tail"))
+                         event_payload.get("stderr_tail"), run_id)
                     )
     # Outside the main txn: account each crashed task and maybe trip the
     # breaker (the retried task transitions to blocked with a ``gave_up`` event
@@ -3123,7 +3109,7 @@ def detect_crashed_workers(
     if crash_details:
         # Fingerprint errors to detect systemic failures.
         _fp_counts: dict[str, int] = {}
-        for _, _, _, _, err_text, _ in crash_details:
+        for _, _, _, _, err_text, _, _ in crash_details:
             fp = _error_fingerprint(err_text)
             _fp_counts[fp] = _fp_counts.get(fp, 0) + 1
         for (
@@ -3131,8 +3117,7 @@ def detect_crashed_workers(
             pid,
             claimer,
             protocol_violation,
-            error_text,
-            stderr_tail,
+            error_text, stderr_tail, run_id,
         ) in crash_details:
             if protocol_violation:
                 streak, identical = _kb._protocol_violation_history(conn, tid)
@@ -3197,8 +3182,7 @@ def detect_crashed_workers(
                     outcome="crashed",
                     failure_limit=violation_limit,
                     force_trip=True,
-                    release_claim=False,
-                    end_run=False,
+                    release_claim=False, end_run=False, closed_run_id=run_id,
                     event_payload_extra=violation_extra,
                 )
                 if tripped:
@@ -3215,8 +3199,7 @@ def detect_crashed_workers(
                     outcome="provider_rejected",
                     failure_limit=_PROVIDER_REJECTED_FAILURE_LIMIT,
                     force_trip=_rej_streak >= _PROVIDER_REJECTED_FAILURE_LIMIT,
-                    release_claim=False,
-                    end_run=False,
+                    release_claim=False, end_run=False, closed_run_id=run_id,
                     event_payload_extra={"pid": pid, "claimer": claimer, "provider_rejected": True,
                                          "provider_rejected_streak": _rej_streak,
                                          "liveness": liveness.get(tid)},
@@ -3231,8 +3214,7 @@ def detect_crashed_workers(
                     error=error_text,
                     outcome="crashed",
                     force_trip=True,
-                    release_claim=False,
-                    end_run=False,
+                    release_claim=False, end_run=False, closed_run_id=run_id,
                     event_payload_extra={"pid": pid, "claimer": claimer, "terminal_provider": True,
                                          "liveness": liveness.get(tid)},
                 )
@@ -3249,12 +3231,9 @@ def detect_crashed_workers(
             if stderr_tail:
                 failure_payload["stderr_tail"] = stderr_tail
             tripped = _record_task_failure(
-                conn, tid,
-                error=error_text,
-                outcome="crashed",
+                conn, tid, error=error_text, outcome="crashed",
                 failure_limit=1 if is_systemic else None,
-                release_claim=False,
-                end_run=False,
+                release_claim=False, end_run=False, closed_run_id=run_id,
                 event_payload_extra=failure_payload,
             )
             if tripped:
@@ -3359,6 +3338,7 @@ def _record_task_failure(
     infrastructure: bool = False,
     run_metadata_extra: Optional[dict] = None,
     expected_run_id: Optional[int] = None,
+    closed_run_id: Optional[int] = None,
     precondition: Optional[Callable[[sqlite3.Connection], bool]] = None,
     restore_origin: Optional[tuple] = None,
 ) -> bool:
@@ -3385,6 +3365,7 @@ def _record_task_failure(
       run with the appropriate outcome. This just increments the
       counter; if the breaker trips, the task is re-transitioned
       into ``blocked`` and a ``gave_up`` event is emitted.
+      With ``closed_run_id``, a newer run voids the count (returns None).
 
     ``event_payload_extra`` merges into the ``gave_up`` event payload
     when the breaker trips, so callers can include outcome-specific
@@ -3420,6 +3401,12 @@ def _record_task_failure(
         # transaction, so a successor run that claimed it meanwhile is never reset (Prism 606e8aff45d3).
         if expected_run_id is not None and (row["status"] != "running"
                                             or row["current_run_id"] != int(expected_run_id)):
+            return None
+        # ``closed_run_id``: the caller ended this run in an EARLIER transaction. A claim fits in between, and the
+        # card, its counter and its breaker then belong to that successor, also after the successor has ended.
+        if closed_run_id is not None and conn.execute(
+                "SELECT 1 FROM task_runs WHERE task_id=? AND id>? LIMIT 1", (task_id, int(closed_run_id))).fetchone():
+            _kb._log.info("kanban: late %s of %s run %s not counted: a newer run exists", outcome, task_id, closed_run_id)
             return None
         # ``precondition``: a caller-owned re-check that must hold UNDER this write lock
         # (t_bf2c4ade: admit releases its own claim only while the run has no worker evidence).
@@ -3492,8 +3479,7 @@ def _record_task_failure(
             if release_claim:
                 # Spawn path: still running, also clear claim state.
                 conn.execute(
-                    "UPDATE tasks SET status = ?, claim_lock = NULL, "
-                    "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
+                    "UPDATE tasks SET status = ?, "
                     "consecutive_failures = ?, last_failure_error = ?, "
                     "block_kind = COALESCE(?, block_kind), "
                     "block_recurrences = CASE WHEN ? IS NULL "
@@ -3581,8 +3567,7 @@ def _record_task_failure(
             if release_claim:
                 # Spawn path: restore the claimed source phase + clear claim.
                 conn.execute(
-                    "UPDATE tasks SET status = ?, claim_lock = NULL, "
-                    "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
+                    "UPDATE tasks SET status = ?, "
                     "consecutive_failures = ?, last_failure_error = ? "
                     "WHERE id = ? AND status = 'running'",
                     (_kdb.work_policy(row).requeue_status(retry_status), failures, error[:500], task_id),
@@ -3715,16 +3700,13 @@ def _set_worker_pid(
                 _write_placement(conn, task_id, int(run_id), {**placement, "claim_lost": True})
                 conn.execute("UPDATE task_runs SET no_worker_class = NULL WHERE id = ?", (int(run_id),))
                 return False
-        conn.execute(
-            "UPDATE tasks SET worker_pid = ?, worker_started_at = ? WHERE id = ?",
-            (int(pid), started_at, task_id),
-        )
         run_id = launching_run_id
-        if run_id is not None:
-            conn.execute(
-                "UPDATE task_runs SET worker_pid = ?, worker_started_at = ? WHERE id = ?",
-                (int(pid), started_at, run_id),
-            )
+        # A legacy launcher can report a late spawn without a run. Keep its event for the next claim guard.
+        if run_id is not None and conn.execute(
+            "UPDATE task_runs SET worker_pid = ?, worker_started_at = ? WHERE id = ? AND task_id = ? AND ended_at IS NULL",
+            (int(pid), started_at, run_id, task_id),
+        ).rowcount != 1:
+            return False
         _krw.started(conn, task_id, run_id, spawn_payload, recorded_by="launcher")
         _kb._append_event(conn, task_id, "spawned", spawn_payload, run_id=run_id)
         _write_placement(conn, task_id, run_id, placement)
@@ -3755,8 +3737,7 @@ def _release_pidless_claim(conn: sqlite3.Connection, task_id: str, claim_lock: s
     """Inside the caller's txn: hand a pid-less claim back as ``status``, only while the card is still that
     run's under that lock and no worker registered a pid. The caller has proven no worker exists."""
     return conn.execute(
-        "UPDATE tasks SET status = ?, claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, "
-        "worker_started_at = NULL WHERE id = ? AND status = 'running' AND claim_lock IS ? "
+        "UPDATE tasks SET status = ? WHERE id = ? AND status = 'running' AND claim_lock IS ? "
         "AND current_run_id IS ? AND worker_pid IS NULL", (status, task_id, claim_lock, run_id)).rowcount == 1
 
 
@@ -3821,8 +3802,6 @@ def adopt_worker_pid(conn: sqlite3.Connection, task_id: str, run_id: int, pid: i
                 return False
             # Liveness checks are host-local: a pid from another host (or pid namespace) proves nothing here.
             if row["worker_pid"] is None and (row["claim_lock"] or "").startswith(host):
-                conn.execute("UPDATE tasks SET worker_pid = ?, worker_started_at = ? WHERE id = ?",
-                             (int(pid), started_at, task_id))
                 conn.execute("UPDATE task_runs SET worker_pid = ?, worker_started_at = ? WHERE id = ?",
                              (int(pid), started_at, int(run_id)))
                 _krw.started(conn, task_id, int(run_id), {"pid": int(pid), "started_at": started_at},
@@ -4859,7 +4838,7 @@ def _run_reclaim_phase(
     result.auto_blocked.extend(getattr(detect_crashed_workers, "_last_auto_blocked", []))
     result.rate_limited.extend(getattr(detect_crashed_workers, "_last_rate_limited", []))
     result.timed_out = enforce_max_runtime(conn)
-    result.promoted = _kb.recompute_ready(conn, failure_limit=failure_limit)
+    result.promoted = _kb.recompute_ready(conn, failure_limit=failure_limit, repair_waits=True)
 
 
 def _reroute_placement_blocks(conn, result) -> None:
@@ -6547,8 +6526,8 @@ def _unplanned_routes(conn, ready_rows, pins) -> dict:
     row_route.update((tid, wait) for tid, wait in pins.items() if wait is not None)
     # A carried card's workspace is on its carry host (Prism fd679a4c5702): with no plan it waits there,
     # never runs on the Studio's stale copy, whatever the host_preference switch says.
-    for _rid in _kb._kwh.carried_ids(conn, [r["id"] for r in ready_rows]):
-        _r = next(r for r in ready_rows if r["id"] == _rid)
+    for _r in ready_rows:
+        _rid = _r["id"]
         if (_r["workspace_kind"] or "scratch") == "scratch" \
                 and _kb._kwh.carried_host(conn, _rid, _r["workspace_path"]):
             row_route.setdefault(_rid, ("wait", "pool_unavailable"))
@@ -7188,7 +7167,7 @@ def _dispatch_once_locked(
         if not dry_run:
             result.woken_scheduled = _kb.wake_due_scheduled(conn)
             _reroute_placement_blocks(conn, result)
-        result.promoted = _kb.recompute_ready(conn, failure_limit=failure_limit)
+        result.promoted = _kb.recompute_ready(conn, failure_limit=failure_limit, repair_waits=True)
         # Explicit human holds whose graph dependencies are already satisfied.
         # Computed after promotion so creation-source dependency holds have left
         # ``blocked`` and only intentionally sticky worker/operator blocks remain.
@@ -7435,7 +7414,8 @@ def _dispatch_once_locked(
         ready_rows = _typed
     _pause_held = _kph.held_routes(ready_rows, _pause_cache, conn)
     # The shadow preview asks the hold about the rows' pin: the text's pin may hold a card they would release.
-    _shadow_held = _kph.held_routes(_typed, dict(_pause_cache), conn) if _mode == "shadow" and not dry_run else {}
+    _shadow_cache, _shadow, _shadow_routes = dict(_pause_cache), [], {}
+    _shadow_held = _kph.held_routes(_typed, _shadow_cache, conn) if _mode == "shadow" and not dry_run else {}
     # One route per row (KWLB D-11): with a pool plan, ONE stable sort puts
     # remote pins first, then non-portable cards (first claim on the local
     # budget), then portable ones; the ORDER BY holds inside each class.
@@ -7497,23 +7477,13 @@ def _dispatch_once_locked(
             preview = copy(spillover)
             preview.continuation_dry_run = True
             for original, candidate in zip(ready_rows, _typed):
-                tid = candidate["id"]
-                shadow_caps, shadow_ports, shadow_rules = {}, {}, {}
-                answer = _route_row(conn, candidate, preview, _eff_default, _native, _linked, _lineage,
-                                    caps=_caps, caps_out=shadow_caps, binds=_binds, held=_shadow_held,
-                                    worktree_out=shadow_ports, board=board, carry_out={}, rules_out=shadow_rules,
-                                    pause_cache=dict(_pause_cache),
-                                    carry_budget=_kb._kwh.CarryScanBudget(), studio_on=_studio_on)
-                def compared(card, route, rules, limits, ports):
-                    only = limits.get("only", {}).get(tid)
-                    if route[0] == "portable":
-                        only, _ = _portable_only(conn, card, card["assignee"] or _eff_default, preview,
-                                                 _caps, only, ports.get(tid))
-                    preferred = tuple(only) if isinstance(only, _ProsePreferred) else None
-                    return route, rules.get(tid), {"hard": getattr(only, "fallback", only), "preferred": preferred}
-
-                _placement_diff(conn, tid, compared(original, row_route[tid], row_rules, _caps_out, _worktree_ports),
-                                compared(candidate, answer, shadow_rules, shadow_caps, shadow_ports))
+                theirs = candidate, {}, {}, {}  # its rules, limits and ports, as ``tell`` takes them
+                _shadow_routes[candidate["id"]] = _route_row(
+                    conn, candidate, preview, _eff_default, _native, _linked, _lineage, caps=_caps,
+                    caps_out=theirs[2], binds=_binds, held=_shadow_held, worktree_out=theirs[3], board=board,
+                    carry_out={}, rules_out=theirs[1], pause_cache=dict(_pause_cache),
+                    carry_budget=_kb._kwh.CarryScanBudget(), studio_on=_studio_on)
+                _shadow.append(((original, row_rules, _caps_out, _worktree_ports), theirs))
         result.route_ms += (time.monotonic() - _route_t0) * 1000.0
         _kts.add("route/route_rows", (time.monotonic() - _route_t0) * 1000.0)
         result.carry_scan_ms += _carry_budget.spent_s * 1000.0
@@ -7541,7 +7511,8 @@ def _dispatch_once_locked(
         _kha.log_unplanned_pins(row_route)
     # An absent pool plan must not send a sticky continuation to Studio.
     from hermes_cli import kanban_continuation as _kcont_unplanned
-    if spillover is None and _kcont_unplanned.mode(_root_kanban_cfg()) == "enforce":
+    _resolves_unplanned = spillover is None and _kcont_unplanned.resolves_unplanned(_root_kanban_cfg(), _kb.kanban_home())
+    if _resolves_unplanned:
         # Resolve every origin even without a pool plan: registry failures
         # refuse immediately and absent-host waits retain their timeout.
         from hermes_cli import kanban_worker_pool as _kwp_origin
@@ -7565,11 +7536,11 @@ def _dispatch_once_locked(
                 row_route[r["id"]] = ("wait", _held)
         if _mode == "shadow" and not dry_run and _typed:
             _fleet = []
-            other = _unplanned_routes(conn, _typed, {r["id"]: _kha.unplanned_pin(r, _fleet, {}) for r in _typed})
+            pins = {r["id"]: _kha.unplanned_pin(r, _fleet, {}) for r in _typed}
+            other = _shadow_routes = _unplanned_routes(conn, _typed, pins)
             for candidate in _typed:
                 tid = candidate["id"]
-                if (tid not in _shadow_held and candidate["origin_host"]
-                        and _kcont_unplanned.mode(_root_kanban_cfg()) == "enforce"):
+                if tid not in _shadow_held and candidate["origin_host"] and _resolves_unplanned:
                     other[tid] = _kcont_unplanned.origin_route(
                         conn, candidate, _unplanned_pool, config=_root_kanban_cfg(), states={}, dry_run=True,
                         caps=_capability_tick(_unplanned_pool)) or ("local", None)
@@ -7577,13 +7548,14 @@ def _dispatch_once_locked(
                     why = _studio_deny_unrouted(conn, candidate, _deny_ctx, "ready", default_assignee)
                     if why is not None:
                         other[tid] = ("wait", why)
-                _placement_diff(conn, tid, _pause_held.get(tid) or row_route.get(tid, ("local", None)),
-                                _shadow_held.get(tid) or other.get(tid, ("local", None)))
+                _shadow.append(((candidate, {}, {}, {}),) * 2)
     # Fleet pause hold, layer 1 (t_133d6efd, spec §5.8), after BOTH branches: pre-route holds win, then resume pins.
     row_route.update(_pause_held)
     _kph.gate_rows(conn, ready_rows, result, row_route, dry_run, _pause_cache, lane="ready",
                    planned=spillover is not None, entry=entry,
                    pool=spillover.config if spillover is not None else None, caps=_caps)
+    kanban_placement_shadow.tell(conn, _typed, _shadow, _shadow_routes, _shadow_held, _shadow_cache, row_route, result,
+                                 spillover, _caps, default_assignee)
     # Browser Sandboxes resolution gate (t_42728faf): after every route is known, before any spawn.
     if _mode == "on":
         # Browser resources, collision scopes and ReadyTurns must see the real card.
@@ -8084,6 +8056,8 @@ def _dispatch_once_locked(
                  "to_model": model, "reason": capped.get("reason", "unknown")}
         if event["reason"] == "pool_shed":
             event.update({k: capped[k] for k in ("pool", "eligible", "max_priority")})
+        elif event["reason"] == _duet.REASON:
+            event.update({k: capped[k] for k in ("lapsing_24h_usd", "min_lapse_usd", "on_duet", "cap")})
         if capped.get("fallback_skipped"):
             event["skipped"] = capped["fallback_skipped"]
         with _kbc.write_txn(conn):
@@ -8828,6 +8802,12 @@ def _dispatch_once_locked(
                     _per_profile_running.get(row_assignee, 0) + 1
                 )
             continue
+        if fallback_selection is None:
+            fallback_selection = _duet.selection(conn, row["id"], row_assignee, placed_host, cache=health_cache,
+                                                 lane=_lane_override_for(row_assignee), now=time.time(),
+                                                 banned=fallback_flagship_banned)
+            if fallback_selection is not None:
+                admitted_routes.pop(row["id"], None)    # it spends nothing of the pool it was admitted on
         _exempt = _host_loop(row, placed_host, row_assignee, fallback_selection)     # no start here
         _start_held = (None if _exempt else _klh.start_hold(force_host is not None, studio_loop, _pause_cache, book=True))
         if _start_held is not None:
@@ -10739,6 +10719,7 @@ from hermes_cli import kanban_delegations_board as _kdb
 from hermes_cli.kanban_dispatch_turn import TICK_LOCK_WAIT_S, skipped_tick, tick_is_waiting, tick_lock
 from hermes_cli.kanban_tick_steps import scope as _tick_scope, timed as _timed
 from hermes_cli import kanban_dispatch_start as _kds
+from hermes_cli import kanban_duet_credit as _duet
 from hermes_cli import kanban_dispatcher_gone as _kdg
 from hermes_cli.kanban_ready_turns import ReadyTurns, card_facts, claim_refusal, fallback_route_source, note_lane_route
 # Sibling import is last too: ``kanban_db_respawn_guard`` defers its own

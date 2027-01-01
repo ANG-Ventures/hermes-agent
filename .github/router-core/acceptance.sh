@@ -35,13 +35,19 @@ fresh_copy() {   # the index's files only, no .git: the lints walk the copy (one
   git -C "$root" checkout-index -a -f --prefix="$tmp/tree/" || { echo "FAIL could not copy the tree"; fail=1; }
 }
 
-# Only what the spawn-site verdict on the allowlist rows reads: the allowlist and the files its rows name. No .git, so
+# Only what the spawn-site verdict on the allowlist rows reads: the allowlist, the files its rows name, and for a ci-job
+# row the workflows and actions plus the files beside the script (one of them may be what CI runs). No .git, so
 # the lint grades every finding, on a pull_request run too (there it drops findings on files the PR did not change).
 allowlisted_copy() {
   rm -rf -- "${tmp:?}/rows"
   "${PY[@]}" - "$root/fleet/spawn-allowlist.json" <<'PY' |
-import json, sys
-paths = {r["path"] for r in json.load(open(sys.argv[1], encoding="utf-8"))["sites"]}
+import json, os, subprocess, sys
+rows = json.load(open(sys.argv[1], encoding="utf-8"))["sites"]
+paths = {r["path"] for r in rows}
+beside = {os.path.dirname(r["path"]) for r in rows if r.get("class") == "ci-job"}
+root = os.path.dirname(os.path.dirname(sys.argv[1]))
+tree = subprocess.run(["git", "-C", root, "ls-files", "-z"], capture_output=True, text=True, check=True).stdout.split("\0")
+paths |= {p for p in tree if beside and p and (os.path.dirname(p) in beside or p.startswith((".github/workflows/", ".github/actions/")))}
 sys.stdout.write("\0".join(sorted(paths | {"fleet/spawn-allowlist.json"})))
 PY
     git -C "$root" checkout-index -f -z --stdin --prefix="$tmp/rows/" ||

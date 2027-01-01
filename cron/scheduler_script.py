@@ -168,13 +168,25 @@ def _posix_cron_script_argv(script: Path) -> tuple[list[str], dict[str, str]]:
     Lazy installs are off for the script's process tree: a script importing ``hermes_bootstrap``
     could otherwise complete a source update and ``execv`` itself onto the bare store Python.
     A committed environment built for another Python is skipped when this interpreter is a venv's:
-    the script runs here, on the packages ``activate_dependencies`` kept for this process."""
+    the script runs here, on the packages ``activate_dependencies`` kept for this process.
+    A process outside the supervisor's checkout contract (a hand run from a session) asks the live
+    script runner first, so a hand run and a scheduled run of one job use the same Python."""
     from hermes_cli._launchers import resolve_store_python
-    from pm.environments import _foreign_python, committed_venv, project_python
+    from pm.environments import _checkout_venv, _foreign_python, committed_venv, project_python
 
     repo = Path(project_root_str())
     if resolve_store_python(repo) is None:
         return [sys.executable, str(script)], {}
+    if _checkout_venv(repo) is None:
+        from cron.lanes import runner_script_python
+
+        shared = runner_script_python(_sched._get_hermes_home(), repo)
+        if shared is not None:
+            # With the runner's checkout contract: a script importing ``hermes_bootstrap`` would
+            # otherwise activate the recorded environment over this venv's packages.
+            return ([str(shared), "-c", _POSIX_SCRIPT_BOOTSTRAP, str(repo), str(script)],
+                    {"HERMES_DISABLE_LAZY_INSTALLS": "1",
+                     "HERMES_CHECKOUT_VENV": str(shared.parent.parent)})
     committed = committed_venv(repo)
     # Not on the bare store Python (prefix == base_prefix): it owns no packages to run on (#123044).
     if committed is not None and _foreign_python(committed) and sys.prefix != sys.base_prefix:
@@ -550,13 +562,19 @@ def _job_for_text(job_id: Optional[str]) -> Optional[dict]:
 
 def _refire_allowed(job_id: Optional[str], *, skew_cut: bool = False) -> bool:
     """Whether cron will accept a re-fire of this run. ``mark_job_run`` has yet to count the run,
-    and never counts a manual one (``cron/extra_fire.py``)."""
+    and never counts a manual one (``cron/extra_fire.py``). False when that cannot be read: the runner asks
+    while it reports a kill, and an error here would replace the exit it reports."""
     from cron import extra_fire
     from cron.jobs import restart_refire_refusal
 
     job = _job_for_text(job_id)
-    return job is not None and restart_refire_refusal(
-        job, run_counted=extra_fire.is_extra(job), skew_cut=skew_cut) is None
+    try:
+        return job is not None and restart_refire_refusal(
+            job, run_counted=extra_fire.is_extra(job), skew_cut=skew_cut) is None
+    except Exception:  # health: allow BLE001 -- a job row nobody can read is not re-fired; the traceback is logged
+        logger.warning("Job '%s': could not tell whether its killed run may re-fire; recorded as no", job_id,
+                       exc_info=True)
+        return False
 
 
 def drain_kill_followup(job: Optional[dict], *, refire: bool) -> str:

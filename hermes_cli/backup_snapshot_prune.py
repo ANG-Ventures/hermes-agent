@@ -22,7 +22,8 @@ Known limits, accepted rather than handled:
 Soundness. A snapshot is counted toward retention only when it is a recovery point (:func:`is_sound`). One that is
 not (a database copy failed or was left out for its size, or it holds a file a restore refuses) is kept for
 salvage, the newest ``SALVAGE_KEEP`` of them, and never takes the slot of a sound one: the last sound snapshot is
-not deleted while only unsound ones are newer. During an update a manifest from before the record is judged then.
+not deleted while only unsound ones are newer. A sound one that was asked to leave a file out
+(``hermes backup --quick --leave-out``) is counted apart as well: it is no recovery point for that file. During an update a manifest from before the record is judged then.
 """
 
 from __future__ import annotations
@@ -30,12 +31,16 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import shutil
+import time
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any, Optional
 
+from hermes_cli.backup_leased_staging import is_marked, mark_staging
+from hermes_cli.backup_leave_out import left_out_on_request
 from hermes_cli.backup_restore import snapshot_faults
 
 logger = logging.getLogger(__name__)
@@ -131,13 +136,22 @@ def is_sound(snap: Path, judge: Callable[[Path, dict], list[str]] | None = None)
         return False
 
 
+def _slot(snap: Path, judge: Callable[[Path, dict], list[str]] | None) -> str:
+    """Which count of :func:`beyond_slots` ``snap`` is in."""
+    if not is_sound(snap, judge):
+        return "salvage"
+    meta = json.loads((snap / "manifest.json").read_text(encoding="utf-8-sig"))
+    return "part" if left_out_on_request(meta) else "whole"
+
+
 def beyond_slots(snaps: Iterable[Path], keep: int, judge: Callable[[Path, dict], list[str]] | None = None) -> Iterator[Path]:
     """Those of ``snaps`` (newest first) to delete: the sound ones (:func:`is_sound`) after the newest ``keep``,
     and those that are not after the newest ``SALVAGE_KEEP``. The two are counted apart, so a snapshot no restore
-    takes never has the slot of one a restore does, however many newer ones there are."""
-    left = {True: keep, False: SALVAGE_KEEP}
+    takes never has the slot of one a restore does, however many newer ones there are. Nor does one that was asked
+    to leave a file out have the slot of a whole one: ``keep`` of those are kept beside them."""
+    left = {"whole": keep, "part": keep, "salvage": SALVAGE_KEEP}
     for snap in snaps:
-        kind = is_sound(snap, judge)
+        kind = _slot(snap, judge)
         if left[kind] > 0:
             left[kind] -= 1
         else:
@@ -168,3 +182,69 @@ def prune_automatic_snapshots(root: Path, new_id: str, label: str | None, keep: 
         _say(f"  Kept snapshot(s) in {root}: {', '.join(kept)}")
     if pruned:
         _say(f"  Pruned older {label} snapshot(s): {', '.join(pruned)} in {root}")
+
+
+_QUICK_PARTIAL_MAX_AGE_S = 24 * 3600
+_QUICK_PARTIAL_RE = re.compile(r"^\.(?P<id>.+)\.(?P<pid>\d+)\.partial$")
+
+
+def _pid_alive(pid: int) -> bool:
+    """True when the pid exists or cannot be checked (fail closed: keep the partial)."""
+    try:
+        import psutil
+
+        return bool(psutil.pid_exists(pid))
+    except Exception:
+        return True
+
+
+def _sweep_stale_partials(root: Path, max_age_s: float = _QUICK_PARTIAL_MAX_AGE_S, now: Optional[float] = None) -> int:
+    """Remove ``.<id>.<pid>.partial`` staging dirs left by a killed quick snapshot. Returns count deleted.
+
+    create_quick_snapshot only clears a staging dir with its own name, so a run killed mid-copy (SIGKILL,
+    reboot, OOM) leaves a full-size orphan nothing else removes: 5 partials / 15.2 GiB sat in the Studio's
+    state-snapshots for weeks (t_8ca3f9a1). A partial goes only when ALL hold: it is not the newest partial
+    (that may be the run in progress), its writer pid is gone, and nothing under it was written for
+    ``max_age_s`` (default 24 h). An unreadable tree is kept.
+    """
+    if not root.is_dir():
+        return 0
+    now = time.time() if now is None else now
+    found: list[tuple[float, Path, int]] = []
+    for d in root.iterdir():
+        m = _QUICK_PARTIAL_RE.match(d.name)
+        if not m or d.is_symlink() or not d.is_dir():
+            continue
+        newest = _newest_mtime(d)
+        if newest is None:
+            continue  # unreadable: keep
+        found.append((newest, d, int(m.group("pid"))))
+    found.sort(key=lambda t: t[0])
+    found = found[:-1]  # never the newest partial: it may be the run in progress
+    deleted = 0
+    for newest, d, pid in found:
+        if now - newest < max_age_s or _pid_alive(pid):
+            continue
+        try:
+            shutil.rmtree(d)
+            deleted += 1
+            logger.info("Removed stale quick-snapshot staging dir %s", d.name)
+        except OSError as exc:
+            logger.warning("Failed to remove stale staging dir %s: %s", d.name, exc)
+    return deleted
+
+
+def sweep_partials_of_ended_runs(root: Path, home: Path, own: Path) -> None:
+    """In a ``home`` prepared for session files, mark ``own`` as this code's (``mark_staging``; publishing takes the mark
+    out), then remove every other marked ``.<id>.<pid>.partial`` whose writer is gone, the newest and a young one too. The
+    caller holds the home's backup slot, so no other run is making one here, and such a folder holds only copies of what is
+    in the home. One without the mark is left to ``_sweep_stale_partials``."""
+    if not (home / "sessions" / ".trash").is_dir():
+        return
+    mark_staging(own)
+    for folder in root.iterdir():
+        match = _QUICK_PARTIAL_RE.match(folder.name)
+        if (match and folder != own and folder.is_dir() and not folder.is_symlink() and is_marked(folder)
+                and not _pid_alive(int(match["pid"]))):
+            shutil.rmtree(folder, ignore_errors=True)
+            logger.info("Removed the staging folder of a snapshot that was killed: %s", folder.name)

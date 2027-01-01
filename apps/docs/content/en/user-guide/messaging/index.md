@@ -489,6 +489,7 @@ gateway:
     fast_close: true      # default; false = an option key takes a model turn too
     reach: false          # default; true = text and call him about blocking asks
     steer_answers: true   # default; false = an answer waits until the asking session's turn ends
+    call_wake: true       # default; false = what he says on the call of `reach` wakes no session
 ```
 
 The lookup may take at most 2 seconds. If it fails or the script is absent, the turn runs without the note.
@@ -515,6 +516,11 @@ once it listens, unless that ask was already texted, or was cancelled by any act
 since the filing, the daily limit or the `OFF` file. An ask that a call read out
 before its text gets only the text. It reads the ledger every 15 seconds for at most 2 seconds; while that fails, nothing is sent
 about filed asks. `reach` is read from the root `config.yaml` when the gateway starts, and needs `owner_ids`.
+
+With `call_wake`, when he answers that call, `scripts/wake-agent` wakes the session that filed each ask the call named. The
+wake holds his words, the id of the call and the `approve.py close --via call` command; the agent reads his words and
+runs it. The gateway closes nothing itself, and an approval cannot be given on a call. A voicemail, or a call on which he gave
+no clear answer, wakes nobody. `call_wake` is read from the root `config.yaml` at each answered call.
 
 ### Session continuity
 
@@ -810,12 +816,12 @@ Both settings are read when the gateway starts.
 
 ## Clarify Questions (Multi-Select)
 
-When the agent uses the `clarify` tool to ask you a question, the gateway renders the choices as a numbered prompt (or native buttons on platforms that support them). Clarify supports **multi-select** questions too — the agent can let you pick several options at once:
+When the agent uses the `clarify` tool to ask you a question, the gateway renders the choices as a lettered prompt (numbered for multi-select; or native buttons on platforms that support them). Clarify supports **multi-select** questions too — the agent can let you pick several options at once:
 
 - **Messaging platforms** — the prompt says "Multiple selections allowed"; reply with the numbers separated by commas or spaces (e.g. `1, 3`), the option text, or your own free-form answer.
 - **Classic CLI / TUI** — multi-select renders as checkboxes: **Space** toggles an option, **Enter** submits the selection.
 
-Single-select prompts behave as before: pick one option by number, button, or text, or type your own answer via the "Other" path.
+Single-select prompts behave as before: pick one option by letter, number, button, or text, or type your own answer via the "Other" path.
 
 ## Tool Progress Notifications
 
@@ -1232,6 +1238,10 @@ gateway:
 ```
 
 Disable it on noisy or low-priority platforms while leaving it on for your primary chat. The notification is sent once per restart, regardless of how many sessions were in flight.
+
+With `gateway_restart_notification: false`, a message sent while the gateway restarts gets no "Gateway is restarting" or "Still starting up" reply either. It is stored on disk and answered once the gateway accepts work again: by the new process, by the one after it if the new process dies, or by the running process if the restart is called off. It stays on disk until it is answered. If a process dies while it works on such a message, the next one takes it up again and tells the model that the message may already have been answered; in rare cases a chat gets a second answer. A slash command is run at most once: its file goes before it runs, so a process that dies at that moment loses it. Such a message waits its turn: whatever `busy_input_mode` says, it neither interrupts nor steers the answer to the one before it. The "Restarted at" line in a chat whose turn the restart cut is not sent either; the turn resumes without it.
+
+The usual reply is still sent when the message cannot wait silently: it cannot be stored, 32 messages of that chat (or 500 in all) are already waiting, the chat has an open approval or question that the message may be answering, or it is a quick command of type `exec`. Such a command is never stored: sent while the old process shuts down it is refused; sent while the new one starts, that process says "Still starting up" and runs it when it is ready. One that was already queued behind a running turn when the restart began does run after it. A stored message that is more than 6 hours old when the gateway comes back is not answered; the chat is told "I missed your message while restarting, please send it again", also when a newer message of the same chat is answered. One that is more than 7 days old is dropped without a word. A restart that nobody planned (a crash) is still announced.
 
 A notice that cannot go out yet is kept, not dropped. This covers the home-channel notice and the "restarted successfully" reply to the chat that sent `/restart`. A platform can still be reconnecting, or Telegram can be waiting for its first successful poll. The gateway sends the notice once that platform reconnects or its send path is ready. A `/restart` reply still undelivered 30 minutes later is discarded.
 

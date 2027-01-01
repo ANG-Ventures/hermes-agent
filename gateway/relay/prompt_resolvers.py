@@ -6,6 +6,7 @@ the chat id and the ack metadata; acks go through ``adapter._send_lifecycle_ack`
 
 from __future__ import annotations
 
+import asyncio
 from typing import Optional
 
 
@@ -93,6 +94,19 @@ async def resolve_clarify(adapter, state, option_id, chat_id, ack_meta) -> None:
     else:
         # Unmappable option: flip to text capture (never dead-end a clarify).
         mark_awaiting_text(clarify_id)
+
+
+def close_prompt(adapter, event, chat_id: str) -> None:
+    """Have the answered prompt's buttons switched off, where the connector says it can (``prompt_close``: a
+    Discord holder; without it they stayed live after the answer). Off the read loop, as the acks are."""
+    message_id = (event.prompt_response or {}).get("prompt_message_id")
+    if not message_id or not adapter._descriptor_for_chat(chat_id).supports_op("prompt_close"):
+        return
+    action = {"op": "prompt_close", "chat_id": chat_id, "message_id": str(message_id),
+              "metadata": adapter._with_scope(chat_id, adapter._prompt_reply_metadata(event))}
+    task = asyncio.create_task(adapter._gated_op(chat_id, action), name="relay-prompt-close")
+    adapter._lifecycle_ack_tasks.add(task)
+    task.add_done_callback(adapter._lifecycle_ack_tasks.discard)
 
 
 # prompt kind -> resolver (order-independent: kinds are distinct keys).

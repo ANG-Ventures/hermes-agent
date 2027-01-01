@@ -94,6 +94,7 @@ async def test_midstream_steer_starts_a_new_editor_reply(monkeypatch, tmp_path, 
     class Model(InterruptControlMixin):
         def __init__(self, **kwargs):
             self.tools = []
+            self._interrupt_requested, self._hard_interrupt_requested = False, asyncio.Event()
 
         def run_conversation(self, message, **kwargs):
             calls.append(message)

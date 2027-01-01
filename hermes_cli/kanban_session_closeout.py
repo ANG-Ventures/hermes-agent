@@ -13,7 +13,7 @@ Sections:
     comments, deduped by stamp.
   * open remainder grouped by what flips it.
   * cost: the session's row in its owning profile's state.db, its own blackbox turns (turn_id
-    prefix ``<sid>:``), and every profile's turns.db rows whose chat_id is a card id (worker turns).
+    prefix ``<sid>:``, or the row's session), and every profile's turns.db rows whose chat_id is a card id (worker turns).
     Unpriced / partially priced turns are counted and the $ is labelled known-only, never a silent $0.
   * incident ledger: every comment saying 'root cause'.
   * skills/docs named by the cards (skills/, plans/, vault paths), with on-disk existence.
@@ -38,6 +38,7 @@ from hermes_cli import kanban_db
 from hermes_cli import kanban_open_pr as _opr
 from hermes_cli import kanban_pr_gate as _prg
 from hermes_cli import kanban_records_prs as _prs
+from hermes_cli.kanban_cost import session_totals
 
 TERMINAL = ("done", "archived", "cancelled")
 STATUS_ORDER = ("done", "archived", "cancelled", "review", "running", "blocked", "external",
@@ -174,7 +175,7 @@ def load_cards(root: Path, sids: list[str]) -> tuple[list[dict], list[str]]:
                     task_id, open_only=False, conn=conn))
                 cards.append(d)
             conn.close()
-        except sqlite3.Error:
+        except (sqlite3.Error, _prs.rec.RecordsUnreadable):
             bad.append(slug)
     return cards, bad
 
@@ -273,19 +274,14 @@ def worker_cost(root: Path, card_ids: list[str]) -> dict:
 
 
 def session_turn_cost(root: Path, sess: dict) -> list:
-    """The session's own turns: blackbox turn_id is ``<session_id>:<task>:…`` (agent/turn_context.py).
+    """The session's own turns, by turn_id prefix or stored session (``kanban_cost.session_totals``).
     Read from the owning profile's turns.db only, so another conversation in the same chat never counts."""
     prof = sess.get("profile") or "default"
     owner = dict(turns_dbs(root)).get(prof)
     if owner is None:
         return {"row": list(_ZERO), "unreadable": f"no blackbox turns.db for profile {prof}"}
-    lo = f"{sess['id']}:"
-    hi = f"{sess['id']};"   # ';' sorts right after ':' -> a PK range scan, no LIKE
     try:
-        with _ro(owner) as conn:
-            return {"row": _add(list(_ZERO), conn.execute(
-                f"SELECT {_COST_COLS} FROM turns WHERE turn_id >= ? AND turn_id < ?", (lo, hi)).fetchone()),
-                    "unreadable": None}
+        return {"row": _add(_ZERO, session_totals(owner, sess["id"], _COST_COLS)), "unreadable": None}
     except sqlite3.Error as exc:
         return {"row": list(_ZERO), "unreadable": f"{prof}: {exc}"}
 
@@ -718,7 +714,7 @@ def render(r: dict) -> str:
         st = s["session_turns"]
         own = f"UNKNOWN — ledger unreadable ({st['unreadable']})" if st["unreadable"] else _tok(st["row"])
         L.append(f"- Session `{s['id']}` ({s['profile']} profile) state.db estimate {_money(s['state_db_usd'])}; "
-                 f"its own turns (turn_id prefix): {own}")
+                 f"its own turns: {own}")
     if r["cost"].get("session_unreadable"):
         L.append(f"- Session cost INCOMPLETE — unreadable state.db: {'; '.join(r['cost']['session_unreadable'])} "
                  "(any session stored there is missing above)")

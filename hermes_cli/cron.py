@@ -4,6 +4,7 @@ import contextlib
 import importlib
 import json
 import math
+import os
 import re
 import sqlite3
 import sys
@@ -286,6 +287,9 @@ def _last_run_display(job: dict[str, Any]) -> str:
         # Agent succeeded but the result never reached the user — not green; last_error is None.
         return color(f"ran, but the result was not delivered ({_short_reason(job.get('last_delivery_error'))}). "
                      f"{_delivery_fix_hint(job)}", Colors.YELLOW)
+    if last_status == "deferred":
+        # A run put off on purpose. The stored streak is of the failures before it, so it says nothing about this run.
+        return color(f"deferred: {job.get('last_error', '?')}", Colors.YELLOW)
     display = color(f"{last_status}: {job.get('last_error', '?')}", Colors.RED)
     streak = int(job.get("failure_streak") or 0)
     if streak >= 2:
@@ -1214,6 +1218,7 @@ _JOB_ARG_FIELDS = (("name", "name"), ("deliver", "deliver"), ("failure_deliver",
                    ("monitor_script", "monitor_script"), ("monitor_url", "monitor_url"),
                    ("continuity", "continuity"), ("reasoning_effort", "reasoning_effort"),
                    ("interpreter", "interpreter"), ("force_model", "force_model"),
+                   ("pin_sub_reason", "pin_sub"),
                    ("timezone", "timezone"), ("grace_minutes", "grace_minutes"),
                    ("jitter_seconds", "jitter_seconds"), ("catch_up", "catch_up"),
                    ("wrap_response", "wrap_response"))
@@ -1562,6 +1567,10 @@ def cron_runner(args) -> int:
         if action == "install":
             return cron_runner_plist.install(dry_run=bool(getattr(args, "runner_dry_run", False)))
         return getattr(cron_runner_plist, action)()
+    from hermes_cli import cron_runner_parent
+
+    if action is None and cron_runner_parent.LINK_ENV not in os.environ and cron_runner_parent.enabled():
+        return cron_runner_parent.main()
     from cron import script_runner
 
     if action == "rearm":

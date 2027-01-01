@@ -39,6 +39,7 @@ from typing import Any, Iterable, Iterator, NamedTuple, Optional
 
 from hermes_cli import kanban_db as kb, kanban_db_capture as cap, kanban_linear_in as li, kanban_linear_out as lo
 from hermes_cli.kanban_backend_setting import PERSON_RELATIONS_KEY
+from hermes_cli.kanban_comment_archive import CommentsNotMoved
 
 _RELEASED = "released-after-merge"  # was: a satisfied edge, not a board-owned gate
 LOOKS = 5
@@ -271,7 +272,7 @@ def _run(conn: sqlite3.Connection, tr: Any, board: dict, polled: Optional[int], 
                 more = run.load() and next(work, False)
     except QuotaPaced:
         pass   # linear-sync says so and until when; what was not read or removed is still due
-    except (LinearError, lc.TokenRefused, lc.TokenPaced, OSError) as exc:
+    except (LinearError, lc.TokenRefused, lc.TokenPaced, OSError, CommentsNotMoved) as exc:
         run.failed += 1
         run.lines.append(f"relations: failed: {type(exc).__name__}: {exc}")
     tr.quota_paced = tr.quota_paced or paced   # why the flush stopped: a request of ours that may go clears it
@@ -436,6 +437,8 @@ class _Run:
                         kb.unlink_tasks(conn, row.parent, row.child)
             except cap.LinkEdited:
                 return self._gone(row, got)
+            except CommentsNotMoved:
+                raise   # no rule: the next run judges it again
             except ValueError:
                 why = RUNNING if _status(conn, row.child) == "running" else RULES
         del self.rows[row.child, row.blocker]
@@ -499,6 +502,8 @@ class _Run:
                     kb.link_tasks(conn, row.parent, row.child, _linear_overlay=was == _RELEASED)
             except cap.LinkEdited:
                 return self._link(row, who)
+            except CommentsNotMoved:
+                raise
             except ValueError:
                 if _status(conn, row.child) == "running":
                     return RUNNING

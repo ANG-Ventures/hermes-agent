@@ -25,6 +25,7 @@ from persistence.sqlite._state.common import _id_chunks, _placeholders as _sessi
 from persistence import SessionId, SessionLedgered
 from persistence.core.admin import (
     MoveProgress, ProfileRepairAdmin, SessionCopyMarks, SessionFileMove, SessionFileRecord, SessionFileRelease,
+    SessionFileRestored,
 )
 from persistence.core.keys import session_key_profile
 from session_retention import emit_session_deleted
@@ -38,18 +39,22 @@ from .._last_active import (
     _resolve_effective_last_active_root,
 )
 from ..conversation._store.core import _delete_unreferenced_system_prompts
+from ..conversation._store.deleted_rows import drop_rows_set_aside, leave_rows_behind
 from ..conversation._store.local import API_BINDING_PREFIX, POLICY_PREFIX
 from ..gateway._local_lineage import _receipt
 from .._backend import translated
-from . import moved_session, session_blocks, session_copy, session_file, session_move
+from . import moved_import, moved_session, session_blocks, session_copy, session_file, session_move, session_restore
 from ._base import AdminFile
-from .moved_session import _MESSAGE_MOVE_SKIP, _insert_row, _put_moved_row, _session_row_payload, _table_columns
+from .moved_session import _session_row_payload, _table_columns
 
 __all__ = ["SQLiteProfileRepairAdmin"]
 
 # Every profile's pre-multiplex standalone gateway minted keys in the default namespace, whatever
 # profile it served. A rekey moves exactly this prefix to the profile's current namespace.
 _LEGACY_MAIN_PREFIX = "agent:main:"
+
+#: Seconds ``delete_moved_session`` stays to take the messages out of the store it leaves, where maybe no gateway runs.
+_MOVED_ROWS_BUDGET_S = 120.0
 
 
 def _rekey_origin_json(origin_json: Optional[str], profile: str) -> Optional[str]:
@@ -431,6 +436,14 @@ class SQLiteProfileRepairAdmin(AdminFile):
     def kept_session_files(self) -> dict[str, int]:
         return dict.fromkeys(session_move.KEPT_KEYS, 0) if self._absent() else session_move.kept_files(self)
 
+    def carried_session_files(self) -> list[tuple[Path, str]]:
+        return [] if self._absent() else session_restore.rowless(self)
+
+    def restore_session_file(self, which: str) -> SessionFileRestored:
+        self._require_writable("restore_session_file")
+        with translated():
+            return session_restore.restore(self, which)
+
     def purge_session_files(self, *, dry_run: bool = False) -> list[dict[str, Any]]:
         return [] if self._absent() else session_move.purge(self, dry_run=dry_run)
 
@@ -450,27 +463,15 @@ class SQLiteProfileRepairAdmin(AdminFile):
         row of another profile. Columns the target schema lacks are dropped, never invented. Titles
         are unique per store only, so a title an unrelated row here already holds gets the moved
         row's id tail; the resident row keeps its name, since it is the one this profile's clients
-        resolve by title."""
+        resolve by title.
+
+        The messages go in in short writes, and the last one makes them the session's (``moved_import``). ``Conflict``
+        when the session here changed meanwhile: nothing was replaced."""
         if replace and "messages" not in payload:
             # A row alone (export_session_row) would replace the resident transcript with nothing.
             raise ValueError("replace needs a payload with its messages")
-        session_id = payload["session"]["id"]
-
-        def _do(conn) -> Literal["present", "imported", "replaced"]:
-            present = conn.execute("SELECT 1 FROM sessions WHERE id = ?", (session_id,)).fetchone() is not None
-            if present and not replace:
-                return "present"
-            if present:
-                conn.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
-            _put_moved_row(conn, payload, profile_name, present=present)
-            for message in payload.get("messages") or []:
-                _insert_row(conn, "messages", {**message, "session_id": session_id}, skip=_MESSAGE_MOVE_SKIP)
-            if present:
-                _delete_unreferenced_system_prompts(conn)
-                return "replaced"
-            return "imported"
         with self._writer("import_moved_session") as holder:
-            return holder._execute_write(_do)
+            return moved_import.import_session(holder, payload, profile_name=profile_name, replace=replace)
 
     def wait_for_writers(self, patience_s: float) -> None:
         self._require_writable("wait_for_writers")
@@ -493,7 +494,8 @@ class SQLiteProfileRepairAdmin(AdminFile):
     def delete_moved_session(self, session_id: str) -> bool:
         """Remove a session this store no longer owns after the target confirmed it. Children left
         behind are detached (the same FK rule as a session delete); topic bindings on the row
-        cascade with it. Fires ``on_session_delete`` (``reason="profile_repair"``) after the commit."""
+        cascade with it. Fires ``on_session_delete`` (``reason="profile_repair"``) after the commit; the messages go
+        after that, in short writes. The files they name stay: the session names them where it is now."""
         def _do(conn) -> bool:
             # Read again here: the session may have gone to a file of its own since it was exported.
             if _session_row_payload(conn, session_id, with_rows=True) is None:
@@ -501,16 +503,15 @@ class SQLiteProfileRepairAdmin(AdminFile):
             orphaned_child_ids, affected_root_ids = _collect_orphan_effective_last_active_targets(
                 conn, [session_id])
             conn.execute("UPDATE sessions SET parent_session_id = NULL WHERE parent_session_id = ?", (session_id,))
-            conn.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
-            conn.execute("DELETE FROM session_model_usage WHERE session_id = ?", (session_id,))
-            conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+            leave_rows_behind(conn, [session_id], copied=True)
             _recompute_effective_last_active_many(conn, affected_root_ids + orphaned_child_ids)
             _delete_unreferenced_system_prompts(conn)
             return True
         with self._writer("delete_moved_session") as holder:
-            deleted = holder._execute_write(_do)
+            deleted = holder._execute_write(_do, foreign_keys=False)
             if deleted:
                 emit_session_deleted(self.db_path.parent, [session_id], reason="profile_repair")
+                drop_rows_set_aside(holder, _MOVED_ROWS_BUDGET_S)
         return bool(deleted)
 
     # routing index

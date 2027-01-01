@@ -64,7 +64,7 @@ export const saved = (...texts: string[]) =>
   })
 
 export const move = (items: QueueItem[], command: string) => {
-  const plan = planQueueSlash(command, command)
+  const plan = planQueueSlash(command)
 
   if (plan.kind === 'enqueue') {
     throw new Error(`not a queue management command: ${command}`)
@@ -196,7 +196,7 @@ export const otherMover = (command: string, failRename: number, pauseAtLock: num
     syncBuiltinESMExports();
     writeFileSync(file('ready'), '');
     until('start');
-    const plan = planQueueSlash(env.COMMAND, env.COMMAND);
+    const plan = planQueueSlash(env.COMMAND);
     const notice = applyQueuePlan(plan, { items, refresh() {}, removeAt() {}, rows: items.map(item => item.display) });
     writeFileSync(file('done'), notice);
   `,

@@ -171,8 +171,8 @@ def test_a_reviewer_changed_outside_review_is_the_cycle_s_when_the_card_is_back(
         assert kb.block_task(conn, tid, kind="deferred" if until else "needs_input", reason="wait", **until)
     assert kb.get_task(conn, tid).status == where
     assert kb.assign_task(conn, tid, "human:two")
-    if where != "blocked":   # the cycle is still open
-        assert _cycles(conn, tid) == [("worker", "human:two", None)]
+    if where != "blocked":   # the cycle is still open, and human:two has not held it yet
+        assert _cycles(conn, tid) == [("worker", "human:one", None)]
     if where == "todo":
         assert kb.complete_task(conn, parent, summary="done")
         kb.recompute_ready(conn)
@@ -505,10 +505,11 @@ def test_no_exception_leaves_the_function_a_trigger_calls(home, monkeypatch, cap
 
 
 def test_a_large_verdict_is_stored_and_its_row_is_what_goes(conn, caplog):
-    """9,100 pages are spare: enough for the comment, not for the comment, its row and the reserve."""
+    """9,300 pages are spare: enough for the comment and its stamp, which writes it once more before the first copy is
+    free, not for the comment, its row and the reserve."""
     tid = _in_review(conn)
     body = _coverage(verdict="APPROVE", head_sha=HEAD, pr=OWN, note="z" * (18 << 20))
-    conn.execute("PRAGMA max_page_count = %d" % (conn.execute("PRAGMA page_count").fetchone()[0] + 9100))
+    conn.execute("PRAGMA max_page_count = %d" % (conn.execute("PRAGMA page_count").fetchone()[0] + 9300))
     kb.add_comment(conn, tid, "worker", body)
     assert [len(c.body) for c in kb.list_comments(conn, tid)] == [len(body)]
     assert _verdicts(conn, "id") == [] and caplog.text.count("failed in shadow") == 1
@@ -523,6 +524,9 @@ def test_a_record_never_takes_the_last_pages_from_the_board(home, conn, caplog):
     for mode in ("off", "shadow"):
         rec.switch(home, reviews=mode)
         for spare in range(0, 60, 4):
+            conn.execute("DELETE FROM task_comments")   # each try starts from the same pages, with none free
+            conn.execute("DELETE FROM task_events WHERE kind = 'commented'")
+            conn.execute("VACUUM")
             conn.execute("PRAGMA max_page_count = %d" % (conn.execute("PRAGMA page_count").fetchone()[0] + spare))
             try:
                 kb.add_comment(conn, tid, "worker", body)

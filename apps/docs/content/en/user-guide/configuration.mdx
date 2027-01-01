@@ -216,7 +216,7 @@ The kanban board can store facts about a card as rows instead of working them ou
 
 ```yaml
 records:
-  actors: "off"          # record who wrote each comment and how the kernel verified it; no change to permissions
+  actors: "off"          # use the verified author of each comment, not only its name; comments are stamped in every mode
   attrs: "off"           # record card body declarations
   card_homes: "off"      # the chat a card belongs to, who created it, and the chat of each subscription
   changes: "off"         # the change identified at each PR head
@@ -245,19 +245,27 @@ Keep the quotes: YAML reads a bare `on` as `true`, which counts as `off`. A chan
 
 To take `records.landing` back, set it to `"off"` and then run `hermes kanban records landing-undo --apply`. A child card whose after-merge dependency was already satisfied waits again until you do. The command copies each board to `kanban.db.before-landing-undo-<time>-<random>` next to it, gives satisfied dependencies the form they have with the switch off, and clears the stored close reasons. It covers every board; `--board` limits it to one, and without `--apply` it only counts.
 
-Before you set `records.attrs` to `"on"`, set it to `"shadow"`, run `python -m hermes_cli.kanban_attr_backfill --apply` once per board (`--db <file>` for another than the default), and then run `hermes kanban records scope-check`. With `"on"`, a worker's handback is limited only by the rows, so an open card that declares a file scope but has no row would be unrestricted. The check reads every board, names those cards and exits with 1 until there are none. A card that only mentions paths in its text never gets a row: `--list-prose` names these cards too.
+Before you set `records.attrs` to `"on"`, set it to `"shadow"`, run `python -m hermes_cli.kanban_attr_backfill --apply` once per board (`--db <file>` for another than the default), and then run `hermes kanban records scope-check`. Run the backfill in the home that owns the board: it refuses a home whose fleet files name no host. Then make sure every gateway and CLI that writes the board is up to date, because an older one leaves cards without rows, and run the backfill with `--check` right before the switch: it must print `different=0`. With `"on"`, a worker's handback is limited only by the rows, so an open card that declares a file scope but has no row would be unrestricted. The check reads every board, names those cards and exits with 1 until there are none. A card that only mentions paths in its text never gets a row: `--list-prose` names these cards too.
+
+Every new comment is stamped with its author and how the kernel verified that author, also with `records.actors` in `"off"` or while `config.yaml` cannot be read; the switch only decides whether the stamps are used. One check is left out in `"off"` because it opens every board: a comment under a name that cannot rule, written without a run id, is stamped `none` even when a worker wrote it. With `"on"`, a comment counts as a ruling only when the kernel verified its author. Comments from before the board had stamps keep counting by name. A ruling written without proof while the switch was `"off"` stops counting when you set `"on"`: write it again then.
 
 `records.workspaces` starts empty. After you set it to `shadow`, run `python -m hermes_cli.kanban_workspaces backfill --apply` once to write the rows of the open cards, and again after any time in `off`. `python -m hermes_cli.kanban_workspaces compare` lists the cards for which the rows and the old source disagree.
 
-For `records.conversations`, `shadow` and `on` do the same: a row that fails is logged, the message is still answered, and the next save of that route writes the row again.
+For `records.conversations`, `shadow` and `on` do the same: a row that fails is logged, the message is still answered, and the next save of that route writes the row again. A store that another process keeps locked does not hold a message up: with the store locked for 30 s, the slowest of 240 resets took 90 ms and the others less than 33 ms. A profile rename is also recorded, in `gateway/conversations-renames.jsonl` and in the renamed profile. If a line of that file is damaged, `hermes profile migrate-identity` for those names names the line and moves nothing. Going back to `"off"` is complete: nothing reads or writes the store or the rename records then, whatever is on disk, and profile renames work as they did before the switch. A profile renamed while the switch is `"off"` starts with new ids when you switch it on again.
 
 `records.conversation_address` defaults to `"off"`. Enable `records.conversations` and set the address switch to `"shadow"` together before backfill. Shadow logs differences but keeps the old routing key. Check the logs for competing stores and verify each live chat's key and session before switching to `"on"`. Then the gateway uses the saved key even if a room changes type. An unreadable conversation store stops the lookup. Return to `"off"` to use the old routing keys.
 
-`records.card_homes` needs `records.conversations`: without it the chat of a card stays empty. A card whose chat cannot be read is still saved, in `on` too. After you set it to `shadow`, run `python -m hermes_cli.kanban_db_notify backfill-homes` to see what it would write for the open cards of a board (`--board <slug>` for another than the default), then the same with `--apply`. Run it again after any time in `off`.
+`records.card_homes` needs `records.conversations`: without it the chat of a card stays empty. A card whose chat cannot be read is still saved, in `on` too. After you set it to `shadow`, run `python -m hermes_cli.kanban_db_notify backfill-homes` to see what it would write for the open cards of a board (`--board <slug>` for another than the default), then the same with `--apply`, which refuses while `records.conversations` is `off`. Run it again after any time in `off`.
 
-`records.owed_wakes` controls how the notifier tracks wakes for subscriptions with a conversation ID. With `"off"` (default), the notifier uses the existing delivery path. With `"shadow"`, it also writes wake rows and logs mismatches without changing delivery. With `"on"`, it uses the rows to wake the stored chat and retry unfinished wakes after a restart.
+`records.owed_wakes` controls how the notifier tracks wakes for subscriptions with a conversation ID. With `"off"` (default), the notifier uses the existing delivery path. With `"shadow"`, it also writes wake rows and logs mismatches without changing delivery. With `"on"`, it uses the rows to wake the stored chat and retry unfinished wakes after a restart. Before you leave `"off"`, restart every gateway that uses the board, then run `python -m hermes_cli.kanban_wakes`: it names each gateway of this Hermes root on this computer that still runs older code, which could send a wake twice, and exits 1. Run it on each computer that has a gateway, and there once for each Hermes root (`HERMES_HOME`) whose gateway uses the board. Before each change to `"on"`, also wait until `gateway/kanban_pending_wakes.json` in the home of every profile with a gateway is absent or says `{"pending": {}}`: a wake that waits there after its helper failed to start would not be sent. You can go back to `"off"` or `"shadow"` at any time, and to `"on"` again: the rows then follow what the state files say.
+
+Before `records.owed_wakes` leaves `"off"`, update every gateway that uses the board. When the board is on another computer, a gateway on older code still gets its lines and wakes, but without rows; the board's computer logs `sends no wake plan` once for each such profile and lists it in `kanban/notify-callers-without-wake-plan/` under the board owner's home.
 
 `records.board_refs` controls the worker check against the board ID supplied by the dispatcher. In the board owner’s `config.yaml`, use `"shadow"` to log a mismatch or `"on"` to refuse the connection: the worker then ends before its first model call, and `kanban.failure_limit` such runs in a row block the card with the refusal as its error. The dispatcher records the refusal and releases the card once the card's own board file is back at that path; until then the card stays claimed in the file that was moved away. The default is `"off"`. If either ID is absent, the worker can still connect.
+
+`"on"` does not cover workers on pool hosts. The check runs only in a process that the dispatcher starts on its own host. The part of a worker that runs on a pool host gets no board ID and makes no check.
+
+To read a day of `"shadow"`, run `python3 scripts/kanban_board_pin_count.py` on the dispatcher's host. It prints `checked N mismatches M` for the last 24 hours: N should be near the number of workers that the dispatcher started, and M must be 0 before you set `"on"`. If N is 0, nothing was checked.
 
 `records.delegation_units` is separate: it belongs to one profile, not to the board, and is read from that profile's own `config.yaml`. It keeps each background `delegate_task` unit as a row in `state/delegation_units.db` next to `state/async-delegations.json`:
 
@@ -292,7 +300,7 @@ records:
   cron_occurrences: "off"
 ```
 
-`"shadow"` writes these rows next to the job's own fields and logs `record_mismatch name=cron_occurrences` once for each job and field where the two disagree. The job's fields still decide what runs and when, and a row that fails to write is logged and never stops, delays or repeats a run. `"on"` does the same as `"shadow"` for now. A change takes effect without a restart.
+`"shadow"` writes these rows next to the job's own fields and logs `record_mismatch name=cron_occurrences` once for each job and field where the two disagree. The job's fields still decide what runs and when, and a row that fails to write is logged and never stops, delays or repeats a run. With `"on"` the rows decide. While they cannot be read, a recurring job runs by its own fields and a one-shot waits. A change takes effect without a restart.
 
 `records.executions` is separate: each profile's own `config.yaml` sets it. It chooses how Hermes decides whether the running code is a card's worker or something that worker started:
 
@@ -1505,8 +1513,9 @@ secondary agent's value is ignored.
 
 A gateway asks for the secrets of every agent it serves several times a second. It keeps each agent's resolved
 secrets and builds them again when something they come from changes: the agent's `.env` or `.op.env`, the root or
-the managed `.env`, `secrets.inherit_env`, the platform plugins, or a secret source. An edited or removed key counts
-at the next use. Nothing is shared between agents.
+the managed `.env`, `secrets.inherit_env`, the platform plugins, a secret source or, for the agent the gateway was
+started as, the environment it was started with. An edited or removed key counts at the next use. Nothing is shared
+between agents.
 
 ```yaml
 gateway:
@@ -1727,6 +1736,16 @@ lcm:
 ```
 
 It is read when a session's database opens. After a change, restart Hermes, which also ends a check already running. While it is off, `/lcm status` says `search_index_daily_check: off`. `/lcm doctor` makes no clone: it compares row counts, says `index not checked here` and shows the last check's result with its age. `/lcm doctor deep` checks now and makes the clone. `/lcm doctor deep`, `/lcm doctor repair`, `/lcm doctor repair apply` and `/lcm backup` copy the live file, so while a gateway is running they only say what they would do; add `--i-know` to run them. Without the setting, the older environment variable `LCM_FTS_INTEGRITY_CHECK_INTERVAL_HOURS` applies.
+
+Once a week a running gateway cleans `lcm.db` up after [deleted chats](./sessions.mdx): it removes what is left of chats you deleted earlier, and takes the words of all deleted chats out of the search indexes by merging them in short steps. A step cannot stop inside a word, so the most common word sets how long other writes wait. An index whose most common word takes more than the limit is not merged that week: the words of deleted chats stay in it, and the log has one warning with the size. The size is looked at again a week later.
+
+```yaml
+lcm:
+  weekly_cleanup: false             # default true; false switches both halves off
+  weekly_cleanup_max_word_mb: 40    # default 40, about 0.5 seconds of write lock on a busy host; 0 never merges an index
+```
+
+Both are read every time, so a change needs no restart. With `weekly_cleanup_max_word_mb: 0` the gateway still removes what is left of chats deleted earlier. A delete itself works the same whatever these say.
 
 A damaged index is rebuilt (by `/lcm doctor repair apply`, or at start when its tables are broken) as a second index beside the old one, about 0.1 seconds of write lock at a time, so saves go on. That needs free space of half the database's size and at least 1 GB; with less, the old index is kept and the repair says so. If Hermes stops during a rebuild, a later start goes on with it.
 
@@ -2966,7 +2985,7 @@ Supported fields:
 | `served_model` | The model that actually answered, when it differs from the one you configured: the deployment a routing proxy reported in its `x-litellm-model-id` (or `x-litellm-model-api-base`) response header, or the fallback model Hermes switched to for the turn | `hermes-router → gpt-4o-2024-11-20` |
 | `cwd` | Home-relative working directory | `~` |
 
-The default field set is `["model", "context_pct", "cwd"]`. `latency` and `served_model` are opt-in — add them to `fields` to use them. `served_model` renders nothing when the served model is the configured one (or when the proxy sends no such header), so behind a routing proxy or an active fallback it is the field that makes the switch visible. Fields whose data is unavailable are skipped silently rather than rendering an empty slot.
+The default field set is `["model", "context_pct", "cwd"]`. `latency` and `served_model` are opt-in — add them to `fields` to use them. `served_model` renders nothing when the served model is the configured one (or when the proxy sends no such header), so behind a routing proxy or an active fallback it is the field that makes the switch visible. One case needs no field: when Claude Duet answers with another model than the one asked for, the footer always names it next to the model (`fable-t → claude-opus-5-6`). Fields whose data is unavailable are skipped silently rather than rendering an empty slot.
 
 The `/footer` slash command toggles this at runtime in any session.
 
@@ -3753,6 +3772,10 @@ delegation:
     ask_session: true                       # A question from one gateway chat session to another (control-socket verb `ask`) is answered at once by a read-only fork of the target. false = the verb refuses and the caller sends an ordinary queued wake. Read on each ask.
     wake_child:
       max_concurrent: 10                    # Board-wake children (the forks that assess a card event before it reaches the chat) running at once in this gateway; the rest wait in arrival order. 0 = no cap. Read at every wake. See Kanban → Board-wake children.
+      # model: opus                         # Model these children run on: a slot, a model id or provider/model. Unset = the chat's own model.
+      # fallback: [cpa/sol]                 # Routes tried in order when a model or effort override fails, same values as model. When set, such a child never runs on a flagship chat's model. Unset = one rerun on the chat's model. See Kanban → Board-wake children.
+      brief_facts: false                    # true = the gateway reads the card, its PR, checks, changed files and diff right before a board-wake child starts and puts them in the child's brief, with the rules for that kind of event. Read at every wake. See Kanban → Board-wake children.
+      brief_diff_lines: 400                 # With brief_facts: a PR with more changed lines than this gets its file list and the command to read the diff, not the diff itself.
   oneshot_max_children: 2                   # Total subagents a one-shot run (hermes chat -q / --oneshot) may spawn; 0 = unlimited. Interactive and gateway sessions are never capped by this.
   resumable_ttl_hours: 48                   # A child stopped by a restart, crash or provider failure stays continuable (delegate_task action=continue) this long, and its worktree is kept from the startup sweep.
   max_resumable: 32                         # Per profile, how many such children keep their worktree pinned; the oldest beyond it loses its pin (the record stays).

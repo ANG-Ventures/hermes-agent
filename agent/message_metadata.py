@@ -9,12 +9,12 @@ from time import time as wall_time
 from typing import overload, Any, List, Mapping, MutableMapping, Optional, TypeVar
 
 from session_rules.fork_markers import OVERSIZED_USER_PROMPT, UNANSWERED_VOICE_NOTE_KEY  # noqa: F401  (re-exported)
-from session_rules.origin import known_origin
+from session_rules.origin import JOIN, ORIGIN_SPANS, join_parts, known_origin, reader, span_list, wire_parts
 from session_rules.turns import (
     ABSORBED_MESSAGE_UIDS, INFLIGHT_TASK_RESTATEMENT, MERGED_DURABLE_ROWS, MERGED_TURN_PREFIX, MERGED_TURN_SPANS, MESSAGE_UID,
     ORIGIN, RETIRED_DURABLE_ROWS, TOOL_CALL_UID, TOOL_CALL_UIDS, TURN_TOKEN, TYPED_ASK, UNNAMED_DURABLE_ROWS, WITHHELD_PROMPT,
-    _display_metadata_str, index_tool_call_uids, record_absorbed_message, resolve_tool_call_uid, stamp_message_uid,
-    withheld_prompt_text,
+    _display_metadata_str, _legacy_summary, index_tool_call_uids, record_absorbed_message, resolve_tool_call_uid,
+    stamp_message_uid, withheld_prompt_text,
 )
 from session_rules.voice_transcripts import VOICE_TRANSCRIPT_METADATA_KEY
 
@@ -175,6 +175,60 @@ def drop_request_reasoning_tokens(messages: Any) -> None:
 # (``agent/fork_ext/bridge_envelope.py``). One dict under the store's own key names, so the fold rules apply to it.
 # Set only for such a provider, dropped by ``build_api_kwargs`` and by the chat transport's underscore sweep.
 REQUEST_IDENTITY = "_request_identity"
+# Who wrote a stored user row, on its per-call request copy: the native-compaction prune reads authorship
+# (``session_rules.origin.reader``) after ``build_api_messages`` dropped the stored fields. It holds the stored text too:
+# the copy's own may carry injected context. Set only for the Responses converter, which builds its items without it.
+REQUEST_AUTHOR = "_request_author"
+_AUTHOR_FIELDS = (ORIGIN, "display_metadata", ABSORBED_MESSAGE_UIDS, MERGED_TURN_PREFIX, "_compressed_summary")
+
+
+def attach_author(copied: dict[str, Any], message: Mapping[str, Any]) -> None:
+    """Record on the request copy who wrote the stored user row *message*, when the row says. A summary nobody stamped
+    is recorded too: only its stored text tells a request behind it from context the host sends there."""
+    metadata = message.get("display_metadata")
+    if message.get(ORIGIN) or (isinstance(metadata, Mapping) and ORIGIN_SPANS in metadata) or _legacy_summary(message):
+        copied[REQUEST_AUTHOR] = {"role": "user", "content": message.get("content"),
+                                  **{key: message[key] for key in _AUTHOR_FIELDS if key in message}}
+
+
+def _author_record(parts: list) -> dict[str, Any]:
+    return {"role": "user", "content": join_parts(parts), "display_metadata": {ORIGIN_SPANS: span_list(parts)}}
+
+
+def request_author(copy: Mapping[str, Any]) -> Optional[dict[str, Any]]:
+    """The request copy's ``REQUEST_AUTHOR``, its layout moved onto the text the copy sends: a part cut out by the stored
+    text would lose the context sent with it. ``None`` when the copy has no record or its parts cannot be placed."""
+    record = copy.get(REQUEST_AUTHOR)
+    if not record and ORIGIN not in copy and "display_metadata" not in copy:  # a fold whose parts could not be told
+        parts = wire_parts(copy, copy.get("content"))
+        return _author_record(parts) if parts and len(parts) > 1 else None
+    if not record:
+        return None
+    layout, as_stored = ORIGIN_SPANS in (record.get("display_metadata") or {}), copy.get("content") == record["content"]
+    if layout and as_stored:
+        return record
+    parts = wire_parts(record, copy.get("content"))
+    if layout or (parts and len(parts) > 1):
+        return _author_record(parts) if parts else None
+    if as_stored:
+        return record
+    # Without a layout its wording splits it (a merged continuation marker), so split the text that is sent.
+    facts = reader(record)
+    split = facts is not None and facts.content != record["content"]
+    return {**record, "content": copy.get("content")} if split else record  # sidecar-exempt: a record never has api_content
+
+
+def _folded_author(prev: Mapping[str, Any], later: Mapping[str, Any]) -> Optional[dict[str, Any]]:
+    """``REQUEST_AUTHOR`` of two request copies folded into one, or ``None``: neither names a writer, or one's cannot be
+    told from the other's. A copy without a record is text of unknown origin, which counts as a person's."""
+    if REQUEST_AUTHOR not in prev and REQUEST_AUTHOR not in later:
+        return None
+    ours, theirs = (wire_parts(copy.get(REQUEST_AUTHOR) or copy, copy.get("content")) for copy in (prev, later))
+    if not ours or not theirs:
+        return None
+    return _author_record([*ours, theirs[0]._replace(gap=JOIN), *theirs[1:]])
+
+
 # ``display_metadata`` key: the ``x-hermes-call-id`` of the HTTP attempt that produced an assistant row.
 REPLY_CALL_ID = "reply_call_id"
 
@@ -203,6 +257,9 @@ def fold_request_copy(prev: Mapping[str, Any], later: Mapping[str, Any], content
     Its ids are recorded as the store records a fold (``record_absorbed_message``). When either part has no uid the
     result has none: *prev*'s would vouch for text nobody named."""
     folded = {**prev, "content": content}  # sidecar-exempt: wire copy, the sidecar was substituted before
+    folded.pop(REQUEST_AUTHOR, None)  # it described one row's text
+    if author := _folded_author(prev, later):
+        folded[REQUEST_AUTHOR] = author
     if later.get("_delegated_brief"):  # prefill can end on a user row
         folded["_delegated_brief"] = True
     ours, theirs = folded.pop(REQUEST_IDENTITY, None), later.get(REQUEST_IDENTITY)
@@ -224,7 +281,7 @@ def without_request_identity(messages: list) -> list:
 # Replay carriers the preflight estimate prices at 0, exactly as the compaction tail walk does (opaque signatures,
 # duplicate reasoning copies, ordered sidecars); a mismatch between the two estimates loops compaction.
 _UNPRICED_CORE_FIELDS = frozenset({"_anthropic_content_blocks", "reasoning_details", "extra_content",
-                                   "bedrock_content_blocks", DATA_USE, REQUEST_REASONING_TOKENS, REQUEST_IDENTITY})
+                                   "bedrock_content_blocks", DATA_USE, REQUEST_REASONING_TOKENS, REQUEST_IDENTITY, REQUEST_AUTHOR})
 
 
 def unpriced_replay_fields() -> frozenset[str]:

@@ -323,6 +323,7 @@ def admit(plan, names, job: Optional[placement.Job], job_id: Optional[str]):
     e35e13b216d4 / 62f48e3043e0). Every earlier take of this tick, pinned ones
     included, is already a ledger row. Returns ``(Decision, reservation id or
     None)``; a failed claim or spawn refunds through ``SpilloverPlan.release``."""
+    refuse_own_ledger(plan)
     sig = plan.signal
     table, samples, kw = _inputs(plan, names)
     rpath = Path(sig.placement_reservations)
@@ -348,6 +349,9 @@ def book_pin(plan, name: str, job_id: Optional[str], job: Optional[placement.Job
     admitted on, not the declared footprint (Prism 8e0e895ec5d4), as admit() does."""
     sig = plan.signal
     table = sig.placement_table
+    refuse_own_ledger(plan)
+    if plan_allocd_mode(plan) == ALLOCD_ON and _moved_off_the_allocator(table):
+        return _book_pin_allocd(plan, name, job_id, job, check=check)
     rpath = Path(sig.placement_reservations)
     fp = table.footprint(CONSUMER, job.footprint if job is not None else None,
                          profile=job.profile if job is not None else None)
@@ -367,6 +371,51 @@ def book_pin(plan, name: str, job_id: Optional[str], job: Optional[placement.Job
                                      gpu_mb=need.gpu_mib)
         return placement._reserve_unlocked(rpath, hid, CONSUMER, booked, ttl_s=RESERVE_TTL_S, job_id=job_id,
                                            now=now, admissions_path=aps, decision=None, job_class=ctx.job_class)
+
+
+def _moved_off_the_allocator(table) -> bool:
+    """Whether this is a home the board moved to that is not the allocator's computer. A home that never moved
+    books a pin in its own file whatever its host name is: there the pin's placement is what it was before any
+    board could move."""
+    from hermes_cli.fleet_placement import alloc_client
+    from hermes_cli.kanban_coordinator import guest_home
+    return bool(guest_home()) and not alloc_client.ledger_is_local(table)
+
+
+def refuse_own_ledger(plan) -> None:
+    """PlacementError when a take of ``plan`` would be booked in this computer's own ledger file and nobody else
+    reads that file: a home the board moved to, off the allocator's computer, whose dispatcher runs with
+    ``kanban.placement.allocd`` not on. The tick line judges the board home's config; a gateway started under a
+    named profile takes by that profile's (Prism cb940110b94f)."""
+    if plan_allocd_mode(plan) != ALLOCD_ON and _moved_off_the_allocator(plan.signal.placement_table):
+        raise placement.PlacementError(
+            f"kanban.placement.allocd is {plan_allocd_mode(plan)} for this dispatcher on a home the board moved to: "
+            "the take would be booked in a ledger file nobody else reads")
+
+
+def _book_pin_allocd(plan, name: str, job_id: Optional[str], job: Optional[placement.Job], *, check: bool) -> str:
+    """A pinned take on a home the board moved to that is not the allocator's computer (t_91a5a276): the ledger file under this root is read by nobody, so the pin is booked by allocd with the pin as
+    its one candidate. The row is then the allocator's like any unpinned take's, renewed and released through it.
+    With ``check`` it is admitted by the allocator's rule, as on the allocator's own computer; without it
+    (``kanban admit --host``, Prism 2a978c0bd86d) the allocator books the declared footprint and judges nothing.
+    Refusal = ClassRefusal; no answer = PlacementError (both fail closed)."""
+    hid = plan.signal.placement_table.resolve(name) or name
+    unjudged = {} if check else {"book": {"host": hid, "check": False, "declared": True}}
+    try:
+        r = allocd_admit(plan, [name], job, job_id, **unjudged)
+    except Exception as exc:        # alloc_client.Refused / Unreachable
+        raise placement.PlacementError(f"allocd {type(exc).__name__}: {exc}") from exc
+    rid = getattr(r, "reservation_id", None)
+    if not getattr(r, "host", None) or not rid:
+        raise ClassRefusal(f"allocd: {getattr(r, 'reason', None) or 'no host'}")
+    why = f"allocd picked {r.host}, not the pin"
+    if pool_key(plan.signal.placement_table, [name], r.host):
+        why = confirm_class(plan, name, job, rid, via_alloc=True, decision=r) if check else None
+    if why:
+        release_alloc(rid)
+        raise ClassRefusal(why)
+    plan._alloc[rid] = True         # the take counts the pin on its host itself; release() undoes that and asks allocd
+    return rid
 
 
 def confirm_class(plan, name: str, job: Optional[placement.Job], rid: Optional[str], *,
@@ -669,15 +718,16 @@ def allocd_request(plan, names, job: Optional[placement.Job]) -> Dict[str, Any]:
             "previous": table.resolve(plan.last_pick) if plan.last_pick else None}
 
 
-def allocd_admit(plan, names, job: Optional[placement.Job], job_id: Optional[str]):
+def allocd_admit(plan, names, job: Optional[placement.Job], job_id: Optional[str], *,
+                 book: Optional[Dict[str, Any]] = None):
     """``alloc_client.admit`` for an unpinned take (mode on). Returns AdmitResult;
-    raises alloc_client.Refused on a terminal answer (never bypassed)."""
+    raises alloc_client.Refused on a terminal answer (never bypassed). ``book``: book that host, no scorer."""
     from hermes_cli.fleet_placement import alloc_client
-    unified = unified_active(plan)
+    unified = book is None and unified_active(plan)
     key = _deferred_key(job_id) or admission_key(job_id)
     r = alloc_client.admit(CONSUMER, job_id=key, ttl_s=RESERVE_TTL_S,
                            unified=unified, stale_after_s=float(plan.signal.policy.stale_after_s) if unified else None,
-                           **allocd_request(plan, names, job))
+                           **allocd_request(plan, names, job), **({"book": book} if book else {}))
     unanswered = getattr(r, "source", None) == "deferred" or getattr(r, "reason", None) == "allocd_unreachable_remote"
     if job_id is not None and unanswered and getattr(r, "job_id", None):
         _DEFERRED[job_id] = (r.job_id, time.time())

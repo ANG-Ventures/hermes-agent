@@ -71,6 +71,10 @@ class GatewaySessionWatchersMixin(GatewayAutoResumeMixin):
         from gateway.thread_archive import watch
         await watch(self)
 
+    async def _model_batch_watcher(self) -> None:
+        from gateway.model_batch.engine import engine_of
+        await engine_of(self).watch()
+
     async def _cache_edge_watcher(self):
         """Claim each idle chat's cache edge on the owners' cadence (``CHECK_INTERVAL_SECONDS``), not the
         300 s housekeeping pass: the edge falls ~50 s before a 5m entry dies, so a 5-minute scan
@@ -115,6 +119,11 @@ class GatewaySessionWatchersMixin(GatewayAutoResumeMixin):
                     logger.info("SessionStore prune: dropped %d stale entries", n)
             except Exception as e:
                 logger.debug("SessionStore prune failed: %s", e)
+            try:
+                from gateway.fork_ext.restart_followups import delete_old_set_aside
+                await asyncio.to_thread(delete_old_set_aside)
+            except OSError as e:
+                logger.debug("Restart follow-up cleanup failed: %s", e)
             self._last_session_store_prune_ts = time.time()
         await self._warn_expiring_nous_grants()
 

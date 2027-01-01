@@ -169,9 +169,11 @@ def test_a_snapshot_over_the_size_cap_copies_no_state_db_and_fetches_no_session_
     assert not list((home / "state-snapshots").glob("**/*.db"))
 
 
-def test_a_home_that_went_on_between_the_two_copies_gets_a_fresh_copy_and_three_refusals_end_it(home, capsys):
+@pytest.mark.parametrize("in_trash", [True, False])
+def test_a_home_that_went_on_between_the_two_copies_and_three_refusals_end_it(in_trash, home, capsys):
     """A.3: a session folded and heated again after ``state.db`` was copied has another heat's file at its place.
-    The fold of the copy refuses it, and a fresh copy of ``state.db`` names the new heat."""
+    The one the copy names is in ``sessions/.trash``, and is folded from there. When it is not, the fold of the copy
+    refuses the other, and a fresh copy of ``state.db`` names the new heat."""
     _heated(home, "in the file")
     door = persistence_assembly.open_store_admin(home / "state.db")
     copies = []
@@ -183,12 +185,15 @@ def test_a_home_that_went_on_between_the_two_copies_gets_a_fresh_copy_and_three_
             repair = _opened(home)[1]
             assert repair.fold_session("one").status == "folded" and repair.heat_session("one").status == "heated"
             persistence_assembly.close_all_stores()
+            if not in_trash:
+                for path in (home / "sessions" / ".trash").iterdir():
+                    path.unlink()
         return done
 
     stage = home.parent / "stage"
     stage.mkdir()
     assert backup_restore.whole_store_copy(copy_then_fold_and_heat, home / "state.db", stage / "state.db") is True
-    assert len(copies) == 2 and _copy_texts(stage / "state.db") == (ALL, [])
+    assert len(copies) == (1 if in_trash else 2) and _copy_texts(stage / "state.db") == (ALL, [])
     assert sorted(path.name for path in stage.iterdir()) == ["state.db"]
     _unmounted(home)
     copies.clear()
@@ -396,10 +401,11 @@ def test_a_full_backup_with_a_restore_between_its_scan_and_its_copy_of_state_db_
 
     monkeypatch.setattr(backup, "_iter_backup_files", scan_then_restore)
     complete, archive = _backup(root, tmp_path)
-    # The restore set the file aside (design step 3): it is no longer where the scan listed it, so the archive is
-    # said to be incomplete, and the turns are in the home's ``sessions/.trash``.
-    assert not complete and _member_texts(archive, tmp_path) == (["before the heat"], [])
-    (kept,) = (root / "sessions" / ".trash").glob("*.replaced")
+    # The restore set the file aside (design step 3): it is no longer where the scan listed it, and is found in
+    # ``sessions/.trash``, so the archive holds the turns.
+    assert complete and _member_texts(archive, tmp_path) == (["before the heat"], [])
+    archive.extractall(tmp_path / "all")
+    (kept,) = (tmp_path / "all" / "sessions" / ".trash").glob("*.replaced")
     with closing(sqlite3.connect(kept)) as conn:
         assert [row[0] for row in conn.execute("SELECT content FROM messages ORDER BY id")] == [
             "before the heat", "acknowledged after the snapshot"]
@@ -469,9 +475,10 @@ def _another_programs_database(home) -> str:
     return "sessions/ab/notes.db"
 
 
-def test_an_export_of_a_store_with_a_rollback_journal_to_play_back_is_written_as_before(monkeypatch, tmp_path):
-    """Reader F1: a store in rollback-journal mode whose gateway is inside a write is copied with its journal. The
-    copy cannot be read on a read-only connection, which is no word about session files: the export was refused."""
+def test_an_export_of_a_store_inside_a_spilled_write_is_refused_by_name_and_written_once_the_write_ends(monkeypatch, tmp_path):
+    """Reader F1: a store in rollback-journal mode whose gateway is inside a write used to be copied raw with its
+    journal, two files read at two moments. No consistent copy exists while the write holds the file, so the export
+    names the store and writes nothing; once the write has ended it is written, with no journal in it."""
     plain = _plain(monkeypatch)
     with closing(sqlite3.connect(plain / "state.db", isolation_level=None)) as writer:
         assert writer.execute("PRAGMA journal_mode = DELETE").fetchone() == ("delete",)
@@ -479,10 +486,13 @@ def test_an_export_of_a_store_with_a_rollback_journal_to_play_back_is_written_as
         writer.execute("BEGIN IMMEDIATE")
         writer.executemany(INSERT, [("x" * 4000, f"spill-{n}") for n in range(200)])  # past the cache: into the file
         assert (plain / "state.db-journal").stat().st_size > 0
-        archive = profiles.export_profile("plain", str(tmp_path / "export"))
+        with pytest.raises(ValueError, match="state.db: no consistent copy"):
+            profiles.export_profile("plain", str(tmp_path / "export"))
+        assert not (tmp_path / "export.tar.gz").exists()
         writer.execute("ROLLBACK")
-    with tarfile.open(archive) as members:
-        assert {"plain/state.db", "plain/state.db-journal"} <= set(members.getnames())
+    with tarfile.open(profiles.export_profile("plain", str(tmp_path / "export"))) as members:
+        names = set(members.getnames())
+    assert "plain/state.db" in names and "plain/state.db-journal" not in names
 
 
 @pytest.mark.platforms("posix")

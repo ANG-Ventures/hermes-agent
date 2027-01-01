@@ -127,7 +127,8 @@ _cls("local_only", "hermes_cli.kanban_db.", "dedupe_notify_subs")  # facade re-e
 _cls("local_only", "hermes_cli.kanban_db_notify.",
      "add_notify_sub", "list_notify_subs", "remove_notify_sub", "card_waker")
 _cls("local_only", "hermes_cli.kanban_boomerang_default.", "wake_route")
-_cls("local_policy", "hermes_cli.kanban_records.", "placement_attrs_for_edit")  # the Studio-pin check of `kanban edit`
+_cls("local_policy", "hermes_cli.kanban_records.", "placement_edit_view")  # the Studio-pin check of `kanban edit`
+_cls("local_policy", "hermes_cli.kanban_requires_words.", "edit_preflight")  # the word check of `kanban edit`
 _cls("local_only", "hermes_cli.kanban_records_schema.", "card_origin", "card_origins", "edit_card_origin")  # measurement (t_959718ee)
 _cls("local_only", "hermes_cli.kanban_notify_thread.", "resolve_subscribe_thread", "resolve_unsubscribe_thread")
 _cls("local_only", "hermes_cli.kanban_home_move.", "finish_move")  # notify subs follow the home (t_5b6e3fc2)
@@ -145,6 +146,7 @@ _cls("local_policy", _KB, "enforce_operator_flag_gate", "_validate_comment_args"
 _cls("local_policy", _KB, "resolve_signature")
 _cls("local_policy", _KB, "board_identity_matches")
 _cls("local_policy", "hermes_cli.goals.", "kanban_handoff_rejection")
+_cls("local_policy", "hermes_cli.kanban_lifecycle_guards.", "has_event_gate")   # may this card park without a date
 _cls("local_policy", "hermes_cli.kanban_verb_input.", "build_coverage", "why_report")
 _cls("local_policy", "hermes_cli.kanban_requires_inherit.", "not_inherited_note")
 _cls("local_policy", "hermes_cli.kanban_handback_new_head.", "bounce_receipt", "bounced_note")
@@ -178,6 +180,7 @@ _cls("admin", "hermes_cli.kanban_linear_rebuild.", "unconfirmed")
 # of one inbound poll, moved out of kanban.py into kanban_linear_say (read only)
 _cls("admin", "hermes_cli.kanban_linear_out.", "enrolling")
 _cls("admin", "hermes_cli.kanban_linear_say.", "intake_report", "over_cap_bodies", "past_cap_text")
+_cls("admin", "hermes_cli.kanban_linear_holds.", "let_go")   # linear-sync: refused closed cards leave its scope (t_49153e95)
 _cls("admin", "hermes_cli.kanban_linear_moves.", "settle", "reconcile_status_requests")   # a person's status moves, in linear-sync (t_4ddd96ba)
 _cls("admin", "hermes_cli.kanban_linear_out.", "status_hold")
 _cls("admin", "hermes_cli.kanban_linear_person.", "keep_proof")   # linear-sync stores what it read of the team (t_003374ba)
@@ -208,6 +211,8 @@ _cls("admin", "hermes_cli.kanban_linear_checkpoint.", "prepare", "publish", "boo
 # changing receipts are dropped before their provider write, each read-back-confirmed record gets a new receipt
 _cls("admin", "hermes_cli.kanban_linear_out.", "board_sync_lock")
 _cls("admin", "hermes_cli.kanban_linear_checkpoint.", "invalidate", "forget", "confirm")
+# and first, read only: does Linear hold a comment without its label that is in the archive, not on the board (t_938f87d7)?
+_cls("admin", "hermes_cli.kanban_comment_archive.", "require_attributed")
 # linear-secrets / linear-release-secret (t_a8b33652): the texts the secret redactor refuses, listed on a scratch copy,
 # and the operator's release of one of them (its own table, no card record written)
 _cls("admin", "hermes_cli.kanban_linear_secret_release.", "release")

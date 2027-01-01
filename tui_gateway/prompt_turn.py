@@ -193,9 +193,12 @@ def _admit_prompt_turn(
         agent = session["agent"]
         claim = session.get("_notif_turn_claim")
         if queued_prompt_generation is not None:
-            origin = None  # a drained batch can include both people and notices
+            origin = session.pop("_queued_origin", None)  # the drain's: None for a batch of several writers
         elif claim is None:
-            origin = "client" if session.get("_hosted_room_task") else "human"
+            from tui_gateway.session_workdir import _submitted_origin
+            from gateway.written import take_host_prompt
+            origin = _submitted_origin(session, text, display_kind)
+            take_host_prompt(session.get("_host_prompts"), text)
         elif claim is session.pop("_goal_turn_claim", None) or display_kind == "auto_continue":
             origin = "continuation"
         else:
@@ -882,13 +885,13 @@ def _replay_row_timestamps(session: dict, history: list) -> dict:
             if persistence is None:
                 return {}
             # The branch writers (_persist_branch / _persist_branch_seed) store the last copied row id as
-            # ``_fork_after_row_id``. ``_branched_from`` must name this row's own parent: a compaction child
-            # inherits model_config verbatim. Its own try: any failure or odd value reading the marker means no
+            # ``_fork_after_row_id``. ``_branched_from`` must name this row's own parent, unless that was
+            # deleted: a compaction child inherits model_config verbatim. Its own try: any failure or odd value reading the marker means no
             # copied rows, and the untimed-row lookup below runs exactly as on main (ruling r3).
             copied_through = None
             try:
                 rec = persistence.sessions.get(key)
-                if rec is not None and rec.parent_session_id and rec.branched_from == rec.parent_session_id:
+                if rec is not None and rec.branched_from and rec.parent_session_id in (None, rec.branched_from):
                     copied_through = rec.fork_after_row_id if type(rec.fork_after_row_id) is int else None
             except Exception:
                 logger.debug("branch marker unreadable for %s; no copied rows", key, exc_info=True)
@@ -997,7 +1000,7 @@ def _invoke_agent(
         device_token = user_device_sidecar.bind(sid, str(session.get("session_key") or ""), session.get("transport"))
         try:
             with notification_turn(agent, muted=event_presentation_muted("message.delta", sid), session_id=sid):
-                from agent.turn_context import input_origin
+                from agent.session_persistence import input_origin
                 with input_origin(agent, "client" if turn_author else session.pop("_prompt_origin", None)):
                     st.result = agent.run_conversation(run_message, **st.run_kwargs)
                 # A held last line that never became a marker is part of the reply: deliver it.

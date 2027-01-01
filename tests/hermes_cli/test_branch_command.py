@@ -216,11 +216,11 @@ class TestBranchFlushesBeforeEndSession:
     def test_branch_child_row_carries_the_parent_system_prompt(self, owner, gateway_cli, store, monkeypatch):
         """The branch's first turn must send the bytes the parent already sends: with no stored prompt the
         child rebuilds (a fresh workspace probe) and the copied transcript's warm cache is lost at byte 0.
-        The owner creates the child row; the CLI hands the prompt to the store's ``create_session``."""
+        The owner creates the child row; the CLI hands the prompt to the store's create."""
         from cli import HermesCLI
 
         created = []
-        monkeypatch.setattr(store, "create_session", lambda **kwargs: created.append(kwargs))
+        monkeypatch.setattr(store, "create_session_with_transcript", lambda _messages, **kwargs: created.append(kwargs))
         parent_id = gateway_cli.session_id
         owner.persistence.sessions.update_system_prompt(parent_id, "PARENT PROMPT\n\nWorkspace snapshot: session start")
         # No live agent: the parent's persisted row is the source.

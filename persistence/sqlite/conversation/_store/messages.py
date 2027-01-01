@@ -25,6 +25,7 @@ from persistence.sqlite._last_active import (
 from persistence.sqlite._schema_ddl import (
     DELETED_ROWS_COUNT_SQL, _MERGE_DISPLAY_META, _RESET_END_REASONS, _RESET_END_REASONS_SQL, _legacy_reset_child_sql, _sql_json_extract,
 )
+from persistence.sqlite.conversation._store.deleted_rows import drop_rows_set_aside, set_rows_aside
 from persistence.sqlite.conversation._store.sql_common import (
     _COMPRESSION_LOCK_ROW_SQL, _ENDED_ROW_SQL, _RESUME_SUBAGENT_CHILD_CLAUSE, _id_chunks, _in_one_read, _placeholders,
 )
@@ -48,7 +49,7 @@ from persistence.sqlite.conversation._store.messages_sql import (
     _DISPLAY_ACTIVE_CLAUSE, _DISPLAY_INDEX_MISSING_SQL, _DISPLAY_META_ROW_SQL, _INSERT_MESSAGE_SQL, _INVALID,
     _LIVE_IDENTITY_SQL, _MESSAGE_SCHEMA_KEYS, _MESSAGE_WRITE_COLUMNS, _PRESCAN_COLUMNS, _RECONCILE_KEY_COLUMNS, _SET_CODEX_REASONING_SQL,
     _SET_COUNTERS_SQL, _SET_DISPLAY_META_SQL, _SHADOWED_CHECKPOINT_ROWS_SQL, _TIMESTAMP_EPS, _TURN_LEASE_ROW_SQL,
-    _coerce_timestamp, _lineage_rows_sql, _max_active_timestamp, _min_timestamp, _parse_tool_calls, _scrub_surrogates, _stale_holder,
+    _coerce_timestamp, _lineage_rows_sql, clone_rows_sql, _max_active_timestamp, _min_timestamp, _parse_tool_calls, _scrub_surrogates, _stale_holder,
     _stamp_compaction_summary_timestamps, _tool_calls_count, _tool_calls_len, logger,
 )
 from persistence.sqlite.conversation._store.rules import (
@@ -717,7 +718,8 @@ def _drop_shadowed_checkpoint_rows(holder: StoreHolder, conn, session_id: str, c
 def replace_messages(holder: StoreHolder, session_id: str, messages: list[dict[str, Any]], active_only: bool = False,
     archive_dropped: bool = False, reject_active_turn_lease: bool = False) -> None:
     """Atomically replace a session's messages (/retry, /undo, /compress). DESTRUCTIVE by default (rows
-    DELETEd, leave FTS). ``active_only`` spares soft-archived rows (needed with in-place compaction).
+    DELETEd, leave FTS). ``active_only`` spares soft-archived rows (needed with in-place compaction) and keeps the
+    leading live rows *messages* repeats unchanged (``kept_prefix``). Replaced rows leave the file in short writes.
     ``archive_dropped`` SOFT-archives live rows rewind-style: what rewind/edit/regenerate must use, since
     DELETE leaves nothing to recover. ``reject_active_turn_lease``: in-txn lease check for user rewrites.
 
@@ -734,21 +736,22 @@ def replace_messages(holder: StoreHolder, session_id: str, messages: list[dict[s
     the whole transcript on every rewind). The live view is identical either way; only the durability
     of the dropped turns differs.
     """
-    def _do(conn):
-        replace_messages_in_transaction(holder,
+    if _execute_transcript_write(holder, lambda conn: replace_messages_in_transaction(holder,
             conn, session_id, messages, active_only=active_only, archive_dropped=archive_dropped,
-            reject_active_turn_lease=reject_active_turn_lease)
-    _execute_transcript_write(holder, _do, messages)
+            reject_active_turn_lease=reject_active_turn_lease), messages, foreign_keys=False):
+        drop_rows_set_aside(holder)
 
 
 def replace_messages_in_transaction(holder: StoreHolder, conn, session_id: str, messages: list[dict[str, Any]], *,
                                     active_only: bool = False, archive_dropped: bool = False,
                                     reject_active_turn_lease: bool = False,
-                                    expected_active_ids: Optional[list[int]] = None) -> None:
+                                    expected_active_ids: Optional[list[int]] = None) -> bool:
     """:meth:`replace_messages` inside the caller's write transaction (the gateway ``/retry``
-    rewrite commits in its re-send's own admission). ``expected_active_ids`` pins the active set
+    rewrite commits in its re-send's own admission), which runs with ``foreign_keys=False`` -> whether replaced rows
+    were set aside for ``drop_deleted_rows``. ``expected_active_ids`` pins the active set
     the replacement was computed from: a row committed since refuses (``RuntimeError``)."""
     from persistence.sqlite._state.errors import CompressionSessionClosedError
+    from persistence.sqlite.conversation._store.kept_prefix import stamp_kept_live_prefix, unchanged_live_prefix
     if reject_active_turn_lease:
         _check_transcript_write_guards(holder,
             conn, session_id, None, reject_active_turn_lease=True, reject_active_compression_lock=True)
@@ -757,20 +760,26 @@ def replace_messages_in_transaction(holder: StoreHolder, conn, session_id: str, 
     if expected_active_ids is not None and [
             int(row[0]) for row in conn.execute(_ACTIVE_IDS_SQL, (session_id,))] != expected_active_ids:
         raise RuntimeError("active transcript changed before the rewrite could be persisted")
+    if messages and conn.execute("SELECT 1 FROM sessions WHERE id = ?", (session_id,)).fetchone() is None:
+        raise sqlite3.IntegrityError("FOREIGN KEY constraint failed")  # as SQLite says it, for whoever classifies it
     links = snapshot_display_links(conn, session_id) if active_only or archive_dropped else {}
     kept = kept_tool_calls = 0
-    if archive_dropped:
+    aside = False
+    if archive_dropped or active_only:
         # Only the first len(messages)+1 live rows matter: the prefix to match plus the row whose
         # id anchors the archive UPDATE (which itself covers every later row via `id >= ?`).
         live = conn.execute(_LIVE_IDENTITY_SQL, (session_id, len(messages) + 1)).fetchall()
-        kept = _stamp_kept_live_prefix(holder, live, messages)
+        same = len(messages) if archive_dropped else unchanged_live_prefix(holder, conn, session_id, messages)
+        kept = stamp_kept_live_prefix(live, messages[:same])
         kept_tool_calls = sum(_tool_calls_len(row[4], scalar=1) for row in live[:kept])
-        if kept < len(live):
+        if kept < len(live) and not archive_dropped:
+            aside = set_rows_aside(conn, session_id, from_id=live[kept][0], active_only=True)
+        elif kept < len(live):
             # FTS triggers don't fire on `active`: replaced turns stay searchable (include_inactive=True).
             conn.execute("UPDATE messages SET active = 0 WHERE session_id = ? AND active = 1 AND id >= ?",
                          (session_id, live[kept][0]))
     else:
-        conn.execute(f"DELETE FROM messages WHERE session_id = ?{' AND active = 1' if active_only else ''}", (session_id,))
+        aside = set_rows_aside(conn, session_id)
     inserted, inserted_tool_calls = _insert_message_rows(holder, conn, session_id, messages[kept:])
     for msg in messages[kept:]:
         _new_occurrence_slot(conn, msg["_row_id"])
@@ -778,6 +787,7 @@ def replace_messages_in_transaction(holder: StoreHolder, conn, session_id: str, 
     conn.execute(f"{_SET_COUNTERS_SQL} WHERE id = ?",
                  (kept + inserted, kept_tool_calls + inserted_tool_calls, session_id))
     _recompute_effective_last_active_for_session(conn, session_id)
+    return aside
 
 
 def _row_identity(role: str, content: Any, tool_call_id: Any, tool_calls: Any) -> tuple:
@@ -786,26 +796,6 @@ def _row_identity(role: str, content: Any, tool_call_id: Any, tool_calls: Any) -
     read back from the DB matches the row it came from."""
     return (role, _encode_content(_loaded_view_content(role, content)), tool_call_id,
             json.dumps(tool_calls) if tool_calls else None)
-
-
-def _stamp_kept_live_prefix(holder: StoreHolder, live: list, messages: list[dict[str, Any]]) -> int:
-    """Length of the in-order prefix of *messages* already present as the leading live rows; each
-    matched message gets its existing ``_row_id`` (and ``message_uid``) stamped, as a fresh insert would set them."""
-    kept = 0
-    for row, msg in zip(live, messages):
-        role = msg.get("role", "unknown")
-        # Cheap scalars first; the content compare pays decode/sanitize/encode on both sides.
-        if row[1] != role or row[3] != msg.get("tool_call_id"):
-            break
-        identity = _row_identity(role, msg.get("content"), msg.get("tool_call_id"),
-                                      _parse_tool_calls(msg.get("tool_calls")))
-        if identity != _row_identity(row[1], _decode_content(row[2]), row[3], _parse_tool_calls(row[4])):
-            break
-        msg["_row_id"] = row[0]
-        if row[5]:
-            msg[MESSAGE_UID] = row[5]
-        kept += 1
-    return kept
 
 
 def _loaded_view_content(role: str, content: Any) -> Any:
@@ -836,16 +826,8 @@ def _clone_message_rows(holder: StoreHolder, conn, tail_ids: list[int], *, sessi
     """Pure-SQL clone of *tail_ids* as fresh live rows (new id/display order, active=1, compacted=0;
     message payload columns stay byte-exact and FTS triggers index the clones), into *session_id* when given."""
     retarget = session_id is not None
-    # A clone is a newly positioned display generation. Copy its indexed
-    # identity, but let the insert trigger assign order from rows that are
-    # still display-visible (the source may just have become rewind-only).
-    skip = ("id", "active", "compacted", "display_order") + (("session_id",) if retarget else ())
-    col_list = ", ".join(c for c in _message_column_names(holder, conn) if c not in skip)
-    conn.execute(
-        f"INSERT INTO messages ({col_list}, {'session_id, ' if retarget else ''}active, compacted) "
-        f"SELECT {col_list}, {'?, ' if retarget else ''}1, 0 FROM messages "
-        f"WHERE id IN ({_placeholders(tail_ids)}) ORDER BY id",
-        [session_id, *tail_ids] if retarget else tail_ids)
+    conn.execute(clone_rows_sql(_message_column_names(holder, conn), f"id IN ({_placeholders(tail_ids)})", retarget=retarget),
+                 [session_id, *tail_ids] if retarget else tail_ids)
     if session_id is not None:
         # Every INSERT path keeps ``effective_last_active`` correct for the receiving session (a
         # same-session clone is covered by its caller's final recompute).

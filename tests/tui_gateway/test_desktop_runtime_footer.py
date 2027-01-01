@@ -66,6 +66,15 @@ class TestTurnRuntimeFooter:
             line = server._turn_runtime_footer(_agent(), None)
         assert "s ·" not in line.replace("msgs", "")  # no bare seconds token
 
+    def test_names_the_model_duet_answered_with(self):
+        agent = _agent(model="fable-t", provider="claude-duet")
+        with patch.object(server, "_load_cfg", return_value=_cfg(True)):
+            plain = server._turn_runtime_footer(agent, None)
+            agent.last_served_model = "claude-opus-5-6"
+            assert "fable-t → claude-opus-5-6" in server._turn_runtime_footer(agent, None)
+            agent.provider = "openrouter"
+            assert "→" not in plain + server._turn_runtime_footer(agent, None)
+
     def test_failure_is_swallowed(self):
         with patch.object(server, "_load_cfg", side_effect=RuntimeError("boom")):
             assert server._turn_runtime_footer(_agent(), None) == ""

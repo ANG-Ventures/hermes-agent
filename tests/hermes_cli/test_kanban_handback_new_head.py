@@ -206,6 +206,112 @@ def test_a_comment_without_answer_ok_is_not_a_handback(sent_back, monkeypatch):
     assert note.startswith("NOT handed back") and "answer" not in note
 
 
+K1, K2 = "c4faf4eaaf2c", "a3f3e6e300d9"
+GATE = '''
+import re
+VERDICT_LINE = re.compile(r"^prism-verdict: ([0-9a-f]{12}) (not-a-bug|false|by-design)\\b", re.M)
+FIXED_LINE = re.compile(r"^prism-verdict: ([0-9a-f]{12}) fixed ([0-9a-f]{7,40})\\b", re.M)
+if __name__ == "__main__":
+    import pathlib
+    pathlib.Path(__file__).with_name("round.ran").touch()
+    print("""%s""")
+'''
+# Stands in for hermes-home's scripts/prism-finding.py: `<key> --pr O/R#N --json` -> its index entries, rc 1 if none.
+FINDING = '''
+import json, sys
+rows = [r for r in json.loads("""%s""") if r["key"].startswith(sys.argv[-1])]
+print(json.dumps(rows))
+sys.exit(0 if rows else 1)
+'''
+THIS_PR, OTHER_PR = ("ANG-Ventures/example-home", 670), ("ANG-Ventures/other-repo", 9)
+
+
+def _prism(open_keys, found, state="HOLD"):
+    """Write the two home scripts: the round's open keys, and ``found`` = [(key, (repo, pr), [heads])]."""
+    from hermes_constants import get_default_hermes_root
+
+    scripts = get_default_hermes_root() / "scripts"
+    scripts.mkdir()
+    (scripts / "prism_soft_gate.py").write_text(GATE % "\n".join(
+        [f"unanswered: {k} P1 app.py:1 title" for k in open_keys]
+        + [f"round=1 held=1 unanswered={len(open_keys)} state={state}"]))
+    (scripts / "prism-finding.py").write_text(FINDING % json.dumps(
+        [{"key": k + "0" * 52, "repo": repo, "pr": pr, "heads": [{"head": h} for h in heads]}
+         for k, (repo, pr), heads in found]))
+    return scripts / "round.ran"
+
+
+def _answer(tid, monkeypatch, *lines, by="builder", refs=PR):
+    """Comment ``lines`` as ``by`` on the unchanged PR, hand back, and return the card."""
+    monkeypatch.setattr(kb, "configured_review_policy", lambda: "milestone_only")
+    monkeypatch.setattr(kb, "configured_review_hold_assignee", lambda: "_review-hold")
+    monkeypatch.setattr(nh, "_default_reader", lambda: lambda repo, n, seen: VIEWS["unchanged"])
+    with kb.connect() as conn:
+        run = kb.claim_task(conn, tid).current_run_id
+        other = kb.claim_task(conn, kb.create_task(conn, title="other", assignee="builder")).current_run_id
+        kb.add_comment(conn, tid, "builder", "\n".join(["nothing to change", *lines]),
+                       run_id={"builder": run, "other_card": other}[by])
+        assert kb.request_review(conn, tid, summary=f"answered; {refs}", expected_run_id=run)
+        return kb.get_task(conn, tid)
+
+
+@pytest.mark.parametrize("keys,state,by,expected", [
+    ((K1, K2), "HOLD", "builder", "review"),
+    ((K1,), "HOLD", "builder", "ready"),          # K2 is still open
+    ((), "HOLD", "builder", "ready"),             # a comment with no verdict line
+    ((K1, K2), "WAIT", "builder", "ready"),       # no final Prism round to answer
+    ((K1, K2), "HOLD", "other_card", "ready"),    # not this card's worker
+])
+def test_a_verdict_on_every_open_prism_key_reaches_the_operator(sent_back, monkeypatch, keys, state, by, expected):
+    """t_992cdb65: the P1 was false, so there was no commit to push; the bounce closed the run and looped the card."""
+    _prism((K1, K2), [(K1, THIS_PR, [A]), (K2, THIS_PR, [A])], state)
+    card = _answer(sent_back, monkeypatch, *(f"prism-verdict: {k} not-a-bug no caller" for k in keys), by=by)
+    assert card.status == expected
+    assert card.assignee == ("_review-hold" if expected == "review" else "builder")
+
+
+@pytest.mark.parametrize("found,expected", [
+    ([(K1, THIS_PR, [A])], "review"),              # the comment itself cleared the PR's last open key
+    ([(K1, THIS_PR, [M, B])], "review"),           # raised at an earlier commit of this PR
+    ([(K1, THIS_PR, [C])], "review"),              # raised before a rebase: that head is no longer on the PR
+    ([(K1, OTHER_PR, [A])], "ready"),              # another PR's finding (Prism c2b1c05f7d53)
+    ([(K1, (THIS_PR[0], 9), [A])], "ready"),       # another PR of the same repo
+    ([], "ready"),                                 # no such finding
+])
+def test_a_verdict_answers_only_a_finding_of_this_pr(sent_back, monkeypatch, found, expected):
+    """With no key left open, only a verdict on a finding of the card's own PR answers."""
+    _prism((), found, "ARM")
+    card = _answer(sent_back, monkeypatch, f"prism-verdict: {K1} not-a-bug no caller")
+    assert card.status == expected
+    assert card.assignee == ("_review-hold" if expected == "review" else "builder")
+
+
+@pytest.mark.parametrize("keys,expected", [((K1,), "review"), ((K2,), "ready")])
+def test_a_verdict_on_a_finding_raised_before_a_rebase_is_a_handback(sent_back, monkeypatch, keys, expected):
+    """t_6654f479, the state of claude-pool 1117: the P1 is open at the rebased head, its index entry has only the
+    heads the force-push discarded. Another finding's verdict still leaves the open one unanswered."""
+    _prism((K1,), [(K1, THIS_PR, [B, C]), (K2, THIS_PR, [B])])
+    card = _answer(sent_back, monkeypatch, *(f"prism-verdict: {k} not-a-bug no caller" for k in keys))
+    assert card.status == expected
+    assert card.assignee == ("_review-hold" if expected == "review" else "builder")
+
+
+def test_one_of_two_prs_may_have_nothing_to_answer(sent_back, monkeypatch):
+    """The verdict need name a finding of one of the card's PRs, not of each."""
+    _prism((), [(K1, THIS_PR, [A])], "ARM")
+    card = _answer(sent_back, monkeypatch, f"prism-verdict: {K1} not-a-bug no caller",
+                   refs=f"https://github.com/{OTHER_PR[0]}/pull/{OTHER_PR[1]} {PR}")
+    assert card.status == "review"
+
+
+@pytest.mark.parametrize("line,ran", [("still investigating", False), (f"prism-verdict: {K1} not-a-bug x", True)])
+def test_the_prism_round_runs_only_for_a_verdict(sent_back, monkeypatch, line, ran):
+    """Prism fe7684ade21f: the round costs up to 90 s and cannot change the answer to a comment with no verdict."""
+    marker = _prism((K2,), [(K1, THIS_PR, [A])])
+    assert _answer(sent_back, monkeypatch, line).status == "ready"
+    assert marker.exists() is ran
+
+
 def test_a_comment_before_the_send_back_does_not_answer_it(sent_back, monkeypatch):
     monkeypatch.setattr(nh, "_default_reader", lambda: lambda repo, n, seen: VIEWS["new_commit"])
     with kb.connect() as conn:

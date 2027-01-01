@@ -27,9 +27,11 @@ OPERATOR_DEFAULTS: dict[str, Any] = {
     # call for all of them. Same owner_ids, limits and stop file. Read at start from the root config only.
     # steer_answers: in busy_input_mode steer, the wake that carries his answer reaches a session inside a turn after
     # its next tool result, as a gateway notice, instead of waiting for the turn to end. Read per wake.
-    "owner_inbox": {"note": True, "fast_close": True, "reach": False, "steer_answers": True},
+    # call_wake: when he answers the call of reach, the session that filed each ask the call named is woken with his words
+    # and the command that closes the ask. Read at each answered call from the root config only.
+    "owner_inbox": {"note": True, "fast_close": True, "reach": False, "steer_answers": True, "call_wake": True},
     # Keep each profile's resolved secrets between uses and build them again only when a file or secret source they come
-    # from changed (hermes_cli/secret_snapshot.py). False builds them on every use. Read on every use from the root
+    # from changed (hermes_cli/secret_snapshot.py). False builds them on every use. Read before each reuse from the root
     # config only, so a change needs no restart.
     "profile_secret_cache": True,
     # The skin watcher looks at each served profile's config twice a second. True reads one only after its file (or the

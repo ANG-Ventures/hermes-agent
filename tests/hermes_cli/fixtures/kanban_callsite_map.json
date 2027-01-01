@@ -4,6 +4,7 @@
   "admin": [
    "hermes_cli.kanban.<dynamic:unbound.bind>",
    "hermes_cli.kanban_archive_read.archived_rows",
+   "hermes_cli.kanban_comment_archive.require_attributed",
    "hermes_cli.kanban_create_placement.preview_line",
    "hermes_cli.kanban_db.write_txn",
    "hermes_cli.kanban_db_connect.linear_dry_run_copy",
@@ -18,6 +19,7 @@
    "hermes_cli.kanban_linear_drift.settle",
    "hermes_cli.kanban_linear_drift.window",
    "hermes_cli.kanban_linear_history.report",
+   "hermes_cli.kanban_linear_holds.let_go",
    "hermes_cli.kanban_linear_in._run",
    "hermes_cli.kanban_linear_in.poll",
    "hermes_cli.kanban_linear_moves.reconcile_status_requests",
@@ -128,8 +130,9 @@
    "hermes_cli.kanban_live_comments.poster_receipt",
    "hermes_cli.kanban_live_comments.record_context",
    "hermes_cli.kanban_parser.live_band_default",
-   "hermes_cli.kanban_records.placement_attrs_for_edit",
+   "hermes_cli.kanban_records.placement_edit_view",
    "hermes_cli.kanban_requires_inherit.not_inherited_note",
+   "hermes_cli.kanban_requires_words.edit_preflight",
    "hermes_cli.kanban_verb_input.build_coverage",
    "hermes_cli.kanban_verb_input.why_report"
   ],
@@ -239,6 +242,7 @@
   "hermes_cli.kanban.rehome_apply": "surface_helper",
   "hermes_cli.kanban_archive_read.archived_rows": "admin",
   "hermes_cli.kanban_boomerang_default.wake_route": "local_only",
+  "hermes_cli.kanban_comment_archive.require_attributed": "admin",
   "hermes_cli.kanban_create_placement.preview_line": "admin",
   "hermes_cli.kanban_db.SqliteRecordStore": "record_store",
   "hermes_cli.kanban_db._validate_comment_args": "local_policy",
@@ -351,6 +355,7 @@
   "hermes_cli.kanban_linear_drift.window": "admin",
   "hermes_cli.kanban_linear_history.report": "admin",
   "hermes_cli.kanban_linear_holds.holds": "local_only",
+  "hermes_cli.kanban_linear_holds.let_go": "admin",
   "hermes_cli.kanban_linear_in._run": "admin",
   "hermes_cli.kanban_linear_in.poll": "admin",
   "hermes_cli.kanban_linear_moves.reconcile_status_requests": "admin",
@@ -394,11 +399,12 @@
   "hermes_cli.kanban_placement_view.task_block": "admin",
   "hermes_cli.kanban_pr_owner.pr_card_map": "admin",
   "hermes_cli.kanban_priority.set_asap": "record",
-  "hermes_cli.kanban_records.placement_attrs_for_edit": "local_policy",
+  "hermes_cli.kanban_records.placement_edit_view": "local_policy",
   "hermes_cli.kanban_records_schema.card_origin": "local_only",
   "hermes_cli.kanban_records_schema.card_origins": "local_only",
   "hermes_cli.kanban_records_schema.edit_card_origin": "local_only",
   "hermes_cli.kanban_requires_inherit.not_inherited_note": "local_policy",
+  "hermes_cli.kanban_requires_words.edit_preflight": "local_policy",
   "hermes_cli.kanban_requires_words.record_override": "local_only",
   "hermes_cli.kanban_resources.kanban_run_resource": "local_only",
   "hermes_cli.kanban_resources.list_resources": "local_only",
@@ -1004,7 +1010,7 @@
      "mode": "positional"
     },
     {
-     "callee": "hermes_cli.kanban_records.placement_attrs_for_edit",
+     "callee": "hermes_cli.kanban_records.placement_edit_view",
      "count": 1,
      "kind": "handle",
      "mode": "positional"
@@ -1017,6 +1023,12 @@
     },
     {
      "callee": "hermes_cli.kanban_records_schema.edit_card_origin",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
+     "callee": "hermes_cli.kanban_requires_words.edit_preflight",
      "count": 1,
      "kind": "handle",
      "mode": "positional"
@@ -2221,6 +2233,12 @@
    ],
    "_linear_attribution_upgrade": [
     {
+     "callee": "hermes_cli.kanban_comment_archive.require_attributed",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
      "callee": "hermes_cli.kanban_db.write_txn",
      "count": 1,
      "kind": "handle",
@@ -2355,6 +2373,12 @@
     },
     {
      "callee": "hermes_cli.kanban_linear_history.report",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
+     "callee": "hermes_cli.kanban_linear_holds.let_go",
      "count": 1,
      "kind": "handle",
      "mode": "positional"

@@ -24,7 +24,7 @@ def _build(monkeypatch, tmp_path, *, primary_fails: bool):
 
     def _resolve(**kwargs):
         if primary_fails and kwargs.get("requested") != "anthropic":
-            raise AuthError("expired")
+            raise AuthError("token expired", code="refresh_failed", relogin_required=True)
         return {"api_key": "k", "base_url": "https://example.invalid/v1",
                 "provider": kwargs.get("requested") or "openai-codex", "api_mode": "chat_completions"}
 
@@ -38,7 +38,8 @@ def test_fallback_build_attaches_the_switch_notice_outside_agent_kwargs(monkeypa
     assert (agent.kwargs["provider"], agent.kwargs["model"]) == ("anthropic", "claude-sonnet-5")
     assert "_fallback_notice" not in agent.kwargs
     notice = agent._pending_fallback_notice
-    assert "openai-codex/gpt-5.6-sol" in notice and "anthropic/claude-sonnet-5" in notice
+    assert "openai-codex/gpt-5.6-sol unavailable (its login expired or was revoked)" in notice
+    assert "anthropic/claude-sonnet-5" in notice
 
 
 def test_primary_build_carries_no_notice(monkeypatch, tmp_path):

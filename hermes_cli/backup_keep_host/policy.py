@@ -37,6 +37,9 @@ included), under the same ``exclusive_maintenance`` reservation, so nothing here
   part. Kept: databases (restored page by page, never unlinked under a live reader), logs and the
   host's runtime records. A profile only the destination has is left exactly as it is, except on
   an undo: the undo point lists the profiles the agent had, and one the transfer brought is removed.
+* So nothing is written when the archive is marked incomplete (``refuse_incomplete``), or lacks the
+  ``cron/jobs.json`` of a home that has jobs here (an incomplete one of an older release has no mark). An undo point is exempt from the
+  second: the agent it holds had no jobs. Its name counts too: older releases backed its profile list up from a home.
 
 The undo point is a full ``hermes backup`` of the destination (memory-provider files outside the
 home included), taken under the reservation after the gateway drained, in
@@ -56,6 +59,7 @@ from __future__ import annotations
 import copy
 import json
 import secrets
+import sqlite3
 import zipfile
 from collections import deque
 from collections.abc import Mapping
@@ -88,7 +92,7 @@ from hermes_cli.backup_keep_host.undo import (
 
 import hermes_yaml as yaml
 from cron import jobs as cron_jobs
-from cron import store_pair
+from cron import runtime_state, store_pair
 from gateway import control_socket
 from gateway.runtime_ownership import OwnershipConflict
 from hermes_cli import profiles, profiles_remove, service_manager
@@ -100,6 +104,7 @@ from hermes_cli.backup import (
     _iter_backup_files,
     _prune_prefixed_zips,
 )
+from hermes_cli.backup_atomic import INCOMPLETE_ZIP_SUFFIX
 from hermes_cli.backup_restore import (
     _auth_restore_target,
     _before_member_publish,
@@ -328,7 +333,10 @@ class KeepHostImport:
                 self.legacy_members.add(member)
                 self.legacy_flags[label] = _legacy_flags(zf.read(member))
         self.new_dirs = {root / "profiles" / n for n in self.profiles if not (root / "profiles" / n).exists()}
-        before, introduced, pending = _undo_profiles(zf, prefix)
+        # Older releases also backed the profile list up from a home, and kept an undo point they could not finish.
+        self.from_undo = (_PROFILES_MANIFEST in self.rels and self.source.name.startswith(_UNDO_PREFIX)
+                          and self.source.suffix == ".zip" and not self.source.name.endswith(INCOMPLETE_ZIP_SUFFIX))
+        before, introduced, pending = _undo_profiles(zf, prefix) if self.from_undo else (set(), set(), {})
         # Absence from the snapshot alone says nothing about who added a profile later.
         self.created = (_profile_names(root) & introduced) - before - self.profiles if introduced else set()
         self.created.update(_partial_profiles(root, pending) - before - self.profiles)
@@ -375,6 +383,19 @@ class KeepHostImport:
                 raise KeepHostRefused(f"{folder.as_posix()} is a linked folder; nothing was restored. "
                                       "Replace the link with a real folder, or import without --keep-host")
 
+    def refuse_dropped_jobs(self) -> None:
+        """The replace removes a job list the archive lacks, and every job with it."""
+        if self.from_undo:
+            return
+        lists = {f"{home}cron/{store_pair.JOBS_NAME}": self.root / home
+                 for home in ("", *(f"profiles/{name}/" for name in sorted(self.profiles)))}
+        if lost := [rel for rel, home in lists.items() if rel not in self.rels and _has_jobs(home)]:
+            raise KeepHostRefused(
+                f"the backup has no {', '.join(lost)}, and this agent has scheduled jobs there, which the replace would "
+                "remove; nothing was restored. If the backup should bring jobs, make it again and check that it says "
+                "\"Backup complete\"; if these jobs should go, remove them first (hermes cron remove <job>)"
+                + (f". An undo point needs its own name, {_UNDO_PREFIX}<time>.zip" if _PROFILES_MANIFEST in self.rels else ""))
+
     def _marker(self) -> Path:
         return self.root / "backups" / UNFINISHED_MARKER
 
@@ -395,6 +416,7 @@ class KeepHostImport:
             if named_profile_delete_incomplete(self.root / "profiles" / name):
                 raise KeepHostRefused(f"profiles/{name} is still being deleted, or its delete was interrupted; "
                                       "nothing was restored. Finish that delete, then try again")
+        self.refuse_dropped_jobs()
         reused = self._unfinished_undo()
         try:
             self.before = _profile_names(self.root)
@@ -475,8 +497,9 @@ class KeepHostImport:
             return None
 
         def pause(stage: Path) -> None:
-            names: list[str] = []
-            pause_staged_pair(stage, names)
+            names = _pause_store(stage)  # both halves stay: the database holds the clears retired.json needs
+            retired = "/".join((*store_home, store_pair.CRON_DIR, store_pair.RETIRED_NAME))
+            _refuse_undefined_jobs(stage, _live(self.root / retired) if retired in self.rels else b"")
             if names:
                 self.paused[f"profile {store_home[1]}" if store_home else "root"] = names
         return pause
@@ -754,6 +777,26 @@ def _write_config_member(zf: zipfile.ZipFile, member: str, target: Path, mode: O
         atomic_config_replace(staged, merged)
 
 
+def _has_jobs(home: Path) -> bool:
+    """Whether the cron store of *home* has a job, by a read that changes nothing. One that cannot be read may have."""
+    with cron_jobs.use_cron_store(home):
+        try:
+            jobs = cron_jobs._peek_jobs_unlocked()
+            # A restore that stopped after publishing the list has its records in the generation the list names.
+            gen = cron_jobs._file_runtime_gen()
+            # Never brings an older schema up, or applies that generation, in place.
+            with runtime_state.reading(home / store_pair.CRON_DIR, settle=True, file_gen=gen) as conn:
+                if conn and jobs is not None:
+                    jobs = runtime_state.effective_jobs(jobs, runtime_state.read_records(conn, isolate=True))[0]
+            # With records on, a load refuses while the database or the mirror still knows a job the list lost.
+            if jobs == [] and any((home / store_pair.CRON_DIR / name).exists() for name in (
+                    store_pair.DB_NAME, runtime_state.RUNTIME_MIRROR_NAME)) and cron_jobs._record_mode() != "0":
+                return bool(cron_jobs._lost_job_ids({"jobs": jobs, "runtime_gen": gen}, jobs))
+        except (OSError, RuntimeError, ValueError, sqlite3.Error):
+            return True
+    return jobs is None or bool(jobs)
+
+
 def _pausable(cron_jobs: Any, job: dict[str, Any]) -> bool:
     """A job that could fire: runnable and not finished (a recurring job in error still fires)."""
     return cron_jobs.is_job_runnable(job) and not (
@@ -778,13 +821,34 @@ def _pause_store(stage: Path) -> list[str]:
     return names
 
 
-def pause_staged_pair(stage: Path, names: list[str]) -> list[str]:
-    """Pause every job that could fire in a STAGED copy of a cron store (*stage*: a home with ``cron/jobs.json`` and
-    maybe ``runtime_state.db``), adding their names to *names*; the member files left. The fork keeps runtime fields
-    in the database, which a receiver that only knows jobs.json does not read, so the rows are folded into it."""
+def _refuse_undefined_jobs(stage: Path, retired: bytes) -> None:
+    """``PairRefused``, before the staged store under *stage* replaces a live one, when its database knows a job that
+    its jobs.json does not define and *retired* (the ``retired.json`` it will sit beside) does not list: with cron
+    records on, every load of that store refuses. Whatever the mode here, which can be switched on later."""
+    cron_dir = stage / store_pair.CRON_DIR
+    if retired:
+        (cron_dir / store_pair.RETIRED_NAME).write_bytes(retired)
+    with cron_jobs.use_cron_store(stage):
+        listed = cron_jobs._peek_jobs_unlocked() or []
+        lost = cron_jobs._lost_job_ids({"jobs": listed}, [job for job in listed if isinstance(job, dict)])
+    if lost:
+        raise store_pair.PairRefused(
+            f"the backup's {store_pair.DB_NAME} has job(s) {', '.join(sorted(lost))}, which its {store_pair.JOBS_NAME} "
+            f"does not define; cron store unchanged. On the agent the backup came from, list them in "
+            f"cron/{store_pair.RETIRED_NAME} or put them back in cron/{store_pair.JOBS_NAME}, then back up again")
+
+
+def pause_staged_pair(stage: Path, names: list[str], source: Path) -> list[str]:
+    """Pause every job that could fire in *stage*, a STAGED copy of the cron store of the home *source* (``cron/jobs.json``
+    and maybe ``runtime_state.db``), adding their names to *names*; the member files left. The fork keeps runtime fields
+    in the database, which a receiver that only knows jobs.json does not read, so the rows are folded into it. Refuses
+    when *source*'s ``retired.json``, which the archive carries too, needs a clear that only the database has."""
     names.extend(_pause_store(stage))
     cron_dir = stage / store_pair.CRON_DIR
     if (cron_dir / store_pair.DB_NAME).exists():
+        # Only now: a load of the copy must not record a retirement the source has not recorded.
+        if retired := _live(source / store_pair.CRON_DIR / store_pair.RETIRED_NAME):
+            (cron_dir / store_pair.RETIRED_NAME).write_bytes(retired)
         store_pair.scrub(stage, what="routines pause")
     return [store_pair.JOBS_NAME]
 

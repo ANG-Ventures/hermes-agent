@@ -111,7 +111,7 @@ def _keep_alive(conn, row, mode, *, dry_run):
         return reason
     old = keep_alive_reason(row["body"])
     if old != reason:
-        _log.warning("records.attrs shadow: keep_alive differs for %s", row["task_id"])
+        attrs.differs("keep_alive", row["task_id"])
     return old
 
 

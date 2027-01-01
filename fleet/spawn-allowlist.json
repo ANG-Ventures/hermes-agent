@@ -7,8 +7,8 @@
       "scope": "<top>",
       "kind": "docker-run",
       "count": 1,
-      "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
-      "expires": "2027-05-31"
+      "reason": "t_b812e37e: checks the sandbox image sandbox-image.yml has just built: one container on that job's runner",
+      "class": "ci-job"
     },
     {
       "path": "hermes_cli/gateway_connections_ssh_transport.py",
@@ -31,24 +31,24 @@
       "scope": "run_hadolint",
       "kind": "docker-run",
       "count": 1,
-      "reason": "arrived with the upstream sync at 8868ca718caa (t_01f4b9e4), not fleet placement: a throwaway hadolint container inside the CI job's own runner",
-      "expires": "2027-05-31"
+      "reason": "t_b812e37e: one hadolint container on the runner of the repo-guards.yml job",
+      "class": "ci-job"
     },
     {
       "path": "scripts/ci/linux_x64_userland.sh",
       "scope": "<top>",
       "kind": "docker-run",
       "count": 3,
-      "reason": "arrived with the upstream sync at 8868ca718caa (t_01f4b9e4), not fleet placement: build containers inside the CI job's own runner",
-      "expires": "2027-05-31"
+      "reason": "t_b812e37e: the build and acceptance containers of desktop-release-linux.yml, on that job's runner",
+      "class": "ci-job"
     },
     {
       "path": "scripts/ci/start_test_sshd.sh",
       "scope": "<top>",
       "kind": "docker-run",
       "count": 1,
-      "reason": "arrived with the upstream sync at 8868ca718caa (t_01f4b9e4), not fleet placement: a throwaway sshd container on 127.0.0.1 for the SSH backend tests",
-      "expires": "2027-05-31"
+      "reason": "t_b812e37e: the throwaway sshd on 127.0.0.1 that the SSH backend tests of remote-backends.yml connect to",
+      "class": "ci-job"
     },
     {
       "path": "hermes_cli/gateway_launchd.py",
@@ -147,52 +147,44 @@
       "class": "control"
     },
     {
-      "path": "scripts/release.py",
-      "scope": "dispatch_desktop_build",
-      "kind": "workflow-run",
-      "count": 1,
-      "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
-      "expires": "2027-05-31"
-    },
-    {
       "path": "scripts/termux/assembly_permissions.sh",
       "scope": "prepare_assembly",
       "kind": "docker-run",
       "count": 1,
-      "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
-      "expires": "2027-05-31"
+      "reason": "t_b812e37e: chowns the .deb assembly folder before build_deb.sh fills it, inside the build-termux-deb action's job",
+      "class": "ci-job"
     },
     {
       "path": "scripts/termux/assembly_permissions.sh",
       "scope": "restore_assembly_owner",
       "kind": "docker-run",
       "count": 1,
-      "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
-      "expires": "2027-05-31"
+      "reason": "t_b812e37e: gives the .deb assembly folder back to the job's user after build_deb.sh, inside the build-termux-deb action's job",
+      "class": "ci-job"
     },
     {
       "path": "scripts/termux/build_builder_image.sh",
       "scope": "<top>",
       "kind": "docker-run",
       "count": 1,
-      "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
-      "expires": "2027-05-31"
+      "reason": "t_b812e37e: smoke run of the Termux builder image before the build-termux-deb action publishes it",
+      "class": "ci-job"
     },
     {
       "path": "scripts/termux/build_deb.sh",
       "scope": "<top>",
       "kind": "docker-run",
       "count": 2,
-      "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
-      "expires": "2027-05-31"
+      "reason": "t_b812e37e: assembles and checks the .deb in the Termux image, inside the build-termux-deb action's job",
+      "class": "ci-job"
     },
     {
       "path": "scripts/termux/termux_build.sh",
       "scope": "<top>",
       "kind": "docker-run",
       "count": 1,
-      "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
-      "expires": "2027-05-31"
+      "reason": "t_b812e37e: builds the Termux wheels in the builder image, inside the build-termux-deb action's job",
+      "class": "ci-job"
     },
     {
       "path": "terminal_backends/ssh.py",
@@ -280,6 +272,14 @@
       "kind": "ssh",
       "count": 1,
       "reason": "t_915772da: forwards one `hermes kanban` call to the computer that has the board, which is its only home",
+      "class": "fixed-host"
+    },
+    {
+      "path": "hermes_cli/kanban_coordinator.py",
+      "scope": "reaches",
+      "kind": "ssh",
+      "count": 1,
+      "reason": "t_4e6d8eba: board move: asks the computer the operator names as the new board home for its status; it reads, and places no work",
       "class": "fixed-host"
     }
   ]

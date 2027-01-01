@@ -3,6 +3,8 @@
 import logging
 from pathlib import Path
 
+from gateway.inbound_record import off_loop
+
 logger = logging.getLogger("gateway.run")
 
 
@@ -76,7 +78,7 @@ async def completion_event_scope_or_refuse(runner, evt: dict, what: str):
     from gateway.profile_routing import ProfileRouteRejected
     stack = AsyncExitStack()
     try:
-        await stack.enter_async_context(runner._completion_event_scope(evt))
+        await stack.enter_async_context(await off_loop(runner, runner._completion_event_scope, evt))
     except ProfileRouteRejected as exc:
         logger.warning("Dropping %s for %s: profile %r is not served by this gateway",
                        what, evt.get("session_key") or evt.get("session_id") or "<unknown>", exc.profile)

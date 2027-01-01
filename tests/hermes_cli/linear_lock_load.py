@@ -2,7 +2,8 @@
 a "gateway" with many claim threads, and ``linear-sync`` beside it. Synthetic and offline; the board file, its sync lock
 and its checkpoint are the real ones.
 
-Not a test file: CI's test selection (scripts/ci/test_impact.py) follows imports of a helper, not of a test file. Run as
+Not a test file: it holds no tests. CI's test selection (scripts/ci/test_impact.py) follows the imports at the top of
+helpers and of test files alike. Run as
 ``python -m tests.hermes_cli.linear_lock_load gateway|sync|workers URL ...`` it is one of the child processes.
 """
 from __future__ import annotations

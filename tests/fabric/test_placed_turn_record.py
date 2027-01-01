@@ -6,6 +6,8 @@ message. The pool computer had it and answered it with the next one; once the ch
 the transcript from the start of the turn (the agent writes it); a turn sent to a pool computer had it only when the
 turn's result came back."""
 import asyncio
+import os
+import threading
 
 import pytest
 
@@ -66,13 +68,23 @@ async def answered(rig, waiting, reply="host-b answers", result=None, count=1):
 def test_a_message_sent_to_a_pool_computer_is_in_the_gateways_record_before_its_turn_ends(tmp_path, monkeypatch):
     """F-A. The gateway dies while the turn is on host-b (here: the wait is cancelled, as a stop of the gateway
     does it; a kill leaves the same state). Its record must hold the message: host-b has it."""
+    writing, stopped, write = threading.Event(), threading.Event(), fabric_turn._write_held
+
+    def held_open(*args):
+        writing.set()
+        stopped.wait(30)    # a hang guard: the test sets it
+        return write(*args)
+    monkeypatch.setattr(fabric_turn, "_write_held", held_open)
+
     async def steps(rig, store, _key, session_id, turn):
         waiting = turn("the code word is BANANA", [])
         await sent_to(rig, waiting)
+        await async_wait_until(writing.is_set, what="the write of the sent message's row to begin")
         waiting.cancel()
         with pytest.raises(asyncio.CancelledError):
             await waiting
-        # written by a thread the stop does not end
+        assert users(store.load_transcript(session_id)) == []
+        stopped.set()       # written by a thread the stop does not end
         history = await async_wait_until(lambda: users(store.load_transcript(session_id)) and store.load_transcript(session_id))
         assert users(history) == ["the code word is BANANA"]
         assert [row.get("message_id") for row in history if row.get("role") == "user"] == ["m1"]
@@ -106,10 +118,11 @@ def test_the_turn_a_restart_resumes_adds_no_empty_message_to_the_gateways_record
     async def steps(rig, store, key, session_id, turn):
         waiting = turn("the code word is BANANA", [])
         await sent_to(rig, waiting)
+        # before the stop: one that lands between the send and the row's write leaves no row to wait for
+        await async_wait_until(lambda: users(store.load_transcript(session_id)), what="the sent message's row")
         waiting.cancel()
         with pytest.raises(asyncio.CancelledError):
             await waiting
-        await async_wait_until(lambda: users(store.load_transcript(session_id)))
         rig.conns["host-b"].sent.clear()
         resumed = await answered(rig, turn("", store.load_transcript(session_id), message_id=None),
                                  reply="host-b answers: BANANA")
@@ -363,6 +376,32 @@ def test_a_coordinator_that_refuses_the_gateways_token_is_said_at_once(tmp_path,
         said = (await asyncio.wait_for(turn("hello", []), 20))["final_response"]
         assert "FABRIC_COORDINATOR_TOKEN" in said and "HTTP 403" in said and "Nothing ran" in said
         assert fabric_turn.waiting(tmp_path, session_id) == []
+    chat(tmp_path, monkeypatch, steps)
+
+
+def test_the_coordinator_is_sent_the_token_of_the_file_the_profile_names(tmp_path, monkeypatch):
+    """Card t_5c01f9c7: the token had to be a line of the profile's `.env`, a file no reviewed writer changes on
+    the coordinator's computer. A profile names the coordinator's own minted file instead; its own secret, when
+    set, still wins, and a file that is not there sends no token."""
+    from fabric.session import stub
+    sent = []
+
+    async def steps(rig, _store, _key, _session_id, turn):
+        minted = tmp_path / "session-lease"
+        minted.write_text("of-the-minted-file\n")
+        rig.config["fabric"]["coordinator"]["token_file"] = str(minted)
+        monkeypatch.setattr(stub, "http_post", lambda _url, token: sent.append(token) or rig.coord.post)
+        assert (await answered(rig, turn("hello", [])))["final_response"] == "host-b answers"
+        assert sent == ["of-the-minted-file"]
+        monkeypatch.setenv(fabric_turn.TOKEN_NAME, "of-the-profile")
+        assert fabric_turn.coordinator_token(rig.config) == "of-the-profile"
+        monkeypatch.delenv(fabric_turn.TOKEN_NAME)
+        minted.write_text("of-the-minted-file\nand a second line\n")     # Prism 221d45466d29: not one token
+        assert fabric_turn.coordinator_token(rig.config) == ""
+        minted.unlink()
+        assert fabric_turn.coordinator_token(rig.config) == ""
+        os.mkfifo(minted)       # no writer: a read of it would hold the turn with nothing said
+        assert fabric_turn.coordinator_token(rig.config) == ""
     chat(tmp_path, monkeypatch, steps)
 
 

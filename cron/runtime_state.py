@@ -15,7 +15,8 @@ owner columns are derived from ``fields`` on every write and exist so the claim 
 single compare-and-refresh ``UPDATE ... WHERE job_id=? AND <claim>_owner=?`` (rowcount 0 = lost).
 
 Kill switch: ``HERMES_CRON_RUNTIME_STATE=json`` restores the pre-split behaviour; the first load in
-json mode folds any rows back into ``jobs.json`` and removes the database (see ``cron.jobs``).
+json mode folds any rows back into ``jobs.json`` and removes the database, unless it holds what jobs.json has no
+place for, such as the occurrences that are over (see ``cron.jobs.export_runtime_to_json``).
 
 ``jobs.json`` stays a COALESCED, READ-ONLY MIRROR of the merged view (definitions + the current
 row of every job). The database is the source of truth: no reader inside hermes-agent takes a
@@ -187,7 +188,13 @@ CREATE TABLE IF NOT EXISTS occurrences (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_occ_slot ON occurrences(job_id, due_at) WHERE cause = 'schedule';
 CREATE INDEX IF NOT EXISTS idx_occ_open ON occurrences(job_id, due_at)
-    WHERE state IN ('due','claimed','running','held','interrupted')
+    WHERE state IN ('due','claimed','running','held','interrupted');
+CREATE TABLE IF NOT EXISTS occurrence_stats (
+    id INTEGER PRIMARY KEY,
+    writes INTEGER NOT NULL,
+    mismatches INTEGER NOT NULL,
+    last_write TEXT NOT NULL
+)
 """
 
 # Top-level jobs.json keys a mirror write embeds (first, so a 256-byte peek reads them): the seq
@@ -497,7 +504,7 @@ def one_connection() -> Iterator[None]:
         _close_kept()
 
 
-def _take_kept(path: Path) -> Optional[sqlite3.Connection]:
+def _take_kept(path: Path, busy_ms: int) -> Optional[sqlite3.Connection]:
     """The kept connection when it is still to the file at *path*, else None (and it is closed)."""
     entry = getattr(_kept, "entry", None)
     if entry is None:
@@ -506,14 +513,16 @@ def _take_kept(path: Path) -> Optional[sqlite3.Connection]:
         _close_kept()
         return None
     _kept.entry = None
-    entry[0].execute(f"PRAGMA busy_timeout={int(BUSY_TIMEOUT_S * 1000)}")  # a user may have cut it
+    entry[0].execute(f"PRAGMA busy_timeout={busy_ms}")  # its last user may have asked for another
     return entry[0]
 
 
 @contextlib.contextmanager
-def connect(cron_dir: Path, *, create: bool = True) -> Iterator[Optional[sqlite3.Connection]]:
+def connect(cron_dir: Path, *, create: bool = True,
+            busy_timeout_s: Optional[float] = None) -> Iterator[Optional[sqlite3.Connection]]:
     """Short-lived connection (open per operation: no per-thread fd caches in a long-lived
     gateway). Yields ``None`` when ``create`` is False and the database does not exist.
+    *busy_timeout_s* (default ``BUSY_TIMEOUT_S``): how long each statement waits for another one's lock.
 
     The database file is pre-created 0600 with O_EXCL before SQLite opens it, on EVERY path: SQLite
     would otherwise create it with the process umask (0644 under umask 022), and it holds the same
@@ -538,10 +547,11 @@ def connect(cron_dir: Path, *, create: bool = True) -> Iterator[Optional[sqlite3
         Path(cron_dir).mkdir(parents=True, exist_ok=True)
         with contextlib.suppress(FileExistsError):
             os.close(os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
-    conn = _take_kept(path)
+    busy_ms = int((BUSY_TIMEOUT_S if busy_timeout_s is None else busy_timeout_s) * 1000)
+    conn = _take_kept(path, busy_ms)
     fresh = conn is None
     if conn is None:
-        conn = open_db(path, db_label=f"cron/{DB_NAME}", busy_timeout_ms=int(BUSY_TIMEOUT_S * 1000),
+        conn = open_db(path, db_label=f"cron/{DB_NAME}", busy_timeout_ms=busy_ms,
                        synchronous_full=True, row_factory=None)
     keep = False
     try:
@@ -623,12 +633,12 @@ def reading(cron_dir: Path, *, settle: bool = False, file_gen: Optional[str] = N
 
 
 @contextlib.contextmanager
-def transaction(cron_dir: Path) -> Iterator[sqlite3.Connection]:
+def transaction(cron_dir: Path, *, busy_timeout_s: Optional[float] = None) -> Iterator[sqlite3.Connection]:
     """``BEGIN IMMEDIATE`` .. ``COMMIT`` (``ROLLBACK`` on any exception). A caller that must publish
     a second artifact atomically with the rows (the definitions file) does it INSIDE this block,
     so a failed SQLite write never leaves new definitions behind and a crash leaves at most the
     microseconds between the file rename and the COMMIT."""
-    with connect(cron_dir) as conn:
+    with connect(cron_dir, busy_timeout_s=busy_timeout_s) as conn:
         conn.execute("BEGIN IMMEDIATE")
         try:
             yield conn
@@ -1609,6 +1619,17 @@ def retired_entry(entry: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
+def no_definition_message(job_id: str, jobs_file: Path) -> str:
+    """Why a retirement cannot be cleared, and how to get the definition: an import brings no ``jobs.runtime.json``,
+    where a sender with records off had the only copy outside git."""
+    rel = f"cron/{jobs_file.name}"
+    return (f"nothing to restore: no definition of job {job_id} is left here, it is only in git. In the repository that "
+            f"tracks {rel}, `git log -1 --format=%H -S'{job_id}' -- {rel}` names the commit that removed the job and "
+            f"`git show <commit>^:{rel}` has its entry (on the agent it was imported from, {RUNTIME_MIRROR_NAME} may "
+            f"too). Add that entry to the jobs list of {jobs_file}, then clear the retirement again; it stands and "
+            "nothing was written")
+
+
 def import_retirements(conn: sqlite3.Connection, entries: Iterable[Dict[str, Any]],
                        last_defs: Dict[str, Dict[str, Any]]) -> None:
     """Record the *entries* (``retired_entry``) that have no record yet, keep the definition each job has in
@@ -1721,7 +1742,7 @@ def _portable_records(conn: sqlite3.Connection) -> Records:
 
 
 def merged_jobs(jobs_file: Path, *, strict: bool = False,
-                complete: bool = False, source_home: Optional[Path] = None) -> List[Dict[str, Any]]:
+                complete: bool = False) -> List[Dict[str, Any]]:
     """READ-ONLY merged view for out-of-process readers (cron-health, dashboards, watchers that
     read jobs.json directly): the raw jobs list with each job's runtime row overlaid, i.e. the
     shape jobs.json had before the split. Never creates the database, never migrates, never
@@ -1756,7 +1777,7 @@ def merged_jobs(jobs_file: Path, *, strict: bool = False,
         try:
             conn.execute("BEGIN")
             if complete:
-                if has_authoritative_open_occurrences(conn, source_home or jobs_file.parent.parent):
+                if has_authoritative_open_occurrences(conn, jobs_file.parent.parent):
                     raise OpenOccurrencesNotPortable(OPEN_OCCURRENCES_HINT)
                 records = _portable_records(conn)
             for job_id, fields in conn.execute(
@@ -1826,12 +1847,11 @@ def has_authoritative_open_occurrences(conn: sqlite3.Connection, home: Path) -> 
                         "('due','claimed','running','held','interrupted') LIMIT 1").fetchone() is not None
 
 
-def fold_staged_copy(cron_dir: Path, *, source_home: Optional[Path] = None) -> bool:
+def fold_staged_copy(cron_dir: Path) -> bool:
     """For a STAGED copy of a cron dir (profile export): rewrite its jobs.json as the merged view
     and delete the database + sidecars, so the archive carries runtime text only inside jobs.json,
     where the export's secret scrubber reads it. Never call on a live store (no lock taken).
-    Pass source_home for a pair staged without its config. Raises OpenOccurrencesNotPortable
-    when an open slot is still authoritative.
+    Raises OpenOccurrencesNotPortable when an open slot is still authoritative.
     All or nothing (Prism 93002a296759): returns False (database kept, nothing written) when it
     cannot fold EVERY row: no definitions, the database cannot be read in full, a row is not a
     JSON object, or a row's job is not in jobs.json (dropping the db would lose it, and keeping it
@@ -1858,7 +1878,7 @@ def fold_staged_copy(cron_dir: Path, *, source_home: Optional[Path] = None) -> b
     try:
         # complete=True: resolves a pending generation the file names, raises on any row it
         # cannot place.
-        merged = merged_jobs(jobs_file, complete=True, source_home=source_home)
+        merged = merged_jobs(jobs_file, complete=True)
     except (RetiredJobsNotPortable, OpenOccurrencesNotPortable):
         raise
     except (OSError, ValueError, sqlite3.Error):

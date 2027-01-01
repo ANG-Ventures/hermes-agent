@@ -185,6 +185,83 @@ def test_agent_only_change_selects_the_boundary_lint_test(repo: Path) -> None:
     assert "tests/scripts/test_boundary_lint.py" in selected
 
 
+_PARSING_HELPER = (
+    "import ast\nfrom pathlib import Path\nROOT = Path(__file__).resolve().parents[1]\n"
+    "def tree(rel):\n    return ast.parse((ROOT / rel).read_text())\n"
+)
+
+
+@pytest.mark.parametrize("link", ["tests.source_graph", "tests.graph_facade"], ids=["direct", "through-a-helper"])
+def test_test_of_a_source_parsing_helper_is_a_repo_scanner(repo: Path, link: str) -> None:
+    # hermes-agent#1939: the helper follows imports from one entry module, so it has no tree walk.
+    _write(repo, "tests/source_graph.py", _PARSING_HELPER)
+    _write(repo, "tests/graph_facade.py", "from tests.source_graph import tree\n")
+    _write(repo, "tests/test_graph.py", f"from {link} import tree\n")
+    # Negative controls: a helper that parses text it is given, and a conftest.py that parses the checkout.
+    _write(repo, "tests/snippets.py", "import ast\ndef tree(text):\n    return ast.parse(text)\n")
+    _write(repo, "tests/test_snippets.py", "from tests.snippets import tree\n")
+    _write(repo, "tests/lane/conftest.py", _PARSING_HELPER)
+    _write(repo, "tests/lane/test_in_lane.py", "from tests.lane.conftest import tree\n")
+    assert _select(repo, "pkg/core.py") == ["tests/test_core.py", "tests/test_graph.py", "tests/test_leaf.py"]
+
+
+def test_a_source_parsing_helper_reached_through_other_test_files_is_a_repo_scanner(repo: Path) -> None:
+    _write(repo, "tests/source_graph.py", _PARSING_HELPER)
+    _write(repo, "tests/test_bridge.py", "from tests.source_graph import tree\nimport tests.test_loop\n")
+    _write(repo, "tests/test_loop.py", "import tests.test_bridge\n")
+    _write(repo, "tests/test_consumer.py", "from tests.test_bridge import tree\n")
+    _write(repo, "tests/facade.py", "from tests.test_consumer import tree\n")
+    _write(repo, "tests/test_far_consumer.py", "from tests.facade import tree\n")
+    # Negative control: the link imports the helper inside a function only.
+    _write(repo, "tests/test_lazy_bridge.py", "def make():\n    from tests.source_graph import tree\n")
+    _write(repo, "tests/test_past_lazy_bridge.py", "from tests.test_lazy_bridge import make\n")
+    scanners = {f"tests/test_{name}.py" for name in ("bridge", "loop", "consumer", "far_consumer", "lazy_bridge")}
+    assert _select(repo, "pkg/core.py") == sorted(scanners | {"tests/test_core.py", "tests/test_leaf.py"})
+    assert _select(repo, "pkg/orphan.py") is None  # they are no proof that a change is covered
+
+
+@pytest.fixture
+def chain(repo: Path) -> Path:
+    """test_far -> test_middle -> helper -> test_near -> pkg.core, and test_near <-> test_ring."""
+    _write(repo, "tests/test_near.py", "import pkg.core\nimport tests.test_ring\n")
+    _write(repo, "tests/test_ring.py", "import tests.test_near\n")
+    _write(repo, "tests/helper.py", "from tests.test_near import x\n")
+    _write(repo, "tests/test_middle.py", "from tests.helper import x\n")
+    _write(repo, "tests/test_far.py", "def test_a():\n    from tests.test_middle import x\n")
+    # It imports pkg.core inside a function only: test_past_lazy does not reach it.
+    _write(repo, "tests/test_lazy_link.py", "def make():\n    import pkg.core\n")
+    _write(repo, "tests/test_past_lazy.py", "from tests.test_lazy_link import make\n")
+    return repo
+
+
+_CHAIN = [f"tests/test_{name}.py" for name in ("far", "middle", "near", "ring")]
+
+
+def test_a_module_reached_through_other_test_files_selects_the_whole_chain(chain: Path) -> None:
+    # hermes-agent#1648: the only path to the changed module went through test_*.py files.
+    expected = {*_CHAIN, "tests/test_core.py", "tests/test_leaf.py", "tests/test_lazy_link.py"}
+    assert _select(chain, "pkg/core.py") == sorted(expected)
+
+
+def test_a_changed_test_file_selects_the_tests_that_import_it(chain: Path) -> None:
+    assert _select(chain, "tests/test_near.py") == _CHAIN
+    assert _select(chain, "tests/test_far.py") == ["tests/test_far.py"]
+
+
+def test_a_test_import_never_narrows_a_full_run(repo: Path) -> None:
+    # Each of these ran the full suite before the selector followed imports of test files.
+    _write(repo, "tests/e2e/test_live.py", "import pkg.orphan\n")  # not a file of the slices
+    _write(repo, "tests/test_uses_live.py", "from tests.e2e.test_live import x\n")
+    _write(repo, "tests/test_uses_deleted.py", "from tests.test_deleted import x\n")
+    for changed in (
+        ["pkg/orphan.py"],
+        ["pkg/orphan.py", "tests/test_uses_live.py"],
+        ["tests/e2e/test_live.py"],
+        ["tests/test_deleted.py"],
+    ):
+        assert _select(repo, *changed) is None, changed
+
+
 @pytest.mark.parametrize(
     "changed",
     [
@@ -273,7 +350,7 @@ _STREAM_STOP_TESTS = [f"tests/gateway/test_stream_consumer_{name}.py"
 
 @pytest.mark.parametrize("changed", ["agent/redact_cards.py", "tests/waiting.py"])
 def test_a_change_the_split_stream_tests_depend_on_selects_all_three(tmp_path: Path, changed: str) -> None:
-    """They reach both files through another test file, which the selector does not follow."""
+    """The three files share their stop cases through ``tests/gateway/stream_stops.py``."""
     for rel in (*_STREAM_STOP_TESTS, "tests/gateway/stream_stops.py", changed):
         _write(tmp_path, rel, (_REPO / rel).read_text(encoding="utf-8"))
     files, reason = ti.select([changed], tmp_path, {}, max_share=1.0)

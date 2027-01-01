@@ -30,11 +30,11 @@ from typing import Any, Callable, Iterable, NamedTuple, Optional
 
 from agent.i18n import t
 from gateway import kanban_needs_input_hold as _hold
-from gateway.inbound_record import share_as_stored
+from gateway.inbound_record import off_loop, share_as_stored
 from gateway.kanban_artifact_delivery import deliver_artifacts
 from gateway.kanban_watchers_common import (
     _acquire_singleton_lock,
-    _kanban_dispatch_allowed,
+    _board_arrived, _home_unfed, _kanban_dispatch_allowed, _tick_step_failed,
     _release_singleton_lock,
     _resolve_auto_decompose_settings,
     _to_thread_process_service,
@@ -63,6 +63,7 @@ from gateway.routing_identity import (
     effective_routing_lane,
     routing_key_carries_identity,
 )
+from gateway.wake import WakeRefused
 
 
 class _WakeRoutingIdentity(NamedTuple):
@@ -492,7 +493,7 @@ def _dispatch_starvation_reasons(res) -> str:
             else:
                 reasons.setdefault(route["task_id"], "no_gate_reported")
     reasons.update(getattr(res, "claim_refusals", {}))
-    board_gate = (getattr(res, "spawn_capped", None) or getattr(res, "spawn_paused", None)
+    board_gate = (_home_unfed() or getattr(res, "spawn_capped", None) or getattr(res, "spawn_paused", None)
                   or ("budget_paused" if getattr(res, "budget_paused", False) else None)
                   or ("dispatch_lock_busy" if getattr(res, "skipped_locked", False) else None)
                   or ("memory_critical" if getattr(res, "memory_pressure", None) == "critical" else None))
@@ -956,8 +957,8 @@ class _GuardStuckNotifier:
         reason = str(item.get("reason") or "active_pr")
         # An active_pr hold is ONE episode per (card, PR): a requeue/respawn
         # that restarts the streak on the same open PR is not a new episode
-        # (r19, t_f1af5dcd). Other guards keep the streak-start episode.
-        episode = (f"pr={item['pr']}" if reason == "active_pr" and item.get("pr")
+        # (r19, t_f1af5dcd), nor is another spelling of it. Other guards keep the streak-start episode.
+        episode = (f"pr={str(item['pr']).lower()}" if reason == "active_pr" and item.get("pr")
                    else str(item.get("guarded_since") or ""))
         return "|".join((str(board), str(item["task_id"]), reason, episode))
 
@@ -995,9 +996,9 @@ class _GuardStuckNotifier:
             return {}
         try:
             import json
-
+            from hermes_cli.kanban_held_pr_wake import fold_pages
             data = json.loads(self._state_path.read_text(encoding="utf-8-sig"))
-            return {str(k): float(v) for k, v in data.items()} if isinstance(data, dict) else {}
+            return fold_pages(data) if isinstance(data, dict) else {}
         except (OSError, ValueError, TypeError, AttributeError):
             return {}
 
@@ -1904,15 +1905,8 @@ class GatewayKanbanWatchersMixin:
         from gateway.session import SessionSource
 
         if "_wake_key" in sub:
-            from dataclasses import replace
-
-            key = sub["_wake_key"]
-            entry = self.session_store.lookup_by_session_key(key)
-            if not entry or not entry.origin or entry.origin.platform != plat:
-                raise RuntimeError("stored wake route unavailable")
-            source = replace(entry.origin)
-            if self.session_store._generate_session_key(source) != key:
-                raise RuntimeError("stored wake route changed")
+            from gateway.routing_identity import stored_wake_source
+            source = stored_wake_source(self.session_store, sub["_wake_key"], plat)
             return source, _WakeRoutingIdentity(source.user_id or "", source.user_id_alt or "", source.scope_id or "")
 
         if not profile:
@@ -2039,8 +2033,8 @@ class GatewayKanbanWatchersMixin:
                 "downgraded": downgrade,
             }
         try:
-            source, identity = self._build_wake_source(
-                plat, adapter, sub, profile=profile or None,
+            source, identity = await off_loop(
+                self, self._build_wake_source, plat, adapter, sub, profile=profile or None,
             )
             from gateway.job_wake_read import job_result_meta
             from gateway.kanban_wake_freshness import obligation_wake
@@ -2439,8 +2433,7 @@ class GatewayKanbanWatchersMixin:
                         _alerts_entry = await asyncio.to_thread(
                             _alh.live_alerts_home, getattr(self, "session_store", None),
                             _alerts_home_sid, _hr.read_session_row,
-                            **({"board": board_slug, "task_id": sub["task_id"]}
-                               if recorded else {}),
+                            runner=self, board=board_slug, task_id=sub["task_id"],
                         )
                         if _alerts_entry is not None:
                             _alerts_ids, _alerts_own_ids = _alh.redirect_ids(
@@ -2472,6 +2465,7 @@ class GatewayKanbanWatchersMixin:
                         # chat subscribes to many tasks) legible at a glance.
                         who = (task.assignee if task and task.assignee else None)
                         tag = f"@{who} " if who else ""
+                        ran_on = f"\n{ev.payload['ran_on']}" if ev.payload and ev.payload.get("ran_on") else ""
                         if kind == "completed":
                             # Prefer the run's summary (the worker's
                             # intentional human-facing handoff, carried
@@ -2479,9 +2473,7 @@ class GatewayKanbanWatchersMixin:
                             # task.result for legacy rows written before
                             # runs shipped.
                             handoff = ""
-                            payload_summary = None
-                            if ev.payload and ev.payload.get("summary"):
-                                payload_summary = str(ev.payload["summary"])
+                            payload_summary = str((ev.payload or {}).get("summary") or "")
                             if payload_summary:
                                 lines = payload_summary.strip().splitlines()
                                 h = lines[0][:200] if lines else payload_summary[:200]
@@ -2505,12 +2497,12 @@ class GatewayKanbanWatchersMixin:
                                 msg = (
                                     f"↩️ {board_tag}{tag}Kanban {sub['task_id']} closed"
                                     f" — premise superseded by "
-                                    f"{str(superseded_by)[:160]} — {title}{handoff}"
+                                    f"{str(superseded_by)[:160]} — {title}{handoff}{ran_on}"
                                 )
                             else:
                                 msg = (
                                     f"✔ {board_tag}{tag}Kanban {sub['task_id']} done"
-                                    f" — {title}{handoff}"
+                                    f" — {title}{handoff}{ran_on}"
                                 )
                         elif kind == "blocked":
                             reason = ""
@@ -2589,7 +2581,7 @@ class GatewayKanbanWatchersMixin:
                                 )
                             msg = (
                                 f"👀 {board_tag}{tag}Kanban {sub['task_id']} ready for review"
-                                f" — {title}{handoff}"
+                                f" — {title}{handoff}{ran_on}"
                             )
                         elif kind == "changes_requested":
                             payload = ev.payload or {}
@@ -3045,25 +3037,8 @@ class GatewayKanbanWatchersMixin:
                                    and ev.id not in _suppressed_ids and ev.id not in _noise}
                                   if _ah_load_exempt else {})
                         )
-                        _wake_kinds = set(_wake_evs.values())
-                        if _wake_kinds:
-                            # t_07ffc6cb: re-read the card at SEND time; a wake
-                            # about a card now done/archived is dropped.
-                            from gateway import kanban_wake_freshness as _fresh
-                            try:
-                                _now_status = await asyncio.to_thread(
-                                    _fresh.read_status, board_slug, sub["task_id"],
-                                )
-                            except Exception as _st_exc:
-                                logger.debug("kanban notifier: status re-read for %s failed: %s",
-                                             sub["task_id"], _st_exc)
-                                _now_status = None
-                            _ev_ts = {ev.kind: ev.created_at for ev in d["events"]}
-                            for _k in sorted(_wake_kinds):
-                                if _fresh.is_stale_notice(_now_status, _k):
-                                    _fresh.log_dropped(sub["task_id"], _k, _ev_ts.get(_k),
-                                                       "notifier", _now_status)
-                                    _wake_kinds.discard(_k)
+                        from gateway import kanban_wake_freshness as _fresh
+                        _wake_kinds = await _fresh.live_kinds(board_slug, sub["task_id"], d["events"], _wake_evs)
                         await _defer.settle_filtered(d, _wake_evs, _wake_kinds, recorded, wake_downgrade, _defer_pending)
                         if wake_agent and (_self_ids or _suppressed_ids) and not _wake_kinds:
                             logger.info(
@@ -3311,8 +3286,8 @@ class GatewayKanbanWatchersMixin:
                                         _ns.note_red_seen(_seen, (d.get("red_keys") or {}).get(_rid) or (), time.time())
                                 return
 
-                            _source, _wake_identity = self._build_wake_source(
-                                plat, adapter, sub,
+                            _source, _wake_identity = await off_loop(
+                                self, self._build_wake_source, plat, adapter, sub,
                                 profile=sub_profile or None,
                                 creator_session_key=_session_key,
                             )
@@ -3336,7 +3311,6 @@ class GatewayKanbanWatchersMixin:
                             # push-capable adapters (the non-push /
                             # self-post branch is handled BEFORE the
                             # cursor advance above).
-                            from gateway import kanban_wake_freshness as _fresh
                             from gateway.wake_kind import kanban_wake_sub, wake_meta
                             await deliver_wake(
                                 adapter,
@@ -3351,6 +3325,8 @@ class GatewayKanbanWatchersMixin:
                                     board_slug, sub["task_id"], _wake_kinds,
                                     max((ev.created_at for ev in d["events"]), default=None),
                                     _synth,
+                                    events=[i for i, kind in _wake_evs.items()
+                                            if kind in _wake_kinds and i not in (d.get("suppressed") or ())],
                                 )]},
                                 # The receipt an idle classic CLI needs to open the turn (LOCAL only).
                                 display_text=_synth.partition("\n")[0],
@@ -3377,10 +3353,10 @@ class GatewayKanbanWatchersMixin:
                             try:
                                 await _push_wake()
                                 sub_fail_counts.pop(sub_key, None)
-                            except _alh.HomeLeased:
-                                from hermes_cli import kanban_wakes
-                                await asyncio.to_thread(kanban_wakes.gateway_op, "release", board_slug,
-                                                        refs=list(d["held"].values()), unattempted=True)
+                            except (_alh.HomeLeased, WakeRefused) as _refused:
+                                # Nothing was sent and the chat is alive (another delivery owns its home, its
+                                # queue refused the wake): the next tick asks again, no strike on the subscription.
+                                await _settle.refund_wake(self, d, _refused)
                                 await _settle.put_back(self, d)
                                 continue
                             except Exception as _wk_err:
@@ -3393,21 +3369,8 @@ class GatewayKanbanWatchersMixin:
                             # delivery; the wake injection stays best-effort.
                             # Before the batch is settled: a gateway killed in
                             # between delivers it again, wake included.
-                            try:
-                                await _push_wake()
-                            # A wake that keeps failing must show in normal logs: WARNING, with its traceback.
-                            except Exception as _wk_err:  # health: allow BLE001 -- must not wedge the tick
-                                if recorded:
-                                    # The passive delivery succeeded. Retry just the debt;
-                                    # do not rewind its line or count against the subscription.
-                                    dead = {i for i, ref in d["held"].items() if ref[2] >= MAX_SEND_FAILURES}
-                                    await finish_wakes(d, "dead", dead)
-                                    d["waiting"] = bool(d["held"]) or d.get("waiting")
-                                await finish_wakes(d, "retry")
-                                logger.warning(
-                                    "kanban notifier: wakeup injection failed for %s: %s",
-                                    sub["task_id"], _wk_err, exc_info=True,
-                                )
+                            if not await _settle.wake_beside_line(self, d, _push_wake, recorded):
+                                continue
                         # Delivery complete: the batch is settled and not
                         # delivered again.
                         await finish_wakes(d, "delivered" if _wake_kinds else "dropped")
@@ -3418,9 +3381,9 @@ class GatewayKanbanWatchersMixin:
                             sub_fail_counts.pop(sub_key, None)
                         # Unsubscribe once the task is done/archived, AFTER
                         # delivery (every failure path above ``continue``s
-                        # before reaching here). A reopened ``done`` card is
-                        # re-subscribed explicitly by its controller; leaving
-                        # the row would keep waking the origin session.
+                        # before reaching here). The write that reopens the
+                        # card subscribes its home chat again
+                        # (kanban_db_notify.resubscribe_home).
                         if task_terminal and not (d.get("waiting") or plan.get("waiting")):
                             await _to_thread_process_service(
                                 self._kanban_unsub, sub, board_slug,
@@ -3442,7 +3405,7 @@ class GatewayKanbanWatchersMixin:
 
                 await _owner_wake.tick(self)
             except Exception as exc:
-                logger.warning("kanban owner-wake tick failed: %s", exc)
+                _tick_step_failed(logger, "kanban owner-wake tick failed: %s", exc)
             # t_b7b31563: fire deferred human-owner wakes once the gate clears
             # or their ceiling passes.
             try:
@@ -4150,7 +4113,7 @@ class GatewayKanbanWatchersMixin:
             # through the end of the board loop, on this thread's CPU clock.
             _t_cpu0, _t_wall0 = time.thread_time(), time.perf_counter()
             from hermes_cli import kanban_tick_steps as _kts
-            with _kbc_tick.count_statements() as _queries, _kts.scope() as _steps:
+            with _kbc_tick.count_statements() as _queries, _kts.tick_scope() as _steps:
                 out = _tick_body(boards)
             _series_tick["steps"] = _steps
             _write_gate_series(boards, out, time.thread_time() - _t_cpu0,
@@ -4526,7 +4489,7 @@ class GatewayKanbanWatchersMixin:
                                     slug, summary,
                                 )
                                 last_workspace_refusal_warn[slug] = (summary, now_s)
-                        _log_dispatch_tick(logger, slug, res)
+                        await service(_log_dispatch_tick, logger, slug, res)  # resolves routes: file reads
                         # Stranded subtrees: children held in ``todo`` behind a
                         # parent only a human can clear. This CANNOT reach the
                         # stall detector below — that gate requires a non-empty
@@ -4644,6 +4607,6 @@ class GatewayKanbanWatchersMixin:
             # Sleep in 1s slices so shutdown is snappy — otherwise a stop()
             # waits up to `interval` seconds for the current sleep to finish.
             slept = 0.0
-            while slept < interval and self._running:
+            while slept < interval and self._running and not _board_arrived():
                 await asyncio.sleep(min(1.0, interval - slept))
                 slept += 1.0

@@ -19,6 +19,8 @@ Or via $HERMES_HOME/mem0.json.
 from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeoutError
+from datetime import datetime, timezone
+import hashlib
 import http.client
 import io
 import json
@@ -43,7 +45,7 @@ from tools.registry import tool_error
 from .temporal_parse import created_at_in_window, local_now, parse_temporal_window
 from . import attribution, conclude_gate, config_schema, confirmation
 from .dedup_embed import dedup_embed
-from . import gbrain_recall
+from . import gbrain_recall, gbrain_tools
 from .turn_search import _TurnSearch
 from . import history_hint, learned_date, near_duplicate, owner_rule, save_text, tool_names
 from .rerank_guard import (
@@ -326,7 +328,6 @@ def capture_is_on(value: str) -> bool:
 
 
 def _iso_utc(ts: float) -> str:
-    from datetime import datetime, timezone
     return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
 
 
@@ -923,7 +924,6 @@ class Mem0MemoryProvider(MemoryProvider):
 
     def save_config(self, values, hermes_home):
         """Write config to $HERMES_HOME/mem0.json."""
-        import json
         from pathlib import Path
         config_path = Path(hermes_home) / "mem0.json"
         existing = {}
@@ -1256,7 +1256,6 @@ class Mem0MemoryProvider(MemoryProvider):
         """Short non-reversible hash of the gated query for FIELD AUDIT (INV-6/RC pass-4):
         lets us tell WHICH query was over-gated without logging its content."""
         try:
-            import hashlib
             return hashlib.sha256((text or "").encode("utf-8", "ignore")).hexdigest()[:10]
         except Exception:
             return "-"
@@ -1582,6 +1581,7 @@ class Mem0MemoryProvider(MemoryProvider):
          self._gbrain_hidden) = gbrain_recall.leg_state(
             self._gbrain_block, gb_raw, self._gbrain_cfg, self._truthy,
             kwargs.get("chat_id"), kwargs.get("thread_id"))
+        gbrain_tools.track(self, kwargs.get("chat_id"), kwargs.get("thread_id"))
         # `mem0_history_hint` block (default OFF): an identifier-shaped memory_search query gets an
         # additive `history_hint` key pointing the model at lcm_grep. Off -> byte-identical reply.
         self._history_hint_cfg = history_hint.load_history_hint_config(
@@ -1722,7 +1722,6 @@ class Mem0MemoryProvider(MemoryProvider):
 
     @staticmethod
     def _dedup_cos(a, b) -> float:
-        import math
         dot = sum(x * y for x, y in zip(a, b))
         na = math.sqrt(sum(x * x for x in a))
         nb = math.sqrt(sum(x * x for x in b))
@@ -1748,7 +1747,6 @@ class Mem0MemoryProvider(MemoryProvider):
 
     @staticmethod
     def _bgr_norm_hash(text: str) -> str:
-        import hashlib
         # Case is kept: paths, hostnames and ids are case-sensitive pointers.
         return hashlib.md5(" ".join((text or "").split()).encode("utf-8")).hexdigest()
 
@@ -2118,6 +2116,7 @@ class Mem0MemoryProvider(MemoryProvider):
         keeps the handle and passes the same object to prefetch(turn_handle=...); nothing else can
         reach the search. ``session_id`` is read here once, for the document block only.
         Legacy mode returns None (prefetch() then serves the previous-message lookup)."""
+        gbrain_tools.ensure()
         if not self._prefetch_current_turn or not self._auto_recall:
             return None
         sid = str(kwargs.get("session_id") or "")
@@ -2187,7 +2186,7 @@ class Mem0MemoryProvider(MemoryProvider):
         def _answered(late: str = "") -> None:
             job.answered, job.late = True, late
         try:
-            job.result = self._mem0_prefetch_leg(
+            job.rows = self._mem0_prefetch_leg(
                 job.query, on_answer=_answered,
                 deadline=job.started + _TURN_SEARCH_DEADLINE_S, answer_by=job.deadline, log_qtext=False)
         except Exception as e:
@@ -2208,11 +2207,12 @@ class Mem0MemoryProvider(MemoryProvider):
             if handle.consumed:
                 return ""
             handle.consumed = True
+        handle.asked = handle.query == query
         if handle.status == "busy":
             return ""
         mem0_text = ""
         if handle.status == "started":
-            if handle.query != query:
+            if not handle.asked:
                 self._log_turn_wait(handle, "mismatch")
             else:
                 t0 = time.monotonic()
@@ -2283,9 +2283,9 @@ class Mem0MemoryProvider(MemoryProvider):
 
     def _mem0_prefetch_leg(self, query: str, *, on_answer: Optional[Callable[[str], None]] = None,
                            deadline: Optional[float] = None, answer_by: Optional[float] = None,
-                           log_qtext: bool = True) -> str:
+                           log_qtext: bool = True) -> List[str]:
         """The mem0 half of a prefetch: Gate A, one /search, L2, L3. Returns the memory
-        lines to inject ("" = inject nothing). A store error raises; the caller records it.
+        entries to inject, each whole, however many lines it has ([] = inject nothing). A store error raises; the caller records it.
         ``on_answer`` replaces the breaker reset when the store answered (current-turn jobs); it gets the
         store's ``late`` mark. ``answer_by``: when the turn stops waiting, told to Hindsight only.
         ``deadline`` (current-turn jobs): the absolute time.monotonic() by which the self-host
@@ -2305,7 +2305,7 @@ class Mem0MemoryProvider(MemoryProvider):
             # No request was made, so this is NOT evidence the store is up: never touch
             # the breaker here (an ack turn used to reset the failure count, and in the
             # half-open state it would have closed the breaker without a probe).
-            return ""   # inject nothing (D-4)
+            return []   # inject nothing (D-4)
         client = self._get_recall_client()
         # INV-8(ii) PREFETCH profile (the every-turn hot path). Ace's call
         # (2026-06-24): rerank RIDES prefetch too (the cross-encoder's +40
@@ -2354,7 +2354,7 @@ class Mem0MemoryProvider(MemoryProvider):
         # by a preceding prefetch() (a double queue_prefetch could otherwise leave a
         # prior query's stale block; Greptile #212 P2).
         lines = learned_date.lines(results, self._config, self._temporal_tz)
-        text = "\n".join(f"- {l}" for l in lines)
+        entries = [f"- {l}" for l in lines]
         _injected = len(lines)
         # Final "what recall actually injected this turn" line — fires on EVERY
         # substantive turn (past Gate A). `injected` is the number of memory lines
@@ -2380,7 +2380,7 @@ class Mem0MemoryProvider(MemoryProvider):
             on_answer(str(response.get("late") or "") if isinstance(response, dict) else "")
         else:
             self._recall_side()._record_success()
-        return text
+        return entries
 
     def queue_prefetch(self, query: str, *, session_id: str = "") -> None:
         if not self._auto_recall or self._recall_side()._is_breaker_open():
@@ -2407,7 +2407,7 @@ class Mem0MemoryProvider(MemoryProvider):
             t_start = time.monotonic()
             if not current:
                 try:
-                    text = self._mem0_prefetch_leg(run_query)
+                    text = "\n".join(self._mem0_prefetch_leg(run_query))
                     # INV-3a: commit the mem0 block FIRST — it is never dropped because the
                     # document leg is slow. The document leg is strictly additive and runs after.
                     with self._prefetch_lock:
@@ -2704,7 +2704,6 @@ class Mem0MemoryProvider(MemoryProvider):
         provenance must not drop, delay or fail a capture (sync_turn enqueues without it on any error)."""
         if not self._capture_provenance and self._backend != "hindsight":
             return None  # (Hindsight ranks by date, so a turn sent there is always dated)
-        from datetime import datetime, timezone
         at = None
         if isinstance(turn_user_at, (int, float)) and not isinstance(turn_user_at, bool):
             try:
@@ -3838,6 +3837,7 @@ class Mem0MemoryProvider(MemoryProvider):
                            "irreversible": True})
 
     def shutdown(self) -> None:
+        gbrain_tools.forget(self)
         capture_pipeline = getattr(self, "_capture_pipeline", None)
         if capture_pipeline is not None:
             try:
@@ -3866,4 +3866,5 @@ class Mem0MemoryProvider(MemoryProvider):
 
 def register(ctx) -> None:
     """Register Mem0 as a memory provider plugin."""
+    gbrain_tools.register(ctx, _load_config)
     ctx.register_memory_provider(Mem0MemoryProvider())

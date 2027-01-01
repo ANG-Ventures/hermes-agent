@@ -199,7 +199,7 @@ def test_an_event_passed_over_on_a_failed_try_is_not_taken_for_posted(one_board,
     with kbc.connect() as conn:
         conn.execute("UPDATE tasks SET status = 'blocked' WHERE id = ?", (tid,))  # else the wake is stale and dropped
     homes = [SimpleNamespace(session_id="alerts-home")]
-    monkeypatch.setattr(kanban_alerts_home, "live_alerts_home", lambda *a: homes.pop() if homes else None)
+    monkeypatch.setattr(kanban_alerts_home, "live_alerts_home", lambda *a, **kw: homes.pop() if homes else None)
 
     async def not_taken(*args, **kwargs):
         raise RuntimeError("the home did not take the wake")
@@ -238,7 +238,7 @@ def test_a_fault_outside_the_lines_never_gives_the_batch_up(one_board, monkeypat
     _card(("timed_out", {"limit_seconds": 60}), ("status", {"status": "ready"}), mode="notify+wake")
     faults = [1] * 12
 
-    def lookup(*args):
+    def lookup(*args, **kwargs):
         if faults:
             faults.pop()
             raise OSError("session store unreadable")
@@ -257,7 +257,7 @@ def test_only_an_events_own_failures_count_towards_giving_it_up(one_board, monke
     before, at_line = [1] * 11, ["first", "second"]
     real = kanban_lifecycle_inbox.foreign_card
 
-    def lookup(*args):
+    def lookup(*args, **kwargs):
         if before:
             before.pop()
             raise OSError("session store unreadable")
@@ -312,7 +312,7 @@ def test_a_line_held_for_the_digest_survives_a_restart_before_the_retry(one_boar
 def _board_away(monkeypatch, timed_out=()):
     """The board's home is played by this process: every question to it runs its reader here, through JSON. The ssh
     call of each reader named in ``timed_out`` gets no answer in time, once."""
-    away = [SimpleNamespace(home="b", ssh="b", state="live", line=lambda: "the board is on b")]
+    away = [kco.Pointer(kco.AWAY, "b", "b")]
     timed_out = list(timed_out)
     monkeypatch.setattr(kco, "away", lambda: away[0])
 
@@ -509,3 +509,52 @@ def test_a_put_back_does_not_wait_for_a_long_tick(one_board, monkeypatch, raises
     monkeypatch.setattr(kanban_lifecycle_inbox, "foreign_card", foreign_card)
     _run_ticks(monkeypatch, Chat(fail=fail), 1)
     assert seen == [None]
+
+
+@pytest.mark.parametrize("record", ["off", "shadow", "on"])
+@pytest.mark.parametrize("mode", ["wake", "notify+wake"])
+def test_a_wake_the_chats_queue_refuses_is_kept(one_board, monkeypatch, mode, record):
+    """t_2ee46d84, Prism 7dbfc34c9e47: the chat is alive and its saved queue refuses the wake for longer than the
+    notifier's 12 strikes. The wake arrives once the queue takes it, and the line beside it is posted once."""
+    from persistence.core.errors import AuthorityRefusal
+
+    (get_hermes_home() / "config.yaml").write_text(yaml.safe_dump({"records": {"owed_wakes": record}}), encoding="utf-8")
+    _card(("timed_out", {"limit_seconds": 60}), mode=mode)
+    refusals = [1] * 13
+
+    class Refusing(Chat):
+        async def handle_message(self, event):
+            if refusals:
+                refusals.pop()
+                raise AuthorityRefusal("stale_epoch")
+            await super().handle_message(event)
+
+    chat = Refusing()
+    _run_ticks(monkeypatch, chat, 16)
+    assert not refusals
+    assert len(chat.wakes) == 1
+    assert len(chat.lines) == (mode == "notify+wake")
+
+
+@pytest.mark.parametrize("record", ["off", "on"])
+def test_a_chat_that_never_accepts_is_not_asked_forever(one_board, monkeypatch, record):
+    """No refusal is named: that is a failed delivery, and the notifier's 12 strikes bound it."""
+    (get_hermes_home() / "config.yaml").write_text(yaml.safe_dump({"records": {"owed_wakes": record}}), encoding="utf-8")
+    _card(("timed_out", {"limit_seconds": 60}), mode="wake")
+    asked = []
+
+    class Deaf(Chat):
+        async def handle_message(self, event):
+            asked.append(1)
+
+    _run_ticks(monkeypatch, Deaf(), 16)
+    assert len(asked) == 12
+
+
+@pytest.mark.parametrize("kind", ["completed", "review_requested"])
+def test_the_chat_notice_names_the_model_that_really_ran(one_board, monkeypatch, kind):
+    line = "Ran on gpt-6.2-sol instead of claude-opus-5-6 from 14:07: rate limit"
+    _card((kind, {"summary": "shipped", "ran_on": line}))
+    chat = Chat()
+    _run_ticks(monkeypatch, chat, 1)
+    assert chat.count(f"\nshipped\n{line}") == 1

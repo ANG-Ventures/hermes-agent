@@ -62,21 +62,31 @@ async def test_off_saves_nothing_new_and_keeps_the_stock_schema():
 
 @pytest.mark.asyncio
 async def test_typed_form_puts_each_questions_choices_under_it():
-    """Telegram, Matrix and every other chat without lasting buttons: "1a, 2b" in one reply names question and option."""
+    """Telegram, Matrix and every other chat without lasting buttons: "1A 2B" in one reply names question and option."""
     adapter, call = _chat()
     result = await _ask(adapter, call, {**QUESTION, "question": "1. Pay $400?"},
                         {**QUESTION, "question": "2. Which?", "choices": ["A", "B"]})
     lines = adapter.send.await_args.kwargs["content"].split("\n")
-    assert lines[:7] == ["❓ 1. Pay $400?", "  a. Yes", "  b. No", "", "❓ 2. Which?", "  a. A", "  b. B"]
-    assert '"1a, 2b"' in lines[-1] and '"2b" is question 2, second option' in result["notice"]
+    assert lines[:9] == ["❓ 1. Problem: Pay $400?", "  A. Yes", "  B. No", "Rec: A", "",
+                         "❓ 2. Problem: Which?", "  A. A", "  B. B", "Rec: A"]
+    assert '"1A, 2B"' in lines[-1] and '"1A 2C" answers two questions' in result["notice"]
 
 
 @pytest.mark.asyncio
-async def test_a_single_typed_question_keeps_numbered_choices():
+@pytest.mark.parametrize("why, rec", [
+    (None, "Rec: A"), ("", "Rec: A"), ("The part is in\nstock today.", "Rec: A. The part is in stock today.")])
+async def test_a_single_typed_question_is_a_one_three_one(why, rec):
     adapter, call = _chat()
-    result = await _ask(adapter, call, QUESTION)
-    assert adapter.send.await_args.kwargs["content"].split("\n")[:3] == ["❓ Pay $400?", "  1. Yes", "  2. No"]
-    assert "lettered" not in result["notice"]
+    result = await _ask(adapter, call, {**QUESTION, **({} if why is None else {"why": why})})
+    assert adapter.send.await_args.kwargs["content"].split("\n") == [
+        "❓ Problem: Pay $400?", "  A. Yes", "  B. No", rec, "",
+        "Reply with the letter, the option text, or your own answer."]
+    assert '"b", or a bare "2", is the second option' in result["notice"]
+
+
+def test_a_reason_too_long_for_one_line_is_an_error():
+    _, call = _chat()
+    assert "why" in call({"wait": False, "questions": [{**QUESTION, "why": "x" * 281}]})["error"]
 
 
 @pytest.mark.asyncio

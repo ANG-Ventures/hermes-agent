@@ -29,7 +29,7 @@ from urllib.parse import unquote, urlsplit
 
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_attrs as attrs, kanban_records as records, record_switch
-from hermes_cli import kanban_clone, kanban_external_survivor as _ext, kanban_workspaces
+from hermes_cli import kanban_clone, kanban_close_dry_run as _dry, kanban_external_survivor as _ext, kanban_workspaces
 from hermes_cli.cli_hint import hint_arg
 from hermes_cli.kanban_identity import inherited_card
 
@@ -3282,34 +3282,12 @@ _NO_PR_RE = re.compile(r"\bno[- ]pr\b", re.IGNORECASE)
 _WORKER_UPLOADERS = frozenset({"worker", "agent"})
 
 
-def _declared_no_pr(rows, body):
-    # A body row may have been projected from a fenced example. Typed
-    # declarations need no corroboration. Match card_declared_scope fences.
-    if not rows or any(row.source != "body" for row in rows):
-        return bool(rows)
-    fence = None
-    for line in (body or "").splitlines():
-        # List markers can open a fence; only whitespace precedes its close.
-        candidate = line.lstrip() if fence else re.sub(
-            r"^\s*(?:(?:[-+*]|[0-9]{1,9}[.)])[ \t]+)*", "", line)
-        marker = kb._FENCE_RE.match(candidate)
-        if fence is None:
-            if marker:
-                fence = marker[1]
-            elif attrs._NO_PR.fullmatch(line):
-                return True
-        elif marker and marker[1].startswith(fence) and not candidate[marker.end():].strip():
-            fence = None
-    return False
-
-
 def _no_pr(conn, task, metadata):
     mode = record_switch.mode("attrs")
     explicit = bool((metadata or {}).get("no_pr"))
     if mode != "off":
         try:
-            rows = attrs.read_attrs(conn, task.id, "no_pr")
-            declared = explicit or _declared_no_pr(rows, task.body)
+            declared = explicit or attrs.says_no_pr(attrs.read_attrs(conn, task.id, "no_pr"), task.body)
         except records.RecordsUnreadable as exc:
             if mode == "on":
                 raise SurvivorUnavailable(f"survivor_unavailable: cannot read no_pr for {task.id}") from exc
@@ -3318,7 +3296,7 @@ def _no_pr(conn, task, metadata):
             if mode == "on":
                 return declared
             if declared != (explicit or bool(_NO_PR_RE.search(task.body or ""))):
-                _log.warning("records.attrs shadow: no_pr differs for %s", task.id)
+                attrs.differs("no_pr", task.id)
     return explicit or bool(_NO_PR_RE.search(task.body or ""))
 
 
@@ -4144,7 +4122,7 @@ def prove(d):
   if w:raise E(w)
   if (g/'modules').is_dir() and os.listdir(g/'modules') or re.search('^160000 ',git(d,'ls-files','-s'),re.M):raise E('unsupported:submodules')
   for x in g.glob('worktrees/*/gitdir'):
-   try:os.lstat(x.parent/x.read_text().strip())
+   try:os.lstat(x.parent/os.fsdecode(x.read_bytes()).strip())
    except(FileNotFoundError,NotADirectoryError):continue
    raise E('a linked worktree still uses this checkout')
   git(d,'rev-parse','--verify','HEAD')
@@ -4276,7 +4254,7 @@ def remove_workspace_dir(conn, task_id, path, *, board=False, remote_host=None, 
             )
             if proc.returncode != 0:
                 raise SurvivorUnavailable('survivor_unavailable: remote workspace held: ' + (proc.stderr or '')[:200])
-            return True
+            return kanban_workspaces.removed(conn, task_id, remote_host.name, str(path))
         if not path:
             raise SurvivorUnavailable("survivor_unavailable: deletion target missing")
         workspace = Path(path).expanduser().resolve(strict=True)
@@ -4348,7 +4326,8 @@ def remove_workspace_dir(conn, task_id, path, *, board=False, remote_host=None, 
 def _store(conn, task_id, name, data, content_type):
     if len(data) > kb.KANBAN_ATTACHMENT_MAX_BYTES:
         raise SurvivorUnavailable("survivor_unavailable: implementation artifact exceeds attachment limit")
-    path = _write_patch(_attachment_dir(conn, task_id) / name, data)
+    path = _attachment_dir(conn, task_id) / name
+    path = path if _dry.active() else _write_patch(path, data)
     if not any(a.stored_path == str(path) for a in kb.list_attachments(conn, task_id)):
         kb.add_attachment(conn, task_id, filename=path.name, stored_path=str(path),
                           content_type=content_type, size=len(data), uploaded_by="harness")
@@ -4472,6 +4451,9 @@ def _push_oversize(repo, key, task_id, workspace):
     if not _durable_remote(repo, name, workspace):
         return None, f"push remote {name} is not durable"
     branch = _oversize_branch(task_id, key)
+    if _dry.active():
+        _dry.unchecked(f"whether repository {key} can be pushed to {branch} (it is over the attachment limit)")
+        return {"remote": name, "url": _ext.redact(url), "branch": branch, "sha": ""}, None
     try:
         sha = _worktree_commit(repo, task_id)
         pushed = _url_git(repo, url, "push", "--force", "--no-verify", f"{sha}:refs/heads/{branch}",

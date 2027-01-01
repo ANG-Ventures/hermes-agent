@@ -836,6 +836,7 @@ if (_checkout_root := str(Path(__file__).resolve().parents[2])) not in sys.path:
     sys.path.append(_checkout_root)  # append, never prepend: never shadow same-named installed packages
 from gateway.config import Platform, PlatformConfig
 from gateway import ask_store, inbound_record, inbox_log
+from gateway.conversation_outage import ingress_key, tell_sender
 from gateway.inbound_reply_context import defuse_pasted_origin
 from gateway.obligation_resend import TEARDOWN
 from gateway.platform_registry import registered_trait as _registered_trait
@@ -859,6 +860,7 @@ from gateway.platforms.base_streaming_tts import (
 from agent.secret_scope import is_multiplex_active
 from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome, TextBatchKey, abandon_processing, closing_turn, shared_sender_suffix, text_batch_slot
 from gateway.warning_notifications import diagnostic_wake_muted
+from hermes_cli.conversations import ConversationStoreUnavailable
 from hermes_cli.observability.shared_metrics_gateway import records_delivery, stop_reply_clock
 from hermes_cli.home_data_layout import CREDENTIAL_STORE_DIRS, HOME_ENV_FILES, PROXY_TOKEN_FILE, SECRET_CACHE_STORES
 from agent.file_safety import HOME_CREDENTIAL_FILES, deny_path_under
@@ -985,12 +987,10 @@ get_image_cache_dir, cleanup_image_cache = _cache_dir_accessors(
 def _secure_media_cache_dir(cache_dir: Path) -> None:
     """Create/reconcile a gateway media-cache dir owner-only (0700), except managed.
 
-    Inbound media (photos, voice notes, documents a user sent through a
-    messaging platform) is user content, not regenerable cache: the
-    umask-derived 0755 these dirs inherited made them readable by every other
-    local account whenever ``HERMES_HOME`` is traversable — the documented
-    ``HERMES_HOME_MODE=0701`` web-server hatch. The mode is passed to ``mkdir``
-    so it is set at creation, then reconciled by the house policy helper
+    Inbound media (photos, voice notes, documents a user sent through a messaging platform) is user content, not
+    regenerable cache: the umask-derived 0755 these dirs inherited made them readable by every other local account
+    whenever ``HERMES_HOME`` is traversable — the documented ``HERMES_HOME_MODE=0701`` web-server hatch. The mode is
+    passed to ``mkdir`` so it is set at creation, then reconciled by the house policy helper
     ``hermes_cli.config._secure_dir`` (managed/NixOS installs keep their
     group-share design: these lazily-created dirs are not covered by the
     module's ``systemd.tmpfiles`` rules, so the mode is left to the
@@ -1791,7 +1791,8 @@ def cache_document_from_bytes(data: bytes, filename: str) -> str:
     safe_name = (Path(filename).name if filename else "document").replace("\x00", "").replace("@", "_").strip()
     if not safe_name or safe_name in {".", ".."}:
         safe_name = "document"
-    filepath = cache_dir / f"doc_{uuid.uuid4().hex[:12]}_{safe_name}"
+    from gateway.inbound_record import masked_name
+    filepath = cache_dir / f"doc_{uuid.uuid4().hex[:12]}_{masked_name(safe_name)}"   # no card number in the name
     # Final safety check: ensure path stays inside cache dir
     if not filepath.resolve().is_relative_to(cache_dir.resolve()):
         raise ValueError(f"Path traversal rejected: {filename!r}")
@@ -3149,6 +3150,10 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
             dm_thread_key_source(source, extra, lambda: session_db_for_source(store, source)), group_sessions_per_user=extra.get("group_sessions_per_user", True),
             thread_sessions_per_user=extra.get("thread_sessions_per_user", False), profile=self._session_key_profile(source))
 
+    def _ingress_key(self, event: MessageEvent, derive: Callable[[MessageEvent], str]) -> Optional[str]:
+        """``derive(event)``; None when the chat cannot be looked up now and the sender was told to send again."""
+        return ingress_key(self, event, derive)
+
     def _text_batch_key(self, event: MessageEvent) -> str:
         """Session- and sender-scoped key for text batching (an override keeps the sender in it)."""
         return self._event_session_key(event) + dm_thread_batch_suffix(event.source, self.config.extra) + shared_sender_suffix(event)
@@ -3157,7 +3162,9 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
         """Buffer a text event (merging into a pending one) and restart the flush timer."""
         if self._drop_unresolved(event):
             return
-        key = text_batch_slot(self._pending_text_batches, self._text_batch_key(event), event)
+        if (key := self._ingress_key(event, self._text_batch_key)) is None:
+            return
+        key = text_batch_slot(self._pending_text_batches, key, event)
         existing = self._pending_text_batches.get(key)
         if existing is None:
             existing = self._pending_text_batches[key] = event
@@ -3545,7 +3552,7 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
         one button per choice plus "Other"; callbacks MUST resolve via
         ``approval.clarify_gateway.resolve_gateway_clarify(clarify_id, response)``, "Other" calls
         ``mark_awaiting_text(clarify_id)``. Open-ended: send the question as text (the gateway
-        text-intercept resolves the next message). Default: numbered list +
+        text-intercept resolves the next message). Default: lettered list +
         ``mark_awaiting_text``. Adapters whose prompt is a persistent card MAY define
         ``async retire_clarify_card(clarify_id, notice)``; the gateway calls it when the clarify
         ends without a click (timeout, session reset, superseding free prose)."""
@@ -3557,11 +3564,11 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
             except Exception:
                 _is_multi = False
             hint = t("gateway.clarify.hint_multi") if _is_multi else t("gateway.clarify.hint_single")
-            numbered = [t("gateway.clarify.option_line", index=i, choice=choice)
-                        for i, choice in enumerate(choices, start=1)]
-            text = "\n".join([t("gateway.clarify.question", question=question), "", *numbered, "", hint])
             # Text fallback: let the gateway intercept capture the typed reply.
-            from approval.clarify_gateway import mark_awaiting_text
+            from approval.clarify_gateway import mark_awaiting_text, option_mark
+            listed = [t("gateway.clarify.option_line", index=option_mark(i, _is_multi), choice=choice)
+                      for i, choice in enumerate(choices)]
+            text = "\n".join([t("gateway.clarify.question", question=question), "", *listed, "", hint])
             mark_awaiting_text(clarify_id)
         else:
             text = t("gateway.clarify.question", question=question)
@@ -4939,9 +4946,8 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
             # say so once per adapter (#102260).
             if not getattr(self, "_no_message_handler_logged", False):
                 self._no_message_handler_logged = True
-                logger.error("[%s] Dropping inbound message: no gateway message handler is installed on this "
-                             "adapter. The adapter is connected and can send, but every inbound message is "
-                             "discarded.", self.name)
+                logger.error("[%s] Dropping inbound message: no gateway message handler is installed on this adapter. The "
+                             "adapter is connected and can send, but every inbound message is discarded.", self.name)
             return
 
         defuse_pasted_origin(event)
@@ -4950,13 +4956,16 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
         # Identity FIRST: every key below (routing check, guard lookup, batch lane) derives from it.
         if self._drop_unresolved(event):
             return
+        from gateway.inbound_record import name_cached_files
+        name_cached_files(event, getattr(self, "gateway_runner", None))
         expected_session_key = str((event.metadata or {}).get("gateway_session_key") or "").strip()
         # Explicitly routed events already name their destination; recovering a
         # different topic would redirect them and yield before the session claim.
         if (not expected_session_key and getattr(self, "_topic_recovery_fn", None) is not None
                 and event.source.platform == Platform.TELEGRAM and event.source.chat_type == "dm"):
             await asyncio.to_thread(self._apply_topic_recovery, event)
-        session_key = self._event_session_key(event)
+        if (session_key := self._ingress_key(event, self._event_session_key)) is None:
+            return
         if expected_session_key and session_key != expected_session_key:
             logger.warning("Dropping internally routed event: expected session=%s derived=%s",
                            expected_session_key, session_key)
@@ -5040,6 +5049,7 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
                             self._start_session_processing(orphan, session_key)
             except Exception as e:
                 logger.error("[%s] Command '/%s' dispatch failed: %s", self.name, cmd, e, exc_info=True)
+                tell_sender(self, event, e)
             return
         # Clarify bypass: while blocked on clarify_tool the next message must reach the
         # text-intercept so numeric/exact/"Other" answers resolve it and unblock the agent.
@@ -5060,6 +5070,7 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
                     await self._dispatch_inline_reply(event)
                 except Exception as e:
                     logger.error("[%s] Clarify text-intercept dispatch failed: %s", self.name, e, exc_info=True)
+                    tell_sender(self, event, e)
                 return
         if self._busy_session_handler is not None:
             try:
@@ -5249,6 +5260,7 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
     async def _notify_turn_error(self, event: MessageEvent, e: BaseException) -> Optional[dict]:
         """Tell the user a turn failed rather than leaving radio silence (last resort:
         a failing notice is logged, never raised). Returns the thread metadata used."""
+        from gateway.drain_notice import nobody_was_told, replied
         _thread_metadata = None
         try:
             _thread_metadata = _thread_metadata_for_event(event)
@@ -5261,8 +5273,10 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
                     logical_platform=event.source.platform, chat_id=event.source.chat_id, metadata=_thread_metadata)
             if content is None or not sender_may_see_activity(self, event):  # a failure before admission
                 return _thread_metadata  # never answers a sender the gate would drop
-            await self.send(chat_id=event.source.chat_id, content=content, metadata=_thread_metadata)
+            told = await self.send(chat_id=event.source.chat_id, content=content, metadata=_thread_metadata)
+            (nobody_was_told if told is not None and not told.success else replied)(self.gateway_runner, event)
         except Exception as notify_err:
+            nobody_was_told(self.gateway_runner, event)
             logger.error(
                 "[%s] Failed to send error notification to user: %s", self.name, notify_err, exc_info=True)
         self._page_turn_error(event, e)
@@ -5275,7 +5289,10 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
             with self._media_delivery_scope(event.source):
                 enabled = bool(_config_section("gateway").get("page_on_turn_error", True))
             if enabled and turn_error_pager.episode_key(event) is not None:
-                turn_error_pager.maybe_page(event, e, self._event_session_key(event))
+                key = None  # a page about another error goes out without it
+                with contextlib.suppress(ConversationStoreUnavailable):
+                    key = self._event_session_key(event)
+                turn_error_pager.maybe_page(event, e, key)
         except Exception:
             logger.error("[%s] turn-error page not dispatched", self.name, exc_info=True)
 
@@ -5497,6 +5514,9 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
                         record_delivery=_record_delivery)
             _model_timing.delivery_finished(event, "ok" if delivery_succeeded or not delivery_attempted else "error")
             await self._release_turn_marker(event)
+            if delivery_succeeded:
+                from gateway.drain_notice import replied
+                replied(self.gateway_runner, event)
             processing_ok = delivery_succeeded if delivery_attempted else (not response or voice_only)
             # Clean up the per-turn streaming-TTS flag.
             self._streaming_tts_completed_turns.discard(self._streaming_tts_turn_key(

@@ -13,6 +13,7 @@ import shutil
 import sys
 
 from agent.i18n import t
+from agent.redact_cards import mask_title
 from hermes_constants import get_hermes_home
 from session_rules.session_ids import new_session_id
 from pathlib import Path
@@ -24,11 +25,10 @@ from typing import Any, Dict, List, Optional
 def _user_turn_indices(history: list) -> list[int]:
     """Indices of *real* user turns: excludes ephemeral scaffolding, display_kind timeline
     rows and compaction handoffs — the same predicate as resume turn counting."""
-    from session_rules.turns import user_originated_turn_view, _is_ephemeral_scaffolding
+    from session_rules.origin import user_indices
+    from session_rules.turns import _is_ephemeral_scaffolding
 
-    return [
-        i for i, m in enumerate(history)
-        if not _is_ephemeral_scaffolding(m) and user_originated_turn_view(m) is not None]
+    return [i for i in user_indices(history) if not _is_ephemeral_scaffolding(history[i])]
 
 
 def _is_gateway_store(store) -> bool:
@@ -123,7 +123,7 @@ def _apply_new_session_title(cli, title: str) -> Optional[str]:
     from cli import _cprint
     from persistence.conversation.sessions import sanitize_title
     try:
-        sanitized = sanitize_title(title)
+        sanitized = sanitize_title(mask_title(title))
     except ValueError as e:
         _cprint(f"  {t('cli.session.title_rejected', error=e)}")
         return None

@@ -4,6 +4,7 @@
 """
 
 import asyncio
+import contextlib
 import json
 from types import SimpleNamespace
 
@@ -11,13 +12,16 @@ import pytest
 
 from gateway import owner_reach
 from gateway.config import GatewayConfig, Platform, PlatformConfig
-from gateway.owner_reach import CALL_AFTER_TEXT_S, TEXT_AFTER_S, TICK_S
+from gateway.owner_reach import CALL_AFTER_TEXT_S, HOLD_S, RETRY_S, TEXT_AFTER_S, TICK_S
 from gateway.platforms.base import BasePlatformAdapter
 from gateway.run import GatewayRunner
 from tests.gateway.test_owner_reach import IDS, OWNER, Fleet
 from tests.waiting import async_wait_until
 
 NOT_ANSWERED = (6, "RESULT: NOT-ANSWERED")
+ECHO_BUSY = (8, "RESULT: BUSY")
+ANSWERED = (0, "HE SAID: The new one.\nHE SAID: B.\nRESULT: ANSWERED Echo call DL1f ended_by=bot hangup_by=bot; his words "
+               "are above\n")
 
 
 class InboxFleet(Fleet):
@@ -26,6 +30,7 @@ class InboxFleet(Fleet):
     def __init__(self, root):
         super().__init__(root)
         self.asks, self.reads, self.broken = {}, [], False
+        self.woken, self.wake_fails = [], ()  # (ask id, sid, text) of each wake; the asks whose wake fails
         self.brief = None  # what ``blocking-brief`` prints, when not each open blocking ask in full
         self.reply = {"text": (0, "approve: text delivered"), "call": NOT_ANSWERED}
 
@@ -52,11 +57,17 @@ class InboxFleet(Fleet):
                 self.door_row(kind, text, send_id=send)
             return self.reply[kind]
 
-        reach._approve, reach._door = approve, door
+        async def wake_agent(ask, sid, body):
+            self.woken.append((ask["id"], sid, body))
+            if ask["id"] in self.wake_fails:
+                raise RuntimeError("wake-agent: exit 2")
+
+        reach._approve, reach._door, reach._wake_agent = approve, door, wake_agent
         return reach
 
     def file(self, ask_id, problem="Which disk?", *, blocking=True):
         self.asks[ask_id] = {"id": ask_id, "state": "open", "problem": problem, "blocking": blocking,
+                             "class": "decision", "options": [{"key": "A", "text": "The old one"}, {"key": "B", "text": "New"}],
                              "at": self.clock(), "surfaces": {"forum": {"url": "https://discord.com/channels/9/7"}}}
 
 
@@ -361,6 +372,84 @@ async def test_a_brief_that_counts_the_asks_is_read_out_as_it_is(fleet):
 
 
 @pytest.mark.asyncio
+async def test_an_answered_call_wakes_the_session_of_each_ask_it_named_once(fleet):
+    fleet.reply["call"] = ANSWERED
+    fleet.brief = lambda: "3 questions stop work. The two oldest: A47: Which disk? A48: Which plan?"
+    await _listening(fleet)
+    for ask_id in ("A47", "A48", "A49"):
+        fleet.file(ask_id)
+    fleet.asks["A48"]["class"] = "spend"
+    await fleet.run(3 * 3600)
+    assert len(_calls(fleet)) == 1
+    assert [(ask_id, sid) for ask_id, sid, _ in fleet.woken] == [("A47", "DL1f"), ("A48", "DL1f")]
+    decision, approval = (body for *_, body in fleet.woken)
+    assert "approve.py close --id A47 --via call --source-msg DL1f --reading <A|B>\n" in decision
+    assert "--via call" not in approval and "never approves" in approval
+    assert all("HE SAID: The new one.\nHE SAID: B." in body for body in (decision, approval))
+    assert {ask["state"] for ask in fleet.asks.values()} == {"open"}  # the gateway closed nothing
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", [
+    NOT_ANSWERED,  # also a voicemail
+    (5, "HE SAID: Who is this?\nRESULT: UNCLEAR Echo call DL1f ended_by=callee hangup_by=callee: he spoke"),
+    (7, "HE SAID: Later.\nRESULT: DEFERRED Echo call DL1f ended_by=bot: he was reached"),
+    (0, "RESULT: ANNOUNCED one-way call in Echo's voice status=completed"),
+    (2, "RESULT: REFUSED")])
+async def test_a_call_he_did_not_answer_wakes_nobody(fleet, reply):
+    fleet.reply["call"] = reply
+    await _listening(fleet)
+    fleet.file("A47")
+    await fleet.run(3 * 3600)
+    assert _calls(fleet) and fleet.woken == []
+
+
+@pytest.mark.asyncio
+async def test_a_wake_that_fails_stops_neither_the_next_wake_nor_the_timer(fleet):
+    fleet.reply["call"], fleet.wake_fails = ANSWERED, ("A47",)
+    reach = await _listening(fleet)
+    fleet.file("A47")
+    fleet.file("A48", "Which plan?")
+    await fleet.run(3600)
+    assert [ask_id for ask_id, *_ in fleet.woken] == ["A47", "A48"]
+    assert [(r["event"], r["id"]) for r in fleet.ledger() if r["event"].startswith("call_wake")] == [
+        ("call_wake_failed", "inbox-A47"), ("call_wake", "inbox-A48")]
+    assert not reach.questions
+    fleet.file("A50", "Which room?")
+    await fleet.run(3600)
+    assert _calls(fleet)[1:] == ["A50: Which room?"]
+
+
+@pytest.mark.asyncio
+async def test_switched_off_an_answered_call_wakes_nobody(fleet):
+    (fleet.root / "config.yaml").write_text("gateway:\n  owner_inbox: {call_wake: false}\n")
+    fleet.reply["call"] = ANSWERED
+    await _listening(fleet)
+    fleet.file("A47")
+    await fleet.run(3 * 3600)
+    assert _calls(fleet) and fleet.woken == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rc", [0, 2])
+async def test_the_wake_is_queued_by_the_wake_agent_script(tmp_path, rc):
+    script, seen = tmp_path / "scripts/wake-agent", tmp_path / "seen"
+    script.parent.mkdir()
+    script.write_text("import json, pathlib, sys\nargs = sys.argv[1:]\n"
+                      "args[args.index('--body-file') + 1] = pathlib.Path(args[args.index('--body-file') + 1]).read_text()\n"
+                      f"pathlib.Path({str(seen)!r}).write_text(json.dumps(args))\nsys.exit({rc})\n")
+    reach = owner_reach.OwnerReach(tmp_path, tmp_path, {}, inbox=True)
+    ask = {"id": "A47", "profile": "aegis", "origin": {"platform": "discord", "chat_id": "7", "message_id": "8"}}
+    with pytest.raises(RuntimeError, match="exit 2") if rc else contextlib.nullcontext():
+        await reach._wake_agent(ask, "DL1f", "his words")
+    title = "A47: the owner answered the phone call, read it"
+    assert json.loads(seen.read_text()) == [
+        "--origin", "discord:7", "--title", title, "--summary", title, "--body-file", "his words",
+        "--idempotency-key", "owner-inbox-A47-call-DL1f", "--wake-name", "owner-inbox", "--human-owner",
+        "--home", str(tmp_path), "--transport", "socket", "--profile", "aegis"]
+
+
+@pytest.mark.asyncio
 async def test_a_call_put_off_by_a_starting_gateway_keeps_its_words(fleet):
     reach = await _listening(fleet)
     fleet.brief = lambda: "A47: " + "x" * 300  # our own words are used
@@ -421,7 +510,8 @@ async def test_a_call_that_fails_covers_the_others_only_once_it_was_dialled(flee
 @pytest.mark.parametrize("call,calls", [
     ("placed", ["A47: Which disk? A48: Which plan?"]),
     ("died in the call", ["A47: Which disk? A48: Which plan?"]),
-    ("refused", ["A47: Which disk? A48: Which plan?", "A48: Which plan?"])])
+    ("refused", ["A47: Which disk? A48: Which plan?", "A48: Which plan?"]),
+    ("Echo was busy", ["A47: Which disk? A48: Which plan?", "A48: Which plan?"])])
 async def test_after_a_restart_an_ask_that_a_call_read_out_gets_its_text_but_no_second_call(fleet, call, calls):
     reach = await _listening(fleet)
     fleet.file("A47")
@@ -429,6 +519,8 @@ async def test_after_a_restart_an_ask_that_a_call_read_out_gets_its_text_but_no_
     fleet.file("A48", "Which plan?")  # not texted yet when the call about A47 reads it out
     if call == "refused":
         fleet.reply["call"] = (2, "")
+    elif call == "Echo was busy":
+        fleet.reply["call"] = ECHO_BUSY
     elif call == "died in the call":
         append = reach._append
         reach._append = lambda event, *args, **kw: None if event == "called" else append(event, *args, **kw)
@@ -439,6 +531,66 @@ async def test_after_a_restart_an_ask_that_a_call_read_out_gets_its_text_but_no_
     await fleet.run(3 * 3600)
     assert [what for kind, what in fleet.sent if kind == "text"] == ["A47", "A48"]
     assert _calls(fleet) == calls
+
+
+async def _until_the_first_call(fleet):
+    while not _calls(fleet):
+        await fleet.run(TICK_S)
+    return fleet.clock()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asks", [1, 2])
+async def test_a_call_that_found_echo_busy_is_tried_again(fleet, asks):
+    """Two asks due together are one call, also when it is tried again."""
+    fleet.reply["call"] = ECHO_BUSY
+    await _listening(fleet)
+    for ask_id in ("A47", "A48")[:asks]:
+        fleet.file(ask_id)
+    busy_at = await _until_the_first_call(fleet)
+    fleet.reply["call"] = ANSWERED
+    await fleet.run(RETRY_S - TICK_S)
+    assert len(_calls(fleet)) == 1
+    await fleet.run(3600)
+    assert len(_calls(fleet)) == 2 and len(set(_calls(fleet))) == 1
+    rows = [(r["event"], r.get("rc")) for r in fleet.ledger() if r["event"] in ("would_call", "call_refused", "called")]
+    assert rows == [("would_call", None), ("call_refused", 8), ("would_call", None), ("called", 0)]
+    [called] = [r for r in fleet.ledger() if r["event"] == "called"]
+    assert called["at"] - busy_at <= RETRY_S + 3 * TICK_S
+    assert [ask_id for ask_id, *_ in fleet.woken] == ["A47", "A48"][:asks]
+
+
+@pytest.mark.asyncio
+async def test_an_echo_that_stays_busy_past_the_hold_drops_the_ask(fleet):
+    fleet.reply["call"] = ECHO_BUSY
+    reach = await _listening(fleet)
+    fleet.file("A47")
+    first = await _until_the_first_call(fleet)
+    await fleet.run(3 * 3600)
+    rows = [r for r in fleet.ledger() if r["event"] in ("call_refused", "called", "cancelled")]
+    assert not reach.questions and len(_calls(fleet)) > 2
+    assert [r["event"] for r in rows] == ["call_refused"] * len(_calls(fleet)) + ["cancelled"]
+    assert rows[-1]["why"] == "Echo was busy until the hold ended" and rows[-1]["at"] <= first + HOLD_S
+
+
+@pytest.mark.asyncio
+async def test_his_message_between_two_tries_cancels_the_call(fleet):
+    fleet.reply["call"] = ECHO_BUSY
+    reach = await _listening(fleet)
+    fleet.file("A47")
+    await _until_the_first_call(fleet)
+    reach.saw("discord", "message")
+    await fleet.run(3600)
+    assert len(_calls(fleet)) == 1 and fleet.why() == ["owner event: discord message on default"]
+
+
+@pytest.mark.asyncio
+async def test_a_call_that_may_have_rung_is_not_tried_again(fleet):
+    await _listening(fleet)
+    fleet.file("A47")
+    await fleet.run(3 * 3600)
+    assert _calls(fleet) == ["A47: Which disk?"]
+    assert [r["rc"] for r in fleet.ledger() if r["event"] == "called"] == [6]
 
 
 @pytest.mark.asyncio

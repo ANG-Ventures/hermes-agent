@@ -167,7 +167,7 @@ function runDoubleEsc(o: {
       cActions.pushHistory(cState.input)
     }
 
-    cActions.clearIn()
+    cActions.clearIn(true)
     // Esc Esc over the prefilled prompt also drops the armed edit.
     cancelPendingRewind(actions.sys)
 
@@ -271,7 +271,7 @@ function handleLeadKeys(
       key,
       suggestion,
       o.cState.completions.length > 0,
-      o.cActions.setInput,
+      o.cActions.setUntypedInput,
       composer.liveInputRef?.current
     ) || handleEscBacktrack(o)
   )
@@ -372,10 +372,6 @@ export function dismissSensitivePrompt(
 }
 
 const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(max, value))
-
-export function shouldDetachEditedHistoryInput(historyIdx: null | number, history: readonly string[], value: string) {
-  return historyIdx !== null && value !== history[historyIdx]
-}
 
 /** Ctrl+<letter> chords that act without disturbing a typed draft. */
 const CTRL_CHORDS: Record<string, (composer: InputHandlerContext['composer']) => void> = {
@@ -606,7 +602,6 @@ export function useInputHandlers(ctx: InputHandlerContext): InputHandlerResult {
     // edit no longer applies, or Enter would rewind history and send the queued text in its place.
     cancelPendingRewind(actions.sys)
     cActions.setQueueEdit(index)
-    cActions.setHistoryIdx(null)
     cActions.setInput(cActions.queueDraft(index))
 
     return true
@@ -621,32 +616,14 @@ export function useInputHandlers(ctx: InputHandlerContext): InputHandlerResult {
         return
       }
 
-      if (cur === null) {
-        cRefs.historyDraftRef.current = cState.input
-      }
-
-      const index = cur === null ? h.length - 1 : Math.max(0, cur - 1)
-
-      cActions.setHistoryIdx(index)
-      cActions.setQueueEdit(null)
-      cActions.setInput(h[index] ?? '')
-
-      return
+      return cActions.recallHistory(cur === null ? h.length - 1 : Math.max(0, cur - 1))
     }
 
     if (cur === null) {
       return
     }
 
-    const next = cur + 1
-
-    if (next >= h.length) {
-      cActions.setHistoryIdx(null)
-      cActions.setInput(cRefs.historyDraftRef.current)
-    } else {
-      cActions.setHistoryIdx(next)
-      cActions.setInput(h[next] ?? '')
-    }
+    cActions.recallHistory(cur + 1 >= h.length ? null : cur + 1)
   }
 
   // CLI parity: Ctrl+B toggles a VAD-bounded push-to-talk capture
@@ -882,14 +859,14 @@ export function useInputHandlers(ctx: InputHandlerContext): InputHandlerResult {
     // explicitly promises "Esc cancel", so honoring it takes priority over the
     // implicit selection-dismissal convention. Without an active edit, fall through.
     if (key.escape && cState.queueEditIdx !== null) {
-      return cActions.clearIn()
+      return cActions.clearIn(true)
     }
 
     if (key.escape && terminal.hasSelection) {
       return clearSelection()
     }
 
-    if (key.upArrow && !cState.inputBuf.length) {
+    if (key.upArrow && !cRefs.inputBufRef.current.length) {
       const inputSel = getInputSelection()
       const cursor = inputSel && inputSel.start === inputSel.end ? inputSel.start : null
 
@@ -903,7 +880,7 @@ export function useInputHandlers(ctx: InputHandlerContext): InputHandlerResult {
       }
     }
 
-    if (key.downArrow && !cState.inputBuf.length) {
+    if (key.downArrow && !cRefs.inputBufRef.current.length) {
       const inputSel = getInputSelection()
       const cursor = inputSel && inputSel.start === inputSel.end ? inputSel.start : null
       const noLineBelow = !cState.input || (cursor !== null && cState.input.indexOf('\n', cursor) < 0)
@@ -940,7 +917,7 @@ export function useInputHandlers(ctx: InputHandlerContext): InputHandlerResult {
     if (isCtrl(key, ch, 'x') && cState.queueEditIdx !== null) {
       cActions.removeQueue(cState.queueEditIdx)
 
-      return cActions.clearIn()
+      return cActions.clearIn(true)
     }
 
     if (isCtrl(key, ch, 'x')) {
@@ -977,7 +954,7 @@ export function useInputHandlers(ctx: InputHandlerContext): InputHandlerResult {
       if (ctrlC === 'clear') {
         cancelPendingRewind(actions.sys)
 
-        return cActions.clearIn()
+        return cActions.clearIn(true)
       }
 
       if (ctrlC === 'interrupt' && live.sid) {

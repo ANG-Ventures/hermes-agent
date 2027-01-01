@@ -30,8 +30,8 @@ _GROUP_PROBE_FAILED_MSG = "Could not verify this group. Try again after the gate
 
 def _history_user_indices(history: list) -> list:
     """Indices of canonical live-user turns, including composite carriers."""
-    from session_rules.turns import user_originated_turn_view
-    return [i for i, m in enumerate(history) if user_originated_turn_view(m) is not None]
+    from session_rules.origin import user_indices
+    return user_indices(history)
 
 
 def _message_row_id(msg: dict):
@@ -658,6 +658,7 @@ def _persist_session_row_for_submit(rid, session, text=None, display_kind=None, 
     resumable transcript); the error reply is the only user-visible signal (desktop maps it to a toast)."""
     from storage_user_copy import describe_storage_failure
     try:
+        _persist_seeded_session(session)  # ty: ignore[unresolved-reference]
         if _ensure_session_db_row(session) is False:
             failure = describe_storage_failure(_db_error)
             error = _err(
@@ -783,7 +784,8 @@ def _submit_to_ledger_owner(rid, sid, session, text, params, refusal) -> dict:
             why = "an image cannot join its queue, so it was removed from this message"
     else:
         try:
-            receipt = owner_forward.forward_prompt(sid, session, text, goal_resume=params.get("goal_resume"))
+            receipt = owner_forward.forward_prompt(sid, session, text, goal_resume=params.get("goal_resume"),
+                                                   host_prompt=_forwarded_host_prompt(session, text, params))  # ty: ignore[unresolved-reference]  # server globals
         except owner_forward.OwnerNotRunning:
             return not_owned  # no gateway runs the ledger's work: it will not end on its own
         except owner_forward.OwnerUnconfirmed:
@@ -795,6 +797,8 @@ def _submit_to_ledger_owner(rid, sid, session, text, params, refusal) -> dict:
                         session.get("session_key") or sid, exc, exc_info=True)
             why = str(exc) if isinstance(exc, owner_forward.OwnerUnavailable) else "the gateway refused it"
         else:
+            from gateway.written import take_host_prompt
+            take_host_prompt(session.get("_host_prompts"), text)
             if receipt.get("voice_stopped") is True:
                 return _ok(rid, {"voice_stopped": True})  # the owner ended its voice chat; nothing queued
             return _ok(rid, {"status": "queued", "admission_id": receipt.get("admission_id"),
@@ -847,8 +851,10 @@ def _lock_in_submit_turn(
                 "confirm_truncate requires truncate_before_user_ordinal, truncate_before_message_id, or truncate_before_row_id",
             ), fields
         if has_truncation:
-            err, fields = _truncate_history_for_submit(
-                rid, sid, session, params, requested_rebind_ids)
+            from session_rules.origin import reader_batch
+            with reader_batch(session.get("profile_home")):  # one count of the user turns, by the chat's own profile
+                err, fields = _truncate_history_for_submit(
+                    rid, sid, session, params, requested_rebind_ids)
             if err is not None:
                 return err, {}
         session["running"] = True
@@ -868,10 +874,10 @@ def _claim_submit_turn(
     internal_hosted_submit, turn_system_context=""):
     """``_lock_in_submit_turn``, with an ownership refusal answered like the precheck's (outside history_lock:
     the ledger-owner forward and image unstaging take it)."""
-    original = text
+    original, writer = text, None
     if token := params.get("goal_resume"):
         media = bool(session.get("attached_images") or session.get("attached_media"))
-        text = _resolved_resume_text(session, text, token, media=media)  # ty: ignore[unresolved-reference]  # server globals
+        text, writer = _resolved_resume_text(session, text, token, media=media)  # ty: ignore[unresolved-reference]  # server globals
         if text is None:
             return _ok(rid, {"status": "cancelled"}), {}, None  # ty: ignore[unresolved-reference]  # server globals
     err, fields = _lock_in_submit_turn(
@@ -879,6 +885,10 @@ def _claim_submit_turn(
         turn_system_context)
     if isinstance(err, str):  # the idle reaper released the lease after the precheck; nothing was written
         return _slot_refusal(rid, sid, session, original, params, err, internal_hosted_submit), {}, None
+    if writer and err is None:  # the host rebuilt it: this input's note names the text that runs
+        from gateway.written import take_host_prompt
+        take_host_prompt(session.get("_host_prompts"), original)
+        _note_host_prompt(session, text, writer[0])  # ty: ignore[unresolved-reference]  # server globals
     return err, fields, text
 
 
@@ -904,6 +914,8 @@ def _(rid, params: dict) -> dict:
            if isinstance(title_preview, str) and title_preview.strip() else {}),
         **({REPLY_METADATA_KEY: reply_to} if reply_to else {}),
     } or None
+    from gateway.session_display import client_display
+    display_metadata = client_display(display_metadata, text)
     if (stopped := _typed_stop_phrase_response(rid, text, sid)) is not None:
         return stopped
     if params.get("interrupted"):
@@ -949,10 +961,9 @@ def _(rid, params: dict) -> dict:
     # share of replies.
     turn_system_context = _turn_system_context(params.get("system_context"))
     has_truncation = any(params.get(k) is not None for k in _TRUNCATION_PARAMS)
+    from gateway.written import take_host_prompt
     if has_truncation and isinstance(text, str):
-        # A rewind replays what the transcript shows: re-expand a skill invocation or
-        # `/work fix it` sends nine literal chars.
-        text = _expand_skill_invocation_for_replay(text, str(session.get("session_key") or ""))
+        text = _replayed_text(session, text)  # ty: ignore[unresolved-reference]  # server globals
     turn_isolation = _session_uses_compute_host(session, _load_dashboard_process_isolation_config())
     if internal_hosted_submit and turn_isolation:
         return _err(rid, 4121, "hosted room turns do not support isolated compute workers yet")
@@ -992,6 +1003,7 @@ def _(rid, params: dict) -> dict:
             # turn's session["turn_system_context"]); same-context text submits merge, others stay separate.
             system_context=turn_system_context)
         if busy_response is not None:
+            take_host_prompt(session.get("_host_prompts"), text)
             return busy_response
     raw_rebind_ids = params.get("rebind_survivor_row_ids")
     requested_rebind_ids = (
@@ -1025,6 +1037,7 @@ def _(rid, params: dict) -> dict:
         if not isolated_response.get("error"):
             # The truncation already happened inline above (memory + DB).
             isolated_response["result"].update(survivor_fields)
+            take_host_prompt(session.get("_host_prompts"), text)
             return isolated_response
         # An ordinal/id alone is not consent. A client that carries a leftover ordinal into an ORDINARY
         # submit sends a request that is indistinguishable, field by field, from a real rewind — same
@@ -1695,6 +1708,9 @@ def _side_agent_args(rid, params, prefix):
     text, parent = params.get("text", ""), params.get("session_id", "")
     if not text:
         return None, None, None, None, _err(rid, 4012, "text required")
+    from agent.redact_cards import mask_user_message_content
+    with _session_home_scope(session):  # ty: ignore[unresolved-reference]  # method_ctx binds server globals
+        text = mask_user_message_content(text)
     return session, text, parent, f"{prefix}_{uuid.uuid4().hex[:6]}", None
 
 

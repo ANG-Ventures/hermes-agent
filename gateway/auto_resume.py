@@ -40,6 +40,7 @@ from agent.message_metadata import UNANSWERED_VOICE_NOTE_KEY  # noqa: F401  (re-
 from hermes_cli.config import cfg_get
 from session_rules.recovery import DANGLING_NOTICES, RENAMED_MEMORY_TOOLS, is_projected_orphan
 from session_rules.tool_outcomes import is_unfinished_tool_result
+from session_rules.turns import STEER_DISPLAY_KIND
 
 logger = logging.getLogger(__name__)
 
@@ -336,7 +337,8 @@ def _is_nonempty_human_message(row: dict[str, Any]) -> bool:
 
 
 def _turn_segment(messages: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
-    rows = [row for row in messages if isinstance(row, dict)]
+    """The last turn's rows. A mid-turn steer neither opens a turn nor is evidence about one, so it is left out."""
+    rows = [row for row in messages if isinstance(row, dict) and row.get("display_kind") != STEER_DISPLAY_KIND]
     start = 0
     for index, row in enumerate(rows):
         if _is_nonempty_human_message(row):
@@ -655,7 +657,7 @@ def _tool_name(call: Any) -> tuple[str | None, str | None]:
 
 
 def assess_interrupted_turn(
-    messages: Iterable[dict[str, Any]],
+    messages: Iterable[dict[str, Any]], *, before_first_call: bool = False,
 ) -> InterruptedTurnAssessment:
     """Classify a persisted interrupted-turn tail conservatively.
 
@@ -664,8 +666,14 @@ def assess_interrupted_turn(
     ambiguous and therefore prompt-only.
     """
 
-    rows = _turn_segment(messages)
+    # The durable claim's watermark already bounds the turn. A later observed
+    # user row must not hide an unanswered tool call inside that interval.
+    rows = list(messages) if before_first_call else _turn_segment(messages)
     turn_rowid = _stable_turn_rowid(rows)
+    if turn_rowid is None and before_first_call and all(
+            row.get('role') in ('user', 'system', 'session_meta') and not row.get('tool_calls') for row in rows):
+        # A durable claim supplies the checkpoint even before the first model response.
+        return InterruptedTurnAssessment(turn_rowid=None, auto_eligible=True)
     if turn_rowid is None:
         return InterruptedTurnAssessment(
             turn_rowid=None,

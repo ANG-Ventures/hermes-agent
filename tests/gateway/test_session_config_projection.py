@@ -82,8 +82,12 @@ def test_model_options_uses_frozen_selection_without_composer_global_writes(tmp_
                 assert (await rpc(ws, 'model.options', session_id=sid, refresh='yes'))['error']['message'] == 'invalid_params'
                 other_url = desc['api_origin'].replace('http:', 'ws:') + '/api/ws?token=other-controls-actor'
                 async with connect(other_url) as other:
-                    shared = await rpc(other, 'model.options', session_id=sid)
-                    current = await rpc(ws, 'model.options', session_id=sid)
+                    for _ in range(20):  # a background refresh can add a model between the two reads
+                        shared = await rpc(other, 'model.options', session_id=sid)
+                        current = await rpc(ws, 'model.options', session_id=sid)
+                        if shared.get('result') == current.get('result'):
+                            break
+                        await asyncio.sleep(.25)
                     assert shared.get('result', {}).get('model') == 'frozen-picker', shared
                     assert shared['result'] == current['result']
                     assert 'loopback-only' not in json.dumps(shared)

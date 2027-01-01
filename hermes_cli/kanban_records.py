@@ -22,7 +22,7 @@ import sqlite3
 import sys
 import tempfile
 import time
-from typing import Any, Callable, Iterator, Optional, TypeVar
+from typing import Any, Callable, Iterable, Iterator, Optional, TypeVar
 
 from hermes_cli import record_switch
 
@@ -54,8 +54,9 @@ def _leave_room(conn: sqlite3.Connection, path: Optional[str]) -> None:
         raise sqlite3.OperationalError("the board file or its disk is almost full")
 
 
-def failed(name: str, exc: BaseException) -> None:
-    _log.warning("kanban records: %s failed in shadow, its rows are rolled back (%s: %s)", name, type(exc).__name__, exc)
+def failed(name: str, exc: BaseException, mode: str = "shadow") -> None:
+    _log.warning("kanban records: %s failed in %s, its rows are rolled back (%s: %s)", name, mode,
+                 type(exc).__name__, exc)
 
 
 def _own_transaction(conn: sqlite3.Connection, path: Optional[str], fn: Callable[[], object], journals: bool) -> None:
@@ -165,6 +166,7 @@ def prepare(name: str, fn: Callable[[], Optional[T]]) -> Optional[T]:
 # board write, so a verb that journals before its record holds its lines until the commit.
 _AT_COMMIT: contextvars.ContextVar[bool] = contextvars.ContextVar("kanban_journal_at_commit", default=False)
 _LEFT: contextvars.ContextVar[Optional[list]] = contextvars.ContextVar("kanban_records_left_review", default=None)
+_RESUMED: contextvars.ContextVar[Optional[set]] = contextvars.ContextVar("kanban_records_resumed", default=None)
 
 
 @contextlib.contextmanager
@@ -178,10 +180,12 @@ def journal_at_commit(conn: sqlite3.Connection) -> Iterator[None]:
     at_commit = _AT_COMMIT.set(_AT_COMMIT.get() if conn.in_transaction else "on" in record_switch.modes().values())
     outer = _LEFT.get()
     left = _LEFT.set([] if outer is None else outer)
+    resumed_now = _RESUMED.set(set() if outer is None else _RESUMED.get())
     try:
         yield
         moved = [] if outer is not None else _LEFT.get() or []
     finally:
+        _RESUMED.reset(resumed_now)
         _LEFT.reset(left)
         _AT_COMMIT.reset(at_commit)
     if moved:
@@ -205,6 +209,17 @@ def left_review(task_id: str) -> bool:
         return False
     left.append(task_id)
     return True
+
+
+def mark_resumed(task_id: str) -> None:
+    """The running verb takes the card back to its review. Its event comes last, after a comment that may hold a verdict."""
+    cards = _RESUMED.get()
+    if cards is not None:
+        cards.add(task_id)
+
+
+def resumed(task_id: str) -> bool:
+    return task_id in (_RESUMED.get() or ())
 
 
 def end_named(task_id: str) -> None:
@@ -320,7 +335,7 @@ def caller_proof() -> tuple[str, str]:
     worker = ident.worker_ancestor_profile()
     if worker:
         return worker, "worker_run"
-    if ident.is_operator_label(who):
+    if ident.needs_operator_proof(who):
         return who, "operator" if ident.operator_label_proven(who) else "unverified"
     return who, "machine"
 
@@ -338,9 +353,12 @@ def comment_proof(author: str, *, run_id: Optional[int], grant_id: Optional[str]
         return "worker_run"
     if author.startswith(ident.UNVERIFIED_AUTHOR_PREFIX):
         return "unverified"
-    if not ident.is_operator_label(author):
-        return "machine"
-    return "operator" if ident.operator_label_proven(author) else "unverified"
+    if ident.is_operator_label(author):
+        return "operator" if ident.operator_label_proven(author) else "unverified"
+    # Another name of an operator (``apollo/operator``): as the actor stamp has it, only the token proves that one.
+    from hermes_cli import kanban_actors, kanban_db as kb
+
+    return "operator" if kanban_actors.resolve(author).operator and kb._operator_token_state() == "ok" else "machine"
 
 
 def own_run(conn: sqlite3.Connection, task_id: str) -> Optional[int]:
@@ -413,6 +431,16 @@ def placement_attrs_for_edit(conn: sqlite3.Connection, task_id: str):
     return read_attrs(conn, task_id, "requires", "host", "reach")
 
 
+def placement_edit_view(conn: sqlite3.Connection, task_id: str):
+    """``(rows, pairs taken out by hand)`` for a check that runs before a body edit, or None in legacy body mode."""
+    rows = placement_attrs_for_edit(conn, task_id)
+    if rows is None:
+        return None
+    from hermes_cli.kanban_db_attrs import removed_by_hand
+    with _reading("task_attrs"):
+        return rows, removed_by_hand(conn, task_id)
+
+
 def ready_requirements(conn: sqlite3.Connection) -> dict:
     """Every claimable card's placement, without loading the cards: the gate asks on each tick."""
     from hermes_cli.kanban_db_attrs import batch_requirements
@@ -431,6 +459,16 @@ def card_facts(conn: sqlite3.Connection, task_id: str) -> Optional[dict[str, Any
     return dict(row) if row is not None else None
 
 
+def typed(cls: type[T], names: Iterable[str], row: Iterable[Any], **extra: Any) -> T:
+    """One row of a ``SELECT *`` as ``cls``. Builds of different age share a board, and the newest one adds its columns
+    when it opens it: a column ``cls`` does not have is left out."""
+    values = dict(zip(names, row))
+    if dataclasses.is_dataclass(cls):
+        known = {f.name for f in dataclasses.fields(cls)}
+        values = {name: value for name, value in values.items() if name in known}
+    return cls(**values, **extra)
+
+
 def read_everywhere(cls: type[T], table: str, tail: str, args: tuple) -> list[T]:
     """``cls`` rows (the table's columns plus ``board``) from every board. ``tail`` is the SQL after the table name."""
     from hermes_cli import kanban_db as kb
@@ -446,7 +484,7 @@ def read_everywhere(cls: type[T], table: str, tail: str, args: tuple) -> list[T]
                 continue   # an abandoned board directory with no card has no record either
             cur = conn.execute(f"SELECT * FROM {table} {tail}", args)
             names = [c[0] for c in cur.description]
-            out += [cls(**dict(zip(names, row)), board=slug) for row in cur]
+            out += [typed(cls, names, row, board=slug) for row in cur]
     return out
 
 

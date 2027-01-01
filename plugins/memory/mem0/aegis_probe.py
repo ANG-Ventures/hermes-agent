@@ -4,8 +4,11 @@ Run as a module in the Aegis profile environment. Without --apply-aegis no
 profile is opened. On failure stop; use the printed document ID and ledger to
 reconcile before cleanup. An error that is not the probe's own is named by its
 class and the step it came in. Never print server responses or stored text.
+
+--chain cleans up after itself, also after a failure: PASS or FAIL per step, then PROBE=ok|fail.
 """
 import argparse
+import contextlib
 import json
 import time
 import uuid
@@ -14,6 +17,7 @@ from . import Mem0MemoryProvider, atomic_delete, capture_queue
 
 
 BEFORE, AFTER = "solar", "tidal"
+_LATE_S = 120   # a save without an answer may still land; longer than the client waits for a retain
 
 
 class _ProbeProvider(Mem0MemoryProvider):
@@ -22,9 +26,16 @@ class _ProbeProvider(Mem0MemoryProvider):
         # The planted turn goes straight to the drain's synchronous add below.
         return None
 
+    def _bgr_ledger(self, record):
+        """--chain corrects as the background reviewer does; its made-up text is no review and is kept nowhere."""
+
 
 class _Stop(Exception):
     pass
+
+
+class _Failed(Exception):
+    """A step of --chain that has printed its FAIL line."""
 
 
 def _check(ok, why):
@@ -200,14 +211,200 @@ def _run_edit(at):
     print("PASS edit=1 old_hidden=1 history=2 undo=1 cleanup=2 history_after_erase=1")
 
 
+@contextlib.contextmanager
+def _step(name):
+    try:
+        yield
+    except (Exception, KeyboardInterrupt) as exc:  # health: allow BLE001 -- as in main(); what was planted is erased next
+        print(f"FAIL {name}: {exc if isinstance(exc, _Stop) else type(exc).__name__}", flush=True)
+        raise _Failed from None
+    print(f"PASS {name}", flush=True)
+
+
+def _settled(client, mid):
+    """The inspection of a memory that the store is no longer writing."""
+    until = time.monotonic() + _LATE_S
+    while (snap := _inspect(client, mid))["queued"]:
+        _check(time.monotonic() < until, "a save is still open")
+        time.sleep(1)
+    return snap
+
+
+def _is_gone(client, mid):
+    snap = _inspect(client, mid)
+    return not any(snap[k] for k in ("stored", "facts", "live", "queued"))
+
+
+class _Chain:
+    """Three wordings of one made-up memory, each the correction of the one before, and an unrelated one."""
+
+    def __init__(self, provider):
+        self.p, self.client = provider, provider._get_client()
+        self.label = "zq" + uuid.uuid4().hex[:10]
+        about = f"Decision of today about the house project {self.label}: the"
+        self.texts = [f"{about} observatory shed {self.label} will be powered only by {w} energy." for w in (BEFORE, AFTER, "geothermal")]
+        self.beside = f"{about} ferry model {self.label} gets a blue hull."
+        self.ids = [self._id(t) for t in self.texts]
+        self.other = self._id(self.beside)
+        # What remember() saves, without waiting, when it does not find the text that wording 1 or 2 replaces.
+        self.unlinked = [self._id(f'{new} (Supersedes: "{old}")') for old, new in zip(self.texts, self.texts[1:])]
+        self.tried = []       # the ids this run may have written; no other id is ever erased
+        self.sent = ()        # a save that was not seen to land has one of these ids
+        self.taken = False    # the store, or the queue of a maintenance window, said it has that save
+
+    def _id(self, text):
+        scope = self.p._write_filters("deliberate")
+        return capture_queue.conclude_idem_key(scope["user_id"], scope["agent_id"], text, self.client._target)
+
+    def unused(self):
+        """Before the first save: a memory that is already at one of the ids is not the probe's."""
+        used = [i for i in (*self.ids, self.other, *self.unlinked) if not _is_gone(self.client, i)]
+        _check(not used, f"already in the store, nothing was sent: {' '.join(used)}")
+
+    def save(self, text):
+        self.sent = mid, = (self._id(text),)
+        self.tried.append(mid)
+        self.client.add([{"role": "user", "content": text}], **self.p._write_filters("deliberate"), infer=False, wait=True)
+        snap = _settled(self.client, mid)
+        self.sent = ()
+        _check(snap["stored"] and snap["live"] == snap["facts"] >= 1, "the store kept no fact of a save")
+
+    def correct(self, n):
+        """Wording ``n`` replaces the one before it."""
+        old, self.sent = self.ids[n - 1], (self.ids[n], self.unlinked[n - 1])
+        self.tried += self.sent
+        said = self.p.remember(self.texts[n], supersedes=self.texts[n - 1])
+        self.taken = "error" not in said
+        _check((said.get("retired") or {}).get("id") == old, f"the correction did not replace the old text (verdict {said['verdict']})")
+        self.sent = ()
+        self.tried.remove(self.unlinked[n - 1])   # it was saved under its own id
+        new, was = _settled(self.client, self.ids[n]), _settled(self.client, old)
+        _check(new["live"] >= 1 and was["stored"] and not was["live"], "not the new text alone is live")
+
+    def delete(self, **token):
+        return json.loads(self.p.handle_tool_call("memory_delete", {"memory_id": self.ids[-1], "delete_linked": True, **token}))
+
+    def preview(self):
+        def state():
+            return [[_inspect(self.client, i)[k] for k in ("stored", "facts", "live")] for i in (*self.ids, self.other)]
+        before, said = state(), self.delete()
+        shown = [(r["id"], r["live"]) for r in said.get("preview", ())]
+        _check(said.get("dry_run") is True and shown == list(zip(self.ids, (False, False, True))), "the preview is not the three, oldest first")
+        _check(said.get("confirm_token"), "no confirm_token")
+        _check(state() == before, "the preview changed a memory")
+        return said["confirm_token"]
+
+    def confirm(self, token):
+        said = self.delete(confirm_token=token)
+        rows = said.get("results", [])
+        for r in rows:
+            if key := r.get("operation_key") or r.get("receipt", {}).get("operation_key"):
+                print(f"erase operation_key={uuid.UUID(key)}", flush=True)
+        _check([(r["id"], r["outcome"]) for r in rows] == [(i, "deleted") for i in self.ids] and not said.get("error")
+               and not any("warning" in r for r in rows), "not all three were confirmed as deleted; check ledger")
+        _check((said["deleted"], said["linked_deleted"]) == (3, 2), "wrong counts in the reply")
+
+    def _landed(self):
+        with contextlib.suppress(Exception):  # a failed read is no answer: asked again until the time is over
+            return any(snap["stored"] or snap["queued"] for snap in (_inspect(self.client, i) for i in self.sent))
+        return False
+
+    def _others(self, known):
+        """Documents with the made-up label that this probe did not write, as far as it knows: named, never erased."""
+        page = self.client._request("GET", f"{self.client._bank_path}/documents", params={"q": self.label, "limit": 50})
+        return [d["id"] for d in page["items"] if d["id"] not in known]
+
+    def _erase(self, mid):
+        """True when nothing is left of ``mid``."""
+        try:
+            snap = _settled(self.client, mid)
+            if snap["stored"]:
+                _change(self.p, self.client, mid, "erase", snap["facts"])
+            return _is_gone(self.client, mid)
+        except Exception:  # health: allow BLE001 -- the others are erased all the same; this one is named by the caller
+            return False
+
+    def erase_rest(self):
+        until = time.monotonic() + _LATE_S
+        while self.sent and not (landed := self._landed()) and time.monotonic() < until:
+            time.sleep(1)
+        left = [mid for mid in self.tried if not self._erase(mid)]
+        why = [f"LEFT BEHIND {' '.join(left)}"] if left else []
+        if self.sent and self.taken and not landed:
+            why.append(f"A SAVE MAY STILL LAND as one of {' '.join(self.sent)}")
+        try:
+            if others := self._others(self.tried):
+                why.append(f"NOT ERASED, the label is in it but it may not be the probe's: {' '.join(others)}")
+        except Exception as exc:  # health: allow BLE001 -- what is known to be left must be named all the same
+            why.append(f"the search for the label failed ({type(exc).__name__})")
+        _check(not why, "; ".join(why))
+
+
+def _start_chain():
+    p = _provider("aegis-chain-" + uuid.uuid4().hex, lambda step: None)
+    _check(p._pin_user_id and p._atomic_delete() and p._destructive_enabled and p._supersedes_retires() and not p._window_open(),
+           "need writable pinned Aegis, hindsight_atomic_delete, supersedes_retires, destructive tools and no maintenance")
+    # At worst the linked delete sends three that are not confirmed, and then all four are erased one by one.
+    for op, needed in (("forget", 2), ("delete", 7)):
+        _check(p._velocity_count(op, strict=True) + needed <= p._destructive_cfg[f"max_{op}_per_hour"], "hourly budget")
+    chain = _Chain(p)
+    print(f"probe_label={chain.label} probe_documents={','.join(chain.ids)} unrelated={chain.other}", flush=True)
+    chain.unused()
+    return chain
+
+
+def _prove_chain(chain):
+    with _step("save a memory and an unrelated one"):
+        chain.save(chain.texts[0])
+        chain.save(chain.beside)
+    for n in (1, 2):
+        with _step(f"correction {n} replaces the text before it"):
+            chain.correct(n)
+    with _step("the preview names the three, gives a token and erases nothing"):
+        token = chain.preview()
+    with _step("the delete with the token confirms all three"):
+        chain.confirm(token)
+    with _step("all three are erased"):
+        _check(all(_is_gone(chain.client, i) for i in chain.ids), "a memory of the chain is still there")
+    with _step("the unrelated memory is still there"):
+        snap = _inspect(chain.client, chain.other)
+        _check(snap["stored"] and snap["live"] == snap["facts"] >= 1, "the unrelated memory was changed")
+
+
+def _run_chain():
+    """A made-up memory, corrected twice, goes with ``delete_linked``: previewed, confirmed, read back. True when every step passed."""
+    ok = True
+    try:
+        with _step("Aegis profile, switches and hourly budget"):
+            chain = _start_chain()
+    except _Failed:   # nothing was sent
+        return False
+    try:
+        _prove_chain(chain)
+    except _Failed:
+        ok = False
+    try:
+        with _step("erase the rest; nothing made-up is left"):
+            chain.erase_rest()
+    except _Failed:
+        ok = False
+    return ok
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--apply-aegis", action="store_true", help="retain, hide and erase the synthetic turn")
-    parser.add_argument("--edit", action="store_true", help="with --apply-aegis: prove memory_update on one made-up save instead")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--edit", action="store_true", help="with --apply-aegis: prove memory_update on one made-up save instead")
+    mode.add_argument("--chain", action="store_true", help="with --apply-aegis: prove a confirmed linked delete on one made-up chain instead")
     args = parser.parse_args(argv)
     if not args.apply_aegis:
         print("OFF: pass --apply-aegis to write one synthetic turn")
         return 0
+    if args.chain:
+        ok = _run_chain()
+        print(f"PROBE={'ok' if ok else 'fail'}", flush=True)
+        return 0 if ok else 1
     steps = ["open the profile"]
     try:
         (_run_edit if args.edit else _run)(steps.append)

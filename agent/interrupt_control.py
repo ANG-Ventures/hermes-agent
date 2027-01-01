@@ -403,10 +403,11 @@ def note_model_response(agent) -> None:
 
 
 def _undispatched_steer_rows(agent) -> list:
-    """``[(stage_id, row, parts)]``: transcript rows built from a drain that carried a ticketed steer,
-    appended to ``messages`` but not yet carried by a dispatched model request (``note_model_dispatch``
-    clears it). ``stage_id`` lives on ``row[_STEER_STAGE_KEY]`` until dispatch or take-back so copies
-    made by pre-dispatch pruning still match."""
+    """``[(stage_id, row, parts)]``: transcript rows built from a steer drain, or from a redirect drain that
+    carried a ticket (a plain redirect is saved at once, with the draft it corrects), appended to
+    ``messages`` but not yet carried by a dispatched model request (``note_model_dispatch`` clears it).
+    ``stage_id`` lives on ``row[_STEER_STAGE_KEY]`` until dispatch or take-back so copies made by
+    pre-dispatch pruning still match."""
     return vars(agent).setdefault("_steer_undispatched_rows", [])
 
 
@@ -469,12 +470,12 @@ def _join_shared_words(agent, row: Optional[dict] = None) -> None:
     agent._opener_mark = True
 
 
-def _stage_drained_row(agent, drain_attr: str, expected_text: str, row: dict) -> None:
+def _stage_drained_row(agent, drain_attr: str, expected_text: str, row: dict, *, plain: bool) -> None:
     with _ic_lock(agent, "_pending_steer_lock"):
         drained, parts = vars(agent).get(drain_attr, (None, None))
         if drained == expected_text and any(part.shared for part in parts or ()):
             _join_shared_words(agent, row)
-        if drained == expected_text and parts and any(part.ticket is not None for part in parts):
+        if drained == expected_text and parts and (plain or any(part.ticket is not None for part in parts)):
             seq = vars(agent).get("_steer_stage_seq", 0) + 1
             vars(agent)["_steer_stage_seq"] = seq
             row[_STEER_STAGE_KEY] = seq
@@ -482,29 +483,32 @@ def _stage_drained_row(agent, drain_attr: str, expected_text: str, row: dict) ->
 
 
 def stage_steer_row(agent, steer_text: str, row: dict) -> None:
-    """Record the row a drain of *steer_text* became, when that drain held a ticketed steer: until a
-    request carrying it is dispatched, ``take_back_undispatched_steers`` can still return it unread."""
-    _stage_drained_row(agent, "_steer_last_drain", steer_text, row)
+    """Record the row a drain of *steer_text* became: until a request carrying it is dispatched,
+    ``take_back_undispatched_steers`` can still return it unread."""
+    _stage_drained_row(agent, "_steer_last_drain", steer_text, row, plain=True)
 
 
 def stage_redirect_row(agent, redirect_text: str, row: dict) -> None:
-    """Record the row a redirect drain of *redirect_text* became, using its own drain slot so a
-    subsequent tool-tail steer drain cannot clobber it."""
-    _stage_drained_row(agent, "_redirect_last_drain", redirect_text, row)
+    """Record the row a redirect drain of *redirect_text* became, when it held a ticket, using its own
+    drain slot so a subsequent tool-tail steer drain cannot clobber it."""
+    _stage_drained_row(agent, "_redirect_last_drain", redirect_text, row, plain=False)
 
 
-def detach_undispatched_steer_rows(agent, messages: list) -> list[dict]:
+def detach_undispatched_steer_rows(agent, messages: list, *, ticketed_only: bool = False) -> list[dict]:
     """Temporarily pull the trailing unpersisted suffix starting at the first staged steer/redirect
     row out of ``messages`` before compaction, pruning, or intermediate checkpoint flushes, so
     rotating compaction neither persists an unsent correction prematurely nor reorders simultaneous
-    steer + redirect rows."""
+    steer + redirect rows. ``ticketed_only`` pulls nothing unless an owner can still withdraw one of the rows: a
+    plain steer ahead of a plain redirect must not hold the redirect's save back. With such a row, a plain steer
+    ahead of it goes too: it is as unread."""
     detached: list[dict] = []
     with _ic_lock(agent, "_pending_steer_lock"):
-        staged = _undispatched_steer_rows(agent)
-        if not staged:
+        staged = [entry for entry in _undispatched_steer_rows(agent) if _is_row_unpersisted(entry[1])]
+        withdrawable = any(part.ticket is not None for _sid, _row, parts in staged for part in parts)
+        if not staged or (ticketed_only and not withdrawable):
             return detached
-        stage_ids = {sid for sid, row, _parts in staged if _is_row_unpersisted(row)}
-        row_ids = {id(row) for _sid, row, _parts in staged if _is_row_unpersisted(row)}
+        stage_ids = {sid for sid, _row, _parts in staged}
+        row_ids = {id(row) for _sid, row, _parts in staged}
         first_idx = next(
             (
                 i for i, msg in enumerate(messages)
@@ -527,14 +531,34 @@ def reattach_undispatched_steer_rows(messages: list, detached: list[dict]) -> li
     return messages
 
 
-def note_model_dispatch(agent) -> None:
+def _unowned_steer_prefix(staged: list, messages: list) -> list:
+    """``messages`` up to the first staged row with a ticket, when an unpersisted staged row without one is
+    in there; else empty."""
+    ticketed = {sid: any(part.ticket is not None for part in parts) for sid, _row, parts in staged}
+    unsaved = False
+    for index, msg in enumerate(messages):
+        stage_id = msg.get(_STEER_STAGE_KEY) if isinstance(msg, dict) else None
+        if ticketed.get(stage_id):
+            return messages[:index] if unsaved else []
+        unsaved = unsaved or (stage_id in ticketed and _is_row_unpersisted(msg))
+    return messages[:] if unsaved else []
+
+
+def note_model_dispatch(agent, messages: Optional[list] = None, conversation_history: Optional[list] = None) -> None:
     """The dispatch boundary: a model request carrying every staged steer row is going out, so none of
-    them may be handed back (re-running one would duplicate a correction the model may have read)."""
+    them may be handed back (re-running one would duplicate a correction the model may have read).
+
+    With *messages*, the plain steers among them are saved before this returns: nobody else holds their text, so
+    a process killed during the request would lose it. A ticketed row, and what follows it, waits for the turn's
+    next save: its owner still has the text."""
     with _ic_lock(agent, "_pending_steer_lock"):
         staged = _undispatched_steer_rows(agent)
+        unsaved = _unowned_steer_prefix(staged, messages or [])
         for _stage_id, row, _parts in staged:
             row.pop(_STEER_STAGE_KEY, None)
         staged.clear()
+    if unsaved:  # not _persist_session: it drops the scaffolding this request carries from the live list
+        agent._flush_messages_to_session_db(unsaved, conversation_history)
 
 
 def take_back_undispatched_steers(agent, messages: list) -> int:
@@ -542,10 +566,12 @@ def take_back_undispatched_steers(agent, messages: list) -> int:
     budget exit, preflight break, or rate-limit exit landed after the drain): take the row out of
     ``messages`` and put its steers back in the buffer, tickets unread, so the owner's settlement
     returns each transfer to its queue place and it runs once. A row already persisted stays (its
-    text is in the transcript; re-running it would duplicate it). Returns the number of rows taken
-    back."""
+    text is in the transcript; re-running it would duplicate it). So does a row with no ticket when the
+    user's Stop is pending: the Stop drops the buffer, and nobody could withdraw the text from there.
+    Returns the number of rows taken back."""
     taken = 0
     with _ic_lock(agent, "_pending_steer_lock"):
+        stopped = is_user_stop(agent)  # under the lock: a Stop that landed while this waited for it counts
         staged = _undispatched_steer_rows(agent)
         restored: list = []
         for stage_id, row, parts in staged:
@@ -554,8 +580,11 @@ def take_back_undispatched_steers(agent, messages: list) -> int:
                  if isinstance(m, dict) and (m is row or m.get(_STEER_STAGE_KEY) == stage_id)),
                 None,
             )
-            if index is None or not _is_row_unpersisted(messages[index]) or not _is_row_unpersisted(row):
+            stays = stopped and all(part.ticket is None for part in parts)
+            if index is None or stays or not _is_row_unpersisted(messages[index]) or not _is_row_unpersisted(row):
                 row.pop(_STEER_STAGE_KEY, None)
+                if index is not None:
+                    messages[index].pop(_STEER_STAGE_KEY, None)
                 continue
             messages[index].pop(_STEER_STAGE_KEY, None)
             row.pop(_STEER_STAGE_KEY, None)
@@ -675,6 +704,7 @@ class InterruptControlMixin:
     """interrupt()/hard_interrupt()/clear_interrupt()/steer()/redirect() (see module docstring)."""
 
     _tool_interrupt_reason: Optional[str]  # cleared by _reset_interrupt_flags; declared for the type checker
+    _hard_interrupt_requested: threading.Event  # set by a hard cancel; declared for the type checker
     _turn_user_intervened: bool  # set per turn by reset_intervention / _note_input_joined
     _turn_input_joined_at: float = 0.0  # when the newest message joined the turn; 0.0 = none did
 
@@ -1088,6 +1118,22 @@ class InterruptControlMixin:
         """Accept steers again: a new turn is starting on this agent."""
         with _ic_lock(self, "_pending_steer_lock"):
             self._steer_closed = False
+
+    def _open_for_next_turn(self) -> bool:
+        """This cached agent is handed its next turn: it accepts steers again, and an interrupt that reached
+        it after its last loop had ended (a message that came while the reply was still being delivered) is
+        dropped. True when one was. Nothing could name this turn before now, so that interrupt is the ended
+        turn's: left set, the session turn lease read it as "stop before this turn starts" and the message
+        that raised it never ran (on Codex, whose session keeps the interrupt in an event of its own, the
+        next turn was never started). A hard stop (a person's Stop) is kept."""
+        self._open_steer()
+        if self._interrupt_requested is not True or self._hard_interrupt_requested.is_set():
+            return False
+        self.clear_interrupt()
+        _drop_interrupt = _ic_codex_method(self, "drop_interrupt")
+        if _drop_interrupt is not None:
+            _drop_interrupt()
+        return True
 
     def _drain_leftover_steer(self) -> Optional[str]:
         """The turn finalizer's drain: return and clear the ticketless steers (they become the next user

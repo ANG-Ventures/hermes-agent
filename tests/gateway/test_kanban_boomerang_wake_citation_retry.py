@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 
 import pytest
 
@@ -17,7 +18,7 @@ from gateway import kanban_boomerang_wake as ah
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_ruling_citation as krc
 from tests.gateway.test_kanban_boomerang_wake_dispatch import (  # noqa: F401 -- env is a fixture
-    _REAL_RUN_ENTRY, _card, _claimed_entry, _resolved, _verdict, _worker_close, env)
+    _REAL_RUN_ENTRY, _card, _claimed_entry, _human_handback, _raw_event, _resolved, _verdict, _worker_close, env)
 
 # The refusal text in hermes-home scripts/lints/ruling-citation-lint.py ``refusal`` (one claim pattern is enough).
 _CHECKER = r'''
@@ -68,7 +69,7 @@ def _receipts(tid) -> list:
 
 
 def _warnings(env) -> list:
-    return [s for s in env["adapter"].sent if "⚠️" in s or "boomerang-wake failed" in s]
+    return [s for s in env["adapter"].sent if "⚠️" in s or s.startswith("boomerang-wake ")]
 
 
 def test_refused_comment_is_retried_once_and_the_corrected_comment_lands(env, lint):
@@ -349,3 +350,37 @@ def test_cancel_wins_and_attachment_store_fails_logs_the_loss(env, lint, caplog)
     assert len(lost) == 1 and tid in lost[0] and entry["delegation_id"] in lost[0]
     asyncio.run(ah._lost(env["runner"], dict(state.get_claim(entry["key"])), "timeout", state))
     assert len(env["adapter"].handled) == 1
+
+
+@pytest.mark.parametrize("refused", ["by_the_lint", "once"])
+def test_a_refused_why_waits_comment_leaves_its_fields_on_the_receipt_and_the_handback(env, lint, refused):
+    """t_836e46bb: the receipt commits, so the wake ends handled; the comment was the only carrier of the fields."""
+    tid = _card(env)
+    _human_handback(tid, 3520)
+    _raw_event(tid, "review_deadman", {})
+    entry = _claimed_entry(env, tid, row="review_deadman", kind="review_deadman")
+    flips = "the merge, which is Ace's call" if refused == "by_the_lint" else "lint is green"
+    fields = f"PR: open, red on lint; last operator action: none; flips when: {flips}"
+    add, failed = kb.add_comment, []
+
+    def busy_once(*args, **kwargs):
+        if not failed:
+            failed.append(args)
+            raise sqlite3.OperationalError("database is locked")
+        return add(*args, **kwargs)
+
+    if refused == "once":
+        env["monkeypatch"].setattr(kb, "add_comment", busy_once)
+    _run_children(env, entry, [_verdict(entry, "comment_why_waits", summary="the finding", why_waits={
+        "pr_state": "open, red on lint", "last_operator_action": "none", "flips_when": flips})])
+
+    claim = ah.BoomerangWakeState().get_claim(entry["key"])
+    assert (claim["state"], claim["outcome"]) == (ah.STATE_TERMINAL, "comment_why_waits")
+    with kb.connect_closing() as conn:
+        (receipt,) = [e.payload for e in kb.list_events(conn, tid) if e.kind == ah.RECEIPT_KIND]
+        (comment,) = [c.body for c in kb.list_comments(conn, tid) if c.author == ah.AUTHOR]
+    assert receipt["comment_failed"] and receipt["why_waits"] == fields
+    assert env["adapter"].sent == [f"boomerang handled {tid} (review_deadman): the finding ({fields})"]
+    # The lint refuses the fields in any comment: the card then keeps the summary alone, as before.
+    said = "the finding" if refused == "by_the_lint" else f"the finding ({fields})"
+    assert comment == f"boomerang: review_deadman {said} (delegation {entry['delegation_id']})"

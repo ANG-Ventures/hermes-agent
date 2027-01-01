@@ -25,24 +25,41 @@ from urllib.parse import urlsplit
 from aiohttp import web
 
 from agent.i18n import t
+from fabric.connector.buffer import Buffer
 from fabric.connector.core.auth import LinkRefused
 from fabric.connector.core.server import ConnectorServer, Frame, Link
 from fabric.connector.discord.inbound import InboundEvent, Sink
 from gateway.config import Platform
 from gateway.platforms.base import SendResult, _prefix_within_utf16_limit, unauthorized_action_notice
-from gateway.platforms.event import clean_attachment_filename
+from gateway.platforms.event import MessageType
 from gateway.relay.adapter_discord_interaction import RelayDiscordInteractionMixin
-from gateway.relay.media import MEDIA_MAX_BYTES
+from gateway.relay.media import MEDIA_MAX_BYTES, filename_from_header
 from gateway.slash_access import _coerce_id_list
 
 logger = logging.getLogger(__name__)
 
 #: The operations :class:`DiscordOutbound` carries out, for ``discord_descriptor``.
-DISCORD_OPS = ("send", "edit", "typing", "follow_up", "send_media", "prompt", "react", "thread_create")
+DISCORD_OPS = ("send", "edit", "delete", "typing", "follow_up", "send_media", "prompt", "prompt_close", "react",
+               "thread_create")
 
 # The adapter's "send_path_degraded" makes a session host's ledger wait for the *relay* to reconnect, but here the
 # relay is up and Discord is not. The word "network" makes the host retry, then its ledger redeliver on a timer.
 _DISCORD_DOWN = "the connector's network connection to Discord is down"
+#: A reply's last edit whose continuation Discord refused: the adapter calls that a success.
+_PART_NOT_POSTED = "a continuation of the reply was not posted"
+#: An edit the holder does not carry out: its link was replaced by a newer one, or a newer edit of the message
+#: is here already. Written into a link that went dark, it would land after the edit that finished the reply.
+_LINK_REPLACED = "the edit came on a link that a newer one has replaced"
+_EDIT_SUPERSEDED = "a newer edit of the message is already here"
+#: Messages whose newest edit is remembered, newest kept.
+_EDITS_KEPT = 512
+#: A part of a reply that Discord refused is posted again this long after each refusal, then given up.
+_PART_AGAIN_S = (1.0, 2.0, 4.0)
+INCOMPLETE_LINE = "⚠️ The reply above is incomplete: Discord refused a part of it, and it was not posted."
+_NOT_OUR_CHAT = "not a chat a message of this bot came from, nor one its config names"
+#: "network", as above: the host tries again and then owes the reply. Any other refusal it answers with one
+#: plain-text message cut at 3,500 characters, which counts as the reply.
+_CHAT_NOT_LOOKED_UP = "not sent: Discord gave no answer, over the network, on whose chat this is"
 _MEDIA_PATH = "/relay/media/"
 _UPLOAD_KEEP_S = 3600.0
 _TYPING_EVERY_S = 5.0  # the adapter's own refresh; a host sends a frame every 2 s
@@ -66,6 +83,7 @@ class _Command:
 
     session_key: str
     interaction: Any
+    expired: bool = False  # its token was never usable
     answer: asyncio.Future[Optional[str]] = field(default_factory=lambda: asyncio.get_running_loop().create_future())
 
     def settle(self, text: Optional[str]) -> bool:
@@ -85,7 +103,21 @@ _SENT_KEPT = 512
 
 def _answer(result: SendResult) -> dict[str, Any]:
     error = _DISCORD_DOWN if result.error == "send_path_degraded" else result.error
-    return {"success": result.success, "message_id": result.message_id, "error": error}
+    answer = {"success": result.success, "message_id": result.message_id, "error": error}
+    if not result.success and isinstance(result.raw_response, dict) and result.raw_response.get("undelivered_chunks"):
+        # Some parts of the reply are posted and the rest certainly is not: the host must not count it
+        # delivered, and must not send it again as one cut plain-text message under the same key. (After a
+        # timeout nothing is known: the host sends the reply again under its key, and the nonces sort it out.)
+        answer["partial_overflow"] = True
+    return answer
+
+
+@dataclass
+class _Edits:
+    """The edits of one message: one at a time, and none older than the newest that came."""
+
+    newest: int = -1
+    one_at_a_time: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 def _target(action: Frame) -> str:
@@ -95,30 +127,85 @@ def _target(action: Frame) -> str:
 class DiscordOutbound:
     """Serves *server*'s outbound frames with *adapter*. Build it before ``server.start`` and ``adapter.connect``."""
 
-    def __init__(self, adapter: Any, server: ConnectorServer, now: Callable[[], float] = time.monotonic) -> None:
+    def __init__(self, adapter: Any, server: ConnectorServer, now: Callable[[], float] = time.monotonic,
+                 chats: Optional[Buffer] = None) -> None:
         self._adapter, self._server, self._now = adapter, server, now
+        #: Says which chats a message came from (``Buffer.knows_chat``). Without one, none did.
+        self._chats = chats if chats is not None else Buffer()
+        self._edits: OrderedDict[str, _Edits] = OrderedDict()  # by message id
         self._ops: dict[str, Callable[[Frame], Awaitable[dict[str, Any]]]] = {
-            "send": self._send, "edit": self._edit, "typing": self._typing, "follow_up": self._follow_up,
-            "send_media": self._send_media, "prompt": self._prompt, "react": self._react,
-            "thread_create": self._thread_create}
+            "send": self._send, "edit": self._edit, "delete": self._delete, "typing": self._typing,
+            "follow_up": self._follow_up, "send_media": self._send_media, "prompt": self._prompt,
+            "prompt_close": self._prompt_close, "react": self._react, "thread_create": self._thread_create}
         self._albums: dict[str, _Album] = {}
         self._commands: OrderedDict[str, _Command] = OrderedDict()  # by interaction id
         self._sent: OrderedDict[str, asyncio.Future[SendResult]] = OrderedDict()  # by send_key
         self._typing_at: dict[str, float] = {}
         self._heard: Any = None
         self._uploads = Path(tempfile.mkdtemp(prefix="connector-uploads-"))
+        receipt = adapter._archived_thread_receipt
+
+        async def receipt_in_our_chat(channel: Any, target: str, content: str, reply_to: Optional[str],
+                                      metadata: Optional[dict[str, Any]]) -> None:
+            # The adapter says in the parent channel that an archived thread refused a reply: only where the
+            # holder may post at all.
+            parent_id = adapter._get_parent_channel_id(channel) or (metadata or {}).get("parent_chat_id")
+            if parent_id and not await self._is_our_chat(str(parent_id)):
+                logger.warning("connector: no receipt in chat %s for the reply archived thread %s refused: %s",
+                               parent_id, target, _NOT_OUR_CHAT)
+                return
+            await receipt(channel, target, content, reply_to, metadata)
+        adapter._archived_thread_receipt = receipt_in_our_chat
         server.outbound = self.handle
         server.app.router.add_post("/relay/media", self._receive_file)
         self._listen_for_presses()
 
-    async def handle(self, _link: Link, frame: Frame) -> dict[str, Any]:
+    async def handle(self, link: Link, frame: Frame) -> dict[str, Any]:
         action = frame["action"]
-        carry_out = self._ops.get(str(action.get("op")))
+        op = str(action.get("op"))
+        carry_out = self._ops.get(op)
         if carry_out is None:
             return _failed(f"unsupported op {action.get('op')}")
         if self._adapter._client is None:
             return _failed(_DISCORD_DOWN)
+        for chat_id in {str(one) for one in (action.get("chat_id"), (action.get("metadata") or {}).get("thread_id"))
+                        if one}:
+            ours = await self._is_our_chat(chat_id)
+            if ours is None:
+                return _failed(_CHAT_NOT_LOOKED_UP)
+            if not ours:
+                logger.warning("connector: %s to chat %s refused, asked on link %s: %s", op, chat_id, link.name,
+                               _NOT_OUR_CHAT)
+                return _failed(f"{op}: {_NOT_OUR_CHAT}")
+        if op == "edit" and not self._server.is_current(link):
+            logger.warning("connector: edit of message %s refused, asked on link %s: %s", action.get("message_id"),
+                           link.name, _LINK_REPLACED)
+            return _failed(_LINK_REPLACED)
         return await carry_out(action)
+
+    async def _is_our_chat(self, chat_id: str) -> Optional[bool]:
+        """Whether the holder may act in *chat_id*: a chat or thread a message of this bot came from, one the
+        profile's config names (allowed and free-response channels, the home channel), a thread of such a
+        channel, or the DM of a user the config allows. Whoever has the link secret could otherwise post
+        wherever the token reaches: other guilds, strangers' DMs. None: Discord could not be asked just now."""
+        adapter = self._adapter
+        home = getattr(adapter.config, "home_channel", None)
+        named = {*adapter._get_allowed_channels(), *adapter._discord_free_response_channels(),
+                 *([str(home.chat_id)] if home is not None else [])} - {"*"}
+        if self._chats.knows_chat(chat_id) or chat_id in named:
+            return True
+        try:
+            channel = await adapter._resolve_channel(chat_id)
+        except Exception as failed:  # health: allow BLE001 -- whatever failed, the chat is not known: nothing is sent
+            if isinstance(failed, ValueError) or getattr(failed, "status", None) in (403, 404):
+                return False  # no such chat, or not the bot's to see
+            logger.warning("connector: chat %s could not be looked up, nothing is sent there: %r", chat_id, failed)
+            return None
+        parent = getattr(channel, "parent_id", None)
+        if parent is not None and (self._chats.knows_chat(str(parent)) or str(parent) in named):
+            return True
+        recipient = getattr(channel, "recipient", None)
+        return recipient is not None and str(recipient.id) in set(adapter._allowed_user_ids) - {"*"}
 
     # -- text ---------------------------------------------------------------------------------------------------------
     async def _send(self, action: Frame) -> dict[str, Any]:
@@ -134,15 +221,43 @@ class DiscordOutbound:
                     self._sent[key].set_result(SendResult(success=True))
                 return {"success": True}
         if not key:
-            return _answer(await self._adapter.send(action["chat_id"], action["content"], reply_to=reply_to,
-                                                    metadata=metadata))
+            return _answer(await self._send_whole(action, reply_to, metadata))
         # One reply, whatever try of it this is. A try this holder has posted, or is posting, answers the next
         # one: the gateway sends again when it never heard the answer. After a restart of this holder the
         # reply's nonce does the same at Discord, for the few minutes Discord remembers one.
+        return await self._once(key, lambda: self._send_whole(action, reply_to, {**metadata, "send_key": key}))
+
+    async def _send_whole(self, action: Frame, reply_to: Any, metadata: dict[str, Any]) -> SendResult:
+        """The adapter's send of a reply, delivered only when every part of it is posted. A part Discord refused
+        is posted again (``_PART_AGAIN_S``); one that still is not gets ``INCOMPLETE_LINE`` in the chat, and the
+        answer is a failure that names the parts as partly posted."""
+        adapter, chat_id = self._adapter, action["chat_id"]
+        result = await adapter.send(chat_id, action["content"], reply_to=reply_to, metadata=metadata)
+        for wait in _PART_AGAIN_S:
+            raw = result.raw_response if isinstance(result.raw_response, dict) else {}
+            if result.success or not raw.get("undelivered_chunks"):
+                break
+            await asyncio.sleep(wait)
+            again = await adapter._resume_partial_send(chat_id, result, reply_to=reply_to, metadata=metadata)
+            if again is None:
+                break
+            result = again
+        raw = result.raw_response if isinstance(result.raw_response, dict) else {}
+        if not result.success and raw.get("undelivered_chunks"):
+            logger.error("connector: %d of %d parts of a reply to chat %s were not posted: %s",
+                         len(raw["undelivered_chunks"]), raw.get("total_chunks"), _target(action), result.error)
+            thread = {"thread_id": metadata["thread_id"]} if metadata.get("thread_id") else None
+            told = await adapter.send(chat_id, INCOMPLETE_LINE, metadata=thread)
+            if not told.success:
+                logger.error("connector: not said in chat %s that the reply is incomplete: %s", _target(action),
+                             told.error)
+        return result
+
+    async def _once(self, key: str, post: Callable[[], Awaitable[SendResult]]) -> dict[str, Any]:
+        """The answer to *post*, made once for *key*: a later try of the same key gets the first one's answer."""
         posting = self._sent.get(key)
         if posting is None:
-            posting = self._sent[key] = asyncio.ensure_future(self._adapter.send(
-                action["chat_id"], action["content"], reply_to=reply_to, metadata={**metadata, "send_key": key}))
+            posting = self._sent[key] = asyncio.ensure_future(post())
             while len(self._sent) > _SENT_KEPT:
                 self._sent.popitem(last=False)
         try:
@@ -154,12 +269,65 @@ class DiscordOutbound:
         return _answer(result)
 
     async def _edit(self, action: Frame) -> dict[str, Any]:
-        # The frame does not say whether this is the last edit. The adapter would cut an oversized preview short and
-        # report success; refused, the host sends the text it has not shown yet as a new message.
-        if len(self._adapter.format_message(action["content"])) > self._adapter.MAX_MESSAGE_LENGTH:
+        # A reply's last edit says so (``finalize``): the adapter then posts what does not fit the message as
+        # continuations, once for its key: the host makes it again when it never heard the answer. Any other
+        # edit it would cut short and report success; refused, the host sends the text it has not shown yet as
+        # a new message.
+        last = action.get("finalize") is True
+        if not last and len(self._adapter.format_message(action["content"])) > self._adapter.MAX_MESSAGE_LENGTH:
             return _failed("the edit does not fit one Discord message")
-        return _answer(await self._adapter.edit_message(action["chat_id"], action["message_id"], action["content"],
-                                                        metadata=action.get("metadata")))
+
+        seq = action.get("edit_seq") if isinstance(action.get("edit_seq"), int) else None
+        edits = self._edits.setdefault(str(action["message_id"]), _Edits())
+        self._edits.move_to_end(str(action["message_id"]))
+        while len(self._edits) > _EDITS_KEPT:
+            self._edits.popitem(last=False)
+
+        async def edit() -> SendResult:
+            # Each frame is its own task, and Discord answers them in no order: one edit of a message at a
+            # time, and an edit that a newer one overtook while it waited is not made.
+            def overtaken() -> Optional[SendResult]:
+                if seq is None or seq >= edits.newest:
+                    return None
+                logger.warning("connector: edit %d of message %s refused: %s (%d)", seq, action["message_id"],
+                               _EDIT_SUPERSEDED, edits.newest)
+                return SendResult(success=False, message_id=str(action["message_id"]), error=_EDIT_SUPERSEDED)
+
+            if seq is not None:
+                edits.newest = max(edits.newest, seq)
+            if (refused := overtaken()) is not None:
+                return refused
+            async with edits.one_at_a_time:
+                return overtaken() or await carried_out()
+
+        async def carried_out() -> SendResult:
+            metadata = action.get("metadata")
+            if last and key:  # the adapter posts the continuations under it, once at Discord too
+                metadata = {**(metadata or {}), "send_key": key}
+            result = await self._adapter.edit_message(action["chat_id"], action["message_id"], action["content"],
+                                                      finalize=last, metadata=metadata)
+            raw = result.raw_response
+            if last and result.success and isinstance(raw, dict) and raw.get("partial_overflow"):
+                # Not all of the reply is shown: the host must not count it delivered. It sends the reply whole.
+                return SendResult(success=False, message_id=result.message_id, error=_PART_NOT_POSTED)
+            return result
+        key = str(action.get("send_key") or "")
+        answer = await self._once(key, edit) if last and key else _answer(await edit())
+        return {**answer, "partial_overflow": True} if answer.get("error") == _PART_NOT_POSTED else answer
+
+    async def _delete(self, action: Frame) -> dict[str, Any]:
+        """Delete a message of the bot's (a host removes the cut beginning of a streamed reply it then posts
+        whole). Discord lets a bot that may manage messages delete anyone's: one the bot did not write is
+        refused here."""
+        try:
+            channel = await self._adapter._resolve_channel(_target(action))
+            message = await channel.fetch_message(int(action["message_id"]))
+            if message.author.id != self._adapter._client.user.id:
+                return _failed("delete: not a message of the bot's")
+            await message.delete()
+        except Exception as exc:  # health: allow BLE001 -- best-effort, as the adapter's own delete: a failure is said
+            return _failed(f"delete: {exc}")
+        return {"success": True}
 
     async def _typing(self, action: Frame) -> dict[str, Any]:
         """One POST. The adapter's ``send_typing`` starts a loop that only ``stop_typing`` ends, and no frame says
@@ -184,13 +352,22 @@ class DiscordOutbound:
 
         As without a relay, that is the answer a busy session gives at once. A command the host runs as a turn is
         answered in the channel; the host marks a turn's start with a reaction on the event's message id.
+
+        A command Discord let expire before it was deferred has no private reply, so its answer goes to the channel. It
+        is named by its interaction id all the same: a host that restarts before it acknowledged the command gets it
+        again, and knows it by that id only.
         """
         async def take(inbound: InboundEvent) -> None:
             event = inbound.event
-            if not event.suppress_public_echo:  # the adapter sets it on a slash command it has deferred
+            deferred = event.suppress_public_echo  # the adapter sets it on a slash command it has deferred
+            expired = (event.message_type is MessageType.COMMAND and not event.message_id
+                       and not event.prompt_response)  # neither a typed command nor a press on a button
+            if not (deferred or expired):
                 return await sink(inbound)
             interaction = event.raw_message
-            command = _Command(inbound.session_key, interaction)
+            command = _Command(inbound.session_key, interaction, expired=not deferred)
+            if not deferred:
+                command.settle(None)
             inbound.wire["message_id"] = str(interaction.id)  # the host names it in what it sends for this command
             self._commands[str(interaction.id)] = command
             if len(self._commands) > _COMMANDS_KEPT:
@@ -204,7 +381,13 @@ class DiscordOutbound:
         return take
 
     async def _follow_up(self, action: Frame) -> dict[str, Any]:
-        command = next((c for c in reversed(self._commands.values()) if c.session_key == action["session_key"]), None)
+        # The session's newest command whose token works. A thread's session is shared, the answer is private to whoever
+        # gave the command, and the frame does not say whose it is: any expired command after it must be the same user's.
+        given = [c for c in reversed(self._commands.values()) if c.session_key == action["session_key"]]
+        command = next((c for c in given if not c.expired), None)
+        if command is not None and any(c.interaction.user.id != command.interaction.user.id
+                                       for c in given[:given.index(command)]):
+            command = None
         if command is None or action["kind"] != "discord.interaction_token":
             return _failed("no such capability for this session")
         if command.settle(action["content"]):
@@ -232,7 +415,7 @@ class DiscordOutbound:
             if len(data) > MEDIA_MAX_BYTES:
                 return web.json_response({"error": "file too large"}, status=413)
         path = await asyncio.to_thread(
-            self._store, clean_attachment_filename(request.headers.get("X-Media-Filename")) or "file", bytes(data))
+            self._store, filename_from_header(request.headers.get("X-Media-Filename")) or "file", bytes(data))
         return web.json_response({"id": self._server.media.put(path), "size": len(data)})
 
     def _store(self, name: str, data: bytes) -> Path:
@@ -326,8 +509,29 @@ class DiscordOutbound:
                     "view": view}, None
 
         self._albums.pop(_target(action), None)
-        return _answer(await self._adapter._send_prompt(action["chat_id"], action.get("metadata"), build,
-                                                        fail_log="relay prompt"))
+        # One card for one prompt id, whatever try of it this is: the host asks again when it never heard the
+        # answer, and a second card would leave the first one's buttons dead.
+        return await self._once(f"prompt:{action['prompt_id']}", lambda: self._adapter._send_prompt(
+            action["chat_id"], action.get("metadata"), build, fail_log="relay prompt"))
+
+    async def _prompt_close(self, action: Frame) -> dict[str, Any]:
+        """Switch off the buttons of a question its host says is answered, as the adapter's own card does when
+        pressed. The host says so: a press it refused (someone else's question) leaves them on."""
+        import discord
+
+        try:
+            channel = await self._adapter._resolve_channel(_target(action))
+            message = await channel.fetch_message(int(action["message_id"]))
+            view = discord.ui.View(timeout=None)
+            for row in message.components:
+                for button in row.children:
+                    view.add_item(discord.ui.Button(label=button.label, style=button.style,
+                                                    custom_id=button.custom_id, disabled=True))
+            view.stop()
+            await message.edit(view=view)
+        except Exception as exc:  # health: allow BLE001 -- the host has the answer whatever Discord says here
+            return _failed(f"prompt_close: {exc}")
+        return {"success": True}
 
     @staticmethod
     def _card_title(action: Frame) -> str:

@@ -16,11 +16,12 @@ from __future__ import annotations
 
 import os
 import sqlite3
+from bisect import bisect_right
 from contextlib import closing, suppress
 from pathlib import Path
 
 from hermes_cli.sqlite_safe_read import connect_tracked, has_live_connection
-from persistence.core.admin import SessionCopyWhole, SessionFileFetch
+from persistence.core.admin import SessionCopyWhole, SessionFileFetch, SessionFileFolded, SessionFileRecord
 from persistence.core.errors import (
     CopyNotWhole, PersistenceError, SessionFileDamaged, SessionFileMissing, SessionFileRefused)
 from sqlite_support import read_only_db_uri
@@ -47,17 +48,60 @@ def fetch_from(root: Path) -> SessionFileFetch:
     """Fetch a session's file from its place under ``root`` (a home, or a snapshot of one) with the backup API:
     a read, which takes one consistent snapshot of a file a gateway is writing and never blocks its writer."""
     def fetch(session_id: str, dest: Path) -> bool:
-        source = session_file.path_for(Path(root), session_id)
-        if session_file.look(source) is None:
-            return False
-        if not _safe_copy_db(source, dest):
-            raise SessionFileRefused("unknown", f"{source} is there and could not be copied; nothing was changed")
-        return True
+        return _taken(session_file.path_for(Path(root), session_id), dest)
 
     return fetch
 
 
-def named_in(db_path: Path, *, live: bool = False, strict: bool = False) -> list[str]:
+def _dropped(dest: Path) -> None:
+    for side in ("", *_SIDES, "-journal"):
+        with suppress(FileNotFoundError):
+            os.unlink(f"{dest}{side}")
+
+
+def _taken(source: Path, dest: Path) -> bool:
+    """Copy ``source`` to ``dest``; False when it is not there, or was moved while it was copied: SQLite opens a WAL by
+    name, so such a copy may lack the last turns."""
+    before = session_file.look(source)
+    if before is None:
+        return False
+    copied = _safe_copy_db(source, dest)
+    after = session_file.look(source)
+    if after is None or (after.st_dev, after.st_ino) != (before.st_dev, before.st_ino):
+        _dropped(dest)
+        return False
+    if not copied:
+        raise SessionFileRefused("unknown", f"{source} is there and could not be copied; nothing was changed")
+    return True
+
+
+def fetch_moved(root: Path, copy: Path, since_ns: int) -> SessionFileFetch:
+    """``fetch_from`` for a home that goes on while it is copied: when the file at the session's place is not the one
+    ``copy`` names (its block and heat), or none is there, that very file is looked for among those moved into
+    ``sessions/.trash`` since ``since_ns``, when the copy was begun: a fold and the sweep after it put it there, and it
+    holds all the copy needs. When it is not there either, the answer is that of the place alone."""
+    named: dict[str, SessionFileRecord] = {}
+
+    def fetch(session_id: str, dest: Path) -> bool:
+        if not named:
+            with suppress(sqlite3.Error, PersistenceError):
+                named.update((record.session_id, record) for record in session_move.registry(AdminFile(copy)))
+        wanted, place = named.get(session_id), session_file.path_for(Path(root), session_id)
+        there = _taken(place, dest)
+        if wanted is None or wanted.generation is None or (there and session_move.record_of(dest) == wanted):
+            return there
+        for path, was in session_file.aside_since(Path(root), since_ns):
+            if was == place:
+                _dropped(dest)
+                if _taken(path, dest) and session_move.record_of(dest) == wanted:
+                    return True
+        _dropped(dest)
+        return _taken(place, dest)
+
+    return fetch
+
+
+def named_in(db_path: Path, *, live: bool = False, strict: bool = False, alone: bool = False) -> list[str]:
     """The sessions the copy at ``db_path`` says are in files of their own, in one statement on a read-only
     connection; the ``-wal`` and ``-shm`` that connection made beside the copy are taken away again. With ``live``
     the file is a home's own store, not a copy: another process may have opened it meanwhile, so what the read
@@ -69,11 +113,14 @@ def named_in(db_path: Path, *, live: bool = False, strict: bool = False) -> list
     sessions are in files is not one that names none. Its reason is ``registry`` once the column is seen, and
     ``unread`` when the copy could not be read that far (locked, a rollback journal it would have to play back,
     a folder that takes no ``-shm``): the caller of a copy it took byte for byte may then keep it with every
-    session file beside it, as it did before."""
+    session file beside it, as it did before. With ``alone`` (and ``live``) a store that has no ``-wal``, ``-shm``
+    or ``-journal`` beside it, so that no connection is open on it and the file is whole by itself, is read as
+    that one file (``immutable``): the read makes nothing beside a store nobody has open."""
     made = [] if live else [side for side in _SIDES if not os.path.lexists(f"{db_path}{side}")]
+    alone = alone and live and not any(os.path.lexists(f"{db_path}{side}") for side in (*_SIDES, "-journal"))
     seen = False
     try:
-        with closing(connect_tracked(read_only_db_uri(db_path), uri=True, tracking_path=db_path,
+        with closing(connect_tracked(read_only_db_uri(db_path) + ("&immutable=1" if alone else ""), uri=True, tracking_path=db_path,
                                      connect_fn=sqlite3.connect)) as conn:
             seen = "file_state" in {row[1] for row in conn.execute("PRAGMA table_info('sessions')")}
             return [row[0] for row in conn.execute(_NAMED)] if seen else []
@@ -122,6 +169,10 @@ class _Fetched:
                 with suppress(FileExistsError):
                     os.mkdir(directory, 0o700)
                     self.directories.append(directory)
+                if os.path.islink(directory):  # it leads out of the copy's folder, to a home: nothing is put or removed there
+                    raise CopyNotWhole(session_id, "staging", (
+                        f"{directory} is a link, so it is not a folder of the copy's own and the file of session "
+                        f"{session_id!r} was not fetched through it"))
             if os.path.lexists(dest):  # not a folder of the copy's own: a home's file is never folded from here
                 raise CopyNotWhole(session_id, "staging", f"{dest} is already there, so the file of session "
                                                           f"{session_id!r} was not fetched to it")
@@ -201,6 +252,64 @@ def _sealed(db_path: Path) -> None:
                 os.unlink(f"{db_path}{side}")
 
 
+def _record(reader: sqlite3.Connection, session_id: str) -> SessionFileRecord:
+    return SessionFileRecord(session_id, session_file.block_of(reader), session_file.heat_of(reader))
+
+
+def _still_held(reader: sqlite3.Connection) -> frozenset[tuple[int, int, int]]:
+    """``(version, mark, messages)`` for each version the file still keeps a mark of and holds every message of as it
+    was: none was rewritten since (a row stamped later than it came in), and ``messages`` is how many of the rows that
+    are here had come in by then. A file at that version that holds more had one that was deleted since."""
+    came_in, rewritten = [], []
+    for created, version in reader.execute("SELECT created, version FROM session_copy_rows"):
+        came_in.append(created)
+        if version > created:
+            rewritten.append((created, version))
+    came_in.sort()
+    rewritten.sort()
+    total = reader.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+    held, at, lost_until = set(), 0, 0
+    for version, mark in reader.execute("SELECT version, mark FROM session_copy_marks ORDER BY version"):
+        while at < len(rewritten) and rewritten[at][0] <= version:
+            lost_until, at = max(lost_until, rewritten[at][1]), at + 1
+        if version >= lost_until:
+            held.add((version, mark, total - len(came_in) + bisect_right(came_in, version)))
+    return frozenset(held)
+
+
+def _folded(path: Path, session_id: str) -> SessionFileFolded:
+    """What was folded, by the fetched file's own word. One that cannot say it is held to be no file's: every file
+    of the session is then carried beside the copy."""
+    try:
+        with closing(session_file.open_reader(path, session_id)) as reader:
+            reader.execute("BEGIN")
+            return SessionFileFolded(_record(reader, session_id), _still_held(reader))
+    except (sqlite3.Error, PersistenceError, LookupError, TypeError, ValueError):
+        return SessionFileFolded(SessionFileRecord(session_id, None, None), frozenset())
+
+
+def held_in(path: Path, folded: SessionFileFolded, *, live: bool = False) -> bool:
+    """Whether the file at ``path`` is the one ``folded`` names, at a version the folded file went through and still
+    held every message of (``_still_held``): the copy it was folded into then holds what this file holds. False for
+    any other file, for an earlier version with a message deleted or rewritten since, and for one that cannot show it.
+    With ``live`` the file lies in a home, where another process may have opened it meanwhile: what the read left
+    beside it stays, as any reader's does; beside any other file it is taken away again."""
+    made = [] if live else [side for side in _SIDES if not os.path.lexists(f"{path}{side}")]
+    try:
+        with closing(session_file.open_reader(path, folded.record.session_id)) as reader:
+            reader.execute("BEGIN")
+            at = reader.execute("SELECT c.version, m.mark, (SELECT COUNT(*) FROM messages) FROM session_copy_clock c "
+                                "JOIN session_copy_marks m ON m.version = c.version").fetchone()
+            record = _record(reader, folded.record.session_id)
+        return record.generation is not None and record == folded.record and at is not None and tuple(at) in folded.marks
+    except (sqlite3.Error, PersistenceError, LookupError, TypeError, ValueError, OSError):
+        return False
+    finally:
+        for side in made:
+            with suppress(OSError):
+                os.unlink(f"{path}{side}")
+
+
 def make_whole_file(db_path: Path, fetch: SessionFileFetch) -> SessionCopyWhole:
     """``make_whole`` for the copy at ``db_path``, whatever its name: the folder it lies in is the copy's own."""
     db_path = Path(db_path)
@@ -215,10 +324,11 @@ def make_whole_file(db_path: Path, fetch: SessionFileFetch) -> SessionCopyWhole:
         for session_id in named:
             fetched.take(session_id, fetch)
         rows = _fold_each(AdminFile(db_path, read_only=False), named)
+        files = tuple(map(_folded, fetched.files, named))
     finally:
         fetched.remove()
     _sealed(db_path)
-    return SessionCopyWhole(tuple(named), rows)
+    return SessionCopyWhole(tuple(named), rows, files)
 
 
 def make_whole(copy_dir: Path, fetch: SessionFileFetch) -> SessionCopyWhole:

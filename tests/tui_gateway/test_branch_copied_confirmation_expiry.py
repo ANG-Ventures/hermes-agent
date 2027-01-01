@@ -68,6 +68,21 @@ def _warm(history):
     return {"session_key": "s1", "history": history, "history_lock": threading.RLock()}
 
 
+@pytest.mark.parametrize("writer", WRITERS)
+@pytest.mark.parametrize("cold", [False, True])
+def test_copied_confirmation_is_never_fresh_on_a_branch_whose_parent_was_deleted(tmp_path, monkeypatch, writer, cold):
+    db = open_store(tmp_path)
+    try:
+        _parent(db, 5)
+        history = _branch(db, writer, monkeypatch)
+        db.sessions.delete("P", media_root=str(tmp_path / "media"))
+        assert db.sessions.get("s1").parent_session_id is None
+        wire = _first_request_wire(_resume_session(db, "restore", monkeypatch) if cold else _warm(history), monkeypatch)
+        assert CONFIRMATION not in wire and SENTINEL in wire
+    finally:
+        db.close()
+
+
 def _type_on_branch(db, history, age):
     """The person types a new approval on the branch after it was made (stored and live, as a turn leaves it)."""
     now = time.time()

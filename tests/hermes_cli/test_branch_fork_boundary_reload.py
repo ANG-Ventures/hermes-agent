@@ -6,7 +6,7 @@ import subprocess
 from persistence.authority.bindings import local_session_id
 from persistence.conversation.messages import NewMessage, TranscriptRead, TranscriptView
 from persistence.conversation.sessions import SessionOrder, SessionQuery, SessionWindow, TitleSource
-from persistence.sqlite.authority._mutation_publish import branch_in_transaction
+from persistence.sqlite.authority._mutation_publish import BranchCopy, branch_in_transaction
 from persistence.sqlite.conversation._store.local import POLICY_PREFIX
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_seed import seed_session
@@ -39,10 +39,11 @@ def test_canonical_branch_persists_fork_after_row_id_and_first_branch_message_ac
             "policy": {"source": "desktop", "model": "test-model", "cwd": str(tmp_path)},
         }
         holder = db._bound_store().holder()
+        copy = BranchCopy(holder)
         def _run_branch(conn):
-            conn.execute("INSERT INTO state_meta(key, value) VALUES(?, ?)", (POLICY_PREFIX + parent_id, json.dumps(receipt)))
-            return branch_in_transaction(holder, conn, parent_id, {})[1]
-        result = holder._execute_write(_run_branch)
+            conn.execute("INSERT OR REPLACE INTO state_meta(key, value) VALUES(?, ?)", (POLICY_PREFIX + parent_id, json.dumps(receipt)))
+            return branch_in_transaction(holder, conn, parent_id, {}, copy=copy)
+        result = copy.run(_run_branch)[1]
         child_id = result["branched_session_id"]
 
         copied = db.messages.read_transcript(child_id, TranscriptRead(view=TranscriptView.ALL))

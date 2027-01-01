@@ -66,15 +66,16 @@ import signal
 import stat
 import sys
 import threading
-from itertools import pairwise
+from itertools import chain, pairwise
 from pathlib import Path
-from typing import Callable, Iterator, Optional
+from typing import Callable, Iterable, Iterator, Optional
 
 from approval.detection.bounded_scan import parse_python, scan_clock, scan_within_limit  # scan_clock: for a guards module loaded before an in-place update
 from approval.detection.parser_budget import ScanTimeExceeded, check_time
 from approval.detection.scan_limits import refuse_without_room
 from cron import script_reader
-from cron.lifecycle_substitutions import _OPENING_QUOTES, _local_substitution_bodies, _open_quote_start
+from cron.lifecycle_shell_groups import grouped_commands
+from cron.lifecycle_substitutions import _OPENING_QUOTES, _local_substitution_bodies, _open_quote_start, quotable_hit, quotes_only_secret_free
 
 logger = logging.getLogger(__name__)
 
@@ -1208,11 +1209,14 @@ _CLOUD_PLACEHOLDER_MARKERS = script_reader.CLOUD_PLACEHOLDER_MARKERS
 
 
 def _resolve_lenient(path: Path) -> Path:
-    """``path.resolve(strict=False)``, falling back to *path* on OSError (unreadable/long) or
-    ValueError (embedded NUL from decoded binary tokenized as a path) — never crash the guard."""
+    """``path.resolve(strict=False)``, falling back to *path* on OSError (unreadable/long),
+    ValueError (embedded NUL from decoded binary tokenized as a path) or RuntimeError (a symlink
+    loop, Python 3.12 and older) — never crash the guard."""
     try:
         return path.resolve(strict=False)
-    except (OSError, ValueError):
+    except RecursionError:
+        raise  # also a RuntimeError, but it says nothing about the path
+    except (OSError, ValueError, RuntimeError):
         return path
 
 
@@ -1590,8 +1594,8 @@ def _split_segments(tokens: list[str], *, keep_controls: bool = False) -> Iterat
         yield segment
 
 
-def _iter_command_segments(command: str) -> Iterator[list[str]]:
-    """Yield shell-tokenized command segments, honoring quotes and comments.
+def _iter_command_segments(command: str, *, keep_controls: bool = False) -> Iterator[list[str]]:
+    """Yield shell-tokenized command segments, honoring quotes and comments (*keep_controls*: see ``_split_segments``).
 
     A newline inside a quoted token is data, not a command separator.
     First split on logical lines (newlines outside quotes), then tokenize
@@ -1599,60 +1603,20 @@ def _iter_command_segments(command: str) -> Iterator[list[str]]:
     (unbalanced quotes), fall back to per-physical-line tokenization for
     that logical line.
     """
-    normalized = command.replace("\\\n", "")
-    logical_lines = _split_logical_lines(normalized)
-
-    for line in logical_lines:
+    for line in _split_logical_lines(command.replace("\\\n", "")):
         check_time()
-        # Try to tokenize the logical line as a whole.
         try:
-            lexer = shlex.shlex(
-                line,
-                posix=True,
-                punctuation_chars=";&|()",
-            )
-            lexer.whitespace_split = True
-            lexer.commenters = "#"
-            tokens = list(lexer)
+            tokens = _shlex_tokens(line)
         except ValueError:
-            # Fall back to per-physical-line tokenization for this logical line.
-            # This handles cases where quotes are unbalanced across lines.
             for physical_line in line.splitlines():
                 check_time()
                 try:
-                    lexer = shlex.shlex(
-                        physical_line,
-                        posix=True,
-                        punctuation_chars=";&|()",
-                    )
-                    lexer.whitespace_split = True
-                    lexer.commenters = "#"
-                    tokens = list(lexer)
+                    tokens = _shlex_tokens(physical_line)
                 except ValueError:
                     continue
-
-                segment: list[str] = []
-                for token in tokens:
-                    if token and set(token) <= _CONTROL_CHARS:
-                        if segment:
-                            yield segment
-                            segment = []
-                        continue
-                    segment.append(token)
-                if segment:
-                    yield segment
+                yield from _split_segments(tokens, keep_controls=keep_controls)
             continue
-
-        segment: list[str] = []
-        for token in tokens:
-            if token and set(token) <= _CONTROL_CHARS:
-                if segment:
-                    yield segment
-                    segment = []
-                continue
-            segment.append(token)
-        if segment:
-            yield segment
+        yield from _split_segments(tokens, keep_controls=keep_controls)
 
 
 def _executable_name(token: str) -> str:
@@ -1796,33 +1760,33 @@ def contains_launchctl_submit_command(command: str) -> bool:
     semantics; ``bootstrap`` loads an arbitrary plist), which is never safe to
     do from inside the gateway process.
     """
+    return next(refused_launchctl_arguments(command), None) is not None
+
+
+LAUNCHCTL_CALL_HIT = " as an executed launchctl call"  # follows the quoted call in a scan's hit
+
+
+def refused_launchctl_arguments(command: str) -> Iterator[list[str]]:
+    """The arguments (verb first) of each launchctl call ``contains_launchctl_submit_command`` refuses."""
     for segment in _iter_command_segments(command):
-        index = _command_token_index(segment)
-        if index is None:
+        index = _executed_command_index(segment)
+        if index is None or _executable_name(segment[index]) != "launchctl":
             continue
-        index = _peel_transparent_prefixes(segment, index)
-        if index >= len(segment):
+        arguments = segment[index + 1 :]
+        if not arguments or arguments[0].lower() not in {"submit", "bootstrap"}:
             continue
-        if _executable_name(segment[index]) == "launchctl":
-            arguments = segment[index + 1 :]
-            if arguments and arguments[0].lower() in {"submit", "bootstrap"}:
-                if arguments[0].lower() == "bootstrap" and (
-                    _bootstrap_targets_sibling_plist(arguments[1:])
-                    or _bootstrap_targets_readable_non_gateway_plist(arguments[1:])
-                ):
-                    # `launchctl bootstrap gui/<uid> <sibling>.plist` loads a
-                    # DIFFERENT gateway's job. It cannot restart-loop this
-                    # process, and it is exactly how a break-glass profile
-                    # brings a wedged sibling back up. The second predicate
-                    # covers the much more common case: bootstrapping a plist
-                    # that is ALREADY on disk and is not a gateway job at all
-                    # (reloading a fleet daemon after editing it). `submit`
-                    # stays blocked unconditionally (its label is
-                    # attacker-chosen, so the text proves nothing about the
-                    # job it creates).
-                    continue
-                return True
-    return False
+        if arguments[0].lower() == "bootstrap" and (
+            _bootstrap_targets_sibling_plist(arguments[1:])
+            or _bootstrap_targets_readable_non_gateway_plist(arguments[1:])
+        ):
+            # `launchctl bootstrap gui/<uid> <sibling>.plist` loads a DIFFERENT gateway's job. It
+            # cannot restart-loop this process, and it is exactly how a break-glass profile brings a
+            # wedged sibling back up. The second predicate covers the much more common case:
+            # bootstrapping a plist that is ALREADY on disk and is not a gateway job at all
+            # (reloading a fleet daemon after editing it). `submit` stays blocked unconditionally
+            # (its label is attacker-chosen, so the text proves nothing about the job it creates).
+            continue
+        yield arguments
 
 
 def _bootstrap_targets_sibling_plist(arguments: list[str]) -> bool:
@@ -1962,11 +1926,7 @@ def _read_plist_label_payload(path: Path) -> Optional[dict]:
 
     if _is_cloud_placeholder_path(path):
         return None
-    try:
-        resolved = path.resolve(strict=False)
-    except (OSError, ValueError):
-        resolved = path
-    if _is_cloud_placeholder_path(resolved):
+    if _is_cloud_placeholder_path(_resolve_lenient(path)):
         return None
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
     try:
@@ -2895,8 +2855,6 @@ def _targets_gateway_pid(
     return False
 
 
-
-
 _PROGRAM_VALUE_OPTION_RE = re.compile(
     r"(?:^|\s)(?:\+!|-c\b|-e\b|-x\b|-o\s|--to-command|--checkpoint-action|--exec\b|-exec\b|-execdir\b|"
     r"--pre\b|--pager\b|--compress-program|-I\s|-O\b|--ext-diff|--textconv|--filter\b|-S\b|--split-string)"
@@ -3181,14 +3139,19 @@ def _lifecycle_command_scan_with_data_exemption(text: str) -> bool:
     return _describe_lifecycle_command_with_data_exemption(text) is not None
 
 
-def _describe_direct_lifecycle_scan(command: str) -> Optional[str]:
-    """Pure-string direct scans: lifecycle regex (data-exempted) + submit. Names the hit."""
+@quotes_only_secret_free
+def _describe_direct_lifecycle_scan(command: str, quote_call: bool = True) -> Optional[str]:
+    """Pure-string direct scans: lifecycle regex (data-exempted) + submit. Names the hit.
+    ``quote_call=False`` leaves a launchctl call's arguments out: *command* is the text of a file the
+    model's backend may not be able to read."""
     hit = _describe_lifecycle_command_with_data_exemption(command)
     if hit is not None:
         return hit
-    if contains_launchctl_submit_command(command):
-        return "`launchctl submit|bootstrap` at command position"
-    return None
+    arguments = next(refused_launchctl_arguments(command), None)
+    if arguments is None:
+        return None
+    call = shlex.join(["launchctl", *arguments]) if quote_call else ""
+    return f"`{call if 0 < len(call) <= 1000 else 'launchctl submit|bootstrap'}`{LAUNCHCTL_CALL_HIT}"
 
 
 def _direct_lifecycle_scan(command: str) -> bool:
@@ -3270,11 +3233,7 @@ def _is_unscannable_non_executable_file(path: Path) -> bool:
     """
     if _is_cloud_placeholder_path(path):
         return False
-    try:
-        resolved = path.resolve(strict=False)
-    except (OSError, ValueError):
-        resolved = path
-    if _is_cloud_placeholder_path(resolved):
+    if _is_cloud_placeholder_path(_resolve_lenient(path)):
         return False
     try:
         metadata = os.stat(path)
@@ -3384,6 +3343,7 @@ def _iter_referenced_shell_scripts(
     *,
     cwd: Optional[str] = None,
     keep_oversized: bool = False,
+    segments: Optional[list[list[str]]] = None,
 ) -> Iterator[tuple[Path, bool]]:
     """Yield ``(script, by_shell)`` for scripts executed directly or through a POSIX shell
     (*by_shell*: see ``_references_at``).
@@ -3401,9 +3361,10 @@ def _iter_referenced_shell_scripts(
     purpose — peeling must never REMOVE a reference the un-peeled read would
     have found. A local script named ``./timeout`` is a script, not the
     coreutils wrapper, and reading only the peeled index would skip it.
+    *segments* replaces the segments of *command*.
     """
     effective_cwd = cwd
-    for segment in _iter_command_segments(command):
+    for segment in _iter_command_segments(command) if segments is None else segments:
         index = _command_token_index(segment)
         if index is None:
             continue
@@ -3417,9 +3378,9 @@ def _iter_referenced_shell_scripts(
             yield from _references_at(segment, peeled, effective_cwd, keep_oversized)
 
 
-def _iter_shell_command_payloads(command: str) -> Iterator[str]:
-    """Yield code passed through ``sh|bash|... -c`` for recursive scanning."""
-    for segment in _iter_command_segments(command):
+def _iter_shell_command_payloads(command: str, grouped: Iterable[list[str]] = ()) -> Iterator[str]:
+    """Yield code passed through ``sh|bash|... -c`` or ``eval`` in *command* or *grouped* for recursive scanning."""
+    for segment in chain(_iter_command_segments(command), grouped):
         index = _command_token_index(segment)
         if index is None:
             continue
@@ -3432,13 +3393,29 @@ def _iter_shell_command_payloads(command: str) -> Iterator[str]:
         index = _peel_transparent_prefixes(segment, index)
         if index >= len(segment):
             continue
+        arguments = segment[index + 1 :]
+        if segment[index] == "eval":
+            yield " ".join(arguments)
         if _executable_name(segment[index]) not in _SHELL_EXECUTABLES:
             continue
-        arguments = segment[index + 1 :]
         for arg_index, argument in enumerate(arguments[:-1]):
             if argument in {"-c", "--command"}:
                 yield arguments[arg_index + 1]
                 break
+
+
+def _iter_payloads(
+    command: str, shell_command: str, cwd: Optional[str], grouped: list[list[str]],
+) -> Iterator[tuple[str, Optional[str]]]:
+    """``(text, cwd)`` of the shell text *command* runs through a shell's ``-c`` or ``eval``, or starts as a process from
+    a python heredoc body. The body runs in one of the directories the shell's ``cd``s move through."""
+    from cron.lifecycle_read_only_bodies import python_process_commands
+
+    for payload in dict.fromkeys(_iter_shell_command_payloads(shell_command, grouped)):
+        yield payload, cwd
+    for payload in python_process_commands(command):
+        for body_cwd in _shell_cwds(shell_command, cwd):
+            yield payload, body_cwd
 
 
 def _resolve_script_directory(script_path: str) -> Optional[str]:
@@ -3571,17 +3548,18 @@ def _collect_heredoc_written_scripts(
 
 def _walk_candidates(
     command: str, shell_command: str, python_bodies: tuple[str, ...], masked_bodies: list[str],
-    cwd: Optional[str], executed: bool, soft: bool,
+    cwd: Optional[str], executed: bool, soft: bool, grouped: list[tuple[Path, bool]],
 ) -> list[tuple[Path, bool, bool, bool]]:
     """``(path, executed, by_shell, soft)`` per referenced script: executed-view paths first, then
     paths only mentioned in masked bodies. *shell_command* is *command* with its inert heredoc bodies
     masked; *python_bodies* are the python ones and *masked_bodies* the same bodies without the paths
     they provably only read. A heredoc body written to a candidate path is that script's text (see
-    the walk); a body that is only written stays documentation (#88336)."""
+    the walk); a body that is only written stays documentation (#88336). *grouped* are the scripts of the commands
+    in groups and called functions."""
     referenced_command = shell_command + "\n" + "\n".join(masked_bodies)
     candidates = [
         (path, executed, by_shell, soft)
-        for path, by_shell in _iter_referenced_shell_scripts(referenced_command, cwd=cwd)
+        for path, by_shell in chain(_iter_referenced_shell_scripts(referenced_command, cwd=cwd), grouped)
     ]
     # t_94a8d819: `_references_at` drops an OVERSIZED file without the x bit, because the shell
     # cannot run it at command position. A python body is not shell: `exec(open(p).read())` runs
@@ -3615,7 +3593,7 @@ def _walk_candidates(
                     kept.add(path)
                     candidates.append((path, executed, by_shell, soft))
     if shell_command != command:
-        # Fork: a path `_mask_read_only_python_paths` removed is a file the body provably only
+        # Fork: a path `mask_read_only_python_paths` removed is a file the body provably only
         # READS as data (#1017/#1348) — its contents are never executed, so it is not even a
         # mention. Everything else named in the raw command stays a mention candidate.
         masked_away: set = set()
@@ -3787,7 +3765,7 @@ def _sanitize_remote_script_text(
     return text, False
 
 
-# Whole-body allowlist for ``_mask_read_only_python_paths``. A deny-list of
+# Whole-body allowlist for ``lifecycle_read_only_bodies.mask_read_only_python_paths``. A deny-list of
 # rebinding shapes cannot close "a spelling is not an identity": a trusted
 # object can be mutated IN PLACE through a Load-context call that binds
 # nothing. So the mask is granted only when every node of the body is
@@ -4001,8 +3979,8 @@ def _python_body_is_mask_safe(tree: ast.AST) -> bool:
             ):
                 return False
             continue
-        if func.attr not in _MASK_SAFE_METHODS:
-            return False
+        if func.attr not in _MASK_SAFE_METHODS or (func.attr == "replace" and len(node.args) < 2):
+            return False  # `s.replace(old, new)` is text; with one argument it is `Path.replace`, which moves a file
         root = receiver
         while isinstance(root, (ast.Attribute, ast.Subscript)):
             root = root.value
@@ -4101,62 +4079,6 @@ def _mask_python_data_strings(body: str) -> str:
     for start, end in sorted(spans, reverse=True):
         raw = raw[:start] + b'"data"' + raw[end:]
     return raw.decode("utf-8")
-
-
-def _mask_read_only_python_paths(body: str) -> str:
-    """Exclude literal paths read as diagnostic data, never executable input.
-
-    Unknown Python expressions retain the conservative referenced-script scan.
-    A path handed to os.system/subprocess remains visible to that scan.
-    """
-    if not body.isascii():  # AST columns are UTF-8 byte offsets; fail closed.
-        return body
-    try:
-        tree = parse_python(body)
-    except SyntaxError:
-        return body
-    # Whole-body allowlist, not a deny-list of rebinding shapes: see
-    # _python_body_is_mask_safe for why in-place mutation defeats deny-lists.
-    if not _python_body_is_mask_safe(tree):
-        return body
-    has_path = any(
-        isinstance(node, ast.ImportFrom) and node.module == "pathlib"
-        and any(alias.name == "Path" and alias.asname is None for alias in node.names)
-        for node in ast.walk(tree)
-    )
-    lines = body.splitlines(keepends=True)
-    offsets = [0]
-    for line in lines:
-        offsets.append(offsets[-1] + len(line))
-    # Inside a mask-safe body every value is built-in data (see the allowlist
-    # note above): no callable can be reached or rebound, `subprocess.run` only
-    # takes a constant argv, and callback keywords are constants. So a file
-    # opened by a literal path can only ever be READ -- sliced, searched,
-    # printed -- never executed. Mask EVERY literal `open(...)` / `Path(...)`
-    # operand, not only the `reversed(open(..).read().splitlines())` loop and
-    # `print(Path(..).read_text())` shapes the first version recognised: on
-    # 2026-10-12 `spec = open(p).read(); print(spec[i:j])` (printing a slice
-    # of a vault spec that names a gateway unit) was blocked because its path
-    # kept the referenced-script scan, which then judged the DOCUMENT as a
-    # script (card t_4fded0bd).
-    spans = []
-    for node in ast.walk(tree):
-        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-                and node.func.id in {"open", "Path"} and node.args
-                and isinstance(node.args[0], ast.Constant)
-                and isinstance(node.args[0].value, str)
-                and node.end_lineno is not None and node.end_col_offset is not None):
-            continue
-        if node.func.id == "Path" and not has_path:
-            continue
-        if (node.func.id == "open" and len(node.args) >= 2 and isinstance(node.args[1], ast.Constant)
-                and node.args[1].value in _MASK_OPEN_WRITE_MODES):
-            continue  # a WRITTEN path stays a mention candidate for the shell walk
-        spans.append((offsets[node.lineno - 1] + node.col_offset,
-                      offsets[node.end_lineno - 1] + node.end_col_offset))
-    for start, end in sorted(spans, reverse=True):
-        body = body[:start] + "read_only_path" + body[end:]
-    return body
 
 
 def _dotted_name(node: ast.AST) -> Optional[str]:
@@ -4341,9 +4263,10 @@ def _contains_unsafe_gateway_action(
     read_remote_script: Optional[_ReadRemoteScriptFn] = None, executed: bool = True,
     source: Optional[Path] = None, read_as_data: bool = False,
     written: Optional[dict[Path, list[str]]] = None, charge: bool = True,
-    gateway_pid: Optional[int] = None, soft_refs: bool = False, rescan: bool = False,
+    gateway_pid: Optional[int] = None, soft_refs: bool = False, rescan: bool = False, output_runs: bool = False,
 ) -> bool:
-    """``source`` is the referenced file *command* was read from (None for command text);
+    """``output_runs``: what *command* prints may be run by the text that called it.
+    ``source`` is the referenced file *command* was read from (None for command text);
     ``read_as_data`` says only a python heredoc body named it (the refusal's way through).
     ``executed=False`` means *command* is the content of a file that is only MENTIONED in inert
     (masked) text: it is still scanned for a literal lifecycle command, but "could not scan" (budget,
@@ -4363,23 +4286,29 @@ def _contains_unsafe_gateway_action(
     # Before the PID check: a kill payload it rescans (`sh -c 'bash P'`) resolves P to its written body.
     written = _collect_heredoc_written_scripts(command, cwd, written)
 
-    from approval.detection.shell_heredoc import (
-        inert_python_heredoc_bodies,
-        strip_inert_heredoc_bodies,
-    )
+    from approval.detection.shell_heredoc import inert_python_heredoc_bodies, strip_inert_heredoc_bodies
+    from cron.lifecycle_read_only_bodies import (
+        output_may_run, without_paths_only_read, without_read_only_python_bodies)
+
+    output_runs = output_runs or output_may_run(command)
 
     def recurse(
         text: str, cwd: Optional[str], executed: bool, charge: bool = True, soft_refs: bool = False,
         rescan: bool = False, source: Optional[Path] = None, read_as_data: bool = False,
     ) -> bool:
-        return _contains_unsafe_gateway_action(
+        unsafe = _contains_unsafe_gateway_action(
             text, cwd=cwd, depth=depth + 1, visited=visited, budget=budget,
             read_remote_script=read_remote_script, executed=executed, source=source,
             read_as_data=read_as_data, written=written,
             charge=charge, gateway_pid=gateway_pid, soft_refs=soft_refs, rescan=rescan,
+            output_runs=output_runs,
         )
+        budget.hit = budget.hit if source else quotable_hit(budget.hit, command)
+        return unsafe
 
-    hit = _describe_direct_lifecycle_scan(command)
+    # Scripts are read from this host first, also for a remote backend whose model cannot see them.
+    quote_call = depth == 0 or budget.local_reads
+    hit = _describe_direct_lifecycle_scan(command, quote_call)
     if hit is not None:
         budget.hit = budget.hit or hit + ("" if depth == 0 else f" (in a referenced script, depth {depth})")
         return True
@@ -4403,24 +4332,31 @@ def _contains_unsafe_gateway_action(
         # strings going into it are not data (write-then-run class, R6)
         if masked_body != body and _python_write_may_run(body, shell_only):
             masked_body = body
-        hit = _describe_direct_lifecycle_scan(masked_body)
+        hit = _describe_direct_lifecycle_scan(masked_body, quote_call)
         if hit is not None:
-            budget.hit = budget.hit or hit + " (inside a python heredoc body)"
+            budget.hit = budget.hit or quotable_hit(hit + " (inside a python heredoc body)", command)
             return True
     # The walks below must see the same masked view `_direct_lifecycle_scan` sees (#110422): a
     # path or `sh -c` payload inside a provably-inert heredoc body is never shell-executed, and an
     # oversized data file mentioned there otherwise fails closed as a "script".
-    shell_command = strip_inert_heredoc_bodies(command, python_semicolon_chain=True)
-    masked_bodies = [_mask_read_only_python_paths(body) for body in python_bodies]
+    walked = without_read_only_python_bodies(command) if depth == 0 else command
+    python_bodies = inert_python_heredoc_bodies(walked, semicolon_chain=True)
+    shell_command = strip_inert_heredoc_bodies(walked, python_semicolon_chain=True)
+    masked_bodies = without_paths_only_read(command, python_bodies, output_runs)
 
-    for payload in _iter_shell_command_payloads(shell_command):
-        if recurse(payload, cwd, executed):
+    # Only text a shell runs: `if "/x/y" in names` in a python or node script is not a command.
+    grouped = grouped_commands(_iter_command_segments(shell_command, keep_controls=True)) if (
+        executed and not soft_refs) else []
+    for payload, payload_cwd in _iter_payloads(command, shell_command, cwd, grouped):
+        if recurse(payload, payload_cwd, executed):
             return True
 
     # Files the shell itself names; feeds only the refusal wording (read-as-data vs executed), so
     # it is computed after the payload walk and can never change a verdict (Apollo, #529).
+    grouped_scripts = list(_iter_referenced_shell_scripts(shell_command, cwd=cwd, segments=grouped))
     try:
-        shell_named = {path for path, _ in _iter_referenced_shell_scripts(shell_command, cwd=cwd)}
+        shell_named = {path for path, _ in chain(
+            _iter_referenced_shell_scripts(shell_command, cwd=cwd), grouped_scripts)}
     except Exception:
         shell_named = set()
 
@@ -4429,7 +4365,8 @@ def _contains_unsafe_gateway_action(
     # oversized/binary, budget) stay restricted to the executed view — a mere data mention must not
     # trip them. Executed candidates come first so a mention never starves a real script's budget.
     for script_path, candidate_executed, by_shell, soft in _walk_candidates(
-        command, shell_command, python_bodies, masked_bodies, cwd, executed and not soft_refs, soft_refs,
+        walked, shell_command, python_bodies, masked_bodies, cwd, executed and not soft_refs, soft_refs,
+        grouped_scripts,
     ):
         resolved = _resolve_lenient(script_path)
         named_as_data = script_path not in shell_named  # refusal wording only
@@ -4572,7 +4509,7 @@ def _scan_gateway_lifecycle(
             # stays total.
             hit = describe_gateway_lifecycle_command(command)
             if hit is None and contains_launchctl_submit_command(command):
-                hit = "`launchctl submit|bootstrap` at command position"
+                hit = f"`launchctl submit|bootstrap`{LAUNCHCTL_CALL_HIT}"
             return hit is not None, None, hit
 
 

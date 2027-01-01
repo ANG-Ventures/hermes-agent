@@ -13,6 +13,7 @@ import json
 import math
 import os
 import time
+import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Callable, Collection, Mapping, Optional, Sequence
@@ -486,6 +487,14 @@ class InMemoryMaintenance:
     def settle_deletes(self, session_ids: Collection[SessionId]) -> None:
         """It notes no delete."""
 
+    def while_gone(self, session_ids: Sequence[SessionId], remove: Callable[[list[SessionId]], None]) -> None:
+        if gone := [sid for sid in session_ids if self._backend.sessions.get(sid) is None]:
+            remove(gone)
+
+    def retire_archives(self, session_ids: Sequence[SessionId]) -> bool:
+        """Its deletes note the archives themselves."""
+        return False
+
     def drop_deleted_rows(self, *, budget_s: float) -> Optional[bool]:
         """Its deletes take every message with them."""
         return None
@@ -510,6 +519,23 @@ class InMemoryMaintenance:
                     marker.pop("context_forget", None)
             return {SessionId(sid): token for sid, marker in staged.authority["retired"].items()
                     if (token := marker.get("context_forget"))}
+
+    def deleted_chats(self) -> tuple[SessionId, ...]:
+        rows = self._rows()
+        with authority_state(self._backend, self._scope).transaction() as staged:
+            return tuple(SessionId(sid) for sid, marker in sorted(staged.authority["retired"].items())
+                         if marker.get("deleted") and not marker.get("pruned_since") and sid not in rows)
+
+    def came_back(self, session_ids: Collection[str]) -> set[str]:
+        rows = self._rows()
+        with authority_state(self._backend, self._scope).transaction() as staged:
+            retired = staged.authority["retired"]
+            return {sid for sid in session_ids if sid in rows or retired.get(sid, {}).get("pruned_since")}
+
+    def owe_context_forget(self, session_ids: Collection[SessionId]) -> None:
+        with authority_state(self._backend, self._scope).transaction() as staged:
+            for sid in session_ids:
+                staged.authority["retired"][sid]["context_forget"] = uuid.uuid4().hex
 
     def settle_context_forget(self, due: Mapping[SessionId, str]) -> None:
         with authority_state(self._backend, self._scope).transaction() as staged:

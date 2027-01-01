@@ -49,7 +49,7 @@ def decisions(*, repo: str | None = None, number: int | None = None, task_id: st
                 raise rec.RecordsAbsent("no table decisions")
             cur = conn.execute(f"SELECT * FROM decisions {where}", args)
             columns = [c[0] for c in cur.description]
-            rows = [Decision(**dict(zip(columns, row)), board=board) for row in cur]
+            rows = [rec.typed(Decision, columns, row, board=board) for row in cur]
     # Shadow callbacks can commit out of order. Within one second use the source comment, then line order.
     return sorted(rows, key=lambda d: (d.created_at, d.comment_id or d.id, d.id), reverse=True)
 

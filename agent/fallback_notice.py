@@ -11,49 +11,39 @@ from __future__ import annotations
 import logging
 
 from agent.error_classifier import FailoverReason
+from agent.route_reasons import CONNECT_FAILED, UNEXPLAINED, failover_phrase
 
 logger = logging.getLogger(__name__)
-
-_FALLBACK_REASON_LABELS = {
-    FailoverReason.auth: "authentication failed",
-    FailoverReason.auth_permanent: "authentication permanently failed",
-    FailoverReason.billing: "billing or quota exhausted",
-    FailoverReason.rate_limit: "rate limit",
-    FailoverReason.upstream_rate_limit: "upstream model rate limit",
-    FailoverReason.overloaded: "provider overloaded",
-    FailoverReason.server_error: "provider server error",
-    FailoverReason.timeout: "request timeout",
-    FailoverReason.ssl_cert_verification: "TLS certificate verification failed",
-    FailoverReason.context_overflow: "context window exceeded",
-    FailoverReason.payload_too_large: "request payload too large",
-    FailoverReason.image_too_large: "image payload too large",
-    FailoverReason.model_not_found: "model not found",
-    FailoverReason.endpoint_not_found: "API route not found at base_url",
-    FailoverReason.provider_policy_blocked: "provider policy blocked the request",
-    FailoverReason.content_policy_blocked: "content policy blocked the request",
-    FailoverReason.region_blocked: "provider does not serve this region",
-    FailoverReason.format_error: "request format rejected",
-    FailoverReason.lane_incapable: "lane cannot serve the request shape",
-    FailoverReason.pin_refused: "pinned seat unavailable (the relay never re-routes a pinned request)",
-    FailoverReason.session_busy: "bridge session busy with this session's previous turn",
-    FailoverReason.relay_door_down: "relays down: lane door 503, no relay behind the door (ours, not Anthropic)",
-    FailoverReason.role_alternation: "adjacent same-role messages rejected",
-    FailoverReason.invalid_encrypted_content: "encrypted reasoning state rejected",
-    FailoverReason.multimodal_tool_content_unsupported: "multimodal tool content unsupported",
-    FailoverReason.thinking_signature: "thinking signature rejected",
-    FailoverReason.long_context_tier: "long-context tier unavailable",
-    FailoverReason.oauth_long_context_beta_forbidden: "OAuth long-context beta unavailable",
-    FailoverReason.llama_cpp_grammar_pattern: "grammar pattern rejected",
-    FailoverReason.unknown: "provider failure",
-}
 
 _FALLBACK_DETAIL_MAX_CHARS = 200
 
 
 def fallback_reason_text(reason: FailoverReason | None) -> str:
-    """Return a concise operator-facing explanation for a fallback switch."""
-    label = _FALLBACK_REASON_LABELS.get(reason)
-    return label or str(getattr(reason, "value", None) or reason or "provider failure").replace("_", " ")
+    """Why a fallback switch happened, in plain words (``agent/route_reasons.py``)."""
+    return failover_phrase(reason) or UNEXPLAINED
+
+
+def shown_failure(reason: FailoverReason | None, ledger_row: dict | None) -> FailoverReason | None:
+    """The failure a notice names. An attempt that ended on our own timer after a recorded error
+    (``cause_wait``) names that error, never the timer (t_94a2b0e4)."""
+    if ledger_row and ledger_row.get("cause_wait") and ledger_row.get("reason"):
+        try:
+            return FailoverReason(ledger_row["reason"])
+        except ValueError:
+            return ledger_row["reason"]
+    return reason
+
+
+def recorded_cause(reason: FailoverReason | None, shown: FailoverReason | None, ledger_row: dict | None) -> str | None:
+    """What a kanban worker records beside ``reason`` when the chat line names another failure, else None."""
+    from agent.fallback_policy import head_label_override
+    try:
+        if ledger_row and head_label_override(ledger_row) == CONNECT_FAILED:
+            return "connect_failed"
+    except Exception:  # health: allow BLE001 -- a label failure must not cost the chat its switch line
+        logger.debug("no head label for the recorded cause", exc_info=True)
+    shown = shown_failure(shown if shown is not None else reason, ledger_row)
+    return None if shown == reason else str(getattr(shown, "value", shown))
 
 
 def record_fallback_trigger(agent, reason: FailoverReason | None, error_text: str) -> None:
@@ -142,3 +132,26 @@ def announce_fallback_switch(agent, notice: str) -> None:
 
 
 FALLBACK_STATUS_KIND = "fallback"
+
+
+# Replies another program or model reads: a line added to them could break their format.
+_MACHINE_READ_PLATFORMS = frozenset({"subagent", "cron", "api_server"})
+
+
+def name_context_refusal(agent, result) -> None:
+    """End the reply of a turn that left a route refusing it as too large (``turn_overflow``) with one
+    line naming both routes. Delivery text only: the stored transcript keeps the model's own words. A
+    reply meant to stay silent is left alone, or the marker would no longer silence it. So is the reply
+    of a finite command-line run (``chat --quiet``, ``-z``): its caller may parse stdout."""
+    refused = agent._context_refusal_route
+    if refused is None or agent.platform in _MACHINE_READ_PLATFORMS or result.get("completed") is not True:
+        return
+    from gateway.response_filters import is_autonomous_silence_response
+    from gateway.session_finite import is_finite_turn
+    if is_finite_turn():
+        return
+    text = result.get("final_response")
+    if result.get("failed") or not isinstance(text, str) or not text.strip() or is_autonomous_silence_response(text):
+        return
+    result["final_response"] = (f"{text}\n\n{refused[0]}/{refused[1]} refused this conversation as too large; "
+                                f"{agent.provider}/{agent.model} answered.")

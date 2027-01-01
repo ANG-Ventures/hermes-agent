@@ -85,14 +85,18 @@ def not_recovered(as_of, past: dict, texts) -> str:
     return "".join(f"{line}\n" for line in lines)
 
 
-def flush_report(outs: dict, cards: list) -> tuple[str, int, int]:
+def flush_report(outs: dict, cards: list, let_go: dict) -> tuple[str, int, int]:
     """``(lines, cards that failed, those of them still to be sent)``. Comments that wait for a later run keep Linear's
-    pace: printed, and no failure of this one (t_721ce4c3). Cards that wait for the quota are counted in one line, and
+    pace: printed, and no failure of this one (t_721ce4c3). Neither is a card in ``let_go``
+    (``kanban_linear_holds.let_go``), printed by its line there. Cards that wait for the quota are counted in one line, and
     :func:`quota_report` decides whether that is a failure."""
     lines, failed, unsent, waiting = "", 0, 0, 0
     for card in cards:
         out = outs[card]
         if out.status == lo.CONFIRMED:
+            continue
+        if card in let_go:
+            lines += let_go[card]
             continue
         if out.reason.startswith(f"{lq.PACED}:"):
             waiting += 1

@@ -15,9 +15,9 @@ import pytest
 from gateway.run_turn_runner import TurnRunner
 
 
-def _wire(user_config, **runner_attrs):
+def _wire(user_config, agent=None, **runner_attrs):
     """Run `_wire_turn_agent_callbacks` over minimal fakes; return the agent."""
-    agent = types.SimpleNamespace()
+    agent = agent or types.SimpleNamespace()
     ctx = types.SimpleNamespace(
         progress_callback=None,
         native_tool_start_callback=None,

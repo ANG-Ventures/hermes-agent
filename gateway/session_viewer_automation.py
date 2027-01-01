@@ -167,10 +167,11 @@ async def automation(connection, ref, params):
     home = Path(authority.profile_id)
 
     def run():
+        from gateway.inbound_record import typed_words
         from gateway.run import _profile_runtime_scope
         from gateway.session_commands import _session_workspace
         with _profile_runtime_scope(home), _session_workspace(runner, live.source):
-            return invoke(runner, kind, target, call, args, kwargs)
+            return invoke(runner, kind, target, call, *typed_words([args, kwargs]))
     from gateway.session_persistence import authority_persistence
     meta = authority_persistence(authority).state_meta
     rows = lambda: tuple(meta.get(f"{k}:{target}") for k in ("goal", "loop", "heartbeat"))

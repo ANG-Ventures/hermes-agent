@@ -56,7 +56,8 @@ from dataclasses import dataclass
 from typing import Any, Iterable, Iterator, Optional
 
 from hermes_cli import kanban_db as kb
-from hermes_cli.kanban_comment_archive import bring_back, moved
+from hermes_cli.kanban_archive_read import MOVED_TABLE
+from hermes_cli.kanban_comment_archive import bring_back
 
 KINDS = ("card", "comment", "link")
 CARD_COLUMNS = ("title", "body", "status", "assignee", "priority")
@@ -226,35 +227,78 @@ def linear_required_by(conn: sqlite3.Connection, card: str) -> list[str]:
     return [r[0] for r in conn.execute(_gating_query(_REQUIRED_BY, conn), (card,))]
 
 
-def refresh_linear_exclusions(conn: sqlite3.Connection, cards: Optional[list[str]] = None) -> None:
+def _has_moved(conn: sqlite3.Connection) -> bool:
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (MOVED_TABLE,)).fetchone() is not None
+
+
+def linear_moved_due(conn: sqlite3.Connection, cards: Optional[Iterable[str]] = None) -> list[str]:
+    """The included cards (of ``cards``) that need their moved comments on the board: open ones, and those whose comments
+    Linear does not hold. A card moves whole, so its first comment says which kind it was (``kanban_comment_archive``)."""
+    if not _has_moved(conn):
+        return []
+    only, args = ("", ()) if cards is None else (" AND m.task_id IN (SELECT value FROM json_each(?))", (json.dumps(list(cards)),))
+    return [r[0] for r in conn.execute(
+        f"SELECT m.task_id FROM {MOVED_TABLE} m JOIN tasks t ON t.id = m.task_id "
+        f"WHERE m.task_id NOT IN (SELECT card FROM kanban_linear_out_excluded) AND (t.status NOT IN ({_INACTIVE_SQL}) "
+        "OR NOT EXISTS (SELECT 1 FROM kanban_linear_out_confirmed c WHERE c.kind = 'comment' "
+        f"AND c.key = CAST(json_extract(m.ids, '$[0]') AS TEXT))){only}", args)]
+
+
+def linear_moved_cards(conn: sqlite3.Connection, keys: Iterable[str]) -> dict[str, str]:
+    """``{comment key: its card}`` of those of ``keys`` that were moved, in one read of the marks."""
+    wanted = [int(key) for key in keys]
+    if not wanted or not _has_moved(conn):
+        return {}
+    return {str(cid): card for cid, card in conn.execute(
+        f"SELECT j.value, m.task_id FROM {MOVED_TABLE} m, json_each(m.ids) j "
+        "WHERE j.value IN (SELECT value FROM json_each(?))", (json.dumps(wanted),))}
+
+
+def refresh_linear_exclusions(conn: sqlite3.Connection, cards: Optional[list[str]] = None, *, whole: bool = True) -> None:
     """Drop from the excluded table every card that is active again or a required parent, at any distance, of an
     included card (a reopen, a new prerequisite). Inside the caller's write transaction. ``cards``: decide only them,
-    their children (a link lives in its child's issue) and the required parents of both, without reading the board."""
+    their children (a link lives in its child's issue) and the required parents of both, without reading the board.
+    ``whole``: a card that is in now gets its moved comments back."""
     if not has_linear_exclusion_table(conn):
         return
     if cards is None:
         conn.execute(f"DELETE FROM kanban_linear_out_excluded WHERE card NOT IN ({_gating_query(LINEAR_EXCLUDED_SELECT, conn)})")
         # The runtime brings a card's moved comments back at the write that takes it in. This is for one that did not: a
         # fresh enrollment, a process on older code. Nothing of such a card is sent before it is whole.
-        back = moved(conn)
-        if back:
-            bring_back(conn, back.keys() - {r[0] for r in conn.execute("SELECT card FROM kanban_linear_out_excluded")})
+        if whole:
+            bring_back(conn, linear_moved_due(conn), required=False)
         return
     for card in cards:
         for end in (card, *(r[0] for r in conn.execute("SELECT child_id FROM task_links WHERE parent_id = ?", (card,)).fetchall())):
             if linear_card_included(conn, end):
                 conn.execute(f"DELETE FROM kanban_linear_out_excluded WHERE card IN ({_gating_query(_REQUIRED_BY, conn)})", (end,))
-                bring_back(conn, [end])
+                bring_back(conn, linear_moved_due(conn, linear_required_by(conn, end)), required=False)
 
 
-def seed_linear_exclusions(conn: sqlite3.Connection, *, keep_sent: bool = False) -> None:
+def seed_linear_exclusions(conn: sqlite3.Connection, *, keep_sent: bool = False, whole: bool = True) -> None:
     """A fresh enrollment's disposition: every card starts excluded, then the active ones and, recursively, their
     required parents are taken back in. ``keep_sent`` (t_3d8f660f): a card an earlier enrollment gave a Linear id counts
-    as active, closed or not. Inside the caller's write transaction."""
+    as active, closed or not. ``whole``: as in :func:`refresh_linear_exclusions`. Inside the caller's write transaction."""
     conn.execute("DELETE FROM kanban_linear_out_excluded")
     sent = " WHERE id NOT IN (SELECT key FROM kanban_linear_out_sent WHERE kind = 'card')"
     conn.execute("INSERT INTO kanban_linear_out_excluded (card) SELECT id FROM tasks" + (sent if keep_sent else ""))
-    refresh_linear_exclusions(conn)
+    refresh_linear_exclusions(conn, whole=whole)
+
+
+def linear_leave_out(conn: sqlite3.Connection, card: str) -> bool:
+    """t_49153e95: a closed ``card`` that never got an issue in Linear joins the cards a fresh enrollment leaves out, and
+    the ids reserved for it go. A reopen or a new prerequisite takes it back in. False, nothing written: this enrollment
+    excludes none, an included card requires it, or Linear may hold a comment of it or a link that names it. Inside the
+    caller's write transaction."""
+    if (not has_linear_exclusion_table(conn) or linear_mapped_comments(conn, card)
+            or any(card in kb.gating_parents(conn, child) and linear_card_included(conn, child) for child in kb.child_ids(conn, card))
+            or conn.execute("SELECT 1 FROM kanban_linear_out_sent WHERE kind = 'link' AND "
+                            "substr(key, 1, instr(key, '>') - 1) = ?", (card,)).fetchone()):
+        return False
+    conn.execute("INSERT OR IGNORE INTO kanban_linear_out_excluded (card) VALUES (?)", (card,))
+    conn.execute("DELETE FROM kanban_linear_out_sent WHERE (kind = 'card' AND key = :card) OR "
+                 "(kind = 'link' AND substr(key, instr(key, '>') + 1) = :card)", {"card": card})
+    return True
 
 
 def linear_left_behind(conn: sqlite3.Connection) -> dict[str, str]:
@@ -349,11 +393,18 @@ def linear_dirty_in_scope(conn: sqlite3.Connection, since: int, *, sent_links: b
         yield kind, key, {x for x in (a, b) if x is not None}, {x for x, gone in ((a, a_out), (b, b_out)) if gone}
 
 
+def _comment_keys(conn: sqlite3.Connection) -> str:
+    """SQL: the ids of every comment of card ``:card``, pruned and moved ones too, as Linear's tables name them."""
+    return ("SELECT CAST(id AS TEXT) AS key FROM task_comments WHERE task_id = :card UNION "
+            "SELECT CAST(comment_id AS TEXT) FROM kanban_capture_retained WHERE task_id = :card"
+            + (f" UNION SELECT CAST(j.value AS TEXT) FROM {MOVED_TABLE} m, json_each(m.ids) j WHERE m.task_id = :card"
+               if _has_moved(conn) else ""))
+
+
 def linear_comment_ids(conn: sqlite3.Connection, cards: Iterable[str]) -> set[str]:
-    """The ids of every comment of ``cards``, pruned ones too."""
-    return {str(cid) for card in cards for cid, in conn.execute(
-        "SELECT id FROM task_comments WHERE task_id = ? UNION "
-        "SELECT comment_id FROM kanban_capture_retained WHERE task_id = ?", (card, card))}
+    """The ids of every comment of ``cards``, pruned and moved ones too."""
+    keys = _comment_keys(conn)
+    return {key for card in cards for key, in conn.execute(keys, {"card": card})}
 
 
 def linear_crossing_links(conn: sqlite3.Connection) -> list[tuple]:
@@ -398,34 +449,34 @@ def linear_enrollment_size(conn: sqlite3.Connection) -> tuple[int, int]:
     """Card count and largest comment count after the caller has seeded exclusions."""
     cards = conn.execute("SELECT COUNT(*) FROM tasks WHERE id NOT IN "
                          "(SELECT card FROM kanban_linear_out_excluded)").fetchone()[0]
-    most = conn.execute("SELECT COALESCE(MAX(n), 0) FROM (SELECT COUNT(*) AS n FROM task_comments WHERE task_id "
-                        "NOT IN (SELECT card FROM kanban_linear_out_excluded) GROUP BY task_id)").fetchone()[0]
+    also = f" UNION ALL SELECT task_id, json_array_length(ids) FROM {MOVED_TABLE}" if _has_moved(conn) else ""
+    most = conn.execute(f"SELECT COALESCE(MAX(n), 0) FROM (SELECT SUM(n) AS n FROM (SELECT task_id, 1 AS n FROM task_comments{also}) "
+                        "WHERE task_id NOT IN (SELECT card FROM kanban_linear_out_excluded) GROUP BY task_id)").fetchone()[0]
     return cards, most
 
 
 def linear_mapped_comments(conn: sqlite3.Connection, card: str, only: str = "") -> int:
     """How many comments of ``card`` have a Linear id, in Linear already or not. ``only``: one more SQL condition."""
     return conn.execute(
-        "SELECT COUNT(*) FROM kanban_linear_out_sent WHERE kind = 'comment' AND key IN ("
-        "SELECT CAST(id AS TEXT) FROM task_comments WHERE task_id = ? UNION "
-        f"SELECT CAST(comment_id AS TEXT) FROM kanban_capture_retained WHERE task_id = ?){only}", (card, card)).fetchone()[0]
+        f"SELECT COUNT(*) FROM kanban_linear_out_sent WHERE kind = 'comment' AND key IN ({_comment_keys(conn)}){only}",
+        {"card": card}).fetchone()[0]
 
 
 def linear_cards_over(conn: sqlite3.Connection, most: int, card: Optional[str] = None) -> set[str]:
-    """The cards (or whether ``card`` is one) with more than ``most`` comments, pruned ones too."""
+    """The cards (or whether ``card`` is one) with more than ``most`` comments, pruned and moved ones too."""
     where, args = ("", ()) if card is None else (" WHERE task_id = ?", (card,))
+    also = f" UNION ALL SELECT task_id, json_array_length(ids) FROM {MOVED_TABLE}{where}" if _has_moved(conn) else ""
     return {r[0] for r in conn.execute(
-        f"SELECT task_id FROM (SELECT task_id FROM task_comments{where} UNION ALL SELECT task_id "
-        f"FROM kanban_capture_retained{where}) GROUP BY task_id HAVING COUNT(*) > ?", (*args, *args, most))}
+        f"SELECT task_id FROM (SELECT task_id, 1 AS n FROM task_comments{where} UNION ALL SELECT task_id, 1 "
+        f"FROM kanban_capture_retained{where}{also}) GROUP BY task_id HAVING SUM(n) > ?", (*args * (3 if also else 2), most))}
 
 
 def linear_unmapped_comments(conn: sqlite3.Connection, card: str) -> tuple[int, set[str]]:
     """``(how many comments of card have a Linear id, the ids of the others)``. A person's comment imported from Linear
     is in neither."""
     ids = dict(conn.execute(
-        "SELECT CAST(c.id AS TEXT), s.key IS NOT NULL FROM (SELECT id FROM task_comments WHERE task_id = ? UNION "
-        "SELECT comment_id FROM kanban_capture_retained WHERE task_id = ?) c LEFT JOIN kanban_linear_out_sent s "
-        "ON s.kind = 'comment' AND s.key = CAST(c.id AS TEXT)", (card, card)).fetchall())
+        f"SELECT c.key, s.key IS NOT NULL FROM ({_comment_keys(conn)}) c LEFT JOIN kanban_linear_out_sent s "
+        "ON s.kind = 'comment' AND s.key = c.key", {"card": card}).fetchall())
     imported = {str(r[0]) for r in conn.execute("SELECT local_id FROM linear_in_comments WHERE external = 1")} \
         if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'linear_in_comments'").fetchone() \
         else set()
@@ -683,39 +734,44 @@ def enroll(conn: sqlite3.Connection, namespace: str) -> Enrollment:
     Re-enrolling under the same namespace preserves the existing enrollment and upgrades intact
     legacy link capture in place. A different namespace is refused: one board, one stable namespace.
     """
-    if not isinstance(namespace, str) or not _NAMESPACE_RE.match(namespace):
-        raise CaptureError(f"capture namespace must match {_NAMESPACE_RE.pattern}: {namespace!r}")
     if conn.in_transaction:
         raise CaptureError("enroll needs a connection with no open transaction")
     conn.execute("BEGIN IMMEDIATE")
     try:
-        existing = _meta(conn)
-        if existing is not None:
-            if existing.namespace != namespace:
-                raise CaptureError(
-                    f"board already enrolled under namespace {existing.namespace!r}, not {namespace!r}"
-                )
-            _verify(conn, namespace, existing.enrollment_id)
-            _upgrade_link_capture_in_txn(conn)
-            conn.execute("COMMIT")
-            return existing
-        for sql in _SCHEMA:
-            conn.execute(sql)
-        for sql in CAPTURE_TRIGGERS.values():
-            conn.execute(sql)
-        enrollment_id = uuid.uuid4().hex
-        conn.execute(
-            "INSERT INTO kanban_capture_meta (singleton, namespace, enrollment_id, revision, paused, enrolled_at) "
-            "VALUES (1, ?, ?, 1, 0, ?)",
-            (namespace, enrollment_id, int(time.time())),
-        )
-        for sql in _SNAPSHOT:
-            conn.execute(sql)
+        enr = enroll_in_txn(conn, namespace)
         conn.execute("COMMIT")
     except BaseException:
         if conn.in_transaction:
             conn.execute("ROLLBACK")
         raise
+    return enr
+
+
+def enroll_in_txn(conn: sqlite3.Connection, namespace: str) -> Enrollment:
+    """:func:`enroll` inside the caller's write transaction."""
+    if not isinstance(namespace, str) or not _NAMESPACE_RE.match(namespace):
+        raise CaptureError(f"capture namespace must match {_NAMESPACE_RE.pattern}: {namespace!r}")
+    existing = _meta(conn)
+    if existing is not None:
+        if existing.namespace != namespace:
+            raise CaptureError(
+                f"board already enrolled under namespace {existing.namespace!r}, not {namespace!r}"
+            )
+        _verify(conn, namespace, existing.enrollment_id)
+        _upgrade_link_capture_in_txn(conn)
+        return existing
+    for sql in _SCHEMA:
+        conn.execute(sql)
+    for sql in CAPTURE_TRIGGERS.values():
+        conn.execute(sql)
+    enrollment_id = uuid.uuid4().hex
+    conn.execute(
+        "INSERT INTO kanban_capture_meta (singleton, namespace, enrollment_id, revision, paused, enrolled_at) "
+        "VALUES (1, ?, ?, 1, 0, ?)",
+        (namespace, enrollment_id, int(time.time())),
+    )
+    for sql in _SNAPSHOT:
+        conn.execute(sql)
     return Enrollment(namespace, enrollment_id, 1, False)
 
 

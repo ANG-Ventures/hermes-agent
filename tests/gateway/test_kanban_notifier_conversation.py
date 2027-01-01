@@ -1,5 +1,6 @@
 """Real watcher ticks against an isolated board and conversation store."""
 import asyncio
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -55,6 +56,19 @@ def test_stored_key_and_duplicate(rig, monkeypatch):
     rig.sql("UPDATE kanban_notify_subs SET last_event_id=0")
     rig.tick()
     assert rig.states() == [("delivered",)] and len(rig.adapter.handled) == 1
+
+
+def test_a_wake_does_not_look_its_chat_up_on_the_loop_while_the_index_owes_a_write(rig, monkeypatch):
+    """That write waits for whoever holds state.db (tests/gateway/test_member_count_never_on_loop.py)."""
+    threads, build = [], type(rig.runner())._build_wake_source
+
+    def building(*a, **kw):
+        threads.append(threading.current_thread())
+        return build(*a, **kw)
+    monkeypatch.setattr(type(rig.runner()), "_build_wake_source", building)
+    monkeypatch.setattr(rig.store._state, "db_retry_due", lambda: True)
+    rig.tick()
+    assert len(rig.adapter.handled) == 1 and threads and threading.main_thread() not in threads
 
 
 def test_missing_is_passive(rig, caplog):
@@ -309,14 +323,14 @@ def test_alerts_override_is_not_subscriber_delivery(rig, monkeypatch):
 
 
 def test_away_gateway_resolves_before_home_claim(rig, monkeypatch):
-    from hermes_cli import kanban_coordinator as co
+    from hermes_cli import kanban_coordinator as co, kanban_wakes
     import json
     def at_home(op, pointer, **kwargs):
         with monkeypatch.context() as m:
             m.setattr(co, "away", lambda: None)
             m.setattr(conversations, "get", lambda cid: None)
             fn = {"notify-pending": notifier.home_pending, "notify-claim": notifier.home_claim,
-                  "notify-facts": notifier.home_facts}[op]
+                  "notify-facts": notifier.home_facts, "gateway-wakes": kanban_wakes.gateway_op}[op]
             return json.loads(json.dumps(fn(**json.loads(json.dumps(kwargs)))))
     monkeypatch.setattr(co, "away", lambda: co.Pointer(co.AWAY, "remote"))
     monkeypatch.setattr(co, "at_home", at_home)

@@ -19,6 +19,8 @@ when this process dies.
   in-flight ones finish within ``agent.restart_after_turn_timeout``, then exit), waited for within
   that restart's budget. The request is recorded before it is sent, and carries no planned-stop
   marker (the gateway's marker watcher would take the immediate stop path instead).
+* a launchd job is booted out only once a guard job is loaded that bootstraps it again when this
+  update is killed (``update_launchd_guard``); launchd does not take the guard: no bootout.
 * systemd ``hermes-gateway*`` units and launchd ``ai.hermes.gateway*`` jobs are then stopped and
   later started through their supervisor, so it cannot respawn them on old code mid-update; one
   that does not take the drain gets its supervisor's stop at once. One still doing live work when
@@ -108,12 +110,23 @@ def arm_pause(*, no_gateway_restart: bool, force: bool = False) -> dict | None:
         if adopted is not None:
             token = pause_record.record_pause({**token, "resume_needed": True}, adopted, claims)
             token["platform"] = "posix"
+            _take_over_guards(token)
     except Exception as exc:  # health: allow BLE001 -- an unreadable record must not block the update; recovery retries it
         print(f"  ⚠ Could not adopt gateways an earlier update paused: {exc}")
     if force:
         token["force"] = True  # ``hermes update --force``: stop at once, no drain (update_cmd_force_stop)
     _RUN = token
     return token
+
+
+def _take_over_guards(token: dict) -> None:
+    """The guards of the killed update whose set this one adopted would load its jobs mid-swap."""
+    from hermes_cli import update_launchd_guard
+    from hermes_cli.gateway import _locate_launchd_gateway_service
+    for job in token.get("posix_units") or []:
+        if job.get("kind") == "launchd" and _locate_launchd_gateway_service(job["label"])[0] is None:
+            with suppress(update_launchd_guard.GuardError):  # the earlier guard stays, which is safe
+                update_launchd_guard.arm(job["label"], job["domain"], job["plist"])
 
 
 def gateways_paused() -> bool:
@@ -444,8 +457,13 @@ def _start_unit(unit: dict) -> int:
 def _stop_job(job: dict, *, drained: bool = False) -> None:
     """Boot *job* out of launchd. *drained*: its gateway already exited through the drain; the
     bootout only keeps KeepAlive from serving the update."""
+    from hermes_cli import update_launchd_guard
     from hermes_cli.gateway import _locate_launchd_gateway_service
     from hermes_cli.update_cmd_windows import _write_update_planned_stop_marker
+    try:
+        update_launchd_guard.arm(job["label"], job["domain"], job["plist"])
+    except update_launchd_guard.GuardError as exc:
+        raise PauseRefused(f"{job['label']} stays loaded, nothing would load it again if this update is killed: {exc}") from exc
     if not drained and job.get("home"):
         _write_update_planned_stop_marker(Path(job["home"]), job["pid"])
     result = subprocess.run(["launchctl", "bootout", f"{job['domain']}/{job['label']}"],
@@ -457,12 +475,19 @@ def _stop_job(job: dict, *, drained: bool = False) -> None:
         raise PauseRefused(f"launchctl bootout {job['label']} failed: {(result.stderr or '').strip()}")
 
 
-def _start_job(job: dict) -> None:
-    """Load and start *job*. The invoking profile's plist is regenerated first, as the restart it
-    replaces does (``launchd_restart``); that refresh also loads it."""
+def _start_job(job: dict) -> bool:
+    """Load and start *job*; False when launchd already runs it on another process (KeepAlive before a
+    bootout that never came, or the guard of a killed update): loading it again would cut that one off.
+    The invoking profile's plist is regenerated first, as the restart it replaces does
+    (``launchd_restart``); that refresh also loads it."""
+    from hermes_cli import update_launchd_guard
     from hermes_cli.gateway import (
-        _launchctl_bootstrap, _wait_for_launchd_service_pid, get_launchd_label, refresh_launchd_plist_if_needed,
+        _launchctl_bootstrap, _locate_launchd_gateway_service, _wait_for_launchd_service_pid, get_launchd_label,
+        refresh_launchd_plist_if_needed,
     )
+    if (_locate_launchd_gateway_service(job["label"])[1] or 0) not in (0, job["pid"]):
+        update_launchd_guard.disarm(job["label"])
+        return False
     if not (job["label"] == get_launchd_label() and refresh_launchd_plist_if_needed()):
         _launchctl_bootstrap(job["domain"], job["plist"], job["label"])
     subprocess.run(["launchctl", "kickstart", f"{job['domain']}/{job['label']}"],
@@ -470,6 +495,8 @@ def _start_job(job: dict) -> None:
                    stdin=subprocess.DEVNULL, timeout=30, check=False)
     if not _wait_for_launchd_service_pid(job["label"], old_pid=job["pid"], timeout=15.0, domain=job["domain"]):
         raise RuntimeError(f"{job['label']} did not come back under launchd")
+    update_launchd_guard.disarm(job["label"])
+    return True
 
 
 def _alive(pid: int, ct) -> bool:
@@ -1217,8 +1244,8 @@ def resume_paused_set(token: dict) -> None:
         for entry in token.get("posix_units") or []:
             try:
                 if entry.get("kind") == "launchd":
-                    _start_job(entry)
-                    _RESTARTED["labels"].add(entry["label"])
+                    if _start_job(entry):  # else it may run the old code: the fleet restart drains it
+                        _RESTARTED["labels"].add(entry["label"])
                     name = entry["label"]
                 else:
                     _RESTARTED["pids"].add(_start_unit(entry))

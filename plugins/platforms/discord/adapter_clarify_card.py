@@ -17,10 +17,11 @@ import asyncio
 import logging
 import re
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from agent.i18n import t
 from approval import clarify_gateway
+from gateway import ask_taps
 from gateway.approval_actor import clarify_refusal
 from gateway.platforms.base import _prefix_within_utf16_limit, utf16_len
 from gateway.platforms.helpers import numbered_clarify_choices
@@ -67,12 +68,18 @@ def _question_line(lines: list[str]) -> int:
     return asks
 
 
-def card_body(question: str, choices: list[str]) -> str:
+def option_marks(clarify_id: str) -> Callable[[int], str]:
+    """How this question's card names its options: by letter, a multi-select one by number."""
+    multi = getattr(clarify_gateway.get_pending(clarify_id), "multi_select", False)
+    return lambda index: clarify_gateway.option_mark(index, multi)
+
+
+def card_body(question: str, choices: list[str], mark: Callable[[int], str] = clarify_gateway.option_mark) -> str:
     """The question as asked, its question line marked and bold, then the choices in full when a button cuts them."""
     # Button labels clip past ~40 columns on mobile with no tooltip (#78115). Capped at half the
     # content so the question keeps the rest; every option keeps its line so each button has one to match.
     numbered = numbered_clarify_choices(choices, max_label_cols=40, max_chars=_MESSAGE_LIMIT // 2,
-                                        len_fn=utf16_len, escape=literal) if choices else None
+                                        len_fn=utf16_len, escape=literal, option_name=mark) if choices else None
     tail = f"\n\n{numbered}" if numbered else ""
     room = _MESSAGE_LIMIT - _FOOTER_ROOM - utf16_len(tail) - len("\u2753 ****")
     text = str(question or "").strip()
@@ -112,9 +119,10 @@ def build_clarify_choice_view(discord, base, *, unauthorized):
             self.asks_dir = asks_dir  # where the adapter keeps its questions; who tapped is saved beside them
             self.body = body  # the card's text without its last line, which every edit writes anew
             self.pending_retire: Optional[str] = None  # how it ended, when that came before the card was sent
+            mark = option_marks(clarify_id)
             for index, choice in enumerate(self.choices):
-                self._add_button(self._button_label(index, choice), str(index), self._make_choice_callback(index, choice),
-                                 discord.ButtonStyle.primary)
+                label = self._button_label(mark(index), choice)
+                self._add_button(label, str(index), self._make_choice_callback(index, choice), discord.ButtonStyle.primary)
             if self.choices:
                 self._add_button(t("platform.discord.prompt.other"), "other", self._on_other)
             self._skip = self._add_button(t("platform.discord.prompt.clarify_skip"), "skip", self._on_skip)
@@ -127,11 +135,11 @@ def build_clarify_choice_view(discord, base, *, unauthorized):
             return button
 
         @staticmethod
-        def _button_label(index: int, choice: str) -> str:
-            """``"N. <choice>"`` within Discord's 80-char (UTF-16) label cap.
+        def _button_label(mark: str, choice: str) -> str:
+            """``"A. <choice>"`` within Discord's 80-char (UTF-16) label cap.
             Mobile wraps early, so long choices cut at a word boundary in the trailing half, else a
             soft boundary (``- , . )``, inclusive), else hard."""
-            prefix = f"{index + 1}. "
+            prefix = f"{mark}. "
             budget = _LABEL_LIMIT - utf16_len(prefix)
             if utf16_len(choice) <= budget:
                 return f"{prefix}{choice}"
@@ -217,9 +225,9 @@ def build_clarify_choice_view(discord, base, *, unauthorized):
             if entry and entry.choices and index < len(entry.choices):
                 choice = entry.choices[index]
                 if self.asks_dir:  # before the waiting agent gets the answer
-                    await ask_buttons.record_tap(
-                        self.asks_dir, interaction, ref=self.clarify_id, ask_id=self.clarify_id, number=1,
-                        question=entry.question, choice=choice, choice_index=index, session_key=entry.session_key)
+                    await ask_taps.record_tap(self.asks_dir, ask_buttons.tap_record(
+                        interaction, ref=self.clarify_id, ask_id=self.clarify_id, number=1,
+                        question=entry.question, choice=choice, choice_index=index, session_key=entry.session_key))
             resolved = clarify_gateway.resolve_gateway_clarify(self.clarify_id, choice)
             logger.info("Discord clarify button resolved (id=%s, choice_index=%d, user=%s, ok=%s)",
                         self.clarify_id, index, getattr(getattr(interaction, "user", None), "id", "?"), resolved)
@@ -229,7 +237,7 @@ def build_clarify_choice_view(discord, base, *, unauthorized):
                 return
             await self._finish(interaction, "platform.discord.prompt.expired_footer")
             if self.asks_dir:
-                await ask_buttons.void_tap(self.asks_dir, self.clarify_id)
+                await ask_taps.void_tap(self.asks_dir, self.clarify_id)
 
         async def _on_skip(self, interaction: discord.Interaction) -> None:
             """The same as typing "skip". The card changes only when that took: a question he answered by a reply keeps

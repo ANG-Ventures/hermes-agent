@@ -21,7 +21,7 @@ from hermes_cli.archive_safe import (
     archive_root_dirs, make_targz, normalize_archive_parts, safe_extract_targz, write_staged_archive_file)
 from hermes_cli import config_backend as _config_backend, projects_db
 from hermes_cli.profiles_config import _migrate_profile_config_if_outdated
-from hermes_cli.home_data_layout import CREDENTIAL_STORE_DIRS, HOME_ENV_FILES, HOST_MANAGED_ROOT_DIRS, PM_RUNTIME_ROOT_DIRS, SECRET_CACHE_STORES, is_proxy_token_path, provider_plugin_snapshot_dir
+from hermes_cli.home_data_layout import CREDENTIAL_STORE_DIRS, HOME_ENV_FILES, HOST_MANAGED_ROOT_DIRS, PM_RUNTIME_ROOT_DIRS, SECRET_CACHE_STORES, is_import_staging, is_proxy_token_path, provider_plugin_snapshot_dir
 from hermes_cli.profiles_remove import _rmtree_make_writable, _rmtree_with_retry, delete_failed_error, delete_incomplete_message, record_delete_finished, wait_profile_unowned
 from hermes_cli.profiles_export_scrub import (
     GATEWAY_CONNECTION_STORE_RE as _GATEWAY_CONNECTION_STORE_RE, GATEWAY_CONNECTION_STORES as _GATEWAY_CONNECTION_STORES,
@@ -128,8 +128,8 @@ def _non_exportable_entries(directory: str, contents: list) -> set:
         except OSError:
             ignored.add(entry)  # vanished mid-walk — copytree would fail on it anyway
             continue
-        if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode) or stat.S_ISLNK(mode)):
-            ignored.add(entry)
+        if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode) or stat.S_ISLNK(mode)) or stat.S_ISREG(mode) and is_import_staging(entry):
+            ignored.add(entry)  # the last: the file a killed `hermes import` left
     return ignored
 
 def _clone_all_copytree_ignore(source_dir: Path):
@@ -2152,7 +2152,7 @@ def _capture_cron_pair(profile_dir: Path, staged_cron: Path) -> None:
 def export_profile(name: str, output_path: str, extra_files: Optional[dict[str, str]] = None) -> Path:
     """Export a profile to a tar.gz archive; credential files are excluded and staged text is
     force-redacted first. Returns the output file path."""
-    import tempfile
+    from hermes_cli.backup_leased_staging import EXPORT_PREFIX, swept_staging
     canon, profile_dir = _existing_profile_dir(name)
     base = str(Path(output_path)).removesuffix(".tar.gz").removesuffix(".tgz")  # writer appends .tar.gz
 
@@ -2172,8 +2172,8 @@ def export_profile(name: str, output_path: str, extra_files: Optional[dict[str, 
         return ignored
 
     ignore = _default_export_ignore(profile_dir) if canon == "default" else _ignore_credentials
-    with tempfile.TemporaryDirectory() as tmpdir:
-        staged = Path(tmpdir) / canon
+    with swept_staging(EXPORT_PREFIX) as tmpdir:
+        staged = tmpdir / canon
         stage_export_tree(profile_dir, staged, ignore)  # a state.db it carries holds what the session files it names hold
         # Cron runtime fields (prompts, errors) live in cron/runtime_state.db since t_94e91559: fold
         # them back into the staged jobs.json so the text scrubber below sees them, and drop the
@@ -2191,7 +2191,7 @@ def export_profile(name: str, output_path: str, extra_files: Optional[dict[str, 
         # below skips binaries (Prism 0191332b0702).
         store_pair.scrub(staged)
         _scrub_export_secrets(staged)
-        return Path(make_targz(base, tmpdir, canon, link_source=profile_dir))  # import refuses absolute links
+        return Path(make_targz(base, str(tmpdir), canon, link_source=profile_dir))  # import refuses absolute links
 
 
 def import_profile(archive_path: str, name: Optional[str] = None) -> Path:

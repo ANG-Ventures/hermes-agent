@@ -31,6 +31,8 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from cron import lanes
+from hermes_cli._startup_fast import project_root_str
+from hermes_cli.cron_runner_parent import ParentLink, take_link
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +43,9 @@ _SHUTDOWN_WAIT_S = 20.0
 # Bounded skew drain: after SIGKILL, how long to wait for each group to be reaped before its
 # re-fire is withheld (t_c15baa4b).
 _SKEW_CONFIRM_S = 2.0
+# How long a watchdog trip waits for each write it makes before the tree kill (three of state, up to
+# two to the log). A stalled disk holds all of them.
+_TRIP_WRITE_WAIT_S = 0.5
 _WARN_EVERY_S = 3600.0
 _REFUSED_ENV = ("HERMES_MACHINE_ID", "_HERMES_CRON_EXTERNAL_WORKER")
 # Land hold before the bounded skew drain kills (t_3c08d829): the fleet's home helper, relative to
@@ -87,7 +92,8 @@ def note_start() -> None:
             prev = json.loads(path.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError):
             prev = None
-        if isinstance(prev, dict) and prev.get("exit") is None and prev.get("pid") != os.getpid():
+        if (isinstance(prev, dict) and prev.get("exit") is None and prev.get("pid") != os.getpid()
+                and not lanes.runner_pid_alive(prev.get("pid"), prev.get("pid_start"))):
             logger.warning("cron script runner exit: reason=unrecorded code=? pid %s (started %s; "
                            "no exit line: SIGKILL, launchd exit timeout or a hard crash)",
                            prev.get("pid"), prev.get("started_at"))
@@ -95,6 +101,7 @@ def note_start() -> None:
 
         path.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_text(path, json.dumps({"pid": os.getpid(), "started_at": _now_iso(),
+                                            "pid_start": ScriptRunner._own_start_time(),
                                             "exit": None}) + "\n",
                           tmp_prefix=".script_runner_exit_", mode=0o600)
     except Exception:
@@ -118,6 +125,8 @@ def note_exit(reason: str, code) -> None:
         except (OSError, ValueError):
             record = None
         if not isinstance(record, dict) or record.get("pid") != os.getpid():
+            if isinstance(record, dict) and lanes.runner_pid_alive(record.get("pid"), record.get("pid_start")):
+                return  # the next runner's record: a drained runner must not close it
             record = {"pid": os.getpid(), "started_at": None}
         record["exit"] = {"at": _now_iso(), "reason": reason, "code": code}
         atomic_write_text(path, json.dumps(record) + "\n", tmp_prefix=".script_runner_exit_",
@@ -367,12 +376,22 @@ def runner_may_tick(name: str, home) -> bool:
     return runner_gate_reason(name, home) is None
 
 
+def _own_script_python() -> Optional[str]:
+    """The Python of the checkout venv this runner's service owns, which its ``.py`` scripts run on.
+    Published for hand runs (``lanes.runner_script_python``). None without that contract: every
+    process then reads the same install record."""
+    from pm.environments import _checkout_venv, venv_python
+
+    owned = _checkout_venv(Path(project_root_str()))
+    return str(venv_python(owned)) if owned is not None else None
+
+
 class ScriptRunner:
     """Per-process runner state: the gate, the heartbeat writer, the tick watchdog and drain."""
 
     def __init__(self, *, profile_homes: Optional[Callable[[], list]] = None,
                  interval: Optional[float] = None, exit_fn: Callable[[int], Any] = os._exit,
-                 root: Optional[Path] = None):
+                 root: Optional[Path] = None, link: Optional[ParentLink] = None):
         if profile_homes is None:
             from cron.scheduler_ownership import cron_tick_profile_homes
 
@@ -381,6 +400,7 @@ class ScriptRunner:
         self.interval = float(interval if interval is not None else lanes.RUNNER_CYCLE_S)
         self._exit_fn = exit_fn
         self._root = root
+        self._link = link
         self._stop: Optional[threading.Event] = None
         self.exit_code = 0
         self.host_failing: List[lanes.GatewayEntry] = []
@@ -419,6 +439,7 @@ class ScriptRunner:
         self._pid = os.getpid()
         self._pid_start = self._own_start_time()
         self._code_sha = _boot_code_sha()
+        self._script_python = _own_script_python()
 
     @staticmethod
     def _own_start_time():
@@ -483,7 +504,8 @@ class ScriptRunner:
             # A trip seen by this process opens a new episode: the next ADMITTED tick closes it
             # again even if the marker goes away off the self-rearm path (Prism ce116ff61d38).
             self._episode_cleared = False
-            self._maybe_self_rearm()
+            if not self.draining:  # the marker is the next runner's: only it can post the receipt
+                self._maybe_self_rearm()
         if self.tripped:
             self._warn_hourly("tripped", True, "script runner standby: watchdog tripped (%s); "
                               "self re-arm pending, or run 'hermes cron runner rearm'",
@@ -609,6 +631,8 @@ class ScriptRunner:
             logger.warning("script runner draining: code skew; exiting 0 once %d in-flight script(s) "
                            "end (at most %.0f s, then terminate + re-queue)", _inflight_count(),
                            self._skew_drain_max_s)
+            if self._link is not None:
+                self._link.draining()
         if not self.draining:
             return
         if _inflight_count() == 0:
@@ -817,14 +841,26 @@ class ScriptRunner:
 
     def _write(self, home, state: str, reason: Optional[str] = None, outcome=None) -> None:
         key = str(home)
-        lanes.write_runner_heartbeat(home, {
+        payload = {
             "at": _now_iso(), "pid": self._pid, "pid_start": self._pid_start, "state": state,
             "standby_reason": reason if state == "standby" else None,
             "draining_since": self.draining_since if state == "draining" else None,
             "tick_started_at": self._tick_started.get(key),
             "last_ok_at": self._last_ok.get(key), "last_outcome": outcome,
             "code_sha": self._code_sha,
-        })
+            "script_python": self._script_python, "project_root": project_root_str(),
+        }
+        if state == "draining":
+            lanes.write_runner_heartbeat(home, payload, draining_pid=self._pid)
+            owner = lanes.read_runner_heartbeat(home) or {}
+            if owner.get("pid") != self._pid and lanes.runner_pid_alive(owner.get("pid"),
+                                                                        owner.get("pid_start")):
+                return  # the next runner owns the lane; its ``active`` keeps the gateway off it
+        lanes.write_runner_heartbeat(home, payload)
+
+    def clear_draining_heartbeats(self) -> None:
+        for _name, home in self._last_homes:
+            lanes.clear_draining_heartbeat(home, self._pid)
 
     def on_home_cycle(self, name: str, home, gated_in: bool, outcome) -> None:
         """Once per existing home per cycle. ``last_ok_at`` advances only on a non-raising tick
@@ -903,22 +939,16 @@ class ScriptRunner:
         try:
             # The cheap marker lands before any stack walk, so a slow dump never costs the trip.
             self.tripped = True
-            self._write_trip_marker(home, tick_started_at)
+            # Until the kill nothing on this thread touches the disk or the log, whose files are on it
+            # (Prism 60da984600b9).
+            writes = [self._beside(self._write_trip_marker, home, tick_started_at)]
             diag = self._stack_diagnosis()
-            logger.critical("script runner tick exceeded %s s on %s (tick thread in %s); tripping "
-                            "(one strike) and exiting %d", lanes.RUNNER_TICK_WATCHDOG_S, home,
-                            diag.get("phase"), EXIT_WATCHDOG)
-            # The history line is one O_APPEND write on THIS thread: on the notify thread it lost
-            # the race with the exit on 3 of 8 live trips (t_db4c9214).
+            writes.append(self._beside(
+                logger.critical, "script runner tick exceeded %s s on %s (tick thread in %s); tripping "
+                "(one strike) and exiting %d", lanes.RUNNER_TICK_WATCHDOG_S, home,
+                diag.get("phase"), EXIT_WATCHDOG))
             entry = self._trip_entry(home, tick_started_at, diag)
-            with contextlib.suppress(Exception):
-                from cron import script_runner_rearm as rearm_policy
-
-                rearm_policy.record_trip(entry)
-            self._write_trip_marker(home, tick_started_at, diag)
-            for _name, h in self._last_homes or [(None, home)]:
-                with contextlib.suppress(Exception):
-                    self._write(h, "standby", "watchdog_tripped")
+            writes.append(self._beside(self._record_trip, home, tick_started_at, diag, entry))
             # The notice runs beside the recovery, never ahead of it: a stalled sender start must
             # not let the hard deadline fire before the requeue snapshot and the tree kill
             # (Prism eb08fba97ed9).
@@ -932,19 +962,44 @@ class ScriptRunner:
             with contextlib.suppress(Exception):
                 import cron.scheduler as sched
 
-                sched.signal_shutdown("cron script runner watchdog trip")
+                sched.signal_shutdown()  # a reason would be logged on this thread
             # Before the kill: snapshot what was in flight while the pool still lists it.
             with contextlib.suppress(Exception):
-                self._requeue_inflight()
-            self._tree_kill(grace)
+                writes.append(self._requeue_inflight())
+            # Stalled writes shorten the grace, so the SIGKILL also comes before the hard deadline.
+            self._tree_kill(min(grace, hard_exit_at - 1 - time.monotonic()))
             self._await_inflight(min(time.monotonic() + 1.5, hard_exit_at - 0.5))
-            notify.join(max(0.0, hard_exit_at - 0.3 - time.monotonic()))
+            for thread in (*writes, notify):
+                thread.join(max(0.0, hard_exit_at - 0.3 - time.monotonic()))
             note_exit("watchdog trip", EXIT_WATCHDOG)
             for handler in logging.getLogger().handlers:
                 with contextlib.suppress(Exception):
                     handler.flush()
         finally:
             self._exit_fn(EXIT_WATCHDOG)
+
+    @staticmethod
+    def _beside(write: Callable[..., None], *args) -> threading.Thread:
+        """Run one write of a trip on its own thread and wait ``_TRIP_WRITE_WAIT_S`` for it, not
+        longer: a stalled disk must not cost the tree kill."""
+        def run():
+            with contextlib.suppress(Exception):
+                write(*args)
+
+        thread = threading.Thread(target=run, daemon=True, name="cron-runner-trip-write")
+        thread.start()
+        thread.join(_TRIP_WRITE_WAIT_S)
+        return thread
+
+    def _record_trip(self, home, tick_started_at, diag: dict, entry: dict) -> None:
+        """The history line first: after slower work 3 of 8 live trips lost it (t_db4c9214)."""
+        from cron import script_runner_rearm as rearm_policy
+
+        rearm_policy.record_trip(entry)
+        self._write_trip_marker(home, tick_started_at, diag)
+        for _name, h in self._last_homes or [(None, home)]:
+            with contextlib.suppress(Exception):
+                self._write(h, "standby", "watchdog_tripped")
 
     def _trip_entry(self, home, tick_started_at, diag: dict) -> dict:
         return {"epoch": time.time(), "at": _now_iso(), "home": str(home), "pid": self._pid,
@@ -954,13 +1009,12 @@ class ScriptRunner:
 
     def _notify_trip(self, entry: dict) -> None:
         """#alerts page on the 2nd trip in 24 h (the 1st is self-healing and posts its #logs
-        receipt when the re-armed runner ticks); ``entry`` is already in the history. Never
-        raises."""
+        receipt when the re-armed runner ticks). ``entry`` is counted from memory: its history
+        line may still be on its way (Prism 07294afdaf5e). Never raises."""
         try:
             from cron import script_runner_rearm as rearm_policy
 
-            rearm_policy.trim_trips()
-            trips = rearm_policy.recent_trips()
+            trips = [t for t in rearm_policy.recent_trips() if t["epoch"] != entry["epoch"]] + [entry]
             if len(trips) >= 2:
                 rearm_policy.page_alerts(
                     f"🔴 cron script runner watchdog: {len(trips)} trips in 24 h; latest "
@@ -972,13 +1026,14 @@ class ScriptRunner:
             logger.error("script runner: trip record/notify failed", exc_info=True)
 
     @staticmethod
-    def _requeue_inflight() -> None:
+    def _requeue_inflight() -> threading.Thread:
         """Record every job in flight at the trip for one re-fire (t_302ab1e8). Not written to
         jobs.json here: the trip usually means the tick is stuck inside a ``_jobs_lock`` section
         waiting on the ledger, so the restarted runner applies the file
-        (``script_runner_rearm.apply_pending_requeues``)."""
+        (``script_runner_rearm.apply_pending_requeues``). The snapshot is taken on the calling
+        thread, so no kill can release a job before it (Prism a7665f031441); the returned
+        ``_beside`` thread only writes."""
         import cron.scheduler as sched
-        from cron import script_runner_rearm as rearm_policy
 
         # Stamped BEFORE the snapshot (Prism 29502ffb3d71), and each row carries its run's start
         # (Prism dbe5fc2fa076): a worker that already marked ``ok`` is still listed until its
@@ -995,9 +1050,14 @@ class ScriptRunner:
         finally:
             if got:
                 sched._running_lock.release()
-        rearm_policy.record_pending_requeues(
-            [(str(sched._inflight_home_path(key[0])), key[1], since.get(key)) for key in keys],
-            trip_epoch=trip_epoch, lock_timeout=1.0)
+        items = [(str(sched._inflight_home_path(key[0])), key[1], since.get(key)) for key in keys]
+
+        def write():
+            from cron import script_runner_rearm as rearm_policy
+
+            rearm_policy.record_pending_requeues(items, trip_epoch=trip_epoch)
+
+        return ScriptRunner._beside(write)
 
     @staticmethod
     def _await_inflight(deadline: float) -> None:
@@ -1066,7 +1126,7 @@ class ScriptRunner:
         try:
             if got:
                 return list(sched._active_script_procs.values())
-            logger.warning("script runner watchdog: procs lock busy; snapshotting unlocked")
+            ScriptRunner._beside(logger.warning, "script runner watchdog: procs lock busy; snapshotting unlocked")
             try:
                 return list(sched._active_script_procs.values())
             except RuntimeError:
@@ -1090,8 +1150,8 @@ class ScriptRunner:
                 pgid = proc.pid
                 os.killpg(pgid, signal.SIGTERM)  # windows-footgun: ok — POSIX-only runner (macOS LaunchAgent, spec §2)
                 groups.append((proc, pgid))
-            except Exception:
-                logger.debug("watchdog SIGTERM failed", exc_info=True)
+            except OSError:
+                continue  # not logged: a stalled log would hold back the other groups' signals
 
         def alive(item) -> bool:
             _proc, pgid = item
@@ -1353,7 +1413,8 @@ def _setup_logging() -> None:
 
 
 def main(argv: Optional[list] = None) -> int:
-    """``hermes cron runner``. Exit 78: config refusal; 70: watchdog trip; 0: SIGTERM or skew.
+    """One script runner, a child of ``hermes cron runner`` (hermes_cli/cron_runner_parent.py) or
+    started alone. Exit 78: config refusal; 70: watchdog trip; 0: SIGTERM or skew.
     Every exit path logs one ``cron script runner exit: reason=...`` line (t_2ddabbc4)."""
     _setup_logging()
     note_start()
@@ -1373,6 +1434,7 @@ def main(argv: Optional[list] = None) -> int:
 def _run(exit_info: Dict[str, Any]) -> int:
     from cron.scheduler_provider import InProcessCronScheduler, resolve_cron_scheduler
 
+    link = take_link()
     _bootstrap_env()
     for key in _REFUSED_ENV:
         if key in os.environ:
@@ -1389,7 +1451,7 @@ def _run(exit_info: Dict[str, Any]) -> int:
         from gateway.code_skew import record_boot_fingerprint
 
         record_boot_fingerprint()
-    runner = ScriptRunner()
+    runner = ScriptRunner(link=link)
     with contextlib.suppress(Exception):
         # Jobs a watchdog trip killed get their one re-fire now, from a process whose locks are
         # fresh (the tripped one could not take ``_jobs_lock``; t_302ab1e8).
@@ -1398,6 +1460,8 @@ def _run(exit_info: Dict[str, Any]) -> int:
         script_runner_rearm.apply_pending_requeues()
         # Drain-killed runs whose tree outlived SIGKILL re-fire once it is gone (t_fa0b5cff).
         script_runner_rearm.apply_gated_refires()
+        # Only here, with no trip under way: the trim would drop a line appended beside it.
+        script_runner_rearm.trim_trips()
     stop = threading.Event()
     kwargs = runner.start_kwargs(stop)
     for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):  # windows-footgun: ok — POSIX-only runner (macOS LaunchAgent, spec §2)
@@ -1423,6 +1487,10 @@ def _run(exit_info: Dict[str, Any]) -> int:
                 exit_info["reason"] = "ticker thread exited"
                 runner.end_land_hold()
                 return 1
+            if link is not None and not link.alive():
+                # Its service is gone; launchd's next one would run beside this runner.
+                runner.request_shutdown("runner parent gone")
+                break
             runner.poll_skew_bound()
         runner.end_land_hold()
         exit_info["reason"] = runner.exit_reason or "stop requested"
@@ -1433,6 +1501,7 @@ def _run(exit_info: Dict[str, Any]) -> int:
     finally:
         # Last step, after shutdown() terminated the scripts (t_3c08d829 round 2).
         runner.release_land_hold()
+        runner.clear_draining_heartbeats()
 
 
 if __name__ == "__main__":

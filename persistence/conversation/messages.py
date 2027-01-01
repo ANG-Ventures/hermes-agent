@@ -167,7 +167,7 @@ class TranscriptView(Enum):
 class ReplaceMode(Enum):
     """How ``replace_transcript`` treats the rows it replaces.
 
-    ``DESTRUCTIVE`` deletes every stored row first; ``PRESERVE_EXISTING_ARCHIVE`` deletes only the live rows; ``ARCHIVE_DROPPED`` keeps the leading live rows the replacement repeats in place and marks the rest of the live rows rewound instead of deleting them.
+    ``DESTRUCTIVE`` deletes every stored row first; ``PRESERVE_EXISTING_ARCHIVE`` deletes only live rows; ``ARCHIVE_DROPPED`` marks them rewound instead. Both keep in place the leading live rows the replacement repeats, ``ARCHIVE_DROPPED`` by role, content and tool call, the other only when nothing else in the row would change.
     """
 
     DESTRUCTIVE = "destructive"
@@ -305,7 +305,7 @@ class RowDisposition(Enum):
 
 @dataclass(frozen=True, slots=True)
 class RowOutcome:
-    """Per-row result of ``append_batch`` in batch order: the row's stamp, what happened to it, and ``canonical_row``, the durable row (or lent metadata) the caller takes into its live dict, ``None`` when there is nothing to take."""
+    """Per-row result of ``append_batch`` in batch order: the row's stamp, what happened to it, and ``canonical_row``, the durable row (or lent metadata, or the content of a copied row whose files were gone) the caller takes into its live dict, ``None`` when there is nothing to take."""
 
     id: MessageId
     disposition: RowDisposition
@@ -1497,7 +1497,7 @@ class MessageRepository(Protocol):
         ...
 
     def spillover_reference_rows(self) -> Iterator[tuple[Optional[str], Optional[str]]]:
-        """``(content, api_content)`` of every row that references spilled-over tool results or proactive-prune originals (``session_rules.media.ARCHIVE_POINTER_MARKERS``), in no defined order, streamed in batches inside one read that ends when the iterator is exhausted or closed: no row cap, so memory is bounded by what the caller keeps."""
+        """``(content, api_content)`` of every row that references spilled-over tool results or proactive-prune originals (``session_rules.media.ARCHIVE_POINTER_MARKERS``) and is not of a deleted session, in no defined order, streamed in batches inside one read that ends when the iterator is exhausted or closed: no row cap, so memory is bounded by what the caller keeps."""
         ...
 
     def read_snapshot(self) -> ContextManager[ReadCheck]:

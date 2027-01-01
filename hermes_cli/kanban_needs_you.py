@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 
 from fastapi import HTTPException
 
+from approval.clarify_gateway import option_mark
 from gateway import ask_store
 from gateway.session import parse_session_key
 from persistence.core.errors import STORE_FAILURES
@@ -48,13 +49,13 @@ def _link(url: Any) -> Optional[dict]:
 
 def spoken(choices: list[str]) -> list[str]:
     """A short answer per option that tells them apart: its first clause (``"A: only if …"`` -> ``"A"``),
-    cut to a few words; ``option N`` where that would be ambiguous."""
+    cut to a few words; ``option A`` where that would be ambiguous."""
     says = []
     for choice in choices:
         clause = re.split(r"[,;:.(]\s|\s[-–—]\s", f"{choice} ", maxsplit=1)[0]
         says.append(" ".join(clause.split()[:_SAY_WORDS]).rstrip(",;:."))
     folded = [say.casefold() for say in says]
-    return [say if say and folded.count(say.casefold()) == 1 else f"option {i}" for i, say in enumerate(says, start=1)]
+    return [say if say and folded.count(say.casefold()) == 1 else f"option {option_mark(i)}" for i, say in enumerate(says)]
 
 
 def _options(choices: list[str], recommend: bool) -> list[dict]:

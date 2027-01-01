@@ -1,4 +1,6 @@
 """D2 P1: the body projection and every board writer, with no placement cutover."""
+import hashlib
+import json
 import sqlite3
 
 import pytest
@@ -7,13 +9,24 @@ from hermes_cli import kanban_db as kb, record_switch
 from hermes_cli import kanban_db_attrs as attrs
 from hermes_cli import kanban_records as records
 from tests.hermes_cli import test_kanban_linear_in as inbound
-from tests.hermes_cli import test_kanban_placement_block as placement
-from tests.hermes_cli.test_kanban_linear_out import board, held, lo  # noqa: F401
+from tests.hermes_cli import test_kanban_linear_out as outbound, test_kanban_placement_block as placement
+
+board, held, lo = outbound.board, outbound.held, outbound.lo
 
 
 @pytest.fixture(autouse=True)
 def enabled(monkeypatch):
     monkeypatch.setattr(record_switch, "mode", lambda name: "on" if name == "attrs" else "off")
+
+
+@pytest.fixture
+def fleet(board):
+    """The board owner's fleet files: the backfill refuses a home that has none."""
+    path = kb.kanban_home() / "fleet"
+    path.mkdir(parents=True, exist_ok=True)
+    (path / "fleet-roles.json").write_text(json.dumps(
+        {"schema": 1, "hosts": {"ci-a": {"roles": {"kanban-worker": {}}, "state": "active"}}}))
+    return path
 
 
 def pairs(conn, tid):
@@ -148,7 +161,7 @@ def test_failure_modes(board, monkeypatch, caplog):
         attrs.read_attrs(conn, tid)
 
 
-def test_backfill_only_open_body_facts(board, monkeypatch):
+def test_backfill_only_open_body_facts(board, fleet, monkeypatch):
     from hermes_cli import kanban_attr_backfill as backfill
 
     path, conn = board
@@ -211,7 +224,7 @@ def test_header_before_pin_without_pool(board, monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("storage", ["BLOB", "TEXT"])
-def test_backfill_legacy_cell(board, storage):
+def test_backfill_legacy_cell(board, fleet, storage):
     from hermes_cli import kanban_attr_backfill as backfill
 
     path, conn = board
@@ -232,3 +245,124 @@ def test_invalid_inputs(board):
         with pytest.raises(attrs.AttrRefused):
             attrs.set_attr(conn, "t", name, value, source="flag")
     assert not attrs.read_attrs(conn, "t")
+
+
+def _shadow(monkeypatch):
+    monkeypatch.setattr(record_switch, "mode", lambda name: "shadow" if name == "attrs" else "off")
+
+
+def test_check_finds_what_code_without_the_projection_wrote(board, fleet, monkeypatch):
+    """The precondition of every reader slice: rows alone answer wrong for these cards, and only --check says so."""
+    from hermes_cli import kanban_attr_backfill as backfill
+
+    path, conn = board
+    _shadow(monkeypatch)
+    edited = kb.create_task(conn, title="edited", assignee="alpha", body="host: ci-a")
+    monkeypatch.setattr(record_switch, "mode", lambda name: "off")   # what such code does: the text, no row
+    created = kb.create_task(conn, title="created", assignee="alpha", body="host: ci-a\nrequires: docker")
+    kb.edit_task(conn, edited, body="requires: docker")
+    _shadow(monkeypatch)
+    assert attrs.requirements(conn, created).host is None and not attrs.requirements(conn, created).hard
+    assert attrs.requirements(conn, edited).host == "ci-a"
+    args = ["--db", str(path)]
+    assert set(backfill.reconcile(conn)[1]) == {created, edited}
+    assert backfill.main([*args, "--check"]) == 1
+    assert backfill.main([*args, "--apply"]) == 0
+    assert backfill.main([*args, "--check"]) == 0
+    assert attrs.requirements(conn, created).host == "ci-a"
+    assert attrs.requirements(conn, edited).host is None and attrs.requirements(conn, edited).hard == ("docker",)
+
+
+@pytest.mark.parametrize("flag, mode", [("--apply", "shadow"), ("--undo", "off"), ("--check", "shadow")])
+@pytest.mark.parametrize("wrong", ["no fleet file", "another owner", "an owner inside this home"])
+def test_backfill_refuses_a_home_that_is_not_the_owners(board, fleet, monkeypatch, tmp_path, capsys, flag, mode, wrong):
+    from hermes_cli import kanban_attr_backfill as backfill
+
+    path, conn = board
+    tid = kb.create_task(conn, title="x", assignee="alpha", body="requires: docker")
+    attrs.remove_attr(conn, tid, "requires")
+    attrs.set_attr(conn, tid, "host", "ci-a", source="body")
+    before = pairs(conn, tid)
+    monkeypatch.setattr(record_switch, "mode", lambda name: mode)
+    if wrong == "no fleet file":
+        (fleet / "fleet-roles.json").unlink()
+    else:
+        owner = tmp_path / "owner"
+        if wrong == "an owner inside this home":   # Prism 01da822e86ff
+            owner = kb.kanban_home() / "profiles" / "studio"
+            (kb.kanban_home() / "config.yaml").write_text("{}")
+        owner.mkdir(parents=True)
+        (owner / "config.yaml").write_text("{}")
+        copy = sqlite3.connect(owner / "kanban.db")
+        conn.backup(copy)
+        copy.close()
+        path = owner / "kanban.db"
+    with pytest.raises(SystemExit) as refused:
+        backfill.main(["--db", str(path), flag])
+    assert refused.value.code == 2
+    assert "run this in the board owner's home" in capsys.readouterr().err.splitlines()[-1]
+    assert pairs(conn, tid) == before
+    assert backfill.main(["--db", str(path)]) == 0   # a dry run writes nothing and may look
+
+
+def test_dry_run_on_a_board_from_before_the_records(board, fleet, capsys):
+    """Prism 109e1f48809e."""
+    from hermes_cli import kanban_attr_backfill as backfill
+
+    path, conn = board
+    tid = kb.create_task(conn, title="x", assignee="alpha", body="requires: docker")
+    conn.execute("DROP TABLE task_attrs")
+    conn.commit()
+    args = ["--db", str(path)]
+    assert backfill.main(args) == 0
+    said = capsys.readouterr().out.splitlines()
+    assert tid in said and "this board has no task_attrs table yet; --apply adds it" in said
+    assert backfill.main([*args, "--check"]) == 1
+
+
+def test_dry_run_counts_repo_words(board, capsys):
+    from hermes_cli import kanban_attr_backfill as backfill
+
+    path, conn = board
+    kb.create_task(conn, title="x", assignee="alpha", body="Repo: none the")
+    kb.create_task(conn, title="y", assignee="alpha", body="Repo: Org/Name")
+    words = [r.value for r in attrs.attrs_from_body("Repo: none the") if r.name == "repo"]
+    assert words and not any(map(attrs.is_repo, words)) and attrs.is_repo("org/name")
+    assert backfill.main(["--db", str(path)]) == 0
+    assert f"repo words that are not owner/name: {len(words)} on 1 cards" in capsys.readouterr().out
+
+
+def test_reach_survives_a_pool_file_that_does_not_validate(board, fleet):
+    """Prism 264b313acb5a: a body edit while the file is broken retired the card's reach rows."""
+    from hermes_cli import kanban_worker_pool as pool
+
+    _, conn = board
+    (fleet / pool.REACH_FILE).write_text(json.dumps({"schema": 1, "aliases": ["gate-box"], "hosts": {}}))
+    (fleet / pool.SIDECAR_FILE).write_text(json.dumps({"schema": "broken"}))
+    assert pool.read_pool(fleet).refused == "sidecar"
+    tid = kb.create_task(conn, title="x", assignee="alpha", body="reach: gate-box, ci-a, prose")
+    assert attrs.requirements(conn, tid).reach == ("gate-box", "ci-a")
+
+
+@pytest.mark.parametrize("readable", [True, False])
+def test_backfill_reads_the_archived_text_of_a_reopened_card(board, fleet, monkeypatch, capsys, readable):
+    """Prism 5e895ec6fb22: judged by its retention stub, the card lost the rows its reopening had restored."""
+    from hermes_cli import kanban_attr_backfill as backfill, kanban_archive_read as archive
+
+    path, conn = board
+    _shadow(monkeypatch)
+    tid = kb.create_task(conn, title="x", assignee="alpha", body="intro\nrequires: docker")
+    stub = f"intro\n[retention-stub: 9 chars moved to {archive.ARCHIVE_NAME} (abc); more]"
+    if readable:
+        with sqlite3.connect(path.with_name(archive.ARCHIVE_NAME)) as arch:
+            arch.execute("CREATE TABLE task_text (task_id TEXT, col TEXT, stub_sha256 TEXT, text TEXT)")
+            arch.execute("INSERT INTO task_text VALUES (?, 'body', ?, ?)",
+                         (tid, hashlib.sha256(stub.encode()).hexdigest(), kb.get_task(conn, tid).body))
+        arch.close()
+    conn.execute("UPDATE tasks SET body=? WHERE id=?", (stub, tid))
+    conn.commit()
+    args = ["--db", str(path)]
+    assert backfill.main([*args, "--apply"]) == 0
+    assert attrs.requirements(conn, tid).hard == ("docker",)
+    assert backfill.main([*args, "--check"]) == int(not readable)
+    assert (f"{tid} archived text not readable" in capsys.readouterr().out) is not readable

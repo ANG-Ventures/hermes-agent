@@ -54,6 +54,7 @@ import hashlib
 import json
 import logging
 import os
+import stat
 import sys
 import threading
 import time
@@ -434,10 +435,11 @@ class SessionHost:
             sent_at = self.lease.now() - float(message.get("grant_age_s") or 0.0)
             # Before the grant is adopted: until then the grants file names the grant this computer held the session
             # under last, and the loop sends the rows it still has here under that one. The pull waits for them.
-            pulled = arrive(self.home, session_id, grant["epoch"],
-                            lambda sid: self._pull(sid, bool(message.get("has_history"))), profile_name=self.profile,
-                            replaces=lambda count: self._tell_replaced(session_id, count))
-            self.lease.adopt(grant, sent_at)
+            # It is renewed meanwhile: a chat of 4,000 messages takes a minute to put in.
+            with self.lease.arriving(grant, sent_at):
+                pulled = arrive(self.home, session_id, grant["epoch"],
+                                lambda sid: self._pull(sid, bool(message.get("has_history"))),
+                                profile_name=self.profile, replaces=lambda count: self._tell_replaced(session_id, count))
             # Before the turn spends anything: the holder refuses a frame of a session that showed it no grant, and
             # a short turn ends before the serving loop's next hold. A hold the holder does not take ends it here.
             shown = self.show_holds()
@@ -543,12 +545,12 @@ def main() -> None:
     from hermes_constants import hermes_home_key
     take_masks(hermes_home_key(home), start.get("masks"), {name: start["env"][name] for name in start["secret_names"]})
     os.chdir(home)
-    install_views(start)
     from terminal_backends.local_env_policy import LOOP_SECRET_NAMES_ENV
     os.environ[LOOP_SECRET_NAMES_ENV] = " ".join([*start["secret_names"], "HERMES_USAGE_REGISTRY"])
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s", stream=sys.stderr)
     link.watch(end_process_group)
     try:
+        install_views(start)
         prepare(home)
         register_gate()
         host.append(SessionHost(link, start, root))
@@ -563,16 +565,38 @@ def main() -> None:
 
 
 def install_views(start: Mapping[str, Any]) -> None:
-    """The gateway's model slots and usage registry, where this process's resolver reads them (``HERMES_HOME`` is
+    """The gateway's model slots, model facts and usage registry, where this process's resolver reads them (``HERMES_HOME`` is
     set)."""
     from hermes_cli.kanban_loop_remote import REGISTRY
-    from hermes_constants import get_default_hermes_root
-    config = get_default_hermes_root() / "config"
+    from hermes_constants import get_default_hermes_root, get_hermes_home
+    root = get_default_hermes_root()
+    if root != get_hermes_home():     # these files would replace this computer's own (Prism e72793d64ea1)
+        raise SystemExit(f"fabric.session_host.root is inside {root} on this computer; set it to a directory outside")
+    config = root / "config"
     config.mkdir(exist_ok=True)
-    (config / "model-slots.json").write_text(json.dumps({"slots": start["slots"]}), encoding="utf-8")
+    if config.resolve() != root.resolve() / "config":     # a link would lead the writes out of this home
+        raise SystemExit(f"{config} on this computer is a link to {config.resolve()}; make it a directory")
+    _replace(config / "model-slots.json", json.dumps({"slots": start["slots"]}))
+    # Also when empty: an earlier start's file is still here (Prism 9d1d2f2b5e86).
+    _replace(config / "model-meta.json", json.dumps({"models": start.get("meta") or {}}))
     if start["registry"]:
-        (config / REGISTRY).write_text(start["registry"], encoding="utf-8")
+        _replace(config / REGISTRY, start["registry"])
         os.environ["HERMES_USAGE_REGISTRY"] = str(config / REGISTRY)
+
+
+def _replace(path: Path, text: str) -> None:
+    """``path`` becomes a file of its own. A link there is replaced, never written through: it can lead to this
+    computer's own catalog (Prism 9d1d2f2b5e86). ``utils.atomic_write_text`` keeps the link and writes its target.
+    It keeps the mode of the file it replaces; a new one, or one in a link's place, is 0600 (Prism 5cb84b1b537e)."""
+    mode = 0o600
+    with contextlib.suppress(FileNotFoundError):
+        old = path.lstat().st_mode
+        mode = stat.S_IMODE(old) if stat.S_ISREG(old) else mode
+    fresh = path.with_name(f".{path.name}.{uuid.uuid4().hex}")
+    with open(os.open(fresh, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as out:
+        out.write(text)
+    fresh.chmod(mode)
+    os.replace(fresh, path)
 
 
 def register_gate() -> None:

@@ -484,7 +484,7 @@ export const coreCommands: SlashCommand[] = [
         // The TUI editor opens with the current composer draft; there is no
         // separate seed arg. Drop any inline text into the composer first so
         // it carries into the editor, matching the CLI's /prompt <text>.
-        ctx.composer.setInput(arg)
+        ctx.draftArgument(arg)
       }
 
       void ctx.composer.openEditor().catch((err: unknown) => {
@@ -708,7 +708,7 @@ export const coreCommands: SlashCommand[] = [
         )
       }
 
-      ctx.composer.enqueue(arg)
+      ctx.enqueueArgument(arg)
       ctx.transcript.sys(t('slashCmd.core.queue.queued', previewOf(arg)))
     }
   },
@@ -727,7 +727,7 @@ export const coreCommands: SlashCommand[] = [
       // If the agent isn't running, fall back to the queue so the user's
       // message isn't lost — identical semantics to the gateway handler.
       if (!ctx.ui.busy || !ctx.sid) {
-        ctx.composer.enqueue(payload)
+        ctx.enqueueArgument(payload)
         ctx.transcript.sys(t('slashCmd.core.steer.noActiveTurnQueued', previewOf(payload)))
 
         return
@@ -747,7 +747,7 @@ export const coreCommands: SlashCommand[] = [
               ctx.transcript.sys(t('slashCmd.core.steer.queued', previewOf(payload)))
             } else {
               // The turn ended before the steer landed (#64578): keep the words as the next turn.
-              ctx.composer.enqueue(payload)
+              ctx.enqueueArgument(payload)
               ctx.transcript.sys(t('slashCmd.core.steer.rejected'))
             }
           })

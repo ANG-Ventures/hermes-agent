@@ -7,7 +7,7 @@ import sqlite3
 from collections.abc import Iterable
 from pathlib import Path
 
-from persistence.core.admin import SessionCopyWhole, SessionFileFetch, SessionFilesAside
+from persistence.core.admin import SessionCopyWhole, SessionFileFetch, SessionFileFolded, SessionFilesAside
 from persistence.core.errors import SessionFileRefused
 
 from .._backend import translated
@@ -22,15 +22,20 @@ __all__ = ["SQLiteStoreAdmin"]
 class SQLiteStoreAdmin(DoctorAdmin, MaintenanceAdmin, BackupAdmin):
     """Every ``StoreAdmin`` operation on the one file the handle was opened for."""
 
-    def make_whole(self, fetch: SessionFileFetch | Path) -> SessionCopyWhole:
+    def make_whole(self, fetch: SessionFileFetch | Path, *, since_ns: int | None = None) -> SessionCopyWhole:
         self._require_writable("make_whole")
         with translated():
-            return session_whole.make_whole_file(
-                self.db_path, session_whole.fetch_from(fetch) if isinstance(fetch, Path) else fetch)
+            if isinstance(fetch, Path):
+                fetch = (session_whole.fetch_from(fetch) if since_ns is None
+                         else session_whole.fetch_moved(fetch, self.db_path, since_ns))
+            return session_whole.make_whole_file(self.db_path, fetch)
 
-    def sessions_named_in_files(self, *, live: bool = False, strict: bool = False) -> list[str]:
+    def session_files_set_aside(self, since_ns: int) -> list[tuple[Path, Path]]:
+        return session_file.aside_since(self.db_path.parent, since_ns)
+
+    def sessions_named_in_files(self, *, live: bool = False, strict: bool = False, alone: bool = False) -> list[str]:
         with translated():
-            return session_whole.named_in(self.db_path, live=live, strict=strict)
+            return session_whole.named_in(self.db_path, live=live, strict=strict, alone=alone)
 
     def set_session_files_aside(self, session_ids: Iterable[str]) -> SessionFilesAside:
         moved, left, home = [], [], self.db_path.parent
@@ -48,6 +53,12 @@ class SQLiteStoreAdmin(DoctorAdmin, MaintenanceAdmin, BackupAdmin):
 
     def keep_aside(self, home: Path) -> Path:
         return session_move.keep_aside(self.db_path, home)
+
+    def why_not_a_copy(self, home: Path) -> str:
+        return session_move.why_not_a_copy(self.db_path, home)
+
+    def session_file_held_in(self, folded: SessionFileFolded, *, live: bool = False) -> bool:
+        return session_whole.held_in(self.db_path, folded, live=live)
 
     def is_session_file(self) -> bool:
         return session_move.record_of(self.db_path) is not None

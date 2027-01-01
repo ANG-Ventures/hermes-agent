@@ -1,4 +1,4 @@
-import type { QueueItem } from '../hooks/useQueue.js'
+import type { QueueItem, TypedInput } from '../hooks/useQueue.js'
 import { t } from '../i18n/runtime.js'
 import {
   isPendingInputUnsaved,
@@ -37,6 +37,8 @@ export interface QueueSurface {
   refresh: () => void
   removeAt: (index: number) => void
   rows: string[]
+  /** The command was typed, with these chips: what `/queue edit` writes on the row. */
+  typed?: TypedInput
 }
 
 const argumentOf = (command: string) => /^\/\S+\s+([\s\S]+)$/.exec(command)?.[1] ?? ''
@@ -44,7 +46,7 @@ const argumentOf = (command: string) => /^\/\S+\s+([\s\S]+)$/.exec(command)?.[1]
 const splitHead = (payload: string) => {
   const head = payload.split(/\s+/, 1)[0] ?? ''
 
-  return { head, rest: payload.slice(head.length).trim(), verb: head.toLowerCase() }
+  return { rest: payload.slice(head.length).trim(), verb: head.toLowerCase() }
 }
 
 // Same bound as the classic CLI: a non-index token is a prompt, not a verb argument.
@@ -58,13 +60,16 @@ const indexToken = (token: string): number | null => {
   return Number.isSafeInteger(value) ? value : null
 }
 
-const enqueuePlan = (payload: string, displayPayload: string): QueuePlan => ({
-  display: displayPayload || payload,
-  kind: 'enqueue',
-  text: payload
-})
+type Expand = (typed: string) => string
 
-const planEdit = (rest: string, payload: string, displayPayload: string): QueuePlan => {
+/** A paste of only spaces is an empty argument: `blank` says what the command is then. */
+const enqueuePlan = (typed: string, expand: Expand, blank: QueuePlan = { kind: 'list' }): QueuePlan => {
+  const text = expand(typed).trim()
+
+  return text ? { display: typed, kind: 'enqueue', text } : blank
+}
+
+const planEdit = (rest: string, payload: string, expand: Expand): QueuePlan => {
   if (!rest) {
     return { key: 'edit', kind: 'usage' }
   }
@@ -73,22 +78,17 @@ const planEdit = (rest: string, payload: string, displayPayload: string): QueueP
   const index = indexToken(token)
 
   if (index === null) {
-    return enqueuePlan(payload, displayPayload)
-  }
-
-  const text = rest.slice(token.length).trim()
-
-  if (!text) {
-    return { key: 'edit', kind: 'usage' }
+    return enqueuePlan(payload, expand)
   }
 
   // A collapsed paste keeps its label on the row and the expanded text as the prompt.
-  const display = displayPayload === payload ? text : displayPayload.replace(/^\S+\s+\S+\s*/, '') || text
+  const display = rest.slice(token.length).trim()
+  const text = expand(display).trim()
 
-  return { display, index, kind: 'edit', text }
+  return text ? { display, index, kind: 'edit', text } : { key: 'edit', kind: 'usage' }
 }
 
-const planRemove = (rest: string, payload: string, displayPayload: string): QueuePlan => {
+const planRemove = (rest: string, payload: string, expand: Expand): QueuePlan => {
   if (!rest) {
     return { key: 'remove', kind: 'usage' }
   }
@@ -97,13 +97,13 @@ const planRemove = (rest: string, payload: string, displayPayload: string): Queu
   const index = indexToken(bits[0] ?? '')
 
   if (index === null) {
-    return enqueuePlan(payload, displayPayload)
+    return enqueuePlan(payload, expand)
   }
 
   return bits.length === 1 ? { index, kind: 'remove' } : { key: 'remove', kind: 'usage' }
 }
 
-const planMove = (rest: string, payload: string, displayPayload: string): QueuePlan => {
+const planMove = (rest: string, payload: string, expand: Expand): QueuePlan => {
   if (!rest) {
     return { key: 'move', kind: 'usage' }
   }
@@ -112,7 +112,7 @@ const planMove = (rest: string, payload: string, displayPayload: string): QueueP
   const from = indexToken(bits[0] ?? '')
 
   if (from === null) {
-    return enqueuePlan(payload, displayPayload)
+    return enqueuePlan(payload, expand)
   }
 
   const to = bits.length === 2 ? indexToken(bits[1] ?? '') : null
@@ -120,44 +120,47 @@ const planMove = (rest: string, payload: string, displayPayload: string): QueueP
   return to === null ? { key: 'move', kind: 'usage' } : { from, kind: 'move', to }
 }
 
-/** Classic CLI `/queue` routing. Anything that is not a management verb stays a prompt. */
-export function planQueueSlash(displayCommand: string, expandedCommand: string): QueuePlan {
-  const payload = argumentOf(expandedCommand).trim()
-  const displayPayload = argumentOf(displayCommand).trim()
+/**
+ * Classic CLI `/queue` routing. Anything that is not a management verb stays a prompt. The verb and its
+ * index are read from `command` as typed, chips folded, so a paste never supplies them; `expand` resolves
+ * the chips in what is left.
+ */
+export function planQueueSlash(command: string, expand: Expand = typed => typed): QueuePlan {
+  const payload = argumentOf(command).trim()
 
   if (!payload) {
     return { kind: 'list' }
   }
 
-  const { head, rest, verb } = splitHead(payload)
+  const { rest, verb } = splitHead(payload)
 
   if (verb === 'add') {
-    const displayRest = displayPayload.slice(head.length).trim()
+    const usage: QueuePlan = { key: 'add', kind: 'usage' }
 
-    return rest ? { display: displayRest || rest, kind: 'enqueue', text: rest } : { key: 'add', kind: 'usage' }
+    return rest ? enqueuePlan(rest, expand, usage) : usage
   }
 
   if (LIST_VERBS.has(verb)) {
-    return rest ? enqueuePlan(payload, displayPayload) : { kind: 'list' }
+    return rest ? enqueuePlan(payload, expand) : { kind: 'list' }
   }
 
   if (verb === 'clear') {
-    return rest ? enqueuePlan(payload, displayPayload) : { kind: 'clear' }
+    return rest ? enqueuePlan(payload, expand) : { kind: 'clear' }
   }
 
   if (EDIT_VERBS.has(verb)) {
-    return planEdit(rest, payload, displayPayload)
+    return planEdit(rest, payload, expand)
   }
 
   if (REMOVE_VERBS.has(verb)) {
-    return planRemove(rest, payload, displayPayload)
+    return planRemove(rest, payload, expand)
   }
 
   if (verb === 'move') {
-    return planMove(rest, payload, displayPayload)
+    return planMove(rest, payload, expand)
   }
 
-  return enqueuePlan(payload, displayPayload)
+  return enqueuePlan(payload, expand)
 }
 
 const clip = (text: string) => {
@@ -235,16 +238,17 @@ const editItem = (plan: Extract<QueuePlan, { kind: 'edit' }>, surface: QueueSurf
     return t('slashCmd.core.queue.alreadyStarted', String(plan.index))
   }
 
-  const previous = { display: item.display, text: item.text }
+  const previous = { chips: item.chips, display: item.display, text: item.text, typed: item.typed }
 
   item.text = plan.text
   item.display = plan.display
+  item.chips = surface.typed?.chips
+  item.typed = surface.typed?.typed
 
   try {
     savePendingInput(item)
   } catch (error) {
-    item.text = previous.text
-    item.display = previous.display
+    Object.assign(item, previous)
 
     return t('canonical.queue.notSavedDraftKept', (error as Error).message)
   }

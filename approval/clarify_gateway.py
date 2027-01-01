@@ -3,7 +3,7 @@ thread while the event loop handles the user's reply, so a pending clarify is st
 module-level (same shape as ``approval.gate``) and the agent thread blocks on an ``Event``
 until an adapter button callback or the gateway text-intercept resolves it, or the timeout
 fires. Adapters render inline buttons (an "Other" row flips the entry into text-capture
-mode) or a numbered-list text fallback."""
+mode) or a lettered-list text fallback."""
 
 from __future__ import annotations
 import json
@@ -154,6 +154,19 @@ def _match_label(text: str, choices: list[str]) -> Optional[str]:
     return None
 
 
+def option_mark(index: int, multi_select: bool = False) -> str:
+    """What a card calls the option at *index* (from 0): a letter, so it cannot be read as a question's number.
+    A multi-select question keeps numbers ("1, 3")."""
+    return str(index + 1) if multi_select or index >= 26 else chr(ord("A") + index)
+
+
+def _option_index(text: str) -> int:
+    """The option a typed letter or number names, -1 for none."""
+    if len(text) == 1 and text.isascii() and text.isalpha():  # "İ" lowers to two code points
+        return ord(text.lower()) - ord("a")
+    return int(text) - 1 if _is_int(text) else -1
+
+
 def _split_tokens(text: str) -> Optional[list[str]]:
     """Comma-separated tokens, or space-separated all-numeric tokens ("1 3"); else None."""
     if "," in text:
@@ -192,7 +205,7 @@ def _coerce_text_response_detailed(entry: _ClarifyEntry, response: str) -> tuple
     (selection-shaped but out of range/unrecognised — keep the clarify armed for a retry) or
     ``"prose"`` (free text on a native choice prompt — the gateway may cancel and route normally
     so a redirect-to-steer path cannot deadlock behind the waiting tool). Open-ended entries and
-    ``awaiting_text`` accept any text; numeric picks and exact labels always resolve; multi-select
+    ``awaiting_text`` accept any text; letters, numeric picks and exact labels always resolve; multi-select
     returns a JSON array string (decoded tool-side); one bad token rejects the whole reply."""
     text = str(response).strip()
     is_skip = text.casefold() == SKIP_WORD
@@ -204,8 +217,9 @@ def _coerce_text_response_detailed(entry: _ClarifyEntry, response: str) -> tuple
     else:
         # Out-of-range / non-canonical integer is a failed selection, not prose.
         selection_shaped = _is_int(text)
-        idx = int(text) - 1 if selection_shaped else -1
-        coerced = entry.choices[idx] if 0 <= idx < len(entry.choices) else _match_label(text, entry.choices)
+        idx, label = _option_index(text), _match_label(text, entry.choices)
+        placed = entry.choices[idx] if 0 <= idx < len(entry.choices) else None
+        coerced = placed or label if selection_shaped else label or placed  # an option that is one letter: its text wins
     if coerced is not None:
         return coerced, None
     if is_skip:

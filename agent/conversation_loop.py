@@ -65,6 +65,7 @@ from agent.usage_pricing import (
     normalize_usage,
     resolve_billing_route,
 )
+from agent.turn_interrupt_exit import save_unfinalized_turn, unfinalized_result
 from agent.turn_iteration_prep import announce_api_call, apply_retry_restarts, begin_iteration, prepare_iteration
 from agent.turn_loop_errors import handle_outer_loop_error
 from agent.turn_recovery import _SAFEGUARD_REFUSAL_RECOVERY_HINT
@@ -712,7 +713,7 @@ def _billing_failure_result(
             # Structured: the CLI and the messaging gateway read it off the result; the error surface
             # carries it to the TUI and the desktop card.
             extra["usage_limit"] = usage_limit
-    return {
+    return {  # steer-exit: builder -- no agent here
         **extra,
         "final_response": final, "messages": messages, "api_calls": api_call_count,
         "completed": False, "failed": True, "error": summary,
@@ -1260,7 +1261,7 @@ def _content_policy_blocked_result(
     prompt, so no retry); shared by the HTTP-200 and exception paths. ``messages`` is the
     CLEAN pre-refusal history (the refused turn is dropped from it). ``boundary_row_id`` is
     the durable row that started the refused run, so the owner drops the exact turn."""
-    result = {
+    result = {  # steer-exit: builder -- no agent here
         "final_response": final_response, "messages": messages, "api_calls": api_call_count,
         "completed": False, "failed": True, "error": f"content_policy_blocked: {error_detail}",
         "failure_reason": "content_policy_blocked", "failure_retryable": False,
@@ -1275,7 +1276,7 @@ def _partial_turn_result(
 ) -> dict[str, Any]:
     """Incomplete-turn result whose ``error`` mirrors ``final_response``; ``flags`` add the
     recovery-contract keys (``failed``, ``compression_deferred``, ...)."""
-    return {
+    return {  # steer-exit: builder -- no agent here
         "final_response": final_response, "messages": messages, "completed": False,
         "api_calls": api_call_count, "error": final_response, "partial": True, **flags,
     }
@@ -1310,7 +1311,7 @@ def _compression_deferred_result(agent, messages: list[dict], api_call_count: in
         agent._flush_status_buffer()
     except Exception:
         pass
-    return _partial_turn_result(
+    return _partial_turn_result(  # steer-exit: builder -- overflow recovery may drop this one
         _final, messages, api_call_count,
         failed=False, compression_deferred=True, session_id=agent.session_id,
     )
@@ -1335,8 +1336,8 @@ def _provider_overflow_exhausted_result(
     # Prior <3 retries (or an earlier successful tool batch) leave a tool-result tail. Closing it here
     # matches interrupt aborts (#48879 / #52592) so the next user turn is not tool→user for strict
     # providers.
-    agent._persist_session(messages, conversation_history)
-    return _partial_turn_result(
+    save_unfinalized_turn(agent, messages, conversation_history)
+    return _partial_turn_result(  # steer-exit: builder -- the preflight gate's _done settles its own results
         site_copy("context_overflow", model=agent.model),
         messages, api_call_count, failed=True, compression_exhausted=True,
         turn_exit_reason="context_compression_exhausted",
@@ -1543,25 +1544,6 @@ def _notify_context_engine_turn_complete(
             "Context engine on_turn_complete hook failed (session=%s)",
             getattr(agent, "session_id", None) or "-", exc_info=True,
         )
-
-
-def _preflight_timeout_result(agent, exc, conversation_history) -> dict[str, Any]:
-    """Typed recovery result when turn-start preflight compression timed out (#98424): no
-    provider call was sent, and surfaces would otherwise hide the actionable guidance."""
-    logger.warning(
-        "Turn-start preflight compression timed out — ending turn with typed recovery result: %s", exc,
-    )
-    # Clear the tripwire slot note_turn_start registered (the early return skips the persist
-    # funnel). The user row is deliberately NOT persisted (#7100).
-    from agent.agent_runtime_helpers import note_turn_persisted
-    note_turn_persisted(agent)
-    # Not _COMPRESSION_TIMEOUT_FINAL_RESPONSE — that describes a different state
-    # (compression ran, could not reduce); the exception text carries the guidance.
-    return _partial_turn_result(
-        str(exc), list(conversation_history or []), 0,
-        failed=True, compression_exhausted=True, turn_exit_reason="context_compression_timeout",
-        failure_reason="context_overflow", failure_retryable=False,
-    )
 
 
 @dataclass
@@ -2320,15 +2302,13 @@ def _return_interrupted(
             agent._cleanup_task_resources(effective_task_id)
         except Exception:
             logger.debug("interrupt cleanup: _cleanup_task_resources failed", exc_info=True)
-    agent._persist_session(messages, conversation_history)
+    save_unfinalized_turn(agent, messages, conversation_history)
+    result = unfinalized_result(agent, messages, {
+        "final_response": interrupt_text, "messages": messages, "api_calls": api_call_count,
+        "completed": False, "interrupted": True,
+    })
     agent.clear_interrupt()
-    return {
-        "final_response": interrupt_text,
-        "messages": messages,
-        "api_calls": api_call_count,
-        "completed": False,
-        "interrupted": True,
-    }
+    return result
 
 
 def _run_phase(fn, agent, state: _LoopState, **extra):
@@ -2450,7 +2430,8 @@ def _codex_app_server_turn(agent: Any, s: Any) -> Optional[dict[str, Any]]:
     )
     from agent.turn_recovery import activate_codex_app_server_fallback
     if not activate_codex_app_server_fallback(agent, codex_result):
-        return codex_result
+        # The user's Stop already dropped the steer inside that runtime (``_consume_user_interrupt``).
+        return unfinalized_result(agent, s.messages, codex_result)
     # Fallback activation rewrote provider/model/api_mode: retry this same user turn on the generic
     # loop below, keeping codex's projected rows and its failed API call in the turn's accounting.
     s.api_call_count = int(codex_result.get("api_calls") or 0)
@@ -2527,7 +2508,8 @@ def _run_conversation_turn(
             title_user_message=title_user_message,
         )
     except PreflightCompressionTimedOut as _preflight_timeout_exc:
-        return _preflight_timeout_result(agent, _preflight_timeout_exc, conversation_history)
+        from agent.turn_overflow import preflight_timeout_result
+        return preflight_timeout_result(agent, _preflight_timeout_exc, conversation_history)
     # Voice turns may run on auxiliary.voice_chat: bound after the prompt/row/compaction were settled
     # against the main model, undone in finalize_turn (and run_conversation's finally on early exits).
     from agent.voice_turn_route import begin_voice_turn_route
@@ -2669,12 +2651,15 @@ def run_conversation(
     from agent import turn_tool_tally
     from agent.interrupt_control import export_intervention, reset_intervention
     from agent.voice_turn_route import end_voice_turn_route
+    from agent.fallback_wiring import primary_refused_context
     from agent.turn_observer_lifecycle import observe_turn_completion
     from agent.message_metadata import turn_token_scope
     from tools.vision_tools_history_budget import native_turn_images
 
     preload_turn_completion_modules()
-    agent._hold_silence_reply = hold_silence_reply is True
+    agent._hold_silence_reply, agent._context_refusal_route = hold_silence_reply is True, None
+    # Read before a compaction this turn can forget the refusal.
+    agent._pinned_route_refused = primary_refused_context(agent)
     _open_steer = getattr(agent, "_open_steer", None)   # a new turn accepts steers (t_2b16f0e6)
     if callable(_open_steer):
         _open_steer()
@@ -2682,8 +2667,7 @@ def run_conversation(
     reset_intervention(agent)
     turn_tool_tally.reset(agent)
     agent._voice_review_reasoning = None
-    # Images attached natively to this user turn stay visible to vision_analyze for the turn, so
-    # it does not embed the same pixels a second time into the same request (#76411).
+    # Images attached to this user turn stay visible to vision_analyze, so it does not embed them twice (#76411).
     try:   # t_b83a6cf7: the export is the anchor's last reader; the anchor never outlives the turn, raised or not
         with native_turn_images(user_message), observe_turn_completion(agent) as observation, turn_token_scope(), turn_row_scope(agent):
             try:
@@ -2711,8 +2695,7 @@ def run_conversation(
                 _close_steer = getattr(agent, "_close_steer", None)
                 if callable(_close_steer):
                     _close_steer()
-                # t_634b4ddf: a fallback line held for same-cause collapse posts by
-                # turn end at the latest (chain exhausted, terminal error, interrupt).
+                # t_634b4ddf: a fallback line held for same-cause collapse posts by turn end at the latest.
                 from agent.fallback_cause import flush_banner
                 flush_banner(agent)
                 from agent.turn_usage import flush_pending_moa_usage
@@ -2726,6 +2709,8 @@ def run_conversation(
         # Joined before settle_held_final so a held transform sees the lead, unless a collapsed partial already ran it.
         from agent.primary_auth_fallback import lead_failed_turn_with_primary_auth
         lead_failed_turn_with_primary_auth(agent, result)
+        from agent.fallback_notice import name_context_refusal
+        name_context_refusal(agent, result)
         settle_held_final(agent, result)
         result = export_current_turn_boundary(agent, result, user_message)
     finally:

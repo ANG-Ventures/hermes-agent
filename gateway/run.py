@@ -2344,7 +2344,7 @@ def _resolve_runtime_agent_kwargs(target_model: Optional[str] = None, channel: O
 
     if fallback_entry is not None:
         # The entry's model is what this agent sends (#112600); the caller pops the notice (#74349).
-        from agent.primary_auth_fallback import RUNTIME_KEY  # and the primary's failed login (#147212)
+        from agent.primary_auth_fallback import AWAY_KEY, RUNTIME_KEY  # and the primary's failed login (#147212)
         # The rung's own tier (``service_tier: priority`` on the entry) rides construction, gated for
         # the rung's route; normal or omitted sends none. The session's tier is the primary's and
         # never applies here (t_73729dda): the turn path drops it for a pre-agent rung.
@@ -2355,7 +2355,7 @@ def _resolve_runtime_agent_kwargs(target_model: Optional[str] = None, channel: O
                 "_fallback_notice": pre_agent_fallback_notice(
                     _primary_provider, _primary_model,
                     runtime.get("provider") or fallback_entry.get("provider") or "unknown",
-                    fallback_entry.get("model") or "default")}
+                    fallback_entry.get("model") or "default", runtime[AWAY_KEY])}
 
     capabilities = runtime.get("capabilities")
     capabilities = (
@@ -5921,11 +5921,28 @@ class GatewayRunner(
         ``writers`` (``inbound_record.leftover_writers``) says who wrote an
         eventless ``pending``: ``source`` names only the turn's opener.
         """
-        from gateway.fork_ext.restart_followups import (
-            admission_fields,
-            event_fields,
-            spool_followup,
-        )
+        from gateway.fork_ext import restart_followups
+        from gateway.platforms.helpers import note_joined
+        if (origin := getattr(pending_event, "source", None)) is not None:
+            await note_joined(self._delivery_adapter_for(origin), pending_event)
+        call = self._followup_to_spool(session_key, pending_event, pending, source, reason=reason, writers=writers)
+        path = None
+        if call is not None:
+            try:
+                path = await asyncio.to_thread(restart_followups.spool_followup, **call)
+            except Exception:
+                logger.debug("restart follow-up spool failed", exc_info=True)
+        return self._followup_spooled(session_key, pending_event, call, path)
+
+    def _followup_to_spool(
+        self, session_key: Optional[str], pending_event: Any, pending: Any, source: Any = None, *,
+        reason: Optional[str] = None, writers: Optional[dict[str, Any]] = None, kept: bool = False,
+    ) -> Optional[dict[str, Any]]:
+        """The ``spool_followup`` arguments for one follow-up; None when it cannot be stored.
+        ``kept``: its sender is told nothing (``gateway.drain_notice``), so the limits apply."""
+        from gateway import inbound_record
+        from gateway.drain_notice import spool_time, update_ids
+        from gateway.fork_ext.restart_followups import admission_fields, event_fields
         from gateway.session_identity import transport_profile_of
 
         fields = None
@@ -5939,7 +5956,7 @@ class GatewayRunner(
                     self._status_action_label(),
                     bad_field,
                 )
-                return False
+                return None
             text = str(getattr(pending_event, "text", "") or "")
             # The post-turn drain may already have transcribed the voice
             # follow-up (``pending`` = transcript). Keep that text, and drop
@@ -5975,36 +5992,45 @@ class GatewayRunner(
             src_dict = src.to_dict() if src is not None else None
         except Exception:
             src_dict = None
-        path = None
-        if src_dict:
-            try:
-                path = await asyncio.to_thread(
-                    spool_followup,
-                    session_key or "",
-                    text,
-                    src_dict,
-                    reason=reason or self._status_action_label(),
-                    event=fields,
-                    # Adapter-granted admission (is_bot / role_authorized /
-                    # relay) that SessionSource.to_dict never serialises;
-                    # MAC-bound so a forged record cannot assert it (t_43e058b7).
-                    admission=admission_fields(src),
-                    # The bot that RECEIVED it: under multiplexing the source's
-                    # runtime profile does not name it, so a bot_profile route's
-                    # replay would look for the runtime profile's bot (Prism efa8beb427b3).
-                    transport_profile=transport_profile_of(src),
-                )
-            except Exception:
-                logger.debug("restart follow-up spool failed", exc_info=True)
+        if not src_dict:
+            return None
+        return {
+            "session_key": session_key or "",
+            "text": text,
+            "source": src_dict,
+            "reason": reason or self._status_action_label(),
+            # Masked by the call that writes it: a cancel between the two would lose the follow-up.
+            "event": lambda text: inbound_record.spooled(self, fields, src, text),
+            # Adapter-granted admission (is_bot / role_authorized /
+            # relay) that SessionSource.to_dict never serialises;
+            # MAC-bound so a forged record cannot assert it (t_43e058b7).
+            "admission": admission_fields(src),
+            # The bot that RECEIVED it: under multiplexing the source's
+            # runtime profile does not name it, so a bot_profile route's
+            # replay would look for the runtime profile's bot (Prism efa8beb427b3).
+            "transport_profile": transport_profile_of(src),
+            "now": spool_time(self, session_key, pending_event, kept),
+            "kept": kept,
+            "replaces": getattr(pending_event, "_followup_files", ()),
+            "updates": update_ids(pending_event),
+        }
+
+    def _followup_spooled(self, session_key: Optional[str], pending_event: Any, call: Optional[dict[str, Any]], path: Any) -> bool:
+        """Log what became of one follow-up; True when it is stored at ``path``."""
         if path is not None:
+            from gateway.drain_notice import stored_again
+            stored_again(self, pending_event, path)
             logger.warning(
                 "PHASE=restart_followup_spooled session=%s action=%s chars=%d: "
                 "pending follow-up preserved; it replays on the next boot",
                 session_key or "?",
                 self._status_action_label(),
-                len(text),
+                len(call["text"]) if call else 0,
             )
             return True
+        if call is not None and call["kept"]:
+            logger.warning("PHASE=restart_followup_not_kept session=%s: its sender gets the usual reply", session_key or "?")
+            return False
         logger.error(
             "PHASE=restart_followup_lost session=%s action=%s: could not spool "
             "the pending follow-up; it is DROPPED",
@@ -6209,14 +6235,11 @@ class GatewayRunner(
         except Exception:
             return False
         # Platform gate: only Telegram populates platform_update_id.
-        source = getattr(event, "source", None)
-        platform = getattr(source, "platform", None)
-        try:
-            platform_value = platform.value
-        except Exception:
+        if getattr(getattr(getattr(event, "source", None), "platform", None), "value", None) != "telegram":
             return False
-        if platform_value != "telegram":
-            return False
+        from gateway.update_files import answered_meanwhile, offered_again as left_on_disk
+        if left_on_disk(event):  # not Telegram's copy: a dead process left it, and the transcript showed no answer
+            return answered_meanwhile(self, event)
         # Config gate (default on). config.yaml telegram.redelivery_guard.
         try:
             from hermes_cli.config import load_config as _load_full_config
@@ -6255,7 +6278,10 @@ class GatewayRunner(
             pass
 
         seconds_since_boot = time.time() - getattr(self, "_startup_time", 0.0)
-        in_scope = _tgr.in_redelivery_scope(
+        # One ``drain_notice.load_kept`` offers again is no re-delivery: it found no answer to it.
+        from gateway.drain_notice import stays_until_answered
+        offered_again = getattr(event, "_maybe_answered", False) and stays_until_answered(self, event)
+        in_scope = not offered_again and _tgr.in_redelivery_scope(
             update_id, self._tg_redelivery_boot_hwm,
             seconds_since_boot=seconds_since_boot,
         )
@@ -6313,11 +6339,12 @@ class GatewayRunner(
             if verdict.planned:
                 # A restart we requested is not a page: keep it out of an act-now channel
                 # (t_75a91ccc). An UNPLANNED one still posts.
+                from gateway.drain_notice import restart_notices_off
                 from gateway.response_filters import lifecycle_notice_muted
                 from gateway.warning_notifications import effective_user_config
                 _src = getattr(event, "source", None)
-                if _src is not None and lifecycle_notice_muted(
-                        _src.platform, _src.chat_id, effective_user_config()):
+                if _src is not None and (restart_notices_off(self, _src) or lifecycle_notice_muted(
+                        _src.platform, _src.chat_id, effective_user_config())):
                     logger.info("PHASE=restart_notice_muted key=%s by=%s page_channel=%s",
                                 session_key, verdict.planned_by or "-", _src.chat_id)
                     return
@@ -7519,18 +7546,19 @@ class GatewayRunner(
             with suppress(Exception):
                 adapter.release_platform_message_hold(mid)
 
-    async def _load_restart_followups(self) -> int:
-        """Queue follow-ups spooled by the previous life into startup restore."""
+    async def _load_restart_followups(self, *, called_off: bool = False) -> int:
+        """Queue follow-ups spooled by the previous life into startup restore. ``called_off``: those this
+        process kept itself before its restart was called off (``gateway.drain_notice``)."""
         try:
             from gateway.fork_ext.restart_followups import (
                 event_kwargs,
                 restored_admission,
                 restored_transport_profile,
-                take_followups,
             )
+            from gateway.drain_notice import load_kept, mark_loaded
             from gateway.session_identity import restore_identity
 
-            records, stale = await asyncio.to_thread(take_followups)
+            records, stale = await load_kept(self, called_off=called_off)
         except Exception:
             logger.debug("restart follow-up spool load failed", exc_info=True)
             return 0
@@ -7547,7 +7575,7 @@ class GatewayRunner(
                 # not the runtime profile's bot; a record without the field replays as before.
                 restore_identity(source, runner=self, transport_profile=restored_transport_profile(record))
                 # In-process only: lets the intake report a replay it refuses
-                # as restart_followup_lost (the spool file is already acked).
+                # as restart_followup_lost (its file goes once the chat is idle).
                 source._restart_followup_session = record.get("session_key")
                 event = MessageEvent(
                     text=record["text"],
@@ -7556,7 +7584,7 @@ class GatewayRunner(
                 )
                 from gateway.fork_ext.restart_followups import restore_carried_flags
                 restore_carried_flags(event, carried)
-                event._hermes_restart_followup_path = record["_spool_path"]
+                mark_loaded(event, record)
                 # In-process only: lets an intake refusal release the hold noted below.
                 source._restart_followup_message_id = getattr(event, "message_id", None)
                 # The replayed follow-up is HELD by the gateway, not yet in the transcript: tell the
@@ -7828,8 +7856,8 @@ class GatewayRunner(
             ids = list(getattr(event, "_constituent_message_ids", None) or [])
         except Exception:
             return
-        if len(ids) < 2:
-            return  # single-message turn — the turn row already carries its id
+        if len(ids) < 2 or getattr(getattr(event, "source", None), "platform", None) == Platform.DISCORD:
+            return  # one message: the turn row carries its id. Discord: its adapter records a batch itself (a row here, before the turn ran, lost the batch to a kill)
         first = str(getattr(event, "message_id", "")) if getattr(event, "message_id", None) is not None else None
         session_id = getattr(session_entry, "session_id", None)
         if session_id is None:
@@ -9080,7 +9108,7 @@ class GatewayRunner(
         store = getattr(self, "_auto_resume_attempt_store", None)
         if store is None:
             from gateway.auto_resume import AutoResumeAttemptStore
-            store = AutoResumeAttemptStore(_state_home() / "state" / "auto_resume_attempts.json")
+            store = AutoResumeAttemptStore(get_process_hermes_home() / "state" / "auto_resume_attempts.json")  # the home its boot reads
             self._auto_resume_attempt_store = store
         return store
 
@@ -9090,7 +9118,7 @@ class GatewayRunner(
         if coordinator is None or coordinator.boot_id != current_boot_id:
             from gateway.deferred_restart import DeferredRestartCoordinator
 
-            coordinator = DeferredRestartCoordinator(_state_home(), boot_id=current_boot_id)
+            coordinator = DeferredRestartCoordinator(_hermes_home, boot_id=current_boot_id)  # the home its boot reads
             self._deferred_restart_coordinator = coordinator
         return coordinator
 
@@ -9196,7 +9224,7 @@ class GatewayRunner(
         return encode_restart_failure_entry(entry)
 
     def _restart_failure_counts_path(self) -> Path:
-        return _state_home() / self._STUCK_LOOP_FILE
+        return get_process_hermes_home() / self._STUCK_LOOP_FILE  # the home its boot reads
 
     def _restart_initiated_dir(self) -> Path:
         return _state_home() / _RESTART_INITIATED_DIRNAME

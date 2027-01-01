@@ -39,7 +39,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # stalled model for the first lane on another model (t_452c6ead). 600 s sits above every
     # lane's healthy p99, so it ends dead air, not slow turns (Apollo ruling 2026-10-11). 0 = off.
     # still_waiting_notice_seconds: post "still waiting, N lanes tried; ahead: ..." to the chat
-    # this often during that wait. 0 = off.
+    # this often during that wait. 0 = off. context_rejection_fallback: see FallbackSection.
     "fallback": FallbackSection.defaults(),
     "credential_pool_strategies": {},
     "toolsets": ["hermes-cli"],
@@ -1599,9 +1599,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "hung_child_seconds": 900,  # stop a child that makes no PROGRESS (token, API call
                                     # boundary, tool start/result, turn boundary) for this
                                     # long. Liveness heartbeats don't count. Independent of
-                                    # child_timeout_seconds (0 there = no budget, not no
-                                    # hang detection). Floor 60s; 0 = disabled. Default from
-                                    # measured subagent turns (max legit gap ~606s).
+                                    # child_timeout_seconds (0 there = no budget, not no hang detection).
+                                    # Floor 60s; 0 = disabled. Default: measured (max legit gap ~606s).
+        "first_call_seconds": 600,  # same, before the first model call: status error + last step. 0 = disabled
         # Subagent effort: "ultra" | "max" | "xhigh" | "high" | "medium" | "low" | "minimal" | "none" (empty = inherit)
         "reasoning_effort": "",
         # Max parallel children per batch AND concurrent background units (async beyond it runs sync). Floor 1.
@@ -1940,8 +1940,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
 
     "telegram": {
         "reactions": False,  # add 👀/✅/❌ reactions to messages during processing
-        # per-chat/topic ephemeral system prompts (topics inherit from parent group)
-        "channel_prompts": {},
+        "ask_buttons": True, "ask_owner_id": "",  # as the discord keys of these names
+        "channel_prompts": {},  # per-chat/topic ephemeral system prompts (topics inherit from parent group)
         "allowed_chats": "",  # if set, ONLY respond in these group/supergroup chat IDs
         "extra": {
             # Bot API 10.1 native rich messages (tables/task lists/math). Off = legacy MarkdownV2,
@@ -2225,14 +2225,14 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # prompt) when it is past due by at most this much; beyond it the job is removed and a loud
         # MISSED notice is delivered. 0 = the old 120s grace only. Default 6h.
         "oneshot_catchup_s": 21600,
-        # Cron script runner (`hermes cron runner`, cron/script_runner.py): when true in the
-        # process home's config, the gateway hands each home's plain-script (no_agent) lane to the
-        # runner while the runner progresses, and ticks it itself otherwise. Only a YAML boolean
-        # true enables it. Off = the gateway ticks every lane, as before.
-        # skew_drain_max_s: after an update the runner starts no new script and restarts once the
-        # running ones have ended; past this many seconds it terminates them and re-runs each once.
-        # 0 = the old 120 s bound.
-        "script_runner": {"enabled": False, "skew_drain_max_s": 7200},
+        # Cron script runner (`hermes cron runner`, cron/script_runner.py): when true in the process
+        # home's config, the gateway hands each home's plain-script (no_agent) lane to the runner while it
+        # progresses, and ticks it itself otherwise. Only a YAML boolean true enables it.
+        # skew_drain_max_s: after an update the runner starts no new script and restarts once the running
+        # ones have ended; past this many seconds it terminates them and re-runs each once. 0 = 120 s.
+        # parent: the next runner starts the moment one begins that wait. Only a YAML boolean false turns
+        # this off, from the next such wait on (hermes_cli/cron_runner_parent.py); the gateway fills in.
+        "script_runner": {"enabled": False, "skew_drain_max_s": 7200, "parent": True},
         "script_timeout_seconds": 3600,
         # Timeout (seconds) for SessionDB() init inside cron jobs: state.db open/migrate has no
         # timeout of its own against a wedged sqlite3.connect, and an unbounded hang wedges the
@@ -2614,7 +2614,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # review_deadman: a review-deadman tier-1 event on a boomerang-wake card
         # forks a child for the attended read (why-waits comment or surface);
         # false = the owner-wake delivers it as a plain turn (t_1e0ffee4).
-        "boomerang_wake_rows": {"review_all_answered": True, "review_deadman": True},
+        # timer_end: the end of a parked card's timer starts a child beside the chat's own
+        # wake for that timer; false = no child, only that wake (t_ab4a0ffa).
+        "boomerang_wake_rows": {"review_all_answered": True, "review_deadman": True, "timer_end": True},
         # "platform:chat_id" (e.g. "discord:1480525090331561984"). When set,
         # the notifier posts done / ready-for-review / blocked lines there
         # instead of the subscriber's chat; the wake still goes to the
@@ -2759,6 +2761,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # free turn slots (max_inflight - active_turns); an unreadable
         # /health admits none (fail closed). false = off.
         "pool_relay_capacity": True,
+        # Start new worker cards on claude-duet while at least min_lapse_usd of Duet promo credit
+        # lapses within 24 h (hermes_cli/kanban_duet_credit.py, t_e57b78b9). enabled: false = off.
+        "duet_credit": {"enabled": False, "min_lapse_usd": 100},
         # t_c754f664: `kanban create` / `edit --body` refuse a requires: line naming words the
         # capability map does not define, and a ready card holding one wakes its home session
         # once after 30 min (hermes_cli/kanban_requires_words.py). false = both off.
@@ -2831,11 +2836,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "lane_headroom": True,
             "sample_seconds": 15,
         },
-        # t_b7b31563 (Ace 2026-10-12 06:25): a downgraded wake for a HUMAN-owned
-        # card (human:* assignee/reviewer; review_requested / blocked /
-        # block_loop_detected) is deferred, never dropped. It fires when the
-        # gate clears or after this many seconds, whichever comes first.
+        # t_b7b31563 (Ace 2026-10-12 06:25): a downgraded wake for a HUMAN-owned card (human:* assignee/reviewer;
+        # review_requested / blocked / block_loop_detected) is deferred, never dropped. It fires when the gate
+        # clears or after this many seconds. wake_window: how long a chat's card wakes wait to leave as one message.
         "wake_defer_ceiling_s": 1200,
+        "wake_window": {"min_wait": 0, "per_event": 0, "max_wait": 0, "quiet_first": 0, "max_cards": 12},
         "reconcile_orphans": True,
         # Notify subscriptions survive `done` (completion is reversible) and are removed on archive.
         # On boards that never archive, the notifier GC purges subscriptions for tasks done with no
@@ -3071,12 +3076,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # twice and launchd relaunched into a 12-minute boot. When
         # load1 > max(liveness_starvation_load_factor * ncpu, an absolute
         # floor), the watchdog logs PHASE=liveness_starved and HOLDS instead of
-        # exiting. The hold is bounded: after liveness_starvation_max_hold_s of
-        # continuous starvation with no successful probe it exits 75 anyway with
-        # PHASE=liveness_starved_giveup.
+        # exiting. The hold is bounded: after liveness_starvation_max_hold_s of continuous
+        # starvation with no successful probe it exits 75 anyway with PHASE=liveness_starved_giveup.
         "liveness_starvation_load_factor": 2.0,
         "liveness_starvation_max_hold_s": 900.0,
         "gc_full_collection_threshold": 10,  # third gc.set_threshold value, read at start; higher = fewer all-thread stops, cycles freed later
+        "object_count_interval_hours": 0,  # hours between two PHASE=object_count log lines (live objects by type), read at start; 0 = never
         "write_sessions_json": False,
         # One gateway for every profile on this host: the DEFAULT profile's gateway also connects
         # each named profile's bots (their own .env / config.yaml, per-profile secret scope) and

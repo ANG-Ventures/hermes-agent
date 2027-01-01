@@ -804,24 +804,42 @@ _SPECS = [
                  help="With `--to here` and no --reach: leave the old home without a route (its board calls are refused)"),
             _arg("--release-running", action="store_true",
                  help="End the runs of cards that are running and put the cards back in their queue (default: refuse)"),
-            _arg("--stop-cmd", help="Shell command on the old home before the final copy (a standalone dispatcher's stop)"),
+            _arg("--stop-cmd", help="Shell command on the old home before the final copy (a standalone dispatcher's stop). The board's "
+                                     "first home must run its gateway again afterwards: it sends the new home the files "
+                                     "its dispatcher reads"),
             _arg("--start-cmd", help="Shell command on the new home once it has the board (its dispatcher's start)"),
+            _arg("--start-first", action="store_true",
+                 help="Run --start-cmd before the first copy instead, with the new home's pointer set to `away`: its "
+                      "dispatcher runs before the board closes (the move waits for it) and takes the board within a second or two"),
             _arg("--also", action="append", metavar="<ssh destination>",
                  help="Another computer whose `hermes kanban` calls must follow the board; repeatable"),
         ], help="Planned move of every board database, the attachments and the dispatcher to another computer"),
+        _cmd("recover", [
+            _arg("--ssh", default="", help="How this computer reaches the new home, for a move that planned no route"),
+            _arg("--remote-cmd", default="", help="The hermes command there (default: the move's own)"),
+        ], help="End a move that stopped half way (its process died, or a computer did not answer): asks the new "
+                "home whether it took the board and points the old home there, or back. `status` says when to run it"),
         _cmd("pack", [_arg("--final", action="store_true"), _arg("--release-running", action="store_true"),
-                      _arg("--to-home", default=""), _arg("--token", default="")], help=argparse.SUPPRESS),
-        _cmd("fit", help=argparse.SUPPRESS),
+                      _arg("--to-home", default=""), _arg("--to-root", default=""), _arg("--token", default=""),
+                      _arg("--reach", default=""),
+                      _arg("--remote-cmd", default=""), _arg("--mover", default="")], help=argparse.SUPPRESS),
+        _cmd("fit", [_arg("--token", default="")], help=argparse.SUPPRESS),
+        _cmd("files-out", help=argparse.SUPPRESS),
+        _cmd("files-in", [_arg("--token", required=True)], help=argparse.SUPPRESS),
+        _cmd("reaches", [_arg("--ssh", required=True), _arg("--remote-cmd", required=True),
+                         _arg("--home", required=True)], help=argparse.SUPPRESS),
         _cmd("unpack", [_arg("--token", default="")], help=argparse.SUPPRESS),
         _cmd("settle", [_arg("--token", required=True)], help=argparse.SUPPRESS),
+        _cmd("asking", [_arg("--token", required=True)], help=argparse.SUPPRESS),
         _cmd("point", [_arg("--state", required=True, choices=("here", "away")), _arg("--home", default=""),
                        _arg("--ssh", default=""), _arg("--remote-cmd", default=""),
-                       _arg("--epoch", type=int, default=0), _arg("--token", default="")], help=argparse.SUPPRESS),
+                       _arg("--epoch", type=int, default=0), _arg("--token", default=""),
+                       _arg("--origin", default=""), _arg("--not-moved", action="store_true")], help=argparse.SUPPRESS),
         _cmd("serve", help=argparse.SUPPRESS),
         _cmd("serve-piped", help=argparse.SUPPRESS),
         _cmd("serve-tool", help=argparse.SUPPRESS),
         _cmd("serve-reader", help=argparse.SUPPRESS),
-    ]), help="The computer the board and its dispatcher live on: `status`, and the planned `move`"),
+    ]), help="The computer the board and its dispatcher live on: `status`, the planned `move`, and `recover`"),
     # rehome (t_808bc8e6)
     _cmd("rehome", [
         _arg("task_id"),
@@ -886,6 +904,10 @@ _SPECS = [
         _arg("--force", action="store_true",
              help="Override the live-claim guard: complete a running, claimed task "
                   "even without owning its run (closes the worker's run)."),
+        _arg("--dry-run", action="store_true",
+             help="Run the close checks (follow-ups, receipt, PR, survivor, ...) and print each refusal, or OK, "
+                  "without closing the card or writing to the board or GitHub. Pass the flags of the real close: "
+                  "they are checked too. Exit 1 when the close would be refused."),
         _arg("--superseded-by", metavar="CARD|PR|SHA",
              help="Evidence pointer for a card whose premise was already satisfied elsewhere. "
                   "Closes it done with outcome 'superseded'; no --result/--summary required, "
@@ -1062,6 +1084,8 @@ _SPECS = [
              help="Compare-and-swap: unblock only if the card is still blocked by this latest 'blocked' event id"),
         _arg("--expect-last-comment", type=int, metavar="COMMENT_ID",
              help="Compare-and-swap: unblock only if this is still the card's latest comment id (0 = none)"),
+        _arg("--expect-waits", metavar="WAIT_IDS",
+             help="Compare-and-swap: unblock only if these comma-separated ids are the card's open park waits ('' = none)"),
         _arg("--start-beside", type=int, metavar="RUN_ID",
              help="Answer the block that asks about this run, which its host cannot prove dead: the card's next run "
                   "starts without that proof. Refused when the card is not blocked with that question"),
@@ -1287,8 +1311,8 @@ _SPECS = [
             "voids it). A text holding a value a secret store knows is refused. Needs KANBAN_OPERATOR_TOKEN"),
     _cmd("records", setup=_records_setup, help="Typed card records: link a PR to its card (config records.<name>)"),
     _cmd("comment-archive", setup=_comment_archive_setup,
-         help="Linear backend: move the comments of old closed cards that Linear does not hold to kanban-archive.db, or "
-              "restore them"),
+         help="Linear backend: move the comments of old closed cards to kanban-archive.db (those Linear holds only on a "
+              "checkpoint_as_of board), or restore them"),
     _cmd("session-closeout", [
         _arg("session_ids", nargs="+", metavar="SESSION_ID",
              help="Session id(s) whose cards (tasks.session_id) are closed out; pass every id of the chat lineage"),

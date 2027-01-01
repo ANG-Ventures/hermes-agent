@@ -512,7 +512,7 @@ describe('leaving an armed edit', () => {
 
 describe('default browse finds paste and image prompts', () => {
   const body = Array.from({ length: 7 }, (_, i) => `pasted line ${i + 1}`).join('\n')
-  const label = pasteTokenLabel(body, 7)
+  const label = pasteTokenLabel(7)
 
   const vision =
     "[The user sent an image~ Here's what I can see:\nA blue square on red.]\n" +

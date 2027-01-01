@@ -62,25 +62,57 @@ FLEET_OWNERS = frozenset({"ang-ventures", "kyzcreig"})
 
 
 def read_prs(key, field, legacy, rows, *, home=None):
-    """Keep the two reads independent: neither evaluates the other outside shadow."""
+    """Keep the two reads independent: neither evaluates the other outside shadow. In shadow the legacy answer stands,
+    whatever the rows do."""
     mode = record_switch.mode("prs", home=home)
     if mode == "off":
         return legacy()
+    if mode == "on":
+        return rows()
+    old = legacy()
     try:
         answer = rows()
     except _prs.AmbiguousOwner:
-        # Both boards answered, but there is no single owner to compare.
-        if mode == "on":
-            raise
-        return compare_prs(key, field, legacy(), "AmbiguousOwner")
-    if mode == "on":
-        return answer
-    old = legacy()
+        answer = "AmbiguousOwner"   # both boards answered, but there is no single owner to compare
+    except _prs.rec.RecordsUnreadable as exc:
+        shadow_unread(field, exc)
+        return old
     return compare_prs(key, field, old, answer)
 
 
+_UNREAD: set = set()
+
+
+def shadow_unread(field, exc) -> None:
+    """Once per reader and process: one broken table would log for every card of every tick."""
+    if field not in _UNREAD:
+        _UNREAD.add(field)
+        _log.warning("record_unreadable name=prs field=%s, the legacy answer stands: %s", field, exc)
+
+
+_PR_SPELLING = re.compile(r"(?:https?://github\.com/)?([\w.-]+/[\w.-]+)(?:#|/pull/)(\d+)/?", re.I)
+
+
+def _folded(value):
+    """``value`` with every PR in it spelled as the table stores it, and without the order of a list."""
+    if isinstance(value, _prg.PrRef):
+        value = str(value)
+    if isinstance(value, str):
+        m = _PR_SPELLING.fullmatch(value)
+        return f"{m[1]}#{m[2]}".lower() if m else value
+    if isinstance(value, tuple):
+        if len(value) == 2 and isinstance(value[0], str) and isinstance(value[1], int):
+            return value[0].lower(), value[1]
+        return tuple(map(_folded, value))
+    if isinstance(value, (list, set, frozenset)):
+        return sorted({repr(_folded(v)) for v in value})
+    if isinstance(value, dict):
+        return {k: _folded(v) for k, v in value.items()}
+    return value
+
+
 def compare_prs(key, field, old, answer):
-    if old != answer:
+    if _folded(old) != _folded(answer):
         _log.warning("record_mismatch name=prs key=%s field=%s old=%s new=%s", key, field, old, answer)
     return old
 
@@ -124,7 +156,7 @@ NOT_FOUND = "NOT_FOUND"
 
 def query_pr_state(repo: str, number: int, env: Optional[dict] = None,
                    timeout: float = QUERY_TIMEOUT_SECONDS) -> Optional[dict]:
-    """REST PR state: ``{"state": OPEN|CLOSED|MERGED|NOT_FOUND}`` or None.
+    """REST PR state: ``{"state": OPEN|CLOSED|MERGED|NOT_FOUND}`` (``merged_at`` too when MERGED) or None.
 
     Unlike :func:`kanban_pr_gate.query_pr` this separates a definite 404
     (``NOT_FOUND``: the ref names no PR, e.g. an upstream number qualified with
@@ -155,6 +187,8 @@ def query_pr_state(repo: str, number: int, env: Optional[dict] = None,
     out = {"state": "MERGED" if payload.get("merged_at") else str(payload["state"]).upper()}
     if out["state"] == "MERGED" and payload.get("merge_commit_sha"):
         out["merge_commit_sha"] = str(payload["merge_commit_sha"])
+    if out["state"] == "MERGED":
+        out["merged_at"] = str(payload["merged_at"])
     head = payload.get("head")
     if isinstance(head, dict) and head.get("ref"):
         out["head_ref"] = str(head["ref"])
@@ -640,6 +674,21 @@ def _binds(closed_ref, subject: set, *, sole: bool) -> bool:
     return (closed_ref.repo.lower(), closed_ref.number) in subject or (None, closed_ref.number) in subject
 
 
+def superseder_targets(*texts: Optional[str], superseded_by: Optional[str] = None) -> list:
+    """``(target, subject_keys)`` of every superseder token in ``texts`` and ``superseded_by``, bound by clause.
+    The closed-unmerged gate and the SHA content check both read the binding here."""
+    bound: list = []
+    for text in texts:
+        bound += [(m.group(1), subj) for m, subj in _bound_matches(text, _SUPERSEDE_RE)]
+    if isinstance(superseded_by, str):
+        tokens = _bound_matches(superseded_by, _SUPERSEDE_RE)
+        if tokens:
+            bound += [(m.group(1), subj) for m, subj in tokens]
+        else:  # --superseded-by IS the token: every ref/sha in it is an unattributed target
+            bound += [(t, set()) for t in _TARGET_RE.findall(superseded_by)]
+    return list(dict.fromkeys((t, frozenset(s)) for t, s in bound))
+
+
 def _unsuperseded(closed, *texts: Optional[str], superseded_by: Optional[str] = None,
                   query_fn: Optional[QueryFn] = None, sha_check: Optional[ShaCheckFn] = None) -> list:
     """The closed refs NOT covered by a SUPERSEDED-BY/RE-CARRIED-AS token naming merged work FOR THEM.
@@ -652,16 +701,7 @@ def _unsuperseded(closed, *texts: Optional[str], superseded_by: Optional[str] = 
     if sha_check is None and not os.environ.get("PYTEST_CURRENT_TEST"):
         sha_check = sha_on_default
     sole = len(closed) == 1
-    bound: list = []  # (target, subject)
-    for text in texts:
-        bound += [(m.group(1), subj) for m, subj in _bound_matches(text, _SUPERSEDE_RE)]
-    if isinstance(superseded_by, str):
-        tokens = _bound_matches(superseded_by, _SUPERSEDE_RE)
-        if tokens:
-            bound += [(m.group(1), subj) for m, subj in tokens]
-        else:  # --superseded-by IS the token: every ref/sha in it is an unattributed target
-            bound += [(t, set()) for t in _TARGET_RE.findall(superseded_by)]
-    bound = list(dict.fromkeys((t, frozenset(s)) for t, s in bound))[:MAX_LOOKUPS_PER_COMPLETION]
+    bound = superseder_targets(*texts, superseded_by=superseded_by)[:MAX_LOOKUPS_PER_COMPLETION]
     return [c for c in closed
             if not any(_binds(c, subj, sole=sole)
                        and supersedes(c, t, query_fn=query_fn, sha_check=sha_check) for t, subj in bound)]
@@ -1156,11 +1196,8 @@ def find_done_with_open_pr(conn: sqlite3.Connection, *, days: int = LINT_WINDOW_
     hits = []
     mode = record_switch.mode("prs")
     for row in rows:
-        if mode != "off":
-            typed = split_fleet(implementing_refs(row["id"], conn=conn, open_only=use_rows))[0]
-        if mode == "on":
-            refs = typed
-        else:
+        refs = []
+        if mode != "on":
             run = conn.execute(
                 "SELECT summary, metadata FROM task_runs WHERE task_id = ? "
                 "ORDER BY id DESC LIMIT 1",
@@ -1183,8 +1220,8 @@ def find_done_with_open_pr(conn: sqlite3.Connection, *, days: int = LINT_WINDOW_
                     known = {(ref.repo.lower(), ref.number) for ref, _ in implemented}
                     refs = [ref for ref in refs if (ref.repo.lower(), ref.number) not in known]
                     refs.extend(split_fleet([ref for ref, reason in implemented if not reason])[0])
-            if mode == "shadow":
-                compare_prs(row["id"], "done", refs, typed)
+        refs = read_prs(row["id"], "done", lambda: refs,
+                        lambda: split_fleet(implementing_refs(row["id"], conn=conn, open_only=use_rows))[0])
         opened = []
         for ref in refs:
             key = (ref.repo.lower(), ref.number)

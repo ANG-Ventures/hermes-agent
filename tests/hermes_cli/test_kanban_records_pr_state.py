@@ -1,15 +1,19 @@
 """D1 A4: the actual records verbs, comment writes and multi-board reads."""
 import json
+import os
 import sqlite3
+import time
+from types import SimpleNamespace
 
 import pytest
 
-from hermes_cli import kanban_db as kb, kanban_identity as ident, kanban_records as rec
-from hermes_cli import kanban_linear_in as lin, kanban_linear_out as lo
+from hermes_cli import kanban_actors, kanban_db as kb, kanban_identity as ident, kanban_records as rec
+from hermes_cli import kanban_linear_in as lin, kanban_linear_out as lo, kanban_open_pr
 from tests.hermes_cli import kanban_records_board as boards, test_kanban_records_prs as prs
 
 REPO, PR = 'Ang-Ventures/hermes-agent', 'Ang-Ventures/hermes-agent#11'
 A, B = 'a' * 40, 'b' * 40
+CALLER_PROOF, LABEL_PROVEN = rec.caller_proof, ident.operator_label_proven   # before `home` stubs them
 
 
 @pytest.fixture
@@ -18,6 +22,7 @@ def home(tmp_path, monkeypatch):
     boards.switch(root, holds='on', changes='on', links='on', prs='on')
     monkeypatch.setattr(ident, 'operator_label_proven', lambda name: name in ('apollo', 'default'))
     monkeypatch.setattr(rec, 'caller_proof', lambda: ('apollo', 'operator'))
+    monkeypatch.setattr(kanban_open_pr, 'query_pr_state', lambda repo, number: {'state': 'OPEN'})
     kb.init_db()
     return root
 
@@ -150,6 +155,62 @@ def test_first_change_wins(home):
     cli(*args, '--proof', 'generated', '--from-head', B)
     assert state.change_of(REPO, 11, A).proof == 'prose_split'
     assert state.change_of(REPO, 11, B) is None
+
+
+CHANGE = ('change-set', PR, '--head', A, '--merge-base', B, '--base-ref', 'main', '--change-id', PR + ':' + B,
+          '--proof', 'merge_only', '--from-head', B)
+
+
+def _changes():
+    with kb.connect_closing() as c:
+        return [tuple(r) for r in c.execute('SELECT repo,number,head_sha,base_ref,merge_base,change_id,patch_id,proof,'
+                                            'from_head FROM pr_changes')]
+
+
+@pytest.fixture
+def caller(home, monkeypatch):
+    """The real caller_proof, asked by the root profile outside any worker and any gateway."""
+    monkeypatch.setattr(rec, 'caller_proof', CALLER_PROOF)
+    monkeypatch.setattr(ident, 'operator_label_proven', LABEL_PROVEN)
+    monkeypatch.setattr(ident, 'worker_ancestor_profile', lambda: None)
+    monkeypatch.setattr(ident, '_runs_under_operator_gateway', lambda name: False)
+    monkeypatch.delenv(kb.OPERATOR_TOKEN_ENV, raising=False)
+    kb.operator_token_path().parent.mkdir(parents=True, exist_ok=True)
+    kb.operator_token_path().write_text('synthetic-token\n')
+    return monkeypatch
+
+
+@pytest.mark.parametrize('mode', ['shadow', 'on'])
+@pytest.mark.parametrize('kind', ['worker_run', 'unverified', 'machine', 'wrong token'])
+def test_change_set_refuses_every_other_caller(home, caller, capsys, kind, mode):
+    boards.switch(home, changes=mode)
+    if kind == 'worker_run':   # a worker that presents the token is still a worker
+        caller.setattr(ident, 'worker_ancestor_profile', lambda: 'daedalus')
+        caller.setenv(kb.OPERATOR_TOKEN_ENV, 'synthetic-token')
+    elif kind == 'machine':
+        caller.setattr('hermes_cli.profiles.current_profile_name', lambda default=None: 'daedalus')
+    elif kind == 'wrong token':
+        caller.setenv(kb.OPERATOR_TOKEN_ENV, 'other')
+    assert cli(*CHANGE) != 0
+    assert (kind if kind != 'wrong token' else 'unverified') in capsys.readouterr().err
+    assert _changes() == []
+
+
+def test_change_set_refuses_a_subagent_that_has_the_token(home, caller, capsys):
+    from agent.delegation_context import delegated_child_context
+    caller.setenv(kb.OPERATOR_TOKEN_ENV, 'synthetic-token')
+    with delegated_child_context('child'):
+        assert cli(*CHANGE) != 0
+    assert 'delegate_task child' in capsys.readouterr().err
+    assert _changes() == []
+
+
+@pytest.mark.parametrize('mode, rows', [('off', 0), ('shadow', 1), ('on', 1)])
+def test_change_set_writes_for_the_token_holder(home, caller, mode, rows):
+    boards.switch(home, changes=mode)
+    caller.setenv(kb.OPERATOR_TOKEN_ENV, 'synthetic-token')
+    assert (cli(*CHANGE) == 0) == bool(rows)
+    assert _changes() == [(REPO.lower(), 11, A, 'main', B, PR + ':' + B, None, 'merge_only', B)] * rows
 
 
 @pytest.mark.parametrize('mode', ['off', 'shadow', 'on'])
@@ -298,3 +359,828 @@ def test_operator_files_with_a_bom_are_read(home):
                                      set_by='reader')]), encoding='utf-8-sig')
     assert cli('hold', 'set', '--batch', str(path)) == 0
     assert [h.reason for h in held(B)] == ['why']
+
+
+@pytest.mark.parametrize('first', ['grant', 'operator'])
+def test_operator_release_outlives_a_grant_release(home, first):
+    """83dc926c3101: the row kept one release, so revoking the grant also undid the operator's for the other head."""
+    from tests.hermes_cli import test_kanban_sign_grants as grants
+    with (home / 'config.yaml').open('a') as f:
+        f.write("kanban: {sign_grants: 'on'}\n")
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='signed')
+        kb.add_comment(c, tid, 'apollo', stamp(hold=True))
+        gid = grants._mint(tid, verbs=['approve', 'release'])['grant_id']
+        steps = [lambda: grants._child_comment(tid, stamp(release=True), gid),
+                 lambda: kb.add_comment(c, tid, 'apollo', stamp(B, release=True))]
+        for step in steps if first == 'grant' else reversed(steps):
+            step()
+        assert not held(A) and not held(B, carried=A)   # the grant's release stands while it lives
+        assert grants.ksg.revoke(c, gid) == 1
+        assert not held(B, carried=A)
+        assert held(A) and held('c' * 40, carried=A)
+
+
+def test_operator_release_keeps_a_live_grant_release_of_another_head(home):
+    from tests.hermes_cli import test_kanban_sign_grants as grants
+    with (home / 'config.yaml').open('a') as f:
+        f.write("kanban: {sign_grants: 'on'}\n")
+    other = 'c' * 40
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='signed')
+        kb.add_comment(c, tid, 'apollo', stamp(hold=True))
+        gid = grants._mint(tid, verbs=['approve', 'release'])['grant_id']
+        grants._child_comment(tid, stamp(other, release=True), gid)
+        kb.add_comment(c, tid, 'apollo', stamp(B, release=True))
+        assert not held(other, carried=A) and not held(B, carried=A) and held(A)
+        assert grants.ksg.revoke(c, gid) == 1
+        assert held(other, carried=A) and not held(B, carried=A)
+
+
+def test_grant_repeat_of_an_operator_release_keeps_the_live_grant_release(home):
+    """a1c67690111b: the repeat replaced the grant's release of another head."""
+    from tests.hermes_cli import test_kanban_sign_grants as grants
+    with (home / 'config.yaml').open('a') as f:
+        f.write("kanban: {sign_grants: 'on'}\n")
+    other = 'c' * 40
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='signed')
+        kb.add_comment(c, tid, 'apollo', stamp(hold=True))
+        gid = grants._mint(tid, verbs=['approve', 'release'])['grant_id']
+        grants._child_comment(tid, stamp(other, release=True), gid)
+        kb.add_comment(c, tid, 'apollo', stamp(B, release=True))
+        grants._child_comment(tid, stamp(B, release=True), gid)
+        assert not held(other, carried=A) and not held(B, carried=A) and held(A)
+
+
+@pytest.mark.parametrize('kind', ['machine', ' Machine ', 'MACHINE', 'machine '])
+def test_machine_is_read_as_the_review_writer_reads_it(home, kind):
+    """fbb8c4d42fb2: another spelling of machine released an approval hold and a card hold."""
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='machine')
+        prs.krp._link(c, tid, prs.krp._one_ref(PR), role='implements', source='opened')
+        kb.add_comment(c, tid, 'apollo', stamp(hold=True))
+        kb.add_comment(c, tid, 'apollo', stamp(operator_kind=kind, release=True))
+        assert [h.blocks for h in held()] == ['all']
+        kb.add_comment(c, tid, 'apollo', 'merge-hold: wait')
+        kb.add_comment(c, tid, 'apollo', 'merge-hold: release\n' + stamp(operator_kind=kind))
+        assert [h.blocks for h in held()] == ['all', 'derived']
+
+
+def _run_here(c, tid):
+    """Make this process the worker of the card's current run, as the dispatcher stamps it."""
+    from hermes_cli.kanban_db_dispatch import _process_fingerprint
+    run = kb.get_task(c, tid).current_run_id
+    c.execute('UPDATE task_runs SET worker_pid=?, worker_started_at=? WHERE id=?',
+              (os.getpid(), _process_fingerprint(os.getpid()), run))
+    assert rec.own_run(c, tid) == run
+    return run
+
+
+@pytest.mark.parametrize('reviews', ['off', 'on'])
+def test_review_run_cannot_order_the_pr_it_reviews(home, monkeypatch, reviews):
+    """cd1668082997: a dispatched review run is the card's current run too."""
+    from hermes_cli import kanban_records_pr_state as state
+    boards.switch(home, holds='on', links='on', prs='on', reviews=reviews)
+    monkeypatch.setattr(rec, 'caller_proof', lambda: ('worker', 'worker_run'))
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='ordered', assignee='builder')
+        prs.krp._link(c, tid, prs.krp._one_ref(PR), role='implements', source='opened')
+        assert kb.claim_task(c, tid)
+        run = _run_here(c, tid)
+        kb.add_comment(c, tid, 'builder', 'lands-after: x/y#7', run_id=run)
+        assert cli('lands-after', PR, 'x/y#8') == 0
+        assert kb.request_review(c, tid, summary='ready', reviewer='critic', expected_run_id=run)
+        c.execute('UPDATE task_runs SET worker_pid=NULL')   # the builder's process is gone
+        assert kb.claim_review_task(c, tid)
+        run = _run_here(c, tid)
+        kb.add_comment(c, tid, 'critic', 'lands-after: x/y#9', run_id=run)
+        assert cli('lands-after', PR, 'x/y#10') != 0
+        assert [link.to_number for link in state.links(REPO, 11)] == [7, 8]
+
+
+def test_import_keeps_the_earlier_release_in_the_cards_comments(home, tmp_path):
+    """45072728cc4c: the import reopens the hold. Who released it, at which head and when comes with the card."""
+    from hermes_cli.kanban_transfer import export_board, import_board
+    kb.create_board('src')
+    release = stamp(B, release=True)
+    with kb.connect_closing(board='src') as c:
+        tid = kb.create_task(c, title='import', board='src')
+        kb.add_comment(c, tid, 'apollo', stamp(hold=True))
+        kb.add_comment(c, tid, 'apollo', release)
+        (h,) = c.execute('SELECT lifted_by, lifted_at, lifted_head FROM pr_holds').fetchall()
+        assert (h[0], h[2]) == ('apollo', B) and not held(B, carried=A)
+    board = import_board(export_board('src', str(tmp_path / 'x.tar.gz'))['archive'])['board']
+    with kb.connect_closing(board=board) as c:
+        assert [h.board for h in held(B, carried=A)] == [board]
+        assert (h[0], release, h[1]) in [(x.author, x.body, x.created_at) for x in kb.list_comments(c, tid)]
+
+
+def test_operator_release_from_before_the_upgrade_outlives_a_grant(home):
+    """a1c67690111b: the row was released by an operator while pr_holds had no operator_heads."""
+    from tests.hermes_cli import test_kanban_sign_grants as grants
+    with (home / 'config.yaml').open('a') as f:
+        f.write("kanban: {sign_grants: 'on'}\n")
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='signed')
+        kb.add_comment(c, tid, 'apollo', stamp(hold=True))
+        kb.add_comment(c, tid, 'apollo', stamp(B, release=True))
+        c.execute('UPDATE pr_holds SET operator_heads=NULL')
+        gid = grants._mint(tid, verbs=['approve', 'release'])['grant_id']
+        grants._child_comment(tid, stamp(release=True), gid)
+        assert not held(A) and grants.ksg.revoke(c, gid) == 1
+        assert held(A) and not held(B, carried=A)
+
+
+def test_holds_are_read_on_a_board_without_the_new_column(home):
+    """a96d82478c76: a read never migrates, so a board nobody has written to since the upgrade has the old table."""
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='old')
+        kb.add_comment(c, tid, 'apollo', stamp(hold=True))
+        kb.add_comment(c, tid, 'apollo', stamp(release=True))
+        c.execute('ALTER TABLE pr_holds DROP COLUMN operator_heads')
+        assert not held(A)
+        c.execute('UPDATE pr_holds SET lifted_at=NULL, lifted_by=NULL, lifted_head=NULL')
+        assert [h.operator_heads for h in held(A)] == [None]
+
+
+SHA = '4b31563782ef3345e7524f235e22662094d1c528'
+
+
+def _builder(home, monkeypatch, c, *numbers):
+    """A claimed card whose current run is this process, implementing PRs ``numbers``."""
+    monkeypatch.setattr(rec, 'caller_proof', lambda: ('builder', 'worker_run'))
+    tid = kb.create_task(c, title='stacked', assignee='builder')
+    for n in numbers:
+        prs.krp._link(c, tid, prs.krp._one_ref(f'{REPO}#{n}'), role='implements', source='opened')
+    assert kb.claim_task(c, tid)
+    return tid, _run_here(c, tid)
+
+
+def _links(c):
+    return [tuple(r) for r in c.execute('SELECT number, to_repo, to_number, proof FROM pr_links ORDER BY id')]
+
+
+@pytest.mark.parametrize('mode', ['shadow', 'on'])
+@pytest.mark.parametrize('note', ['', ' (which stacks on #1074@56f4a8bd)', ' x/y#3'])
+def test_parent_line_as_workers_write_it(home, monkeypatch, mode, note):
+    boards.switch(home, links=mode, prs=mode)
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c, 11)
+        kb.add_comment(c, tid, 'builder', f'stacked-on: {REPO}#7@{SHA}{note}\n\ntext', run_id=run)
+        kb.add_comment(c, tid, 'builder', f'stacked-on: #8@{SHA[:7]}', run_id=run)
+        kb.add_comment(c, tid, 'builder', f'stacked-on: other/repo#9@{SHA}', run_id=run)   # no branch of ours is cut there
+        assert _links(c) == [(11, REPO.lower(), 7, 'worker_run'), (11, REPO.lower(), 8, 'worker_run')]
+
+
+def test_parent_line_of_a_card_with_several_prs(home, monkeypatch):
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c, 11, 12, 13)
+        kb.add_comment(c, tid, 'builder', f'stacked-on: {REPO}#7@{SHA}', run_id=run)
+        assert [link[:3:2] for link in _links(c)] == [(11, 7), (12, 7), (13, 7)]
+        c.execute('DELETE FROM pr_links')
+        for n in (11, 12):   # a chain inside the card: nobody waits for a later PR
+            kb.add_comment(c, tid, 'builder', f'stacked-on: {REPO}#{n}@{SHA}', run_id=run)
+        assert [link[:3:2] for link in _links(c)] == [(12, 11), (13, 11), (13, 12)]
+
+
+@pytest.mark.parametrize('prs_mode', ['shadow', 'on'])
+@pytest.mark.parametrize('mode', ['shadow', 'on'])
+@pytest.mark.parametrize('how', ['opened', 'handback'])
+@pytest.mark.parametrize('board', ['default', 'other'])
+def test_parent_named_before_the_pr_exists(home, monkeypatch, prs_mode, mode, how, board):
+    boards.switch(home, links=mode, prs=prs_mode)
+    if board != 'default':
+        kb.create_board(board)
+    with kb.connect_closing(board=board) as c, kb.connect_closing() as default:
+        tid, run = _builder(home, monkeypatch, c)
+        kb.add_comment(c, tid, 'builder', f'stacked-on: {REPO}#7@{SHA}', run_id=run)
+        kb.add_comment(c, tid, 'stranger', f'stacked-on: {REPO}#8@{SHA}')
+        assert not _links(default)
+
+        def give():
+            if how == 'opened':
+                flag = () if board == 'default' else ('--board', board)
+                assert prs._cli(*flag, 'records', 'pr-opened', REPO, '11', '--head-ref', f'builder/{tid}-x') == 0
+            else:
+                with kb.write_txn(c):
+                    prs.krp.record_handback(c, tid, {'own_prs': [PR]}, run_id=run)
+        give()
+        assert _links(default) == [(11, REPO.lower(), 7, 'worker_run')]
+        default.execute('UPDATE pr_links SET ended_at=created_at')
+        give()
+        assert len(_links(default)) == 1   # an ended link stays ended
+        assert 'records_default' not in [r[1] for r in c.execute('PRAGMA database_list')]
+
+
+def test_review_run_line_makes_no_link_when_the_pr_comes_later(home, monkeypatch):
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c)
+        kb.add_comment(c, tid, 'critic', f'stacked-on: {REPO}#7@{SHA}', run_id=run)
+        c.execute("UPDATE task_runs SET role='review' WHERE id=?", (run,))
+        with kb.write_txn(c):
+            prs.krp.record_handback(c, tid, {'own_prs': [PR]}, run_id=run)
+        assert not _links(c)
+
+
+def test_script_mirrors_a_ledger_hold_but_no_lift(home, monkeypatch):
+    """A cron job that writes hermes-home's ledger is 'unverified'. Its hold was refused, so the table read as free."""
+    path = home / 'batch.json'
+    row = dict(repo=REPO, number=11, cause='worker_draft', reason='why', set_at=123, set_by='tick run 1 (t_1)', reads=None)
+    monkeypatch.setattr(rec, 'caller_proof', lambda: ('default', 'unverified'))
+    path.write_text(json.dumps([row]))
+    assert cli('hold', 'set', '--batch', str(path)) == 0
+    assert [(h.set_by, h.set_proof, h.set_at) for h in held()] == [('tick run 1 (t_1)', 'unverified', 123)]
+    path.write_text(json.dumps([dict(row, number=12), dict(row, number=13, lifted_head=A, lifted_at=234, lifted_by='x')]))
+    assert cli('hold', 'set', '--batch', str(path)) != 0
+    assert cli('hold', 'lift', PR, '--every-head') != 0
+    with kb.connect_closing() as c:
+        assert [tuple(r) for r in c.execute('SELECT number, lifted_at FROM pr_holds')] == [(11, None)]
+
+
+def test_a_ledger_hold_keeps_its_session_event_and_head(home, monkeypatch):
+    """None = the row does not know, '' = the setter gave none. A replay fills in only what a row does not know."""
+    path = home / 'batch.json'
+    old = dict(repo=REPO, number=11, reason='why', set_at=123, set_by='apollo')
+    row = dict(old, session='own', until='+6h', set_head=B.upper())
+
+    def replay(*rows):
+        path.write_text(json.dumps(rows))
+        assert cli('hold', 'set', '--batch', str(path)) == 0
+        return [(h.session, h.until, h.set_head) for h in held()]
+    assert replay(old) == [(None, None, None)]
+    monkeypatch.setattr(rec, 'caller_proof', lambda: ('default', 'unverified'))
+    assert replay(row) == [(None, None, None)]   # a script cannot make the operator's hold its own, or end it
+    monkeypatch.setattr(rec, 'caller_proof', lambda: ('apollo', 'operator'))
+    assert replay(dict(old, session='', until='+6h')) == [('', '+6h', None)]
+    assert replay(dict(old, session='', until='+6h', set_head='')) == [('', '+6h', '')]
+    assert replay(old) == [('', '+6h', '')]
+    assert replay(row, row) == [('', '+6h', ''), ('own', '+6h', B)]   # another hold of the same second
+    assert cli('hold', 'lift', PR, '--head', A) == 0
+    assert replay(row) == []   # held() asks at A: the replay did not reopen it
+    for bad in (dict(session=5), dict(set_head='abc')):
+        path.write_text(json.dumps([dict(old, number=12, **bad)]))
+        assert cli('hold', 'set', '--batch', str(path)) != 0
+
+
+def test_a_replay_brings_a_missed_lift_and_never_drops_an_open_hold(home):
+    path = home / 'batch.json'
+    base = dict(repo=REPO, number=11, reason='why', set_at=123, set_by='apollo')
+    old, new = (dict(base, session=name, until='', set_head='') for name in ('old', 'new'))
+
+    def lift(at, head):
+        return dict(lifted_at=at, lifted_head=head, lifted_by='apollo')
+
+    def replay(*rows):
+        path.write_text(json.dumps(rows))
+        assert cli('hold', 'set', '--batch', str(path)) == 0
+        return [[h.session for h in held(head)] for head in (A, B)]
+    assert replay(dict(base, **lift(124, A))) == [[], [None]]
+    assert replay(new, dict(old, **lift(124, A))) == [['new'], ['old', 'new']]   # the lifted row was not the open one's
+    assert replay(dict(new, **lift(130, A))) == [[], ['old', 'new']]
+    assert replay(new) == [[], ['old', 'new']]   # nor is it reopened
+    assert replay(dict(new, **lift(129, B))) == [[], ['old', 'new']]   # an older lift changes nothing
+    assert replay(dict(new, **lift(131, B))) == [['new'], ['old']]
+    assert replay(dict(new, **lift(124, None)), dict(old, **lift(124, None))) == [[], []]
+    assert replay(dict(new, **lift(140, A))) == [[], []]   # lifted for every head: stays so
+    path.write_text(json.dumps([dict(base, number=12, lifted_at=124, lifted_by='apollo')]))
+    assert cli('hold', 'set', '--batch', str(path)) != 0   # every head has to be said
+
+
+def test_a_replay_takes_a_row_that_knows_less_only_when_no_other_hold_can_be_meant(home):
+    from hermes_cli import kanban_records_pr_state as state
+    path = home / 'batch.json'
+    base = dict(repo=REPO, number=11, reason='why', set_at=123, set_by='apollo')
+    lifted = dict(base, lifted_at=124, lifted_head=A, lifted_by='apollo')
+
+    def replay(*rows, number=11):
+        path.write_text(json.dumps([dict(row, number=number) for row in rows]))
+        assert cli('hold', 'set', '--batch', str(path)) == 0
+        return [[h.session for h in state.active_holds(REPO, number, head, approval_kind='owner')] for head in (A, B)]
+    # the row that has this lift is meant, not the open one that knows more
+    assert replay(lifted) == [[], [None]] and replay(lifted, dict(base, session='new')) == [['new'], [None, 'new']]
+    for _ in range(2):
+        assert replay(lifted) == [['new'], [None, 'new']]
+    # a lift of the board, then the one hold there is, replayed with more said
+    assert replay(base, number=12) == [[None], [None]]
+    assert cli('hold', 'lift', f'{REPO}#12', '--every-head') == 0
+    assert replay(dict(base, session='own'), number=12) == [[], []]
+    # two open rows, a lift that names neither: both stay
+    assert replay(dict(base, session='a'), dict(base, session='b'), number=13) == [['a', 'b']] * 2
+    for _ in range(2):
+        assert replay(lifted, number=13)[0] == ['a', 'b']
+
+
+_OWN = dict(session='s1', until='', set_head='')
+
+
+@pytest.mark.parametrize('first, again, held_again', [
+    ([{}, {}], [{}, {}], 0),                              # Prism 342942510a86: two ledger rows alike
+    ([dict(session='a'), dict(session='b')], [{}], 0),    # its second shape: either row can be meant, both lifted
+    ([{}], [_OWN, _OWN], 0),                              # Prism 0a06361afd26: one hold, given twice
+    ([{}], [dict(session='a'), dict(session='b')], 2),    # two holds, one row: which one was lifted is not known
+])
+def test_a_lift_of_the_board_outlasts_every_replay(home, first, again, held_again):
+    from hermes_cli import kanban_records_pr_state as state
+    path = home / 'batch.json'
+    base = dict(repo=REPO, number=11, reason='why', set_at=123, set_by='apollo')
+
+    def replay(rows):
+        path.write_text(json.dumps([dict(base, **row) for row in rows]))
+        assert cli('hold', 'set', '--batch', str(path)) == 0
+        with kb.connect_closing() as c:
+            count = c.execute('SELECT count(*) FROM pr_holds').fetchone()[0]
+        return count, [len(state.active_holds(REPO, 11, head, approval_kind='owner')) for head in (A, B)]
+    replay(first)
+    assert cli('hold', 'lift', PR, '--every-head') == 0
+    count, active = replay(again)
+    assert active == [held_again] * 2
+    for _ in range(3):
+        assert cli('hold', 'lift', PR, '--every-head') == 0
+        assert replay(again) == (count, [0, 0])
+
+
+@pytest.mark.parametrize('lifted_before', [False, True])
+def test_lift_for_every_head(home, lifted_before):
+    assert cli('hold', 'set', PR, '--reason', 'until x/y#1 merges') == 0
+    assert cli('hold', 'set', PR, '--reason', 'by hand', '--cause', 'label') == 0
+    if lifted_before:
+        assert cli('hold', 'lift', PR, '--head', A, '--cause', 'operator') == 0
+        assert len(held(A)) == 1
+    assert cli('hold', 'lift', PR, '--every-head', '--cause', 'operator', '--reason', 'event happened') == 0
+    for head in (A, B):
+        assert [h.reason for h in held(head)] == ['by hand']
+    with pytest.raises(SystemExit):
+        cli('hold', 'lift', PR)
+
+
+@pytest.mark.parametrize('before', [(), (11,)])
+def test_prs_given_one_by_one_never_wait_for_each_other(home, monkeypatch, before):
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c, *before)
+        for n in (11, 12):
+            kb.add_comment(c, tid, 'builder', f'stacked-on: {REPO}#{n}@{SHA}', run_id=run)
+        c.commit()
+        for n in (11, 12, 13):
+            assert cli('pr-opened', REPO, str(n), '--head-ref', f'builder/{tid}-x') == 0
+        live = 'SELECT number, to_number FROM pr_links WHERE ended_at IS NULL ORDER BY number, to_number'
+        assert [tuple(r) for r in c.execute(live)] == [(12, 11), (13, 11), (13, 12)]
+
+
+def test_an_explicit_link_to_a_later_pr_stays(home):
+    from hermes_cli import kanban_records_pr_state as state
+    with kb.connect_closing() as c:
+        assert cli('lands-after', PR, f'{REPO}#12') == 0
+        tid = kb.create_task(c, title='explicit')
+        for n in (11, 12):
+            prs.krp._link(c, tid, prs.krp._one_ref(f'{REPO}#{n}'), role='implements', source='opened')
+        kb.add_comment(c, tid, 'apollo', f'stacked-on: {REPO}#12@{SHA}')
+        assert [link.to_number for link in state.links(REPO, 11)] == [12]
+
+
+def _give(tid, *numbers):
+    for n in numbers:
+        assert cli('pr-opened', REPO, str(n), '--head-ref', f'builder/{tid}-x') == 0
+
+
+@pytest.mark.parametrize('actors', ['off', 'on'])
+def test_operator_line_before_the_pr_counts_whatever_the_actor_switch(home, monkeypatch, actors):
+    boards.switch(home, links='on', prs='on', actors=actors)
+    monkeypatch.setattr(kb, '_operator_token_state', lambda *a, **k: 'ok')
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='early')
+        kb.add_comment(c, tid, 'apollo', f'stacked-on: {REPO}#7@{SHA}')
+        monkeypatch.setattr(ident, 'operator_label_proven', lambda name: False)
+        monkeypatch.setattr(kb, '_operator_token_state', lambda *a, **k: 'absent')
+        kb.add_comment(c, tid, 'apollo', f'stacked-on: {REPO}#8@{SHA}')   # only the name
+        _give(tid, 11)
+        assert [link[2] for link in _links(c)] == [7]
+
+
+@pytest.mark.parametrize('early', [False, True])
+def test_an_explicit_line_outlives_the_inferred_link_it_repeats(home, monkeypatch, early):
+    from hermes_cli import kanban_records_pr_state as state
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c, *(() if early else (11,)))
+        kb.add_comment(c, tid, 'builder', f'stacked-on: {REPO}#12@{SHA}', run_id=run)
+        if early:
+            kb.add_comment(c, tid, 'builder', f'lands-after: {REPO}#12', run_id=run)
+            _give(tid, 11)
+        else:
+            monkeypatch.setattr(rec, 'caller_proof', lambda: ('apollo', 'operator'))
+            assert cli('lands-after', PR, f'{REPO}#12') == 0
+        assert [(link.to_number, link.to_head) for link in state.links(REPO, 11)] == [(12, None)]
+        _give(tid, 12)
+        assert [link.to_number for link in state.links(REPO, 11)] == [12]
+        assert len(_links(c)) == 1
+
+
+@pytest.mark.parametrize('again', [False, True])
+def test_a_new_pr_does_not_take_up_a_wait_that_was_ended(home, monkeypatch, again):
+    from hermes_cli import kanban_records_pr_state as state
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c, 11)
+        kb.add_comment(c, tid, 'builder', f'stacked-on: {REPO}#7@{SHA}', run_id=run)
+        c.execute('UPDATE task_comments SET created_at=100')
+        c.execute('UPDATE pr_links SET ended_at=200')
+        if again:   # said after the end: a wait of its own
+            c.execute("INSERT INTO task_comments(task_id,author,body,run_id,created_at) VALUES(?,'builder',?,?,300)",
+                      (tid, f'stacked-on: {REPO}#7@{SHA}', run))
+        c.commit()
+        _give(tid, 20)
+        assert [link.to_number for link in state.links(REPO, 20)] == ([7] if again else [])
+
+
+def test_an_unproven_author_declares_nothing(home):
+    """The dashboard process holds the operator's proof; the person who typed the comment does not."""
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='dashboard')
+        kb.add_comment(c, tid, 'apollo', f'stacked-on: {REPO}#7@{SHA}\nmerge-hold: wait', unproven_author=True)
+        _give(tid, 11)
+        kb.add_comment(c, tid, 'apollo', f'stacked-on: {REPO}#8@{SHA}', unproven_author=True)
+        assert not _links(c) and not held()
+
+
+def test_an_operators_line_from_a_review_run_counts_later(home, monkeypatch):
+    from hermes_cli import kanban
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c)
+        c.execute("UPDATE task_runs SET role='review' WHERE id=?", (run,))
+        monkeypatch.setattr(kanban, '_operator_review_run_id', lambda c, t: run)
+        monkeypatch.setattr(ident, 'worker_ancestor_profile', lambda: None)
+        kb.add_comment(c, tid, 'apollo', f'stacked-on: {REPO}#7@{SHA}', run_id=run)
+        _give(tid, 11)
+        assert [link[2:] for link in _links(c)] == [(7, 'operator')]
+
+
+def _said(c, tid, run, at, body):
+    c.execute("INSERT INTO task_comments(task_id,author,body,run_id,created_at) VALUES(?,'builder',?,?,?)", (tid, body, run, at))
+
+
+def test_a_reviewed_parent_is_not_the_cards_own(home, monkeypatch):
+    from hermes_cli import kanban_records_pr_state as state
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c, 11)
+        prs.krp._link(c, tid, prs.krp._one_ref(f'{REPO}#7'), role='works_on', source='stamp')
+        _said(c, tid, run, 100, f'stacked-on: {REPO}#7@{SHA}')
+        c.execute("INSERT INTO pr_links(repo,number,kind,to_repo,to_number,to_head,set_by,proof,created_at,ended_at) "
+                  "VALUES(?,11,'lands_after',?,7,?,'builder','worker_run',100,200)", (REPO.lower(), REPO.lower(), SHA))
+        c.commit()
+        _give(tid, 20)
+        assert not state.links(REPO, 20)
+
+
+def test_an_ended_explicit_line_does_not_take_over_a_newer_wait(home, monkeypatch):
+    from hermes_cli import kanban_records_pr_state as state
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c, 11)
+        _said(c, tid, run, 100, f'lands-after: {REPO}#11 {REPO}#12')
+        _said(c, tid, run, 300, f'stacked-on: {REPO}#12@{SHA}')
+        c.executemany("INSERT INTO pr_links(repo,number,kind,to_repo,to_number,to_head,set_by,proof,created_at,ended_at) "
+                      "VALUES(?,11,'lands_after',?,12,?,'builder','worker_run',?,?)",
+                      [(REPO.lower(), REPO.lower(), None, 100, 200), (REPO.lower(), REPO.lower(), SHA, 300, None)])
+        c.commit()
+        _give(tid, 12)
+        assert not state.links(REPO, 11)
+
+
+def test_a_cron_jobs_line_is_not_the_operators_later(home):
+    """The hook runs before the comment gets its cron receipt, so it can take the job for the operator."""
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='cron')
+        kb.add_comment(c, tid, 'apollo', f'stacked-on: {REPO}#7@{SHA}')
+        c.execute("UPDATE task_comments SET cron_job='nightly'")
+        c.commit()
+        _give(tid, 11)
+        assert not _links(c)
+
+
+@pytest.mark.parametrize('token, holds', [('ok', True), ('absent', False)])
+def test_the_operators_other_name_holds_a_card_when_the_token_proves_it(home, monkeypatch, token, holds):
+    """`apollo/operator` signs one merge-hold in fourteen; those got no row."""
+    monkeypatch.setattr(kb, '_operator_token_state', lambda *a, **k: token)
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='alias')
+        prs.krp._link(c, tid, prs.krp._one_ref(PR), role='implements', source='opened')
+        kb.add_comment(c, tid, 'apollo/operator', 'merge-hold: read first')
+        assert bool(held()) is holds
+        kb.add_comment(c, tid, 'apollo (subagent)', 'merge-hold: release')
+        assert bool(held()) is holds
+        kb.add_comment(c, tid, 'apollo/operator', 'merge-hold: release')
+        assert not held()
+
+
+def _live(c):
+    return [tuple(r) for r in c.execute('SELECT number, to_number FROM pr_links WHERE ended_at IS NULL ORDER BY number, to_number')]
+
+
+def test_lands_after_says_what_it_wrote(home, monkeypatch, capsys):
+    """76f1d5468b8f: taking over the inferred link was reported as 0 rows, like a repeat that writes nothing."""
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c, 11)
+        kb.add_comment(c, tid, 'builder', f'stacked-on: {REPO}#12@{SHA}', run_id=run)
+    monkeypatch.setattr(rec, 'caller_proof', lambda: ('apollo', 'operator'))
+    assert cli('lands-after', PR, f'{REPO}#12') == 0
+    assert '1 row(s) written' in capsys.readouterr().out
+    assert cli('lands-after', PR, f'{REPO}#12') == 0
+    out = capsys.readouterr().out
+    assert 'already declared' in out and '0 row(s) written' in out
+
+
+@pytest.mark.parametrize('mode', ['shadow', 'on'])
+@pytest.mark.parametrize('state, live', [('CLOSED', []), ('OPEN', [(11, 7)]), ('MERGED', [(11, 7)]), (None, [(11, 7)])])
+def test_replay_leaves_no_live_link_to_a_closed_parent(home, monkeypatch, mode, state, live):
+    boards.switch(home, links=mode, prs=mode)
+    asked = []
+
+    def query(repo, number):
+        asked.append((repo, number, c.in_transaction))
+        return state and {'state': state}
+    monkeypatch.setattr(kanban_open_pr, 'query_pr_state', query)
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c)
+        kb.add_comment(c, tid, 'builder', f'stacked-on: {REPO}#7@{SHA}', run_id=run)
+        for _ in range(2):   # the second hand-back has nothing to ask
+            with kb.write_txn(c):
+                prs.krp.record_handback(c, tid, {'own_prs': [PR]}, run_id=run)
+        assert _live(c) == live and asked == [(REPO.lower(), 7, False)]
+
+
+def test_a_closed_parent_ends_the_link_of_a_named_boards_worker(home, monkeypatch):
+    """4b0debda1f9c: the worker has its own board pinned, and the links are on the default board."""
+    monkeypatch.setattr(kanban_open_pr, 'query_pr_state', lambda repo, number: {'state': 'CLOSED'})
+    kb.create_board('project')
+    monkeypatch.delenv('HERMES_KANBAN_SANDBOX')   # kanban-sandbox: off — the pin is what is tested; the home is tmp
+    monkeypatch.setenv('HERMES_KANBAN_DB', str(kb._board_db_path_ignoring_pin('project')))
+    assert home in kb.kanban_db_path().parents and home in kb._board_db_path_ignoring_pin('default').parents
+    with kb.connect_closing() as c, kb.connect_closing(kb._board_db_path_ignoring_pin('default')) as default:
+        tid, run = _builder(home, monkeypatch, c)
+        kb.add_comment(c, tid, 'builder', f'stacked-on: {REPO}#7@{SHA}', run_id=run)
+        with kb.write_txn(c):
+            prs.krp.record_handback(c, tid, {'own_prs': [PR]}, run_id=run)
+        assert _links(default) and not _live(default)
+
+
+def test_a_link_declared_while_github_is_asked_stays(home, monkeypatch):
+    """899bc392b947"""
+    def query(repo, number):
+        monkeypatch.setattr(rec, 'caller_proof', lambda: ('apollo', 'operator'))
+        assert cli('lands-after', PR, f'{REPO}#7') == 0
+        return {'state': 'CLOSED'}
+    monkeypatch.setattr(kanban_open_pr, 'query_pr_state', query)
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c)
+        kb.add_comment(c, tid, 'builder', f'stacked-on: {REPO}#7@{SHA}', run_id=run)
+        with kb.write_txn(c):
+            prs.krp.record_handback(c, tid, {'own_prs': [PR]}, run_id=run)
+        assert _live(c) == [(11, 7)]
+
+
+@pytest.mark.parametrize('slow, asked_for, live', [(False, [7, 8], []), (True, [7], [(11, 8), (12, 8)])])
+def test_a_hand_back_asks_once_per_parent_and_not_for_long(home, monkeypatch, slow, asked_for, live):
+    """128004294a33, ba7bd1bb8e07"""
+    from hermes_cli import kanban_records_pr_state as state
+    asked, clock = [], [0.0]
+
+    def query(repo, number):
+        asked.append(number)
+        clock[0] += kanban_open_pr.QUERY_TIMEOUT_SECONDS if slow else 0
+        return {'state': 'CLOSED'}
+    monkeypatch.setattr(kanban_open_pr, 'query_pr_state', query)
+    monkeypatch.setattr(state, 'time', SimpleNamespace(time=time.time, monotonic=lambda: clock[0]))
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c)
+        kb.add_comment(c, tid, 'builder', f'stacked-on: {REPO}#7@{SHA}\nstacked-on: {REPO}#8@{SHA}', run_id=run)
+        with kb.write_txn(c):
+            prs.krp.record_handback(c, tid, {'own_prs': [PR, f'{REPO}#12']}, run_id=run)
+        assert (asked, _live(c)) == (asked_for, live)
+
+
+def test_a_line_that_names_its_pr_is_not_ended_by_another_pr(home, monkeypatch):
+    """4a5ff529050e"""
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c, 11)
+        _said(c, tid, run, 100, f'lands-after: {REPO}#20 {REPO}#7')
+        c.execute("INSERT INTO pr_links(repo,number,kind,to_repo,to_number,set_by,proof,created_at,ended_at) "
+                  "VALUES(?,11,'lands_after',?,7,'builder','worker_run',100,200)", (REPO.lower(), REPO.lower()))
+        c.commit()
+        _give(tid, 20)
+        assert _live(c) == [(20, 7)]
+
+
+def test_rebuild_reads_a_short_line_of_a_card_that_has_the_parent_too(home, monkeypatch):
+    """28ef63c3b519"""
+    boards.switch(home, links='off', prs='on')
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c, 11)
+        kb.add_comment(c, tid, 'builder', f'stacked-on: {REPO}#12@{SHA}', run_id=run)
+        kb.add_comment(c, tid, 'builder', 'lands-after: #12', run_id=run)
+        _give(tid, 12)
+        assert prs._cli('--board', 'default', 'records', 'rebuild', '--apply') == 0
+        assert _live(c) == [(11, 12)]
+
+
+@pytest.mark.parametrize('line, first', [('lands-after: #12', []), (f'stacked-on: #7@{SHA}', [(REPO.lower(), 12, 7)])])
+def test_a_bare_number_names_no_pr_of_another_repo(home, monkeypatch, line, first):
+    """6a50891da8b2: the line is about the first PR's repo; a PR in a second repo must not wait for its #N."""
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c, 12)
+        kb.add_comment(c, tid, 'builder', line, run_id=run)
+        assert cli('pr-opened', 'x/other', '11', '--head-ref', f'builder/{tid}-x') == 0
+        assert c.execute('SELECT count(*) FROM card_prs').fetchone()[0] == 2
+        assert [tuple(r) for r in c.execute('SELECT repo, number, to_number FROM pr_links')] == first
+
+
+def test_a_bare_number_ends_no_wait_of_another_repo(home, monkeypatch):
+    """cbc650c35eeb: with PRs in two repos nothing says whose #12 the second line names."""
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c, 11)
+        kb.add_comment(c, tid, 'builder', f'stacked-on: {REPO}#12@{SHA}', run_id=run)
+        for ref in (f'{REPO}#12', 'x/other#20'):   # given while the links were off
+            prs.krp._link(c, tid, prs.krp._one_ref(ref), role='implements', source='opened')
+        kb.add_comment(c, tid, 'builder', f'stacked-on: #12@{"b" * 40}', run_id=run)
+        assert _live(c) == [(11, 12)]
+
+
+@pytest.mark.parametrize('explicit', [False, True])
+def test_undo_leaves_a_stack_line_said_again_after_the_rebuild(home, monkeypatch, explicit):
+    """43eebeca19dc"""
+    boards.switch(home, links='off', prs='on')
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c, 11)
+        line = f'stacked-on: {REPO}#7@{SHA}'
+        kb.add_comment(c, tid, 'builder', line + (f'\nlands-after: {REPO}#7' if explicit else ''), run_id=run)
+        assert prs._cli('--board', 'default', 'records', 'rebuild', '--apply') == 0
+        boards.switch(home, links='on', prs='on')
+        kb.add_comment(c, tid, 'builder', line, run_id=run)
+        assert prs._cli('--board', 'default', 'records', 'rebuild', '--undo', '--apply') == 0
+        rows = [tuple(r) for r in c.execute('SELECT proof, to_head, ended_at FROM pr_links')]
+        assert rows == [('worker_run', None if explicit else SHA, None)]
+
+
+def test_the_operators_other_name_counts_later(home, monkeypatch):
+    """3d544c2f7afe"""
+    monkeypatch.setattr(kb, '_operator_token_state', lambda *a, **k: 'ok')
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='alias')
+        kb.add_comment(c, tid, 'apollo/operator', f'stacked-on: {REPO}#7@{SHA}')
+        monkeypatch.setattr(kb, '_operator_token_state', lambda *a, **k: 'absent')
+        kb.add_comment(c, tid, 'apollo/operator', f'stacked-on: {REPO}#8@{SHA}')   # only the name
+        _give(tid, 11)
+        assert _live(c) == [(11, 7)]
+
+
+def test_a_restored_cron_line_is_not_the_operators(home, monkeypatch):
+    """8e1cdc273f42: the journal keeps the event but not the comment's cron receipt."""
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='cron')
+        monkeypatch.setenv(ident.CRON_JOB_ID_ENV, 'nightly')
+        kb.add_comment(c, tid, 'apollo', f'stacked-on: {REPO}#7@{SHA}')
+        monkeypatch.delenv(ident.CRON_JOB_ID_ENV)
+        c.execute('UPDATE task_comments SET cron_job=NULL, actor_proof=NULL')
+        c.commit()
+        _give(tid, 11)
+        assert not _live(c)
+
+
+@pytest.mark.parametrize('repo', ['', REPO])
+@pytest.mark.parametrize('taken', [False, True])
+def test_a_pr_corrected_off_the_card_does_not_spend_its_stack_line(home, monkeypatch, repo, taken):
+    """Only a merge does: #11 was recorded on the wrong card, and #12 is the branch that the line is about."""
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c, 11)
+        kb.add_comment(c, tid, 'builder', f'stacked-on: {repo}#7@{SHA}', run_id=run)
+        for table in 'card_prs', 'task_comments':   # not in the second of the correction and of #12
+            c.execute(f'UPDATE {table} SET created_at=created_at-10')
+        c.commit()
+        monkeypatch.setattr(rec, 'caller_proof', lambda: ('apollo', 'operator'))
+        card, role = (kb.create_task(c, title='other'), 'implements') if taken else (tid, 'works_on')
+        assert cli('pr-link', card, PR, '--role', role) == 0
+        _give(tid, 12)
+        assert _live(c) == [(11, 7), (12, 7)]
+        for table in 'card_prs', 'task_comments':
+            c.execute(f'UPDATE {table} SET created_at=created_at-10')
+        c.execute("UPDATE card_prs SET ended_at=ended_at-10 WHERE ended_at IS NOT NULL")
+        c.execute("UPDATE card_prs SET ended_at=created_at+5,end_reason='merged' WHERE number=12")
+        c.commit()
+        _give(tid, 20)   # #12 took the line up, and its merge spent it
+        assert _live(c) == [(11, 7), (12, 7)]
+
+
+@pytest.mark.parametrize('case', ['raised after the merge', 'gone before the line'])
+def test_a_pr_the_card_did_not_implement_before_the_merge_gets_no_wait(home, monkeypatch, case):
+    """#11 is the line's PR and merged. The card had #12 before that, but not as its own while the line counted."""
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c, 11)
+        kb.add_comment(c, tid, 'builder', f'stacked-on: {REPO}#7@{SHA}', run_id=run)
+        monkeypatch.setattr(rec, 'caller_proof', lambda: ('apollo', 'operator'))
+        if case == 'raised after the merge':
+            assert cli('pr-link', tid, f'{REPO}#12', '--role', 'works_on') == 0
+            c.execute('UPDATE card_prs SET created_at=created_at-15 WHERE number=12')
+        else:
+            c.execute("INSERT INTO card_prs(task_id,repo,number,role,source,created_at,ended_at,end_reason) SELECT "
+                      "task_id,repo,12,role,source,created_at-50,created_at-40,'reassigned' FROM card_prs WHERE number=11")
+        c.execute('UPDATE task_comments SET created_at=created_at-20')
+        c.execute("UPDATE card_prs SET created_at=created_at-30,ended_at=created_at-10,end_reason='merged' WHERE number=11")
+        c.commit()
+        assert cli('pr-link', tid, f'{REPO}#12', '--role', 'implements') == 0
+        assert _live(c) == [(11, 7)]
+
+
+@pytest.mark.parametrize('rebuilt', [False, True])
+def test_a_wait_ended_by_hand_stays_ended_until_it_is_said_again(home, monkeypatch, rebuilt):
+    boards.switch(home, links='off' if rebuilt else 'on', prs='on')
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c, 11)
+        line = f'stacked-on: {REPO}#7@{SHA}'
+        kb.add_comment(c, tid, 'builder', line, run_id=run)
+        _said(c, tid, run, 100, f'lands-after: {REPO}#7')   # never read: the links were off
+        c.commit()
+        if rebuilt:
+            c.execute("DELETE FROM task_comments WHERE body LIKE 'lands%'")
+            c.commit()
+            assert prs._cli('--board', 'default', 'records', 'rebuild', '--apply') == 0
+            boards.switch(home, links='on', prs='on')
+        monkeypatch.setattr(rec, 'caller_proof', lambda: ('apollo', 'operator'))
+        assert _live(c) == [(11, 7)]
+        assert cli('link-end', PR, f'{REPO}#8') != 0
+        assert _live(c) == [(11, 7)]
+        assert cli('link-end', PR, f'{REPO}#7') == 0
+        assert not _live(c)
+        if rebuilt:
+            assert prs._cli('--board', 'default', 'records', 'rebuild', '--undo', '--apply') == 0
+        assert prs._cli('--board', 'default', 'records', 'rebuild', '--apply') == 0
+        _give(tid, 20)
+        assert not _live(c)
+        assert [tuple(r) for r in c.execute('SELECT set_by, proof FROM pr_links')] == [('apollo', 'operator')]
+        assert cli('lands-after', PR, f'{REPO}#7') == 0
+        assert _live(c) == [(11, 7)]
+
+
+@pytest.mark.parametrize('declared, ender, ends', [
+    ('worker_run', 'worker_run', True), ('operator', 'worker_run', False), ('rebuilt', 'worker_run', False),
+    ('worker_run', 'machine', False), ('worker_run', 'other_run', False)])
+def test_who_may_end_a_wait(home, monkeypatch, declared, ender, ends):
+    with kb.connect_closing() as c:
+        _builder(home, monkeypatch, c, 11)
+        c.execute("INSERT INTO pr_links(repo,number,kind,to_repo,to_number,set_by,proof,created_at) "
+                  "VALUES(?,11,'lands_after',?,7,'x',?,100)", (REPO.lower(), REPO.lower(), declared))
+        c.commit()
+        if ender == 'other_run':
+            monkeypatch.setattr(rec, 'own_run', lambda c, tid: None)
+        monkeypatch.setattr(rec, 'caller_proof', lambda: ('builder', 'worker_run' if ender == 'other_run' else ender))
+        assert (cli('link-end', PR, f'{REPO}#7') == 0) is ends
+        assert _live(c) == ([] if ends else [(11, 7)])
+
+
+@pytest.mark.parametrize('order', ['operator first', 'worker first', 'rebuilt', 'rebuilt alias'])
+def test_a_worker_does_not_end_a_wait_the_operator_declared_too(home, monkeypatch, order):
+    """dde9bbe49373: saying the operator's wait again made it the worker's. 7bac61baa264: or a registered alias's."""
+    rebuilt, name = order.startswith('rebuilt'), 'release-operator' if order == 'rebuilt alias' else 'apollo'
+    boards.switch(home, links='off' if rebuilt else 'on', prs='on', actors='on')
+    (home / 'config').mkdir(exist_ok=True)
+    (home / 'config/actors.json').write_text(json.dumps({'schema': kanban_actors.SCHEMA, 'external_prefixes': [], 'actors': [dict(
+        id='apollo', kind='operator_agent', aliases=['release-operator'], operator=True, spawnable=False, assignee_label=None)]}))
+    monkeypatch.setattr(kb, '_operator_token_state', lambda *a, **k: 'ok')
+    with kb.connect_closing() as c:
+        tid, _ = _builder(home, monkeypatch, c, 11)
+
+        def operator():
+            with monkeypatch.context() as m:
+                m.setattr(ident, 'worker_ancestor_profile', lambda: None)
+                kb.add_comment(c, tid, 'apollo', f'stacked-on: {REPO}#7@{SHA}')
+        if rebuilt:
+            c.execute("INSERT INTO task_comments(task_id,author,body,created_at,actor_proof) VALUES(?,?,?,100,'token')",
+                      (tid, name, f'stacked-on: {REPO}#7@{SHA}'))
+            c.commit()
+            assert prs._cli('--board', 'default', 'records', 'rebuild', '--apply') == 0
+            assert _links(c)[0][3] == 'rebuilt'
+            boards.switch(home, links='on', prs='on')
+        elif order == 'operator first':
+            operator()
+        assert cli('lands-after', PR, f'{REPO}#7') == 0
+        if order == 'worker first':
+            operator()
+        assert [tuple(r) for r in c.execute('SELECT to_head,set_by,proof FROM pr_links')] == [(None, name, 'operator')]
+        assert cli('link-end', PR, f'{REPO}#7') != 0
+        assert _live(c) == [(11, 7)]
+        if rebuilt:   # the worker's line is live work, so the undo leaves it
+            assert prs._cli('--board', 'default', 'records', 'rebuild', '--undo', '--apply') == 0
+            assert _live(c) == [(11, 7)]
+
+
+def test_a_named_boards_worker_declares_and_ends_a_wait(home, monkeypatch):
+    """8f3eb4fe8802: the worker has its own board pinned, and the links are on the default board."""
+    kb.create_board('project')
+    monkeypatch.delenv('HERMES_KANBAN_SANDBOX')   # kanban-sandbox: off — the pin is what is tested; the home is tmp
+    monkeypatch.setenv('HERMES_KANBAN_DB', str(kb._board_db_path_ignoring_pin('project')))
+    assert home in kb.kanban_db_path().parents and home in kb._board_db_path_ignoring_pin('default').parents
+    with kb.connect_closing() as c, kb.connect_closing(kb._board_db_path_ignoring_pin('default')) as default:
+        _builder(home, monkeypatch, c, 11)
+        for board in (), ('--board', 'default'), ('--board', 'project'):
+            assert prs._cli(*board, 'records', 'lands-after', PR, f'{REPO}#7') == 0
+            assert _live(default) == [(11, 7)]
+            assert prs._cli(*board, 'records', 'link-end', PR, f'{REPO}#7') == 0
+            assert not _live(default) and not _links(c)
+        assert prs._cli('--board', 'other', 'records', 'lands-after', PR, f'{REPO}#7') != 0
+        assert not _live(default)

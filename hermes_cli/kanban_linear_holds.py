@@ -9,6 +9,7 @@ part of a refused text.
 """
 from __future__ import annotations
 
+import re
 import sqlite3
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -18,7 +19,10 @@ from hermes_cli import kanban_db as kb
 
 CLOSED = frozenset({"done", "archived", "cancelled"})   # nobody claims these: only their own unsent changes matter
 CLAIMABLE = frozenset({"ready", "review"})
+DISPATCHER = "kanban-dispatcher"   # the author of ``kanban_db._insert_dispatcher_comment``
 OVER_CAP, BODY_OVER_CAP = "linear_comment_over_cap", "linear_body_over_cap"
+# A refusal of the card's own title or body that only an edit or a release ends; unreadable secret stores pass by themselves.
+_TEXT_REFUSED = re.compile(r"card \S+: (egress:(?!secret_store_unreadable:)[a-z_]+:(?:title|body))")
 
 
 @dataclass(frozen=True)
@@ -72,17 +76,20 @@ def _longest(text: str) -> str:
     return f"{text}\n\n{MARK}"
 
 
-def over_cap(conn: sqlite3.Connection, key: str, real_text: bool) -> bool:
+def over_cap(conn: sqlite3.Connection, key: str, real_text: bool, masks: Optional[bool] = None) -> bool:
     """Comment ``key`` is too long for the send filter in the form a send carries, so it stays on this board only. A
-    mask not made yet counts, whichever side of the cap it brings the text to: the next send makes it."""
+    mask not made yet counts, whichever side of the cap it brings the text to: the next send makes it. ``masks``: whether
+    it does (:func:`_masks`), from a caller that knows. Else the config of the board file says so, which a dry run's
+    scratch copy has not (t_a92327a8)."""
     from hermes_cli import kanban_db_capture as cap, kanban_linear_mask as km, kanban_linear_out as lo
     from hermes_cli import kanban_linear_transport as lt
     state = cap._state(conn, "comment", key) or {}
     body = km.outgoing(conn, "comment", key, "comment", state.get("body"))
     if not isinstance(body, str) or not lt.over_cap("comment", _longest(body), real_text):
         return False
-    found = lo.linear_settings(conn)   # only for a text near the cap: no other claim reads the config here
-    if found and _masks(conn, state["task_id"], found[1]):
+    if masks is None:   # only for a text near the cap: no other claim reads the config here
+        masks = bool((found := lo.linear_settings(conn)) and _masks(conn, state["task_id"], found[1]))
+    if masks:
         body = km.coming(conn, "comment", key, "comment", state["body"])
     return lt.over_cap("comment", body, real_text)
 
@@ -101,23 +108,35 @@ def body_over_cap(conn: sqlite3.Connection, card: str, settings: dict) -> Option
     return (len(form), lt.text_cap("body", *size)) if lt.over_cap("body", form, *size) else None
 
 
-def body_holds_claim(conn: sqlite3.Connection, card: str, settings: dict) -> bool:
-    """The unsent body of ``card`` is over the cap, and a claim waits for it: the card's own or that of an open child."""
-    if body_over_cap(conn, card, settings) is None:
-        return False
+def claim_waits(conn: sqlite3.Connection, card: str) -> bool:
+    """``card`` may still be claimed, or an open child needs it for its own claim."""
     waiting = [card, *(child for child in kb.child_ids(conn, card) if card in kb.gating_parents(conn, child))]
     return any((task := kb.get_task(conn, tid)) and task.status not in CLOSED for tid in waiting)
 
 
-def comment_withheld(conn: sqlite3.Connection, key: str, real_text: bool) -> bool:
-    """The send filter withholds comment ``key`` as it stands: it is over the size cap, or its exact text or author
-    label is a recorded secret refusal the operator has not released."""
+def body_holds_claim(conn: sqlite3.Connection, card: str, settings: dict) -> bool:
+    """The unsent body of ``card`` is over the cap, and a claim waits for it: the card's own or that of an open child."""
+    return body_over_cap(conn, card, settings) is not None and claim_waits(conn, card)
+
+
+def comment_withheld(conn: sqlite3.Connection, key: str, real_text: bool, masks: Optional[bool] = None) -> bool:
+    """The send filter withholds comment ``key`` as it stands: it is over the size cap (``masks``: as in
+    :func:`over_cap`), or its exact text or author label is a recorded secret refusal the operator has not released."""
     from hermes_cli import kanban_db_capture as cap, kanban_linear_out as lo, kanban_linear_secret_release as sr
     state = cap._state(conn, "comment", key) or {}
-    return over_cap(conn, key, real_text) or any(
+    return over_cap(conn, key, real_text, masks) or any(
         text and not sr.released(conn, "comment", key, field, text) and (
             sr.known(conn, lo.text_hash(text)) or sr.remembered_secret(conn, "comment", key, field, lo.text_hash(text)))
         for field, text in (("comment", state.get("body")), ("author", state.get("author"))))
+
+
+def comment_holds_claim(conn: sqlite3.Connection, key: str, real_text: bool) -> bool:
+    """The unsent comment ``key`` holds a claim: not one the send filter withholds, and not the dispatcher's own note. A
+    dispatch pass writes its collision warning seconds before it claims the card, so that note refused the pass its own
+    card whenever the claim's flush ran out of time (t_01dae1d5). ``linear-sync`` sends it."""
+    from hermes_cli import kanban_db_capture as cap
+    author = (cap._state(conn, "comment", key) or {}).get("author")
+    return author != DISPATCHER and not comment_withheld(conn, key, real_text)
 
 
 # --- holds ----------------------------------------------------------------------------------------------------------
@@ -276,3 +295,64 @@ class _Reader:
         from hermes_cli.kanban_linear_say import utc
         code, at = linear_last_claim_refusal(self.conn, card)
         return Hold(code, _CLAIM_TEXT[code], f"last claim {utc(at)}") if code in _CLAIM_TEXT else None
+
+
+# --- closed cards ---------------------------------------------------------------------------------------------------
+
+def _refused_now(conn: sqlite3.Connection, transport: Any, card: str, field: str) -> bool:
+    """Egress refuses ``field`` of ``card`` as of now. False while the secret stores cannot be read: the flush repeats a
+    remembered refusal then, also of a text the operator released since."""
+    from hermes_cli import kanban_db_capture as cap, kanban_linear_transport as lt
+    try:
+        return field in {f for f, *_ in transport.refused_texts("card", card, cap._state(conn, "card", card), True)}
+    except lt.TransportRefused:
+        return False
+
+
+def _comment_waits(conn: sqlite3.Connection, transport: Any, card: str) -> bool:
+    """A comment of ``card`` is not in Linear and the send filter does not withhold it. The filter is asked now, in the
+    masked form a send would make: the flush stops at a refused card text, so it recorded nothing of a newer comment."""
+    from hermes_cli import kanban_db_capture as cap, kanban_linear_mask as km, kanban_linear_out as lo
+    from hermes_cli import kanban_linear_secret_release as sr
+    masks = transport.masking and not sr.native_bound(conn, card)
+    for kind, key, _ in lo.unconfirmed(conn, card):
+        if kind != "comment" or comment_withheld(conn, key, transport.real_text, masks):
+            continue
+        state = cap._state(conn, kind, key) or {}
+        if masks:
+            state = {**state, "body": km.coming(conn, kind, key, "comment", state.get("body"))}
+        if not transport.refused_texts(kind, key, state, True):
+            return True
+    return False
+
+
+def let_go(conn: sqlite3.Connection, transport: Any, outs: dict) -> dict[str, str]:
+    """t_49153e95: ``{card: the line linear-sync prints}`` of the flushed cards (``outs``) whose title or body is refused
+    while nobody waits for them: closed, and no open card's prerequisite. They are not pending work. One that has no issue
+    in Linear leaves the scope (``cap.linear_leave_out``), as a card closed before the enrollment does; another card that
+    only waited to send links to such a one has no line (''): those links are out of scope too. A card that waits for one
+    still in scope keeps its pending line, which names the link. So does a card whose refusal does not stand now
+    (:func:`_refused_now`): the next sync tries it again. And so does one with an issue in Linear and a comment that did
+    not get there (t_6ad89d5c), unless the send filter withholds it; with no issue, comments wait for the refused text."""
+    from hermes_cli import kanban_db_capture as cap, kanban_linear_out as lo, kanban_linear_secret_release as sr
+    lines, gone = {}, set()
+    for card, out in outs.items():
+        refused = _TEXT_REFUSED.fullmatch(out.reason) if out.status == lo.PENDING else None
+        if not refused or claim_waits(conn, card):
+            continue
+        with lo.board_sync_lock(conn), sr.one_store_reading():
+            if not _refused_now(conn, transport, card, refused[1].rpartition(":")[2]):
+                continue
+            no_issue = bool(lo._unsent_refusal(conn, transport, card))
+            if not no_issue and _comment_waits(conn, transport, card):
+                continue
+            with lo._txn(conn):
+                left_out = no_issue and not claim_waits(conn, card) and cap.linear_leave_out(conn, card)
+        if left_out:
+            gone.add(card)
+        lines[card] = f"closed: {card} is not sent ({refused[1]}): " + (
+            "it has no issue in Linear and is out of scope now; a reopen takes it back in" if left_out else
+            "it has no issue in Linear" if no_issue else "its issue in Linear stays as last sent") + "\n"
+    behind = [card for card, out in outs.items() if out.status == lo.PENDING and out.reason.startswith("link ") and all(
+        kind == "link" and key.partition(">")[2] in gone for kind, key, _ in lo.unconfirmed(conn, card))] if gone else []
+    return {**lines, **dict.fromkeys(behind, "")}

@@ -48,6 +48,7 @@ from agent.notice_text import NoticeKind, NoticeText
 from agent.refused_routes import note_refusal, refused_copy
 from agent.route_verdicts import route_visit
 from agent.turn_interrupt_exit import end_turn_on_compression_interrupt, is_interrupt_requested, restart_after_compression
+from agent.turn_interrupt_exit import save_unfinalized_turn, unfinalized_result
 from agent.turn_retry_state import TurnRetryState
 from agent.turn_recovery_codex import (
     _codex_soft_failure_error, _is_codex_token_expired, _is_xai_bad_credentials_403, _recover_stale_codex_reasoning,
@@ -829,7 +830,7 @@ def recover_after_classification(
 
 def _failed_turn_result(final_response: str, messages: Any, api_call_count: int, error: str) -> dict[str, Any]:
     """Base failed-turn result dict shared by the two terminal paths."""
-    return {
+    return {  # steer-exit: builder -- no agent here
         "final_response": final_response, "messages": messages, "api_calls": api_call_count,
         "completed": False, "failed": True, "error": error,
     }
@@ -1166,7 +1167,7 @@ def nonretryable_client_error_result(
             # A Claude bridge/relay ``safeguard_refusal`` (t_997efe88, #1660) never falls back
             # on its own, so the copy says so and names what the user can do, and kanban
             # workers park the card needs_input on it (hermes_cli/kanban_worker_exit.py).
-            _policy_result = _content_policy_blocked_result(
+            _policy_result = unfinalized_result(agent, messages, _content_policy_blocked_result(
                 _clean, api_call_count,
                 final_response=(
                     "⚠️  The model provider's safety filter blocked this request "
@@ -1175,7 +1176,7 @@ def nonretryable_client_error_result(
                     f"{_SAFEGUARD_REFUSAL_RECOVERY_HINT}"
                 ),
                 error_detail=_nonretryable_summary, boundary_row_id=_boundary,
-            )
+            ))
             _policy_result["failure_reason"] = classified.reason.value
             _policy_result["error_code"] = "safeguard_refusal"
             # Per-session breaker (t_fd224746): the second consecutive refusal of this history
@@ -1189,12 +1190,11 @@ def nonretryable_client_error_result(
             except Exception:
                 logger.debug("refusal breaker record failed", exc_info=True)
             return _policy_result
-        return _content_policy_blocked_result(
+        return unfinalized_result(agent, messages, _content_policy_blocked_result(
             _clean, api_call_count,
             final_response="⚠️ " + content_policy_copy(label=_plabel, summary=_nonretryable_summary),
-            error_detail=_nonretryable_summary,
-            boundary_row_id=_boundary,
-        )
+            error_detail=_nonretryable_summary, boundary_row_id=_boundary,
+        ))
     # Skip persistence on likely context-overflow (400 + large session): persisting the
     # failed message grows the session and repeats the failure.
     # Persisting the failed user message would make the session even larger, causing the same failure on the
@@ -1202,15 +1202,15 @@ def nonretryable_client_error_result(
     if status_code == 400 and (approx_tokens > 50000 or len(api_messages) > 80):
         _vlines(agent, "⚠️  Skipping session persistence for large failed session to prevent growth loop.")
     else:
-        agent._persist_session(messages, conversation_history)
+        save_unfinalized_turn(agent, messages, conversation_history)
     # Billing walls get the same structured recovery descriptor as the max-retries path
     # so every surface renders one consistent signal.
     if classified.reason == FailoverReason.billing:
-        return _billing_failure_result(
+        return unfinalized_result(agent, messages, _billing_failure_result(
             classified=classified, summary=_nonretryable_summary, messages=messages,
             api_call_count=api_call_count, provider=provider, base_url=base_url, model=model,
             usage_window=_usage_window_refusal(agent, classified, api_messages),
-        )
+        ))
     if _welcome_hint:
         # A free-tier refusal is fully explained by its own sentence; the raw provider summary
         # (status codes, JSON) is for the log, not for a first-time user's chat.
@@ -1227,7 +1227,7 @@ def nonretryable_client_error_result(
     _final_response, _keep_partial = _with_delivered_partial(
         _final_response, _nonretryable_summary, delivered,
     )
-    result = _failed_turn_result(_final_response, messages, api_call_count, _nonretryable_summary)
+    result = unfinalized_result(agent, messages, _failed_turn_result(_final_response, messages, api_call_count, _nonretryable_summary))
     result.update({
         "failure_reason": classified.reason.value,
         "failure_retryable": bool(classified.retryable),
@@ -1337,7 +1337,7 @@ def max_retries_exhausted_result(
         agent._dump_api_request_debug(api_kwargs, reason="max_retries_exhausted", error=api_error)
     from agent.turn_usage import flush_pending_moa_usage
     flush_pending_moa_usage(agent)
-    agent._persist_session(messages, conversation_history)
+    save_unfinalized_turn(agent, messages, conversation_history)
     _billing_block = None
     _billing_unverified = False
     _free_tier_kind = ""
@@ -1391,7 +1391,7 @@ def max_retries_exhausted_result(
     )
     if _handoff_notice:
         _final_response += f"\n\n{_handoff_notice}"
-    result = _failed_turn_result(_final_response, messages, api_call_count, _final_summary)
+    result = unfinalized_result(agent, messages, _failed_turn_result(_final_response, messages, api_call_count, _final_summary))
     result.update({
         # True when a machine-readable handoff was persisted for this session and
         # will be injected next turn.
@@ -2027,13 +2027,13 @@ def route_classified_error(
         )
         from agent.turn_usage import flush_pending_moa_usage
         flush_pending_moa_usage(agent)
-        agent._persist_session(messages, conversation_history)
+        save_unfinalized_turn(agent, messages, conversation_history)
         _final_response = site_copy("compression_disabled", model=agent.model)
-        return _verdict("return", stamp_failure({
+        return _verdict("return", unfinalized_result(agent, messages, stamp_failure({
             "final_response": _final_response, "messages": messages, "completed": False,
             "api_calls": api_call_count, "error": _final_response, "partial": True, "failed": True,
             "compaction_disabled": True,
-        }, "context_overflow", False))
+        }, "context_overflow", False)))
 
     # Anthropic 429 "Extra usage is required for long context requests" is a
     # subscription-tier limit, not transient: cap at 200k and compress.
@@ -2171,7 +2171,7 @@ def route_classified_error(
         _drain_wait = relay_same_route_wait(
             door=_door_wait, raw_retry_after=_drain_ra, waited_s=_drain_waited,
         )
-        _what = "lane door 503, no relay behind the door" if _door_wait else "relay draining for deploy"
+        _what = "our own servers are not answering" if _door_wait else "relay draining for deploy"
         if _drain_wait is not None:
             if _drain_waited == 0:
                 if _door_wait:
@@ -2181,7 +2181,7 @@ def route_classified_error(
                     _cause = _fbc.peek(agent)
                     _why = _fbc.cause_text(agent, _cause) if _cause is not None else _what
                     agent._emit_diagnostic_status(
-                        f"⏳ relays down, waiting up to {_drain_max:.0f}s to retry "
+                        f"⏳ our own servers are not answering, waiting up to {_drain_max:.0f}s to retry "
                         f"{getattr(agent, 'provider', '?')}/{model}: {_why}")
                 else:
                     agent._vprint(

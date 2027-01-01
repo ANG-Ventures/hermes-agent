@@ -16,7 +16,7 @@ from gateway import session_queue_hold
 from gateway.session_contract import SessionRef
 from gateway.session_persistence import authority_persistence
 from persistence.authority.admissions import AdmissionHold, GateRefusal
-from persistence.core.errors import AuthorityRefusal
+from persistence.core.errors import AuthorityRefusal, PersistenceError
 from session_rules.automation import admits_identity, automation_descriptor as _descriptor, encode_completion_identity
 
 logger = logging.getLogger(__name__)
@@ -772,6 +772,7 @@ async def admit_automation(authority, adapter, event, identity, replaces=None, f
     from gateway.session_runtime_workers import tracked_write
     from gateway.session_authority import admission_row
     from gateway.session_results import admission_facts
+    from gateway.inbound_record import submitted
     admitted, replaced, refused = partial(authority._admitted, ref, event), [], partial(authority._wake_full_fifo, ref)
     coalesced = []  # the queued rows this write cancelled because the new one took their key and place
     if replaces is not None:
@@ -815,10 +816,11 @@ async def admit_automation(authority, adapter, event, identity, replaces=None, f
         if gate is None and replay is not None and replay.existing_only:
             gate = _EXISTING_ONLY
         decision, principal = AdmissionHold(), 'automation:' + entry.session_key
+        kept = submitted(payload, authority.runner, event.source)   # a loop's or a goal's prompt is what he typed
         row, created = store.admissions.admit(
             epoch=authority.epoch, principal_id=principal, session_id=ref.session_id,
-            request_id=identity, payload=payload, gate=gate,
-            facts=admission_facts(store, payload, principal_id=principal, request_id=identity, wake_kind=event.wake_kind),
+            request_id=identity, payload=kept, gate=gate,
+            facts=admission_facts(store, kept, principal_id=principal, request_id=identity, wake_kind=event.wake_kind),
             supersedes=replaces if fold is None else None,
             fold=None if fold is None else QueuedFold(replaces, frozenset(fold)), hold_result=decision)
         # The replaced row, and whether this write inherited its stored hold (decided in that write).
@@ -855,23 +857,36 @@ def route_owner_lock(runner, session_id):
     return live.mutation_lock if live is not None else contextlib.nullcontext()
 
 
+def _page_pinned_wakes(source, session_key, cards):
+    """Admission told the producer these were delivered, so their drop is never silent (t_b9d81184)."""
+    from gateway import turn_error_pager
+    from gateway.wake_kind import KANBAN
+    for card in cards:
+        reason = 'pinned to the conversation a reset closed'
+        logger.error('KANBAN_WAKE_DROPPED card=%s key=%s: %s', card, session_key, reason)
+        turn_error_pager.page_dropped_wake(MessageEvent(text='', source=source, internal=True, wake_kind=KANBAN,
+                                                        metadata={'card_id': card}), reason, session_key)
+
+
 async def move_route_wakes(runner, session_key, old_session_id):
     """After the route rotated (/new, /reset, compression-exhaustion reset), carry the old owner's
     still-queued route wakes to the fresh session, as main's #114456 kept a parked internal wake
     across /new. Left behind, the old drain refuses them (``admission_conflict``) and they stay
     queued forever. Completions pinned to the closed conversation are not moved (they fail closed,
-    #55578), nor anything behind an ``unknown`` head (the operator's to resume)."""
+    #55578), nor anything behind an ``unknown`` head (the operator's to resume). A Kanban wake pinned to
+    it, or its line of a digest, ends here with the page its turn's route check gives it elsewhere."""
     from gateway.session_authorities import active_authority
     authority = active_authority(runner)
     entry = runner.session_store.lookup_by_session_key(session_key) if authority is not None else None
     if entry is None or not old_session_id:
         return
     import asyncio
+    from dataclasses import replace
     from functools import partial
+    from gateway.saved_wakes import saved_wake_key, without_pinned_wakes
     from gateway.session_authority import LiveSession, admission_row
-    from gateway.session_contract import SessionActor
     from gateway.session_detached import lane_source
-    from gateway.session_results import admission_facts
+    from gateway.session_results import admission_facts, input_facts
     from gateway.session_runtime_workers import tracked_write
     old = SessionRef(authority.profile_id, authority.logical_owner(old_session_id))
     new = SessionRef(authority.profile_id, authority.logical_owner(entry.session_id))
@@ -881,43 +896,64 @@ async def move_route_wakes(runner, session_key, old_session_id):
     rows = await asyncio.to_thread(store.admissions.list, session_id=old.session_id)
     if any(row.status == 'unknown' for row in rows):
         return
-    actor = SessionActor('messaging-control', authority.profile_id, frozenset({'session:submit', 'session:control'}), 'reset')
     for row in rows:
         automation = row.payload.get('native_text_v1', {}).get('automation', {})
         identity = json.loads(row.request_id) if automation and row.request_id.startswith('[') else None
         if (row.status != 'queued' or row.principal_id != 'automation:' + session_key
                 or not isinstance(identity, list) or identity[:1] not in ([p] for p in _ROUTE_WAKE_PRODUCERS)):
             continue
-        try:
-            await authority.cancel_queued(actor, old, row.admission_id)
-        except AuthorityRefusal:
-            continue  # claimed meanwhile: it runs where it is
-        payload = deepcopy(row.payload)
+        payload, dropped = without_pinned_wakes(deepcopy(row.payload))
+        if payload is None:
+            try:
+                await tracked_write(authority, partial(store.admissions.cancel, epoch=authority.epoch,
+                                                       admission_id=row.admission_id), ordered=True)
+            except PersistenceError as exc:  # it runs where it is, or stays: either way not on the fresh session
+                logger.warning('Pinned wake %s not taken off the closed session %s: %r',
+                               row.request_id, old.session_id, exc)
+                continue
+            await _settle_coalesced(authority, old, [row.admission_id])
+            _page_pinned_wakes(authority.sessions[old.session_id].source, session_key, dropped)
+            continue
         payload['native_text_v1']['automation']['owner'] = new.session_id
         # The old conversation left the route at its rotation (gateway/session_detached.py).
         authority.sessions.setdefault(new.session_id, LiveSession(lane_source(authority.sessions[old.session_id].source),
                                                                   session_key))
 
         def readmit(row=row, payload=payload):
-            # A wake the old session's Stop held stays held on the new one, in its own admission write.
+            # One write: the wake leaves the old session, keeps its Stop's hold and queues here, or stays as it was. No
+            # gate: this is no new input, and left on the closed conversation when a restart begins, it would never run.
             decision = AdmissionHold()
-            moved = admission_row(store.admissions.admit(
-                epoch=authority.epoch, principal_id=row.principal_id, session_id=new.session_id,
-                request_id=row.request_id, payload=payload, gate=authority.gate_refusal(),
-                inherits_hold_from=old.session_id, hold_result=decision,
-                facts=admission_facts(store, payload, principal_id=row.principal_id, request_id=row.request_id))[0])
-            return moved, decision.held, decision.coalesced
+            who = dict(principal_id=row.principal_id, request_id=row.request_id)
+            where = dict(who, epoch=authority.epoch, session_id=new.session_id, payload=payload,
+                         moves=row.admission_id, hold_result=decision)
+            key = saved_wake_key(payload)
+            if key is None:
+                moved, _ = store.admissions.admit(**where, facts=admission_facts(store, payload, **who))
+            else:
+                # It keeps its key, so the card's next wake finds it; a newer wake that has it already keeps it.
+                facts = input_facts(payload, **who, wake_kind='digest' if 'wake_digest' in payload else None)
+                moved, _ = store.admissions.admit_wake(
+                    **where, facts=facts, gate=None, merge=lambda incoming, _: incoming,
+                    select=lambda saved: facts if key in saved else replace(facts, coalesce_key=key))
+            return admission_row(moved), decision.held, decision.coalesced
 
-        async def readmitted(result):
+        async def readmitted(result, row=row, dropped=dropped):
             moved, held, coalesced = result
+            _page_pinned_wakes(authority.sessions[old.session_id].source, session_key, dropped)
+            await _settle_coalesced(authority, old, [row.admission_id])
             await _settle_coalesced(authority, new, coalesced)
             # The old view's hold too: a Stop whose write failed (``hold_stored`` false) stored none.
             source = authority.sessions.get(old.session_id)
             held = held or (source is not None and moved['request_id'] in source.held_requests)
             session_queue_hold.inherit_stored(authority, new, moved['request_id'], held)  # before its drain
             return authority._admitted(new, None, moved)
-        await tracked_write(authority, readmit, then=readmitted, ordered=True,
-                            after=partial(authority._schedule_admitted, new))
+        try:
+            await tracked_write(authority, readmit, then=readmitted, ordered=True,
+                                after=partial(authority._schedule_admitted, new))
+        except PersistenceError as exc:  # a refusal, or a store that failed: the reset and the next wake go on
+            if not (isinstance(exc, AuthorityRefusal) and exc.reason == 'stale_generation'):  # that one runs where it is
+                logger.warning('Wake %s stays queued on the closed session %s: its move to %s failed (%r)',
+                               row.request_id, old.session_id, new.session_id, exc)
 
 
 def _local_owner(authority, session_key):
@@ -1003,11 +1039,15 @@ async def reset_and_rehome_messages(runner, session_key, old_session_id):
             store.sessions.create(NewSession(session_id=new.session_id, source=chat_source.platform.value))
         # An admission that reserved the old route before this rotation commits after it.
         authority.rotated_owners[old.session_id] = session_key
-        waiting = [row.admission_id for row in store.admissions.list(session_id=new.session_id)]
+        # The rows the move can cancel. One that runs or ends meanwhile is settled by its own drain.
+        waiting = [row.admission_id for row in store.admissions.list(session_id=new.session_id) if row.status == 'queued']
         moved = store.admissions.rehome_queued(
             epoch=authority.epoch, old_session_id=old.session_id,
             new_session_id=new.session_id, principal_prefix='messaging:')
-        cancelled.extend(store.admissions.terminal_ids([*waiting, *moved]) if moved else ())
+        for admission_id in (*waiting, *moved) if moved else ():
+            row = store.admissions.get(admission_id=admission_id)
+            if row is not None and row.outcome == 'cancelled':
+                cancelled.append(admission_id)
         return entry, new, moved
 
     async def fence(result):

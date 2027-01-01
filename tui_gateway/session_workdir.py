@@ -586,6 +586,28 @@ def _workdir_row_model_config(session: dict) -> tuple[str, dict]:
     return row_model, with_session_yolo(model_config, session.get("session_key") or "") or model_config
 
 
+def _session_row_spec(session: dict):
+    """The ``sessions`` row of a live session, as its first write creates it."""
+    from persistence.conversation.sessions import NewSession
+    row_model, model_config = _workdir_row_model_config(session)
+    profile_home = session.get("profile_home")
+    return NewSession(
+        session["session_key"], source=_session_source(session), model=row_model, model_config=model_config or None,
+        parent_session_id=session.get("parent_session_id") or None, cwd=_persisted_session_cwd(session),
+        # The login this session was opened under, in the same ``<provider>:<id>`` form the agent is
+        # built with — the row is the only place the identity reaches the store, and the upsert can't
+        # add it later (user_id is set at insert). None (no password provider, legacy token, stdio)
+        # leaves the column empty exactly as before.
+        user_id=_session_auth_user_id(session),
+        # Self-describing rows: aggregators merging several profile DBs can't rely on which file a row came
+        # from; a NULL is only repaired by the one-shot backfill.
+        # Stamp the launch profile explicitly instead of leaving NULL — NULL is exactly what the
+        # #94724 legacy-owner backfill exists to repair, and rows minted AFTER that one-shot
+        # backfill ran stayed NULL forever: profile-keyed matching then drops them from the sidebar
+        # and deep links can't resolve them (#99222).
+        profile_name=profile_name_for_home(profile_home) or _current_profile_name())  # ty: ignore[unresolved-reference]
+
+
 def _ensure_session_db_row(session: dict) -> bool:
     """Idempotently persist the session's DB row on first real activity (prompt.submit), so abandoned drafts never
     leave an empty "Untitled" session. INSERT OR IGNORE: re-calls and the AIAgent's lazy create are no-ops. Returns
@@ -602,8 +624,6 @@ def _ensure_session_db_row(session: dict) -> bool:
         return True
     # Persist into the session's own profile db (global remote mode), not the launch profile's — otherwise the unified
     # list mis-tags the row and resume 404s ("session not found").
-    profile_home = session.get("profile_home")
-    from persistence.conversation.sessions import NewSession
     from session_retention import emit_session_deleted
     with _workdir_owner_db(session, "failed to open profile db for session row") as db, \
             _persistence_for(db) as persistence:
@@ -615,23 +635,8 @@ def _ensure_session_db_row(session: dict) -> bool:
             # A None db with no recorded error means "no store in this context" (degraded harness, store
             # deliberately absent) — that keeps the pinned best-effort contract and stays True. See #98924.
             return _db_error is None
-        row_model, model_config = _workdir_row_model_config(session)
         try:
-            persistence.sessions.create(NewSession(
-                key, source=_session_source(session), model=row_model, model_config=model_config or None,
-                parent_session_id=session.get("parent_session_id") or None, cwd=_persisted_session_cwd(session),
-                # The login this session was opened under, in the same ``<provider>:<id>`` form the agent is
-                # built with — the row is the only place the identity reaches the store, and the upsert can't
-                # add it later (user_id is set at insert). None (no password provider, legacy token, stdio)
-                # leaves the column empty exactly as before.
-                user_id=_session_auth_user_id(session),
-                # Self-describing rows: aggregators merging several profile DBs can't rely on which file a row came
-                # from; a NULL is only repaired by the one-shot backfill.
-                # Stamp the launch profile explicitly instead of leaving NULL — NULL is exactly what the
-                # #94724 legacy-owner backfill exists to repair, and rows minted AFTER that one-shot
-                # backfill ran stayed NULL forever: profile-keyed matching then drops them from the sidebar
-                # and deep links can't resolve them (#99222).
-                profile_name=profile_name_for_home(profile_home) or _current_profile_name()))
+            persistence.sessions.create(_session_row_spec(session))
             # The first prompt and teammate tools check persisted ownership, not the draft hint.
             # Use the same title claim as session.title; a duplicate must not authorize this chat.
             if session.get("pending_title") == "Bot Chat" and not session.get("parent_session_id"):
@@ -717,42 +722,84 @@ def _new_message(msg: dict):
         data_use=tuple(msg.get("data_use") or ()))
 
 
-def _persist_branch_seed(session: dict) -> None:
-    """Persist a seeded transcript once its row exists. Seeded messages (a branch's copied parent, a client's
-    opening turns) live only in ``session["history"]`` (ridden into the agent as ``conversation_history``, which
-    ``_flush_messages_to_session_db`` skips by identity), so the row would otherwise resume without them. Runs
-    once: at create for a seeded session, else at the first submit after ``_ensure_session_db_row`` wrote the
-    row. ``seeded`` is stamped by session.create; a resumed session carries its stored transcript in
-    ``history`` and must never re-append it."""
-    if not (key := session.get("session_key")) or not session.get("seeded") or session.get("_branch_seed_persisted"):
-        return
+def _pending_seed(session: dict) -> tuple[list, list]:
+    """``(live, seed)``: the seeded messages no write has stored yet, and the rows they are stored as.
+
+    Seeded messages (a branch's copied parent, a client's opening turns) live only in ``session["history"]`` (ridden into
+    the agent as ``conversation_history``, which ``_flush_messages_to_session_db`` skips by identity), so the row would
+    otherwise resume without them. ``seeded`` is stamped by session.create; a resumed session carries its stored
+    transcript in ``history`` and must never re-append it."""
+    if not session.get("session_key") or not session.get("seeded") or session.get("_branch_seed_persisted"):
+        return [], []
     from agent.message_metadata import message_identity
-    from agent.transcript_repair import sync_flushed_message_markers
     from session_rules.recovery import without_projected_orphans
     with session["history_lock"]:  # message_identity stamps the live dicts
         live = without_projected_orphans(list(session.get("history") or []))
-        seed = [{"role": msg.get("role", "user"), **{f: msg.get(f) for f in _WORKDIR_SEED_FIELDS},
-                 **message_identity(msg)} for msg in live]
+        return live, [{"role": msg.get("role", "user"), **{f: msg.get(f) for f in _WORKDIR_SEED_FIELDS},
+                       **message_identity(msg)} for msg in live]
+
+
+def _seed_persisted(session: dict, persistence, live: list, seed: list, outcomes) -> None:
+    from agent.transcript_repair import sync_flushed_message_markers
+    session["_branch_seed_persisted"] = True  # first: whatever fails below, the rows are in
+    for row, outcome in zip(seed, outcomes):  # the row state the write gave each seed row
+        row.update({k: v for k, v in outcome.as_row_annotation().items() if v is not None})
+    with session["history_lock"]:
+        sync_flushed_message_markers(live, seed)
+    if session.get("parent_session_id"):
+        session["_fork_boundary_due"] = max((int(o.id) for o in outcomes if o.id is not None), default=0)
+        _write_fork_boundary(session, persistence)
+
+
+def _write_fork_boundary(session: dict, persistence) -> None:
+    """Store the last copied row id of a seeded branch. It stays due until the write lands: without it a confirmation
+    copied from the parent could pass for a fresh one (``prompt_turn``)."""
+    if patch_cfg := getattr(persistence.sessions, "patch_model_config", None):
+        patch_cfg(session["session_key"], {"_fork_after_row_id": session["_fork_boundary_due"]})
+    del session["_fork_boundary_due"]
+
+
+def _persist_seeded_session(session: dict) -> None:
+    """Create a seeded session's row together with its seed, there whole or not at all: at create for a parentless seed,
+    else at the first submit when the write at create failed. ``_ensure_session_db_row`` follows and applies the rest.
+    Not for a caller that holds ``history_lock``."""
+    live, seed = _pending_seed(session)
     if not seed:
         return
+    from persistence.core.errors import Conflict
     with _session_db(session) as db, _persistence_for(db) as persistence:
         if persistence is None:
             return
         try:
-            # Chunked so each BEGIN IMMEDIATE stays short (a seed can be hundreds of rows); a mid-copy failure leaves a
-            # partial seed with _branch_seed_persisted unset.
-            # Bounded-chunk transactions (see #23254): a branch seed can be hundreds of rows; chunking keeps
-            # each BEGIN IMMEDIATE short so concurrent writers aren't starved.
-            batch = persistence.messages.append_batch(key, [_new_message(row) for row in seed], chunk_rows=500)
-            if session.get("parent_session_id") and (patch_cfg := getattr(persistence.sessions, "patch_model_config", None)):
-                patch_cfg(key, {"_fork_after_row_id": max((int(o.id) for o in batch.outcomes if o.id is not None), default=0)})
-            for row, outcome in zip(seed, batch.outcomes):  # the row state the write gave each seed row
-                row.update({k: v for k, v in outcome.as_row_annotation().items() if v is not None})
-            with session["history_lock"]:
-                sync_flushed_message_markers(live, seed)
-            session["_branch_seed_persisted"] = True
+            copied = persistence.sessions.create_with_transcript(_session_row_spec(session), [_new_message(row) for row in seed])
+            _seed_persisted(session, persistence, live, seed, copied.outcomes)
+        except Conflict:  # the session has a row already (a title or a queued prompt came first): _persist_branch_seed
+            return
+        except Exception as exc:  # health: allow BLE001 -- a full disk is raised, the rest logged; the append below tries again
+            _workdir_reraise_disk_full(exc, "seeded session persist failed")
+
+
+def _persist_branch_seed(session: dict) -> None:
+    """Append the seed to a session that got its row without it (``_persist_seeded_session`` found one), and write the fork
+    boundary an earlier prompt could not."""
+    live, seed = _pending_seed(session)
+    if not seed and "_fork_boundary_due" not in session:
+        return
+    from persistence.conversation.messages import batch_progress
+    stored = session.setdefault("_branch_seed_stored", [])  # outcomes of the first rows, when an earlier append stopped part way
+    with _session_db(session) as db, _persistence_for(db) as persistence:
+        if persistence is None:
+            return
+        try:
+            if not seed:
+                return _write_fork_boundary(session, persistence)
+            # In small writes: 50 rows hold the write lock for about 75 ms.
+            batch = persistence.messages.append_batch(session["session_key"], [_new_message(row) for row in seed[len(stored):]], chunk_rows=50)
+            _seed_persisted(session, persistence, live, seed, [*stored, *batch.outcomes])
         except Exception as exc:
-            _workdir_reraise_disk_full(exc, "branch seed persist failed")
+            if progress := batch_progress(exc):
+                stored.extend(progress.outcomes)
+            raise  # the prompt is refused: written now, it would stand before the rest of the seed
 
 
 def _submit_row_target_key(session: dict) -> str:
@@ -794,16 +841,73 @@ def _submit_row_owner_key(staged: dict, session: dict) -> str:
     return recorded or _submit_row_target_key(session)
 
 
+def _note_host_prompt(session: dict | None, text: Any, origin: str | None = None) -> None:
+    """A command here handed the client *text* to send as its next prompt (``gateway.written``)."""
+    from gateway.written import note_host_prompt
+    if session is not None:
+        note_host_prompt(session.setdefault("_host_prompts", {}), text, origin)
+
+
+def _note_retried_prompt(session: dict, row: dict, text: str) -> None:
+    """/retry hands the client the stored *row*'s request: it stays its writer's."""
+    from gateway.written import of_row
+    sent = of_row(row, text)
+    _note_host_prompt(session, text, sent[0].origin if len(sent) == 1 else None)
+
+
+def _note_directive(session: dict | None, name: str, result: Any, arg: Any) -> None:
+    """``_note_host_prompt`` for the *result* of the command *name*; /retry noted the retried row's own writer."""
+    from gateway.written import note_directive
+    if session is not None and name != "retry":
+        note_directive(session.setdefault("_host_prompts", {}), result, arg)
+
+
+def _replayed_text(session: dict, typed: str) -> str:
+    """A rewind replays what the transcript shows: re-expand a skill invocation or `/work fix it` sends nine literal
+    chars."""
+    text = _expand_skill_invocation_for_replay(typed, str(session.get("session_key") or ""))  # ty: ignore[unresolved-reference]  # server globals
+    if text != typed:
+        _note_host_prompt(session, text)
+    return text
+
+
+def _host_prompt_field(session: dict, text: Any, queued: bool = False) -> dict:
+    """What a compute host's turn frame says of a *text* a command here wrote: only this process saw the command. A
+    drained queue's frame always says who wrote it (``_enqueue_prompt``), None when that is not one writer."""
+    if queued:
+        return {"host_prompt": {"origin": session.get("_queued_origin")}}
+    from gateway.written import host_prompt
+    return {"host_prompt": noted} if (noted := host_prompt(session.get("_host_prompts"), text)) else {}
+
+
+def _submitted_origin(session: dict, text: Any, display_kind: str | None) -> str | None:
+    """Who wrote a prompt a client submitted: a person, unless a command here handed the client that text, the client
+    sent it off screen (a widget's intent), or it is a hosted room's task."""
+    if session.get("_hosted_room_task"):
+        return "client"
+    from gateway.written import client_origin
+    return None if display_kind else client_origin(session.get("_host_prompts"), text)
+
+
+def _forwarded_host_prompt(session: dict, text: Any, params: dict) -> dict | None:
+    """What the owner is told of the writer of a *text* forwarded to it; None when a person typed it."""
+    from gateway.written import COMMAND_ORIGINS
+    origin = None if params.get("_turn_author") else _submitted_origin(session, text, params.get("display_kind"))
+    # An origin the owner refuses would come back as a resend without the field, which it stores as a person's.
+    return None if origin == "human" else {"origin": origin if origin in COMMAND_ORIGINS else None}
+
+
 def _write_submit_user_row(session: dict, text: Any, display_kind: str | None,
                            accept_metadata: dict | None = None,
-                           display_metadata: dict | None = None) -> dict | None:
+                           display_metadata: dict | None = None, writer: tuple | None = None) -> dict | None:
     """Write the submitted user turn to the transcript and RETURN the durable dict (stamped
     ``_DB_PERSISTED_MARKER``/``_row_id``) WITHOUT slotting it on the session. The write half of
     :func:`_persist_submit_user_row`, shared by the busy-queue accept (which attaches the dict to
     the queue envelope, never the shared session slot a possibly-still-staged in-flight turn owns).
     ``accept_metadata`` merges into ``display_metadata`` (the busy-queue accept's never-drained
     marker, retired by ``reopen_session`` — #125577); ``display_metadata`` is the turn's committed
-    presentation (title preview, ``reply_to``). Returns None when nothing was written (no key /
+    presentation (title preview, ``reply_to``). ``writer``: ``(origin,)`` when the caller knows who wrote it
+    (a queued envelope). Returns None when nothing was written (no key /
     non-text / store unavailable / failed write)."""
     # ``session_key`` is only an "is this a real session" probe — the row is written to ``target`` below,
     # which a rotation can already have moved off ``session_key`` (#123545). One guard, one value: the
@@ -824,8 +928,10 @@ def _write_submit_user_row(session: dict, text: Any, display_kind: str | None,
     staged[_SUBMIT_ROW_RAW_KEY] = raw_text
     # A dispatch claim also covers a batch replacement (possibly including a notice).
     # Only a direct submit or an individual accept-time envelope proves a single input.
-    if accept_metadata or session.get("_notif_turn_claim") is None:
-        staged["origin"] = "client" if session.get("_hosted_room_task") else "human"
+    if writer is None and (accept_metadata or session.get("_notif_turn_claim") is None):
+        writer = (_submitted_origin(session, raw_text, display_kind),)
+    if writer and writer[0]:
+        staged["origin"] = writer[0]
     if display_kind:
         staged["display_kind"] = display_kind
     if accept_metadata or display_metadata:
@@ -851,7 +957,7 @@ def _write_submit_user_row(session: dict, text: Any, display_kind: str | None,
 
 def _persist_submit_user_row(session: dict, text: Any, display_kind: str | None,
                              accept_metadata: dict | None = None,
-                             display_metadata: dict | None = None) -> None:
+                             display_metadata: dict | None = None, writer: tuple | None = None) -> None:
     """Write the submitted user turn at send time, before the agent build and turn: the agent's own
     crash persist only runs once the build finished, so quitting a frozen app during a slow first build
     left a session row with no message (#111868). The dict is staged on the session already stamped
@@ -860,7 +966,7 @@ def _persist_submit_user_row(session: dict, text: Any, display_kind: str | None,
     the turn's crash persist then writes the row as before. ``accept_metadata`` marks a row that
     belongs to a still-QUEUED envelope (#125577); a dispatching turn's row is never marked."""
     session.pop("_submit_user_row", None)  # a failed/unsupported write must not acknowledge an older send
-    if (staged := _write_submit_user_row(session, text, display_kind, accept_metadata, display_metadata)) is not None:
+    if (staged := _write_submit_user_row(session, text, display_kind, accept_metadata, display_metadata, writer)) is not None:
         session["_submit_user_row"] = staged
 
 
@@ -938,8 +1044,10 @@ def _workdir_owner_db(session: dict, fail_log: str):
 @contextlib.contextmanager
 def _session_db(session: dict):
     """Yield the store that owns this session's row (profile-aware): a remote/profile session persists into its own
-    profile's ``state.db`` (fresh handle, closed on exit); else the shared ``_get_db()`` handle (left open). None if unavailable."""
-    with _workdir_owner_db(session, "failed to open profile db for session") as db:
+    profile's ``state.db`` (fresh handle, closed on exit); else the shared ``_get_db()`` handle (left open). None if unavailable.
+    Its readers follow that profile's ``records.message_origin``."""
+    from session_rules.origin import reader_batch
+    with _workdir_owner_db(session, "failed to open profile db for session") as db, reader_batch(session.get("profile_home")):
         yield None if db is _WORKDIR_DB_OPEN_FAILED else db
 
 
@@ -948,13 +1056,12 @@ def _rewind_active_session_history(
     """Rewind one canonical user turn while retaining carrier scaffolding. Caller holds ``history_lock``. Persistent
     sessions go through the store's ``rewind_user_turn`` (the durable transcript is the authority; memory is installed
     only after the commit); a session without a key rewinds the warm history alone."""
-    from session_rules.turns import (
-        history_before_user_originated_turn, retryable_user_text, user_originated_turn_view,
-    )
+    from session_rules.origin import user_indices as live_user_indices
+    from session_rules.turns import history_before_user_originated_turn, retryable_user_text
 
     _require_transcript_owner(session)  # another surface may own the chat now: its transcript is not ours to cut
     history = _history_without_ephemeral_scaffolding(session.get("history", []))
-    user_indices = [i for i, m in enumerate(history) if user_originated_turn_view(m) is not None]
+    user_indices = live_user_indices(history)
     if user_ordinal < 0 or user_ordinal >= len(user_indices):
         raise ValueError("target user message is no longer in session history")
     session_key = str(session.get("session_key") or "").strip()

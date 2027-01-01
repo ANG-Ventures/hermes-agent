@@ -23,34 +23,13 @@ def mode(config: dict) -> str:
     return value if isinstance(value, str) and value in MODES else "off"
 
 
-def backfill_origin_hosts(conn) -> int:
-    """One-shot migration; never resurrect an explicitly dropped origin.
-
-    Local legacy runs have no placement event and remain unknown. Remote
-    events populate their run even when the card is terminal.
-    """
-    from hermes_cli import kanban_placement_reasons as _pr
-    latest = {}
-    for row in conn.execute(
-        "SELECT task_id, run_id, payload FROM task_events "
-        f"WHERE kind IN ({_pr.kind_marks('worker_placed')}) ORDER BY id", _pr.kind_names("worker_placed")
-    ):
-        try:
-            host = json.loads(row[2] or "{}").get("host")
-        except (ValueError, AttributeError, TypeError):
-            continue
-        if not isinstance(host, str) or not host:
-            continue
-        latest[row[0]] = host
-        if row[1] is not None:
-            conn.execute("UPDATE task_runs SET host=? WHERE id=? AND host IS NULL", (host, row[1]))
-    count = 0
-    for task, host in latest.items():
-        count += conn.execute(
-            "UPDATE tasks SET origin_host=? WHERE id=? AND origin_host IS NULL "
-            "AND status NOT IN ('done','archived')", (host, task)
-        ).rowcount
-    return count
+def resolves_unplanned(config: dict, home) -> bool:
+    """Whether a tick with no pool plan resolves each card's origin against the registry. Not on a home the board
+    moved to while it waits for the first home's files (``kanban_home_files.fault``): its registry is empty only
+    until they come, and an origin refused by it is a block a person must clear. Its cards wait (such a home
+    starts none on itself) and are routed on the next tick that has a plan."""
+    from hermes_cli import kanban_home_files
+    return mode(config) == "enforce" and not kanban_home_files.fault(home)
 
 
 def record_placement(conn, task_id: str, run_id: int, host: Optional[str]) -> bool:
@@ -381,7 +360,7 @@ def interrupt_lost_hosts(conn, states: dict, *, hosts=None, now=None) -> list:
         with kb.write_txn(conn):
             retry = kb._retry_status_for_run(conn, row['id'])
             changed = conn.execute(
-                "UPDATE tasks SET status=?,worker_pid=NULL,worker_started_at=NULL,claim_lock=NULL,claim_expires=NULL "
+                "UPDATE tasks SET status=? "
                 "WHERE id=? AND status='running' AND current_run_id=? AND claim_lock IS ?",
                 (retry, row['id'], row['current_run_id'], row['claim_lock']),
             ).rowcount

@@ -558,6 +558,8 @@ def _machine_errors(hid: str, h: Mapping, hosts: Mapping) -> List[str]:
     if src and box and box != hosts[src].get("box", src):              # as scripts/lints/fleet-roles-lint.py
         return [f"hosts.{hid}: box {box}, but its pressure_from host {src} is on box {hosts[src].get('box', src)}"]
     machine = machine_of(hid, h)
+    if machine and machine not in hosts:
+        return [f"hosts.{hid}: its machine {machine} is not a row of hosts"]
     if isinstance(hosts.get(machine), dict) and machine_of(machine, hosts[machine]):
         return [f"hosts.{hid}: its machine {machine} is itself a guest"]
     return []
@@ -3716,7 +3718,7 @@ def _write_ledger(path: Path, doc: dict, *, root=None) -> None:
     loss right after a remote job launched cannot forget the reservation it was launched on (Prism 9da46cee)."""
     with _ledger_directory(path, root=root) as directory:
         with _durability()._stage("store_serialize"):
-            data = json.dumps(doc, sort_keys=True)
+            data = json.dumps(doc, sort_keys=True, separators=(",", ":"))
         if LOCKED_CHECK is not None:
             LOCKED_CHECK()
         directory.replace(path.name, data)

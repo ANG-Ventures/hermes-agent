@@ -245,6 +245,7 @@ from plugins.platforms.telegram.telegram_dm_topic_send import dead_topic_may_rer
 from plugins.platforms.telegram.telegram_entities import (
     addressing_sources, addressing_text, expand_link_entities, expand_quote_link_entities, rich_message_filter, rich_message_text, typed_text)
 from plugins.platforms.telegram.telegram_held_inbound import TelegramHeldInboundMixin
+from plugins.platforms.telegram.telegram_update_files import TelegramUpdateFilesMixin
 from plugins.platforms.telegram.telegram_ingress import TelegramContactMixin, venue_lines
 from plugins.platforms.telegram.telegram_replacement import TelegramReplacementMixin
 from plugins.platforms.telegram.telegram_polling_probe import TelegramPendingProbeMixin
@@ -258,7 +259,7 @@ from plugins.platforms.telegram.telegram_text_photo_pairing import (
     wait_text_flush)
 from plugins.platforms.telegram.telegram_media_flood import TelegramMediaFloodMixin, flood_wait_seconds
 from plugins.platforms.telegram.telegram_media_retry import unconfirmed_media_result as _unconfirmed
-from plugins.platforms.telegram import telegram_flood_window as _flood_window
+from plugins.platforms.telegram import ask_buttons, telegram_flood_window as _flood_window
 from plugins.platforms.telegram.telegram_media_fetch import (
     cache_replied_media, fetch_telegram_file, local_root, merged_typed_text, record_typed_text)
 from plugins.platforms.telegram.telegram_ids import normalize_telegram_chat_id, parse_send_target, parse_telegram_message_id
@@ -460,7 +461,7 @@ class _PollingStallError(RuntimeError):
     """
 
 
-class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramReplacementMixin, TelegramTopicRoutingMixin, TelegramPendingProbeMixin, TelegramMediaFloodMixin, TelegramSendPathRecoveryMixin, TelegramVaultCodeMixin, TelegramFloodCooldownMixin, TelegramIntakeHealthMixin, BasePlatformAdapter):
+class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramUpdateFilesMixin, TelegramReplacementMixin, TelegramTopicRoutingMixin, TelegramPendingProbeMixin, TelegramMediaFloodMixin, TelegramSendPathRecoveryMixin, TelegramVaultCodeMixin, TelegramFloodCooldownMixin, TelegramIntakeHealthMixin, BasePlatformAdapter):
     """Telegram bot adapter: users/groups, MarkdownV2 replies, forum topics, media."""
 
     # Bound for the per-(chat_id, status_key) status-message cache; FIFO half-trim on overflow.
@@ -479,6 +480,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
     MEDIA_GROUP_WAIT_SECONDS = 1.5  # default album debounce; extra.media_group_wait_seconds overrides
     HELD_INBOUND_MAX = 64  # inbound events held across a disconnect window; oldest dropped first
     _GENERAL_TOPIC_THREAD_ID = "1"
+    _ask_cards, _handle_ask_callback = ask_buttons, ask_buttons.handle_tap  # clarify(wait=false): buttons that never expire
     # send() can race a disconnect blip; failing "Not connected" (retryable=False) parks the answer in the
     # delivery ledger until next boot, so wait briefly for _bot (or a replacement adapter) instead.
     _RECONNECT_WAIT_SECONDS = 15.0
@@ -761,11 +763,10 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         return bool(getattr(self, "_drop_delayed_deliveries", False))
 
     def _notification_kwargs(self, metadata: Optional[dict[str, Any]]) -> dict[str, Any]:
-        """In "important" mode return disable_notification=True unless ``notify`` or ``is_approval_prompt`` (#132516)."""
-        if getattr(self, "_notifications_mode", "important") != "important" or (metadata or {}).get("notify") \
-                or (metadata or {}).get("is_approval_prompt"):
-            return {}
-        return {"disable_notification": True}
+        """disable_notification=True for ``silent``, and in "important" mode unless ``notify`` or ``is_approval_prompt`` (#132516)."""
+        asked = metadata or {}
+        pings = getattr(self, "_notifications_mode", "important") != "important" or asked.get("notify") or asked.get("is_approval_prompt")
+        return {} if pings and not asked.get("silent") else {"disable_notification": True}
 
     @staticmethod
     def _normalize_chat_type(chat_type: Any, *, is_forum: bool) -> str:
@@ -1687,7 +1688,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
 
     def _observe_polling_request_result(self, request, generation, result, asked=None):
         """Record getUpdates progress from an observed do_request result (purely observational: PTB still
-        parses the untouched payload and owns any resulting exception)."""
+        parses the untouched payload and owns any resulting exception). Returns what the answer brought, if any."""
         status_code, payload = result
         if generation is None or not (200 <= status_code < 300):
             return
@@ -1700,6 +1701,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
             if self._record_polling_progress(generation):
                 self._updates_read_at = asked
                 self._record_updates_received(envelope.get("result"))
+            return envelope["result"]
 
     def _record_updates_received(self, result) -> None:
         """Count updates Telegram handed us on the getUpdates wire (#102260). Only reached for the
@@ -1754,11 +1756,13 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         except (TypeError, ValueError):
             return
 
+        # One a dead process fetched says nothing about what this session got: its neighbours may be answered.
+        leftover = update_id in self._leftover_update_ids
         previous = self._intake_last_update_id
         # Telegram can redeliver an update (retry after a failed confirm) and
         # PTB may dispatch out of order across queue drains; only a forward
         # jump proves loss, so ignore duplicates/regressions.
-        if previous is not None and update_id > previous + 1:
+        if not leftover and previous is not None and update_id > previous + 1:
             missing_count = update_id - previous - 1
             logger.warning(
                 "[%s] Telegram intake gap: %d update(s) consumed but never "
@@ -1771,7 +1775,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
                 previous,
                 update_id,
             )
-        if previous is None or update_id > previous:
+        if not leftover and (previous is None or update_id > previous):
             self._intake_last_update_id = update_id
 
         chat = getattr(update, "effective_chat", None)
@@ -1884,7 +1888,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
             async def do_request(self, *args, **kwargs):
                 generation, asked = _POLLING_GENERATION_CONTEXT.get(), time.monotonic()
                 result = await super().do_request(*args, **kwargs)
-                adapter._observe_polling_request_result(self, generation, result, asked)
+                await adapter._keep_fetched(adapter._observe_polling_request_result(self, generation, result, asked))
                 return result
 
         request.__class__ = _InstrumentedPollingRequest
@@ -2963,8 +2967,9 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
 
     async def handle_message(self, event: MessageEvent) -> None:
         self._accept_update()
-        await apply_root_dm_topic_transfer(self, event)  # opt-in dm_topic_auto_transfer (#139136)
-        await super().handle_message(event)
+        async with self._update_files.handing_over(event) if self._update_files is not None else contextlib.nullcontext():
+            await apply_root_dm_topic_transfer(self, event)  # opt-in dm_topic_auto_transfer (#139136)
+            await super().handle_message(event)
 
     def set_topic_transfer_fn(self, fn: Optional[TopicTransferFn]) -> None:
         """Install the runner's root-DM topic-transfer hook (``dm_topic_auto_transfer``); None clears."""
@@ -3192,6 +3197,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
 
         self._polling_error_callback_ref = _polling_error_callback  # reused by _handle_polling_conflict
         drop_pending = self._cold_boot_drop_pending(is_reconnect=is_reconnect)
+        await self._open_update_files()
         polling_started = await self._start_polling_resilient(
             drop_pending_updates=drop_pending, error_callback=_polling_error_callback, require_progress=not is_reconnect)
         if not polling_started:
@@ -4043,10 +4049,10 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         """Send a control-style message (prompt/picker) with topic routing + thread fallback."""
         reply_to_id = self._reply_to_message_id_for_send(None, metadata, reply_to_mode=reply_to_mode)
         kwargs: dict[str, Any] = {
-            "chat_id": normalize_telegram_chat_id(chat_id), "text": text, "parse_mode": parse_mode, **self._link_preview_kwargs()}
+            "chat_id": normalize_telegram_chat_id(chat_id), "text": text, "parse_mode": parse_mode, "reply_to_message_id": reply_to_id,
+            **self._link_preview_kwargs(), **({"disable_notification": True} if (metadata or {}).get("silent") else {})}
         if reply_markup is not None:
             kwargs["reply_markup"] = reply_markup
-        kwargs["reply_to_message_id"] = reply_to_id
         kwargs.update(self._thread_kwargs_for_send(
             chat_id, thread_id, metadata, reply_to_message_id=reply_to_id, reply_to_mode=reply_to_mode))
         return await self._send_message_with_thread_fallback(**kwargs)
@@ -4627,11 +4633,11 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
                         await handler(query, data, chat_id)
                 return
         # Prompt cards are bound to the chat that got them; a tap with no card (one this process did not
-        # send to the tapper's own DM) fails closed. gt: cards come from a script and need none.
+        # send to the tapper's own DM) fails closed. gt: cards come from a script, ask: names its record: neither needs one.
         for prefix, handler, needs_card in (
             ("gt:", self._handle_gmail_triage_callback, False), ("ea:", self._handle_exec_approval_callback, True),
             ("sc:", self._handle_slash_confirm_callback, True), ("cl:", self._handle_clarify_callback, True),
-            ("update_prompt:", self._handle_update_prompt_callback, True)):
+            ("update_prompt:", self._handle_update_prompt_callback, True), ("ask:", self._handle_ask_callback, False)):
             if data.startswith(prefix):
                 if needs_card and query.message is None:
                     await answer_callback(query, _toast("platform.telegram.slash_confirm.already_resolved"))
@@ -6224,7 +6230,9 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         if self._should_drop_delayed_delivery():
             self._hold_inbound_event(event, where="text-enqueue")
             return
-        existing = self._pending_text_batches.get(self._text_batch_key(event))
+        if (key := self._ingress_key(event, self._text_batch_key)) is None:
+            return
+        existing = self._pending_text_batches.get(key)
         before, merged = getattr(existing, "text", None), merged_typed_text(existing, event)
         super()._enqueue_text_event(event)
         if merged is not None and existing.text != before:  # merged (not dropped)
@@ -6334,8 +6342,8 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
 
     async def _route_photo_event(self, msg, event: MessageEvent) -> None:
         """Album items debounce on media_group_id; singles go through the photo burst batcher."""
-        if self._drop_unresolved(event):  # identity FIRST: the batch lane is derived from it
-            return
+        if self._drop_unresolved(event) or self._ingress_key(event, self._event_session_key) is None:
+            return  # identity FIRST: the batch lane is derived from it
         media_group_id = getattr(msg, "media_group_id", None)
         burst_key = "" if media_group_id else self._photo_batch_key(event, msg)  # pre-absorb: one lane per burst
         absorb_claimed_text(self, msg, event)  # the question typed just before this image joins its turn (and topic)
@@ -6622,47 +6630,13 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
             self._dm_topics[cache_key] = int(thread_id)
             logger.info("[%s] Cached DM topic from message: %s -> thread_id=%s", self.name, cache_key, thread_id)
 
-    def _resolve_topic_binding(self, message: Message, chat_type: str, thread_id_str: Optional[str]) -> tuple:
-        """Return ``(chat_topic, topic_skill)`` for a DM topic or bound forum topic (else Nones)."""
-        chat = message.chat
-        chat_topic = None
-        topic_skill = None
-        if chat_type == "dm" and thread_id_str:
-            topic_info = self._get_dm_topic_info(str(chat.id), thread_id_str)
-            if topic_info:
-                chat_topic = topic_info.get("name")
-                topic_skill = topic_info.get("skill")
-            # forum_topic_created service messages also reveal topic names
-            if hasattr(message, "forum_topic_created") and message.forum_topic_created:
-                created_name = message.forum_topic_created.name
-                if created_name:
-                    self._cache_dm_topic_from_message(str(chat.id), thread_id_str, created_name)
-                    if not chat_topic:
-                        chat_topic = created_name
-        elif chat_type == "group" and thread_id_str:
-            # Forum topic skill binding via config.extra['group_topics']; accepts both
-            # [{"chat_id": ..., "topics": [...]}] and legacy {"-100...": [{"thread_id": 12}]}.
-            group_topics_config = self.config.extra.get("group_topics", [])
-            if isinstance(group_topics_config, dict):
-                group_topics_iter = [{"chat_id": cfg_chat_id, "topics": topics} for cfg_chat_id, topics in group_topics_config.items()]
-            elif isinstance(group_topics_config, list):
-                group_topics_iter = [entry for entry in group_topics_config if isinstance(entry, dict)]
-            else:
-                group_topics_iter = []
-            for chat_entry in group_topics_iter:
-                if str(chat_entry.get("chat_id", "")) != str(chat.id):
-                    continue
-                topics = chat_entry.get("topics", [])
-                for topic in (topics if isinstance(topics, list) else []):
-                    if not isinstance(topic, dict):
-                        continue
-                    tid = topic.get("thread_id")
-                    if tid is not None and str(tid) == thread_id_str:
-                        chat_topic = topic.get("name")
-                        topic_skill = topic.get("skill")
-                        break
-                break
-        return chat_topic, topic_skill
+    def _cache_created_topic(self, message: Message, chat_type: str, thread_id_str: Optional[str]) -> Optional[str]:
+        """The topic name a DM's ``forum_topic_created`` service message reveals (cached), else None."""
+        created = getattr(message, "forum_topic_created", None)
+        if chat_type != "dm" or not thread_id_str or not created or not created.name:
+            return None
+        self._cache_dm_topic_from_message(str(message.chat.id), thread_id_str, created.name)
+        return created.name
 
     def _reply_context(self, message: Message) -> tuple:
         """``(reply_to_id, reply_to_text)`` for the replied-to message: Telegram's native partial quote
@@ -6717,7 +6691,9 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         # creation it follows is then the only source of the topic id. Adopt it before anything downstream
         # (gating, batching, session routing, topic recovery) reads the event source.
         thread_id_str = self._adopt_created_topic_thread(message, chat_type, thread_id_str)
-        chat_topic, topic_skill = self._resolve_topic_binding(message, chat_type, thread_id_str)
+        from plugins.platforms.telegram.telegram_context import channel_inputs, group_reply_expected
+        chat_topic, topic_skill, channel_prompt = channel_inputs(self, str(chat.id), chat_type, thread_id_str)
+        created_topic = self._cache_created_topic(message, chat_type, thread_id_str)
         has_full_name = hasattr(chat, "full_name")
         if user:
             user_name = user.full_name
@@ -6728,7 +6704,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         source = self.build_source(
             chat_id=str(chat.id), chat_name=chat.title or (chat.full_name if has_full_name else None), chat_type=chat_type,
             user_id=(str(user.id) if user else (str(chat.id) if chat_type in {"dm", "channel"} else None)),
-            user_name=user_name, thread_id=thread_id_str, chat_topic=chat_topic, message_id=str(message.message_id),
+            user_name=user_name, thread_id=thread_id_str, chat_topic=chat_topic or created_topic, message_id=str(message.message_id),
             is_bot=bool(getattr(user, "is_bot", False)) if user else False)
         reply_to_id, reply_to_text = self._reply_context(message)
         # Platform-verified authorship of the replied-to message: text is
@@ -6739,24 +6715,22 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         if _ref_from is not None and getattr(_ref_from, "id", None) is not None:
             reply_to_author_id = str(_ref_from.id)
             reply_to_is_own = self._is_own_message(message.reply_to_message)
-        from gateway.platforms.base import resolve_channel_prompt  # per-channel/topic ephemeral prompt
-        from plugins.platforms.telegram.telegram_context import group_identity_prompt, group_reply_expected
-        _chat_id_str = str(chat.id)
-        channel_prompt = resolve_channel_prompt(self.config.extra, thread_id_str or _chat_id_str, _chat_id_str if thread_id_str else None)
         event = MessageEvent(
             text=expand_link_entities(message), message_type=msg_type, source=source, raw_message=message,
             message_id=str(message.message_id), platform_update_id=update_id,
             user_id=source.user_id, user_name=source.user_name,
-            reply_to_message_id=reply_to_id, reply_to_text=reply_to_text,
+            reply_to_message_id=reply_to_id, reply_to_text=reply_to_text, native_reply=bool(reply_to_id) or None,
             reply_to_author_id=reply_to_author_id, reply_to_is_own_message=reply_to_is_own,
             auto_skill=topic_skill,
-            channel_prompt=group_identity_prompt(self, message, channel_prompt),
+            channel_prompt=channel_prompt,
             reply_expected=group_reply_expected(self, message, chat_type),
             edit_revision=self._edit_revision(message, update_id),
             # t_118d31b1: who sent THIS message, from the update itself (persisted on the user row)
             metadata={inbound_record.KEY: (record := inbound_record.telegram_record(message))},
             timestamp=message.date)
         event.record_said(lambda: typed_text(message), forwarded=record["forwarded"])
+        if self._update_files is not None:
+            self._update_files.attach(event, update_id)
         return event
 
     @staticmethod
@@ -6925,7 +6899,7 @@ def _apply_yaml_config(yaml_cfg: dict, telegram_cfg: dict) -> dict | None:
     _bridge_gate(
         "group_allowed_chats", "TELEGRAM_GROUP_ALLOWED_CHATS",
         telegram_cfg.get("group_allowed_chats") or _telegram_extra.get("group_allowed_chats"))
-    for _key in ("guest_mode", "disable_link_previews", "observe_unmentioned_group_messages", "free_response_topics"):
+    for _key in ("guest_mode", "disable_link_previews", "observe_unmentioned_group_messages", "free_response_topics", "ask_buttons", "ask_owner_id"):
         if _key in telegram_cfg:
             extras.setdefault(_key, telegram_cfg[_key])
     # Pass through telegram-specific extra keys but EXCLUDE generic shared-config keys: _merge_platform_map

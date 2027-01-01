@@ -458,6 +458,8 @@ model:
 #   announce_switch: true         # deliberate /reasoning + /model switches (in-session)
 #   announce_route_change: true   # automatic client-side failover (opus@claude-app → opus@f3)
 #   announce_recovery: false      # recovery back to primary (green event; silent by default)
+#   announce_route_episodes: true # one line when replies leave the expected route (why, and when it is
+#                                 # tried again), one when they are back; false → neither
 #   announce_seat_names: true     # name the relay seat (sub-vps-9) in the notice rider; false → "a sub"
 #
 # Set any to false to silence that class without losing the others (e.g. a heavy
@@ -470,6 +472,9 @@ model:
 #   warm_refusal_ab_pct: 50       # % of sessions (lineage hash) in the warm-seat refusal arm (§4.4)
 #   local_relay_restart_wait_s: 20  # connection error on a 127.0.0.1/localhost base_url: wait up to N s
 #                                   # for the relay port to come back, retry the SAME model; 0 = off
+#   context_rejection_fallback: true  # a route that refuses a request as too large under half its window,
+#                                   # after one compression that did not help: use the next fallback, and
+#                                   # stay there until the conversation is compacted or the model changed
 
 # Stale worktree sweep (startup of `hermes -w` + every 6h from the cron ticker, over
 # every repo Hermes created a worktree in). With archive_dirty on, idle dirty/unpushed trees are archived to
@@ -1645,6 +1650,7 @@ platform_toolsets:
 #       drop_pending_on_cold_boot: false # Default false: messages sent while offline are delivered on the next start (backlog commands are not run). Set true to drop Telegram's queue on a cold boot; watcher reconnects and 409 retries always preserve it
 #       pending_command_max_age_seconds: 0      # Backlog commands younger than this run; 0 = never run a backlog command
 #       pending_message_max_age_seconds: 43200  # Skip backlog messages older than this (12 h); 0 = no limit
+#       keep_updates_until_answered: false  # true: write each received message to disk before Telegram may forget it and keep it until it is answered, so a killed gateway loses none
 #       tls_classic_key_exchange: false  # Opt in to X25519 for TLS handshake EOFs on PQ-incompatible paths; keeps TLS 1.3 and certificate verification
 #       disable_link_previews: false  # Set true to suppress Telegram URL previews in bot messages
 #       rich_messages: false          # Bot API 10.1 rich messages (tables/task lists/details/math); default false for copyable legacy MarkdownV2, set true to opt in

@@ -23,7 +23,7 @@ from agent.completion_notices.rendering import OPT_IN_WAKE_TYPES, WAKE_NOTICE_KI
 from agent.i18n import t
 from agent.retry_utils import jittered_backoff
 from gateway.config import Platform, _BUILTIN_PLATFORM_VALUES
-from gateway.inbound_record import share_as_stored
+from gateway.inbound_record import off_loop, share_as_stored
 from gateway.platforms.base import BasePlatformAdapter, _mark_notify_metadata
 from gateway.platforms.base_attachment_ledger import save_owed_attachments, sending_attachments, sending_image_batch
 from gateway.platforms.event import MessageEvent, MessageType
@@ -256,8 +256,8 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         proven_session_id: str = ""  # session the pre-flight proved delivery reaches (a compression tip included)
         defer: bool = False  # unadmitted retry: settle without spending a delivery attempt
 
-    async def _deliver_platform_notice(self, source, content: str) -> None:
-        """Deliver a setup/operational notice using platform-specific privacy rules."""
+    async def _deliver_platform_notice(self, source, content: str, *, kind: str = "notice") -> None:
+        """Deliver a setup/operational notice by the platform's privacy rules. The log gets ``kind``, never ``content``."""
         from gateway.bot_peer_notices import automatic_notices_allowed
         from gateway.run import _is_slack_ignored_channel
         adapter = self._delivery_adapter_for(source) if automatic_notices_allowed(source) else None
@@ -280,16 +280,17 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                 config.get_notice_delivery(source.platform) if config and hasattr(config, "get_notice_delivery")
                 else "public"
             )
-        metadata = self._thread_metadata_for_source(source)
+        metadata, result = self._thread_metadata_for_source(source), None
         if notice_delivery == "private" and getattr(source, "user_id", None):
             with _log_suppressed(
                 logging.DEBUG, "[%s] send_private_notice failed, falling back to public",
                 getattr(source, "platform", "?"), exc_info=True,
             ):
                 result = await adapter.send_private_notice(source.chat_id, source.user_id, content, metadata=metadata)
-                if getattr(result, "success", False):
-                    return
-        await adapter.send(source.chat_id, content, metadata=metadata)
+        if not getattr(result, "success", False):
+            result = await adapter.send(source.chat_id, content, metadata=metadata)
+        state = "posted" if getattr(result, "success", False) else "not confirmed"
+        logger.info("platform notice %s: kind=%s platform=%s chat=%s", state, kind, source.platform.value, source.chat_id)
 
     async def _deliver_media_from_response(
         self, response: str, event: MessageEvent, adapter, thread_metadata: Optional[dict[str, Any]] = None,
@@ -2271,7 +2272,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                         from gateway.session_automation import completion_admission
                         try:
                             # The owning profile's authority, as on the delivery path.
-                            async with self._completion_event_scope(completion_evt):
+                            async with await off_loop(self, self._completion_event_scope, completion_evt):
                                 committed = completion_admission(self, completion_evt) is not None
                         except Exception:
                             # Failing open sends the notice; a dead watcher would send nothing.

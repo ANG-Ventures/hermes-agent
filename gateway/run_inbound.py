@@ -27,8 +27,11 @@ from gateway.inbound_reply_context import with_reply_pointer
 from gateway.platforms.base import EphemeralReply
 from gateway.platforms.base_delivery_ledger import reply_is_private
 from gateway.platforms.event import MessageEvent, MessageType, clean_attachment_filename
+from gateway.platforms.helpers import note_command_starts, note_inbound_settled
+from gateway.queue_mgmt import waits_as_prompt
 from session_rules.fork_markers import defuse_steer_origin
-from gateway.drain_notice import drain_notice
+from gateway.drain_notice import (
+    carry_silently, chat_cleared, drain_notice, park_during_start, question_stays_open, queues_in_drain, replay_busy_mode, replied)
 from gateway.run_busy import chat_queue_in_process
 from gateway import inbound_record
 from gateway import inbox_log, owner_inbox_fast_close, owner_inbox_note, session_ingress
@@ -208,7 +211,7 @@ class GatewayInboundMixin(
             return None
 
         is_internal = bool(getattr(event, "internal", False))  # e.g. background-process notifications
-        inbound_record.keep_last_count(self, source)
+        await inbound_record.keep_last_count(self, source)
 
         # Ignored-channel guard runs FIRST — before startup-restore queueing, plugin hooks, auth,
         # and session setup — so an ignored channel can never reach pairing/auth/session state.
@@ -236,8 +239,7 @@ class GatewayInboundMixin(
             and not getattr(event, "_hermes_startup_restore_replay", False)
             and not executing_admission.get()
         ):
-            self._queue_startup_restore_event(event)
-            return None
+            return park_during_start(self, event)
 
         if is_internal:
             return event, source, True
@@ -342,11 +344,9 @@ class GatewayInboundMixin(
         if getattr(event, "_heartbeat_session_id", None):
             logger.debug("Heartbeat turn dropped by global emergency stop")
             return ""
-        logger.info(
-            "Gateway turn paused by global emergency stop (platform=%s chat=%s)",
-            getattr(getattr(source, "platform", None), "value", "unknown"),
-            getattr(source, "chat_id", None) or "unknown",
-        )
+        note_inbound_settled(self._delivery_adapter_for(source), event)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+        logger.info("Gateway turn paused by global emergency stop (platform=%s chat=%s)",
+                    getattr(getattr(source, "platform", None), "value", "unknown"), getattr(source, "chat_id", None) or "unknown")
         return _paused_notice
 
     @staticmethod
@@ -395,7 +395,7 @@ class GatewayInboundMixin(
                     _recognized_cmd = _cmd_def.name if _cmd_def else retired_command(cmd)  # retired: not an answer
             response_text = "" if _recognized_cmd else (event.text or "").strip()
         if response_text:
-            err = self._hm_write_update_response(response_text)
+            err = self._hm_write_update_response(inbound_record.row_content(response_text, self, event.source))
             if err is not None:
                 logger.warning("Failed to write update response: %s", err)
                 return t("gateway.update.reply_failed", error=err)
@@ -479,7 +479,7 @@ class GatewayInboundMixin(
             # Selection-shaped but invalid (out-of-range number, bad comma-list): keep the clarify
             # armed for retry — don't cancel, don't treat as an unrelated follow-up.
             return _retain("invalid selection attempt")
-        if _text_outcome == _clarify_mod.TEXT_REJECTED_PROSE:
+        if _text_outcome == _clarify_mod.TEXT_REJECTED_PROSE and not question_stays_open(self, source):
             # Native-choice prompts reject unmatched prose so it continues through normal busy
             # routing. Release this clarify first: redirect() degrades to steer() while tools
             # execute, and that steer cannot drain until the clarify tool returns.
@@ -693,7 +693,12 @@ class GatewayInboundMixin(
         from hermes_cli.commands import resolve_command as _resolve_cmd_inner, retired_command_notice
         _evt_cmd = event.get_command()
         _cmd_def_inner = _resolve_cmd_inner(_evt_cmd) if _evt_cmd else None
-        if _cmd_def_inner is None and (retired := retired_command_notice(_evt_cmd)):
+        retired = retired_command_notice(_evt_cmd) if _cmd_def_inner is None else None
+        waits = _cmd_def_inner is not None and waits_as_prompt(_cmd_def_inner.name, event)
+        if (retired or _cmd_def_inner) and not waits:  # a kept setting too: its reply says a restart loses it
+            if not await note_command_starts(self._delivery_adapter_for(source), event):  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+                return True, None
+        if retired:
             return True, retired  # renamed: answered mid-run, never queued as the next turn
         if _cmd_def_inner:
             # /status and /context are intentionally pre-gate so users always see session state.
@@ -705,6 +710,8 @@ class GatewayInboundMixin(
             # just because an agent is busy. /help and /whoami are the always-allowed floor.
             _denied = await self._slash_access_reply(source, _cmd_def_inner.name, event.get_command_args() or "")
             if _denied is not None:
+                if waits:
+                    note_inbound_settled(self._delivery_adapter_for(source), event)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
                 return True, _denied
             if _cmd_def_inner.name == "stop":
                 self._revoke_slash_confirm_for_stop(event, _quick_key)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
@@ -714,7 +721,10 @@ class GatewayInboundMixin(
                                                cause='user_reset' if _cmd_def_inner.name == "new" else 'user_stop')
             # Any recognized slash command dispatches per its declared busy_policy (dispatch /
             # interrupt_then_dispatch / reject). Unrecognized commands and plain text fall through.
-            return True, await self._dispatch_busy_slash_command(event, _cmd_def_inner, _quick_key, source)
+            reply = await self._dispatch_busy_slash_command(event, _cmd_def_inner, _quick_key, source)
+            if waits and not getattr(event, "_prompt_waits", False):  # refused, or a row in the durable queue
+                note_inbound_settled(self._delivery_adapter_for(source), event)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+            return True, reply
         _handled, _result = await self._hm_busy_plugin_command(event, source, _evt_cmd)
         if _handled:  # a plugin command registered to run mid-turn (register_command busy_policy)
             return True, _result
@@ -733,6 +743,7 @@ class GatewayInboundMixin(
         the command (#81370). A refused or hook-denied command leaves the caller's input alone."""
         if (adapter := self._intake_adapter_for(event.source)) is not None:
             adapter._discard_text_debounce(adapter._event_session_key(event))
+        chat_cleared(self, self._session_key_for_source(event.source))
 
     async def _hm_stop_owner_turn(self, _quick_key: str, *, arrival: Optional[int] = None, cause: str = 'user_stop') -> bool:
         """Messaging /stop and /new (busy, idle or confirmed) act on the authority's turn, as main
@@ -985,7 +996,7 @@ class GatewayInboundMixin(
         a demotion, or an interrupt — the ended turn lets the FIFO run the follow-up next)."""
         from gateway.run import _AGENT_PENDING_SENTINEL
         superseded = self._clarify_takeover(event, _quick_key)
-        mode = "interrupt" if superseded else self._effective_busy_input_mode(source)
+        mode = "interrupt" if superseded else replay_busy_mode(event, self._effective_busy_input_mode(source))
         if (mode == "interrupt" and not superseded and not getattr(event, "internal", False)
                 and not event.get_command() and (self._hm_text_only(event) or event.message_type == MessageType.VOICE)
                 and self._hm_in_telegram_grace(event, source, _quick_key)):
@@ -1028,7 +1039,7 @@ class GatewayInboundMixin(
             return _result
 
         effective_busy_input_mode = ("interrupt" if self._clarify_takeover(event, _quick_key)
-                                     else self._effective_busy_input_mode(source))
+                                     else replay_busy_mode(event, self._effective_busy_input_mode(source)))
         if self._hm_busy_telegram_grace_queue(event, source, _quick_key, effective_busy_input_mode):
             return None
 
@@ -1044,7 +1055,9 @@ class GatewayInboundMixin(
             self._hm_merge_pending_for_source(source, _quick_key, event, merge_text=True)  # picked up after start
             return pending_setup_busy_notice(self, _quick_key, source)
         if self._draining:
-            queue_during_drain = self._queue_during_drain_enabled(effective_busy_input_mode)
+            if await carry_silently(self, event, _quick_key):
+                return None
+            queue_during_drain = queues_in_drain(self, event, _quick_key, effective_busy_input_mode)
             if queue_during_drain:
                 self._queue_or_replace_pending_event(_quick_key, event)
             else:
@@ -1445,9 +1458,7 @@ class GatewayInboundMixin(
             logger.debug("Skill command check failed (non-fatal): %s", e)
         return None
 
-    async def _hm_pending_reply_intercepts(
-        self, event: MessageEvent, source: SessionSource, _quick_key: str
-    ) -> Optional[str]:
+    async def _hm_pending_reply_intercepts(self, event: MessageEvent, source: SessionSource, _quick_key: str) -> Optional[str]:
         """Replies owned by in-flight work: pending /update prompt, clarify, slash-confirm.
         Only events that may control the gateway (``allow_gateway_control``) can answer them, never
         an admitted turn: it was offered here before its commit, or a slash command queued it."""
@@ -1459,11 +1470,12 @@ class GatewayInboundMixin(
             _reply = await self._hm_clarify_reply(event, source, _quick_key)
         if _reply is None:
             _reply = await self._hm_slash_confirm_reply(event, _quick_key)
+        if _reply is not None:
+            note_inbound_settled(self._delivery_adapter_for(source), event)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
         return _reply
 
-    async def _hm_pre_turn_intercepts(
-        self, event: MessageEvent, source: SessionSource, _quick_key: str, is_internal: bool
-    ) -> tuple[bool, Optional[str]]:
+    async def _hm_pre_turn_intercepts(self, event: MessageEvent, source: SessionSource, _quick_key: str,
+                                      is_internal: bool) -> tuple[bool, Optional[str]]:
         """``(True, reply)`` when a person's message ends here, before every turn path: a pending-reply
         intercept or ``owner_inbox_fast_close`` took it, or ``/mute`` drops it (``reply`` None). Answers to
         a prompt Hermes is waiting on (clarify, confirm, a bare yes/no to a blocking approval) and commands
@@ -1487,6 +1499,9 @@ class GatewayInboundMixin(
         A command rewritten into a turn keeps the /stop and /new epoch it arrived under, read before
         the (slow, off-loop) rewrite, so a reset during it drops the command, as on the busy path."""
         stop_epoch = self._route_stop_epoch(_quick_key)
+        if self._hm_command_acts(event, event.get_command()):
+            if not await note_command_starts(self._delivery_adapter_for(source), event):  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+                return True, None
         _handled, _result, command, canonical = await self._hm_resolve_command(event, source, _quick_key)
         if not _handled and self._is_deferred_setting(canonical, event) and (   # settings pending:
                 (_state := self._peek_session_state(_quick_key)) and _state.conversation.deferred_settings):
@@ -1506,6 +1521,18 @@ class GatewayInboundMixin(
         if not _handled and command:  # rewritten into a turn: the authority's FIFO, like text
             _handled, _result = await self._admit_command_turn(event, source, _quick_key, stop_epoch)
         return _handled, _result
+
+    def _hm_command_acts(self, event: MessageEvent, command: Optional[str]) -> bool:
+        """Whether a typed command acts by itself. A skill, a bundle or a queued prompt does not: it becomes a
+        turn, and the turn's row says that it ran."""
+        from hermes_cli.commands import resolve_command, retired_command
+        from hermes_cli.plugins import registered_plugin_command
+        if builtin := resolve_command(command) if command else None:
+            return not waits_as_prompt(builtin.name, event)
+        return bool(command) and bool(
+            retired_command(command)
+            or self._hm_quick_command(command)[1] is not None  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+            or registered_plugin_command(command))
 
     def _hm_rescue_orphaned_fifo(
         self, event: MessageEvent, source: SessionSource, is_internal: bool, _quick_key: str
@@ -1621,20 +1648,19 @@ class GatewayInboundMixin(
         from gateway.run import _AGENT_PENDING_SENTINEL
         _admitted = await self._hm_admit_event(event)
         if _admitted is None:
+            replied(self, event)  # refused for good: a stored message is not handed over again
             return None
         event, source, is_internal = _admitted
+        await inbound_record.mask_command(event, self)
         self._hm_model_effort_typo(event)
         if not is_internal:
             from hermes_cli.observability.shared_metrics_events import record_gateway_slash_command
             record_gateway_slash_command(event)
-        # TERMINAL-DECLINE LATCH TEARDOWN. Deliberately placed AFTER admission,
-        # not on the adapter's raw inbound: profile routing, the ignored-channel
-        # guard, plugin hooks and user authorization all reject events above,
-        # and a rejected event must not be able to clear a refusal belonging to
-        # an active turn. This is also the single entry point every lane shares
-        # — Discord interaction passthrough builds its own MessageEvent and
-        # calls handle_message directly, so a teardown on the relay's inbound
-        # handler left those turns muted.
+        # TERMINAL-DECLINE LATCH TEARDOWN. Deliberately placed AFTER admission, not on the adapter's raw inbound: profile
+        # routing, the ignored-channel guard, plugin hooks and user authorization all reject events above, and a rejected
+        # event must not be able to clear a refusal belonging to an active turn. This is also the single entry point every
+        # lane shares — Discord interaction passthrough builds its own MessageEvent and calls handle_message directly, so
+        # a teardown on the relay's inbound handler left those turns muted.
 
         _paused_notice = self._hm_estop_gate(event, source, is_internal)
         if _paused_notice is not None:
@@ -2112,8 +2138,9 @@ class GatewayInboundMixin(
     def _post_stop_voice_content(self, event: MessageEvent, text: str) -> tuple[str, Optional[float]]:
         from agent.route_note_ingest import relabel_route_note_content
         _, persist_text, persist_ts = self._hmwa_apply_message_timestamp(event, text)
-        # E11: STT text is user-supplied and this row replays as history without build_turn_context.
-        return relabel_route_note_content(persist_text if persist_text is not None else text), persist_ts
+        # E11: STT text is user-supplied and this row replays as history without build_turn_context (nor its card mask).
+        content = relabel_route_note_content(persist_text if persist_text is not None else text)
+        return inbound_record.event_words(content, event, self), persist_ts
 
     async def _append_post_stop_voice_marker(
         self, event: MessageEvent, text: str, session_id: Optional[str], keyed: bool,
@@ -2125,7 +2152,7 @@ class GatewayInboundMixin(
             return None
         if not keyed:
             return None  # no key for an in-place upgrade: the note is appended once STT ends
-        await self.async_session_store.append_to_transcript(session_id, self._post_stop_voice_row(event, text))
+        await self.async_session_store.append_to_transcript(session_id, await inbound_record.off_loop_for(event, text, self, self._post_stop_voice_row))
         logger.info("stt after /stop: chat=%s note persisted to session %s (no reply); transcript follows",
                     _STT_LOG_CHAT.get(), session_id)
         return await self.async_session_store.transcript_route(session_id)
@@ -2179,11 +2206,11 @@ class GatewayInboundMixin(
         if not session_id:
             return
         if not keyed:
-            await self.async_session_store.append_to_transcript(session_id, self._post_stop_voice_row(event, text))
+            await self.async_session_store.append_to_transcript(session_id, await inbound_record.off_loop_for(event, text, self, self._post_stop_voice_row))
             logger.info("stt after /stop: chat=%s note persisted to session %s (no reply)",
                         _STT_LOG_CHAT.get(), session_id)
             return
-        content, _ = self._post_stop_voice_content(event, text)
+        content, _ = await inbound_record.off_loop_for(event, text, self, self._post_stop_voice_content)
         if await self.async_session_store.upgrade_post_stop_voice_note(session_id, str(event.message_id), content):
             logger.info("stt after /stop: chat=%s note in session %s upgraded to transcript", _STT_LOG_CHAT.get(), session_id)
         else:

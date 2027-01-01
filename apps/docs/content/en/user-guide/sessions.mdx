@@ -523,15 +523,31 @@ Deleting a session that is still open in a running chat does not stop that chat:
 
 A delete also removes the chat's saved final answers and its `/goal` and `/loop` from `state.db`. What stays is a record without chat text that keeps the id from being used again; the receipts of its finished requests go after seven days, with `sessions.auto_prune` on or off. The snapshots the TUI kept of the chat's delegations (`spawn-trees/`) go too. One that cannot be read stays, with a warning in the log, because it does not say which chat it belongs to. So do all of them when `spawn-trees/` is a symbolic link, because another profile may use the same folder.
 
-The chat is gone from every list, search and resume at once. The messages of a long one leave `state.db` in short steps after that, so that other chats do not wait: 4,000 messages take about a minute. `hermes sessions delete` stays until they are gone. In the gateway the rest goes on its next minutes, also when the process that began it was killed; so does what that process had not yet done outside `state.db` (plugins, the context engine, the chat's files). When you delete a chat in the dashboard, the TUI or through the SDK and no gateway runs, what is left of its messages stays hidden in `state.db` until a gateway runs again or you use `hermes sessions delete`, `prune` or `optimize`. When messages of a deleted chat cannot be removed five minutes in a row, the log says so once, and the other chats' go all the same.
+The chat is gone from every list, search and resume at once. The messages of a long one leave `state.db` in short steps after that, so that other chats do not wait: 4,000 messages take about a minute. The saved tool outputs and media that only this chat pointed at do not wait for that: they are removed before the first message goes. `hermes sessions delete` stays until they are gone. In the gateway the rest goes on its next minutes, also when the process that began it was killed; so does what that process had not yet done outside `state.db` (plugins, the context engine, the chat's files). When you delete a chat in the dashboard, the TUI or through the SDK and no gateway runs, what is left of its messages stays hidden in `state.db` until a gateway runs again or you use `hermes sessions delete`, `prune` or `optimize`. When messages of a deleted chat cannot be removed five minutes in a row, the log says so once, and the other chats' go all the same.
 
 The chat's words leave the search index of `state.db` a little later. A running gateway takes them out on its next minutes, in steps of a few milliseconds so that other chats do not wait: about 3 minutes for a 450 MB `state.db`, 7 on a busy disk, and longer in proportion for a larger one. It needs 256 MB of free disk: with less it does nothing, says so in the log, and goes on by itself when there is room. When other connections keep the store too busy for it five minutes in a row, the log says that too. `hermes sessions delete` does it itself when the index is small. When it tells you the words are still there and you run no gateway, run `hermes sessions optimize`.
 
-If the profile has an LCM store (`context.engine: lcm`, now or earlier), a delete also removes the chat's messages from `lcm.db` (and from `lcm-archive.db`, if a maintenance job of yours moves old messages to that file; with `LCM_DATABASE_PATH`, only when that file is named `lcm.db` too), every summary that holds only that chat, and its large outputs saved under `lcm-large-outputs/`. When another process is writing to one of these files the delete does not wait for more than about a second: a running gateway, or the next `hermes sessions delete` (with the deleted chat's full id will do), removes the rest, and the command says which file held it up. A damaged `lcm-archive.db` does not keep the chat in `lcm.db`. A summary that also covers another chat stays until the last chat it covers is deleted. One whose sources are gone without a record of whose they were (removed by an older release) stays for good, because it may cover another chat; the log counts those. Large outputs stay when that folder is a symbolic link or is set with `LCM_LARGE_OUTPUT_EXTERNALIZATION_PATH`, because other profiles may use the same folder. An agent still open on the deleted chat does not store it there again when it ends, unless a save recreated the session first. Archiving and pruning leave `lcm.db` as it is. The full id of a deleted chat never stands for another chat whose id starts with it, and with `--yes` a prefix that fits both a living chat and one deleted in the last minutes is refused.
+If the profile has an LCM store (`context.engine: lcm`, now or earlier), a delete also removes the chat's messages from `lcm.db` (and from `lcm-archive.db`, if a maintenance job of yours moves old messages to that file), every summary that holds only that chat, and its large outputs saved under `lcm-large-outputs/`. When another process is writing to one of these files the delete does not wait for more than about a second: a running gateway, or the next `hermes sessions delete` (with the deleted chat's full id will do), removes the rest, and the command says which file held it up. The messages go in writes of less than about 0.1 seconds, so that other chats can write in between. The delete itself spends about two seconds on them; the gateway's next minutes or the same command again remove the rest of a very long chat, and until then `lcm_grep` can still find that rest. A summary that also covers another chat stays until the last chat it covers is deleted. One whose sources are gone without a record of whose they were (removed by an older release) stays for good, because it may cover another chat; the log counts those. Large outputs stay when that folder is a symbolic link or is set with `LCM_LARGE_OUTPUT_EXTERNALIZATION_PATH`, because other profiles may use the same folder. An agent still open on the deleted chat does not store it there again when it ends, unless a save recreated the session first. Archiving and pruning leave `lcm.db` as it is. The full id of a deleted chat never stands for another chat whose id starts with it. With `--yes`, `hermes sessions delete` and `export --delete-after-verified` take only the full id of an existing session, in its own upper and lower case. For anything else they name the sessions it fits and delete nothing. In a script, pass the full id with `--yes`: a prefix is refused with exit code 1. Without `--yes`, a prefix that fits one session is enough: the question names it.
 
-Four cases are not covered. If `LCM_DATABASE_PATH` is not the same for the process that deletes and the one that finishes the delete, the second one looks in the wrong file and the text stays. If `lcm-archive.db` is a symbolic link to another profile's file, a delete also removes that profile's rows of a chat with the same id. In a copy of a home that is not under `profiles/`, the delete works on the LCM store of the home the process runs in, not on the copy's. Chats deleted by a release that did not know `lcm-archive.db` keep their messages there; nothing goes back for them. Long-term memories a memory provider saved from the chat are not removed.
+The LCM store is looked at twice. A chat counts as gone from it when a look finds nothing and another one, at least 120 seconds later, finds nothing either; a look that fails starts the 120 seconds again. The second look is for a maintenance job that read messages before the delete and writes them to `lcm-archive.db` after it. It needs a running gateway or a later `hermes sessions delete`. If the job writes them more than about two minutes after the delete, they stay in `lcm-archive.db`: Hermes does not look again, so the job itself has to check that a chat still exists before it writes.
+
+Once a week a running gateway also looks for chats you deleted that still have messages or summaries in `lcm.db` or `lcm-archive.db`, because the note of what is still to remove was lost for example, and removes them the same way. It leaves a chat that a save brought back, also after a prune removed that chat again. It does not run for a copy of a home that is not under `profiles/`. A chat deleted by a release from before 2026-12-29 is not found: `state.db` does not say of it that a user deleted it.
+
+The words of deleted chats leave the search indexes of `lcm.db` in one pass a week at most, so they can stay there for up to seven days, and longer while no gateway runs. The gateway does it in short steps on its minutes, and `hermes sessions delete` works on it for about two seconds. The pass writes the indexes several times over, whatever the size of the deleted chat, which is why it does not run after each delete. It needs 256 MB of free disk.
+
+A damaged `lcm-archive.db` does not keep the chat in `lcm.db`: its messages go from there, and the command names the damaged file. A summary whose other sources are in the damaged file stays for the time being. The gateway tries again every minute, and when the file can be read again the chat's messages leave it, and so does a summary that holds only deleted chats.
+
+One case is not covered. If `LCM_DATABASE_PATH` is not the same for the process that deletes and the one that finishes the delete, the second one looks in the wrong file and the text stays. Long-term memories a memory provider saved from the chat are not removed.
 
 Deleting a session while a turn is actively executing or compressing is refused (exits with code 1) to prevent transcript loss under the live agent. Wait for the active turn or compression to complete before deleting.
+
+#### When lcm.db is shared
+
+A delete removes a chat from `lcm.db` and `lcm-archive.db` only when they are the profile's own: both directly in its home folder, where they are unless you changed it. Another home may use the same store when `LCM_DATABASE_PATH` names another file or when either file is a symbolic link to somewhere else. That home can have a chat of the same id (a copied home has), and a message does not say whose it is. Hermes then removes nothing from either file, and the log says so. It does the same when it cannot tell: the profile's `.env` cannot be read, or `lcm.db` is missing beside an `lcm-archive.db`.
+
+The rows of deleted chats stay in a shared store, where `lcm_grep` can still find them. Clearing them is not supported yet. The weekly look and `/lcm doctor clean ... apply` remove nothing from it either, and the summaries that `/new` would drop stay with the old chat. To have deletes reach LCM, give each home its own `lcm.db`.
+
+If another home is set to use this profile's own `lcm.db`, a delete here leaves a chat that the other home has under the same id too, and says which home that is, but only while that home is where it was when it last opened the file (table `lcm_homes`).
 
 #### What a delete does not change
 
@@ -541,7 +557,9 @@ These places can still hold text of a deleted chat. The list was made by reading
 |---|---|---|
 | `.hermes_history` | Every prompt typed in the CLI, the TUI or Desktop, until you delete the file | It is one list for all chats, used to recall and complete what you type. An entry does not say which chat it was typed in |
 | `gateway/session_ask.json` | A question one session asked another, and the answer: until delivered, 24 hours at most. The last 500 that could not be delivered stay | Only the running gateway may write this file. A delete from another process could lose a question that is still open |
-| `lcm.db`, `lcm-archive.db` | The rows go, but their text stays in free pages and in the search index of `lcm.db` until SQLite reuses the space | It is the context engine's own database. Clearing it needs a pass over its index like the one for `state.db`, which it does not have |
+| `lcm.db`, `lcm-archive.db` | The rows go, but their text stays in free pages until SQLite reuses the space. In the search indexes of `lcm.db` it stays until the next weekly pass, and for good in an index that the pass leaves out because [its most common word is too large](./configuration.mdx#context-engine) | Overwriting each freed page would add about a quarter to everything the context engine writes |
+| `backups/lcm/` | Copies of `lcm.db` from before a repair or a clean-up, until you delete them | They are backups |
+| The LCM extraction notes, if you switched them on | What was noted from the chat | They are files of yours, in a folder you chose |
 | `logs/agent.log`, `gateway.log`, `errors.log` | The opening of each inbound message, until the logs rotate | Log lines are kept to explain faults and are not sorted by chat |
 | `blackbox/turns.db` | The text and final answer of each turn, 30 days by default (`store_text`) | It is the record of usage and faults, with a retention of its own |
 | `delegation_units.db` and its JSON registry | What subagents were asked and answered | A result may still be owed to another chat |
@@ -810,6 +828,52 @@ byte for byte.
   the request already has the new prompt and does not rebuild again.
 - **Without the command** nothing changes: sessions keep replaying their
   stored prompt as before.
+
+### Move Many Chats to Another Model [#move-many-chats-to-another-model]
+
+`/model` changes one chat. To move many at once, for example onto a subscription
+whose allowance is about to lapse, ask the running gateway:
+
+```bash
+# What would change? Nothing is touched.
+hermes sessions set-model --where platform=discord active=6 --provider openrouter --model gpt-5.5 --dry-run
+
+# Move them, compact each one first, and put them back in six hours
+hermes sessions set-model --where platform=discord active=6 --provider openrouter --model gpt-5.5 \
+  --compress --until +6h --reason "credit lapses tonight"
+
+hermes sessions set-model --status
+hermes sessions set-model --revert
+```
+
+In a chat, `/model-batch` takes the same flags. It posts the list and asks first; a yes moves only the chats in that
+list. Only the gateway's owner can use it, and only the owner who asked can answer. Telegram topics of one group share
+one model choice: the list says how many other sessions follow. In a chat that others can read, it lists only that chat
+and the counts; the full list goes to your direct messages. If that cannot be delivered, nothing is changed.
+
+- **Which chats:** session ids, `--all-active` (active in the last 24 hours), or `--where` with `platform`,
+  `profile`, `provider`, `model` (what the chat runs now), `title` (text in it) and `active` (hours, or `30m`, `2d`).
+  `provider` and `model` also match the
+  fallback a chat runs on for now. A comma means any of the values; several keys must all match. CLI, TUI and Desktop windows are not included.
+- **Where to:** `--provider`, `--model` or both. With only `--provider` each chat keeps its model; `--model` alone must be an
+  alias that names a lane. `--effort` also sets
+  the reasoning effort. A model the lane does not list is refused with the list. A provider that is one seat needs
+  `--pin-sub REASON`, a flagship model `--allow-flagship REASON`, and a model with a cost or data-use warning `--yes`.
+  With only `--provider`, a chat whose own model the lane does not list, or is a flagship without that flag, is
+  skipped and the others move.
+- **When:** each chat is switched through its own `/model`, between turns. A chat in mid-turn is switched when that
+  turn ends. `--reason` is posted in every chat that moves.
+  A chat already on the target is skipped, unless a fallback serves it now: then it goes back to its own lane.
+- **Back:** `--revert` restores the model, lane and effort each chat had. A chat whose model somebody changed in the
+  meantime is left alone. `--until` does it at a time (`+6h`, epoch seconds or ISO-8601), also after a restart;
+  if that fails five times over 20 minutes, the chat is told. The command ends with an error code when a chat could not
+  be moved or put back; run `--revert` again to retry.
+  Setting the batch's own model again, by `/model` or a later batch, counts as a change too. To undo several batches,
+  revert the newest first.
+- **Skipped, with the reason:** another person's chat, a channel with a pinned model, a chat whose profile excludes the
+  provider (`model_catalog.excluded_providers`) or cannot run the model, a chat that already runs there, and a chat on
+  an unsupported adapter (only Discord and Telegram chats can be moved). Yours are
+  the chats of the ids in `gateway.owner_reach.owner_ids`.
 
 ### Repair Stranded Gateway Sessions
 

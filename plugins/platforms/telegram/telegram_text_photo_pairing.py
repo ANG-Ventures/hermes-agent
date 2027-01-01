@@ -59,9 +59,9 @@ def claim_pending_text(adapter: Any, msg: Any, event: MessageEvent) -> None:
     sender = getattr(getattr(msg, "from_user", None), "id", None)
     if not _carries_media(msg) or sender is None:
         return
-    key = adapter._text_batch_key(copy.copy(event))  # topic recovery rewrites in place
+    key = adapter._ingress_key(copy.copy(event), adapter._text_batch_key)  # topic recovery rewrites in place
     pending = adapter._pending_text_batches.get(key)
-    if (pending is None or str(pending.sender_id()) != str(sender)  # observed groups keep the sender off the source
+    if (key is None or pending is None or str(pending.sender_id()) != str(sender)  # observed groups keep the sender off the source
             or pending.message_type != MessageType.TEXT or pending.media_urls
             or getattr(pending, "_photo_claim", None) is not None):
         return
@@ -97,10 +97,11 @@ def absorb_claimed_text(adapter: Any, msg: Any, event: MessageEvent) -> None:
     task = adapter._pending_text_batch_tasks.pop(key, None)
     if task is not None and not task.done():
         task.cancel()
+    event._update_files = (*pending._update_files, *event._update_files)
+    event.join_message(pending, leads=not caption_is_command(event.text))   # reads both texts: before they are joined
     event.text = with_comment(adapter, pending.text, event.text)
     if CAPTION_TEXT_ATTR in event.__dict__:  # a document inlined its text: an album merge rebuilds from the caption
         event.__dict__[CAPTION_TEXT_ATTR] = with_comment(adapter, pending.text, event.__dict__[CAPTION_TEXT_ATTR])
-    event._said = (*(pending._said or ()), *(event._said or ()))   # each message's own words; a forward has none
     event.absorb_reply_expected(pending)
     if pending.reply_to_message_id and not event.reply_to_message_id:
         for attr in ("reply_to_message_id", "reply_to_text", "reply_to_author_id",

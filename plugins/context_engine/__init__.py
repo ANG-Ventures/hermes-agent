@@ -12,7 +12,7 @@ import os
 import threading
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable, Collection, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Callable, Collection, Iterator, List, Optional, Sequence, Tuple
 
 from hermes_cli.plugin_sdk import declared_engine
 from hermes_constants import get_hermes_home
@@ -151,24 +151,42 @@ def discover_engine_cli_commands() -> list[dict]:
 
 
 def forget_sessions(session_ids: Sequence[str], budget_s: float,
-                    still_deleted: Callable[[Collection[str]], set[str]]) -> bool:
-    """Have the engines drop what they stored of deleted chats in the active home -> whether nothing is left.
+                    still_deleted: Callable[..., set[str]], home: str | Path) -> bool | None:
+    """Have the engines drop what they stored of deleted chats in *home* -> whether nothing is left. None: an engine keeps
+    it, because its store may be another home's too.
 
     An engine loads per agent, so a plugin hook of its own is not there in a process that only deletes. A bundled
     engine with a store of its own therefore exposes a module-level ``forget_sessions(session_ids, hermes_home,
     budget_s, still_deleted)``, which answers False when it is not done after about that many seconds, and raises when
-    its store is busy. ``still_deleted`` narrows ids to the chats that have not come back; the engine asks it while
-    nobody else can write to its store. Every bundled engine is called, not only the one ``context.engine`` names: the
-    store of an engine that was switched off still holds its chats. A user engine can register ``on_session_delete``
+    its store is busy. ``still_deleted(ids)`` narrows ids to the chats that have not come back, and
+    ``still_deleted(ids, home)`` to those that other home has no chat of; the engine asks it while nobody else can
+    write to its store. Every bundled engine is called, not only the one ``context.engine`` names: the store of an
+    engine that was switched off still holds its chats. A user engine can register ``on_session_delete``
     as a general plugin.
     """
-    done = True
+    answers = [drop(session_ids, str(home), budget_s, still_deleted) for drop in _bundled_functions("forget_sessions")]
+    return False if False in answers else None if None in answers else True
+
+
+def held_sessions(session_ids: Collection[str]) -> set[str]:
+    """Which of these chats, all deleted by the user, a bundled engine's store still has rows of in the active home, by
+    the engine's own ``held_sessions(session_ids, hermes_home)``. ``forget_sessions`` takes them out."""
+    return set().union(*(held(session_ids, str(get_hermes_home())) for held in _bundled_functions("held_sessions")))
+
+
+def clear_index(budget_s: float) -> None:
+    """Have each bundled engine take the words of deleted chats out of its store's search index in the active home, by its
+    own ``clear_index(hermes_home, budget_s)``. The engine decides how often it begins that."""
+    for clear in _bundled_functions("clear_index"):
+        clear(str(get_hermes_home()), budget_s)
+
+
+def _bundled_functions(name: str) -> Iterator[Callable]:
     for engine_dir in _loader.iter_plugin_dirs(_CONTEXT_ENGINE_PLUGINS_DIR):
         with _LOAD_LOCK:
-            forget = getattr(importlib.import_module(f"{__package__}.{engine_dir.name}"), "forget_sessions", None)
-        if forget is not None:
-            done = forget(session_ids, str(get_hermes_home()), budget_s, still_deleted) and done
-    return done
+            function = getattr(importlib.import_module(f"{__package__}.{engine_dir.name}"), name, None)
+        if function is not None:
+            yield function
 
 
 def _register_host_token_counter(engine_dir: Path, name: str) -> None:

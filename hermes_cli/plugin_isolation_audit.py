@@ -204,7 +204,7 @@ def audit_plugin_dir(plugin_dir: Path, manifest: Optional[Mapping[str, Any]] = N
         reasons.append(_MANIFEST_KIND_REASONS[kind])
     dashboard = plugin_dir / "dashboard"
     if (dashboard / "manifest.json").is_file() and '"api"' in (dashboard / "manifest.json").read_text(
-            encoding="utf-8", errors="replace"):
+            encoding="utf-8-sig", errors="replace"):
         api_source = "".join(p.read_text(encoding="utf-8-sig", errors="replace") for p in dashboard.rglob("*.py"))
         if any(marker in api_source for marker in _STREAMING_MARKERS):
             reasons.append("dashboard backend API streams (SSE/websocket); the host bridge buffers responses")

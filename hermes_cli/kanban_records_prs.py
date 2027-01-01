@@ -69,7 +69,7 @@ def _read_links(conn, tail, params):
         board = board_for_conn(conn) or "snapshot"
         cur = conn.execute(f"SELECT * FROM card_prs {tail}", params)
         names = [col[0] for col in cur.description]
-        return [CardPr(**dict(zip(names, row)), board=board) for row in cur]
+        return [rec.typed(CardPr, names, row, board=board) for row in cur]
 
 
 def cards_for_pr(repo: str, number: int, *, open_only: bool = True,
@@ -116,9 +116,10 @@ def _link(conn: sqlite3.Connection, task_id: str, ref, *, role: str, source: str
         conn.execute("INSERT INTO card_prs (task_id, repo, number, role, source, run_id, created_at) "
                      "VALUES (?, ?, ?, ?, ?, ?, ?)", (task_id, repo, number, role, source, run_id, int(time.time())))
     elif have == WORKS_ON and role == IMPLEMENTS and (source == "verb" or set_by != "verb"):
-        conn.execute("UPDATE card_prs SET role = ?, source = ?, run_id = ? "
+        # ``created_at``: a line read again asks since when the card implements the PR.
+        conn.execute("UPDATE card_prs SET role = ?, source = ?, run_id = ?, created_at = ? "
                      "WHERE task_id = ? AND repo = ? AND number = ? AND ended_at IS NULL",
-                     (role, source, run_id, task_id, repo, number))
+                     (role, source, run_id, int(time.time()), task_id, repo, number))
     else:
         role = have
     if holder:
@@ -137,6 +138,12 @@ def _conflict(conn, task_id: str, pr: str, holder: str, source: str, run_id: Opt
     kb._append_event(conn, task_id, "card_pr_conflict", {"pr": pr, "held_by": holder, "source": source}, run_id=run_id)
 
 
+def _link_declared(conn: sqlite3.Connection, task_id: str) -> None:
+    from hermes_cli.kanban_records_pr_state import link_declared   # it imports this module
+
+    link_declared(conn, task_id)
+
+
 def record_handback(conn: sqlite3.Connection, task_id: str, metadata: Optional[dict], *, run_id: Optional[int],
                     survivor_pr=None, superseded: Iterable[str] = ()) -> None:
     """The hand-back's own PRs, by the one rule that fills ``own_prs``. ``superseded``: PRs the hand-back replaced."""
@@ -153,6 +160,7 @@ def record_handback(conn: sqlite3.Connection, task_id: str, metadata: Optional[d
         for ref in extract_pr_refs(*own_pr_slugs(metadata, survivor_pr=survivor_pr)):
             _link(conn, task_id, ref, role=IMPLEMENTS, source="handback", run_id=run_id)
     rec.write(conn, "prs", rows)
+    _link_declared(conn, task_id)
 
 
 def record_comment(conn: sqlite3.Connection, task_id: str, body: str, *, run_id: Optional[int]) -> None:
@@ -230,6 +238,7 @@ def _cmd_pr_opened(args: argparse.Namespace) -> int:
             print(f"{args.task_id}: {ref.repo}#{ref.number} already ended ({ended}), nothing written")
             return 0
         got = _link(conn, args.task_id, ref, role=IMPLEMENTS, source="opened")
+        _link_declared(conn, args.task_id)
     return _say(args.task_id, ref, *got)
 
 
@@ -242,6 +251,7 @@ def _cmd_pr_link(args: argparse.Namespace) -> int:
         kb._require_task(conn, args.task_id)
         run_id = rec.own_run(conn, args.task_id)
         got = _correct(conn, args.task_id, ref, args.role, base, who, proof, run_id)
+        _link_declared(conn, args.task_id)
     return _say(args.task_id, ref, *got)
 
 
@@ -263,12 +273,25 @@ def _correct(conn: sqlite3.Connection, task_id: str, ref, role: str, base: str, 
         if taken:
             conn.execute("UPDATE card_prs SET ended_at = ?, end_reason = 'reassigned' WHERE task_id = ? AND repo = ? "
                          "AND number = ? AND ended_at IS NULL", (int(time.time()), taken, repo, number))
-    if have and role == WORKS_ON:   # also a row that says so already: from here on it is the correction's
+    if have == IMPLEMENTS and role == WORKS_ON:
+        # The ended row stays: whoever implemented the PR once may not sign for it later.
+        now = int(time.time())
+        conn.execute("UPDATE card_prs SET ended_at = ?, end_reason = 'reassigned' WHERE task_id = ? AND repo = ? "
+                     "AND number = ? AND ended_at IS NULL", (now, task_id, repo, number))
+        conn.execute("INSERT INTO card_prs (task_id, repo, number, role, source, base_ref, run_id, created_at) "
+                     "SELECT task_id, repo, number, ?, 'verb', base_ref, ?, ? FROM card_prs WHERE task_id = ? "
+                     "AND repo = ? AND number = ? ORDER BY id DESC LIMIT 1",
+                     (role, run_id, now, task_id, repo, number))
+        got: tuple = (role, None)
+    elif have and role == WORKS_ON:   # a row that says so already: from here on it is the correction's
         conn.execute("UPDATE card_prs SET role = ?, source = 'verb', run_id = ? WHERE task_id = ? AND repo = ? "
                      "AND number = ? AND ended_at IS NULL", (role, run_id, task_id, repo, number))
-        got: tuple = (role, None)
+        got = (role, None)
     else:
         got = _link(conn, task_id, ref, role=role, source="verb", run_id=run_id)
+    # A rebuilt row said again by hand is the correction's from here on, so undoing the rebuild leaves it.
+    conn.execute("UPDATE card_prs SET source = 'verb' WHERE task_id = ? AND repo = ? AND number = ? "
+                 "AND ended_at IS NULL AND source = 'rebuilt'", (task_id, repo, number))
     if base:
         conn.execute("UPDATE card_prs SET base_ref = ? WHERE task_id = ? AND repo = ? AND number = ? "
                      "AND ended_at IS NULL", (base, task_id, repo, number))

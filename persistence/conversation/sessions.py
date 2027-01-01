@@ -16,6 +16,7 @@ from typing import Any, Mapping, Optional, Protocol, Sequence, TypeAlias, runtim
 from ..authority.vocabulary import OwnerRule
 from ..core.errors import Conflict, TransientStoreError
 from ..core.identity import JsonValue, SessionId
+from .messages import BatchAppendResult, NewMessage
 from .search import SenderScope
 
 __all__ = [
@@ -95,6 +96,7 @@ __all__ = [
     "TitleConflict",
     "TitleSource",
     "bound_activity_description",
+    "clean_title",
     "is_automatic_end_reason",
     "is_corrupt_model_config",
     "is_explicit_close_reason",
@@ -279,18 +281,22 @@ _TITLE_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _TITLE_INVISIBLE_RE = re.compile(r"[\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff\ufffc\ufff9-\ufffb]")
 
 
-def sanitize_title(title: Optional[str]) -> Optional[str]:
-    """The stored form of a title, or ``None`` when nothing printable remains.
+def clean_title(title: Optional[str]) -> Optional[str]:
+    """A title of any length without what nobody sees in it, or ``None`` when nothing printable remains.
 
-    Lone surrogates become U+FFFD; ASCII controls (except tab, newline, return) and zero-width, bidi, object-replacement and interlinear code points are removed; whitespace runs collapse and the ends strip. A cleaned title longer than :data:`MAX_TITLE_LENGTH` raises ``ValueError``.
+    Lone surrogates become U+FFFD; ASCII controls (except tab, newline, return) and zero-width, bidi, object-replacement and interlinear code points are removed; whitespace runs collapse and the ends strip.
     """
     if not title:
         return None
     cleaned = _TITLE_INVISIBLE_RE.sub("", _TITLE_CONTROL_RE.sub("", _TITLE_SURROGATE_RE.sub("\ufffd", title)))
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    if not cleaned:
-        return None
-    if len(cleaned) > MAX_TITLE_LENGTH:
+    return cleaned or None
+
+
+def sanitize_title(title: Optional[str]) -> Optional[str]:
+    """The stored form of a title: ``clean_title``; one longer than :data:`MAX_TITLE_LENGTH` raises ``ValueError``."""
+    cleaned = clean_title(title)
+    if cleaned and len(cleaned) > MAX_TITLE_LENGTH:
         raise ValueError(f"Title too long ({len(cleaned)} chars, max {MAX_TITLE_LENGTH})")
     return cleaned
 
@@ -958,6 +964,11 @@ class SessionRepository(Protocol):
 
     def create(self, spec: NewSession) -> SessionId:
         """Upsert the row and return its id. An existing row keeps every column an earlier writer set (a placeholder ``unknown`` source takes the spec's; ``user_id`` is never filled later) and fills the unset ones; a config holding only a ``_reset_from`` marker takes the spec's config with the marker kept. A child fills unset cwd and git columns from its parent, and its owner within the same ``agent:<ns>:`` key namespace; a compression continuation (parent ended by compression, not a delegate or branch fork of it) also fills its routing and peer columns. A retired absent id raises ``RetiredSessionError('not_found')``."""
+        ...
+
+    def create_with_transcript(self, spec: NewSession, messages: Sequence[NewMessage], *,
+                               parent_place: Optional[tuple[Optional[str], Optional[str]]] = None) -> BatchAppendResult:
+        """Create a new session that holds ``messages``, its counters set to them; returns one ``RowOutcome`` per message, as ``append_batch`` does. A long transcript is written in several short writes and other writers get in between them, but no read finds the session or its messages before the last one, and a writer that dies leaves no session. A parent that was deleted, before the call or during it, is left out as its delete does for a child that is there; one that never was is refused as by ``create``. ``parent_place`` is the ``cwd`` and ``git_repo_root`` the caller read of the parent: a session without its own takes them when the parent was deleted before this call read them itself. An id that has a row, or whose messages are still being written or removed, raises ``Conflict`` with nothing written; a retired id ``RetiredSessionError('not_found')``."""
         ...
 
     def create_exclusive(

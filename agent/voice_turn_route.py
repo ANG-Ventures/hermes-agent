@@ -177,7 +177,7 @@ def spoken_steer_row(agent: Any, steer_text: str) -> dict[str, Any]:
         row["api_content"] = format_steer_marker(framed_steer_text(parts)).lstrip()
     if spoken_mode(mode for _, mode in parts):  # merged: the row may already carry the gateway's record
         row["display_metadata"] = {**(row.get("display_metadata") or {}), VOICE_ASIDE_DISPLAY_METADATA_KEY: True}
-    stage_steer_row(agent, steer_text, row)  # a ticketed one is sent only once a request carries it
+    stage_steer_row(agent, steer_text, row)  # it is sent only once a request carries it
     return row
 
 
@@ -353,7 +353,9 @@ def begin_voice_turn_route(agent: Any, messages: list[dict[str, Any]], system_pr
         # Nothing to bind or undo; the finalizer still records what this route accepted.
         agent._voice_turn_unrouted = True
         return system_prompt
-    state: dict[str, Any] = {"reasoning_config": copy.deepcopy(getattr(agent, "reasoning_config", None))}
+    before = {"reasoning_config": copy.deepcopy(getattr(agent, "reasoning_config", None)),
+              "on_fallback": getattr(agent, "_fallback_activated", False)}  # both read by route_identity.compute_now
+    state: dict[str, Any] = dict(before)
     agent._voice_route_state = state
     if target is not None:
         state.update(_capture(agent))
@@ -369,7 +371,7 @@ def begin_voice_turn_route(agent: Any, messages: list[dict[str, Any]], system_pr
         if reason:
             _reinstall(agent, state)
             _warn_once(agent, target, reason)
-            agent._voice_route_state = {"reasoning_config": state["reasoning_config"]}
+            agent._voice_route_state = before
             return agent._cached_system_prompt or system_prompt
         if (choice := getattr(agent, "_route_pool_choice", None)) is not None:
             choice.commit()  # the voice model takes the turn: its pool key is now in use
@@ -380,6 +382,7 @@ def begin_voice_turn_route(agent: Any, messages: list[dict[str, Any]], system_pr
     # Binding another model resolves its profile effort; an unset voice effort must
     # still follow the session's live choice, not a newly resolved config default.
     agent.reasoning_config = _voice_reasoning(agent, effort) if effort is not None else state["reasoning_config"]
+    state["voice_reasoning"] = agent.reasoning_config  # route_identity: tells this drop from a failover rung's own
     return agent._cached_system_prompt or system_prompt
 
 

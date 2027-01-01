@@ -16,7 +16,7 @@ from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional
 
 from agent.display import redact_tool_args_for_display
-from agent.interrupt_control import interrupt_result_fields
+from agent.interrupt_control import interrupt_result_fields, is_user_stop
 from agent.reasoning_summaries import redact_reasoning_fields
 from agent.redact import redact_sensitive_text
 from agent.redact_phone_policy import redact_assistant_reply
@@ -557,11 +557,12 @@ def _close_codex_session(agent) -> None:
 
 def _consume_user_interrupt(agent, active: bool = True) -> tuple[bool, Optional[dict[str, Any]]]:
     """(user_interrupted, ``interrupt_result_fields``); clears the agent-level interrupt so a hard
-    stop cannot poison the next turn (mirrors the conversation-loop finalizer)."""
+    stop cannot poison the next turn (mirrors the conversation-loop finalizer). The user's Stop drops the
+    buffered steers here, while the flags still say it was one."""
     interrupted = bool(active and getattr(agent, "_interrupt_requested", False))
     fields = interrupt_result_fields(agent) if interrupted else None
     if interrupted:
-        agent.clear_interrupt()
+        agent.clear_interrupt(hard_cancel=is_user_stop(agent))
     return interrupted, fields
 
 
@@ -978,6 +979,7 @@ def run_codex_app_server_turn(agent, *, user_message: str, original_user_message
             wire_model = _codex_wire_model(agent, getattr(agent, "_codex_session_model_provider", None))
             turn_kwargs.update(model=wire_model, reasoning_effort=_codex_turn_effort(agent, wire_model),
                                service_tier=_codex_turn_service_tier(agent))
+        agent._model_call_started = True  # what is left before turn/start is RPCs with 10-15 s timeouts
         turn = agent._codex_session.run_turn(user_input=user_message, **turn_kwargs)
     except Exception as exc:
         if persistent:

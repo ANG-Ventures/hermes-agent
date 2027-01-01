@@ -224,13 +224,46 @@ def _execution_live(job_id: str) -> bool:
         return True
 
 
+def _unstarted_attempts(job_id, instant):
+    from cron.executions import _transaction
+
+    with _transaction() as ledger:
+        return ledger.execute(
+            "SELECT count(*) FROM executions WHERE job_id=? AND scheduled_instant=? AND source='builtin' "
+            "AND started_at IS NULL", (job_id, instant)).fetchone()[0]
+
+
+def _unstarted_slot(job, owner):
+    """A builtin attempt still before mark_execution_running, never an unknown run.
+    Called only after both owner checks, before boot settles abandoned executions."""
+    from cron import jobs, executions
+
+    if jobs._occurrence_mode() != 'on' or (job.get('schedule') or {}).get('kind') not in ('cron', 'interval'):
+        return None
+    if job.get('manual_run_at') or job.get('restart_requeue'):
+        return None
+    for row in jobs.deciding_rows(str(job['id'])):
+        if row.state != 'claimed' or row.owner != owner or row.cause != 'schedule' or not row.execution_id:
+            continue
+        attempt = executions.get_execution(row.execution_id)
+        if (attempt and attempt['job_id'] == row.job_id and attempt['source'] == 'builtin'
+                and attempt['scheduled_instant'] == row.due_at and attempt['status'] == 'claimed'
+                and not attempt.get('handoff_pending') and not attempt.get('started_at')
+                and not executions._owner_is_live(attempt['pid'], attempt['process_started_at'])):
+            if _unstarted_attempts(row.job_id, row.due_at) > 1:
+                return None  # it died before its start on two boots: page, do not loop
+            # The scan treats a changed wall offset as a profile timezone migration.
+            return jobs._ensure_aware(datetime.fromisoformat(row.due_at)).isoformat()
+    return None
+
+
 def release_orphaned_claims() -> List[str]:
     """Boot pass BEFORE execution recovery: release hard-kill claims and page once each.
 
     A claim whose every owner is a process on this host that no longer exists, on an agent-lane
     job with no ``replay_pending`` marker, was left by a stop that never drained (SIGKILL, OOM,
-    power). Nothing can tell whether that run's work survived, so the claim is released and
-    paged, never replayed. Runs before recovery because recovery's reconcile clears these claims
+    power). Only an exact, unstarted builtin attempt proves a recurring slot is owed.
+    Otherwise release and page, never replay. Runs before recovery because recovery clears these claims
     itself (``mark_job_run``) and would hide the episode.
     """
     from cron import jobs as J
@@ -248,11 +281,22 @@ def release_orphaned_claims() -> List[str]:
             name = job.get("name") or job_id
             claim = job.get("fire_claim") or job.get("run_claim") or {}
             owner = claim.get("by")
+            unstarted = _unstarted_slot(job, owner)
             job["fire_claim"] = None
             if job.get("run_claim") is not None:
                 job["run_claim"] = None
             job.pop("pending_slot", None)
             released.append(job_id)
+            if unstarted:
+                # Do not re-park a coalesced slot when saving the release:
+                # recovery reconciles unknown attempts unless this row is due.
+                from cron import quota_hold
+                if (J._occ_instant(job.get('quota_hold_until')) == J._occ_instant(unstarted)
+                        and not quota_hold.hold_active(job, J._hermes_now())):
+                    quota_hold.clear_state(job)
+                job["next_run_at"] = unstarted
+                logger.warning("cron.shutdown_replay.unstarted job=%s restored slot=%s", job_id, unstarted)
+                continue
             logger.warning(
                 "cron.shutdown_replay.orphaned_claim job='%s' id=%s owner=%s: claim owner is "
                 "gone and left no replay marker (hard kill); released, not replayed",
@@ -303,15 +347,6 @@ def consume_replay_markers() -> Dict[str, List[str]]:
             name = job.get("name") or job_id
             run_id = marker.get("run_id") if isinstance(marker, dict) else None
             marked_at = _parse(marker.get("marked_at")) if isinstance(marker, dict) else None
-            from cron.occurrence_store import active_row
-
-            interrupted = active_row(job, state="interrupted")
-            if interrupted:
-                # A stale shadow must never substitute a different execution's proof.
-                if interrupted.execution_id != run_id or _parse(interrupted.updated_at) != marked_at:
-                    run_id = None
-                else:
-                    run_id, marked_at = interrupted.execution_id, _parse(interrupted.updated_at)
             age = (now - marked_at).total_seconds() if marked_at else None
             verdict, detail = (
                 _classify_run(run_id, marked_at) if marked_at is not None

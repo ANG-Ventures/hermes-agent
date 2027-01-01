@@ -33,7 +33,7 @@ def plan(conn: sqlite3.Connection) -> list[dict]:
                             "reason": "Legacy untyped block: operator must classify the recovery condition"})
         if status == "ready" and is_human_reviewer(assignee):
             changes.append({"id": tid, "class": "C", "status": "todo", "assignee": assignee})
-        if status == "scheduled" and wake is None and not has_event_gate(body):
+        if status == "scheduled" and wake is None and not has_event_gate(body, conn, tid):
             if tid == "t_d394f63b":
                 changes.append({"id": tid, "class": "D", "event": "parts-arrived"})
             else:
@@ -43,11 +43,20 @@ def plan(conn: sqlite3.Connection) -> list[dict]:
 
 
 def repair(conn: sqlite3.Connection, *, apply: bool = False) -> dict:
-    # Re-plan under the same reserved lock that protects the writes.
-    conn.execute("BEGIN IMMEDIATE" if apply else "BEGIN")
+    from hermes_cli import kanban_db as kb, kanban_records_reviews as reviews
+
+    prior_factory, conn.row_factory = conn.row_factory, sqlite3.Row
     try:
-        changes = plan(conn)
-        if apply:
+        if not apply:
+            conn.execute("BEGIN")
+            try:
+                changes = plan(conn)
+            finally:
+                conn.rollback()
+            return {"applied": False, "changes": changes, "before": len(changes), "after": len(changes)}
+        # Re-plan under the same reserved lock that protects the writes.
+        with kb.write_txn(conn):
+            changes = plan(conn)
             now = int(time.time())
             for change in changes:
                 tid, cls = change["id"], change["class"]
@@ -65,15 +74,9 @@ def repair(conn: sqlite3.Connection, *, apply: bool = False) -> dict:
                                          (line := "\nunblock_when: event:" + change["event"], tid)).fetchone()
                     sync_body(conn, tid, body, body.removesuffix(line))
                 else:
-                    from hermes_cli import kanban_db as kb
                     # Classification must not change the phase an unblock resumes.
-                    prior_factory = conn.row_factory
-                    conn.row_factory = sqlite3.Row
-                    try:
-                        source_status = kb._resume_status_from_events(conn, tid)
-                        block_source = kb._latest_block_source(conn, tid)
-                    finally:
-                        conn.row_factory = prior_factory
+                    source_status = reviews.parked_phase(conn, tid)
+                    block_source = kb._latest_block_source(conn, tid)
                     payload = {"kind": "needs_input", "reason": change["reason"],
                                "source_status": source_status}
                     if block_source == "initial_status":
@@ -81,17 +84,13 @@ def repair(conn: sqlite3.Connection, *, apply: bool = False) -> dict:
                     conn.execute("UPDATE tasks SET status='blocked',block_kind='needs_input' WHERE id=?", (tid,))
                     conn.execute("INSERT INTO task_events(task_id,kind,payload,created_at) VALUES(?,?,?,?)",
                                  (tid, "blocked", json.dumps(payload), now))
+                    reviews.record_blocked_again(conn, tid)
                 conn.execute("INSERT INTO task_events(task_id,kind,payload,created_at) VALUES(?,?,?,?)",
                              (tid, "lifecycle_repaired", json.dumps(change), now))
             remaining = plan(conn)
-            conn.commit()
-        else:
-            remaining = changes
-            conn.rollback()
-        return {"applied": apply, "changes": changes, "before": len(changes), "after": len(remaining)}
-    except BaseException:
-        conn.rollback()
-        raise
+        return {"applied": True, "changes": changes, "before": len(changes), "after": len(remaining)}
+    finally:
+        conn.row_factory = prior_factory
 
 
 def main() -> None:
@@ -105,7 +104,7 @@ def main() -> None:
     conn = sqlite3.connect(args.db.resolve().as_uri() + "?mode=rw", uri=True, timeout=30)
     try:
         if args.open_run_roles:
-            from hermes_cli.kanban_db import fill_open_run_roles
+            from hermes_cli.kanban_records_reviews import fill_open_run_roles
             conn.row_factory = sqlite3.Row
             fill_open_run_roles(conn, apply=args.apply)
         else:

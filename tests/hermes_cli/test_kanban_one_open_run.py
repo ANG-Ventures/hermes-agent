@@ -5,6 +5,7 @@ import logging
 import sqlite3
 import subprocess
 import sys
+import tarfile
 import threading
 
 import pytest
@@ -182,6 +183,41 @@ def test_the_migration_ends_runs_and_claims_of_closed_cards_only(db):
             assert _claim(conn, "tasks", tid) == NO_CLAIM and kb.get_task(conn, tid).current_run_id is None
 
 
+def test_opening_a_migrated_board_costs_the_same_however_many_cards_are_closed(conn):
+    def steps():
+        """SQLite's own instruction count: it grows with every row a statement visits."""
+        count = 0
+
+        def step():
+            nonlocal count
+            count += 1
+
+        conn.set_progress_handler(step, 1)
+        kbc._settle_open_runs(conn)
+        conn.set_progress_handler(None, 0)
+        return count
+
+    running = kb.create_task(conn, title="running", assignee="w")
+    assert kb.claim_task(conn, running, claimer="h:1")
+    before = steps()
+    conn.executemany("INSERT INTO tasks (id, title, status, created_at) VALUES (?, 'closed', ?, 1)",
+                     [(f"t_{n}", ("done", "archived", "cancelled")[n % 3]) for n in range(300)])
+    assert before and steps() < before + 300   # not one step per closed card
+
+
+@pytest.mark.parametrize("status, ender", [
+    ("done", "the next open"), ("archived", "the next open"), ("cancelled", "the next open"),
+    ("done", "the reaper"), ("archived", "the reaper")])   # the reaper does not read cancelled cards
+def test_a_running_card_closed_by_a_raw_update_loses_its_claim_with_its_run(db, conn, status, ender):
+    """Such a write leaves claim, run and pointer behind; nothing walks the closed cards for them any more."""
+    tid = kb.create_task(conn, title="c", assignee="w")
+    assert kb.claim_task(conn, tid, claimer="h:1")
+    conn.execute("UPDATE tasks SET status = ? WHERE id = ?", (status, tid))
+    assert _claim(conn, "tasks", tid) != NO_CLAIM
+    kb.init_db() if ender == "the next open" else kb.end_orphaned_terminal_runs(conn)
+    assert _open_runs(conn, tid) == [] and _claim(conn, "tasks", tid) == NO_CLAIM
+
+
 def test_a_board_with_two_open_runs_for_a_card_opens_without_the_index(db, caplog):
     with kb.connect_closing() as conn:
         _as_before_this_slice(conn)
@@ -311,9 +347,11 @@ def test_ending_a_finished_run_keeps_the_claim_of_a_card_that_still_runs(db):
         tid = kb.create_task(conn, title="c", assignee="w")
         old = _add_run(conn, tid)
         conn.execute("UPDATE task_runs SET status = 'blocked' WHERE id = ?", (old,))
-        conn.execute("UPDATE tasks SET status = 'running', current_run_id = NULL, claim_lock = 'h:1', claim_expires = 100, "
-                     "worker_pid = 7, worker_started_at = 'f', last_heartbeat_at = 50 WHERE id = ?", (tid,))
-        assert _objects(conn) == OBJECTS
+        conn.execute("DROP INDEX idx_runs_one_open")  # legacy pair: the finished run still lacks an end time
+        live = _add_run(conn, tid)
+        conn.execute("UPDATE tasks SET status = 'running', current_run_id = ? WHERE id = ?", (live, tid))
+        conn.execute("UPDATE task_runs SET claim_lock = 'h:1', claim_expires = 100, worker_pid = 7, "
+                     "worker_started_at = 'f', last_heartbeat_at = 50 WHERE id = ?", (live,))
     kb.init_db()
     with kb.connect_closing() as conn:
         (run,) = _open_runs(conn, tid)
@@ -383,6 +421,30 @@ def test_an_export_of_a_card_with_two_open_runs_imports_both(conn, tmp_path):
         for tid in cards.values():
             assert copy.execute("SELECT COUNT(*) FROM task_runs WHERE task_id = ?", (tid,)).fetchone()[0] == 2
             assert _open_runs(copy, tid) == []
+
+
+def test_an_archive_with_two_running_open_runs_for_a_card_imports_both(conn, tmp_path):
+    """Hand-made or damaged: an export ends the running runs first."""
+    from hermes_cli import kanban_transfer as kt
+
+    tid = kb.create_task(conn, title="c", assignee="w")
+    archive = kt.export_board("default", str(tmp_path / "b"))["archive"]
+    with tarfile.open(archive) as tar:
+        tar.extractall(tmp_path / "x", filter="data")
+    with sqlite3.connect(tmp_path / "x" / "default" / "kanban.db") as staged:
+        _as_before_this_slice(staged)
+        runs = [_add_run(staged, tid, f"h:{n}", 100, n, None, 50) for n in (1, 2)]
+        staged.execute("UPDATE tasks SET status = 'running', current_run_id = ? WHERE id = ?", (runs[1], tid))
+    staged.close()
+    with tarfile.open(archive, "w:gz") as tar:
+        tar.add(tmp_path / "x" / "default", "default")
+    result = kt.import_board(archive)
+    assert result["counts"]["task_runs"] == 2
+    with kb.connect_closing(board=result["board"]) as copy:
+        assert [tuple(r) for r in copy.execute("SELECT id, task_id, status, ended_at IS NULL FROM task_runs ORDER BY id")] == [
+            (run, tid, "released", 0) for run in runs]
+        assert _objects(copy) == OBJECTS and _claim(copy, "tasks", tid) == NO_CLAIM
+        assert kb.claim_task(copy, tid, claimer="h:3")
 
 
 def test_a_journal_replay_over_a_migrated_snapshot_keeps_the_claim(db, conn, tmp_path):

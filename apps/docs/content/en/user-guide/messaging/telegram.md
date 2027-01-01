@@ -135,6 +135,7 @@ Settings under `platforms.telegram.extra`:
 | `drop_pending_on_cold_boot` | `false` | `true` discards the queue on a cold boot. |
 | `pending_command_max_age_seconds` | `0` | A backlog command younger than this runs; `0` skips every backlog command. |
 | `pending_message_max_age_seconds` | `43200` (12 h) | A backlog message older than this is skipped; `0` means no limit. |
+| `keep_updates_until_answered` | `false` | `true` keeps each received message on disk until it is answered, see below. |
 
 Notes:
 
@@ -153,6 +154,37 @@ Notes:
   during the conflict are delivered once polling resumes. Updates already
   received before the conflict are handled as live traffic.
 - A redelivered update that was already handled is not delivered twice.
+
+### Keep messages until they are answered
+
+Telegram counts a message as delivered as soon as the bot asks for the next one. A gateway that is
+killed at that moment (out of memory, `kill -9`) loses every message it has not stored in
+a chat history yet, including those that wait behind a running answer. To keep them:
+
+```yaml
+platforms:
+  telegram:
+    extra:
+      keep_updates_until_answered: true
+```
+
+- Each received update is written to `gateway/unanswered_updates/` in the Hermes home before Telegram
+  is told that it arrived, and deleted once its chat is idle again. The file holds the whole update (text,
+  names, contacts, locations) and is written before the gateway checks whether the sender is allowed.
+  Folder and files are readable only by the gateway's user (modes 0700 and 0600).
+- The next start handles what is left before it asks Telegram for new messages. A message that the
+  chat history shows as answered is not answered again. The model is told that any other may already
+  have been answered: a kill in the middle of an answer can repeat a part of it.
+- Slash commands and button presses run at most once: their file is deleted just before they act. One
+  that had not run yet when the gateway was killed counts as a backlog command (see above).
+- A message is given up when it is more than 6 hours old, or when five gateways in a row died after
+  they had taken it up. The chat is then told to send it again. Its file, like one that cannot be read,
+  stays in the folder for 7 days.
+- This covers a killed process, not a power loss: the newest files may then be missing.
+- Not kept: a one-time code typed for a login prompt, and a message sent while the chat has an open
+  approval or question.
+- If the file cannot be written, the gateway logs `PHASE=update_not_kept` and handles the message as usual.
+- Polling mode only. Turning the switch off leaves existing files where they are; delete the folder.
 
 ### Concurrent update handling
 
@@ -1648,7 +1680,25 @@ When `clarify` is in the session's tools (not in cron jobs or agents that disabl
 
 Configure the response timeout via `agent.clarify_timeout` in `~/.hermes/config.yaml` (default `3600` seconds). If you don't respond within the timeout, the agent unblocks with `"outcome": "timed_out"` and adapts rather than hanging. Reply `skip` to skip a question.
 
-If Telegram cannot render the button card (the Bot API rejects it, or the send fails after its 15-second acknowledgement window), Hermes re-asks the same question as a plain numbered-list message and your typed reply (a number or the option text) is taken as the answer. When even that cannot be delivered, the agent is released at once with `[clarify prompt could not be delivered]` instead of waiting out the timeout and mistaking the silence for you not answering.
+If Telegram cannot render the button card (the Bot API rejects it, or the send fails after its 15-second acknowledgement window), Hermes re-asks the same question as a plain lettered-list message and your typed reply (a letter, a number or the option text) is taken as the answer. When even that cannot be delivered, the agent is released at once with `[clarify prompt could not be delivered]` instead of waiting out the timeout and mistaking the silence for you not answering.
+
+### Questions nobody waits for
+
+With `wait=false` the agent posts 1 to 5 questions right under its final message and ends its turn. Each question is its own message: the problem, the options lettered A to D, the recommendation, and one button per option under it. Your tap arrives in the same chat as a message from you, with the question quoted and your pick below it, and starts the next turn like anything you type.
+
+- Only the first of these messages sends a push notification; the others arrive silently.
+- The buttons never expire and keep working after a gateway restart. After your tap the message shows the pick and its buttons are gone. While Hermes is paused, restarting or at its session limit, or the chat is muted, a tap that would start a turn is refused and the question stays open.
+- You can also answer in words, typed or by voice. A reply to the question's message removes its buttons as soon as a turn takes the reply; after an answer in any other message, the agent closes the question itself.
+- Only one person's tap counts: `ask_owner_id` when set, otherwise the person the turn was answering. Who tapped is kept for at least two days in `~/.hermes/gateway/ask-answers/`.
+- A question marked `irreversible` (it spends money or starts something that cannot be undone) has no buttons on Telegram: you type the answer.
+
+```yaml
+telegram:
+  ask_buttons: true     # false = no buttons, every such question is answered by typing
+  ask_owner_id: ""      # your user ID; needed for buttons in turns started by cron or another bot
+```
+
+Changes to these two keys apply after a gateway restart.
 
 ## Push notification volume
 
@@ -1656,7 +1706,7 @@ Telegram fires a push notification on every message the bot sends. For long agen
 
 | Mode | Behavior |
 |------|----------|
-| `important` (default) | Only **final responses**, **approval prompts**, and **slash-command confirmations** ring. Tool progress, streaming chunks, and status messages are delivered with `disable_notification=true`. |
+| `important` (default) | Only **final responses**, **approval prompts**, the first message of a **question form**, and **slash-command confirmations** ring. Tool progress, streaming chunks, and status messages are delivered with `disable_notification=true`. |
 | `all` | Every outgoing message fires a push notification. Legacy behavior; opt in if you genuinely want to hear about every tool call. |
 
 Configure in `~/.hermes/config.yaml`:

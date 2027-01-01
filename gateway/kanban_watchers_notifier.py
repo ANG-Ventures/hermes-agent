@@ -24,7 +24,7 @@ from typing import Any, Callable, Optional
 from agent.i18n import t
 
 from gateway import kanban_operator_home as _oph
-from gateway.inbound_record import share_as_stored
+from gateway.inbound_record import off_loop, share_as_stored
 from gateway.kanban_home_link import unit_key
 from gateway.kanban_notify_failures import format_timed_out_notice, is_capped_error
 from gateway.kanban_watchers_common import _to_thread_process_service, logger
@@ -646,8 +646,8 @@ def home_pending(profiles: list, include_unowned: bool, gc_days: int = 0) -> dic
     """On the board's home: ``items``, the subscriptions of ``profiles`` that have unseen events (``news``) or a claim
     nobody settled, as ``{board, sub, news}``, and ``left_out``, ``{board: why}`` for each board that could not be
     listed. Nothing is claimed: the asking gateway first drops those it has no adapter for. ``gc_days`` runs the
-    stale-sub sweep."""
-    from hermes_cli import kanban_db as kb
+    stale-sub sweep. ``owed_wakes``: this home's switch, for the wakes the asking gateway has deferred."""
+    from hermes_cli import kanban_db as kb, record_switch
     out: list[dict] = []
     with _pin_first(), contextlib.ExitStack() as stack:
         slugs = list(_board_slugs_once(kb))
@@ -666,7 +666,26 @@ def home_pending(profiles: list, include_unowned: bool, gc_days: int = 0) -> dic
                             item = {"board": slug, "sub": sub, "news": news, "wake_mode": mode, "candidates": candidates}
                             json.dumps(item)    # a value that cannot be sent is this subscription's fault, found here
                             out.append(item)
-    return {"items": out, "left_out": boards.left_out}
+    return {"items": out, "left_out": boards.left_out, "owed_wakes": record_switch.mode("owed_wakes")}
+
+
+def _note_old_caller(profile: str) -> None:
+    """Log once per gateway that it runs code from before the wake plan. A file keeps the "once": each question of a
+    gateway elsewhere is answered by a process of its own."""
+    from urllib.parse import quote
+    from hermes_cli import kanban_db as kb
+
+    # A subscription's profile is free text: one file name, never a path.
+    seen = kb.kanban_home() / "kanban" / "notify-callers-without-wake-plan" / f"{quote(profile, safe='')}.seen"
+    try:
+        seen.parent.mkdir(parents=True, exist_ok=True)
+        seen.open("x").close()
+    except FileExistsError:
+        return
+    except OSError as exc:
+        logger.debug("kanban notifier: %s not written: %s", seen, exc)
+    logger.warning("kanban notifier: the gateway of profile %s runs code that sends no wake plan; it is served on the "
+                   "old path, without rows of owed_wakes, until it is updated (logged once: %s)", profile, seen)
 
 
 def home_claim(items: list) -> dict:
@@ -703,11 +722,15 @@ def home_claim(items: list) -> dict:
                 sub = next((s for s in _kbn().list_notify_subs(conn, item["task_id"]) if _sub_key(s) == key), None)
                 if not sub:
                     continue
-                wake = item.get("wake") or {}
-                if wake.get("mode", "off") != _wake_mode(sub):
-                    continue  # switch changed, or an old gateway cannot resolve this row
+                mode, wake = _wake_mode(sub), item.get("wake") or {}
+                # Code from before the wake plan sends no such field: it sends its lines and wakes without rows.
+                old_caller = "wake" not in item and mode != "off"
+                if not old_caller and wake.get("mode", "off") != mode:
+                    continue  # the switch changed since the list
                 old_cursor, cursor, events, wake = _claim_batch(conn, sub, how, wake, read)
                 if events:
+                    if old_caller:
+                        _note_old_caller(sub.get("notifier_profile") or "default")
                     out.append({**row, "old_cursor": old_cursor, "cursor": cursor, **({"wake": wake} if wake else {}),
                                 "claim": _kbn().claim_text(old_cursor, cursor, how.get("stamp"))})
     return {"rows": out, "left_out": boards.left_out}
@@ -1117,7 +1140,9 @@ class _Collector:
 
     def _collect_at_home(self, pointer: Any) -> list[dict]:
         """The board is on another computer: its home lists and claims, this gateway routes and delivers."""
+        from gateway import kanban_wake_defer
         from gateway.kanban_home_link import home_link
+        from hermes_cli import record_switch
         from hermes_cli.kanban_coordinator import MOVING, KanbanBoardAway, at_home
         link = home_link(self.runner)
         _HomeQuiet.since.clear()
@@ -1126,9 +1151,12 @@ class _Collector:
             return self.deliveries
         left_out: dict = {}
         try:
-            pending = _home_answer(at_home("notify-pending", pointer, profiles=list(self.notifier_profiles),
-                                           include_unowned=self.include_unowned,
-                                           gc_days=self.gc_retention_days if self.gc_due else 0), "items", left_out)
+            listed = at_home("notify-pending", pointer, profiles=list(self.notifier_profiles),
+                             include_unowned=self.include_unowned, gc_days=self.gc_retention_days if self.gc_due else 0)
+            pending = _home_answer(listed, "items", left_out)
+            # A home on older code does not say: this gateway's own config is what is left.
+            link.said_mode(pointer, listed.get("owed_wakes") or record_switch.mode("owed_wakes"))
+            kanban_wake_defer.prepare(self.runner)      # the first answer is the first time it may import
             from hermes_cli.conversations import ConversationStoreUnavailable
             requests, wanted = [], []
             for item in self._wanted(pending):
@@ -1764,7 +1792,7 @@ class _KanbanNotification:
             parent_chat_id=_delivery_meta.get("parent_chat_id"),
         )
         _source._transport_adapter_ref = weakref.ref(self.adapter)
-        share_as_stored(self.runner, _source)
+        await off_loop(self.runner, share_as_stored, self.runner, _source)
         from gateway.run import _async_profile_runtime_scope
         if self.sub_profile and getattr(getattr(self.runner, "config", None), "multiplex_profiles", False):
             from hermes_cli.profiles import profile_exists

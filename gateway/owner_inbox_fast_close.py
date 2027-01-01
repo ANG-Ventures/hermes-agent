@@ -17,7 +17,7 @@ import re
 import time
 from typing import Any
 
-from gateway import owner_inbox_note
+from gateway import inbound_record, owner_inbox_note
 from gateway.config import Platform
 from gateway.platforms.event import MessageType
 
@@ -121,7 +121,7 @@ async def _remember(runner: Any, event: Any, line: str) -> None:
         store = runner.async_session_store
         session_id = (await store.get_or_create_session(event.source)).session_id
         await store.append_to_transcript(session_id, {
-            "role": "user", "content": event.text, "timestamp": event.timestamp.timestamp(),
+            "role": "user", "content": inbound_record.row_content(event.text, runner, event.source), "timestamp": event.timestamp.timestamp(),
             "message_id": str(event.message_id)})
         await store.append_to_transcript(session_id, {"role": "assistant", "content": line, "timestamp": time.time()})
     except Exception:  # health: allow BLE001 -- the answer is recorded; he must still read that it is

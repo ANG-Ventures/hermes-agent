@@ -20,11 +20,12 @@ from approval import preapproved
 from agent.prepared_compaction import hand_over
 from agent.session_activity import compaction_persists_session_activity
 from agent.turn_context import extract_api_content_sidecar
+from gateway import inbound_record, written
 from gateway.config import Platform
 from gateway.platforms.base import EphemeralReply
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.run_topics import TopicLinkedElsewhere
-from gateway.session import SessionEntry, SessionSource, build_session_key, is_shared_multi_user_session
+from gateway.session import SessionEntry, SessionSource, is_shared_multi_user_session
 from gateway.session_transcript import TranscriptReadError
 from gateway.session_usage import publish_compacted_context
 from gateway.slash_commands_branch_thread import (
@@ -223,6 +224,8 @@ class ManualCompressionOutcome:
     text: str
     status: Literal["compressed", "noop", "no_provider", "failed"]
     message_count: Optional[int] = None
+    before_tokens: Optional[int] = None  # estimated request size, when a compaction ran
+    after_tokens: Optional[int] = None
 
 
 async def _compress_codex_app_server_outcome(
@@ -396,7 +399,7 @@ class GatewaySessionCommandsMixin:
         header = await asyncio.to_thread(self._telegram_topic_new_header, source) or default_header
         _title_arg = event.get_command_args().strip()
         if _title_arg and self.persistence is not None and new_entry:
-            header = await self._reset_titled_header(header, new_entry.session_id, _title_arg)
+            header = await self._reset_titled_header(header, new_entry.session_id, _title_arg, source)
         # Telegram DM topic lane: rebind (chat_id, thread_id) → session_id so the next message uses
         # the fresh session instead of switching back to the old one.
         if await asyncio.to_thread(self._is_telegram_topic_lane, source) and new_entry is not None:
@@ -419,12 +422,11 @@ class GatewaySessionCommandsMixin:
                       session_id=active_authority(self).logical_owner(_old_sid))
         return EphemeralReply(f"{body}{_tip_line}")
 
-    async def _reset_titled_header(self, header: str, session_id: str, title_arg: str) -> str:
+    async def _reset_titled_header(self, header: str, session_id: str, title_arg: str, source: Any = None) -> str:
         """``/new <title>``: titled header on success, else the header plus a rejection note."""
-        from persistence.conversation.sessions import sanitize_title
         note = ""
         try:
-            sanitized = sanitize_title(title_arg)
+            sanitized = inbound_record.titled(title_arg, self, source)
         except ValueError as e:
             sanitized = None
             note = t("gateway.reset.title_rejected", error=str(e))
@@ -664,7 +666,8 @@ class GatewaySessionCommandsMixin:
 
         if owned:
             return (await self._retry_in_admission(
-                event, session_entry, owned, pinned, truncated, last_user_msg, handoff is not None)) or ""
+                event, session_entry, owned, pinned, truncated, last_user_msg, handoff is not None,
+                history[last_user_idx])) or ""
         if handoff is not None:
             # Composite carrier (one row = retained summary + live ask): the carrier-aware rewind
             # archives it and inserts the pure scaffold atomically, reselecting the latest carrier
@@ -690,7 +693,8 @@ class GatewaySessionCommandsMixin:
         from gateway.session_ingress_context import carry_callback
         turn = MessageEvent(
             text=last_user_msg, message_type=MessageType.TEXT, source=source,
-            raw_message=event.raw_message, channel_prompt=event.channel_prompt)
+            raw_message=event.raw_message, channel_prompt=event.channel_prompt,
+            _written=written.of_row(history[last_user_idx], last_user_msg))
         carry_callback(event, turn)
         return await self._handle_message(turn)
 
@@ -711,7 +715,7 @@ class GatewaySessionCommandsMixin:
         return authority if owner is not None and store is not None and store.scope == owner.scope else None
 
     async def _retry_in_admission(self, event, session_entry, authority, pinned, truncated, resend_text,
-                                  composite: bool) -> Optional[str]:
+                                  composite: bool, retried: Optional[dict] = None) -> Optional[str]:
         """Plan the rewrite, bind it to the re-send and let ``admit_native`` commit both in one write
         (``gateway.session_retry_admission``). A refusal leaves the transcript as it was; a
         transcript changed since the read refuses both."""
@@ -752,7 +756,8 @@ class GatewaySessionCommandsMixin:
         rewrite = retry_admission.RetryRewrite(store=store, rewrite=planned, source=event.source, on_commit=committed)
         turn = MessageEvent(
             text=resend_text, message_type=MessageType.TEXT, source=event.source,
-            raw_message=event.raw_message, channel_prompt=event.channel_prompt)
+            raw_message=event.raw_message, channel_prompt=event.channel_prompt,
+            _written=written.of_row(retried or {}, resend_text))
         carry_callback(event, turn)
         token = retry_admission.bind(rewrite)
         try:
@@ -841,9 +846,9 @@ class GatewaySessionCommandsMixin:
         session_entry.last_prompt_tokens = 0  # transcript was truncated
         self._record_model_friction("undo", source, session_entry.session_id, result.get("turns_undone") or 1)
         try:
-            # The cache is keyed by the profile-namespaced key; a bare build_session_key(source)
+            # The cache is keyed by the route's own key; a bare build_session_key(source)
             # yields ``agent:main:…`` and misses for every secondary profile.
-            self._evict_cached_agent(self._session_key_for_source(source))
+            self._evict_cached_agent(session_entry.session_key)
         except Exception as e:
             logger.debug("undo: cached-agent eviction skipped: %s", e)
         target_text = result["target_text"]
@@ -983,7 +988,8 @@ class GatewaySessionCommandsMixin:
             # Off-loop + bounded: teardown can block on subprocess/network/SQLite.
             await self._cleanup_agent_resources_off_loop(tmp_agent, context="manual compression",  # ty: ignore[missing-attribute]  # GatewayRunner mixin
                                                          session_key=session_key)
-        return ManualCompressionOutcome(reply_text, "compressed", message_count=after_count)
+        return ManualCompressionOutcome(reply_text, "compressed", message_count=after_count,
+                                        before_tokens=result.before_tokens, after_tokens=result.after_tokens)
 
     async def _build_manual_compression_agent(self, session_id: str, model, runtime_kwargs: dict):
         """Build the throwaway AIAgent that performs a manual /compress rewrite of *session_id*."""
@@ -1226,7 +1232,7 @@ class GatewaySessionCommandsMixin:
         session_id = session_entry.session_id
         if (store := self.persistence) is None:
             return self._session_db_unavailable_reply()
-        from persistence.conversation.sessions import NewSession, sanitize_title
+        from persistence.conversation.sessions import NewSession
 
         # The session may only exist in session_store so far (first command in a new session).
         # The messaging origin is persisted so a later /resume of this titled-but-inactive session
@@ -1245,7 +1251,7 @@ class GatewaySessionCommandsMixin:
                 return t("gateway.title.current_with_title", session_id=session_id, title=title)
             return t("gateway.title.current_no_title", session_id=session_id)
         try:
-            sanitized = sanitize_title(title_arg)
+            sanitized = inbound_record.titled(title_arg, self, source)
         except ValueError as e:
             return t("gateway.shared.warn_passthrough", error=e)
         if not sanitized:
@@ -1482,7 +1488,8 @@ class GatewaySessionCommandsMixin:
         if not history:
             return t("gateway.branch.no_conversation")
         new_session_id = f"{_dt.now().strftime('%Y%m%d_%H%M%S')}_{_uuid.uuid4().hex[:6]}"
-        stay_here, fresh, branch_title = parse_branch_flags(event.get_command_args())
+        stay_here, fresh, branch_title = parse_branch_flags(inbound_record.row_content(event.get_command_args(), self, source))
+        branch_title = inbound_record.typed_title(branch_title, self, source)
         if not branch_title:
             current_title = await store.aio.sessions.get_title(current_entry.session_id)
             branch_title = await store.aio.sessions.next_title_in_lineage(current_title or "branch")
@@ -1503,6 +1510,13 @@ class GatewaySessionCommandsMixin:
             _branch_origin = _json.loads(_json.dumps(_origin.to_dict()))
         from session_rules.recovery import without_projected_orphans
         copied = without_projected_orphans(history)
+        # Branch notice the MODEL reads (t_424dcfb5): without it the child's context simply ends where
+        # the parent's did and the child resumes the parent's in-flight work. It comes AFTER the copied
+        # rows and OUTSIDE ``_branch_point_len`` (== len(copied)), so /merge's delta starts at the notice;
+        # ``merge_delta_rows`` drops it again because a bookkeeping row is not exploration.
+        parent_ref = source.thread_id or source.chat_id
+        notice = branch_notice_content(parent_session_id=parent_session_id, row_count=len(copied),
+                                       platform=source.platform, parent_ref=str(parent_ref) if parent_ref else None)
         # ``_branched_from`` keeps the branch visible in /resume after the parent is
         # reopened and re-ended. ALL routing columns go in at CREATE time: a crash before
         # switch_session() records the peer would otherwise leave the branch unroutable.
@@ -1511,7 +1525,9 @@ class GatewaySessionCommandsMixin:
         # transcript buys.
         try:
             parent = await store.aio.sessions.get(parent_session_id)
-            await store.aio.sessions.create(NewSession(
+            # Row and transcript at once, in short writes: other chats write in between, and a branch killed on the way
+            # is no session.
+            await store.aio.sessions.create_with_transcript(NewSession(
                 session_id=new_session_id,
                 source=source.platform.value if source.platform else "gateway",
                 model=(self.config.get("model", {}) or {}).get("default") if isinstance(self.config, dict) else None,
@@ -1521,27 +1537,12 @@ class GatewaySessionCommandsMixin:
                 model_config={"_branch_point_len": len(copied)},
                 user_id=dest_source.user_id, session_key=dest_key, chat_id=dest_source.chat_id,
                 chat_type=dest_source.chat_type, thread_id=dest_source.thread_id, origin=_branch_origin,
-                display_name=current_entry.display_name, system_prompt=(parent.system_prompt if parent else None) or None))
+                display_name=current_entry.display_name, system_prompt=(parent.system_prompt if parent else None) or None),
+                [_branch_message(msg) for msg in (*copied, branch_notice_row(notice))])
         except Exception as e:
             logger.error("Failed to create branch session: %s", e)
             return t("gateway.branch.create_failed", error=e)
 
-        # Chunked transactions; best-effort — a failed copy still yields a usable (partial) branch.
-        with contextlib.suppress(Exception):
-            # Copy conversation history to the new session in bounded-chunk transactions (see #23254): one
-            # txn per row was the removed write-amplification pattern, and a history can be hundreds of
-            # rows.
-            await store.aio.messages.append_batch(
-                new_session_id, [_branch_message(msg) for msg in copied], chunk_rows=500)
-        # Branch notice the MODEL reads (t_424dcfb5): without it the child's context simply ends where
-        # the parent's did and the child resumes the parent's in-flight work. Appended AFTER the copied
-        # rows and OUTSIDE ``_branch_point_len`` (== len(copied)), so /merge's delta starts at the notice;
-        # ``merge_delta_rows`` drops it again because a bookkeeping row is not exploration.
-        parent_ref = source.thread_id or source.chat_id
-        notice = branch_notice_content(parent_session_id=parent_session_id, row_count=len(copied),
-                                       platform=source.platform, parent_ref=str(parent_ref) if parent_ref else None)
-        with contextlib.suppress(Exception):
-            await store.aio.messages.append_batch(new_session_id, [_branch_message(branch_notice_row(notice))])
         with contextlib.suppress(Exception):
             await store.aio.sessions.set_title(new_session_id, branch_title)
         if not in_place:

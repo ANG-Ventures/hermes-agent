@@ -1,6 +1,7 @@
 """Machine-specific state excluded from portable home transfers."""
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable
 from pathlib import Path
 
@@ -71,13 +72,26 @@ SKILL_UNMOUNTABLE_SUBPATHS = (
     *HERMES_PROTECTED_SUBPATHS, "config.yaml", "SOUL.md", "memories", "logs", "skills", "cron")
 
 # Each named profile's conversation stores, at its home's top. They run to tens of GB, so a full backup leaves
-# them out and says so (``hermes_cli.backup_restore.left_out_record``); the root's own stores are archived.
+# them out and says so (``hermes_cli.backup_leave_out.left_out_record``); the root's own stores are archived.
 PROFILE_HISTORY_STORES = ("state.db", "lcm.db", "lcm-archive.db")
 
 # The WhatsApp bridge log and its rotated generation, as path parts relative to a home: troubleshooting
 # output that records chat ids and the Signal library's console lines, never needed for a restore (#149860).
 BRIDGE_LOG_PARTS = frozenset(
     (*parent, name) for parent in (("platforms", "whatsapp"), ("whatsapp",)) for name in ("bridge.log", "bridge.log.1"))
+
+
+# The one name pattern for the file ``hermes import`` stages beside a database it is about to put in:
+# ``.<database name>.<the 8 characters tempfile adds>.dbimport``, and the ``-wal``/``-shm``/``-journal`` SQLite makes
+# beside it. A killed import leaves it holding a full copy of the database: no backup, snapshot or export carries
+# a file of that name, and the next import removes it (``backup_restore.sweep_import_staging``).
+IMPORT_STAGING_SUFFIX = ".dbimport"
+_IMPORT_STAGING_NAME = re.compile(r"\..+\.[a-z0-9_]{8}\.dbimport(?:-wal|-shm|-journal)?")
+
+
+def is_import_staging(name: str) -> bool:
+    """Whether *name* is the name of a file an import stages a database under."""
+    return bool(_IMPORT_STAGING_NAME.fullmatch(name))
 
 
 def profile_root_entry(parts: tuple[str, ...]) -> str | None:

@@ -20,6 +20,7 @@ from agent.managed_worker import (
 from approval import preapproved
 from gateway.session_worker_reservation import owner_worker_subject, reserve_admission_worker
 from persistence.core.errors import AuthorityRefusal
+from session_rules.origin import ORIGIN_SPANS, fit_parts, known_origin, span_list
 from hermes_cli.own_python import own_python
 
 # The interpreter only imports psutil before it introduces itself; a child silent this long
@@ -83,10 +84,30 @@ def _automation_kind(row):
     return kind if kind in MACHINERY_DISPLAY_KINDS else INTERNAL_NOTIFICATION_DISPLAY_KIND
 
 
+def turn_writer(row, policy, sent):
+    """``turn_v1``'s ``origin`` (one writer) or ``origin_spans`` (several) of the turn's input; ``{}``: nobody is named.
+    *sent*: the text the worker runs, the admitted one with its ``@`` references read in."""
+    from gateway import written
+    from gateway.session_a2a import forward_author
+    held = written.claimed(row, forward_author(policy))
+    origin, parts = written.fitted(SimpleNamespace(text=row['payload']['text'], _written=held))
+    parts = fit_parts(sent, parts or ())
+    return {'origin': origin} if origin else {ORIGIN_SPANS: span_list(parts)} if parts else {}
+
+
+def writer_scope(agent, frame):
+    """Child side of ``turn_writer``: the turn's row is stored with who wrote it, as in the owner's process."""
+    from agent.session_persistence import input_origin
+    from gateway.written import from_spans
+    turn = json.loads(frame['policy'].get('request_json') or '{}').get('turn_v1') or {}
+    return input_origin(agent, turn.get('origin'), list(from_spans(frame['text'], turn.get(ORIGIN_SPANS))) or None)
+
+
 def _bootstrap(authority, ref, row, policy, scope, text=None):
     from gateway.session_ingress import row_turn_author
     from gateway.session_policy import route_launch_key
     from gateway.session_policy_credentials import recover_config_secrets
+    text = row['payload']['text'] if text is None else text
     terminal = json.loads(policy.terminal_json)
     if policy.config_secret_ref:
         for path, value in recover_config_secrets(authority, policy).items():
@@ -107,6 +128,8 @@ def _bootstrap(authority, ref, row, policy, scope, text=None):
         # The chat's /approvals preapproved lives in this process: the child refuses as the owner would.
         **({'preapproved': True} if preapproved.is_active(live.route) else {}),
         **({'hermes_launched': True} if row['payload'].get('hermes_launched') is True or card else {}),
+        **({'turn_id': row['turn_id']} if row.get('turn_id') else {}),
+        **turn_writer(row, policy, text),
         **({'surface_v1': row['payload']['surface_v1']} if row['payload'].get('surface_v1') else {}),
         **({'display_v1': row['payload']['display_v1']} if row['payload'].get('display_v1') else {})})
     from gateway.session_worker_construct import construct_inputs
@@ -122,7 +145,7 @@ def _bootstrap(authority, ref, row, policy, scope, text=None):
                        credential_ref=None, config_secret_ref=None)
     return {'version': 1, 'home': authority.profile_id, 'scope': scope,
             'policy': asdict(hydrated), 'api_key': route_launch_key(authority, policy, config),
-            'text': row['payload']['text'] if text is None else text, 'route': live.route,
+            'text': text, 'route': live.route,
             **({'attachments_v1': row['payload']['attachments_v1']} if 'attachments_v1' in row['payload'] else {}),
             'user_id': live.source.user_id, 'chat_id': live.source.chat_id,
             'turn_author': row_turn_author(policy, row),
@@ -166,18 +189,22 @@ def worker_turn_scope(frame):
     voice turn reaches the model as it does in process. Frames without it bind nothing."""
     from gateway.session_finite import finite_turn_scope
     from gateway.session_display import display_turn_scope, restore_display
+    from gateway.session_results import claimed_turn
     from gateway.session_surface import restore_surface, surface_turn_scope
     turn = json.loads(frame['policy'].get('request_json') or '{}').get('turn_v1')
     if turn is None:
         yield
         return
     from gateway.response_filters import MACHINERY_DISPLAY_KINDS
-    flags = {k: v for k, v in turn.items() if k not in ('surface_v1', 'display_v1', 'automation_kind')} if isinstance(turn, dict) else None
+    flags = {k: v for k, v in turn.items() if k not in ('surface_v1', 'display_v1', 'automation_kind', 'turn_id', 'origin', ORIGIN_SPANS)} if isinstance(turn, dict) else None
     if (isinstance(turn, dict) and 'automation_kind' in turn
             and (not isinstance(turn['automation_kind'], str) or turn['automation_kind'] not in MACHINERY_DISPLAY_KINDS)):
         raise ValueError('invalid_managed_worker_bootstrap')
     if (flags is None
             or not {'finite', 'unattended', 'yolo'} <= set(flags) <= {'finite', 'unattended', 'yolo', 'hermes_launched', 'preapproved'}
+            or not isinstance(turn.get('turn_id', ''), str)
+            or ('origin' in turn and known_origin(turn['origin']) is None)
+            or not isinstance(turn.get(ORIGIN_SPANS, []), list)
             or any(type(v) is not bool for v in flags.values()) or (turn['unattended'] and not turn['finite'])
             or flags.get('hermes_launched') is False or flags.get('preapproved') is False):
         raise ValueError('invalid_managed_worker_bootstrap')
@@ -196,9 +223,11 @@ def worker_turn_scope(frame):
             display_turn_scope(frame['scope']['execution_id'], display):
         from agent.reply_delivery import reply_admission
         token = reply_admission.set(frame['scope']['execution_id'].removeprefix('admission-worker:'))
+        turn_token = claimed_turn.set([turn['turn_id']] if turn.get('turn_id') else None)
         try:
             yield
         finally:
+            claimed_turn.reset(turn_token)
             reply_admission.reset(token)
 
 

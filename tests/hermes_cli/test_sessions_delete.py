@@ -37,7 +37,7 @@ def _use_store(monkeypatch, store):
     monkeypatch.setattr(persistence_assembly, "open_persistence_reader", lambda target: contextlib.nullcontext(store))
 
 
-def test_sessions_delete_accepts_unique_id_prefix(monkeypatch, capsys):
+def test_sessions_delete_asks_about_the_session_a_unique_prefix_fits(monkeypatch, capsys):
     import hermes_cli.main as main_mod
 
     captured = {}
@@ -61,14 +61,16 @@ def test_sessions_delete_accepts_unique_id_prefix(monkeypatch, capsys):
     monkeypatch.setattr(
         sys,
         "argv",
-        ["hermes", "sessions", "delete", "20260315_092437_c9a6", "--yes"],
+        ["hermes", "sessions", "delete", "20260315_092437_c9a6"],
     )
+    monkeypatch.setattr("builtins.input", lambda prompt: captured.__setitem__("asked", "20260315_092437_c9a6ff" in prompt) or "y")
 
     main_mod.main()
 
     output = capsys.readouterr().out
     assert captured == {
         "resolved_from": "20260315_092437_c9a6",
+        "asked": True,
         "deleted": "20260315_092437_c9a6ff",
         "closed": True,
     }

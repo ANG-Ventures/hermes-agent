@@ -17,6 +17,7 @@ import pytest
 from gateway import kanban_alerts_home as ah
 from gateway import kanban_home_route as hr
 from gateway import kanban_owner_wake as ow
+from gateway import kanban_wake_freshness as fresh
 from gateway.config import GatewayConfig, Platform
 from gateway.run import GatewayRunner
 from gateway.session import SessionSource, SessionStore
@@ -120,6 +121,9 @@ def test_live_alerts_home_is_woken_itself_and_nothing_posts(env):
     assert wake.metadata["gateway_session_id"] == home.session_id
     assert f"[kanban] Task {tid} handed off for review" in wake.text
     assert wake.internal and not wake.allow_gateway_control
+    with kb.connect_closing() as conn:
+        (handoff,) = [e.id for e in kb.list_events(conn, tid) if e.kind == "review_requested"]
+    assert wake.metadata[fresh.META_KEY][0]["events"] == [handoff], "its release-log row names the board event"
     # nothing addressed to #alerts, nor to the #apollo operator chat/session
     assert adapter.sent == []
     with kb.connect_closing() as conn:

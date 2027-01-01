@@ -28,6 +28,7 @@ from agent import fallback_cause as fbc
 from agent import fallback_events as fbe
 from agent import fallback_policy as fp
 from agent.error_classifier import FailoverReason, classify_api_error
+from agent.route_reasons import PIN_REFUSAL_PHRASES
 
 TZ = _dt.timezone.utc
 TS = _dt.datetime(2026, 12, 5, 22, 54, 30, tzinfo=TZ).timestamp()
@@ -89,12 +90,14 @@ HEAD = f"🔄 Model fallback (pinned seat unavailable): {PIN}/claude-haiku-5-5 �
 
 
 @pytest.mark.parametrize("why,tail", [
-    ("drain", "pinned seat drained"),
-    ("quota_seat", "pinned seat out of quota"),
-    ("quota_model", "pinned seat out of quota"),
-    ("ineligible", "pinned seat not eligible"),
-    ("reserved_by:t_0123abcd", "pinned seat reserved"),
-    ("unknown_sub", "pinned seat not in the pool"),
+    ("drain", "pinned seat is set aside for maintenance"),
+    ("quota_seat", "pinned seat is out of quota for every model"),
+    ("quota_model", "pinned seat is out of quota for this model only"),
+    ("ineligible", "pinned seat cannot take requests right now"),
+    ("reserved_by:t_0123abcd", "pinned seat is reserved for other work"),
+    ("unknown_sub", "pinned seat is not set up on our servers"),
+    ("throttle", "pinned seat is held back by its new-account limits"),
+    ("fable_reserved", "pinned seat is keeping the rest of its week for Fable"),
 ])
 def test_pinned_refusal_banner_names_the_reason(why, tail):
     line = banner(pin_error(pin_body(why)))
@@ -108,8 +111,8 @@ def test_pinned_refusal_banner_names_the_reason(why, tail):
 
 
 def test_unknown_plain_token_reason_is_shown_in_words():
-    line = banner(pin_error(pin_body("fable_drained")))
-    assert line == HEAD + f"pinned seat unavailable: fable drained, {HHMMSS}"
+    line = banner(pin_error(pin_body("new_reason")))
+    assert line == HEAD + f"pinned seat unavailable: new reason, {HHMMSS}"
 
 
 @pytest.mark.parametrize("why", [
@@ -167,20 +170,29 @@ def test_pinned_refusal_classifies_pin_refused_fall_back_now(headers):
     assert r.should_rotate_credential is False
 
 
-def test_replying_on_line_reads_the_pinned_head():
-    from agent.chat_completion_helpers import chat_pin_own_fallback, format_chat_pin_notice
+@pytest.mark.parametrize("why,words", [
+    *((_why, f"pinned seat {phrase}") for _why, phrase in PIN_REFUSAL_PHRASES.items()),
+    ("reserved_by:t_0123abcd", "pinned seat is reserved for other work"),
+    ("new_reason", "pinned seat unavailable: new reason"),
+    ("seat-12 offline", "pinned seat unavailable"),  # not a plain token: no tail
+])
+def test_the_away_reason_says_why_the_pin_was_refused(why, words):
+    row = failover_row(pin_error(pin_body(why)), FailoverReason.pin_refused)
+    away = fbc.away_fields(SimpleNamespace(), row, fp.head_label_override(row), (PIN, "claude-haiku-5-5"))
+    # The note the model reads never carries a word the relay made up.
+    assert away == {"why": words, "cause": words.partition(":")[0], "reset_at": None, "retry_at": None}
 
-    err = pin_error(pin_body("drain"))
-    row = failover_row(err, FailoverReason.pin_refused)
-    ag = SimpleNamespace(_primary_runtime={"provider": PIN, "model": "claude-haiku-5-5"},
-                         _last_fallback_event={"head_label": fp.head_label_override(row)})
-    pin = {"provider": PIN, "model": "claude-haiku-5-5"}
-    own, label = chat_pin_own_fallback(ag, pin)
-    assert own is True
-    line = format_chat_pin_notice("claude-fable-5-2", DEST, pin, own_fallback=own,
-                                  fallback_label=label)
-    assert line == (f"⚠️ replying on {DEST}/claude-fable-5-2 (fallback: pinned seat unavailable)"
-                    f" — pinned route {PIN}/claude-haiku-5-5")
+
+@pytest.mark.parametrize("why,stated,reset_in", [
+    ("fable_reserved", {"retry_after_s": 3000.0}, 3000.0),
+    ("quota_model", {"retry_after_s": 3000.0}, 3000.0),
+    ("fable_reserved", {"retry_at": TS + 1200}, None),  # our bench does not lift it: no time
+    ("drain", {"retry_after_s": 5.0}, None),  # paces retries, says nothing about the drain
+])
+def test_only_a_quota_refusals_retry_after_is_a_reset(why, stated, reset_in):
+    row = {**failover_row(pin_error(pin_body(why)), FailoverReason.pin_refused), **stated}
+    away = fbc.away_fields(SimpleNamespace(), row, fp.head_label_override(row), (PIN, "claude-haiku-5-5"))
+    assert (away["reset_at"], away["retry_at"]) == (reset_in and TS + reset_in, None)
 
 
 # ── no retry: the refused pin is not re-sent before the fallback ─────────
@@ -266,7 +278,7 @@ def test_pinned_refusal_falls_back_on_the_first_answer():
     assert not any("retrying" in s.lower() for s in statuses), statuses
     fallback_lines = [s for s in statuses if "Model fallback" in s]
     assert len(fallback_lines) == 1 and "(pinned seat unavailable)" in fallback_lines[0], statuses
-    assert "pinned seat drained" in fallback_lines[0]
+    assert "pinned seat is set aside for maintenance" in fallback_lines[0]
 
 
 def test_plain_503_still_retries_before_the_fallback():

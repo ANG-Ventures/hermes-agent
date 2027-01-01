@@ -16,16 +16,16 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable, Iterator
 
+from .own_store import ARCHIVE_NAME, STORE_NAME
 from .sqlite_util import GuardedConnection, _is_sqlite_locked_error, guard_connection
 
 logger = logging.getLogger(__name__)
 
-ARCHIVE_NAME = "lcm-archive.db"
 #: How long a delete waits for another writer of either file.
 LOCK_WAIT_S = 1.0
 #: The write lock is held for about this long at a time: one delete of a 100,000-message chat held it for 4.4 s.
-STEP_S = 0.1
-_STEP_ROWS = 25
+STEP_S = 0.02
+_STEP_ROWS = 5
 
 
 class MovedRows:
@@ -53,6 +53,11 @@ class MovedRows:
             self._of[session_id] = {store_id for (store_id,) in self._look(
                 "SELECT store_id FROM archived_messages WHERE session_id = ?", (session_id,))}
 
+    def sessions_among(self, asked: str) -> set[str]:
+        """Which of the chats in *asked*, a JSON list of ids, have a moved message."""
+        return {session_id for (session_id,) in self._look(
+            "SELECT value FROM json_each(?) WHERE EXISTS (SELECT 1 FROM archived_messages WHERE session_id = value)", (asked,))}
+
     def noted(self) -> list[int]:
         return sorted(set().union(*self._of.values()))
 
@@ -74,37 +79,48 @@ class MovedRows:
             raise self.failure
         if self._conn is None:
             return True
-        deadline, deleted = time.monotonic() + budget_s, 0
-        try:
-            for session_id in session_ids:
-                while self._conn.execute("SELECT 1 FROM archived_messages WHERE session_id = ? LIMIT 1",
-                                         (session_id,)).fetchone():
-                    if deleted and time.monotonic() >= deadline:
-                        return False
-                    rows, held = _delete_for_a_moment(self._conn, session_id, still_deleted)
-                    if not rows:
-                        break
-                    deleted += rows
-                    # Off the write lock for as long as it was held, but not past the budget.
-                    time.sleep(max(0.0, min(held, deadline - time.monotonic())))
-            return True
-        finally:
-            if deleted:
-                logger.info("LCM forgot %d message(s) in %s", deleted, ARCHIVE_NAME)
+        conn = self._conn
+
+        def delete_some(session_id: str, limit: int) -> int:
+            return conn.execute("DELETE FROM archived_messages WHERE store_id IN"
+                                " (SELECT store_id FROM archived_messages WHERE session_id = ? LIMIT ?)",
+                                (session_id, limit)).rowcount
+        return delete_in_steps(conn, "archived_messages", session_ids, budget_s, still_deleted, delete_some)
+
+
+def delete_in_steps(conn: GuardedConnection, table: str, session_ids: Collection[str], budget_s: float,
+                    still_deleted: Callable[[Collection[str]], set[str]],
+                    delete_some: Callable[[str, int], int]) -> bool:
+    """Empty *table* of these chats, a short transaction at a time -> whether none of their rows is left; see
+    ``MovedRows.forget``. *delete_some* deletes up to so many rows of one chat and says how many went."""
+    deadline, deleted = time.monotonic() + budget_s, 0
+    try:
+        for session_id in session_ids:
+            while conn.execute(f"SELECT 1 FROM {table} WHERE session_id = ? LIMIT 1", (session_id,)).fetchone():
+                if deleted and time.monotonic() >= deadline:
+                    return False
+                rows, held = _delete_for_a_moment(conn, session_id, still_deleted, delete_some)
+                if not rows:
+                    break
+                deleted += rows
+                # Off the write lock for as long as it was held, but not past the budget.
+                time.sleep(max(0.0, min(held, deadline - time.monotonic())))
+        return True
+    finally:
+        if deleted:
+            logger.info("LCM forgot %d row(s) of deleted chats in %s", deleted, table)
 
 
 def _delete_for_a_moment(conn: GuardedConnection, session_id: str,
-                         still_deleted: Callable[[Collection[str]], set[str]]) -> tuple[int, float]:
+                         still_deleted: Callable[[Collection[str]], set[str]],
+                         delete_some: Callable[[str, int], int]) -> tuple[int, float]:
     """-> the rows deleted, and the seconds the write lock was held."""
     conn.execute("BEGIN IMMEDIATE")
     began, deleted = time.monotonic(), 0
     try:
         owed = still_deleted([session_id])
         # Asked under the lock: what a chat that comes back after this moves here waits until the lock is off.
-        while owed and (rows := conn.execute(
-                "DELETE FROM archived_messages WHERE store_id IN"
-                " (SELECT store_id FROM archived_messages WHERE session_id = ? LIMIT ?)",
-                (session_id, _STEP_ROWS)).rowcount):
+        while owed and (rows := delete_some(session_id, _STEP_ROWS)):
             deleted += rows
             if time.monotonic() - began >= STEP_S:
                 break
@@ -121,7 +137,7 @@ def moved_rows(store_path: Path) -> Iterator[MovedRows]:
     """The moved messages of the ``lcm.db`` at *store_path*, which itself need not exist. A store of another name
     (``LCM_DATABASE_PATH``) has none: the archive in its folder is of the ``lcm.db`` there, maybe another profile's."""
     path = store_path.with_name(ARCHIVE_NAME)
-    if store_path.name != "lcm.db" or not path.is_file():
+    if store_path.name != STORE_NAME or not path.is_file():
         yield MovedRows()
         return
     conn, there, failure = None, None, None

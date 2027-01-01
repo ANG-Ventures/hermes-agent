@@ -197,12 +197,13 @@ class CanonicalHostedRoomService(HostedControls, HostedRoomService):
         """Insert the room on the authority's ``state.db``. *owner*'s claim runs first in the
         same write, so owner and room commit or roll back together."""
         from gateway.hosted_rooms import local_authority_gateway_id
+        from gateway.inbound_record import row_content
         claim = None
         if owner is not None:
             _check_claim(owner, room_id)
             claim = HostedOwnerClaim(epoch=self.authority.epoch, actor=owner, rule=owner_rule())
         return authority_persistence(self.authority).hosted_rooms.create_room(
-            placement='profile', room_id=room_id, name=name, members=members,
+            placement='profile', room_id=room_id, name=row_content(name), members=members,
             authority_gateway_id=local_authority_gateway_id(), owner=claim)
 
     def create_room(self, *, room_id, name, members, owner=None):
@@ -294,7 +295,7 @@ class CanonicalHostedRoomService(HostedControls, HostedRoomService):
         """Reconstruct the private producer from durable task state before claim."""
         import json
         from gateway.hosted_room_driver import list_tasks
-        from gateway.session_hosted_attachments import committed_submission_payload
+        from gateway.session_hosted_attachments import committed_as, committed_submission_payload
         from tui_gateway.hosted_room_driver import HostedRoomBinding
         try:
             if not row['request_id'].startswith('hosted:'):
@@ -325,7 +326,8 @@ class CanonicalHostedRoomService(HostedControls, HostedRoomService):
             except AuthorityRefusal as exc:
                 raise AuthorityRefusal('permission_denied') from exc
             if (getattr(rpc, 'ref', None) != ref
-                    or row['payload'] != committed_submission_payload(rpc, task['payload']['prompt'], task['payload'].get('attachments'))):
+                    or committed_as(row['payload'], lambda: committed_submission_payload(
+                        rpc, task['payload']['prompt'], task['payload'].get('attachments'))) is None):
                 raise ValueError('changed hosted binding')
             retired = attempt_retired(task, generation)
             # A retired attempt still needs a seated, served member: only the attempt check is skipped.

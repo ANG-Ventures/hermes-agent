@@ -2,8 +2,9 @@
 """Run every blocking lint check CI runs, locally, with the same pinned tools: the lint
 the workflow's guards, ruff and the code-health ratchet, plus the case-collision, lazy-deps,
 profile-archive and blob-size guards that CI runs in workflows of their own, every guard with
-its own lint.yml step (``_CI_ELSEWHERE``) and the core/plugin boundary lint (a test). The
-``lint-parity`` check fails when lint.yml's blocking steps and this list differ.
+its own step in lint.yml or router-core-lints.yml (``_CI_ELSEWHERE``), the core/plugin boundary lint
+(a test) and the census tests that fail on unregistered code (scripts/check_census_tests.py). The
+``lint-parity`` check fails when the blocking steps of those two workflows and this list differ.
 
     python scripts/check                # what the diff vs the merge-base with origin/main can affect
     python scripts/check --full         # every check on the whole tree
@@ -30,7 +31,9 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -160,16 +163,25 @@ class _CiStep:
     selftest: bool = False  # CI runs `<script> --selftest` first
     yaml: bool = False  # needs PyYAML, which only the test environment pins
     scope: tuple[str, ...] | None = None  # --changed: run when a changed path has one of these prefixes; None: always
+    # --changed: judge a copy of the changed files (``_slice``), unless one of these changed; None: never. Only for a guard
+    # that takes --root and whose verdict on a file reads that file and the fleet/ ledgers alone.
+    sliced_unless: tuple[str, ...] | None = None
+    ci_callers: bool = False  # it also looks for the caller of a ``ci-job`` row, so its copy holds where that may be
 
 
 # Every reader of the Python tree: also its own script and its ledger or allow file, all under scripts/.
 _PY = (".py", "scripts/")
+_ROUTER_CORE = ".github/router-core/"
 # These were red on main after a green run here (10 pull requests in 3 days, 2026-12-26 to 12-29).
 # Each runs whole: a verdict here depends on more than the changed file. A tree that does not carry
 # the script (the fixture repos of tests/scripts/test_code_health_cli.py, an older commit) has
 # nothing for it to judge; lint-parity fails when lint.yml names a script that is gone.
 #   kanban-board-access, slots-vocabulary: graded against the base's copy of their exceptions file;
-#   boundary: no lint.yml step, the test suite runs it (tests/scripts/test_boundary_lint.py).
+#   boundary, census: no lint.yml step, the test suite runs them (tests/scripts/test_boundary_lint.py; the tests census
+#   names, which need the test environment the lint job has not);
+#   the last four: router-core-lints.yml. spawn-site and admission-decider take 100 to 190 s each on the whole tree, so
+#   --changed gives them a slice; scripts/prepush-lints.py names them too (_SLICED). A new version of either lint is
+#   judged on the slice as well: its verdict on the rest of the tree is the CI job's.
 _CI_ELSEWHERE = {
     "kanban-board-access": _CiStep(("scripts/check_kanban_board_access.py",), base_flag="--base-ref"),
     "boundary": _CiStep(("scripts/boundary_lint.py", "--check")),
@@ -189,7 +201,16 @@ _CI_ELSEWHERE = {
     "service-writers": _CiStep(("scripts/check_service_definition_writers.py",), scope=_PY),
     "pause-hold": _CiStep(("scripts/check_pause_hold_route_entries.py",), selftest=True, scope=_PY),
     "agent-pause": _CiStep(("scripts/check_studio_agent_pause_sites.py",), selftest=True, scope=_PY),
+    "census": _CiStep(("scripts/check_census_tests.py",), scope=(*_PY, "tests/hermes_cli/", "tests/gateway/")),
     "loop-hold": _CiStep(("scripts/check_loop_hold_sites.py",), selftest=True, scope=_PY),
+    "router-core-pin": _CiStep((f"{_ROUTER_CORE}check_pin.py",), scope=(_ROUTER_CORE,)),
+    "queue-loops": _CiStep((f"{_ROUTER_CORE}lint-queue-loops.py", "--root", ".", "--check", "dispatcher"), selftest=True,
+                           scope=("hermes_cli/kanban_db_dispatch.py", _ROUTER_CORE)),
+    "spawn-site": _CiStep((f"{_ROUTER_CORE}lint-spawn-site.py", "--root", "."), selftest=True, yaml=True, sliced_unless=(),
+                           ci_callers=True),
+    # Only the whole run compares the baseline with the base's.
+    "admission-decider": _CiStep((f"{_ROUTER_CORE}admission-decider-lint.py",), base_flag="--base-ref",
+                                 sliced_unless=("fleet/admission-decider-baseline.json",)),
 }
 # Reports, not gates, in the fork's lint.yml (`continue-on-error`): --blocking leaves them out.
 _ADVISORY_IN_CI = frozenset({"ty", "health"})
@@ -206,13 +227,26 @@ class _Job:
     env: dict[str, str] | None = None
     in_process: str | None = None
     first: list[str] | None = None  # runs before argv; its failure is the job's
+    only: list[str] | None = None  # judge a copy that holds these files of cwd alone
 
 
 def _run(job: _Job) -> tuple[int, str]:
     if job.first is not None:
-        code, output = _run(replace(job, argv=job.first, first=None))
+        # A self-test builds git repos of its own: the snapshot's GIT_DIR would answer for them.
+        clean = {k: v for k, v in (job.env or os.environ).items() if not k.startswith("GIT_")}
+        code, output = _run(replace(job, argv=job.first, env=clean, first=None, only=None))
         if code != 0:
             return code, output
+    if job.only is not None:
+        with tempfile.TemporaryDirectory(prefix="hermes-check-slice-") as tmp:
+            for rel in job.only:
+                target = Path(tmp, rel)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(job.cwd / rel, target)
+            # Not a git tree, wherever the temp dir is: the guard walks the copy and grades every finding in it.
+            env = {k: v for k, v in (job.env or os.environ).items() if not k.startswith("GIT_")}
+            env["GIT_CEILING_DIRECTORIES"] = str(Path(tmp).parent)
+            return _run(replace(job, argv=[*job.argv, "--root", tmp], env=env, first=None, only=None))
     proc = subprocess.run(
         job.argv, cwd=job.cwd, env=job.env, capture_output=True, text=True, encoding="utf-8",
         errors="replace", stdin=subprocess.DEVNULL, timeout=900, check=False,
@@ -335,20 +369,55 @@ def _run_jobs(jobs: dict[str, _Job], root: Path = REPO) -> dict[str, tuple[int, 
     return {name: combined[name] for name in jobs}
 
 
+def _git_z(root: Path, env: dict[str, str] | None, *args: str) -> list[str]:
+    """The NUL-separated paths a git command prints about ``root``."""
+    proc = subprocess.run(["git", *args], cwd=root, env=env, capture_output=True, stdin=subprocess.DEVNULL,
+                          timeout=300, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)} failed: {os.fsdecode(proc.stderr).strip()}")
+    return [os.fsdecode(raw) for raw in proc.stdout.split(b"\0") if raw]
+
+
 def _changed_paths(base: str, head: str | None, root: Path, env: dict[str, str] | None) -> list[str]:
     """Every path that differs between ``base`` and ``head`` (the working tree when None, untracked
     files included), both sides of a rename."""
-    def git_z(*args: str) -> list[str]:
-        proc = subprocess.run(["git", *args], cwd=root, env=env, capture_output=True, stdin=subprocess.DEVNULL,
-                              timeout=300, check=False)
-        if proc.returncode != 0:
-            raise RuntimeError(f"git {' '.join(args)} failed: {os.fsdecode(proc.stderr).strip()}")
-        return [os.fsdecode(raw) for raw in proc.stdout.split(b"\0") if raw]
-
-    paths = set(git_z("diff", "--name-only", "--no-renames", "-z", base, *([head] if head else [])))
+    paths = set(_git_z(root, env, "diff", "--name-only", "--no-renames", "-z", base, *([head] if head else [])))
     if head is None:
-        paths.update(git_z("ls-files", "-z", "--others", "--exclude-standard"))
-    return sorted(p.replace("\\", "/") for p in paths)
+        paths.update(_git_z(root, env, "ls-files", "-z", "--others", "--exclude-standard"))
+    return sorted(paths)
+
+
+_JSON_STRING = re.compile(r'"(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"')
+
+
+def _ci_job_callers(base: str, root: Path, env: dict[str, str] | None) -> list[str]:
+    """What the spawn lint looks for the caller of a ``ci-job`` row in: the workflows, the actions and the scripts beside
+    the row's own. Tracked files only, as in the whole run: an ignored file is not source (a new one is in the diff). The
+    rows of both sides: the push hook judges the merge-base on the same files, or main's finding in one looks new."""
+    allowlist, dirs = "fleet/spawn-allowlist.json", set()
+    head = (root / allowlist).read_text(encoding="utf-8", errors="replace") if (root / allowlist).is_file() else ""
+    for text in (head, gitio.git(REPO, "show", f"{base}:{allowlist}", check=False)):
+        try:
+            dirs |= {Path(row["path"]).parent for row in json.loads(text)["sites"] if row.get("class") == "ci-job"}
+        except (ValueError, KeyError, TypeError, AttributeError):  # no such file there, or unreadable: the lint says so
+            continue
+    if not dirs:
+        return []
+    return [rel for rel in _git_z(root, env, "ls-files", "-z")
+            if (Path(rel).suffix in (".py", ".sh") and Path(rel).parent in dirs)
+            or (rel.startswith((".github/workflows/", ".github/actions/")) and Path(rel).match("*.y*ml"))]
+
+
+def _slice(changed: list[str], base: str, root: Path) -> list[str]:
+    """What a ``sliced_unless`` guard reads for this diff: the changed files, the ledgers (fleet/*.json) and every file a
+    ledger names, at the base too when the diff changes it: a deleted row un-lists a file the diff may not touch."""
+    ledgers = [path.relative_to(root).as_posix() for path in (root / "fleet").glob("*.json")]
+    texts = [(root / rel).read_text(encoding="utf-8", errors="replace") for rel in ledgers]
+    texts += [gitio.git(REPO, "show", f"{base}:{rel}", check=False) for rel in changed if re.fullmatch(r"fleet/[^/]+\.json", rel)]
+    named = {json.loads(text) for ledger in texts for text in _JSON_STRING.findall(ledger)}
+    # Inside the tree only: _run copies each to the same path under a temp dir.
+    return sorted(rel for rel in {*changed, *ledgers, *named}
+                  if not Path(rel).anchor and ".." not in Path(rel).parts and os.path.isfile(root / rel))
 
 
 def _scoped_jobs(names: list[str], base: str | None, head: str | None, root: Path = REPO,
@@ -373,6 +442,11 @@ def _scoped_jobs(names: list[str], base: str | None, head: str | None, root: Pat
     jobs = _jobs([n for n in names if n in whole], base, head, root, env)
     if "ty" in jobs:
         jobs["ty"].argv.append("--changed")
+    for name, step in _CI_ELSEWHERE.items():
+        if name in jobs and step.sliced_unless is not None and not set(step.sliced_unless) & set(changed):
+            argv = jobs[name].argv[:-2] if step.base_flag else jobs[name].argv  # the copy has no base to read
+            callers = _ci_job_callers(scope_base, root, env) if step.ci_callers else []
+            jobs[name] = replace(jobs[name], argv=argv, only=_slice([*changed, *callers], scope_base, root))
     files_for = {
         "footguns": scope.footgun_py_files(existing),
         "detached-spawns": scope.detached_spawn_py_files(py),
@@ -485,7 +559,7 @@ def _print_results(results: dict[str, tuple[int, str]]) -> None:
             if code != 0 and "::error" not in output:
                 first_line = next((line.strip() for line in output.splitlines() if line.strip()), f"{name} failed")
                 print(f"::error title=scripts/check ({name})::{first_line}")
-        elif code != 0 or name in ("health", "ty"):  # ty: always show its local scope note
+        elif code != 0 or name in ("health", "ty", "census"):  # ty: its local scope note; census: its seconds
             print(f"\n=== {name} ({label}) ===\n{output.rstrip()}")
 
 

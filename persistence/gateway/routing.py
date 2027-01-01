@@ -336,6 +336,10 @@ class RoutingRepository(Protocol):
         """``routing_scope``'s index as ``{session_key: entry_json}``, the text as stored."""
         ...
 
+    def routes_of_key(self, session_key: str) -> dict[str, str]:
+        """The entries of this session key as stored, by the routing scope that has it; ``{}`` when none does."""
+        ...
+
     def routing_entry_for_session(self, session_id: str) -> Mapping[str, JsonValue] | None:
         """The parsed entry, in any routing scope, whose ``session_id`` is the given id, or ``None``; malformed or non-object entries are skipped and the first match wins."""
         ...

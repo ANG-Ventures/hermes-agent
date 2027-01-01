@@ -158,6 +158,7 @@ When you want a job to *stay* on a model:
 ```bash
 hermes cron edit <job_id> --pin                                   # lock the current main model onto one job
 hermes cron edit <job_id> --provider <provider> --model <model>   # pin an explicit model
+hermes cron edit <job_id> --provider claude-alx-7 --model <model> --pin-sub "<reason>"   # one Claude seat: say why
 hermes cron edit <job_id> --unpin                                 # follow the main model again
 hermes config set cron.model <model>                              # every unpinned job, without touching chat
 ```
@@ -414,6 +415,10 @@ as the agent's `cronjob_manage` action `cancel`, and in the Desktop: a job with 
 shows **Stop** in its header (it reads **Stopping…** until the run has booked its `cancelled`
 row, then a *Run cancelled* toast confirms it).
 
+A run started with `hermes cron run <job> --wait` stops the same way, and leaves the job's status, `repeat`
+count and next run as they were. So does a run whose `--wait` command was killed. Either way
+`hermes cron runs <job_id>` keeps the run's row.
+
 **Removing a job stops its live run.** `hermes cron remove` (and the dashboard/Desktop delete or
 the agent's `remove` action) cancels a run that is in flight, booked `cancelled` with the reason
 "job removed while running", instead of letting it keep spending tokens on a result nothing
@@ -639,8 +644,10 @@ cron:
 
 One-shot jobs, jobs with a finite `repeat` count (the interrupted run may be their last), and jobs whose failure lane is `local` are not rerouted.
 
-When a job runs on a fallback model instead of its own, the scheduler sends an
-alert (once per job, model switch and day). Set where those alerts go, with the
+When a job runs on a fallback model instead of its own, its output starts with one
+line that says which model answered instead of which, and why. A `[SILENT]` run stays
+silent. The scheduler also sends an alert (once per job, model switch and day) that
+names the job's own model and the one the run ended on. Set where those alerts go, with the
 same values as a job's `deliver` (except `inbox`):
 
 ```yaml
@@ -712,6 +719,10 @@ Otherwise, missed occurrences are coalesced and
 `next_run_at` moves to the first scheduled occurrence after the window. The
 parked instant is stored as `quota_hold_until`; nothing fires or alerts before
 it. Any run that reaches the model clears the hold. One-shot jobs are not held.
+If you change the cron expression in `jobs.json` while a recovery fire is parked,
+the job stays parked until the boundary. A slot of the new schedule inside the
+closed window then runs once (in a dense schedule, the next slot after the boundary
+stands for it); without one, the job goes on with its first slot after the boundary.
 
 ### Failure incidents: alert once, remind on a cooldown, acknowledge
 
@@ -1499,9 +1510,10 @@ cron:
   script_runner:
     enabled: false   # only a YAML boolean true hands the script lane to the runner
     skew_drain_max_s: 7200   # after an update, wait this long for running scripts to finish; 0 = 120 s
+    parent: true   # false = no second runner during that wait; the gateway takes over after 240 s. Applies from the next update
 ```
 
-When an update changes code the runner has loaded, the runner starts no new script, waits for the running ones to finish and then restarts on the new code. The gateway ticks the script jobs in the meantime. Scripts still running after `skew_drain_max_s` seconds are terminated and re-run once. Keep it at or above `cron.script_timeout_seconds`, so that no script is cut before its own timeout. Stopping or restarting the runner itself does not wait: it terminates running scripts at once.
+When an update changes code the runner has loaded, the runner starts no new script and only waits for its running ones to finish. A second runner starts at once on the new code and ticks the script jobs in the meantime. The gateway ticks them only if no new runner is working after 240 seconds. Scripts still running after `skew_drain_max_s` seconds are terminated and re-run once. Keep it at or above `cron.script_timeout_seconds`, so that no script is cut before its own timeout. Stopping or restarting the runner itself does not wait: it terminates running scripts at once.
 
 ## Schedule formats
 

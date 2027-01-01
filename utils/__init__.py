@@ -2,8 +2,9 @@
 
 - ``utils.files``: files on disk: atomic writes and replaces, temp files, directory sync,
   cleanup, file mode and owner, file signatures for caches, JSON and YAML file helpers.
-- ``utils.gil``: hashing and copying large values in pieces, so other threads keep running.
-- ``utils.jsonl``: append-only JSON-lines files, parsed only when they change.
+- ``utils.gil``: hashing and copying large values in pieces, so other threads keep running; a short
+  switch interval for work made of many small file and database calls.
+- ``utils.jsonl``: append-only JSON-lines files, each line parsed once per process.
 - ``utils.urls``: base URL hostname, path and origin, and domain matching.
 - ``utils.env``: truthy strings, numeric env vars, and proxy env var normalization.
 

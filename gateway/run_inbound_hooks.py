@@ -20,8 +20,10 @@ import sys
 from typing import Optional, Tuple
 
 from agent.i18n import t
-from gateway.drain_notice import drain_notice
+from gateway.drain_notice import carry_silently, drain_notice
+from gateway.inbound_record import mask_command
 from gateway.platforms.event import MessageEvent
+from gateway.platforms.helpers import note_command_starts
 from gateway.run_compression_hold import hold_for_inflight_compression
 from gateway.session import SessionSource, build_session_context
 
@@ -140,6 +142,7 @@ class GatewayInboundHooksMixin:
         from gateway.session_ingress import executing_admission
         if executing_admission.get():
             return event
+        await mask_command(event, self)   # a rewrite is masked in ``_handle_message``
         try:
             from hermes_cli.lifecycle import ainvoke_hook as _ainvoke_hook
             _hook_results = await _ainvoke_hook(
@@ -170,9 +173,9 @@ class GatewayInboundHooksMixin:
                         # Its observer closes the hooks using this exact event. Replacing it loses
                         # the process-local admission handle assigned after this hook returns.
                         _carry_replied_voice_answer(event, event, _new_text)
-                        event.text = _new_text
+                        event.text, event._written = _new_text, ()
                     else:
-                        rewritten = dataclasses.replace(event, text=_new_text)
+                        rewritten = dataclasses.replace(event, text=_new_text, _written=())
                         carry_callback(event, rewritten)
                         rewritten._deferred_released = getattr(event, "_deferred_released", False)  # a taken setting stays taken
                         rewritten._rewritten_from = event  # accept_interrupt reaches the adapter's event
@@ -252,6 +255,7 @@ class GatewayInboundHooksMixin:
                 new_command = str(hook_result.get("command_name", "")).strip().lstrip("/")
                 if new_command:
                     event.text = f"/{new_command} {str(hook_result.get('raw_args', '')).strip()}".strip()
+                    await mask_command(event, self)   # a hook may take the number from elsewhere
                     return False, None, event.get_command()
         return False, None, None
 
@@ -317,6 +321,8 @@ class GatewayInboundHooksMixin:
             ):
                 await self._preserve_followup_across_restart(route, event, None)
                 return True, None, command
+            if await carry_silently(self, event, route):
+                return True, None, command
             notice = drain_notice(self, event, "drain_rejected_new_work")
             if notice is None:
                 logger.warning(
@@ -365,9 +371,12 @@ class GatewayInboundHooksMixin:
         from hermes_cli.plugins import plugin_command_runs_mid_turn, registered_plugin_command
         if not command or self._hm_quick_command(command)[1] is not None:
             return False, None
+        await mask_command(event, self)   # the adapter's busy path comes here without ``_handle_message``
         registered = registered_plugin_command(command)
         if not plugin_command_runs_mid_turn(registered):
             return False, None
+        if not await note_command_starts(self._delivery_adapter_for(source), event):  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+            return True, None
         handled, result, _command = await self._hm_dispatch_plugin_command(event, source, registered)
         return handled, result
 

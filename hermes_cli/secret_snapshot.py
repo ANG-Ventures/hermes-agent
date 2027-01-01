@@ -20,6 +20,7 @@ process loaded from them is already in the launch env a caller passes.
 
 ``build_profile_secret_snapshot`` keeps the last snapshot of each home (``gateway.profile_secret_cache``) and
 returns it while ``_inputs`` reads the same. A gateway asks several times a second for every profile it serves.
+The launch profile's snapshot over its launch env is kept beside the one without, that env being one more input.
 """
 from __future__ import annotations
 
@@ -100,12 +101,20 @@ def build_profile_secret_snapshot(hermes_home: Path, *, process_home: Optional[b
     keeps the live env's value. *launch_env* is ``Layer.LAUNCH_ENV`` as given (process-global names already
     dropped); only ``launch_secret_scope`` passes it.
 
-    Without those two, the home's last snapshot is returned while nothing it was built from has changed."""
+    Without *template_env*, the home's last snapshot is returned while nothing it was built from has changed."""
+    from hermes_cli.config_backend import get_config_backend
+
     home = Path(hermes_home)
-    if template_env is None and launch_env is None and _cache_enabled(home):
-        return _cached_or_built(home, process_home)
-    _count(home, "built")
-    return _build(home, process_home=process_home, template_env=template_env, launch_env=launch_env)
+    # The switch is asked only with a snapshot to return: the first bind can be for the token that a remote config
+    # backend's first read needs, which must read no config (``_bind_owner_secret_scope``).
+    key = (str(home), process_home, launch_env is not None)
+    # A remote config save binds this scope for its token: what is read here must not become the document that save
+    # is compared with.
+    with get_config_backend().preserve_read_base():
+        if template_env is None and (key not in _CACHE or _cache_enabled(home)):
+            return _cached_or_built(key, home, process_home, launch_env)
+        _count(home, "built")
+        return _build(home, process_home=process_home, template_env=template_env, launch_env=launch_env)
 
 
 def _build(home: Path, *, process_home: Optional[bool], template_env: Optional[dict[str, str]] = None,
@@ -129,16 +138,18 @@ class _Inputs:
     plugin_manifests: tuple
     source_record: tuple
     process_env: tuple
+    launch_env: Optional[dict[str, str]]
 
 
-# (home as written, *process_home*) -> what its snapshot was built from, and the snapshot. Never shared by homes.
-_CACHE: dict[tuple[str, Optional[bool]], tuple[_Inputs, ProfileSecretSnapshot]] = {}
+# (home as written, *process_home*, over a launch env or not) -> what its snapshot was built from, and the snapshot.
+# Never shared by homes.
+_CACHE: dict[tuple[str, Optional[bool], bool], tuple[_Inputs, ProfileSecretSnapshot]] = {}
 _CACHE_KEPT = 256  # room for every profile of a host; a process that asks about more starts over
 
 
 def _cache_enabled(home: Path) -> bool:
-    """``gateway.profile_secret_cache`` in the root profile's ``config.yaml``, read on every call. Read raw: expanding
-    a ``${VAR}`` there would ask for a snapshot again. A config that cannot be read turns the cache off."""
+    """``gateway.profile_secret_cache`` in the root profile's ``config.yaml``, read before each reuse. Read raw: expanding a
+    ``${VAR}`` there would ask for a snapshot again. A config that cannot be read turns the cache off."""
     from utils import is_truthy_value
     from hermes_cli.config_backend import ConfigBackendUnavailable, read_config_doc_readonly
     from hermes_constants import profile_layout_root
@@ -152,14 +163,14 @@ def _cache_enabled(home: Path) -> bool:
     return is_truthy_value(section.get("profile_secret_cache") if isinstance(section, dict) else None, default=True)
 
 
-def _cached_or_built(home: Path, process_home: Optional[bool]) -> ProfileSecretSnapshot:
-    key = (str(home), process_home)
-    before = _inputs(home, process_home)
+def _cached_or_built(key: tuple[str, Optional[bool], bool], home: Path, process_home: Optional[bool],
+                     launch_env: Optional[Mapping[str, str]]) -> ProfileSecretSnapshot:
+    before = _inputs(home, process_home, launch_env)
     known = _CACHE.get(key)
     if known is not None and before is not None and known[0] == before:
         _count(home, "kept")
         return known[1]
-    snapshot = _build(home, process_home=process_home)
+    snapshot = _build(home, process_home=process_home, launch_env=launch_env)
     _count(home, "built", _changed(known[0], before) if known is not None and before is not None else "")
     # Kept under what was read before the build: a file written meanwhile, even back to the same bytes, has another
     # time and a source record is another object, so the next call builds again.
@@ -172,13 +183,13 @@ def _cached_or_built(home: Path, process_home: Optional[bool]) -> ProfileSecretS
     return snapshot
 
 
-def _inputs(home: Path, process_home: Optional[bool]) -> Optional[_Inputs]:
+def _inputs(home: Path, process_home: Optional[bool], launch_env: Optional[Mapping[str, str]]) -> Optional[_Inputs]:
     """What a build of *home* would read now; None when that cannot be told, so nothing is kept. Every reader a
     build uses is asked here too, or its file is read: a new input of ``_layers`` belongs in this list."""
     from gateway.config_loader import bridged_allow_all_users
     from hermes_cli.config_backend import ConfigBackendUnavailable, get_config_backend
     from hermes_cli.env_inherit import _user_platform_env, inherit_patterns
-    from hermes_cli.env_loader import _load_secrets_config, _retained_source_writes
+    from hermes_cli.env_loader import _load_secrets_config, _retained_source_writes, without_inherited
     from hermes_cli.managed_scope import get_managed_dir, load_managed_env
     from hermes_constants import profile_layout_root
 
@@ -205,6 +216,8 @@ def _inputs(home: Path, process_home: Optional[bool]) -> Optional[_Inputs]:
                               get_config_backend().protected_env_names()) if patterns else (),
             source_record=(_source_record(home), _retained_source_writes(home)),
             process_env=process_env,
+            # As its layer takes it, in a copy: what this process inherited from the root file is taken back out.
+            launch_env=None if launch_env is None else without_inherited(launch_env, frozen_for=home),
         )
     except (Exception, ConfigBackendUnavailable):  # health: allow BLE001 -- the build meets it where it is handled
         return None
@@ -349,7 +362,7 @@ def _layers(home: Path, *, process_home: Optional[bool], launch_env: Optional[Ma
     owned_grant = bridged is not None and _owns(home, process_home)
     return {
         # What the launch process itself inherited is the next layer's to supply, from the root file as it is now.
-        Layer.LAUNCH_ENV: without_inherited(launch_env or {}, frozen=True),
+        Layer.LAUNCH_ENV: without_inherited(launch_env or {}, frozen_for=home),
         Layer.ALLOW_ALL_BRIDGE: {"GATEWAY_ALLOW_ALL_USERS": bridged} if owned_grant else {},
         Layer.INHERITED_DOTENV: inherited_env(home),
         Layer.SOURCE_FILL: {k: v for k, v in sources.items() if k not in overrides},

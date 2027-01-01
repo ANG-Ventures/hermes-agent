@@ -3,6 +3,10 @@ import type { MutableRefObject } from 'react'
 import type { SlashHandlerContext, UiState } from '../interfaces.js'
 
 export interface SlashRunCtx extends SlashHandlerContext {
+  /** Queue the command's whole argument as the next prompt. */
+  enqueueArgument: (arg: string) => void
+  /** Make the command's whole argument the composer's draft, with what of it was typed. */
+  draftArgument: (arg: string) => void
   flight: number
   guarded: <T>(fn: (r: T) => void) => (r: null | T) => void
   guardedErr: (e: unknown) => void

@@ -73,6 +73,9 @@ merge_group, so the merge gate always runs them.
 install.ps1 job on a pull request that touches ``_WINDOWS_INSTALL_PATHS`` or carries
 ``run-e2e``. ci.yaml keeps it off on push; windows-install-daily.yml covers main.
 
+``macos_tests`` (t_dd31f307) starts the macOS unit slices on a pull request whose diff names
+macOS (``_is_macos_tests_path``) or carries ``run-e2e``. Every graded push to main runs them.
+
 ``docker``, ``nix`` and the E2E lanes take most of the larger-runner minutes.
 An ordinary product change does not start them on a pull request. Every push
 to main runs them all (a push has no diff, so every lane is on), so a
@@ -85,7 +88,8 @@ must never skip one a change could break:
 * The slow lanes above are the one deliberate exception. On a pull request
   they skip changes that could still break them, and main is where those
   changes meet the suite. Their path lists decide which PRs run them early.
-* An empty diff, or any ``.github/`` change, runs everything.
+* An empty diff runs everything. So does any ``.github/`` change, except the lanes that
+  keep their own path list (``e2e_upgrade``, ``windows_install``, ``macos_tests``).
 * ``python`` is a denylist: skipped only when *every* file is provably prose
   or a frontend-only package; an unrecognized path keeps it on.
 * ``skills/`` (incl. ``SKILL.md``) is python-relevant — the skill-doc tests
@@ -140,6 +144,7 @@ _DOCS_APP = "apps/docs/"
 # Every package's vitest config loads the worker-slot pool; tests-js covers it.
 _FRONTEND_FILES = {
     "gateway/owner_reach_requests.py",  # tests-js/owner-reach-client-polls.test.ts reads it
+    "hermes_cli/gateway_connections_ssh_programs.py",  # tests-js/remote-marker-programs.test.mjs runs it
     "scripts/desktop-update/ui.html",
     "scripts/ci/desktop_build_cache.py",
     "scripts/ci/oxlint-check.mjs",
@@ -910,6 +915,19 @@ def _is_os_tests_path(p: str) -> bool:
     )
 
 
+# The macOS half is narrower (t_dd31f307): the plan runs 5 macOS jobs at once for the
+# whole org, and on 12-30/31 pull requests took 89% of their minutes while main's jobs
+# waited up to 2.5 h. 147 of those 157 PR runs had no file named for macOS, and 179 of
+# 237 finished jobs ended after their PR had merged. Every graded push to main runs them.
+_MACOS_TESTS_FILES = (".github/workflows/tests-os.yml", "scripts/ci/list_os_marked_tests.py")
+_MACOS_TESTS_NAME_HINTS = ("macos", "darwin", "launchd")
+
+
+def _is_macos_tests_path(p: str) -> bool:
+    base = p.rsplit("/", 1)[-1].lower()
+    return p in _MACOS_TESTS_FILES or any(hint in base for hint in _MACOS_TESTS_NAME_HINTS)
+
+
 def _is_os_marked_test(p: str, root: Path | None) -> bool:
     """A test file (as it is in the checked-out base tree) that an OS lane runs.
 
@@ -1061,6 +1079,7 @@ def classify(files: list[str], run_e2e: bool = False, root: Path | None = None) 
         ),
         "desktop_updater": any(_is_desktop_updater(f) for f in files),
         "os_tests": run_e2e or any(_is_os_tests_path(f) or _is_os_marked_test(f, root) for f in files),
+        "macos_tests": run_e2e or not files or any(_is_macos_tests_path(f) for f in files),
         "windows_arm64": any(f.startswith(_WINDOWS_ARM64_PATHS) for f in files),
         "rust": any(_is_rust(f) for f in files),
         "mcp_catalog": any(_is_mcp_catalog(f) for f in files),

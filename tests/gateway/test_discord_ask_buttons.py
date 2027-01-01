@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import plugins.platforms.discord.adapter as discord_adapter
 import pytest
+from gateway import ask_taps
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.base import MessageEvent, MessageType
 from gateway.session import SessionSource
@@ -66,7 +67,19 @@ def _tap(button, user_id=OWNER):
         data={"custom_id": button.custom_id}, channel=channel, channel_id=THREAD, guild_id=None, guild=None,
         id=1587000000000000001, created_at=TAPPED_AT,
         user=SimpleNamespace(id=int(user_id), display_name="u"), message=SimpleNamespace(id=9001, edit=AsyncMock()),
-        response=SimpleNamespace(defer=AsyncMock()), followup=SimpleNamespace(send=AsyncMock()))
+        response=SimpleNamespace(defer=AsyncMock()), followup=SimpleNamespace(send=AsyncMock()),
+        delete_original_response=AsyncMock())
+
+
+def _tap_confirm(first, index, user_id=OWNER):
+    """A tap on Confirm (0) or Cancel (1), which the tap ``first`` was shown; ``card`` is the question's own message."""
+    shown = first.followup.send.await_args.kwargs
+    assert shown["ephemeral"] is True
+    tap = _tap(shown["view"].children[index], user_id)
+    tap.message = SimpleNamespace(id=9999, edit=AsyncMock())  # the private one
+    tap.card = SimpleNamespace(id=9001, edit=AsyncMock())
+    tap.channel.get_partial_message = {9001: tap.card}.__getitem__
+    return tap
 
 
 @pytest.mark.asyncio
@@ -194,7 +207,7 @@ async def test_a_tap_that_cannot_be_saved_is_still_delivered_and_an_older_record
     with pytest.raises(asyncio.CancelledError):
         await ask_buttons.handle_interaction(adapter, _tap(buttons[0]))
     assert _taps(adapter)["1fa54486"]["choice"] == "Yes, ship it"
-    ask_buttons._IN_FLIGHT.clear()
+    ask_taps.IN_FLIGHT.clear()
 
     monkeypatch.setattr(ask_store, "atomic_json_write", MagicMock(side_effect=OSError("disk full")))
     restarted = _adapter()
@@ -442,16 +455,17 @@ async def test_each_question_is_posted_with_its_own_choices_under_it():
     adapter = _adapter()
     await _ask(adapter, *(_question(f"Q{i}?", prefix=f"{i}. ") for i in range(1, 6)))
     posts = _posts(adapter)
-    assert [post["content"] for post in posts] == [f"❓ {i}. Q{i}?" for i in range(1, 6)]
+    assert [post["content"] for post in posts] == [
+        f"❓ {i}. Problem: Q{i}?\n  A. Yes, ship it\n  B. Wait\nRec: A" for i in range(1, 6)]
     for post in posts:
         assert [(b.label, b.row, b.disabled) for b in post["view"].children] == [
-            ("Yes, ship it", 0, False), ("Wait", 0, False)]
+            ("A. Yes, ship it", 0, False), ("B. Wait", 0, False)]
 
     tap = _tap(posts[3]["view"].children[1])
     await ask_buttons.handle_interaction(adapter, tap)
     assert "Q4?" in adapter.handle_message.await_args.args[0].text
     shown = tap.message.edit.await_args.kwargs
-    assert shown["content"] == "❓ 4. Q4?\n✅ answered: Wait"
+    assert shown["content"] == "❓ 4. Problem: Q4?\n  A. Yes, ship it\n  B. Wait\nRec: A\n✅ answered: Wait"
     await ask_buttons.handle_interaction(adapter, _tap(posts[0]["view"].children[0]))
     assert adapter.handle_message.await_count == 2
 
@@ -546,7 +560,8 @@ async def test_a_reply_to_the_question_closes_its_buttons_only(words, monkeypatc
     await _say(adapter, _words(reply_to_message_id="9001", **words))
     runner._run_agent.assert_awaited_once()
     assert list(edits) == [9001]
-    assert edits[9001]["content"] == "❓ 1. Q1?\n☑️ Closed: settled in the chat."
+    assert edits[9001]["content"] .startswith("❓ 1. Problem: Q1?\n")
+    assert edits[9001]["content"].endswith("\n☑️ Closed: settled in the chat.")
     assert all(b.disabled for b in edits[9001]["view"].children)
 
     adapter.handle_message = AsyncMock(side_effect=_accept)
@@ -730,7 +745,7 @@ def test_the_reply_mark_survives_a_merge_and_a_restart():
 async def test_a_posted_question_whose_message_id_cannot_be_saved_still_takes_taps(monkeypatch):
     """The next question is posted too; only closing by a reply is lost."""
     adapter = _adapter()
-    monkeypatch.setattr(ask_buttons, "_save_message", MagicMock(side_effect=OSError("disk full")))
+    monkeypatch.setattr(ask_taps, "save_message", MagicMock(side_effect=OSError("disk full")))
     buttons = await _two_messages(adapter)
     assert len(buttons) == 4
     adapter.send.assert_not_awaited()  # not asked a second time as text
@@ -760,10 +775,10 @@ async def test_the_agent_closes_what_was_answered_in_another_message():
         return json.loads(INLINE_TOOL_EXECUTORS["clarify"](agent, args, None))
 
     asked = [{k: v for k, v in _question(text, irreversible=irreversible).items() if k != "prefix"}
-             for text, irreversible in (("Q1?", False), ("Q2?", False), ("Pay?", True))]
+             for text, irreversible in (("Q1?", False), ("Q2?", True))]
     result = call({"wait": False, "questions": asked})
-    first, second, pay = result["ids"]
-    assert pay is None and "close=[its id]" in result["notice"]
+    first, second = result["ids"]
+    assert "close=[its id]" in result["notice"]
     adapter.channel.send.side_effect = [SimpleNamespace(id=9001), SimpleNamespace(id=9002)]
     await adapter.pop_post_delivery_callback(runner._ctx.session_key, generation=3)()
     del adapter.handle_message
@@ -798,12 +813,65 @@ async def test_configured_owner_gets_buttons_when_cron_started_the_turn():
 
 
 @pytest.mark.asyncio
-async def test_irreversible_question_has_no_button():
+async def test_irreversible_question_is_answered_by_the_confirm_only():
     adapter = _adapter()
-    buttons = await _ask(adapter, _question(prefix="1. "), _question("Pay $400?", irreversible=True, prefix="2. "))
-    assert {b.row for b in buttons} == {0}
-    assert "Pay" not in adapter.channel.send.await_args.kwargs["content"]
-    assert "2. Pay $400?" in adapter.send.await_args.kwargs["content"]
+    buttons = await _ask(adapter, {**_question("Pay $400?", irreversible=True), "ref": "1fa54486"})
+    adapter.send.assert_not_awaited()  # buttons, not a typed question
+    first = _tap(buttons[0])
+    await ask_buttons.handle_interaction(adapter, first)
+    adapter.handle_message.assert_not_awaited()
+    first.message.edit.assert_not_awaited()
+    assert _taps(adapter) == {} and _open(adapter) == 1
+    assert [b.label for b in first.followup.send.await_args.kwargs["view"].children] == ["Confirm A: Yes, ship it", "Cancel"]
+
+    restarted = _adapter()
+    confirm = _tap_confirm(first, 0)
+    await ask_buttons.handle_interaction(restarted, confirm)
+    assert restarted.handle_message.await_args.args[0].text == "> Pay $400?\n\nYes, ship it"
+    confirm.delete_original_response.assert_awaited_once()
+    confirm.message.edit.assert_not_awaited()
+    assert confirm.card.edit.await_args.kwargs["content"].endswith("✅ answered: Yes, ship it")
+    assert _taps(restarted)["1fa54486"]["message_id"] == "9001" and _open(restarted) == 0
+
+    again = _tap_confirm(first, 0)
+    await ask_buttons.handle_interaction(restarted, again)
+    restarted.handle_message.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_or_undelivered_confirm_leaves_the_irreversible_question_open():
+    adapter = _adapter()
+    buttons = await _ask(adapter, _question("Pay $400?", irreversible=True))
+    first = _tap(buttons[0])
+    await ask_buttons.handle_interaction(adapter, first)
+    cancel = _tap_confirm(first, 1)
+    await ask_buttons.handle_interaction(adapter, cancel)
+    cancel.delete_original_response.assert_awaited_once()
+    adapter.handle_message.assert_not_awaited()
+
+    second = _tap(buttons[1])  # a changed mind
+    await ask_buttons.handle_interaction(adapter, second)
+    adapter.handle_message.side_effect = RuntimeError("boom")
+    lost = _tap_confirm(second, 0)
+    await ask_buttons.handle_interaction(adapter, lost)
+    lost.delete_original_response.assert_not_awaited()
+    assert _taps(adapter) == {} and _open(adapter) == 1
+    adapter.handle_message = AsyncMock(side_effect=_accept)
+    await ask_buttons.handle_interaction(adapter, _tap_confirm(second, 0))
+    assert adapter.handle_message.await_args.args[0].text.endswith("Wait")
+
+
+@pytest.mark.asyncio
+async def test_only_the_owner_is_asked_to_confirm():
+    adapter = _adapter()
+    buttons = await _ask(adapter, _question("Pay $400?", irreversible=True))
+    stranger = _tap(buttons[0], OTHER)
+    await ask_buttons.handle_interaction(adapter, stranger)
+    assert "view" not in stranger.followup.send.await_args.kwargs
+    first = _tap(buttons[0])
+    await ask_buttons.handle_interaction(adapter, first)
+    await ask_buttons.handle_interaction(adapter, _tap_confirm(first, 0, OTHER))
+    adapter.handle_message.assert_not_awaited()
 
 
 def test_yaml_keys_reach_the_adapter_config():
@@ -892,14 +960,14 @@ async def test_closing_the_first_card_does_not_leave_the_text_linked_to_it(reach
 @pytest.mark.parametrize("length,messages,link", [
     (20, 1, "https://discord.com/channels/9/555/9001"), (900, 3, "https://discord.com/channels/9/555")])
 async def test_typed_questions_link_their_message_only_when_it_holds_them_all(reach, length, messages, link):
-    """Five irreversible questions share one text, which the adapter's own ``send`` splits when it is long."""
-    adapter = _adapter()
+    """Five questions without buttons share one text, which the adapter's own ``send`` splits when it is long."""
+    adapter = _adapter(ask_buttons=False)
     del adapter.send
     ids = iter(range(9001, 9100))
     adapter.channel = SimpleNamespace(id=THREAD, guild=SimpleNamespace(id=9),
                                       send=AsyncMock(side_effect=lambda **kw: SimpleNamespace(id=next(ids))))
     adapter._resolve_channel.return_value = adapter.channel
-    await _posted(adapter, *(_question(f"{n} " + "x" * length, irreversible=True) for n in range(5)))
+    await _posted(adapter, *(_question(f"{n} " + "x" * length) for n in range(5)))
     assert adapter.channel.send.await_count == messages
     assert [q.link for q in reach.questions.values()] == [link]
 

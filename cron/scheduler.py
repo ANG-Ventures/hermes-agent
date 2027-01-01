@@ -61,10 +61,11 @@ from hermes_time import now as _hermes_now, safe_strftime
 from cron.fork_ext import scheduler_ext
 from cron.fork_ext import logs_digest_gate
 from cron.fork_ext import fable_refusal
-from cron.fork_ext import fallback_alert_target, fallback_notice_gate
+from cron.fork_ext import fallback_alert_target, fallback_notice_gate, fallback_route
 from agent.delegation_context import (
     enter_non_dispatcher_owned_context, exit_non_dispatcher_owned_context)
 from agent.memory_provider import ctx_bound
+from agent.route_reasons import failover_phrase
 from agent.session_activity import AwakeIdleMeter
 from agent.turn_failure_copy import is_max_iteration_handoff
 from hermes_cli._startup_fast import project_root_str
@@ -344,7 +345,7 @@ def _repeated_script_error_page(job: dict, error: str | None) -> str | None:
     """
     if not job.get("no_agent") or not error:
         return None
-    last_outcome = run_outcome.from_row(job.get("last_outcome"), job.get("last_error"))
+    last_outcome = run_outcome.of_job(job)
     if job.get("last_status") == "error" and (
             failure_key(job.get("last_error"), last_outcome) == failure_key(error, running_outcome(job, error))):
         streak = int(job.get("error_repeat_streak") or 0) + 1
@@ -626,18 +627,14 @@ def _summarize_cron_failure_for_delivery(job: dict, error: str | None) -> str:
         # ``RuntimeError: HTTP 503: {"error":"no eligible sub"}`` blob. Only a recurring job
         # self-heals on the next tick; a one-shot must not be told it will retry.
         if "no eligible sub" in lower or "all_capped" in lower or "pool at capacity" in lower:
-            cap = (
-                "sub pool momentarily at capacity"
-                if "pool at capacity" in lower
-                else "Claude sub pool capped (no un-capped subscription available)"
-            )
+            cap = failover_phrase("pool_pressure" if "pool at capacity" in lower else "pool_exhausted")
             retry_note = (
                 "Transient; retrying on the next scheduled tick. "
                 if _job_is_recurring(job)
                 else "Transient; this job will not retry automatically. "
             )
             return (
-                f"⚠️ Cron '{job_name}' failed: provider capacity — {cap}. "
+                f"⚠️ Cron '{job_name}' failed: {cap}. "
                 f"{retry_note}"
                 "Full details saved in cron output."
             )
@@ -977,7 +974,7 @@ def _resolve_job_reasoning_config(job: dict, cfg: dict, model: str) -> dict | No
 
 
 from cron.jobs import (
-    LATE_FIRE_KEY, AmbiguousJobReference, _ensure_cron_dir, advance_next_run, advance_next_runs, claim_dispatch, claim_job_for_fire, fire_claim_fence,
+    _occurrence_mode, LATE_FIRE_KEY, AmbiguousJobReference, _ensure_cron_dir, advance_next_run, advance_next_runs, claim_dispatch, claim_job_for_fire, fire_claim_fence,
     clear_run_claim, get_due_jobs, heartbeat_fire_claim, heartbeat_run_claim, is_declared_findings_exit, is_deferred_exit,
     mark_job_run,
     get_job, live_fire_claim_owner, resolve_job_ref, running_outcome, save_job_output, self_removal_delivery_allowed, self_removal_delivery_scope, use_cron_store)
@@ -985,7 +982,7 @@ from cron import job_args as _job_args, run_outcome, store_health
 from cron.runs_on import rows_for_this_host
 from cron.execution_identity import enter_cron_execution, exit_cron_execution
 from cron.executions import (
-    FIRER_FINISHED_STATES, _TERMINAL_STATES, HANDOFF_ADOPTION_GRACE_SECONDS, create_execution, finish_execution,
+    FIRER_FINISHED_STATES, _TERMINAL_STATES, HAND_RUN_SOURCE, HANDOFF_ADOPTION_GRACE_SECONDS, create_execution, finish_execution,
     get_execution, mark_execution_handoff_pending, mark_execution_running,
     recover_interrupted_executions, settle_unstarted_execution, terminalize_dead_owner)
 from cron.scheduler_liveness import (
@@ -994,8 +991,8 @@ from cron.scheduler_bookkeeping import (
     _BoundedCronSessionDB, _classify_delivery_outcome, end_and_release_cron_session,
     finish_interrupted_run as _finish_interrupted_run)
 from cron.fire_claim_loss import adopt_worker_fire_claim, record_discarded_result
-from cron.cancellation import (CancelRequest, _CancelEventLike, _CombinedCancelEvent, cancel_reason,
-                               clear_cancel, finish_lost_execution,
+from cron.cancellation import (CancelRequest, HandRunCancelled, _CancelEventLike, _CombinedCancelEvent, cancel_reason,
+                               clear_cancel, finish_lost_execution, run_hand_job,
                                run_job_unless_cancelled as _run_job_unless_cancelled)
 from cron.scheduler_turn_verdict import CRON_FAILURE_MARKER, _cron_failure_marker_error, refused_turn_error
 
@@ -2513,16 +2510,10 @@ def _emit_cron_fallback_alert(job: dict, agent, *, adapters=None, loop=None) -> 
     and swallowed — a missed alert must never fail an otherwise-successful run.
     """
     try:
-        ev = getattr(agent, "_last_fallback_event", None)
-        if not isinstance(ev, dict) or not ev.get("new_model"):
+        route = fallback_route.read(agent)
+        if route is None:
             return  # no fallback fired this run — the normal, quiet case
-
-        old_provider = ev.get("old_provider")
-        old_model = ev.get("old_model") or "?"
-        new_provider = ev.get("new_provider")
-        new_model = ev.get("new_model") or "?"
-        old_label = f"{old_provider}/{old_model}" if old_provider else old_model
-        new_label = f"{new_provider}/{new_model}" if new_provider else new_model
+        old_label, new_label, new_provider, new_model, reason_label = route
 
         job_name = job.get("name", job.get("id", "?"))
         declared = _fallback_was_declared(job, new_provider, new_model)
@@ -2544,7 +2535,6 @@ def _emit_cron_fallback_alert(job: dict, agent, *, adapters=None, loop=None) -> 
         # the notice reports the actual cause (rate limit / provider overloaded /
         # auth failed / …) instead of guessing. Falls back to a neutral phrase
         # only when the runtime recorded no reason.
-        reason_label = (ev.get("reason_label") or "").strip()
         why = f"reason: **{reason_label}**" if reason_label else "reason: unrecorded"
         if declared:
             # The configured safety net caught a capped/unhealthy primary and the
@@ -2983,9 +2973,16 @@ def _resolve_job_runtime(job: dict, job_id: str, jc: _CronJobConfig) -> tuple[di
                 # Delivered with the job output (#74349): a cron agent has no status rail, so the
                 # switch would otherwise stay in the scheduler log only. run_job pops it.
                 from hermes_cli.fallback_config import pre_agent_fallback_notice
+                from agent.primary_auth_fallback import resolution_away
                 runtime["_fallback_notice"] = pre_agent_fallback_notice(
-                    requested or (jc.model_cfg.get("provider") if isinstance(jc.model_cfg, dict) else ""),
-                    model, runtime.get("provider"), fb_model)
+                    own_provider := requested or (jc.model_cfg.get("provider") if isinstance(jc.model_cfg, dict) else ""),
+                    model, runtime.get("provider"), fb_model,
+                    {"why": fable_refusal.REASON} if is_refused
+                    else {"why": "could not be reached"} if is_transient_net and not is_auth
+                    else resolution_away(resolve_exc))
+                runtime["_left_before_agent"] = {
+                    "old_provider": own_provider, "old_model": model,
+                    "reason_label": fable_refusal.REASON if is_refused else "login failed" if is_auth else "connection issue"}
                 return runtime, fb_model
             except Exception as fb_exc:
                 logger.debug("Job '%s': fallback %s failed: %s", job_id, fb_provider, fb_exc)
@@ -3152,8 +3149,9 @@ def _run_agent_with_watchdog(
     _cron_context = contextvars.copy_context()
     with _live_cron_agents_lock:
         _live_cron_agents[id(agent)] = agent
+    from gateway.session_results import run_claimed_turn
     _cron_future = _cron_pool.submit(
-        _cron_context.run, agent.run_conversation, prompt, task_id=task_id)
+        _cron_context.run, run_claimed_turn, agent, prompt, {"task_id": task_id})
     # Deregister when the TURN ends, not when this watcher gives up on it: an inactivity-timed-out
     # run can keep going until shutdown.
     _cron_forget_in_finally = False
@@ -3534,6 +3532,7 @@ class _CronAgentSetup:
     fallback_model: Any = None
     credential_pool: Any = None
     fallback_notice: Optional[str] = None
+    left_before_agent: Optional[dict] = None
     model_slot: str = ""
 
 
@@ -3563,6 +3562,7 @@ def _resolve_cron_agent_setup(job: dict, job_id: str, job_name: str, jc) -> _Cro
     jc.route = fable_refusal.admit(job_id, jc.model, _job_fallback_chain(job, _cfg))
     setup.runtime, setup.model = _resolve_job_runtime(job, job_id, jc)
     setup.fallback_notice = setup.runtime.pop("_fallback_notice", None)
+    setup.left_before_agent = setup.runtime.pop("_left_before_agent", None)
     # The slot rides beside the resolved id for the turn row only; a resolve-time fallback rung
     # replaced the model, so the slot no longer describes it.
     setup.model_slot = getattr(jc, "model_slot", "") if setup.model == jc.model else ""
@@ -3719,6 +3719,7 @@ def run_job(
         _session_db = _open_cron_session_db(job)
         agent = _construct_cron_agent(AIAgent, job, _cfg, setup, workdir=scope.workdir, session_id=_cron_session_id,
                                       session_db=_session_db, persistence=_session_db)
+        agent._cron_left_before_agent = setup.left_before_agent
         if jc.route is not None and jc.route.primary_refused is not None:
             # No agent existed when the primary was refused: record the switch for the fallback alert.
             agent._last_fallback_event = {
@@ -3754,11 +3755,12 @@ def run_job(
         if is_max_iteration_handoff(result):
             # Ended on the turn cap: run_one_job records it as failed ("capped: ...") and routes it as a failure.
             job["_capped"] = str(result.get("turn_exit_reason") or "max_iterations_reached")
-        if (setup.fallback_notice and final_response.strip() and not _is_cron_silence_response(final_response)
+        switch_line = fallback_route.output_line(agent) or setup.fallback_notice
+        if (switch_line and final_response.strip() and not _is_cron_silence_response(final_response)
                 and _cron_failure_marker_error(final_response) is None):
-            # Pre-agent provider switch (#74349) rides with the delivered report; silence and the
-            # agent-declared failure marker keep their first-line/whole-response contract.
-            final_response = f"{setup.fallback_notice}\n\n{final_response}"
+            # A model switch, before (#74349) or during the run (t_e2018056), rides with the delivered report as
+            # one line; silence and the agent-declared failure marker keep their first-line/whole-response contract.
+            final_response = f"{switch_line}\n\n{final_response}"
         # Keep final_response clean for delivery logic (empty = no delivery).
         logged_response = final_response if final_response else "(No response generated)"
         # Text-file reads normalize newlines; count the same characters the
@@ -4002,7 +4004,7 @@ def _process_one_job(
         if execution_id:
             mark_execution_running(execution_id)
 
-        success, output, final_response, error = run_job(job)
+        success, output, final_response, error = run_hand_job(run_job, job, str(execution_id or ""))
 
         output_file = save_job_output(job["id"], output)
         if verbose:
@@ -4067,7 +4069,10 @@ def _process_one_job(
             "output_file": output_file,
         }
 
+    except HandRunCancelled as e:  # an operator cancel stopped it; its ledger row is already booked
+        failure = str(e)
     except Exception as e:
+        failure = str(e)
         logger.error("Error processing job %s: %s", job['id'], e)
         from cron.scheduler_authority import CronExecutionUnknown
         if isinstance(e, CronExecutionUnknown) and execution_id:
@@ -4080,15 +4085,15 @@ def _process_one_job(
             mark_job_run(job["id"], False, str(e), **_defer_kw)
             if execution_id:
                 finish_execution(execution_id, success=False, error=str(e))
-        return {
-            "processed": False,
-            "success": False,
-            "job_id": job["id"],
-            "final_response": "",
-            "error": str(e),
-            "delivery_error": None,
-            "output_file": None,
-        }
+    return {
+        "processed": False,
+        "success": False,
+        "job_id": job["id"],
+        "final_response": "",
+        "error": failure,
+        "delivery_error": None,
+        "output_file": None,
+    }
 
 
 def run_job_now(job_id: str, *, verbose: bool = True, adapters=None, loop=None) -> dict:
@@ -4168,11 +4173,11 @@ def run_job_now(job_id: str, *, verbose: bool = True, adapters=None, loop=None) 
         }
     if verbose:
         logger.info("Running job '%s' (%s) synchronously now", job.get("name", job_id), job_id)
-    if not job.get("no_agent"):
-        # The canonical admission journals this fire under its execution id. Without a ledger row
-        # the next gateway tick's receipt recovery would find no firer, and save and deliver the
-        # same result a second time.
-        job = dict(job, execution_id=create_execution(job["id"], source="direct")["id"])
+    # The canonical admission journals an agent fire under its execution id. Without a ledger row
+    # the next gateway tick's receipt recovery would find no firer, and save and deliver the
+    # same result a second time. A script run needs the row too: without it an older failure stays
+    # the job's ``latest_execution`` after a good hand run.
+    job = dict(job, execution_id=create_execution(job["id"], source=HAND_RUN_SOURCE)["id"])
     # Preserve scheduler-scoped ContextVar state, mirroring the tick passes.
     with run_outcome.scope(job["id"], job.get("execution_id")):
         return contextvars.copy_context().run(
@@ -5782,7 +5787,8 @@ def _process_due_job(job: dict, adapters, loop, verbose: bool) -> bool:
     """Run one due job via the shared ``run_one_job`` body."""
     # Claim only when the worker actually starts, so a queued lease can't expire first.
     try:
-        claimed = claim_job_for_fire(job["id"], return_job=True)
+        attempt = {"execution_id": job["execution_id"]} if job.get("execution_id") and _occurrence_mode() == "on" else {}
+        claimed = claim_job_for_fire(job["id"], return_job=True, **attempt)
     except OSError as exc:
         store_health.note_unwritable(exc, f"skipped job '{job.get('name') or job['id']}'", "claim", [job])
         settle_unstarted_execution(

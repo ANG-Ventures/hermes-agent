@@ -76,7 +76,8 @@ def _make_runner_and_captured(monkeypatch, run_still_current=True):
         def _delivery_adapter_for(self, source):
             return None
 
-        async def _deliver_platform_notice(self, source, content):
+        async def _deliver_platform_notice(self, source, content, *, kind):
+            assert kind in {f"subagent {status}" for status in SUBAGENT_FAILURE_STATUSES}
             captured.append(content)
 
     def _fake_schedule(coro, loop, logger=None, log_message=None):

@@ -12,6 +12,7 @@ from contextvars import ContextVar
 from typing import Any, Dict, Generator, Iterator, List, Optional
 
 from agent.lazy_forward import forward as _forward
+from agent.plugin_live_notes import end_turn_notes
 from terminal_backends.terminal_scope import bind_terminal_task
 
 # Same logger name as the origin module so log records / caplog filters are unchanged.
@@ -329,6 +330,7 @@ class TurnFacadeMixin:
                 finish_task_run(**task_context, error=exc)
             raise
         finally:
+            end_turn_notes(self)   # before the lease goes: the next turn's notes are not this one's to end
             from agent.turn_step_timing import StepTimer
             _release = StepTimer()  # the gap between "Turn ended" and the gateway's "response ready"
             try:
@@ -378,6 +380,10 @@ class TurnFacadeMixin:
 
     def chat(self, message: str, stream_callback: Optional[callable] = None) -> str:
         """Final response string of one turn; ``stream_callback`` receives each text delta."""
-        return self.run_conversation(message, stream_callback=stream_callback)["final_response"]
+        result = self.run_conversation(message, stream_callback=stream_callback)
+        if steer := result.get("pending_steer"):  # a string cannot name it: keep it for this agent's next turn
+            from agent.agent_runtime_helpers import requeue_pending_steer
+            requeue_pending_steer(self, steer)
+        return result["final_response"]
 
     _run_codex_app_server_turn = _forward("agent.codex_runtime", "run_codex_app_server_turn")

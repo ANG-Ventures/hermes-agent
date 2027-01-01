@@ -10,6 +10,9 @@ shadow   yes                  the old path, and compare
 on       yes                  the rows
 ======== ==================== =============================================
 
+``actors`` differs: every comment is stamped, in every mode and while no switch can be read (``kanban_actors``); its
+switch only tells the readers whether to use the stamps.
+
 Read from the board owner's ``config.yaml`` (``kanban_home()``) only, as written: a board is shared by every profile,
 so two profiles must never write one board under different modes. A record in ``PROFILE_NAMES`` is not on a board: it
 belongs to one profile and follows that profile's own ``config.yaml`` (:func:`profile_mode`).
@@ -157,9 +160,9 @@ def profile_mode(name: str, home: Path) -> Mode:
     return _read(os.path.join(home, "config.yaml"), _profile_config, fresh=True)[name]
 
 
-def active_mode(name: str) -> Mode:
-    """:func:`profile_mode` of the active profile, as this process may read its config: a managed worker keeps the
-    config it was started with, and ``--ignore-user-config`` reads none."""
+def active_mode(name: str, home: Path | None = None) -> Mode:
+    """:func:`profile_mode` of the active profile (or the one at *home*), as this process may read its config: a
+    managed worker keeps the config it was started with, and ``--ignore-user-config`` reads none."""
     from agent import safe_worker_policy
     from hermes_cli.config_backend import user_config_ignored
     from hermes_constants import get_hermes_home
@@ -167,7 +170,7 @@ def active_mode(name: str) -> Mode:
     policy = safe_worker_policy._policy   # not worker_config_snapshot(): it raises in a forked child
     if policy is not None:
         return _frozen(policy.config_json)[name]
-    return "off" if user_config_ignored() else profile_mode(name, get_hermes_home())
+    return "off" if user_config_ignored() else profile_mode(name, home or get_hermes_home())
 
 
 @lru_cache(maxsize=1)

@@ -217,11 +217,14 @@ Notes:
 - Queue auto-drains after each assistant response, unless a queued item is currently being edited.
 - `Up/Down` prioritizes queued-message editing over history. History only activates when there is no queue to edit.
 - Queued drafts keep their original `!cmd` and `{!cmd}` text while you edit them. Shell commands and interpolation run when the queued item is actually sent.
+- Only text you typed is read for `!cmd` and `{!cmd}`. A paste folded into a chip is data, also in a queued item and after a restart, and the chip's label shows only how long the paste is; a command with a chip inside it is sent as text, with a notice. A paste too short for a chip looks like typed text, so a pasted `!` makes the whole draft text until the composer is emptied; `!` typed by you and then a pasted command still runs. A slash command already expanded in the queue cannot be edited: remove it with `Ctrl+X` and type it again.
+- A queued item's text leaves the composer when the item is sent or deselected, unless you changed it. A changed draft of an item you did not type stays data until you send or empty it.
+- Input history remembers what you typed. `Up` brings a paste back as a chip. An entry that you did not type stays data until you send or empty it: a draft of a queued item you did not type, a draft with an attachment, an entry written by another surface or an older TUI, and the prompt that `/undo` or `/rewind` puts back. If it reads as a shell command, it is sent as text, with a notice.
 - If you load a queued item into the input and resubmit plain text, that queue item is replaced, removed from the queue preview, and promoted to send next. If the agent is still busy, the edited item is moved to the front of the queue and sent after the current run completes.
 - Completion requests are debounced by 60 ms. Input starting with `/` uses `complete.slash`. A trailing token that starts with `./`, `../`, `~/`, `/`, or `@` uses `complete.path`.
 - Text pastes are inserted inline directly into the draft. Nothing is newline-flattened.
 - `Cmd/Ctrl+G` (or `Alt+G` in VSCode/Cursor, which intercept the primary keystroke for Find Next) writes the current draft, including any multiline buffer, to a temp file, suspends Ink, launches `$EDITOR`, then restores the TUI and submits the saved text if the editor exits cleanly.
-- Input history is stored in `~/.hermes/.hermes_history` or under `HERMES_HOME`.
+- Input history is stored in `~/.hermes/.hermes_history` or under `HERMES_HOME`. A `# typed [[start,end],…]` line above an entry marks it as typed and names its pasted parts; other surfaces skip it.
 
 ## Rendering
 

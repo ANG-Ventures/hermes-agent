@@ -32,6 +32,7 @@ import hermes_time
 from agent import fallback_policy as fp
 from agent import fallback_sticky_store as fss
 from agent.fallback_sticky_store import StickyKey, StickyState
+from agent.route_reasons import failover_phrase
 
 logger = logging.getLogger(__name__)
 
@@ -315,6 +316,48 @@ def _eligibility_fn(agent: Any):
     return _cached
 
 
+def context_rejection_fallback_enabled() -> bool:
+    """``fallback.context_rejection_fallback`` (default true): leave a route that refuses a request
+    as too large far below its window once one compression did not help (t_8a1c8709)."""
+    from hermes_cli.config import load_config
+    from hermes_cli.config_schema import FallbackSection
+
+    try:
+        return FallbackSection.from_config(load_config()).context_rejection_fallback
+    except Exception:  # noqa: BLE001 — an unreadable config keeps the default
+        logger.debug("context_rejection_fallback read failed", exc_info=True)
+        return True
+
+
+def primary_refused_context(agent: Any) -> bool:
+    """This conversation's pinned route already refused it as too large and compression did not help."""
+    from agent import context_ceilings as cc
+
+    return (cc.any_refusals() and cc.refused(fss.lineage_root_for_agent(agent), *primary_route(agent))
+            and context_rejection_fallback_enabled())
+
+
+def leave_refused_primary(agent: Any) -> bool:
+    """Start the turn on the fallback when the pinned route is remembered as refusing this conversation:
+    a rebuilt agent begins on the pinned route (a cached one is held off it by the restore gate). Silent,
+    like a sticky resume: the switch was announced when it happened."""
+    if not primary_refused_context(agent):
+        return False
+    if getattr(agent, "_fallback_activated", False) is True:
+        # Held off the pinned route with no expiry: a chain an earlier turn walked to its end is open again.
+        if agent._fallback_index >= len(agent._fallback_chain):
+            agent._fallback_index = 0
+        return False
+    agent._sticky_resume_in_progress = True
+    try:
+        moved = bool(agent._try_activate_fallback())
+    finally:
+        agent._sticky_resume_in_progress = False
+    if not moved:  # nothing else can serve: the pinned route gets the turn, with its chain intact
+        agent._fallback_index = 0
+    return moved
+
+
 def _primary_capacity_hold(agent: Any) -> Optional[str]:
     """The refusal reason when the primary's relay states it has no capacity for the
     primary model (every Fable seat's allowance used up, or no seat eligible), else None.
@@ -322,6 +365,8 @@ def _primary_capacity_hold(agent: Any) -> Optional[str]:
     2026-11-13: a session fell back off claude-dtlr/claude-fable-5-2 after 600 s of
     silence and the next turn "recovered" straight back to it while 23 of 25 seats had
     no Fable allowance left, so every turn looped dtlr -> btpr -> alr -> dtlr."""
+    if primary_refused_context(agent):
+        return "context: the pinned route refused this conversation as too large"
     provider, model = primary_route(agent)
     rt = getattr(agent, "_primary_runtime", None) or {}
     base_url = str(rt.get("base_url") or "") if isinstance(rt, dict) else ""
@@ -496,9 +541,50 @@ def pre_failover(agent: Any, reason: Any,
 
 
 def post_failover(agent: Any, plan: FailoverPlan, *, failing: Tuple[Any, Any],
-                  fallback: Tuple[Any, Any], fallback_index: Optional[int]) -> Dict[str, Any]:
+                  fallback: Tuple[Any, Any], fallback_index: Optional[int],
+                  cooldown_s: Optional[float] = None) -> Dict[str, Any]:
     """After an entry activated: arm the sticky writer (B1 guard inside
     ``fp.arm_sticky``). Returns the extra failover-row fields."""
+    extra = _arm_after_failover(agent, plan, failing=failing, fallback=fallback, fallback_index=fallback_index)
+    extra.update(_notice_times(agent, plan, cooldown_s, extra.get("sticky_until_epoch")))
+    return extra
+
+
+def _notice_times(agent: Any, plan: FailoverPlan, cooldown_s: Optional[float],
+                  sticky_until: Optional[float]) -> Dict[str, Any]:
+    """What the failed call and our own gates say about the return (notice only, not ledger columns).
+    ``retry_at`` is the epoch :func:`restore_allowed` waits for: the later of cooldown and sticky."""
+    from agent.retry_utils import parse_retry_after_seconds
+
+    out: Dict[str, Any] = {}
+    pending = _pending(agent)
+    headers = pending.get("headers") or {}
+    after = parse_retry_after_seconds(headers.get("retry-after"))
+    if after:
+        out["retry_after_s"] = after
+        # On its own quota classes the relay's Retry-After IS the reset (claude-pool spec D2).
+        out["relay_states_reset"] = headers.get("x-relay-error-class") in fp.RELAY_QUOTA_CLASSES
+    out["reset_is_retry_hint"] = bool(pending.get("reset_is_retry_hint"))
+    if plan.stated_reset_s:
+        out["stated_reset_s"] = plan.stated_reset_s
+    retry_at = max(time.time() + cooldown_s if cooldown_s else 0.0, sticky_until or 0.0)
+    if retry_at:
+        out["retry_at"] = retry_at
+    return out
+
+
+def sticky_away(agent: Any) -> Optional[Dict[str, Any]]:
+    """The ``away`` fields (fallback_cause.away_fields) of a session rebuilt on its stored fallback,
+    whose agent never saw the failure itself. None without an active episode."""
+    state = _state(key_for(agent))
+    if state is None or not state.active or not state.cls:
+        return None
+    why = failover_phrase(state.cls) or fp.BUDGET_CUT_HEAD
+    return {"why": why, "cause": why, "reset_at": None, "retry_at": state.until_epoch}
+
+
+def _arm_after_failover(agent: Any, plan: FailoverPlan, *, failing: Tuple[Any, Any],
+                        fallback: Tuple[Any, Any], fallback_index: Optional[int]) -> Dict[str, Any]:
     extra: Dict[str, Any] = {}
     if plan is LEGACY_PLAN or plan.cls not in fp.STICKY_CLASSES:
         return extra
@@ -714,6 +800,9 @@ def close_episodes_for_user_route(lineage_root: str,
     Returns the number closed. Best-effort, never raises."""
     if not lineage_root:
         return 0
+    from agent.context_ceilings import forget_refusals
+
+    forget_refusals(lineage_root)
     closed = 0
     try:
         now = time.time() if now is None else now
@@ -747,6 +836,12 @@ def decide_rebuild_for_agent(agent: Any, *, user_route: bool = False) -> str:
     ``user_route`` (the user just ran ``/model``): close every active episode on
     the lineage and start on the requested primary, never resume."""
     try:
+        if user_route:  # before the sticky switch: this memory does not depend on it
+            from agent.context_ceilings import forget_refusals
+
+            forget_refusals(fss.lineage_root_for_agent(agent))
+        elif leave_refused_primary(agent):
+            return "resume"
         if not sticky_policy_enabled():
             return "primary"
         now = time.time()

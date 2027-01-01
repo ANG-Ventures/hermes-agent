@@ -87,8 +87,8 @@ def test_statusless_decoding_error_detail_carries_the_confirmed_class(_home, mon
     assert classified.reason.value == "decode_error"
     text = _rows(_home)[0]["notice_text"]
     label, detail = _label_detail(text)
-    assert label == "corrupt response", text
-    assert detail.startswith("corrupt response"), text
+    assert label == "the provider sent an unreadable reply", text
+    assert detail.startswith("the provider sent an unreadable reply"), text
     assert fp.UNCLASSIFIED_CAUSE not in text, text
 
 
@@ -108,8 +108,8 @@ def test_express_404_endpoint_not_found_in_label_and_detail(_home, monkeypatch):
     assert classified.reason.value == "endpoint_not_found"
     text = _rows(_home)[0]["notice_text"]
     label, detail = _label_detail(text)
-    assert label == "endpoint not found, check base_url", text
-    assert detail.startswith("endpoint not found, check base_url"), text
+    assert label == "nothing answers at the provider's configured address (base URL)", text
+    assert detail.startswith("nothing answers at the provider's configured address (base URL)"), text
     assert fp.UNCLASSIFIED_CAUSE not in text, text
 
 

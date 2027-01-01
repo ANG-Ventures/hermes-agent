@@ -11,6 +11,13 @@ The same write notes what the delete owes outside ``state.db`` (``owe_hooks``): 
 and the chat's files. The caller does that right after the commit, before any row goes, and takes the note back
 (``settle_deletes``); a note still there is a delete that was killed in between, and ``session_retention.finish_deletes``
 does its part.
+
+A chat that lives on and loses rows (``/retry``, a cleared or replaced transcript) goes the same way: ``set_rows_aside``
+gives those rows to an id that no session has, marked like a deleted chat's. After the count the mark names the chat. A discarded
+copy, whose id has to be free at once, goes that way too.
+
+The files that a deleted chat's messages point at do not wait for the last row either: ``retire_archives`` notes them all
+before the first one goes, and says so in the mark.
 """
 
 from __future__ import annotations
@@ -22,19 +29,21 @@ import time
 import uuid
 from functools import partial
 from pathlib import Path
-from typing import Collection, Iterable, Optional
+from typing import Callable, Collection, Iterable, Optional, Sequence
 
 from persistence.core.identity import SessionId
 from persistence.housekeeping.maintenance import OwedDelete
-from persistence.sqlite._schema_ddl import DELETED_ROWS_PREFIX
+from persistence.sqlite._schema_ddl import COPY_CLAIM_PREFIX, DELETED_ROWS_PREFIX, SET_ASIDE_PREFIX, copy_claims_sql
 from persistence.sqlite._state.keys import prefix_range
+from persistence.sqlite._state.lockowners import wal_reader_lines
 from persistence.sqlite.housekeeping._index_scrub import CHECKPOINT_STEPS, WAL_BYTES_MAX, room_for_steps
 from storage_errors import is_sqlite_lock_error
 
-from .media import retire_spillover
+from .media import archives_named, note_archives, retire_spillover
 from .retirement import RETIRED_PREFIX, mark_index_scrub_due, mark_wal_scrub_due
 
-__all__ = ["drop_all_deleted_rows", "drop_deleted_rows", "leave_rows_behind", "owe_hooks", "owed_deletes", "settle_deletes"]
+__all__ = ["drop_all_deleted_rows", "drop_deleted_rows", "drop_rows_set_aside", "leave_rows_behind", "owe_hooks", "owed_deletes",
+           "retire_archives", "set_rows_aside", "settle_deletes", "while_gone"]
 
 logger = logging.getLogger("hermes_state")
 
@@ -42,21 +51,32 @@ logger = logging.getLogger("hermes_state")
 STEP_S = 0.05
 #: Seconds a step waits for the write lock before the rest is left for the next call.
 _PATIENCE_S = 5.0
-#: Calls in a row that failed on a chat's rows or got no step done, at which one WARNING names the store.
+#: Calls in a row that failed on a chat's rows or got no step done, at which a WARNING names the store.
 STALLED_CALLS = 5
+#: Seconds until that WARNING is repeated while it goes on.
+STALLED_WARN_EVERY_S = 3600.0
+#: Seconds the write that set rows of a living chat aside stays to take them out. The gateway's tick does the rest.
+_ASIDE_BUDGET_S = 0.5
+#: Its id after ``SET_ASIDE_PREFIX`` starts with this when the words of the rows are to leave the search indexes too.
+_CLEARED = "cleared:"
+#: After the count in a mark: the files these messages name are noted already (``retire_archives``), or stay.
+FILES_SETTLED = " files settled"
+#: Ids one write of ``while_gone`` checks and removes the files of.
+_GONE_BATCH = 100
 #: ``state_meta`` key prefix, one row per deleting write whose work outside the store nobody has reported done.
 OWED_HOOKS_PREFIX = "delete.hooks.v1:"
 
 
-def leave_rows_behind(conn, session_ids: Iterable[str]) -> None:
+def leave_rows_behind(conn, session_ids: Iterable[str], *, copied: bool = False) -> None:
     """Delete the ``sessions`` rows of *session_ids* and mark their messages, in a write that runs with
     ``foreign_keys=False``: the messages' own reference is the one that may dangle, and every other one is kept here
-    as SQLite would."""
+    as SQLite would. *copied*: the messages live on elsewhere, so the files they name stay."""
     ids = list(session_ids)
     listed = json.dumps(ids)
     for session_id in ids:
-        conn.execute("INSERT OR REPLACE INTO state_meta(key,value) SELECT ?, n FROM "
-                     "(SELECT COUNT(*) AS n FROM messages WHERE session_id=?) WHERE n > 0", (DELETED_ROWS_PREFIX + session_id, session_id))
+        conn.execute("INSERT OR REPLACE INTO state_meta(key,value) SELECT ?, n || ? FROM "
+                     "(SELECT COUNT(*) AS n FROM messages WHERE session_id=?) WHERE n > 0",
+                     (DELETED_ROWS_PREFIX + session_id, FILES_SETTLED if copied else "", session_id))
     references = [(table, column, rule) for table, column, rule in conn.execute(
         "SELECT m.name, f.\"from\", f.on_delete FROM sqlite_master m JOIN pragma_foreign_key_list(m.name) f "
         "WHERE m.type='table' AND f.\"table\"='sessions'").fetchall() if table != "messages"]
@@ -68,6 +88,35 @@ def leave_rows_behind(conn, session_ids: Iterable[str]) -> None:
         if conn.execute(f'SELECT 1 FROM "{table}" WHERE "{column}" IN (SELECT value FROM json_each(?)) LIMIT 1',
                         (listed,)).fetchone():
             raise sqlite3.IntegrityError(f"FOREIGN KEY constraint failed: {table}.{column} names a deleted session")
+
+
+def set_rows_aside(conn, session_id: str, *, from_id: int = 0, active_only: bool = False, cleared: bool = False,
+                   copied: bool = False) -> bool:
+    """Take the messages of *session_id*, a chat that lives on or whose id is to be free, from row *from_id* on away from
+    it, in a write that runs with ``foreign_keys=False`` -> whether there were any. No trigger and no index of the words is
+    involved, so this costs about 0.1 ms a row at 6 KB; ``drop_deleted_rows`` deletes them. *cleared*: their words leave
+    the search indexes too. *copied*: the files they name stay."""
+    aside = SET_ASIDE_PREFIX + (_CLEARED if cleared else "") + uuid.uuid4().hex
+    moved = conn.execute(f"UPDATE messages SET session_id=? WHERE session_id=? AND id >= ?{' AND active = 1' if active_only else ''}",
+                         (aside, session_id, from_id)).rowcount
+    if not moved:
+        return False
+    conn.execute("INSERT INTO state_meta(key,value) VALUES(?,?)", (DELETED_ROWS_PREFIX + aside, f"{moved}{FILES_SETTLED if copied else f' {session_id}'}"))
+    if active_only:  # what the trigger messages_display_identity_delete does for the copies that stay
+        conn.execute(
+            "UPDATE messages SET display_order = (SELECT MIN(peer.id) FROM messages AS peer WHERE peer.session_id = ?1 "
+            "AND (peer.active = 1 OR peer.compacted = 1) AND peer.display_identity = messages.display_identity) "
+            "WHERE session_id = ?1 AND (active = 1 OR compacted = 1) AND display_identity IN (SELECT display_identity "
+            "FROM messages WHERE session_id = ?2 AND display_identity IS NOT NULL)", (session_id, aside))
+    return True
+
+
+def drop_rows_set_aside(holder, budget_s: float = _ASIDE_BUDGET_S) -> None:
+    """After the commit of a write that called ``set_rows_aside``. It has succeeded, so nothing here fails it."""
+    try:
+        drop_deleted_rows(holder, budget_s)
+    except Exception as exc:  # health: allow BLE001 -- the next ticks go on, and say what stops them
+        logger.debug("replaced messages are not all out of the store yet: %s", exc)
 
 
 def owe_hooks(conn, session_ids: Collection[str], *, reason: str, primary: Optional[str] = None) -> None:
@@ -118,25 +167,69 @@ def settle_deletes(holder, session_ids: Iterable[str]) -> None:
         "DELETE FROM state_meta WHERE key=?", [(key,) for key, owed in _owed(holder, conn) if told.issuperset(owed.session_ids)]))
 
 
-def _next_due(conn, but: Collection[str] = ()) -> Optional[str]:
-    """The deleted chat with the fewest messages (its mark says how many it had), so that none waits behind a large one."""
+def while_gone(holder, session_ids: Sequence[SessionId], remove: Callable[[list[SessionId]], None]) -> None:
+    """Call *remove* with those of *session_ids* that no session has, inside the write that looked: an id can be used
+    again, and no session can take one while *remove* deletes the files that carry it."""
+    ids = list(session_ids)
+    for at in range(0, len(ids), _GONE_BATCH):
+        batch = ids[at:at + _GONE_BATCH]
+
+        def _do(conn) -> None:
+            taken = {row[0] for row in conn.execute(
+                "SELECT id FROM sessions WHERE id IN (SELECT value FROM json_each(?))", (json.dumps(batch),))}
+            if gone := [sid for sid in batch if sid not in taken]:
+                remove(gone)
+        holder._execute_write(_do)
+
+
+def retire_archives(holder, session_ids: Sequence[SessionId]) -> bool:
+    """Note what the messages of these deleted chats point at as candidates for removal, all of it at once: reading a long
+    chat takes seconds, so that is done off the write lock. Only a chat whose mark is still there is noted, and while it is
+    no session can take the id. One that a claim is on is left out: its rows note their files as they go, once the copy has
+    ended -> whether one of them has messages left."""
+    ids, left = list(session_ids), False
+    for at in range(0, len(ids), _GONE_BATCH):
+        batch = json.dumps([DELETED_ROWS_PREFIX + sid for sid in ids[at:at + _GONE_BATCH]])
+        with holder._read_ctx() as conn:
+            marks = conn.execute("SELECT key, value FROM state_meta WHERE key IN (SELECT value FROM json_each(?))", (batch,)).fetchall()
+            left = left or bool(marks)
+            found = [(key, value, archives_named(conn, "session_id=?", key[len(DELETED_ROWS_PREFIX):]))
+                     for key, value in marks if not str(value).endswith(FILES_SETTLED)]
+
+        def _do(conn) -> None:
+            for key, value, names in found:
+                if conn.execute("UPDATE state_meta SET value = value || ? WHERE key=? AND value=? AND NOT EXISTS "
+                                f"({copy_claims_sql('state_meta')})", (FILES_SETTLED, key, value)).rowcount:
+                    note_archives(conn, names)
+        if found:
+            holder._execute_write(_do)
+    return left
+
+
+def _next_due(conn, but: Collection[str] = (), *, claimed_too: bool = False) -> Optional[str]:
+    """The deleted chat with the fewest messages (its mark says how many it had), so that none waits behind a large one.
+    A session that is being written is none, unless *claimed_too*; nor is the one it is a copy of, nor what was
+    set aside from that one: those rows keep the files (archives, images) that the messages still to be written name."""
     row = conn.execute("SELECT key FROM state_meta WHERE key >= ? AND key < ? AND key NOT IN (SELECT ? || value FROM json_each(?)) "
+                       f"AND NOT EXISTS ({copy_claims_sql('state_meta')} AND CAST(c.value AS REAL) > ?) "
                        "ORDER BY CAST(value AS INTEGER), key LIMIT 1",
-                       (*prefix_range(DELETED_ROWS_PREFIX), DELETED_ROWS_PREFIX, json.dumps(list(but)))).fetchone()
+                       (*prefix_range(DELETED_ROWS_PREFIX), DELETED_ROWS_PREFIX, json.dumps(list(but)),
+                        float("inf") if claimed_too else time.time())).fetchone()
     return None if row is None else row[0][len(DELETED_ROWS_PREFIX):]
 
 
-def _trigger_needs_session(conn) -> bool:
-    """Whether the trigram index's delete trigger will pass over these rows: it asks the ``sessions`` row, which is
-    gone, whether they are indexed. The inline layout of older stores does not ask, and a damaged index has no trigger."""
-    trigger = conn.execute("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='messages_fts_trigram_delete'").fetchone()
+def trigram_needs_session(conn, event: str) -> bool:
+    """Whether the trigram index's *event* trigger will pass over rows without a session: it asks the ``sessions`` row
+    whether they are indexed. The inline layout of older stores does not ask, and a damaged index has no trigger."""
+    trigger = conn.execute("SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?", (f"messages_fts_trigram_{event}",)).fetchone()
     return trigger is not None and "FROM sessions" in trigger[0]
 
 
 class _Pass:
     """The chats one call failed on, which it leaves out from then on, and the one it is at."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, claimed_too: bool = False) -> None:
+        self.claimed_too = claimed_too
         self.failed: dict[str, Exception] = {}
         self.at: Optional[str] = None
 
@@ -144,12 +237,16 @@ class _Pass:
 def _step(conn, limit_s: float, run: _Pass) -> bool:
     """Delete rows for *limit_s* seconds, inside the caller's write transaction -> whether none is left."""
     deadline = time.monotonic() + limit_s
-    by_hand = _trigger_needs_session(conn)
-    while (session_id := _next_due(conn, run.failed)) is not None:
+    by_hand = trigram_needs_session(conn, "delete")
+    while (session_id := _next_due(conn, run.failed, claimed_too=run.claimed_too)) is not None:
         run.at = session_id
+        conn.execute("DELETE FROM state_meta WHERE key=?", (COPY_CLAIM_PREFIX + session_id,))  # its writer stops there
+        mark = conn.execute("SELECT value FROM state_meta WHERE key=?", (DELETED_ROWS_PREFIX + session_id,)).fetchone()[0]
+        files_stay = str(mark).endswith(FILES_SETTLED)
         while (row := conn.execute("SELECT id FROM messages WHERE session_id=? ORDER BY id LIMIT 1",
                                    (session_id,)).fetchone()) is not None:
-            retire_spillover(conn, row[0])
+            if not files_stay:
+                retire_spillover(conn, row[0])
             if by_hand:  # only a row the index holds: a rebuild since the delete has left it out
                 conn.execute(
                     "INSERT INTO messages_fts_trigram(messages_fts_trigram, rowid, content, tool_name) "
@@ -160,8 +257,10 @@ def _step(conn, limit_s: float, run: _Pass) -> bool:
                 return False
         conn.execute("DELETE FROM state_meta WHERE key=?", (DELETED_ROWS_PREFIX + session_id,))
         # Again: a pass over the log or the index since the delete did not see these rows go.
-        if conn.execute("SELECT 1 FROM state_meta WHERE key=? AND json_valid(value) AND json_extract(value, '$.deleted')",
-                        (RETIRED_PREFIX + session_id,)).fetchone():
+        if session_id.startswith(SET_ASIDE_PREFIX + _CLEARED):
+            mark_index_scrub_due(conn)
+        elif conn.execute("SELECT 1 FROM state_meta WHERE key=? AND json_valid(value) AND json_extract(value, '$.deleted')",
+                          (RETIRED_PREFIX + session_id,)).fetchone():
             mark_wal_scrub_due(conn)
             mark_index_scrub_due(conn)
     return True
@@ -169,7 +268,8 @@ def _step(conn, limit_s: float, run: _Pass) -> bool:
 
 def drop_all_deleted_rows(conn) -> None:
     """All of them in the caller's transaction, for a file no other process uses."""
-    while not _step(conn, 60.0, _Pass()):
+    run = _Pass(claimed_too=True)
+    while not _step(conn, 60.0, run):
         pass
 
 
@@ -209,6 +309,16 @@ def _steps(holder, budget_s: float, run: _Pass) -> tuple[int, bool]:
         time.sleep(took)  # off the write lock for as long as it was held
 
 
+def _why_stalled(holder, failure: Optional[Exception]) -> str:
+    if failure is not None:
+        return f"{type(failure).__name__}: {failure}"
+    if not _wal_is_long(holder):
+        return "other connections keep the store busy or the disk is short of room"
+    readers = " | ".join(wal_reader_lines(holder.db_path)) or "this system does not say which process"
+    return (f"a read that does not end keeps the {Path(f'{holder.db_path}-wal').stat().st_size >> 20} MB log from being "
+            f"emptied: {readers}")
+
+
 def drop_deleted_rows(holder, budget_s: float) -> Optional[bool]:
     """Take the rows deleted chats left behind out of the store for about *budget_s* seconds, half of them waiting ->
     True when that was the last one, False when some are left, None when there was none. A chat whose rows cannot be
@@ -223,11 +333,11 @@ def drop_deleted_rows(holder, budget_s: float) -> Optional[bool]:
         error = exc
     failure = error or next(iter(run.failed.values()), None)
     holder._deleted_rows_stalled = holder._deleted_rows_stalled + 1 if failure or not written else 0
-    if holder._deleted_rows_stalled == STALLED_CALLS:
+    if holder._deleted_rows_stalled >= STALLED_CALLS and time.monotonic() >= holder._deleted_rows_warn_at:
+        holder._deleted_rows_warn_at = time.monotonic() + STALLED_WARN_EVERY_S
         logger.warning("Messages of deleted sessions are still in %s: %d tries in a row did not take them all out (%s). No "
                        "list, search or resume shows them. It goes on trying",
-                       holder.db_path, STALLED_CALLS, f"{type(failure).__name__}: {failure}" if failure else
-                       "other connections keep the store busy or the disk is short of room")
+                       holder.db_path, holder._deleted_rows_stalled, _why_stalled(holder, failure))
     if error is not None or (done and failure is not None):
         raise failure
     return done

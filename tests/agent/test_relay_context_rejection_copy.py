@@ -34,7 +34,7 @@ def _drive(compression_attempts, *, shrinks=True, provider="claude-dtlr", error=
     printed = []
     agent = SimpleNamespace(
         model="claude-fable-5-2", log_prefix="", provider=provider, base_url=RELAY, tools=None, max_tokens=None,
-        _interrupt_requested=False, _adopt_nous_key_before_expiry=lambda: None,
+        _interrupt_requested=False, _fallback_chain=[], _context_refusal_route=None, _pinned_route_refused=False, _adopt_nous_key_before_expiry=lambda: None,
         context_compressor=SimpleNamespace(context_length=1_000_000),
         _flush_status_buffer=lambda: None, _persist_session=lambda *a, **k: None,
         _vprint=lambda msg, *a, **k: printed.append(str(msg)),

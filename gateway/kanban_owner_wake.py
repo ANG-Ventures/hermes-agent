@@ -30,8 +30,8 @@ default/aegis), these events enqueue one handoff turn into it:
 (g) ``home_moved`` to a session other than the one that moved it, whatever the card's status (t_acf9069c):
     one wake per move, deduped on the event id.
 
-A card homed to ``operator:<name>`` has no home session: its handbacks are turns in the subscribed session and its
-other events lines in that chat (``kanban_operator_home``, t_f4e8ecde).
+A card homed to ``operator:<name>`` has no home session: its handbacks are turns in the subscribed session, its other
+events lines in that chat, and with no chat subscribed they go to the agent inbox (``kanban_operator_home``).
 
 Not on: heartbeats, a review handback whose PR is green or pending (the merge
 pass owns it), a ``completed`` with no gated children (the digest covers it),
@@ -71,7 +71,9 @@ from typing import Any, Callable, Iterable, Mapping, Optional
 from gateway import kanban_notify_suppress as _ns
 from gateway import kanban_operator_home as _oph
 from gateway import kanban_wake_freshness as _fresh
+from gateway import kanban_owner_wake_rows as _rows
 from gateway import wake_digest
+from gateway.kanban_home_link import wake_mode
 from gateway.kanban_owner_wake_away import _lost_its_file, _RowByRow, _scan_boards, home_scan  # noqa: F401
 from hermes_cli.kanban_pr_status_kinds import prism_text as _prism_text, split_review
 
@@ -91,7 +93,7 @@ SCAN_KINDS = (
     "blocked", "stalled", "crashed", "gave_up", "timed_out", "reclaimed",
     "completed", "review_requested", "skipped_nonspawnable", "review_deadman",
     "mechanical_wake", "scheduled", "schedule_elapsed", "commented", "block_loop_detected",
-    "home_moved",
+    "home_moved", "changes_requested",
 )
 STUCK_KINDS = frozenset({"stalled", "crashed", "gave_up", "timed_out"})
 # Kinds the per-subscription notify+wake path turns into a wake. The owner-wake
@@ -220,27 +222,26 @@ def _legacy_block(payload: Optional[dict]) -> Optional[str]:
 
 def machine_comment(author: Any, actor_sid: Any, *, conn: sqlite3.Connection, task_id: str,
                     comment_id: Any, mode: str) -> bool:
+    """By the comment's stamp, read on this board only. Today's name rule answers without one (from before the switch,
+    or archived since), and for a worker not proven to be this card's own: nobody else reads that note."""
     from hermes_cli import kanban_actors
 
     if mode != "off" and comment_id:
         try:
-            # Read the exact columns on this board, not the archive. The public
-            # Comment model omits actor stamps; this accessor preserves them.
             from hermes_cli.kanban_archive_read import archived_comments
-
-            cid = int(comment_id)
-            row = archived_comments(conn, [cid]).get(cid, {})
+            # The public Comment model omits actor stamps; this accessor preserves them.
+            row = next(iter(archived_comments(conn, [int(comment_id)]).values()), {})
         except (sqlite3.Error, OverflowError, TypeError, ValueError):
             row = {}
         kind, proof = row.get("actor_kind"), row.get("actor_proof")
         if row.get("task_id") == task_id and kind in kanban_actors.KINDS and proof in kanban_actors.PROOFS:
-            typed = kind in ("automation", "worker") or proof in ("run", "cron")
+            typed = (proof == "cron" or (kind == "automation" and not row.get("via_child"))   # its child is not it
+                     or (proof == "run" and row.get("run_id") is not None))
             # An unproven operator claim cannot clear the legacy machine filter.
-            if typed or (kind != "unknown" and proof != "none"):
+            if typed or (kind not in ("unknown", "worker") and proof not in ("none", "run")):
                 if mode == "on":
                     return typed
-                legacy = _legacy_machine_comment(author, actor_sid)
-                if legacy != typed:
+                if (legacy := _legacy_machine_comment(author, actor_sid)) != typed:
                     logger.warning("record_mismatch name=actors key=%s comment=%s legacy=%s typed=%s",
                                    task_id, comment_id, legacy, typed)
                 return legacy
@@ -584,14 +585,14 @@ def _gh_json(path: str) -> Optional[Any]:
         return None
 
 
-def _gh_pages(path: str, key: str, max_pages: int = 10) -> Optional[list]:
+def _gh_pages(path: str, key: str, max_pages: int = 10, read: Any = None) -> Optional[list]:
     """Every ``key`` row across REST pages of ``path`` (per_page=100), or None when
-    any page is unreadable or the page cap is hit (a partial list is not a verdict).
+    any page is unreadable or the page cap is hit (a partial list is not a verdict). ``read``: default _gh_json.
     A head with >100 runs spills onto page 2+ (Prism P1)."""
     rows: list = []
     sep = "&" if "?" in path else "?"
     for page in range(1, max_pages + 1):
-        data = _gh_json(f"{path}{sep}per_page=100&page={page}")
+        data = (read or _gh_json)(f"{path}{sep}per_page=100&page={page}")
         if not isinstance(data, dict):
             return None
         batch = data.get(key) or []
@@ -701,11 +702,11 @@ def _superseded_suites(rows: list) -> frozenset:
         and int(r["id"]) < newest[(r.get("workflow_id"), r.get("event"))])
 
 
-def _workflow_runs(repo: str, sha: str) -> tuple[dict, frozenset]:
+def _workflow_runs(repo: str, sha: str, read: Any = None) -> tuple[dict, frozenset]:
     """(check_suite id -> (workflow id, event), superseded suite ids); ({}, {})
     when unreadable. A push run and a pull_request run of one workflow on one sha
     are separate checks, not re-runs."""
-    rows = [r for r in (_gh_pages(f"repos/{repo}/actions/runs?head_sha={sha}", "workflow_runs") or [])
+    rows = [r for r in (_gh_pages(f"repos/{repo}/actions/runs?head_sha={sha}", "workflow_runs", read=read) or [])
             if isinstance(r, dict) and r.get("check_suite_id") is not None]
     wf = {r["check_suite_id"]: (r.get("workflow_id"), r.get("event")) for r in rows}
     return wf, _superseded_suites(rows)
@@ -1139,8 +1140,8 @@ def scan(state: WakeState, now: float, pr_health: Optional[PrHealthFn],
             again = late.rows(state, slug, stop, kbn.rows_one_by_one(conn, one, ids=owed), owed=True) if owed else ()
             waits = False   # a new row failed: the new rows after it wait for it, the owed rows do not
             for r in late.in_turn(state, slug, fresh, again) if owed else fresh:
-                # The cursor moves past a row only once it is classified and
-                # queued; a failure leaves it for the next tick (Prism P1).
+                _oph.file_unread_event(kb, slug, r)     # never raises, holds nothing
+                # The cursor passes a row only once it is classified and queued; a failure leaves it for the next tick.
                 fkey = f"{slug}|{r['id']}"
                 passed = each is not None or int(r["id"]) <= cursor     # a row the cursor goes past, or went past
                 if waits and not passed:
@@ -1442,9 +1443,9 @@ class UnlistedOwner(RuntimeError):
     """No conversation for a legacy owner session key."""
 
 
-def take_owner(runner, entry, board, task_id, events, protected=()):
-    """Use the actual destination, including deadman reroutes and #alerts redirects. ``protected``: ids of events
-    that are news to the owner even where the notifier dropped them as its own echo."""
+def take_owner(runner, entry, board, task_id, events, **news):
+    """Use the actual destination, including deadman reroutes and #alerts redirects. ``news``: of
+    ``kanban_notify_suppress.news_after_notifier``."""
     from gateway.kanban_watchers_notifier import claimant_id
     from hermes_cli import conversations, kanban_wakes
 
@@ -1452,22 +1453,20 @@ def take_owner(runner, entry, board, task_id, events, protected=()):
     if not cid:
         raise UnlistedOwner("owner conversation not listed")
     return kanban_wakes.gateway_op("owner", board, task_id=task_id, recipient=cid,
-                                   events=events, boot_id=claimant_id(), protected=list(protected))
+                                   events=events, boot_id=claimant_id(), **news)
 
 
 def resolve_owner(store: Any, home_sid: str, read_row: Callable[[str], Optional[dict]],
-                  conversation_id: Optional[str] = None):
+                  conversation_id: Optional[str] = None, *, recorded: bool = False):
     """The live session-store entry that owns a card, or None.
 
     ``tasks.session_id`` is either a raw session id or (gateway-created cards)
     a session KEY. A raw id whose session was rotated (compression, /new)
     is followed through the state.db row's ``session_key``. Raises
-    ``kanban_home_route.SessionLookupError`` if state.db cannot be read."""
+    ``kanban_home_route.SessionLookupError`` if state.db cannot be read. ``recorded``: ``records.owed_wakes`` is *on*
+    where the board is (``kanban_home_link.wake_mode``)."""
     sid = (home_sid or "").strip()
-    from hermes_cli import record_switch
-
-    recorded = conversation_id and record_switch.mode("owed_wakes") == "on"
-    if store is None or (not recorded and (not sid or sid.startswith("operator:"))):
+    if store is None or (not (recorded and conversation_id) and (not sid or sid.startswith("operator:"))):
         return None
     if conversation_id:
         from gateway.kanban_home_route import recorded_chat
@@ -1512,7 +1511,7 @@ def subscription_entry(runner: Any, sub: dict) -> Any:
 
 
 def resolve_card_owner(kb: Any, runner: Any, card: dict, current: dict,
-                       read_row: Callable[[str], Optional[dict]]):
+                       read_row: Callable[[str], Optional[dict]], recorded: bool):
     """:func:`resolve_owner`, and for a needs_input block or a handback (t_f4e8ecde) of an ``operator:<name>`` card the
     live session of the chat that is subscribed to be woken (t_9d1c4129). Such a card has no session of its own, so
     when the contention gate sent the subscription's wake as a notify, the block reached nobody (t_b8cc2b1e,
@@ -1522,11 +1521,9 @@ def resolve_card_owner(kb: Any, runner: Any, card: dict, current: dict,
 
     from gateway import kanban_wake_defer as _defer
 
-    from hermes_cli import record_switch
-
     cid = None if card.get("recipient") else current.get("home_conversation_id")
-    entry = resolve_owner(getattr(runner, "session_store", None), card["home_sid"], read_row, cid)
-    if cid and entry is None and record_switch.mode("owed_wakes") == "on":
+    entry = resolve_owner(getattr(runner, "session_store", None), card["home_sid"], read_row, cid, recorded=recorded)
+    if cid and entry is None and recorded:
         from gateway.kanban_home_route import recorded_chat
 
         if (chat := recorded_chat(cid)) and chat.state == "live":
@@ -1681,9 +1678,8 @@ async def deliver_turn(runner: Any, entry: Any, text: str,
                        cards: Optional[list[dict]] = None) -> bool:
     """Enqueue one handoff turn into ``entry``'s session. Raises on no route.
 
-    Header: ``kanban wake · <sub> · <card>``; the sub-kind comes from the cards' item kinds/triggers
-    (``gateway.wake_kind.kanban_wake_sub``: a boomerang re-surface trigger reads ``boomerang``), the
-    card only when the turn carries exactly one.
+    Header: ``kanban wake · <sub> · <card>``: the sub-kind from the items' kinds/triggers
+    (``gateway.wake_kind.kanban_wake_sub``), the card only when the turn carries exactly one.
 
     Returns the adapter's admission receipt (``event._gateway_accepted is True``): False when the
     turn was not taken, e.g. a busy session whose queue is at ``_BUSY_QUEUE_MAX_PENDING``."""
@@ -1723,6 +1719,7 @@ async def deliver_turn(runner: Any, entry: Any, text: str,
             ),
             "kanban_owner_wake": True,
             **(wake_digest.mechanical_line_meta(_items, describe) if one else {}),
+            **wake_digest.child_read_meta(_items),
             # t_fae510f4 (Prism 9f4bb886b423): a turn made ONLY of review-deadman pages may be folded into
             # the card's queued wake; a mixed batch (or a boomerang re-surface of a deadman row) never is.
             **({"wake_deadman_only": True} if _items and all(
@@ -1748,26 +1745,30 @@ async def deliver_turn(runner: Any, entry: Any, text: str,
                                   or any(_fresh.closed_card_news(i.get("kind"), i.get("payload"))
                                          for i in c.get("items") or []),
                                   delegation_id=c.get("delegation_id"), status=statuses.get(c["task_id"]),
-                                  action=c.get("handback_action"), fork_died=bool(c.get("fork_died")))
+                                  action=c.get("handback_action"), fork_died=bool(c.get("fork_died")),
+                                  events=c.get("event_ids") or [i.get("event_id") for i in c.get("items") or []])
                 for c in cards or []
             ],
         },
     )
-    event._gateway_accepted = False
-    await adapter.handle_message(event)
-    return event._gateway_accepted is True
+    from gateway.wake import offer
+    return await offer(adapter, event)
 
 
-def _scan_inputs(mode, state, now, pr_health, default_health, runner):
+def _scan_inputs(state, now, pr_health, default_health, runner):
+    """``(board, mode)``: ``records.owed_wakes`` where the board is, which its home says with the scan. No board while
+    that is not known: a turn the other mode does not know of is sent twice."""
     from gateway import kanban_wake_defer
-    if mode == "on":    # a deferred wake is owned before the scan can claim its event
+    board = _scan_boards(state, now, pr_health, default_health, runner)
+    mode, known = wake_mode(runner)
+    if board is not None and mode == "on":    # a deferred wake is owned before this tick can claim its event
         kanban_wake_defer.prepare(runner)
-    return _scan_boards(state, now, pr_health, default_health, runner)
+    return (board if known else None), mode
 
 
-def _owner_of_items(kb, runner, card, current, read_row):
+def _owner_of_items(kb, runner, card, current, read_row, mode):
     card["items"] = _from_other_chats(card["items"])
-    return resolve_card_owner(kb, runner, card, current, read_row)
+    return resolve_card_owner(kb, runner, card, current, read_row, mode == "on")
 
 
 def _live_items(card, current, now):
@@ -1775,25 +1776,13 @@ def _live_items(card, current, now):
     # needs nothing from its owner any more.
     live = []
     for i in card["items"]:
-        stale = _fresh.is_stale_notice if i.get("kind") == "block_loop_detected" else _fresh.is_stale
-        if stale(current.get("status"), str(i.get("kind") or ""), i.get("payload")):
+        moot = i.get("kind") == "scheduled" and i.get("trigger") == TRIGGER_NEEDS_INPUT   # a deferred park's question
+        if _fresh.is_stale_item(current.get("status"), i, question_of_park=moot):
             _fresh.log_dropped(card["task_id"], str(i.get("kind")), i.get("event_ts"),
                                "owner-wake", current.get("status"), now)
         else:
             live.append(i)
     return live
-
-
-def _expire_held(state, key, now):
-    card = state.pending[key]
-    # Expire legacy items by their own age, never a fresh event with an old card.
-    fresh = [i for i in card.get("items") or [] if _Board.keeps(i, now)]
-    if len(fresh) != len(card.get("items") or []):
-        logger.warning("kanban owner-wake: dropping %d event(s) of %s held > %ds",
-                       len(card["items"]) - len(fresh), key, PENDING_MAX_AGE_SECONDS)
-        card["items"] = fresh
-    if not fresh:
-        state.pending.pop(key, None)
 
 
 async def _posted_as_lines(runner, state, key, card, current, now):
@@ -1818,12 +1807,12 @@ async def _claim_owner(runner, state, key, card, items, entry, mode, now, auto_o
         try:
             held = await asyncio.to_thread(take_owner, runner, entry, card["board"], card["task_id"],
                                            [(i["event_id"], i["kind"]) for i in items],
-                                           [i["event_id"] for i in items if i.get("trigger") in _ns.NEVER_SUPPRESS_TRIGGERS])
+                                           **_ns.news_after_notifier(items, state.red_seen))
         except Exception as exc:
             logger.exception("kanban owner-wake: cannot claim %s (%s)", key, exc)
             if mode == "on":
                 if isinstance(exc, UnlistedOwner):
-                    _expire_held(state, key, now)
+                    _rows.expire_held(runner, state, key, now)
                 return None
             held = {}
         if mode == "on":
@@ -1833,13 +1822,13 @@ async def _claim_owner(runner, state, key, card, items, entry, mode, now, auto_o
             if not items:
                 state.pending.pop(key, None)
                 return None
-        elif len(held or {}) != len(items):
-            logger.warning("record_mismatch name=owed_wakes key=%s owner claim differs", key)
         refs = list((held or {}).values())
     if items:
         before = items
         items = await _ah.owner_wake_filter(runner, card, items, entry, dispatch_on=auto_on)
         _log_needs_input_cut(key, before, items, "a boomerang-wake claim owns it")
+        if mode == "shadow" and any(str(i["event_id"]) not in (held or {}) for i in items):
+            logger.warning("record_mismatch name=owed_wakes key=%s owner claim differs", key)   # of what is left to send
         if refs:
             keep = {str(i["event_id"]) for i in items}
             handled = [ref for eid, ref in held.items() if eid not in keep]
@@ -1873,9 +1862,8 @@ async def tick(runner: Any, *, now: Optional[float] = None,
     now = time.time() if now is None else now
     if state is None:
         state = runner_state(runner)
-    from hermes_cli import conversations, record_switch, kanban_wakes
-    mode = record_switch.mode("owed_wakes")
-    board = await asyncio.to_thread(_scan_inputs, mode, state, now, pr_health, use_default_pr_health, runner)
+    from hermes_cli import conversations, kanban_wakes
+    board, mode = await asyncio.to_thread(_scan_inputs, state, now, pr_health, use_default_pr_health, runner)
     if board is None:
         await asyncio.to_thread(state.write_owner_wake_state, now)  # what the tick marked as held (board away)
         return 0
@@ -1896,7 +1884,7 @@ async def tick(runner: Any, *, now: Optional[float] = None,
     by_session: dict[str, tuple[Any, list[tuple[str, dict]]]] = {}
     for key, card in list(state.pending.items()):
         if mode != "on":
-            _expire_held(state, key, now)
+            _rows.expire_held(runner, state, key, now)
         if not card.get("items"):
             state.pending.pop(key, None)
             continue
@@ -1913,19 +1901,19 @@ async def tick(runner: Any, *, now: Optional[float] = None,
         if current is None or wake_off(current.get("body")):
             state.pending.pop(key, None)  # card gone, or opted out while held
             continue
-        card["items"] = _live_items(card, current, now)
+        card["items"] = await _rows.live_items(runner, card, current, now)
         # t_3151f3fd: a routed review_deadman keeps the recipient the producer resolved
         card["home_sid"] = card.get("recipient") or str(current.get("session_id") or "")
         card["title"] = next((x for x in (current.get("title"), card.get("title")) if x and isinstance(x, str)), "")  # no BLOB
         if not card["items"] or await _posted_as_lines(runner, state, key, card, current, now):
-            _expire_held(state, key, now)
+            _rows.expire_held(runner, state, key, now)
             continue
         try:
-            entry = await asyncio.to_thread(_owner_of_items, kb, runner, card, current, _hr.read_session_row)
+            entry = await asyncio.to_thread(_owner_of_items, kb, runner, card, current, _hr.read_session_row, mode)
             cid = None if card.get("recipient") else current.get("home_conversation_id")
             if cid and entry is None and await asyncio.to_thread(
                     _hr.owner_unsettled, getattr(runner, "session_store", None), cid, hosted, card, mode):
-                _expire_held(state, key, now)
+                _rows.expire_held(runner, state, key, now)
                 continue
         except (_hr.SessionLookupError, conversations.ConversationStoreUnavailable) as exc:
             logger.warning("kanban owner-wake: home of %s unknown (%s); retrying", key, exc)
@@ -1969,7 +1957,7 @@ async def tick(runner: Any, *, now: Optional[float] = None,
         # sent as a notify marks nothing, so the owner-wake still fires for it.
         before = items
         items = [i for i in items
-                 if not (mode != "on" and i["kind"] in CARRIED_KINDS
+                 if not (i["kind"] in CARRIED_KINDS
                          and is_carried(runner, card["board"], card["task_id"], i["event_id"],
                                         entry.origin, owner_profile))]
         _log_needs_input_cut(key, before, items, "the notifier's delivered wake carried it")

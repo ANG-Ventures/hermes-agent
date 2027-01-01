@@ -23,10 +23,12 @@ from __future__ import annotations
 
 import json
 import re
+from itertools import chain
 from typing import Optional
 
 from hermes_cli import kanban_actors
-from hermes_cli.kanban_identity import actor_answer, actor_evaluation, actor_mode, inherited_card
+from hermes_cli.kanban_identity import actor_answer, actor_evaluation, actor_mode, inherited_card, resolve_actor
+from hermes_cli.kanban_records_schema import label_was_the_rule
 
 # Statuses whose creation intent is "queue this for work". Only these are
 # overridden — an explicit ``blocked`` (the human-ops/R3 gate) or an already
@@ -129,7 +131,6 @@ def configured_default_assignee() -> str:
     return value.strip()
 
 
-@actor_evaluation()
 def resolve_worker_assignee(
     assignee: str, *, parent_lane: Optional[str] = None,
 ) -> tuple[str, Optional[dict], Optional[str]]:
@@ -192,7 +193,9 @@ def resolve_worker_assignee(
 # ---------------------------------------------------------------------------
 
 # Profiles that are a human/operator lane or a model's filler, never a worker
-# that the dispatcher can usefully spawn for a worker-created card.
+# that the dispatcher can usefully spawn for a worker-created card. A list of fillers, not of people: the actor registry
+# does not add to it. ``ace`` or ``agora`` is a name the worker chose, and is refused by ``dispatchable_assignee`` with
+# the lane to use, where a filler would silently become another worker's card.
 PLACEHOLDER_ASSIGNEES = RESERVED_WORKER_ASSIGNEES | frozenset({
     "apollo", "aegis", "human", "operator", "reviewer", "worker",
     "assignee", "tbd", "none", "null", "unassigned",
@@ -215,13 +218,7 @@ def is_placeholder_assignee(name: Optional[str]) -> bool:
     value = (name or "").strip().lower()
     if not value:
         return True
-    old = value in PLACEHOLDER_ASSIGNEES or value.startswith("human:")
-    mode = actor_mode()
-    if mode == "off" or old:
-        return old
-    actor = kanban_actors.resolve(value)
-    reserved = actor.kind in {"person", "operator_agent"} and not actor.spawnable
-    return actor_answer("placeholder", value, old, reserved, mode)
+    return value in PLACEHOLDER_ASSIGNEES or value.startswith("human:")
 
 
 class UnknownAssigneeRefused(ValueError, RuntimeError):
@@ -256,12 +253,27 @@ def body_needs_ruling(body: Optional[str]) -> bool:
     return bool(body) and bool(_NEEDS_RULING_RE.search(body))
 
 
+def _may_dispatch(conn, comment) -> bool:
+    """A ruling author's comment, read with ``records.actors`` on. Only direct proof counts: a scoped signing grant
+    never authorized dispatch, even if its signer is a ruling author.
+
+    No stamp at all is a comment from before comments were stamped: the label was the rule then, and stays it for that
+    comment. Only on the default board: any other may have been imported, and an archive's comments may have no stamp
+    either, so there a ruling needs proof."""
+    proof = comment["actor_proof"]
+    if proof is None:
+        return label_was_the_rule(conn, comment["id"])
+    return (
+        proof in ("gateway", "token") and kanban_actors.may_rule(resolve_actor(comment["author"]), proof))
+
+
+@actor_evaluation()
 def find_ruled_parent(conn, parents) -> Optional[dict]:
     """Return the first parent whose ruling is recorded, else None.
 
     A parent is ruled when (in order):
 
-    1. it carries a comment by an operator/Ace author (:data:`RULING_AUTHORS`);
+    1. it carries a comment by an operator/Ace author (:data:`RULING_AUTHORS`; see :func:`_may_dispatch`);
     2. it was itself minted under a ruled parent by THIS SAME worker run
        (sibling chains such as W4a -> W4b inherit the one ruling);
     3. it is ``ready``/``running`` -- unless it was minted by this rule, so a
@@ -283,23 +295,17 @@ def find_ruled_parent(conn, parents) -> Optional[dict]:
         fields = "id, author" if mode == "off" else "id, author, actor_proof"
         comments = conn.execute(
             f"SELECT {fields} FROM task_comments WHERE task_id = ? AND "
-            "lower(author) IN (" + ",".join("?" * len(authors)) + ") ORDER BY id",
+            "lower(author) IN (" + ",".join("?" * len(authors)) + ") ORDER BY id" + (" LIMIT 1" if mode == "off" else ""),
             (pid, *authors),
         )
         ruling = comments.fetchone()
         if ruling is not None and mode != "off":
-            proven = ruling
-            # Only direct proof counts here. A scoped signing grant never
-            # authorized dispatch, even if its signer is a ruling author.
-            while proven is not None and not (
-                proven["actor_proof"] in ("gateway", "token")
-                and kanban_actors.may_rule(kanban_actors.resolve(proven["author"]), proven["actor_proof"])
-            ):
-                proven = comments.fetchone()
+            proven = next((c for c in chain((ruling,), comments) if _may_dispatch(conn, c)), None)
             if mode == "on":
                 ruling = proven
             else:
-                actor_answer("ruling", pid, ruling["id"], proven["id"] if proven else None, mode)
+                actor_answer("ruling", ruling["author"].lower(), True, lambda: proven is not None, mode,  # noqa: B023 -- called at once
+                             about=f"parent={pid} comment={ruling['id']}")
         base = {"parent": row["id"], "parent_status": row["status"],
                 "parent_assignee": row["assignee"]}
         if ruling is not None:

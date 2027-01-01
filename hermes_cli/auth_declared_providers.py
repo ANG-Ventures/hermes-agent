@@ -36,6 +36,46 @@ def resolve_provider_base_url(provider_id: str, api_key: str, default: str, env_
     return default_api_key_base_url(api_key, default, env_url)
 
 
+# A pooled key of these stays on its row's URL. ``anthropic`` and ``azure-foundry`` have rules of their own; the model
+# lists of the rest never send a pooled key to an override, so there is no second host to agree with.
+POOLED_KEY_STAYS_ON_ROW = frozenset({
+    "anthropic", "azure-foundry", "deepinfra", "lmstudio", "tencent-tokenhub", "tencent-tokenplan"})
+# ``OPENAI_BASE_URL`` and ``OLLAMA_BASE_URL`` often name somebody else's server, not a place for a stored vendor key.
+_SHARED_URL_VARIABLE = frozenset({"ollama-cloud", "openai-api"})
+
+
+def pooled_key_base_url(provider_id: str, row_url: Any, api_key: str) -> str:
+    """The endpoint a pooled key of an API-key provider goes to, for a turn (first pick and rotation) and a model list.
+
+    ``hermes auth add`` stores the registry default on the row, which says nothing about this key. Only a row with
+    another URL is bound to it; the rest follow ``model.base_url``, then ``<PROVIDER>_BASE_URL``, then the provider's
+    rule for the key (``sk-kimi-`` is a Kimi Code key). Never probes: a Z.AI key uses the endpoint already detected."""
+    from hermes_cli.auth import PROVIDER_REGISTRY
+
+    row = str(row_url or "").strip()
+    pconfig = PROVIDER_REGISTRY.get(provider_id)
+    if pconfig is None or pconfig.auth_type != "api_key" or provider_id in POOLED_KEY_STAYS_ON_ROW:
+        return row
+    default = (pconfig.inference_base_url or "").rstrip("/")
+    if row.rstrip("/") not in ("", default):
+        return row
+    from hermes_cli.runtime_provider import _config_base_url_for_provider, _get_model_config
+    from hermes_cli.runtime_provider_custom import owned_config_url_credential
+
+    model_cfg = _get_model_config()
+    configured = _config_base_url_for_provider(model_cfg, provider_id)
+    if configured and configured != default:
+        # A relay whose ``providers:`` entry has its own key takes that key, never this one.
+        owned, _key = owned_config_url_credential(configured, model_cfg, provider_id, declaration_only=True)
+        if not owned:
+            return configured
+    env_url = "" if provider_id in _SHARED_URL_VARIABLE else provider_env_base_url(pconfig)
+    if provider_id == "zai" and not env_url:
+        from hermes_cli.auth_zai_kimi import detected_zai_endpoint
+        return detected_zai_endpoint(api_key) or default
+    return resolve_provider_base_url(provider_id, api_key, default, env_url, bundled_only=True).rstrip("/") or row
+
+
 def provider_env_base_url(pconfig: Any) -> str:
     if pconfig.id == "actual":
         from hermes_cli.config import read_raw_config

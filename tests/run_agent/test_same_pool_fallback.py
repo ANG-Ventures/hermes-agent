@@ -248,6 +248,7 @@ def _overflow_on_pinned_route(messages, anchor, caplog):
     agent = SimpleNamespace(
         model="claude-fable-5-2", log_prefix="", provider="claude-dtlr", base_url=_base("claude-dtlr"),
         tools=None, max_tokens=None, _usage_anchor=anchor, _fallback_activated=False,
+        _fallback_chain=[], _context_refusal_route=None, _pinned_route_refused=False,
         context_compressor=SimpleNamespace(context_length=1_000_000),
         _flush_status_buffer=lambda: None, _persist_session=lambda *a, **k: None,
         _vprint=lambda *a, **k: None, _buffer_vprint=lambda *a, **k: None,

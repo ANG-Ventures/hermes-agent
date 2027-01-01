@@ -1,9 +1,12 @@
 """Atomic, owner-only publication of backup archives."""
 import errno
+import json
 import os
 import re
+import shlex
 import shutil
 import stat
+import subprocess
 import time
 import zipfile
 import zlib
@@ -11,6 +14,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable, Optional
 
+from hermes_cli.backup_leased_staging import STAGING_MARK
 from hermes_cli.backup_staging import staged_backup_file
 from utils import fsync_directory
 
@@ -102,6 +106,7 @@ def publish_private_tree(staging_dir: Path, final_dir: Path) -> None:
     except OSError:
         shutil.rmtree(staging_dir, ignore_errors=True)
         raise
+    (staging_dir / STAGING_MARK).unlink(missing_ok=True)  # last: until then a killed run's folder is known by it
     os.replace(staging_dir, final_dir)
     fsync_directory(root)
     fsync_directory(root.parent)
@@ -200,3 +205,39 @@ def _atomic_output_path(final_path: Path, publish_path: Optional[Callable[[], Op
             os.replace(partial_path, destination)
             fsync_directory(destination.parent)
             fsync_directory(destination.parent.parent)  # the first backup may also create the directory
+
+
+def _census_gate(files_to_add, census_out: str, gate_cmd: Optional[str]) -> None:
+    """Write the would-carry census of THIS scan and let an external gate refuse the run before the zip opens.
+
+    t_5bea54fb: the fleet runner's growth tripwire used to walk the tree itself and then let this command walk it
+    again (>15 min each at load ~220). Reusing the scan's own list makes it one walk. Census shape (consumed by
+    fleet-backup-rehome scripts/lib/full-tier-preflight.py --census-json): {"files", "bytes", "dirs":
+    {"<dir, depth <= 2>": [files, bytes]}, "at"}. The gate is a command line run with no shell; its exit status
+    is propagated as this command's exit status when nonzero (75 = refused, EX_TEMPFAIL), and no archive is made.
+    """
+    dirs: dict = {}
+    files = size = 0
+    for abs_path, rel in files_to_add:
+        try:
+            st = os.lstat(abs_path)
+        except OSError:
+            continue
+        files += 1
+        size += st.st_size
+        parts = Path(rel).parts[:-1]
+        for d in range(min(2, len(parts)) + 1):
+            acc = dirs.setdefault("/".join(parts[:d]) or ".", [0, 0])
+            acc[0] += 1
+            acc[1] += st.st_size
+    tmp = f"{census_out}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"files": files, "bytes": size, "dirs": dirs, "at": int(time.time())}, f)
+    os.replace(tmp, census_out)
+    print(f"Census: {files} files, {size} bytes -> {census_out}")
+    if not gate_cmd:
+        return
+    rc = subprocess.run(shlex.split(gate_cmd), check=False).returncode
+    if rc != 0:
+        print(f"Census gate refused the backup (exit {rc}); no archive written.")
+        raise SystemExit(rc)

@@ -6,7 +6,7 @@ from contextvars import ContextVar
 from contextlib import AsyncExitStack, asynccontextmanager, nullcontext, suppress
 from dataclasses import replace
 
-from gateway import inbound_record
+from gateway import inbound_record, written
 from gateway.platforms.base_delivery_ledger import USER_STOP
 from gateway.platforms.event import MessageEvent, ProcessingOutcome
 from gateway.run_turn_setup_guard import TURN_MARKER_ATTRS
@@ -21,6 +21,7 @@ from agent.stream_diag import claimed_turn_trace
 from persistence.authority.vocabulary import ADMITTED_REQUEST_CONFLICT
 from persistence.core.errors import AuthorityRefusal
 from session_rules.automation import automation_descriptor
+from session_rules.origin import Part
 from hermes_cli.profile_env import is_process_home
 
 logger = logging.getLogger(__name__)
@@ -76,7 +77,9 @@ async def admit_message(authority, event):
         if exc.reason == 'runtime_draining' and runner._draining:
             # A restart's after-turn wait or a stop refused it before commit: the same notice the
             # in-process path gives, not a turn error that offers a /retry into the drain (#152410).
-            from gateway.drain_notice import drain_notice
+            from gateway.drain_notice import carry_silently, drain_notice
+            if await carry_silently(runner, event, runner._session_key_for_source(event.source)):
+                return None
             return drain_notice(runner, event, 'drain_rejected_new_work')
         if exc.reason == 'admission_conflict' and exc.field == ADMITTED_REQUEST_CONFLICT['field']:
             # The provider id is already admitted with other content (a redelivery of the same message
@@ -205,13 +208,16 @@ def require_no_external_drain(authority, ref, first):
 
 def resume_paused_drains(runner):
     """A restart was called off or an external drain lifted, and the other is not on: messages whose drain exited
-    for it are answered now, not at the chat's next message. No-op for a profile that is being retired."""
+    for it, or that were kept without a word meanwhile, are answered now, not at the chat's next message. No-op
+    for a profile that is being retired."""
+    from gateway.drain_notice import replay_carried
     from gateway.session_authorities import serving_authorities
     for authority in serving_authorities(runner):
         paused, authority.paused_by_drain = authority.paused_by_drain, {}
         for session_id, ref in paused.items():
             if session_id in authority.sessions:
                 authority._schedule(ref)
+    replay_carried(runner)
 
 
 def cancel_owed_reply(authority, route):
@@ -441,6 +447,9 @@ def pause_notice(authority, ref, reason):
         runner = getattr(authority, 'runner', None)
         if getattr(runner, '_external_drain_active', False) and not getattr(runner, '_draining', False):
             return '⏳ Hermes is paused for maintenance — your message is saved and will be answered when it is back.'
+        from gateway.drain_notice import restart_notices_off
+        if getattr(runner, '_draining', False) and restart_notices_off(runner, live.source):
+            return None
         return '⏳ Hermes is restarting — your message is saved and will be answered when it is back.'
     if reason == 'session_busy':
         # Transient: queued behind work already running on this conversation (a worker execution).
@@ -514,14 +523,16 @@ async def _execute_claimed(authority, ref, row):
     else:
         from gateway.session_ingress_media import restore_attachments
         text = row['payload']['text']
-        # The session may have opened before its chat was known to be shared: a wake came first, somebody joined.
-        source = inbound_record.share_as_stored(authority.runner, live.source)
+        source = await inbound_record.client_source(authority.runner, live)
         writers = {} if row_turn_author(local_policy, row) else inbound_record.client_writers(source, text)
         event = MessageEvent(text=text, source=source, message_id=row['admission_id'],
+                             wake_kind='goal' if row['payload'].get('cli_turn_v1', {}).get('goal_turn') else None,
                              **restore_attachments(row['payload']), **writers)
         if 'local_automation_v1' in row['payload']:
             from gateway.session_automation import restore_local_automation
             event = restore_local_automation(authority, ref, row)
+    from gateway.session_a2a import forward_author
+    event._written = written.claimed(row, forward_author(local_policy))
     # The claim passed the admission gate, which refuses once a drain begins: a wake claimed here was
     # receipted before any drain and is never re-sent, so a drain starting now runs it rather than
     # answering it with the drain notice and settling it completed unrun (#138123, authority route).
@@ -545,7 +556,8 @@ async def _execute_claimed(authority, ref, row):
         home = restore_provenance(authority.runner, event.source, provenance)
     from gateway.config import Platform
     from gateway.session_api_turn import api_execution, prepare_api_execution
-    from gateway.session_results import claimed_turn, execution_result
+    from gateway.session_results import claimed_turn, execution_result, stored_question
+    from gateway.session_unattended_unknown import continues_stored_question
     is_api = live.source.platform == Platform.API_SERVER
     if not (event.internal or is_api or live.source.platform == Platform.LOCAL):
         # The claim on a chat route (native or a viewer's submit): a /new before the turn resolves
@@ -569,6 +581,7 @@ async def _execute_claimed(authority, ref, row):
     captured = {}
     result_token = execution_result.set(captured)
     turn_token = claimed_turn.set([row['turn_id']] if row.get('turn_id') else None)
+    question_token = stored_question.set(continues_stored_question(row))
     token = executing_admission.set(True)
     # This drain, not the handler's unwind, releases the turn's crash marker (see below).
     event._turn_marker_handoff = True
@@ -585,6 +598,7 @@ async def _execute_claimed(authority, ref, row):
                     event.text = '\n'.join(part['text'] for part in prepared['content'] if part.get('type') == 'text')
                 event.allow_gateway_control = False
                 event.internal = True  # trust comes from the private binding and preclaim, never client JSON
+                event._written = (Part('client', None, event.text),)
             with _adapter_turn(authority.runner._adapter_for_source(event.source), event), \
                     _wait_evidence(authority, ref, row, live.source, event):
                 response = await authority.runner._handle_message(event)
@@ -633,6 +647,7 @@ async def _execute_claimed(authority, ref, row):
         executing_admission.reset(token)
         execution_result.reset(result_token)
         claimed_turn.reset(turn_token)
+        stored_question.reset(question_token)
         api_execution.reset(api_token)
         admission_author.reset(author_token)
         viewer_turn.reset(viewer_token)

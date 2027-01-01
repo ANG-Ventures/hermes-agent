@@ -203,6 +203,68 @@ def test_an_obligation_wake(store, decisions, monkeypatch):
     assert _released([event, event]) == [event, event] and lock.raised
 
 
+def _deadman_child_answers(env, action="surface", **verdict):
+    """A review_deadman claim whose child comes back with its finding: the real run_entry from there on."""
+    tid = boom._card(env)
+    boom._human_handback(tid, 3520)
+    boom._raw_event(tid, "review_deadman", {})
+    entry = boom._claimed_entry(env, tid, row="review_deadman", kind="review_deadman")
+    boom._run(env, entry, "completed", boom._verdict(entry, action, summary="the finding", **verdict))
+
+
+@pytest.mark.parametrize("fault,reads", [
+    ({}, 2),                                               # busy once: read again
+    ({"always": True}, 3),                                 # busy for good: the finding goes out without the read
+    ({"message": "unable to open database file"}, 1),      # does not pass by itself: the same, at once
+])
+def test_a_deadman_finding_survives_a_failed_owner_read(env, monkeypatch, fault, reads):
+    monkeypatch.setattr(ah.wake_queue, "_CHECK_RETRY_S", 0)
+    lock = LockedOnce(monkeypatch, "deadman_owner_acted", **fault)
+    _deadman_child_answers(env)
+    assert lock.seen.count("deadman_owner_acted") == reads
+    assert ["the finding" in t.text for t in env["adapter"].handled] == [True]
+    assert not [line for line in env["adapter"].sent if "failed" in line]
+
+
+@pytest.mark.parametrize("broken", ["open", "write"])
+def test_a_why_waits_finding_reaches_the_owner_when_the_board_cannot_take_it(env, monkeypatch, broken):
+    monkeypatch.setattr(ah.wake_queue, "_CHECK_RETRY_S", 0)
+    LockedOnce(monkeypatch, "deadman_owner_acted", always=True)
+    connect, write = kb.connect, ah._write_action
+
+    def no_open(*args, **kwargs):
+        if sys._getframe(1).f_code.co_name == "_execute_verdict":
+            raise sqlite3.OperationalError("unable to open database file")
+        return connect(*args, **kwargs)
+
+    def no_write(*_args):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(kb, "connect", no_open if broken == "open" else connect)
+    monkeypatch.setattr(ah, "_write_action", no_write if broken == "write" else write)
+    _deadman_child_answers(env, "comment_why_waits", why_waits={
+        "pr_state": "open, red on lint", "last_operator_action": "none", "flips_when": "lint is green"})
+    (turn,) = [t.text for t in env["adapter"].handled]
+    assert "the finding" in turn and "PR: open, red on lint" in turn and "flips when: lint is green" in turn
+
+
+def test_a_deadman_finding_is_still_dropped_when_the_retried_read_says_the_owner_acted(env, monkeypatch):
+    monkeypatch.setattr(ah.wake_queue, "_CHECK_RETRY_S", 0)
+    real = ah.deadman_owner_acted
+    calls = []
+
+    def acted(entry):
+        calls.append(entry)
+        if len(calls) == 1:
+            raise sqlite3.OperationalError("database is locked")
+        real(entry)
+        return True
+
+    monkeypatch.setattr(ah, "deadman_owner_acted", acted)
+    _deadman_child_answers(env)
+    assert len(calls) == 2 and env["adapter"].handled == []
+
+
 # An OperationalError that is not "busy" does not pass by itself: the wake goes on without the read, it never waits.
 _BROKEN = {"message": "unable to open database file", "always": True}
 
@@ -248,4 +310,4 @@ def test_a_restart_claim_whose_board_never_opens(env, monkeypatch):
     _settle(env)
     assert lock.raised, lock.seen
     assert [line for line in env["adapter"].sent if "boomerang-wake" in line] == [
-        f"boomerang-wake {tid}: helper cut by a gateway restart (retry spent); the wake was delivered to this session"]
+        f"boomerang-wake {tid}: helper cut by a gateway restart (retry spent); {boom.HANDED_OVER}"]

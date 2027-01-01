@@ -30,7 +30,7 @@ from gateway.owner_reach import Asked
 from gateway.platforms.base import _AUDIO_EXTS, BasePlatformAdapter
 from gateway.platforms.base_exec_approval import card_reason_with_why, ea_default_reason_text
 from gateway.run_config_loaders import ephemeral_prompt_for_turn
-from gateway.run_resume_evidence import ResumeEvidence, resume_evidence_history
+from gateway.run_resume_evidence import ResumeEvidence, continue_stored_question, resume_evidence_history
 from gateway.turn_context import TurnAbandoned, TurnContext, turn_abandoned
 from hermes_cli.config import cfg_get
 from hermes_cli.plugins_dispatch import stream_held
@@ -834,11 +834,11 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         # Bind policy synchronously before accepting steering; the async slot tracker
         # may still hold the previous context when this cached agent is reused.
         agent._gateway_receiving_turn_context = ctx
-        # A cached agent is still closed to steers from its previous turn (t_2b16f0e6); a steer
-        # that arrives now belongs to this turn, so reopen before the agent becomes reachable.
-        _open_steer = getattr(agent, "_open_steer", None)
-        if callable(_open_steer):
-            _open_steer()
+        # A cached agent is still closed to steers from its previous turn (t_2b16f0e6), and may carry
+        # a late message's interrupt of it: reopen and drop that before the agent becomes reachable.
+        _open = getattr(agent, "_open_for_next_turn", None)
+        if callable(_open) and _open():
+            logger.warning("an interrupt of the ended turn was dropped for %s", ctx.session_key)
         ctx.agent_holder[0] = agent  # interrupt support
         if self._approval_owner is not None:
             authority, owner_id, generation = self._approval_owner
@@ -1253,14 +1253,15 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             _uses_telegram_observed_group_context, build_resume_recovery_note)
         from gateway.auto_resume import _resume_reason_phrase, fallback_has_standing_work
         ctx = self._ctx
+        if continue_stored_question(self._runner, ctx, agent_history, agent):
+            return "", ctx.persist_user_timestamp
         persist_override: Optional[Any] = ctx.persist_user_message
         from gateway.session_cli_turn import cli_turn
         api_text = cli_turn(ctx.inbound_message_id).get('api_text')
         if api_text is not None:
             # The classic CLI's model-facing message (voice prefix, its own model-switch and
             # skills-reload notes); the admitted text stays the persisted user row.
-            clean_text = persist_override if persist_override is not None else ctx.message
-            persist_override = clean_text
+            persist_override = clean_text = persist_override if persist_override is not None else ctx.message
             ctx.message = api_text
         # Auto-continue: history ending with a tool result means the previous turn was cut off
         # (restart, crash, SIGTERM). Session-level resume_pending (drain-timeout shutdown) uses
@@ -1278,8 +1279,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         # interruption stamp): the transcript clock can be hours older for an active thread, and the
         # startup auto-resume turn has empty text, so gating on it alone yields a blank user message.
         mark_is_fresh = resume_pending and _is_fresh_gateway_interruption(
-            getattr(entry, "last_resume_marked_at", None), window_secs=window,
-        )
+            getattr(entry, "last_resume_marked_at", None), window_secs=window)
 
         def evidence() -> ResumeEvidence:
             if self._live_resume_history is not None:
@@ -1747,39 +1747,9 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         state = peek(key) if key else None
         return is_persistent_config(getattr(getattr(state, "conversation", None), "reasoning_override", None))
 
-    def _announce_chat_pin_mismatch(self, model, provider, result, final_response) -> None:
-        """One durable notice per emitted reply, including cross-session wakes; once per
-        fallback episode when the emitting session is the pinned one on its own fallback."""
-        from agent.chat_completion_helpers import chat_pin_own_fallback, format_chat_pin_notice
-        from gateway.response_filters import is_intentional_silence_agent_result, is_machinery_display_kind
-        if not final_response or is_intentional_silence_agent_result(
-            result, final_response, internal=is_machinery_display_kind(self._ctx.persist_user_display_kind),
-        ):
-            return
-        store = getattr(self._runner, "session_store", None)
-        if getattr(type(store), "lookup_chat_model_pin", None) is None:
-            return
-        try:
-            _, pin = store.lookup_chat_model_pin(self._ctx.source)
-            agent = (self._ctx.agent_holder or [None])[0]
-            own, label = chat_pin_own_fallback(
-                agent, pin, store.get_chat_model_pin(self._ctx.session_key)[1])  # ty: ignore[missing-union-attribute]  # checked store
-            notice = format_chat_pin_notice(model, provider, pin, reason=result.get("failure_reason"),
-                                            own_fallback=own, fallback_label=label)
-            # The pinned session's own fallback: once per episode, the 🔄 line
-            # already announced it (t_40a9186f: 8 notices in one night).
-            episode = (provider, model, (pin or {}).get("provider"), (pin or {}).get("model"))
-            if agent is not None:
-                if not notice:
-                    agent._chat_pin_notice_episode = None
-                elif own and getattr(agent, "_chat_pin_notice_episode", None) == episode:
-                    return
-                elif own:
-                    agent._chat_pin_notice_episode = episode
-            if notice:
-                self._status_callback_sync("info", notice)
-        except Exception:
-            logger.warning("Chat model-pin announcement failed", exc_info=True)
+    def _announce_served_route(self, model, provider, result, final_response) -> None:
+        from gateway.route_episode import announce_served_route
+        announce_served_route(self, model, provider, result, final_response)
 
     def _run_sync_scoped(self):
         """Executor-thread body of the turn; returns the gateway result dict.
@@ -1919,7 +1889,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         turn_trace_span("agent_build", _build_started, agent="cached" if reused_cached_agent else "built")
         turn_trace_mark("agent_ready")
         agent._pre_agent_fallback = bool(pending_fallback_notice)
-        agent._pre_agent_primary_route = primary_route
+        agent._pre_agent_primary_route, agent._pre_agent_away = primary_route, getattr(pending_fallback_notice, "away", None)
         # The displaced agent already announced this very fallback in-run: say it once.
         shown = getattr(self, "_displaced_agent", None)
         shown = getattr(shown, "_provider_fallback_active", False) is True and (getattr(shown, "provider", None),
@@ -2068,7 +2038,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             **usage,
             **({"persisted_turn": persisted_turn} if persisted_turn else {}),
         }
-        self._announce_chat_pin_mismatch(resolved_model, resolved_provider, result, final_response)
+        self._announce_served_route(resolved_model, resolved_provider, result, final_response)
         previewed = result.get("response_previewed", False)
         viewer_meta = {}
         if local_sinks is not None:

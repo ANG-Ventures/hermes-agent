@@ -18,6 +18,9 @@ _log = logging.getLogger(__name__)
 
 OPEN_STATES = ("owed", "deferred", "claimed")
 SETTLED_STATES = ("delivered", "handled", "dropped", "dead")
+#: Outcome of a delivered wake of the notifier that went to the card's home instead of the subscriber: the claim is an
+#: owner's, the turn is the notifier's.
+MOVED = "moved_to_home"
 
 
 @dataclass(frozen=True)
@@ -150,6 +153,13 @@ def _board_gone(board):
     return kb.board_archived(board, kb.read_board_metadata(board))
 
 
+def _board_slug(board):
+    """The name the board has now, or None when it is gone. A renamed board answers to its old names too."""
+    from hermes_cli import kanban_db as kb
+
+    return None if _board_gone(board) else kb.resolve_board_alias(board or kb.DEFAULT_BOARD)
+
+
 def gateway_op(action, board=None, **args):
     """Run the same transaction on the authoritative board for local and away gateways."""
     from hermes_cli import kanban_coordinator as coordinator, kanban_db as kb, kanban_db_connect as db
@@ -165,8 +175,9 @@ def gateway_op(action, board=None, **args):
             return None  # transient read errors must propagate
         with db.connect_closing(board=board, readonly=True) as conn:
             return _boom_read(conn, **args)
-    if action == "gone":
-        return _board_gone(board)
+    if action in ("gone", "slug"):
+        slug = _board_slug(board)
+        return slug is None if action == "gone" else slug
     if action == "pending":
         return _pending_rows(args["profile"])
     if action == "card":
@@ -201,7 +212,8 @@ def gateway_op(action, board=None, **args):
             return
         if action == "finish":
             for wid, gen, _ in args["refs"]:
-                settle(conn, wid, expected_gen=gen, state=args["state"], outcome=args["state"])
+                settle(conn, wid, expected_gen=gen, state=args["state"],
+                       outcome=args.get("outcome", args["state"]))
             return
         raise ValueError(action)
 
@@ -211,12 +223,14 @@ def _same_deferral(row, generation):
     return any(wid == row.id and gen == generation for wid, gen, _ in pending.get("wake_refs", ()))
 
 
-def _take(conn, action, *, task_id, boot_id, recipient=None, events=(), refs=(), protected=()):
-    for event_id in protected:
-        # The notifier took these for an echo and admitted no turn: they are the owner's still.
+def _take(conn, action, *, task_id, boot_id, recipient=None, events=(), refs=(), protected=(), red=()):
+    # The notifier took the protected ones for an echo and admitted no turn: they are the owner's still. Its wake for a
+    # red one did not say that the PR cannot land; the owner's own turn, once delivered, does.
+    for event_id, settled in [*((i, "state='dropped'") for i in protected),
+                              *((i, f"state='delivered' AND (holder='notifier' OR outcome='{MOVED}')") for i in red)]:
         conn.execute("UPDATE owed_wakes SET state='owed', gen=gen+1, holder=NULL, holder_boot_id=NULL, "
                      "claim_expires=NULL, outcome=NULL WHERE task_id=? AND cause_event_id=? AND recipient=? "
-                     "AND state='dropped'", (task_id, event_id, recipient))
+                     f"AND {settled}", (task_id, event_id, recipient))
     # Never split a coalesced payload between two deliveries. A live lease holds the batch.
     ids = {i for i, _ in events}
     wanted = {wid: gen for wid, gen, _ in refs}
@@ -267,12 +281,19 @@ def _import_identity(conn, row):
 _NO_ADDRESS = dict.fromkeys(("thread_id", "user_id", "user_id_alt", "notifier_profile", "scope_id"))
 
 
+def legacy_key(row):
+    """The session key of a payload's part that came without a record. Empty when a file from before that key was kept
+    has only the stored chat's: the subscription's address is what is left."""
+    return row.get("legacy_session_key", "" if "_wake_key" in row["sub"] else row.get("session_key")) or ""
+
+
 def import_pending(row, profile):
     # The conversation store belongs to the gateway, not the board coordinator.
     from hermes_cli import conversations, kanban_db_notify
 
     row = row.copy()  # publish only after commit
     sub = row["sub"] = dict(row["sub"])
+    row["legacy_session_key"] = legacy_key(row)     # the import ends has_legacy_wake, not the need for a route
     found, home = gateway_op("identity", row["board"], row=row)
     cid = sub.get("conversation_id") or found
     if not cid:
@@ -331,7 +352,10 @@ def _import_pending(conn, *, row, profile):
     return row
 
 
-def _boom_read(conn, *, profile, event=None, events=None):
+_BOOM_HOT = "holder='boomerang' AND state IN ('claimed','deferred','delivered','dead')"
+
+
+def _boom_read(conn, *, profile, closed=None, events=None):
     if events is not None:   # the comparison of shadow: one detail or None for each event asked for
         if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='boomerang_shadow'").fetchone():
             return [None] * len(events)
@@ -344,12 +368,24 @@ def _boom_read(conn, *, profile, event=None, events=None):
     marker = conn.execute("SELECT boards FROM boomerang_imports WHERE profile=?", (profile,)).fetchone()
     if not marker:
         return None
-    # A closed claim can be recorded beside a delivery that somebody else settled: by event, the holder is not asked.
-    where = ("json_extract(detail,'$.handbacks') IS NOT NULL AND task_id=? AND cause_event_id=?" if event else
-             "holder='boomerang' AND state IN ('claimed','deferred','delivered','dead')")
-    rows = conn.execute("SELECT id,gen,attempts,detail FROM owed_wakes WHERE "
-                        + where + " AND json_extract(detail,'$.gateway_profile')=?", (*(event or ()), profile))
-    return [json.loads(marker[0] or '[]') if marker else [], [[wid, gen, n, json.loads(detail)] for wid, gen, n, detail in rows]]
+
+    def rows(where, *args):
+        return [[wid, gen, n, json.loads(detail)] for wid, gen, n, detail in conn.execute(
+            "SELECT id,gen,attempts,detail FROM owed_wakes WHERE " + where
+            + " AND json_extract(detail,'$.gateway_profile')=?", (*args, profile))]
+
+    if closed is not None:   # the rows of each of these events
+        # A closed claim can be recorded beside a delivery that somebody else settled: the holder is not asked.
+        return [rows("json_extract(detail,'$.handbacks') IS NOT NULL AND task_id=? AND cause_event_id=?", *key)
+                for key in closed]
+    return [json.loads(marker[0] or '[]'), rows(_BOOM_HOT)]
+
+
+def _boom_hot(conn, profile):
+    """``(card, event)`` -> ``[id, gen]`` of what the rows still hold open for the helpers of *profile*."""
+    return {(task, event): [wid, gen] for task, event, wid, gen in conn.execute(
+        "SELECT task_id, cause_event_id, id, gen FROM owed_wakes WHERE " + _BOOM_HOT
+        + " AND json_extract(detail,'$.gateway_profile')=?", (profile,))}
 
 
 def _boom_recipient(conn, task, entry):
@@ -377,7 +413,9 @@ def _boom_write(conn, *, profile, boot, changes, importing=False, again=False, b
     if importing and not again and conn.execute("SELECT 1 FROM boomerang_imports WHERE profile=?", (profile,)).fetchone():
         return
     counts = dict(open=0, handbacks=0, dead_letters=0)
+    left = _boom_hot(conn, profile) if again else {}
     for task, event, ref, detail in changes:
+        ref = ref or left.pop((task, event), None)
         claim_data = detail.get('claim') or {}
         pending, dead = detail['handbacks'], detail['dead_letters']
         sample = claim_data or next(iter(pending.values() or dead.values()), {})
@@ -410,8 +448,10 @@ def _boom_write(conn, *, profile, boot, changes, importing=False, again=False, b
                 gen, state, holder, owner, old = conn.execute(
                     'SELECT gen,state,holder,holder_boot_id,detail FROM owed_wakes WHERE id=?', (wid,)).fetchone()
                 if importing and status == 'handled' and state in SETTLED_STATES:
-                    # History cannot reopen or replace a settled delivery. Its outcome is kept for who asks by event.
-                    conn.execute("UPDATE owed_wakes SET detail=? WHERE id=? AND detail IS NULL",
+                    # History cannot reopen or replace a settled delivery. Its outcome is kept for who asks by event;
+                    # what the detail of a settled wake says of its deferral has no reader any more.
+                    conn.execute("UPDATE owed_wakes SET detail=? WHERE id=? "
+                                 "AND json_extract(detail,'$.handbacks') IS NULL",
                                  (_json({**detail, 'gateway_profile': profile}), wid))
                     continue
                 mine = holder != 'boomerang' or json.loads(old or '{}').get('gateway_profile') == profile
@@ -436,6 +476,48 @@ def _boom_write(conn, *, profile, boot, changes, importing=False, again=False, b
                     (boot, status, attempt, 9223372036854775807 if status == 'claimed' else None,
                      due, sample.get('delegation_id'), sample.get('outcome'), _json(detail)), '1'):
             raise RuntimeError('stale boomerang generation')
+    for wid, gen in left.values():
+        # It ended while the files were the authority, and they have pruned it since.
+        detail = json.loads(conn.execute("SELECT detail FROM owed_wakes WHERE id=?", (wid,)).fetchone()[0])
+        detail.update(handbacks={}, dead_letters={})
+        if detail.get('claim'):
+            detail['claim']['state'] = 'terminal'
+        _cas(conn, wid, gen, "state='handled', claim_expires=NULL, not_before=NULL, detail=?", (_json(detail),), '1')
     conn.execute("INSERT INTO boomerang_imports VALUES (?,?,?) ON CONFLICT(profile) DO UPDATE "
                  "SET boards=excluded.boards WHERE excluded.boards IS NOT NULL",
                  (profile, _json(boards), _json(counts)))
+
+
+def older_gateways():
+    """``(running, older)``: the running gateways of this Hermes root on this computer, and those among them whose code
+    is older than the wake rows' code of this checkout or cannot be named. Such a gateway can take a helper's deferred
+    row and wake its chat a second time."""
+    import subprocess
+
+    from cron import lanes
+
+    tree = lanes._runtime_tree()
+    needed = subprocess.run(["git", "-C", str(tree), "log", "-1", "--format=%H", "--", "hermes_cli/kanban_wakes.py",
+                             "gateway/kanban_wake_rows.py"], capture_output=True, text=True, encoding="utf-8",
+                            check=True, timeout=lanes._GIT_TIMEOUT_S).stdout.strip()
+    running = lanes.host_gateways()
+    return running, [g for g in running if not lanes.code_contains_s1(g.code_sha, tree=tree, s1_sha=needed)]
+
+
+if __name__ == "__main__":
+    # Before ``records.owed_wakes`` leaves off: python -m hermes_cli.kanban_wakes
+    import subprocess
+
+    from cron.lanes import home_label
+    from hermes_constants import get_default_hermes_root
+
+    try:
+        running, older = older_gateways()
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise SystemExit(f"not checked, keep records.owed_wakes as it is: {exc}") from exc
+    for g in older:
+        print(f"{home_label(g.home)} (pid {g.pid}) runs {g.code_sha or 'unknown code'}: restart it on this checkout first")
+    print("keep records.owed_wakes as it is" if older else
+          f"{len(running)} running gateway(s) under {get_default_hermes_root()} on this computer, "
+          "each with the code of the wake rows")
+    raise SystemExit(bool(older))

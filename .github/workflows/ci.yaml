@@ -131,12 +131,17 @@ permissions:
 # rerun cannot kill this child mid-flight.
 # Release (workflow_call with inputs.release) never cancels and never gets
 # cancelled: its group is github.run_id. PRs collapse per-PR; pushes use the
-# ref as before, except push:main under vars.CI_MAIN_GROUP_PER_SHA == 'true':
-# one group per sha (hermes-home#5880/#5942 shape). One shared `main` group
-# keeps ONE pending run, so a third push replaced the second (mirror run
-# 40124835454 @83bf634c, cancelled with 0 jobs) and main shas went ungraded.
+# ref as before: push:main is ONE group, so 1 run plus 1 pending, and a newer push
+# replaces the pending one (cancelled with 0 jobs). A push never cancels a started
+# run; one that ends `cancelled` with jobs had a job hit its timeout.
+# The next run tests a tree holding every replaced commit, and all-checks-pass
+# lists them ("Name the main commits this run grades"). Measured 2026-12-30
+# (t_3d6730bd): a main run is ~1,000 runner-minutes (~70 on macOS) and main takes
+# up to 230 pushes a day, so one run per push does not fit the hosted runners.
+# vars.CI_MAIN_GROUP_PER_SHA == 'true' (one group per sha) was only ever set on
+# the retired mirror hermes-agent-ci; it is unset here on purpose.
 # The nested workflows key push:main by run_id, so concurrent main runs do not
-# cancel each other's children. Rollback: delete the repo variable.
+# cancel each other's children.
 concurrency:
   group: ci-${{ inputs.release == true && github.run_id || (github.event_name == 'pull_request' && github.event.pull_request.number || (github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.CI_MAIN_GROUP_PER_SHA == 'true' && github.sha || github.ref)) }}
   # Cancel superseded runs on BOTH pull_request and merge_group.
@@ -189,11 +194,12 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
-    # Ask for the less busy hosted label on same-repo PRs (t_1dd50111).
+    # Ask for the less busy hosted label on same-repo PRs (t_1dd50111) and main pushes:
+    # main's detect waited 30 min p50, 86 max on ubuntu-latest, a PR's 0.2 and 6 (t_dd31f307).
     # This shares the plan's concurrency cap; CI_DETECT_LEGACY=1 restores latest.
     runs-on: >-
       ${{ (github.event_name == 'push' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_PLUMBING_RUNNER && fromJSON(vars.CI_PLUMBING_RUNNER)
-          || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && vars.CI_DETECT_LEGACY != '1' && 'ubuntu-24.04')
+          || ((github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_DETECT_LEGACY != '1' && 'ubuntu-24.04')
           || 'ubuntu-latest' }}
     timeout-minutes: 10
     outputs:
@@ -208,6 +214,7 @@ jobs:
       bootstrap: ${{ steps.gate-lanes.outputs.bootstrap }}
       desktop_updater: ${{ steps.gate-lanes.outputs.desktop_updater }}
       os_tests: ${{ steps.gate-lanes.outputs.os_tests }}
+      macos_tests: ${{ steps.gate-lanes.outputs.macos_tests }}
       rust: ${{ steps.gate-lanes.outputs.rust }}
       docker_meta: ${{ steps.gate-lanes.outputs.docker_meta }}
       mcp_catalog: ${{ steps.gate-lanes.outputs.mcp_catalog }}
@@ -260,7 +267,7 @@ jobs:
         # push has an empty diff (every lane on): a PR run is never the only
         # gate (t_e8c5045e).
         #
-        # os_tests (the macOS + Windows unit lanes in tests-os.yml) is the same
+        # os_tests and macos_tests (the Windows and macOS unit lanes in tests-os.yml) are the same
         # shape: path-gated on pull_request, forced on for every other event
         # (t_04d4944a). vars.CI_PR_OS_TESTS=on forces it on PRs too.
         #
@@ -315,7 +322,12 @@ jobs:
           # (t_04d4944a). merge_group and push always run them; rollback:
           # vars.CI_PR_OS_TESTS=on runs them on every PR again.
           if os.environ['EVENT_NAME'] != 'pull_request' or os.environ['PR_OS_TESTS'] == 'on':
-              values['os_tests'] = 'true'
+              values['os_tests'] = values['macos_tests'] = 'true'
+          else:
+              # 5 macOS jobs at once for the whole org: PRs took 89% of their minutes and main
+              # waited 2.5 h (t_dd31f307). A PR runs them only when its diff names macOS.
+              # Empty from a base classifier without the lane: off.
+              values['macos_tests'] = values.get('macos_tests') or 'false'
           # Hosted macOS/Windows jobs (tests-os, install.ps1 protocol surface).
           # CI_HOSTED_OS_JOBS=off on the private mirror, which has no hosted
           # billing and no self-hosted macOS/Windows class: those jobs otherwise
@@ -634,12 +646,14 @@ jobs:
       # (tests/test_desktop_update_windows_*.py) only when that surface
       # changed; unit-level platforms("windows") tests run whenever os_tests is on.
       desktop_updater: ${{ needs.detect.outputs.desktop_updater == 'true' }}
-      # The unit-level macOS/Windows jobs. Off on a PR whose diff does not
+      # The unit-level Windows job. Off on a PR whose diff does not
       # touch the host-OS surface (scripts/ci/classify_changes.py::_is_os_tests_path);
       # always on for merge_group and push.
       # desktop_updater too: os-tests is the only job that reads it, so a TypeScript-only
       # change to the hand-off's marker / result readers would otherwise run nothing here.
       os_tests: ${{ needs.detect.outputs.os_tests == 'true' || needs.detect.outputs.desktop_updater == 'true' }}
+      # The macOS jobs: on a PR only when the diff names macOS (_is_macos_tests_path).
+      macos_tests: ${{ needs.detect.outputs.macos_tests == 'true' }}
       e2e: ${{ needs.detect.outputs.e2e == 'true' }}
       e2e_upgrade: ${{ needs.detect.outputs.windows_install == 'true' }}
       strict_acceptance: ${{ inputs.strict_acceptance || '' }}
@@ -865,6 +879,17 @@ jobs:
           if [ "$RELEASE" = true ]; then
             python3 scripts/ci/required_results.py --release < "$RUNNER_TEMP/needs.json"
           fi
+
+      - name: Name the main commits this run grades
+        # Pushes that landed while the previous main run was going were cancelled with
+        # 0 jobs; this run is their grade. Advisory: it never changes the verdict.
+        if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: python3 scripts/ci/main_grade_range.py "$GITHUB_RUN_ID" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Fail on skipped required tests
         # tests.yml reports success when its inner jobs were skipped; `missing` names them.

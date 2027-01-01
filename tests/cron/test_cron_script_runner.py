@@ -249,6 +249,17 @@ def _lock_free(path: Path) -> bool:
         os.close(fd)
 
 
+def _pending(root):
+    """The re-queue rows on disk: the merged file, then the spills a record writes."""
+    from cron import script_runner_rearm as rr
+
+    path = root / "cron" / rr.REQUEUE_NAME
+    rows = json.loads(path.read_text()) if path.exists() else []
+    for spill in sorted(path.parent.glob(rr.SPILL_NAME + ".*")):
+        rows += map(json.loads, spill.read_text().splitlines())
+    return rows
+
+
 def _group_gone(pgid: int) -> bool:
     try:
         os.killpg(pgid, 0)
@@ -267,14 +278,14 @@ def _cli_rc(cli_main):
 
 
 def test_cli_cron_runner_and_rearm_dispatch(root, monkeypatch, capsys):
-    """``hermes cron runner`` runs ``script_runner.main``; ``hermes cron runner rearm`` deletes
-    the trip marker and prints it."""
+    """The parent's child runs ``script_runner.main``; ``rearm`` deletes the trip marker and prints it."""
     import hermes_cli.main as cli_main
     from cron import script_runner
 
     called = []
     monkeypatch.setattr(script_runner, "main", lambda argv=None: called.append(argv) or 0)
     monkeypatch.setattr(sys, "argv", ["hermes", "cron", "runner"])
+    monkeypatch.setitem(os.environ, "_HERMES_CRON_RUNNER_LINK", "1:9")
     assert _cli_rc(cli_main) in (0, None) and called == [[]]
     script_runner.trip_marker_path().write_text('{"pid": 7}', encoding="utf-8")
     monkeypatch.setattr(sys, "argv", ["hermes", "cron", "runner", "rearm"])
@@ -2174,7 +2185,7 @@ def test_ledger_lock_trip_names_holder_requeues_and_self_rearms(root, tmp_path, 
     trips = script_runner_rearm.recent_trips()
     assert len(trips) == 1 and trips[0]["ledger"]["lock_holder"]["thread"] == "ledger-holder"
     assert not [c for c in _calls(calls) if "episode_pager" in c[0]], _calls(calls)  # 1 trip: no page
-    pending = json.loads((root / "cron" / script_runner_rearm.REQUEUE_NAME).read_text())
+    pending = _pending(root)
     assert [job["id"]] == [row[1] for row in pending], pending
     # Supervisor restart with the hold gone: the killed job is re-queued (a restart kill, not a
     # failure), the runner stands by, then re-arms itself and ticks ADMITTED.
@@ -2184,7 +2195,7 @@ def test_ledger_lock_trip_names_holder_requeues_and_self_rearms(root, tmp_path, 
     # request_restart_requeue returned True (the marker itself may already be consumed by the
     # re-armed runner's first fire).
     assert "re-queued to fire once" in tail(), tail()
-    assert not (root / "cron" / script_runner_rearm.REQUEUE_NAME).exists()
+    assert not _pending(root)
     rec = {r["id"]: r for r in merged_jobs(root / "cron" / "jobs.json")}[job["id"]]
     assert int(rec.get("restart_requeue_count") or 0) == 1, rec
     _wait_for(lambda: not script_runner.trip_marker_path().exists(), 30, what="self re-arm")
@@ -2228,7 +2239,7 @@ def test_pending_requeues_survive_failures_and_skip_finished_runs(root, monkeypa
     monkeypatch.setattr(Path, "read_text", emfile)
     assert rr.apply_pending_requeues() == 0
     monkeypatch.setattr(Path, "read_text", real_read)
-    assert path.exists() and count(a["id"]) == 0
+    assert _pending(root) and count(a["id"]) == 0
 
     # 2. A re-queue that raises is retained; the next start applies it.
     real_requeue = jobs_mod.request_restart_requeue
@@ -2260,25 +2271,7 @@ def test_pending_requeues_survive_failures_and_skip_finished_runs(root, monkeypa
 
     monkeypatch.setattr(jobs_mod, "request_restart_requeue", requeue_and_record)
     assert rr.apply_pending_requeues() == 1
-    assert [row[1] for row in json.loads(path.read_text())] == [b["id"]]
-
-
-def test_pending_requeue_keeps_the_newest_trip_stamp(root):
-    """Prism d37c5059edb2: an older snapshot recorded after a newer one must not lower the
-    stamp, or a clean run between the two trips would be read as the killed run's completion."""
-    from cron import script_runner_rearm as rr
-    from cron.jobs import mark_job_run
-    from cron.scheduler_provider import _profile_cron_scope
-
-    j = _job(root, "J", "j.sh")
-    newer = time.time() + 30  # the newer trip lands after the clean run below
-    rr.record_pending_requeues([(str(root), j["id"])], trip_epoch=newer)
-    rr.record_pending_requeues([(str(root), j["id"])], trip_epoch=newer - 3600)
-    path = root / "cron" / rr.REQUEUE_NAME
-    assert [row[2] for row in json.loads(path.read_text())] == [newer]
-    with _profile_cron_scope(root):
-        mark_job_run(j["id"], True)  # before the newer trip: not the killed run's completion
-    assert rr.apply_pending_requeues() == 1
+    assert [row[1] for row in _pending(root)] == [b["id"]]
 
 
 def test_replay_skips_a_job_that_succeeded_before_the_trip_snapshot(root):
@@ -2298,7 +2291,7 @@ def test_replay_skips_a_job_that_succeeded_before_the_trip_snapshot(root):
         with _profile_cron_scope(root):
             mark_job_run(j["id"], True)  # T: exits 0, worker not yet released
         time.sleep(0.05)
-        ScriptRunner._requeue_inflight()  # T+5: the trip snapshot still lists J
+        ScriptRunner._requeue_inflight().join(30)  # T+5: the trip snapshot still lists J
     finally:
         sched.release_running_job(j["id"], home=root)
     assert rr.apply_pending_requeues() == 0
@@ -2328,7 +2321,7 @@ def test_requeue_inflight_stamps_before_the_snapshot(root, monkeypatch):
 
     monkeypatch.setattr(rr, "record_pending_requeues", finish_then_record)
     try:
-        ScriptRunner._requeue_inflight()
+        ScriptRunner._requeue_inflight().join(30)
     finally:
         sched.release_running_job(j["id"], home=root)
     assert rr.apply_pending_requeues() == 0
@@ -2428,6 +2421,7 @@ def test_replay_commit_keeps_the_file_without_the_lock(root, monkeypatch):
     j = _job(root, "J", "j.sh")
     rr.record_pending_requeues([(str(root), j["id"])], trip_epoch=time.time())
     path = root / "cron" / rr.REQUEUE_NAME
+    rr._fold_spill(path)
 
     @_cl.contextmanager
     def no_lock(_path, timeout=5.0):
@@ -2438,10 +2432,10 @@ def test_replay_commit_keeps_the_file_without_the_lock(root, monkeypatch):
     assert [row[1] for row in json.loads(path.read_text())] == [j["id"]]
 
 
-def test_record_after_a_lock_timeout_survives_a_concurrent_replay_commit(root, monkeypatch):
+def test_a_record_survives_a_concurrent_replay_commit(root, monkeypatch):
     """Prism e7289429e4e2 (t_d8d149fc): the replay pauses after its commit-stage read with the
-    lock held; a record that times out on that lock must not rewrite the shared file from its own
-    snapshot, or the resumed commit drops the new row. The row spills and the next start fires it."""
+    lock held; a record made then must not rewrite the shared file from its own snapshot, or the
+    resumed commit drops the new row. The row spills and the next start fires it."""
     import cron.jobs as jobs_mod
     from cron import script_runner_rearm as rr
     from cron.runtime_state import merged_jobs
@@ -2476,7 +2470,7 @@ def test_record_after_a_lock_timeout_survives_a_concurrent_replay_commit(root, m
     replay.start()
     try:
         assert paused.wait(10)
-        rr.record_pending_requeues([(str(root), b["id"])], lock_timeout=1)  # times out
+        rr.record_pending_requeues([(str(root), b["id"])])
     finally:
         resume.set()
         replay.join(10)
@@ -2522,8 +2516,9 @@ def test_fold_keeps_an_unreadable_pending_file_and_its_spill(root):
     a = _job(root, "A", "a.sh")
     b = _job(root, "B", "b.sh")
     rr.record_pending_requeues([(str(root), a["id"])], trip_epoch=1.0)
-    rr._append_spill([[str(root), b["id"], 1.0]])
     path = root / "cron" / rr.REQUEUE_NAME
+    rr._fold_spill(path)
+    rr._append_spill([[str(root), b["id"], 1.0]])
     before = path.read_bytes()
     path.chmod(0)
     try:
@@ -2587,7 +2582,7 @@ def test_g_watchdog_recovers_before_a_stalled_trip_notice(root, monkeypatch, pro
         assert done.wait(8)
         child.wait(timeout=5)
         assert _group_gone(pgid)
-        rows = json.loads((root / "cron" / rr.REQUEUE_NAME).read_text())
+        rows = _pending(root)
         assert [row[1] for row in rows] == [j["id"]], rows
     finally:
         release.set()

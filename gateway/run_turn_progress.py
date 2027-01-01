@@ -12,11 +12,12 @@ from contextlib import suppress
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
+from agent.fallback_notice import FALLBACK_STATUS_KIND
 from agent.i18n import t
 from agent.interrupt_compat import _accepts_keyword
-from agent.notice_text import NoticeKind, notice_kind
+from agent.notice_text import NoticeKind, notice_kind, route_status_kind
 from agent.replay_cleanup import strip_stale_dangerous_confirmations
-from gateway import early_tool_line
+from gateway import early_tool_line, route_episode
 from gateway.config import Platform
 from gateway.media_repair import repair_explicit_computer_use_media_paths
 from gateway.platforms.base import BasePlatformAdapter, SendResult
@@ -322,7 +323,8 @@ class GatewayTurnProgressMixin:
                     duration_seconds=kwargs.get("duration_seconds"), failure_reason=kwargs.get("failure_reason"),
                 )
                 render_notification(
-                    lambda: self._schedule(self._runner._deliver_platform_notice(ctx.source, line), "subagent failure notice scheduling error"),
+                    lambda: self._schedule(self._runner._deliver_platform_notice(ctx.source, line, kind=f"subagent {status}"),
+                                           "subagent failure notice scheduling error"),
                     platform=ctx.source.platform, user_config=ctx.user_config, source=ctx.source)
         except Exception:
             logger.debug("subagent failure notice failed", exc_info=True)
@@ -1482,28 +1484,39 @@ class GatewayTurnProgressMixin:
         """Queue a route-change line the adapter failed to send. Best-effort: never raises."""
         try:
             from gateway.route_notice_outbox import default_outbox
+            ctx = self._ctx  # ty: ignore[missing-attribute]  # TurnRunner sets it
             default_outbox().enqueue(
-                self._route_notice_chat_key(), message, self._ctx._status_thread_metadata, event_type=event_type,
+                self._route_notice_chat_key(), message, ctx._status_thread_metadata, event_type=event_type,
+                owner=ctx.session_key or "",
             )
         except Exception:
             logger.debug("route notice enqueue failed", exc_info=True)
 
-    def _flush_route_notice_outbox(self) -> int:
+    def _flush_route_notice_outbox(self, *, episode: bool = False) -> int:
         """Redeliver queued route-change lines for this chat, oldest first, each marked delayed. A
-        failed redelivery goes back on the queue. Returns the number scheduled. Never raises."""
+        failed redelivery goes back on the queue. Returns the number scheduled. Never raises.
+
+        A line that says the session IS off its route waits for the turn end that knows whether it still
+        is: ``episode`` sends this session's (gateway/route_episode.py), every other flush leaves them."""
         from gateway.run import _send_or_update_status_coro, safe_schedule_threadsafe
         ctx = self._ctx
         try:
             from gateway.route_notice_outbox import default_outbox, delayed_text
             outbox = default_outbox()
             key = self._route_notice_chat_key()
-            if not outbox.pending(key):
+            owner = ctx.session_key or ""
+
+            def _due(entry) -> bool:
+                departure = route_episode.is_departure_line(str(entry.get("message") or ""))
+                return departure and entry.get("owner") == owner if episode else not departure
+
+            if not any(map(_due, outbox.pending(key))):
                 return 0
             adapter = self._status_adapter_now()
             if not adapter:
                 return 0
             scheduled = 0
-            for entry in outbox.take(key):
+            for entry in outbox.take(key, due=_due):
                 text = delayed_text(str(entry.get("message") or ""), float(entry.get("dropped_at") or time.time()))
                 fut = safe_schedule_threadsafe(
                     _send_or_update_status_coro(
@@ -1658,10 +1671,12 @@ class GatewayTurnProgressMixin:
         def present():
             if local_viewer_turn(self):
                 from agent.conversation_compression import compaction_status_kind
-                self._publish_execution("status.update", {"kind": compaction_status_kind(event_type, message),
-                                                          "text": prepared})
+                status_kind = compaction_status_kind(route_status_kind(event_type, message), message)
+                self._publish_execution("status.update", {"kind": status_kind, "text": prepared})
                 if is_route_change:
                     outcome[0] = True
+                if event_type == FALLBACK_STATUS_KIND:
+                    route_episode.pre_agent_notice_sent(ctx.agent_holder[0], None)
                 return
             # Through the runner's ``_schedule`` seam (upstream's shape; tests patch it), not a
             # direct safe_schedule_threadsafe.
@@ -1677,6 +1692,8 @@ class GatewayTurnProgressMixin:
                 return
             if is_route_change or ctx._cleanup_progress:
                 fut.add_done_callback(_track_status_result)
+            if event_type == FALLBACK_STATUS_KIND:
+                route_episode.pre_agent_notice_sent(ctx.agent_holder[0], fut)
             if is_route_change:
                 outcome[0] = True
         render_notification(present, platform=ctx.source.platform, user_config=ctx.user_config, source=ctx.source,

@@ -22,6 +22,7 @@ from agent.message_sanitization import close_interrupted_tool_sequence
 from agent.repetition_guard import is_repetition_dominated
 from agent.turn_api_call import stop_thinking_spinner
 from agent.turn_failure_copy import content_policy_copy, provider_label_for, site_copy, stamp_failure
+from agent.turn_interrupt_exit import save_unfinalized_turn, unfinalized_result
 from agent.route_verdicts import count_failed_route_attempt
 from agent.turn_retry_state import RouteAttemptTally, TurnRetryState
 from agent.usage_pricing import normalize_usage
@@ -177,7 +178,7 @@ def partial_result(
 ) -> dict[str, Any]:
     """Typed incomplete-turn result (``partial`` unless ``failed``); ``error`` defaults to
     ``final_response``."""
-    return {
+    return {  # steer-exit: builder -- no agent here
         "final_response": final_response,
         "messages": messages,
         "api_calls": api_call_count,
@@ -237,11 +238,11 @@ class _Trunc(TruncationVerdict):
         agent = self.agent
         if cleanup:
             agent._cleanup_task_resources(self.effective_task_id)
-        agent._persist_session(self.messages, self.conversation_history)
-        return self.done("return", stamp_failure(partial_result(
+        save_unfinalized_turn(agent, self.messages, self.conversation_history)
+        return self.done("return", unfinalized_result(agent, self.messages, stamp_failure(partial_result(
             self.messages if result_messages is None else result_messages, self.api_call_count,
             final_response, error, failed=failed,
-        ), *failure))
+        ), *failure)))
 
     @property
     def is_stub(self) -> bool:
@@ -734,10 +735,10 @@ def continue_codex_incomplete(
 
     agent._codex_incomplete_retries = 0
     agent._codex_reasoning_only_streak = 0
-    agent._persist_session(messages, conversation_history)
-    return partial_result(
+    save_unfinalized_turn(agent, messages, conversation_history)
+    return unfinalized_result(agent, messages, partial_result(
         messages, api_call_count, "Codex response remained incomplete after 3 continuation attempts"
-    )
+    ))
 
 
 @dataclass
@@ -851,8 +852,8 @@ def handle_content_policy_refusal(
     from agent.turn_context import history_before_current_turn, refused_turn_boundary_row_id
     clean_history = history_before_current_turn(messages, current_turn_user_idx, conversation_history, agent=agent)
     _boundary_row_id = refused_turn_boundary_row_id(messages, current_turn_user_idx, agent=agent)
-    return RefusalVerdict("return", _content_policy_blocked_result(
+    return RefusalVerdict("return", unfinalized_result(agent, messages, _content_policy_blocked_result(
         clean_history, api_call_count, final_response=_refusal_response,
         error_detail=_refusal_text or "model declined (content_filter)",
         boundary_row_id=_boundary_row_id,
-    ) | {"failure_attempts": failed_on_route}, active_system_prompt)
+    )) | {"failure_attempts": failed_on_route}, active_system_prompt)

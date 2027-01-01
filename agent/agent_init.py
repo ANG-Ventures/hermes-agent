@@ -28,8 +28,8 @@ from hermes_cli import provider_seam
 from agent.context_compressor import ContextCompressor
 from agent.context_engine.host import bind_engine_host, build_stock_compressor, current_context_length
 from agent.agent_init_fallback import (
-    bind_init_fallback_runtime, _fallback_entries, _init_fallback_chain, raise_init_provider_unresolved,
-    walk_init_fallback_chain)
+    bind_init_fallback_runtime, _fallback_entries, _init_fallback_chain, init_primary_unusable_reason,
+    raise_init_provider_unresolved, walk_init_fallback_chain)
 from agent.agent_init_params import _CALLBACK_PARAMS, _GATEWAY_IDENTITY_PARAMS, _PASSTHROUGH_PARAMS
 from agent.agent_runtime_helpers import _ra
 from agent.iteration_budget import IterationBudget, normalize_budget_warning_ratio
@@ -614,7 +614,7 @@ _SESSION_STATE: dict[str, Any] = {
     "_session_persist_lock": threading.RLock,
     # CLI's just-accepted user dict, reused by turn setup so its durable marker survives a
     # close-persistence race.
-    "_pending_cli_user_message": None, "_issued_turn_user_uid": None, "_current_turn_message_uid": None, "_current_turn_staged": None, "_current_turn_uids": set, "_pre_turn_history": None, "_request_context_row": None,
+    "_pending_cli_user_message": None, "_issued_turn_user_uid": None, "_current_turn_message_uid": None, "_current_turn_staged": None, "_current_turn_input_parts": None, "_current_turn_uids": set, "_pre_turn_history": None, "_request_context_row": None,
     "_last_flushed_db_idx": 0,  # DB-write cursor (prevents duplicate writes)
     "_session_db_created": False,  # DB row deferred to run_conversation()
     # False on helper agents (compression / hygiene / review forks) that hand the session to
@@ -891,7 +891,7 @@ def _routed_client_kwargs(agent, fallback_model, _provider_timeout) -> Optional[
     # No credentials: try the fallback chain BEFORE failing (an exhausted single-entry pool
     # must not die with a misleading "No LLM provider configured", #17929); only explicitly named
     # providers keep the missing-key diagnostic.
-    _pick = walk_init_fallback_chain(agent, fallback_model)
+    _pick = walk_init_fallback_chain(agent, fallback_model, reason=init_primary_unusable_reason(agent))
     if _pick.bound or _pick.client is not None:
         return _init_fallback_client_kwargs(agent, _pick)
     raise_init_provider_unresolved(agent, _pick.refused)
@@ -953,7 +953,7 @@ def _build_on_init_fallback(agent, fallback_model, primary_exc: Exception) -> bo
     primary = (agent.provider, agent.model)
     entries = _fallback_entries(fallback_model)
     while entries:
-        pick = walk_init_fallback_chain(agent, entries, primary=primary)
+        pick = walk_init_fallback_chain(agent, entries, reason="its client could not start", primary=primary)
         if not (pick.bound or pick.client is not None):
             return False
         entries = entries[pick.index + 1:]

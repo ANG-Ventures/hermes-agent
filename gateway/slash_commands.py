@@ -28,7 +28,7 @@ from gateway.platforms.base import BasePlatformAdapter, EphemeralReply
 from gateway.platforms.base_delivery_ledger import reply_still_sending
 from gateway.platforms.event import MessageEvent
 from gateway.run_runtime import note_running_stop
-from gateway.session import AsyncSessionStore, SessionSource, build_session_key, is_single_principal_session
+from gateway.session import AsyncSessionStore, SessionSource, is_single_principal_session
 from gateway.session_detached import chat_running_key
 from gateway.session_transcript import TranscriptReadError
 from gateway.session_usage import publish_compacted_context
@@ -807,6 +807,9 @@ class GatewaySlashCommandsMixin(
         run_key = chat_running_key(self, session_key, session_entry)
         reply_stopped = await self._hm_stop_owner_turn(session_key, arrival=getattr(event, '_relay_arrival', None))
 
+        from gateway import queue_mgmt
+        await queue_mgmt.hold_saved_wakes(self, session_key, source)
+
         async def _stop(key: str, invalidation_reason: str) -> None:
             note_running_stop(self, 'user_stop', lambda live: live.route == key)  # a sibling key's turn too
             await self._interrupt_and_clear_session(
@@ -883,7 +886,6 @@ class GatewaySlashCommandsMixin(
                 return EphemeralReply(t("gateway.stop.stopped"))
 
         # Idle /stop also blocks future automatic arrivals, without double-cancelling children.
-        from gateway import queue_mgmt
         queue_mgmt.reclaim_inflight(self, session_key)   # same as _invalidate_session_run_generation
         # Idle /stop is an explicit invalidation (it can land in the turn-lease flush window, slot
         # released, lease held): record the watermark before the bump so the lease registry reads
@@ -1194,7 +1196,7 @@ class GatewaySlashCommandsMixin(
         if executing_admission.get() or not any_mutes():
             return False
         # The voice-mode key: mute, like voice, belongs to the bot that received the chat.
-        return event_muted(event, self._voice_key_for_source(event.source))
+        return event_muted(event, self._voice_key_for_source(event.source), self._delivery_adapter_for(event.source))  # ty: ignore[missing-attribute]  # GatewayRunner mixin
 
     async def _handle_voice_command(self, event: MessageEvent) -> str:
         """Handle /voice [on|off|tts|channel|leave|status] command."""
@@ -2068,9 +2070,9 @@ class GatewaySlashCommandsMixin(
         # Evict the cached agent so the next turn rebuilds from the active-only
         # transcript and memory providers refresh their per-session caches.
         try:
-            # The cache is keyed by the profile-namespaced key; a bare build_session_key(source)
+            # The cache is keyed by the route's own key; a bare build_session_key(source)
             # yields ``agent:main:…`` and misses for every secondary profile.
-            self._evict_cached_agent(self._session_key_for_source(source))
+            self._evict_cached_agent(session_entry.session_key)
         except Exception as e:
             logger.debug("undo: cached-agent eviction skipped: %s", e)
 
@@ -2168,7 +2170,7 @@ class GatewaySlashCommandsMixin(
         header = await asyncio.to_thread(self._telegram_topic_new_header, source) or default_header
         _title_arg = event.get_command_args().strip()
         if _title_arg and self.persistence is not None and new_entry:
-            header = await self._reset_titled_header(header, new_entry.session_id, _title_arg)
+            header = await self._reset_titled_header(header, new_entry.session_id, _title_arg, source)
         from gateway import queue_mgmt
         header += queue_mgmt.take_reset_drop_suffix(self, session_key)  # spec D21/I8: never silent
 
@@ -4622,8 +4624,7 @@ class GatewaySlashCommandsMixin(
 
         session_entry.last_prompt_tokens = 0
         try:
-            session_key = build_session_key(source)
-            self._evict_cached_agent(session_key)
+            self._evict_cached_agent(session_entry.session_key)
         except Exception as e:
             logger.debug("redo: cached-agent eviction skipped: %s", e)
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any, Optional
 from types import SimpleNamespace
 
@@ -58,6 +59,27 @@ def routing_owner_identity(session_key: str, source: Any):
     scope = str(source.scope_id or "") if platform == "slack" else ""
     user = str(source.user_id_alt or source.user_id or "")
     return ("source", parts[1], platform, scope, chat, thread, user)
+
+
+class StoredRouteGone(RuntimeError):
+    """The session key a wake was recorded for no longer names a chat of this gateway."""
+
+
+def stored_wake_source(store, key, platform):
+    """The source of the chat that *key* names. Raises ``StoredRouteGone``, or ``StoredRouteUnread`` while the routing
+    index cannot be read: what is missing or old here may be right there."""
+    from gateway.wake import StoredRouteUnread
+
+    entry = store.lookup_by_session_key(key)
+    fault = "unavailable"
+    if entry and entry.origin and entry.origin.platform == platform:
+        source = replace(entry.origin)
+        if store._generate_session_key(source) == key:
+            return source
+        fault = "changed"
+    if store.routes_unread():
+        raise StoredRouteUnread(f"stored wake route {fault}, and the routing index cannot be read")
+    raise StoredRouteGone(f"stored wake route {fault}")
 
 
 class SessionKeyConflict(ValueError):

@@ -102,13 +102,15 @@ def _record_kanban_budget_exhausted(
     """Record a terminal ``timed_out`` outcome for a kanban worker out of budget.
 
     Routed via ``_record_task_failure`` (not ``kanban_block``) so it counts toward the
-    consecutive-failure circuit breaker. Idempotent via the ``_end_run`` CAS
-    (``WHERE ended_at IS NULL``), so safe from multiple exit paths.
-
-    This is a bounded fallback (#87096): the CAS invariant in ``_end_run`` (``WHERE ended_at IS NULL``)
-    guarantees idempotence — if another path already closed the run this is a no-op — so it is safe to call
-    from multiple exit paths.
+    consecutive-failure circuit breaker. Only this process's own run is closed: once that run has ended,
+    or a successor holds the card, nothing is written, so it is safe from multiple exit paths (#87096).
+    An unknown run id proves no ownership and writes nothing either; the dispatcher's dead-worker sweep
+    then books the exit.
     """
+    run_id = execution.current().run_id
+    if run_id is None:
+        logger.warning("Iteration cap not recorded for task %s: this worker's run id is unknown", kanban_task)
+        return
     try:
         from hermes_cli import kanban_db as _kb
         from hermes_cli import kanban_db_connect as _kbc
@@ -125,6 +127,7 @@ def _record_kanban_budget_exhausted(
                 outcome="timed_out",
                 release_claim=True,
                 end_run=True,
+                expected_run_id=run_id,
                 event_payload_extra={"budget_used": api_call_count, "budget_max": max_iterations},
             )
         finally:
@@ -188,7 +191,7 @@ def _stamp_unsaved(agent, result: dict, saved) -> None:
 
 def _resolve_budget_fallback(
     agent, *, final_response, api_call_count, interrupted, failed, messages, _turn_exit_reason,
-    _pending_verification_response, _pending_verification_response_previewed, logger,
+    _pending_verification_response, _pending_verification_response_previewed, logger, conversation_history=None,
 ) -> tuple[Any, Any, bool, Any]:
     """Iteration-budget exhaustion. Returns ``(final_response, _turn_exit_reason,
     preserved_verification_fallback, interrupted)``."""
@@ -229,7 +232,7 @@ def _resolve_budget_fallback(
                 from agent.interrupt_control import note_model_dispatch, note_model_response
                 # The summary request carries ``messages`` (including any staged steer) directly through
                 # ``_interruptible_api_call`` without ``perform_api_call``: close staging before dispatch.
-                note_model_dispatch(agent)
+                note_model_dispatch(agent, messages, conversation_history)
                 final_response = agent._handle_max_iterations(messages, api_call_count)
                 for _row in messages[_pre_summary_len:]:
                     if _row.get("role") == "user":  # the summary request
@@ -267,8 +270,7 @@ def _resolve_budget_fallback(
     # Bounded fallback (#87096): budget was exhausted but none of the normal fallback paths were eligible
     # (interrupted / failed / anomalous exit_reason). If running as a kanban worker we must still record a
     # terminal outcome so the task does not remain in an ambiguous lifecycle state. The worker's run is
-    # closed via ``_record_task_failure`` (compare-and-swap receipt path) which is a no-op if another path
-    # closed it — the CAS invariant in ``_end_run`` (``WHERE ended_at IS NULL``) guarantees idempotence.
+    # closed via ``_record_task_failure``, fenced by this worker's run id: a no-op if another path closed it.
     if _kanban_task:
         _record_kanban_budget_exhausted(_kanban_task, api_call_count, agent.max_iterations, logger)
     return final_response, _turn_exit_reason, preserved_verification_fallback, interrupted
@@ -785,7 +787,7 @@ def finalize_turn(
     agent._empty_response_retry_hint = None
     final_response, _turn_exit_reason, preserved_verification_fallback, interrupted = _resolve_budget_fallback(
         agent, final_response=final_response, api_call_count=api_call_count,
-        interrupted=interrupted, failed=failed, messages=messages,
+        interrupted=interrupted, failed=failed, messages=messages, conversation_history=conversation_history,
         _turn_exit_reason=_turn_exit_reason,
         _pending_verification_response=_pending_verification_response,
         _pending_verification_response_previewed=_pending_verification_response_previewed,
@@ -977,7 +979,7 @@ def finalize_turn(
     if isinstance(final_response, str):
         final_response = _sanitize_surrogates(final_response)
 
-    result = {
+    result = {  # steer-exit: exempt -- this is the finalizer
         "final_response": final_response,
         "last_reasoning": _last_turn_reasoning(messages),
         "messages": messages,

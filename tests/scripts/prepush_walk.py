@@ -27,7 +27,8 @@ from scripts.check_no_tmp_literals import _BASELINE as _TMP_BASELINE
 from tests.scripts.test_code_health_cli import REPO, _load_checker
 
 _CHECK = _load_checker()
-BLOCKING = [name for name in _CHECK._CHECKS if name not in _CHECK._ADVISORY_IN_CI]
+# census: 140 CPU seconds a run, and its lines are compared in tests/scripts/test_check_census_tests.py.
+BLOCKING = [name for name in _CHECK._CHECKS if name not in _CHECK._ADVISORY_IN_CI and name != "census"]
 PARTS = 6
 # CPU seconds of a check over the four runs, where it is more than some 30 (2026-12-30): what deals the checks out evenly.
 _COST = {"kanban-board-access": 226, "boundary": 200, "loop-hold": 108, "agent-pause": 96, "backend-imports": 84,
@@ -35,6 +36,9 @@ _COST = {"kanban-board-access": 226, "boundary": 200, "loop-hold": 108, "agent-p
          "shims": 56, "footguns": 50, "lazy-deps": 48, "ruff": 40, "lane-door": 38, "config-readers": 34, "pause-hold": 34}
 # Judges only what the push itself adds (base -> head), so main cannot be red on it and it is never compared.
 _DIFF_ONLY = {"blob-size"}
+# No line to append makes one of these red without breaking the file for the other checks: they judge the pinned bytes of
+# .github/router-core/ and one function. tests/scripts/test_prepush_lints_router_core.py runs the second.
+_NOT_PLANTED = {"router-core-pin", "queue-loops"}
 _WORKFLOW = ".github/workflows/{0}.yml"
 _LISTENER = "on:\n  workflow_run:\n    workflows: [A, B, C, D, E]\n    types: [completed]\njobs: {{}}\n"
 
@@ -83,6 +87,8 @@ PLANTS: dict[str, dict[str, str]] = {
     "pause-hold": {"hermes_cli/{0}_route.py": "def f(row):\n    return origin_route(row)\n"},
     "agent-pause": {"hermes_cli/{0}_agent.py": "def f():\n    return AIAgent()\n"},
     "loop-hold": {"hermes_cli/{0}_call.py": "def f():\n    return handle_tool_call('x', {{}})\n"},
+    "spawn-site": {"hermes_cli/{0}_ssh.py": "import subprocess\n\n\ndef f(host):\n    subprocess.run(['ssh', host, 'x'])\n"},
+    "admission-decider": {"scripts/{0}_decider.py": "def f(load1, ncpu):\n    return load1 > 0.9 * ncpu\n"},
     "ruff": {"hermes_cli/{0}_open.py": "open('x')\n"},
 }
 
@@ -132,11 +138,11 @@ class _Clone:
         assert done.returncode == 0, (args, done.stderr)
         return done.stdout if raw else done.stdout.decode().strip()
 
-    def commit(self, tree, files):
+    def commit(self, tree, files, *parents):
         self.git("read-tree", tree)
         rows = [f"100644 {self.git('hash-object', '-w', '--stdin', stdin=data)}\t{rel}\n" for rel, data in files.items()]
         self.git("update-index", "--index-info", stdin="".join(rows).encode())  # one rewrite of the index, not one a file
-        return self.git("commit-tree", self.git("write-tree"), "-m", "x")
+        return self.git("commit-tree", self.git("write-tree"), "-m", "x", *(arg for sha in parents for arg in ("-p", sha)))
 
     def text(self, rel):
         shown = subprocess.run(["git", "show", f"{self.tree}:{rel}"], cwd=self.path, env=self.env, capture_output=True,
@@ -183,29 +189,36 @@ class Walk:
         self.names = part_checks(part)
         self.hook = _hook()
         clone = _Clone(tmp / "clone")
+        plain = clone.commit(clone.tree, {})
         main = clone.commit(clone.tree, clone.planted("planta", "plantb"))
-        readme = clone.commit(main + "^{tree}", {"README.md": clone.text("README.md") + b"\none more line\n"})
+        same = clone.commit(main + "^{tree}", {}, main)
+        readme = clone.commit(main + "^{tree}", {"README.md": clone.text("README.md") + b"\none more line\n"}, main)
         # planta moves down a line in every file, plantb is fixed, and a file goes under its allowance in two guards:
         # an inherited red that the push makes smaller, with the advisory that prints
         under = {next(rel for rel, hits in _TMP_BASELINE.items() if hits > 1 and clone.text(rel)): b"/" + b"tmp/x\n",
                  next(rel for rel in _LIVENESS_BASELINE if clone.text(rel)): b"\n"}
-        fixed = clone.commit(clone.tree, {**clone.planted("planta", moved=True), **under})
+        fixed = clone.commit(clone.tree, {**clone.planted("planta", moved=True), **under}, main)
         where = self.hook.checker(str(clone.path), main, str(tmp))
 
         def red(sha, scope):
-            """{red check: its lines} of one push."""
-            _, report = self.hook.check(sys.executable, where, time.monotonic() + 380, scope, "--only",
-                                        ",".join(self.names), "--commit", sha, "--base", main)
-            assert "scripts/check: " in report, report[-3000:]
-            return self.hook.failures(report)
+            """{red check: its lines} of one push. On main's tree the sliced checks read the files it adds to the plain one."""
+            sliced = [name for name in self.names if name in self.hook._SLICED and scope == "--full"]
+            found, deadline = {}, time.monotonic() + 380
+            for names, args in (([name for name in self.names if name not in sliced], (scope, "--base", main)),
+                                (sliced, ("--changed", "--base", plain))):
+                if names:
+                    _, report = self.hook.check(sys.executable, where, deadline, "--only", ",".join(names), "--commit", sha, *args)
+                    assert "scripts/check: " in report, report[-3000:]
+                    found.update(self.hook.failures(report))
+            return found
 
-        runs = ((main, "--full"), (main, "--full"), (readme, "--changed"), (fixed, "--changed"))
+        runs = ((main, "--full"), (same, "--full"), (readme, "--changed"), (fixed, "--changed"))
         self._red = {push: pool.submit(red, *run) for push, run in zip(PUSHES, runs, strict=True)}
 
     def judge(self, push):
         main, red = self._red["main"].result(), self._red[push].result()
         if push == "main":
-            unknown = [name for name in self.names if name not in PLANTS and name not in _DIFF_ONLY]
+            unknown = [name for name in self.names if name not in {*PLANTS, *_DIFF_ONLY, *_NOT_PLANTED}]
             assert not unknown, f"{unknown}: no row in PLANTS: plant one finding each prints"
             planted = {name for name in self.names if name in PLANTS}
             assert set(main) == planted, f"green on its plant: {planted - set(main)}; {main}"
