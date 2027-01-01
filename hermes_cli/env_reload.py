@@ -29,6 +29,7 @@ class _Receipt(NamedTuple):
     layers: tuple[str, ...] | None  # what each layer held; None: a layer changed since the names were last settled
     left: Mapping[str, str]  # every name a layer set since the process started -> what os.environ was left with
     passes: frozenset[str] = frozenset()  # the names whose own line has handed on the value they already held
+    over: frozenset[tuple[str, str]] = frozenset()  # (name, source): what a source wrote over the files, kept if it fails
 
 
 _RECEIPTS: dict[str, _Receipt] = {}  # by home key
@@ -70,13 +71,16 @@ class LoadAgain(NamedTuple):
     project: Path | None = None  # what the last load that named one read: its keys are still in the environment
     beneath: Mapping[str, _Beneath] = {}  # by each name a secret source supplies
     pins: Mapping[str, str] = {}  # the managed values to keep: their file cannot be read
+    held: Mapping[str, str] = {}  # what an overriding source last wrote
+    displaced: Mapping[str, str | None] = {}  # what this load's files gave where :meth:`hold` put that back
 
     @classmethod
     def of(cls, home: Path, elsewhere: bool) -> LoadAgain:
         if not listed_patterns(home, elsewhere):
             return cls()
         last = _RECEIPTS.get(hermes_home_key(home))
-        return cls(True, last.project if last else None, _beneath(home, last, elsewhere), refused_managed_pins())
+        return cls(True, last.project if last else None, _beneath(home, last, elsewhere), refused_managed_pins(),
+                   _source_writes(home)[1])
 
     @property
     def listed(self) -> LoadAgain | None:
@@ -102,12 +106,25 @@ class LoadAgain(NamedTuple):
         beneath = self.beneath.get(name)
         return beneath.base if beneath and value in beneath.values else value
 
+    def hold(self) -> LoadAgain:
+        """Put an overriding source's values back over the files before the source is asked again: they stand if it
+        cannot answer."""
+        displaced = {name: os.environ.get(name) for name, value in self.held.items() if os.environ.get(name) != value}
+        os.environ.update({name: self.held[name] for name in displaced})
+        return self._replace(displaced=displaced)
+
     def refill_sources(self, home: Path) -> None:
         """Give a name the files left blank, or at the inherited value, which is below every source, what a source that
         fills gaps wrote there: it is asked only once."""
         from hermes_cli.env_loader import get_secret_source_values
 
         fills, overrides = _source_writes(home) if self.refill else ({}, {})
+        for name, value in self.displaced.items():
+            if name not in overrides:  # it answered, and no longer writes this name over the files
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
         supplied = get_secret_source_values(home).keys() | fills.keys()  # this load may have asked the sources again
         for name, (_values, seen, base) in self.beneath.items():
             if name in supplied and seen != base and os.environ.get(name) == seen:
@@ -191,13 +208,25 @@ def refused_managed_pins() -> dict[str, str]:
 
 
 def _source_writes(home: Path) -> tuple[dict[str, str], dict[str, str]]:
-    """What *home*'s secret sources wrote where nothing else had a value, and what they wrote over the files."""
+    """What *home*'s secret sources wrote where nothing else had a value, and what they wrote over the files. The
+    loader forgets which it was when a source is asked again and fails, so the last load's receipt tells, unless the
+    source has since left the name to another value."""
+    from hermes_cli import env_loader as loader
+
+    key = hermes_home_key(home)
+    writes, skipped = loader._SECRET_SOURCE_WRITES_BY_HOME.get(key, {}), loader._SKIPPED_SOURCE_VALUES_BY_HOME.get(key, {})
+    over = loader.get_secret_source_record(home)[1] | {
+        name for name, source in (_RECEIPTS[key].over if key in _RECEIPTS else ())
+        if name in writes and writes[name][0] == source and (source, name) not in skipped}
+    return ({n: value for n, (_source, value, _prior) in writes.items() if n not in over},
+            {n: value for n, (_source, value, _prior) in writes.items() if n in over})
+
+
+def _over(home: Path) -> frozenset[tuple[str, str]]:
     from hermes_cli import env_loader as loader
 
     writes = loader._SECRET_SOURCE_WRITES_BY_HOME.get(hermes_home_key(home), {})
-    over = loader.get_secret_source_record(home)[1]
-    return ({n: value for n, (_source, value, _prior) in writes.items() if n not in over},
-            {n: value for n, (_source, value, _prior) in writes.items() if n in over})
+    return frozenset((name, writes[name][0]) for name in _source_writes(home)[1])
 
 
 def _read_layers(home: Path, project: Path | None, elsewhere: bool | None = None) -> _Layers:
@@ -291,7 +320,7 @@ def note_load(home: Path, project: Path | None, elsewhere: bool) -> None:
     left = last.left if last else {}
     project = project or (last.project if last else None)
     if not listed_patterns(home, elsewhere):
-        _RECEIPTS[key] = _Receipt(project, None, left, last.passes if last else frozenset())
+        _RECEIPTS[key] = _Receipt(project, None, left, last.passes if last else frozenset(), _over(home))
         return
     _note_lines(home, project)
     layers = _read_layers(home, project, elsewhere)
@@ -301,7 +330,7 @@ def note_load(home: Path, project: Path | None, elsewhere: bool) -> None:
             if field != "project" or last.project is not None)):  # the first load to name a project file changes none
         digests = None
     _RECEIPTS[key] = _Receipt(project, digests, {
-        name: _digest(os.environ.get(name)) for name in left.keys() | _named(layers)}, _passes(layers, last))
+        name: _digest(os.environ.get(name)) for name in left.keys() | _named(layers)}, _passes(layers, last), _over(home))
 
 
 class Unlisted:
@@ -439,7 +468,7 @@ class Replay(Unlisted):
                 [name for name in loader._MANAGED_DOTENV_KEYS if process_env_key(name) in self.names - pinned])
             loader._MANAGED_DOTENV_KEYS.update(pinned)
             _RECEIPTS[self._key] = _Receipt(self._project, _digests(self._layers), {
-                name: _digest(os.environ.get(name)) for name in self.names}, self._last.passes)
+                name: _digest(os.environ.get(name)) for name in self.names}, self._last.passes, _over(self._home))
         _note_lines(self._home, self._project)
         return changed
 

@@ -112,7 +112,7 @@ def test_a_local_server_gets_the_id_it_lists(local_server, monkeypatch, provider
     assert (result.success, result.target_provider, result.new_model) == (True, provider, listed), result.error_message
 
 
-@pytest.mark.parametrize("provider", ["lmstudio", "ollama", "local", "custom", "vllm", "box", "listed"])
+@pytest.mark.parametrize("provider", ["lmstudio", "ollama", "local", "custom", "vllm", "box", "listed", "local-mlx"])
 @pytest.mark.parametrize("typed, selects", [  # Ollama models whose first word also names a provider
     ("solar:10.7b", "upstage"), ("nemotron:70b", "nvidia"), ("mistral:7b", "mistral")])
 def test_a_tag_the_local_server_lists_is_not_a_provider(local_server, monkeypatch, provider, typed, selects):
@@ -125,7 +125,7 @@ def test_a_tag_the_local_server_lists_is_not_a_provider(local_server, monkeypatc
     def switch(raw):
         result = switch_model(raw, provider, "other", current_base_url=url, current_api_key="test-value",
                               user_providers=providers, custom_providers=[
-                                  {"name": "listed", "base_url": url, "api_key": "test-value"}])
+                                  {"name": name, "base_url": url, "api_key": "test-value"} for name in ("listed", "Local MLX")])
         return result.target_provider, result.new_model, result.base_url
 
     local_server.listed = [typed]

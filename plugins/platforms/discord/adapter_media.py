@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from agent.i18n import t
-from gateway.platforms._shared import merge_undelivered, request_never_left
+from gateway.platforms._shared import answer_lost, merge_undelivered, request_never_left, undelivered_error
 from gateway.platforms.base import SendResult
 
 logger = logging.getLogger("plugins.platforms.discord.adapter")
@@ -84,6 +84,7 @@ class DiscordMediaMixin:
     warning_notifications_enabled: Any
     _is_forum_parent: Any
     _forum_post_file: Any
+    _resolve_channel: Any
     REPLY_FILE_MAX_BYTES = _DISCORD_REPLY_FILE_MAX_BYTES
 
     async def _collect_turn_media(self, message: Any, others: list, files_only: list) -> tuple:
@@ -191,6 +192,18 @@ class DiscordMediaMixin:
             logger.debug("[%s] Failed to send oversized-file notice for %s", self.name, filename, exc_info=True)
         return SendResult(success=False, error=error, raw_response={"failure_notice_sent": True} if told else None)
 
+    async def _upload_channel(self, chat_id: str, metadata: Optional[dict[str, Any]]) -> Any:
+        """The channel of an upload. A lookup with no answer is raised as another error: no file was posted yet. Its
+        text leaves out the cause (logged with it): a session host takes "timed out" for a lost answer to the file."""
+        from plugins.platforms.discord.adapter import _prompt_target_id
+
+        try:
+            return await self._resolve_channel(_prompt_target_id(chat_id, metadata))
+        except Exception as e:
+            if answer_lost(e) or request_never_left(e):
+                raise RuntimeError(f"channel {chat_id} could not be looked up") from e
+            raise
+
     async def _send_file_attachment(
         self, chat_id: str, file_path: str, caption: Optional[str] = None,
         file_name: Optional[str] = None, metadata: Optional[dict[str, Any]] = None,
@@ -201,13 +214,13 @@ class DiscordMediaMixin:
 
         See #66797.
         """
-        from plugins.platforms.discord.adapter import _prompt_target_id, discord
+        from plugins.platforms.discord.adapter import discord
 
         if not self._client:
             return SendResult(success=False, error="Not connected")
         if not os.path.isfile(file_path):
             return SendResult(success=False, error=f"File not found: {file_path}")
-        channel = await self._resolve_channel(_prompt_target_id(chat_id, metadata))
+        channel = await self._upload_channel(chat_id, metadata)
         if not channel:
             return SendResult(success=False, error=f"Channel {chat_id} not found")
         filename = file_name or os.path.basename(file_path)
@@ -249,10 +262,10 @@ class DiscordMediaMixin:
         try:
             if self._is_forum_parent(channel):
                 result = await self._forum_post_file(channel, content=(content or "").strip(), files=files)
-                return None if result.success else str(result.error or "")
+                return undelivered_error(result)
             await channel.send(content=content, files=files)
-        except TimeoutError as e:
-            if request_never_left(e):
+        except Exception as e:
+            if not answer_lost(e):
                 raise
             logger.warning("[%s] No answer to an upload of %d image(s); not sending them again", self.name, len(files))
             return ""
@@ -436,11 +449,11 @@ class DiscordMediaMixin:
                 chat_id, audio_path, caption, not_found="Audio file not found", kind="audio",
                 metadata=metadata,
             )
-        from plugins.platforms.discord.adapter import _prompt_target_id, discord
+        from plugins.platforms.discord.adapter import discord
 
         try:
             import io
-            channel = await self._resolve_channel(_prompt_target_id(chat_id, metadata))
+            channel = await self._upload_channel(chat_id, metadata)
             if not channel:
                 return SendResult(success=False, error=f"Channel {chat_id} not found")
             if not os.path.exists(audio_path):
@@ -462,6 +475,8 @@ class DiscordMediaMixin:
                 try:
                     return await self._post_voice_message(channel, *voice, reply_to=reply_to, reference=reference)
                 except Exception as voice_err:
+                    if answer_lost(voice_err):
+                        raise  # it may be in the chat: as a file it would be there twice
                     logger.debug("Voice message flag failed, falling back to file: %s", voice_err)
             else:
                 logger.warning(
@@ -479,6 +494,8 @@ class DiscordMediaMixin:
             return SendResult(success=True, message_id=str(msg.id))
         except Exception as e:  # pragma: no cover - defensive logging
             logger.error("[%s] Failed to send audio: %s", self.name, e, exc_info=True)
+            if answer_lost(e):
+                return SendResult(success=False, error=str(e) or "timed out", raw_response={"delivery_uncertain": True})
             return SendResult(success=False, error=str(e))
 
     @staticmethod
@@ -536,7 +553,7 @@ class DiscordMediaMixin:
             return SendResult(success=False, error=f"{not_found}: {path}")
         except Exception as e:  # pragma: no cover - defensive logging
             logger.error("[%s] Failed to send %s: %s", self.name, kind, e, exc_info=True)
-            if isinstance(e, TimeoutError) and not request_never_left(e):  # the file may be in the chat
+            if answer_lost(e):  # the file may be in the chat
                 return SendResult(success=False, error=str(e) or "timed out", raw_response={"delivery_uncertain": True})
             return SendResult(success=False, error=str(e) or type(e).__name__)
 

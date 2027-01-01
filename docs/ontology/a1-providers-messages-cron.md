@@ -170,7 +170,7 @@ def bind(store, session_id, pairs) -> int     # (store_id, uid) for old rows; fi
 2. A merged row is split by `host_absorbed_uids`. If only some of its parts are known, the row is stored once and its other uids are recorded on it.
    A duplicate of old text is better than losing a person's words.
 3. Same uid, different text: keep the first stored text and count it (`uid_text_changed`). The host shortens old tool results in place, and the
-   engine exists to keep the original.
+   engine exists to keep the original. One exception: a stored orphan-recovery note gives way to the tool result it stood in for.
 4. The lookup is per session, because a branch copies rows with their uids into another session. U2 must follow the session chain the engine already
    keeps when compression starts a child session.
 5. A row with no uid takes today's path.

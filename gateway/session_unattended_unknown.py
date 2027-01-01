@@ -237,9 +237,16 @@ def continues_stored_question(row) -> bool:
     return row.get('principal_id') == _RECOVERY and row['payload'].get(_STORED_QUESTION) is True
 
 
-async def close_refused_recovery(authority, ref, row):
-    """The store refused this recovery's parent (gone, or stopped since the handoff), so it can never run:
-    close it, never as a fresh turn, and tell the person's chat the lost turn stays lost."""
+def lost_private_lane(authority, row) -> bool:
+    """A command still queued from an earlier owner whose reply was for its sender alone: that lane died with the
+    process that received it, so a turn now would answer in the channel."""
+    return bool(row['payload'].get('native_text_v1', {}).get('reply_private')) and row['owner_epoch'] != authority.epoch
+
+
+async def close_lost_head(authority, ref, row):
+    """A queued row that can never run: the store refused this recovery's parent (gone, or stopped since the
+    handoff), or its private reply lane is gone (``lost_private_lane``). Close it, never as a fresh turn, and tell
+    the person's chat the lost turn stays lost."""
     if await authority._refuse_head(ref, row['admission_id'], 'invalid_params') and not is_unattended(row):
         _dispatch_notice(authority, ref, row, _chat_text([row], _notice([row])))
 

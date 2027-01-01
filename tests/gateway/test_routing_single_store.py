@@ -642,16 +642,14 @@ def test_a_held_route_renamed_in_the_outage_keeps_its_durable_settings(open_stor
 
 
 def test_the_newest_of_two_folded_rows_is_picked_by_instant(open_store, unread):
-    """10:00+02:00 is earlier than 09:30+00:00, though its text sorts later."""
+    """10:00+02:00 is earlier than 09:30+00:00, though its text sorts later. Recent times: a start drops an old stub."""
     canonical, alias = "agent:main:discord:group:9", "agent:main:discord:channel:9"
-    first = datetime.now(timezone.utc) - timedelta(hours=3)  # recent: a route a day old without a session row is pruned
-    at = {alias: first.astimezone(timezone(timedelta(hours=2))).isoformat(),
-          canonical: (first + timedelta(minutes=90)).isoformat()}
-    assert at[alias] > at[canonical]
+    early = datetime.now(timezone(timedelta(hours=2))) - timedelta(hours=3)
+    at = {alias: early, canonical: early.astimezone(timezone.utc) + timedelta(minutes=90)}
     kinds = {alias: "channel", canonical: "group"}
-    rows = {key: _row(key, _discord(kinds[key]), "s", datetime.fromisoformat(at[key]),
+    rows = {key: _row(key, _discord(kinds[key]), "s", at[key],
                       reasoning_override={"effort": kinds[key]}) for key in at}
-    _seed_rows(open_store(), {alias: _row(alias, _discord("channel"), "s", datetime.fromisoformat(at[alias]))}, rows)
+    _seed_rows(open_store(), {alias: _row(alias, _discord("channel"), "s", at[alias])}, rows)
     store = open_store()
     recover = unread(store)
     assert _routes(store) == {canonical: "s"}
@@ -660,7 +658,7 @@ def test_the_newest_of_two_folded_rows_is_picked_by_instant(open_store, unread):
 
 def _outage(open_store, unread, file: dict, rows: dict):
     """A start that reads *file* and cannot read *rows*, each ``{key: (source, session, minute)}``."""
-    day = datetime.now() - timedelta(hours=1)
+    day = datetime.now() - timedelta(hours=3)  # a start drops a stub older than 24 h
     _seed_rows(open_store(), *(
         {key: _row(key, source, sid, day + timedelta(minutes=minute)) for key, (source, sid, minute) in index.items()}
         for index in (file, rows)))

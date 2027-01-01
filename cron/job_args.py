@@ -5,6 +5,7 @@ import contextlib
 import logging
 import urllib.parse
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
 from cron.inbox import is_inbox_token
@@ -520,7 +521,7 @@ def _validate_cron_script_path(script: Optional[str]) -> Optional[str]:
         from cron.scheduler import _judge_script_path
 
         try:
-            if _judge_script_path(resolved_script, scripts_dir, get_hermes_home())[2]:
+            if _judge_script_path(Path(raw), scripts_dir, get_hermes_home())[2]:
                 containment_error = None
         except (OSError, RuntimeError, ValueError):
             pass

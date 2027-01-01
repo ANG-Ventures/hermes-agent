@@ -85,6 +85,7 @@ def _stopped_between(child: subprocess.Popen, staged: Path, whole: int, own: str
                 and _unlocked(found[0]):
             return found[0]
         os.kill(child.pid, signal.SIGCONT)
+        time.sleep(0.0005)  # without it a slow Mac stopped the child before it ran: no progress in 120 s
     raise AssertionError("the export never staged the session's file")
 
 

@@ -211,6 +211,25 @@ def test_create_time_validation_matches_fire_time_guard(profile_env, tmp_path):
     assert "escapes" in (_validate_cron_script_path("../../../scripts/shared.py") or "")
 
 
+@pytest.mark.parametrize("profile", [False, True])
+def test_create_time_validation_refuses_outside_scripts_with_a_relative_home(profile_env, monkeypatch, profile):
+    """t_20d01bf3: the check joined scripts_dir twice, so a relative HERMES_HOME let ``..`` and links out pass."""
+    root, home = profile_env
+    from cron.job_args import _validate_cron_script_path
+
+    owner = home if profile else root
+    monkeypatch.chdir(root.parent)
+    monkeypatch.setenv("HERMES_HOME", str(owner.relative_to(root.parent)))
+    _shared_script(root, "shared.py", "")
+    (home / "scripts" / "shared.py").symlink_to(root / "scripts" / "shared.py")
+    (owner / "evil.py").write_text("")
+    (owner / "scripts" / "sneaky.py").symlink_to("../evil.py")
+
+    assert _validate_cron_script_path("shared.py") is None
+    for script in ("../evil.py", "sneaky.py", "../scripts/../evil.py"):
+        assert "escapes" in (_validate_cron_script_path(script) or ""), script
+
+
 # ---------------------------------------------------------------------------
 # AC2: a no_agent job stuck on one identical error pages ONCE
 # ---------------------------------------------------------------------------

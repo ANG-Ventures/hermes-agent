@@ -870,6 +870,58 @@ def test_the_operators_other_name_holds_a_card_when_the_token_proves_it(home, mo
         assert not held()
 
 
+@pytest.mark.parametrize('author', ['apollo', 'default', 'apollo/operator'])
+@pytest.mark.parametrize('line', [
+    'merge-hold: release -- read by the operator at c69e5cdc',
+    'merge-hold: release (both diffs read)',
+    'Merge-Hold: Release. Lands now.',
+    '  merge-hold: release wave 3 drafts stay held until their parent has merged',   # stored without the indent
+    'Read whole.\nmerge-hold: release for x/y#7 only',
+    '```\nmerge-hold: release -- quoted\n```'])   # the lander reads inside a code block
+def test_an_operators_release_with_text_on_its_line_is_refused(home, monkeypatch, author, line):
+    monkeypatch.setattr(kb, '_operator_token_state', lambda *a, **k: 'ok')
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='held')
+        kb.add_comment(c, tid, 'apollo', 'merge-hold: wait')
+        before = list(c.iterdump())
+        with pytest.raises(ValueError, match='alone on its line.*on the next line.*another word than `release`'):
+            kb.add_comment(c, tid, author, line)
+        assert list(c.iterdump()) == before
+
+
+def test_the_comment_command_refuses_a_release_with_a_reason(home, monkeypatch, capsys):
+    monkeypatch.setattr(kb, '_operator_token_state', lambda *a, **k: 'ok')
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='held')
+    assert prs._cli('comment', tid, 'merge-hold: release -- read', '--author', 'apollo') != 0
+    assert 'nothing was posted' in capsys.readouterr().err
+    with kb.connect_closing() as c:
+        assert not kb.list_comments(c, tid)
+
+
+@pytest.mark.parametrize('body', ['merge-hold: release', 'merge-hold: release\nRead by the operator at c69e5cdc.',
+                                  'Read whole.\r\nmerge-hold: RELEASE  \r\nIt lands now.'])
+def test_a_bare_release_lifts_with_its_reason_on_the_next_line(home, body):
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='held')
+        kb.add_comment(c, tid, 'apollo', 'merge-hold: wait')
+        kb.add_comment(c, tid, 'apollo', body)
+        assert [r[0] for r in c.execute('SELECT lift_reason FROM pr_holds WHERE lifted_at IS NOT NULL')] in (
+            ['release'], ['RELEASE'])
+        assert not c.execute('SELECT 1 FROM pr_holds WHERE lifted_at IS NULL').fetchall()
+
+
+def test_what_is_no_operators_release_line_is_still_stored(home):
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='held')
+        for author, body in [('worker', 'merge-hold: release -- mine'), ('unverified:apollo', 'merge-hold: release -- x'),
+                             ('apollo', 'I wrote merge-hold: release -- read'),
+                             ('apollo', 'merge-hold: released only after the roll')]:
+            kb.add_comment(c, tid, author, body)
+        assert [r[0] for r in c.execute('SELECT reason FROM pr_holds WHERE lifted_at IS NULL')] == [
+            'released only after the roll']
+
+
 def _live(c):
     return [tuple(r) for r in c.execute('SELECT number, to_number FROM pr_links WHERE ended_at IS NULL ORDER BY number, to_number')]
 
@@ -1045,11 +1097,12 @@ def test_a_restored_cron_line_is_not_the_operators(home, monkeypatch):
 
 @pytest.mark.parametrize('repo', ['', REPO])
 @pytest.mark.parametrize('taken', [False, True])
-def test_a_pr_corrected_off_the_card_does_not_spend_its_stack_line(home, monkeypatch, repo, taken):
+@pytest.mark.parametrize('line', [f'stacked-on: {{}}#7@{SHA}', 'lands-after: {}#7'])
+def test_a_pr_corrected_off_the_card_does_not_spend_its_line(home, monkeypatch, repo, taken, line):
     """Only a merge does: #11 was recorded on the wrong card, and #12 is the branch that the line is about."""
     with kb.connect_closing() as c:
         tid, run = _builder(home, monkeypatch, c, 11)
-        kb.add_comment(c, tid, 'builder', f'stacked-on: {repo}#7@{SHA}', run_id=run)
+        kb.add_comment(c, tid, 'builder', line.format(repo), run_id=run)
         for table in 'card_prs', 'task_comments':   # not in the second of the correction and of #12
             c.execute(f'UPDATE {table} SET created_at=created_at-10')
         c.commit()
@@ -1064,6 +1117,21 @@ def test_a_pr_corrected_off_the_card_does_not_spend_its_stack_line(home, monkeyp
         c.execute("UPDATE card_prs SET ended_at=created_at+5,end_reason='merged' WHERE number=12")
         c.commit()
         _give(tid, 20)   # #12 took the line up, and its merge spent it
+        assert _live(c) == [(11, 7), (12, 7)]
+
+
+@pytest.mark.parametrize('line', [f'stacked-on: #7@{SHA}', 'lands-after: #7'])
+def test_a_pr_given_to_another_card_passes_its_line_to_the_one_left(home, monkeypatch, line):
+    """ff0a31975e0f: the card already had #12, so no later PR makes it read its line again."""
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c, 11)
+        kb.add_comment(c, tid, 'builder', line, run_id=run)
+        for table in 'card_prs', 'task_comments':
+            c.execute(f'UPDATE {table} SET created_at=created_at-10')
+        c.commit()
+        _give(tid, 12)
+        monkeypatch.setattr(rec, 'caller_proof', lambda: ('apollo', 'operator'))
+        assert cli('pr-link', kb.create_task(c, title='other'), PR, '--role', 'implements') == 0
         assert _live(c) == [(11, 7), (12, 7)]
 
 
