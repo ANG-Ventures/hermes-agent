@@ -19,8 +19,8 @@ from __future__ import annotations
 import logging
 import os
 import re
-import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any, NamedTuple, Optional
@@ -229,7 +229,9 @@ def _closer_script(name: str, *args: str) -> str:
     # As kanban_boomerang_yes: the child must not pass for a helper or a worker.
     env = {k: v for k, v in os.environ.items() if k not in ("HERMES_DELEGATED_CHILD_CONTEXT", "HERMES_KANBAN_TASK")}
     try:
-        proc = subprocess.run([shutil.which("python3.13") or "python3", str(script), *args], stdin=subprocess.DEVNULL,
+        # The gateway's own interpreter, as the live merge pass has it: one without PyYAML reads every record switch as
+        # off, and so can answer otherwise than the live closer does.
+        proc = subprocess.run([sys.executable, str(script), *args], stdin=subprocess.DEVNULL,
                               capture_output=True, text=True, encoding="utf-8", errors="replace", env=env,
                               timeout=CLOSER_TIMEOUT_S, check=False)
     except (OSError, subprocess.SubprocessError) as exc:

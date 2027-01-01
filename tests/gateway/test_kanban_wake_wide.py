@@ -25,6 +25,7 @@ from tests.gateway.test_kanban_boomerang_wake_dispatch import (  # noqa: F401
 PR = 71
 ITEM = "- fix the other caller"
 SCRIPT = """import json, pathlib, sys
+import yaml   # the closer reads its switches with it, and without it answers otherwise
 here = pathlib.Path(__file__)
 with open(here.with_suffix(".calls"), "a") as log:
     log.write(json.dumps(sys.argv[1:]) + "\\n")
