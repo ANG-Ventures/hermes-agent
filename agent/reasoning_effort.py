@@ -16,7 +16,7 @@ import logging
 import re
 from dataclasses import dataclass
 from types import SimpleNamespace
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Optional, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -62,20 +62,9 @@ DAYBREAK_MODEL_IDS: frozenset[str] = frozenset(
 #: Backward-compat alias (pre-#68365-verification name); fork tests import it.
 CODEX_RESPONSES_EFFORTS: tuple[str, ...] = CODEX_GPT56_EFFORTS
 
-#: xAI Responses — Grok 4.6+ accepts xhigh; older Grok tops out at high.
-XAI_GROK46_EFFORTS: tuple[str, ...] = ("low", "medium", "high", "xhigh")
-XAI_LEGACY_EFFORTS: tuple[str, ...] = ("low", "medium", "high")
-#: Grok ids that ACCEPT ``reasoning.effort`` (verified live against /v1/responses). Other Grok models still reason
-#: natively but 400 on the parameter, so they get no ``reasoning`` key. grok-4.5 and later REJECT "none". A new Grok
-#: needs no entry here: its registry row (``family: grok``) makes it capable (:func:`grok_supports_reasoning_effort`).
-_GROK_EFFORT_CAPABLE_PREFIXES: tuple[str, ...] = (
-    "grok-3-mini", "grok-4.20-multi-agent", "grok-4.3", "grok-4.5", "grok-4.6",
-)
-#: Exact, not a prefix: ``grok-4.7-build*`` are other products, not verified to take the dial.
-_GROK_EFFORT_CAPABLE_IDS: frozenset[str] = frozenset({"grok-4.7"})
-#: The one built-in Grok whose wire accepts ``none`` (verified live with the table above).
-_GROK_NONE_CAPABLE_PREFIX = "grok-4.3"
-#: ``xhigh`` rounds up to ``max`` where the row lists ``max`` and not ``xhigh`` (no effect on the built-in ladders).
+#: The native xAI levels of a ``family: grok`` registry row that lists no ``efforts`` (:func:`xai_wire_effort`).
+XAI_DEFAULT_EFFORTS: tuple[str, ...] = ("low", "medium", "high")
+#: ``xhigh`` rounds up to ``max`` where the row lists ``max`` and not ``xhigh``.
 XAI_OVERRIDES: dict[str, str] = {"xhigh": "max"}
 
 #: Actual Computer relays (SGLang/vLLM).
@@ -193,46 +182,26 @@ def is_no_disable_model(model: Optional[str]) -> bool:
     return bare.startswith(NO_DISABLE_TIER_PREFIXES) or (bare not in ASTRA_MODEL_IDS and is_astra_model(bare))
 
 
-def _grok_facts(model: Optional[str]) -> tuple[str, Mapping]:
-    """``(bare id, registry row)`` after the slot resolves; the row is ``{}`` for a built-in id or on any error."""
-    from agent.model_identity import model_identity
-
-    identity = model_identity(model)
-    return identity.canonical.rsplit("/", 1)[-1], identity.row or {}
-
-
-def grok_supports_reasoning_effort(model: Optional[str]) -> bool:
-    """The native xAI wire takes ``reasoning.effort`` for this id: a table entry above, or a non-built-in id whose
-    registry row says ``family: grok``. Any other Grok gets no dial."""
-    bare, row = _grok_facts(model)
-    return (
-        bare in _GROK_EFFORT_CAPABLE_IDS or bare.startswith(_GROK_EFFORT_CAPABLE_PREFIXES)
-        or str(row.get("family") or "").strip().lower() == "grok"
-    )
-
-
 def xai_supported_efforts(model: Optional[str]) -> tuple[str, ...]:
-    """Levels the native xAI wire may carry for ``model``: the row's ``efforts`` (never ``none``, which xAI 400s),
-    else the built-in ladder. Clamp with :data:`XAI_OVERRIDES`."""
-    from agent.model_metadata import is_grok_46_family
+    """Levels the native xAI wire may carry for ``model``: a ``family: grok`` registry row's ``efforts`` (never
+    ``none``), else low/medium/high. ``()`` for any id without such a row: it gets no dial."""
+    from agent.model_identity import registry_row
 
-    bare, row = _grok_facts(model)
+    row = registry_row(model) or {}
+    if str(row.get("family") or "").strip().lower() != "grok":
+        return ()
     listed = tuple(level for level in _normalize_declared_efforts(row.get("efforts")) if level != "none")
-    return listed or (XAI_GROK46_EFFORTS if is_grok_46_family(bare) else XAI_LEGACY_EFFORTS)
+    return listed or XAI_DEFAULT_EFFORTS
 
 
-def xai_wire_effort(effort: Optional[str], model: Optional[str], *, allow_none: bool = False) -> Optional[str]:
-    """The ``reasoning.effort`` the native xAI wire gets for a requested level, or None = send no dial: the model
-    rejects it, or the level is not on the ladder (unlike :func:`clamp_effort`, which passes bespoke names through).
-    ``allow_none`` keeps an explicit ``none`` for the built-in Grok that accepts it; a registry row never does."""
+def xai_wire_effort(effort: Optional[str], model: Optional[str]) -> Optional[str]:
+    """The ``reasoning.effort`` the native xAI wire gets for a requested level, or None = send no dial: ``none``,
+    a level off the ladder (:func:`clamp_effort` would pass it through), or a model with no ``family: grok`` row."""
     requested = str(effort or "").strip().lower()
-    if requested not in EFFORT_LADDER or not grok_supports_reasoning_effort(model):
+    supported = xai_supported_efforts(model)
+    if requested == "none" or requested not in EFFORT_LADDER or not supported:
         return None
-    if allow_none and requested == "none":
-        bare, row = _grok_facts(model)
-        if bare.startswith(_GROK_NONE_CAPABLE_PREFIX) and not row.get("efforts"):
-            return "none"
-    return clamp_effort(requested, xai_supported_efforts(model), XAI_OVERRIDES)
+    return clamp_effort(requested, supported, XAI_OVERRIDES)
 
 
 def _slot_bare(model: Optional[str]) -> str:
@@ -530,16 +499,24 @@ def route_effort_overrides(
     return managed_reasoning_effort_overrides(provider or "", base_url or "", model or "")
 
 
+def _is_native_xai_route(provider: Optional[str], api_mode: Optional[str], base_url: Optional[str]) -> bool:
+    from agent.codex_responses_adapter import classify_responses_route
+
+    return (api_mode or "auto") in {"auto", "codex_responses"} and classify_responses_route(
+        SimpleNamespace(provider=provider, base_url=base_url)).is_xai_responses
+
+
 def route_effort(
     effort: Optional[str], provider: Optional[str], model: Optional[str], api_mode: Optional[str] = None,
     base_url: Optional[str] = None,
 ) -> Optional[str]:
     """The level the (provider, model) route is sent for a requested one; None when the native xAI wire gets no dial."""
-    if effort and effort != "none" and (api_mode or "auto") in {"auto", "codex_responses"}:
-        from agent.codex_responses_adapter import classify_responses_route
+    if effort and effort != "none" and _is_native_xai_route(provider, api_mode, base_url):
+        from agent.custom_provider_efforts import custom_effort_policy
 
-        if classify_responses_route(SimpleNamespace(provider=provider, base_url=base_url)).is_xai_responses:
-            return xai_wire_effort(effort, model)
+        # As the request path: a custom entry's declared levels clamp first, then the xAI rule.
+        policy = custom_effort_policy(provider, model, base_url)
+        return xai_wire_effort(clamp_effort(effort, *policy) if policy else effort, model)
     return clamp_effort(effort, route_supported_efforts(provider, model, api_mode, base_url),
                         route_effort_overrides(provider, model, base_url))
 
@@ -583,7 +560,8 @@ def effort_display_label(
     # A custom entry that declares its levels (providers.<name>.reasoning_efforts, t_58a4be06)
     # clamps on the wire; say so here too.
     from agent.custom_provider_efforts import custom_effort_policy
-    policy = custom_effort_policy(provider, model) if requested and requested != "none" else None
+    policy = (custom_effort_policy(provider, model)
+              if requested and requested != "none" and not _is_native_xai_route(provider, api_mode, base_url) else None)
     clamped = (clamp_effort(requested, *policy) if policy
                else route_effort(requested, provider, model, api_mode, base_url))
     sent = clamped or "no effort level"
