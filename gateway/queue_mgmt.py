@@ -1130,7 +1130,7 @@ def before_scope_clear(runner: Any, key: str, reason: str) -> Optional[list[Any]
         users_overflow = [e for e in overflow if not is_system_event(runner, e)]
         if reason in USER_RESET_REASONS:   # a kept mid-turn setting is dropped by the clear: count it
             note_reset_drop(runner, key, len(held) + len(users_overflow) + len(state.conversation.deferred_settings))
-            drop_items(runner, "reset_drop", key, held + users_overflow)
+            drop_items(runner, "reset_drop", key, held + users_overflow + list(state.conversation.deferred_settings))
             try:   # a stopped turn's late leftover is then dropped and counted, not held (PR-B)
                 state.persistent.user_reset_generation = int(state.persistent.invalidated_run_generation)
                 runner.__dict__.setdefault("_queue_reset_pending", set()).add(key)

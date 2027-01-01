@@ -784,3 +784,30 @@ async def test_three_pending_across_three_hand_offs_with_a_message_in_between(mo
     assert rig.timeline == ["first", ("model", "a", False), "hello", ("reasoning", "high", False),
                             ("fast", "on", False)], rig.timeline
     assert rig.max_live == 1 and _pending(rig) == []
+
+
+# ------------------------------------------------------------------ quick commands typed mid-turn (t_5270f642)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["interrupt", "queue", "steer"])
+async def test_a_quick_command_typed_mid_turn_runs_once_as_a_command_and_the_model_never_reads_it(
+        monkeypatch, tmp_path, mode):
+    """It was queued or steered in as text: the model read it and nothing ran it. In a slot of the queue it would take
+    a later photo with it, or strand what waits behind it."""
+    rig = _Rig(monkeypatch, tmp_path)
+    ran = tmp_path / "ran"
+    rig.runner.config.quick_commands = {"q1": {"type": "exec", "command": f"echo x >> {ran}; echo did it"}}
+    rig.runner._busy_input_mode = mode
+    rig.adapter.set_busy_session_handler(rig.runner._handle_active_session_busy_message)
+    await rig.start_first_turn()
+    await rig.adapter.handle_message(_msg("/q1"))
+    assert [e.text for e in _pending(rig)] == ["/q1"] and not rig.gate.is_set()
+    assert _t("gateway.busy.command_deferred", command="q1") in rig.adapter.sent
+    await rig.busy("/queue a")
+    await rig.busy("/queue b")
+    rig.gate.set()
+    await rig.settle(expect=3)
+    await _quiet(rig, 0.5)
+    assert rig.timeline == ["first", "a", "b"] and ran.read_text() == "x\n"
+    assert "did it" in rig.adapter.sent and _pending(rig) == [] and _queues_empty(rig)

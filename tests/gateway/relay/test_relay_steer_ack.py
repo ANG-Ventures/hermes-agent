@@ -89,12 +89,18 @@ async def test_a_steered_message_given_again_is_steered_once_and_acknowledged_on
         await asyncio.wait_for(started.wait(), 20)
         await send(second, ROOT, 'and this', thread_id=FIRST)
         await async_wait_until(lambda: agent.steered, timeout=20, what='the message steered in')
+        await async_wait_until(lambda: any(second in one for one in live._consumed), timeout=20, what='it noted')
         live._consumed.clear()
-        admitted, admit = [], live.in_running_turn
-        monkeypatch.setattr(live, 'in_running_turn', lambda event: admitted.append(event) or admit(event))
+        admitted, admit, kept = [], live.only_in_memory, live.kept_elsewhere
+        monkeypatch.setattr(live, 'only_in_memory', lambda event: admitted.append('offered') or admit(event))
+
+        async def waits(event):
+            admitted.append('waits')
+            return await kept(event)
+        monkeypatch.setattr(live, 'kept_elsewhere', waits)
         await send.links[-1].close()
         await async_wait_until(lambda: len(send.links) == 2, timeout=20, what='the next link')
-        await async_wait_until(lambda: len({id(one) for one in admitted}) == 2, timeout=20, what='the frame given again')
+        await async_wait_until(lambda: set(admitted) == {'offered', 'waits'}, timeout=20, what='the frame given again')
         await send('1700000000.000510', 'D6', 'another chat')  # behind it on the same link
         await async_wait_until(lambda: 'buf-1700000000.000510' in [f.get('bufferId') for f in outgoing], timeout=20,
                                what='the frame behind it acknowledged')
@@ -116,3 +122,46 @@ async def test_without_a_holder_a_frame_whose_link_ended_is_still_acknowledged(m
     monkeypatch.setattr(transport, '_send', send)
     await transport._ack_when_kept('buf-1', None, link=object())
     assert sent == [{'type': 'inbound_ack', 'bufferId': 'buf-1'}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('holder', [True, False])
+async def test_a_command_that_waits_for_a_turn_is_acknowledged_when_it_begins(tmp_path, monkeypatch, holder):
+    """The holder forgot it as soon as the gateway had it in memory, so a kill before it ran lost it. Acknowledged
+    only after it ran, a kill in between would run it twice."""
+    monkeypatch.setattr('gateway.relay.holder_switch.process_has_holder', lambda: holder)
+    started, end, order = asyncio.Event(), asyncio.Event(), []
+    async with _gateway(tmp_path, 'relay-command-ack') as (runner, _authority, send, outgoing, _adapter):
+        command = f'1700000000.00060{holder:d}'
+
+        def acks():
+            return [f['bufferId'] for f in outgoing if f.get('type') == 'inbound_ack'].count('buf-' + command)
+        runner.config.quick_commands = {'q1': {'type': 'exec', 'command': 'true'}}
+
+        async def execute(*_a, **_k):
+            await async_wait_until(acks, timeout=5, what='the ACK while the command runs')
+            order.append(acks())
+            return 'ran'
+        monkeypatch.setattr(runner, '_hm_run_exec_quick_command', execute, raising=False)
+
+        async def runs(event):
+            runner._session_state(runner._session_key_for_source(event.source)).turn.agent = _Agent()
+            started.set()
+            await end.wait()
+            runner._release_running_agent_state(runner._session_key_for_source(event.source))
+            execution_result.get()['result'] = {'final_response': 'first done', 'messages': []}
+            return 'first done'
+        _stub_model(runner, monkeypatch, {'first': runs})
+        await send(FIRST, ROOT, 'first')
+        await asyncio.wait_for(started.wait(), 20)
+        await send(command, ROOT, '/q1', thread_id=FIRST)
+        if holder:
+            with pytest.raises((AssertionError, TimeoutError)):
+                await async_wait_until(acks, timeout=2, what='an early ACK')
+        else:
+            await async_wait_until(acks, timeout=20, what='the command acknowledged at once')
+        assert not order
+        end.set()
+        await async_wait_until(lambda: order, timeout=20, what='the command run')
+        await async_wait_until(acks, timeout=20, what='the command acknowledged')
+        assert order == [1] and acks() == 1

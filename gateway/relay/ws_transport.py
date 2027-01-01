@@ -20,6 +20,7 @@ import secrets
 import time
 import uuid
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from agent.proxy_bypass import is_loopback_host
@@ -1352,6 +1353,8 @@ class WebSocketRelayTransport:
             # the ones it has no ACK for: admitted now, it would run before them.
             return
         setattr(event, "_relay_link", link)
+        if buffer_id:
+            setattr(event, "_relay_ack", partial(self._ack_now, str(buffer_id), event, link))
         try:
             with relay_callback(self, event):
                 admitting = await self._inbound(event)
@@ -1373,7 +1376,22 @@ class WebSocketRelayTransport:
             # Admitted off this reader (plugin hooks may await a send only this reader answers).
             admitting.add_done_callback(lambda done: self._ack_admitted(done, buffer_id, event.source, link, event))
         elif buffer_id:
-            await self._send_inbound_ack(str(buffer_id))
+            from gateway.session_ingress_live_turn import only_in_memory
+            if only_in_memory(event):  # a command given again on a new link while it still waits
+                self._ack_later(str(buffer_id), event, link)
+            else:
+                await self._send_inbound_ack(str(buffer_id))
+
+    def _ack_later(self, buffer_id: str, event: Any, link: Any) -> None:
+        ack = asyncio.create_task(self._ack_when_kept(buffer_id, event, link))
+        self._inbound_acks.add(ack)
+        ack.add_done_callback(self._inbound_acks.discard)
+
+    async def _ack_now(self, buffer_id: str, event: Any, link: Any) -> None:
+        """ACK a frame ahead of its handler's end, once (``session_ingress_live_turn.let_go``)."""
+        if not getattr(event, "_relay_acked", False) and link is self._ws:
+            setattr(event, "_relay_acked", True)
+            await self._send_inbound_ack(buffer_id)
 
     def _ack_admitted(self, admission: asyncio.Task, buffer_id: Optional[str], source: SessionSource,
                       link: Any = None, event: Any = None) -> None:
@@ -1400,22 +1418,20 @@ class WebSocketRelayTransport:
                 told.add_done_callback(self._inbound_acks.discard)
             return
         if buffer_id:
-            ack = asyncio.create_task(self._ack_when_kept(str(buffer_id), event, link))
-            self._inbound_acks.add(ack)
-            ack.add_done_callback(self._inbound_acks.discard)
+            self._ack_later(str(buffer_id), event, link)
 
     async def _ack_when_kept(self, buffer_id: str, event: Any, link: Any) -> None:
-        """ACK a frame, but not while its text is only in a running turn's memory: a holder keeps no copy after the
+        """ACK a frame, but not while its text is only in this process's memory: a holder keeps no copy after the
         ACK, and a gateway killed then lost the message. The chat's later frames do not wait for this. Once its
         *link* has ended a holder is sent no ACK: it gives the frame again on the next link, which ACKs it, and a holder
         with a new file may use this id for another message."""
-        from gateway.session_ingress_live_turn import in_running_turn
+        from gateway.session_ingress_live_turn import kept_elsewhere
 
-        while event is not None and in_running_turn(event):
+        while event is not None and not await kept_elsewhere(event):
             if self._closing:
                 return  # the holder gives it to the next process, which asks the transcript first
             await asyncio.sleep(_TURN_POLL_S)
-        if link is not self._ws and discord_holder() is not None:
+        if getattr(event, "_relay_acked", False) or (link is not self._ws and discord_holder() is not None):
             return
         await self._send_inbound_ack(buffer_id)
 

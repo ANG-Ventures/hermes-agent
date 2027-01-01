@@ -8,16 +8,32 @@ of that: the reply queued behind the very turn waiting for it, which sat out the
 timeout before the reply ran as a new turn. ``admit_producer`` offers it here once the delivery is
 prepared (authorized, routed), its replay check passed and ``pre_gateway_dispatch`` ran.
 """
+import asyncio
 from collections import OrderedDict
+from dataclasses import dataclass
+from typing import Any, Callable
 
 # Deliveries consumed here are never committed, so the FIFO's replay check cannot recognize a
 # relay re-send of one (an ACK lost in flight): (profile, platform, chat, provider message id) of
 # each; the profile keeps one channel message delivered to two served profiles apart.
 _consumed: OrderedDict = OrderedDict()
 _CONSUMED_MAX = 512
-# Behind a Discord holder: deliveries a running turn took in (steer, redirect), by the same key -> whether that
-# turn still runs. Until it ends the text is only in this process, and the holder's copy is the one a kill leaves.
-_in_turn: dict = {}
+
+
+@dataclass
+class _Kept:
+    """Behind a Discord holder: a delivery whose text is only in this process, so the holder's copy is the one a kill
+    leaves, and its frame is not acknowledged: a message a running turn took in (steer, redirect), a command that has
+    not begun."""
+
+    runner: Any
+    event: Any
+    key: str  # the chat's session key
+    at_work: Callable[[], bool]  # the turn that took it, or the task that handles the command, still runs
+    waited: bool = False  # seen in a queue: it then ends with its transcript row, not when it leaves the queue
+
+
+_kept: dict[tuple, _Kept] = {}  # by the same key as ``_consumed``
 
 
 def may_answer_live_turn(runner, event) -> bool:
@@ -48,14 +64,76 @@ async def answers_live_turn(runner, event) -> bool:
     return consumed
 
 
-def in_running_turn(event) -> bool:
-    """The turn that took *event* in still runs: its frame is not acknowledged yet."""
+def only_in_memory(event) -> bool:
+    """This process has taken *event* and a kill would lose it: its frame is not acknowledged yet."""
+    return _replay_key(event) in _kept
+
+
+async def kept_elsewhere(event) -> bool:
+    """Whether *event*'s frame may be acknowledged: the transcript holds it, or nothing here will run it any more. A
+    /stop keeps an unread steer in the held queue, for as long as the person likes."""
     replay = _replay_key(event)
-    still_runs = _in_turn.get(replay)
-    if still_runs is not None and not still_runs():
-        del _in_turn[replay]
-        still_runs = None
-    return still_runs is not None
+    if (kept := _kept.get(replay)) is None:
+        return True
+    if kept.at_work():
+        return False
+    if _queued(kept):
+        kept.waited = True
+        return False
+    if (kept.waited and kept.runner._is_session_running(kept.key)
+            and not await asyncio.to_thread(already_in_transcript, kept.runner, kept.event)):
+        return False  # it just left the queue, and its turn has not stored it yet
+    if _kept.get(replay) is kept:
+        del _kept[replay]
+    return True
+
+
+def _ids(event) -> set:
+    """The ids of the messages *event* stands for; an unread steer names them only in its text."""
+    from session_rules.fork_markers import steer_origin_ids
+    return {str(one) for one in (event.message_id, *(getattr(event, '_constituent_message_ids', None) or ()),
+                                 *getattr(event, 'merged_message_ids', ()), *steer_origin_ids(event.text)) if one}
+
+
+def _queued(kept) -> bool:
+    runner, state = kept.runner, kept.runner._peek_session_state(kept.key)
+    waiting = list(getattr(runner, '_startup_restore_queue', None) or ())
+    if state is not None:
+        chat = state.conversation
+        waiting += [*chat.queued_events, *chat.held_queue, *chat.deferred_settings, chat.inflight_followup]
+    adapter = runner._delivery_adapter_for(kept.event.source)
+    waiting.append((getattr(adapter, '_pending_messages', None) or {}).get(kept.key))
+    return any(str(kept.event.message_id) in _ids(event) for event in waiting if event is not None)
+
+
+def command_arrived(adapter, runner, event):
+    """A slash command behind a holder: unacknowledged until it begins (``let_go``), becomes a stored turn or is
+    answered some other way."""
+    from gateway.relay.holder_switch import process_has_holder
+    replay = _replay_key(event)
+    if replay is None or getattr(event, '_relay_ack', None) is None or not process_has_holder():
+        return
+    chat = adapter._event_session_key(event)
+
+    def at_work():
+        task = adapter._session_tasks.get(chat)
+        return task is not None and not task.done()
+    _kept[replay] = _Kept(runner, event, runner._session_key_for_source(event.source), at_work)
+
+
+def forget_command(event):
+    """Its handling failed: the holder gives it again."""
+    _kept.pop(_replay_key(event), None)
+
+
+async def let_go(event):
+    """*event* begins as a command, was dropped on purpose or is stored for the next process: the holder forgets it
+    now. Before a command acts, so a kill from here on does not run it twice."""
+    source = event.source
+    for message_id in _ids(event):
+        kept = _kept.pop((getattr(source, 'profile', None), source.platform.value, source.chat_id, message_id), None)
+        if kept is not None and (acknowledge := getattr(kept.event, '_relay_ack', None)) is not None:
+            await acknowledge()
 
 
 def already_in_transcript(runner, event) -> bool:
@@ -117,6 +195,6 @@ async def _route(runner, event) -> bool:
     state, replay = runner._peek_session_state(key), _replay_key(event)
     agent = state.turn.agent if state is not None else None
     taken = bool(await runner._hm_busy_preempt(event, source, key))
-    if taken and replay is not None and process_has_holder():
-        _in_turn[replay] = lambda: runner._busy_steer_turn_still_live(key, agent)
+    if taken and replay is not None and getattr(event, '_relay_link', None) is not None and process_has_holder():
+        _kept[replay] = _Kept(runner, event, key, lambda: runner._busy_steer_turn_still_live(key, agent))
     return taken
