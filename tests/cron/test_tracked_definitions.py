@@ -91,6 +91,65 @@ def test_runtime_fields_stay_live(tracked):
     assert job["last_run_at"] and job["last_status"] == "error" and job["manual_run_at"]
 
 
+NO_SKILL_KEYS = pytest.mark.parametrize("absent", [("skill", "skills"), ("skill",)], ids=["both", "skill"])
+
+
+def _without(path, *absent):
+    row = {key: value for key, value in _definition(FILE).items() if key not in absent}
+    path.write_text(json.dumps({"jobs": [row]}))
+
+
+def _stored(path):
+    return json.loads(path.read_text())["jobs"][0]
+
+
+@NO_SKILL_KEYS
+def test_an_update_that_names_no_skill_leaves_a_row_without_skill_keys_alone(tracked, absent):
+    _without(tracked, *absent)
+    before = tracked.read_bytes()
+    state = {"last_output_hash": "abc"}
+    for update, key, value in [
+            (lambda: cj.pause_job(FILE, reason="hold"), "enabled", False),
+            (lambda: cj.resume_job(FILE), "enabled", True),
+            (lambda: cj.update_job(FILE, {"monitor_state": state}), "monitor_state", state),
+            (lambda: cj.update_job(FILE, {"deliver": "origin"}), "deliver", "origin")]:
+        returned = update()
+        assert (returned["skills"], returned["skill"]) == ([], None)
+        assert cj.get_job(FILE)[key] == value
+        assert tracked.read_bytes() == before, key
+
+
+@NO_SKILL_KEYS
+def test_a_run_now_adds_no_skill_key(tracked, absent):
+    _without(tracked, *absent)
+    assert cj.trigger_job(FILE)["manual_run_at"]
+    assert not set(absent) & set(_stored(tracked))
+
+
+@NO_SKILL_KEYS
+@pytest.mark.parametrize("mode", [None, "both"])
+def test_a_pause_adds_no_skill_key_in_the_other_modes(tracked, monkeypatch, mode, absent):
+    monkeypatch.delenv("HERMES_CRON_OVERRIDES") if mode is None else _mode(monkeypatch, mode)
+    _without(tracked, *absent)
+    assert cj.pause_job(FILE, reason="hold")["enabled"] is False
+    assert cj.get_job(FILE)["enabled"] is False
+    assert not set(absent) & set(_stored(tracked))
+
+
+def test_an_update_that_names_a_skill_still_aligns_both_keys(untracked):
+    _without(untracked, "skill", "skills")
+    for updates, skills in [({"skills": ["a", "b"]}, ["a", "b"]), ({"skills": []}, []),
+                            ({"skill": "c", "skills": None}, ["c"])]:
+        assert cj.update_job(FILE, updates)["skills"] == skills
+        assert (_stored(untracked)["skills"], _stored(untracked)["skill"]) == (skills, skills[0] if skills else None)
+
+
+def test_a_row_without_any_payload_key_is_still_refused_as_empty(untracked):
+    _without(untracked, "skill", "skills", "prompt", "script")
+    with pytest.raises(ValueError, match="nothing to run"):
+        cj.update_job(FILE, {"no_agent": False})
+
+
 def test_a_finished_one_shot_still_resumes_at_a_new_time(tracked):
     assert cj.rearm_oneshot(ONCE, "2099-01-01T00:00:00+00:00")["enabled"] is True
     assert cj.get_job(ONCE)["schedule"]["run_at"].startswith("2099")
