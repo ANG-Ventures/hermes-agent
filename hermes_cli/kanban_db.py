@@ -17282,19 +17282,16 @@ def request_changes(
                 _krc.commented(conn, task_id, gate, comment_cur.lastrowid, now)
             _krstate.record_comment(conn, task_id, comment_author, coverage_body, run_id=int(current_run_id))
             _krp.record_comment(conn, task_id, coverage_body, run_id=int(current_run_id))
-            sent = _krv.sent_back(conn, task_id, said, run_id=int(
-                current_run_id), held_run=expected_run_id, session_ref=session_ref, machine=kind == "machine")
-            _krv.record_comment(conn, task_id, sent, comment_cur.lastrowid)
+            _krv.record_comment(conn, task_id, sent := _krv.sent_back(conn, task_id, said, run_id=int(
+                current_run_id), held_run=expected_run_id, session_ref=session_ref, machine=kind == "machine"), comment_cur.lastrowid)
             _append_event(
                 conn, task_id, "commented",
                 {"author": comment_author, "len": len(coverage_body)},
                 run_id=int(current_run_id),
             )
-            # A machine's send-back sets no close condition above, and a restore must not set one either. Its verdicts
-            # have the proof ``machine`` only when the author was proven so: a restore cannot tell that from the comment.
+            # A machine's send-back sets no close condition above, nor may a restore; the comment does not tell its proof.
             proof_fields = {**_journal_actor(conn, comment_cur.lastrowid),
-                            **({"operator_kind": kind} if kind == "machine" else {}),
-                            **({"verdict_proof": sent.proof} if kind == "machine" and sent else {})}
+                            **({"operator_kind": kind, "verdict_proof": sent and sent.proof} if kind == "machine" else {})}
             posted.append((int(comment_cur.lastrowid or 0), int(current_run_id), now, proof_fields))
         reviewer = task_row["assignee"]
         if isinstance(reviewer, str) and reviewer.strip():
