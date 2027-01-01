@@ -30,10 +30,10 @@ pytestmark = [pytest.mark.platforms("linux", "macos"), pytest.mark.usefixtures("
 
 @pytest.fixture(autouse=True)
 def fetching(monkeypatch):
-    monkeypatch.setattr(transcript, "_fetching", {})
+    monkeypatch.setattr(transcript, "_running", [])
     monkeypatch.setattr(kanban_loop_host, "_asking", {})
     monkeypatch.setattr(kanban_loop_host, "_settled_below", {})
-    return transcript._fetching
+    return transcript._running
 
 
 def _pool_host(tmp_path, monkeypatch):
@@ -57,7 +57,7 @@ def _beside(store):
 
 def _tick(conn, fetching):
     kbd.detect_crashed_workers(conn)
-    wait_until(lambda: all(f.proc is None or f.proc.poll() is not None for f in fetching.values()), timeout=120)
+    wait_until(lambda: all(p.poll() is not None for p in fetching), timeout=120)
 
 
 def _owe(conn, tid, run_id, **more):
@@ -65,13 +65,13 @@ def _owe(conn, tid, run_id, **more):
         kb._append_event(conn, tid, transcript.OWED, {"host": "pool-1", "transcript": "/h/state.db", **more}, run_id=run_id)
 
 
-def _ending(codes):
-    """A ``start`` whose fetches end with these exit codes, one after the other."""
+def _starting():
+    """A ``start`` whose fetches end at once and write nothing, as one that was killed."""
     started = []
 
-    def start(_conn, event, said):
+    def start(_conn, event):
         started.append(event.run_id)
-        return subprocess.Popen([sys.executable, "-c", f"print('why'); raise SystemExit({codes[len(started) - 1]})"], stdout=said)
+        return subprocess.Popen([sys.executable, "-c", ""])
     return start, started
 
 
@@ -92,8 +92,9 @@ def test_a_reclaimed_runs_transcript_comes_home(card, home, tmp_path, monkeypatc
         """, Reclaimed(COMMIT))
     assert [e["how"] for e in _events(card, stub_mod.ENDED)] == ["dead"]
     with kb.connect_closing() as conn:
-        for _ in range(3):                      # starts the fetch, reads its end, finds nothing owed
-            _tick(conn, fetching)
+        _tick(conn, fetching)
+        fetching.clear()                        # a dispatcher of one tick is gone: the fetch wrote its end itself
+        _tick(conn, fetching)
     assert _events(card, transcript.CAME) == [{"how": "home"}] and not fetching
     assert _beside(store) == left               # its host puts nothing in the emptied run home
     with contextlib.closing(sqlite3.connect(home / "profiles" / "alpha" / "state.db")) as conn:
@@ -134,50 +135,53 @@ def test_a_run_the_dispatcher_settles_owes_its_transcript_if_its_loop_began(card
     assert _events(card, transcript.OWED) == ([said] if started else [])
 
 
-def test_a_failed_fetch_is_made_again_later_and_a_host_without_the_store_ends_it(card, monkeypatch, fetching):
-    run_id, (start, started) = _ended_run(card), _ending([1, 1, transcript.NO_STORE])
-    ahead = [0.0]
-    monkeypatch.setattr(transcript.time, "monotonic", lambda real=time.monotonic: real() + ahead[0])
+def test_a_failed_fetch_says_why_and_a_host_without_the_store_ends_it(card):
+    run_id = _ended_run(card)
+    board = str(kb.kanban_db_path())
+    for code in (7, transcript.NO_STORE):
+        subprocess.run([sys.executable, "-m", transcript.__name__, board, card, str(run_id), "/h/state.db",
+                        "sh", "-c", f"echo no route >&2; exit {code}"], check=True, cwd=REPO)
+    assert _events(card, transcript.TRIED) == [{"why": "OSError: the host ended with exit code 7: no route"}]
+    assert _events(card, transcript.CAME) == [{"how": "no store"}]
 
-    def look():
-        transcript.bring_home(conn, start)
-        for state in fetching.values():
-            if state.proc is not None:
-                state.proc.wait()
-        transcript.bring_home(conn, start)
+
+def test_dispatchers_of_one_tick_reach_every_owed_run_and_each_later_try_waits_longer(card, monkeypatch, fetching):
+    first, (start, started) = _ended_run(card), _starting()
+    runs, now = [first + n for n in range(transcript.FETCHES + 1)], [time.time()]
+    monkeypatch.setattr(transcript.time, "time", lambda: now[0])
+
+    def tick(after=0):
+        now[0] += after
+        fetching.clear()                        # a new process each time: it remembers nothing
+        started.clear()
+        with kb.connect_closing() as conn:
+            transcript.bring_home(conn, start)
+        return list(started)
     with kb.connect_closing() as conn:
-        _owe(conn, card, run_id)
-        _owe(conn, card, run_id)                # one run, one fetch
-        look()
-        look()
-        assert started == [run_id]              # not due again yet
-        ahead[0] += transcript.RETRY_SECONDS
-        look()
-        ahead[0] += transcript.RETRY_SECONDS
-        look()
-        assert started == [run_id] * 2          # the second wait is longer
-        ahead[0] += transcript.RETRY_SECONDS
-        look()
-        assert started == [run_id] * 3 and _events(card, transcript.CAME) == [{"how": "no store"}]
-        look()
-        assert len(started) == 3 and not fetching
+        for run_id in [*runs, first]:           # one run owes twice: one fetch
+            _owe(conn, card, run_id)
+    assert [tick(), tick(), tick()] == [runs[:-1], runs[-1:], []]
+    wait = transcript.FETCH_SECONDS + 2         # an event's time is whole seconds
+    assert [tick(wait), tick()] == [runs[:-1], runs[-1:]]
+    assert tick(wait) == []                     # the second wait is twice as long
 
 
 def test_no_more_fetches_than_the_cap_run_at_one_time(card, fetching):
-    run_id = _ended_run(card)
-    start, started = _ending([0] * 9)
+    run_id, (start, started) = _ended_run(card), _starting()
     with kb.connect_closing() as conn:
         for n in range(transcript.FETCHES + 2):
             _owe(conn, card, run_id + n)
-        transcript.bring_home(conn, start)
-        assert len(started) == transcript.FETCHES
-        for state in fetching.values():
-            if state.proc is not None:
-                state.proc.wait()
-        transcript.bring_home(conn, start)
-        transcript.bring_home(conn, start)
-        assert len(started) == transcript.FETCHES + 2
-        for state in fetching.values():
-            state.proc.wait()
-        transcript.bring_home(conn, start)
-        assert len(_events(card, transcript.CAME)) == transcript.FETCHES + 2
+        for _ in range(2):
+            transcript.bring_home(conn, start)
+            assert len(fetching) <= transcript.FETCHES
+            for proc in fetching:
+                proc.wait()
+    assert len(started) == transcript.FETCHES + 2
+
+
+def test_a_run_whose_host_left_the_pool_says_so(card):
+    run_id = _ended_run(card)
+    with kb.connect_closing() as conn:
+        _owe(conn, card, run_id, host="gone", commit=COMMIT)
+        transcript.bring_home(conn)
+    assert _events(card, transcript.TRIED)[-1] == {"why": "ValueError: gone is in no pool"}
