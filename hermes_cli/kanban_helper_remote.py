@@ -58,6 +58,7 @@ class Clock:
 
 def forward_reads(link: Any) -> None:
     """The board's read tools, answered by the home side; no other board tool is offered."""
+    from gateway.session_context import resolve_current_session_id
     from tools import kanban_tools  # noqa: F401  (registers the toolset)
     from tools.registry import registry, tool_error
     from hermes_cli.kanban_helper_record import TOOLS
@@ -66,7 +67,7 @@ def forward_reads(link: Any) -> None:
     def forwarder(name: str):
         def handler(args: dict, **_kw: Any) -> str:
             try:
-                return link.request("tool", name=name, args=args)
+                return link.request("tool", name=name, args=args, session=resolve_current_session_id())
             except LinkClosed:
                 return tool_error(f"{name}: the board connection ended, so this run is over.")
         return handler
