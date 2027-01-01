@@ -40,7 +40,7 @@ from sqlite_support import (
 from storage_errors import is_sqlite_lock_error
 
 from .._holder import _ensure_test_isolation
-from .._schema_ddl import DEFERRED_INDEX_SQL, PLATFORM_MSG_ID_INDEX_SQL, SCHEMA_SQL
+from .._schema_ddl import DEFERRED_INDEX_SQL, MESSAGE_ARCHIVE_TRIGGERS, PLATFORM_MSG_ID_INDEX_SQL, SCHEMA_SQL
 from .._state import readpool
 from .._state.dbfile import _connect_tracked_db
 from ..conversation._store.uid_projection import UID_INDEX_SQL
@@ -117,8 +117,8 @@ def path_for(home: Path, session_id: str) -> Path:
 def schema_statements() -> tuple[tuple[str, ...], tuple[str, ...]]:
     """``(tables and indexes, triggers)`` of a session file, those on ``messages`` each as the home file's DDL
     declares it: no index on ``sessions``, no full-text table or trigger, no list-revision trigger, no control
-    table. The last five triggers are the file's own: two keep the ids of its rows inside its block, three move
-    its version on at a write of a tool attempt (``_ATTEMPT_TICK_SQL``)."""
+    table, no list of the archives its messages name. The last five triggers are the file's own: two keep the ids of
+    its rows inside its block, three move its version on at a write of a tool attempt (``_ATTEMPT_TICK_SQL``)."""
     reference = sqlite3.connect(":memory:")
     try:
         reference.executescript(SCHEMA_SQL)
@@ -130,8 +130,8 @@ def schema_statements() -> tuple[tuple[str, ...], tuple[str, ...]]:
         reference.close()
     declared = {name: sql for _, name, _, sql in rows}
     return (tuple(declared[name] for name in (*_TABLES, *_INDEXES)),
-            (*(sql for kind, _, table, sql in rows if kind == "trigger" and table == "messages"), _BLOCK_TRIGGER_SQL,
-             _BLOCK_UPDATE_TRIGGER_SQL, *_ATTEMPT_TICK_SQL))
+            (*(sql for kind, name, table, sql in rows if kind == "trigger" and table == "messages"
+               and name not in MESSAGE_ARCHIVE_TRIGGERS), _BLOCK_TRIGGER_SQL, _BLOCK_UPDATE_TRIGGER_SQL, *_ATTEMPT_TICK_SQL))
 
 
 def table_names() -> frozenset[str]:

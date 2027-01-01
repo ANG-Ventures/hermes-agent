@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import pytest
 
 from gateway import kanban_owner_wake as ow
+from gateway import kanban_owner_wake_rows as ow_rows
 from gateway import kanban_wake_freshness as fresh
 from gateway import run_busy
 from gateway.kanban_watchers_notifier import _WAKE_KINDS
@@ -35,6 +36,8 @@ env = owner_wake.env
 def _fresh_memo():
     fresh._RELEASED.clear()
     fresh._LOGGED.clear()
+    fresh.PARKED.clear()
+    fresh._parked_path = None
 
 
 def _rows(tid=None):
@@ -250,6 +253,99 @@ def test_a_held_event_the_notifier_delivered_gets_no_second_row(env):
     assert [r["action"] for r in _rows(tid) if r["event"] == gave_up] == ["delivered"]
 
 
+def _set_status(tid, status):
+    with kb.connect_closing() as conn, kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET status = ? WHERE id = ?", (status, tid))
+
+
+@pytest.mark.parametrize("way", ["alone", "digest"])
+def test_an_event_the_notifier_drops_and_the_owner_side_delivers_has_one_row(env, way):
+    """t_a4cb9b28: the card is ready again when the notifier sends; the same pass sends the owner's turn."""
+    tid = _sub_card(env, "notify+wake")
+    _event(tid, "gave_up", {"error": "x"})
+    _set_status(tid, "ready")
+    (turn,) = _tick(env)
+    if way == "digest":
+        (turn,) = run_busy.digest_released_wakes([turn, _wake(env, _card(env))[0]])
+    else:
+        _set_status(tid, "blocked")
+    assert fresh.filter_event(turn) is False
+    assert [(r["event"], r["action"]) for r in _rows(tid)] == [(_events(tid, "gave_up")[0], "delivered")]
+
+
+@pytest.mark.parametrize("sent", [True, False])
+def test_an_event_the_notifier_drops_while_the_owner_side_holds_it_has_that_outcome(env, sent):
+    tid = _sub_card(env, "notify+wake")
+    state = ow.runner_state(env["runner"])
+    state.last_wake[f"default|{tid}"] = time.time()
+    _event(tid, "gave_up", {"error": "x"})
+    _set_status(tid, "ready")
+    assert _tick(env) == [] and state.pending
+    state.last_wake.clear()
+    if not sent:
+        _archive(tid)
+    handled = _tick(env)
+    assert len(handled) == sent and state.pending == {}
+    if sent:
+        _set_status(tid, "blocked")
+    assert [fresh.filter_event(e) for e in handled] == [False] * sent
+    (gave_up,) = _events(tid, "gave_up")
+    assert [r["action"] for r in _rows(tid) if r["event"] == gave_up] == ["delivered" if sent else "dropped"]
+
+
+def _restart(env):
+    """Nothing in memory is left; the files are."""
+    for memo in (fresh._RELEASED, fresh._LOGGED, fresh._HANDED, fresh.PARKED):
+        memo.clear()
+    fresh._parked_path = None
+    env["runner"]._kanban_owner_wake_state = None
+
+
+def test_a_notifier_drop_gets_its_row_from_the_next_gateway(env):
+    """The gateway stops while the owner side holds the event, which then sends no wake and has no row for it."""
+    tid = _sub_card(env, "notify+wake")
+    ow.runner_state(env["runner"]).last_wake[f"default|{tid}"] = time.time()
+    _event(tid, "gave_up", {"error": "x"})
+    _set_status(tid, "ready")
+    assert _tick(env) == [] and _rows(tid) == []
+    _restart(env)
+    env["monkeypatch"].setattr(ow, "wake_off", lambda _body: True)
+    ow.runner_state(env["runner"]).last_wake.clear()
+    for _ in range(2):
+        assert _tick(env) == []
+        assert [(r["event"], r["action"], r["stage"]) for r in _rows(tid)] == [
+            (_events(tid, "gave_up")[0], "dropped", "notifier")]
+        _restart(env)   # and a row that was written is not written again
+
+
+def test_an_event_the_owner_side_delivered_gets_no_drop_row_from_the_next_gateway(env):
+    """The gateway stops after the owner's turn was handed on and before the rows are settled."""
+    tid = _sub_card(env, "notify+wake")
+    _event(tid, "gave_up", {"error": "x"})
+    _set_status(tid, "ready")
+    with env["monkeypatch"].context() as mp:
+        mp.setattr(ow_rows, "settle_parked", lambda _runner, _now: None)
+        (turn,) = _tick(env)
+    _set_status(tid, "blocked")
+    assert fresh.filter_event(turn) is False
+    _restart(env)
+    _tick(env)
+    assert [r["action"] for r in _rows(tid)] == ["delivered"]
+
+
+def test_a_notifier_drop_waits_until_the_owner_side_has_read_the_event(env):
+    """Its pass failed, or the board was away. Not for ever: the row is written after an hour."""
+    ow.runner_state(env["runner"]).cursors["default"] = 6
+    event = SimpleNamespace(id=7, kind="gave_up", created_at=1)
+    env["monkeypatch"].setattr(fresh, "read_status", lambda _b, _t: "ready")
+    asyncio.run(fresh.live_kinds(None, "t_1", [event], {7: "gave_up"}))
+    now = time.time()
+    ow_rows.settle_parked(env["runner"], now)
+    assert _rows() == []
+    ow_rows.settle_parked(env["runner"], now + ow.PENDING_MAX_AGE_SECONDS + 5)
+    assert [(r["event"], r["action"], r["stage"]) for r in _rows()] == [(7, "dropped", "notifier")]
+
+
 @pytest.mark.parametrize("status", ["blocked", "review", "ready", "running", "triage", "done", "archived", "gone", None])
 def test_the_kinds_kept_at_send_time_are_the_ones_that_are_no_stale_notice(env, status):
     """``None``: the status could not be read, and every kind is kept."""
@@ -263,6 +359,7 @@ def test_the_kinds_kept_at_send_time_are_the_ones_that_are_no_stale_notice(env, 
     waking = {e.id: e.kind for e in events[:-1]}      # the last one wakes nobody
     kept = asyncio.run(fresh.live_kinds("default", "t_1", events, waking))
     assert kept == {k for k in waking.values() if status is None or not fresh.is_stale_notice(status, k)}
+    ow_rows.settle_parked(env["runner"], time.time())
     assert {r["event"] for r in _rows()} == {i for i, k in waking.items() if k not in kept}
 
 

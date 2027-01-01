@@ -3782,7 +3782,7 @@ def _recorded_route(conn, task_id, subject):
 
 
 def _route_allowed(conn, task_id, subject, legacy):
-    return _record_answer("decisions", task_id, subject, legacy, lambda: _recorded_route(conn, task_id, subject))
+    return _krec.answer("decisions", task_id, subject, legacy, lambda: _recorded_route(conn, task_id, subject))
 
 
 def model_force_comment_present(
@@ -5081,8 +5081,8 @@ def home_ruling_msg_id(
     def newest(msg):
         return max((mid for mid in (msg, event_msg) if mid is not None), default=None)
 
-    return _record_answer("decisions", task_id, "home_ruling_msg_id",
-                          lambda: newest(legacy()), lambda: newest(recorded()))
+    return _krec.answer("decisions", task_id, "home_ruling_msg_id",
+                        lambda: newest(legacy()), lambda: newest(recorded()))
 
 
 def _origin_channel(conn: sqlite3.Connection, task_id: str) -> str:
@@ -5742,7 +5742,7 @@ def _ruled_since_block(conn: sqlite3.Connection, task_id: str) -> bool:
                               lambda: _answered_after(conn, task_id, _kwaits.question_event(conn, task_id)),
                               hold=False)
 
-    return _record_answer("decisions", task_id, "answered", legacy, lambda: _recorded_answer(conn, task_id, latest()))
+    return _krec.answer("decisions", task_id, "answered", legacy, lambda: _recorded_answer(conn, task_id, latest()))
 
 
 def _recorded_answer(conn, task_id, block):
@@ -5752,6 +5752,9 @@ def _recorded_answer(conn, task_id, block):
     # The writer's proof is its process's, which a person typing in a chat borrows; the comment's stamp is not.
     stamped = actor_mode() == "on"
     for row in _trusted_decisions(conn, task_id, "ruling", str(block)):
+        # An OPERATOR OVERRIDE / CUT RULING line is a ruling too, but not the answer to the card's question.
+        if row.value == "answered" and not _is_ruling_answer(row.reason or ""):
+            continue
         try:
             if not stamped or _ruling_is_proven(conn, row.comment_id):
                 return row.value == "answered"
@@ -5892,15 +5895,13 @@ def needs_input_page_candidates(
             and not _ruled_since_block(conn, tid)}
 
     def answered(tid, eid):
-        def recorded():
-            try:
-                return _recorded_answer(conn, tid, eid)
-            except _krec.RecordsUnreadable as exc:
-                # waits.answer converts unreadable waits into a hold. A failed
-                # decisions read must escape that handler, not silence the pager.
-                raise RuntimeError(f"cannot read ruling for {tid}") from exc
-
-        return _record_answer("decisions", tid, "answered", lambda: _answered_after(conn, tid, eid), recorded)
+        try:
+            return _krec.answer("decisions", tid, "answered", lambda: _answered_after(conn, tid, eid),
+                                lambda: _recorded_answer(conn, tid, eid))
+        except _krec.RecordsUnreadable as exc:
+            # waits.answer converts unreadable waits into a hold. A failed
+            # decisions read must escape that handler, not silence the pager.
+            raise RuntimeError(f"cannot read ruling for {tid}") from exc
 
     def typed_questions():
         return {tid: (reason or '').strip() for tid, reason, eid in conn.execute(
@@ -8185,6 +8186,13 @@ def _flagship_comment(conn, task_id):
     )
 
 
+def _owes_flagship_row(conn, task_id):
+    """Shadow still admits legacy routes, but an explicit renewal must produce the missing decision before cutover."""
+    with contextlib.suppress(_krec.RecordsUnreadable):
+        return record_switch.mode("decisions") == "shadow" and not _recorded_route(conn, task_id, "flagship")
+    return False
+
+
 def _route_flagship_reason(
     conn: sqlite3.Connection,
     task_id: str,
@@ -8215,11 +8223,8 @@ def _route_flagship_reason(
         if not reason and _card_flagship_authorized(conn, task_id):
             return None
         raise FlagshipAssigneeRefused(f"cannot {verb} {task_id}: {exc}") from None
-    if allowed and _card_flagship_authorized(conn, task_id):
-        # Shadow still admits legacy routes, but an explicit renewal must
-        # produce the missing decision before cutover.
-        if record_switch.mode("decisions") != "shadow" or _recorded_route(conn, task_id, "flagship"):
-            return None
+    if allowed and _card_flagship_authorized(conn, task_id) and not _owes_flagship_row(conn, task_id):
+        return None
     # The override comment this reason will be written as, judged with every
     # add_comment refusal before the caller's first write (Prism 8b7984d6e364 r14).
     flagship_override_comment(actor, allowed, conn=conn, task_id=task_id)
@@ -10595,20 +10600,7 @@ RESUME_PHASE_KEYS: tuple[str, ...] = ("resume_status", "retry_status", "source_s
 
 
 def _review_answer(key, field, legacy, recorded):
-    return _record_answer("reviews", key, field, legacy, recorded)
-
-
-def _record_answer(name, key, field, legacy, recorded):
-    mode = record_switch.mode(name)
-    if mode == "off":
-        return legacy()
-    answer = recorded()
-    if mode == "on":
-        return answer
-    old = legacy()
-    if old != answer:
-        _log.warning("record_mismatch name=%s key=%s field=%s old=%r new=%r", name, key, field, old, answer)
-    return old
+    return _krec.answer("reviews", key, field, legacy, recorded)
 
 
 def _last_cycle(conn, task_id):

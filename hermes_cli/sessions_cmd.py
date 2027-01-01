@@ -108,12 +108,36 @@ def _delete(store, session_id, **fences) -> bool:
 _INDEX_BUDGET_S = 2.0
 
 
-def _clear_search_index(store) -> None:
-    """A gateway does this on its next minutes; a command may be the only process there is. So it stays until the
-    messages themselves are gone, however long the chat was."""
-    from session_retention import context_text_left, finish_deletes, weekly_context_cleanup
+#: Seconds ``hermes sessions optimize`` reads for what the messages of an older store name: enough for about 35 GB on an
+#: idle host, and no longer than its VACUUM takes there. Run again, it would do the VACUUM again too.
+_ARCHIVES_BUDGET_S = 300.0
+
+
+def _say_files_waiting(count: int) -> None:
+    if count:
+        print(f"{count} file(s) of saved tool output of deleted sessions are still on disk, until it is known whether another "
+              "chat names them. The next ticks of a running gateway check and remove them, or run: hermes sessions optimize "
+              "(again if it says that some are left)")
+
+
+def _finish_files(store) -> None:
+    """The saved tool output of deleted chats that waits, for a bounded time: the reading goes on where it stopped."""
+    from session_retention import finish_archives
     try:
-        done = finish_deletes(store, index_budget_s=_INDEX_BUDGET_S, rows_budget_s=float("inf"))
+        _say_files_waiting(finish_archives(store, budget_s=_ARCHIVES_BUDGET_S))
+    except Exception as exc:  # health: allow BLE001 -- said here, and it does not stop the merge
+        print(f"Warning: saved tool output of deleted sessions could not be removed: {exc}")
+
+
+def _clear_search_index(store) -> None:
+    """The profile's own gateway does this on its next minutes. Without one, this command may be the only process there
+    is, so it stays until the messages themselves are gone, however long the chat was. Files that have
+    to wait for the one reading of an older store are only counted here."""
+    from session_retention import context_text_left, finish_deletes, waiting_archives, weekly_context_cleanup
+    from hermes_cli.profiles import _check_gateway_running
+    try:
+        stay_s = _INDEX_BUDGET_S if _check_gateway_running(store.scope.profile_dir) else float("inf")
+        done = finish_deletes(store, index_budget_s=_INDEX_BUDGET_S, rows_budget_s=stay_s)
     except Exception:  # health: allow BLE001 -- the delete has committed, and the mark it left stays: said below
         done = False
     if not done:
@@ -127,6 +151,7 @@ def _clear_search_index(store) -> None:
         print(f"Text of what you deleted is still in the context engine's store: {left}. A running gateway tries again "
               "every minute; without one, run 'hermes sessions delete' with its full id again")
     weekly_context_cleanup(store, budget_s=_INDEX_BUDGET_S)
+    _say_files_waiting(waiting_archives(store))
 
 
 def _print_dry_run_preview(candidates, filters) -> None:
@@ -1201,6 +1226,7 @@ def _finish_rows(persistence) -> bool:
     finish_hooks(persistence)
     try:
         if persistence.maintenance.drop_deleted_rows(budget_s=float("inf")) is not False:
+            _finish_files(persistence)
             return True
     except Exception as exc:  # health: allow BLE001 -- said here, and tried again by every later pass
         print(f"Warning: some messages of deleted sessions could not be removed: {exc}")

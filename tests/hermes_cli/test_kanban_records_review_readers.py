@@ -47,10 +47,13 @@ def test_claim_role_and_switch(conn, tmp_path, caplog):
     assert kb._retry_status_for_run(conn, tid) == "ready"
     assert f"record_mismatch name=reviews key={tid}" in caplog.text
     conn.execute("DROP TABLE review_cycles")
+    for mode in ("shadow", "off"):
+        rec.switch(home, reviews=mode)
+        assert kb._review_handoff_implementer(conn, tid) == "worker"
+    assert "field=implementer old='worker' new=unreadable" in caplog.text
+    rec.switch(home, reviews="on")
     with pytest.raises(sqlite3.Error):
         kb._review_handoff_implementer(conn, tid)
-    rec.switch(home, reviews="off")
-    assert kb._review_handoff_implementer(conn, tid) == "worker"
 
 
 def test_unknown_implementer_refuses_both_sendbacks(conn):

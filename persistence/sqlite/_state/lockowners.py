@@ -179,7 +179,8 @@ _holds_lock = threading.Lock()
 _publish_lock = threading.Lock()
 _active_holds: dict[int, dict] = {}
 _hold_seq = 0
-# Ended holds of ``defer=True`` writers (lcm.db): the watchdog writes them, so the writer's thread pays no file I/O.
+# Ended holds of ``defer=True`` writers (state.db, lcm.db): the watchdog writes them, so the writer's thread pays no
+# file I/O while others queue behind it (t_45dbc53f).
 # Appended under _holds_lock with _wake set, so a parked watchdog always sees them; drained at exit too.
 _deferred: collections.deque[tuple[dict, dict]] = collections.deque()
 _exit_drain_registered = False
@@ -413,7 +414,9 @@ def hold_started(db_path, op: str, *, defer: bool = False, began: Optional[tuple
 def hold_committing(token: Optional[int]) -> None:
     """The caller's statements are done and ``commit()`` starts now. A long hold then says whether the
     time went to the callback or to SQLite's commit (WAL sync, autocheckpoint): t_d9caaea3, where a
-    trivial SELECT+UPDATE was recorded as a 212 s hold with nothing to tell the two apart."""
+    trivial SELECT+UPDATE was recorded as a 212 s hold with nothing to tell the two apart. The write lock is
+    held here, so nothing is written: the watchdog republishes the hold on its next tick. 98 of 285 stack
+    samples of delegation units' long holds were in that write (t_45dbc53f)."""
     if token is None:
         return
     try:
@@ -423,9 +426,7 @@ def hold_committing(token: Optional[int]) -> None:
                 return
             hold["commit_t0"], hold["commit_since"] = time.monotonic(), time.time()
             hold["callback_cpu_s"] = _callback_cpu(hold)  # this IS the writer thread: thread_time() is its CPU
-            republish = hold["marked"]  # already published "holding" without the phase
-        if republish:
-            _publish_holding(hold)
+            hold["marked"] = False  # published "holding" without the phase: due again
     except Exception:
         _safe_debug("state.db lock-holder commit mark failed", exc_info=True)  # never breaks the write
 
