@@ -5,6 +5,7 @@ same action, the test runs both and compares what Discord was left with.
 """
 
 import asyncio
+import hashlib
 import json
 import os
 import shutil
@@ -1438,7 +1439,8 @@ async def test_a_killed_holders_uploads_are_kept_for_the_next_one_and_not_in_the
     assert uploaded.read_bytes() == b"data" and not old.exists() and not any((tmp_path / "temp").iterdir())
     after._server.media = {"id": uploaded}  # the gateway names the file it gave the holder before this one
     answer = await after._send_media({"op": "send_media", "chat_id": CHAT, "media_kind": "document", "content": "",
-                                      "source_url": "http://holder/relay/media/id", "metadata": {}, "send_key": "k"})
+                                      "source_url": "http://holder/relay/media/id", "metadata": {}, "send_key": "k",
+                                      "sha256": hashlib.sha256(b"data").hexdigest()})
     assert answer["success"] and not uploaded.parent.exists()
 
 
@@ -1761,7 +1763,7 @@ async def test_a_file_discord_refused_is_posted_by_the_next_try_of_its_key(held,
     send, channel.send = channel.send, AsyncMock(side_effect=RuntimeError("500 Internal Server Error"))
     uploaded = out._store("report.txt", b"data")
     action = {"op": "send_media", "chat_id": CHAT, "media_kind": "document", "content": "", "metadata": {},
-              "source_url": "http://holder/relay/media/id", "send_key": "k"}
+              "source_url": "http://holder/relay/media/id", "send_key": "k", "sha256": hashlib.sha256(b"data").hexdigest()}
     out._server.media = {"id": uploaded}
     refused = await out._send_media(action)
     assert not refused["success"] and not refused.get("delivery_uncertain")
