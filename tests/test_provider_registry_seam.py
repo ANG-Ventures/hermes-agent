@@ -689,6 +689,90 @@ def test_trying_again_on_a_loop_gets_the_answer_a_slow_pass_finished_with(monkey
         _drain_refresh()
 
 
+def test_switch_model_on_a_loop_takes_a_listed_id_in_any_spelling_when_the_answer_is_late(monkeypatch, tmp_path):
+    # t_f0ee0219: a lane's catalog lists ``<lane>/<id>``, and a slot name stands for a listed id. Both switched
+    # when the refresh answered in time and were refused when it was late.
+    name = "seam-lane"
+    provider_seam.publish({**_delta(name), "_PROVIDER_MODELS": {name: [f"{name}/seam-big-1"]}})
+    slots = tmp_path / "config" / "model-slots.json"
+    slots.parent.mkdir()
+    slots.write_text(json.dumps({"slots": {"seambig": "seam-big-1", "seamgone": "seam-big-0"}}))
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(models, "cached_provider_model_ids", lambda provider, **kw: [])  # no live listing to read
+    release = _late_refusal(monkeypatch, read_s=60.0, wait_s=0.05)
+    try:
+        for raw in ("seam-big-1", "seambig"):
+            res = asyncio.run(_switch_in_loop(raw, name))
+            assert res.success and (res.target_provider, res.new_model) == (name, raw), (raw, res.error_message)
+        for raw in ("seam-undeclared-0", "seam-undeclared-0/seam-big-1", "seamgone"):
+            res = asyncio.run(_switch_in_loop(raw, name))
+            assert res.success is False and "No model switch was made" in res.error_message, (raw, res.new_model)
+    finally:
+        release.set()
+        _drain_refresh()
+
+
+def test_a_listed_opencode_id_does_not_vouch_for_a_prefix_it_starts_with(monkeypatch):
+    # t_f0ee0219: ``deepseek-v4/deepseek-v4-pro`` loses its unknown prefix, and what is left starts with it.
+    release = _late_refusal(monkeypatch, read_s=60.0, wait_s=0.05)
+    monkeypatch.setenv("OPENCODE_GO_API_KEY", "***")
+    listed = next(m for m in models.static_catalog("opencode-go") if m.count("-") >= 2)
+    try:
+        res = asyncio.run(_switch_in_loop(f"{listed.rpartition('-')[0]}/{listed}", "opencode-go"))
+        assert res.success is False and "No model switch was made" in res.error_message, res.new_model
+        assert asyncio.run(_switch_in_loop(listed, "opencode-go")).success
+    finally:
+        release.set()
+        _drain_refresh()
+
+
+def test_a_hung_pass_gets_its_own_answer_that_advises_no_retry(monkeypatch):
+    # t_f0ee0219: a read that never returns left every later lookup at "Try again" until restart.
+    from hermes_cli import runtime_provider
+
+    release = _late_refusal(monkeypatch, read_s=60.0, wait_s=0.05)
+
+    async def resolve():
+        return runtime_provider.resolve_runtime_provider(requested="seam-undeclared-0")
+
+    try:
+        assert "Try again" in asyncio.run(_switch_in_loop("seam-undeclared-0", "anthropic")).error_message
+        monkeypatch.setattr(provider_seam, "_PASS_MAX_AGE_S", 0.0)
+        res = asyncio.run(_switch_in_loop("seam-private-model", "anthropic"))
+        assert res.success is False and "Try again" not in res.error_message
+        assert "Trying again cannot help" in res.error_message and "--provider anthropic" in res.error_message
+        with pytest.raises(ValueError, match="No fallback was tried. Trying again cannot help"):
+            asyncio.run(resolve())
+    finally:
+        release.set()
+        _drain_refresh()
+    # The read came back after all: lookups are answered again.
+    monkeypatch.setattr(provider_seam, "_LOOP_WAIT_S", 30.0)
+    assert asyncio.run(_refresh_in_loop("seam-undeclared-0")) == "no row declares this face"
+
+
+def test_a_late_pass_whose_callback_failed_is_not_replayed_as_no_refusal(monkeypatch):
+    # t_f0ee0219: the callback that would refuse the name raised, and the retry was told "no refusal".
+    release, failures = threading.Event(), [OSError("read failed")]
+
+    def cb(reason, name):
+        release.wait(60)
+        if failures:
+            raise failures.pop()
+        return "no row declares this face"
+
+    provider_seam.register_refresh(cb)
+    monkeypatch.setattr(provider_seam, "_LOOP_WAIT_S", 0.05)
+    try:
+        assert asyncio.run(_switch_in_loop("seam-undeclared-0", "anthropic")).success is False
+    finally:
+        release.set()
+        _drain_refresh()
+    monkeypatch.setattr(provider_seam, "_LOOP_WAIT_S", 30.0)
+    res = asyncio.run(_switch_in_loop("seam-undeclared-0", "anthropic"))
+    assert res.success is False and "no row declares this face" in res.error_message, res.new_model
+
+
 def test_resolve_runtime_provider_on_a_loop_walks_no_fallback_for_an_unanswered_name(monkeypatch):
     # t_ad106364: the same lost refusal, on the request path (t_5d8a357f).
     from hermes_cli import fallback_config, runtime_provider
