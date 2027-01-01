@@ -283,13 +283,16 @@ def _hook_call_identity(kwargs: dict[str, Any], hook_name: str = "") -> Optional
 class HookInvocation:
     """One ``invoke_hook`` call, visible to its callbacks through :data:`current_hook_invocation`.
     ``callbacks`` are the ones this call will run (suppressed ones left out); ``shared`` is scratch
-    space for callbacks that pool work across the call (agent/shell_hooks_batch.py)."""
-    __slots__ = ("hook_name", "callbacks", "shared")
+    space for callbacks that pool work across the call (agent/shell_hooks_batch.py), ``lock`` guards it.
+    The lock is this call's own: a timed-out callback may still run beside the call's next one, but
+    one call's slow work must never hold another call's (t_13c54766)."""
+    __slots__ = ("hook_name", "callbacks", "shared", "lock")
 
     def __init__(self, hook_name: str, callbacks: List[Callable]) -> None:
         self.hook_name = hook_name
         self.callbacks = callbacks
         self.shared: Dict[Any, Any] = {}
+        self.lock = threading.Lock()
 
 
 current_hook_invocation: "contextvars.ContextVar[Optional[HookInvocation]]" = contextvars.ContextVar(
