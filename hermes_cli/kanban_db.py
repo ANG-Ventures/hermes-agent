@@ -12995,11 +12995,10 @@ def _enforce_superseded_content(
     ``SUPERSEDED-BY <sha>`` / ``RE-CARRIED-AS <sha>`` token in ``texts``
     (result + summary; Prism abd009e5ca09 / 37e57666a117). For each of the card's
     own fleet PRs a sha is bound to (:func:`kanban_supersede_content.bound_shas`),
-    the PR's added lines must be present at the sha or on
-    the default branch, else :class:`kanban_supersede_content.SupersededContentError`
-    names the files that differ (audited, no mutation). The returned refs are
-    the survivor evidence :func:`kanban_survivor.preserve` records in place of
-    a separately bound ``--survivor-ref``.
+    the PR's added lines must be present at the sha or on the default branch, else
+    :class:`kanban_supersede_content.SupersededContentError` names the files that differ
+    (audited, no mutation). The returned refs are the survivor evidence
+    :func:`kanban_survivor.preserve` records in place of a separately bound ``--survivor-ref``.
     """
     from hermes_cli import kanban_open_pr as _open_pr
     from hermes_cli import kanban_supersede_content as _content
@@ -13011,20 +13010,21 @@ def _enforce_superseded_content(
         *_card_recorded_pr_refs(conn, task_id), metadata=metadata, survivor_pr=survivor_pr))[0]
     bound = _content.bound_shas(prs, *texts, superseded_by=superseded_by, query_fn=query_fn, closed_only=closed_only)
     try:
+        _content.refuse_unchecked(task_id, prs, bound, superseded_by=superseded_by,
+                                  verb="archive" if closed_only else "done")
         return _content.verify(task_id, prs, bound)
+    except _open_pr.SupersederUncheckedError as err:
+        with write_txn(conn):
+            _append_event(conn, task_id, "completion_blocked_superseded_content", {"unchecked": err.shas, "shas": shas})
+        raise
     except _content.SupersededContentError as err:
-        # t_87e32ff7: an equivalent fix worded differently. Accepted when the PR's own trusted close record names
-        # the sha and that commit touched every file that differs; the PR must also have had no other failure.
-        if err.differs and not err.unverified and not err.off_default:
-            from hermes_cli import kanban_superseded_open as _sopen
-            covered = {pr: _sopen.sha_close_covers(pr, bound[pr]) for pr in err.differs}
-            if all(covered.values()):
-                with write_txn(conn):
-                    _append_event(conn, task_id, "routed_pr_superseded",
-                                  {"close_record_sha": covered, "differs": err.differs})
-                return [{"remote": f"https://github.com/{pr.rpartition('#')[0]}", "branch": "main", "sha": sha,
-                         "pr": pr, "external": True, "corroborated_by": "close-record+file-coverage"}
-                        for pr, sha in covered.items()]
+        from hermes_cli import kanban_superseded_open as _sopen
+        covered = _sopen.close_record_survivors(err, bound)
+        if covered:
+            with write_txn(conn):
+                _append_event(conn, task_id, "routed_pr_superseded",
+                              {"close_record_sha": {c["pr"]: c["sha"] for c in covered}, "differs": err.differs})
+            return err.survivors + covered
         with write_txn(conn):
             _append_event(conn, task_id, "completion_blocked_superseded_content",
                           {"differs": err.differs, "unverified": err.unverified, "shas": shas})
