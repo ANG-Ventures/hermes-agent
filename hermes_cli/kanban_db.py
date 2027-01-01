@@ -97,15 +97,15 @@ from hermes_cli import kanban_records_decisions as _krd
 from hermes_cli import kanban_records_pr_state as _krstate
 from hermes_cli import kanban_records_prs as _krp
 from hermes_cli import kanban_records_reviews as _krv
-from hermes_cli import kanban_records_close as _krc
-from hermes_cli import kanban_records_schema as _krs
+from hermes_cli import kanban_records_close as _krc, kanban_records_schema as _krs
 from hermes_cli import kanban_db_attrs as _attrs
 from hermes_cli.kanban_db_attrs import before_edit, body_before, sync_body, sync_reopened
 from hermes_cli.kanban_attachment_files import AttachmentTooLarge
 from hermes_cli.kanban_identity import actor_evaluation, actor_mode, actor_registry, ask_once, audit_author
 from hermes_cli.kanban_identity import comments_inside as _comments_inside, harness_made, inherited_card, harness_of
 from hermes_cli.kanban_run_activity import run_heartbeat_stale
-from hermes_cli.kanban_comment_archive import bring_back, bring_back_parents
+from hermes_cli.kanban_comment_archive import bring_back_parents
+from hermes_cli.kanban_reopen_rows import bring_back_rows
 from hermes_cli.kanban_worker_policy import UnknownAssigneeRefused, dispatchable_assignee
 _log = logging.getLogger(__name__)
 
@@ -17756,7 +17756,7 @@ def reopen_task(
         if _task_status(conn, task_id) != "done":
             return False, f"task {task_id} changed state concurrently; retry"
         try:
-            bring_back(conn, [task_id])
+            bring_back_rows(conn, task_id)
         except ValueError as exc:
             return False, f"not reopened: {exc}"
         seen, = conn.execute("SELECT COALESCE(MAX(id), 0) FROM task_events WHERE task_id = ?", (task_id,)).fetchone()
@@ -18301,7 +18301,7 @@ def invalidate_descendants_for_parent_reopen(
                     conn, row["id"], outcome="reclaimed", status="todo",
                     summary=f"ancestor {task_id} reopened",
                 )
-            bring_back(conn, [row["id"]])
+            bring_back_rows(conn, row["id"])
             if previous_status == "done":
                 _landing.record_close(conn, row["id"], None)
                 _kbn.resubscribe_home(conn, row["id"])
