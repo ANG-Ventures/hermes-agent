@@ -193,12 +193,13 @@ def _entry(session_id: str, message: Any, inbound_message_id: Optional[str], per
     """What is kept of a turn's message while it waits: the row the gateway's record gets when it is sent (the row
     a turn that runs here writes at its start, and the mark by which every later writer knows it is written), and
     the text the computer is sent. None for a turn with no text of its own. The mark is the platform's id of the
-    message where it has one: the platform delivers a message again when the gateway died before it answered,
-    and that is the same message, not a second one. An edit of a message is a message of its own, with its own
-    mark: its own row, its own wait, its own run on the computer. The platform's name of the edit (*revision*)
-    tells it apart, and so do its words (*persist*'s ``words``: what the sender wrote, as the turn's caller has
-    it before anything is put before or into it), for a platform that sends an edit under the message's id and
-    names no revision. Never the text the model is sent: that holds what an ``@file:`` reference read, a skill
+    message where it has one, else what its adapter names the delivery by (*persist*'s ``delivery_id``: Signal and
+    SimpleX): the platform delivers a message again when the gateway died before it answered, and that is the
+    same message, not a second one. An edit of a message is a message of its own, with its own mark: its own row,
+    its own wait, its own run on the computer. The platform's name of the edit (*revision*; Slack's comes as
+    ``delivery_id``) tells it apart, and so do its words (*persist*'s ``words``: what the sender wrote, as the
+    turn's caller has it before anything is put before or into it), for a platform that sends an edit under the
+    message's id and names no revision. Never the text the model is sent: that holds what an ``@file:`` reference read, a skill
     loaded for a new session, a picture's description, and the same message delivered again can get another.
     Row and text are masked as the agent of a turn that runs here masks them (the setting of the profile in
     scope: the chat's)."""
@@ -208,9 +209,12 @@ def _entry(session_id: str, message: Any, inbound_message_id: Optional[str], per
     shown = message if persist.get("message") is None else persist["message"]
     content, message = inbound_record.row_content(shown, turn=message), inbound_record.row_content(message, turn=shown)
     words = persist.get("words")
-    named = (f"{session_id}\n{inbound_message_id}" + (f"\n{revision}" if revision else "")
+    delivery_id = persist.get("delivery_id")
+    delivered = inbound_message_id or delivery_id
+    named = (f"{session_id}\n{inbound_message_id or ''}" + (f"\n{revision}" if revision else "")
+             + (f"\ndelivery {delivery_id}" if delivery_id else "")
              + (f"\n{hashlib.sha256(words.encode()).hexdigest()}" if isinstance(words, str) else ""))
-    owner = "placed-" + (hashlib.sha256(named.encode()).hexdigest()[:32] if inbound_message_id else uuid.uuid4().hex)
+    owner = "placed-" + (hashlib.sha256(named.encode()).hexdigest()[:32] if delivered else uuid.uuid4().hex)
     row = {"role": "user", "content": content,
            "timestamp": persist.get("timestamp") or time.time(),
            "display_metadata": {**(persist.get("display_metadata") or {}), "gateway_input_owner": owner}}
@@ -679,7 +683,8 @@ async def run_off_host(runner: Any, *, history: list, event_message_id: Optional
                        persist: Optional[dict] = None, **turn: Any) -> Optional[dict[str, Any]]:
     """The turn's result when it ran on the pinned pool host or through the proxy; None when it runs here.
     *persist*: what a turn that runs here writes its message's row with (``message``, ``timestamp``,
-    ``display_kind``, ``display_metadata``), and ``words``: what the sender of the message wrote (``_entry``)."""
+    ``display_kind``, ``display_metadata``), and what names it (``_entry``): ``words``, what its sender wrote, and
+    ``delivery_id``, the adapter's name of a message that has no message id."""
     placed = await _on_pinned_host(runner, history=history, channel_prompt=channel_prompt,
                                    inbound_message_id=inbound_message_id, persist=persist, **turn)
     if placed is not None or not runner._get_proxy_url():
