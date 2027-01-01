@@ -1045,11 +1045,12 @@ def test_a_restored_cron_line_is_not_the_operators(home, monkeypatch):
 
 @pytest.mark.parametrize('repo', ['', REPO])
 @pytest.mark.parametrize('taken', [False, True])
-def test_a_pr_corrected_off_the_card_does_not_spend_its_stack_line(home, monkeypatch, repo, taken):
+@pytest.mark.parametrize('line', [f'stacked-on: {{}}#7@{SHA}', 'lands-after: {}#7'])
+def test_a_pr_corrected_off_the_card_does_not_spend_its_line(home, monkeypatch, repo, taken, line):
     """Only a merge does: #11 was recorded on the wrong card, and #12 is the branch that the line is about."""
     with kb.connect_closing() as c:
         tid, run = _builder(home, monkeypatch, c, 11)
-        kb.add_comment(c, tid, 'builder', f'stacked-on: {repo}#7@{SHA}', run_id=run)
+        kb.add_comment(c, tid, 'builder', line.format(repo), run_id=run)
         for table in 'card_prs', 'task_comments':   # not in the second of the correction and of #12
             c.execute(f'UPDATE {table} SET created_at=created_at-10')
         c.commit()

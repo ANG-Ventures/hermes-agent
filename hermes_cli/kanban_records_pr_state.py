@@ -398,14 +398,15 @@ def _had(rows, at):
 
 def _child(rows, at, sources):
     """The one PR of ``sources`` that a line without its child is about: the card's only one of then, or the only one it
-    had when that was superseded. Once the PR has merged, no later one takes up its wait."""
+    had when that left the card. Once the PR has merged, no later one takes up its wait."""
     while len(prs := {row.pr for row in _had(rows, at)}) == 1:
         pr, = prs
         if pr in sources:
             return pr
-        at = max((row.ended for row in rows if row.pr == pr and row.reason == 'superseded'), default=None)
-        if at is None:
+        last = max((row for row in rows if row.pr == pr), key=lambda row: row.ended)
+        if last.reason == 'merged':
             return None
+        at = last.ended
         rows = [row for row in rows if row.pr != pr]
     return None
 
