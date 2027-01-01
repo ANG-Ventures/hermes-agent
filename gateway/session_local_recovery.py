@@ -281,6 +281,8 @@ def publish_local_session(authority, sid, prepared, *, route_proof=None):
             # cold restore). An untoggled entry stays None and keeps following the launch policy.
             if current is not None:
                 entry.yolo = current.yolo
+            elif route in store._routing_file.only_here:
+                entry.yolo = False  # state.db lost this route, and with it any OFF newer than sessions.json
             entry.origin = source
             _publish_local_route_locked(store, entry)
         adapter.policies[chat_id] = policy

@@ -73,6 +73,7 @@ class RoutingFile:
     loaded: Optional[str] = None  # the version the routing load read
     on_disk: Optional[str] = None  # the version last read or written here; None when not known
     finished: Optional[str] = None  # the version state.db is recorded to have replaced (``_finish_routing_file``)
+    only_here: frozenset[str] = frozenset()  # the routes the load found in the file and not in state.db
 
 
 def authority_persistence(authority):
@@ -1331,12 +1332,12 @@ class SessionPersistenceMixin(SessionStoreHost):
     def _import_legacy_sessions_json_into(
         self, entries: dict[str, Any], held: dict[str, Any], db_had_entries: bool, *, db_loaded: bool = True,
     ) -> int:
-        """Legacy import: sessions.json fills only keys *entries*/*held* lack. Returns how many
-        mirror entries it skipped as retired routes. A finished file (``_finish_routing_file``) is
-        not imported again, unless state.db could not be read (*db_loaded* false). A ``/yolo`` ON in the file
-        always reads as OFF, and so does no choice (a ``--yolo`` launch is ON then) unless the file is the only copy:
-        it may be older than the OFF that revoked it, and a state.db that cannot be read, or has no such route
-        (deleted and made new), cannot say so. ``write_sessions_json`` proves nothing: it may have been off until this start."""
+        """Legacy import: sessions.json fills only keys *entries*/*held* lack. Returns how many mirror entries it
+        skipped as retired routes. A finished file (``_finish_routing_file``) is not imported again, unless state.db
+        could not be read (*db_loaded* false). A ``/yolo`` ON in the file always reads as OFF, and so does no choice (a
+        ``--yolo`` launch is ON then) unless the file is the only copy: it may be older than the OFF that revoked it, and
+        a state.db that cannot be read, or has no such route (made new, or it lost the route), cannot say so. That holds
+        for a route not imported or pruned again too (``RoutingFile.only_here``). ``write_sessions_json`` proves nothing."""
         from gateway.session import SessionEntry
         sessions_file = self.sessions_dir / "sessions.json"
         retired = 0
@@ -1346,9 +1347,10 @@ class SessionPersistenceMixin(SessionStoreHost):
             raw = sessions_file.read_bytes()
             file = self._routing_file
             file.loaded = file.on_disk = file_version(raw)
+            data = json.loads(raw.decode("utf-8-sig"))
+            file.only_here = frozenset() if self._routing_file_is_only_copy else frozenset(data) - {*entries, *held}
             if db_loaded and self._loaded_a_finished_file():
                 return retired
-            data = json.loads(raw.decode("utf-8-sig"))
             imported = 0
             for key, entry_data in data.items():
                 # "_"-prefixed keys are sentinels (e.g. "_README"), not entries.
@@ -1356,9 +1358,7 @@ class SessionPersistenceMixin(SessionStoreHost):
                 if key.startswith("_") or key in entries or key in held:
                     continue
                 if not isinstance(entry_data, dict):  # corrupt file must not abort the whole load
-                    logger.warning(
-                        "Skipping invalid session entry %r: expected dict, got %s", key,
-                        type(entry_data).__name__)
+                    logger.warning("Skipping invalid session entry %r: expected dict, got %s", key, type(entry_data).__name__)
                     continue
                 if not self._routing_file_is_only_copy or entry_data.get("yolo_toggle") or entry_data.get("yolo"):
                     entry_data = {**entry_data, "yolo": False, "yolo_toggle": False}

@@ -1339,8 +1339,8 @@ A `/yolo` that is on in this file is never restored from it, whatever
 `gateway.write_sessions_json` says: the file may be older than the `/yolo` that
 turned it off. After a start that could not read `state.db`, such a chat has
 `/yolo` off at least until `state.db` answers; if `state.db` was deleted or moved,
-send `/yolo` again. In both cases a session with no `/yolo` choice in the file is also
-read as off, because you may have turned it off after the file was written: a local
+send `/yolo` again. In both cases, and when `state.db` lost only the route of a session
+that is in the file, a session with no `/yolo` choice in the file is also read as off, because you may have turned it off after the file was written: a local
 session started with `--yolo` asks for approval again until you send `/yolo`, or until
 the gateway restarts and reads the session's route from a `state.db` that still has it.
 

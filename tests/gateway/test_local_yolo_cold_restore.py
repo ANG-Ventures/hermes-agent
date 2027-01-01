@@ -1,5 +1,6 @@
 """An explicit /yolo OFF on a local session survives a cold owner restore of its creation receipt."""
 import json
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -44,12 +45,10 @@ async def test_cold_restore_keeps_the_persisted_yolo_toggle_and_untoggled_follow
         clear_session(untouched_route)
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize('compacted', [False, True])
-async def test_a_new_state_db_does_not_bring_a_revoked_launch_yolo_back(tmp_path, monkeypatch, compacted):
-    """sessions.json is older than the `/yolo off`; state.db, which had it, was moved away. The client creates its
-    session again (same request, so same id and route) with ``--yolo``. *compacted*: the file names a compression
-    child, which the new state.db does not know."""
+@pytest.fixture
+def start(tmp_path, monkeypatch):
+    """Start a gateway on the same home; its client creates its ``--yolo`` session (same request each time, so same
+    id and route). Returns the store, the route and whether approvals are skipped."""
     from gateway import run
     from gateway.config import GatewayConfig
     from gateway.session import SessionStore
@@ -59,38 +58,78 @@ async def test_a_new_state_db_does_not_bring_a_revoked_launch_yolo_back(tmp_path
     from gateway.session_local_recovery import local_adapter
     from gateway.session_managed_worker import _session_yolo
     from approval.gate import clear_session
-    from hermes_constants import get_hermes_home
 
     monkeypatch.setattr(run, '_load_gateway_config', lambda: {'platform_toolsets': {'cli': []}})
     actor = SessionActor('owner', 'fixture', frozenset({'session:create', 'session:read'}), 'socket')
     params = {'source': 'cli', 'cwd': str(tmp_path), 'model': 'frozen', 'toolsets': [], 'yolo': True,
               'request_id': 'revoked'}
+    routes = set()
 
     async def start(instance, **config):
+        for route in routes:
+            clear_session(route)  # a new process
         store = SessionStore(tmp_path / 'sessions', GatewayConfig(**config))
+        store._ensure_loaded()  # the index is loaded before the client comes back
         runner = SimpleNamespace(session_store=store, _session_db=store.persistence, adapters={}, _draining=False)
         authority = await initialize_session_authority(runner, profile_id='fixture', instance_id=instance)
         live = authority.sessions[create_local_session(authority, actor, params).session_id]
+        routes.add(live.route)
         policy = local_adapter(authority).policies[live.source.chat_id]
         return store, live.route, _session_yolo(authority, live.route, policy)
 
-    first, route, enabled = await start('first', write_sessions_json=True)
-    try:
-        assert enabled is True
-        first.flush()
-        old_file = json.loads((tmp_path / 'sessions' / 'sessions.json').read_text())
-        if compacted:
-            old_file[route]['session_id'] = 'child'
-        assert first.set_session_yolo(route, False)
-        first.close_all_db_handles()
-        (tmp_path / 'sessions' / 'sessions.json').write_text(json.dumps(old_file))
-        for part in get_hermes_home().glob('state.db*'):
-            part.rename(tmp_path / part.name)
+    yield start
+    for route in routes:
         clear_session(route)
 
-        second, again, enabled = await start('second')
-        assert again == route
-        assert enabled is False, 'a new state.db revived a revoked --yolo'
-        second.close_all_db_handles()
-    finally:
-        clear_session(route)
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('shape', ['plain', 'compacted', 'never used'])
+async def test_a_new_state_db_does_not_bring_a_revoked_launch_yolo_back(tmp_path, start, shape):
+    """sessions.json is older than the `/yolo off`; state.db, which had it, was moved away. The client creates its
+    session again with ``--yolo``. *compacted*: the file names a compression child, which the new state.db does not
+    know. *never used*: the file's entry is over a day old and had no turn, so the load prunes it."""
+    from hermes_constants import get_hermes_home
+
+    first, route, enabled = await start('first', write_sessions_json=True)
+    assert enabled is True
+    first.flush()
+    old_file = json.loads((tmp_path / 'sessions' / 'sessions.json').read_text())
+    if shape == 'compacted':
+        old_file[route]['session_id'] = 'child'
+    if shape == 'never used':
+        long_ago = (datetime.fromisoformat(old_file[route]['created_at']) - timedelta(days=2)).isoformat()
+        old_file[route].update(created_at=long_ago, updated_at=long_ago)
+    assert first.set_session_yolo(route, False)
+    first.close_all_db_handles()
+    (tmp_path / 'sessions' / 'sessions.json').write_text(json.dumps(old_file))
+    for part in get_hermes_home().glob('state.db*'):
+        part.rename(tmp_path / part.name)
+
+    second, again, enabled = await start('second')
+    assert again == route
+    assert enabled is False, 'a new state.db revived a revoked --yolo'
+    second.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_a_lost_route_does_not_bring_a_revoked_launch_yolo_back(start):
+    """A repair of state.db kept the session, its receipt and the record that sessions.json is finished, and lost the
+    route with its `/yolo off`. The finished file is not imported, but it still shows that there was a route."""
+    first, route, enabled = await start('first', write_sessions_json=True)
+    assert enabled is True
+    first.flush()
+    first.close_all_db_handles()
+    second, _, enabled = await start('second')
+    assert enabled is True, 'nobody switched it off yet'
+    assert second.set_session_yolo(route, False)
+    assert second._routing_file.finished == second._routing_file.on_disk
+    rows = second._routing_persistence.routing
+    scope = second._routing_scope()
+    kept = {key: row for key, row in rows.load_routing_entries(routing_scope=scope).items() if key != route}
+    rows.replace_routing_entries(kept, routing_scope=scope)
+    second.close_all_db_handles()
+
+    third, again, enabled = await start('third')
+    assert again == route
+    assert enabled is False, 'a lost route revived a revoked --yolo'
+    third.close_all_db_handles()
