@@ -16,7 +16,7 @@ from agent.session_activity import format_iteration_progress
 from agent.stream_diag import turn_trace_await
 from contextlib import nullcontext, suppress
 from contextvars import copy_context
-from gateway import kanban_wake_carry, owner_inbox_note
+from gateway import inbound_record, kanban_wake_carry, owner_inbox_note
 from gateway.channel_pin import declares_fallback, is_pinned
 from gateway.config import Platform
 from gateway.run_topics import telegram_dm_io
@@ -1205,6 +1205,7 @@ class GatewayTurnPrepareMixin:
         # Keep human text separate from skills, sender metadata, and other model context.
         # With no text (e.g. voice-only), retain the existing enriched-message title fallback.
         title_user_message = event.text or None
+        inbound_record.note_sent(event)
 
         # Auto-load bound skill(s) only on NEW sessions; ongoing ones carry the content in history.
         _auto = getattr(event, "auto_skill", None)
