@@ -11,9 +11,10 @@ from persistence.sqlite.conversation._store.sql_common import escape_like as _es
 from persistence.sqlite._holder import StoreHolder
 from utils.urls import is_unrouted_base_url
 from hermes_cli.record_switch import active_mode
+from hermes_logging import logged_session_id
 from session_rules import origin
 
-origin.bind_reader(active_mode)
+origin.bind_reader(active_mode, logged_session_id)
 
 
 logger = logging.getLogger("hermes_state")

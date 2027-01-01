@@ -26,7 +26,7 @@ import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Any, Callable, Iterable, Mapping, MutableMapping, NamedTuple, Optional
+from typing import Any, Callable, Iterable, Mapping, MutableMapping, NamedTuple, Optional, Sequence
 
 from session_rules import turns
 from session_rules.turns import ORIGIN
@@ -316,6 +316,9 @@ def is_human(msg: Any) -> bool:
 
 # Application entry points supply a resolver, never a mode captured from the first profile.
 _mode: Callable[..., str] | None = None
+_session: Callable[[], str] | None = None  # the session whose turn runs on this thread
+# For the mismatch line only: the session whose rows are being read, and its transcript.
+_reading: ContextVar[tuple[str, Sequence]] = ContextVar("message_origin_reading", default=("", ()))
 _batch_mode: ContextVar[str | None] = ContextVar("message_origin_mode", default=None)
 _batch_facts: ContextVar[dict | None] = ContextVar("message_origin_facts", default=None)
 # Mismatches already logged. A long-lived process in ``shadow`` adds one per differing row, so it stops at the cap.
@@ -324,9 +327,20 @@ SEEN_MAX = 20_000
 _lock = threading.Lock()
 
 
-def bind_reader(mode: Callable[..., str]) -> None:
-    global _mode
-    _mode = mode
+def bind_reader(mode: Callable[..., str], session: Callable[[], str] | None = None) -> None:
+    global _mode, _session
+    _mode, _session = mode, session or _session
+
+
+@contextmanager
+def reading(rows: Sequence, session: str | None = None):
+    """Name what is read inside the block, for the mismatch line: *rows* is the transcript of *session* (``None``: the
+    enclosing block's). A row that is not stored yet has only its place in it."""
+    token = _reading.set((session or _reading.get()[0], rows))
+    try:
+        yield
+    finally:
+        _reading.reset(token)
 
 
 @contextmanager
@@ -357,17 +371,20 @@ class Authorship:
         if self.mode == "on":
             return new
         if old != new:
-            uid = msg.get("message_uid") or msg.get("id") or msg.get("_row_id") or id(msg)
-            key = (reader, str(msg.get("session_id", "")), str(uid))
+            stored = msg.get("message_uid") or msg.get("id") or msg.get("_row_id")
+            key = (reader, str(stored) if stored else id(msg))
             with _lock:
                 if key not in _seen and len(_seen) < SEEN_MAX:
                     _seen.add(key)
                     if len(_seen) == SEEN_MAX:
                         logging.getLogger(__name__).warning(
                             "record_mismatch name=message_origin: %d logged, no more until a restart", SEEN_MAX)
+                    session, rows = _reading.get()
+                    at = None if stored else next((i for i, row in enumerate(rows, 1) if row is msg), None)
                     logging.getLogger(__name__).warning(
-                        "record_mismatch name=message_origin reader=%s session=%s id=%s old=%s new=%s",
-                        *key, old, new)
+                        "record_mismatch name=message_origin reader=%s session=%s id=%s origin=%s old=%s new=%s", reader,
+                        msg.get("session_id") or session or (_session() if _session else "") or "-",
+                        stored or (f"row:{at}/{len(rows)}" if at else "-"), msg.get(ORIGIN) or "-", old, new)
         return old
 
 
@@ -455,10 +472,17 @@ def human_answer(msg, name, old):
 @reader_batch()
 def human_count(messages, name) -> int:
     """How many rows a person wrote; reader *name*."""
-    return sum(human_answer(m, name, m.get("role") == "user") for m in messages)
+    with reading(messages):
+        return sum(human_answer(m, name, m.get("role") == "user") for m in messages)
 
 
 @reader_batch()
-def user_indices(messages: list[dict[str, Any]]) -> list[int]:
-    """Indices of the user-originated turns, which undo and rewind count by."""
-    return [i for i, m in enumerate(messages) if turns.user_originated_turn_view(m) is not None]
+def user_indices(messages: list[dict[str, Any]], retry: bool = False) -> list[int]:
+    """Indices of the user-originated turns, which undo and rewind count by. *retry*: up to the one /retry sends again.
+    An imported background review's prompt is not that one: with the switch off it still counts as a turn, but sent
+    again it would lose the stamp that hides it."""
+    with reading(messages):
+        found = [i for i, m in enumerate(messages) if turns.user_originated_turn_view(m) is not None]
+    while retry and found and origin_of(row := messages[found[-1]]) == "review" and not is_human(row):
+        found.pop()
+    return found
