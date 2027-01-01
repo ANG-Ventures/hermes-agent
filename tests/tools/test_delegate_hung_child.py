@@ -385,6 +385,8 @@ def test_child_with_no_model_call_ends_as_error_naming_its_last_step(fleet_home,
         assert child.interrupt_seen.is_set()
         return entry
 
+    steps, last_step = [], delegate_tool.last_step
+    monkeypatch.setattr(delegate_tool, "last_step", lambda *a: steps.append(a) or last_step(*a))
     step = "'starting new turn', in _stuck_before_first_call (tests/tools/"
     for calls, behavior in ((0, _stuck_before_first_call), (1, _stuck_before_first_call), (1, _stuck_building_the_client)):
         entry = _run(calls, behavior)
@@ -394,7 +396,9 @@ def test_child_with_no_model_call_ends_as_error_naming_its_last_step(fleet_home,
         assert step in entry["error"], entry
         assert notices[-1][0] == "subagent.complete" and step in notices[-1][1], notices
 
+    assert len(steps) == 3
     entry = _run(1, _stuck_in_the_send)
+    assert len(steps) == 3  # an ordinary hang does not print the step, so it is not read
     assert entry["status"] == "timeout" and entry["timeout_phase"] == "no_progress", entry
     assert 900 <= entry["duration_seconds"] < 920, entry
 
@@ -508,19 +512,48 @@ def test_long_first_stream_with_heartbeats_and_tokens_is_not_failed(fleet_home, 
     assert entry["duration_seconds"] >= 1500, entry
 
 
-def test_a_compaction_summary_token_counts_as_a_model_call():
-    """A long compaction before the first request is a child that is calling a model."""
-    from agent.auxiliary_client import _notify_aux_progress
+def test_a_silent_stream_is_ended_at_the_hang_limit(fleet_home, monkeypatch):
+    """The request is out and the provider never answers: the 30 s wait heartbeat is liveness, not progress."""
+
+    def client(child, clock):
+        def silent(**_kw):
+            while not child.interrupt_seen.wait(0.01) and clock.now < 1000 + 2000:  # without the limit, give up here
+                pass
+            raise RuntimeError("no answer")
+
+        return SimpleNamespace(
+            base_url="https://example.com/v1", chat=SimpleNamespace(completions=SimpleNamespace(create=silent)))
+
+    entry, child, beats = _streaming_child(monkeypatch, client)
+    assert len(beats) >= 10, beats
+    assert entry["status"] == "timeout" and entry["timeout_phase"] == "no_progress", entry
+    assert 900 <= entry["duration_seconds"] < 2000, entry
+
+
+def test_a_compaction_summary_request_counts_as_a_model_call(monkeypatch):
+    """A child whose summary request is out is calling a model, before the summary's first token."""
+    from agent import auxiliary_client as aux
     from agent.conversation_compression import _run_summary_dispatch
     from agent.subagents.hang import started_no_call
 
     child, seen = _real_agent_cls()("sa-compact"), []
     child.context_compressor = SimpleNamespace()
 
+    def create(**_kw):
+        seen.append(started_no_call(child))
+        raise ValueError("no token yet")
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    monkeypatch.setattr(
+        aux, "_call_llm_impl",
+        lambda **_kw: aux._create_with_progress_once(client, {"model": "m", "messages": []}, force_stream=True))
+
     def compress(messages, **_kw):
         seen.append(started_no_call(child))
-        _notify_aux_progress()
-        seen.append(started_no_call(child))
+        latency = {}
+        with pytest.raises(ValueError, match="no token yet"):
+            aux.call_llm("compression", messages=[], latency_info=latency)
+        assert "provider_dispatch_ms" in latency
         return messages
 
     _run_summary_dispatch(
@@ -576,6 +609,45 @@ def test_codex_app_server_turn_counts_as_a_started_call(monkeypatch):
     codex_runtime.run_codex_app_server_turn(
         child, user_message="hi", original_user_message="hi", messages=[], effective_task_id="t")
     assert seen == [False]
+
+
+def test_the_first_request_of_a_child_is_logged_once_with_its_seconds(fleet_home, monkeypatch, caplog):
+    from agent.stream_diag import api_timing_start
+    from agent.subagents import hang
+    from agent.subagents import spawn as delegate_tool
+
+    clock = _Clock()
+    monkeypatch.setattr(hang, "time", clock)
+
+    def behavior(child):
+        for _ in range(2):
+            clock.now += 42
+            api_timing_start(child)
+        return {"final_response": "done", "completed": True, "api_calls": 2}
+
+    _Child = _real_agent_cls()
+    parent = _Child(None, depth=0)
+    with caplog.at_level("INFO", logger="agent.subagents.hang"):
+        delegate_tool._run_single_child(0, "goal", _Child("sa-first", parent=parent, behavior=behavior), parent)
+    lines = [r.getMessage() for r in caplog.records if "first_request" in r.getMessage()]
+    assert lines == ["delegate_task first_request: subagent=sa-first seconds=42.0"]
+
+
+def test_last_step_touches_no_file(monkeypatch):
+    """On a dead mount a path lookup hangs, and the child is stopped only after this."""
+    import os
+
+    from agent.subagents.hang import last_step
+
+    def dead_mount(*_a, **_kw):
+        raise AssertionError("filesystem access")
+
+    child = _real_agent_cls()("sa-mount")
+    with monkeypatch.context() as patched:
+        for name in ("stat", "lstat", "readlink"):
+            patched.setattr(os, name, dead_mount)
+        step = last_step(child, threading.current_thread())
+    assert step.startswith("'init', in last_step (agent/subagents/hang.py:"), step
 
 
 def test_last_step_survives_a_deleted_working_directory(tmp_path, monkeypatch):

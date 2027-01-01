@@ -368,7 +368,7 @@ class StreamingWaitMonitor:
             m.wait_notice_started_ts = None  # The local loader now owns the display.
             m.wait_notice.reset()
             self.agent._emit_wait_notice(_load_notice)
-            self.agent._touch_activity("local model loading")
+            self.agent._touch_activity("local model loading", progress=False)
             m.load_notice_shown, m.load_notice_misses, m.last_heartbeat = True, 0, now  # loading IS liveness
             return True
         if m.load_notice_shown:
@@ -463,7 +463,9 @@ class StreamingWaitMonitor:
 
     def _heartbeat(self, waiting_secs: int) -> None:
         """Gateway inactivity heartbeat: the start-to-first-chunk gap (thinking,
-        local prefill) can exceed the gateway timeout. Withheld for a wedged inline call."""
+        local prefill) can exceed the gateway timeout. Withheld for a wedged inline call.
+        Liveness only (``progress=False``): the hung-child limit and the kanban stall detector
+        must still see a call that waits in silence."""
         if not self._claims_liveness():
             return
         if waiting_secs >= 60.0:
@@ -474,14 +476,14 @@ class StreamingWaitMonitor:
             diag = getattr(getattr(self, "clients", None), "diag", None)
             phase = "post_chunk" if isinstance(diag, dict) and diag.get("first_chunk_at") else "first_chunk"
             if not self._mon.wait_notice.should_emit(phase, watchdog):
-                self.agent._touch_activity(f"waiting for stream response ({waiting_secs}s, {phase})")
+                self.agent._touch_activity(f"waiting for stream response ({waiting_secs}s, {phase})", progress=False)
                 return
             self._mon.wait_notice_started_ts = self._mon.last_heartbeat
             self.agent._emit_wait_notice(wn.wait_notice_text(
                 self.api_kwargs.get('model', 'the provider'), waiting_secs, phase, watchdog))
         else:
             # Chunks are flowing — keep the tracker fresh, leave the display alone.
-            self.agent._touch_activity(f"waiting for stream response ({waiting_secs}s, no chunks yet)")
+            self.agent._touch_activity(f"waiting for stream response ({waiting_secs}s, no chunks yet)", progress=False)
 
     def _check_stream_lifetime(self) -> None:
         """Opt-in ``agent.stream_max_lifetime``: a stream that keeps sending chunks but never

@@ -52,7 +52,7 @@ from agent.subagents import batch as _batch_mod
 from agent.subagents.batch import _Batch, _announce_batch, _capture_origin, _resolve_async_wake_sid, _run_batch, _settle_refused_transcripts
 from agent.subagents.child_starter import ChildStarter
 from agent.subagents.dispatch_state import FailureNotices, dispatch_note, drop_queued_child
-from agent.subagents.hang import ChildHung, NoFirstCall, calls_made, first_call_seconds, last_step, started_no_call
+from agent.subagents.hang import ChildHung, NoFirstCall, calls_made, first_call_seconds, last_step, started_no_call, time_first_call
 from agent.subagents.progress import (
     DelegateEvent, SUBAGENT_FAILURE_STATUSES, _batch_prefix, _build_child_progress_callback,
     _build_child_system_prompt, _clean_error_text, _emit_parent_console, _quiet, _resolve_workspace_hint,
@@ -3086,12 +3086,8 @@ def _run_single_child(
                 _release_child_thread(child)
 
         _child_context = contextvars.copy_context()
-        _child_future = _submit_turn(
-            _timeout_executor,
-            child,
-            _child_context.run,
-            _run_with_thread_capture,
-        )
+        time_first_call(child)
+        _child_future = _submit_turn(_timeout_executor, child, _child_context.run, _run_with_thread_capture)
         try:
             result = _wait_child_turn(
                 _child_future, child, child_timeout, hung_seconds
@@ -3119,7 +3115,7 @@ def _run_single_child(
             # with live handles so the caller waits/steers instead of
             # relaunching the same brief as a second concurrent tree.
             _hung = _timeout_exc if isinstance(_timeout_exc, ChildHung) else None
-            _step = last_step(child, _worker_thread_holder["t"]) if _hung else ""  # before the stop moves it
+            _step = last_step(child, _worker_thread_holder["t"]) if isinstance(_hung, NoFirstCall) else ""  # before the stop moves it
             if isinstance(
                 _timeout_exc, (FuturesTimeoutError, TimeoutError)
             ) and not _hung and not _child_future.done():

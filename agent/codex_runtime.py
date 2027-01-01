@@ -24,7 +24,9 @@ from agent.refused_routes import note_other_failure
 from agent.stream_single_writer import claim_stream_writer, stream_writer_is_current
 from agent.transports.hermes_tools_mcp_server import HERMES_TOOLS_MCP_SERVER_NAME
 from agent.sdk_transform_bypass import bypass_sdk_request_transform
-from agent.stream_diag import api_timed_open, api_timing_mark, buffer_connect_exhausted_notice, note_first_output
+from agent.stream_diag import (
+    api_timed_open, api_timing_mark, buffer_connect_exhausted_notice, note_first_output, note_model_call_started,
+)
 from agent.usage_anchor import set_usage_anchor
 from persistence.workers.vocabulary import CODEX_THREAD_ID_MODEL_CONFIG_KEY
 
@@ -979,7 +981,7 @@ def run_codex_app_server_turn(agent, *, user_message: str, original_user_message
             wire_model = _codex_wire_model(agent, getattr(agent, "_codex_session_model_provider", None))
             turn_kwargs.update(model=wire_model, reasoning_effort=_codex_turn_effort(agent, wire_model),
                                service_tier=_codex_turn_service_tier(agent))
-        agent._model_call_started = True  # what is left before turn/start is RPCs with 10-15 s timeouts
+        note_model_call_started(agent)  # what is left before turn/start is RPCs with 10-15 s timeouts
         turn = agent._codex_session.run_turn(user_input=user_message, **turn_kwargs)
     except Exception as exc:
         if persistent:

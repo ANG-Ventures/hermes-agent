@@ -131,10 +131,20 @@ def _best_effort(default: Any = None):
     return wrap
 
 
+def note_model_call_started(agent: Any) -> None:
+    """A model request of this agent goes out now. Ends ``delegation.first_call_seconds``; the first one is timed
+    (``agent.subagents.hang.time_first_call``)."""
+    if getattr(agent, "_model_call_started", False) is True:
+        return
+    agent._model_call_started = True
+    if callable(first := getattr(agent, "_on_first_model_call", None)):
+        first()
+
+
 @_best_effort()
 def api_timing_start(agent: Any) -> dict:
     """The request is about to be sent: open a fresh attempt clock (returned, and current on the agent)."""
-    agent._model_call_started = True  # read by delegation.first_call_seconds; the non-streaming twin is _commit_send
+    note_model_call_started(agent)  # the non-streaming twin is _commit_send
     timing = agent._api_timing = {"send": time.monotonic()}
     trace = getattr(agent, "_api_turn_trace", None)
     if trace is not None and not trace.logged:
