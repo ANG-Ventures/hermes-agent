@@ -1361,6 +1361,7 @@ def cron_edit(args):
         from cron.jobs import get_job
 
         print(f"  Fallback: {_fallback_display(get_job(job['id']) or {}) or 'none of its own'}")
+    _warn_skipped_fallback(job["id"])
     return 0
 
 
@@ -1368,6 +1369,22 @@ def _fallback_chain(job: dict) -> list:
     """The job's own ``fallback`` as a list; the scheduler also accepts a single dict."""
     fb = job.get("fallback")
     return [fb] if isinstance(fb, dict) else (fb if isinstance(fb, list) else [])
+
+
+def _warn_skipped_fallback(job_id: str) -> None:
+    """Name each saved step the scheduler's own filter drops for this job. It compares provider names as written,
+    so another spelling of the pinned provider is dropped too."""
+    from cron.jobs import get_job
+    from cron.scheduler import _filter_fallback_chain_for_pinned_job
+
+    job = get_job(job_id) or {}
+    chain = _fallback_chain(job)
+    kept = _filter_fallback_chain_for_pinned_job(job, chain, job_id) or []
+    for step in (e for e in chain if isinstance(e, dict) and e not in kept):
+        print(color(
+            f"  Warning: fallback {_fallback_display({'fallback': step})} will be skipped on every run: its provider "
+            f"is not written as this job's pinned provider, {job['provider']}. Use {job['provider']}:<model>, or add "
+            "--allow-cross-provider-fallback.", Colors.YELLOW))
 
 
 def _fallback_display(job: dict) -> str:

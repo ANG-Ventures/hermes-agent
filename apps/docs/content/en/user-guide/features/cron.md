@@ -1396,6 +1396,10 @@ hermes cron edit <job_id> --fallback <provider>:<model> --fallback <provider>:<m
 hermes cron edit <job_id> --fallback none --no-allow-cross-provider-fallback   # clear the list, same provider only
 ```
 
+The second command has two limits. `--fallback none` clears only the job's own list: the job can still use steps of the global `fallback_providers` chain that are on its pinned provider. And the environment switch `HERMES_CRON_ALLOW_CROSS_PROVIDER_FALLBACK=1` still overrides `--no-allow-cross-provider-fallback`: while it is set, every job may fall back to another provider.
+
+Provider names are compared as written, so a step that names the pinned provider by an alias is skipped too. `hermes cron edit` prints a warning for each step that will be skipped.
+
 One exception: a new job pinned to a `claude-a*` lane (such as `claude-alr`) that names no fallback of its own is stored with a fallback list, on the same model. Set the lanes, in order, or `[]` to keep such a job on its own lane:
 
 ```yaml
