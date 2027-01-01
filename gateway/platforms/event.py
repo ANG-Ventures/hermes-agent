@@ -117,8 +117,9 @@ class MessageEvent:
     source: SessionSource = _UNSET_SOURCE
     raw_message: Any = None
     message_id: Optional[str] = None
-    # What the platform names this delivery by, from an adapter that sets no ``message_id``. Only to know the same one
-    # again (``gateway.typed_restart_approval``): never a message to reply or react to.
+    # What the platform names this delivery by, from an adapter that sets no ``message_id``; beside one, which edit of
+    # that message it is (Slack). Only to know the same one again (``gateway.typed_restart_approval``,
+    # ``gateway.fabric_turn``): never a message to reply or react to.
     delivery_id: Optional[str] = field(default=None, kw_only=True)
     # Delivery-ledger identity for the final send, when it differs from ``message_id``. A queued
     # (/queue) chain answers the LAST message of the chain, so its final send has to be ledgered

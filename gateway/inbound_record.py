@@ -1005,6 +1005,13 @@ def sender_typed(event: Any) -> str | None:
     return "\n".join(typed for typed, _clips, _heard in recorded) if recorded else None
 
 
+def follow_up_typed(event: Any) -> str | None:
+    """``sender_typed`` of a follow-up's *event*, else its text: a first turn of the same message is named by it too
+    (``title_user_message``). Called before the turn's preparation puts a transcript or a file into the text."""
+    typed = sender_typed(event)
+    return (getattr(event, "text", None) or None) if typed is None else typed
+
+
 def _words(recorded: Any) -> tuple:
     return tuple("\n".join([*spoken, typed]).strip() for typed, _c, spoken in recorded or ())
 
