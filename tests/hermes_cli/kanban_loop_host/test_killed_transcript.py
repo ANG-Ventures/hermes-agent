@@ -69,7 +69,7 @@ def _starting():
     """A ``start`` whose fetches end at once and write nothing, as one that was killed."""
     started = []
 
-    def start(_conn, event):
+    def start(_conn, _board, event):
         started.append(event.run_id)
         return subprocess.Popen([sys.executable, "-c", ""])
     return start, started

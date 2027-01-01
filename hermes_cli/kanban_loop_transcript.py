@@ -30,7 +30,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable
 
 OWED = "loop_host_transcript_owed"      # on a run that is over on its host: its store is still there; host and path
 TRIED = "loop_host_transcript_tried"    # on that run: a fetch was started; with ``why``, one failed
@@ -45,13 +45,7 @@ NO_STORE = 44               # exit code of the pool host's end: it has no such s
 _running: list[subprocess.Popen] = []
 
 
-def _write(conn: sqlite3.Connection, task_id: str, run_id: int, kind: str, **payload: Any) -> None:
-    from hermes_cli import kanban_db as kb
-    with kb.write_txn(conn):
-        kb._append_event(conn, task_id, kind, payload, run_id=run_id)
-
-
-def _start(conn: sqlite3.Connection, event: Any) -> subprocess.Popen:
+def _start(conn: sqlite3.Connection, board: str, event: Any) -> subprocess.Popen:
     """Start :func:`fetch` for the run of an :data:`OWED` ``event``."""
     from hermes_cli import kanban_db as kb
     from hermes_cli._startup_fast import project_root_str
@@ -67,12 +61,11 @@ def _start(conn: sqlite3.Connection, event: Any) -> subprocess.Popen:
     remote = boot_remote(commit, entry=__name__, before=f"export HERMES_KANBAN_TASK={event.task_id}; ")
     env = {k: v for k, v in os.environ.items() if not k.startswith(("HERMES_", "KANBAN_"))}
     env.update(HERMES_HOME=resolve_profile_env(profile), HERMES_PROFILE=profile, PYTHONPATH=project_root_str())
-    board = conn.execute("PRAGMA database_list").fetchone()[2]
     # Its own session and no pipe of this process: a one-tick dispatcher ends before it, and nobody waits for it.
     return subprocess.Popen(
         [sys.executable, "-P", "-m", __name__, board, event.task_id, str(event.run_id), owed["transcript"],
-         *host_ssh_argv(host, remote)],
-        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, start_new_session=True)
+         *host_ssh_argv(host, remote)], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL, start_new_session=True)  # detached-spawn: ok — its own alarm ends it
 
 
 def _due(conn: sqlite3.Connection, run_id: int) -> bool:
@@ -84,7 +77,8 @@ def _due(conn: sqlite3.Connection, run_id: int) -> bool:
 def bring_home(conn: sqlite3.Connection, start: Callable[..., subprocess.Popen] = _start) -> None:
     """Start fetching the transcripts this board's ended runs owe, while fewer than :data:`FETCHES` run. Those that
     were tried wait their time, so a host that is away keeps none back."""
-    from hermes_cli.kanban_db_graph import unsettled_run_events
+    from hermes_cli.kanban_db_graph import add_run_event, unsettled_run_events
+    board = conn.execute("PRAGMA database_list").fetchone()[2]
     _running[:] = [p for p in _running if p.poll() is None]
     owed = unsettled_run_events(conn, OWED, CAME, time.time() - KEPT_SECONDS)
     # One fetch a run: a stub killed between its two words left one event, and the dispatcher then another.
@@ -93,11 +87,11 @@ def bring_home(conn: sqlite3.Connection, start: Callable[..., subprocess.Popen] 
             return
         if not _due(conn, run_id):
             continue
-        _write(conn, event.task_id, run_id, TRIED)
+        add_run_event(board, event.task_id, run_id, TRIED)
         try:
-            _running.append(start(conn, event))
+            _running.append(start(conn, board, event))
         except (OSError, ValueError) as exc:        # no ssh, no such host any more, or a profile that was removed
-            _write(conn, event.task_id, run_id, TRIED, why=f"{type(exc).__name__}: {exc}"[:300])
+            add_run_event(board, event.task_id, run_id, TRIED, why=f"{type(exc).__name__}: {exc}"[:300])
 
 
 def _take(store: str, ssh: list[str]) -> str:
@@ -119,18 +113,13 @@ def _take(store: str, ssh: list[str]) -> str:
 
 def fetch(board: str, task_id: str, run_id: str, store: str, *ssh: str) -> None:
     """The board's host: :func:`_take`, and how it went written on the run."""
-    from hermes_cli.kanban_db_connect import connect_closing
+    from hermes_cli.kanban_db_graph import add_run_event
     signal.alarm(FETCH_SECONDS)         # windows-footgun: ok — a board host with pool hosts is POSIX
-    why: Optional[str] = None
     try:
-        how = _take(store, list(ssh))
-    except Exception as exc:
-        why = f"{type(exc).__name__}: {exc}"[:300]
-    with connect_closing(Path(board)) as conn:
-        if why is None:
-            _write(conn, task_id, int(run_id), CAME, how=how)
-        else:
-            _write(conn, task_id, int(run_id), TRIED, why=why)
+        kind, word = CAME, {"how": _take(store, list(ssh))}
+    except Exception as exc:  # health: allow BLE001 -- this process has no log: whatever failed is written on the run
+        kind, word = TRIED, {"why": f"{type(exc).__name__}: {exc}"[:300]}
+    add_run_event(board, task_id, int(run_id), kind, **word)
 
 
 def main() -> None:
