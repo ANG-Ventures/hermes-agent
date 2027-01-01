@@ -607,6 +607,14 @@ class ProviderProfile:
         """Optional CostResult from canonical usage; distinguish estimates from invoices."""
         return None
 
+    def owns_transcript_for(self, model: str | None) -> bool:
+        """Whether *model* on this provider is served by a lane that owns its transcript.
+
+        Default: ``self.owns_transcript``. Override it on a proxy that fronts several upstreams of
+        which only some are such a lane (cpa: Claude goes to a bridge, Codex, Grok and Kimi do not).
+        """
+        return self.owns_transcript
+
     def get_max_tokens(self, model: str | None) -> int | None:
         """Return the default max_tokens cap for *model*.
 

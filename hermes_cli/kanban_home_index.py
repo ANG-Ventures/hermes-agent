@@ -538,3 +538,21 @@ def open_cards(session_ids: Sequence[str], *, caller: Optional[str] = None, time
         raise IndexUnavailable(f"unreadable: {exc}") from exc
     finally:
         conn.close()
+
+
+def next_scheduled_wake(session_ids: Iterable[str], now: float) -> Optional[int]:
+    """The earliest wake still ahead among the scheduled cards homed at ``session_ids``, or None. The index names the
+    cards; the time is read from their own boards. Raises :class:`IndexUnavailable` when either cannot be read."""
+    from hermes_cli.kanban_db_graph import scheduled_wakes
+
+    by_board: dict[str, list[str]] = {}
+    for card in open_cards(sorted(session_ids)):
+        if card["status"] == "scheduled":
+            by_board.setdefault(card["board"], []).append(card["id"])
+    paths, wakes = dict(board_dbs()), []
+    for board, ids in by_board.items():
+        try:
+            wakes += scheduled_wakes(paths[board], ids, now)
+        except (KeyError, OSError, RuntimeError, sqlite3.Error) as exc:
+            raise IndexUnavailable(f"board {board} unreadable: {exc}") from exc
+    return min(wakes, default=None)

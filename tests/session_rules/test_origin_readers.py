@@ -353,6 +353,54 @@ def test_the_mismatch_log_is_capped(switch, monkeypatch, caplog):
     assert sum("reader=" in r.message for r in caplog.records) == 3
 
 
+def _mismatches(caplog):
+    return [r.message for r in caplog.records if "record_mismatch name=message_origin reader=" in r.message]
+
+
+def test_a_mismatch_line_names_the_session_and_the_row(switch, monkeypatch, caplog):
+    from hermes_logging import session_context_handback, set_session_context
+    from session_rules import origin
+
+    switch("shadow")
+    monkeypatch.setattr(origin, "_seen", set())
+    stored, fresh = row("nudge", "wake", id=7, message_uid="u7"), row("memo", "wake", id=None)
+    with origin.reading([row("hi", "human"), stored, fresh], "chat"):
+        origin.user_indices([stored, fresh])
+        turns._is_real_user_turn(fresh)
+    with session_context_handback():
+        set_session_context("turn")
+        turns._is_real_user_turn(stored)
+        turns._is_real_user_turn({**fresh})  # a copy: its place is not known
+    assert [line.split("reader=")[1].split(" old=")[0] for line in _mismatches(caplog)] == [
+        "split session=chat id=u7 origin=wake", "split session=chat id=row:2/2 origin=wake",
+        "real session=chat id=row:3/3 origin=wake", "real session=turn id=u7 origin=wake",
+        "real session=turn id=- origin=wake"]
+
+
+def test_a_compactions_new_summary_is_named_in_the_mismatch_log(switch, monkeypatch, caplog, tmp_path):
+    """An engine's own summary wording is a person's to the old readers, and the row has no id until the commit."""
+    from agent.conversation_compression import compress_context
+    from run_agent import AIAgent
+    from session_rules import origin
+
+    chat = [{"role": "user" if i % 2 == 0 else "assistant", "content": f"msg {i}"} for i in range(8)]
+    store = _store_chat(tmp_path, "chat", *chat)
+    try:
+        agent = AIAgent(api_key="k", base_url="https://openrouter.ai/api/v1", model="test/model", quiet_mode=True,
+                        persistence=store, session_id="chat", skip_context_files=True, skip_memory=True)
+        agent.context_compressor.compress = lambda messages, **_kw: [
+            {"role": "user", "content": "Earlier: the parser shipped", "origin": "summary"},
+            {"role": "assistant", "content": "msg 7"}]
+        switch("shadow")
+        monkeypatch.setattr(origin, "_seen", set())
+        compress_context(agent, chat, approx_tokens=100_000, system_message="sys")
+    finally:
+        store.close()
+    lines = _mismatches(caplog)
+    assert any("id=row:1/" in line for line in lines), lines
+    assert all("session=chat " in line and "id=- " not in line and "origin=summary" in line for line in lines), lines
+
+
 def test_old_reviews_keep_the_word_check():
     text = "Review the conversation above and update the skill library"
     assert _is_background_review_harness_message(row(text, None))

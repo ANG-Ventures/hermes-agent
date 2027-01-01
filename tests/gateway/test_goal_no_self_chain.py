@@ -517,11 +517,11 @@ async def test_only_a_generated_gate_retry_is_discarded_without_a_goal(hermes_ho
     pending_event.text, pending_event.internal = GOAL_GATE_FAILED_PREFIX + " investigate this log", internal
     turn_ctx.channel_prompt = None
     mark_inflight(runner, turn_ctx.session_key, pending_event)
-    assert (runner._session_state(turn_ctx.session_key).conversation.inflight_followup is pending_event) is not internal
     await GatewayRunner._run_agent_queued_followup(
         runner, turn_ctx, adapter=None, pending="next", pending_event=pending_event,
         response="resp", result={"interrupted": True, "messages": []}, stream_task=None)
     assert runner._run_agent.await_count == (0 if internal else 1)
+    assert runner._session_state(turn_ctx.session_key).conversation.inflight_followup is None   # discarded, not put back
 
 
 @pytest.mark.asyncio

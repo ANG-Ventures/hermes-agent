@@ -694,6 +694,8 @@ export function useSubmission(opts: UseSubmissionOptions) {
         )
 
         if (next !== null) {
+          composerActions.markInserted(row!.text)
+
           return composerActions.setInput(next)
         }
       }

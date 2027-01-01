@@ -121,6 +121,19 @@ def test_a_retried_row_keeps_its_writer(carrier_session, origin):
     assert _write_submit_user_row(session, "a new ask", None)["origin"] == "human"
 
 
+def test_retry_passes_over_an_imported_review(carrier_session):
+    """Sent again, a review's prompt would lose the stamp that hides it."""
+    _db, install = carrier_session
+    review = [{"role": "user", "content": "look back", "origin": "review"}, {"role": "assistant", "content": "noted"}]
+    sid, _key, session = install(
+        [{"role": "user", "content": "ship it", "origin": "human"}, {"role": "assistant", "content": "done"}, *review])
+    assert _dispatch(sid, "retry")["result"] == {"type": "send", "message": "ship it"}
+    assert session["history"] == []
+    sid, _key, session = install(review)
+    assert "no previous user message" in _dispatch(sid, "retry")["error"]["message"]
+    assert len(session["history"]) == 2
+
+
 def test_a_retried_ask_keeps_its_writer_without_its_summary(carrier_session):
     """One resend uses the note up, in this process or in the compute host that runs the turn."""
     from gateway.written import take_host_prompt

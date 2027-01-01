@@ -872,7 +872,8 @@ class GatewayGoalsMixin:
         meta = getattr(event, "metadata", None) or {}
         unnamed = not getattr(event, "message_id", None) and LOOP_TICK_METADATA not in meta
         tick = loop_tick_id(event) or (None if is_internal and unnamed else "")
-        hooks = [("loop completion", functools.partial(self._post_turn_loop_completion, turn_id=tick))]
+        hooks = [("loop completion", functools.partial(
+            self._post_turn_loop_completion, turn_id=tick, no_evidence=no_evidence))]
         explicit_completed = (agent_result.get("completed") if isinstance(agent_result, dict)
                               else getattr(event, "_goal_turn_completed", None))
         from agent.turn_failure_copy import is_max_iteration_handoff
@@ -947,7 +948,7 @@ class GatewayGoalsMixin:
 
     async def _post_turn_loop_completion(
         self, *, session_entry: Any, source: Any, final_response: str,
-        run_generation: int | None = None, turn_id: str | None = None,
+        run_generation: int | None = None, turn_id: str | None = None, no_evidence: bool = False,
     ) -> None:
         """Complete a /loop wakeup tick after a gateway turn. No-op unless a tick is in flight
         (``awaiting_response``, set when the wakeup was injected) and *turn_id* is its claim (None: an
@@ -968,7 +969,8 @@ class GatewayGoalsMixin:
         # so a served secondary's tick would be written into the DEFAULT profile's state.db.
         deferred = _LOOP_JUDGE_DEFER.get()
         decision = await self._run_in_executor_with_context(
-            lambda: mgr.complete_tick(final_response or "", defer_judge=deferred is not None))
+            lambda: mgr.complete_tick(final_response or "", defer_judge=deferred is not None,
+                                      no_evidence=no_evidence))
         if deferred is not None and decision.get("judge_pending"):
             deferred.append((mgr, decision["judge_pending"], final_response or "", source))
         msg = decision.get("message") or ""
@@ -1206,7 +1208,7 @@ class GatewayGoalsMixin:
                 if getattr(event, "_dead_home_diverted", False) is True:
                     # t_9aadce69: diverted, no turn will complete this tick: settle it here (else it stays
                     # awaiting_response and every later scan skips the loop).
-                    await self._run_in_executor_with_context(mgr.complete_tick, "")
+                    await self._run_in_executor_with_context(functools.partial(mgr.complete_tick, "", no_evidence=True))
                     return
             # A slash tick is completed here, at dispatch (caps + scheduling): a pure command never reaches
             # the post-turn completion hook, and a skill's spawned turn reaches it with the empty claim.

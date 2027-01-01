@@ -40,9 +40,9 @@ def chat(tmp_path, monkeypatch, steps):
         runner = Runner(store, rig.hosts)
         rig.computer("host-b")
 
-        def turn(text, history, message_id="m1"):
+        def turn(text, history, message_id="m1", persist=None):
             return asyncio.ensure_future(fabric_turn.run_off_host(
-                runner, history=history, event_message_id=None, scheduled_heartbeat=False, message=text,
+                runner, history=history, event_message_id=None, scheduled_heartbeat=False, message=text, persist=persist,
                 inbound_message_id=message_id, source=ALICE, session_id=entry.session_id,
                 session_key=entry.session_key, run_generation=1, context_prompt=""))
         await steps(rig, store, entry.session_key, entry.session_id, turn)
@@ -163,6 +163,20 @@ def test_a_message_the_provider_refused_is_not_sent_to_the_model_again(tmp_path,
                                  reply="The provider refused that message.", result=verdict, count=2)
         history = await persisted(store, key, session_id, refused)
         assert spoken_rows(history) == [("user", "hello"), ("assistant", "host-b answers")]
+    chat(tmp_path, monkeypatch, steps)
+
+
+@pytest.mark.parametrize("result", [{"already_ran": True}, {"stopped": "its lease ended"}, {"failed": True, "error": "x"}],
+                         ids=["it ran there before", "the lease stopped it", "it gave no reply"])
+def test_a_message_a_pool_computer_was_sent_is_never_called_not_processed(tmp_path, monkeypatch, result):
+    """The record closed such a turn with "Your request was not processed. Send it again", though its tools may have
+    run on the computer: a model that reads the record once the chat runs here again is told to expect a repeat."""
+    from agent.turn_failure_copy import PARTIAL_FAILED_TURN_NOTICE
+
+    async def steps(rig, store, key, session_id, turn):
+        ended = await answered(rig, turn("pay the invoice", []), reply="", result=result)
+        history = await persisted(store, key, session_id, ended)
+        assert spoken_rows(history) == [("user", "pay the invoice"), ("assistant", PARTIAL_FAILED_TURN_NOTICE)]
     chat(tmp_path, monkeypatch, steps)
 
 
@@ -449,7 +463,7 @@ def test_a_message_whose_row_was_not_written_keeps_waiting(tmp_path):
     class Store:
         rows: list = []
 
-        def has_input_owner(self, _session_id, _owner):
+        def has_input_owner(self, _session_id, _owner, **_how):
             return False
 
         def append_to_transcript(self, _session_id, row):

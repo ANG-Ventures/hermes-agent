@@ -75,7 +75,7 @@ from gateway import kanban_operator_home as _oph
 from gateway import kanban_wake_freshness as _fresh
 from gateway import kanban_owner_wake_rows as _rows
 from gateway import wake_digest
-from gateway.kanban_home_link import wake_mode
+from gateway.kanban_home_link import held_unread, wake_mode
 from gateway.kanban_owner_wake_away import _lost_its_file, _RowByRow, _scan_boards, home_scan  # noqa: F401
 from hermes_cli.kanban_pr_status_kinds import prism_text as _prism_text, split_review
 
@@ -1876,6 +1876,8 @@ async def _claim_owner(runner, state, key, card, items, entry, mode, now, auto_o
                                            checkpoint=checkpoint,
                                            **_ns.news_after_notifier(items, state.red_seen))
         except Exception as exc:
+            if mode == "on" and held_unread(runner, exc):
+                return None
             logger.exception("kanban owner-wake: cannot claim %s (%s)", key, exc)
             if mode == "on":
                 if isinstance(exc, UnlistedOwner):
@@ -1985,7 +1987,8 @@ async def tick(runner: Any, *, now: Optional[float] = None,
                 await _rows.expire_held(runner, state, key, now, mode)
                 continue
         except (_hr.SessionLookupError, conversations.ConversationStoreUnavailable) as exc:
-            logger.warning("kanban owner-wake: home of %s unknown (%s); retrying", key, exc)
+            if not held_unread(runner, exc):
+                logger.warning("kanban owner-wake: home of %s unknown (%s); retrying", key, exc)
             continue
         # The operator gate applies to the OWNER's profile: one multiplexing
         # gateway serves several profiles from one store (Prism P1).

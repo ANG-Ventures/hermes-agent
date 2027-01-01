@@ -191,7 +191,7 @@ CREATE TABLE IF NOT EXISTS pr_links (
     to_number   INTEGER NOT NULL,
     to_head     TEXT,
     set_by      TEXT NOT NULL,
-    proof       TEXT NOT NULL,
+    proof       TEXT NOT NULL,      -- operator | worker_run | rebuilt (from an operator's line) | rebuilt_worker
     created_at  INTEGER NOT NULL,
     ended_at    INTEGER
 );
@@ -439,6 +439,17 @@ CLAIM_MIRROR_TRIGGERS = (
 
 def _has_claim_mirror(conn: sqlite3.Connection) -> bool:
     return conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = 'trg_runs_claim_change'").fetchone() is not None
+
+
+def lost_run_ids(conn: sqlite3.Connection) -> dict[str, int]:
+    """Running cards that name a run the board no longer has (a restored backup), with that run's id. The worker goes on
+    under the id it was started with, so the run gets it back, unless a run, an event or a pointer of another card has it.
+    Read this before :func:`end_finished_runs`, which clears such pointers."""
+    return {r[0]: r[1] for r in conn.execute("""
+        SELECT id, current_run_id FROM tasks WHERE status = 'running' AND typeof(current_run_id) = 'integer'
+        AND NOT EXISTS (SELECT 1 FROM task_runs WHERE id = tasks.current_run_id)
+        AND NOT EXISTS (SELECT 1 FROM tasks o WHERE o.current_run_id = tasks.current_run_id AND o.id <> tasks.id)
+        AND NOT EXISTS (SELECT 1 FROM task_events WHERE run_id = tasks.current_run_id AND task_id <> tasks.id)""")}
 
 
 def end_finished_runs(conn: sqlite3.Connection) -> None:

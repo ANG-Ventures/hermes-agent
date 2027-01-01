@@ -115,18 +115,18 @@ _ARCHIVES_BUDGET_S = 300.0
 
 def _say_files_waiting(count: int) -> None:
     if count:
-        print(f"{count} file(s) of saved tool output of deleted sessions are still on disk, until it is known whether another "
-              "chat names them. The next ticks of a running gateway check and remove them, or run: hermes sessions optimize "
-              "(again if it says that some are left)")
+        print(f"{count} file(s) of saved tool output or media of deleted sessions are still on disk, until it is known "
+              "whether another chat names them. The next ticks of a running gateway check and remove them, or run: "
+              "hermes sessions optimize (again if it says that some are left)")
 
 
 def _finish_files(store) -> None:
-    """The saved tool output of deleted chats that waits, for a bounded time: the reading goes on where it stopped."""
+    """The saved tool output and media of deleted chats that wait, for a bounded time: the reading goes on where it stopped."""
     from session_retention import finish_archives
     try:
         _say_files_waiting(finish_archives(store, budget_s=_ARCHIVES_BUDGET_S))
     except Exception as exc:  # health: allow BLE001 -- said here, and it does not stop the merge
-        print(f"Warning: saved tool output of deleted sessions could not be removed: {exc}")
+        print(f"Warning: saved tool output or media of deleted sessions could not be removed: {exc}")
 
 
 def _clear_search_index(store) -> None:
@@ -615,6 +615,13 @@ def _export_flat(kind, args, collect):
         _write_output(args.output, *render(args, sessions))
 
 
+def _refuse_in_files(store, session_ids) -> None:
+    """``SessionFileRefused`` before the first file of an export is written, or of one that reads no export verb (a
+    trace), when a session of it is in a file of its own: the store does not hold its last turns."""
+    for session_id in session_ids:
+        store.maintenance.assert_export_safe(session_id, sys.maxsize - 1)
+
+
 def _export_trace(store, args, filters):
     """Claude Code JSONL trace export — local file or HF upload. Redaction is ON by default (traces
     leave the machine with --upload); --no-redact opts out."""
@@ -632,6 +639,7 @@ def _export_trace(store, args, filters):
         if not session_id:
             print("--upload exports one session: pass --session-id (or drop filters to use the most recent).")
             return 1
+        _refuse_in_files(store, [session_id])
         store.close()
         print(upload_session_trace(session_id, cwd="", redact=redact_trace, private=not getattr(args, "public", False)))
         return
@@ -643,6 +651,7 @@ def _export_trace(store, args, filters):
         if args.dry_run:
             return _print_dry_run_preview(candidates, filters)
         ids = [row.session_id for row in candidates]
+    _refuse_in_files(store, ids)
 
     def _render_trace(sid):
         meta = store.sessions.get(sid)
@@ -716,6 +725,7 @@ def _export_markdown(store, args, filters, redact):
     candidates = store.maintenance.list_prune_candidates(**bounds, criteria=criteria)
     if args.dry_run:
         return _print_dry_run_preview(candidates, filters)
+    _refuse_in_files(store, [row.session_id for row in candidates])
     exported = 0
     for row in candidates:
         try:
@@ -1742,6 +1752,11 @@ def cmd_sessions(args, sessions_parser=None):
                 return 1
         try:
             return handler(args, persistence=persistence)
+        except SessionFileRefused as e:
+            if action != "export":
+                raise
+            print(f"Error: {e}")
+            return 1
         except (sqlite3.OperationalError, PermanentStoreError) as e:
             from sqlite_support import schema_not_built
 

@@ -950,13 +950,13 @@ def inherited_env(home: Path, *, elsewhere: bool | None = None) -> dict[str, str
 
     The values are noted for the profile, so a key gone from the root file is revoked at the next read like a line
     removed from the profile's own file (``dotenv_value_revoked``)."""
-    from hermes_cli.managed_scope import load_managed_env
+    from hermes_cli import env_reload, managed_scope
 
     home = Path(home)
     values = _listed_root_env(home, elsewhere=elsewhere)
     if values:
-        taken = {*get_secret_source_values(home), *load_managed_env(), *load_env_file(home / ".env"),
-                 *load_env_file(home / ".op.env")}
+        taken = {*get_secret_source_values(home), *managed_scope.load_managed_env(), *env_reload.refused_managed_pins(),
+                 *load_env_file(home / ".env"), *load_env_file(home / ".op.env")}
         taken = set(map(process_env_key, taken)) | _retained_source_writes(home)
         values = {name: value for name, value in values.items() if name not in taken}
         note_dotenv_values(home / _INHERITED_NOTES, values)
@@ -1049,7 +1049,7 @@ def _release_bridge_claim(name: str) -> None:
 
 
 def _load_dotenv_with_fallback(
-    path: Path, *, override: bool, load_pass: int | None = None, managed: bool = False, refill: bool = False,
+    path: Path, *, override: bool, load_pass: int | None = None, managed: bool = False, again=None,
 ) -> None:
     """Load one dotenv file into ``os.environ`` like ``dotenv.load_dotenv`` — same parser, same
     ``${VAR}`` / ``${VAR:-default}`` / precedence rules — except that ``${VAR}`` resolves against the value
@@ -1057,16 +1057,16 @@ def _load_dotenv_with_fallback(
 
     ``load_pass`` groups the layered files of one ``load_hermes_dotenv`` call: within a pass a later layer
     (project, managed) still sees the earlier layer's output, as it always did; only OTHER passes' output
-    is peeled. A bare call (``hermes send``'s direct reload) is its own pass. With *refill* a name only an earlier
-    pass set counts as unset when *override* is off too, as in a fresh process."""
+    is peeled. A bare call (``hermes send``'s direct reload) is its own pass. With *again* a name only an earlier
+    pass set counts as unset when *override* is off too, and no line sees a secret source's value, as in a fresh process."""
     assignments = _parse_dotenv_file(path)
     with _DOTENV_LOCK:
         if load_pass is None:
             load_pass = next(_DOTENV_PASSES)
-        lookup_env = _dotenv_lookup_env(load_pass)
+        lookup_env = again.lookup(load_pass) if again else _dotenv_lookup_env(load_pass)
         resolved = _resolve_dotenv_assignments(assignments, lookup_env, override=override)
         for name, value in resolved.items():
-            if value is None or (not override and (process_env_key(name) in lookup_env if refill else name in os.environ)):
+            if value is None or (not override and (process_env_key(name) in lookup_env if again else name in os.environ)):
                 continue
             if is_launch_only_env_key(name):
                 _warn_launch_only_key(f"dotenv {path}", name)
@@ -1077,7 +1077,7 @@ def _load_dotenv_with_fallback(
             if not ours and (given_with_the_card(name) or (name in _SPAWN_CREDENTIAL_KEYS and current)):
                 continue  # a card's pin, or a parent-minted credential: .env must not split it from the parent
             # Ours and untouched since → keep the original baseline; anything else is a newer outside value.
-            baseline = record[0] if ours else current
+            baseline = again.baseline(name, record[0] if ours else current) if again else record[0] if ours else current
             if name == "PATH":
                 remember_inherited_path()  # a new terminal never reads this file; doctor judges that PATH
             os.environ[name] = value
@@ -1340,14 +1340,14 @@ def remove_whole_dotenv_assignments(env_path: Path, key: str, write) -> bool | N
     return found
 
 
-def _load_user_dotenv(path: Path, *, load_pass: int, override: bool = True, refill: bool = False) -> bool:
+def _load_user_dotenv(path: Path, *, load_pass: int, override: bool = True, again=None) -> bool:
     """Load a profile env file (``.env``, or ``.op.env`` with ``override=False``); False when it exists
     but cannot be read and managed scope pins ``terminal.backend``. A sandbox launcher withholds the
     file, passes the keys it allows in as environment and pins the backend. Without that pin the
     ``PermissionError`` propagates: the file may be the only place the backend is set, and skipping it
     would run terminal commands on the host."""
     try:
-        _load_dotenv_with_fallback(path, override=override, load_pass=load_pass, refill=refill)
+        _load_dotenv_with_fallback(path, override=override, load_pass=load_pass, again=again)
     except PermissionError:
         from hermes_cli import managed_scope
 
@@ -1441,7 +1441,7 @@ def load_hermes_dotenv(
     if project_env_path and project_env_path.exists():
         _sanitize_env_file_if_needed(project_env_path)
 
-    if has_user_env and _load_user_dotenv(user_env, load_pass=load_pass):
+    if has_user_env and _load_user_dotenv(user_env, load_pass=load_pass, again=again.listed):
         loaded.append(user_env)
         _mark_dotenv_loaded(home_path)
         # Seed the revocation map before external sources can overwrite a key:
@@ -1457,11 +1457,11 @@ def load_hermes_dotenv(
     # the committed .env. override=False lets a systemd `EnvironmentFile=-…/.op.env` token win.
     op_env = home_path / ".op.env"
     if not elsewhere and op_env.exists():
-        if again.op_token(load_pass) or _load_user_dotenv(op_env, load_pass=load_pass, override=False, refill=again.refill):
+        if again.op_token(load_pass) or _load_user_dotenv(op_env, load_pass=load_pass, override=False, again=again.listed):
             note_dotenv_values(op_env, load_env_file(op_env))  # skipped or not: a launcher may have passed them in
 
     if (project := project_env_path or again.project) and project.exists():
-        _load_dotenv_with_fallback(project, override=not has_user_env, load_pass=load_pass, refill=again.refill)
+        _load_dotenv_with_fallback(project, override=not has_user_env, load_pass=load_pass, again=again.listed)
         loaded.extend([project] if project_env_path else [])
 
     # The override=True loads above wrote the raw .env line (``__BITWARDEN_MANAGED__`` placeholder, stale
@@ -1472,6 +1472,7 @@ def load_hermes_dotenv(
         for name, value in _SECRET_SOURCE_RESTORE_BY_HOME.get(hermes_home_key(home_path), {}).items():
             if os.environ.get(name) != value:
                 os.environ[name] = value
+    again = again.hold()
 
     # The config backend is selected here — after the .env files, before the first config.yaml read
     # (``_apply_external_secret_sources`` reads ``secrets:``) — so an unavailable backend stops the
@@ -1502,7 +1503,7 @@ def load_hermes_dotenv(
         if released := held - _retained_source_writes(home_path):  # no source supplies these any more
             publish_inherited_env(home_path, load_pass=load_pass, elsewhere=elsewhere, only=released)
     again.refill_sources(home_path)
-    _apply_managed_env(load_pass=load_pass)
+    again.apply_managed(load_pass)
 
     # config.yaml owns terminal.*, but the override=True loads above let a stale TERMINAL_ENV=docker in
     # ~/.hermes/.env win on every reload and flip the backend mid-session in long-lived processes.

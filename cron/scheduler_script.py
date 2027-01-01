@@ -637,7 +637,6 @@ def _resolve_script_path(script_path: str) -> tuple[Optional[Path], Optional[str
     traversal / absolute-path injection); contract of lifecycle_guard._expand_candidate_path."""
     scripts_dir = _sched._get_hermes_home() / "scripts"
     _ensure_cron_dir(scripts_dir)
-    scripts_dir_resolved = scripts_dir.resolve()
 
     # Reject NUL eagerly: on Windows Path ops raise ValueError *after* expanduser so the try below
     # would not catch it. str() first so the guard itself cannot raise on a non-str script_path.
@@ -654,18 +653,13 @@ def _resolve_script_path(script_path: str) -> tuple[Optional[Path], Optional[str
     except (ValueError, RuntimeError, OSError):
         # RuntimeError: unexpandable ``~`` (no resolvable HOME).
         return None, f"Blocked: script path is not a valid filesystem path: {script_path!r}"
-    if raw.is_absolute():
-        lexical = Path(os.path.abspath(raw))
-        path = raw.resolve()
-    else:
-        lexical = Path(os.path.abspath(scripts_dir / raw))
-        path = (scripts_dir / raw).resolve()
 
     # Traversal / absolute-path / symlink escape guard — MUST stay inside HERMES_HOME/scripts/.
     # One exception (fork t_04822736): an entry that lives lexically in a named profile's scripts
     # dir and is a symlink into the fleet-shared <root>/scripts is admitted — profiles legitimately
     # share scripts, and refusing that symlink left a job failing identically every tick for 19 h.
-    if not _sched._script_path_admitted(path, lexical, scripts_dir, _sched._get_hermes_home()):
+    path, scripts_dir_resolved, admitted = _sched._judge_script_path(raw, scripts_dir, _sched._get_hermes_home())
+    if not admitted:
         return None, (
             f"Blocked: script path resolves outside the scripts directory "
             f"({scripts_dir_resolved}): {script_path!r}"

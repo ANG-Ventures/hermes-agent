@@ -336,3 +336,14 @@ def test_away_gateway_resolves_before_home_claim(rig, monkeypatch):
     monkeypatch.setattr(co, "at_home", at_home)
     batch, = notifier._notifier_collect(rig.runner(), kb, notifier_profile="default", gc_due=False, gc_retention_days=0)
     assert batch["wake"]["recipient"] == rig.cid and rig.states() == [("owed",)]
+
+
+def test_a_tick_asks_for_a_chat_once_however_many_cards_it_follows(rig, monkeypatch):
+    rig.tick()
+    for _ in range(4):
+        tid = _human_review_task()
+        rig.sql(f"UPDATE kanban_notify_subs SET conversation_id='{rig.cid}', user_id=NULL WHERE task_id='{tid}'")
+    asked, get = [], conversations.get
+    monkeypatch.setattr(conversations, "get", lambda cid: asked.append(cid) or get(cid))
+    found = notifier._notifier_collect(rig.runner(), kb, notifier_profile="default", gc_due=False, gc_retention_days=0)
+    assert [d["wake"]["recipient"] for d in found] == [rig.cid] * 4 and asked == [rig.cid]

@@ -38,6 +38,8 @@ from gateway.wake_kind import CARD_ID_KEY, DEADMAN_WAKE_NAME, DIGEST
 from gateway.session_identity import receiving_bridge_home
 from gateway.turn_setup_io import ExecutorShutdownError, run_compression_probe_io
 from gateway.whatsapp_identity import canonical_whatsapp_identifier
+from gateway.wake_queue_fold import foldable_wakes, join_fold, show_whole
+from hermes_cli.goals import is_goal_synthetic_event
 from types import SimpleNamespace
 from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 
@@ -125,8 +127,8 @@ def _new_wake_digest(event: Any) -> MessageEvent:
 def _add_to_wake_digest(digest: MessageEvent, event: Any, *, released: bool = False) -> Optional[str]:
     """Fold *event* into *digest* (one line per card, deduped; a no-card wake keeps its whole text);
     returns the card id, if any. *released*: both waited, *event* behind what the digest holds; it does not arrive."""
-    state = kanban_wake_freshness.carry_cards(digest, event)
     card = (getattr(event, "metadata", None) or {}).get(CARD_ID_KEY)
+    state = kanban_wake_freshness.carry_cards(digest, event, as_text=not card)
     if card:
         line = state["cards"].setdefault(card, {"text": "", "kinds": []})
         line["kinds"].append(_wake_notice_kind(event))
@@ -145,16 +147,9 @@ def _add_to_wake_digest(digest: MessageEvent, event: Any, *, released: bool = Fa
 def digest_released_wakes(events: list[Any]) -> list[Any]:
     """Operator 2026-12-07 19:53 (t_fae510f4): a /stop release of 32 system items ran as 32 turns after
     the owner's one. System items released together become ONE ``[wake digest]`` per destination
-    binding, at the position of the first one folded; a lone wake, a plugin injection, a non-internal
-    item (a goal continuation) and a wake that absorbed a person's input keep their own turn."""
-    foldable = [e for e in events if getattr(e, "internal", False) and not _is_plugin_wake(e)
-                and not getattr(e, "_absorbed_person_input", False)
-                and not getattr(e, "media_urls", None)]   # Prism d78990f79b5a: a digest carries text only
-    # Prism d78990f79b5a: only a destination with 2+ wakes saves a turn; a lone wake keeps its full text.
-    per_binding: dict[tuple, int] = {}
-    for e in foldable:
-        per_binding[_wake_binding(e)] = per_binding.get(_wake_binding(e), 0) + 1
-    foldable = [e for e in foldable if per_binding[_wake_binding(e)] >= 2]
+    binding, at the position of the first one folded; a lone wake, a plugin injection, a goal
+    continuation and a wake that absorbed a person's input keep their own turn."""
+    foldable = foldable_wakes(events)
     if not foldable:
         return list(events)
     out: list[Any] = []
@@ -615,30 +610,21 @@ class GatewayBusySessionMixin:
         self._requeue_event_at_front(session_key, pending_event, adapter)
 
     def _followup_superseded(
-        self, session_key: Optional[str], run_generation: Optional[int], source: SessionSource,
-        pending_event: Optional[MessageEvent], pending: Optional[str],
+        self, session_key: Optional[str], run_generation: Optional[int], pending_event: Optional[MessageEvent],
     ) -> bool:
         """Has a /stop, /new or newer turn taken the session since this turn dequeued its follow-up?
 
         Every await between the drain and the follow-up's start (first-reply delivery, media
         preparation, pins, typing) lets the session move on. A superseded turn must not start or mark
         durable the follow-up it holds; it settles it as the queue's new owner would. /stop and /new
-        take queued human input out of the queue (held by /stop, dropped by /new) but keep internal wakes,
-        whose producer holds a receipt and never retries (``_interrupt_and_clear_session``, #114456): a
-        wake goes back to the FIFO head for the current owner, anything else is not started here."""
+        put it back themselves (``queue_mgmt.reclaim_inflight``); after a newer turn it is still in flight
+        and goes back here."""
         if self._run_still_current_fn(session_key, run_generation)():  # ty: ignore[missing-attribute]  # GatewayRunner mixin
             return False
-        if pending_event is not None and pending_event.internal:
-            logger.info("Handing a dequeued wake back to %s: its turn was superseded before it started",
-                        session_key or "?")
-            self._requeue_at_depth_cap(session_key, source, pending_event, pending)
-        else:
-            # Fork (D14): a queued prompt is never dropped by /stop. The invalidation already moved a marked
-            # one into the held store; one it missed (still marked in flight) goes there now.
-            from gateway import queue_mgmt
-            if pending_event is not None and session_key:
-                queue_mgmt.reclaim_inflight(self, session_key, only=pending_event)
-            logger.info("Not starting a follow-up dequeued by a superseded turn for %s", session_key or "?")
+        from gateway import queue_mgmt
+        if pending_event is not None and session_key:
+            queue_mgmt.reclaim_inflight(self, session_key, only=pending_event)
+        logger.info("Not starting a follow-up dequeued by a superseded turn for %s", session_key or "?")
         return True
 
     def _carry_over_event(self, session_key: str, source: SessionSource, text: str, meta: Any = None) -> MessageEvent:
@@ -669,17 +655,23 @@ class GatewayBusySessionMixin:
         """
         pending_slot = getattr(adapter, "_pending_messages", None) if adapter is not None else None
         if pending_slot is None:
+            self._session_state(session_key).conversation.queued_events.insert(0, event)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
             return
         staged = pending_slot.get(session_key)
         if staged is not None:
             self._session_state(session_key).conversation.queued_events.insert(0, staged)
         pending_slot[session_key] = event
 
-    def _take_wake_admitted_before_drain(self, session_key: str, adapter: Any) -> Optional[MessageEvent]:
+    def _take_wake_admitted_before_drain(
+        self, session_key: str, adapter: Any, generation: Optional[int],
+    ) -> Optional[MessageEvent]:
         """Pop the first wake admitted before the drain began from the pending slot, else from the
         overflow FIFO, keeping the slot filled while overflow remains; every other event stays
         queued. Its producer holds a receipt and will not retry it, so a follow-up ahead of it that
-        the drain rejects must not strand it."""
+        the drain rejects must not strand it. None once a /stop, /new or newer turn owns the queue."""
+        from gateway import queue_mgmt
+        if not queue_mgmt.mark_inflight(self, session_key, None, generation=generation):   # spooled or discarded
+            return None
         slot = getattr(adapter, "_pending_messages", None)
         if slot and getattr(slot.get(session_key), "_admitted_before_drain", False) is True:
             return self._promote_queued_event(session_key, adapter, slot.pop(session_key))
@@ -1054,7 +1046,6 @@ class GatewayBusySessionMixin:
     def _is_goal_continuation_event(event_or_text: Any) -> bool:
         """True for synthetic /goal turns, continuations and idle check-ins (so pause/clear can spare
         real /queue items and drop a check-in queued behind the command, Prism eb13daf988ed)."""
-        from hermes_cli.goals import is_goal_synthetic_event
         return is_goal_synthetic_event(event_or_text)
 
     def _clear_goal_pending_continuations(self, session_key: str, adapter: Any) -> int:
@@ -1651,6 +1642,7 @@ class GatewayBusySessionMixin:
             return False
         if _is_deadman_wake(event):   # Prism b618f0186631: same once-per-episode escalation as a card with its own slot
             self._record_deadman_episode(session_key, card, digest._wake_digest["cards"][card], event, "wake digest")
+        join_fold(digest, event)
         _add_to_wake_digest(digest, event)
         event._gateway_accepted = True
         logger.info("Folded %s wake for %s into its wake digest line in session %s",
@@ -1659,16 +1651,20 @@ class GatewayBusySessionMixin:
 
     def _fold_into_wake_digest(self, session_key: str, event: MessageEvent, adapter: Any) -> bool:
         """t_fae510f4: past the wake budget a wake joins ONE ``[wake digest]`` item instead of being
-        refused (refusals made senders retry: 90 in 50 min on 2026-12-07). A card wake becomes one
-        line (deduped by card: its newest first line and the kinds folded into it); a wake that names
-        no card keeps its whole text below the card lines, so nothing is dropped (queue ruling 1).
-        The digest is one turn when it runs. A plugin injection is never folded (False: refused as before)."""
+        refused (refusals made senders retry: 90 in 50 min on 2026-12-07). A card wake becomes one line (by
+        card: what its newest wake says, up to a length, and the kinds folded into it); one that names no card keeps
+        its whole text below them (queue ruling 1). A plugin injection is never folded (False: refused as before),
+        nor a goal continuation: at most one waits, so it takes its own slot past the budget."""
+        if is_goal_synthetic_event(event):
+            self._enqueue_fifo(session_key, event, adapter)
+            return True
         if _is_plugin_wake(event) or getattr(event, "media_urls", None):   # a digest carries text only
             return False
         digest = self._wake_digest(session_key, adapter, event)
         if digest is None:
             digest = _new_wake_digest(event)
             self._enqueue_fifo(session_key, digest, adapter)
+        show_whole(event, past_budget=True)
         card = _add_to_wake_digest(digest, event)
         event._gateway_accepted = True
         inbox_log.log_disposition("merged-into-head", session_key, event, path="wake_digest")
@@ -2558,7 +2554,8 @@ class GatewayBusySessionMixin:
                                or (event.metadata or {}).get("hermes_gateway_wake")):
             adapter = self._delivery_adapter_for(event.source)
             answer = owner_inbox_steer.is_answer(event)
-            if adapter and (answer or session_key in getattr(adapter, "_pending_messages", {})):
+            if adapter and (answer or session_key in getattr(adapter, "_pending_messages", {})
+                            or self._overflow_queue(session_key)):   # the depth-cap hand-back empties the slot alone
                 self._queue_or_replace_pending_event(session_key, event)
                 if answer:
                     await owner_inbox_steer.hand_over(self, event, session_key)

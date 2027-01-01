@@ -170,7 +170,7 @@ class _NonStreamRequest:
             if silence < 60.0:
                 self.agent._touch_activity(
                     "waiting for first stream event after reconnect"
-                    if retry_started_ts is not None else "waiting for provider response")
+                    if retry_started_ts is not None else "waiting for provider response", progress=False)
                 return
             phase = "first_event"
             if pre_progress:
@@ -189,7 +189,7 @@ class _NonStreamRequest:
             # One neutral notice per silence; repeating it every heartbeat made
             # healthy long calls read as provider trouble (#92550).
             if not self.wait_notice.should_emit(phase, watchdog):
-                self.agent._touch_activity(f"waiting for provider response ({int(silence)}s, {phase})")
+                self.agent._touch_activity(f"waiting for provider response ({int(silence)}s, {phase})", progress=False)
                 return
             self.agent._emit_wait_notice(wn.wait_notice_text(
                 self.api_kwargs.get('model', 'the provider'), silence, phase, watchdog))

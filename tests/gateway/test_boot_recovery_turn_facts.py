@@ -22,6 +22,9 @@ async def _boot(home, phase):
     from persistence.conversation.messages import NewMessage
     from tests.gateway.test_command_bypass_active_session import _StubAdapter
 
+    if (home / 'holder').exists():  # every message of this chat came through a Discord holder
+        import gateway.session_results as results
+        results.came_through_holder = lambda row: True
     runner = GatewayRunner(GatewayConfig(multiplex_profiles=False, sessions_dir=home / 'sessions'))
     adapter = _StubAdapter(PlatformConfig(enabled=True, token='fixture', typing_indicator=False), Platform.TELEGRAM)
     adapter.gateway_runner = runner
@@ -47,15 +50,17 @@ async def _boot(home, phase):
         return SendResult(success=True, message_id='sent')
 
     async def handle(event):
-        turn = db.turn_facts.get(claimed_turn.get()[0])
-        log(f'run {event.text} {turn.attempt} {turn.turn_id} {turn.resume_of}')
-        if phase == 'finish' and (home / 'model').exists() and turn.resume_of:
+        turn = db.turn_facts.get(claimed_turn.get()[0]) if claimed_turn.get() else None
+        log(f'run {event.text} ' + (f'{turn.attempt} {turn.turn_id} {turn.resume_of}' if turn else 'unrecorded'))
+        if phase == 'finish' and (home / 'model').exists() and turn and turn.resume_of:
             log('model ' + _model_input(runner, event, turn.session_id))
         if phase == 'finish' and (home / 'redelivery').exists():
             log(f'redelivered {runner._is_telegram_boot_redelivered_duplicate(event, turn)} reply_to {event.message_id}')
         if phase != 'finish' and event.text == 'question':
             sid = turn.session_id
-            if phase == 'unasked':
+            if phase == 'unasked_superseded':
+                assert db.turn_facts.stop(turn_id=turn.turn_id, cause='superseded')
+            if phase in ('unasked', 'unasked_again', 'unasked_superseded'):
                 os.kill(os.getpid(), signal.SIGKILL)
             if phase in ('compacted', 'rotated', 'edit_compacted', 'edit_absorbed_compacted', 'edit_carried_compacted'):
                 _compact(runner, db, sid, rotate=phase == 'rotated', absorb=phase == 'edit_absorbed_compacted')
@@ -103,7 +108,7 @@ async def _boot(home, phase):
             log('handoff')
             os.kill(os.getpid(), signal.SIGKILL)
         owner.resolve_unknown_as_owner = before_close
-    if phase in ('finish', 'again', 'handoff'):
+    if phase in ('finish', 'again', 'handoff', 'unasked_again'):
         release_unknown_turn_markers(runner)
         if (home / 'moved').exists():
             runner.session_store.reset_session(runner.session_store.list_sessions()[0].session_key)
@@ -139,6 +144,8 @@ async def _boot(home, phase):
             db.messages.append_batch(receipt.ref.session_id, [
                 NewMessage(role='user', content='old question', platform_message_id=edits, **held),
                 NewMessage(role='assistant', content='old answer')])
+        if phase == 'waiting':
+            os.kill(os.getpid(), signal.SIGKILL)  # both messages are committed and neither was claimed
         owner._schedule = schedule
         schedule(receipt.ref)
     await asyncio.gather(*(s.task for s in owner.sessions.values() if s.task))
@@ -380,6 +387,22 @@ def test_private_reply_is_not_recovered_into_the_channel(tmp_path, phase):
 
 
 @pytest.mark.platforms("posix")
+@pytest.mark.parametrize('turn_facts', ['on', 'off'])
+@pytest.mark.parametrize('private', [True, False])
+def test_private_command_still_queued_at_a_restart_is_dropped(tmp_path, turn_facts, private):
+    """Its private lane died with the process that received it, so it never runs in the next one: the chat is told
+    once and the queue moves on. A public message that waited beside it runs as before."""
+    (tmp_path / 'config.yaml').write_text(f'records: {{turn_facts: "{turn_facts}"}}\n')
+    if private:
+        (tmp_path / 'private').touch()
+    _process(tmp_path, 'waiting')
+    _process(tmp_path, 'finish')
+    events = (tmp_path / 'events').read_text().splitlines()
+    assert _runs(events) == (['next'] if private else ['question', 'next'])
+    assert sum('not be run again' in line for line in events) == private
+
+
+@pytest.mark.platforms("posix")
 @pytest.mark.parametrize('decided', [True, False])
 def test_stored_silence_is_judged_as_live_delivery(tmp_path, decided):
     events = _recovered(tmp_path, 'silent', *(() if decided else ('undecided',)))
@@ -439,6 +462,71 @@ async def test_claim_parent_is_owner_only(tmp_path, monkeypatch, case):
             closed = store.admissions.get(admission_id=row.admission_id)
             assert (closed.status, closed.outcome) == ('terminal', 'cancelled')
             assert not owner.executing
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize('mode', ['off', 'shadow'])
+def test_a_message_a_holder_handed_over_is_recovered_whatever_the_switch_says(tmp_path, mode):
+    """t_4cd9a2b8: the holder forgets a message once it is stored, so a kill before its turn ended lost it."""
+    (tmp_path / 'config.yaml').write_text(f'records: {{turn_facts: "{mode}"}}\n')
+    (tmp_path / 'holder').touch()
+    _process(tmp_path, 'cut')
+    _process(tmp_path, 'finish')
+    events = (tmp_path / 'events').read_text()
+    assert _runs(events.splitlines()) == ['question', 'question', 'next'] and 'not be run again' not in events
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize('holder', [True, False])
+def test_an_interrupted_message_no_transcript_has_is_run_when_a_holder_handed_it_over(tmp_path, holder):
+    """A newer message interrupted its turn before the question was stored, then the gateway was killed: the next
+    turn did not see it, and nothing else had it."""
+    (tmp_path / 'config.yaml').write_text('records: {turn_facts: "on"}\n')
+    if holder:
+        (tmp_path / 'holder').touch()
+    _process(tmp_path, 'unasked_superseded')
+    _process(tmp_path, 'finish')
+    events = (tmp_path / 'events').read_text()
+    assert _runs(events.splitlines()) == ['question', *(['question'] if holder else []), 'next']
+
+
+@pytest.mark.platforms("posix")
+def test_a_stopped_turn_a_holder_handed_over_is_not_run_again(tmp_path):
+    (tmp_path / 'config.yaml').write_text('records: {turn_facts: "off"}\n')
+    (tmp_path / 'holder').touch()
+    _process(tmp_path, 'user_stop')
+    _process(tmp_path, 'finish')
+    assert _runs((tmp_path / 'events').read_text().splitlines()) == ['question', 'next']
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize('holder,kills,ran', [(True, 3, True), (True, 5, False), (False, 3, False)])
+def test_a_holders_message_no_model_was_asked_is_tried_longer_but_not_for_ever(tmp_path, holder, kills, ran):
+    """Killed three times before the model was asked, it used up the attempts meant for turns that replay work."""
+    (tmp_path / 'config.yaml').write_text('records: {turn_facts: "on"}\n')
+    (tmp_path / 'limit').touch()  # one attempt
+    if holder:
+        (tmp_path / 'holder').touch()
+    for kill in range(kills if holder else 2):
+        _process(tmp_path, 'unasked_again' if kill else 'unasked')
+    _process(tmp_path, 'finish')
+    events = (tmp_path / 'events').read_text()
+    assert ('sent ok' in events.split('run next')[0]) is ran and ('not be run again' in events) is not ran
+
+
+@pytest.mark.parametrize('changed,holder,expected', [
+    ({}, True, True), ({}, False, False), ({'provenance': {}}, True, False), ({'automation': {}}, True, False),
+    ({'source': {'platform': 'slack'}}, True, False)])
+def test_which_rows_came_through_a_holder(monkeypatch, changed, holder, expected):
+    from gateway.session_results import came_through_holder
+    monkeypatch.setattr('gateway.relay.holder_switch.process_has_holder', lambda: holder)
+    native = {'provenance': {'relay': {}}, 'source': {'platform': 'discord'}, **changed}
+    assert came_through_holder({'payload': {'native_text_v1': native}}) is expected
+
+
+def test_a_lost_turn_of_several_messages_says_how_many():
+    from agent.turn_failure_copy import LOST_CHAT_TURN_NOTICE, lost_chat_turn_text
+    assert lost_chat_turn_text(1) == LOST_CHAT_TURN_NOTICE
+    assert 'your last 3 messages' in lost_chat_turn_text(3) and 'will not be run again' in lost_chat_turn_text(3)
 
 
 if __name__ == '__main__':

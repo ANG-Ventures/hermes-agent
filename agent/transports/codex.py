@@ -13,11 +13,11 @@ from typing import Any, Callable, Optional
 
 from agent.reasoning_effort import (
     CODEX_ASTRA_EFFORTS, CODEX_LEGACY_EFFORTS,
-    XAI_GROK46_EFFORTS, XAI_LEGACY_EFFORTS, _slot_bare, clamp_effort, is_astra_model, is_gpt62_model,
+    _slot_bare, clamp_effort, is_astra_model, is_gpt62_model,
     is_gpt63_astra_model, is_no_disable_model, route_supports_persistent_reasoning,
     # Same declared vocabulary + shared clamp as the main Codex transport (agent.reasoning_effort):
     # per-model — "max" availability varies; "minimal"/"ultra" clamp to a listed level.
-    codex_supported_efforts,
+    codex_supported_efforts, xai_supported_efforts, xai_wire_effort,
 )
 from agent.message_metadata import data_use_requirement
 from agent.transports.base import ProviderTransport
@@ -385,10 +385,9 @@ def _resolve_reasoning(model: str, params: dict[str, Any]) -> tuple[Any, bool]:
     # repeatedly leaked internal levels like "ultra" to the wire (#89503 class) or clamped one rung below a
     # model's real ceiling (#87279).
     if params.get("is_xai_responses", False):
-        from agent.model_metadata import is_grok_46_family
-
-        # Grok 4.6 accepts xhigh; older Grok tops out at high.
-        supported = XAI_GROK46_EFFORTS if is_grok_46_family(model) else XAI_LEGACY_EFFORTS
+        if reasoning_enabled:
+            return xai_wire_effort(reasoning_effort, model), True
+        supported = xai_supported_efforts(model)
     else:
         base_url = params.get("base_url")
         is_codex_backend = params.get("is_codex_backend") is True
@@ -410,7 +409,7 @@ def _resolve_reasoning(model: str, params: dict[str, Any]) -> tuple[Any, bool]:
             logger.warning(
                 "reasoning_effort: none cannot be sent for %s — its route accepts only %s, so the model's "
                 "default effort stays on (an omitted reasoning field does not disable it).",
-                model, ", ".join(str(level) for level in supported),
+                model, ", ".join(str(level) for level in supported) or "no effort level",
             )
         return ("none" if has_none else None), False
     return clamp_effort(reasoning_effort, supported), reasoning_enabled
@@ -780,7 +779,7 @@ def _reasoning_fields(
 ) -> dict[str, Any]:
     """``reasoning`` / ``include`` request fields for the endpoint family.
 
-    xAI 400s on ``reasoning.effort`` outside its allowlist; a ``profile_reasoning`` endpoint
+    xAI gets ``reasoning`` only when ``xai_wire_effort`` resolved a level; a ``profile_reasoning`` endpoint
     (``ProviderProfile.responses_profile_reasoning``) takes the verbatim ``profile_reasoning``
     payload plus ``summary: "auto"`` and never ``include``. A disabled ask resolved to
     ``effort="none"`` is sent as ``{"effort": "none"}`` — the wire has no other way to switch
@@ -792,10 +791,8 @@ def _reasoning_fields(
     include = ["reasoning.encrypted_content"] if replay_encrypted_reasoning else []
     fields: dict[str, Any] = {}
     if enabled and is_xai_responses:
-        from agent.model_metadata import grok_supports_reasoning_effort
-
         fields["include"] = include
-        if grok_supports_reasoning_effort(model):
+        if effort:
             fields["reasoning"] = {"effort": effort}
     elif enabled:
         if profile_reasoning:

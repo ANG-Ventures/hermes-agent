@@ -155,6 +155,7 @@ platforms:
       url: http://127.0.0.1:18840 # the gateway's end of an ssh forward to the same port on the holder's computer
       bot_id: "1234567890"        # the bot's Discord user id
       gateway_id: my-gateway      # any name; both sides must use the same one
+      forwarded: true             # an ssh forward or a TLS proxy carries the link (default: false)
 ```
 
 On the holder's computer, make a directory with a `config.yaml` that has the gateway's `discord:` and
@@ -172,6 +173,26 @@ It listens on the port of `url`, on its own loopback only, and speaks plain HTTP
 the link. An `https://` address works only with a TLS proxy of yours in front of it. `curl http://127.0.0.1:18840/fabric/holder` there says
 whether Discord and the gateway are connected and how many messages wait.
 
+On each connection the gateway and the holder prove to each other that they have `GATEWAY_RELAY_SECRET`, and every line
+after that carries a seal made with it. A program that takes the gateway's port has no secret: over the link it cannot
+post text, type a message, or confirm one. Attachments are not covered, see below. Both set their `.env` to mode 0600
+at start. `forwarded` must be the same on both sides:
+
+- `false` (default): gateway and holder on one computer, with nothing between them. The proof names the two ends of the
+  connection, so a program that passes the login on to the holder is refused. The holder logs each refusal
+  (`made that proof for another connection`).
+- `true`: an ssh forward or a proxy carries the link. The holder cannot tell one from a program that passes the link
+  on, and the link is not encrypted for it: such a program can read every message and can drop some, though it can
+  change or add none.
+
+**Attachments have no such protection yet.** Files travel beside the link, as plain HTTP requests to the same address,
+with no seal. A program in the way can take a file that is sent, make the bot post a file of its own in its place, and
+give the gateway a file nobody sent. This is so with `forwarded: true`, and with `false` while a program holds the
+gateway's port. Do not run the gateway and the holder on two computers until attachments are sealed too. On one
+computer, write `127.0.0.1` in `url`, not `localhost`: a program that listens on `[::1]` could answer for the latter.
+
+Update the gateway and the holder together: an older version on one side gets no link.
+
 To switch over, start the holder, wait for `"discord_ready": true`, set `connection` and restart the gateway at once.
 No message is lost; one sent while both are connected is answered twice. To go back, first see
 that `/fabric/holder` says `"held": 0`, then set `local`, restart the gateway and stop the holder. Move its
@@ -187,6 +208,15 @@ settings last named (it remembers it in `discord_holder.json` in its home, also 
 after 30 seconds, then less and less often (every 16 minutes at the least), until a read works. When that file is
 there and cannot be read either, the gateway opens no Discord connection until one of the two can. An empty or missing `config.yaml` counts as one that cannot be read, so to go
 back write `connection: local`; removing the file does not do it.
+
+A gateway that is killed during a turn runs that turn's message again at its next start, whatever
+`records.turn_facts` says. It does not when you stopped the turn, when the turn had already run a tool that changes
+something, or after the attempts of `agent.auto_resume_max_attempts` (four times as many while the model was never
+asked the message): the chat is then told. A command that waited for a running turn is not run again.
+
+Before you go back to `connection: local` after a kill, start the gateway once more behind the holder and let it
+answer. A message it took from the holder is bound to that connection: with `connection: local` it stays stored and
+is not run, and no notice says so, until the gateway is behind the holder again.
 
 A message the gateway fails to take is kept by the holder and given again each time the gateway connects. When the
 gateway has reported five failures for the same message, over ten minutes or more, and has taken another message

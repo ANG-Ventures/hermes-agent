@@ -25,10 +25,12 @@ from agent.i18n import t
 
 from gateway import kanban_operator_home as _oph
 from gateway.inbound_record import off_loop, share_as_stored
-from gateway.kanban_home_link import unit_key
+from gateway.kanban_home_link import held_unread, unit_key
 from gateway.kanban_notify_failures import format_timed_out_notice, is_capped_error
 from gateway.kanban_watchers_common import _to_thread_process_service, logger
 from gateway.wake import session_owned_by_profile
+from hermes_cli.conversations import ConversationStoreUnavailable
+from hermes_cli.kanban_board_ref import BoardRef, swept
 from hermes_cli.kanban_db_busy_cap import busy_wait_capped
 
 
@@ -506,20 +508,21 @@ def _wake_candidates(conn, sub, mode):
                    if r.state != "deferred"})
 
 
-def _wake_plan(sub, mode, candidates):
+def _wake_plan(sub, mode, candidates, chat_of=None):
     # Only the gateway owns conversations. Resolve both the subscription and
     # outstanding recipients before the board takes its writer lock.
     from hermes_cli import conversations
 
+    chat_of = chat_of or conversations.get
     if mode == "off":
         return {}
     cid = sub["conversation_id"]
-    chat = conversations.get(cid)
+    chat = chat_of(cid)
     plan = dict(mode=mode, original=cid, delivery_mode=sub["delivery_mode"], kinds=_WAKE_KINDS)
     if chat and chat.state == "live":
         plan.update(recipient=chat.conversation_id, key=chat.session_key, sid=chat.current_session_id)
         plan["aliases"] = [c for c in candidates if c != chat.conversation_id and
-                           (target := conversations.get(c)) and target.conversation_id == chat.conversation_id]
+                           (target := chat_of(c)) and target.conversation_id == chat.conversation_id]
     return plan
 
 
@@ -1044,6 +1047,7 @@ class _Collector:
         # several profiles from this one loop and each subscription's owner sets its own policy (Prism P1
         # dc5a880e1f16).
         self._suppress_cfgs: dict[str, Any] = {}
+        self._chats: dict[str, Any] = {}
         self.tick = _TickFacts(getattr(runner, "_kanban_close_gate_query", None))
         self.auto_on = _ah.enabled()
         self.include_unowned = runner._owns_kanban_dispatcher_lock()
@@ -1067,6 +1071,16 @@ class _Collector:
         self.active_platforms = live_platform_names(runner).union(
             *(_platform_names(m) for m in self.profile_adapters.values()))
 
+    def _chat_of(self, cid: str) -> Any:
+        """``conversations.get``, once per chat in a tick: 882 subscriptions named 72 chats, and each asked anew."""
+        from hermes_cli import conversations
+        if cid not in self._chats:
+            chat = conversations.get(cid)
+            if chat is None:
+                return None
+            self._chats[cid] = chat
+        return self._chats[cid]
+
     def collect(self) -> list[dict]:
         if not self.active_platforms:
             logger.debug("kanban notifier: no connected adapters; skipping tick")
@@ -1077,16 +1091,14 @@ class _Collector:
             return self._collect_at_home(pointer)
         # Enumerate every board on disk, but poll each resolved DB path once. Multiple slugs can point at the same
         # DB when HERMES_KANBAN_DB pins the board path; without this guard one gateway could collect the same
-        # subscription/event more than once before advancing the cursor. The extent spans each loop BODY, not just
-        # the path resolve: the body's `count_notify_subs(board=slug)` and `connect(board=slug)` re-resolve
-        # internally and would otherwise land outside it.
+        # subscription/event more than once before advancing the cursor. Each board is opened through its handle;
+        # `_pin_first` is for what the body still resolves by name.
         kb = self.kb
         seen_db_paths: set[str] = set()
-        for board_meta in kb.enumerating_each(kb.sweep_boards()):
-            slug = board_meta.get("slug") or kb.DEFAULT_BOARD
-            db_path = board_meta.get("db_path")
+        for ref in swept(kb.sweep_boards()):
+            slug = ref.slug
             try:
-                resolved_db_path = str(Path(db_path).expanduser().resolve()) if db_path else str(kb.kanban_db_path(slug).resolve())
+                resolved_db_path = str(ref.db_path.resolve())
             except Exception:  # health: allow BLE001 -- a board whose path will not resolve is still polled, keyed by its slug
                 resolved_db_path = f"slug:{slug}"
             if resolved_db_path in seen_db_paths:
@@ -1094,7 +1106,8 @@ class _Collector:
                 continue
             seen_db_paths.add(resolved_db_path)
             try:
-                self.collect_board(slug)
+                with _pin_first():
+                    self.collect_board(ref)
             except Exception as exc:  # health: allow BLE001 -- the claims of the boards before it are still delivered
                 logger.warning("kanban notifier: board %s skipped this tick: %s", slug, exc)
         return self.deliveries
@@ -1159,13 +1172,12 @@ class _Collector:
             # A home on older code does not say: this gateway's own config is what is left.
             link.said_mode(pointer, listed.get("owed_wakes") or record_switch.mode("owed_wakes"))
             kanban_wake_defer.prepare(self.runner)      # the first answer is the first time it may import
-            from hermes_cli.conversations import ConversationStoreUnavailable
             requests, wanted = [], []
             for item in self._wanted(pending):
                 try:
-                    wake = _wake_plan(item["sub"], item.get("wake_mode", "off"), item.get("candidates", ()))
+                    wake = _wake_plan(item["sub"], item.get("wake_mode", "off"), item.get("candidates", ()), self._chat_of)
                 except ConversationStoreUnavailable as exc:
-                    logger.warning("kanban notifier: keeping %s for conversation retry: %s", item["sub"]["task_id"], exc)
+                    held_unread(self.runner, exc)
                     continue
                 requests.append({"board": item["board"], **_sub_key(item["sub"]), "how": item["how"], "wake": wake})
                 wanted.append(item)
@@ -1210,21 +1222,21 @@ class _Collector:
 
     # -- the board on this computer --
 
-    def _board_has_subs(self, slug: str) -> bool:
+    def _board_has_subs(self, ref: BoardRef) -> bool:
         """Zero-subscription early exit: a cheap read-only probe BEFORE the writable `connect()`. A board with no
         subscriptions has nothing to notify, and the writable open (schema init/migration on first open, WAL/-shm
         sidecars, checkpoint traffic) is the per-tick cost this skip avoids. A probe failure falls back to the
         writable open."""
         try:
             count = _kbn().count_notify_subs(
-                board=slug, notifier_profiles=self.notifier_profiles, include_unowned=self.include_unowned)
+                ref.db_path, notifier_profiles=self.notifier_profiles, include_unowned=self.include_unowned)
         except Exception as exc:
             logger.debug("kanban notifier: read-only subscription probe failed "
-                         "for board %s (%s); falling back to writable open", slug, exc)
+                         "for board %s (%s); falling back to writable open", ref.slug, exc)
             return True
         if count == 0:
             logger.debug("kanban notifier: board %s has no subscriptions owned by %s; skipping open",
-                         slug, sorted(self.notifier_profiles))
+                         ref.slug, sorted(self.notifier_profiles))
         return count != 0
 
     def _gc_stale_subs(self, conn: Any, slug: str) -> None:
@@ -1417,7 +1429,13 @@ class _Collector:
         if how is None:
             return None
         mode = _wake_mode(sub)
-        plan = _wake_plan(sub, mode, _wake_candidates(conn, sub, mode))
+        candidates = _wake_candidates(conn, sub, mode)
+        try:
+            plan = _wake_plan(sub, mode, candidates, self._chat_of)
+        except ConversationStoreUnavailable as exc:
+            if candidates or sub.get("open_claim") or _has_news(conn, sub):
+                held_unread(self.runner, exc)
+            return None
         old_cursor, cursor, events, wake = _claim_batch(conn, sub, how, plan)
         if not events:
             return None
@@ -1442,13 +1460,14 @@ class _Collector:
         return self._delivery({"wake": wake, "sub": sub, "old_cursor": old_cursor, "cursor": cursor, "events": events,
                                "task": task, "board": slug}, extra, facts)
 
-    def collect_board(self, slug: str) -> None:
+    def collect_board(self, ref: BoardRef) -> None:
         """Claim events on one board, appending delivery dicts to ``deliveries``."""
         from hermes_cli.kanban_db_ioerr import note_board_ioerr
-        if not self._board_has_subs(slug):
+        slug = ref.slug
+        if not self._board_has_subs(ref):
             return
         try:
-            conn = self.kb.connect(board=slug)
+            conn = self.kb.connect(board=ref)
         except Exception as exc:
             logger.debug("kanban notifier: cannot open board %s: %s", slug, exc)
             note_board_ioerr(exc, where="notifier:connect", board=slug)

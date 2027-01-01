@@ -201,10 +201,11 @@ class ChildRun:
         self._routes: list[str] = []
         self._ids: dict[str, str] = {}   # a planned route that names a slot -> the same route with its model id
         self._mode = ""
+        self.moved_to: Optional[str] = None   # where the last helper's own fallback list took it
 
     def trying(self, route: str, mode: str) -> None:
         self._routes.append(route)
-        self._mode = mode
+        self._mode, self.moved_to = mode, None
         self._note_tried()
 
     def _note_tried(self) -> None:
@@ -223,7 +224,8 @@ class ChildRun:
             return result
         on, planned = result.get("route") or {}, self._routes[-1]
         if on.get("fallback_activated"):   # its own chain took over: the route it ended on
-            self._routes.append(f"{on.get('provider') or '?'}/{on.get('model') or '?'}")
+            self.moved_to = f"{on.get('provider') or '?'}/{on.get('model') or '?'}"
+            self._routes.append(self.moved_to)
         elif result.get("model"):
             self._ids[planned] = f"{planned.partition('/')[0]}/{result['model']}"
         self._note_tried()
@@ -243,6 +245,11 @@ def child_run(route: str, mode: str) -> ChildRun:
     run = CHILD_RUN.get() or ChildRun()
     run.trying(route, mode)
     return run
+
+
+def moved_to() -> Optional[str]:
+    run = CHILD_RUN.get()
+    return run.moved_to if run else None
 
 
 def child_seen(record: dict) -> dict:

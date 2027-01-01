@@ -1925,12 +1925,12 @@ def delete_session(
             )
         if expected_ids is not None and target_ids is not None and expected_ids != set(target_ids):
             return False
-        if expected_display_messages is not None and any(
+        from persistence.sqlite.conversation._store.retirement import FILE_STORES, _in_files, retire_sessions
+        if expected_display_messages is not None and (any(
             _display_messages_from_conn(holder, conn, covered_id) != expected
             for covered_id, expected in expected_display_messages.items()
-        ):
+        ) or (holder in FILE_STORES and _in_files(conn, expected_display_messages))):  # heated since: its file has the turns
             return False
-        from persistence.sqlite.conversation._store.retirement import FILE_STORES, retire_sessions
         retire_sessions(conn, scope, media_root=media_root, files=holder in FILE_STORES)
         orphaned_child_ids: list[str] = []
         delegate_ids = _delete_delegate_children(

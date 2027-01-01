@@ -15,6 +15,9 @@ from collections import OrderedDict
 # each; the profile keeps one channel message delivered to two served profiles apart.
 _consumed: OrderedDict = OrderedDict()
 _CONSUMED_MAX = 512
+# Behind a Discord holder: deliveries a running turn took in (steer, redirect), by the same key -> whether that
+# turn still runs. Until it ends the text is only in this process, and the holder's copy is the one a kill leaves.
+_in_turn: dict = {}
 
 
 def may_answer_live_turn(runner, event) -> bool:
@@ -43,6 +46,27 @@ async def answers_live_turn(runner, event) -> bool:
     if consumed and replay is not None:
         _remember(replay)
     return consumed
+
+
+def in_running_turn(event) -> bool:
+    """The turn that took *event* in still runs: its frame is not acknowledged yet."""
+    replay = _replay_key(event)
+    still_runs = _in_turn.get(replay)
+    if still_runs is not None and not still_runs():
+        del _in_turn[replay]
+        still_runs = None
+    return still_runs is not None
+
+
+def already_in_transcript(runner, event) -> bool:
+    """Behind a Discord holder: a delivery given again whose text a turn had already stored before the gateway was
+    killed (a steer has no admission row to recognize it by). Reads the store: call it off the owner loop."""
+    from gateway.relay.holder_switch import process_has_holder
+    if not event.message_id or event.edit_revision or not process_has_holder():
+        return False
+    session_id = runner.session_store.peek_session_id(runner._session_key_for_source(event.source))
+    return bool(session_id) and runner.session_store.has_platform_message_id_answerable(
+        session_id, str(event.message_id)) == (True, True)
 
 
 def _remember(replay):
@@ -87,4 +111,12 @@ async def _route(runner, event) -> bool:
         return True
     if runner._mute_drops(event):  # /mute: dropped like a direct adapter's, after prompt answers
         return True
-    return running and bool(await runner._hm_busy_preempt(event, source, key))
+    if not running:
+        return False
+    from gateway.relay.holder_switch import process_has_holder
+    state, replay = runner._peek_session_state(key), _replay_key(event)
+    agent = state.turn.agent if state is not None else None
+    taken = bool(await runner._hm_busy_preempt(event, source, key))
+    if taken and replay is not None and process_has_holder():
+        _in_turn[replay] = lambda: runner._busy_steer_turn_still_live(key, agent)
+    return taken

@@ -392,11 +392,11 @@ def test_repair_of_a_file_without_a_known_job_stops(live, monkeypatch, definitio
 
 
 def _bytes(live):
-    """Every file of the store, without opening the database. Not the lock, and not what any reader of a WAL
-    database leaves when no other process has it open: its shared memory and an empty log."""
+    """Every file of the store, without opening the database. Not the lock, which a save takes first. A load creates
+    none of the files left out here: test_refused_load.py."""
     files = {f.name: f.read_bytes() for f in live.parent.iterdir() if f.is_file()}
     return {name: data for name, data in files.items()
-            if not name.endswith((".lock", "-shm")) and (data or not name.endswith("-wal"))}
+            if name != ".jobs.lock"}
 
 
 def _seed_database(live, kind):

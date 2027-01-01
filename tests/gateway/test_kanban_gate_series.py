@@ -66,8 +66,9 @@ def two_boards(home, monkeypatch):
     real_connect = kb.connect
 
     def connect(board=None, **kw):
-        if board in ready:
-            return SimpleNamespace(slug=board, close=lambda: None)
+        slug = getattr(board, "slug", board)    # a sweep opens a board through its handle
+        if slug in ready:
+            return SimpleNamespace(slug=slug, close=lambda: None)
         return real_connect(board=board, **kw)
 
     monkeypatch.setattr(kb, "connect", connect)

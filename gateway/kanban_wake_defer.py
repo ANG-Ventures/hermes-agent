@@ -57,7 +57,7 @@ from typing import Any, Callable, Iterable, Optional
 from gateway import kanban_notify_suppress as _ns
 from gateway import kanban_wake_freshness as _fresh
 from gateway.inbound_record import off_loop
-from gateway.kanban_home_link import CHATS, ROUTES, held_wakes, wake_mode
+from gateway.kanban_home_link import CHATS, ROUTES, held_unread, held_wakes, wake_mode
 from gateway.wake import StoredRouteUnread
 from hermes_cli.kanban_identity import actor_evaluation
 from hermes_cli.kanban_db import HUMAN_REVIEWER_SENTINEL, SUBAGENT_AUTHOR_MARKER
@@ -784,12 +784,8 @@ async def _send_failed(runner, state, key, row, exc) -> bool:
 
 
 def _report_kept(runner, row, exc) -> None:
-    from hermes_cli.conversations import ConversationStoreUnavailable
-
-    for fault, store in ((StoredRouteUnread, ROUTES), (ConversationStoreUnavailable, CHATS)):
-        if isinstance(exc, fault):
-            held_wakes(runner, store).hold()       # said once for all of them
-            return
+    if held_unread(runner, exc):
+        return
     logger.warning("kanban wake deferred-fire failed for %s on %s/%s: %s; kept for retry",
                    row["task_id"], row["platform"], row["chat_id"], exc, exc_info=exc)
 

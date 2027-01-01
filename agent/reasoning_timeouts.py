@@ -13,6 +13,8 @@ from __future__ import annotations
 import re
 from typing import Optional
 
+from agent.reasoning_effort import xai_supported_efforts
+
 
 # floor_seconds -> slugs. Order irrelevant — longest slug wins at match time.
 _REASONING_STALE_TIMEOUT_FLOORS: dict[int, tuple[str, ...]] = {
@@ -40,8 +42,8 @@ _REASONING_STALE_TIMEOUT_FLOORS: dict[int, tuple[str, ...]] = {
     300: (
         "nemotron-3-nano", "nemotron-3.5-lightning", "qwq-32b", "o3-mini", "o4-mini",
         # xAI Grok: explicit reasoning pairs only, so bare ``grok-3``/``grok-4`` fast variants
-        # don't inherit the floor. grok-4.7: fork addition.
-        "grok-4-fast-reasoning", "grok-4.20-reasoning", "grok-4.5", "grok-4.6", "grok-4.7",
+        # don't inherit the floor.
+        "grok-4-fast-reasoning", "grok-4.20-reasoning", "grok-4.5", "grok-4.6",
         # "Ox Alpha" stealth reasoning model (OpenRouter / OpenCode Zen slugs); Thinking
         # Machines Inkling (covers inkling-small and :free SKUs).
         "ox-alpha", "x-preview-f-free", "inkling",
@@ -82,4 +84,5 @@ def get_reasoning_stale_timeout_floor(model: object) -> Optional[float]:
     for _slug, floor, pattern in _SORTED_REASONING_FLOORS:
         if pattern.search(name):
             return float(floor)
-    return None
+    # A current Grok is named by its registry row (``family: grok``), not by a slug above.
+    return 300.0 if xai_supported_efforts(model) else None

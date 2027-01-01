@@ -69,6 +69,7 @@ from agent.message_metadata import (
     take_answered_call_id,
 )
 from agent.message_sanitization import (
+    provider_owns_transcript,
     _sanitize_messages_surrogates, _sanitize_surrogates, _SurrogateSplicer, _splice_surrogates, _repair_tool_call_arguments,
     normalize_finish_reason as _normalize_finish_reason, strip_images_for_rejecting_model,
 )
@@ -111,7 +112,7 @@ from agent.fork_ext.seat_hint import merge_seat_hint, note_seat_binding
 from agent.stream_single_writer import claim_stream_writer, stream_writer_is_current, stream_writer_superseded
 from agent.codex_persistent_turn import apply_codex_persistent_turn
 from agent.codex_responses_adapter import classify_responses_route, downgrade_persistent_reasoning_for_toolless_request
-from agent.stream_diag import api_timed_open, api_timing_mark, note_first_output, note_refusal, note_replayed_tool
+from agent.stream_diag import api_timed_open, api_timing_mark, note_first_output, note_model_call_started, note_refusal, note_replayed_tool
 from terminal_backends.lifecycle import is_persistent_env
 from utils import base_url_host_matches, base_url_hostname, env_float, env_int, is_unrouted_base_url
 
@@ -1451,7 +1452,7 @@ def _report_stale_nonstream_kill(agent, api_kwargs: dict, elapsed: float, stale_
 
 def _touch_stale_kill_activity(agent, elapsed: float) -> None:
     try:
-        agent._touch_activity(f"stale non-streaming call killed after {int(elapsed)}s")
+        agent._touch_activity(f"stale non-streaming call killed after {int(elapsed)}s", progress=False)
     except Exception:
         logger.debug("stale activity touch failed", exc_info=True)
 
@@ -1630,7 +1631,7 @@ def _dispatch_nonstreaming_api_request(agent, api_kwargs: dict, *, make_client, 
             check_retired()
         if hooks is not None:
             hooks[0](True)
-        agent._model_call_started = True
+        note_model_call_started(agent)
 
     if agent.api_mode == "codex_responses":
         request_client = make_client("codex_stream_request")
@@ -2504,7 +2505,7 @@ def _build_chat_completions_kwargs(agent, api_messages, tools_for_api, reasoning
     # Strip image parts on both paths; registered providers used to bypass this.
     compat = resolve_request_compat(**request_compat_inputs(agent, profile=_profile))
     api_messages = agent._prepare_messages_for_non_vision_model(api_messages)
-    _envelope = request_envelope(agent, api_messages) if getattr(_profile, "owns_transcript", False) is True else None
+    _envelope = request_envelope(agent, api_messages) if provider_owns_transcript(agent.provider, agent.model) else None
     _common = dict(request_compat=compat, model=agent.model, messages=api_messages,
         tools=tools_for_api, base_url=agent.base_url, timeout=agent._resolved_api_call_timeout(),
         max_tokens=agent.max_tokens, ephemeral_max_output_tokens=_ephemeral_out,
@@ -3834,6 +3835,11 @@ def _note_pool_exhausted_model(agent) -> None:
 from agent.route_snapshot import route_mutation
 
 
+def _refusal_ends_helper(agent, reason) -> bool:
+    """A safety refusal of a card-event helper: its owner moves the job to another route, never a list (t_c5b7a0f1)."""
+    return reason is FailoverReason.content_policy_blocked and getattr(agent, "_card_event_helper", False) is True
+
+
 @route_mutation
 def try_activate_fallback(
     agent,
@@ -3866,6 +3872,8 @@ def try_activate_fallback(
 
     if is_persistent_config(getattr(agent, "reasoning_config", None)):
         return False  # an explicit persistent session never fails over to another route (t_470c9456)
+    if _refusal_ends_helper(agent, reason):
+        return False
     from agent import fallback_wiring as _fw
     from agent.fallback_cooldown import (
         _RATE_LIMIT_FAILOVER_REASONS, _fallback_chain_exhausted, _on_primary_route, _provider_reset_delay,
@@ -5763,7 +5771,10 @@ class _StreamingCall(StreamingWaitMonitor):
                 "Clean EOF, no finish_reason: server ended the stream (no transport exception) after delivering "
                 "text with no tool calls. The server or a proxy closed the stream cleanly.")
             return _build_partial_stream_stub(role, full_content, full_reasoning, model_name, usage_obj, clean_eof=True)
-        effective_finish_reason = "length" if has_truncated_tool_args else (finish_reason or "stop")
+        # A helper's content_filter stop is kept: as "length" the cut call would be asked again (t_c5b7a0f1).
+        refused = finish_reason == "content_filter" and _refusal_ends_helper(
+            self.agent, FailoverReason.content_policy_blocked)
+        effective_finish_reason = "length" if has_truncated_tool_args and not refused else (finish_reason or "stop")
         provider_stream_error = _provider_stream_error_from_text(
             full_content or "", effective_finish_reason, response=getattr(stream, "response", None))
         if provider_stream_error is not None:
@@ -6444,6 +6455,7 @@ class _StreamingCall(StreamingWaitMonitor):
             # (t_997efe88, #1660). The partial-stream stub below would turn it into a length
             # continuation / content-filter fallback; re-raise it so the loop's exception path
             # classifies it (content_policy_blocked, should_fallback=False) and ends the turn.
+            # A card-event helper ends on every classified refusal: the stub would be continued.
             try:
                 from agent.error_classifier import classify_api_error as _sgr_classify, is_safeguard_refusal as _sgr_is
                 _sgr_cls = _sgr_classify(
@@ -6453,7 +6465,7 @@ class _StreamingCall(StreamingWaitMonitor):
                 )
             except Exception:
                 _sgr_cls = None
-            if _sgr_cls is not None and _sgr_is(_sgr_cls):
+            if _sgr_cls is not None and (_sgr_is(_sgr_cls) or _refusal_ends_helper(self.agent, _sgr_cls.reason)):
                 raise error
             if self.deltas_were_sent["yes"]:
                 return self._partial_stream_stub(error)

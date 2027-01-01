@@ -1,0 +1,118 @@
+"""Behind a Discord holder, a message a running turn took in (steer) is acknowledged when that turn ends.
+
+Until then its text is only in this process. The holder forgets a message at its ACK, so a gateway killed during the
+turn lost it (t_4cd9a2b8).
+"""
+import asyncio
+
+import pytest
+
+from gateway.session_results import execution_result
+from tests.gateway.relay.test_relay_native_turn_lifecycle import _gateway, _stub_model
+from tests.waiting import async_wait_until
+
+pytestmark = pytest.mark.usefixtures("durable_chat_queue")
+
+pytest.importorskip('websockets')
+
+FIRST, ROOT = '1700000000.000500', 'D5'
+
+
+class _Agent:
+    def __init__(self):
+        self.steered = []
+
+    def steer(self, text, **_):
+        self.steered.append(text)
+        return True
+
+    def interrupt(self, text=None):
+        raise AssertionError('steer mode interrupted the turn')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('holder', [True, False])
+async def test_a_steered_message_is_acknowledged_when_its_turn_ends(tmp_path, monkeypatch, holder):
+    monkeypatch.setattr('gateway.relay.holder_switch.process_has_holder', lambda: holder)
+    agent, started, end = _Agent(), asyncio.Event(), asyncio.Event()
+    async with _gateway(tmp_path, 'relay-steer-ack') as (runner, _authority, send, outgoing, _adapter):
+        monkeypatch.setattr(runner, '_busy_input_mode', 'steer', raising=False)
+
+        async def runs(event):
+            runner._session_state(runner._session_key_for_source(event.source)).turn.agent = agent
+            started.set()
+            await end.wait()
+            execution_result.get()['result'] = {'final_response': 'first done', 'messages': []}
+            return 'first done'
+        _stub_model(runner, monkeypatch, {'first': runs})
+
+        def acks():
+            return sum(f.get('type') == 'inbound_ack' for f in outgoing)
+        await send(FIRST, ROOT, 'first')
+        await asyncio.wait_for(started.wait(), 20)
+        await async_wait_until(lambda: acks() == 1, timeout=20, what='the first message acknowledged')
+        await send(f'1700000000.00050{1 + holder}', ROOT, 'and this', thread_id=FIRST)
+        await async_wait_until(lambda: agent.steered, timeout=20, what='the message steered in')
+        if holder:
+            with pytest.raises((AssertionError, TimeoutError)):
+                await async_wait_until(lambda: acks() > 1, timeout=2, what='an early ACK')
+        else:
+            await async_wait_until(lambda: acks() == 2, timeout=20, what='the steered message acknowledged at once')
+        end.set()
+        await async_wait_until(lambda: acks() == 2, timeout=20, what='the steered message acknowledged')
+
+
+@pytest.mark.asyncio
+async def test_a_steered_message_given_again_is_steered_once_and_acknowledged_on_the_new_link(tmp_path, monkeypatch):
+    """The link ends during the turn. The ACK that waited on it names an id the next holder may have given to another
+    message (its database can be a new one), so only the frame given again is acknowledged. That frame is known even
+    when 512 later ones were (``_consumed`` forgot it)."""
+    from gateway import session_ingress_live_turn as live
+    monkeypatch.setattr('gateway.relay.holder_switch.process_has_holder', lambda: True)
+    monkeypatch.setattr('gateway.relay.ws_transport.discord_holder', lambda: object())
+    agent, started, end = _Agent(), asyncio.Event(), asyncio.Event()
+    async with _gateway(tmp_path, 'relay-steer-again', reconnect=True) as (runner, _authority, send, outgoing, _adapter):
+        monkeypatch.setattr(runner, '_busy_input_mode', 'steer', raising=False)
+
+        async def runs(event):
+            runner._session_state(runner._session_key_for_source(event.source)).turn.agent = agent
+            started.set()
+            await end.wait()
+            execution_result.get()['result'] = {'final_response': 'first done', 'messages': []}
+            return 'first done'
+        _stub_model(runner, monkeypatch, {'first': runs})
+        second = '1700000000.000509'
+
+        def acks():
+            return [f['bufferId'] for f in outgoing if f.get('type') == 'inbound_ack'].count('buf-' + second)
+        await send(FIRST, ROOT, 'first')
+        await asyncio.wait_for(started.wait(), 20)
+        await send(second, ROOT, 'and this', thread_id=FIRST)
+        await async_wait_until(lambda: agent.steered, timeout=20, what='the message steered in')
+        live._consumed.clear()
+        admitted, admit = [], live.in_running_turn
+        monkeypatch.setattr(live, 'in_running_turn', lambda event: admitted.append(event) or admit(event))
+        await send.links[-1].close()
+        await async_wait_until(lambda: len(send.links) == 2, timeout=20, what='the next link')
+        await async_wait_until(lambda: len({id(one) for one in admitted}) == 2, timeout=20, what='the frame given again')
+        await send('1700000000.000510', 'D6', 'another chat')  # behind it on the same link
+        await async_wait_until(lambda: 'buf-1700000000.000510' in [f.get('bufferId') for f in outgoing], timeout=20,
+                               what='the frame behind it acknowledged')
+        assert len(agent.steered) == 1 and acks() == 0
+        end.set()
+        await async_wait_until(acks, timeout=20, what='the steered message acknowledged')
+        with pytest.raises((AssertionError, TimeoutError)):
+            await async_wait_until(lambda: acks() > 1, timeout=2, what='the ACK of the link that ended')
+
+
+@pytest.mark.asyncio
+async def test_without_a_holder_a_frame_whose_link_ended_is_still_acknowledged(monkeypatch):
+    """Any other connector keeps its buffer over links: with no ACK it gives the message again on each one."""
+    from gateway.relay.ws_transport import WebSocketRelayTransport
+    transport, sent = WebSocketRelayTransport('ws://127.0.0.1:1/relay', 'slack', 'fixture-bot'), []
+
+    async def send(frame):
+        sent.append(frame)
+    monkeypatch.setattr(transport, '_send', send)
+    await transport._ack_when_kept('buf-1', None, link=object())
+    assert sent == [{'type': 'inbound_ack', 'bufferId': 'buf-1'}]

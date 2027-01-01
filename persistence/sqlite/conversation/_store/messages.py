@@ -9,13 +9,14 @@ import sys
 import time
 from typing import Any, MutableMapping, Optional
 from session_rules.fork_markers import OVERSIZED_USER_PROMPT, STEER_ORIGIN_HEADER, UNANSWERED_VOICE_NOTE_KEY, steer_origin_names
+from session_rules.origin import reading
 from session_rules.checkpoints import newest_checkpoint_carrier as _newest_checkpoint_carrier, without_checkpoints
 from session_rules.tool_call_uids import tool_call_uid_map
 from session_rules.turns import (
     _DB_PERSISTED_MARKER as _DB_PERSISTED_MARKER_KEY, MODEL_ONLY_DISPLAY_METADATA_KEY, split_user_originated_turn,
     sanitize_context, MESSAGE_UID, TOOL_CALL_UIDS, index_tool_call_uids, message_uid_or_none, resolve_tool_call_uid,
     COMPRESSED_SUMMARY_METADATA_KEY, INFLIGHT_TASK_RESTATEMENT, _INFLIGHT_TASK_REPLAY_HEADER,
-    restates_inflight_request, sidecar_steer_text, stamp_message_uid, STEER_DISPLAY_KIND, WITHHELD_PROMPT,
+    repair_message_sequence, restates_inflight_request, sidecar_steer_text, stamp_message_uid, STEER_DISPLAY_KIND, WITHHELD_PROMPT,
 )
 from persistence.sqlite._state.common import _ended_by_compression, _json_or
 from persistence.sqlite._holder import ReadHolder, StoreHolder
@@ -1949,12 +1950,11 @@ def _rows_to_conversation(holder: StoreHolder, rows, *, session_id: str, include
     # session_id) plus its curator reply, and bare tool-call marker content ("[memory]") persisted as an answer.
     messages = _strip_stale_tool_call_markers(_strip_background_review_harness(messages))
     if repair_alternation and messages:
-        from session_rules.turns import repair_message_sequence
-        repaired = repair_message_sequence(None, messages, store_read=True)
+        with reading(messages, session_id):
+            repaired = repair_message_sequence(None, messages, store_read=True)
         if repaired:
-            logger.info("Repaired %d message-alternation violation(s) while "
-                "restoring session %s — durable transcript kept them, "
-                "see repair_message_sequence", repaired, session_id)
+            logger.info("Repaired %d message-alternation violation(s) while restoring session %s — durable transcript "
+                "kept them, see repair_message_sequence", repaired, session_id)
     if not include_timestamp:  # last: the lineage dedupe above keys on it
         for message in messages:
             message.pop("timestamp", None)
@@ -2150,11 +2150,11 @@ def message_count(holder: StoreHolder, session_id: str | None = None) -> int:
     return int(row[0]) if row is not None else 0
 
 
-def has_gateway_input_owner(holder: StoreHolder, session_id: str, owner: str) -> bool:
-    """Probe the accepted-input marker without allocating message bodies or archives."""
+def has_gateway_input_owner(holder: StoreHolder, session_id: str, owner: str, taken_back: bool = False) -> bool:
+    """Probe the accepted-input marker without allocating message bodies or archives; *taken_back*: also on inactive rows."""
     return holder._read_one(
         "SELECT 1 FROM messages WHERE session_id = ? AND role = 'user' "
-        "AND observed = 0 AND (active = 1 OR compacted = 1) "
+        f"AND observed = 0 {'' if taken_back else 'AND (active = 1 OR compacted = 1) '}"
         "AND CASE WHEN json_valid(display_metadata) "
         "THEN json_extract(display_metadata, '$.gateway_input_owner') END = ? LIMIT 1",
         (session_id, owner)) is not None

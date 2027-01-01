@@ -493,23 +493,18 @@ def _page_recovered(
 
 def board_budget_report(board: Optional[str] = None, *, home=None) -> list[dict]:
     """Read-only per-board spend/ceiling/paused rows for ``hermes kanban budget``."""
+    from hermes_cli import kanban_board_ref as refs
     from hermes_cli import kanban_db as kb
 
     ceiling = configured_ceiling_usd()
     window = configured_window_hours()
-    if board:
-        slugs = [kb._normalize_board_slug(board) or kb.DEFAULT_BOARD]
-    else:
-        slugs = [b.get("slug") or kb.DEFAULT_BOARD for b in kb.sweep_boards()]
+    boards = [{"slug": kb._normalize_board_slug(board)}] if board else kb.sweep_boards()
     cache: dict = {}
     out = []
-    for slug in slugs:
-        with kb.enumerating_boards():
-            db_path = kb.kanban_db_path(slug)
-            bdir = kb.board_state_dir(slug)
+    for ref in refs.swept(boards):
         try:
             spend = board_spend_usd(
-                db_path, window_hours=window, home=home, cache=cache,
+                ref.db_path, window_hours=window, home=home, cache=cache,
             )
             error = None
         except Exception as exc:
@@ -520,11 +515,11 @@ def board_budget_report(board: Optional[str] = None, *, home=None) -> list[dict]
             error = f"{type(exc).__name__}: {exc}"
         out.append(
             {
-                "board": slug,
+                "board": ref.slug,
                 "spend_usd": spend,
                 "ceiling_usd": ceiling,
                 "window_hours": window,
-                "paused": read_pause_marker(bdir) is not None,
+                "paused": read_pause_marker(ref.state_dir) is not None,
                 "error": error,
             }
         )
