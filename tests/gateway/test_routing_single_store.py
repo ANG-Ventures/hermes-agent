@@ -1003,9 +1003,20 @@ def _drop_route_origins(store) -> None:
         "UPDATE gateway_routing SET entry_json = json_remove(entry_json, '$.origin')"))
 
 
+def _restarted_in_outage(open_store, unread, store) -> SessionStore:
+    """*store* opened again from sessions.json alone, then its index can be read."""
+    store.flush()
+    store.close_all_db_handles()
+    store = open_store()
+    recover = unread(store)
+    assert _routes(store)
+    recover()
+    return store
+
+
 @pytest.mark.parametrize("scoped", [False, True, "no origin"])
 @pytest.mark.parametrize("first, second", [("T1", "T2"), ("T2", "T1")])
-@pytest.mark.parametrize("restart", [None, "start", "outage start"])
+@pytest.mark.parametrize("restart", [None, "start", "outage start", "in the outage"])
 def test_a_slack_claim_made_blind_is_undone(open_store, unread, monkeypatch, scoped, first, second, restart):
     """Neither the index nor the session row can be read when T1 claims: once the index says the session is T2's, under
     the old key or T2's own, T1 is off it for good, though its claim rewrote the row. A route under T2's own key says so
@@ -1023,10 +1034,12 @@ def test_a_slack_claim_made_blind_is_undone(open_store, unread, monkeypatch, sco
         blind.setattr(store._persistence_for_key(MOVES["slack workspace"][0]).sessions, "get", unreadable)
         store._adopt_legacy_slack_entry(_slack("T1"), MOVES["slack workspace"][3])
     assert store.get_or_create_session(_slack("T1")).session_id == session
+    if restart == "in the outage":
+        store = _restarted_in_outage(open_store, unread, store)
     recover()
     _routes(store)
     store.flush()
-    if restart:
+    if restart in ("start", "outage start"):
         store.close_all_db_handles()
         store = open_store()
         if restart == "outage start":
@@ -1102,7 +1115,8 @@ def test_another_workspaces_unnamed_route_does_not_follow_a_slack_claim(open_sto
 
 @pytest.mark.parametrize("rounds", [1, 2])
 @pytest.mark.parametrize("first, second", [("T1", "T2"), ("T2", "T1")])
-@pytest.mark.parametrize("scoped, then", [(False, None), (True, None), (False, "restart"), (False, "idle prune")])
+@pytest.mark.parametrize("scoped, then", [(False, None), (True, None), (False, "restart"), (False, "idle prune"),
+                                          (False, "restart in the outage"), (True, "restart in the outage")])
 def test_a_blind_slack_claim_is_undone_after_a_compression(
         open_store, unread, monkeypatch, scoped, then, first, second, rounds):
     """T1 claimed T2's session blind and compressed it before the index could be read: T1's route names the child, the
@@ -1127,6 +1141,8 @@ def test_a_blind_slack_claim_is_undone_after_a_compression(
         assert store.adopt_compression_child(claimed.session_key, lineage[-1], child)
         store._record_gateway_session_peer(child, claimed.session_key, _slack("T1"))
         lineage.append(child)
+    if then == "restart in the outage":
+        store = _restarted_in_outage(open_store, unread, store)
     recover()
     _routes(store)
     store.flush()
@@ -1168,3 +1184,21 @@ def test_both_slack_workspaces_recovered_in_one_outage_keep_their_settings(open_
         store.flush()
         store.close_all_db_handles()
         store = open_store()
+
+
+@pytest.mark.parametrize("first, second", [("T1", "T2"), ("T2", "T1")])
+def test_a_slack_row_under_the_old_key_does_not_replace_a_session_of_the_new_key(open_store, unread, first, second):
+    """T2's session was found under T2's own key, not under the old one: the route left there is not its row."""
+    old, now = MOVES["slack workspace"][0], datetime.now()
+    keys = {team: f"agent:main:slack:dm:{team}:D1" for team in ("T1", "T2")}
+    store = open_store()
+    _slack_sessions(store, mine=(old, "T1"), theirs=(old, "T2"), recent=(keys["T2"], "T2"))
+    _seed_rows(store, {}, {old: _row(old, _slack("T2"), "theirs", now, yolo=False)})
+    _file(store).unlink()
+    store = open_store()
+    recover = unread(store)
+    for _ in ("in the outage", "after it"):
+        got = {team: store.get_or_create_session(_slack(team)).session_id for team in (first, second)}
+        assert got == {"T1": "mine", "T2": "recent"}
+        recover()
+        recover = lambda: None

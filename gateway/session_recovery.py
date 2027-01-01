@@ -504,7 +504,7 @@ class SessionRecoveryMixin(SessionStoreHost):
         A key that names a workspace outranks the row, which a claim made blind may have rewritten. One whose session
         was compressed in the outage gets the child that a live route is on, so the two are seen to be one conversation."""
         parsed = []
-        live = {entry.session_id for entry in list(self._entries.values())}
+        live = {entry.session_id for key, entry in list(self._entries.items()) if key.split(":")[2:3] == ["slack"]}
         for key, raw in durable.items():
             entry = self._routing_entry_from_json(key, raw)
             origin = entry.origin if entry is not None else None
@@ -517,7 +517,7 @@ class SessionRecoveryMixin(SessionStoreHost):
                     data = json.loads(raw)
                     raw = json.dumps({**data, "origin": {**data["origin"], "scope_id": workspace}})
                     entry = self._routing_entry_from_json(key, raw)
-            if entry is not None and key.split(":")[2:3] == ["slack"]:
+            if live and entry is not None and key.split(":")[2:3] == ["slack"]:
                 tip = self._compression_tip_for_session_id(entry.session_id, session_key=key)
                 if tip and tip != entry.session_id and tip in live:
                     entry.session_id = tip
