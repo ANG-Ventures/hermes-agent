@@ -5,6 +5,10 @@ three wrote with no marker: on two real pool hosts `/merge` answered "a summary 
 context" and the target, on its pool computer, answered without it and said nothing."""
 import asyncio
 import json
+import os
+import signal
+import subprocess
+import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -177,6 +181,80 @@ def test_an_observed_message_that_finds_the_lock_busy_on_the_event_loop_is_writt
     assert len([row for row in transcript_rows(store.persistence, session_id) if row.get("observed")]) == 1
 
 
+#: A gateway that observes a message on its event loop and is killed before anything else of it runs.
+_OBSERVE_AND_DIE = """
+import asyncio, os, signal, sys
+from pathlib import Path
+import hermes_state
+home, session_id = Path(sys.argv[1]), sys.argv[2]
+hermes_state.DEFAULT_DB_PATH = home / "state.db"
+from gateway.config import GatewayConfig
+from gateway.session import SessionStore
+store = SessionStore(sessions_dir=home, config=GatewayConfig())
+
+async def observe():
+    store.append_to_transcript(session_id, {"role": "user", "content": "moved to 15:00", "observed": True})
+    os.kill(os.getpid(), signal.SIGKILL)
+asyncio.run(observe())
+"""
+
+
+def _killed_in_the_gap(home: Path, session_id: str) -> None:
+    """A gateway process on *home* observes a message while the lock is busy, and is killed before its late look."""
+    _switched_on(home)
+    with host_pin.mirror_lock(home):                    # a delivery or a placement holds it
+        killed = subprocess.run([sys.executable, "-c", _OBSERVE_AND_DIE, str(home), session_id], timeout=120,
+                                env={**os.environ, "HERMES_HOME": str(home)}, capture_output=True, text=True)
+    assert killed.returncode == -signal.SIGKILL, killed.stderr
+    assert _owed(home, session_id) == []                # no line was written
+
+
+@pytest.mark.platforms("posix")
+def test_a_gateway_killed_before_its_late_look_says_the_line_after_its_restart(tmp_path, monkeypatch):
+    """Card t_bfb084ff; model ``look-dies-with-gateway``. The lock was busy, the message was written, and the
+    gateway was killed while the look for the chat's computer waited. The record had the message, host-a never saw
+    it, and nothing on the disk said that a line was owed: no reply after the restart told the owner."""
+    from tests.fabric.handoff_rig import Computer
+    from tests.fabric.test_session_handoff_reader import a_chat_with_no_placed_file
+    from tests.fabric.test_session_handoff_unsaid import go
+    from tests.fabric.test_session_host import SID, holder
+
+    async def steps(stack):
+        record = a_chat_with_no_placed_file(stack, monkeypatch)
+        Computer(stack, "host-a")
+        await stack.say("host-a", "m1", has_history=False)
+        await asyncio.to_thread(_killed_in_the_gap, stack.home, SID)
+        assert [row["content"] for row in transcript_rows(record, SID) if row.get("observed")] == ["moved to 15:00"]
+        stack.restarted(holder(stack.home))
+        said = await stack.say("host-a", "when is the meeting?")
+        assert "1 message was delivered into this chat while it ran on host-a, which does not have it" in said["owed_line"]
+        assert (await stack.say("host-a", "thanks"))["owed_line"] == ""         # once
+    go(tmp_path, monkeypatch, steps)
+
+
+@pytest.mark.platforms("posix")
+def test_new_after_a_gateway_killed_before_its_late_look_says_the_line(store):
+    from gateway.fabric_turn import owed_on_leaving
+    session_id = store.get_or_create_session(
+        SessionSource(platform=Platform.TELEGRAM, chat_id="-100", chat_type="group", user_id="4242")).session_id
+    home = _on_a_pool_computer(store, session_id)
+    _killed_in_the_gap(home, session_id)
+    assert f"delivered into the conversation that just ended while it ran on {HOST}" in owed_on_leaving(home, session_id)
+
+
+def test_a_late_look_is_made_once_whoever_comes_first(tmp_path):
+    """The chat's next turn and the waiting thread both look: one message is owed one line, and another chat's
+    look stays due."""
+    (tmp_path / host_pin.PLACED_FILE).write_text(json.dumps({"s1": HOST, "s2": HOST}), encoding="utf-8")
+    host_pin.note_look(tmp_path, "s1")
+    host_pin.note_look(tmp_path, "s2")
+    host_pin.look_late(tmp_path, "s1")
+    host_pin.look_late(tmp_path, "s1")
+    assert _owed(tmp_path, "s1") == [HOST] and _owed(tmp_path, "s2") == []
+    host_pin.look_late(tmp_path, "s2")
+    assert _owed(tmp_path, "s2") == [HOST]
+
+
 def test_new_reads_the_ledger_of_the_home_it_is_given(tmp_path):
     """Prism 79c21a3ab913: a button's callback runs with the bot's profile bound; the conversation can be of
     another, and its line is in that one's home."""
@@ -217,7 +295,7 @@ def off(store, monkeypatch):
     home = _home(store)
     (home / "config.yaml").write_text("placement:\n  sessions: local\n", encoding="utf-8")
     for name in ("writing_outside_a_turn", "mirror_lock", "note_mirrored", "note_unseen", "note_when_free",
-                 "placed_once", "_note_outside"):
+                 "note_look", "look_late", "placed_once", "_note_outside"):
         monkeypatch.setattr(host_pin, name, _never, raising=False)
     monkeypatch.setattr(fabric_turn, "with_owed_on_leaving", _never)
     return home
@@ -228,7 +306,8 @@ def _named_on_a_computer(home: Path, *session_ids: str) -> None:
 
 
 def _nothing_of_the_hand_over(home: Path) -> bool:
-    return not any((home / name).exists() for name in (host_pin.UNSEEN_DIR, host_pin.MIRRORED_DIR, host_pin.MIRROR_LOCK))
+    return not any((home / name).exists() for name in (
+        host_pin.UNSEEN_DIR, host_pin.LOOKS_DIR, host_pin.MIRRORED_DIR, host_pin.MIRROR_LOCK))
 
 
 @pytest.mark.parametrize("config", ["placement:\n  sessions: local\n", "", None, ": not yaml ["],

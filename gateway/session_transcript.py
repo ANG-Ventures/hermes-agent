@@ -202,7 +202,8 @@ class SessionTranscriptMixin(SessionStoreHost):
         When a delivery, a `/merge` or a placement holds it, the row is still written here and now (after its
         marker, which needs no lock: a placement that looks later finds it), so a gateway that stops next has
         it. Only the look for the chat's computer waits for the lock (``host_pin.note_when_free``): a placement
-        that looked before the marker is found by it."""
+        that looked before the marker is found by it. That a look is due is on the disk before the row
+        (``host_pin.note_look``), so a gateway killed before it is made still owes the line."""
         wrote = False
         try:
             with host_pin.writing_outside_a_turn(home, session_id), self._get_transcript_drain_lock():
@@ -211,6 +212,8 @@ class SessionTranscriptMixin(SessionStoreHost):
         except BlockingIOError:
             if not wrote:
                 host_pin.note_mirrored(home, session_id)
+            host_pin.note_look(home, session_id)
+            if not wrote:
                 with self._get_transcript_drain_lock():
                     self._append_to_transcript_serialized(self._follow_reroutes(session_id), message)
             host_pin.note_when_free(home, session_id)
