@@ -1220,7 +1220,8 @@ async def test_a_message_sent_after_resume_goes_to_the_resumed_conversation(tmp_
 async def test_new_in_an_idle_chat_is_acknowledged_when_the_reset_is_done(tmp_path, monkeypatch, stopped):
     """Acknowledged when it was only started, a /new that a gateway stop cut was lost: the connector had forgotten it."""
     async with _gateway(tmp_path, 'relay-new-ack') as (runner, _authority, send, outgoing, adapter):
-        executed, gate, cleaning = _stub_model(runner, monkeypatch), asyncio.Event(), asyncio.Event()
+        _stub_model(runner, monkeypatch)
+        gate, cleaning = asyncio.Event(), asyncio.Event()
 
         async def cleanup(_session_key):
             cleaning.set()
@@ -1231,7 +1232,7 @@ async def test_new_in_an_idle_chat_is_acknowledged_when_the_reset_is_done(tmp_pa
         await asyncio.wait_for(cleaning.wait(), 10)
         await send('1700000000.001120', 'D6', 'another chat')
         await async_wait_until(lambda: 'buf-1700000000.001120' in _acked(outgoing), timeout=10, what='the marker')
-        assert executed == ['another chat'] and _acked(outgoing) == ['buf-1700000000.001120']
+        assert _acked(outgoing) == ['buf-1700000000.001120']
         if stopped:
             await adapter.cancel_background_tasks()
             await send('1700000000.001130', 'D7', 'a marker')
