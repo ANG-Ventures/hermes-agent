@@ -131,7 +131,10 @@ def _line(text: Any) -> str:
 
 
 def _not_stopped(action: str) -> None:
-    if _yes._stop(STOP_FILES[action]):  # noqa: SLF001
+    from hermes_constants import get_default_hermes_root
+
+    # The verdict runs in its chat's profile; the stop for every chat is the file of the installation.
+    if _yes._stop(STOP_FILES[action]) or _yes._stop(STOP_FILES[action], get_default_hermes_root()):  # noqa: SLF001
         raise Refused(f"{action} is stopped (state/{STOP_FILES[action]} present or unreadable)")
 
 
@@ -199,7 +202,9 @@ def _drop_lines(kb: Any, entry: dict, verdict: dict) -> tuple:
     drops = verdict.get("drops")
     if not isinstance(drops, list) or not drops:
         raise Refused("the verdict names no follow-up to drop (drops)")
-    open_items = {ln.strip() for ln in _open_follow_ups(kb, entry).splitlines() if ln.startswith("- ")}
+    said = _closer_script("lib/close_receipts.py", "check", "--db", str(kb.kanban_db_path(entry.get("board"))),
+                          entry["task_id"])
+    open_items = {ln.strip() for ln in said.splitlines() if ln.startswith("- ")}
     lines = []
     for drop in drops:
         item, why = (str(drop.get("item") or "").strip(), _line(drop.get("why"))) if isinstance(drop, dict) else ("", "")
@@ -210,11 +215,6 @@ def _drop_lines(kb: Any, entry: dict, verdict: dict) -> tuple:
             raise Refused(f"a dropped follow-up needs a reason of {_DROP_WORDS} or more words: {item[:120]}")
         lines.append(f"{item} dropped -- {why}")
     return tuple(dict.fromkeys(lines))
-
-
-def _open_follow_ups(kb: Any, entry: dict) -> str:
-    return _closer_script("lib/close_receipts.py", "check", "--db", str(kb.kanban_db_path(entry.get("board"))),
-                          entry["task_id"])
 
 
 # --- close --------------------------------------------------------------------------------------------------------
@@ -269,7 +269,7 @@ def _plan_close(kb: Any, conn: Any, entry: dict, verdict: dict, task: Any) -> Pl
 
 
 def _closer_agrees(kb: Any, conn: Any, entry: dict) -> str:
-    """A merged PR of the card, once the card closer has said that it would close the card."""
+    """A merged PR that is the card's own, once the card closer has said that it would close the card."""
     from hermes_cli.kanban_open_pr import extract_pr_refs, split_fleet
 
     tid, event = entry["task_id"], _event_payload(kb, conn, entry)
@@ -299,7 +299,22 @@ def _closer_agrees(kb: Any, conn: Any, entry: dict) -> str:
                               str(ref.number), head).strip()
         if held:
             raise Refused(f"the card closer says: {held.splitlines()[-1][:300]} ({name})")
-    return merged[0][1]
+    return _tied_to_card(tid, [name for _ref, name, _head in merged])
+
+
+def _tied_to_card(tid: str, merged: list) -> str:
+    """The first PR that the board's own check ties to this card. The close asks it again; asked here, a refusal comes
+    before any write."""
+    from hermes_cli.kanban_survivor import SurvivorUnavailable, _verified_explicit
+
+    why = ""
+    for name in merged:
+        try:
+            _verified_explicit(tid, None, name)
+            return name
+        except SurvivorUnavailable as exc:
+            why = str(exc)
+    raise Refused(f"the board cannot tie the merged PR to this card: {why[:300]}")
 
 
 # --- the write ----------------------------------------------------------------------------------------------------
@@ -309,8 +324,16 @@ def write(kb: Any, conn: Any, entry: dict, verdict: dict, summary: str) -> None:
     from gateway.kanban_boomerang_wake import MARKER
 
     action, tid, made = verdict["action"], entry["task_id"], verdict["_plan"]
+    if made.obligation:
+        # Before a close: the board cannot do both in one transaction, and a refusal here leaves the card in review.
+        _resolve(conn, made)
     if action == CLOSE:
-        _close(kb, conn, entry, made, summary)
+        try:
+            _close(kb, conn, entry, made, summary)
+        except Exception as exc:
+            if made.obligation:
+                raise RuntimeError(f"{exc} (its obligation {made.obligation.id} is already resolved)") from exc
+            raise
     elif action == PARK:
         if not kb.block_task(conn, tid, kind="deferred", until=made.until, reason=made.reason):
             raise RuntimeError("park refused")
@@ -319,13 +342,6 @@ def write(kb: Any, conn: Any, entry: dict, verdict: dict, summary: str) -> None:
         # comment would count as the operator acting on the card, and end the closer's hold after an operator's park.
         head = f"{MARKER} {DROP} (delegation {entry['delegation_id']})"
         kb.add_comment(conn, tid, _yes.APPROVE_BY, "\n".join((head, *made.lines)))
-    if action == RESOLVE:
-        _resolve(conn, made)
-    elif action == CLOSE and made.obligation:
-        try:
-            _resolve(conn, made)
-        except Exception as exc:  # health: allow BLE001 -- the card is closed; the reconciler settles what it left open
-            logger.warning("kanban wide actions: %s closed, obligation %s not resolved: %s", tid, made.obligation.id, exc)
 
 
 def _resolve(conn: Any, made: Plan) -> None:
@@ -343,8 +359,9 @@ def _close(kb: Any, conn: Any, entry: dict, made: Plan, summary: str) -> None:
     contract = str(kb.get_task(conn, tid).completion_contract or "")
     if "/" in contract:   # a card with a PR contract completes only with its PR named
         metadata["published_pr"] = contract if "/pull/" in contract else f"https://github.com/{repo}/pull/{number}"
+    # No ``survivor_unbound``: a PR that the board cannot tie to this card is for the chat to judge.
     done = kb.complete_task(conn, tid, summary=f"{MARKER} {summary}", metadata=metadata, survivor_pr=made.pr,
-                            survivor_unbound=True, expect_status="review")
+                            expect_status="review")
     status = kb.get_task(conn, tid).status
     if not done or status != "done":
         raise RuntimeError(f"the board did not close the card, it is {status}")

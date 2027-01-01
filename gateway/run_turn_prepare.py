@@ -1284,7 +1284,7 @@ class GatewayTurnPrepareMixin:
 
         if inbox_note := await owner_inbox_note.lookup(self, event):
             turn_sidecar_notes.append(inbox_note)
-        carried = await kanban_wake_carry.peek(session_key)
+        carried = await kanban_wake_carry.peek(session_key, history)
         if carried.note:
             turn_sidecar_notes.append(carried.note)
 
@@ -1292,7 +1292,7 @@ class GatewayTurnPrepareMixin:
         # cannot leak them into the next turn.
         if turn_sidecar_notes and session_key:
             self._set_pending_turn_sidecar_notes(session_key, turn_sidecar_notes)
-            kanban_wake_carry.sent(carried)
+            kanban_wake_carry.rides(carried)
 
         # Bind this run generation to the adapter so deferred post-delivery callbacks are released
         # by the run that registered them. The turn's own event carries it too: a busy follow-up's

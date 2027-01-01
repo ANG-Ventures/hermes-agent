@@ -1,10 +1,11 @@
 """The bookkeeping verdicts of a wake helper, behind its chat's ``wide_actions`` switch (t_c9994094).
 
-Real temp board, real claims through ``dispatch``, the real executor. Stand-ins: the GitHub read and hermes-home's three
+Real temp board, real claims through ``dispatch``, the real executor. Stand-ins: the GitHub reads and hermes-home's three
 closer scripts, which are files in the temp root that answer what a test wrote for them and log how they were called.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 
@@ -15,9 +16,11 @@ from gateway import kanban_boomerang_yes as yes
 from gateway import kanban_wake_carry as carry
 from gateway import kanban_wake_wide as wide
 from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_external_survivor as external
 from hermes_cli import kanban_work_obligations as obligations
 from hermes_constants import get_default_hermes_root, get_hermes_home
 from tests.gateway._kanban_wake_tick import tick
+from tests.waiting import async_wait_until
 from tests.gateway.test_kanban_boomerang_wake_dispatch import (  # noqa: F401
     REPO, _card, _claimed_entry, _park_return, _raw_event, _run, _sub, _verdict, _worker_close, env as wake_env,
 )
@@ -38,9 +41,10 @@ CLOSER, PROSE, FOLLOW_UPS = "kanban-review-merge-pass.py", "prose_read_gate.py",
 
 class Rig:
     def __init__(self, env):
-        self.env, self.mp, self.prs = env, env["monkeypatch"], {}
+        self.env, self.mp, self.prs, self.branch = env, env["monkeypatch"], {}, None
         self.sid = env["group"].session_id
         self.mp.setattr(yes, "pr_read_fn", lambda repo, n: self.prs.get(int(n)))
+        self.mp.setattr(external, "_query", self._github)
         token = get_default_hermes_root() / "kanban" / "operator-token"
         token.parent.mkdir(parents=True, exist_ok=True)
         token.write_text("wide-test-token")
@@ -49,6 +53,11 @@ class Rig:
             self.says(name, "")
         self.pr("merged")
         self.switch(True)
+
+    def _github(self, args):
+        """The board's own read of a PR. Its head branch names the card unless the test set ``branch``."""
+        return json.dumps({"state": "closed", "merged": True, "merge_commit_sha": "e" * 40, "title": "fix",
+                           "body": f"see {self.tid}", "head": {"sha": "d" * 40, "ref": self.branch or f"w/{self.tid}"}})
 
     def _script(self, name):
         return get_default_hermes_root() / "scripts" / name
@@ -77,7 +86,7 @@ class Rig:
 
     def mechanical(self, status="review", **payload):
         """A card with a merged PR on record, its closer content, and one report on it."""
-        tid = _card(self.env)
+        tid = self.tid = _card(self.env)
         with kb.connect_closing() as conn, kb.write_txn(conn):
             conn.execute("UPDATE tasks SET status = ?, result = ? WHERE id = ?", (status, f"PR {REPO}#{PR}", tid))
         _raw_event(tid, "mechanical_wake", {
@@ -88,7 +97,7 @@ class Rig:
 
     def job(self, **kw):
         """A card whose finished job left an open obligation."""
-        tid = _card(self.env)
+        tid = self.tid = _card(self.env)
         with kb.connect_closing() as conn:
             own, _ = obligations.open_obligation(conn, tid, "detached:r1", job_name="job")
         with kb.connect_closing() as conn, kb.write_txn(conn):
@@ -269,6 +278,26 @@ def test_close_settles_the_jobs_obligation_only_when_told_to(rig):
     assert _status(tid) == "done" and not _open_obligations(tid)
 
 
+def test_a_close_whose_obligation_cannot_be_resolved_leaves_the_card_in_review(rig):
+    tid, entry, ob = rig.job()
+    rig.mp.delenv(kb.OPERATOR_TOKEN_ENV)   # no operator proof: the board refuses ``dropped:``
+    _passed_on(_do(entry, "close", resolve_obligation="it is merged"), tid, "no operator proof")
+    assert _open_obligations(tid) == [ob]
+
+
+def test_a_close_refused_after_the_obligation_says_so(rig):
+    tid, entry, ob = rig.job()
+    rig.mp.setattr(kb, "complete_task", lambda *_a, **_k: False)
+    _passed_on(_do(entry, "close", resolve_obligation="it is merged"), tid, f"obligation {ob} is already resolved")
+
+
+def test_a_pr_that_only_mentions_the_card_does_not_close_it(rig):
+    tid, entry, ob = rig.job()
+    rig.branch = "somebody/else"
+    _passed_on(_do(entry, "close", resolve_obligation="it is merged"), tid, "cannot tie the merged PR to this card")
+    assert _open_obligations(tid) == [ob]
+
+
 def test_close_keeps_a_second_obligation(rig):
     tid, entry, _ = rig.job()
     with kb.connect_closing() as conn:
@@ -419,6 +448,23 @@ def test_a_stop_file_refuses_its_action_for_every_chat(rig, action):
     assert _open_obligations(tid) == [ob]
 
 
+@pytest.mark.parametrize("home", ["installation", "profile"])
+def test_a_stop_file_counts_from_the_installation_and_from_the_profile(rig, home, tmp_path):
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    profile = get_default_hermes_root() / "profiles" / "second"
+    state = (get_default_hermes_root() if home == "installation" else profile) / "state"
+    state.mkdir(parents=True, exist_ok=True)
+    (state / wide.STOP_FILES["note"]).write_text("")
+    token = set_hermes_home_override(str(profile))
+    try:
+        with pytest.raises(wide.Refused, match="note is stopped"):
+            wide._not_stopped("note")
+        wide._not_stopped("park")
+    finally:
+        reset_hermes_home_override(token)
+
+
 def test_a_stopped_resolve_also_stops_the_one_inside_a_close(rig):
     tid, entry, _ = rig.job()
     (get_hermes_home() / "state").mkdir(parents=True, exist_ok=True)
@@ -475,3 +521,46 @@ def test_the_kept_lines_are_bounded_and_one_per_event(rig):
     carry.add("chat", "del-20", "again")
     got = carry._read("chat")
     assert len(got.ids) == carry.LINES_MAX and "del-0" not in got.ids and got.note.count("again") == 1
+
+
+def _row(text):
+    return {"role": "user", "content": "hi", "api_content": f"hi\n\n{text}"}
+
+
+def test_a_line_is_kept_until_the_transcript_has_it(rig):
+    carry.add("chat", "del-1", "one")
+    first = carry._read("chat", [])
+    assert carry._read("chat", [{"role": "user", "content": "hi"}]) == first   # the turn died, or was saved without it
+    carry.add("chat", "del-2", "two")
+    assert carry._read("chat", [_row(first.note)]).ids == ("del-2",)
+    assert carry._read("chat", []).ids == ("del-2",)
+
+
+def test_a_runtime_that_saves_no_notes_repeats_a_line_a_few_times_only(rig):
+    async def turns():
+        seen = 0
+        while (got := await carry.peek("chat", [])).ids:
+            seen += 1
+            carry.rides(got)
+            await async_wait_until(lambda: carry._load(carry._path())["chat"]["del-1"][1] == seen, what="the count")
+        return seen
+
+    carry.add("chat", "del-1", "one")
+    assert asyncio.run(turns()) == carry.RIDES_MAX
+
+
+@pytest.mark.parametrize("broken", ["unreadable", "damaged"])
+def test_a_queue_that_cannot_be_read_is_not_overwritten(rig, broken):
+    carry.add("first", "del-1", "one")
+    path, text = carry._path(), carry._path().read_text()
+    if broken == "damaged":
+        path.write_text(text[:-3])
+    before = path.read_bytes()
+    with rig.mp.context() as mp:
+        if broken == "unreadable":
+            def refuse(*_a, **_k):
+                raise PermissionError("no")
+            mp.setattr(type(path), "read_text", refuse)
+        with pytest.raises((OSError, ValueError)):
+            carry.add("second", "del-2", "two")
+    assert path.read_bytes() == before
