@@ -414,6 +414,53 @@ def test_a_store_over_the_size_the_redactor_keeps_whole_is_masked_and_imports(ho
         assert b"abcdef12" not in (target / "cron" / name).read_bytes()
 
 
+# A private key in three prompts: no prompt alone looks like a secret.
+KEY_PARTS = ("-----BEGIN RSA " + "PRIVATE KEY-----", "Zm9vYmFyYmF6cXV4" * 4, "-----END RSA " + "PRIVATE KEY-----")
+
+
+@pytest.mark.parametrize("limit", [None, 100])
+def test_a_secret_split_over_jobs_is_masked(tmp_path, monkeypatch, limit):
+    from agent import redact
+    from hermes_cli.profiles_export_scrub import scrub_export_secrets
+
+    if limit:
+        monkeypatch.setattr(redact, "_JSON_GUARD_MAX_BYTES", limit)
+    path = tmp_path / "cron" / "jobs.json"
+    path.parent.mkdir()
+    path.write_text(json.dumps({"jobs": [{"id": str(n), "prompt": part} for n, part in enumerate(KEY_PARTS)]}, indent=2))
+    scrub_export_secrets(tmp_path, tmp_path)
+    json.loads(path.read_text())
+    assert KEY_PARTS[1] not in path.read_text()
+
+
+@pytest.mark.parametrize("more", ["", "use DB_PASSWORD=abcdef12"])
+@pytest.mark.parametrize("limit", [None, 1500])
+def test_a_secret_split_over_jobs_with_occurrences_refuses_the_export(home, clock, monkeypatch, tmp_path, limit, more):
+    """Masking it takes the jobs between its ends out of the file, and their occurrences could not be imported."""
+    from agent import redact
+    from hermes_cli import profiles
+
+    if limit:
+        monkeypatch.setattr(redact, "_JSON_GUARD_MAX_BYTES", limit)
+    for part in (*KEY_PARTS, more):
+        _job(name="part", prompt=part or "nothing")
+    with pytest.raises(ValueError, match="more than one job"):
+        profiles.export_profile("p", str(tmp_path / "out.tar.gz"))
+    assert not (tmp_path / "out.tar.gz").exists()
+
+
+def test_a_large_store_with_a_secret_before_more_lines_exports(home, clock, monkeypatch, tmp_path):
+    """The mask of a secret at a line's end can reach into the next line of its own prompt: that is no split secret."""
+    from agent import redact
+
+    monkeypatch.setattr(redact, "_JSON_GUARD_MAX_BYTES", 1500)
+    asked = _job(name="asked", prompt="use DB_PASSWORD=abcdef12\nthen report")
+    _job(name="other", prompt="password:\nsecond line")
+    target = _by_profile(monkeypatch, home, tmp_path)
+    prompt, = (job["prompt"] for job in json.loads((target / "cron" / "jobs.json").read_text())["jobs"] if job["id"] == asked)
+    assert "abcdef12" not in prompt and prompt.endswith("report")
+
+
 def test_an_export_from_another_profile_masks_what_only_the_source_knows(home, clock, monkeypatch, tmp_path):
     (home / ".env").write_text("DB_PASSWORD=River_mint_x9Quartz\n")
     (tmp_path / "other").mkdir()
