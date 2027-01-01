@@ -263,7 +263,7 @@ def _estimate(klass, host, history, seed, *, p, window, min_rows):
         here = by_host.get(host, [])
         # t_f71371a1: a pooled family's sub-class (test-gate-run:files-*) splits the family's rows 4 ways per host, so a
         # cold host sample is routine. Its host p90 needs HOST_ROWS_FACTOR x min_rows rows: at 10 the nearest-rank p90
-        # is the 2nd largest, and two heavy runs held ace-media files-2-10 at 0.69 GB for 22 bookings (class p90
+        # is the 2nd largest, and two heavy runs held one host's files-2-10 at 0.69 GB for 22 bookings (class p90
         # 0.32). Until then the sub-class's fleet p90 (the same test files on another host) is the estimate.
         host_min = min_rows * HOST_ROWS_FACTOR if k != base and base in POOLED_FAMILIES else min_rows
         for pick, where in ((here, host), (rows, "fleet")):
