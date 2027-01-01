@@ -291,6 +291,7 @@
     "plugins/kanban/dashboard/plugin_api.py hermes_cli.kanban_db_workspace": 1,
     "plugins/kanban/dashboard/plugin_api.py hermes_cli.kanban_diagnostics": 1,
     "plugins/kanban/dashboard/plugin_api.py hermes_cli.kanban_identity.safe_comment_provenance": 1,
+    "plugins/kanban/dashboard/plugin_api.py hermes_cli.kanban_identity.signed_in_user": 1,
     "plugins/kanban/dashboard/plugin_api.py hermes_cli.kanban_linear_out": 1,
     "plugins/kanban/dashboard/plugin_api.py hermes_cli.kanban_needs_you": 1,
     "plugins/kanban/dashboard/plugin_api.py hermes_cli.kanban_status_move._REVIEW_EXIT_REFUSAL": 1,
