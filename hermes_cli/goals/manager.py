@@ -2226,13 +2226,17 @@ class GoalManager:
 
     # --- /goal wait barrier -------------------------------------------
 
-    def _park(self, reason: str, *, announced: bool = False, **barrier) -> GoalState:
-        state = self._require_active()
+    @staticmethod
+    def _set_barrier(state: GoalState, reason: str, **barrier) -> None:
         state.clear_wait()
         for k, v in barrier.items():
             setattr(state, k, v)
         state.waiting_reason = (reason or "").strip() or None
         state.waiting_since = time.time()
+
+    def _park(self, reason: str, *, announced: bool = False, **barrier) -> GoalState:
+        state = self._require_active()
+        self._set_barrier(state, reason, **barrier)
         if announced:  # the caller tells the chat itself: record it in the same write as the barrier
             state.announced_park = self._park_key(state)
         return self._save()
@@ -2276,12 +2280,13 @@ class GoalManager:
 
     def wait_on_events(self, events: list[str], max_wait_seconds: int, reason: str = "") -> GoalState:
         """Park for at most ``max_wait_seconds`` on named events. Each event starts its own turn when it comes; the
-        names are only recorded, so the clock is the one barrier."""
-        self._require_active()
+        names are only recorded, so the clock is the one barrier. A goal replaced meanwhile is refused."""
+        state = self._require_active()
         names, seconds = list(dict.fromkeys(e.strip() for e in events if e.strip())), int(max_wait_seconds)
         if not names or seconds <= 0:
             raise ValueError("wait_on_events needs at least one event and a positive max_wait_seconds")
-        return self._park(reason, waiting_until=time.time() + seconds, waiting_on_events=names)
+        return self._mutate(state, lambda s: self._set_barrier(
+            s, reason, waiting_until=time.time() + seconds, waiting_on_events=names))
 
     def stop_waiting(self) -> bool:
         """Clear any active wait barrier (pid / session / time). Returns True if one was cleared."""
@@ -2993,8 +2998,9 @@ class GoalManager:
         state = self._require_active()
         if any(m <= 0 for m in minutes):
             raise ValueError("quiet schedule minutes must be positive")
-        state.quiet_schedule_minutes, state.quiet_schedule_repeats = list(minutes), bool(minutes) and repeats
-        return self._save()
+        def apply(goal: GoalState) -> None:
+            goal.quiet_schedule_minutes, goal.quiet_schedule_repeats = list(minutes), bool(minutes) and repeats
+        return self._mutate(state, apply)
 
     def set_report_minutes(self, minutes: int) -> GoalState:
         """Ask for a goal status once none was sent for ``minutes`` (0 = off), first one interval from now."""

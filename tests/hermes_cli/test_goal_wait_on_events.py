@@ -68,6 +68,17 @@ def test_an_undispatched_wake_gives_the_events_back(mgr):
     assert goals.load_goal("sess").waiting_on_events == EVENTS
 
 
+@pytest.mark.parametrize("write", [lambda m: m.wait_on_events(EVENTS, 60), lambda m: m.set_quiet_schedule([45])])
+def test_a_goal_replaced_meanwhile_is_refused_not_overwritten(mgr, write):
+    goals.GoalManager("sess").set("new")
+    with pytest.raises(RuntimeError, match="Goal changed"):
+        write(mgr)
+    s = goals.load_goal("sess")
+    assert (s.goal, s.waiting_on_events, s.quiet_schedule_minutes) == ("new", [], [])
+    write(mgr)  # the refusal read the new goal
+    assert goals.load_goal("sess").goal == "new"
+
+
 def _strip(row, *names):
     return {k: _strip(v, *names) if isinstance(v, dict) else v for k, v in row.items() if k not in names}
 
