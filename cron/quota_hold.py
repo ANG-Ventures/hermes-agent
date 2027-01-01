@@ -129,17 +129,20 @@ def at_deadline(job: dict[str, Any], failed_expr: str) -> dict[str, Any]:
             NEXT_RUN_EXPR_KEY: failed_expr}
 
 
-def park_edited_slot(job: dict[str, Any]) -> bool:
+def park_edited_slot(job: dict[str, Any], failed_expr: Optional[str]) -> bool:
     """For a job the rows begin to decide for. While the fields decide, ``cron edit`` ends the hold (``unpark``), so the
-    job can wait for a slot inside the closed window: park it at the deadline, as the same edit is in on mode."""
-    from cron.jobs import _instant_before, _parse_aware
+    job can wait for a slot inside the closed window, or for one after the deadline although the slot that failed is
+    owed: park it at the deadline, as the same edit is in on mode. *failed_expr*: the expression of the failed run, if
+    a row tells it."""
+    from cron.jobs import _instant_after, _instant_before, _parse_aware
 
     schedule = job.get("schedule") or {}
     slot, deadline = _parse_aware(job.get("next_run_at") or ""), _parse_aware(job.get(DEADLINE_KEY) or "")
     if (schedule.get("kind") != "cron" or job.get(STATE_KEY) or job.get("manual_run_at") or job.get("unreachable_retry")
-            or not slot or not deadline or not _instant_before(slot, deadline)):
+            or not slot or not deadline
+            or not (_instant_before(slot, deadline) or failed_expr and _instant_after(deadline, _hermes_now()))):
         return False
-    job.update(at_deadline(job, schedule["expr"]))
+    job.update(at_deadline(job, failed_expr or schedule["expr"]))
     return True
 
 

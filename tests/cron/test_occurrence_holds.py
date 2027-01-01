@@ -285,7 +285,9 @@ def test_an_edited_recovery_hold_survives_the_switch(home, clock, monkeypatch, b
 
 @pytest.mark.parametrize('offset', [0, -8])
 @pytest.mark.parametrize('schedule', ['0 9 * * *', HOURLY])  # a recovery fire at the deadline, a job moved past it
-@pytest.mark.parametrize('expr, fires', [('30 10 * * *', ['28 11:01', '29 10:31']), ('0 20 * * *', ['28 20:01', '29 20:01'])])
+@pytest.mark.parametrize('expr, fires', [
+    ('30 10 * * *', ['28 11:01', '29 10:31']), ('0 20 * * *', ['28 20:01', '29 20:01']),
+    ('0 9 * * 1-5', ['28 11:01', '29 09:01'])])  # a Monday: the slot that failed is one of the new schedule too
 def test_a_tool_edit_in_shadow_then_the_switch_to_on_loses_no_run(
         home, clock, monkeypatch, schedule, expr, fires, offset):  # health: allow F811 -- pytest fixtures
     """In shadow `cron edit` ends the hold in the fields; the row keeps the deadline, and on goes by the row."""
