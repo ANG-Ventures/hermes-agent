@@ -14,6 +14,7 @@ import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import aiohttp
 import pytest
 
 from gateway.config import PlatformConfig
@@ -104,7 +105,7 @@ class TestForumDeliversEveryChunk:
         adapter = _make_adapter()
         thread_sends = []
 
-        async def fake_thread_send(*, content):
+        async def fake_thread_send(*, content, reference=None):
             thread_sends.append(content)
             return SimpleNamespace(id=8000 + len(thread_sends))
 
@@ -183,3 +184,58 @@ class TestCommentaryDeliversEveryChunk:
         assert sends == adapter.truncate_message(adapter.format_message(content), MAX)
         assert "FINAL-CONCLUSION-SENTINEL" in sends[-1]
         _assert_tags_consistent(sends)
+
+
+class TestForumPostWithARefusedPart:
+    """A 4-part cron report on a local connection: Discord refused part 2, and the reader saw part 1 only."""
+
+    def _forum(self, adapter, faults):
+        posted, tries = [], []
+
+        async def send(content=None, **_):
+            tries.append(content)
+            if fault := faults.pop(len(tries), None):
+                raise fault
+            posted.append(content[:2])
+            return SimpleNamespace(id=9000 + len(tries))
+
+        async def create_thread(name=None, content=None, **_):
+            return SimpleNamespace(id=77, thread=post, message=await send(content))
+        post = SimpleNamespace(id=77, type=11, guild=None, parent=None, parent_id=555, send=send)
+        forum = SimpleNamespace(id=555, type=15, guild=None, create_thread=create_thread)
+        adapter._client = MagicMock(get_channel={555: forum, 77: post}.get, user=SimpleNamespace(id=1))
+        return posted
+
+    TEXT = "\n\n".join(f"P{i} " + "x" * 1500 for i in range(4))
+
+    @pytest.mark.asyncio
+    async def test_the_later_parts_are_posted_and_the_refused_one_is_named(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        adapter = _make_adapter()
+        posted = self._forum(adapter, {2: RuntimeError("400 Bad Request (error code: 200000): blocked by AutoMod")})
+        result = await adapter.send("555", self.TEXT)
+        assert posted == ["P0", "P2", "P3"]
+        assert not result.success and "200000" in result.error
+        raw = result.raw_response
+        assert [part[:2] for part in raw["undelivered_chunks"]] == ["P1"]
+        assert (raw["delivered_chunks"], raw["total_chunks"]) == (3, 4)
+
+    @pytest.mark.asyncio
+    async def test_a_part_whose_answer_was_lost_is_not_called_refused(self, monkeypatch, tmp_path):
+        """Discord may have it: it is not named as missing, nor posted again."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        adapter = _make_adapter()
+        posted = self._forum(adapter, {2: aiohttp.ServerDisconnectedError()})
+        result = await adapter._send_with_retry("555", self.TEXT, base_delay=0)
+        assert posted == ["P0"] and not result.success
+        assert "undelivered_chunks" not in result.raw_response
+
+    @pytest.mark.asyncio
+    async def test_a_lost_connection_after_it_still_stops_and_the_rest_goes_on_in_the_post(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        adapter = _make_adapter()
+        refused = RuntimeError("400 Bad Request (error code: 200000): blocked by AutoMod")
+        posted = self._forum(adapter, {2: refused, 3: ConnectionResetError("connection reset"), 4: refused})
+        result = await adapter._send_with_retry("555", self.TEXT, base_delay=0)
+        assert posted == ["P0", "P2", "P3"]
+        assert not result.success and [part[:2] for part in result.raw_response["undelivered_chunks"]] == ["P1"]

@@ -241,9 +241,15 @@ records:
 | `"shadow"` | Rows are written. A row that fails is logged and the board write still succeeds. Readers use the old source and log `record_mismatch` when a row differs from it |
 | `"on"` | Rows are written, and readers use them. A row that fails also fails the board write |
 
-Keep the quotes: YAML reads a bare `on` as `true`, which counts as `off`. A change takes effect without a restart. With `records.prs` in `shadow` or `on`, `hermes kanban records pr-link <card> <owner/repo#N> --role implements` corrects which card has a pull request.
+`records.prs`, `records.reviews` and `records.decisions` are different: their rows are written on every board whatever the value is, in the transaction of the board write, and a row that fails fails the board write. For them the value only chooses what the readers use. A board that is older than these rows needs its history first: `hermes kanban --board <board> records rebuild --apply` writes it, and `hermes kanban --board <board> records rebuild --check` prints what is still missing and exits with 0 when nothing is. Set one of the three to `"on"` only when the check is 0 on every board.
+
+If such a row cannot be written and board writes fail because of it, set `records.mandatory_writes: "shadow"`. The rows of all three are then written after the board write, and a failure is only logged. It takes effect without a restart. Remove the key to make the rows mandatory again (the default, also while `config.yaml` is missing or cannot be read), and run `records rebuild --check` on each board: it finds the rows that are missing since, and `--apply` writes them.
+
+Keep the quotes: YAML reads a bare `on` as `true`, which counts as `off`. A change takes effect without a restart. `hermes kanban records pr-link <card> <owner/repo#N> --role implements` corrects which card has a pull request.
 
 To take `records.landing` back, set it to `"off"` and then run `hermes kanban records landing-undo --apply`. A child card whose after-merge dependency was already satisfied waits again until you do. The command copies each board to `kanban.db.before-landing-undo-<time>-<random>` next to it, gives satisfied dependencies the form they have with the switch off, and clears the stored close reasons. It covers every board; `--board` limits it to one, and without `--apply` it only counts.
+
+After you change `records.reviews`, restart every process that writes the board: each gateway, the dispatcher, the dashboard and any open CLI chat. A process decides when it opens the board whether to watch for cards that are moved into or out of review by a plain status write. One that opened it with `"off"` does not see these moves after the switch: the end of such a review is recorded by the next command on the card that records review turns, but a card moved into review has no review turn until it is assigned or handed over.
 
 Before you set `records.attrs` to `"on"`, set it to `"shadow"`, run `python -m hermes_cli.kanban_attr_backfill --apply` once per board (`--db <file>` for another than the default), and then run `hermes kanban records scope-check`. Run the backfill in the home that owns the board: it refuses a home whose fleet files name no host. Then make sure every gateway and CLI that writes the board is up to date, because an older one leaves cards without rows, and run the backfill with `--check` right before the switch: it must print `different=0`. With `"on"`, a worker's handback is limited only by the rows, so an open card that declares a file scope but has no row would be unrestricted. The check reads every board, names those cards and exits with 1 until there are none. A card that only mentions paths in its text never gets a row: `--list-prose` names these cards too.
 
@@ -1538,6 +1544,22 @@ gateway:
 ```
 
 Only the root agent's `config.yaml` sets it. A change takes effect at once, without a restart.
+
+## Notes From Scripts
+
+A script on the gateway's computer can leave one line, at most 400 characters, in a chat's record without starting a
+turn. The agent reads it at the chat's next turn. The line goes in once the chat has no running and no queued turn; until
+then the gateway keeps it on disk, also across a restart.
+
+```yaml
+gateway:
+  control_note: false   # default; true lets local scripts use it
+```
+
+Only the root agent's `config.yaml` sets it. A change takes effect at once, without a restart. Scripts send it with the
+internal verb `note` of the [local control socket](../developer-guide/gateway-internals.md#local-control-socket-public-client-contract),
+which takes the same address as `wake`. The reply is `{"written": true}`, or `{"written": false, "error": "<reason>"}`
+when nothing was kept: the switch is off, the gateway has no session for the chat, or the chat runs on another computer.
 
 ## Gateway Restart Drain
 
@@ -3777,6 +3799,7 @@ delegation:
       # fallback: [cpa/sol]                 # Routes tried in order when a model or effort override fails, same values as model. When set, such a child never runs on a flagship chat's model. Unset = one rerun on the chat's model. See Kanban → Board-wake children.
       brief_facts: false                    # true = the gateway reads the card, its PR, checks, changed files and diff right before a board-wake child starts and puts them in the child's brief, with the rules for that kind of event. Read at every wake. See Kanban → Board-wake children.
       brief_diff_lines: 400                 # With brief_facts: a PR with more changed lines than this gets its file list and the command to read the diff, not the diff itself.
+      lean: false                           # true = a board-wake child that is no copy of the chat starts with the verdict rules in its brief, ten tools and a short skills index, instead of the chat's tools and every skill name. Read at each start. See Kanban → Copy of the chat, or a separate helper.
   oneshot_max_children: 2                   # Total subagents a one-shot run (hermes chat -q / --oneshot) may spawn; 0 = unlimited. Interactive and gateway sessions are never capped by this.
   resumable_ttl_hours: 48                   # A child stopped by a restart, crash or provider failure stays continuable (delegate_task action=continue) this long, and its worktree is kept from the startup sweep.
   max_resumable: 32                         # Per profile, how many such children keep their worktree pinned; the oldest beyond it loses its pin (the record stays).

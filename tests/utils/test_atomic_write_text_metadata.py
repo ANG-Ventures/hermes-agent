@@ -20,7 +20,7 @@ from pathlib import Path
 
 import pytest
 
-from utils import atomic_write_text, atomic_yaml_write
+from utils import atomic_write_text, atomic_yaml_write, restore_file_mode
 
 
 pytestmark = pytest.mark.platforms("posix")  # POSIX permission bits
@@ -87,7 +87,7 @@ class TestPreserveMode:
         monkeypatch.setattr("utils.files.preserve_file_owner", lambda _p: (123, 456))
         monkeypatch.setattr(
             "utils.files.os.chown",
-            lambda path, uid, gid: chown_calls.append((Path(path), uid, gid)),
+            lambda path, uid, gid, **_: chown_calls.append((Path(path), uid, gid)),
         )
 
         atomic_write_text(link, "export B=2\n", preserve_mode=True)
@@ -95,6 +95,39 @@ class TestPreserveMode:
         assert chown_calls == [(real, 123, 456)]
         assert link.is_symlink()
         assert real.read_text(encoding="utf-8") == "export B=2\n"
+
+    @pytest.mark.require_symlinks
+    def test_a_link_swapped_in_after_the_replace_keeps_its_targets_mode(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Who can write the folder can swap the published file before root's chmod."""
+        import utils.files as utils_mod
+
+        target, secret = tmp_path / "config.yaml", tmp_path / "secret"
+        target.write_text("old\n", encoding="utf-8")
+        os.chmod(target, 0o644)
+        secret.write_text("root's", encoding="utf-8")
+        os.chmod(secret, 0o600)
+        real_replace = utils_mod.atomic_replace
+
+        def replace_then_swap(tmp, dst):
+            landed = Path(real_replace(tmp, dst))
+            landed.unlink()
+            landed.symlink_to(secret)
+            return landed
+
+        monkeypatch.setattr(utils_mod, "atomic_replace", replace_then_swap)
+        atomic_write_text(target, "new\n", preserve_mode=True)
+
+        assert target.is_symlink()
+        assert stat.S_IMODE(secret.stat().st_mode) == 0o600
+
+    def test_restore_file_mode_sets_a_regular_files_mode(self, tmp_path: Path) -> None:
+        """Also one its owner cannot read."""
+        target = tmp_path / "config.yaml"
+        target.touch(0o200)
+        restore_file_mode(target, 0o640)
+        assert stat.S_IMODE(target.stat().st_mode) == 0o640
 
     def test_no_owner_calls_without_opt_in(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -105,7 +138,7 @@ class TestPreserveMode:
         chown_calls: list[tuple] = []
         monkeypatch.setattr("utils.files.preserve_file_owner", lambda _p: (123, 456))
         monkeypatch.setattr(
-            "utils.files.os.chown", lambda *a: chown_calls.append(a)
+            "utils.files.os.chown", lambda *a, **_: chown_calls.append(a)
         )
 
         atomic_write_text(target, "new\n")

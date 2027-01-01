@@ -36,8 +36,10 @@ from pathlib import Path
 from typing import Optional
 
 from gateway import (
-    kanban_wake_facts as wake_facts, kanban_wake_pool as wake_pool, kanban_wake_queue as wake_queue, wake_digest)
-from gateway.kanban_wake_live_parent import ParentStillBusy, _live_agent
+    kanban_wake_facts as wake_facts, kanban_wake_pool as wake_pool, kanban_wake_queue as wake_queue,
+    kanban_wake_receipt as wake_receipt, kanban_wake_route as wake_route, wake_digest,
+)
+from gateway.kanban_wake_live_parent import ParentStillBusy, ParentWaitStopped, _live_agent, route_view
 from utils.jsonl import read_keyed_jsonl
 from hermes_cli.sqlite_util import is_busy_error
 
@@ -54,7 +56,7 @@ RESET_KINDS = frozenset({"completed", "archived"})
 # ``restart_spent``, so the next restart cut gets its quiet redispatch again. ``failed``/``lost``/``stopped``/``dispatch_failed``/``redispatched_after_restart`` do not.
 HANDLED_OUTCOMES = frozenset({
     "complete", "request_changes", "redispatch", "retry", "handled", "acknowledge", "approve",
-    "comment_why_waits", "surfaced", "stale", "superseded", "superseded-by-terminal",
+    "comment_why_waits", "surfaced", "stale", "superseded", "superseded-by-terminal", wake_route.STRAIGHT,
 })
 
 _LOCK = threading.Lock()
@@ -672,6 +674,8 @@ from concurrent.futures import ThreadPoolExecutor  # noqa: E402
 
 from gateway import kanban_boomerang_yes as _yes  # noqa: E402
 from gateway import kanban_wake_land_note as _land_note, kanban_wake_timer  # noqa: E402
+from gateway.kanban_wake_rules import rules_text, verdict_rules  # noqa: E402
+from gateway.kanban_wake_verdict import ACTIONS, VERDICT_REASONS, WHY_WAITS_FIELDS, VerdictError, _first_line, parse_verdict  # noqa: E402, F401
 import re  # noqa: E402
 import secrets  # noqa: E402
 import time as _time  # noqa: E402
@@ -701,8 +705,6 @@ STATE_CLAIMED, STATE_RUNNING, STATE_EXECUTING = "claimed", "running", "executing
 STATE_TERMINAL, STATE_CANCELLED = "terminal", "cancelled"
 OPEN_STATES = frozenset({STATE_CLAIMED, STATE_RUNNING, STATE_EXECUTING, STATE_CANCELLED})
 
-ACTIONS = frozenset({"complete", "request_changes", "redispatch", "retry", "surface", "handled",
-                     "comment_why_waits", "acknowledge", "approve"})
 # RC-2: kind × action, keyed on the row stored at claim time (pass-5 RC-A).
 ALLOWED = {
     "completed": frozenset({"complete", "request_changes", "surface"}),
@@ -732,7 +734,6 @@ ALLOWED = {
 }
 
 #: comment_why_waits: the verdict's ``why_waits`` object; each field a non-empty line, clipped.
-WHY_WAITS_FIELDS = ("pr_state", "last_operator_action", "flips_when")
 WHY_WAITS_MAX = 200
 #: Prefix of the why-waits comment; the review deadman reads it as the owner's answer (hermes-home).
 WHY_WAITS_TAG = f"{MARKER} why-waits:"
@@ -741,17 +742,17 @@ GOAL = ("Handle this kanban card event per the disposition table: verify, then r
         "<<<BOOMERANG-VERDICT>>> block per spec §5.8; you cannot write the board (D-19). "
         "Report the structured handoff.")
 
-CHILD_GOALS = (GOAL, "Answer a question another agent session asks this session")   # [1]: gateway/session_ask.py
+#: t_443be00d: GOAL of a lean helper. Its brief holds the rules themselves, so it names no table and no spec to look up.
+LEAN_GOAL = ("Handle this kanban card event: verify, then return ONE <<<BOOMERANG-VERDICT>>> block by the rules below; "
+             "you cannot write the board. Report the structured handoff.")
+
+CHILD_GOALS = (GOAL, "Answer a question another agent session asks this session", LEAN_GOAL)   # [1]: gateway/session_ask.py
 #: t_cbd87e59: a wake child that cannot be a fork of a live parent (no live parent, or a model/effort
 #: override the fork cannot carry) runs FRESH: the parent's route, none of its history, this brief.
 MODE_FRESH = "fresh"
 FRESH_BRIEF = ("You are a fresh subagent: you do not have the home session's conversation. Everything you "
                "need is in this task and on the card; read the card, its comments and the linked PR yourself "
                "before you decide.")
-
-_VERDICT_OPEN = "<<<BOOMERANG-VERDICT"
-_VERDICT_RE = re.compile(
-    r"<<<BOOMERANG-VERDICT\s+nonce=(?P<nonce>[0-9a-f]+)>>>\s*(?P<body>.*?)\s*<<<END-VERDICT>>>", re.S)
 
 # claim key -> asyncio.Task of the running child. A restart empties it: that is how the
 # reconciler knows a claimed child is dead.
@@ -1310,9 +1311,9 @@ REVIEW_HUMAN_STEPS = (
     "3. If the handback is plainly incomplete (no PR, no proof line, a claimed test or file missing from the "
     "diff, the card's DONE list not met), return `request_changes` with one finding per gap. If your read "
     "PASSES (the diff does what the card asks, the proof is real, nothing needs the operator's eye), return "
-    "`approve` with `\"head\": \"<the PR's full 40-hex head you read>\"`: the executor stamps the operator "
-    "APPROVE at that head and land-on-approve merges it. Otherwise return `surface`: your summary and evidence "
-    "are the staged read the operator reviews from (what changed, the proof, PR state + head, the open question).",
+    "`approve` with `\"head\": \"<the PR's full 40-hex head you read>\"` and `\"caught\"` (what your read found, "
+    "below): the executor stamps APPROVE at that head and land-on-approve merges it. Otherwise return `surface`: "
+    "your summary and evidence are the operator's staged read (what changed, proof, PR state + head, open question).",
     "You never merge, enqueue or complete; `approve` is the only stamp, and the executor writes it.",
 )
 
@@ -1371,19 +1372,31 @@ ROW_BRIEFS = {"blocked_assess": _blocked_brief,
               "mechanical_wake": _land_note.mechanical_wake_brief}
 
 
-#: t_671c1ea1: the extra verdict field of the executor-guarded yes verb, per row.
-YES_HINTS = {"own_repo_review_human": 'approve: add "head": "<full 40-hex PR head you read>".\n'}
+#: t_671c1ea1: the extra verdict fields of the executor-guarded yes verb, per row.
+YES_HINTS = {"own_repo_review_human": _yes.APPROVE_HINT}
 
 
 def build_goal(entry: dict) -> str:
+    return _goal_text(entry, GOAL)
+
+
+def lean_goal(entry: dict, *, row_quotes: bool = True) -> str:
+    """:func:`build_goal` with the verdict rules in it, for a helper that loads no skill for them (t_443be00d).
+    ``row_quotes`` False: the gateway's own reads, added after this text, quote the row's skill rules already."""
+    row = entry.get("row") or ""
+    return _goal_text(entry, LEAN_GOAL, verdict_rules(ALLOWED.get(row, ()), rules_text(row) if row_quotes else ""))
+
+
+def _goal_text(entry: dict, opening: str, rules: str = "") -> str:
     quoted = "\n".join("> " + ln for ln in str(entry.get("wake_text") or "").splitlines()) or "> (empty)"
     allowed = ", ".join(sorted(ALLOWED.get(entry.get("row") or "", ())))
     brief = ROW_BRIEFS.get(entry.get("row") or "")
     return (
-        f"{GOAL}\n\nDelegation ID `{entry['delegation_id']}`: include it verbatim in your final summary.\n"
+        f"{opening}\n\nDelegation ID `{entry['delegation_id']}`: include it verbatim in your final summary.\n"
         f"verdict_nonce: {entry['verdict_nonce']}\n"
         f"Card {entry['task_id']} (board {entry.get('board') or 'default'}), wake row `{entry.get('row')}`; "
         f"allowed actions: {allowed}.\n"
+        f"{rules}"
         f"{brief(entry) if brief else ''}"
         "End your final message with exactly ONE block, last:\n"
         f"<<<BOOMERANG-VERDICT nonce={entry['verdict_nonce']}>>>\n"
@@ -1398,60 +1411,6 @@ def build_goal(entry: dict) -> str:
 
 
 # --- verdict parsing (RC-1) ---------------------------------------------------------------
-
-class VerdictError(ValueError):
-    pass
-
-
-#: t_93adb918: the fixed reason each parse_verdict check raises (plus "<n> verdict blocks"). Parser strings
-#: only: the child's text and the nonce never reach a reason, since a reason lands in the owner's chat.
-VERDICT_REASONS = frozenset({
-    "no verdict block", "malformed verdict block", "text after the verdict block", "nonce mismatch",
-    "verdict body is not JSON", "verdict body is not a JSON object", "unknown action", "findings is not a list",
-    "send-back without findings", "why_waits incomplete"})
-
-
-def parse_verdict(entry: dict, final_message: Any) -> dict:
-    """The one verdict block of the child's OWN final message, or :class:`VerdictError`.
-    Exactly one block, last in the message, carrying this claim's nonce, valid JSON,
-    a known action (and >= 1 finding on a send-back). Each check raises its own fixed reason."""
-    text = final_message if isinstance(final_message, str) else ""
-    blocks = text.count(_VERDICT_OPEN)
-    if blocks == 0:
-        raise VerdictError("no verdict block")
-    if blocks != 1:
-        raise VerdictError(f"{blocks} verdict blocks")
-    m = _VERDICT_RE.search(text)
-    if m is None:
-        raise VerdictError("malformed verdict block")
-    if "<<<" in text[m.end():] or "```" in text[m.end():]:
-        raise VerdictError("text after the verdict block")
-    if not secrets.compare_digest(m.group("nonce"), str(entry.get("verdict_nonce") or "")):
-        raise VerdictError("nonce mismatch")
-    body = m.group("body").strip()
-    if body.startswith("```"):
-        body = body.strip("`").strip()
-        body = body[4:].strip() if body.startswith("json") else body
-    try:
-        verdict = json.loads(body)
-    except ValueError as exc:
-        raise VerdictError("verdict body is not JSON") from exc
-    # Prism 5b4459d62a74: a non-string action (unhashable) or non-list findings would raise TypeError below.
-    if not isinstance(verdict, dict):
-        raise VerdictError("verdict body is not a JSON object")
-    if not isinstance(verdict.get("action"), str) or verdict["action"] not in ACTIONS:
-        raise VerdictError("unknown action")
-    if not isinstance(verdict.get("findings") or [], list):
-        raise VerdictError("findings is not a list")
-    if verdict["action"] == "request_changes" and not [
-            f for f in verdict.get("findings") or [] if str(f).strip()]:
-        raise VerdictError("send-back without findings")
-    if verdict["action"] == "comment_why_waits":
-        ww = verdict.get("why_waits")
-        if not isinstance(ww, dict) or not all(_first_line(ww.get(k)) for k in WHY_WAITS_FIELDS):
-            raise VerdictError("why_waits incomplete")
-    return verdict
-
 
 def failure_reason(result: dict) -> str:
     """The reason a failed verdict carries: the fixed check reason, then the LENGTH of the child's final message
@@ -1634,11 +1593,6 @@ def _state_moved(entry: dict, kb: Any, conn: Any) -> Optional[str]:
         if pr != entry.get("pr") or head != entry.get("head"):
             return "state moved"
     return None
-
-
-def _first_line(text: Any, limit: int = 300) -> str:
-    lines = str(text or "").strip().splitlines()
-    return lines[0][:limit] if lines else ""
 
 
 #: The card writes keep the 300-char first-line cap (a longer line carries child prose to proof readers that
@@ -1836,26 +1790,10 @@ def _write_action(kb: Any, conn: Any, entry: dict, verdict: dict) -> Optional[st
                 raise RuntimeError(f"requeue refused: {detail}")
         else:
             raise RuntimeError(f"{action} on a {status} card")
-        payload = {"operator_kind": "machine", "via": VIA, "delegation_id": entry["delegation_id"],
+        payload: dict[str, Any] = {"operator_kind": "machine", "via": VIA, "delegation_id": entry["delegation_id"],
                    "child_session": entry.get("child_session") or None, "action": action,
                    "claim_event_id": int(entry["event_id"])}
-        with kb.write_txn(conn):
-            if action == "comment_why_waits":
-                # Prism 19efbd980406: the comment IS this action, so it commits with its receipt (both or
-                # neither). A refused comment rolls back its own savepoint; the receipt records why and the
-                # three fields, and the deadman reads a receipt from this episode as the answer either way.
-                text = why_waits_text(entry, verdict)
-                try:
-                    payload["comment_id"] = kb.add_comment(conn, tid, AUTHOR, text)
-                except Exception as exc:
-                    payload["comment_failed"] = f"{type(exc).__name__}: {exc}"[:300]
-                    payload["why_waits"] = text.removeprefix(f"{WHY_WAITS_TAG} ").removesuffix(
-                        f" (delegation {entry['delegation_id']})")
-                    logger.warning("kanban boomerang-wake: %s why-waits comment refused: %s",
-                                   tid, payload["comment_failed"])
-            kb._append_event(conn, tid, RECEIPT_KIND, payload)  # noqa: SLF001 -- the one event writer
-        if action != "comment_why_waits":
-            kb.add_comment(conn, tid, AUTHOR, _action_comment(entry, verdict, summary))
+        wake_receipt.commit(kb, conn, entry, verdict, payload, summary)
     return payload.get("why_waits")
 
 
@@ -2126,9 +2064,10 @@ def _execute_verdict(entry: dict, child_final_message: Any, *, state: Optional[B
     state = state or BoomerangWakeState()
     key = entry["key"]
     live = state.get_claim(key) or entry
-    if entry.get("wake_model_fallback_ran") and not live.get("wake_model_fallback_ran"):
-        # t_d3b04ec1: the gate's note write failed; the caller's copy carries why the override did not run it.
-        live = {**live, "wake_model_fallback_ran": True, "wake_model_fallback": entry.get("wake_model_fallback")}
+    if entry.get("wake_model_fallback"):
+        # The caller's note wins: the gate's write may have failed (t_d3b04ec1), and only the caller's copy names the
+        # route the helper's own list moved it to (t_c5b7a0f1).
+        live = {**live, **{k: entry.get(k) for k in ("wake_model_fallback", "wake_model_fallback_ran")}}
     if (live.get("state") in (STATE_TERMINAL, STATE_CANCELLED) or
             (_row_mode(state) and live.get('delegation_id') != entry.get('delegation_id'))):
         return {"ok": False, "action": None, "reason": "replay", "summary": "", "noop": True}
@@ -2155,11 +2094,14 @@ def _execute_verdict(entry: dict, child_final_message: Any, *, state: Optional[B
         return _surface_result(live, summary, finding)
     conn = kb.connect(board=live.get("board"))
     try:
-        if _receipt_exists(conn, live["task_id"], live["delegation_id"]):
+        def on_board() -> dict:
             state.update_claim(key, state=STATE_TERMINAL, outcome=action, reason=wake_queue.ON_BOARD,
                                handback=handback_row(live, {"summary": summary, "action": action})
                                if handback else None)
             return {"ok": False, "action": action, "reason": "replay", "summary": summary, "noop": True}
+
+        if _receipt_exists(conn, live["task_id"], live["delegation_id"]):
+            return on_board()
         why = _moved(live, kb, conn, action)
         if why:
             findings = [_first_line(f, 300) for f in verdict.get("findings") or [] if str(f).strip()][:5]
@@ -2201,6 +2143,8 @@ def _execute_verdict(entry: dict, child_final_message: Any, *, state: Optional[B
         state.update_claim(key, state=STATE_EXECUTING, action=action)               # RC-5 (1)
         try:
             why_waits = _write_action(kb, conn, live, verdict)                      # RC-5 (2)
+        except wake_receipt.Applied:
+            return on_board()
         except _YesRefused as exc:
             state.update_claim(key, state=STATE_RUNNING)
             return _yes_surface(live, action, str(exc), summary, finding)
@@ -2208,12 +2152,8 @@ def _execute_verdict(entry: dict, child_final_message: Any, *, state: Optional[B
             state.update_claim(key, state=STATE_RUNNING)
             if action == "approve":   # t_671c1ea1 (send-back P5): a failed yes path is a surface, never the attempt
                 return _yes_surface(live, action, f"write failed: {type(exc).__name__}: {exc}", summary, finding)
-            out = {"ok": False, "action": action, "reason": f"write refused: {exc}", "summary": summary, **finding}
-            # Prism 2dd72dddc381: the action and its receipt may have committed before the closing comment raised.
-            # (A failed receipt read escapes to execute_verdict's executor_error: outcome unknown.)
-            if _receipt_in(kb.list_events(conn, live["task_id"]), live["delegation_id"]):
-                out["committed"] = True
-            return out
+            return wake_receipt.refused(kb.list_events(conn, live["task_id"]), live, action, exc,
+                                        {"summary": summary, **finding})
     finally:
         conn.close()
     # t_aad55db4: a complete verdict on a live chat home also owes that session one turn, so the
@@ -3256,7 +3196,7 @@ async def resurface(runner: Any, entry: dict, text: Optional[str] = None, *,
                 "closed_news": await asyncio.to_thread(_closed_news, e),
                 "delegation_id": e.get("delegation_id"),   # t_a5b60f4b: release log + redundant check
                 "handback_action": e.get("action"),   # Prism 914ed5501793: the release check's exemption
-                "fork_died": bool(e.get("fork_died")),   # t_525de3f0 exception, kept at release
+                "claim_key": e.get("claim_key"), "fork_died": bool(e.get("fork_died")),   # t_525de3f0, kept at release
                 "items": [{"kind": e.get("kind"), "trigger": wake_digest.RESURFACE_TRIGGER,
                            "event_ts": e.get("event_ts")}]})
         ok = await wake_queue.bounded(_ow.deliver_turn(
@@ -3284,6 +3224,8 @@ HOOK_REFUSED = "hook_refused"
 #: t_478681c6: operator off switch for the hook pass below, read per child: a regular file here = the child starts
 #: as before t_7ad272f2 (no hook call). Unreadable or not a file = the pass runs.
 HOOK_PASS_STOP_FILE = "boomerang-wake-hook-pass.disabled"
+#: The claim whose child is being started, for the brief of a lean helper (t_443be00d). None in a session ask.
+_WAKE_ENTRY: "contextvars.ContextVar[Optional[dict]]" = contextvars.ContextVar("wake_entry", default=None)
 _WAKE_DELEGATION: "contextvars.ContextVar[Optional[str]]" = contextvars.ContextVar("wake_delegation", default=None)
 
 
@@ -3529,15 +3471,11 @@ def _busy_fork_parent(live_parent: Any) -> Any:
     return view if cut_is_cached(view, prompt) and not fork_seat_unrecorded(view) else None
 
 
-class ParentWaitStopped(RuntimeError):
-    """The gateway began shutting down while a wake waited for its live parent: the claim stays open
-    for the next boot's reconcile, as for a child interrupted by the shutdown (t_8e5ac5a5 r2)."""
-
-
-async def resolve_parent(runner: Any, entry: dict, *, wait_s: float = PARENT_BUSY_WAIT_S) -> tuple:
+async def resolve_parent(runner: Any, entry: dict, *, wait_s: float = PARENT_BUSY_WAIT_S, fork_only: bool = False) -> tuple:
     """``(parent_agent, mode)`` per §5.5. A LIVE parent is always a fork (t_8e5ac5a5, owner
     ruling 2026-12-08): idle → the agent itself; mid-turn → a view cut at its last completed
-    request (``_busy_fork_parent``); not cuttable yet → queue until it is (never a fold). No live
+    request (``_busy_fork_parent``); not cuttable yet → queue until it is (never a fold). A child on a model of its
+    own forks nothing: it gets a :func:`route_view` at once (t_cb78318b), unless ``fork_only`` (a session ask). No live
     agent → :data:`MODE_FRESH` on a route-only parent (``no_live_parent``, t_cbd87e59): the child
     reads the written brief, never the session's history. A live agent that appears while that
     parent is built wins (F71). An ``operator:`` home uses the route chat's live session as the
@@ -3549,7 +3487,7 @@ async def resolve_parent(runner: Any, entry: dict, *, wait_s: float = PARENT_BUS
     if home is None:
         raise RuntimeError("home session not live here")
     deadline = _time.monotonic() + wait_s
-    rechecked = False
+    rechecked, own_model = False, False if fork_only else None
     while True:
         if _gateway_stopping(runner):
             raise ParentWaitStopped("gateway shutdown while the wake waited for its live parent")
@@ -3568,6 +3506,10 @@ async def resolve_parent(runner: Any, entry: dict, *, wait_s: float = PARENT_BUS
             view = await asyncio.to_thread(_busy_fork_parent, agent)
             if _time.monotonic() >= deadline:
                 raise ParentStillBusy(wait_s)
+            if view is None and own_model is None:   # read once a wait, not at every poll
+                routing = getattr(runner, "_provider_routing", None)
+                own_model = bool((await asyncio.to_thread(_wake_route, entry, agent, routing) or {}).get("model"))
+            view = await asyncio.to_thread(route_view, agent) if view is None and own_model else view
             if view is not None:
                 return view, "fork"
         elif not busy:
@@ -3622,6 +3564,8 @@ def _run_child_delegate(parent: Any, goal: str, mode: str) -> tuple:
             return status, final   # the restart's: the claim stays open for the next boot, no second child
         if status == "interrupted" and str(final or "").startswith(EXPLICIT_STOP_PREFIX):
             return status, final   # t_cc0f520a: an explicit stop of this child ends it; no fallback child
+        if status == "refused":
+            return status, final   # t_c5b7a0f1: the safety filter's; only the owner moves the job to another route
         if getattr(parent, "_cold_refusal", None) and route.get("chain") is None:
             return status, final   # t_fdefac57: no parent route to rerun on (a flagship with no Opus lane)
         why = _first_line(final, 160) if str(final or "").strip() else "empty final message"
@@ -3644,8 +3588,33 @@ def _run_child_delegate(parent: Any, goal: str, mode: str) -> tuple:
         mode, name, tried = MODE_FRESH, route_name(step), tried + ", "
 
 
+def _lean_on() -> bool:
+    from gateway.kanban_wake_child_route import wake_child_cfg
+
+    return wake_child_cfg().get("lean") is True
+
+
+def _lean_brief(goal: str, mode: str) -> Optional[str]:
+    """The brief of a helper that starts lean, None when it does not: a fork, ``wake_child.lean`` off (read at every
+    start), or a goal that is no wake's. What follows the plain brief (the gateway's reads, a retry note) is kept."""
+    entry = _WAKE_ENTRY.get()
+    if mode == "fork" or entry is None:
+        return None
+    try:
+        if not _lean_on():
+            return None
+    except Exception as exc:  # health: allow BLE001 -- an unreadable key is off; the helper starts as it always did
+        logger.warning("kanban boomerang-wake: wake_child.lean not read (%s); %s starts as usual", exc, entry.get("task_id"))
+        return None
+    plain = build_goal(entry)
+    if not goal.startswith(plain):
+        return None
+    return lean_goal(entry, row_quotes=not wake_facts.has_facts(goal)) + goal[len(plain):]
+
+
 def _run_child_once(parent: Any, goal: str, mode: str, route: Optional[dict]) -> tuple:
-    from gateway.kanban_wake_child_route import child_text, delegate_kwargs, ran_on, route_name
+    from gateway.kanban_wake_child_route import CURRENT_ROUTE, child_text, delegate_kwargs, ran_on, route_name
+    from agent.subagents.card_event import HAS_CHAIN, LEAN
     from agent.subagents.spawn import delegate_task
     from agent.subagents.child_run import DETACHED_FROM_PARENT_TURN
 
@@ -3654,6 +3623,8 @@ def _run_child_once(parent: Any, goal: str, mode: str, route: Optional[dict]) ->
     # child of that session: the 12-06 21:42:55 /stop killed four, 0.2-3 s later.
     from tools.delegate_tool_fork import FORK_REFUSAL, LiveParentForkRefused
 
+    lean = _lean_brief(goal, mode)
+    goal = lean or goal
     fresh = {"context": wake_facts.FRESH_BRIEF if wake_facts.has_facts(goal) else FRESH_BRIEF} if mode != "fork" else {}
     # t_7ad272f2: the start is seen by every pre_tool_call hook, once, through invoke_tool's own hook pass.
     # A hook's MODIFIED args are ignored here: the gateway wrote this brief, and the call below is unchanged.
@@ -3671,10 +3642,14 @@ def _run_child_once(parent: Any, goal: str, mode: str, route: Optional[dict]) ->
     token, refusal = DETACHED_FROM_PARENT_TURN.set(parent), []
     run = wake_queue.child_run(route_name(route) if route and route.get("model") else ran_on(parent), mode)
     refusal_token = FORK_REFUSAL.set(refusal)
+    chain_token = HAS_CHAIN.set((CURRENT_ROUTE.get() or {}).get("chain") is not None)
+    lean_token = LEAN.set(lean is not None)
     try:
         raw = delegate_task(goal=goal, parent_agent=parent, **fresh, **delegate_kwargs(route, mode),
                             studio_reason="boomerang wake: works on the live board with this host's operator scripts")
     finally:
+        LEAN.reset(lean_token)
+        HAS_CHAIN.reset(chain_token)
         FORK_REFUSAL.reset(refusal_token)
         DETACHED_FROM_PARENT_TURN.reset(token)
     if refusal:   # t_8e5ac5a5 r1: the live parent's fork was refused and no child was built
@@ -3700,17 +3675,6 @@ def _run_child_once(parent: Any, goal: str, mode: str, route: Optional[dict]) ->
     return str(res.get("status") or "failed"), child_text(res)
 
 
-def _refused_reason(entry: dict, status: str) -> str:
-    """The owner line for a child the provider's safety filter refused: what was lost, the card's
-    unchanged state (the deadman still covers it) and the command to read it by hand."""
-    from hermes_cli.kanban_db import render_operator_command
-
-    tid = str(entry.get("task_id") or "?")
-    cmd = render_operator_command(str(entry.get("board") or "default"), "show", tid)
-    return (f"child refused by the model provider's safety filter; the {entry.get('row') or 'wake'} on {tid} "
-            f"was not read and the card stays {status}. Read it yourself: {cmd}")
-
-
 def _gateway_stopping(runner: Any) -> bool:
     """The gateway is draining for a stop/restart: an interrupt now is the shutdown's, not a fault."""
     event = getattr(runner, "_shutdown_event", None)
@@ -3723,7 +3687,9 @@ def find_live_child(delegation_id: str) -> Optional[dict]:
 
     with _reg._active_subagents_lock:  # noqa: SLF001
         for rec in _reg._active_subagents.values():  # noqa: SLF001
-            if str(rec.get("goal") or "").startswith((f"{GOAL}\n\nDelegation ID `{delegation_id}`", f"{CHILD_GOALS[1]} (ask {delegation_id},")):
+            if str(rec.get("goal") or "").startswith((
+                    *(f"{goal}\n\nDelegation ID `{delegation_id}`" for goal in (GOAL, LEAN_GOAL)),
+                    f"{CHILD_GOALS[1]} (ask {delegation_id},")):
                 return {**{k: rec.get(k) for k in ("subagent_id", "agent", "started_at", "status")},
                         "session_id": str(getattr(rec.get("agent"), "session_id", "") or "")}
     return None
@@ -3798,6 +3764,7 @@ async def _run_child_watched(runner: Any, entry: dict, state: BoomerangWakeState
             return "interrupted", "claim closed before the child started"
         if _shutdown_reason(runner):
             return "interrupted", _shutdown_reason(runner)
+    _WAKE_ENTRY.set(entry if entry.get("event_id") is not None else None)
     watcher = asyncio.ensure_future(_note_child_session(entry, state, runner))
     try:
         try:
@@ -3917,7 +3884,7 @@ async def _citation_retry(runner: Any, live: dict, state: BoomerangWakeState, pa
         return None
     logger.info("kanban boomerang-wake: %s verdict comment refused by ruling-citation; retrying the child once "
                 "delegation=%s", live["task_id"], live.get("delegation_id"))
-    from gateway.kanban_wake_child_route import CURRENT_ROUTE
+    from gateway.kanban_wake_child_route import CURRENT_ROUTE, naming_moved
 
     # Prism 404f87be6e1b: the retry is ONE child, on the route whose child gave the refused verdict: the parent's
     # when the override already fell back, else the override with no fallback rerun on the parent.
@@ -3935,7 +3902,7 @@ async def _citation_retry(runner: Any, live: dict, state: BoomerangWakeState, pa
         status, final2 = "failed", f"retry dispatch failed: {type(exc).__name__}: {exc}"
     finally:
         CURRENT_ROUTE.reset(token)
-    live = await asyncio.to_thread(state.get_claim, key) or live
+    live = naming_moved(await asyncio.to_thread(state.get_claim, key) or live)
     if live.get("state") in (STATE_CANCELLED, STATE_TERMINAL):
         await deliver_handbacks(runner, state, delegation_id=live.get("delegation_id"))
         return None
@@ -4139,7 +4106,7 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
             await _fail(runner, live, "blocked assessment budget exhausted; owner assessment required", state)
         return
     route, extra, busy_s = None, {}, None
-    from gateway.kanban_wake_child_route import no_helper_note, same_effort, start_refusal
+    from gateway.kanban_wake_child_route import naming_moved, no_helper_note, refused_reason, same_effort, start_refusal
     from tools.delegate_tool_fork import LiveParentForkRefused
 
     try:
@@ -4202,6 +4169,7 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
         # The gate's note write failed (or no child ran at all): the home still hears why the override did not run it.
         live = {**live, "wake_model_fallback_ran": True, "wake_model_fallback": "; ".join(
             filter(None, (extra.get("wake_model_fallback"), route["fell_back"])))}
+    live = naming_moved(live)
     if live.get("state") in (STATE_CANCELLED, STATE_TERMINAL) or live.get("resurfaced"):
         logger.info("kanban boomerang-wake: %s %s late handoff dropped", LATE_TAG, live["task_id"])
         # A replay never noops past a pending handback: it retries the send (Prism d74bf844f9a4).
@@ -4221,7 +4189,7 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
         return
     if status != "completed":
         if status == "refused":
-            reason = _refused_reason(live, await asyncio.to_thread(_card_status, live))
+            reason = refused_reason(live, await asyncio.to_thread(_card_status, live))
         elif status == _NO_FORK:
             reason = f"no fork ({_first_line(final, 80)}); the original wake went to the parent"
             if live.get("wake_model_fallback"):   # t_5f9a53d4: it says "ran on parent", and nothing ran there
@@ -4377,8 +4345,11 @@ async def dispatch(runner: Any, *, board: Optional[str], task: Any, event_id: in
         "child_session": None, "subagent_id": None, "state": STATE_CLAIMED,
         "claimed_at": _time.time(), "max_minutes": MAX_MINUTES, "resurfaced": False,
     }
-    pooled = await asyncio.to_thread(wake_pool.claim_fields, board, task_id, int(event_id), kind)
-    entry.update(pooled or await wake_queue.claim_fields(runner, entry, redispatch, queued_at))
+    straight = await asyncio.to_thread(wake_route.straight_event, board, task_id, event_id, disposition.row)
+    pooled = None
+    if straight is None:
+        pooled = await asyncio.to_thread(wake_pool.claim_fields, board, task_id, int(event_id), kind)
+        entry.update(pooled or await wake_queue.claim_fields(runner, entry, redispatch, queued_at))
     if redispatch:
         entry["restart_redispatch"] = True
         if _row_mode(state):
@@ -4386,6 +4357,9 @@ async def dispatch(runner: Any, *, board: Optional[str], task: Any, event_id: in
     if not await asyncio.to_thread(state.claim, key, entry):
         logger.info("kanban boomerang-wake: %s already claimed; %s does nothing", key, path)
         return False
+    if straight is not None:   # no helper: the event itself goes to the chat
+        track(key, wake_route.send(runner, entry, state, straight))
+        return True
     try:
         await asyncio.to_thread(ledger_append, {
             "event": "dispatch", "delegation_id": entry["delegation_id"],
@@ -4461,6 +4435,7 @@ async def notifier_dispatch(runner: Any, d: dict, sub: dict, board: Optional[str
 def _owner_candidates(board: str, task_id: str, items: list) -> dict:
     """Owner-wake side, worker thread: ``{event_id: Disposition}`` of the AUTO items."""
     from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_records_pr_state import card_held
 
     conn = _readonly(kb, board)
     try:
@@ -4476,7 +4451,8 @@ def _owner_candidates(board: str, task_id: str, items: list) -> dict:
                 # queued only when its fleet PR is red/dirty, or (no pr_state: surface) on an operator-homed card
                 payload.update(own_repo=True, pr_state=_disposition_pr_state(i.get("pr_state")),
                                human_reviewer=human_reviewer(i.get("payload"), task), operator_read=operator_read(task),
-                               merge_hold=wake_queue.merge_hold(task_id, lambda: kb.list_comments(conn, task_id)))
+                               merge_hold=wake_queue.merge_hold(task_id, lambda: kb.list_comments(conn, task_id),
+                                                                lambda: card_held(conn, task_id)))
                 if row_enabled(ROW_REVIEW_ALL_ANSWERED):
                     payload["prism_all_answered"] = _owner_all_answered(kb, conn, task, i, memo)
             disp = classify_event(str(i.get("kind") or ""), payload, task, retries)
@@ -4679,6 +4655,7 @@ async def reconcile(runner: Any, *, now: Optional[float] = None, state: Optional
             await _restart_redispatch_or_lost(runner, entry, state, now)
         handled += 1
     handled += await _release_deferred(runner, claims, state, now)
+    await asyncio.to_thread(wake_pool.sweep, state)
     return handled
 
 

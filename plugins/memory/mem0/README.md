@@ -94,7 +94,7 @@ The fleet's profiles are on the last row, `backend: hindsight`, since 2026-12-24
 | `hindsight_api_key` | | sent as a bearer token; without it, the secret `MEM0_HINDSIGHT_API_KEY` is used (how a kanban loop on a pool host gets it) |
 | `hindsight_key_refresh` | off | on a 401 the client reads `hindsight_api_key` from this file again and, if it differs, retries the call once: a rotated (or rolled back) key reaches a running gateway without a restart. Not when the file now names another host or bank |
 | `capture_drain_workers` | `1` | how many queued rows one process sends at once, a whole number from 1 to 8 (anything else logs a warning and runs 1); ignored on `backend: mem0` |
-| `supersedes_retires` | `false` | a correction forgets the fact it replaces ("Corrections" below); ignored on `backend: mem0` |
+| `supersedes_retires` | `false` | a correction forgets the one fact it names, never a whole statement of several ("Corrections" below); ignored on `backend: mem0` |
 | `hindsight_direct_delete_cap` | off | With keyed tools, direct deletes cannot use `force` to exceed `max_bulk` (default 25). Confirmed linked and filter deletes retain their review override. |
 | `hindsight_update` | off | with `hindsight_atomic_delete` and `destructive_tools_enabled`: `memory_update`, one memory's text edited in place ("Edit" below) |
 | `hindsight_curate` | off | forget and delete through the routes of our Hindsight fork: a single fact, `delete_linked`, by filter at any size, a wait for a running write (the four bullets from "One fact of a turn" below) |
@@ -413,10 +413,14 @@ The following destructive-tool behavior applies with `hindsight_atomic_delete` *
   `prefetch_rerank_gap` fail open until they are calibrated for it. This bullet holds for the read flip too.
 - **Corrections** (`memory_remember` with `supersedes`, the background reviewer's tool). By default the new fact is stored
   with the old text quoted in it and the old one stays live. With `supersedes_retires: true` the old one is forgotten,
-  after the new one can be found, when the text names exactly one stored memory of the same bank and agent: one fact (its
-  text, with or without the ` | When: ...` details), or one saved statement (what was saved, or its facts joined as a
-  search returns them), which goes with all its facts. Several matches, none, or the joined facts of a captured turn
-  change nothing, and the reply says so (`not_retired`). The hidden fact's reason is `[FORGOTTEN] superseded_by:<id of
+  after the new one can be found, when `supersedes` names exactly one fact of the same bank and agent: its `fact:` ID, its
+  text (with or without the ` | When: ...` details), or a saved statement that it is the only fact of. **A statement or
+  captured turn of several facts is never hidden whole**, named by what was saved or by its facts joined as a search returns
+  them: the correction may be about one of them only. That holds too when one fact is live and its others were hidden before.
+  The new fact is stored without the quote, the old ones stay live, and the reply has `not_retired` (why) and `live_facts`
+  (`id` and `memory` of each). The same call with the ID of the wrong one as `supersedes` hides that one and stores nothing
+  twice; for a second wrong one, call once more. Several matches or none change nothing either (`not_retired`). One fact
+  that holds two claims still goes whole. The hidden fact's reason is `[FORGOTTEN] superseded_by:<id of
   the new document>` (through the store's retire route also ` retired_by:<agent>`); `memory_forget` with `restore` and the id in `retired` brings it back. Each one counts as a forget
   against `max_forget_per_hour`. When a hide fails or gets no answer, every fact that it may have hidden is set back; if that
   fails too, `not_retired` and the ledger (`partial`) say that the old memory may be partly hidden, with its id.
@@ -677,7 +681,7 @@ the turn starts (`on_turn_start`) and the turn waits for it at most
 (and not done when the turn asks for it): no mem0 block this turn and one
 `mem0.prefetch_wait outcome=timeout elapsed_ms=...` line; the late result
 is dropped. `prefetch_grace_ms` (default 0 = off, at most 1000) lets such a turn wait that much longer, counted from the moment it
-stops waiting; an answer that comes in that time is used and its line says `outcome=ok ... grace=1`. The store is still told
+stops waiting; an answer that comes in that time is used and its line says `outcome=ok ... grace=1 ...`. The store is still told
 `prefetch_wait_s`. `prefetch_late_join` (default false) looks for the full answer beside a turn that went on without it, after a
 timeout, an error, an answer from keywords (`late=keywords`) or a search that was never sent (`busy`, `breaker_open`): the turn's next tool result carries it, without the memories the turn
 already has; an answer from keywords is handed over too, and the search goes on; when the turn ends, the search for it stops. It costs no wait and at most four more searches per such turn, and writes
@@ -687,7 +691,10 @@ the provider keeps no table of searches, so no other turn, session or caller can
 caller without a handle gets no block. A handle is used once; a result that is already done when
 its turn asks is used whatever its age. Every turn writes one `mem0.prefetch_wait` line with
 `outcome=` `ok`, `timeout`, `error`, `busy`, `breaker_open` or `gated reason=trivial|specificity`
-(query hash and length, never its text). At most 4 such searches run at once per provider; a turn
+(query hash and length, never its text). A turn that waited (`ok`, `timeout`, `error`) ends its line with `sent_ms=`
+and `recv_ms=` (from the search start until the request was sent and until the answer was read whole; `-` = not by then)
+and `woke_late_ms=` (how long after the time it asked for, grace included, the waiting turn ran again); a `timeout` also has
+`loadavg_1m=` and `threads=` (live threads of the process). At most 4 such searches run at once per provider; a turn
 that finds them all busy starts none and injects nothing. A search worker ends 30 s after it
 started whatever the store does (its sockets are shut down then). Only the turn that waits moves
 the circuit breaker: a search nobody waited for changes nothing. Unless `mem0_gbrain.text_chars` is set, the gbrain document block is
@@ -814,7 +821,7 @@ cannot be read goes to `hindsight-window-rejected.jsonl`, exit 1. A save keeps t
 `memory_remember` is skipped at the replay only when the same text is already stored; the near-duplicate skip is off,
 because no reviewer is there to answer it. With `supersedes_retires`, a held correction hides the old fact at the
 replay whatever the hourly cap says by then; if hiding fails the row stays held, and the next `close` only hides, without
-storing the correction again. When the old fact cannot be named (none, several, too common), the correction is stored and
+storing the correction again. When the old fact cannot be named (none, several, a statement of several facts, too common), the correction is stored and
 `close` prints how many, by reason.
 
 A window that runs out holds nothing more, and its rows wait for `close`; `status --check` (exit 2) and an ERROR at every

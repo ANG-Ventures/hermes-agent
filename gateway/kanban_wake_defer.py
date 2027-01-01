@@ -57,7 +57,7 @@ from typing import Any, Callable, Iterable, Optional
 from gateway import kanban_notify_suppress as _ns
 from gateway import kanban_wake_freshness as _fresh
 from gateway.inbound_record import off_loop
-from gateway.kanban_home_link import CHATS, ROUTES, held_wakes, wake_mode
+from gateway.kanban_home_link import CHATS, ROUTES, held_unread, held_wakes, wake_mode
 from gateway.wake import StoredRouteUnread
 from hermes_cli.kanban_identity import actor_evaluation
 from hermes_cli.kanban_db import HUMAN_REVIEWER_SENTINEL, SUBAGENT_AUTHOR_MARKER
@@ -151,10 +151,9 @@ class PendingWakes:
         self.ended = 0      # wakes whose board was archived or deleted
         self.unsaved = False
         # gateway/kanban_wake_window.py: the wakes that wait there (in this file too), when each chat last got one,
-        # when to ask a chat again that refused, the sends under way and the task that watches.
+        # the sends under way and the task that watches.
         self.window: list[dict] = []
         self.window_sent: dict[str, float] = {}
-        self.window_retry: dict[str, float] = {}
         self.window_sends: dict[str, Any] = {}
         self.window_watch: Any = None
         self.write_lock = threading.Lock()
@@ -777,12 +776,8 @@ async def _send_failed(runner, state, key, row, exc) -> bool:
 
 
 def _report_kept(runner, row, exc) -> None:
-    from hermes_cli.conversations import ConversationStoreUnavailable
-
-    for fault, store in ((StoredRouteUnread, ROUTES), (ConversationStoreUnavailable, CHATS)):
-        if isinstance(exc, fault):
-            held_wakes(runner, store).hold()       # said once for all of them
-            return
+    if held_unread(runner, exc):
+        return
     logger.warning("kanban wake deferred-fire failed for %s on %s/%s: %s; kept for retry",
                    row["task_id"], row["platform"], row["chat_id"], exc, exc_info=exc)
 

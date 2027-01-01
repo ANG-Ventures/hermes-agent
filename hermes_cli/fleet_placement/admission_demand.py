@@ -945,10 +945,9 @@ def _owner_uid(workload, root=None):
     try:
         return owner if type(owner) is int else pwd.getpwnam(owner).pw_uid
     except KeyError:
-        # t_d199e751: the table names the Studio's login. On a computer that has no such login (nas-stores: allocd
-        # runs as `ace`, read there 2026-12-31) the stores belong to whoever owns this fleet root, the login that
-        # provisioned it and runs its allocd; with the role there every /demand/publish and /demand/authorize
-        # answered 503. A login that IS on this computer is never replaced by this rule.
+        # t_d199e751: the table may name a login this computer does not have. Its stores then belong to whoever owns
+        # this fleet root, the login that provisioned it and runs its allocator; with no owner every /demand/publish
+        # and /demand/authorize answered 503. A login that IS on this computer is never replaced by this rule.
         try:
             return os.stat(_root(root)).st_uid
         except OSError:

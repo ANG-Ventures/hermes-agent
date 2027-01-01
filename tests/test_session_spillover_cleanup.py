@@ -215,7 +215,7 @@ def test_unreadable_db_fails_closed_keeps_files(_home):
     (_home / "state.db").write_bytes(b"this is not a sqlite database" * 100)
     aged = _spill(_home, "unknowable.txt", age_hours=49)
 
-    assert referenced_spillover_names(_home / "cache" / "spillover") is None
+    assert referenced_spillover_names(_home / "cache" / "spillover", ["unknowable.txt"]) is None
     assert cleanup_spillover_cache(max_age_hours=48) == 0
     assert aged.exists()
 

@@ -12,7 +12,7 @@ import secrets
 import sqlite3
 import time
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 _log = logging.getLogger(__name__)
 
@@ -97,6 +97,16 @@ def settle(conn: sqlite3.Connection, wake_id: str, *, expected_gen: int, state: 
                 "state NOT IN ('handled','dropped','dead')")
 
 
+def reopen_unstarted(conn: sqlite3.Connection, *, task_id: str, recipient: Optional[str],
+                     event_ids: Iterable[int]) -> None:
+    """A helper took the recipient's own row and never started: the wake is owed still. Its claim stays in ``detail``,
+    so no second helper starts. Only for events that the caller is about to deliver."""
+    conn.executemany("UPDATE owed_wakes SET state='owed', gen=gen+1, holder=NULL, holder_boot_id=NULL, outcome=NULL, "
+                     "updated_at=? WHERE task_id=? AND cause_event_id=? AND recipient=? AND state='handled' "
+                     "AND holder='boomerang' AND outcome='dispatch_failed'",
+                     [(int(time.time()), task_id, event_id, recipient) for event_id in event_ids])
+
+
 def open_for(conn: sqlite3.Connection, *, recipient: Optional[str] = None,
              task_id: Optional[str] = None) -> list[OwedWake]:
     """Oldest first."""
@@ -115,26 +125,27 @@ def _pending_rows(profile):
     """``rows``: the deferred payloads of *profile*. ``unread``: the boards that could not be asked; they cost the
     others nothing, and the caller asks again."""
     from hermes_cli import kanban_db as kb, kanban_db_connect as db
+    from hermes_cli.kanban_board_ref import swept
 
     rows, unread = [], []
-    for meta in kb.enumerating_each(kb.sweep_boards()):
+    for ref in swept(kb.sweep_boards()):
         try:
-            if not kb.kanban_db_path(meta["slug"]).exists():
+            if not ref.db_path.exists():
                 continue
-            with db.connect_closing(board=meta["slug"], readonly=True) as conn:
+            with db.connect_closing(board=ref, readonly=True) as conn:
                 if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='owed_wakes'").fetchone():
                     continue
                 details = conn.execute("SELECT id, detail FROM owed_wakes WHERE state IN ('deferred','claimed') "
                                        "AND detail IS NOT NULL").fetchall()
         except (OSError, sqlite3.Error, ValueError) as exc:
-            _log.warning("kanban wakes: deferred wakes of board %s not read: %s", meta["slug"], exc)
-            unread.append(str(meta["slug"]))
+            _log.warning("kanban wakes: deferred wakes of board %s not read: %s", ref.slug, exc)
+            unread.append(str(ref.slug))
             continue
         for wid, detail in details:
             try:
                 data = json.loads(detail)
             except ValueError as exc:
-                _log.warning("kanban wakes: payload of %s on board %s cannot be read: %s", wid, meta["slug"], exc)
+                _log.warning("kanban wakes: payload of %s on board %s cannot be read: %s", wid, ref.slug, exc)
                 continue
             if isinstance(data, dict) and data.get("gateway_profile") == profile and "pending" in data:
                 rows.append(data["pending"])
@@ -216,6 +227,8 @@ def gateway_op(action, board=None, **args):
             for event_id, kind in args["events"]:
                 owe(conn, task_id=args["task_id"], cause_event_id=event_id,
                     recipient=args["recipient"], trigger=kind)
+            reopen_unstarted(conn, task_id=args["task_id"], recipient=args["recipient"],
+                             event_ids=[event_id for event_id, _ in args["events"]])
         if action in ("owner", "take"):
             return _take(conn, action, **args)
         if action == "release":
@@ -277,9 +290,9 @@ def _save_pending(conn, *, row, profile, refs):
     for wid, gen, _ in refs:
         if not defer(conn, wid, expected_gen=gen, not_before=int(row["first_seen"]), reason=row["reason"]):
             raise RuntimeError("wake generation changed before defer")
-    detail = _json({"gateway_profile": profile, "pending": row})
-    for wid, gen, _ in row["wake_refs"]:
-        conn.execute("UPDATE owed_wakes SET detail=? WHERE id=? AND gen=? AND state='deferred'", (detail, wid, gen))
+    for wid, gen, _ in row["wake_refs"]:    # beside the claim of a helper that never started: no second one starts
+        conn.execute("UPDATE owed_wakes SET detail=json_set(COALESCE(detail, '{}'), '$.gateway_profile', ?, '$.pending', "
+                     "json(?)) WHERE id=? AND gen=? AND state='deferred'", (profile, _json(row), wid, gen))
 
 
 def _import_identity(conn, row):
@@ -384,7 +397,7 @@ def _boom_read(conn, *, profile, closed=None, events=None):
 
     def rows(where, *args):
         return [[wid, gen, n, json.loads(detail)] for wid, gen, n, detail in conn.execute(
-            "SELECT id,gen,attempts,detail FROM owed_wakes WHERE " + where
+            "SELECT id,gen,attempts,json_remove(detail,'$.pending') FROM owed_wakes WHERE " + where
             + " AND json_extract(detail,'$.gateway_profile')=?", (*args, profile))]
 
     if closed is not None:   # the rows of each of these events

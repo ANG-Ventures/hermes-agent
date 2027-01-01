@@ -53,6 +53,7 @@ def park_unknown_pins(conn, unknown: Mapping[str, str], *, dry_run: bool = False
     from hermes_cli import kanban_db as _kb
     from hermes_cli import kanban_db_dispatch as _kbd
     from hermes_cli import kanban_worker_pool as _kwp
+    from hermes_cli.kanban_records import one_card
 
     pending = {t: w for t, w in (unknown or {}).items() if w}
     _kbd._drop_foreign(conn, pending, default_assignee)
@@ -63,11 +64,14 @@ def park_unknown_pins(conn, unknown: Mapping[str, str], *, dry_run: bool = False
     parked = []
     for tid, word in pending.items():
         line = refusal_line(word, known, aliases)
-        if _kb.block_task(conn, tid, reason=line, kind="needs_input", require_unclaimed_ready=True):
+        blocked = None
+        with one_card(conn, tid, "unknown host pin"):
+            blocked = _kb.block_task(conn, tid, reason=line, kind="needs_input", require_unclaimed_ready=True)
+        if blocked:
             _kb.add_comment(conn, tid, AUTHOR, line)
             _kb._log.warning("kanban dispatch: card %s: unknown host pin %s, refused (needs_input)",
                              tid, word)
             parked.append(tid)
-        else:
+        elif blocked is not None:
             _kb._log.info("kanban dispatch: %s no longer ready+unclaimed; unknown-pin park skipped", tid)
     return parked

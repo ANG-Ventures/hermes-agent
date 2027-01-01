@@ -134,6 +134,10 @@ class ChatResends:
                 self.owed.setdefault(owed.key, []).append(owed)
         return [row[_OWED] for row in rows]
 
+    def unsettled(self, session_key: str) -> list[asyncio.Future]:
+        """The sends still owed to this conversation's chat."""
+        return [o.settled for rows in self.owed.values() for o in rows if o.row.get("session_key") == session_key]
+
     def fill(self, bot: Bot) -> None:
         """Start waiting chats of ``bot``, longest waiting first, up to the bound."""
         free = MAX_CONCURRENT_RESENDS - sum(key[:2] == bot for key in self.lines)

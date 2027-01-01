@@ -29,7 +29,7 @@ from tests.gateway.test_kanban_boomerang_wake_dispatch import (  # noqa: F401
     _REAL_ALIVE, _REAL_RUN_ENTRY, HANDED_OVER, HUMAN, _card, _claimed_entry, _claims, _config, _green, _human_handback,
     _kill, _mechanical_card, _reconcile, _resolved, _sub, _tick, _verdict, _worker_close, ah, env as wake_env,
 )
-from tests.gateway.test_kanban_boomerang_merge_hold import _comment
+from tests.gateway.test_kanban_boomerang_merge_hold import _comment, _post, _with_hold_rows
 
 
 @pytest.fixture
@@ -585,6 +585,29 @@ def test_a_merge_hold_posted_while_the_review_wake_waited_starts_no_child(execut
     assert executor["children_run"] == ran
     if not ran:
         assert len(executor["adapter"].handled) == 1
+
+
+@pytest.mark.parametrize("release, ran", [("    merge-hold: release", []),
+                                          ("merge-hold: release", ["own_repo_review_human"])])
+def test_an_indented_release_posted_while_the_review_wake_waited_starts_no_child(executor, release, ran):
+    """t_dfc0d893: the second classification asks the hold row too."""
+    _with_hold_rows(executor)
+    _green(executor, 3232)
+    card = _card(executor, title="card")
+    _human_handback(card, 3232)
+    with kb.connect_closing() as conn:
+        event_id = [e.id for e in kb.list_events(conn, card) if e.kind == "review_requested"][-1]
+    executor["action"] = "surface"
+
+    async def go():
+        await _wake(executor, executor["busy"], 100)
+        await _wake(executor, card, event_id, row="own_repo_review_human", kind="review_requested", text="handback")
+        for body in ("merge-hold: I read it first", release):
+            await asyncio.to_thread(_post, card, "apollo", body)
+        await _drain(executor)
+
+    asyncio.run(go())
+    assert executor["children_run"] == ran
 
 
 def _reports(env, *tids):

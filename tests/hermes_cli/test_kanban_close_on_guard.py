@@ -544,6 +544,7 @@ def test_runtime_built_stamp_through_the_cli_is_refused(operator_cli, tmp_path, 
     rc = kc.kanban_command(top.parse_args(["kanban", "comment", tid, "--author", "apollo", "--body-file", str(f)]))
     err = capsys.readouterr().err
     assert rc != 0 and "operator_approve.py" in err, err
+    assert "--by apollo/operator --caught <nothing|what your read caught>" in err, err
     assert _comments(tid) == []
 
 

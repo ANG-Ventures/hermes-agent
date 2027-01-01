@@ -181,3 +181,68 @@ def test_a_send_that_keeps_failing_is_tried_a_few_times_an_hour(env, gate, monke
 
     asyncio.run(an_hour())
     assert 3 <= len(tried) <= 15
+
+
+def test_a_timer_end_posted_as_a_line_leaves_a_receipt(env, gate, monkeypatch):  # health: allow F811 -- a pytest fixture
+    """t_ab4a0ffa: this line is the only word the chat gets of the timer. A failed send is no receipt."""
+    from tests.gateway.test_kanban_wake_rows import _event, _events, _rows
+
+    tid = _parked_card(env, assignee="human:apollo")
+    _event(tid, "schedule_elapsed")
+    _comment(env, tid, "another line, no timer")
+    send = env["adapter"].send
+
+    async def refuse(*a, **k):
+        raise RuntimeError("discord 503")
+
+    monkeypatch.setattr(env["adapter"], "send", refuse)
+    _tick(env)
+    assert _rows() == []
+    monkeypatch.setattr(env["adapter"], "send", send)
+    _tick(env)
+    assert len(_lines(env)) == 2
+    (row,) = _rows()
+    assert (row["card"], row["event"], row["kinds"], row["action"], row["chat"]) == (
+        tid, _events(tid, "schedule_elapsed")[0], ["schedule_elapsed"], "delivered", f"discord:{CHAT}")
+
+
+@pytest.mark.parametrize("fell_back, where", [(False, f"discord:{CHAT}:77"), (True, f"discord:{CHAT}")])
+def test_a_timer_line_names_where_it_was_sent_and_loads_no_profile(env, tmp_path, monkeypatch, fell_back, where):  # health: allow F811 -- a pytest fixture
+    """Prism b49bac82c5bb: the topic the line went to, not the row's. Prism e9147ea72cd4: the line is out, so a config
+    outage of the profile that sent it (a ``SystemExit``) may not reach the gateway's loop: no scope is loaded."""
+    from gateway import run as gateway_run
+    from tests.gateway.test_kanban_wake_rows import _rows
+    from hermes_cli.config_backend import ConfigBackendUnavailable
+
+    monkeypatch.setattr(oph._fresh, "_LOGGED", {})
+    sent, loaded = [], []
+
+    async def send(chat_id, text, metadata=None):
+        sent.append(metadata)
+        return SendResult(success=True, raw_response={"thread_fallback": fell_back})
+
+    def outage(home):
+        loaded.append(home)
+        raise ConfigBackendUnavailable("config backend down")
+
+    monkeypatch.setattr(env["adapter"], "send", send)
+    monkeypatch.setattr(gateway_run, "_load_profile_secret_scope", outage)
+    runner = env["runner"]
+    runner.config = GatewayConfig(multiplex_profiles=True)
+    runner._resolve_profile_home_for_source = lambda source: tmp_path / source.profile
+    sub = {"platform": "discord", "chat_id": CHAT, "thread_id": "", "delivery_metadata": {"thread_id": "77"},
+           "notifier_profile": "other"}
+    monkeypatch.setattr(oph, "_target", lambda *_: (env["adapter"], sub))
+    item = {"event_id": 7, "kind": "schedule_elapsed", "trigger": "schedule_elapsed", "event_ts": 1}
+    card = {"board": "default", "task_id": "t_0000abcd", "title": "t", "items": [item]}
+    assert asyncio.run(oph.post_lines(runner, card, {"subs": [sub]}, time.time())) == []
+    assert sent == [{"thread_id": "77"}] and loaded == []
+    (row,) = _rows()
+    assert (row["card"], row["event"], row["stage"], row["chat"], row["profile"]) == (
+        "t_0000abcd", 7, "line", where, "other")
+
+    def unwritable(*_):
+        raise RuntimeError("no row")
+
+    monkeypatch.setattr(oph._fresh, "log_line", unwritable)
+    assert asyncio.run(oph.post_lines(runner, card, {"subs": [sub]}, time.time())) == [], "sent once, never again"

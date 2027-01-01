@@ -418,6 +418,10 @@ gateway:
 - Any message, voice note, button tap, reaction, edit, typing or voice activity from him, in any chat, cancels every open question.
   Only platforms with an entry in `owner_ids` count. What he types in the desktop app, web dashboard, CLI or through
   the API server cancels nothing, unless it answers the question itself.
+- A question that the agent stopped waiting for (`agent.clarify_timeout`) still gets its text and call. An answer, or the
+  agent withdrawing the question, ends both.
+- A text or call that an agent sends him by hand through `get-ace-attention` cancels only the question it names: by the
+  ask id (`A47`), the same link or the same words. One that names no question, or another one, cancels nothing.
 - The call is placed only when the text was confirmed as received. At most 8 texts go out per day. Calls have no cap of their own.
 - Open questions are kept in memory: a restart forgets them ([filed asks](#open-asks-in-the-owners-inbox) are timed again). If a gateway on the host restarted or reconnected
   since the question, nothing is sent. While one is starting, does not report or is behind with reading, the text or call waits, at most 15
@@ -513,7 +517,7 @@ ask. Asks that do not block never text or call. The same rules apply: any activi
 nothing for an ask that is being timed when a gateway on the host reconnects or another gateway restarts. Only the
 gateway of the default profile does this. When it restarts itself, the 15 minutes of each open blocking ask start again
 once it listens, unless that ask was already texted, or was cancelled by any activity from him or a text or call by hand
-since the filing, the daily limit or the `OFF` file. An ask that a call read out
+about it since the filing, the daily limit or the `OFF` file. An ask that a call read out
 before its text gets only the text. It reads the ledger every 15 seconds for at most 2 seconds; while that fails, nothing is sent
 about filed asks. `reach` is read from the root `config.yaml` when the gateway starts, and needs `owner_ids`.
 

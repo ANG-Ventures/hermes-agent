@@ -987,5 +987,12 @@
    "placement:MirrorPlaced"
   ],
   "finding": "Card t_0147a99f: an observed message that finds the mirror lock held on the event loop is written at once, after its marker (which needs no lock: `MarkerFirst` holds), and only the look for the chat's computer waits for the lock on a thread a stopping gateway waits for. A gateway that is killed before that look leaves the marker and the row with no owed line: the models have the marker and the line as one step (`Mirror`, `MirrorPlaced`) and no action for a kill between them."
+ },
+ "placed write: gateway/session_note.py:_append -> host_pin.writing_outside_a_turn(home, entry.session_id)": {
+  "actions": [
+   "placement:Mirror",
+   "placement:MirrorPlaced"
+  ],
+  "finding": "Card t_56947415: a script's note is written as a delivery is, marker first. The models have one such writer (`Mirror`)."
  }
 }

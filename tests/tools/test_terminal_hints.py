@@ -7,7 +7,8 @@ from unittest.mock import patch as mock_patch
 import pytest
 
 from terminal_backends.environment_session_env import _wrap_command_script
-from tools.terminal_hints import annotate_failure, annotate_masked_success
+from tools import terminal_hints
+from tools.terminal_hints import annotate_failure, annotate_masked_success, process_limit_note
 
 
 class TestAnnotateFailureBasics:
@@ -263,3 +264,35 @@ class TestMaskedSuccess:
             )
             is None
         )
+
+
+class TestProcessLimit:
+    """A fork refused by the session's own process limit is named as that, with the numbers and the way to raise it."""
+
+    REFUSED = "bash: fork: retry: Resource temporarily unavailable"
+
+    def _session(self, tmp_path, monkeypatch, refused=3, limit="8192"):
+        own = open("/proc/self/cgroup", encoding="utf-8").read().strip().removeprefix("0::").strip("/")
+        scope = tmp_path / own
+        scope.mkdir(parents=True, exist_ok=True)
+        for name, value in (("pids.max", limit), ("pids.events", f"max {refused}"), ("pids.peak", "8192")):
+            (scope / name).write_text(value + "\n")
+        monkeypatch.setattr(terminal_hints, "_CGROUPS", tmp_path)
+        monkeypatch.setenv("HERMES_REAL_HOME", str(tmp_path))
+
+    @pytest.mark.platforms("linux")
+    def test_names_the_limit_the_count_and_the_raise_command(self, tmp_path, monkeypatch):
+        self._session(tmp_path, monkeypatch)
+        tool = tmp_path / ".hermes-worker/repo/scripts/worker-process-limit.py"
+        assert "raise" not in process_limit_note(self.REFUSED)      # no such tool on this machine
+        tool.parent.mkdir(parents=True)
+        tool.touch()
+        note = process_limit_note("x" * 9000 + self.REFUSED)        # a storm's own output comes first
+        assert "8192 processes" in note and "highest count 8192" in note and f"{tool} raise 16384" in note
+
+    @pytest.mark.platforms("linux")
+    @pytest.mark.parametrize("session, output", [
+        ({"refused": 0}, REFUSED), ({"limit": "max"}, REFUSED), ({}, "error: something else")])
+    def test_says_nothing_when_the_limit_was_not_the_cause(self, tmp_path, monkeypatch, session, output):
+        self._session(tmp_path, monkeypatch, **session)
+        assert process_limit_note(output) is None

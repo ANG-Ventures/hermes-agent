@@ -272,6 +272,8 @@ def spooled(runner: Any, fields: Any, source: Any, text: str) -> tuple:
     kept = wake_digest.as_reads(meta.get(wake_digest.KEPT_READS_KEY))
     names: list[str] = []
     _each(beside, names.append)
+    repeats = wake_digest.repeats(meta)
+    _each(repeats, names.append)
     turn_text = said_words(*said, *around, text)   # his words may hold a number the queued text lost to the mask
     copies = said_words(*said, prompt, steers, *(rec.get(k) for k in _SAID), *names, *kept)
     # A cached file is named as its sender named it; a transcribed clip has left ``media_urls`` but not his words.
@@ -289,13 +291,15 @@ def spooled(runner: Any, fields: Any, source: Any, text: str) -> tuple:
     if not (numbers or masked_before) or not masking_on(runner, source):
         return text, None if fields is None else out
     masked = mask_alike(text, turn_text, numbers=numbers, all_values=masked_before,
-                        json_quoting=not kept)   # the kept reads are cut from it: same length
+                        json_quoting=not (kept or repeats))   # a wake's copies are cut from it: same length
     hide = partial(mask_alike, turn=turn_text, numbers=numbers, all_values=masked_before)
     out.update({name: hide(held[name], json_quoting=True) for name in ("channel_context", "reply_to_text")
                 if isinstance(held.get(name), str)})
     if "whatsapp_native" in beside:
         out["metadata"] = {**meta, "whatsapp_native": _each(beside["whatsapp_native"], hide)}
     out.update({name: _each(beside[name], hide) for name in ("media_filenames", _KEPT_NAMES) if name in beside})
+    if repeats:
+        out["metadata"] = {**out["metadata"], **_each(repeats, hide), **wake_digest.masked_cards(meta, text, masked, hide)}
     if kept:
         out["metadata"] = {**out["metadata"], wake_digest.KEPT_READS_KEY: wake_digest.masked_reads(meta, text, masked, hide)}
     if held.get("media_urls"):
@@ -991,6 +995,30 @@ def sender_words(event: Any) -> tuple:
     his (a forward, a merged batch, an internal turn) and when nobody recorded them (t_21e40b88): an adapter or a
     constructor that says nothing gives no consent, and nothing reads ``event.text`` or the turn text instead."""
     return () if getattr(event, "internal", False) else _words(getattr(event, "_said", None))
+
+
+def sender_typed(event: Any) -> str | None:
+    """What the sender of *event* typed in it, and nothing heard in a clip: the same for the same message
+    however often it is transcribed (``fabric_turn._entry`` names a message by it). None when nothing is
+    recorded as his."""
+    recorded = None if getattr(event, "internal", False) else getattr(event, "_said", None)
+    return "\n".join(typed for typed, _clips, _heard in recorded) if recorded else None
+
+
+def follow_up_typed(event: Any) -> str | None:
+    """``sender_typed`` of a follow-up's *event*, else its text: a first turn of the same message is named by it too
+    (``title_user_message``). Called before the turn's preparation puts a transcript or a file into the text."""
+    typed = sender_typed(event)
+    return (getattr(event, "text", None) or None) if typed is None else typed
+
+
+def delivery_name(event: Any) -> str | None:
+    """*event*'s ``delivery_id``, told apart by how many files it brought. SimpleX hands on the caption alone when the
+    file is late, and Signal a message without the file it could not fetch; after a restart the whole message comes
+    under the same id, and that one was not run yet. Not in ``delivery_id`` itself: a typed ``/approve`` is used up by
+    it, with or without its file."""
+    delivery_id = getattr(event, "delivery_id", None)
+    return f"{delivery_id} with {len(event.media_urls)} files" if delivery_id and event.media_urls else delivery_id
 
 
 def _words(recorded: Any) -> tuple:

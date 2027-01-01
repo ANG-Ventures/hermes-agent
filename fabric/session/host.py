@@ -45,6 +45,13 @@ gateway has messages of, and that neither the central copy nor this home holds, 
 
 The home the gateway sends carries one shell hook, the pool host's gate, failing closed (``kanban_loop_stub.
 derive_config``). ``register_gate`` registers it before the first turn; a process that could not runs none.
+
+**A message runs here once.** The gateway names each message of a turn (``deliveries``: an id it keeps on disk
+across its own restart, and the text). The ids whose turn began here are kept in the profile home (``RAN_DIR``),
+written before the agent is asked. A gateway that was killed after its send cannot tell whether the message
+arrived, and sends it again: a message whose id is kept is left out of the turn, and a turn with no other message
+runs nothing and answers ``already_ran``; every answer names the ids it left out (``left_out``). A session process that was killed leaves the file: the next one here
+refuses the same id. An id is kept on the computer that began its turn, and does not move with the conversation.
 """
 from __future__ import annotations
 
@@ -81,6 +88,35 @@ logger = logging.getLogger(__name__)
 ROOT = "~/.hermes-worker/fabric"
 HOLD_EVERY_S = 5.0
 COPIED_WAIT_S = 60.0    # how long a leaving session waits for the sync loop to copy its last rows
+#: In the profile home: a file per session, a JSON list of the delivery ids whose turn began on this computer,
+#: oldest first. The newest ``RAN_KEPT`` are kept: the gateway sends again only what it still holds unsent.
+RAN_DIR = "fabric-ran"
+RAN_KEPT = 512
+
+
+def _ran_file(home: Path, session_id: str) -> Path:
+    return home / RAN_DIR / hashlib.sha256(session_id.encode()).hexdigest()
+
+
+def ran_before(home: Path, session_id: str) -> list[str]:
+    """The delivery ids of the session whose turn began on this computer."""
+    try:
+        return json.loads(_ran_file(home, session_id).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return []
+
+
+def note_ran(home: Path, session_id: str, ids: list[str]) -> None:
+    """The turn of *ids* begins: they are on disk before the agent is asked. Called under the session's turn
+    lock, so one writer; the file is replaced whole, so a kill leaves the old list or the new one."""
+    path = _ran_file(home, session_id)
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    fresh = path.with_name(path.name + ".new")
+    with open(fresh, "w", encoding="utf-8") as out:
+        json.dump([*ran_before(home, session_id), *ids][-RAN_KEPT:], out)
+        out.flush()
+        os.fsync(out.fileno())
+    os.replace(fresh, path)
 
 
 class SessionLink(Link):
@@ -399,6 +435,48 @@ class SessionHost:
         store = open_persistence(profile_scope(home=self.home))
         return [message.as_openai_message() for message in store.messages.read_conversation(session_id)]
 
+    def _repaired_history(self, session_id: str) -> tuple[list[dict], bool]:
+        """The stored rows as a turn that runs at the gateway reads them, and whether they end in a tool call a
+        kill left with no result. Such a call keeps its row and gets the "not known" result. The agent's repair
+        before a request drops a bare one (here too, where no result can be told), and the message before it is
+        the last row again.
+
+        The repair joins the row that closed a cut turn (``_close_unanswered``) to the row of its dropped calls,
+        which is not hidden: the placeholder would be a visible answer once the agent writes its rows back (a
+        compaction does). The joined row is the hidden placeholder again."""
+        from agent.agent_runtime_helpers_placeholders import _INTERRUPTED_PLACEHOLDER, hidden_interrupt_placeholder_row
+        from session_rules.turns import repair_message_sequence
+        history = self._history(session_id)
+        after_calls = bool(history and history[-1].get("tool_calls"))
+        repair_message_sequence(None, history, store_read=True)
+        for row in history:
+            if (row.get("role") == "assistant" and row.get("content") == _INTERRUPTED_PLACEHOLDER
+                    and not row.get("tool_calls")):
+                row.update(hidden_interrupt_placeholder_row())
+        return history, after_calls
+
+    def _close_unanswered(self, session_id: str, after_calls: bool) -> dict:
+        """The conversation ends in a message no turn answered: its turn was ended here (a kill, a stop) before
+        an answer was a row. The turn that begins has a message of its own, and the agent joins user rows that
+        follow one another: the provider would be asked the old message again as part of the new one, though it
+        is left out of the turn. The row a stopped turn of the agent ends with is written after it (hidden; the
+        model is sent its placeholder). That row, as read back. A turn with no message of its own (the one a
+        restart resumes) goes on with the unanswered one, as before.
+
+        ``after_calls``: the stored rows end in tool calls a kill left with no result, and this row is stored
+        after them. Every later read joins the two assistant rows and drops the calls; a row with nothing else
+        is dropped whole, and the two messages follow one another again. The placeholder is then its content
+        too, which the join keeps (a row of that content is one the agent's replay knows); ``_repaired_history``
+        hides the joined row again."""
+        from agent.agent_runtime_helpers_placeholders import hidden_interrupt_placeholder_row
+        from persistence.conversation.messages import NewMessage
+        from persistence_assembly import open_persistence, profile_scope
+        row = {**hidden_interrupt_placeholder_row(), "finish_reason": "interrupted"}
+        if after_calls:
+            row["content"] = row["api_content"]
+        open_persistence(profile_scope(home=self.home)).messages.append(session_id, NewMessage.from_live(row))
+        return self._history(session_id)[-1]
+
     def _retain_refused(self, session_id: str, boundary_row_id: Optional[int]) -> None:
         """The provider refused the turn. The agent wrote its user row before that, and the owner of the transcript
         takes the turn out of what the model is sent (kept for display), as the gateway does for a turn it runs: a
@@ -454,19 +532,37 @@ class SessionHost:
             self.fence.stopped.pop(session_id, None)
             self.fence.agents[session_id] = agent
             try:
+                # The messages of the turn whose turn did not begin here before: a gateway that was killed after
+                # its send sends the message again, and it is not run a second time.
+                named = message.get("deliveries") or []
+                began = set(ran_before(self.home, session_id))
+                new = [delivery for delivery in named if delivery["id"] not in began]
                 if message["turn"] in self.stops:    # stopped while the conversation was pulled
                     ran = {"interrupted": True}
+                elif named and not new:
+                    logger.warning("fabric session %s: every message of the turn began here before; nothing ran",
+                                   session_id)
+                    ran = {"already_ran": True}
                 else:
-                    ran = agent.run_conversation(user_message=message["message"],
-                                                 conversation_history=self._history(session_id))
+                    history, after_calls = self._repaired_history(session_id)
+                    # After the rows as repaired, not as stored: a dropped call leaves the message before it last.
+                    if new and history and history[-1].get("role") == "user":
+                        history.append(self._close_unanswered(session_id, after_calls))
+                    if new:     # the last step before the agent: a turn that fails before it began nothing
+                        note_ran(self.home, session_id, [delivery["id"] for delivery in new])
+                    ran = agent.run_conversation(
+                        user_message="\n\n".join(delivery["message"] for delivery in new) if new else message["message"],
+                        conversation_history=history)
             finally:
                 self.fence.agents.pop(session_id, None)
             if ran.get("failure_reason") == "content_policy_blocked":
                 self._retain_refused(session_id, ran.get("refused_turn_boundary_row_id"))
             result = {name: ran.get(name) for name in ("api_calls", "completed", "interrupted", "failed", "error",
                                                        "failure_reason", "compression_exhausted",
-                                                       "context_overflow")}
-            result.update(pulled=pulled, stopped=self.fence.stopped.pop(session_id, None))
+                                                       "context_overflow", "already_ran")}
+            # ``left_out``: the turn's verdict is not of these messages (the gateway's cleanup after a refusal).
+            result.update(pulled=pulled, stopped=self.fence.stopped.pop(session_id, None),
+                          left_out=[delivery["id"] for delivery in named if delivery not in new])
             reply = ran.get("final_response") or ""
             if reply and not ran.get("interrupted") and self.lease.may_work(session_id):
                 action = {"op": "send", "session_id": session_id, "message_uid": message["turn"], "part": 0,
@@ -565,9 +661,10 @@ def main() -> None:
 
 
 def install_views(start: Mapping[str, Any]) -> None:
-    """The gateway's model slots, model facts and usage registry, where this process's resolver reads them (``HERMES_HOME`` is
-    set)."""
+    """The gateway's model slots, model facts, lane plugin views and usage registry, where this process's resolver and
+    plugins read them (``HERMES_HOME`` is set)."""
     from hermes_cli.kanban_loop_remote import REGISTRY
+    from hermes_cli.model_registry import PLUGIN_VIEWS
     from hermes_constants import get_default_hermes_root, get_hermes_home
     root = get_default_hermes_root()
     if root != get_hermes_home():     # these files would replace this computer's own (Prism e72793d64ea1)
@@ -579,6 +676,11 @@ def install_views(start: Mapping[str, Any]) -> None:
     _replace(config / "model-slots.json", json.dumps({"slots": start["slots"]}))
     # Also when empty: an earlier start's file is still here (Prism 9d1d2f2b5e86).
     _replace(config / "model-meta.json", json.dumps({"models": start.get("meta") or {}}))
+    for name in PLUGIN_VIEWS:
+        if view := start.get("plugin_views", {}).get(name):
+            _replace(config / name, json.dumps(view))
+        else:       # an earlier start's file; without one the lane plugins use their own lists
+            (config / name).unlink(missing_ok=True)
     if start["registry"]:
         _replace(config / REGISTRY, start["registry"])
         os.environ["HERMES_USAGE_REGISTRY"] = str(config / REGISTRY)

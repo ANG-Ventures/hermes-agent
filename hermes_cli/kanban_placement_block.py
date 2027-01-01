@@ -30,6 +30,7 @@ import time
 from typing import List, Optional, Tuple
 
 from hermes_cli import kanban_placement_reasons as _pr
+from hermes_cli.kanban_records import one_card
 
 REROUTED_EVENT = _pr.PLACEMENT_REROUTED_EVENT
 UNROUTABLE_EVENT = "placement_unroutable"
@@ -374,7 +375,10 @@ def reroute_placement_blocks(conn, pool, *, now: Optional[int] = None,
                     f"host: the next run makes a task-private clone in its scratch workspace, so this card "
                     f"is back in the queue with NO host pin (t_dde97120). Once only: a second capability "
                     f"block pages #alerts instead. Reason was: {str(blk.get('reason') or '')[:300]}")
-            if not _kb.unblock_task(conn, tid, comment=(AUTHOR, note, None, None)):
+            unblocked = False
+            with one_card(conn, tid, "placement re-route"):
+                unblocked = _kb.unblock_task(conn, tid, comment=(AUTHOR, note, None, None))
+            if not unblocked:
                 continue
             with _kb.write_txn(conn):
                 _kb._append_event(conn, tid, REROUTED_EVENT, {"from_host": placed_host, "to_host": None,
@@ -430,7 +434,8 @@ def reroute_placement_blocks(conn, pool, *, now: Optional[int] = None,
                 _kb.sync_body(conn, tid, new_body)
         unblocked = False
         try:
-            unblocked = _kb.unblock_task(conn, tid, comment=(AUTHOR, note, None, None))
+            with one_card(conn, tid, "placement re-route"):
+                unblocked = _kb.unblock_task(conn, tid, comment=(AUTHOR, note, None, None))
         finally:
             if not unblocked:
                 with _kb.write_txn(conn):

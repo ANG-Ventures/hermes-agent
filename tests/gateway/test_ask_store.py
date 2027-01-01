@@ -429,7 +429,7 @@ async def test_a_failed_row_for_a_question_nobody_is_reached_about_keeps_the_oth
 async def test_a_failed_row_for_a_dropped_question_does_not_stop_the_tick(fleet, monkeypatch):
     """Raised out of ``tick``, it would restart the watcher, which forgets every question."""
     await _blocking(fleet, "Ship?")
-    fleet.door_row("text", "by hand")  # drops "Ship?" at the next tick; "Pay?" is asked after it
+    fleet.door_row("text", "Ship?")  # a hand text about "Ship?" drops it at the next tick; "Pay?" keeps its timer
     fleet.clock.now += 1
     adapter, call = _chat("other", user_id=OWNER)
     await _ask(adapter, call, {**QUESTION, "question": "Pay?", "blocking": True}, key="other")

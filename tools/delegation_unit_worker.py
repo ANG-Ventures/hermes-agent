@@ -28,6 +28,8 @@ import traceback
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
+import psutil
+
 from agent.execution import enter_process_from_env
 from agent.subagents.auth_lock_retry import with_auth_lock_retry
 from agent.subagents.redaction import stored_error
@@ -45,6 +47,20 @@ SIGNAL_RECORD_SECONDS = 4.0
 
 def _log(msg: str) -> None:
     print(f"[delegation-unit] {msg}", flush=True)
+
+
+class _StartSteps:
+    """One line in the card's log per step between this process's start and its first child, with its seconds.
+
+    The step a stuck unit is in is the one after the last line (t_1e682de4: 17 minutes without a line)."""
+
+    def __init__(self, since: Optional[float] = None) -> None:
+        self._since = self._last = time.time() if since is None else since
+
+    def done(self, step: str) -> None:
+        now = time.time()
+        _log(f"start step={step} seconds={now - self._last:.1f} total={now - self._since:.1f}")
+        self._last = now
 
 
 def _kb():
@@ -382,12 +398,13 @@ def _fail(store: Any, delegation_id: str, attempt_id: str, error: str, home: Pat
 
 def run(*, runner_factory: Optional[Callable[[Dict[str, Any], Any], Callable[[], Any]]] = None,
         parent_factory: Optional[Callable[[Dict[str, Any]], Any]] = None,
-        code_moved: Optional[str] = None) -> int:
+        code_moved: Optional[str] = None, steps: Optional[_StartSteps] = None) -> int:
     """The runner body. ``runner_factory`` / ``parent_factory`` are test seams. ``code_moved``: the refusal
     ``delegation_code_pin.pin_code`` returned; the unit fails once with it and no parent or child is built."""
     from agent.delegation_context import claim_kanban_worker_authority
     from tools import async_delegation_store as store
 
+    steps = steps or _StartSteps()
     claim_kanban_worker_authority()
     enter_process_from_env("delegation_unit")  # the CLI entered it as a plain worker
     task_id = os.environ.get("HERMES_KANBAN_TASK") or ""
@@ -395,6 +412,7 @@ def run(*, runner_factory: Optional[Callable[[Dict[str, Any], Any], Callable[[],
         _log("HERMES_KANBAN_TASK is not set; this command is spawned by the kanban dispatcher only")
         return 2
     body, record = read_unit(task_id)
+    steps.done("read_card")
     delegation_id, attempt_id = body["delegation_id"], body["attempt_id"]
     home = Path(body.get("profile_home") or os.environ.get("HERMES_HOME") or "")
     if record is None:
@@ -423,7 +441,13 @@ def run(*, runner_factory: Optional[Callable[[Dict[str, Any], Any], Callable[[],
     from hermes_cli.cron import _restore_signal_handlers
 
     child_hosts: list = []  # where each child's commands ran; the card's run names only this process's host
-    delegate_pool_placement.child_host_recorder = child_hosts.append
+
+    def _child_placed(outcome: Any) -> None:
+        child_hosts.append(outcome)
+        if child_hosts[0] is outcome:  # children are placed in parallel; one line, for the first
+            steps.done("first_child")  # built, and its host leased; its turn starts next
+
+    delegate_pool_placement.child_host_recorder = _child_placed
     replaced = _record_lanes_on_signal(parent_box)
     try:
         _isolate_process_checkpoint(task_id)
@@ -433,8 +457,10 @@ def run(*, runner_factory: Optional[Callable[[Dict[str, Any], Any], Callable[[],
 
         GatewayStartupMixin._register_config_hooks(
             "shell-hook/webhook registration failed in delegation unit worker", level=logging.WARNING)
+        steps.done("hooks")
         parent = (parent_factory or build_parent)(record)
         parent_box["parent"] = parent
+        steps.done("parent")
         if beat.cancelled.is_set():
             _cancel()
         if runner_factory is not None:
@@ -451,6 +477,7 @@ def run(*, runner_factory: Optional[Callable[[Dict[str, Any], Any], Callable[[],
             session_db = _acquire_session_db(attempt_id, record.get("route"))
             bind_parent_store(parent, session_db)
             setattr(parent, "_end_session_on_close", False)
+            steps.done("session_store")
         try:
             raw = runner()
         finally:
@@ -504,9 +531,10 @@ def _mirror(payload: Dict[str, Any], result: Dict[str, Any], home: Path) -> None
         reset_hermes_home_override(token)
 
 
-def main(argv: Optional[list] = None, *, code_moved: Optional[str] = None) -> int:
+def main(argv: Optional[list] = None, *, code_moved: Optional[str] = None,
+         steps: Optional[_StartSteps] = None) -> int:
     try:
-        return run(code_moved=code_moved)
+        return run(code_moved=code_moved, steps=steps)
     except Exception as exc:  # noqa: BLE001 -- before step 2: nothing to fail, never requeue
         _log(f"setup failed: {type(exc).__name__}: {exc}")
         return 0
@@ -516,10 +544,13 @@ def cmd_delegation_unit(args) -> int:
     """``hermes -p <profile> delegation-unit`` (hidden)."""
     from tools.delegation_code_pin import pin_code
 
+    steps = _StartSteps(psutil.Process().create_time())
+    steps.done("cli")
     code_moved = pin_code(restart_env=launch_environ())  # the next start applies the profile's env files itself
+    steps.done("load_code")
     if code_moved:
         _log(code_moved)  # also the card log's tail, should the mixed code fail to write the result
-    return main(code_moved=code_moved)
+    return main(code_moved=code_moved, steps=steps)
 
 
 if __name__ == "__main__":  # pragma: no cover

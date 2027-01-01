@@ -1,12 +1,13 @@
 """D1 A6: exercise the CLI, the hold reader and the actual snapshot restore."""
 import json
+import re
 import sqlite3
 import time
 from contextlib import closing
 
 import pytest
 
-from hermes_cli import kanban_db as kb, kanban_journal, kanban_open_pr
+from hermes_cli import kanban_after_merge, kanban_db as kb, kanban_event_status, kanban_journal, kanban_open_pr
 from hermes_cli import kanban_journal_replay, kanban_records_pr_state as state
 from tests.hermes_cli import kanban_records_board as boards
 from tests.hermes_cli.test_kanban_records_pr_state import A, B, PR, held, stamp
@@ -17,7 +18,7 @@ from tests.hermes_cli.test_kanban_records_prs import _cli
 def board(tmp_path, monkeypatch):
     boards.isolate(tmp_path, monkeypatch)
     monkeypatch.setattr(kanban_open_pr, 'query_pr_state', lambda repo, number: {'state': 'MERGED'})
-    with kb.connect_closing() as c:
+    with boards.older_writers(), kb.connect_closing() as c:   # what a rebuild is for: history no writer recorded
         yield c, kb.create_task(c, title='old')
 
 
@@ -558,7 +559,7 @@ class GitHub:
     def query(self, repo, number):
         self.asked.append(number)
         state = self.answer(number)
-        return state and {'state': state}
+        return state and {'state': state, **({'merged_at': '1970-01-01T00:00:09Z'} if state == 'MERGED' else {})}
 
 
 def owned(c, numbers, status='done', closed=None):
@@ -666,7 +667,7 @@ def test_interrupted_run_on_a_copy_resumes(board, tmp_path, monkeypatch, capsys)
 def test_old_answer_is_reused_only_for_a_merged_pr(board, monkeypatch):
     c, _ = board
     owned(c, [20, 21])
-    old = [dict(repo='ang-ventures/hermes-agent', number=n, state=state, at=1) for n, state in ((20, 'MERGED'), (21, 'OPEN'))]
+    old = [dict(repo='ang-ventures/hermes-agent', number=n, state=state, merged_at='1970-01-01T00:00:09Z', at=1) for n, state in ((20, 'MERGED'), (21, 'OPEN'))]
     path = kb.kanban_db_path()
     path.with_name(path.name + '.pr-lookups.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in old))
     github = GitHub(monkeypatch)
@@ -1420,6 +1421,59 @@ def test_undo_takes_no_verdict_of_before_an_older_rebuild_s_note_for_live_work(b
     assert [r[0] for r in c.execute('SELECT outcome FROM review_cycles')] == ['withdrawn']
 
 
+def _follow(out, tid, start='blocked reviews with no history left'):
+    """Run the commands a line of the report prints for the card, as they are printed."""
+    line = next(x for x in out.splitlines() if x.startswith(start))
+    assert line.endswith(f': 1 {tid}')
+    for command in re.findall("'([^']*)'", line):
+        for name, value in (('<id>', tid), ('<builder>', 'builder-b'), ('<who>', 'reviewer-a')):
+            command = command.replace(name, value)
+        assert _cli(*command.removeprefix('hermes kanban ').split()) == 0, command
+
+
+@pytest.mark.parametrize('policy', ['all', 'milestone_only'])
+@pytest.mark.parametrize('kinds', [(), ('blocks',), ('blocks', 'after-merge')])
+def test_the_printed_commands_restore_a_blocked_review_with_no_history_left(board, tmp_path, capsys, policy, kinds):
+    c, other = board
+    with (tmp_path / '.hermes' / 'config.yaml').open('a', encoding='utf-8') as config:
+        config.write(f'kanban:\n  review_policy: {policy}\n')
+    assert kb.configured_review_policy() == policy
+    tid = _park(c, 'needs_input')
+    parents = [kb.create_task(c, title='parent', assignee='worker') for _ in kinds]
+    for parent, kind in zip(parents, kinds):
+        kb.link_tasks(c, parent, tid, kind=kind)
+        kb.edit_task(c, parent, body=f'Follow-up: {tid}')   # such a link could not be made again (Prism 32740f7b75ae)
+    kb.link_tasks(c, other, tid, kind='derived-from')   # holds nothing
+    before = kb.parent_links(c, tid)
+    c.execute("DELETE FROM task_events WHERE kind='blocked'")
+    assert rebuild('--open-cards') == 0
+    out, behind = capsys.readouterr().out, 'of these, still held by a parent'
+    assert (behind in out) == bool(parents)
+    if parents:
+        _follow(out, tid, behind)
+        assert kb.parent_links(c, tid) == before
+        assert 'only when a new run no longer names the card here' in out
+        for parent, kind in zip(parents, kinds):
+            pr = {'pr_url': 'https://github.com/ANG-Ventures/hermes-agent/pull/7'} if kind == 'after-merge' else None
+            assert kb.complete_task(c, parent, summary='done', metadata=pr)
+            assert kb.get_task(c, parent).status == 'done'
+        if 'after-merge' in kinds:   # every parent is done, but the merge still holds the card (Prism f1362ed7a116)
+            assert rebuild('--open-cards') == 0
+            assert behind in capsys.readouterr().out
+            merged = kanban_after_merge.release_merged_edges(c, query_fn=lambda repo, number: {'state': 'MERGED'})
+            assert merged == [(parents[-1], tid)]
+        kb.recompute_ready(c)
+        assert kb.get_task(c, tid).status == 'blocked'   # it waits for the steps, and the report still names it
+        assert rebuild('--open-cards') == 0
+        out = capsys.readouterr().out
+        assert behind not in out
+    _follow(out, tid)
+    card = kb.get_task(c, tid)
+    assert (card.status, card.assignee) == ('review', 'reviewer-a')
+    assert rebuild('--open-cards') == 0
+    assert "--reviewer <who>'): 0\n" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize('claimed', [False, True])
 @pytest.mark.parametrize('tripped', [False, True])
 def test_a_blocked_review_with_a_pruned_block_event_is_listed(board, tmp_path, capsys, claimed, tripped):
@@ -1447,8 +1501,7 @@ def test_a_blocked_review_with_a_pruned_block_event_is_listed(board, tmp_path, c
         assert 'unblock them first: 0\n' in out and f"--reviewer <who>'): 1 {tid}\n" in out
         assert not c.execute('SELECT 1 FROM review_cycles').fetchone()
     # What the report says to do puts the review back, so the switch finds it.
-    assert kb.assign_task(c, tid, 'builder-b') and kb.unblock_task(c, tid)
-    _review(c, tid, reviewer='reviewer-a')
+    _follow(out, tid)
     assert rebuild('--open-cards', '--apply') == 0
     assert "--reviewer <who>'): 0\n" in capsys.readouterr().out
     boards.switch(tmp_path / '.hermes', reviews='on')
@@ -1729,13 +1782,21 @@ def test_rebuild_reads_a_line_without_its_child_by_the_pr_the_card_had_then(boar
     assert [tuple(r) for r in c.execute('SELECT repo,number,to_number FROM pr_links')] == [('ang-ventures/hermes-agent', 11, 7)]
 
 
-@pytest.mark.parametrize('reason, waits', [('merged', []), ('superseded', [(12, 7)])])
+@pytest.mark.parametrize('reason, waits', [('merged', []), ('superseded', [(12, 7)]), ('reassigned', [(12, 7)]),
+                                           ('reassigned, given back, merged', []),
+                                           ('reassigned, #13 merged, given back, reassigned', [])])
 def test_only_a_replacement_takes_up_the_wait_of_an_ended_pr(board, monkeypatch, reason, waits):
     """0f58c67968cb: a line without its child was given to the one PR still open, although #11 was its child."""
     c, tid = board
     monkeypatch.setattr(kanban_open_pr, 'query_pr_state', lambda repo, number: {'state': 'OPEN'})
     linked(c, tid, 11, at=5)
-    c.execute('UPDATE card_prs SET ended_at=20,end_reason=?', (reason,))
+    c.execute('UPDATE card_prs SET ended_at=20,end_reason=?', (reason.split(',')[0],))
+    if '#13' in reason:   # 50154fb20868: #13 took the line up, and its merge spent it
+        linked(c, tid, 13, at=20)
+        c.execute("UPDATE card_prs SET ended_at=21,end_reason='merged' WHERE ended_at IS NULL")
+    if 'given back' in reason:
+        linked(c, tid, 11, at=22)
+        c.execute('UPDATE card_prs SET ended_at=25,end_reason=? WHERE ended_at IS NULL', (reason.split(', ')[-1],))
     linked(c, tid, 12, at=30)
     c.execute("INSERT INTO card_prs(task_id,repo,number,role,source,created_at) VALUES(?,'acme/other',20,'implements','opened',30)", (tid,))
     post(c, tid, 'lands-after: #7')   # at 10
@@ -1875,3 +1936,350 @@ def test_pr_link_gives_the_card_the_pr_when_it_runs(board, monkeypatch, source, 
     post(c, tid, 'lands-after: #7')   # at 10
     assert rebuild('--apply') == 0
     assert [tuple(r) for r in c.execute('SELECT number,to_number FROM pr_links')] == waits
+
+
+def test_a_merged_answer_kept_without_its_time_is_asked_again(board, monkeypatch):
+    """e5455cf2c513: kept by an older build. The PR then seemed to end at the rebuild, so it was the line's child."""
+    c, tid = board
+    path = kb.kanban_db_path()
+    old = dict(repo='ang-ventures/hermes-agent', number=11, state='MERGED', at=int(time.time()))
+    path.with_name(path.name + '.pr-lookups.jsonl').write_text(json.dumps(old) + '\n')
+    merged(monkeypatch, 11, 7)
+    ran(c, tid, 1, own_prs=[PR])
+    ran(c, tid, 5, own_prs=[OLD])
+    post(c, tid, 'lands-after: #7')   # at 10
+    assert rebuild('--apply') == 0
+    assert [tuple(r) for r in c.execute('SELECT number,to_number FROM pr_links')] == [(12, 7)]
+
+
+@pytest.mark.parametrize('given, waits', [(12, [(20, 7)]), (16, [(20, 7)]), (30, [])])
+def test_a_stack_line_counts_for_each_pr_given_before_its_prs_had_merged(board, monkeypatch, given, waits):
+    """d6e67278d841: once #10 and #11 had merged, the line gave no PR a wait, whenever the card got it."""
+    c, tid = board
+    at = {10: 15, 11: 18}
+    monkeypatch.setattr(kanban_open_pr, 'query_pr_state', lambda repo, n: {
+        'state': 'MERGED', 'merged_at': f'1970-01-01T00:00:{at[n]}Z'} if n in at else {'state': 'OPEN'})
+    ran(c, tid, 1, own_prs=[PR, PR[:-2] + '10'])
+    ran(c, tid, given, own_prs=[PR[:-2] + '20'])
+    ran(c, tid, 40, own_prs=[PR[:-2] + '30'])   # never gets it
+    post(c, tid, f'stacked-on: #7@{A}')   # at 10
+    assert rebuild('--apply') == 0
+    assert [tuple(r) for r in c.execute('SELECT number,to_number FROM pr_links')] == waits
+
+
+@pytest.mark.parametrize('parks, waits', [
+    ([(20, 11, 13)], [(13, 7)]),                  # #12 came in the same second
+    ([(20, 11, 13), (25, 13, 12)], [(12, 7)]),    # replaced twice
+    ([(5, 11, 12), (20, 11, 13)], [(13, 7)]),     # the park from before the line is not about it
+    ([(20, 11, 21)], []),                         # another card's PR
+    ([(20, 11, 7)], []),                          # by the parent itself
+    ([(20, 11, 14), (20, 14, 11)], []),           # to and fro, and the card has neither any more
+])
+def test_the_wait_goes_to_the_successor_the_park_named(board, monkeypatch, parks, waits):
+    """0f58c67968cb: the wait went to the only PR of that time, or to none, although the event names one."""
+    c, tid = board
+    monkeypatch.setattr(kanban_open_pr, 'query_pr_state', lambda repo, number: {'state': 'OPEN'})
+    linked(c, tid, 11, at=5)
+    gone = {closed: at for at, closed, _ in parks}
+    for number in (12, 13):
+        linked(c, tid, number, at=20)
+    if 14 in gone:
+        linked(c, tid, 14, at=20)
+    for number, at in gone.items():
+        c.execute("UPDATE card_prs SET ended_at=?,end_reason='superseded' WHERE number=?", (at, number))
+    for at, closed, successor in parks:
+        event(c, tid, 'routed_pr_superseded', at, targets=[dict(closed=PR[:-2] + str(closed), successor=PR[:-2] + str(successor))])
+    post(c, tid, 'lands-after: #7')   # at 10
+    assert rebuild('--apply') == 0
+    assert [tuple(r) for r in c.execute('SELECT number,to_number FROM pr_links')] == waits
+
+
+@pytest.mark.parametrize('line', ['lands-after: #7', f'stacked-on: #7@{A}'])
+@pytest.mark.parametrize('source', ['handback', 'verb'])
+@pytest.mark.parametrize('at, waits', [(7, [(12, 7)]), (15, [])])
+def test_a_recorded_pr_that_has_merged_since_is_not_the_child(board, monkeypatch, line, source, at, waits):
+    """65f7ef9982c5: GitHub was asked only about PRs without a row, so a recorded one looked open for ever."""
+    c, tid = board
+    merged(monkeypatch, 11, at)
+    linked(c, tid, 11, source=source)
+    linked(c, tid, 12, at=5 if at == 7 else 20)
+    before = links(c)
+    post(c, tid, line)   # at 10
+    assert rebuild('--apply') == 0
+    assert [tuple(r) for r in c.execute('SELECT number,to_number FROM pr_links')] == waits
+    assert links(c) == before   # who has the PR stays as it was recorded
+
+
+@pytest.mark.parametrize('line', ['lands-after: #7', f'stacked-on: #7@{A}'])
+@pytest.mark.parametrize('at, ended, reason, given, waits', [
+    (15, 20, 'reassigned', 30, []),          # Prism 8080641b8f08: its merge spent the line before it was given away
+    (25, 20, 'reassigned', 30, [(12, 7)]),   # merged on the other card
+    (7, 40, 'merged', 5, [(12, 7)]),         # Prism a20af8479e98: an older rebuild ended it at its own time
+])
+def test_a_merge_before_the_recorded_end_counts_from_its_own_time(board, monkeypatch, line, at, ended, reason, given, waits):
+    c, tid = board
+    merged(monkeypatch, 11, at)
+    linked(c, tid, 11, at=5)
+    c.execute('UPDATE card_prs SET ended_at=?,end_reason=?', (ended, reason))
+    linked(c, tid, 12, at=given)
+    before = links(c)
+    post(c, tid, line)   # at 10
+    assert rebuild('--apply') == 0
+    assert [tuple(r) for r in c.execute('SELECT number,to_number FROM pr_links')] == waits
+    assert links(c) == before
+
+
+def test_the_answers_about_recorded_prs_are_asked_only_for_cards_with_a_line(board, monkeypatch):
+    c, tid = board
+    github = GitHub(monkeypatch)
+    linked(c, tid, 11)
+    linked(c, kb.create_task(c, title='no line'), 12)
+    post(c, tid, 'lands-after: #7')
+    assert rebuild('--rate', '6000') == 0
+    assert github.asked == [11]
+
+
+@pytest.mark.parametrize('back, others, waits', [
+    (30, [12], [(12, 7)]),        # Prism e0502453e723: the row of the second time hid the first one's successor
+    (8, [12, 13], []),            # parked and given back before the line: that park is not about it
+])
+def test_the_first_time_a_pr_left_after_the_line_says_who_is_next(board, monkeypatch, back, others, waits):
+    c, tid = board
+    monkeypatch.setattr(kanban_open_pr, 'query_pr_state', lambda repo, number: {'state': 'OPEN'})
+    linked(c, tid, 11, at=5)
+    c.execute("UPDATE card_prs SET ended_at=?,end_reason='superseded'", (back - 2,))
+    event(c, tid, 'routed_pr_superseded', back - 2, targets=[dict(closed=PR, successor=PR[:-2] + '12')])
+    linked(c, tid, 11, at=back)
+    c.execute("UPDATE card_prs SET ended_at=40,end_reason='reassigned' WHERE ended_at IS NULL")
+    for number in others:
+        linked(c, tid, number, at=back - 2 if back == 30 else 40)
+    post(c, tid, 'lands-after: #7')   # at 10
+    assert rebuild('--apply') == 0
+    assert [tuple(r) for r in c.execute('SELECT number,to_number FROM pr_links')] == waits
+
+
+def test_the_wait_follows_a_named_successor_through_another_repo(board, monkeypatch):
+    """Prism 1a7e4819f548: the search went on in the repo of the line only, so the second park was not seen."""
+    c, tid = board
+    monkeypatch.setattr(kanban_open_pr, 'query_pr_state', lambda repo, number: {'state': 'OPEN'})
+    home = 'ANG-Ventures/hermes-home#13'
+    linked(c, tid, 11, at=5)
+    c.execute("UPDATE card_prs SET ended_at=20,end_reason='superseded'")
+    c.execute("INSERT INTO card_prs(task_id,repo,number,role,source,created_at,ended_at,end_reason) "
+              "VALUES(?,'ang-ventures/hermes-home',13,'implements','handback',20,25,'superseded')", (tid,))
+    linked(c, tid, 12, at=25)
+    linked(c, tid, 14, at=25)   # without the event it would be #12 or #14
+    for at, closed, successor in (20, PR, home), (25, home, PR[:-2] + '12'):
+        event(c, tid, 'routed_pr_superseded', at, targets=[dict(closed=closed, successor=successor)])
+    post(c, tid, 'lands-after: #7')   # at 10
+    assert rebuild('--apply') == 0
+    assert [tuple(r) for r in c.execute('SELECT number,to_number FROM pr_links')] == [(12, 7)]
+
+
+@pytest.mark.parametrize('ended, waits', [(5, []), (12, [(20, 7)])])
+def test_a_pr_given_back_late_gets_the_stack_wait_only_if_the_card_had_it_since_the_line(board, monkeypatch, ended, waits):
+    """Prism 4b30fb0da47a: a row that had ended before the line counted as well."""
+    c, tid = board
+    merged(monkeypatch, 11, 15)
+    linked(c, tid, 20)
+    c.execute("UPDATE card_prs SET ended_at=?,end_reason='reassigned'", (ended,))
+    linked(c, tid, 11, at=6)
+    linked(c, tid, 20, at=30, source='verb')
+    post(c, tid, f'stacked-on: #7@{A}')   # at 10
+    assert rebuild('--apply') == 0
+    assert [tuple(r) for r in c.execute('SELECT number,to_number FROM pr_links')] == waits
+
+
+def _reopened_after_a_choice(c, tid, then):
+    """builder-b is named while the review waits; the card is completed, reopened to review, and then goes on."""
+    assert kb.assign_task(c, tid, 'builder-b') and kb.unblock_task(c, tid)
+    assert kb.complete_task(c, tid, summary='done')
+    assert kb.reopen_task(c, tid, actor='op', reason='not merged', to_status='review') == (True, None)
+    if 'assigned' in then:
+        assert kb.assign_task(c, tid, 'reviewer-z')
+    if 'again' in then:
+        assert kb.complete_task(c, tid, summary='done')
+        assert kb.reopen_task(c, tid, actor='op', reason='still not merged', to_status='review') == (True, None)
+    if 'blocked' in then:
+        assert kb.block_task(c, tid, kind='capability', reason='x')
+
+
+@pytest.mark.parametrize('recorded', [False, True])
+@pytest.mark.parametrize('named', [None, 'reviewer-c'])
+@pytest.mark.parametrize('then', ['assigned', 'blocked', 'assigned, again'])
+def test_a_reopened_review_keeps_the_builder_chosen_in_an_earlier_block(board, tmp_path, monkeypatch, then, named, recorded):
+    """He built what is reviewed since the reopen, whoever reviews it. ``recorded``: the round began with the switch on."""
+    c, _ = board
+    boards.switch(tmp_path / '.hermes', reviews='on' if recorded else 'off')
+    tid = _park(c, 'needs_input')
+    boards.switch(tmp_path / '.hermes', reviews='off')
+    monkeypatch.setattr(kb, 'configured_review_assignee', lambda: named)
+    _reopened_after_a_choice(c, tid, then)
+
+    def rows():
+        return [[tuple(r) for r in c.execute(f'SELECT * FROM {t}')] for t in ('review_cycles', 'review_assignments')]
+    before = rows()
+    for _ in range(2):
+        assert rebuild('--open-cards', '--apply') == 0
+        assert kb._last_cycle(c, tid)['implementer'] == 'builder-b'
+    assert rebuild('--undo', '--apply') == 0
+    if not (recorded and 'blocked' in then):   # there the rebuild first closes the round, as live work would: that stays
+        assert rows() == before
+    assert rebuild('--open-cards', '--apply') == 0
+    boards.switch(tmp_path / '.hermes', reviews='on')
+    assert kb.get_task(c, tid).status == 'review' or kb.unblock_task(c, tid)
+    assert kb.request_sendback(c, tid, payload=RED) == (True, 'requeued')
+    assert kb.get_task(c, tid).assignee == 'builder-b'
+
+
+def _wrote_wrongly(c, tid, in_review, reviewer):
+    """What an earlier rebuild with a fault in it leaves: the row and its own note of it agree."""
+    for tab, sql, value in (('review_assignments', 'UPDATE review_assignments SET in_review=? WHERE task_id=?', in_review),
+                            ('review_cycles', 'UPDATE review_cycles SET reviewer=? WHERE task_id=?', reviewer)):
+        c.execute(sql, (value, tid))
+        row = json.dumps({**json.loads(c.execute('SELECT wrote FROM records_rebuilt WHERE tab=?', (tab,)).fetchone()[0]),
+                          **dict(c.execute(f'SELECT * FROM {tab} WHERE task_id=?', (tid,)).fetchone())})
+        c.execute('UPDATE records_rebuilt SET wrote=? WHERE tab=?', (row, tab))
+
+
+@pytest.mark.parametrize('chosen', ['in the block', 'in review', 'by the reopen'])
+def test_a_rebuild_repairs_the_stamp_an_earlier_one_wrote_wrongly(board, tmp_path, monkeypatch, chosen):
+    """Prism d10a37706b00, 9472fd2a007f: a stamp about the newest hand-over is no proof when a rebuild wrote it."""
+    c, _ = board
+    boards.switch(tmp_path / '.hermes', reviews='off')
+    tid = _park(c, 'needs_input')
+    assert kb.assign_task(c, tid, 'builder-b')
+    right, builder = (0, 'reviewer-a'), 'builder-b'
+    if chosen != 'in the block':
+        assert kb.unblock_task(c, tid)
+    if chosen == 'in review':
+        assert kb.assign_task(c, tid, 'reviewer-z')
+        right, builder = (1, 'reviewer-z'), 'worker'
+    elif chosen == 'by the reopen':
+        assert kb.complete_task(c, tid, summary='done')
+        monkeypatch.setattr(kb, 'configured_review_assignee', lambda: 'reviewer-c')
+        assert kb.reopen_task(c, tid, actor='op', reason='not merged', to_status='review') == (True, None)
+        right = (1, 'reviewer-c')
+
+    def stamped():
+        return tuple(c.execute('SELECT a.in_review,r.reviewer FROM review_assignments a JOIN review_cycles r ON r.id=a.cycle_id').fetchone())
+    assert rebuild('--open-cards', '--apply') == 0 and stamped() == right
+    _wrote_wrongly(c, tid, 1 - right[0], 'builder-b')
+    for _ in range(2):
+        assert rebuild('--open-cards', '--apply') == 0 and stamped() == right
+    assert rebuild('--undo', '--apply') == 0
+    assert not c.execute('SELECT 1 FROM review_assignments').fetchone() and not c.execute('SELECT 1 FROM review_cycles').fetchone()
+    assert rebuild('--open-cards', '--apply') == 0
+    boards.switch(tmp_path / '.hermes', reviews='on')
+    assert chosen != 'in the block' or kb.unblock_task(c, tid)
+    assert kb.request_sendback(c, tid, payload=RED) == (True, 'requeued')
+    assert kb.get_task(c, tid).assignee == builder
+
+
+@pytest.mark.parametrize('left', ['live stamp', 'no events'])
+def test_a_rebuild_leaves_a_stamp_that_live_work_wrote_or_nothing_can_check(board, tmp_path, left):
+    c, _ = board
+    boards.switch(tmp_path / '.hermes', reviews='off')
+    tid = _park(c, 'needs_input')
+    assert kb.assign_task(c, tid, 'builder-b')
+    assert rebuild('--open-cards', '--apply') == 0
+    if left == 'live stamp':   # not what the rebuild noted
+        c.execute('UPDATE review_assignments SET in_review=1')
+    else:
+        c.execute('DELETE FROM task_events WHERE task_id=?', (tid,))
+    before = tuple(c.execute('SELECT * FROM review_assignments').fetchone())
+    assert rebuild('--open-cards', '--apply') == 0
+    assert tuple(c.execute('SELECT * FROM review_assignments').fetchone()) == before
+
+
+@pytest.mark.parametrize('pruned', [False, True])
+@pytest.mark.parametrize('named', [None, 'reviewer-c'])
+@pytest.mark.parametrize('then', ['', 'assigned', 'blocked'])
+def test_a_live_reopen_keeps_the_builder_chosen_in_an_earlier_block(board, tmp_path, monkeypatch, then, named, pruned):
+    """The same with the switch on all along: the reopen's own hand-off does not hide who was named before it."""
+    c, _ = board
+    boards.switch(tmp_path / '.hermes', reviews='on')
+    tid = _park(c, 'needs_input')
+    monkeypatch.setattr(kb, 'configured_review_assignee', lambda: named)
+    if pruned:
+        reopen = kb.reopen_task
+        monkeypatch.setattr(kb, 'reopen_task', lambda c, *a, **kw: (
+            c.execute("DELETE FROM task_events WHERE kind='blocked'"), reopen(c, *a, **kw))[1])
+    _reopened_after_a_choice(c, tid, then)
+    assert kb.get_task(c, tid).status == 'review' or kb.unblock_task(c, tid)
+    assert kb.request_sendback(c, tid, payload=RED) == (True, 'requeued')
+    assert kb.get_task(c, tid).assignee == 'builder-b'
+
+
+@pytest.mark.parametrize('live', [False, True])
+def test_a_worker_named_on_a_finished_card_is_not_its_builder(board, tmp_path, live):
+    from tests.hermes_cli.test_kanban_records_reviews import _in_review
+
+    c, _ = board
+    boards.switch(tmp_path / '.hermes', reviews='on' if live else 'off')
+    tid = _in_review(c, reviewer='reviewer-a')
+    assert kb.complete_task(c, tid, summary='done') and kb.assign_task(c, tid, 'builder-b')
+    assert kb.reopen_task(c, tid, actor='op', reason='not merged', to_status='review') == (True, None)
+    assert live or rebuild('--open-cards', '--apply') == 0
+    assert kb._last_cycle(c, tid)['implementer'] == 'worker'
+
+
+@pytest.mark.parametrize('named', [None, 'reviewer-c'])
+def test_the_rebuild_credits_no_worker_named_on_a_finished_card_without_a_status_stamp(board, tmp_path, monkeypatch, named):
+    """Prism 92e47c4c68cd: an ``assigned`` event of an older version does not say that the card was done."""
+    from tests.hermes_cli.test_kanban_records_reviews import _in_review
+
+    c, _ = board
+    boards.switch(tmp_path / '.hermes', reviews='off')
+    monkeypatch.setattr(kanban_event_status, 'enabled', lambda: False)
+    monkeypatch.setattr(kb, 'configured_review_assignee', lambda: named)
+    tid = _in_review(c, reviewer='reviewer-a')
+    assert kb.complete_task(c, tid, summary='done') and kb.assign_task(c, tid, 'builder-b')
+    assert kb.reopen_task(c, tid, actor='op', reason='not merged', to_status='review') == (True, None)
+    assert rebuild('--open-cards', '--apply') == 0
+    assert kb._last_cycle(c, tid)['implementer'] == 'worker'
+    boards.switch(tmp_path / '.hermes', reviews='on')
+    assert kb.request_sendback(c, tid, payload=RED) == (True, 'requeued')
+    assert kb.get_task(c, tid).assignee == 'worker'
+
+
+def _forget_assignment(c, who):
+    assert c.execute("DELETE FROM task_events WHERE kind='assigned' AND json_extract(payload,'$.assignee')=?", (who,)).rowcount == 1
+
+
+def test_a_second_rebuild_keeps_a_right_stamp_whose_assignment_is_gone(board, tmp_path):
+    """Prism 2dd6ccecaf54."""
+    c, _ = board
+    boards.switch(tmp_path / '.hermes', reviews='off')
+    tid = _park(c, 'needs_input')
+    assert kb.assign_task(c, tid, 'builder-b') and kb.unblock_task(c, tid)
+    for _ in range(3):
+        assert rebuild('--open-cards', '--apply') == 0
+        assert c.execute('SELECT in_review FROM review_assignments').fetchone()[0] == 0
+        c.execute("DELETE FROM task_events WHERE kind='assigned'")
+    boards.switch(tmp_path / '.hermes', reviews='on')
+    assert kb.request_sendback(c, tid, payload=RED) == (True, 'requeued')
+    assert kb.get_task(c, tid).assignee == 'builder-b'
+
+
+@pytest.mark.parametrize('stamped', ['live', 'by a rebuild'])
+@pytest.mark.parametrize('named,builder', [('reviewer-c', 'worker'), (None, 'builder-b')])
+def test_a_live_reopen_makes_no_earlier_reviewer_the_builder(board, tmp_path, monkeypatch, stamped, named, builder):
+    """Prism 4e6f3cdbf32c: the assignment the stamp is about is gone, and an older one, made in review, is left. With no
+    reviewer configured the card still has its builder, so he is not lost."""
+    from tests.hermes_cli.test_kanban_records_reviews import _in_review
+
+    c, _ = board
+    boards.switch(tmp_path / '.hermes', reviews='on' if stamped == 'live' else 'off')
+    monkeypatch.setattr(kb, 'configured_review_assignee', lambda: named)
+    tid = _in_review(c, reviewer='reviewer-a')
+    assert kb.assign_task(c, tid, 'reviewer-z') and kb.block_task(c, tid, kind='needs_input', reason='x')
+    assert kb.assign_task(c, tid, 'builder-b') and kb.unblock_task(c, tid)
+    assert stamped == 'live' or rebuild('--open-cards', '--apply') == 0
+    boards.switch(tmp_path / '.hermes', reviews='on')
+    assert kb.complete_task(c, tid, summary='done')
+    _forget_assignment(c, 'builder-b')
+    assert kb.reopen_task(c, tid, actor='op', reason='not merged', to_status='review') == (True, None)
+    assert kb._last_cycle(c, tid)['implementer'] == builder
+    assert kb.request_sendback(c, tid, payload=RED) == (True, 'requeued')
+    assert kb.get_task(c, tid).assignee == builder

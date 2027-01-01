@@ -93,7 +93,8 @@ async def test_a_hold_for_a_card_already_in_the_queued_digest_shows_its_pr_too(e
                 k: v for k, v in hold.metadata.items() if not k.startswith("gateway_session")})):
             wake.source = source
             runner._queue_or_replace_pending_event(key, wake)
-        assert _line(_queued(runner, adapter, key)[-1], tid) == f"- {tid} (kanban, handback): {PR}: {WHY}"
+        line = _line(_queued(runner, adapter, key)[-1], tid)   # the built line leads, the wake's own words follow it
+        assert line.startswith(f"- {tid} (kanban, handback): {PR}: {WHY} · ") and line.endswith("more on the card")
     finally:
         release.set()
         await adapter.disconnect()

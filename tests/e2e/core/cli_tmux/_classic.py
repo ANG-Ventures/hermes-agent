@@ -444,6 +444,18 @@ def assert_no_traceback(text: str, where: str) -> None:
     assert _TRACEBACK not in text, f"{where}: a traceback reached the terminal:\n{text[-4000:]}"
 
 
+def long_story(marker: str, words: int) -> str:
+    """A reply of numbered words in 20-word rows, for a step that acts mid-stream.
+
+    The CLI prints a streamed row only at its newline; until then the row shows as a 60-character
+    sliding preview. In a one-row reply a word is on screen for about 0.4 s, so a poll can miss it and
+    first see it when the turn is over, where Ctrl+C on the idle prompt exits the CLI.
+    """
+    numbered = [f"w{i:03d}" for i in range(words)]
+    rows = [" ".join(numbered[i:i + 20]) for i in range(0, words, 20)]
+    return "\n".join([marker, *rows, "THE-END"])
+
+
 def text_of(content) -> str:
     if isinstance(content, str):
         return content

@@ -14,9 +14,9 @@ Stores (spec 2026-10-12_gateway-queue-management-spec.md):
   (D5, Ace 2026-11-26, Discord 1575714860740907081): ``release_on_turn_end``, called from that
   turn's own post-turn drain after its run generation proved current.
 
-A user follow-up the drain popped but no turn has claimed yet (the first reply is still being sent)
-is marked ``conversation.inflight_followup``; an invalidation, scope clear or cancel puts it back at
-the front of held (``reclaim_inflight``, Prism 50373862d991).
+What the drain popped and no turn has claimed yet (it is being checked, or the first reply is still
+being sent) is marked ``conversation.inflight_followup``; an invalidation, scope clear or cancel puts
+it back: a person's item at the front of held, a wake at the front of active (``reclaim_inflight``).
 
 Every transition logs one ``queue_mgmt item op=...`` line per item moved (``log_items``; Ace
 2026-11-26, Discord 1575715843738705972) next to its summary line.
@@ -455,30 +455,25 @@ def _unpark(runner: Any, key: str, event: Any) -> bool:
 
 
 # Pop-to-claim span (Apollo send-back on PR 573, Prism 50373862d991): the post-turn drain pops the
-# next user follow-up, then awaits the first reply's delivery before the follow-up turn claims it.
+# next item, then awaits its check and the first reply's delivery before the follow-up turn claims it.
 # Meanwhile the event is in no store, so it is marked here; any generation invalidation (/stop, /new,
-# /queue run busy, lease reject), a scope clear or a cancelled task puts it back at the FRONT of held.
+# /queue run busy, lease reject), a scope clear or a cancelled task puts it back (``reclaim_inflight``).
 
 def mark_inflight(runner: Any, key: str, event: Any, *, generation: Any = None) -> bool:
-    """The ONE record of a popped, unclaimed user follow-up (Apollo ruling on PR 573): a user event
-    sets it, None or a system event clears it. Nothing is written on the event. With *generation* (the
-    writer's run generation) a stale writer writes nothing, so it cannot clear a successor's record
-    (PR-B). A person item already marked when another is written is held first (at the front, or at
-    its leftover place) and logged at ERROR. True on a write. Never raises."""
+    """The ONE record of a popped, unclaimed follow-up (Apollo ruling on PR 573): an event sets it, None
+    clears it. Nothing is written on the event. With *generation* (the writer's run generation) a stale
+    writer writes nothing, so it cannot clear a successor's record (PR-B). An item already marked when
+    another is written is put back first and logged at ERROR. True on a write. Never raises."""
     try:
         if generation is not None and not runner._is_session_run_current(key, generation):
             return False
         state = runner._session_state(key).conversation
-        new = event if event is not None and not is_system_event(runner, event) else None
         old = getattr(state, "inflight_followup", None)
-        if new is not None and old is not None and old is not new and is_person_item(runner, old):
+        if event is not None and old is not None and old is not event:
             logger.error("queue_mgmt op=invariant_violation session=%s: the in-flight mark held another "
-                         "person item; holding it", key)
-            held = state.held_queue
-            held.insert(leftover_steer_index(runner, key, list(held))
-                        if getattr(old, "_leftover_steer", False) else 0, old)
-            log_items(runner, "hold", key, [old])
-        state.inflight_followup = new
+                         "item; putting it back", key)
+            reclaim_inflight(runner, key)
+        state.inflight_followup = event
         return True
     except Exception:
         logger.debug("queue_mgmt inflight mark failed for %s", key, exc_info=True)
@@ -487,10 +482,7 @@ def mark_inflight(runner: Any, key: str, event: Any, *, generation: Any = None) 
 
 def claim_inflight(runner: Any, key: str, event: Any) -> bool:
     """The follow-up turn takes ``event``: True only when the mark IS this event (then cleared). A
-    reclaim cleared the mark, so a reclaimed event is refused and never runs twice. System events
-    are never marked and always pass."""
-    if is_system_event(runner, event):
-        return True
+    reclaim cleared the mark, so a reclaimed event is refused and never runs twice."""
     state = runner._peek_session_state(key)
     if state is None or getattr(state.conversation, "inflight_followup", None) is not event:
         return False
@@ -499,15 +491,19 @@ def claim_inflight(runner: Any, key: str, event: Any) -> bool:
 
 
 def reclaim_inflight(runner: Any, key: str, *, only: Any = None) -> int:
-    """Clear the mark and put that event back at the FRONT of held (a merged release goes back as
-    the one merged item it is), unless held already has it; ``only`` limits it to that event.
-    Returns 1 or 0. Never raises."""
+    """Clear the mark and put that event back: a person's at the FRONT of held (a merged release goes back
+    as the one merged item it is), unless held already has it; a system event at the queue's front, since its
+    producer never retries (#114456), where /stop then holds it with the rest. ``only`` limits it to that
+    event. Returns 1 or 0. Never raises."""
     try:
         state = runner._peek_session_state(key)
         event = getattr(state.conversation, "inflight_followup", None) if state else None
         if event is None or (only is not None and event is not only):
             return 0
         state.conversation.inflight_followup = None
+        if is_system_event(runner, event):
+            runner._requeue_event_at_front(key, event, runner._delivery_adapter_for(event.source))
+            return 1
         held = state.conversation.held_queue
         if any(h is event for h in held):
             return 0
@@ -580,7 +576,12 @@ def _manage_chat(runner, authority, op, key, by, adapter):
     items = local + [_chat_item(row, by.source) for row in rows]
     rows = [None] * len(local) + rows
     if op.kind == 'list' or (op.kind == 'rm' and op.index is None):
-        listing = _format_items(runner, key, None, 'active', items) + held_note(runner, key)
+        live = authority.sessions.get(ref.session_id)
+        stopped = bool(rows and live and all((which == 'held' if row is None else row.request_id in live.held_requests)
+                                             for row in rows))
+        listing = _format_items(runner, key, None, 'held' if stopped else 'active', items)
+        if not stopped:
+            listing += held_note(runner, key)
         return listing + ('\n' + t('gateway.queue.rm_pick') if items and op.kind == 'rm' else '')
     if not rows and op.kind == 'clear':
         return t('gateway.queue.empty')
@@ -971,13 +972,16 @@ async def release(runner: Any, key: str, source: Any, adapter: Any, *, busy: boo
     return t("gateway.queue.released_interrupting" if busy else "gateway.queue.released", count=count)
 
 
-def stop_reply_suffix(runner: Any, key: str, adapter: Any) -> str:
+def stop_reply_suffix(runner: Any, key: str, adapter: Any, source=None) -> str:
     """Appended to every /stop reply: the held-count reminder (D12), or, with
     ``display.stop_releases_queue`` on (D17), restage so /stop's own tail drain releases them.
     Part of the /stop reply: never raises (an empty suffix beats a failed /stop)."""
     try:
         held = held_list(runner, key) or []
         if runner._session_state(key).conversation.automatic_turns_paused is True:
+            if (authority := chat_authority(runner, source)) is not None:
+                ref, rows = _chat_rows(runner, authority, key)
+                held = held + [r for r in rows if r.request_id in authority.sessions[ref.session_id].held_requests]
             return "\nAutomatic work is paused. Send a message or /queue run to resume." + (
                 "\n" + t("gateway.stop.queue_held", count=len(held)) if held else "")
         if not held:

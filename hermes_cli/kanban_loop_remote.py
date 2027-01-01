@@ -497,6 +497,8 @@ def make_home(start: dict, runs: Path) -> Path:
     slots.write_text(json.dumps({"slots": start["slots"]}), encoding="utf-8")
     if start.get("meta"):       # which model is a flagship (``registry_tier``), and each model's window and price
         (slots.parent / "model-meta.json").write_text(json.dumps({"models": start["meta"]}), encoding="utf-8")
+    for name, view in start.get("plugin_views", {}).items():    # the lane plugins' model lists (``PLUGIN_VIEWS``)
+        (slots.parent / name).write_text(json.dumps(view), encoding="utf-8")
     if start["registry"]:       # none on the Studio: what this host declares itself (``pool-faces.json``) still counts
         (slots.parent / REGISTRY).write_text(start["registry"], encoding="utf-8")
     return home

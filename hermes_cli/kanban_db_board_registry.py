@@ -207,11 +207,10 @@ def board_named_by_pin(raw: str, *, home: Optional[Path] = None) -> str:
         foreign = home is not None
         pin = Path(raw).expanduser()
         found = PINNED_SLUG
-        with _kb.enumerating_boards():
-            for slug, path in (board_db_layout(home) if foreign else board_db_layout()):
-                if _kb._pin_file_agrees(path, pin):
-                    found = slug
-                    break
+        for slug, path in (board_db_layout(home) if foreign else board_db_layout()):
+            if _kb._pin_file_agrees(path, pin):
+                found = slug
+                break
         _PINNED_BOARD_ERRORS.pop(raw, None)
         return found
     except Exception as exc:  # RC-11: total; the pin still routes every open.
@@ -263,11 +262,10 @@ def board_for_conn(conn: sqlite3.Connection) -> Optional[str]:
             return _kb._same_path(here, path)
 
         found: Optional[str] = None
-        with _kb.enumerating_boards():
-            for slug, path in board_db_layout():
-                if owns(path):
-                    found = slug
-                    break
+        for slug, path in board_db_layout():
+            if owns(path):
+                found = slug
+                break
         if found is None and raw and owns(Path(raw).expanduser()):
             # No layout board owns ``here`` and ``here`` IS the pin's file, so it is the pinned
             # board. Never re-resolve ``raw``: a pin alias swapped since the compare would name a
@@ -299,27 +297,26 @@ def board_of_task(task_id: str) -> str:
     if not tid:
         raise KanbanCardNotFound("kanban: a card id is required to derive its board.")
     hits: list[str] = []
-    with _kb.enumerating_boards():
-        boards, archived, leftovers = searched_boards()
-        for slug, path in boards:
-            if not path.exists():
-                continue
-            # One indexed SELECT per board on a ``mode=ro`` open (never creates, never migrates).
-            # A file without a ``tasks`` table (0-byte phantom, foreign sqlite) fails it with
-            # ``no such table``: the same not-a-board verdict as ``connect_readonly``'s
-            # ``assert_is_board_db``, without its second query per board (RC-2 cost).
-            try:
-                conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
-            except Exception as exc:
-                raise _unreadable(slug, exc) from exc
-            try:
-                row = conn.execute("SELECT 1 FROM tasks WHERE id = ? LIMIT 1", (tid,)).fetchone()
-            except sqlite3.Error as exc:
-                raise _unreadable(slug, exc) from exc
-            finally:
-                conn.close()
-            if row is not None:
-                hits.append(slug)
+    boards, archived, leftovers = searched_boards()
+    for slug, path in boards:
+        if not path.exists():
+            continue
+        # One indexed SELECT per board on a ``mode=ro`` open (never creates, never migrates).
+        # A file without a ``tasks`` table (0-byte phantom, foreign sqlite) fails it with
+        # ``no such table``: the same not-a-board verdict as ``connect_readonly``'s
+        # ``assert_is_board_db``, without its second query per board (RC-2 cost).
+        try:
+            conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+        except Exception as exc:
+            raise _unreadable(slug, exc) from exc
+        try:
+            row = conn.execute("SELECT 1 FROM tasks WHERE id = ? LIMIT 1", (tid,)).fetchone()
+        except sqlite3.Error as exc:
+            raise _unreadable(slug, exc) from exc
+        finally:
+            conn.close()
+        if row is not None:
+            hits.append(slug)
     if not hits:
         skipped = f"; skipped {archived} archived, pass --board <slug> to read one" if archived else ""
         skipped += "".join(f"; ignored {d}: empty kanban.db, no board.json" for d in leftovers)
@@ -338,8 +335,7 @@ def locate(task_id: str) -> tuple[str, str]:
     if raw:
         return board_named_by_pin(raw), raw
     slug = board_of_task(task_id)
-    with _kb.enumerating_boards():
-        return slug, str(_kb._board_db_path_ignoring_pin(slug))
+    return slug, str(_kb._board_db_path_ignoring_pin(slug))
 
 
 def worker_scope_refusal(own_task: str, target: str) -> str:

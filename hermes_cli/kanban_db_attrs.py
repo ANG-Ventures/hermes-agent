@@ -174,10 +174,22 @@ def card_lines(body: Optional[str], *declarations: re.Pattern) -> list[CardLine]
 
 _HEADING = re.compile(r"^\s{0,3}#{1,6}\s")
 _ENTRY_TEXT = re.compile(r"^\s*(?:[-*+]\s+)*[^\s*+-]")   # its text begins with no sign glued to it
+_MARKERS = re.compile(r"^\s*(?:[-*+]\s+)*")
+_HTML_HEADING = re.compile(r"<h[1-6]\b", re.I)
+_EMPHASIS = re.compile(r"([*_])\1{0,2}[^\s/*_]")   # not a glob: `*/x`, `**/x`
 
 
 def _words(line: str) -> list[str]:
     return line.strip().lstrip("-*+").strip().replace("`", " ").replace(",", " ").split()
+
+
+def _like_heading(line: str) -> bool:
+    """Whether people read the line as a heading though CommonMark does not: ``##Options``, ``<h2>``, a line that is
+    all bold, ``Options:``."""
+    text = _MARKERS.sub("", line, count=1).rstrip()
+    emphasis = _EMPHASIS.match(text)
+    return (text.startswith("#") or bool(_HTML_HEADING.match(text)) or text.rstrip("*_` \t").endswith(":")
+            or bool(emphasis) and text.endswith(emphasis[1]))
 
 
 def _begins_with_path(line: str, is_path: Callable[[str], object]) -> bool:
@@ -195,7 +207,7 @@ def scope_entries(section: list[CardLine], level: int, is_path: Callable[[str], 
     from its own heading on. ``level``: of that heading."""
     entries: list[str] = []
     nested = False   # below another heading, also one inside a bullet or a quote: a bare ``any`` there declares nothing
-    past = False     # below a heading that would have ended the section, had it an entry: no ``any`` there does
+    below = False    # below a heading of the section itself: no ``any`` there does, a bullet neither
     # an underlined heading may span lines, and is judged once: by the line right above its underline (the last write
     # per heading wins here), and by whether the section had an entry where it begins
     above_rule = {line.headings: before.text for before, line in pairwise(section) if line.underlined}
@@ -207,8 +219,10 @@ def scope_entries(section: list[CardLine], level: int, is_path: Callable[[str], 
         if _HEADING.match(ln):
             if top and len(ln.strip()) - len(ln.strip().lstrip("#")) <= level:
                 break
-            nested = True
+            nested, below = True, below or top
             continue  # a nested sub-heading (``### repo``) stays inside the section
+        if _like_heading(ln):
+            nested, below = True, below or top
         if underlined and headings != judged:
             judged, had_entry = headings, bool(entries)
         tokens = _words(ln)
@@ -220,9 +234,9 @@ def scope_entries(section: list[CardLine], level: int, is_path: Callable[[str], 
                 underlined == 2 and any(_begins_with_path(text, is_path) for text in (ln, above_rule[headings]))):
             if had_entry and underlined <= level:
                 break
+            below = True
             if had_entry or not ln.strip("= \t"):
                 continue   # ``===`` itself is no entry
-            past = past or underlined <= level
         if tokens[0].endswith(":"):
             # A label (``owner/repo:`` / ``Files:``). Paths on the same line
             # are still entries; dropping them emptied the scope, and an empty
@@ -230,9 +244,9 @@ def scope_entries(section: list[CardLine], level: int, is_path: Callable[[str], 
             entries.extend(t for t in tokens[1:] if is_path(t))
             continue
         if tokens[0].lower() == "any":
-            if not past and (bullet or top and not nested) and _ENTRY_TEXT.match(ln):
+            if len(tokens) == 1 and not below and (bullet or top and not nested) and _ENTRY_TEXT.match(ln):
                 return None
-            continue   # text inside a bullet or below a sub-heading, or a flag (`-any`): too little to lift the limit
+            continue   # more words, text inside a bullet, below a heading, or a flag (`-any`): too little to lift the limit
         entries.append(tokens[0])
     return entries
 

@@ -2,11 +2,15 @@
 its end, and one run over the real attach with a scripted loop in the helper's place."""
 from __future__ import annotations
 
+import base64
+import io
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
+import tarfile
 import textwrap
 import threading
 from types import SimpleNamespace
@@ -18,7 +22,7 @@ from hermes_cli import kanban_helper_remote as remote
 from hermes_cli import kanban_helper_stub as hs
 from hermes_cli import kanban_loop_attach as attach
 from hermes_cli.kanban_helper_record import TOOLS
-from tests.hermes_cli.test_kanban_loop_host import COMMIT, REPO, _FAKE_LOOP, attach_argv
+from tests.hermes_cli.test_kanban_loop_host import COMMIT, REPO, _FAKE_LOOP, _profile, attach_argv
 from tests.hermes_cli.test_kanban_pause_hold import _no_real_spawn, home  # noqa: F401
 
 pytestmark = pytest.mark.platforms("posix")
@@ -110,6 +114,47 @@ def test_a_helper_without_the_card_makes_no_model_call_and_gives_no_answer(tmp_p
             return {"text": "", "why": "the card could not be read: refused"} if op == "card" else None
     remote.run(Link(), {"env": {}, "secret_names": [], "helper": {"seconds": 600}}, home)
     assert sent["answer"]["final"] == "" and "refused" in sent["answer"]["error"] and sent["answer"]["model_calls"] == 0
+
+
+_GATED_START = """
+import json, sys
+from pathlib import Path
+from types import SimpleNamespace
+sys.path.insert(0, @REPO@)
+from hermes_cli import kanban_helper_remote as remote, kanban_loop_remote, main as cli, plugins
+said = {}
+class Link:
+    def watch(self):
+        pass
+    def request(self, op, **msg):
+        return {"text": "the card", "as_of": 1} if op == "card" else None
+def turn():     # the start of a chat turn, up to its first tool call; no model
+    cli._prepare_agent_startup(SimpleNamespace(command="chat", accept_hooks=True, toolsets=remote.TOOLSETS))
+    for tool in ("terminal", "read_file"):
+        said[tool] = plugins.get_pre_tool_call_block_message(tool, {"command": "id"})
+cli.main = turn
+remote.forward_reads = kanban_loop_remote.send_transcript_home = lambda *_a: None
+remote.run(Link(), {"env": {}, "secret_names": [], "helper": {
+    "goal": "g", "model": "m", "provider": "p", "seconds": 600, "grant": "G"}}, Path(sys.argv[1]))
+print(json.dumps(said))
+"""
+
+
+def test_a_helper_start_registers_the_shell_hooks_and_a_refused_call_is_refused(tmp_path):
+    """The fleet's tool gate is a shell hook of the helper's profile. A chat process that is no card's worker leaves the
+    hooks to its gateway, and a helper has none: its terminal then ran with no gate."""
+    home = tmp_path / "run" / "profiles" / "p"
+    home.mkdir(parents=True)
+    gate = tmp_path / "gate.sh"
+    gate.write_text('#!/bin/sh\nprintf \'{"decision": "block", "reason": "refused by the gate"}\'\n', encoding="utf-8")
+    gate.chmod(0o755)
+    home.joinpath("config.yaml").write_text(json.dumps({"hooks": {"pre_tool_call": [
+        {"matcher": "terminal", "command": str(gate), "fail_closed": True}]}}), encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("HERMES_")} | {"HERMES_HOME": str(home)}
+    done = subprocess.run([sys.executable, "-c", _GATED_START.replace("@REPO@", repr(str(REPO))), str(home)],
+                          capture_output=True, text=True, env=env, timeout=120)
+    assert done.returncode == 0, done.stderr[-2000:]
+    assert json.loads(done.stdout.splitlines()[-1]) == {"terminal": "refused by the gate", "read_file": None}
 
 
 def test_its_name_on_the_host_ends_no_run_of_the_card(req):
@@ -218,13 +263,13 @@ def test_its_connection_has_the_lease_and_the_login_of_this_process(monkeypatch)
     assert (env["SSH_AUTH_SOCK"], env["HOME"]) == ("/s", os.environ["HOME"])
 
 
-def _serve(req, tmp_path, script, stub):
+def _serve(req, tmp_path, script, stub, **start):
     path = tmp_path / "loop.py"
     path.write_text(_FAKE_LOOP.replace("@REPO@", repr(str(REPO))) + textwrap.dedent(script), encoding="utf-8")
     env = {k: v for k, v in os.environ.items() if not k.startswith(("HERMES_KANBAN_", "KANBAN_"))}
     return hs.loop.serve(lambda: subprocess.Popen(attach_argv(path, tmp_path / "host-home"), stdin=subprocess.PIPE,
                                                   stdout=subprocess.PIPE, env=env),
-                         {"env": {}, "out": str(tmp_path / "seen.json")}, stub)
+                         {"env": {}, "out": str(tmp_path / "seen.json"), **start}, stub)
 
 
 def test_one_run_over_the_real_attach_reads_and_answers_and_writes_nothing(req, tmp_path):
@@ -241,6 +286,66 @@ def test_one_run_over_the_real_attach_reads_and_answers_and_writes_nothing(req, 
     assert _count(req["task_id"]) == before
     log = (hs.Path(req["home"]) / "logs" / hs.LOG_NAME).read_text()
     assert "helper start event=41" in log and "host=pool-1" in log and "s_to_start=" in log
+
+
+@pytest.mark.skipif(not os.path.exists("/proc/self/environ"), reason="this system shows no environment of a process there")
+def test_no_process_of_a_helpers_run_is_started_with_more_than_the_named_variables(req, tmp_path, monkeypatch):
+    """The pool host's login shell exports its secrets-service token, and ``/proc/<pid>/environ`` shows what a process
+    was started with, whatever it unset since (t_953f80fb). A worker's loop keeps the whole environment."""
+    fake = "fake-service-token-for-this-test"
+    named = {"OP_SERVICE_ACCOUNT_TOKEN": fake, "A_NAME_NOBODY_THOUGHT_OF": fake, "GIT_AUTHOR_NAME": "bot", "GIT_CONFIG_COUNT": "0"}
+    for name, value in named.items():
+        monkeypatch.setenv(name, value)
+    script = """
+        from pathlib import Path
+        link.request("hello", home="/h", transcript="/h/state.db")
+        started = {}        # by this process and its parent, the supervisor; a box between the two inherits from it
+        for pid in (os.getpid(), os.getppid()):
+            started[pid] = Path(f"/proc/{pid}/environ").read_bytes().decode().split("\\0")
+        files = [p.name for p in Path(sys.argv[1]).rglob("*") if p.is_file() and b"fake-service-token" in p.read_bytes()]
+        link.request("answer", final=json.dumps([list(started.values()), files]), error="")
+    """
+    stub = hs.HelperStub(COMMIT, req)
+    # "boxed" False: where the run is not in a box. The box starts from the supervisor's environment.
+    assert _serve(req, tmp_path, script, stub, helper={"seconds": 600, "boxed": False}) == 0
+    started, files = json.loads(stub.said["final"])
+    assert len(started) == 2 and files == []
+    for lines in started:
+        names = {line.partition("=")[0] for line in lines if line}
+        assert not names & {"OP_SERVICE_ACCOUNT_TOKEN", "A_NAME_NOBODY_THOUGHT_OF"} and fake not in str(lines)
+        assert names <= {*attach.HELPER_ENV, attach.FENCE_ENV}
+        assert {"HOME", "PATH", "GIT_AUTHOR_NAME", attach.FENCE_ENV} <= names
+    worker = hs.HelperStub(COMMIT, {**req, "delegation_id": "del-2"})
+    assert _serve(req, tmp_path, script, worker) == 0
+    assert all(fake in str(lines) for lines in json.loads(worker.said["final"])[0])
+
+
+@pytest.mark.parametrize("hosts, names", [
+    (["pool-1"], {"RIG_KEY", "RIG_URL", "SPARE_KEY"}),
+    (["pool-2"], {"RIG_KEY", "RIG_URL"}),           # the second lane is not on this helper's host
+])
+def test_a_helper_is_sent_the_login_of_its_model_lanes_and_no_other_secret(req, home, hosts, names):  # noqa: F811
+    """Of the profile's ``.env``, its config and its memory settings (t_953f80fb)."""
+    lane = {"RIG_KEY": "fake-rig-key-0001", "RIG_URL": "http://rig.test/v1", "SPARE_KEY": "fake-spare-key-0002"}
+    other = {"OP_SERVICE_ACCOUNT_TOKEN": "fake-op-token-0003", "HASS_TOKEN": "fake-hass-token-0004",
+             "OTHER_URL": "http://elsewhere.test/hook"}
+    _profile(home, env="".join(f"{k}={v}\n" for k, v in (lane | other).items()), config={
+        "model": {"default": "y", "provider": "rig"}, "memory": {"provider": "mem0"}, "tts": {"openai": {"api_key": "fake-voice-key-0005", "voice": "v"}},
+        "providers": {"rig": {"base_url": "${RIG_URL}", "key_env": "RIG_KEY"},
+                      "spare": {"base_url": "http://spare.test/v1", "api_key": "${SPARE_KEY}"}}})
+    at = home / "profiles" / "alpha"
+    (at / "mem0.json").write_text(json.dumps({"api_key": "fake-memory-key-0006", "host": "http://mem.test"}), encoding="utf-8")
+    routes = [{"provider": "rig", "model": "y", "hosts": ["pool-1"]}, {"provider": "spare", "model": "z", "hosts": hosts}]
+    start = hs._start(req, hs.HelperStub(COMMIT, req), routes, at)
+    assert set(start["secret_names"]) == names
+    assert {n: start["env"][n] for n in names} == {n: lane[n] for n in names}
+    sent = json.dumps({**start, "home": None})
+    with tarfile.open(fileobj=io.BytesIO(base64.b64decode(start["home"]))) as tar:
+        for member in tar.getmembers():
+            sent += tar.extractfile(member).read().decode() if member.isfile() else ""
+    assert "provider: mem0" not in sent and "voice: v" in sent and "${SPARE_KEY}" in sent      # the settings themselves stay
+    assert set(re.findall(r"fake-[a-z]+-[a-z]+-\d+", sent)) == {lane[n] for n in names if n.endswith("KEY")}
+    assert other["OTHER_URL"] not in sent
 
 
 def test_the_time_limit_ends_the_run_on_the_host(req, tmp_path):

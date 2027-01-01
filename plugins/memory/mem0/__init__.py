@@ -46,7 +46,7 @@ from .temporal_parse import created_at_in_window, local_now, parse_temporal_wind
 from . import attribution, conclude_gate, config_schema, confirmation
 from .dedup_embed import dedup_embed
 from . import gbrain_recall, gbrain_tools
-from .turn_search import _TurnSearch
+from .turn_search import EXCHANGE, MarksSent, _TurnSearch, host_load, mark_received
 from . import history_hint, learned_date, near_duplicate, owner_rule, save_text, source_message, tool_names
 from .rerank_guard import (
     RERANK_BUILTIN,
@@ -220,6 +220,9 @@ class _RequestDeadline:
         with self._lock:
             self._finished = True
             socks, self._socks = self._socks, []
+            # The timer's callback holds this object: without this the two keep each other, and the
+            # ended thread its 8 MB stack, until the cycle collector runs.
+            del self._timer
         for s in socks:
             try:
                 s.close()
@@ -229,7 +232,7 @@ class _RequestDeadline:
     def connection_class(self, base: type) -> type:
         watch = self
 
-        class _Watched(base):  # type: ignore[misc, valid-type]
+        class _Watched(MarksSent, base):  # type: ignore[misc, valid-type]
             def connect(self):
                 def _create(*a, **k):
                     sock = socket.create_connection(*a, **k)
@@ -286,6 +289,7 @@ def _read_by_deadline(req: urllib.request.Request, *, deadline: float, context=N
             raise
         if watch.fired:  # a shut socket can end a body early without an error
             raise TimeoutError("request deadline passed")
+        mark_received()
         return raw
     finally:
         watch.finish()
@@ -1618,13 +1622,12 @@ class Mem0MemoryProvider(MemoryProvider):
         # Capture mode: "auto" (default) syncs every completed turn to Mem0 for
         # server-side extraction. "off"/"manual" keeps recall (prefetch + search)
         # and explicit memory_conclude writes, but skips per-turn auto-capture —
-        # used for latency-sensitive / high-traffic agents (e.g. voice agents)
-        # where we want shared recall without paying a write on every turn.
-        # Resolution + the env>config>default precedence live in the shared
-        # resolve_capture() (P2-2) so the flip-lag drift cron resolves intent
-        # IDENTICALLY (import, never replicate).
+        # used for latency-sensitive / high-traffic agents (e.g. voice agents).
+        # The precedence lives in resolve_capture(), which the flip-lag drift cron imports.
+        # MEM0_CAPTURE is the profile's own value: a multiplexing gateway serves profiles
+        # whose .env never reaches os.environ.
         self._capture, self._capture_source = resolve_capture(
-            os.environ.get("MEM0_CAPTURE"),
+            _scoped_env("MEM0_CAPTURE"),
             self._config.get("capture"),
         )
         if self._read_only:
@@ -1732,7 +1735,7 @@ class Mem0MemoryProvider(MemoryProvider):
     # (cosine >= dedup_cosine_threshold against what search returns) -> write. A fact that CHANGES a
     # stored one is written only with ``supersedes`` naming the stored text, so recall shows both and
     # the newer row says what it replaces; nothing is overwritten or deleted. With
-    # ``supersedes_retires`` (backend hindsight) the stored fact is forgotten instead. Cosine cannot tell a
+    # ``supersedes_retires`` (backend hindsight) the one stored fact it names is forgotten instead. Cosine cannot tell a
     # paraphrase from a value flip (2026-06-27 calibration: both land 0.6-0.99), which is why a
     # near-match is returned to the reviewer to decide rather than guessed at here.
 
@@ -1824,6 +1827,8 @@ class Mem0MemoryProvider(MemoryProvider):
             norm_hash = self._bgr_norm_hash(fact)
             retires = bool(supersedes) and self._supersedes_retires()
             old, why = client.find_superseded(supersedes) if retires else ([], "")
+            if old and supersedes.startswith("fact:"):   # the saved row says what it replaced in words
+                supersedes = old[0]["text"]
             # A replayed correction may be stored already (its hide failed, or the process died): only the hide is left.
             again = retires and self._replay_at is not None
             hit = [] if supersedes and not again else self._drop_forgotten(self._unwrap_results(
@@ -1851,12 +1856,14 @@ class Mem0MemoryProvider(MemoryProvider):
                         meta["source_turn_at"] = _iso_utc(self._replay_at)
                     content = fact
                     # As in _forget_ids, a replay is not counted against the hourly cap.
-                    if old and self._replay_at is None and (
+                    if old and not why and self._replay_at is None and (
                             self._velocity_count("forget") >= self._destructive_cfg["max_forget_per_hour"]):
                         old, why = [], "the hourly forget limit is reached"
                     if supersedes:
                         meta["supersedes"] = supersedes[:500]
-                    if supersedes and not old:  # else the old value would live on as a fact of the new one
+                    # Else the old value would live on as a fact of the new one. Of several facts none is replaced yet,
+                    # and the call that names one saves this same text, so the same document, again.
+                    if supersedes and not old:
                         content = f'{fact} (Supersedes: "{supersedes[:300]}")'
                     # Waiting: the old fact goes only once the new one can be found.
                     saved = client.add([{"role": "user", "content": content}], **filters, infer=False,
@@ -2183,11 +2190,10 @@ class Mem0MemoryProvider(MemoryProvider):
     def _run_turn_search(self, job: "_TurnSearch") -> None:
         """Worker: fill the handle, release its in-flight slot. No breaker state is changed here.
         The store exchange ends by started + _TURN_SEARCH_DEADLINE_S whatever the store does."""
-        def _answered(late: str = "") -> None:
-            job.answered, job.late = True, late
+        EXCHANGE.set(job)   # this thread's own context: it ends with the thread
         try:
             job.rows = self._mem0_prefetch_leg(
-                job.query, on_answer=_answered,
+                job.query, on_answer=job.on_answer,
                 deadline=job.started + _TURN_SEARCH_DEADLINE_S, answer_by=job.deadline, log_qtext=False)
         except Exception as e:
             job.error = e
@@ -2221,15 +2227,15 @@ class Mem0MemoryProvider(MemoryProvider):
                 if not finished:
                     # Same as a join timeout: a store that never answers trips the breaker.
                     self._recall_side()._record_failure()
-                    self._log_turn_wait(handle, "timeout", waited)
+                    self._log_turn_wait(handle, "timeout", waited, handle.stages() + host_load())
                 elif handle.error is not None:
                     self._recall_side()._record_failure()
-                    self._log_turn_wait(handle, "error", waited, " " + _error_fields(handle.error))
+                    self._log_turn_wait(handle, "error", waited, " " + _error_fields(handle.error) + handle.stages())
                 else:
                     mem0_text = handle.result or ""
                     if handle.answered:
                         self._recall_side()._record_success()
-                    self._log_turn_wait(handle, "ok", waited, handle.marks())
+                    self._log_turn_wait(handle, "ok", waited, handle.marks() + handle.stages())
         mem0_block = f"## Fleet Memory\n{mem0_text}" if mem0_text else ""
         if handle.docs is not None:
             own = handle.query == query and handle.session_id and session_id == handle.session_id
@@ -2511,7 +2517,7 @@ class Mem0MemoryProvider(MemoryProvider):
                 mtime = cfg_path.stat().st_mtime
             except OSError:
                 mtime = 0.0
-            env_val = os.environ.get("MEM0_CAPTURE")
+            env_val = _scoped_env("MEM0_CAPTURE")
             sig = (mtime, env_val)
             if sig == getattr(self, "_live_capture_sig", None) and getattr(self, "_live_capture_val", None) is not None:
                 return self._live_capture_val

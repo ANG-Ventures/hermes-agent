@@ -6,7 +6,7 @@ docs of config.yaml.
 
 from typing import Any
 from hermes_cli.config_defaults_auxiliary import _aux
-from hermes_cli.config_defaults_operator import OPERATOR_DEFAULTS
+from hermes_cli.config_defaults_operator import BOOMERANG_DEFAULTS, OPERATOR_DEFAULTS
 from hermes_cli.config_defaults_voice import VOICE_DEFAULTS
 from hermes_cli.config_schema import (
     AttachmentsSection,
@@ -1653,7 +1653,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # No host can be leased: "opt_in" runs the child here and the reply's first line says so; "default" never
         # does, waits pool_wait_seconds, then fails. A finished child's workspace stays on its host workspace_retention_days (>= 1).
         "pool_placement": "off", "pool_wait_seconds": 600, "workspace_retention_days": 3,
-        "surface_child_process_notifications": False, "storage_retry": False,
+        "surface_child_process_notifications": False, "storage_retry": False, "boomerang": BOOMERANG_DEFAULTS,
         "resumable_ttl_hours": 48, "max_resumable": 32, "auto_resume": False, "auto_resume_deadline_minutes": 360,
     },
     # Ephemeral prefill messages file — JSON list of {role, content} dicts injected at the start of
@@ -2291,8 +2291,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # <kanban.workspaces_root>/.templates; refresh keeps a template in every root.
         "templates_roots": [],
     },
-    # Typed records (hermes_cli/record_switch.py): off | shadow | on, quoted (YAML reads a bare on as true: off here).
-    # prs, reviews, run_workers, workspaces: the board owner's (root) config.yaml. off writes nothing; shadow writes rows, a failed row never fails the board write; on: it does.
+    # Typed records (hermes_cli/record_switch.py): off | shadow | on, quoted (YAML reads a bare on as true: off here). In the board owner's (root) config.yaml: off writes nothing; shadow writes rows, a failed row never fails the board write; on: it does. prs, reviews, decisions: always written, the switch is for the readers.
     # delegation_units, executions, turn_facts, cron_occurrences: each profile's own; executions is read once per process (a change waits for a restart).
     # conversations: the root config.yaml too, rows in gateway/conversations.db; card_homes: the root config.yaml too, needs conversations, never fails the board write
     # One key per line, A to Z, so two PRs that each add a key merge without a conflict.
@@ -2312,6 +2311,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "holds": "off",
         "landing": "off",
         "links": "off",
+        "mandatory_writes": "on",  # break-glass for prs, reviews, decisions: "shadow" = a failed row is only logged
         "message_origin": "off",
         "owed_wakes": "off",
         "placement": "off",
@@ -2837,11 +2837,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "sample_seconds": 15,
         },
         # t_b7b31563 (Ace 2026-10-12 06:25): a downgraded wake for a HUMAN-owned card (human:* assignee/reviewer;
-        # review_requested / blocked / block_loop_detected) is deferred, never dropped. It fires when the gate
-        # clears or after this many seconds. wake_window: how long a chat's card wakes wait to leave as one message.
-        "wake_defer_ceiling_s": 1200,
-        "wake_window": {"min_wait": 0, "per_event": 0, "max_wait": 0, "quiet_first": 0, "max_cards": 12},
-        "reconcile_orphans": True,
+        # review_requested / blocked / block_loop_detected) waits, never dropped, until the gate clears or this many s.
+        # wake_window: how long a chat's card wakes wait to leave as one; wake_queue: how long in a busy chat's queue.
+        "wake_defer_ceiling_s": 1200, "wake_queue": {"fold_after": 0},
+        "wake_window": {"min_wait": 0, "per_event": 0, "max_wait": 0, "quiet_first": 0, "max_cards": 12, "straight_to_chat": [],
+                        "sendback_line_only": False}, "reconcile_orphans": True,
         # Notify subscriptions survive `done` (completion is reversible) and are removed on archive.
         # On boards that never archive, the notifier GC purges subscriptions for tasks done with no
         # activity for this many days so stale rows aren't scanned forever. 0 = off.

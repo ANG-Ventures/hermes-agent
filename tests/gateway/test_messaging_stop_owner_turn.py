@@ -2,8 +2,8 @@
 
 N45: a /stop while the claimed turn still builds its agent (the slot holds the pending sentinel)
 must latch on the authority, so the agent the turn adopts starts interrupted and never runs tools.
-N53: an idle /stop or /new (between turns: slot released, next row not yet claimed) must still
-cancel the queued messaging follow-up. Real GatewayRunner, DiscordAdapter, SessionAuthority and
+N53: between turns (slot released, next row not yet claimed), /stop holds the queued messaging
+follow-up and /new cancels it. Real GatewayRunner, DiscordAdapter, SessionAuthority and
 drain over a real store; only agent construction/conversation is a stand-in.
 """
 import asyncio
@@ -94,7 +94,7 @@ async def test_stop_during_agent_construction_latches_so_the_turn_runs_no_tools(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('command', ['/stop', '/new'])
-async def test_idle_stop_and_new_cancel_the_queued_followup(monkeypatch, command):
+async def test_idle_stop_holds_and_new_cancels_the_queued_followup(monkeypatch, command):
     from gateway.platforms.event import MessageEvent
     from gateway.session_authority import SessionAuthority, initialize_session_authority
     from gateway.session_contract import SessionRef
@@ -120,9 +120,17 @@ async def test_idle_stop_and_new_cancel_the_queued_followup(monkeypatch, command
     stop = MessageEvent(text=command, source=source)
     with native_callback(runner, stop, get_hermes_home()):
         assert await runner._handle_message(stop) is not None
-    assert await asyncio.wait_for(waiter, 5) is None, 'the cancelled follow-up must get no reply'
+    assert await asyncio.wait_for(waiter, 5) is None, 'the original waiter must get no reply'
     rows = authority.persistence.admissions.list(session_id=owner, pending_only=False)
-    assert [(r.request_id, r.status, r.outcome) for r in rows] == [('B', 'terminal', 'cancelled')]
+    if command == '/stop':
+        assert [(r.request_id, r.status, r.outcome) for r in rows] == [('B', 'queued', None)]
+        assert authority.persistence.admissions.queue_hold(session_id=owner) == {'B'}
+        resume = MessageEvent(text='/queue run', source=source, message_id='run')
+        with native_callback(runner, resume, get_hermes_home()):
+            await runner._handle_message(resume)
+        assert not authority.persistence.admissions.queue_hold(session_id=owner)
+    else:
+        assert [(r.request_id, r.status, r.outcome) for r in rows] == [('B', 'terminal', 'cancelled')]
     executed = []
 
     async def handle(event):
@@ -130,4 +138,4 @@ async def test_idle_stop_and_new_cancel_the_queued_followup(monkeypatch, command
         return 'ran'
     monkeypatch.setattr(runner, '_handle_message', handle)
     await SessionAuthority._drain(authority, SessionRef(authority.profile_id, owner))
-    assert executed == []
+    assert executed == (['B'] if command == '/stop' else [])

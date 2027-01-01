@@ -266,3 +266,47 @@ def test_a_saved_guess_never_answers_through_the_primary_bot_after_a_restart(rig
     assert r._delivery_adapter_for(restored("ops", Platform.TELEGRAM, "555", "ops")) is rig.ops_tg
     assert r._delivery_adapter_for(restored(None, Platform.DISCORD, "999", "default")) is rig.primary_discord
     assert r._delivery_adapter_for(restored("ops", Platform.API_SERVER, "api-1", "default")) is primary_api
+
+
+def _ready(r, source, caplog):
+    """(the readiness verdict of one delegation result for *source*, the held line it logged)."""
+    async def _target_is_live(*_a):
+        return "deliver"
+
+    r._classify_completion_target = _target_is_live
+    r._build_process_event_source = lambda _evt: source
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        ready = asyncio.run(r._completion_delivery_ready({"type": "async_delegation", "parent_session_id": "p"}))
+    return ready, "".join(m for m in caplog.messages if "Async completion held" in m)
+
+
+@pytest.mark.parametrize("profile", ["ops", "team_b"])  # with a default-bot route of its own, and without any
+def test_a_result_for_a_named_profiles_api_session_goes_through_the_shared_listener(rig, caplog, profile):
+    """/p/<profile>/ is the primary's listener, so its saved ``default`` transport is a fact and needs no
+    route; the result was held for good because the injection resolver asked for one."""
+    r = rig.runner
+    listener = _stub(Platform.API_SERVER, r, "PRIMARY_API")
+    listener.supports_async_delivery = False
+    listener._ensure_store = lambda: object()
+    r.adapters[Platform.API_SERVER] = listener
+
+    def restored():
+        return r._restored_source(SimpleNamespace(
+            origin=_restored(profile, Platform.API_SERVER, "api-1"), transport_profile="default"))
+
+    assert r._resolve_injection_adapter("api_server", restored()) is r._delivery_adapter_for(restored()) is listener
+    assert _ready(r, restored(), caplog) == (True, "")
+    # The listener really is down: held, and that is the one case the line calls "not connected".
+    del r.adapters[Platform.API_SERVER]
+    ready, held = _ready(r, restored(), caplog)
+    assert ready is False and "api_server bot of profile 'default'" in held and "is not connected" in held
+
+
+def test_a_saved_guess_is_still_refused_and_the_held_line_says_why(rig, caplog):
+    """The primary Discord bot is connected, but no route sends chat 999 to ``ops``: it may not answer there."""
+    r = rig.runner
+    guess = r._restored_source(SimpleNamespace(origin=_restored("ops", chat_id="999"), transport_profile="default"))
+    assert r._resolve_injection_adapter("discord", guess) is None
+    ready, held = _ready(r, guess, caplog)
+    assert ready is False and "no default-bot route sends that chat to 'ops'" in held and "not connected" not in held
