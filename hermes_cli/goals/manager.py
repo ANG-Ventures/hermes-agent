@@ -194,7 +194,6 @@ JUDGE_USER_PROMPT_WITH_CONTRACT_TEMPLATE = (
 )
 
 
-
 # ── Completion contract ───────────────────────────────────────────────
 
 # The five contract fields, in display order (after OpenAI Codex's "strong goal" guidance: what
