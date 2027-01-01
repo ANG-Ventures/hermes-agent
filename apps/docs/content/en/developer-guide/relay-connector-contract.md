@@ -122,6 +122,11 @@ connector MAY attach two optional, additive fields to the inbound `MessageEvent`
 Both absent ⇒ byte-identical to today. A connector that never sends them, or a
 `dm`, or a no-context platform, yields no `channel_context`.
 
+**One message or several.** `one_message` (bool, optional, additive) is `true` when the
+inbound `MessageEvent` is exactly one platform message. A connector that joined several
+(a split text, an album) under one `message_id` leaves it out. Without it the gateway does
+not know, so a memory captured from that turn names no source message.
+
 `PassthroughForward` is the wire form of a forwarded passthrough-plane request
 (Class-2/3 webhooks — Discord interactions, Twilio): `{platform, botId, method, path, headers: [[k,v],…], bodyB64, profile?}`. `profile` is optional — the
 connector stamps it when NAS resolves the target agent for a Team-Gateway

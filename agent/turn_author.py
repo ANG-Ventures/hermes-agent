@@ -154,6 +154,7 @@ def note_corrections(agent: Any, opener: str, corrections: Any) -> None:
     """Remember who wrote what in a turn whose text *opener* gains *corrections*, ``(senders, text)`` each
     (``interrupt_control.steer_senders``). ``build_turn_context`` starts every turn without any."""
     agent._turn_words = [*(vars(agent).get("_turn_words") or [(None, opener)]), *corrections]
+    agent._turn_message = None   # the turn is no longer one message's (``gateway.inbound_record.turn_message``)
 
 
 def _messages(parts: Any, text: str) -> list:

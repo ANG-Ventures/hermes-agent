@@ -575,6 +575,7 @@ def replace_queued_text(holder, epoch, session_id, admission_id, text):
             raise AuthorityRefusal('stale_generation')
         payload = json.loads(row['payload_json'])
         payload['text'] = text
+        payload.get('native_text_v1', {}).pop('one_message', None)  # its message did not say the new text
         conn.execute('UPDATE session_admissions SET payload_json=? WHERE admission_id=?',
                      (_sqlite_payload_json(payload), admission_id))
     holder._execute_write(write)
