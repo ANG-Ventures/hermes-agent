@@ -84,6 +84,7 @@ class DiscordMediaMixin:
     warning_notifications_enabled: Any
     _is_forum_parent: Any
     _forum_post_file: Any
+    _resolve_channel: Any
     REPLY_FILE_MAX_BYTES = _DISCORD_REPLY_FILE_MAX_BYTES
 
     async def _collect_turn_media(self, message: Any, others: list, files_only: list) -> tuple:
