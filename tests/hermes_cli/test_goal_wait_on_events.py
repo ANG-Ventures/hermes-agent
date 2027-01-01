@@ -36,6 +36,20 @@ def test_a_park_stores_its_events_and_one_deadline_and_only_the_clock_lifts_it(m
     assert goals.load_goal("sess").waiting_on_events == []
 
 
+@pytest.mark.parametrize("read_first", [False, True])
+def test_a_24_hour_park_ends_in_a_turn(mgr, read_first):
+    """Longer than the 6 h idle horizon: the quiet time counts from the deadline, also when another reader (a /loop tick)
+    clears the expired park before the idle scan sees it; the turn is then the first check-in."""
+    mgr.wait_on_events(EVENTS, 24 * 3600, reason="a day of work")
+    mgr.clock["t"] += 24 * 3600 - 1
+    assert goals.GoalManager("sess").idle_wake_prompt() is None
+    mgr.clock["t"] += 16
+    if read_first:
+        assert not goals.GoalManager("sess").is_waiting()
+        mgr.clock["t"] += goals.DEFAULT_CHECKIN_MINUTES * 60
+    assert "land the wave" in (goals.GoalManager("sess").idle_wake_prompt() or "")
+
+
 @pytest.mark.parametrize("events, seconds", [([], 60), ([" "], 60), (EVENTS, 0)])
 def test_a_park_without_an_event_or_a_maximum_wait_is_refused(mgr, events, seconds):
     with pytest.raises(ValueError):

@@ -2331,6 +2331,9 @@ class GoalManager:
         # Observation (e.g. /loop arbitration) must not consume a pending retry wake.
         # idle_wake_prompt clears it only when claiming the continuation.
         if not still and not s.incomplete_retry_wait:
+            lifted = min(time.time(), s.waiting_until)
+            if lifted and not _within_idle_horizon(lifted, max(s.last_turn_at, s.last_idle_wake_at, s.created_at)):
+                s.last_idle_wake_at = lifted  # a park longer than the horizon: quiet counts from its end, not stale
             self.stop_waiting()
         return still
 
