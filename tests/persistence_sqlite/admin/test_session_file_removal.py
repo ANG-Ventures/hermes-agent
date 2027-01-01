@@ -159,7 +159,8 @@ def test_the_file_at_the_name_of_a_deleted_id_is_kept_while_an_id_of_another_cas
     admin.heat_session(lower)
     path = session_file.path_for(_home(scope_a), lower)
     alias = path.with_name(f"{lower.upper()}.db")
-    os.link(path, alias)
+    if not alias.exists():  # it does on a disk that ignores case, where the two are one name
+        os.link(path, alias)
     assert admin.remove_session_files([lower.upper()]) == 0
     assert admin.sweep_session_files(now=time.time() + 10 * session_file.TRASH_KEEP_S) == {"trashed": 0, "deleted": 0, "kept": 0}
     assert alias.exists() and admin.fold_session(lower).status == "folded"

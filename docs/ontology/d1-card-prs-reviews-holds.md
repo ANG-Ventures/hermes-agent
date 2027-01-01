@@ -425,6 +425,8 @@ About 60% of ledger holds (4,810 of 8,041 `set` rows since 9 Dec) have a reason 
 
 **Writers.** `hermes kanban records hold set|lift`. `lib/pr_hold.py` keeps its command line and calls the verb. The kernel writes the row
 for a `merge-hold:` line and for an approval that carries `hold`. Workers may set a hold; only `operator` or a live `grant` may lift one.
+A card hold is lifted by `merge-hold: release` alone on its line; the reason goes on the next line. The comment write refuses an
+operator's line with more text after `release`, because it would be stored as a new hold.
 
 **Rule for "is it held at this head".** Held if any row matches the PR (or a card that has the PR), has `blocks='all'` or
 matches the approval kind, and is not lifted, or was lifted for a different head.
@@ -567,8 +569,8 @@ without a repo is about the one repo the card had PRs in when the line was writt
 The line is often posted before the PR exists, so a card's earlier lines are read again when it is given a PR. That gives no live link to a parent GitHub
 reports closed unmerged. A parent can still close later: a reader asks GitHub for the parent of each live link. Merged: met. Open, unanswered or
 closed unmerged: the PR waits, and for a closed parent the reader reports it, since the branch may hold the parent's commits. `records link-end <pr> <pr>` ends one
-link by hand: an operator any, the PR's implementing run one that only a worker declared. A line without its child is about the one PR the card had then, or the
-one that replaced it; once that PR has merged, no later one takes up its wait. A `stacked-on:` line also counts for PRs the card gets later, until each PR it
+link by hand: an operator any, the PR's implementing run one that only a worker declared. A line without its child is about the one PR the card had then, or,
+when that one left the card without a merge, the one the card had then or got next; once that PR has merged, no later one takes up its wait. A `stacked-on:` line also counts for PRs the card gets later, until each PR it
 was about has merged; for a PR that left the card without a merge, the next one it got counts. Prose such as "depends on #12" in a handoff stops being a dependency. The handback refuses such prose
 in a PR body and names the verb, so a dependency is not lost silently.
 

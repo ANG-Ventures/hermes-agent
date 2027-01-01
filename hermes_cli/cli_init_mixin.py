@@ -293,6 +293,7 @@ class CLIInitMixin:
                 provider or _nested_provider or _cfg_provider or "",
                 CLI_CONFIG.get("providers") if isinstance(CLI_CONFIG.get("providers"), dict) else None,
                 CLI_CONFIG.get("custom_providers") if isinstance(CLI_CONFIG.get("custom_providers"), list) else None,
+                provider_named=bool(provider),
             )
             if provider and _inline_provider_override and _inline_provider_override != provider:
                 # `--provider X -m Y/model`: the explicit flag wins, like /model.

@@ -1896,11 +1896,10 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                                                             run_generation))
         queue_mgmt.clear_steer_place(self, session_key, adapter)   # the recorded place lives one drain
         if result and adapter and session_key:
-            owned, pending_event = await dequeue_next(self, session_key, adapter, session_id, owns_queue, run_generation)
-            if not owned:
-                return None, None
-            if self._park_past_failed_settlement(result, adapter, source, session_key, pending_event,
-                                                 channel_prompt, steer_queued=steer_queued):
+            owned, pending_event = await dequeue_next(self, session_key, adapter, session_id, owns_queue, run_generation,
+                                                      {} if steer_queued else result)
+            if not owned or self._park_past_failed_settlement(result, adapter, source, session_key, pending_event,
+                                                              channel_prompt, steer_queued=steer_queued):
                 return None, None
             if result.get("interrupted") and not pending_event and result.get("interrupt_message"):
                 interrupt_message = result.get("interrupt_message")

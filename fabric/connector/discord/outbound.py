@@ -30,7 +30,7 @@ from fabric.connector.core.auth import LinkRefused
 from fabric.connector.core.server import ConnectorServer, Frame, Link
 from fabric.connector.discord.inbound import InboundEvent, Sink
 from gateway.config import Platform
-from gateway.platforms._shared import request_never_left
+from gateway.platforms._shared import answer_lost
 from gateway.platforms.base import SendResult, _prefix_within_utf16_limit, unauthorized_action_notice
 from gateway.platforms.event import MessageType
 from gateway.relay.adapter_discord_interaction import RelayDiscordInteractionMixin
@@ -159,6 +159,7 @@ class DiscordOutbound:
         kept_in = self._chats.path
         self._uploads = (kept_in.with_name(f"{kept_in.name}.uploads") if kept_in is not None
                          else Path(tempfile.gettempdir()) / f"connector-uploads-{secrets.token_hex(8)}")
+        adapter._goes_past_a_refused_part = False  # ``_send_whole`` posts a refused part again, in its place
         receipt = adapter._archived_thread_receipt
 
         async def receipt_in_our_chat(channel: Any, target: str, content: str, reply_to: Optional[str],
@@ -237,6 +238,9 @@ class DiscordOutbound:
                     self._sent[key].set_result(SendResult(success=True))
                 return {"success": True}
         if not key:
+            # No host sends this again (a cron report), so a part whose connection ended is posted again here. Under a
+            # key of its own: Discord then shows a part that had arrived once.
+            metadata = {**metadata, "send_key": secrets.token_hex(16), "only_try": True}
             return _answer(await self._send_whole(action, reply_to, metadata))
         # One reply, whatever try of it this is. A try this holder has posted, or is posting, answers the next
         # one: the gateway sends again when it never heard the answer. After a restart of this holder the
@@ -246,15 +250,16 @@ class DiscordOutbound:
     async def _send_whole(self, action: Frame, reply_to: Any, metadata: dict[str, Any]) -> SendResult:
         """The adapter's send of a reply, delivered only when every part of it is posted. A part Discord refused
         is posted again (``_PART_AGAIN_S``); one that still is not gets ``INCOMPLETE_LINE`` in the chat, and the
-        answer is a failure that names the parts as partly posted."""
+        answer is a failure that names the parts as partly posted. The last try in a forum post goes on past it."""
         adapter, chat_id = self._adapter, action["chat_id"]
         result = await adapter.send(chat_id, action["content"], reply_to=reply_to, metadata=metadata)
-        for wait in _PART_AGAIN_S:
+        for number, wait in enumerate(_PART_AGAIN_S, 1):
             raw = result.raw_response if isinstance(result.raw_response, dict) else {}
             if result.success or not raw.get("undelivered_chunks"):
                 break
             await asyncio.sleep(wait)
-            again = await adapter._resume_partial_send(chat_id, result, reply_to=reply_to, metadata=metadata)
+            again = await adapter._resume_partial_send(chat_id, result, reply_to=reply_to, metadata=metadata,
+                                                       past_refused=number == len(_PART_AGAIN_S))
             if again is None:
                 break
             result = again
@@ -449,16 +454,24 @@ class DiscordOutbound:
 
     async def _send_media(self, action: Frame) -> dict[str, Any]:
         """A file the host names with a key is posted once, whatever try of it this is: the host asks again when it
-        never heard the answer."""
+        never heard the answer. That a try began is noted in the holder's file first: a holder killed before it read
+        Discord's answer may have posted the file, so the next one says that it does not know."""
         key = str(action.get("send_key") or "")
         if not key:
             return await self._post_media(action)
+        noted = f"media:{key}"
 
         async def post() -> SendResult:
+            if self._chats.has_taken(noted):
+                return SendResult(success=False, error="an earlier try of this file had no answer from Discord",
+                                  raw_response={"delivery_uncertain": True})
+            self._chats.note_taken([noted])
             answer = await self._post_media(action)
+            if not answer["success"] and not answer.get("delivery_uncertain"):
+                self._chats.forget_taken(noted)  # not posted: the next try posts
             return SendResult(success=answer["success"], message_id=answer.get("message_id"), error=answer.get("error"),
                               raw_response=answer)
-        return await self._once(f"media:{key}", post)
+        return await self._once(noted, post)
 
     async def _post_media(self, action: Frame) -> dict[str, Any]:
         source, kind = action["source_url"], action["media_kind"]
@@ -516,8 +529,8 @@ class DiscordOutbound:
             message = await channel.fetch_message(int(album.message_id))
             try:
                 await message.edit(attachments=[*message.attachments, discord.File(str(path), filename=path.name)])
-            except TimeoutError as unanswered:
-                if request_never_left(unanswered):
+            except Exception as unanswered:  # health: allow BLE001 -- raised again unless the answer was lost
+                if not answer_lost(unanswered):
                     raise
                 return None
         except Exception as exc:  # health: allow BLE001 -- it then goes out as a message of its own

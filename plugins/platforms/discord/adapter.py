@@ -445,7 +445,7 @@ from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
 from utils.url_safety import is_safe_url
 from gateway.platforms._shared import (
     decode_json_list_literal as _decode_json_list_literal, env_is_connected as _env_is_connected,
-    extra_or_secret as _extra_or_secret, platform_gate_env as _scoped_gate_env, request_never_left,
+    extra_or_secret as _extra_or_secret, platform_gate_env as _scoped_gate_env, answer_lost, request_never_left,
     replace_bridged_env as _replace_bridged_env, send_error, yaml_env_setter as _yaml_env_setter
 )
 
@@ -3622,7 +3622,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         # The rest of the text under ``send()``'s own contract: a refused part fails the send and is named, so it is
         # posted again in the thread or its loss is said. It used to count as delivered, with a warning nobody read.
         result = await self._send_chunks(
-            thread_channel, thread_id, chunks[1:], [message_id], reply_to=None, metadata=metadata, content=content)
+            thread_channel, thread_id, chunks[1:], [message_id], reply_to=None, metadata=metadata, content=content,
+            in_post=True, past_refused=self._goes_past_a_refused_part)
         result.raw_response = {**(result.raw_response or {}), "thread_id": thread_id}
         return result
 
@@ -3653,8 +3654,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 "[%s] Failed to create forum thread with file in %s: %s", self.name,
                 getattr(forum_channel, "id", "?"), e,
             )
-            unknown = isinstance(e, TimeoutError) and not request_never_left(e)
-            return SendResult(success=False, error=f"Forum thread creation failed: {'timed out' if unknown else e}",
+            unknown = answer_lost(e)
+            return SendResult(success=False, error=f"Forum thread creation failed: {str(e) or 'timed out'}",
                               raw_response={"delivery_uncertain": True} if unknown else None)
         _thread_channel, thread_id, starter_msg, message_id = self._forum_thread_parts(thread)
         if file is not None or files:

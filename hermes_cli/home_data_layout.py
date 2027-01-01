@@ -29,6 +29,15 @@ def provider_plugin_snapshot_dir(directory: str, names: Iterable[str], home: Pat
     except (OSError, ValueError):
         return set()
 
+
+def maintenance_folders(target: Path) -> list[Path]:
+    """The folders an import or a restore reserves before it writes the database ``target``: the one it lies in, as given
+    and resolved. For a file of a home's ``sessions/.trash`` that is the home: the reservation leaves a ``gateway.lock``
+    in the folder, and every file of ``.trash`` counts as one that was set aside."""
+    return [folder.parents[1] if [part.casefold() for part in folder.parts[-2:]] == ["sessions", ".trash"] else folder
+            for folder in (target.absolute().parent, target.resolve().parent)]
+
+
 # Bitwarden / 1Password secret-value caches and the Photon sidecar auth token, as POSIX paths relative to
 # a home. They sit at its top, where a sandbox can hide a file by path (a writable folder above a hidden
 # file can be renamed). Hermes regenerates them on use, so backups leave them out.
